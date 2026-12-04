@@ -30,13 +30,16 @@ def open_mesh(trace_region_size: int = 0):
     return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region_size)
 
 
-def trace_time(prog, mesh, iters=50):
-    """µs per replay of a trace holding one program launch (the served path: no host dispatch)"""
+def trace_time(prog, mesh, iters=50, n=None):
+    """µs per program of a trace holding n back-to-back launches (QMK_TRACE_N, default 1), replayed (the served path:
+    no host dispatch)"""
+    n = n or int(os.environ.get("QMK_TRACE_N", "1"))
     prog.run()
     ttnn.synchronize_device(mesh)
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     try:
-        prog.run()
+        for _ in range(n):
+            prog.run()
     finally:
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
     ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
@@ -44,7 +47,7 @@ def trace_time(prog, mesh, iters=50):
     for _ in range(iters):
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
     ttnn.synchronize_device(mesh)
-    us = (time.perf_counter() - t0) / iters * 1e6
+    us = (time.perf_counter() - t0) / iters / n * 1e6
     ttnn.release_trace(mesh, tid)
     return us
 
