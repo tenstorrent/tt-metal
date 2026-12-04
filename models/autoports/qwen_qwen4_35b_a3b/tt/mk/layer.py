@@ -427,13 +427,21 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
     avail = free_cores(b, [PRODUCER] + lanes)
     n = qsa_cores if qsa_cores is not None else min(64, len(avail) - n_router)
     cores = avail[:n]
-    xbuf = b.l1_sharded([cores[0]], [tr, Q.XW], "fp32", tile_rows=tr)
+    # x split (XL1 ncores): the fp32 x [tr, 3200] over the first K QSA cores (100 tiles / K each, same address); the
+    # lockstep L1 of x is 1/K (TR 32: 400 -> 20 KB per core)
+    K = int(os.environ.get("QMK_QSA_XSPLIT", 0)) or (1 if tr <= 4 else 10 if tr <= 16 else 20)
+    assert 100 % K == 0 and K <= len(cores), (K, len(cores))
+    tpc = 100 // K
+    if os.environ.get("QMK_VERBOSE", "1") != "0":
+        print(f"[qsa layer] B={B} TR={tr}: {len(cores)} QSA cores, x split K={K}", flush=True)
+    xbuf = b.l1_sharded(cores[:K], [tr, Q.XW // K], "fp32", tile_rows=tr)
     obuf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
-    o_in = OutL1([cores[0]], xbuf, "qsa_x")
+    o_in = OutL1(cores[:K], xbuf, "qsa_x", dests=[(k * tpc, (k + 1) * tpc, False) for k in range(K)])
+    h.x_split = K
     h.mv_in = b.add(Matvec("qkv_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype="fp32", out=o_in,
                            fidelity=PROJ_FID))  # fmt: skip
     h.qsa = b.add(QsaMk("qsa", lw.norms, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
-                        x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
+                        x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]], ncores=K),
                         out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=qsa_t,
                         kc_pages=int(os.environ["QMK_QSA_KC"]) if os.environ.get("QMK_QSA_KC") else None))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=h.qsa.out_target))

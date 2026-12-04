@@ -337,7 +337,10 @@ def run(args):
                                 print(f"   {nm}: nan {int(v.isnan().sum())} max|v| {float(v.nan_to_num().abs().max()):.4g} "
                                       f"row0[:4] {v.reshape(-1)[:4].tolist()}", flush=True)  # fmt: skip
                             del buf, v  # buf would keep h.obuf (L1) alive into the next case -> static CB clash
-                            xb = ttnn.to_torch(ttnn.get_device_tensors(h.xbuf)[0]).float().reshape(-1, h.xbuf.shape[-1])
+                            K_ = getattr(h, "x_split", 1)  # shards [K tr, 3200 / K]: shard k holds tiles k
+                            xs = ttnn.to_torch(ttnn.get_device_tensors(h.xbuf)[0]).float()
+                            tr_ = xs.numel() // 3200
+                            xb = xs.reshape(K_, tr_, 3200 // K_).permute(1, 0, 2).reshape(tr_, 3200)
                             xref = rep(gold["attn_gr.x"]) @ lw.w_in[0].float()
                             print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))}", flush=True)
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.obuf)[0]).float().reshape(-1, 1024)[:B]
