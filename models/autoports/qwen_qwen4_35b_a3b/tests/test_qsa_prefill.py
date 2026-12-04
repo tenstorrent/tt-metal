@@ -347,6 +347,13 @@ def run_rand(ttnn, mesh, args):
     for p0, rows, dsel, att in checks:
         for c in range(4):
             o, sels, scs = oracle_rows(raw[c], w, rows, p0, use_sel=[d[2] for d in dsel])
+            o_own = oracle_rows(raw[c], w, rows, p0)[0]
+            worst_own = min(getattr(run_rand, "worst_own", 1.0), pcc(att[c], o_own))
+            run_rand.worst_own = worst_own
+            if c == 0:
+                for ri, r in enumerate(rows):
+                    print(f"    chunk at {p0} row {r}: pcc vs oracle (device sel) {pcc(att[c][ri], o[ri]):.5f}, "
+                          f"(own sel) {pcc(att[c][ri], o_own[ri]):.5f}, sparse {dsel[ri][0]}")  # fmt: skip
             worst_p = min(worst_p, pcc(att[c], o))
             worst_r = max(worst_r, ((att[c] - o).norm() / o.norm()).item())
             if c:
@@ -363,7 +370,7 @@ def run_rand(ttnn, mesh, args):
                 tol = 2 * (sdev - sc).abs().max().item()
                 if max(abs(sc[gg].item() - thr) for gg in sel ^ osel) > tol:
                     bad += 1
-    print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}, rel err {worst_r:.2e}; selection rows {n_sel}: "
+    print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f} (vs the oracle's own selection {run_rand.worst_own:.6f}), rel err {worst_r:.2e}; selection rows {n_sel}: "
           f"exact vs own scores {n_self}, == oracle {n_eq}, unexplained flips {bad}")  # fmt: skip
     # attention vs the oracle over the DEVICE's selection (flips are checked separately above). Tie case: x periodic
     # -> the output barely varies across rows and pcc measures bf16 noise only; there the bound is the plain case's
