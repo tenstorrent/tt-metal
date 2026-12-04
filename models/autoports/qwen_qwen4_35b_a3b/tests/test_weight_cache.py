@@ -82,6 +82,40 @@ def check_inject(mesh, lw, ck, L, batch, rpb):
     return bad
 
 
+def check_direct(mesh, lw, ck, L, rpb):
+    """the cached tensors vs the tensors the stages upload themselves from the real checkpoint weights (no patching)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn_layer import chip_weights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import Experts
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeTopkFeed, MoeWeights
+
+    prec = lw.man["precision"]
+    bad = 0
+
+    def same(name, dev):
+        nonlocal bad
+        for c, (a, b) in enumerate(zip(ttnn.get_device_tensors(dev), ttnn.get_device_tensors(lw.tensors[name]))):
+            if not torch.equal(ttnn.to_torch(a), ttnn.to_torch(b)):
+                print(f"  DIRECT MISMATCH {name} chip {c}")
+                bad += 1
+        print(f"  direct {name}: checked", flush=True)
+
+    b = MkBuilder(mesh, batch=1, rpb=rpb)
+    xf = b.add(XFeed("x", WC.PRODUCER, 2048))
+    if not WC.is_qsa(L):
+        w_in, w_out, _, _ = chip_weights(ck, L)
+        mv = b.add(Matvec("in_proj", w_in, xf, wdtype=prec["dense"], out=OutL1([WC.PRODUCER], 0, "cap")))
+        same("in_proj", mv.wt)
+    mw = MoeWeights.from_checkpoint(ck, L)
+    mv = b.add(Matvec("moe_router", mw.wr, xf, wdtype=prec["router"], out=OutL1([WC.PRODUCER], 0, "cap2")))
+    same("moe_router", mv.wt)
+    tk = b.add(MoeTopkFeed("tk", (3, 0)))
+    xp = b.add(Experts("moe_xp", mw.gu, mw.dn, xf, tk, wdtype=prec["experts"], out=OutL1([WC.PRODUCER], 0, "cap3")))
+    same("moe_xp", xp.wt)
+    return bad
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--layers", type=int, nargs="+", default=[0, 3])
@@ -89,6 +123,7 @@ def main():
     p.add_argument("--precision", default="v1")
     p.add_argument("--build", action="store_true")
     p.add_argument("--head", action="store_true")
+    p.add_argument("--direct", action="store_true", help="compare with the stages' own uploads (needs the checkpoint)")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--rpb", type=int, default=3)
     a = p.parse_args()
@@ -112,6 +147,8 @@ def main():
             bad += check_roundtrip(lw, os.path.join(a.out, L if isinstance(L, str) else f"layer_{L:02d}"))
             if not isinstance(L, str):
                 bad += check_inject(mesh, lw, ck, L, a.batch, a.rpb)
+            if a.direct and not isinstance(L, str):
+                bad += check_direct(mesh, lw, ck, L, a.rpb)
             del lw
     finally:
         close_mesh(mesh)
