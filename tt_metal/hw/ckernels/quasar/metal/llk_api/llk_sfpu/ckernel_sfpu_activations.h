@@ -10,7 +10,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_relu.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -45,13 +44,9 @@ struct activation_math<ActivationType::Hardsigmoid> {
 };
 
 // Activation of a Dest span in place; call the activation's init (hardsigmoid_init) first.
-template <
-    bool APPROXIMATION_MODE,
-    ActivationType ACTIVATION_TYPE,
-    int ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, ActivationType ACTIVATION_TYPE, int ITERATIONS>
 inline void calculate_activation() {
-    SfpuDestOp<typename activation_math<ACTIVATION_TYPE>::type, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<typename activation_math<ACTIVATION_TYPE>::type, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE>

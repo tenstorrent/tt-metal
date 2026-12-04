@@ -13,7 +13,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -87,13 +86,9 @@ struct math_for<op::Recip<APPROXIMATION_MODE>, LAYOUT> {
  *
  * @note Call @ref recip_init with the same template arguments first.
  */
-template <
-    bool APPROXIMATION_MODE,
-    bool EN_32BIT_DEST,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_reciprocal() {
-    SfpuDestOp<RecipMath<APPROXIMATION_MODE, EN_32BIT_DEST>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<RecipMath<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST /*maybe_unused*/>

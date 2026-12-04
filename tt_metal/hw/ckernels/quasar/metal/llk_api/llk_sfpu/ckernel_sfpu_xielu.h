@@ -10,10 +10,8 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
-#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -185,14 +183,10 @@ struct math_for<op::Xielu, LAYOUT> {
 };
 
 // xIELU of a Dest span in place; param0 / param1 are alpha_p / alpha_n as fp32 bit patterns. Call xielu_init first.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_xielu(const std::uint32_t param0, const std::uint32_t param1) {
     using Math = XieluMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const auto setup = math_setup<Math>(param0, param1);
     // Own loop, not SfpuDestOp: the row is long and the shared Dest loop would unroll it.
     for (int d = 0; d < ITERATIONS; d++) {

@@ -349,14 +349,6 @@ struct Acosh {};
 /** @brief atanh(x). */
 struct Atanh {};
 
-/** @brief sin(x) by the legacy Maclaurin series; APPROXIMATION_MODE drops its two highest terms. */
-template <bool APPROXIMATION_MODE = false>
-struct SineMaclaurin {};
-
-/** @brief cos(x) by the legacy Maclaurin series; APPROXIMATION_MODE drops its two highest terms. */
-template <bool APPROXIMATION_MODE = false>
-struct CosineMaclaurin {};
-
 /** @brief 1 - tanh(x)^2. */
 struct TanhDerivative {};
 

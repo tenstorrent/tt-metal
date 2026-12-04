@@ -11,7 +11,6 @@
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -67,23 +66,16 @@ struct math_for<op::LogicalNot, LAYOUT> {
 };
 
 // Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE. Own loop: it is not unrolled.
-template <
-    bool APPROXIMATION_MODE,
-    InstrModLoadStore INSTRUCTION_MODE,
-    int ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void calculate_logical_not() {
     static_assert(
         INSTRUCTION_MODE == InstrModLoadStore::DEFAULT || INSTRUCTION_MODE == InstrModLoadStore::UINT16 ||
             INSTRUCTION_MODE == InstrModLoadStore::INT32,
         "INSTRUCTION_MODE must be one of: DEFAULT, UINT16, INT32.");
-    static_assert(
-        LAYOUT == sfpi::DataLayout::Default || INSTRUCTION_MODE == InstrModLoadStore::DEFAULT,
-        "LAYOUT applies to the float form (INSTRUCTION_MODE DEFAULT) only.");
 
     constexpr sfpi::DataLayout layout = (INSTRUCTION_MODE == InstrModLoadStore::UINT16)  ? sfpi::DataLayout::U16
                                         : (INSTRUCTION_MODE == InstrModLoadStore::INT32) ? sfpi::DataLayout::I32
-                                                                                         : LAYOUT;
+                                                                                         : sfpi::DataLayout::Default;
     using vType = std::conditional_t<
         INSTRUCTION_MODE == InstrModLoadStore::UINT16,
         sfpi::vUInt,

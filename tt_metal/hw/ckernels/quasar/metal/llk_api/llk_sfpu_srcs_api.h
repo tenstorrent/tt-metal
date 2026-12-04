@@ -29,35 +29,6 @@ inline void llk_sfpu_srcs_set_l1(
     ckernel::trisc::program_bfd<BFD_ID>(slice_shape, l1_addr_16B, static_cast<std::uint32_t>(l1_format));
 }
 
-/** @brief Configure the unary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU. */
-inline void llk_sfpu_srcs_unary_configure(const DataFormat srcs_in_format, const DataFormat srcs_out_format) {
-    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_in_format);
-    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_in_format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_out_format, ckernel::ReluConfig::none());
-    _llk_unpack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
-    _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
-    _llk_math_eltwise_sfpu_init_();
-}
-
-/** @brief Configure the binary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU. */
-inline void llk_sfpu_srcs_binary_configure(const DataFormat srcs_in_format, const DataFormat srcs_out_format) {
-    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_in_format);
-    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_in_format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_out_format, ckernel::ReluConfig::none());
-    _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
-    _llk_unpack_srcs_binary_mop_config_(ckernel::trisc::BFD_ID_UNP2_SLICE0, ckernel::trisc::BFD_ID_UNP2_SLICE1);
-    _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
-    _llk_math_eltwise_sfpu_init_();
-}
-
-/** @brief Configure the SrcS SFPU pipeline of an op with no input tile: pack (PACK1) and SFPU; UNP_S is not used. */
-inline void llk_sfpu_srcs_nullary_configure(const DataFormat srcs_out_format) {
-    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(srcs_out_format);
-    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_out_format, ckernel::ReluConfig::none());
-    _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
-    _llk_math_eltwise_sfpu_init_();
-}
-
 namespace ckernel::sfpu {
 
 template <typename Op>
@@ -65,39 +36,14 @@ inline void SfpuSrcsOpCommon<Op>::pack(const std::uint32_t l1_addr_16B, const Da
     llk_sfpu_srcs_set_l1<trisc::BFD_ID_PACK1>(detail::srcs_out_format<Op>, l1_addr_16B, l1_format);
 }
 
-// Op::init_op() runs after the SFPU init so its state is not reset.
-template <typename Op>
-inline void SfpuSrcsOpBase<Op, 0>::init() {
-    llk_sfpu_srcs_nullary_configure(detail::srcs_out_format<Op>);
-    Op::init_op();
-}
-
-template <typename Op>
-inline void SfpuSrcsOpBase<Op, 0>::init(const std::uint32_t l1_out_addr_16B, const DataFormat l1_out_format) {
-    init();
-    Op::pack(l1_out_addr_16B, l1_out_format);
-}
-
-template <typename Op>
-template <typename... Params>
-inline void SfpuSrcsOpBase<Op, 0>::run(const std::uint32_t num_tiles, const Params... params) {
-    for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
-        // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after. It sets the
-        // dvalid for the SFPU to write.
-        _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * Op::Layout::slices);
-
-        for (int slice = 0; slice < Op::Layout::slices; slice++) {
-            Op::calculate(params...);
-            // No load, so no srcs_rd_done: srcs_wr_done alone hands the stored slice to the packer.
-            _llk_math_eltwise_sfpu_srcs_clear_vlds_<false /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
-        }
-    }
-}
-
 // Op::init_op() runs after the SFPU init so its state (e.g. the LoadMacro replay) is not reset.
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 1>::init() {
-    llk_sfpu_srcs_unary_configure(Op::Layout::format, detail::srcs_out_format<Op>);
+    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(Op::Layout::format);
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(detail::srcs_out_format<Op>, ReluConfig::none());
+    _llk_unpack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);
+    _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);
+    _llk_math_eltwise_sfpu_init_();
     Op::init_op();
 }
 
@@ -138,7 +84,12 @@ inline void SfpuSrcsOpBase<Op, 1>::run(const std::uint32_t num_tiles, const Para
 
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 2>::init() {
-    llk_sfpu_srcs_binary_configure(Op::Layout::format, detail::srcs_out_format<Op>);
+    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(Op::Layout::format);
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(detail::srcs_out_format<Op>, ReluConfig::none());
+    _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
+    _llk_unpack_srcs_binary_mop_config_(trisc::BFD_ID_UNP2_SLICE0, trisc::BFD_ID_UNP2_SLICE1);
+    _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(Op::Layout::is_32bit);
+    _llk_math_eltwise_sfpu_init_();
     Op::init_op();
 }
 

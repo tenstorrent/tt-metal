@@ -6,24 +6,15 @@
 #include <type_traits>
 
 #include "ckernel_instr_params.h"
-#include "ckernel_ops.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_assert.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
-
-static_assert(
-    p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC == sfpi::SFPCAST_MOD1_SM32_TO_INT32,
-    "SM32_TO_2SC must match SFPI's Quasar SFPCAST Mod1");
-static_assert(
-    p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM == sfpi::SFPCAST_MOD1_INT32_TO_SM32,
-    "TWO_SC_TO_SM must match SFPI's Quasar SFPCAST Mod1");
 
 // The three quant-family binary ops, selected at compile time by one op-templated
 // init/execute pair below (quant / requant / dequant).

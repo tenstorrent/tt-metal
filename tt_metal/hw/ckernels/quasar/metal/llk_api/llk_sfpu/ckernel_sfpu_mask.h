@@ -13,7 +13,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_is_fp16_zero.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -62,11 +61,11 @@ struct MaskIntMath {
 };
 
 // Zeroes the Dest data tile, in place, where the mask tile, the tile after it, is zero.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask() {
     const int mask_val_idx = 32;
     using Math = MaskFloatMath<false /*POSINF*/, true /*IN_PLACE*/>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});
@@ -102,11 +101,11 @@ struct math_for<op::Mask, LAYOUT> {
 };
 
 // Sets the Dest data tile, in place, to +inf where the mask tile, the tile after it, is zero.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask_posinf() {
     const int mask_val_idx = 32;
     using Math = MaskFloatMath<true /*POSINF*/, true /*IN_PLACE*/>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});

@@ -11,7 +11,6 @@
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -46,9 +45,9 @@ struct math_for<op::Prelu, LAYOUT> {
 };
 
 // PReLU of a Dest span in place; value is the slope as an fp32 bit pattern. Own loop: it is not unrolled.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_prelu(const std::uint32_t value) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const auto setup = math_setup<PreluMath>(value);
 
 #pragma GCC unroll 0

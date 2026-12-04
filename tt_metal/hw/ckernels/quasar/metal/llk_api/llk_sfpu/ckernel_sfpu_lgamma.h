@@ -14,7 +14,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -68,14 +67,10 @@ struct math_for<op::LgammaStirling, LAYOUT> {
 };
 
 // Lgamma (Stirling) of a Dest span in place; call lgamma_stirling_init first. Own loop: it is not unrolled.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_lgamma_stirling() {
     using Math = LgammaStirlingMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
         sfpi::dst_reg++;
@@ -127,10 +122,7 @@ inline void calculate_lgamma_adjusted(
 struct LgammaStirlingFp32Math {
     using value_type = sfpi::vFloat;
 
-    static void init_op() {
-        // Newton-Raphson constant of the inline reciprocal.
-        _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
-    }
+    static void init_op() { LgammaStirlingMath<true /*IS_FP32*/>::init_op(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in, sfpi::vFloat log_z) {
         constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
@@ -203,12 +195,12 @@ struct math_for<op::LgammaStirlingFp32, LAYOUT> {
 };
 
 // Lgamma (Stirling, fp32) of Dest tile in0 = x, in1 = log(z), z = x < 0.5 ? 1 - x : x; call lgamma_stirling_init first.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_lgamma_stirling_fp32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     using Math = LgammaStirlingFp32Math;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};

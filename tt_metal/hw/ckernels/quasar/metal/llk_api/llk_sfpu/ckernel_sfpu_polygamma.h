@@ -14,7 +14,6 @@
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 
 namespace ckernel::sfpu {
@@ -141,14 +140,10 @@ struct math_for<op::Polygamma<APPROXIMATION_MODE>, LAYOUT> {
 };
 
 // Polygamma of a Dest span in place; n_packed, scale_packed: n and (-1)^(n+1) * n! as fp32 bits. Call polygamma_init.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_polygamma(std::uint32_t n_packed, std::uint32_t scale_packed) {
     using Math = PolygammaMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>;
-    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(n_packed, scale_packed);
+    SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(n_packed, scale_packed);
 }
 
 template <bool APPROXIMATION_MODE>

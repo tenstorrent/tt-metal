@@ -9,10 +9,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -91,16 +89,10 @@ struct FracMath {
     }
 };
 
-// Bodies for callers that wrap them in their own sfpi code (rdiv, binary fmod, binary remainder). LOAD_K23 is ignored.
-template <bool LOAD_K23 = true>
-sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val) {
-    return TruncMath::apply(TruncMath::setup(), val);
-}
+// Bodies for callers that wrap them in their own sfpi code (rdiv, binary fmod, binary remainder).
+sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val) { return TruncMath::apply(TruncMath::setup(), val); }
 
-template <bool LOAD_K23 = true>
-sfpi_inline sfpi::vFloat _floor_body_(sfpi::vFloat val) {
-    return FloorMath::apply(FloorMath::setup(), val);
-}
+sfpi_inline sfpi::vFloat _floor_body_(sfpi::vFloat val) { return FloorMath::apply(FloorMath::setup(), val); }
 
 // Round-to-nearest-even for |x| < 2^23 via the 2^23 magic add; larger magnitudes are already
 // integral. Uses abs + copysgn so the add is performed on a non-negative value (same as BH).
@@ -130,12 +122,9 @@ struct math_for<op::Floor, LAYOUT> {
 };
 
 // Floor of a Dest span in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_floor_() {
-    SfpuDestOp<FloorMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<FloorMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 /** @brief Math of op::Ceil on Dest and SrcS. */
@@ -145,12 +134,9 @@ struct math_for<op::Ceil, LAYOUT> {
 };
 
 // Ceil of a Dest span in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_ceil_() {
-    SfpuDestOp<CeilMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<CeilMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 /** @brief Math of op::Trunc on Dest and SrcS. */
@@ -160,12 +146,9 @@ struct math_for<op::Trunc, LAYOUT> {
 };
 
 // Trunc of a Dest span in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_trunc_() {
-    SfpuDestOp<TruncMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<TruncMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 /** @brief Math of op::Frac on Dest and SrcS. */
@@ -175,12 +158,9 @@ struct math_for<op::Frac, LAYOUT> {
 };
 
 // Frac of a Dest span in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_frac_() {
-    SfpuDestOp<FracMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<FracMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 /** @brief Round-to-decimals math policy: scale by 10^decimals, round-even, scale back; shared by Dest and SrcS. */
@@ -220,12 +200,9 @@ struct math_for<op::Round, LAYOUT> {
 };
 
 // Round a Dest span to a number of decimals, in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_round_(const int decimals) {
-    SfpuDestOp<RoundMath, LAYOUT, ITERATIONS>::calculate(decimals);
+    SfpuDestOp<RoundMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(decimals);
 }
 
 // Stochastic FP32 → BF16 narrow. Matches the Blackhole compute-API signature.

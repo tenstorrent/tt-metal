@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "ckernel.h"
@@ -13,7 +14,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_add.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 

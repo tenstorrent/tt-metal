@@ -54,12 +54,6 @@ constexpr sfpi::DataLayout dest_layout() {
     }
 }
 
-/** @brief CRTP base of a Dest op with ARITY (0/1/2) inputs. Op has calculate(), tile_shape and optionally init_op(). */
-template <typename Op, int ARITY>
-struct SfpuDestOpBase {
-    static_assert(ARITY >= 0 && ARITY <= 2, "Dest has no walk for an SFPU op with this many inputs");
-};
-
 /** @brief What every Dest op shares: init(), and an empty init_op() an op overrides. */
 template <typename Op>
 struct SfpuDestOpCommon {
@@ -71,9 +65,14 @@ struct SfpuDestOpCommon {
     }
 };
 
-/** @brief A Dest op that works on one tile: run(dst_index, vector_mode, params...). */
-template <typename Op>
-struct SfpuDestOpOneTile : SfpuDestOpCommon<Op> {
+/**
+ * @brief CRTP base of a Dest op with ARITY (0/1/2) inputs. Op has calculate(), tile_shape and optionally init_op().
+ *        No input (a fill) or one input: the tile at dst_index is written or computed in place.
+ */
+template <typename Op, int ARITY>
+struct SfpuDestOpBase : SfpuDestOpCommon<Op> {
+    static_assert(ARITY >= 0 && ARITY <= 2, "Dest has no walk for an SFPU op with this many inputs");
+
     /** @brief Check the Dest index and vector mode, then run Op on one Dest tile in place. */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(
@@ -89,14 +88,6 @@ struct SfpuDestOpOneTile : SfpuDestOpCommon<Op> {
         }
     }
 };
-
-// No input (a fill): the tile at dst_index is written.
-template <typename Op>
-struct SfpuDestOpBase<Op, 0> : SfpuDestOpOneTile<Op> {};
-
-// One input: the tile at dst_index is computed in place.
-template <typename Op>
-struct SfpuDestOpBase<Op, 1> : SfpuDestOpOneTile<Op> {};
 
 template <typename Op>
 struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
@@ -139,34 +130,7 @@ template <
     sfpi::DataLayout OUT_LAYOUT,
     int ITERATIONS,
     trisc::DstTileShape TILE_SHAPE>
-struct DestLoop;
-
-template <
-    typename MATH,
-    sfpi::DataLayout LAYOUT,
-    sfpi::DataLayout OUT_LAYOUT,
-    int ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE>
-struct DestLoop<0, MATH, LAYOUT, OUT_LAYOUT, ITERATIONS, TILE_SHAPE> {
-    template <typename... Params>
-    static void calculate(const Params... params) {
-        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, layout_value_t<OUT_LAYOUT>>>;
-        const auto setup = math_setup<MATH>(params...);
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Output{});
-            sfpi::dst_reg++;
-        }
-    }
-};
-
-template <
-    typename MATH,
-    sfpi::DataLayout LAYOUT,
-    sfpi::DataLayout OUT_LAYOUT,
-    int ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE>
-struct DestLoop<1, MATH, LAYOUT, OUT_LAYOUT, ITERATIONS, TILE_SHAPE> {
+struct DestLoop {
     template <typename... Params>
     static void calculate(const Params... params) {
         using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
@@ -174,7 +138,11 @@ struct DestLoop<1, MATH, LAYOUT, OUT_LAYOUT, ITERATIONS, TILE_SHAPE> {
         const auto setup = math_setup<MATH>(params...);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+            if constexpr (ARITY == 0) {
+                calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Output{});
+            } else {
+                calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+            }
             sfpi::dst_reg++;
         }
     }

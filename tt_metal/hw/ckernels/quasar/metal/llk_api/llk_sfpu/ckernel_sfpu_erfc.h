@@ -14,7 +14,6 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 #include "ckernel_sfpu_piecewise_rational.h"
 
@@ -65,9 +64,6 @@ inline constexpr bool erfc_bf16_whole_tile = false;
 struct ErfcMath {
     using value_type = sfpi::vFloat;
 
-    // Programs nothing: the rational evaluation takes the LUT-only reciprocal (APPROX_RECIP), which reads no constant.
-    static void init_op() { _init_reciprocal_<true /*APPROXIMATION_MODE*/>(); }
-
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
         // Clamp |x| to 5.0 before evaluation (avoids extrapolation, saves one branch)
         sfpi::vFloat ax = sfpi::min(sfpi::abs(x), 5.0f);
@@ -106,7 +102,6 @@ struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void init_op() { ErfcMath::init_op(); }
     static void calculate() { calculate_erfc<ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
 };
 
@@ -114,7 +109,6 @@ struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    ErfcMath::init_op();
 }
 
 }  // namespace ckernel::sfpu

@@ -8,7 +8,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -28,9 +27,9 @@ struct math_for<op::Add1, LAYOUT> {
 };
 
 // Add 1.0 to a Dest span in place.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_add1() {
-    SfpuDestOp<Add1Math, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<Add1Math, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 }  // namespace sfpu

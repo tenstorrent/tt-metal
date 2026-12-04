@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_comp.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
@@ -228,12 +227,9 @@ inline void signbit_init() { init_signbit(); }
 inline void signbit_int32_init() { init_signbit(); }
 
 // Sign-bit test of a float Dest span.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_signbit() {
-    calculate_signbit<APPROXIMATION_MODE, DataFormat::Float32, ITERATIONS, LAYOUT>();
+    calculate_signbit<APPROXIMATION_MODE, DataFormat::Float32, ITERATIONS, sfpi::DataLayout::Default>();
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>

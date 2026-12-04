@@ -10,7 +10,6 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -98,14 +97,14 @@ struct math_for<op::Isclose<EQUAL_NAN>, LAYOUT> {
 };
 
 // isclose of Dest float tiles in0, in1 into out; the tolerances are fp32 bit patterns. Call isclose_init first.
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool EQUAL_NAN, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS, bool EQUAL_NAN>
 inline void calculate_sfpu_isclose(
     const std::uint32_t dst_index_in0,
     const std::uint32_t dst_index_in1,
     const std::uint32_t dst_index_out,
     std::uint32_t rtol_bits,
     std::uint32_t atol_bits) {
-    SfpuDestOp<IscloseMath<EQUAL_NAN>, LAYOUT, ITERATIONS>::calculate(
+    SfpuDestOp<IscloseMath<EQUAL_NAN>, sfpi::DataLayout::Default, ITERATIONS>::calculate(
         dst_index_in0, dst_index_in1, dst_index_out, rtol_bits, atol_bits);
 }
 

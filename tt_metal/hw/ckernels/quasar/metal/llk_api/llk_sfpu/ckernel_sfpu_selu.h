@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_expm1_cw.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 

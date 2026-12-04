@@ -13,7 +13,6 @@
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sqrt_custom.h"
-#include "ckernel_sfpu_srcs.h"
 
 #include "sfpi.h"
 

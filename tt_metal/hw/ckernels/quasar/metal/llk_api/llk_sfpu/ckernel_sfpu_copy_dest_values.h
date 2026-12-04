@@ -8,10 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_ops.h"
-#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_sfpu_common.h"

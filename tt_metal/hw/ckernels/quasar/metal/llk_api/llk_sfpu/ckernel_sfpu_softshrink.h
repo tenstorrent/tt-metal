@@ -11,7 +11,6 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -48,9 +47,9 @@ struct math_for<op::Softshrink, LAYOUT> {
 };
 
 // Softshrink of a Dest span in place; param0 is lambda as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_softshrink(std::uint32_t param0) {
-    SfpuDestOp<SoftshrinkMath, LAYOUT, ITERATIONS>::calculate(param0);
+    SfpuDestOp<SoftshrinkMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(param0);
 }
 
 }  // namespace ckernel::sfpu

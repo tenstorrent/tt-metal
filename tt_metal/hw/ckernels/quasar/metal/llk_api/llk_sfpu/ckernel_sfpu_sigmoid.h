@@ -15,7 +15,6 @@
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_sigmoid_appx.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -24,28 +23,6 @@ namespace ckernel {
 namespace sfpu {
 
 // Two sigmoid implementations, not bit-equivalent: SFPNONLINEAR (`SigmoidMath`) and the SFPI body `_sfpu_sigmoid_`.
-
-// Sigmoid of src_reg into dest_reg; work_reg is a scratch register.
-inline void _calculate_sigmoid_regs_(
-    const std::uint32_t src_reg, const std::uint32_t work_reg, const std::uint32_t dest_reg) {
-    // ALthough SFPMUL/SFPADD are 2 cycle instructions, we don't need a TTI_NOP
-    // because the hardware implicitly stalls if the next instruction depends on results
-    TTI_SFPMOV(src_reg, work_reg, 1);  // Copy src_reg to work_reg and invert sign bit (take negative of input)
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::EXP_MODE);  // Read value from work_reg, take exponential, load back into dest_reg
-    TTI_SFPADD(
-        p_sfpu::LCONST_1,
-        dest_reg,
-        p_sfpu::LCONST_1,
-        work_reg,
-        0);  // Add 1 to dest_reg, store in work_reg, takes 2 cycles
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::RECIP_MODE);  // Read value from work_reg, approximate recip, load back into dest_reg
-}
 
 /** @brief Sigmoid math policy, 1 / (1 + exp(-x)) on SFPNONLINEAR's EXP and RECIP modes; shared by Dest and SrcS. */
 struct SigmoidMath {
@@ -60,9 +37,9 @@ struct math_for<op::Sigmoid, LAYOUT> {
 };
 
 // Sigmoid of a Dest span in place.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
-    SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<SigmoidMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // SFPI sigmoid body used by clamped_silu_glu and ttnn's minimal_matmul swiglu_sfpu.
@@ -104,9 +81,9 @@ inline void sigmoid_init() {
 }
 
 // The compute-API entry of _calculate_sigmoid_.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_sigmoid() {
-    _calculate_sigmoid_<ITERATIONS, LAYOUT>();
+    _calculate_sigmoid_<ITERATIONS>();
 }
 
 }  // namespace sfpu

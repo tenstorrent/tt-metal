@@ -10,7 +10,7 @@ import pytest
 import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
-from helpers.llk_params import MathOperation
+from helpers.llk_params import DestAccumulation, MathOperation
 from helpers.param_config import (
     flat_axes,
     generate_quasar_srcs_format_dest_acc_combinations,
@@ -22,16 +22,10 @@ from helpers.sfpu_domains import for_op
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import (
-    DEST_INDEX,
-    MATH_OP,
-    NUM_FACES,
-    TEST_FACE_DIMS,
-    TILE_COUNT,
-)
+from helpers.test_variant_parameters import MATH_OP, TILE_COUNT
 from helpers.utils import passed_test, result_tensor
 
-# Two groups: more than 100 variants in one test function has to run nightly.
+# Two groups, algebraic and transcendental: each test function stays under the 100-variant nightly limit.
 SRCS_UNARY_ALGEBRAIC_OPS = [
     MathOperation.Abs,
     MathOperation.Add1,
@@ -85,6 +79,8 @@ def _combinations(mathops):
         for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
             SRCS_UNARY_FORMATS
         )
+        # A 16-bit SrcS does not depend on dest_acc: one run per format pair.
+        if fmt.input_format.is_32_bit() or dest_acc == DestAccumulation.No
     ]
 
 
@@ -125,12 +121,7 @@ def _run_srcs_unary(mathop, formats, dest_acc, input_dimensions):
         "sources/quasar/isolate_sfpu_srcs_unary_quasar_test.cpp",
         formats,
         templates=[MATH_OP(mathop=mathop)],
-        runtimes=[
-            TILE_COUNT(tile_cnt_A),
-            NUM_FACES(num_faces),
-            TEST_FACE_DIMS(),
-            DEST_INDEX(),
-        ],
+        runtimes=[TILE_COUNT(tile_cnt_A)],
         variant_stimuli=StimuliConfig(
             src_A,
             formats.input_format,

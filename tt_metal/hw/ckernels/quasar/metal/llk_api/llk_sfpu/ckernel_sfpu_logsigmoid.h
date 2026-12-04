@@ -11,7 +11,6 @@
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -87,14 +86,14 @@ struct math_for<op::Logsigmoid, LAYOUT> {
 };
 
 // Logsigmoid of Dest tile in0 = x with in1 = exp(-x); call logsigmoid_init first, and again after any other SFPU init.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)
     const std::uint32_t dst_index_in1,  // Index for exp(-x)
     const std::uint32_t dst_index_out)  // Index for output
 {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};

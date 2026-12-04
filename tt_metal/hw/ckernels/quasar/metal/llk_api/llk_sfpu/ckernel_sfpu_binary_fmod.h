@@ -15,7 +15,6 @@
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_rounding_ops.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -170,28 +169,6 @@ struct SfpuDestOp<BinaryFmodMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileSha
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
         calculate_sfpu_binary_fmod<false /*APPROXIMATION_MODE*/, ITERATIONS, IS_FP32, LAYOUT>(
             dst_index_in0, dst_index_in1, dst_index_out);
-    }
-};
-
-/** @brief Dest two's-complement Int32 fmod op type: the forced-inline loop of calculate_fmod_int32. */
-template <int ITERATIONS>
-struct SfpuDestOp<
-    FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>,
-    sfpi::DataLayout::I32,
-    ITERATIONS,
-    trisc::DstTileShape::Tile32x32>
-    : SfpuDestOpBase<
-          SfpuDestOp<
-              FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>,
-              sfpi::DataLayout::I32,
-              ITERATIONS,
-              trisc::DstTileShape::Tile32x32>,
-          2 /*ARITY*/> {
-    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
-    static void init_op() { FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>::init_op(); }
-    static void calculate(
-        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        calculate_fmod_int32<false /*APPROXIMATION_MODE*/, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
     }
 };
 

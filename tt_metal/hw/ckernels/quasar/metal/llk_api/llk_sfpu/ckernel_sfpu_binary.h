@@ -11,12 +11,10 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_add.h"
-#include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_recip.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -99,15 +97,14 @@ struct math_for<op::Div, LAYOUT> {
 };
 
 // Float ADD/SUB/RSUB/MUL/DIV of two Dest tiles into a third. 16-bit Dest: NearestEven rounds ADD/SUB/RSUB, DIV always.
-// Template parameters follow the BH order, so one Compute API call compiles on every arch; TILE_SHAPE and LAYOUT last.
+// Template parameters follow the BH order, so one Compute API call compiles on every arch; TILE_SHAPE last.
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
@@ -122,19 +119,19 @@ inline void calculate_sfpu_binary(
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
     if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
         // Through the op type; it walks two rows per iteration when ITERATIONS is even.
-        SfpuDestOp<AddFloatMath<>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
+        SfpuDestOp<AddFloatMath<>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
     if constexpr ((BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !round_to_bf16_rne) {
-        SfpuDestOp<BinaryFloatMath<BINOP>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
+        SfpuDestOp<BinaryFloatMath<BINOP>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
     // One row per iteration: DIV, RSUB, and the bf16-rounded ADD / SUB / RSUB.
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     using Math = std::conditional_t<BINOP == BinaryOp::DIV, DivFloatMath<is_fp32_dest_acc_en>, BinaryFloatMath<BINOP>>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const Operand operand_in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Operand operand_in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Operand operand_out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
@@ -207,19 +204,18 @@ struct math_for<op::CompFloat<OP>, LAYOUT> {
     using type = CompFloatMath<OP>;
 };
 
-// Float compare over two Dest tiles into a tile of 1.0f / 0.0f; the Default LAYOUT serves a 16-bit and a 32-bit Dest.
+// Float compare over two Dest tiles into a tile of 1.0f / 0.0f; the Default layout serves a 16-bit and a 32-bit Dest.
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     int ITERATIONS,
     SfpuType OP,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_binary_comp_fp32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // gt/ge are lt/le with the operands swapped, so the second tile is loaded first.
     constexpr bool swap_operands = OP == SfpuType::gt || OP == SfpuType::ge;
     constexpr SfpuType ROW_OP = OP == SfpuType::gt ? SfpuType::lt : (OP == SfpuType::ge ? SfpuType::le : OP);
-    SfpuDestOp<CompFloatMath<ROW_OP>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
+    SfpuDestOp<CompFloatMath<ROW_OP>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
         swap_operands ? dst_index_in1 : dst_index_in0, swap_operands ? dst_index_in0 : dst_index_in1, dst_index_out);
 }
 

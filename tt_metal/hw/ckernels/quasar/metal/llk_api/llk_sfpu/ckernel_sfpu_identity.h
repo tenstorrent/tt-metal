@@ -12,7 +12,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -31,10 +30,10 @@ struct math_for<op::Identity, LAYOUT> {
     using type = IdentityMath;
 };
 
-// Load and store a Dest span in place; LAYOUT Default lets the HW derive the format from the ALU config.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+// Load and store a Dest span in place; the Default layout lets the HW derive the format from the ALU config.
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_identity() {
-    SfpuDestOp<IdentityMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<IdentityMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // Load and store a Dest span of unsigned integers in place.

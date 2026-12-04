@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -67,49 +66,49 @@ struct math_for<op::UnaryCompFloat<COMP>, LAYOUT> {
 inline void unary_ne_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x != value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_ne(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ne>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ne>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 inline void unary_eq_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x == value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_eq(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_eq>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_eq>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 inline void unary_gt_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x > value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_gt(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_gt>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_gt>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 inline void unary_lt_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x < value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_lt(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_lt>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_lt>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 inline void unary_ge_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x >= value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_ge(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ge>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ge>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 inline void unary_le_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 // out = (x <= value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_le(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_le>, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_le>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 }  // namespace sfpu

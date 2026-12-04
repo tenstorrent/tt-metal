@@ -12,7 +12,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "sfpi.h"
 

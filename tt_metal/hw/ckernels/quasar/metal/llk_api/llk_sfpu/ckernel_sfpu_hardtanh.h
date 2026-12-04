@@ -13,7 +13,6 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -46,9 +45,9 @@ struct math_for<op::Hardtanh, LAYOUT> {
 };
 
 // Hardtanh of a Dest span in place; param0 / param1 are the lower / upper bound as fp32 bit patterns.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_hardtanh(std::uint32_t param0, std::uint32_t param1) {
-    SfpuDestOp<HardtanhMath, LAYOUT, ITERATIONS>::calculate(param0, param1);
+    SfpuDestOp<HardtanhMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(param0, param1);
 }
 
 }  // namespace ckernel::sfpu

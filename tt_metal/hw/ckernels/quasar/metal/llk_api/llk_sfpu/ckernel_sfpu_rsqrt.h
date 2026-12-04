@@ -16,7 +16,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -89,11 +88,10 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     bool EN_32BIT_DEST = false,
-    bool FAST_APPROX /*maybe_unused*/ = false,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    bool FAST_APPROX /*maybe_unused*/ = false>
 inline void calculate_rsqrt() {
     static_assert(!FAST_APPROX, "Non-default FAST_APPROX (true) not supported in Quasar rsqrt");
-    SfpuDestOp<RsqrtMath<APPROXIMATION_MODE, EN_32BIT_DEST>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<RsqrtMath<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // The init does not depend on the Dest width.

@@ -30,11 +30,9 @@
 #include "llk_sfpu/ckernel_sfpu_recip.h"
 #include "llk_sfpu/ckernel_sfpu_rsqrt.h"
 #include "llk_sfpu/ckernel_sfpu_sign.h"
-#include "llk_sfpu/ckernel_sfpu_srcs.h"
 #include "llk_sfpu/ckernel_sfpu_tanh_derivative.h"
 #include "llk_sfpu/ckernel_sfpu_tanhshrink.h"
 #include "llk_sfpu/ckernel_sfpu_trigonometry.h"
-#include "sfpi.h"
 #include "sfpu_srcs_test_helpers.h"
 
 namespace test_utils

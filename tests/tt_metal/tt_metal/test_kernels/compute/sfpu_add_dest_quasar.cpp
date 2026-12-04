@@ -25,7 +25,6 @@ void kernel_main() {
     using AddOp = SfpuOp<op::Add<>, SfpuReg::Dest, Dest<in0_id, in1_id>>;  // the Dest tiles are copies of in and in1
 
     compute_kernel_hw_startup(in0_id, out_id);
-    copy_init(in0_id);
     AddOp::init();
 
     for (uint32_t i = 0; i < num_entries; i++) {

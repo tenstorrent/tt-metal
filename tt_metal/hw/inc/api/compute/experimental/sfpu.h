@@ -207,27 +207,6 @@ inline constexpr DataFormat sfpu_l1_first_format = sfpu_l1_in_format<DFB_ID>;
 template <auto DFB_ID, auto... MORE>
 inline constexpr bool sfpu_l1_same_format = ((sfpu_l1_in_format<DFB_ID> == sfpu_l1_in_format<MORE>) && ...);
 
-// L1 format unpacker 2 reads for a SrcS op; an op with no input unpacks nothing.
-template <auto... IN_DFB_IDS>
-constexpr DataFormat sfpu_srcs_l1_in_format() {
-    if constexpr (sizeof...(IN_DFB_IDS) == 0) {
-        return DataFormat::Invalid;
-    } else {
-        static_assert(sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
-        return sfpu_l1_first_format<IN_DFB_IDS...>;
-    }
-}
-
-// SrcS layout of the input slices of a SrcS op: from the L1 format of its inputs, or of its output when it has none.
-template <auto OUT_DFB_ID, auto... IN_DFB_IDS>
-constexpr sfpi::DataLayout sfpu_srcs_layout_of() {
-    if constexpr (sizeof...(IN_DFB_IDS) == 0) {
-        return sfpu::srcs_layout<sfpu_l1_out_format<OUT_DFB_ID>>();
-    } else {
-        return sfpu::srcs_layout<sfpu_l1_first_format<IN_DFB_IDS...>>();
-    }
-}
-
 // True when the packer converts SrcS tiles of LAYOUT to the L1 format of this DFB (the packer conversion table).
 template <sfpi::DataLayout LAYOUT, auto DFB_ID>
 inline constexpr bool sfpu_l1_out_packs_from = pack::is_quasar_pack_reconfig_pair_supported(
@@ -259,7 +238,7 @@ struct SfpuOp {
     static_assert(
         sizeof(OP) == 0,
         "SfpuOp<OP, SfpuReg::Dest, Dest<...>> or SfpuOp<OP, SfpuReg::SrcS, [Dest<...>,] Unpack<input dfb ids...>, "
-        "Pack<output dfb id>>; Unpack<> for an op with no input");
+        "Pack<output dfb id>>");
 };
 
 // OP on Dest, on the MATH thread. Call init() before the first tile(), and again after any other SFPU init.
@@ -302,16 +281,14 @@ private:
 };
 
 // OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1; Int32 tiles are sign-magnitude in SrcS.
-// An op with no input (a fill) is named with Unpack<>: no unpack(), the L1 format of Pack<> gives its SrcS format.
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
-    // Set up unpacker 2 (not for an op with no input), packer 1 and the SFPU for this op.
+    // Set up unpacker 2, packer 1 and the SFPU for this op.
     ALWI static void init() { SFPU((Op::init())); }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
     template <typename... DFBS>
     ALWI static void unpack([[maybe_unused]] const DFBS&... in) {
-        static_assert(sizeof...(IN_DFB_IDS) >= 1, "an op with no input (Unpack<>) has nothing to unpack");
         static_assert(sizeof...(DFBS) == sizeof...(IN_DFB_IDS), "unpack() takes the DFBs of Unpack<>, in that order");
         SFPU(((detail::sfpu_srcs_check_dfb(in, IN_DFB_IDS), ...)));
         SFPU((Op::unpack(in.get_read_ptr()..., l1_in_format)));
@@ -333,8 +310,10 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
 #ifdef TRISC_ISOLATE_SFPU
 
 private:
-    static constexpr DataFormat l1_in_format = detail::sfpu_srcs_l1_in_format<IN_DFB_IDS...>();
-    static constexpr sfpi::DataLayout layout = detail::sfpu_srcs_layout_of<OUT_DFB_ID, IN_DFB_IDS...>();
+    static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names at least one DFB");
+    static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
+    static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
+    static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
     static_assert(
         sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
     static_assert(

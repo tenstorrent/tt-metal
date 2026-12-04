@@ -7,13 +7,10 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sigmoid.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
-#include "cmath_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -32,15 +29,15 @@ struct math_for<op::Silu, LAYOUT> {
 };
 
 // SiLU of a Dest span in place.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_silu_() {
-    SfpuDestOp<SiluMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<SiluMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // The compute-API entry of _calculate_silu_.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_silu() {
-    _calculate_silu_<ITERATIONS, LAYOUT>();
+    _calculate_silu_<ITERATIONS>();
 }
 
 }  // namespace sfpu

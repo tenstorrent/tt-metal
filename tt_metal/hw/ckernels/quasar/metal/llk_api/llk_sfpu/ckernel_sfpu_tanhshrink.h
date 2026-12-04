@@ -9,7 +9,6 @@
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_sfpu_tanh.h"
 #include "cmath_common.h"
 
@@ -107,9 +106,9 @@ struct math_for<op::Tanhshrink, LAYOUT> {
 };
 
 // Tanhshrink of a Dest span in place; call tanhshrink_init first.
-template <bool is_fp32_dest_acc_en, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanhshrink() {
-    SfpuDestOp<TanhshrinkMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<TanhshrinkMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>

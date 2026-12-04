@@ -11,14 +11,13 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "llk_assert.h"
 
 // Quasar: no ckernel_sfpu_load_config.h, and nothing in this file uses it.
 
 namespace ckernel::sfpu {
 
-/** @brief Float fill math policy, out = value, shared by Dest and SrcS; it has no input tile. */
+/** @brief Float fill math policy, out = value; it has no input tile. */
 struct FillMath {
     using value_type = sfpi::vFloat;
 
@@ -33,9 +32,9 @@ struct FillMath {
 };
 
 // Float fill of a Dest span with value.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
-    SfpuDestOp<FillMath, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<FillMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 // Integer fill math policy, out = value. UINT16 keeps the low 16 bits; SIGN_MAGNITUDE_FORMAT (INT32) casts it once.
@@ -80,7 +79,7 @@ inline void _calculate_fill_int_(const std::uint32_t value) {
     SfpuDestOp<Math, Math::is_uint16 ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32, ITERATIONS>::calculate(value);
 }
 
-/** @brief Bit-pattern fill math policy, out = the float with the given fp32 bits, shared by Dest and SrcS. */
+/** @brief Bit-pattern fill math policy, out = the float with the given fp32 bits. */
 struct FillBitcastMath {
     using value_type = sfpi::vFloat;
 
@@ -96,9 +95,9 @@ struct FillBitcastMath {
 };
 
 // Float fill of a Dest span with the fp32 bit pattern value_bit_mask.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
-    SfpuDestOp<FillBitcastMath, LAYOUT, ITERATIONS>::calculate(value_bit_mask);
+    SfpuDestOp<FillBitcastMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(value_bit_mask);
 }
 
 // Math of op::Fill: a float on a float layout, an integer on I32, SM32 (stored sign-magnitude) and U16 (low 16 bits).
@@ -113,7 +112,7 @@ struct math_for<op::Fill, LAYOUT> {
             std::conditional_t<std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>, FillMath, NoMath>>>;
 };
 
-/** @brief Math of op::FillBitcast on Dest and SrcS; float layouts only. */
+/** @brief Math of op::FillBitcast; float layouts only. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::FillBitcast, LAYOUT> {
     using type = FillBitcastMath;

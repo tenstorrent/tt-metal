@@ -12,7 +12,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -64,7 +63,6 @@ struct SfpuDestOp<BitwiseNotMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLay
           SfpuDestOp<BitwiseNotMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
           1 /*ARITY*/> {
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
-    static void init_op() { bitwise_not_init(); }
     static void calculate() { calculate_bitwise_not<false /*APPROXIMATION_MODE*/, ITERATIONS>(); }
 };
 

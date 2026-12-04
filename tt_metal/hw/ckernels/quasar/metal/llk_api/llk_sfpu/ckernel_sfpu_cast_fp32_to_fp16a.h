@@ -8,7 +8,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -30,9 +29,9 @@ struct math_for<op::CastFp32ToFp16a, LAYOUT> {
 };
 
 // Round a Dest span to Float16a precision in place.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void cast_fp32_to_fp16a() {
-    SfpuDestOp<CastFp32ToFp16aMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<CastFp32ToFp16aMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 }  // namespace sfpu

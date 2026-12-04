@@ -11,7 +11,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -204,11 +203,10 @@ template <
     bool HAS_BASE_SCALING,
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
-    bool IS_BASE_TWO = false,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    bool IS_BASE_TWO = false>
 inline void calculate_log(std::uint32_t log_base_scale_factor) {
     using Math = LogMath<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>;
-    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(log_base_scale_factor);
+    SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(log_base_scale_factor);
 }
 
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>

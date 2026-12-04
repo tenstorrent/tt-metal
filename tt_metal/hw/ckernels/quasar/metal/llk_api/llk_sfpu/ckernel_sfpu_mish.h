@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 
 namespace ckernel::sfpu {
@@ -131,13 +130,9 @@ struct math_for<op::Mish<APPROXIMATION_MODE>, LAYOUT> {
 };
 
 // Mish of a Dest span in place; call mish_init with the same template arguments first.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_mish() {
-    SfpuDestOp<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // Programs the constants of MishMath: the exp coefficients depend on both template arguments.

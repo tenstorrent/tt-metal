@@ -10,7 +10,6 @@
 #include "ckernel_trisc_common.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
@@ -48,12 +47,9 @@ struct math_for<op::Clamp, LAYOUT> {
 };
 
 // Clamp of a Dest span in place. The compares lower to SFPMAD against vConstNeg1, so LREG11 must hold -1.0.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_clamp(std::uint32_t min_val, std::uint32_t max_val) {
-    SfpuDestOp<ClampMath, LAYOUT, ITERATIONS>::calculate(min_val, max_val);
+    SfpuDestOp<ClampMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(min_val, max_val);
 }
 
 /**

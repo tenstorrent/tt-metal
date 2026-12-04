@@ -9,7 +9,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -198,13 +197,9 @@ struct math_for<op::Erf<APPROXIMATION_MODE>, LAYOUT> {
 
 // Erf of a Dest span in place; call erf_init with the same APPROXIMATION_MODE first. The shared loop is unrolled,
 // so the coefficients stay in LRegs and the compiler replays one pass.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = 8,
-    bool is_fp32_dest_acc_en = true,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erf() {
-    SfpuDestOp<ErfMath<APPROXIMATION_MODE>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<ErfMath<APPROXIMATION_MODE>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // Reset the counters and program the reciprocal constant and the coefficients read from vConstFloatPrgm0..2.

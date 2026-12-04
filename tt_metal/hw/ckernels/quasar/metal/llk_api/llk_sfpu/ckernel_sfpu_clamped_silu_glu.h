@@ -11,7 +11,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sigmoid.h"
-#include "ckernel_sfpu_srcs.h"
 
 // Clamped SwiGLU (DeepSeek-V4), a fused binary SFPU op:
 //

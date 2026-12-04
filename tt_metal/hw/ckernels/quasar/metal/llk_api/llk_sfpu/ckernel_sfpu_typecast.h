@@ -11,7 +11,6 @@
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_sfpu_common.h"
@@ -65,15 +64,9 @@ inline constexpr sfpi::DataLayout _typecast_layout_() {
     }
 }
 
-// SFPI vector type that layout loads and stores, the layout_value_t of _typecast_layout_<FMT>().
+// SFPI vector type that layout loads and stores.
 template <DataFormat FMT>
-using _typecast_value_t_ = std::conditional_t<
-    FMT == DataFormat::Int32,
-    sfpi::vInt,
-    std::conditional_t<
-        FMT == DataFormat::Int16 || FMT == DataFormat::Int8,
-        sfpi::vSMag,
-        std::conditional_t<FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8, sfpi::vUInt, sfpi::vFloat>>>;
+using _typecast_value_t_ = layout_value_t<_typecast_layout_<FMT>()>;
 
 // An 8-bit integer result in a 32-bit Dest is a whole Int32 word, sign-magnitude for Int8 and the value for UInt8:
 // the packer reads the tile as Int32 and narrows it to the L1 format.
@@ -90,8 +83,7 @@ inline constexpr sfpi::DataLayout _typecast_result_layout_() {
 
 // SFPI vector type that result layout stores.
 template <DataFormat FMT, bool EN_32BIT_DEST>
-using _typecast_result_t_ =
-    std::conditional_t<_typecast_is_word_int8_<FMT, EN_32BIT_DEST>(), sfpi::vInt, _typecast_value_t_<FMT>>;
+using _typecast_result_t_ = layout_value_t<_typecast_result_layout_<FMT, EN_32BIT_DEST>()>;
 
 // fp32 -> fp16 narrow to the fp16a/fp16b of the destination format, round to nearest even.
 template <DataFormat DST_FMT>

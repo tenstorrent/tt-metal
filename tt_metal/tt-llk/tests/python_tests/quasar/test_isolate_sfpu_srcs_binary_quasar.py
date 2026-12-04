@@ -12,7 +12,7 @@ import pytest
 import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import BinarySFPUGolden, get_golden_generator
-from helpers.llk_params import MathOperation
+from helpers.llk_params import DestAccumulation, MathOperation
 from helpers.param_config import (
     flat_axes,
     generate_quasar_srcs_format_dest_acc_combinations,
@@ -28,13 +28,7 @@ from helpers.stimuli_generator import (
     generate_stimuli,
 )
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import (
-    DEST_INDEX,
-    MATH_OP,
-    NUM_FACES,
-    TEST_FACE_DIMS,
-    TILE_COUNT,
-)
+from helpers.test_variant_parameters import MATH_OP, TILE_COUNT
 from helpers.utils import passed_test, result_tensor
 
 # Two operands each capped at 45% of the format maximum: |a| + |b| <= 90% of it.
@@ -71,6 +65,8 @@ SRCS_BINARY_COMBINATIONS = [
     for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
         SRCS_BINARY_FORMATS
     )
+    # A 16-bit SrcS does not depend on dest_acc: one run per format pair.
+    if fmt.input_format.is_32_bit() or dest_acc == DestAccumulation.No
 ]
 
 
@@ -143,12 +139,7 @@ def test_isolate_sfpu_srcs_binary_quasar(mathop, formats, dest_acc, input_dimens
         "sources/quasar/isolate_sfpu_srcs_binary_quasar_test.cpp",
         formats,
         templates=[MATH_OP(mathop=mathop)],
-        runtimes=[
-            TILE_COUNT(tile_cnt_A),
-            NUM_FACES(num_faces),
-            TEST_FACE_DIMS(),
-            DEST_INDEX(),
-        ],
+        runtimes=[TILE_COUNT(tile_cnt_A)],
         variant_stimuli=StimuliConfig(
             src_A,
             formats.input_format,

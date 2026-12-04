@@ -71,10 +71,10 @@ inline constexpr DataFormat srcs_out_format<Op, std::void_t<typename Op::OutLayo
 
 }  // namespace detail
 
-/** @brief CRTP base of a SrcS op: unpack L1_INPUTS (0/1/2) inputs from L1 into SrcS, run the op, pack to L1. */
+/** @brief CRTP base of a SrcS op: unpack L1_INPUTS (1/2) inputs from L1 into SrcS, run the op, pack to L1. */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
-    static_assert(L1_INPUTS >= 0 && L1_INPUTS <= 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
+    static_assert(L1_INPUTS == 1 || L1_INPUTS == 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
 };
 
 /** @brief What every SrcS pipeline shares. */
@@ -87,20 +87,6 @@ struct SfpuSrcsOpCommon {
 
     // Set the L1 buffer packer 1 packs the result to.
     static void pack(const std::uint32_t l1_addr_16B, const DataFormat l1_format);
-};
-
-// No input (a fill): packer 1 and the SFPU only; there is no unpack().
-template <typename Op>
-struct SfpuSrcsOpBase<Op, 0> : SfpuSrcsOpCommon<Op> {
-    // Set up packer 1, the SFPU and the op. Once.
-    static void init();
-
-    // init() and pack() in one call.
-    static void init(const std::uint32_t l1_out_addr_16B, const DataFormat l1_out_format);
-
-    // Run the op and pack num_tiles consecutive tiles of the buffer pack() set; params are the op's run-time values.
-    template <typename... Params>
-    static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
 
 template <typename Op>
@@ -204,12 +190,11 @@ using srcs_op_t = SfpuSrcsOp<
  *
  * @note The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
  */
-template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
+template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT>
 struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT, OUT_LAYOUT>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
     using OutLayout = SrcsLayout<OUT_LAYOUT>;
     static_assert(Layout::is_32bit == OutLayout::is_32bit, "SrcS has one width per kernel");
-    static_assert(math_arity<MATH> == 2, "this SrcS op takes one Dest tile and one input from L1");
     static_assert(
         std::is_same_v<typename MATH::value_type, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat> &&

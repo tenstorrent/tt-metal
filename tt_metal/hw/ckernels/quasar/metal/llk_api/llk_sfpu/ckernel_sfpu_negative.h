@@ -10,7 +10,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -22,9 +21,9 @@ struct NegativeMath {
 };
 
 // Float negate of a Dest span in place; only the shared SFPU init is needed. APPROXIMATION_MODE is ignored.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_negative_() {
-    SfpuDestOp<NegativeMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<NegativeMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // Int32 negate math policy, shared by Dest and SrcS. SIGN_MAGNITUDE_FORMAT casts to 2's complement around the negate.

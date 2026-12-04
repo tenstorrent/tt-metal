@@ -17,7 +17,6 @@
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_sfpu_tanh.h"  // _sfpu_tanh_fp32_accurate_ for gelu_tanh
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"

@@ -16,7 +16,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -108,8 +107,7 @@ template <
     DataFormat FMT,
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
-    bool SIGN_MAGNITUDE_FORMAT = false,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    bool SIGN_MAGNITUDE_FORMAT = false>
 inline void calculate_unary_max_min(const std::uint32_t value) {
     static_assert(
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
@@ -117,14 +115,13 @@ inline void calculate_unary_max_min(const std::uint32_t value) {
             FMT == DataFormat::Int32,
         "Unsupported DataFormat for calculate_unary_max_min().");
     static_assert(!SIGN_MAGNITUDE_FORMAT || FMT == DataFormat::Int32, "SIGN_MAGNITUDE_FORMAT applies to Int32 only.");
-    static_assert(LAYOUT == sfpi::DataLayout::Default || FMT != DataFormat::Int32, "LAYOUT applies to float FMT only.");
 
     if constexpr (FMT == DataFormat::Int32) {
         // The I32 layout loads and stores the word as it is; the math casts a sign-magnitude one.
         using Math = UnaryMaxMinIntMath<IS_MAX_OP, SIGN_MAGNITUDE_FORMAT>;
         SfpuDestOp<Math, sfpi::DataLayout::I32, ITERATIONS>::calculate(value);
     } else {
-        SfpuDestOp<UnaryMaxMinFloatMath<IS_MAX_OP>, LAYOUT, ITERATIONS>::calculate(value);
+        SfpuDestOp<UnaryMaxMinFloatMath<IS_MAX_OP>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
     }
 }
 

@@ -14,7 +14,6 @@
 #include "cmath_common.h"
 #include "ckernel_sfpu_rounding_ops.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -66,15 +65,10 @@ struct math_for<op::Rdiv<APPROXIMATION_MODE, ROUNDING_MODE>, LAYOUT> {
 };
 
 // out = value / x over a Dest span in place; value is fp32 bits. Call rdiv_init with the same APPROXIMATION_MODE first.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    RoundingMode rounding_mode,
-    int ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, RoundingMode rounding_mode, int ITERATIONS>
 inline void calculate_rdiv(const std::uint32_t value) {
     using Math = RdivMath<APPROXIMATION_MODE, is_fp32_dest_acc_en, rounding_mode>;
-    SfpuDestOp<Math, LAYOUT, ITERATIONS>::calculate(value);
+    SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
 }
 
 template <bool APPROXIMATION_MODE>

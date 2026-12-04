@@ -11,9 +11,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
-#include "cmath_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -42,11 +40,11 @@ struct math_for<op::Relu, LAYOUT> {
     using type = ReluMath;
 };
 
-// ReLU of a Dest span in place; LAYOUT Default lets the HW derive the format from the ALU config.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+// ReLU of a Dest span in place; the Default layout lets the HW derive the format from the ALU config.
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_relu_() {
     // Own loop: this header is reached (via tt-llk's ckernel_sfpu.h) before ckernel_sfpu_dest.h declares SfpuDestOp.
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const auto setup = math_setup<ReluMath>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -95,9 +93,9 @@ struct math_for<op::LeakyRelu, LAYOUT> {
 };
 
 // Leaky ReLU of a Dest span in place; slope is an fp32 bit pattern.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_lrelu_(const std::uint32_t slope) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const auto setup = math_setup<LeakyReluMath>(slope);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -171,12 +169,7 @@ struct math_for<op::ReluMin, LAYOUT> {
 
 // ReLU-min of a Dest span in place; threshold is a float or its fp32 bit pattern.
 // VectorType sfpi::vInt is relu_tile_int32's two's-complement path (relu_clamp_int, uint32_t threshold).
-template <
-    typename VectorType,
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    typename T,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_min_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
     static_assert(
@@ -186,7 +179,7 @@ inline void _relu_min_(T threshold) {
         static_assert(std::is_same_v<T, std::uint32_t>, "An int32 relu_min takes a uint32_t threshold");
         relu_clamp_int<APPROXIMATION_MODE, true /*IS_LOWER_BOUND*/, ITERATIONS>(threshold);
     } else {
-        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
         const auto setup = math_setup<ReluMinMath>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
@@ -222,16 +215,11 @@ struct math_for<op::ReluMax, LAYOUT> {
 };
 
 // ReLU-max of a Dest span in place; threshold is a float or its fp32 bit pattern.
-template <
-    typename VectorType,
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    typename T,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_max_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
     static_assert(std::is_same_v<VectorType, sfpi::vFloat>, "Quasar relu_max is float-only");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const auto setup = math_setup<ReluMaxMath>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

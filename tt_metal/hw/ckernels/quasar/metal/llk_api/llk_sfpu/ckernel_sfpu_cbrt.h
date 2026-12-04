@@ -9,7 +9,6 @@
 #include "cmath_common.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -89,13 +88,9 @@ struct math_for<op::Cbrt, LAYOUT> {
 };
 
 // Cube root of a Dest span in place; call cube_root_init first.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cube_root() {
-    SfpuDestOp<CbrtMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<CbrtMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE>

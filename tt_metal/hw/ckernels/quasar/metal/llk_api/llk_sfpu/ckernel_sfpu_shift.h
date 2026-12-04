@@ -12,7 +12,6 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -23,14 +22,15 @@ inline constexpr sfpi::DataLayout shift_layout() {
     return (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
 }
 
-// sfpi walks Dest in units of SFP_DESTREG_STRIDE, so a tile is 32 rows here rather than the 64
-// rows a raw TT_SFPLOAD dest-row immediate counts.
-constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
 // A shift amount is in range exactly when it has no bit set outside [0, 32), which covers the
 // negative amounts too. Testing the mask costs one SFPAND against a loop-invariant register,
 // where `shift < 0 || shift >= 32` costs an SFPSETCC/SFPIADD/SFPCOMPC triple.
 constexpr int shift_out_of_range_mask = ~31;
+
+// The out-of-range mask, kept in a register across the rows.
+struct ShiftSetup {
+    sfpi::vInt out_of_range;
+};
 
 /** @brief Left shift math policy (inputs: value, amount). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32 operands. */
 template <typename VALUE = sfpi::vInt, bool SIGN_MAGNITUDE_FORMAT = false>
@@ -40,10 +40,7 @@ struct BinaryLeftShiftMath {
 
     using value_type = VALUE;
 
-    // The out-of-range mask, kept in a register across the rows.
-    struct Setup {
-        sfpi::vInt out_of_range;
-    };
+    using Setup = ShiftSetup;
 
     sfpi_inline static Setup setup() { return {shift_out_of_range_mask}; }
 
@@ -103,10 +100,7 @@ struct BinaryRightShiftMath {
 
     using value_type = VALUE;
 
-    // The out-of-range mask, kept in a register across the rows.
-    struct Setup {
-        sfpi::vInt out_of_range;
-    };
+    using Setup = ShiftSetup;
 
     sfpi_inline static Setup setup() { return {shift_out_of_range_mask}; }
 
@@ -169,10 +163,7 @@ struct LogicalRightShiftMath {
 
     using value_type = VALUE;
 
-    // The out-of-range mask, kept in a register across the rows.
-    struct Setup {
-        sfpi::vInt out_of_range;
-    };
+    using Setup = ShiftSetup;
 
     sfpi_inline static Setup setup() { return {shift_out_of_range_mask}; }
 
@@ -232,10 +223,7 @@ template <bool SIGN_MAGNITUDE_FORMAT = false>
 struct ClampedLogicalRightShiftMath {
     using value_type = sfpi::vInt;
 
-    // The out-of-range mask, kept in a register across the rows.
-    struct Setup {
-        sfpi::vInt out_of_range;
-    };
+    using Setup = ShiftSetup;
 
     sfpi_inline static Setup setup() { return {shift_out_of_range_mask}; }
 

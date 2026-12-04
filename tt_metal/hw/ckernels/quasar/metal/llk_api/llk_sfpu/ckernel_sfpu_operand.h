@@ -128,12 +128,6 @@ inline constexpr bool has_operand_apply =
     has_setup<MATH> ? can_apply<void, MATH, const math_setup_t<MATH>&, const Inputs&..., const Output&, int>
                     : can_apply<void, MATH, const Inputs&..., const Output&, int>;
 
-// The value form of MATH::apply: apply([setup,] values...) returns the row's result.
-template <typename MATH, typename... Inputs>
-inline constexpr bool has_value_apply =
-    has_setup<MATH> ? can_apply<void, MATH, const math_setup_t<MATH>&, typename Inputs::value_type...>
-                    : can_apply<void, MATH, typename Inputs::value_type...>;
-
 // math_for<OP, LAYOUT>::out_layout when the specialization declares it, else LAYOUT.
 template <typename MATH_FOR, sfpi::DataLayout LAYOUT, typename = void>
 inline constexpr sfpi::DataLayout out_layout_of = LAYOUT;
@@ -291,8 +285,6 @@ private:
 template <typename MATH, int ITERATIONS, typename Setup, typename Output, typename... Inputs>
 sfpi_inline void calculate_operands(const Setup& setup, const Output& output, const Inputs&... inputs) {
     static_assert(ITERATIONS > 0, "An SFPU op requires at least one SFPI access");
-    static_assert(
-        std::is_same_v<Setup, detail::math_setup_t<MATH>>, "setup must be the value of math_setup<MATH>(params...)");
     static_assert(sizeof...(Inputs) == math_arity<MATH>, "MATH takes one input operand per input");
     if constexpr (detail::has_operand_apply<MATH, Output, Inputs...>) {
         static_assert(
@@ -303,9 +295,6 @@ sfpi_inline void calculate_operands(const Setup& setup, const Output& output, co
             detail::math_apply<MATH>(setup, inputs..., output, d);
         }
     } else {
-        static_assert(
-            detail::has_value_apply<MATH, Inputs...>,
-            "MATH::apply takes neither the input operands' value types nor the operands themselves");
         static_assert(
             std::is_same_v<
                 decltype(detail::math_apply<MATH>(setup, std::declval<typename Inputs::value_type>()...)),

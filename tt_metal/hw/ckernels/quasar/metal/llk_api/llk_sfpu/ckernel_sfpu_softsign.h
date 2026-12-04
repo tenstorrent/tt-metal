@@ -10,7 +10,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 
 namespace ckernel::sfpu {

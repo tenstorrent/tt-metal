@@ -15,7 +15,6 @@
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_rounding_ops.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 

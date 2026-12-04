@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
@@ -137,12 +136,11 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     bool is_fp32_dest_acc_en = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_sfpu_atan2(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    SfpuDestOp<Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
-        dst_index_in0, dst_index_in1, dst_index_out);
+    SfpuDestOp<Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::
+        calculate(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 // Programs the reciprocal Atan2Math uses; APPROXIMATION_MODE and is_fp32_dest_acc_en as for calculate_sfpu_atan2.

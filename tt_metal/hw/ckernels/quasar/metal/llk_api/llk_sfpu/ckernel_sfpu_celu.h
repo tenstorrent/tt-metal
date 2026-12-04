@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_expm1_cw.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -79,7 +78,6 @@ struct SfpuDestOp<CeluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     static_assert(
         std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
-    static void init_op() { celu_init(); }
     static void calculate(const std::uint32_t alpha, const std::uint32_t alpha_recip) {
         calculate_celu<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(alpha, alpha_recip);
     }

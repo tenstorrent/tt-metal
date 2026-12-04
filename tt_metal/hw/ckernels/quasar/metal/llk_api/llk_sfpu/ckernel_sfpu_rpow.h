@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_dest.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -44,13 +43,9 @@ struct math_for<op::Rpow, LAYOUT> {
 };
 
 // pow(scalar base, x) of a Dest span in place; base_val is an fp32 bit pattern. Call sfpu_binary_pow_init first.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    bool is_fp32_dest_acc_en,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_rpow(const std::uint32_t base_val) {
-    SfpuDestOp<RpowMath<is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate(base_val);
+    SfpuDestOp<RpowMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate(base_val);
 }
 
 }  // namespace ckernel::sfpu

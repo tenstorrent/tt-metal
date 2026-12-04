@@ -9,12 +9,10 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_sfpu_conversions.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_ops.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -57,24 +55,10 @@ struct BinopWithScalarMath {
 };
 
 // Float binop with a scalar on a Dest span in place; param: the scalar as an fp32 bit pattern (its reciprocal for DIV).
-template <
-    bool APPROXIMATION_MODE,
-    int BINOP_MODE,
-    int ITERATIONS,
-    bool is_fp32_dest_acc_en,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int BINOP_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 void calculate_binop_with_scalar(std::uint32_t param) {
-    SfpuDestOp<BinopWithScalarMath<BINOP_MODE, is_fp32_dest_acc_en>, LAYOUT, ITERATIONS>::calculate(param);
-}
-
-// y = x * scalar on a Dest span in place: calculate_binop_with_scalar with MUL.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    bool is_fp32_dest_acc_en,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-void calculate_mul(std::uint32_t param) {
-    calculate_binop_with_scalar<APPROXIMATION_MODE, MUL, ITERATIONS, is_fp32_dest_acc_en, LAYOUT>(param);
+    SfpuDestOp<BinopWithScalarMath<BINOP_MODE, is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate(
+        param);
 }
 
 /** @brief Int32 x + scalar or x - scalar math policy; a sign-magnitude operand is cast around it, the scalar never. */

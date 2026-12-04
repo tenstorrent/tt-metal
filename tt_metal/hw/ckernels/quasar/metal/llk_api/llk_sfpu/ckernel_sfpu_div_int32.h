@@ -10,10 +10,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
-#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -71,15 +69,15 @@ struct math_for<op::DivInt32, LAYOUT> {
     static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
 };
 
-// Int32 true division of two's-complement Dest tiles into a float tile stored with LAYOUT; call div_init first.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+// Int32 true division of two's-complement Dest tiles into a float tile; call div_init first.
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_div_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     // The inputs are in 2's complement form: the I32 load into vSMag converts them.
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vSMag>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};

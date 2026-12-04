@@ -12,7 +12,6 @@
 #include "cmath_common.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -36,13 +35,9 @@ inline void abs_init() {
 inline constexpr bool abs_bf16_whole_tile = false;
 
 // Float abs of a Dest span in place.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = 8,
-    bool is_fp32_dest_acc_en = true,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_abs() {
-    SfpuDestOp<AbsMath, LAYOUT, ITERATIONS>::calculate();
+    SfpuDestOp<AbsMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 // Replay window of the row body: recorded into replay bank 0 on every call (the bank mac, gcd and

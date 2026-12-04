@@ -16,7 +16,6 @@
 #include "ckernel_sfpu_log1p.h"
 #include "ckernel_sfpu_logaddexp.h"
 #include "ckernel_sfpu_operand.h"
-#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 

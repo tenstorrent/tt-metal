@@ -12,7 +12,6 @@
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_softcap.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_sfpu_tanh.h"
 
 // SiTU-GLU activation, a fused binary SFPU op:
