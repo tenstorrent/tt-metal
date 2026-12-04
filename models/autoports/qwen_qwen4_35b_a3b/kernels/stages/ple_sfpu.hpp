@@ -64,13 +64,16 @@ FORCE_INLINE void ple2_br() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(C::RT + 4));
     const uint32_t c = step[0] % 9;
     // taps h[t-9], h[t-6], h[t-3] = slots c, c + 3, c + 6
-    cb_reserve_back(C::CB_H, 3 * C::HV * C::NQ);
-    const uint32_t h = get_write_ptr(C::CB_H);
-    for (uint32_t i = 0; i < 3; i++) {
-        noc_async_read(ring.get_noc_addr(((c + 3 * i) % 9) * C::NG + s), h + i * ROW, ROW);
+    // streamed per flat page (3 pages: the TRISC's o1 consumes them as they come)
+    for (uint32_t pg = 0; pg < C::HV * C::NQ; pg++) {
+        cb_reserve_back(C::CB_H, 3);
+        const uint32_t h = get_write_ptr(C::CB_H);
+        for (uint32_t i = 0; i < 3; i++) {
+            noc_async_read(ring.get_noc_addr(((c + 3 * i) % 9) * C::NG + s, pg * P32), h + i * P32, P32);
+        }
+        noc_async_read_barrier();
+        cb_push_back(C::CB_H, 3);
     }
-    noc_async_read_barrier();
-    cb_push_back(C::CB_H, 3 * C::HV * C::NQ);
     // key / value landing tiles ([TR, 32] fp32; half v = rows 16 v .. = faces 2 v, 2 v + 1) -> flat
     constexpr uint32_t TRB = C::HV == 1 ? C::TR : 16, STRIDE = 32 * C::TR * 4, HOFF = 16 * 32 * 4;
     qmk::sem_wait_ge(C::K_SEM, get_arg_val<uint32_t>(C::RT + 5));
@@ -92,15 +95,20 @@ FORCE_INLINE void ple2_br() {
     }
     noc_async_read_barrier();
     cb_push_back(C::CB_V, C::HV);
-    // gn (pushed after the r pages: r is final) -> DONE, ring slot c
-    cb_wait_front(C::CB_GN, C::HV * C::NQ);
-    noc_semaphore_inc(get_noc_addr(get_semaphore(C::DONE_SEM)), 1);
-    if constexpr (C::SUB) {
-        qmk::mark(21);
+    // gn pages (each pushed after its r page): the last one -> r is final -> DONE; each -> ring slot c
+    for (uint32_t pg = 0; pg < C::HV * C::NQ; pg++) {
+        cb_wait_front(C::CB_GN, 1);
+        if (pg + 1 == C::HV * C::NQ) {
+            noc_semaphore_inc(get_noc_addr(get_semaphore(C::DONE_SEM)), 1);
+            if constexpr (C::SUB) {
+                qmk::mark(21);
+            }
+        }
+        noc_async_write(get_read_ptr(C::CB_GN), ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
+        noc_async_writes_flushed();
+        cb_pop_front(C::CB_GN, 1);
     }
-    noc_async_write(get_read_ptr(C::CB_GN), ring.get_noc_addr(c * C::NG + s), ROW);
     noc_async_write_barrier();
-    cb_pop_front(C::CB_GN, C::HV * C::NQ);
     step[0] = (c + 1) % 9;
     qmk::mark(C::MARK);
 }
@@ -424,17 +432,19 @@ namespace plg {
 template <class C, int Q>
 ALWI void o1_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
-        constexpr uint32_t HN = C::HV * C::NQ, WP = wpage<C::RB>(Q);
+        constexpr uint32_t WP = wpage<C::RB>(Q);
         tile_regs_acquire();
-        copy_first(C::CB_H, v * C::NQ + Q, 0);
-        copy_more(C::CB_H, HN + v * C::NQ + Q, 1);
-        copy_more(C::CB_H, 2 * HN + v * C::NQ + Q, 2);
+        cb_wait_front(C::CB_H, 3);
+        copy_first(C::CB_H, 0, 0);
+        copy_more(C::CB_H, 1, 1);
+        copy_more(C::CB_H, 2, 2);
         copy_more(C::CB_W, 2 * C::NWP + WP, 3);
         copy_more(C::CB_W, 3 * C::NWP + WP, 4);
         copy_more(C::CB_W, 4 * C::NWP + WP, 5);
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_o1, (C::RB, C::T, Q));
         tile_regs_commit();
+        cb_pop_front(C::CB_H, 3);
         cb_reserve_back(C::CB_CV, 1);
         tile_regs_wait();
         pack_to(C::CB_CV, 0);
@@ -557,11 +567,9 @@ FORCE_INLINE void ple2_tr() {
     cb_wait_front(C::CB_W, 6 * C::NWP);
     cb_wait_front(C::CB_MM, 1);
     // cv0 from the taps (before the projections land)
-    cb_wait_front(C::CB_H, 3 * NR);
     for (uint32_t v = 0; v < C::HV; v++) {
         o1_pages<C, 0>(v);
     }
-    cb_pop_front(C::CB_H, 3 * NR);
     if constexpr (C::SUB) {
         qmk::mark(20);
     }

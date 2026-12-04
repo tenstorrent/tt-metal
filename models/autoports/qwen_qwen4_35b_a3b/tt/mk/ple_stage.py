@@ -406,12 +406,14 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
                               device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                               mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
 
-    def cb(key, pages):
-        return b.cb(("ple", key), cores, "fp32", pages, tile_rows=32, fp32_dest=True)
+    def cb(key, pages, alias=None):
+        return b.cb(("ple", key), cores, "fp32", pages, tile_rows=32, fp32_dest=True, alias=alias)
 
     NR = HV * NQ
-    pl.cbs = dict(H=cb("H", 3 * NR), K=cb("K", NR), V=cb("V", HV), CV=cb("CV", NR), PA=cb("PA", 1), PT=cb("PT", HV),
-                  INB=cb("INB", HV * pl.ni), TT=cb("TT", 1), S=cb("S", HV), GN=cb("GN", NR))  # fmt: skip
+    # taps streamed 3 pages at a time (double-buffered), gn 2 pages; PA / TT / S live one after the other (one page)
+    sm = ("ple", "small")
+    pl.cbs = dict(H=cb("H", 6), K=cb("K", NR), V=cb("V", HV), CV=cb("CV", NR), PA=cb("PA", 1, sm), PT=cb("PT", HV),
+                  INB=cb("INB", HV * pl.ni), TT=cb("TT", 1, sm), S=cb("S", 1, sm), GN=cb("GN", 2))  # fmt: skip
     for key, t in (("R", stream.r), ("MM", stream.mm), ("W", pl.wt), ("GD", pl.gdbg)):
         pl.cbs[key] = b.cb_tensor(("ple", key), cores, "fp32", tile_rows=32, fp32_dest=True)
         b.bind_cb(("ple", key), t)
