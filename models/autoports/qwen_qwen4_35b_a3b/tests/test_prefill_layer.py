@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--xp", default="kernel", choices=["kernel", "loop"])
     ap.add_argument("--gr-fid", default="hifi4")
     ap.add_argument("--router-fp32", action="store_true")
+    ap.add_argument("--gr-tail", action="store_true", help="GR tail as one kernel (pf_grx)")
     ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
     ap.add_argument(
         "--xp-src",

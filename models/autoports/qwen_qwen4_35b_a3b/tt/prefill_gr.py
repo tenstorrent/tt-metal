@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill GR tail kernel (kernels/prefill/pf_grx*): x = 1/4 sum_b sigmoid(u_b) * n_b in one pass over the fp32 W_up
+output u [Sl, 8192] and the 4 normalized branches n_b [Sl, 2048] (tt/prefill.py Prefill.gr, Opts.gr_tail)."""
+
+from __future__ import annotations
+
+import os
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+
+KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")
+H = 2048
+
+
+class PfGrTail:
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, u, ns, out=None):
+        Sl = u.shape[-2]
+        assert u.shape[-1] == 4 * H and len(ns) == 4
+        if out is None:
+            out = ttnn.empty([1, 1, Sl, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        nu = (Sl // 32) * 64
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        base = [u.buffer_address()] + [n.buffer_address() for n in ns] + [out.buffer_address()]
+        for i, c in enumerate(self.cores):
+            u0, u1 = i * nu // nc, (i + 1) * nu // nc
+            rt[c.x][c.y] = base + [u0, u1 - u0]
+
+        def cb(idx, n):
+            return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
+
+        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=inline_source(os.path.join(KDIR, src)),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
+            runtime_args=rt, defines=list(extra), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd("pf_grx_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFG_READER", "1")]),
+                kd("pf_grx_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("pf_grx_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=[cb(0, 8), cb(1, 8), cb(2, 2)],
+        )  # fmt: skip
+        ttnn.generic_op([u] + list(ns) + [out], prog)
+        return out

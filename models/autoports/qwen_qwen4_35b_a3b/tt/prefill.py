@@ -68,6 +68,7 @@ class Opts:
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
         self.xp_rm = True  # experts output: weighted bf16 row-major slabs (else fp32 tile slabs + fp32-weight combine)
         self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
+        self.gr_tail = False  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
         self.xp_items_dram = False  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.topology = ttnn.Topology.Linear
@@ -268,20 +269,28 @@ class Prefill:
         h = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25), memory_config=DRAM)
         h16 = ttnn.typecast(h, ttnn.bfloat16)
         u = ttnn.matmul(h16, wu, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
-        m = ttnn.sigmoid(u, memory_config=DRAM)
-        x = None
-        for b in range(4):
-            mb = ttnn.slice(m, [0, 0, 0, H * b], [1, 1, Sl, H * (b + 1)])
-            t = ttnn.multiply(mb, ns[b], memory_config=DRAM)
-            x = t if x is None else ttnn.add(x, t, memory_config=DRAM)
-        x = ttnn.multiply(x, 0.25, memory_config=DRAM)
+        if self.o.gr_tail:
+            if not hasattr(self, "grx"):
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrTail
+
+                self.grx = PfGrTail(self.mesh)
+            x = self.grx.run(u, ns)
+            m = u
+        else:
+            m = ttnn.sigmoid(u, memory_config=DRAM)
+            x = None
+            for b in range(4):
+                mb = ttnn.slice(m, [0, 0, 0, H * b], [1, 1, Sl, H * (b + 1)])
+                t = ttnn.multiply(mb, ns[b], memory_config=DRAM)
+                x = t if x is None else ttnn.add(x, t, memory_config=DRAM)
+            x = ttnn.multiply(x, 0.25, memory_config=DRAM)
         c = None
         if inject:
             ci = ttnn.slice(d, [0, 0, 0, 256], [1, 1, Sl, 288])
             c = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(ci, 0.25)), 2.0, memory_config=DRAM)  # cols 0..3 valid
         if rec is not None:
             rec["x"], rec["c"] = x, c
-        for t in ns + [d, h, h16, u, m]:
+        for t in ns + [d, h, h16, u] + ([m] if m is not u else []):
             ttnn.deallocate(t)
         return x, c
 
