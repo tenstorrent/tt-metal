@@ -1360,12 +1360,32 @@ class PoneBackend:
         None  # (PONE_P_TRACE_B: the extra junk request lengths of the capture pass; None: (4 c, c / 2, c + c / 4))
     )
 
+    def capture_store_traces(self):
+        """store lever 1, late capture (g4e trackgate): the views' rebuild pieces warmed eagerly in build_backend are captured here, once, AFTER
+        rel7's last capture (no program is built after this point: nothing lands on their scratch). -> the number of views captured"""
+        if getattr(self, "_store_traces_done", False):
+            return 0
+        self._store_traces_done = True
+        st = self.store
+        views, seen = [getattr(st, "kv_cache", None), getattr(st, "key_block", None), *(getattr(st, "key_blocks", None) or {}).values()], set()
+        n = 0
+        for v in views:
+            if v is None or id(v) in seen or not getattr(v, "_late_capture", False):
+                continue
+            seen.add(id(v))
+            v.capture_rebuild_trace()
+            n += 1
+        if n:
+            self.log(f"pone wire: store rebuild traces captured after rel7's last capture ({n} views)")
+        return n
+
     def capture_traces(self, user):
         """once, AFTER rel7's last capture (generator_vllm: after the vision tower's): a junk request through ``warm`` while P's runtime
         captures the chunks its trace set keys (the non-final, non-zone 5120 chunks: cold at 0, continued at a multiple), then the set is
         frozen. Every program was built by ``warm`` before rel7's first capture: the capture pass must build none (F-S10), counted with the
         device program cache (P's prepared programs live in Python dicts: perf-trace asserts those). -> dict(traces, why, new_programs, s)
         """
+        self.capture_store_traces()  # (store lever 1's pieces first: after rel7's last capture, before P's chunk traces)
         rt = self.p.runtime
         pt = getattr(rt, "ptraces", None)
         if pt is None or getattr(pt, "frozen", False):
@@ -1775,12 +1795,20 @@ def build_backend(m, vision_install=None, log=print):
             def ag_tp(t, out):
                 return PCCL.all_gather(t, 2, TP_AXIS, out=out)
 
+            # (g4e [M .44] trackgate: traces captured here, before rel7's warm-up, had program-cache buffers allocated over their scratch
+            # afterwards: with the store's split API (warm_rebuild_trace(capture=False) + capture_rebuild_trace) the persistent buffers and the
+            # eager programs stay here and the capture moves after rel7's LAST capture (PoneBackend.capture_store_traces))
+            import inspect
+
+            late = "capture" in inspect.signature(kvc.warm_rebuild_trace).parameters and hasattr(kvc, "capture_rebuild_trace")
+            kw_ = {"capture": False} if late else {}
             kvc.set_broadcast_out(ag_sp)
-            kvc.warm_rebuild_trace()
+            kvc.warm_rebuild_trace(**kw_)
             kb.set_gathers_out(ag_tp, ag_sp)
-            kb.warm_rebuild_trace()
+            kb.warm_rebuild_trace(**kw_)
+            kvc._late_capture = kb._late_capture = late
             mib_kv, mib_k = kvc.trace_bytes_per_chip() / 2**20, kb.trace_bytes_per_chip() / 2**20
-            log(f"pone wire: store rebuild traces captured (lever 1): KV {mib_kv:.1f} MiB, keys {mib_k:.1f} MiB a chip")
+            log(f"pone wire: store rebuild pieces warmed (lever 1, capture {'after rel7' if late else 'now'}): KV {mib_kv:.1f} MiB, keys {mib_k:.1f} MiB a chip")
         store.attach_key_block(kb)
         if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
             # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)

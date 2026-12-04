@@ -1219,6 +1219,36 @@ def test_capture_traces_runs_one_junk_request_while_capturing_then_freezes(env):
     assert set(ft.live) == base and m.released == [7]
 
 
+def test_store_rebuild_traces_captured_after_rels_last_capture_once(env):
+    """g4e trackgate: store lever 1's pieces warmed eagerly in build_backend (warm_rebuild_trace(capture=False)) are captured by
+    capture_traces (after rel7's last capture), once per view (key_block also in key_blocks: once), before P's chunk traces; views warmed
+    the old way (no late flag) are not captured again"""
+    ft, m, p, st, tl, be = mk()
+    calls = []
+
+    class V:
+        def __init__(self, name, late):
+            self.name, self._late_capture = name, late
+
+        def capture_rebuild_trace(self):
+            calls.append(self.name)
+
+    st.kv_cache, st.key_block = V("kv", True), V("kb", True)
+    st.key_blocks = {5120: st.key_block, 1024: V("kb1024", True)}
+    rt = p.runtime
+    rt.ptraces, rt.ptrace_capture, rt.ptrace_why = FakeTraceSet(), False, {}
+    order = []
+    orig = rt.prefill_chunk
+    rt.prefill_chunk = lambda *a, **k: (order.append(len(calls)), orig(*a, **k))[1]
+    be.capture_traces(7)
+    assert calls == ["kv", "kb", "kb1024"] and order and min(order) == 3  # (the views before any P chunk capture)
+    be.capture_traces(7)
+    assert be.capture_store_traces() == 0 and calls == ["kv", "kb", "kb1024"]
+    ft2, m2, p2, st2, tl2, be2 = mk()
+    st2.kv_cache = V("old", False)
+    assert be2.capture_store_traces() == 0 and calls == ["kv", "kb", "kb1024"]
+
+
 def test_capture_traces_captures_the_resumed_class_in_phase_b(env, monkeypatch):
     """Phase B (resume_ok, switch halos; PONE_WIRE_RESUME_EAGER_CHUNKS=0 as composed): the capture pass's junk request parks after its
     first chunk and unparks at the next (perf-trace's resumed junk request), so the chunk at the unpark point (its own TraceKey.win class)
