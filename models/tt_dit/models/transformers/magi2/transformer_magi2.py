@@ -3087,7 +3087,8 @@ class Magi2PreviewTransformer(Module):
             return None
         # fused-expert layers have no plan (no loads to read back): only the speculative ones key and return loads
         spec_moes = [m for m in moes if not m.fused_experts]
-        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()), ROWSPLIT["on"])
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()), ROWSPLIT["on"],
+               ring_experts.RING["on"])  # fmt: skip
         if self._tracer is None or self._tracer_sig != sig:
             self.release_trace()
 
