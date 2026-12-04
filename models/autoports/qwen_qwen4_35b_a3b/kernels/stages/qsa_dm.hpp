@@ -39,6 +39,8 @@ constexpr uint32_t SCR_SELST = 10368;    // contributor: its final page ids (+ 1
 constexpr uint32_t SCR_BTS = 12544;      // score: page-table entries of this core's tile rows (MAXTR words)
 constexpr uint32_t SCR_BTT = 13632;      // score: page-table read staging (MAXTR words + 64 B)
 constexpr uint32_t SCR_SELL = 14784;     // attention: the partial's slice of the owner's selection (8 CHMAX words)
+constexpr uint32_t SCR_QRDY = 15296;     // W4: word 0 set (by the q core, after its part 2) when its Q is final;
+                                         // word 4: the q core's staging of the value 1
 constexpr uint32_t SCR_HIST = 15360;     // contributor histogram: 2048 fine + 64 coarse words
 constexpr uint32_t SCR_MISC = 23808;     // 256 B: report / M staging
 constexpr uint32_t SCR_PLAN_BR = 24064;  // Plan (BRISC)
@@ -685,6 +687,9 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         if (p2 && (p.hlp || !p.any_sparse)) {
             push_cmd(OP_PREST, m2);
         }
+        if (p.w4()) {  // cleared before barrier 1; the q core sets it after barrier 1
+            w32(x.scr + SCR_QRDY)[0] = 0;
+        }
         if (p.any_sparse) {
             br_prefetch(x);
         }
@@ -705,8 +710,20 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
             }
             ts_mark(5);
             sem_wait_ge(SEM_NC, ++nnc);  // (this core's score and prologue TRISC work is done: CB_QA is free)
+            if (p.w4() && x.a.me == p.qcore(0)) {  // Q (prologue part 2, overlapping the score) is final: tell
+                volatile tt_l1_ptr uint32_t* one = w32(x.scr + SCR_QRDY + 16);  // the attention cores
+                one[0] = 1;
+                for (uint32_t c = 0; c < p.NC && p.ch_lo(c) < p.ch_lo(c + 1); ++c) {
+                    wr(x.scr + SCR_QRDY + 16, x.core(c, x.scr + SCR_QRDY), 4);
+                }
+                noc_async_writes_flushed();
+            }
             if (p.w4() && p.ch_lo(x.a.me) < p.ch_lo(x.a.me + 1)) {
-                br_read_q(x, p.qcore(0));  // overlaps barrier 2
+                volatile tt_l1_ptr uint32_t* rdy = w32(x.scr + SCR_QRDY);
+                while (rdy[0] == 0) {
+                    invalidate_l1_cache();
+                }
+                br_read_q(x, p.qcore(0));  // overlaps barrier 2 (Q is read only once the q core says it is final)
                 x.qpre = 1;
             }
             global_barrier(x, ++x.nbar);
