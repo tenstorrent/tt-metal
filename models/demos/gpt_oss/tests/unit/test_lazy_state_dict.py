@@ -107,11 +107,11 @@ def test_lazy_state_dict_matches_from_pretrained(tmp_path, monkeypatch, num_shar
         assert all(torch.equal(lazy_layer[k], eager_layer[k]) for k in eager_layer)
 
 
-def test_eager_load_rejects_dense_rounded(tmp_path, monkeypatch):
+def test_eager_load_rejects_dense_rounded(tmp_path, monkeypatch, expect_error):
     # The eager path does not apply the GPTQ-rounded dense weights, whose values name the TT caches: refuse the mix.
     monkeypatch.setenv("GPT_OSS_DENSE_ROUNDED_DECODE", str(tmp_path / "dense_gptq_device.pt"))
     monkeypatch.setenv("GPT_OSS_EAGER_HF_LOAD", "1")
-    with pytest.raises(ValueError, match="GPT_OSS_DENSE_ROUNDED_DECODE"):
+    with expect_error(ValueError, "GPT_OSS_DENSE_ROUNDED_DECODE"):
         ModelArgs.load_state_dict(str(tmp_path), convert_to_meta_format=True)
 
 

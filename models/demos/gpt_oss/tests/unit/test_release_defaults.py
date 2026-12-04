@@ -106,7 +106,9 @@ def test_model_rule_hub_ids(path, expected):
     assert gpt_oss.is_gpt_oss_20b(path) == expected
 
 
-@pytest.mark.parametrize("name, expected", [("gpt-oss-20b", True), ("my-gpt-oss-20b-ft", False), ("gpt-oss-120b", False)])
+@pytest.mark.parametrize(
+    "name, expected", [("gpt-oss-20b", True), ("my-gpt-oss-20b-ft", False), ("gpt-oss-120b", False)]
+)
 def test_model_rule_directories(tmp_path, name, expected):
     d = tmp_path / "models" / name  # (the fixture's tmp_path/gpt-oss-20b is HF_MODEL)
     d.mkdir(parents=True)

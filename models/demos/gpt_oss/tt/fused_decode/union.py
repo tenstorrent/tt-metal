@@ -15,8 +15,6 @@ the row-tile partial sum the boundary all-reduces. Every union expert's weights 
 
 import torch
 
-import os
-
 import ttnn
 
 from .stream import NBIAS, TILE, TILE_BYTES, TINY_BYTES, _BankStreamOp, _f32_bits, _page_bytes, columns_per_bank

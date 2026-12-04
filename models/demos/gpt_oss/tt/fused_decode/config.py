@@ -194,9 +194,9 @@ def decode_split_ranks(layer_idx):
     if len(DECODE_SPLIT_RANKS) == 1:
         return DECODE_SPLIT_RANKS[0]
     assert layer_idx is not None, "a per-layer GPT_OSS_DECODE_SPLIT_RANKS needs the layer index"
-    assert int(layer_idx) < len(DECODE_SPLIT_RANKS), (
-        f"GPT_OSS_DECODE_SPLIT_RANKS lists {len(DECODE_SPLIT_RANKS)} layers; layer {layer_idx} has no entry"
-    )
+    assert int(layer_idx) < len(
+        DECODE_SPLIT_RANKS
+    ), f"GPT_OSS_DECODE_SPLIT_RANKS lists {len(DECODE_SPLIT_RANKS)} layers; layer {layer_idx} has no entry"
     return DECODE_SPLIT_RANKS[int(layer_idx)]
 
 

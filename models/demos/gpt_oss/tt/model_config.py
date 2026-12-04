@@ -139,9 +139,7 @@ class ModelArgs:
         if self.warm_every_bucket:
             # The bucket a max_seq_len prompt pads to (get_padded_prefill_len), which can exceed max_seq_len (32768 for
             # 32000), at most the prefill chunk: a longer prompt is prefilled in chunks of that size.
-            self.capped_warmup_seq_len = min(
-                self.get_padded_prefill_len(self.max_seq_len), self.max_prefill_chunk_size
-            )
+            self.capped_warmup_seq_len = min(self.get_padded_prefill_len(self.max_seq_len), self.max_prefill_chunk_size)
         else:
             self.capped_warmup_seq_len = 2048
         self.trace_prefill_supported_seq_lens = self.get_trace_prefill_supported_seq_lens()
