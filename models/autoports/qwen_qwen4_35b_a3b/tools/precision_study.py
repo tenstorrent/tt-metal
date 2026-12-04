@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from models.autoports.qwen_qwen4_35b_a3b.reference import model as M
 from models.autoports.qwen_qwen4_35b_a3b.reference.golden import golden_text_ids
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
-from models.autoports.qwen_qwen4_35b_a3b.tools.blockfloat import quant_linear_weight
+from models.autoports.qwen_qwen4_35b_a3b.tools.blockfloat import quant_linear_weight, quantize_rows16
 
 FINE = ["gr", "gdn_qkvz", "gdn_ab", "gdn_out", "qsa", "indexer", "shared", "expert", "ple", "head"]
 
@@ -108,6 +108,19 @@ VARIANTS["noise_shared_2e-5"] = dict(only="shared", fmt="noise2e-5", head="fp32"
 VARIANTS["noise_shared_0"] = dict(only="shared", fmt="noise0", head="fp32")
 VARIANTS["w_bf16_all"] = dict(all="bf16", head="bf16")
 VARIANTS["same"] = dict(only="none", fmt="bf16", head="fp32")
+# PLE n-gram table rows in bf8 (16 values along the 128-dim share an exponent), alone and on top of v1
+VARIANTS["ple_tab8"] = dict(only="none", fmt="bf16", head="fp32", ple_tab="bf8")
+VARIANTS["v1_ple_tab8"] = dict(VARIANTS["dense8_exp8_gr16"], ple_tab="bf8")
+
+
+class QuantTable:
+    """NgramTable whose looked-up rows are rounded as a bf8 table would store them (per-row, so == quantizing it)."""
+
+    def __init__(self, table, fmt):
+        self.t, self.bits = table, {"bf8": 7, "bf4": 3}[fmt]
+
+    def lookup(self, idx):
+        return quantize_rows16(self.t.lookup(idx), self.bits)
 
 
 def main():
@@ -130,13 +143,16 @@ def main():
     else:
         ids = torch.load(f"/home/ubuntu/bringup/ref/accuracy/{a.text}.pt")["token_ids"][: a.n].long()
     streams = {n: head.embed_stream(ids) for n in names}
+    tables = {
+        n: QuantTable(table, VARIANTS[n]["ple_tab"]) if VARIANTS.get(n, {}).get("ple_tab") else table for n in names
+    }
     states = {n: [{} for _ in range(cfg.num_layers)] for n in names}
     t0 = time.time()
     for L in range(cfg.num_layers):
         W = ckpt.layer(L)
         for n in names:
             Wn = W if n == "fp32" else quant_layer(W, VARIANTS[n])
-            streams[n] = M.run_layer(cfg, L, Wn, streams[n], ids, 0, states[n][L], table)
+            streams[n] = M.run_layer(cfg, L, Wn, streams[n], ids, 0, states[n][L], tables[n])
         print(f"layer {L} {time.time()-t0:.0f}s", flush=True)
     res = {}
     lm = head.lm_head
