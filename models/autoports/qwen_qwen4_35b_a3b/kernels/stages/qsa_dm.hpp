@@ -41,7 +41,8 @@ constexpr uint32_t SCR_PLAN_BR = 24064;  // Plan (BRISC)
 constexpr uint32_t SCR_PLAN_NC = 25216;  // Plan (NCRISC)
 constexpr uint32_t SCR_SEGS = 26368;     // NCRISC score segments (BMAX x 32 B)
 constexpr uint32_t SCR_TS = 27648;       // debug timestamps: BRISC words 0-31, NCRISC 32-63
-constexpr uint32_t SCR_BYTES = 28672;
+constexpr uint32_t SCR_TL = 28672;       // contributor: the touched fine bins of the current round (2048 u16)
+constexpr uint32_t SCR_BYTES = 32768;
 static_assert(sizeof(Plan) <= 1152, "plan scratch");
 // score scratch inside CB_KV (dead until the attention phase): keys (u32), candidates and selections (u16 indices),
 // the owner's histograms and reports
@@ -678,32 +679,23 @@ struct Seg {
     uint32_t u, t0, n, koff, nkeys, nsel, ncand, trl;
 };
 
-// send the nonzero bins of the local histogram (fine nf bins, coarse nf / 32) to the owner's at (fine_w, coarse_w)
+// send the touched bins of the local histogram (fine digits tl[0, nt); coarse = digit / 32) to the owner's at
+// (fine_w, coarse_w) with NoC atomic increments, clearing them (the histogram is all zero between rounds)
 __attribute__((noinline)) void send_hist(
-    const Ctx& x,
-    uint32_t owner,
-    uint32_t nf,
-    uint32_t fine_w,
-    uint32_t coarse_w,
-    uint32_t dmin,
-    uint32_t dmax) {  // fmt: skip
-    volatile tt_l1_ptr uint32_t* h = w32(x.scr + SCR_HIST);
-    volatile tt_l1_ptr uint32_t* hc = h + 2048;
+    const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
+    uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
+    uint32_t* hc = h + 2048;
+    const uint16_t* tl = reinterpret_cast<const uint16_t*>(x.scr + SCR_TL);
     const uint32_t own = x.kvb + KV_OWN;
-    if (dmin <= dmax) {
-        for (uint32_t d = dmin; d <= dmax; ++d) {
-            const uint32_t v = h[d];
-            if (v) {
-                noc_semaphore_inc(x.core(owner, own + 4 * (fine_w + d)), v);
-                h[d] = 0;
-            }
-        }
-        for (uint32_t c = dmin / 32; c <= dmax / 32; ++c) {
-            const uint32_t v = hc[c];
-            if (v) {
-                noc_semaphore_inc(x.core(owner, own + 4 * (coarse_w + c)), v);
-                hc[c] = 0;
-            }
+    for (uint32_t i = 0; i < nt; ++i) {
+        const uint32_t d = tl[i];
+        noc_semaphore_inc(x.core(owner, own + 4 * (fine_w + d)), h[d]);
+        h[d] = 0;
+        const uint32_t c = d >> 5;
+        const uint32_t vc = hc[c];
+        if (vc) {
+            noc_semaphore_inc(x.core(owner, own + 4 * (coarse_w + c)), vc);
+            hc[c] = 0;
         }
     }
     noc_async_atomic_barrier();
@@ -729,6 +721,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
     uint16_t* seli = reinterpret_cast<uint16_t*>(x.kvb + KV_SELI);
     uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
     uint32_t* hc = h + 2048;
+    uint16_t* tl = reinterpret_cast<uint16_t*>(x.scr + SCR_TL);
     // extraction: keys of each segment, round-1 histogram (digit = bits 30..21), sent per segment
     for (uint32_t t = lo; t < hi;) {
         const uint32_t u = p.user_of_tr(t);
@@ -739,7 +732,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
         s.n = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - t;
         s.koff = koff;
         s.trl = trl;
-        uint32_t nk = 0, dmin = 0xFFFF, dmax = 0;
+        uint32_t nk = 0, nt = 0;
         for (uint32_t i = 0; i < s.n; ++i) {
             cb_wait_front(CB_SC, 1);
             invalidate_l1_cache();
@@ -750,17 +743,17 @@ FORCE_INLINE void nc_score(Ctx& x) {
                 const uint32_t k = row[(j < 16) ? j : (256 + j - 16)];
                 keys[koff + nk++] = k;
                 const uint32_t d = k >> 21;
-                h[d]++;
+                if (h[d]++ == 0) {
+                    tl[nt++] = d;
+                }
                 hc[d >> 5]++;
-                dmin = d < dmin ? d : dmin;
-                dmax = d > dmax ? d : dmax;
             }
             cb_pop_front(CB_SC, 1);
         }
         s.nkeys = nk;
         s.nsel = 0;
         s.ncand = 0;
-        send_hist(x, u, 1024, H1F, H1C, dmin, dmax);
+        send_hist(x, u, H1F, H1C, nt);
         koff += nk;
         trl += s.n;
         t += s.n;
@@ -770,7 +763,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
         Seg& s = seg[i];
         uint32_t b, krem;
         wait_msg(x, s.u, 0, b, krem);
-        uint32_t dmin = 0xFFFF, dmax = 0;
+        uint32_t nt = 0;
         for (uint32_t j = 0; j < s.nkeys; ++j) {
             const uint32_t k = keys[s.koff + j];
             const uint32_t d = k >> 21;
@@ -779,20 +772,20 @@ FORCE_INLINE void nc_score(Ctx& x) {
             } else if (d == b) {
                 cand[s.koff + s.ncand++] = j;
                 const uint32_t d2 = (k >> 11) & 1023;
-                h[d2]++;
+                if (h[d2]++ == 0) {
+                    tl[nt++] = d2;
+                }
                 hc[d2 >> 5]++;
-                dmin = d2 < dmin ? d2 : dmin;
-                dmax = d2 > dmax ? d2 : dmax;
             }
         }
-        send_hist(x, s.u, 1024, H2F, H2C, dmin, dmax);
+        send_hist(x, s.u, H2F, H2C, nt);
     }
     // round 2 -> round-3 histogram (bits 10..0)
     for (uint32_t i = 0; i < nseg; ++i) {
         Seg& s = seg[i];
         uint32_t b, krem;
         wait_msg(x, s.u, 1, b, krem);
-        uint32_t dmin = 0xFFFF, dmax = 0, nc = 0;
+        uint32_t nt = 0, nc = 0;
         for (uint32_t j = 0; j < s.ncand; ++j) {
             const uint32_t idx = cand[s.koff + j];
             const uint32_t k = keys[s.koff + idx];
@@ -802,14 +795,14 @@ FORCE_INLINE void nc_score(Ctx& x) {
             } else if (d == b) {
                 cand[s.koff + nc++] = idx;
                 const uint32_t d3 = k & 2047;
-                h[d3]++;
+                if (h[d3]++ == 0) {
+                    tl[nt++] = d3;
+                }
                 hc[d3 >> 5]++;
-                dmin = d3 < dmin ? d3 : dmin;
-                dmax = d3 > dmax ? d3 : dmax;
             }
         }
         s.ncand = nc;
-        send_hist(x, s.u, 2048, H3F, H3C, dmin, dmax);
+        send_hist(x, s.u, H3F, H3C, nt);
     }
     // round 3 -> keys above the threshold selected, ties kept; report (selected, ties) to the owner
     for (uint32_t i = 0; i < nseg; ++i) {

@@ -68,7 +68,7 @@ N_CONST = 19 + 32
 C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
 FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
 KC_PAGES = 32
-SCR_BYTES = 28672
+SCR_BYTES = 32768
 N_SEM = 7
 SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 
