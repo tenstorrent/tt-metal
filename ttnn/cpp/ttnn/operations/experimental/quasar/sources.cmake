@@ -261,7 +261,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     to_layout/to_layout_op.cpp
     # reallocate (thin wrapper over quasar move; no device op / kernels)
     reallocate/reallocate.cpp
-    # reduction/generic (internal op; pool_sum used by quasar avg_pool2d — no nanobind)
+    # reduction/generic (pool_sum used by quasar avg_pool2d; std/var bound in std_var_nanobind.cpp)
     reduction/generic/generic_reductions.cpp
     reduction/generic/device/common.cpp
     reduction/generic/device/reduce_op.cpp
@@ -510,6 +510,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     reallocate/reallocate_nanobind.cpp
     to_device/to_device_nanobind.cpp
     typecast/typecast_nanobind.cpp
+    reduction/generic/std_var_nanobind.cpp
     sharded_to_interleaved/sharded_to_interleaved_nanobind.cpp
     interleaved_to_sharded/interleaved_to_sharded_nanobind.cpp
     softmax/softmax_nanobind.cpp
