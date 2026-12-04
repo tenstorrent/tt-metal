@@ -844,7 +844,8 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     std::array<double, 8> ch_b;
     ch_b.fill(ch);
-    const double eff16 = (C::PKT / C::REQ_B) / (C::REQ_A_RD + C::PKT / C::REQ_B);
+    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;  // ISR: REQ_A_RD is the NoC0 measurement
+    const double eff16 = (C::PKT / C::REQ_B) / (ra + C::PKT / C::REQ_B);
     std::array<double, 8> mm{};
     if (!pl.readers.empty()) {  // CH_NOC: _noc.portfair over the weight responses' routes and the channels
         const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
@@ -865,7 +866,7 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
         }
     }
     for (uint32_t b = 0; b < 8; ++b) {
-        double tot = 0, occ = 0, door = 0;
+        double tot = 0, occ = 0;
         int nrd = 0;
         for (const auto& r : pl.readers) {
             if (r.bank != b) {
@@ -874,16 +875,22 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
             ++nrd;
             const double bn = double(int64_t(r.blk) * r.nb);
             tot += bn;
-            occ += bn * (C::REQ_A_RD / r.piece + 1.0 / C::REQ_B);
-            door += bn * (double(noc::flits(r.piece)) + C::RESP_GAP) / r.piece;
+            occ += bn * (ra / r.piece + 1.0 / C::REQ_B);
         }
         if (nrd == 0) {
             continue;
         }
         ch_b[b] = std::min(ch, mm[b]) * (tot / C::REQ_B) / occ / eff16;
         if (nrd > noc::N_VC_RESP) {
-            // ISR: more readers than response VC numbers: the door sends one response packet at a time, each its flits
-            // + RESP_GAP AICLK cycles (a stage after the channel's fetch: the bank runs at the slower one)
+            // ISR: more readers than response VC numbers: each response holds the door for at least T_RESP_MIN AICLK
+            // cycles (its bytes at the channel rate when longer): the bank runs at the slower of the two
+            const double chc = ch_b[b] / f;  // B / AICLK
+            double door = 0;
+            for (const auto& r : pl.readers) {
+                if (r.bank == b) {
+                    door += double(int64_t(r.blk) * r.nb) / r.piece * std::max(r.piece / chc, C::T_RESP_MIN);
+                }
+            }
             ch_b[b] = std::min(ch_b[b], tot / door * f);
         }
     }

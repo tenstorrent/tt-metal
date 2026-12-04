@@ -374,7 +374,8 @@ class Consts:
                                    #     its 1 KB 43.5 was the lab kernel's 91-cycle issue: 4 x 1024 / 91 = 45). In situ
                                    #     (ISR, p03t08, division-free wstream): 1-2 KB in-place rows at 44.7-45.5 B/clk
                                    #     per bank (l8_qkv, ttt8_qkv, q27_qkvg). REQ_A_CYC's 5 was s2 run A's
-                                   #     placement-blind affine fit (link sharing in the intercept)
+                                   #     placement-blind affine fit (link sharing in the intercept). NoC0 only: NoC1
+                                   #     weight readers keep REQ_A_CYC (no NoC1 measurement; s2's NoC1 is path-bound)
     REQ_B: float = 47.0
     C_ISS_ROW: float = 32.0        # ISR: wstream's row-strided issue loop (division-free fast path, one request per
                                    #     strip row): 14 instructions incl. the CMD_CTRL and per-trid outstanding polls
@@ -385,11 +386,14 @@ class Consts:
                                    #     each, ISA BabyRISCV EX1) per piece; in situ 175-262 cycles per row request on
                                    #     the pre-ISR kernel (l8_qkv / q27_qkvg / g31_qkv_sl / q27_inproj: 235-247 at
                                    #     128-168 K rows; kv512_bf4 576 B: 175-181). Binds only below ~16 KB pieces
-    RESP_GAP: float = 16.0         # ISR: a DRAM door with more readers than response VC numbers (_noc.N_VC_RESP = 4)
-                                   #     sends their responses one packet at a time: each holds the door for its flits +
-                                   #     the NIU per-packet gap (_noc.PKT_GAP 11) + injection (_noc.L_INJ 5). [M] check
-                                   #     (ISR probes, p03t08): 6-12 readers per bank at 576-1152 B 31-34 cycles per
-                                   #     request vs 33-35 priced (l8_qkv c2/c3, q27_qkvg c2/c3, g31_qkv_sl c2)
+    T_RESP_MIN: float = 32.0       # [M] ISR: a DRAM door with more readers than response VC numbers (_noc.N_VC_RESP
+                                   #     = 4) holds each response for at least this many AICLK cycles (its bytes at the
+                                   #     channel rate when longer). ISR probes (p03t08, kernel fast_rows, P): 6-8 readers
+                                   #     per bank at 1088-1152 B 31.0-34.0 cycles per request (l8_qkv c2 / c3, q27_qkvg
+                                   #     c2, g31_qkv_sl c2), 1152 / 1728 B 35.4 (q27_o c2, priced 34.4), 1728 / 2304 B
+                                   #     45.0 (l8_gateup c2, 43.0), 2304 / 2880 B 55.5 (q27_gateup c2, 55.3); 12
+                                   #     readers at mostly 576 B 25.8 (q27_qkvg c3, priced 32). <= 4 readers: none (1-2
+                                   #     KB rows at the channel rate, l8_qkv c1; MEAS_dm s10.6 1 KB 23.5 cycles)
     CH_BLIND_B: float = 99.0       # NoC0 placement-blind median not applied (BANDS readers sit in nearest slots;
                                    # link sharing is priced by the link bound); 42 applies MEAS_dm s2's median
     CH_BLIND_NOC1_B: float = 22.0  # [M] NoC1 readers outside the endpoint row: 19-26 B/clk per channel (MEAS_dm s2)
@@ -1176,7 +1180,8 @@ def channel_rates(w, pl, f, c=C):
         px, py = die.phys[r["core"]]
         return py == ey and (1 <= px <= 8 if ex == 0 else px >= 10)
 
-    eff16 = (c.PKT / c.REQ_B) / (c.REQ_A_RD + c.PKT / c.REQ_B)
+    ra = c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC  # ISR: REQ_A_RD is the NoC0 endpoint-row measurement
+    eff16 = (c.PKT / c.REQ_B) / (ra + c.PKT / c.REQ_B)
     link_banks = {}
     if pl["noc_w"] == 0:
         for r in pl["readers"]:
@@ -1213,12 +1218,13 @@ def channel_rates(w, pl, f, c=C):
             continue
         if mm is not None:
             tot = sum(r["blk"] * r["nb"] for r in rs)
-            occ = sum(r["blk"] * r["nb"] * (c.REQ_A_RD / r["piece"] + 1.0 / c.REQ_B) for r in rs)
+            occ = sum(r["blk"] * r["nb"] * (ra / r["piece"] + 1.0 / c.REQ_B) for r in rs)
             ch_b[b] = min(ch, mm[b]) * (tot / c.REQ_B) / occ / eff16
             if len(rs) > _c2._noc.N_VC_RESP:
-                # ISR: more readers than response VC numbers: the door sends one response packet at a time, each its
-                # flits + RESP_GAP AICLK cycles (a stage after the channel's fetch: the bank runs at the slower one)
-                door = sum(r["blk"] * r["nb"] * (_c2._noc.flits(r["piece"]) + c.RESP_GAP) / r["piece"] for r in rs)
+                # ISR: more readers than response VC numbers: each response holds the door for at least T_RESP_MIN
+                # AICLK cycles (its bytes at the channel rate when longer): the bank runs at the slower of the two
+                chc = ch_b[b] / f  # B / AICLK
+                door = sum(r["blk"] * r["nb"] / r["piece"] * max(r["piece"] / chc, c.T_RESP_MIN) for r in rs)
                 ch_b[b] = min(ch_b[b], tot / door * f)  # B / cycle x GHz = GB/s
             continue
         if pl["noc_w"] == 0:
@@ -1229,7 +1235,7 @@ def channel_rates(w, pl, f, c=C):
         base = ch if ok else min(ch, (c.CH_BLIND_B if pl["noc_w"] == 0 else c.CH_BLIND_NOC1_B) * f)
         # channel occupancy summed over the bank's requests (REQ_A per request + bytes / REQ_B), against 16 KB requests
         tot = sum(r["blk"] * r["nb"] for r in rs)
-        occ = sum(r["blk"] * r["nb"] * (c.REQ_A_RD / r["piece"] + 1.0 / c.REQ_B) for r in rs)
+        occ = sum(r["blk"] * r["nb"] * (ra / r["piece"] + 1.0 / c.REQ_B) for r in rs)
         eff = (tot / c.REQ_B) / occ / eff16
         ch_b[b] = base * eff
     act_dram = 0.0 if pl["in_l1"] else sum(g["m_valid"] * pl["kb"] * pl["NB"] * pl["act_tb"] for g in pl["agroups"])
@@ -1360,7 +1366,8 @@ def simulate(w, pl, f, c=C, fid=None):
         chb = ch_b[r["bank"]] * 1e3 / fk  # B / AICLK
         u = 1.0 if start else ub.get(r["bank"], 1.0)  # GLX WLAT_START: the launch burst saturates the door
         # ISR: each other reader's queued request is its own piece (a strip row when row-strided), not a 16 KB packet
-        wait = u * ((nrd_bank[r["bank"]] - 1) * c.REQ_A_RD + (pcs_bank[r["bank"]] - pc) / chb)
+        ra = c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC
+        wait = u * ((nrd_bank[r["bank"]] - 1) * ra + (pcs_bank[r["bank"]] - pc) / chb)
         return us(lat + wait)
 
     for i, r in enumerate(pl["readers"]):
@@ -1494,7 +1501,8 @@ def simulate(w, pl, f, c=C, fid=None):
                 pcs = [(r["piece"] if (r["D"] >= r["nb"] or r["D"] > c.DEPTH) else min(r["piece"], r["blk"]))
                        for r in pl["readers"] if r["bank"] == b]
                 if pcs:
-                    Tb.append(ub.get(b, 1.0) * (c.REQ_A_RD + max(pcs) / (ch_b[b] * 1e3 / fk)))
+                    Tb.append(ub.get(b, 1.0) * ((c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC)
+                                                + max(pcs) / (ch_b[b] * 1e3 / fk)))
             if Tb:
                 Tb.sort()
                 step = cpg

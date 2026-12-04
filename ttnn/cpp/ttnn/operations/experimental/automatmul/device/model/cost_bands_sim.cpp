@@ -209,7 +209,8 @@ struct Sim {
         auto it = ub.find(r.bank);
         const double u = start ? 1.0 : (it != ub.end() ? it->second : 1.0);  // GLX WLAT_START: launch burst
         // ISR: each other reader's queued request is its own piece (a strip row when row-strided), not a 16 KB packet
-        const double wait = u * (double(nrd_bank[r.bank] - 1) * C::REQ_A_RD + (pcs_bank[r.bank] - pc) / chb);
+        const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;
+        const double wait = u * (double(nrd_bank[r.bank] - 1) * ra + (pcs_bank[r.bank] - pc) / chb);
         return us(l + wait);
     }
 
@@ -279,7 +280,7 @@ struct Sim {
                 if (!pcs.empty()) {
                     auto ui = ub.find(b);
                     const double u = ui != ub.end() ? ui->second : 1.0;
-                    Tb.push_back(u * (C::REQ_A_RD + *std::max_element(pcs.begin(), pcs.end()) / (ch_b[b] * 1e3 / fk)));
+                    Tb.push_back(u * ((pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC) + *std::max_element(pcs.begin(), pcs.end()) / (ch_b[b] * 1e3 / fk)));
                 }
             }
             if (!Tb.empty()) {
