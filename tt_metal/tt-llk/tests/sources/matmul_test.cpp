@@ -394,13 +394,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 LLK_ASSERT(
                     is_valid_L1_address(L1_ADDRESS(buffer_Res[NUM_BLOCKS * NUM_TILES_IN_BLOCK - 1])), "pack result real-buffer top address is outside L1");
             }
-            // One block at dest index 0 on the ring is every perf_matmul point: literal tile indices.
+            // Perf packs into the result buffer at its real address (it holds min(output tiles, PERF_RING_TILES) tiles),
+            // advancing block to block like the dense output of a real matmul and wrapping at the end.
+            const std::uint32_t res_base   = perf_ring ? L1_ADDRESS(buffer_Res[0]) : 0;
+            const std::uint32_t ring_tiles = std::min<std::uint32_t>(NUM_BLOCKS * NUM_TILES_IN_BLOCK, PERF_RING_TILES);
+            // One block at dest index 0 is every perf_matmul point: literal tile indices.
             if (perf_ring && DST_INDEX == 0 && NUM_BLOCKS == 1)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
                     _llk_packer_wait_for_math_done_();
-                    std::uint32_t ring_addr = PERF_OUTPUT / 16 - 1;
+                    std::uint32_t ring_addr = res_base;
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
                         _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, ring_addr);
@@ -413,10 +417,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
+                    std::uint32_t ring_addr = res_base;
+                    std::uint32_t ring_used = 0;
                     for (int block = 0; block < NUM_BLOCKS; ++block)
                     {
                         _llk_packer_wait_for_math_done_();
-                        std::uint32_t ring_addr = PERF_OUTPUT / 16 - 1;
+                        if (ring_used + NUM_TILES_IN_BLOCK > ring_tiles)
+                        {
+                            ring_addr = res_base;
+                            ring_used = 0;
+                        }
+                        ring_used += NUM_TILES_IN_BLOCK;
                         for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                         {
                             const std::uint32_t addr = perf_ring ? ring_addr : L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]);
