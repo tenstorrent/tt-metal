@@ -21,7 +21,9 @@ rep = args[0] if args else sorted(glob.glob(f"{tt}/generated/profiler/reports/*/
 opcsv = glob.glob(os.path.join(rep, "ops_perf_results_*.csv"))[0]
 rows = list(csv.DictReader(open(opcsv)))
 rows = [r for r in rows if "GenericOp" in r["OP CODE"]]
-dev = f"{tt}/generated/profiler/.logs/profile_log_device.csv"
+dev = os.path.join(rep, "profile_log_device.csv")
+if not os.path.exists(dev):
+    dev = f"{tt}/generated/profiler/.logs/profile_log_device.csv"
 zones = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))  # op -> (zone,risc) -> core -> cycles
 if show_zones:
     with open(dev) as f:

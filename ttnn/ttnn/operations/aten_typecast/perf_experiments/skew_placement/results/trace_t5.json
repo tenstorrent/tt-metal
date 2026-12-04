@@ -1,0 +1,15 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "rows": [
+  {
+   "cell": "32_f32_bf16",
+   "variant": "rect",
+   "us_per_call": 2.7844922442454845
+  },
+  {
+   "cell": "32_f32_bf16",
+   "variant": "baseline",
+   "us_per_call": 3.6827093026658986
+  }
+ ]
+}

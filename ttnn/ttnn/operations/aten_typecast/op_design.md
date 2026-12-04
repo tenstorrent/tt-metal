@@ -210,8 +210,8 @@ R3's affinity cannot help, because every range has the same per-bank mix.
   not — a range of 2–4 pages straddles the DRAM columns whenever it crosses bank 3 → 4 or 7 → 0 (half the ranges at 3
   tiles per core), and those pages go across the whole chip on NoC1. From 2 tiles per core: `(64, 4096)` f32 → f32
   −11.5..−13.6%, bf16 → f32 −15.5%, every other cell flat. One carve-out, measured: at one tile per core (affinity off,
-  so the order only reshuffles pages over cores) grouping is +7.4% at `(3, 50, 200)` int32 → bf16 and +3.0% bf16 → f8,
-  so those cells keep contiguous pages.
+  so the order only reshuffles pages over cores) grouping is +6.2% at `(3, 50, 200)` int32 → bf16, +3.4% bf16 → f8
+  and +3.9% at `(1, 1, 32, 3200)` (median over 6 DRAM placements), so those cells keep contiguous pages.
 - **Rejected orders** (knobs kept):
   - `"bank"` (one bank per range) ties on write-heavy pairs but is +4–17% elsewhere: a bank's whole read stream turns
     into one or two columns.

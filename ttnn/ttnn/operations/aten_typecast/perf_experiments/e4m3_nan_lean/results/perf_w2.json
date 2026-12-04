@@ -1,0 +1,127 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "chip": "6",
+ "rows": [
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "abl_sfpu",
+   "ns": 2176.0,
+   "exact": null
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "nonan",
+   "ns": 2201.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "lenan5",
+   "ns": 2252.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "base",
+   "ns": 2256.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "abl_sfpu",
+   "ns": 2856.0,
+   "exact": null
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "nonan",
+   "ns": 2933.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "lenan5",
+   "ns": 2999.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "base",
+   "ns": 3081.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "abl_sfpu",
+   "ns": 1621.0,
+   "exact": null
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "nonan",
+   "ns": 1742.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "lenan5",
+   "ns": 1758.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "base",
+   "ns": 1753.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "abl_sfpu",
+   "ns": 3514.0,
+   "exact": null
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "nonan",
+   "ns": 3843.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "lenan5",
+   "ns": 3777.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "base",
+   "ns": 3904.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "abl_sfpu",
+   "ns": 57264.0,
+   "exact": null
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "nonan",
+   "ns": 57996.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "lenan5",
+   "ns": 58409.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "base",
+   "ns": 58824.0,
+   "exact": true
+  }
+ ]
+}

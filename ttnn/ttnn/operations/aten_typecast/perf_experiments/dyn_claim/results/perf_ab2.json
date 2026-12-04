@@ -1,0 +1,103 @@
+{
+ "meta": {
+  "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+  "arch": "BLACKHOLE",
+  "grid": [
+   11,
+   10
+  ],
+  "chip": "6"
+ },
+ "rows": [
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0.75:c=1:s=1:t=3",
+   "ns": 56293.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    35.8,
+    41.7,
+    45.9,
+    53.9,
+    56.3
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0.6:c=1:s=1:t=3",
+   "ns": 56436.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    43.1,
+    47.4,
+    50.6,
+    54.3,
+    56.4
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "baseline",
+   "ns": 58495.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    11.1,
+    29.6,
+    41.1,
+    53.9,
+    58.5
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0.75:c=1:s=1:t=3",
+   "ns": 56261.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    41.9,
+    44.4,
+    47.3,
+    51.5,
+    56.3
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0.6:c=1:s=1:t=3",
+   "ns": 57151.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    44.5,
+    47.7,
+    50.1,
+    52.4,
+    57.2
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "baseline",
+   "ns": 59487.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    11.7,
+    40.9,
+    45.8,
+    51.3,
+    59.5
+   ]
+  }
+ ]
+}

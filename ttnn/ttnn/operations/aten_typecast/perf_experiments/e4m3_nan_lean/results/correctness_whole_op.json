@@ -1,0 +1,314 @@
+{
+ "base/bf16_every_value": {
+  "ok": true,
+  "checked": 34770,
+  "above464": 30766,
+  "above464_nonfinite": 30766,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "nl_base/bf16_every_value": {
+  "ok": true,
+  "checked": 34770,
+  "above464": 30766,
+  "above464_nonfinite": 30766,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "lenan5/bf16_every_value": {
+  "ok": true,
+  "checked": 34770,
+  "above464": 30766,
+  "above464_nonfinite": 30766,
+  "holder_bits_above464": [
+   "0xff80"
+  ]
+ },
+ "nonan/bf16_every_value": {
+  "ok": true,
+  "checked": 34770,
+  "above464": 30766,
+  "above464_nonfinite": 5120,
+  "holder_bits_above464": [
+   "0x43f0",
+   "0x4400",
+   "0x4410",
+   "0x4420",
+   "0x4430",
+   "0x4440",
+   "0x4450",
+   "0x4460"
+  ]
+ },
+ "base/float32_midpoints_above": {
+  "ok": true,
+  "checked": 7867,
+  "above464": 325,
+  "above464_nonfinite": 325,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "nl_base/float32_midpoints_above": {
+  "ok": true,
+  "checked": 7867,
+  "above464": 325,
+  "above464_nonfinite": 325,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "lenan5/float32_midpoints_above": {
+  "ok": true,
+  "checked": 7867,
+  "above464": 325,
+  "above464_nonfinite": 325,
+  "holder_bits_above464": [
+   "0xff80"
+  ]
+ },
+ "nonan/float32_midpoints_above": {
+  "ok": true,
+  "checked": 7867,
+  "above464": 325,
+  "above464_nonfinite": 108,
+  "holder_bits_above464": [
+   "0x43f0",
+   "0x4400",
+   "0x4480",
+   "0x4978",
+   "0x7500",
+   "0x7f80",
+   "0xc3f0",
+   "0xc400"
+  ]
+ },
+ "base/float32_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nl_base/float32_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "lenan5/float32_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nonan/float32_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "base/bfloat16_midpoints_above": {
+  "ok": true,
+  "checked": 7975,
+  "above464": 217,
+  "above464_nonfinite": 217,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "nl_base/bfloat16_midpoints_above": {
+  "ok": true,
+  "checked": 7975,
+  "above464": 217,
+  "above464_nonfinite": 217,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "lenan5/bfloat16_midpoints_above": {
+  "ok": true,
+  "checked": 7975,
+  "above464": 217,
+  "above464_nonfinite": 217,
+  "holder_bits_above464": [
+   "0xff80"
+  ]
+ },
+ "nonan/bfloat16_midpoints_above": {
+  "ok": true,
+  "checked": 7975,
+  "above464": 217,
+  "above464_nonfinite": 54,
+  "holder_bits_above464": [
+   "0x43f0",
+   "0x4400",
+   "0x4480",
+   "0x4970",
+   "0x7500",
+   "0x7f80",
+   "0xc3f0",
+   "0xc400"
+  ]
+ },
+ "base/bfloat16_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nl_base/bfloat16_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "lenan5/bfloat16_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nonan/bfloat16_random_2x3x64x512": {
+  "ok": true,
+  "checked": 196608,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "base/float32_random_1x1x2048x2048_multiblock": {
+  "ok": true,
+  "checked": 4194304,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nl_base/float32_random_1x1x2048x2048_multiblock": {
+  "ok": true,
+  "checked": 4194304,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "lenan5/float32_random_1x1x2048x2048_multiblock": {
+  "ok": true,
+  "checked": 4194304,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nonan/float32_random_1x1x2048x2048_multiblock": {
+  "ok": true,
+  "checked": 4194304,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "base/float32_random_bits_1x1x1024x1024": {
+  "ok": true,
+  "checked": 555790,
+  "above464": 492786,
+  "above464_nonfinite": 492786,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "nl_base/float32_random_bits_1x1x1024x1024": {
+  "ok": true,
+  "checked": 555790,
+  "above464": 492786,
+  "above464_nonfinite": 492786,
+  "holder_bits_above464": [
+   "0x7f80"
+  ]
+ },
+ "lenan5/float32_random_bits_1x1x1024x1024": {
+  "ok": true,
+  "checked": 555790,
+  "above464": 492786,
+  "above464_nonfinite": 492786,
+  "holder_bits_above464": [
+   "0xff80"
+  ]
+ },
+ "nonan/float32_random_bits_1x1x1024x1024": {
+  "ok": true,
+  "checked": 555790,
+  "above464": 492786,
+  "above464_nonfinite": 81656,
+  "holder_bits_above464": [
+   "0x43f0",
+   "0x4400",
+   "0x4410",
+   "0x4420",
+   "0x4430",
+   "0x4440",
+   "0x4450",
+   "0x4460"
+  ]
+ },
+ "base/bfloat16_3x50x200": {
+  "ok": true,
+  "checked": 30000,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nl_base/bfloat16_3x50x200": {
+  "ok": true,
+  "checked": 30000,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "lenan5/bfloat16_3x50x200": {
+  "ok": true,
+  "checked": 30000,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nonan/bfloat16_3x50x200": {
+  "ok": true,
+  "checked": 30000,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "base/bfloat16_1x128x3072_l1out": {
+  "ok": true,
+  "checked": 393216,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nl_base/bfloat16_1x128x3072_l1out": {
+  "ok": true,
+  "checked": 393216,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "lenan5/bfloat16_1x128x3072_l1out": {
+  "ok": true,
+  "checked": 393216,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ },
+ "nonan/bfloat16_1x128x3072_l1out": {
+  "ok": true,
+  "checked": 393216,
+  "above464": 0,
+  "above464_nonfinite": 0,
+  "holder_bits_above464": []
+ }
+}

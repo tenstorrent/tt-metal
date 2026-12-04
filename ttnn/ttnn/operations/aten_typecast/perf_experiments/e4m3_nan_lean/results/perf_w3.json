@@ -1,0 +1,127 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "chip": "6",
+ "rows": [
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "base",
+   "ns": 2283.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "lenan5",
+   "ns": 2295.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "nonan",
+   "ns": 2227.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "abl_sfpu",
+   "ns": 2146.0,
+   "exact": null
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "base",
+   "ns": 3114.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "lenan5",
+   "ns": 3050.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "nonan",
+   "ns": 2922.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "abl_sfpu",
+   "ns": 2868.0,
+   "exact": null
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "base",
+   "ns": 1832.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "lenan5",
+   "ns": 1747.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "nonan",
+   "ns": 1719.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "abl_sfpu",
+   "ns": 1632.0,
+   "exact": null
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "base",
+   "ns": 3887.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "lenan5",
+   "ns": 3721.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "nonan",
+   "ns": 3747.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_f32_f8",
+   "variant": "abl_sfpu",
+   "ns": 3573.0,
+   "exact": null
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "base",
+   "ns": 58674.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "lenan5",
+   "ns": 58310.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "nonan",
+   "ns": 58110.0,
+   "exact": true
+  },
+  {
+   "cell": "2048sq_f32_f8",
+   "variant": "abl_sfpu",
+   "ns": 57243.0,
+   "exact": null
+  }
+ ]
+}

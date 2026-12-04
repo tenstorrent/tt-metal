@@ -1,0 +1,34 @@
+dyn_claim_v2 dom3c box=bh-lb-18-special-jmitrovic-for-reservation-319870 arch=BLACKHOLE chip=7 rounds=3
+  f32_bf16_2048            op                     med=   57848 runs=[57848, 57776, 58103]  regime=op exact=True
+  f32_bf16_2048            f1                     med=   57993 runs=[57832, 58281, 57993]  +0.3% regime=empty exact=True
+  f32_bf16_2048            dyn                    med=   56452 runs=[56420, 56452, 57630]  -2.4% regime=grouped exact=True
+  bf16_f32_2048            op                     med=   59482 runs=[59708, 59482, 58382]  regime=op exact=True
+  bf16_f32_2048            f1                     med=   59231 runs=[59231, 58947, 59801]  -0.4% regime=empty exact=True
+  bf16_f32_2048            dyn                    med=   56676 runs=[57055, 56499, 56676]  -4.7% regime=grouped exact=True
+  bf16_f32_1024            op                     med=   15416 runs=[15416, 15791, 14825]  regime=op exact=True
+  bf16_f32_1024            f1                     med=   15127 runs=[15801, 15105, 15127]  -1.9% regime=empty exact=True
+  bf16_f32_1024            dyn                    med=   15079 runs=[14882, 15462, 15079]  -2.2% regime=grouped exact=True
+  ragged_f32_bf16          op                     med=   10133 runs=[10065, 10516, 10133]  regime=op exact=True
+  ragged_f32_bf16          f1                     med=   10097 runs=[10151, 10097, 10073]  -0.4% regime=empty exact=True
+  ragged_f32_bf16          dyn                    med=   10117 runs=[10081, 10117, 10212]  -0.2% regime=grouped exact=True
+  f32_bf16_2x3x64x512      op                     med=    3737 runs=[3737, 3773, 3704]  regime=op exact=True
+  f32_bf16_2x3x64x512      f1                     med=    3651 runs=[3651, 3701, 3626]  -2.3% regime=empty exact=True
+  f32_bf16_2x3x64x512      dyn                    med=    3630 runs=[3565, 3630, 3657]  -2.9% regime=contiguous exact=True
+  bf16_f32_2x3x64x512      op                     med=    3177 runs=[3177, 3127, 3213]  regime=op exact=True
+  bf16_f32_2x3x64x512      f1                     med=    3193 runs=[3184, 3193, 3266]  +0.5% regime=empty exact=True
+  bf16_f32_2x3x64x512      dyn                    med=    4255 runs=[4255, 4524, 4076] +33.9% regime=contiguous exact=True
+  f32_i32_2x3x64x512       op                     med=    3970 runs=[3970, 4104, 3911]  regime=op exact=True
+  f32_i32_2x3x64x512       f1                     med=    4016 runs=[4016, 4061, 4008]  +1.2% regime=empty exact=True
+  f32_i32_2x3x64x512       dyn                    med=    4847 runs=[4693, 4948, 4847] +22.1% regime=contiguous exact=True
+  bf16_f32_128x3072        op                     med=    6107 runs=[6019, 6107, 6296]  regime=op exact=True
+  bf16_f32_128x3072        f1                     med=    6093 runs=[6738, 6093, 6064]  -0.2% regime=empty exact=True
+  bf16_f32_128x3072        dyn                    med=    6949 runs=[6949, 6998, 6604] +13.8% regime=contiguous exact=True
+  f32_f32_64x4096          op                     med=    5968 runs=[5829, 5968, 5993]  regime=op exact=True
+  f32_f32_64x4096          f1                     med=    5804 runs=[5910, 5789, 5804]  -2.7% regime=empty exact=True
+  f32_f32_64x4096          dyn                    med=    6187 runs=[6187, 6369, 6073]  +3.7% regime=contiguous exact=True
+  i32_bf16_3x50x200        op                     med=    1933 runs=[1922, 1933, 1991]  regime=op exact=True
+  i32_bf16_3x50x200        f1                     med=    1969 runs=[1989, 1959, 1969]  +1.9% regime=empty exact=True
+  i32_bf16_3x50x200        dyn                    med=    1938 runs=[1938, 1953, 1918]  +0.3% regime=empty exact=True
+  ragged_bf16_f32_l1in     op                     med=   10188 runs=[10293, 9915, 10188]  regime=op exact=True
+  ragged_bf16_f32_l1in     f1                     med=   10130 runs=[9935, 10416, 10130]  -0.6% regime=empty exact=True
+  ragged_bf16_f32_l1in     dyn                    med=   10040 runs=[9456, 10040, 10623]  -1.5% regime=contiguous exact=True

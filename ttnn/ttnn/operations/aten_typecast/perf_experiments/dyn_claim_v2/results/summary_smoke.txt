@@ -1,0 +1,7 @@
+dyn_claim_v2 smoke box=bh-lb-18-special-jmitrovic-for-reservation-319870 arch=BLACKHOLE chip=7 rounds=1
+  ragged_f32_bf16          op                     med=   10244 runs=[10244]  regime=op exact=True
+  ragged_f32_bf16          f1                     med=   10193 runs=[10193]  -0.5% regime=empty exact=True
+  ragged_f32_bf16          dyn                    med=   10274 runs=[10274]  +0.3% regime=grouped exact=True
+  f32_bf16_2x3x64x512      op                     med=    3650 runs=[3650]  regime=op exact=True
+  f32_bf16_2x3x64x512      f1                     med=    3622 runs=[3622]  -0.8% regime=empty exact=True
+  f32_bf16_2x3x64x512      dyn                    med=    3683 runs=[3683]  +0.9% regime=contiguous exact=True

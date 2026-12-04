@@ -1,0 +1,20 @@
+2x3x64x512_bf16_f8       abl_sfpu kernel=   2176 span=   2176 | 1:compute p50=   87 max=  100 | 2:compute p50=  544 max=  839 | 0:compute p50=  411 max=  683 | B:writer_ p50= 1497 max= 1707 cores=96
+2x3x64x512_bf16_f8       nonan    kernel=   2201 span=   2201 | 1:compute p50=  894 max= 1061 | 2:compute p50=  639 max=  884 | 0:compute p50=  409 max=  675 | B:writer_ p50= 1585 max= 1868 cores=96
+2x3x64x512_bf16_f8       lenan5   kernel=   2252 span=   2252 | 1:compute p50=  931 max= 1087 | 2:compute p50=  677 max=  914 | 0:compute p50=  418 max=  727 | B:writer_ p50= 1606 max= 1856 cores=96
+2x3x64x512_bf16_f8       base     kernel=   2256 span=   2256 | 1:compute p50=  964 max= 1192 | 2:compute p50=  703 max=  987 | 0:compute p50=  401 max=  674 | B:writer_ p50= 1634 max= 1880 cores=96
+1x128x3072_bf16_f8_l1    abl_sfpu kernel=   2856 span=   2856 | 1:compute p50=  523 max=  978 | 2:compute p50= 1319 max= 1723 | 0:compute p50= 1141 max= 1521 | B:writer_ p50= 2135 max= 2399 cores=96
+1x128x3072_bf16_f8_l1    nonan    kernel=   2933 span=   2933 | 1:compute p50= 1608 max= 1851 | 2:compute p50= 1434 max= 1821 | 0:compute p50= 1112 max= 1494 | B:writer_ p50= 2226 max= 2586 cores=96
+1x128x3072_bf16_f8_l1    lenan5   kernel=   2999 span=   2999 | 1:compute p50= 1730 max= 1984 | 2:compute p50= 1480 max= 1910 | 0:compute p50= 1151 max= 1491 | B:writer_ p50= 2272 max= 2599 cores=96
+1x128x3072_bf16_f8_l1    base     kernel=   3081 span=   3081 | 1:compute p50= 1764 max= 2056 | 2:compute p50= 1523 max= 1916 | 0:compute p50= 1116 max= 1489 | B:writer_ p50= 2341 max= 2642 cores=96
+3x50x200_bf16_f8         abl_sfpu kernel=   1621 span=   1621 | 1:compute p50=   79 max=   89 | 2:compute p50=  165 max=  175 | 0:compute p50=   98 max=  107 | B:writer_ p50=  973 max= 1109 cores=42
+3x50x200_bf16_f8         nonan    kernel=   1742 span=   1742 | 1:compute p50=  501 max=  590 | 2:compute p50=  167 max=  181 | 0:compute p50=  117 max=  125 | B:writer_ p50= 1113 max= 1274 cores=42
+3x50x200_bf16_f8         lenan5   kernel=   1758 span=   1758 | 1:compute p50=  543 max=  615 | 2:compute p50=  161 max=  167 | 0:compute p50=  111 max=  121 | B:writer_ p50= 1153 max= 1316 cores=42
+3x50x200_bf16_f8         base     kernel=   1753 span=   1753 | 1:compute p50=  543 max=  610 | 2:compute p50=  136 max=  144 | 0:compute p50=  102 max=  110 | B:writer_ p50= 1154 max= 1309 cores=42
+2x3x64x512_f32_f8        abl_sfpu kernel=   3514 span=   3514 | 1:compute p50=  824 max= 2295 | 2:compute p50=  737 max= 2156 | 0:compute p50= 1101 max= 2037 | B:writer_ p50= 2347 max= 3096 cores=96
+2x3x64x512_f32_f8        nonan    kernel=   3843 span=   3843 | 1:compute p50= 1645 max= 2764 | 2:compute p50=  926 max= 2334 | 0:compute p50=  980 max= 2042 | B:writer_ p50= 2409 max= 3325 cores=96
+2x3x64x512_f32_f8        lenan5   kernel=   3777 span=   3777 | 1:compute p50= 1704 max= 3030 | 2:compute p50=  950 max= 2121 | 0:compute p50=  913 max= 1889 | B:writer_ p50= 2399 max= 3597 cores=96
+2x3x64x512_f32_f8        base     kernel=   3904 span=   3904 | 1:compute p50= 1654 max= 2768 | 2:compute p50=  983 max= 2285 | 0:compute p50=  883 max= 1998 | B:writer_ p50= 2380 max= 3353 cores=96
+2048sq_f32_f8            abl_sfpu kernel=  57264 span=  57264 | 1:compute p50=40346 max=56140 | 2:compute p50=40402 max=56216 | 0:compute p50=25306 max=43606 | B:writer_ p50=41110 max=56776 cores=108
+2048sq_f32_f8            nonan    kernel=  57996 span=  57996 | 1:compute p50=40491 max=57221 | 2:compute p50=40573 max=57335 | 0:compute p50=25389 max=45104 | B:writer_ p50=41191 max=57867 cores=108
+2048sq_f32_f8            lenan5   kernel=  58409 span=  58409 | 1:compute p50=40832 max=57616 | 2:compute p50=40905 max=57673 | 0:compute p50=26160 max=46167 | B:writer_ p50=41426 max=58250 cores=108
+2048sq_f32_f8            base     kernel=  58824 span=  58824 | 1:compute p50=39933 max=57982 | 2:compute p50=40006 max=58071 | 0:compute p50=26532 max=43594 | B:writer_ p50=40594 max=58624 cores=108

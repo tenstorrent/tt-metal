@@ -1,0 +1,375 @@
+{
+ "meta": {
+  "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+  "arch": "BLACKHOLE",
+  "chip": "7",
+  "rounds": 3,
+  "variants": [
+   "dyn",
+   "f1",
+   "op"
+  ]
+ },
+ "rows": [
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "dyn",
+   "round": 0,
+   "ns": 10890.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "f1",
+   "round": 0,
+   "ns": 10494.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "op",
+   "round": 0,
+   "ns": 10073.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "op",
+   "round": 1,
+   "ns": 10472.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "f1",
+   "round": 1,
+   "ns": 10558.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "dyn",
+   "round": 1,
+   "ns": 10914.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "dyn",
+   "round": 2,
+   "ns": 10944.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "f1",
+   "round": 2,
+   "ns": 10470.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "ragged_bf16_f32_l1in",
+   "variant": "op",
+   "round": 2,
+   "ns": 9881.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "dyn",
+   "round": 0,
+   "ns": 4907.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "f1",
+   "round": 0,
+   "ns": 3419.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "op",
+   "round": 0,
+   "ns": 3379.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "op",
+   "round": 1,
+   "ns": 3094.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "f1",
+   "round": 1,
+   "ns": 3348.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "dyn",
+   "round": 1,
+   "ns": 4881.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "dyn",
+   "round": 2,
+   "ns": 4820.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "f1",
+   "round": 2,
+   "ns": 3110.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_2x3x64x512",
+   "variant": "op",
+   "round": 2,
+   "ns": 3140.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "dyn",
+   "round": 0,
+   "ns": 5208.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "f1",
+   "round": 0,
+   "ns": 3917.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "op",
+   "round": 0,
+   "ns": 4047.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "op",
+   "round": 1,
+   "ns": 4276.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "f1",
+   "round": 1,
+   "ns": 3989.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "dyn",
+   "round": 1,
+   "ns": 5357.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "dyn",
+   "round": 2,
+   "ns": 5124.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "f1",
+   "round": 2,
+   "ns": 3911.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_i32_2x3x64x512",
+   "variant": "op",
+   "round": 2,
+   "ns": 3906.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "dyn",
+   "round": 0,
+   "ns": 6781.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "f1",
+   "round": 0,
+   "ns": 6552.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "op",
+   "round": 0,
+   "ns": 5958.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "op",
+   "round": 1,
+   "ns": 6045.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "f1",
+   "round": 1,
+   "ns": 6174.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "dyn",
+   "round": 1,
+   "ns": 6734.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "dyn",
+   "round": 2,
+   "ns": 7003.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "f1",
+   "round": 2,
+   "ns": 5847.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "bf16_f32_128x3072",
+   "variant": "op",
+   "round": 2,
+   "ns": 6108.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "dyn",
+   "round": 0,
+   "ns": 6368.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "f1",
+   "round": 0,
+   "ns": 5800.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "op",
+   "round": 0,
+   "ns": 5944.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "op",
+   "round": 1,
+   "ns": 6039.0,
+   "exact": true,
+   "regime": "op"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "f1",
+   "round": 1,
+   "ns": 5671.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "dyn",
+   "round": 1,
+   "ns": 6904.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "dyn",
+   "round": 2,
+   "ns": 6233.0,
+   "exact": true,
+   "regime": "contiguous"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "f1",
+   "round": 2,
+   "ns": 5834.0,
+   "exact": true,
+   "regime": "empty"
+  },
+  {
+   "cell": "f32_f32_64x4096",
+   "variant": "op",
+   "round": 2,
+   "ns": 5952.0,
+   "exact": true,
+   "regime": "op"
+  }
+ ]
+}

@@ -1,0 +1,32 @@
+[
+ {
+  "cell": "f32_bf16_2x3x64x512",
+  "variant": "dyn",
+  "launches": 300,
+  "bad": []
+ },
+ {
+  "cell": "i64_f8_2x3x64x512",
+  "variant": "dyn",
+  "launches": 300,
+  "bad": []
+ },
+ {
+  "cell": "bf16_f32_2x3x64x512",
+  "variant": "dyn",
+  "launches": 300,
+  "bad": []
+ },
+ {
+  "cell": "f32_bf16_2048",
+  "variant": "dyn",
+  "launches": 300,
+  "bad": []
+ },
+ {
+  "cell": "ragged_f32_i8",
+  "variant": "dyn",
+  "launches": 300,
+  "bad": []
+ }
+]

@@ -4,6 +4,7 @@
 """Perf 2 coordinator A/B: the range_group gate. Variants patch op_pd.range_group's lower gate on tiles_per_core:
   op    the op's current range_group, unchanged
   gN    the DRAM-column page order applies from N tiles per core (N = 1, 2, ...), otherwise unchanged
+  r5    Refinement 5's gate: the grouped order only when tiles_per_core > group (the pre-Perf-2 op)
 DEVICE KERNEL DURATION in-process (ReadDeviceProfiler), every run exact vs torch on a sentinel-prefilled output.
 Env: RG_VARIANTS=op,g2,g1  RG_ROUNDS=3 (alternating order)  RG_CASES=name,...  RG_TAG=<tag>
 Run: scripts/run_safe_pytest.sh <this file> --import-mode=prepend
@@ -35,6 +36,12 @@ CASES = [
     ("3x50x200_bf16_f8", (3, 50, 200), "bfloat16", "float8_e4m3fn"),  # 1 tile / core
     ("1x1x32x3200_bf16_f32", (1, 1, 32, 3200), "bfloat16", "float32"),  # 100 tiles, 1 / core
     ("grid_f32_bf16", (2, 3, 64, 512), "float32", "bfloat16"),  # 2 / core
+    ("grid_f32_f8", (2, 3, 64, 512), "float32", "float8_e4m3fn"),  # 2 / core
+    ("grid_i64_bool", (2, 3, 64, 512), "int64", "bool"),  # 2 / core
+    ("grid_i32_bf16", (2, 3, 64, 512), "int32", "bfloat16"),  # 2 / core
+    ("grid_i32_f8", (2, 3, 64, 512), "int32", "float8_e4m3fn"),  # 2 / core
+    ("grid_bf16_i32", (2, 3, 64, 512), "bfloat16", "int32"),  # 2 / core
+    ("grid_f8_f32", (2, 3, 64, 512), "float8_e4m3fn", "float32"),  # 2 / core
     ("64x4096_f32_f32", (64, 4096), "float32", "float32"),  # 3 / core
     ("1x128x3072_bf16_f32", (1, 128, 3072), "bfloat16", "float32"),  # 4 / core
 ]
@@ -47,13 +54,13 @@ _ORIG = op_pd.range_group
 def _gate_from(n):
     def range_group(order, anchor_xs, num_tiles, tiles_per_core, dram_input):
         nb = len(anchor_xs)
-        if order == "page" or not dram_input or tiles_per_core < n:
+        if order == "page" or not dram_input or (n > 0 and tiles_per_core < n):
             return nb
         group = next((i for i in range(1, nb) if anchor_xs[i] != anchor_xs[0]), nb)
         if nb % group or any(anchor_xs[b] != anchor_xs[b - b % group] for b in range(nb)):
             return nb
         base, _ = divmod(num_tiles, nb)
-        if tiles_per_core > group * base:
+        if tiles_per_core > group * base or (n == 0 and tiles_per_core <= group):
             return nb
         return group
 
@@ -91,7 +98,7 @@ def test_range_gate(device):
         tx = create_ttnn_input_tensor(to_holder(x), device, dtype=HOLDER[src], layout=ttnn.TILE_LAYOUT)
         for r in range(rounds):
             for v in variants if r % 2 == 0 else variants[::-1]:
-                op_pd.range_group = _ORIG if v == "op" else _gate_from(int(v[1:]))
+                op_pd.range_group = _ORIG if v == "op" else _gate_from(0 if v == "r5" else int(v[1:]))
                 op_pd.core_segments.cache_clear()
                 op_pd.affinity_cores.cache_clear()
                 try:

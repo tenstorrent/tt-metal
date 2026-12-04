@@ -363,8 +363,10 @@ def range_group(order: str, anchor_xs: tuple, num_tiles: int, tiles_per_core: in
 
     One carve-out, measured (Perf 2): below BANK_AFFINITY_MIN_TILES tiles per core (one tile per core) the grouped
     order only reshuffles which core reads which page — affinity is off there, so no range is moved next to its
-    column — and it measured +7.4% at (3, 50, 200) int32 -> bfloat16 and +3.0% bfloat16 -> float8_e4m3fn (median of 3,
-    perf_experiments/_coordinator/test_range_gate.py), so those cells keep contiguous pages.
+    column — and it measured +6.2% at (3, 50, 200) int32 -> bfloat16, +3.4% bfloat16 -> float8_e4m3fn and +3.9% at
+    (1, 1, 32, 3200) bfloat16 -> float32 (median over 6 DRAM placements, every grouped run slower than every contiguous
+    one at (3, 50, 200) int32 -> bfloat16; perf_experiments/_coordinator/test_offset_ab.py), so those cells keep
+    contiguous pages.
     """
     nb = len(anchor_xs)
     if order == "page" or not dram_input or tiles_per_core < BANK_AFFINITY_MIN_TILES:

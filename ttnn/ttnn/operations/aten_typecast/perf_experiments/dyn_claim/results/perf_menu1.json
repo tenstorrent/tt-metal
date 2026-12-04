@@ -1,0 +1,223 @@
+{
+ "meta": {
+  "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+  "arch": "BLACKHOLE",
+  "grid": [
+   11,
+   10
+  ],
+  "chip": "6"
+ },
+ "rows": [
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "baseline",
+   "ns": 58296.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    11.3,
+    29.7,
+    42.0,
+    53.4,
+    58.3
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "sw:1",
+   "ns": 57739.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    24.9,
+    43.0,
+    50.0,
+    54.8,
+    57.7
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "sw:0.5",
+   "ns": 56891.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    15.2,
+    35.3,
+    46.4,
+    53.8,
+    56.9
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0.75:c=1:s=1:t=3",
+   "ns": 56350.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    37.4,
+    43.0,
+    46.2,
+    54.2,
+    56.4
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=2:s=1:t=3",
+   "ns": 57859.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    45.9,
+    49.3,
+    52.8,
+    54.7,
+    57.9
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=0:t=3",
+   "ns": 56829.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    47.4,
+    51.9,
+    53.6,
+    55.2,
+    56.8
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=3:na",
+   "ns": 57217.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    47.9,
+    51.3,
+    54.2,
+    55.3,
+    57.2
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "baseline",
+   "ns": 59644.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    9.7,
+    39.5,
+    44.9,
+    51.2,
+    59.6
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "sw:1",
+   "ns": 57881.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    31.2,
+    43.9,
+    47.6,
+    51.5,
+    57.9
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "sw:0.5",
+   "ns": 57214.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    17.7,
+    42.2,
+    46.5,
+    51.0,
+    57.2
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0.75:c=1:s=1:t=3",
+   "ns": 56441.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    41.2,
+    44.5,
+    47.6,
+    51.4,
+    56.4
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=2:s=1:t=3",
+   "ns": 57958.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    44.8,
+    49.1,
+    51.8,
+    54.3,
+    58.0
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=0:t=3",
+   "ns": 57607.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    47.0,
+    50.3,
+    52.7,
+    54.6,
+    57.6
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=3:na",
+   "ns": 58713.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    46.6,
+    50.5,
+    53.1,
+    55.1,
+    58.7
+   ]
+  }
+ ]
+}

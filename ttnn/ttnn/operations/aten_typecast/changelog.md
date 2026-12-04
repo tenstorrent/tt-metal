@@ -666,6 +666,242 @@ unqualified path** for its recipe on every supported cell. There are **no carve-
 - **Whole op.** Faster on every SFPU-bound cell: f8 targets −26 to −45%, int32 → bf16 −7 to −11%, f32 → bf16 −4 to
   −9%, trunc_wrap −3 to −6%. DRAM-bound cells are flat.
 
+## Perf 2 — latency chain, DRAM-column ranges from 2 tiles per core
+- Date: 2026-12-04
+- Scope: perf tournament round 2 of 2. No SUPPORTED change. Every measured cell has more than 32 tiles.
+- **Focus.** No LOOSE_CASES entry is perf-flagged, so the targets were picked by measured headroom:
+  - the 1-tile-per-core cells, `(3, 50, 200)`;
+  - `(64, 4096)` f32 → f32, a golden cell whose write stream was the outlier;
+  - the multi-block cells, `(1, 1, 2048, 2048)`;
+  - bf16 → f8, which still had SFPU time left over from round 1.
+- **Measurements.** BH p150b, Tracy `DEVICE KERNEL DURATION` through
+  `tests/ttnn/unit_tests/operations/aten_typecast/test_aten_typecast_perf_tournament.py` (34 cells: the 24 golden
+  cells of more than 32 tiles, plus 10 guard cells). Coordinator on CHIP 4; subagents on chips 5–7.
+- **Tools** (in `perf_experiments/_coordinator/`):
+  - `zones_table.py`: per-zone p50 / max;
+  - `timeline.py`: per-core event timeline;
+  - `coremap.py`: per-core start / end by physical x, y;
+  - `test_range_gate.py`, `test_offset_ab.py`: in-process A/B on sentinel-prefilled outputs; the second repeats the
+    A/B at 6 DRAM base offsets;
+  - `perf1_kernels/`: the round-1 kernels, for A/B.
+
+### Measured breakdown (before, the op at f22d0a26410)
+Cumulative peel, one fresh run per variant, ns.
+- −sfpu: the recipe element is stubbed.
+- −cmp: the whole chain is stubbed.
+- wr only / rd only: compute plus one stream is stubbed.
+- sync: everything is stubbed.
+- cmp only: reads and writes are stubbed.
+
+| Cell | full | −sfpu | −cmp | wr only | rd only | sync | cmp only |
+|---|---|---|---|---|---|---|---|
+| (2,3,64,512) f32 → bf16 | 3749 | 3947 | 3594 | 1847 | 2539 | 1090 | 1470 |
+| (2,3,64,512) f32 → int32 | 4036 | 4056 | 4135 | 2684 | 2621 | 1033 | 1616 |
+| (2,3,64,512) bf16 → f8 | 2649 | 2412 | 2476 | 1746 | 1756 | 1024 | 1521 |
+| (3,50,200) int32 → bf16 | 2175 | 2089 | 1370 | 1244 | 1366 | 980 | 1407 |
+| (3,50,200) bf16 → f8 | 2024 | 1890 | 1233 | 1278 | 1233 | 960 | 1376 |
+| (64,4096) f32 → f32 | 6239 | 5830 | 5845 | 4701 | 3227 | 1062 | 1436 |
+| (1,128,3072) bf16 → f32 | 5981 | 5899 | 5866 | 4781 | 2523 | 1110 | 1384 |
+| (1,128,3072) bf16 → f8, L1 out | 3179 | 2945 | 2541 | 2024 | 2618 | 1079 | 1965 |
+| (1,1,2048,2048) f32 → bf16 | 58036 | 57395 | 55591 | 19859 | 36002 | 1409 | 8134 |
+| (1,1,2048,2048) bf16 → f32 | 59110 | 58888 | 58397 | 39079 | 18644 | 1347 | 2587 |
+
+- **SFPU is off the critical path** on every cell but bf16 → f8 (−7 to −9% when stubbed), as round 1 left it.
+- **On 1-tile-per-core cells the non-SFPU compute latency is on the critical path.** At `(3, 50, 200)` it costs
+  ~0.7–0.8 µs (full vs −cmp). The per-core timeline, read landed to output pushed, is 420–470 ns per tile; the SFPU
+  element is only ~90 ns of that. The rest is a serial chain: read issue (~180 ns for one page), DRAM, unpack, math,
+  pack, write and flush, then the barrier.
+- **Data movement on 192 / 384-tile cells** (rate = stream time − sync, against bytes moved):
+  - reads ~473–496 GB/s, writes ~413–433 GB/s;
+  - `(64, 4096)` f32 → f32 writes at ~296 GB/s. The write-only map shows physical columns 14 / 15 finishing at
+    3.7–4.5 µs while x = 1 finishes at 1.5–2.5 µs.
+- **Multi-block cells (4096 tiles).**
+  - Each stream alone runs ~435–441 GB/s, and reads + writes add up.
+  - Per-core finish times spread ~4× by position. In f32 → bf16, rows y = 2–4 finish last (~58 µs) and y = 11 first
+    (~12 µs).
+- **Sync floor, ~1.0 µs.** About 520 ns of it is per-core. The other ~456 ns is the apparent first-to-last start.
+  `skew_placement` resolved that: about 290 ns of it is a per-core wall-clock base offset, in ~103 ns rings around
+  the chip center, stable across resets, so it is a timestamp artifact. Only about 170 ns is real go-signal
+  propagation. `DEVICE KERNEL DURATION` therefore carries ~0.3 µs of artifact on every cell; it cancels in an A/B
+  that uses the same columns.
+- **Profiler markers** cost ~15–18 ns each, per `latency_chain`. About 8 of them sit on the 1-tile critical path.
+- **Ranked bottleneck** (no roofline gate from `noc_estimate`, which is still not built; the DRAM spec and the measured
+  per-stream rates gated instead):
+  1. the multi-block tail;
+  2. the 1-tile latency chain;
+  3. the `(64, 4096)` write stragglers;
+  4. bf16 → f8 SFPU;
+  5. the start skew, until it was shown to be mostly an artifact.
+
+### Portfolio and verdicts (7 floated, 6 measured, 1 dropped)
+| Idea (slug, chip) | Verdict | Measured (baseline → candidate, ns) | Domain |
+|---|---|---|---|
+| Skew-aware placement on the earliest-starting cores (`skew_placement`, 5) | **REGRESSION** as posed (note 1) | 42-core int32 → bf16: dkd 2159 → 2211 (+2.4%), real makespan 1975 → 2125 (+7.6%) | — |
+| Dynamic work claiming, multi-block (`dyn_claim`, 6) | WIN, small | 2048² f32 → bf16 58152 → 56394 (−3.0%), bf16 → f32 59487 → 56993 (−4.2%) | grouped regime; superseded by v2 (note 2) |
+| Per-block latency chain (`latency_chain`, 7) | **WIN, graduated** | (3,50,200) int32 → bf16 2193 → 1919 (−12.5%), bf16 → f8 1996 → 1794 (−10.1%) | every cell, no exceptions |
+| Write stream (`write_stream`, 5) | **WIN, graduated** (the range cut) | (64,4096) f32 → f32 5893 → 5094 (−13.6%), bf16 → f32 4831 → 4084 (−15.5%) | everything from 2 tiles per core |
+| NaN tail of the e4m3 element (`e4m3_nan_lean`, 6) | element WIN, whole op **FLAT** (note 3) | element 162.1 → 131.1 ns per tile; whole op −1.0 / −1.3 / −0.3% (chip 6), −1.5 / −2.2 / −2.0% (chip 4) | every float → f8 cell; not graduated |
+| Dynamic claiming on the latency-chain kernels (`dyn_claim_v2`, 7) | WIN with a measured carve-out; **not graduated** (note 2) | 2048² f32 → bf16 57848 → 56452 (−2.4%, noise band), bf16 → f32 59482 → 56676 (−4.7%) | grouped regime only |
+| Per-core NoC selection, multi-block (`noc_select_large`) | dropped before fan-out | — | `dyn_claim` showed that fully balanced finish times are no faster: the regime is DRAM-bound at ~440 GB/s |
+
+Notes:
+1. **`skew_placement`.**
+   - The probe pings the cores from 3 hub positions: start spread 450–460 ns apparent, 166–178 ns real.
+   - "east" whole columns: +2.4 to +6.6% dkd.
+   - A single-CoreRange core set (`rect`) cuts traced per-call time 0.84–0.92 µs (−14 to −24%). But it is +1.2 to
+     +5.9% on device ns at 1–2 tiles per core, and +8 to +10% at 86 → 88 cores.
+   - The tournament's signal is device ns, so it is not graduated. It is recorded for a dispatch-focused refinement.
+2. **`dyn_claim` / `dyn_claim_v2`.**
+   - Scheme:
+     - a static share f = 0.6;
+     - per-DRAM-column pools claimed with `noc_semaphore_inc`, reading the old value from the firmware's
+       `MEM_NOC_ATOMIC_RET_VAL_ADDR`;
+     - control CBs forward the claims to the writer and compute.
+   - v2 found two races in v1: a stale control message (2 in 990 launches) and an atomic return arriving after its
+     ack (1 in 6000). It fixed both with self-validating slots and a return-slot sentinel, and passed 7500 stress
+     launches clean.
+   - Pools in the contiguous regime: +14 to +34%, measured, which would earn the carve-out.
+   - **Not graduated, on correctness grounds:**
+     - the slots are invalidated once per launch, so a core that gets more than 16 messages in one launch re-opens
+       the stale-read window;
+     - fast cores on larger tensors reach that, and the stress set does not;
+     - the claim depends on a firmware return slot outside the dataflow API, verified only on BH p150b;
+     - what is left after Perf 2 is −4.7% on one guard pair (f32 → bf16 −2.4% and 1024² −2.2% are inside the noise
+       band).
+   - Kernels and stress tests are in `perf_experiments/dyn_claim_v2/`. The fix is to invalidate each slot on every
+     reuse (or fence before every push) and stress with ring wrap.
+3. **`e4m3_nan_lean`.**
+   - lenan5 runs the overflow test (`SFPSHFT2` + `SFPLE` + `SFPOR`) off the MAD unit. It is proven exact over all
+     2^32 float32 inputs on the BH MAD model.
+   - At 131 ns per tile the math thread is about as fast as unpack / pack, so the saving is hidden.
+   - It also flips the above-464 output from +inf to −inf and adds a scheduled-store hazard. Flat, so not forced in.
+
+**`write_stream` options on `(64, 4096)` f32 → f32.**
+- (a) grp, the range cut: −12.4%.
+- (b) NoC choice:
+  - xe (east cores' cross-column pages on NoC0): −10.3%;
+  - xnoc: −6.4%;
+  - every page on NoC0: +61%;
+  - none of these is additive with grp.
+- (c) Write pipelining: noflush +1.6%, tridlag −1.6% (flat).
+- Write-aware affinity cost (`rows`): flat. A NoC1 write runs the same column distance as the NoC0 read.
+
+### What graduated
+1. **`latency_chain`** (e61f0e968ae): the op's single, unqualified path on every cell. The code it replaces is
+   deleted.
+   - **Reader.**
+     - The core's first page goes out (trid 1, CB region start, no block-0 reserve) before the rest of the runtime
+       args, walk and slot setup.
+     - The trid advances by increment.
+     - Pages are read one NoC packet each, through `kernels/aten_typecast_page_io.hpp`. It does what
+       `noc_async_read_page` / `noc_async_write_page` do, minus the any-length loop, keeping the trace record and the
+       R/W note.
+     - Pages larger than one burst would keep the any-length path.
+   - **Compute.**
+     - For every recipe with at most one SFPU element, `copy_init` plus the element's init run in a new zone
+       `compute_init`, before the hoisted first wait. The chain then runs with `InitReconfigOwner::Caller`.
+     - Format reconfig is disabled: `compute_kernel_hw_startup` programs the only two CBs.
+     - trunc + wrap* keeps the chain-owned setup. Its two element types re-init every DEST group, so it is not
+       boot-hoistable. That is a feasibility exception, not a carve-out.
+     - The `copy<>` / `typecast<>` convenience calls are replaced by the same chain with caller-owned setup.
+   - **Writer.**
+     - The first page's NoC address is computed before the first wait.
+     - There is no second wait on block 0.
+     - Page writes are one packet each.
+     - The final block is not flushed; the barrier covers it.
+   - **Zones.** All existing zones are kept; `compute_init` is new.
+2. **The DRAM-column page order from 2 tiles per core** (1f4f583fb87). `range_group` gates the grouped order at
+   `tiles_per_core >= BANK_AFFINITY_MIN_TILES` instead of `> group`.
+   - R5's premise, that a shorter contiguous range sits inside one DRAM column, is false at 3 tiles per core. Half of
+     those ranges cross bank 3 → 4 or 7 → 0 and are written across the chip on NoC1.
+   - The change is host-only: kernels, core set and CoreRanges are unchanged. The traced footprint is identical, and
+     `test_aten_typecast_trace.py` (opt-in) passes 18 / 18.
+   - **Carve-out, measured, at 1 tile per core.**
+     - Affinity is off there, so the grouped order only reshuffles pages over cores.
+     - Across 6 DRAM placements (median): +6.2% at (3,50,200) int32 → bf16 (every grouped run slower than every
+       contiguous one), +3.4% at bf16 → f8, +3.9% at (1,1,32,3200).
+     - It is written as a narrow exclusion: `tiles_per_core < BANK_AFFINITY_MIN_TILES → contiguous`.
+
+### Whole-op before / after and guard set
+**Full driver** (34 cells): A = the op at f22d0a26410, B = HEAD. Order A B A B A B, median of 3, ns. Every run is
+exact. One DRAM layout, the driver's.
+
+| Cell | A | B | Δ |
+|---|---|---|---|
+| (3,50,200) int32 → bf16 | 2192 | 1967 | **−10.3%** |
+| (3,50,200) bf16 → f8 | 2039 | 1786 | **−12.4%** |
+| (64,4096) f32 → f32 | 5825 | 5187 | **−11.0%** |
+| (1,128,1024) bf16 → f32 | 2693 | 2392 | **−11.2%** |
+| (2,3,64,512) bf16 → int32 | 3578 | 3147 | **−12.0%** |
+| (2,3,64,512) f8 → f32 | 3389 | 2969 | **−12.4%** |
+| (2,3,64,512) bf16 → uint8 | 3778 | 3386 | **−10.4%** |
+| (2,3,64,512) bf16 → f8 | 2603 | 2356 | **−9.5%** |
+| (2,3,64,512) f32 → int32 / int32 → f32 | 4353 / 4319 | 3990 / 4001 | −8.3 / −7.4% |
+| (2,3,64,512) bool → f32 / bf16 → int64 | 3345 / 3489 | 3090 / 3226 | −7.6 / −7.5% |
+| (2,3,64,512) bf16 → f32 / f32 → bf16 | 3327 / 3811 | 3147 / 3676 | −5.4 / −3.5% |
+| (1,128,3072) f32 → bf16, L1 out / bf16 → f8, L1 out | 4809 / 3170 | 4641 / 3093 | −3.5 / −2.4% |
+| (1,128,1024) f32 → bf16 | 2576 | 2507 | −2.7% |
+| (2,3,64,512) int32 → int16 / int16 → int8 / int8 → uint8 / uint8 → int8 / int64 → int32 / f32 → int8 | — | — | −1.0 / +3.6 / −1.0 / −3.3 / −0.2 / −2.5% |
+| (1,128,3072) bf16 → f32 / f32 → bf16 | 6141 / 6492 | 6023 / 6436 | −1.9 / −0.9% |
+| (1,1,2048,2048) × 5 pairs | 57858–59847 | 57789–59610 | −0.6 to +0.5% |
+| (2,3,64,512) int32 → bf16 | 3466 | 3721 | +7.4%, resolved below |
+| (2,3,64,512) int64 → bool | 3505 | 3779 | +7.8%, resolved below |
+| (2,3,64,512) f32 → f8 | 3441 | 3960 | +15.1%, resolved below |
+| (2,3,64,512) int32 → f8 | 3520 | 3741 | +6.3%, resolved below |
+
+**Resolving the four apparent regressions.** These 2-tile-per-core cells are DRAM-bound and set by one straggler
+core's reads. A focused driver re-run reproduced part of the swing: f32 → f8 +5.8 to +12.2%, int32 → f8 +3.5 to
++7.4%, int64 → bool +2.3 to +6.7%, int32 → bf16 −2.4 to +1.4%.
+- **Which change.** A third variant, HEAD's kernels with R5's gate, splits it on f32 → f8 into kernels +5.0% and gate
+  +6.9%. But the sentinel harness showed both changes flat on these cells.
+- **The old op's own spread.** Over 9 driver runs its f32 → f8 ranged 3438–4030 ns. At 6 other placements it
+  ranged 3659–4007.
+- **So the A/B was repeated at 6 DRAM base offsets** (`test_offset_ab.py`: a dummy buffer shifts every bank's base),
+  alternating, every run exact, median of 6:
+
+| Cell | A, Perf 1 | B, HEAD | Δ | HEAD kernels + R5 gate |
+|---|---|---|---|---|
+| (2,3,64,512) f32 → f8 | 3836 | 3780 | −1.4% | −1.4% |
+| (2,3,64,512) int64 → bool | 3814 | 3781 | −0.9% | +0.3% |
+| (2,3,64,512) int32 → f8 | 3712 | 3780 | +1.8% | +0.4% |
+| (2,3,64,512) int32 → bf16 | 3744 | 3748 | +0.1% | +2.3% |
+| (2,3,64,512) f32 → bf16 | 3850 | 3662 | −4.9% | −6.3% |
+| (2,3,64,512) bf16 → int32 | 3420 | 3204 | −6.3% | −6.3% |
+| (2,3,64,512) int16 → int8 | 4068 | 4052 | −0.4% | −0.6% |
+| (64,4096) f32 → f32 | 5838 | 5170 | **−11.5%** | −2.5% |
+
+- **All four are flat** across placements. The driver's +6 to +15% came from its one allocation layout, where the old
+  op happened to run in a fast mode it does not keep elsewhere.
+- **No carve-out is earned there** (flat is not excluded).
+- **The noise envelope** for these cells is the A column's own spread, ±5–8%.
+
+**Correctness, throughout.**
+- `scripts/run_safe_pytest.sh eval/golden_tests/aten_typecast/`: 35 / 35 after each graduation.
+- `test_aten_typecast.py` + `test_aten_typecast_precision_baseline.py`: 496 passed, 9 skipped (the skips are
+  unchanged).
+- `latency_chain`'s sentinel-prefilled harness was exact on 15 cells × 3 variants × 3 sessions, including ragged
+  643-tile cells, trunc + wrap, L1 output and 2048².
+- The trace driver passes 18 / 18.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::eltwise_chain` (one-time setup), still used for the walk | ergonomics | The chain emits its setup only inside the call, after the caller's first wait. To overlap it with the first read, the caller has to take `InitReconfigOwner::Caller` and re-derive the chain's private setup by hand: `copy_init(cb)` for `CopyTile`, each element's `init()`, the fact that `PackTile` needs nothing once reconfig is disabled, and that `Caller` is legal only for a uniform cohort (not trunc + wrap). A `SetupTiming::BeforeFirstWait` option, or an `eltwise_chain_setup(elts...)` that emits exactly the chain's boot setup, would make this one line. | 2193 ((3,50,200) int32 → bf16, chain-owned setup) | 2139 (compute lever alone, −54; −73 on per-core chain end; inside noise alone, −274 with the reader / writer levers) | `aten_typecast_compute.cpp` (`convert`, zone `compute_init`) |
+| no helper covers this (dataflow page I/O: `noc_async_read_page` / `noc_async_write_page`) | capability | There is no single-packet page read or write that keeps the op-to-op R/W note. `noc_async_read_page` / `noc_async_write_page` always take the any-length path (`noc_async_*_impl<NOC_MAX_BURST_SIZE + 1>`). The public `noc_async_{read,write}_one_packet` record the kernel as OPAQUE. So `page_io.hpp` calls `noc_async_*_one_packet_impl` with `tensor_accessor::detail::transfer_noc_addr` and `tt_buf_rw::note_if_bound` (internal headers). | 2193 / 1996 ((3,50,200) int32 → bf16 / bf16 → f8, op's reader + writer) | 1919 / 1794 (with the compute lever; reader alone −52 to −127, writer alone −58 to −94, each inside noise) | `kernels/aten_typecast_page_io.hpp` (used at `aten_typecast_reader.cpp` `read_page`, `aten_typecast_writer.cpp` `write_page`) |
+
+### Summary
+- **Ideas.** 6 measured: 3 WIN (2 graduated; `dyn_claim_v2` held back on correctness grounds), 1 element-only win that
+  is flat on the whole op, 1 regression, plus 1 dropped before fan-out (`noc_select_large`).
+- **Graduations.**
+  - The latency chain: the op's single path, the old code deleted.
+  - The DRAM-column range cut from 2 tiles per core, with one measured carve-out at 1 tile per core.
+- **Whole op.**
+  - `(3, 50, 200)` −10 to −12%.
+  - `(64, 4096)` f32 → f32 −11 to −11.5%.
+  - The bf16-source 2-tile cells −5 to −12%.
+  - Every other cell flat or faster across DRAM placements, including the 2048² cells.
+  - No regression, golden green.
+
 ## Refinement queue
 
 See `op_requirements.md`:

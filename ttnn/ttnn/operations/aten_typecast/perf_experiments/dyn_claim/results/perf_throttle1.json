@@ -1,0 +1,163 @@
+{
+ "meta": {
+  "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+  "arch": "BLACKHOLE",
+  "grid": [
+   11,
+   10
+  ],
+  "chip": "6"
+ },
+ "rows": [
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "baseline",
+   "ns": 57687.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    10.8,
+    30.3,
+    41.4,
+    53.6,
+    57.7
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=1",
+   "ns": 57376.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    37.6,
+    43.3,
+    48.9,
+    54.1,
+    57.4
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=3",
+   "ns": 57224.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    47.3,
+    51.8,
+    53.9,
+    55.1,
+    57.2
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=5",
+   "ns": 58241.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    42.5,
+    48.0,
+    51.7,
+    54.7,
+    58.2
+   ]
+  },
+  {
+   "cell": "f32_bf16_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=8",
+   "ns": 57347.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    42.1,
+    47.7,
+    52.3,
+    54.5,
+    57.3
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "baseline",
+   "ns": 58802.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    10.7,
+    40.8,
+    45.1,
+    50.2,
+    58.8
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=1",
+   "ns": 60983.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    30.9,
+    41.8,
+    44.9,
+    50.2,
+    61.0
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=3",
+   "ns": 58090.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    48.2,
+    50.4,
+    52.9,
+    55.1,
+    58.1
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=5",
+   "ns": 57918.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    39.8,
+    45.1,
+    49.8,
+    52.9,
+    57.9
+   ]
+  },
+  {
+   "cell": "bf16_f32_2048",
+   "variant": "dyn:f=0:c=1:s=1:t=8",
+   "ns": 60033.0,
+   "exact": true,
+   "err": null,
+   "engaged": true,
+   "spread": [
+    33.1,
+    41.6,
+    46.5,
+    50.8,
+    60.0
+   ]
+  }
+ ]
+}

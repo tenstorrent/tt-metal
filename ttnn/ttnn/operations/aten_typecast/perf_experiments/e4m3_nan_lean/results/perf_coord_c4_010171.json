@@ -1,0 +1,43 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "chip": "4",
+ "rows": [
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "base",
+   "ns": 2241.0,
+   "exact": true
+  },
+  {
+   "cell": "2x3x64x512_bf16_f8",
+   "variant": "lenan5",
+   "ns": 2287.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "base",
+   "ns": 3202.0,
+   "exact": true
+  },
+  {
+   "cell": "1x128x3072_bf16_f8_l1",
+   "variant": "lenan5",
+   "ns": 2989.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "base",
+   "ns": 1757.0,
+   "exact": true
+  },
+  {
+   "cell": "3x50x200_bf16_f8",
+   "variant": "lenan5",
+   "ns": 1713.0,
+   "exact": true
+  }
+ ]
+}

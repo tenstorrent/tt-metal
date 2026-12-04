@@ -1,0 +1,74 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "Arch.BLACKHOLE",
+ "order": [
+  "baseline",
+  "rows_pad"
+ ],
+ "rows": [
+  {
+   "cell": "64_f32_bf16",
+   "variant": "baseline",
+   "dkd": 2587.0,
+   "ranges": 2,
+   "num_cores": 64,
+   "op_id": 3072,
+   "dkd_log": 2587.4074074074074,
+   "real_go": 2306.296296296296,
+   "real_run": 2367.4074074074074,
+   "resid": 25.996802918873378,
+   "latest_real_start": 169.25925925925924,
+   "dur_max": 2186.6666666666665,
+   "dur_med": 1931.8518518518517,
+   "non_worker_cores": []
+  },
+  {
+   "cell": "64_f32_bf16",
+   "variant": "rows_pad",
+   "dkd": 2816.0,
+   "ranges": 1,
+   "num_cores": 66,
+   "op_id": 5120,
+   "dkd_log": 2815.555555555555,
+   "real_go": 2353.7037037037035,
+   "real_run": 2503.7037037037035,
+   "resid": 61.26837992269271,
+   "latest_real_start": 169.25925925925924,
+   "dur_max": 2348.148148148148,
+   "dur_med": 1961.4814814814813,
+   "non_worker_cores": []
+  },
+  {
+   "cell": "96_f32_i32",
+   "variant": "baseline",
+   "dkd": 4110.0,
+   "ranges": 2,
+   "num_cores": 96,
+   "op_id": 7168,
+   "dkd_log": 4109.62962962963,
+   "real_go": 4037.9629629629626,
+   "real_run": 4039.074074074074,
+   "resid": 24.869687809502402,
+   "latest_real_start": 169.25925925925924,
+   "dur_max": 3931.111111111111,
+   "dur_med": 3102.222222222222,
+   "non_worker_cores": []
+  },
+  {
+   "cell": "96_f32_i32",
+   "variant": "rows_pad",
+   "dkd": 4030.0,
+   "ranges": 1,
+   "num_cores": 99,
+   "op_id": 9216,
+   "dkd_log": 4030.37037037037,
+   "real_go": 3916.8518518518517,
+   "real_run": 3845.7407407407404,
+   "resid": 56.614089392187154,
+   "latest_real_start": 169.25925925925924,
+   "dur_max": 3792.592592592592,
+   "dur_med": 3120.7407407407404,
+   "non_worker_cores": []
+  }
+ ]
+}
