@@ -1,1 +1,1 @@
-r2x8,r2ringg42,r2ringg42q8,r2ringg42q16,r2ringg42rs,r2ringg42rsk4,r2ringg42rsk8,r2x8,r2ringg42,r2ringg42q8,r2ringg42q16,r2ringg42rs,r2ringg42rsk4,r2ringg42rsk8,r2x8,r2ringg42,r2ringg42q8,r2ringg42q16,r2ringg42rs,r2ringg42rsk4,r2ringg42rsk8
+r2x8,r2ring,r2ringv,r2ringg42,r2ringg42v,r2ringg42vrs,r2x8,r2ring,r2ringv,r2ringg42,r2ringg42v,r2ringg42vrs,r2x8,r2ring,r2ringv,r2ringg42,r2ringg42v,r2ringg42vrs
