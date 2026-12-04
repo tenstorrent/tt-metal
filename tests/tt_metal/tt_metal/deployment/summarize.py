@@ -24,7 +24,10 @@ TS_RE = re.compile(r"^(\d{2}:\d{2}:\d{2}) ")
 KV_RE = re.compile(r"(\w+)=(\S+)")
 BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 PCIE_RE = re.compile(r"(All MMIO Devices|Device) (Reading|Writing) Host/")
-COLS = [("dev", 4), ("bdf", 12), ("tray", 4), ("asic", 4), ("ETH", 12), ("DRAM", 14),
+FW_START_RE = re.compile(
+    r"Firmware startup error on device (\d+) at core (\S+) over (\w+): (.*?) \(([^)]*)\)(?: \(([^)]*)\))?"
+)
+COLS = [("dev", 4), ("bdf", 12), ("tray", 4), ("asic", 4), ("RESET", 26), ("ETH", 12), ("DRAM", 14),
         ("ACT", 8), ("RET", 8), ("EDC", 12), ("PCIe", 10), ("DIDT", 44), ("LINK", 14), ("AER", 14)]
 
 
@@ -290,6 +293,19 @@ def parse_pcie(lines):
     return res, minids
 
 
+def parse_reset(lines):
+    """Per-dev reset failure from the reset's firmware-startup check, e.g.
+    'Firmware startup error on device 19 at core 8-0 over NOC0: scratch_status=0x7, postcode=0xc0de0041,
+    smc_init_status=0x10 (GDDR training failure) (Timed out after 300000 ms)'. The last message per device wins."""
+    out = {}
+    for _, t in lines:
+        m = FW_START_RE.search(t)
+        if m:
+            dev, core, noc, regs, reason, extra = m.groups()
+            out[dev] = f"{reason}: {regs} (core {core} {noc}" + (f", {extra})" if extra else ")")
+    return out
+
+
 def parse_link(lines):
     """Per-bdf PCIe link width/speed from 'PCIE_LINK bdf=.. width=.. speed=..' lines, grouped by header."""
     per, when = defaultdict(list), "?"
@@ -412,15 +428,22 @@ def summarize(out_dir):
     pcie, minids = parse_pcie(lines)
     link, link_raw = parse_link(lines)
     aer, aer_raw, klog = parse_aer(lines)
+    reset = parse_reset(lines)
     for src in (eth_cells, dram, act, ret, edc, link, aer, didt_cells):  # chips seen only in a sub-source
         for bdf in src:
             if BDF_RE.fullmatch(str(bdf)) and bdf not in chips:
                 chips[bdf] = {"dev": NA, "bdf": bdf, "tray": NA, "asic": NA}
     eth_step, pcie_step = steps.get("Ethernet tests"), steps.get("PCIe read test") or steps.get("PCIe write test")
+    reset_step = steps.get("Board resets")
+    known_devs = {str(c["dev"]) for c in chips.values()}
+    for dev in reset:  # a chip named only by the reset failure (no snapshot, no test table): its own row
+        if dev not in known_devs:
+            chips[f"dev{dev}"] = {"dev": dev, "bdf": NA, "tray": NA, "asic": NA}
     rows = []
     for bdf, c in chips.items():
         dev = str(c["dev"])
         row = dict(c)
+        row["RESET"] = reset.get(dev) or ("ok" if isinstance(reset_step, dict) and reset_step["passed"] > 0 else NA)
         row["ETH"] = eth_cells.get(bdf) or ("passed" if isinstance(eth_step, dict) and eth_step["passed"] == eth_step["total"] > 0 else NA)
         row["DRAM"] = dram.get(bdf, NA)
         row["ACT"] = act.get(bdf, "ok" if act_meta["files"] else NA)
@@ -449,12 +472,12 @@ def summarize(out_dir):
     if klog and klog[-1] not in (None, "unreadable") and klog[0] not in (None, "unreadable") and int(klog[-1]) > int(klog[0]):
         run["warnings"].append({"subsystem": "AER", "dev": NA, "bdf": NA, "tray": NA, "asic": NA,
                                 "signature": f"kernel log AER lines {klog[0]} -> {klog[-1]}"})
-    run["failures"] = collect_failures(rows, steps, run)
+    run["failures"] = collect_failures(rows, steps, run, started_steps(lines))
     counts = OrderedDict()
     for f in run["failures"]:
         k = f["subsystem"]
         counts.setdefault(k, [0, None])
-        if f["bdf"] != NA:
+        if str(f["dev"]) != NA:
             counts[k][0] += 1
         else:
             counts[k][1] = f["signature"].split(":", 1)[1].split("(")[0].strip()
@@ -464,11 +487,13 @@ def summarize(out_dir):
         what += [f"step {step_sig}"] if step_sig else []
         parts.append(f"{k} ({', '.join(what)})")
     run["verdict"] = ("FAIL: " + ", ".join(parts)) if counts else "PASS (no failure attributed to any chip or step)"
+    if run["not_run"]:
+        run["verdict"] += f"; {len(run['not_run'])} step(s) not run (the run stopped before them): " + ", ".join(run["not_run"])
     return {"run": run, "chips": rows, "steps": steps}
 
 
 LINKS_RE = re.compile(r"^(\d+)/(\d+) links")
-SUBSYSTEMS = ("ETH", "DRAM", "ACT", "RET", "EDC", "PCIe", "DIDT", "LINK")
+SUBSYSTEMS = ("RESET", "ETH", "DRAM", "ACT", "RET", "EDC", "PCIe", "DIDT", "LINK")
 
 
 def cell_failure(name, value):
@@ -476,6 +501,8 @@ def cell_failure(name, value):
     v = str(value)
     if v in (NA, "ok", "PASS", "passed", ""):
         return None
+    if name == "RESET":
+        return v
     if name == "ETH":
         m = LINKS_RE.match(v)
         if m:
@@ -496,9 +523,19 @@ def cell_failure(name, value):
     return None
 
 
-def collect_failures(rows, steps, run):
-    """One entry per failing (subsystem, chip) from the table, plus run-level step failures no chip explains."""
+STEP_START_RE = re.compile(r"^(Ethernet tests|DRAM tests|DRAM ACT test|DRAM retention test|PCIe read test|PCIe write test|NOC tests|DIDT tests)$")
+
+
+def started_steps(lines):
+    """Step names whose banner line appears in the log (the runner prints the bare name when a step starts)."""
+    return {m.group(1) for _, t in lines for m in [STEP_START_RE.match(t.strip())] if m}
+
+
+def collect_failures(rows, steps, run, started=None):
+    """One entry per failing (subsystem, chip) from the table, plus run-level step failures no chip explains.
+    Steps that never started (the reset before them failed) are listed in run["not_run"], not as failures."""
     found = []
+    run["not_run"] = []
     for r in rows:
         for name in SUBSYSTEMS:
             sig = cell_failure(name, r.get(name))
@@ -514,6 +551,13 @@ def collect_failures(rows, steps, run):
             continue
         sub = step_subsys.get(step, step)
         failed = (v["passed"] < v["total"]) if isinstance(v, dict) else (str(v).lower() == "failed")
+        banner = {"DRAM retention": "DRAM retention test", "PCIe link check": "PCIe link check"}.get(step, step)
+        if failed and started is not None and step != "Board resets" and banner not in started and step != "PCIe link check":
+            run["not_run"].append(step)
+            continue
+        if failed and step == "PCIe link check" and started is not None and "PCIe write test" not in started:
+            run["not_run"].append(step)
+            continue
         if failed and sub not in chip_subsys:
             sig = f"{v['passed']}/{v['total']} iterations passed" if isinstance(v, dict) else "failed"
             if sub == "PCIe":
@@ -543,7 +587,7 @@ def render(summary):
         per_sub[f["subsystem"]].append(f)
     for sub, fl in per_sub.items():
         for f in fl[:8]:
-            where = f"dev {f['dev']} {f['bdf']} tray {f['tray']} asic {f['asic']}" if f["bdf"] != NA else "run level"
+            where = f"dev {f['dev']} {f['bdf']} tray {f['tray']} asic {f['asic']}" if str(f["dev"]) != NA else "run level"
             out.append(f"  {sub:<5} {where}: {f['signature']}")
         if len(fl) > 8:
             out.append(f"  {sub:<5} ... +{len(fl) - 8} more chips (all rows in the table below and in summary.json)")
