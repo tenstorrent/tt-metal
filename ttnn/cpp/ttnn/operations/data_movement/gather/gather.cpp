@@ -5,6 +5,7 @@
 #include "gather.hpp"
 #include "gather_force.hpp"
 #include <cstdint>
+#include <string_view>
 
 #include "codegen/gather_codegen_device_operation.hpp"
 #include "codegen/gather_codegen_supported.hpp"
@@ -91,6 +92,42 @@ Tensor slice_merged_dims_to_index(
     return ttnn::slice(transposed_input, start_index, end_index, step);
 }
 
+// Quasar has no UInt16 and no UInt32 DFB data format. An op that declares a DFB with the data format of a UINT16 or
+// UINT32 tensor cannot build its program on Quasar. The ops that prepare a tensor for gather (transpose and
+// fill_implicit_tile_padding) declare such DFBs.
+bool is_unsigned_tensor_on_quasar(const Tensor& tensor) {
+    const auto* device = tensor.device();
+    return device != nullptr && device->arch() == tt::ARCH::QUASAR &&
+           (tensor.dtype() == tt::tt_metal::DataType::UINT16 || tensor.dtype() == tt::tt_metal::DataType::UINT32);
+}
+
+// The full rule for a UINT16 or UINT32 tensor on Quasar. Each check below adds it to its message, so that a caller
+// who breaks one part of the rule also learns the other part. A tensor that follows the rule needs no transpose
+// and no fill_implicit_tile_padding. The caller has to prepare such a tensor before it is moved to the device,
+// because a transpose on the device has the same limit.
+constexpr std::string_view kQuasarUnsignedTensorRule =
+    "On Quasar, gather supports a UINT16 or UINT32 tensor only when dim is the last dimension, and the tensor is in "
+    "ROW_MAJOR layout or has last two dimensions that are multiples of the tile size. Prepare the tensor in this "
+    "form before it is moved to the device.";
+
+// Stops when fill_implicit_tile_padding has work to do on a tensor whose dtype it does not support on Quasar.
+// fill_implicit_tile_padding has work to do when the last two dimensions are not both multiples of the tile size.
+void validate_tile_padding_fill_on_quasar(const Tensor& tensor, std::string_view tensor_name) {
+    const auto& shape = tensor.logical_shape();
+    const bool is_tile_aligned =
+        shape[-1] % tt::constants::TILE_WIDTH == 0 && shape[-2] % tt::constants::TILE_HEIGHT == 0;
+    TT_FATAL(
+        is_tile_aligned || !is_unsigned_tensor_on_quasar(tensor),
+        "gather: the TILE layout {} tensor has dtype {} and shape {}, and its last two dimensions are not both "
+        "multiples of {} and {}. {}",
+        tensor_name,
+        tensor.dtype(),
+        shape,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        kQuasarUnsignedTensorRule);
+}
+
 /**
  * @brief Transforms an input tensor for gather operation by applying necessary preprocessing steps.
  *
@@ -127,6 +164,15 @@ Tensor pre_gather_transform_tensor(
         return input_tensor;
     }
 
+    const std::string_view tensor_name = padding_index_tensor ? "index" : "input";
+    TT_FATAL(
+        is_dim_last_idx || !is_unsigned_tensor_on_quasar(input_tensor),
+        "gather: the {} tensor has dtype {} and dim {} is not the last dimension. {}",
+        tensor_name,
+        input_tensor.dtype(),
+        static_cast<int>(dim),
+        kQuasarUnsignedTensorRule);
+
     // If dim is not last dimension transpose it
     Tensor transposed_tensor = reduction_common::perform_transpose(input_tensor, is_dim_last_idx, dim, -1);
     if (!padding_index_tensor && !is_rank_le_4d) {
@@ -140,6 +186,9 @@ Tensor pre_gather_transform_tensor(
 
     if (padding_index_tensor) {
         // Index tensor padding
+        if (is_tile) {
+            validate_tile_padding_fill_on_quasar(transformed_tensor, tensor_name);
+        }
         return is_tile ? ttnn::fill_implicit_tile_padding(transformed_tensor, 0.0f) : transformed_tensor;
     }
 
@@ -158,6 +207,9 @@ Tensor pre_gather_transform_tensor(
     const Tensor sliced_tensor =
         ttnn::slice(transformed_tensor, start_index, end_index, step, input_tensor.memory_config());
 
+    if (is_tile) {
+        validate_tile_padding_fill_on_quasar(sliced_tensor, tensor_name);
+    }
     return is_tile ? ttnn::fill_implicit_tile_padding(sliced_tensor, std::numeric_limits<float>::min()) : sliced_tensor;
 }
 

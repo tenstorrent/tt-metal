@@ -7,6 +7,17 @@
 #include "api/dataflow/dataflow_api.h"
 
 #include <cstdint>
+#include <type_traits>
+
+// The type that get_value_from_tile and write_value_to_tile use for an element of data_format_size bytes.
+template <uint32_t data_format_size>
+using type_from_data_format_size_t = std::conditional_t<
+    data_format_size == sizeof(uint8_t),
+    uint8_t,
+    std::conditional_t<
+        data_format_size == sizeof(uint32_t),
+        uint32_t,
+        std::conditional_t<data_format_size == sizeof(uint64_t), uint64_t, uint16_t>>>;
 
 template <typename T>
 FORCE_INLINE uint32_t read_data_from_type(const uint32_t l1_addr, const uint32_t count) {
