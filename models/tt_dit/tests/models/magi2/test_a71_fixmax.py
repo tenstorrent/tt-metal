@@ -195,7 +195,9 @@ def test_step_ab_fixmax(mesh_device):
         step()  # compile, plans
         key = "on" if on else "off"
         res[key]["untraced"] += [step()[0] for _ in range(2)]
-        outs.setdefault(on, [tuple(t.clone() for t in o) for o in step()[1]])
+        o = [tuple(t.clone() for t in o) for o in step()[1]]
+        outs.setdefault(on, o)
+        outs[(on, "last")] = o  # the second round's: run-to-run determinism
         if traced_too:
             try:
                 model.trace = True
@@ -206,7 +208,30 @@ def test_step_ab_fixmax(mesh_device):
             model.trace = False
             model.release_trace()
         logger.info(f"A71 STEP AB partial {json.dumps(res, default=str)}")
+    # Noise level: the same step with the ring SDPA's matmuls at HiFi4 (online softmax), the accepted-lossless
+    # fidelity step above HiFi2 (stage 4 precision rule). on and off are each compared with it.
+    attns = [m for m in model._all_modules() if isinstance(m, tm.PreviewAttention)]
+    saved = [m.sdpa_compute for m in attns]
+    hifi4 = ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                   math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
+    for m in attns:
+        m.sdpa_compute = hifi4
+    for on in (False, True):
+        tm.SDPA_FIXMAX["on"] = on
+        step()
+        outs[("hifi4", on)] = [tuple(t.clone() for t in o) for o in step()[1]]
+    for m, c in zip(attns, saved):
+        m.sdpa_compute = c
     tm.SDPA_FIXMAX["on"] = False
+
+    def pccs(x, y):
+        return [round(_pcc(a, b), 7) for o1, o2 in zip(outs[x], outs[y]) for a, b in zip(o1, o2)]
+
+    res["pcc_off_vs_hifi4"] = pccs(False, ("hifi4", False))
+    res["pcc_on_vs_hifi4"] = pccs(True, ("hifi4", False))
+    res["pcc_hifi4_on_vs_off"] = pccs(("hifi4", True), ("hifi4", False))
+    res["bitwise_rerun"] = {k: all(torch.equal(a, b) for o1, o2 in zip(outs[k], outs[(k, "last")])
+                                   for a, b in zip(o1, o2)) for k in (False, True)}  # fmt: skip
     res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False]) for a, b in zip(o1, o2)]
     res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
                                  for a, b in zip(o1, o2)]  # fmt: skip
@@ -221,3 +246,21 @@ def test_step_ab_fixmax(mesh_device):
         json.dump(res, f, indent=1, default=str)
     logger.info(f"A71 STEP AB {json.dumps(res, default=str)}")
     assert all(res["finite_on"])
+
+
+@MESH
+@pytest.mark.timeout(3600)
+def test_pipeline_fixmax_other(mesh_device):
+    """The pipeline test (same prompt, seed, steps) with MAGI2_SDPA_FIXMAX the other way round from the job's
+    environment, output in <MAGI2_OUTPUT>_fixmax_<on|off>: a same-job A/B with the `pipe` step."""
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import CLIP_TEXT, PROMPT, _pipeline
+
+    on = os.environ.get("MAGI2_SDPA_FIXMAX", "0") != "1"
+    saved = tm.SDPA_FIXMAX["on"]
+    tm.SDPA_FIXMAX["on"] = on
+    try:
+        _pipeline(mesh_device, PROMPT, CLIP_TEXT,
+                  f"{os.environ.get('MAGI2_OUTPUT', 'magi2_output')}_fixmax_{'on' if on else 'off'}")  # fmt: skip
+    finally:
+        tm.SDPA_FIXMAX["on"] = saved

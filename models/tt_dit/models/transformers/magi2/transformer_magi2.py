@@ -482,6 +482,7 @@ class PreviewAttention(Module):
     def _set_fixed_offset(self, c: float) -> None:
         """Offset c and the sink as the kernel adds it with fixed_max: -exp(sink - c) (sinks are scaled logits)."""
         self.fix_c = c
+        logger.debug(f"a71 fixed-offset SDPA: c {c} (limit {SDPA_FIXMAX['limit']}, used: {c <= SDPA_FIXMAX['limit']})")
         dims = [None, None]
         if self.layout.tp_axis is not None:
             dims[self.layout.tp_axis] = 1
