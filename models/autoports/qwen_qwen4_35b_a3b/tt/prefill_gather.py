@@ -113,3 +113,31 @@ def matvec_words(mv):
     ts = np.asarray(mv.tile_src, dtype=np.int64)
     flat = np.nonzero(ts >= 0)[0]
     return word(0, ts[flat]), word(1, flat)
+
+
+def unpermute_cols(w, inv):
+    """w [1, 1, K, Np] TILE (a gathered decode weight whose columns are permuted inside tiles, e.g. GDN in_proj:
+    gdn_layout.in_proj_perm) -> [1, 1, K, Np] bf16 TILE in natural column order: column j = w column inv[j]. inv: uint32
+    ROW_MAJOR [1, Np] on device. Exact (bf8 -> bf16 is exact; transposes and the row gather move values)."""
+    K, Np = w.shape[-2], w.shape[-1]
+    w16 = ttnn.typecast(w, ttnn.bfloat16) if w.dtype != ttnn.bfloat16 else w
+    wt = ttnn.transpose(w16, -2, -1)
+    if w16 is not w:
+        ttnn.deallocate(w16)
+    rm = ttnn.to_layout(ttnn.reshape(wt, (Np, K)), ttnn.ROW_MAJOR_LAYOUT)
+    ttnn.deallocate(wt)
+    g = ttnn.embedding(inv, rm, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(rm)
+    out = ttnn.transpose(ttnn.reshape(g, (1, 1, Np, K)), -2, -1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(g)
+    return out
+
+
+def inv_perm_table(mesh, perm, Np):
+    """perm [N] (decode column i = natural column perm[i]) -> device uint32 [1, Np]: natural j <- decode column inv[j]
+    (pad columns map to themselves)"""
+    inv = torch.arange(Np)
+    inv[perm] = torch.arange(len(perm))
+    return ttnn.from_torch(inv.to(torch.int32).reshape(1, Np), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                           device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip

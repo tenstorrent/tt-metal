@@ -25,8 +25,10 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import expert_plan  # noqa: 
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import stats  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import (  # noqa: E402
     PfCombine,
+    PfCombineRM,
     PfExperts,
     bank_tensor,
+    rm_table,
     scatter_tables,
 )
 

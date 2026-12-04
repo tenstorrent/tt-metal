@@ -22,7 +22,13 @@ import ttnn  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, XFeed  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
-from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather, matvec_words, upload_table  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import (  # noqa: E402
+    Gather,
+    inv_perm_table,
+    matvec_words,
+    unpermute_cols,
+    upload_table,
+)
 
 PRODUCER = (4, 4)
 SHAPES = {"gdn_in": (2048, 3088), "gdn_out": (1024, 2048), "sh_gu": (2048, 256), "qsa_qkv": (2048, 3200)}
@@ -78,6 +84,30 @@ def main():
             print(f"{name} [{K}, {N}] {a.wdtype}: equal per chip {eq}; gather {dtm * 1e6:.1f} us for {byts / 1e6:.2f} MB "
                   f"({2 * byts / dtm / 1e9:.0f} GB/s read+write)", flush=True)  # fmt: skip
             ok &= all(eq)
+            if name == "gdn_in":  # the decode in_proj columns are permuted inside tiles: gather + exact un-permute
+                from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import in_proj_perm
+
+                perm = in_proj_perm()
+                inv = inv_perm_table(mesh, perm, nt * 32)
+                u = unpermute_cols(out, inv)
+                ttnn.synchronize_device(mesh)
+                t0 = time.time()
+                for _ in range(a.reps):
+                    ttnn.deallocate(unpermute_cols(out, inv))
+                ttnn.synchronize_device(mesh)
+                du = (time.time() - t0) / a.reps
+                # reference: the decode weight is w[:, perm] (layer.GdnLayerWeights); natural = dequantized[:, inv]
+                eqp = []
+                for c, (o, r) in enumerate(zip(ttnn.get_device_tensors(u), ttnn.get_device_tensors(ref))):
+                    dq = ttnn.to_torch(r).float().reshape(kt * 32, nt * 32)
+                    nat = torch.zeros_like(dq)
+                    nat[:, perm] = dq[:, : len(perm)]
+                    nat[:, len(perm) :] = dq[:, len(perm) :]
+                    eqp.append(bool(torch.equal(ttnn.to_torch(o).float().reshape(kt * 32, nt * 32), nat)))
+                print(f"  gdn_in un-permute to bf16: equal per chip {eqp}; {du * 1e3:.3f} ms", flush=True)
+                ok &= all(eqp)
+                ttnn.deallocate(u)
+                ttnn.deallocate(inv)
             for t in (tab, out, xd):
                 ttnn.deallocate(t)
     finally:
