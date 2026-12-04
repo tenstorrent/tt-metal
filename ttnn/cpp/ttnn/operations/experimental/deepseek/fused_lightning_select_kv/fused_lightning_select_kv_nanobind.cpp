@@ -116,6 +116,21 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
                 (``build_candidate_pool``'s ``pool_masks`` of a pool several rows share). A row's other
                 keys are not selectable (their scores read as 0xFFFFFFFF bits).
 
+            indexer_qkv_row, indexer_wq_b, indexer_k_norm, indexer_cos, indexer_sin, indexer_trans
+                (Optional[ttnn.Tensor]): the fused DSA indexer (Wormhole, one query row, the plain select),
+                given together. The op then first computes this step's indexer query, head weights and key
+                and writes them into ``query`` (every core's replica), ``head_weights`` and row ``cur_pos[0]``
+                of ``key_cache``: with ``q_a = qkv_row[:q_lora]``, ``k = qkv_row[key_col : key_col + D]`` and
+                the ``Hi`` head weights after it,
+                ``query = RoPE(rsqrt(mean(q_a^2) + q_eps) * (q_a @ wq_b))`` (RoPE on each head's leading
+                ``rope`` columns) and ``key = RoPE(LayerNorm(k, k_eps) * weight + bias)``.
+                ``qkv_row`` is ``[1, 1, 32, W]`` TILE (row 0) or ``[1, 1, 1, W]`` ROW_MAJOR bf16, ``wq_b``
+                ``[q_lora, Hi * D]`` TILE (q_a_layernorm's weight folded in), ``k_norm`` ``[32, 2D]`` TILE with
+                row 0 ``[weight | bias]``, ``cos`` / ``sin`` ``[32, rope]`` TILE (row 0) and ``trans`` the
+                ``[32, 32]`` interleaved-pair rotation.
+            indexer_q_lora_rank, indexer_key_col, indexer_rope_dim (int), indexer_q_eps, indexer_k_eps (float):
+                the fused indexer's sizes and epsilons.
+
         Returns:
             List[ttnn.Tensor]: ``[kv_rows, scores]``, plus ``[candidate_blocks, pool_count]`` in
             candidate source mode with ``num_parts`` == 1. With ``num_parts`` > 1, ``kv_rows`` is
@@ -158,7 +173,18 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
         nb::arg("row_table") = std::nullopt,
         nb::arg("page_table_row_tensor") = std::nullopt,
         nb::arg("kv_page_table") = std::nullopt,
-        nb::arg("row_mask_table") = std::nullopt);
+        nb::arg("row_mask_table") = std::nullopt,
+        nb::arg("indexer_qkv_row") = std::nullopt,
+        nb::arg("indexer_wq_b") = std::nullopt,
+        nb::arg("indexer_k_norm") = std::nullopt,
+        nb::arg("indexer_cos") = std::nullopt,
+        nb::arg("indexer_sin") = std::nullopt,
+        nb::arg("indexer_trans") = std::nullopt,
+        nb::arg("indexer_q_lora_rank") = 0,
+        nb::arg("indexer_key_col") = 0,
+        nb::arg("indexer_rope_dim") = 0,
+        nb::arg("indexer_q_eps") = 1e-6F,
+        nb::arg("indexer_k_eps") = 1e-6F);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::fused_lightning_select_kv::detail

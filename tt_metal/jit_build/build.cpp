@@ -500,6 +500,18 @@ void JitBuildEnv::init(
         this->defines_ += "-DDISABLE_RELAXED_MEMORY_ORDERING ";
     }
 
+    // Prototype: a read barrier that ignores remote-return reads tagged with one reserved transaction id (see
+    // ncrisc_noc_reads_flushed in the Wormhole noc_nonblocking_api.h).
+    if (this->arch_ == tt::ARCH::WORMHOLE_B0) {
+        if (const char* trid = std::getenv("TT_METAL_WH_READ_BARRIER_SKIP_TRID"); trid != nullptr && *trid != '\0') {
+            this->defines_ += "-DNOC_READ_BARRIER_SKIP_TRID=" + std::to_string(std::stoul(trid)) + " ";
+            if (const char* per_id = std::getenv("TT_METAL_WH_READ_BARRIER_SKIP_TRID_PER_ID");
+                per_id != nullptr && *per_id == '1') {
+                this->defines_ += "-DNOC_READ_BARRIER_SKIP_TRID_PER_ID ";
+            }
+        }
+    }
+
     if (this->arch_ == tt::ARCH::BLACKHOLE && rtoptions.get_l1_ecc_halt_enabled()) {
         this->defines_ += "-DL1_ECC_HALT ";
     }

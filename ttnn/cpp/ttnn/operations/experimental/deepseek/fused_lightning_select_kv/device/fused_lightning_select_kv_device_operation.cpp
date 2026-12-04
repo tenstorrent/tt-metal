@@ -75,7 +75,6 @@ void FusedLightningSelectKvDeviceOperation::validate_on_program_cache_miss(
     const auto& kv_cache = tensor_args.kv_cache.logical_shape();
     TT_FATAL(kv_cache[1] == 1, "fused_lightning_select_kv: kv_cache heads must be 1, got {}", kv_cache[1]);
 
-    log_info(tt::LogOp, "query: {}, key_cache: {}, kv_cache: {}", query, key_cache, kv_cache);
     TT_FATAL(
         key_cache[-2] == kv_cache[-2],
         "fused_lightning_select_kv: key_cache and kv_cache must have the same page block size, got {} and {}",
@@ -483,6 +482,85 @@ void FusedLightningSelectKvDeviceOperation::validate_on_program_cache_miss(
             key_cache[-2]);
         require_int32_rm_interleaved(row_mask, ttnn::Shape({1, num_masks}), "row_mask_table");
     }
+
+    // ---- the fused DSA indexer ----
+    const bool fused = tensor_args.indexer_qkv_row.has_value();
+    const int given = static_cast<int>(tensor_args.indexer_qkv_row.has_value()) +
+                      static_cast<int>(tensor_args.indexer_wq_b.has_value()) +
+                      static_cast<int>(tensor_args.indexer_k_norm.has_value()) +
+                      static_cast<int>(tensor_args.indexer_cos.has_value()) +
+                      static_cast<int>(tensor_args.indexer_sin.has_value()) +
+                      static_cast<int>(tensor_args.indexer_trans.has_value());
+    TT_FATAL(
+        given == 0 || given == 6,
+        "fused_lightning_select_kv: the indexer_* tensors (qkv_row, wq_b, k_norm, cos, sin, trans) go together");
+    if (fused) {
+        constexpr uint32_t T = tt::constants::TILE_WIDTH;
+        const uint32_t d = key_cache[-1];
+        const uint32_t ql = args.indexer_q_lora_rank;
+        const uint32_t rope = args.indexer_rope_dim;
+        TT_FATAL(!score_with_custom_mm, "fused_lightning_select_kv: the fused indexer is Wormhole only");
+        TT_FATAL(num_queries == 1, "fused_lightning_select_kv: the fused indexer takes one query row");
+        TT_FATAL(
+            !tensor_args.new_kv_row.has_value() && !tensor_args.row_table.has_value() &&
+                !tensor_args.page_table_row_tensor.has_value() && !tensor_args.row_mask_table.has_value() &&
+                args.num_parts == 1 && args.candidate_topk_blocks == 0,
+            "fused_lightning_select_kv: the fused indexer supports the plain select only");
+        TT_FATAL(
+            ql > 0 && ql % T == 0 && rope > 0 && rope % T == 0 && rope <= d && args.indexer_key_col % T == 0 &&
+                num_heads % T == 0,
+            "fused_lightning_select_kv: indexer q_lora {}, rope {}, key column {} and heads {} must be multiples of {} "
+            "(rope <= D {})",
+            ql,
+            rope,
+            args.indexer_key_col,
+            num_heads,
+            T,
+            d);
+        TT_FATAL(
+            tensor_args.key_cache.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                tensor_args.key_cache.dtype() == DataType::BFLOAT16,
+            "fused_lightning_select_kv: the fused indexer writes a bf16 interleaved key_cache");
+        const auto& row = tensor_args.indexer_qkv_row.value();
+        const auto& row_shape = row.logical_shape();
+        TT_FATAL(
+            row.dtype() == DataType::BFLOAT16 && !row.is_sharded() &&
+                row_shape[-1] >= args.indexer_key_col + d + num_heads && args.indexer_key_col >= ql &&
+                (row.layout() == tt::tt_metal::Layout::TILE || row_shape[-2] == 1),
+            "fused_lightning_select_kv: indexer_qkv_row must be an interleaved bf16 row holding q_a, the key at "
+            "column {} and {} head weights after it, got {}",
+            args.indexer_key_col,
+            num_heads,
+            row_shape);
+        const auto& wq = tensor_args.indexer_wq_b.value();
+        TT_FATAL(
+            wq.layout() == tt::tt_metal::Layout::TILE && !wq.is_sharded() && wq.logical_shape()[-2] == ql &&
+                wq.logical_shape()[-1] == num_heads * d,
+            "fused_lightning_select_kv: indexer_wq_b must be an interleaved TILE [{}, {}], got {}",
+            ql,
+            num_heads * d,
+            wq.logical_shape());
+        const auto tile_bf16 = [](const Tensor& t, uint32_t width, const char* name) {
+            TT_FATAL(
+                t.layout() == tt::tt_metal::Layout::TILE && t.dtype() == DataType::BFLOAT16 && !t.is_sharded() &&
+                    t.padded_shape()[-2] == tt::constants::TILE_HEIGHT && t.logical_shape()[-1] == width,
+                "fused_lightning_select_kv: {} must be an interleaved bf16 TILE [32, {}], got {}",
+                name,
+                width,
+                t.logical_shape());
+        };
+        tile_bf16(tensor_args.indexer_k_norm.value(), 2 * d, "indexer_k_norm");
+        tile_bf16(tensor_args.indexer_cos.value(), rope, "indexer_cos");
+        tile_bf16(tensor_args.indexer_sin.value(), rope, "indexer_sin");
+        tile_bf16(tensor_args.indexer_trans.value(), T, "indexer_trans");
+        TT_FATAL(
+            tensor_args.query.dtype() == DataType::BFLOAT16 && tensor_args.head_weights.dtype() == DataType::BFLOAT16,
+            "fused_lightning_select_kv: the fused indexer writes bf16 query / head_weights replicas");
+        TT_FATAL(
+            std::get<2>(
+                get_compute_kernel_config_args(tensor_args.key_cache.device()->arch(), args.compute_kernel_config)),
+            "fused_lightning_select_kv: the fused indexer needs fp32 destination accumulation");
+    }
 }
 
 FusedLightningSelectKvDeviceOperation::spec_return_value_t FusedLightningSelectKvDeviceOperation::compute_output_specs(
@@ -582,7 +660,18 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     const std::optional<ttnn::Tensor>& row_table,
     const std::optional<ttnn::Tensor>& page_table_row_tensor,
     const std::optional<ttnn::Tensor>& kv_page_table,
-    const std::optional<ttnn::Tensor>& row_mask_table) {
+    const std::optional<ttnn::Tensor>& row_mask_table,
+    const std::optional<ttnn::Tensor>& indexer_qkv_row,
+    const std::optional<ttnn::Tensor>& indexer_wq_b,
+    const std::optional<ttnn::Tensor>& indexer_k_norm,
+    const std::optional<ttnn::Tensor>& indexer_cos,
+    const std::optional<ttnn::Tensor>& indexer_sin,
+    const std::optional<ttnn::Tensor>& indexer_trans,
+    uint32_t indexer_q_lora_rank,
+    uint32_t indexer_key_col,
+    uint32_t indexer_rope_dim,
+    float indexer_q_eps,
+    float indexer_k_eps) {
     using OperationType =
         ttnn::operations::experimental::deepseek::fused_lightning_select_kv::FusedLightningSelectKvDeviceOperation;
 
@@ -608,6 +697,11 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
         .output_mem_config = memory_config.value_or(
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1}),
         .compute_kernel_config = kernel_config,
+        .indexer_q_lora_rank = indexer_q_lora_rank,
+        .indexer_key_col = indexer_key_col,
+        .indexer_rope_dim = indexer_rope_dim,
+        .indexer_q_eps = indexer_q_eps,
+        .indexer_k_eps = indexer_k_eps,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .query = query,
@@ -628,6 +722,12 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
         .page_table_row_tensor = page_table_row_tensor,
         .kv_page_table = kv_page_table,
         .row_mask_table = row_mask_table,
+        .indexer_qkv_row = indexer_qkv_row,
+        .indexer_wq_b = indexer_wq_b,
+        .indexer_k_norm = indexer_k_norm,
+        .indexer_cos = indexer_cos,
+        .indexer_sin = indexer_sin,
+        .indexer_trans = indexer_trans,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

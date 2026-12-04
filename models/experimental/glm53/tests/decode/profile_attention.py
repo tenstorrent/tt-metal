@@ -31,7 +31,7 @@ def main():
 
     import ttnn
     from models.experimental.glm53.reference.checkpoint import shard_headers
-    from models.experimental.glm53.tests.helpers import PP_CACHE, SNAPSHOT
+    from models.experimental.glm53.tests.helpers import PP_CACHE, SNAPSHOT, fill_random_caches
     from models.experimental.glm53.tt.common import RM, TPContext, WeightLoader, row_all_reduce
     from models.experimental.glm53.tt.config import Glm53Config
     from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode
@@ -55,6 +55,9 @@ def main():
         max_seq=MAX_SEQ,
         indexer_source=full,
     )
+    for layer in (full, shared):
+        if os.environ.get("GLM_ATTN_ZERO_CACHE", "0") != "1":
+            fill_random_caches(layer, ctx)
     step = DecodeStep.make(ctx, cfg, POS)
     x = ttnn.from_torch(
         torch.randn(1, 1, 1, cfg.hidden_size),

@@ -5,6 +5,7 @@
 #include "fused_lightning_select_kv_device_operation.hpp"
 
 #include <algorithm>
+#include <bit>
 
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/constants.hpp>
@@ -505,7 +506,7 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
         reader_compiler_options.defines.emplace("KEY_CACHE_INTERLEAVED", "1");
     }
 
-    const KernelSpec reader{
+    KernelSpec reader{
         .unique_id = READER,
         .source = kReaderSource,
         .compiler_options = std::move(reader_compiler_options),
@@ -730,6 +731,202 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
         }
     }
 
+    // ---- The fused DSA indexer (see kernels/compute/indexer_prologue.h) ----
+    // Query tile g = head g / (D / 32), columns 32 * (g % (D / 32)): core i computes [i * t_q, (i + 1) * t_q). The
+    // key's D / 32 tiles go to the cores from the end of the grid (past the query tiles where there are any), each
+    // computing the LayerNorm statistics over the whole key itself.
+    const bool fused = tensor_args.indexer_qkv_row.has_value();
+    struct IndexerRole {
+        uint32_t num_q = 0, q_first = 0, num_k = 0;
+        uint32_t k[2] = {0, 0};
+    };
+    std::vector<IndexerRole> ix_roles;
+    std::vector<DataflowBufferSpec> ix_dfbs;
+    std::vector<SemaphoreSpec> ix_sems;
+    const TensorParamName IX_ROW{"ix_row"};
+    const TensorParamName IX_WQB_T{"ix_wqb_t"};
+    const TensorParamName IX_K_NORM{"ix_k_norm"};
+    const TensorParamName IX_COS{"ix_cos"};
+    const TensorParamName IX_SIN{"ix_sin"};
+    const TensorParamName IX_TRANS{"ix_trans"};
+    if (fused) {
+        constexpr uint32_t T = tt::constants::TILE_WIDTH;
+        constexpr uint32_t kIndexerKChunk = 8;  // wq_b k rows per streamed chunk (<= 15 chunks: NoC trids)
+        constexpr uint32_t kMaxIndexerQ = 4;    // q matmul results held in DEST at once (fp32, half sync)
+        const uint32_t head_t = d_tiles;
+        const uint32_t q_lora_t = args.indexer_q_lora_rank / T;
+        TT_FATAL(
+            q_lora_t <= 15 * kIndexerKChunk,
+            "fused indexer: q_lora_rank {} too large for the wq_b stream",
+            args.indexer_q_lora_rank);
+        const uint32_t rope_t = args.indexer_rope_dim / T;
+        const uint32_t total_q = num_heads * head_t;
+        const uint32_t t_q = tt::div_up(total_q, cores_in_grid);
+        TT_FATAL(
+            t_q <= kMaxIndexerQ && tt::div_up(head_t, cores_in_grid) <= 2,
+            "fused_lightning_select_kv: {} indexer query tiles and {} key tiles do not fit {} cores",
+            total_q,
+            head_t,
+            cores_in_grid);
+        const uint32_t n_in = q_lora_t + 2 * rope_t + 1 + 3 * head_t + 1;
+        ix_roles.resize(cores_in_grid);
+        for (uint32_t i = 0; i < cores_in_grid; ++i) {
+            ix_roles[i].q_first = std::min(i * t_q, total_q);
+            ix_roles[i].num_q = std::min(total_q, ix_roles[i].q_first + t_q) - ix_roles[i].q_first;
+        }
+        for (uint32_t u = 0; u < head_t; ++u) {
+            auto& role = ix_roles[cores_in_grid - 1 - (u % cores_in_grid)];
+            role.k[role.num_k++] = u;
+        }
+
+        const DFBSpecName IX_IN{"ix_in"};
+        const DFBSpecName IX_WQB{"ix_wqb"};
+        const DFBSpecName IX_SC{"ix_sc"};
+        const DFBSpecName IX_MM{"ix_mm"};
+        const DFBSpecName IX_TMP{"ix_tmp"};
+        const DFBSpecName IX_ROT{"ix_rot"};
+        const DFBSpecName IX_A{"ix_a"};
+        const DFBSpecName IX_B{"ix_b"};
+        const DFBSpecName IX_OUT{"ix_out"};
+        const tt::tt_metal::Tile tile32({tt::constants::TILE_HEIGHT, T});
+        const auto ix_dfb = [&tile32](const DFBSpecName& name, tt::DataFormat format, uint32_t entries) {
+            return DataflowBufferSpec{
+                .unique_id = name,
+                .entry_size = tile32.get_tile_size(format),
+                .num_entries = entries,
+                .data_format_metadata = format,
+                .tile_format_metadata = tile32,
+            };
+        };
+        constexpr tt::DataFormat bf16 = tt::DataFormat::Float16_b;
+        constexpr tt::DataFormat fp32 = tt::DataFormat::Float32;
+        ix_dfbs = {
+            ix_dfb(IX_IN, bf16, n_in),
+            ix_dfb(IX_WQB, datatype_to_dataformat_converter(tensor_args.indexer_wq_b->dtype()), q_lora_t * t_q),
+            ix_dfb(IX_SC, fp32, 1),
+            // the q results then the centered key, one after the other: no run of them wraps
+            ix_dfb(IX_MM, fp32, t_q + head_t),
+            ix_dfb(IX_TMP, fp32, 1),
+            ix_dfb(IX_ROT, fp32, 1),
+            ix_dfb(IX_A, fp32, 1),
+            ix_dfb(IX_B, fp32, 1),
+            ix_dfb(IX_OUT, bf16, 2),
+        };
+        const SemaphoreSpecName IX_ARRIVED{"ix_arrived"};
+        const SemaphoreSpecName IX_READY{"ix_ready"};
+        ix_sems = {
+            SemaphoreSpec{.unique_id = IX_ARRIVED, .target_nodes = all_cores},
+            SemaphoreSpec{.unique_id = IX_READY, .target_nodes = all_cores},
+        };
+
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_ROW, .spec = tensor_args.indexer_qkv_row->tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_WQB_T, .spec = tensor_args.indexer_wq_b->tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_K_NORM, .spec = tensor_args.indexer_k_norm->tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_COS, .spec = tensor_args.indexer_cos->tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_SIN, .spec = tensor_args.indexer_sin->tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = IX_TRANS, .spec = tensor_args.indexer_trans->tensor_spec()});
+
+        const std::vector<std::string> role_names = {"ix_num_q", "ix_q_first", "ix_num_k", "ix_k0", "ix_k1"};
+        const uint32_t key_tile = args.indexer_key_col / T;
+        const uint32_t row_tiled = tensor_args.indexer_qkv_row->layout() == tt::tt_metal::Layout::TILE ? 1u : 0u;
+        const float inv_q = 1.0F / static_cast<float>(args.indexer_q_lora_rank);
+        const float inv_k = 1.0F / static_cast<float>(head_t * T);
+
+        // reader: the compute inputs, the head weights, then the wait for ix_ready
+        reader.compiler_options.defines.emplace("FUSED_INDEXER", "1");
+        reader.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_IN, .accessor_name = "ix_in", .endpoint_type = DFBEndpointType::PRODUCER});
+        reader.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_WQB, .accessor_name = "ix_wqb", .endpoint_type = DFBEndpointType::PRODUCER});
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IX_ROW, .accessor_name = "ix_row"});
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IX_WQB_T, .accessor_name = "ix_wqb"});
+        reader.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = IX_K_NORM, .accessor_name = "ix_k_norm"});
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IX_COS, .accessor_name = "ix_cos"});
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IX_SIN, .accessor_name = "ix_sin"});
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IX_TRANS, .accessor_name = "ix_trans"});
+        reader.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = IX_READY, .accessor_name = "ix_ready"});
+        reader.compile_time_args["ix_q_lora_t"] = q_lora_t;
+        reader.compile_time_args["ix_k_chunk"] = kIndexerKChunk;
+        reader.compile_time_args["ix_rope_t"] = rope_t;
+        reader.compile_time_args["ix_head_t"] = head_t;
+        reader.compile_time_args["ix_w_t"] = num_heads / T;
+        reader.compile_time_args["ix_t_q"] = t_q;
+        reader.compile_time_args["ix_total_q"] = total_q;
+        reader.compile_time_args["ix_n_in"] = n_in;
+        reader.compile_time_args["ix_key_tile"] = key_tile;
+        reader.compile_time_args["ix_row_tiled"] = row_tiled;
+        for (const auto& n : role_names) {
+            reader.runtime_arg_schema.runtime_arg_names.push_back(n);
+        }
+
+        // writer: the query tiles into every query shard, the key into the cache, then the release
+        writer.compiler_options.defines.emplace("FUSED_INDEXER", "1");
+        writer.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_OUT, .accessor_name = "ix_out", .endpoint_type = DFBEndpointType::CONSUMER});
+        writer.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = QUERY, .accessor_name = "ix_query"});
+        writer.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = KEY_CACHE, .accessor_name = "ix_key_cache"});
+        writer.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = PAGE_TABLE, .accessor_name = "ix_page_table"});
+        writer.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = CUR_POS, .accessor_name = "ix_cur_pos"});
+        writer.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = IX_ARRIVED, .accessor_name = "ix_arrived"});
+        writer.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = IX_READY, .accessor_name = "ix_ready"});
+        writer.compile_time_args["ix_head_t"] = head_t;
+        writer.compile_time_args["ix_total_q"] = total_q;
+        writer.compile_time_args["ix_block_t"] = page_block_size / tt::constants::TILE_HEIGHT;
+        for (const auto& n : role_names) {
+            writer.runtime_arg_schema.runtime_arg_names.push_back(n);
+        }
+
+        // compute: the query and key tiles
+        compute.compiler_options.defines.emplace("FUSED_INDEXER", "1");
+        compute.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_IN, .accessor_name = "ix_in", .endpoint_type = DFBEndpointType::CONSUMER});
+        compute.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_WQB, .accessor_name = "ix_wqb", .endpoint_type = DFBEndpointType::CONSUMER});
+        for (const auto& [name, accessor] :
+             {std::pair{IX_SC, "ix_sc"},
+              std::pair{IX_MM, "ix_mm"},
+              std::pair{IX_TMP, "ix_tmp"},
+              std::pair{IX_ROT, "ix_rot"},
+              std::pair{IX_A, "ix_a"},
+              std::pair{IX_B, "ix_b"}}) {
+            compute.dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = name, .accessor_name = accessor, .endpoint_type = DFBEndpointType::PRODUCER});
+            compute.dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = name, .accessor_name = accessor, .endpoint_type = DFBEndpointType::CONSUMER});
+            // fp32 operands of the matmuls / eltwise ops unpack to the source registers
+            std::get<ComputeHardwareConfig>(compute.hw_config)
+                .unpack_modes.emplace(name, tt::tt_metal::UnpackMode::UnpackToSrc);
+        }
+        compute.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IX_OUT, .accessor_name = "ix_out", .endpoint_type = DFBEndpointType::PRODUCER});
+        compute.compile_time_args["ix_q_lora_t"] = q_lora_t;
+        compute.compile_time_args["ix_k_chunk"] = kIndexerKChunk;
+        compute.compile_time_args["ix_rope_t"] = rope_t;
+        compute.compile_time_args["ix_head_t"] = head_t;
+        compute.compile_time_args["ix_t_q"] = t_q;
+        compute.compile_time_args["ix_n_in"] = n_in;
+        compute.compile_time_args["ix_inv_q_bits"] = std::bit_cast<uint32_t>(inv_q);
+        compute.compile_time_args["ix_q_eps_bits"] = std::bit_cast<uint32_t>(args.indexer_q_eps);
+        compute.compile_time_args["ix_inv_k_bits"] = std::bit_cast<uint32_t>(inv_k);
+        compute.compile_time_args["ix_k_eps_bits"] = std::bit_cast<uint32_t>(args.indexer_k_eps);
+        for (const auto& n : role_names) {
+            compute.runtime_arg_schema.runtime_arg_names.push_back(n);
+        }
+    }
+
     ProgramSpec spec{
         .name = "fused_lightning_select_kv",
         .kernels = {reader, writer, compute},
@@ -766,6 +963,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     if (!score_with_custom_mm) {
         spec.dataflow_buffers.push_back(relu_scores_dfb);
     }
+    spec.dataflow_buffers.insert(spec.dataflow_buffers.end(), ix_dfbs.begin(), ix_dfbs.end());
+    spec.semaphores.insert(spec.semaphores.end(), ix_sems.begin(), ix_sems.end());
 
     const auto cores = corerange_to_cores(all_cores, std::nullopt, /*row_wise=*/true);
     const uint32_t num_cores = cores.size();
@@ -795,15 +994,32 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
         writer_run_args.advanced_options.common_runtime_varargs.push_back(physical.x);
         writer_run_args.advanced_options.common_runtime_varargs.push_back(physical.y);
     }
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (uint32_t i = 0; i < num_cores; ++i) {
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values, cores[i], {{"core_index", i}, {"num_cores", num_cores}});
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, cores[i], {{"core_index", i}, {"num_cores", num_cores}});
+        if (fused) {
+            const auto& r = ix_roles[i];
+            for (auto* kra : {&reader_run_args, &writer_run_args, &compute_run_args}) {
+                AddRuntimeArgsForNode(
+                    kra->runtime_arg_values,
+                    cores[i],
+                    {{"ix_num_q", r.num_q},
+                     {"ix_q_first", r.q_first},
+                     {"ix_num_k", r.num_k},
+                     {"ix_k0", r.k[0]},
+                     {"ix_k1", r.k[1]}});
+            }
+        }
     }
 
     ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    if (fused) {
+        run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    }
     run_args.tensor_args = {
         {QUERY, tensor_args.query.mesh_tensor()},
         {KEY_CACHE, tensor_args.key_cache.mesh_tensor()},
@@ -842,6 +1058,14 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     }
     if (has_row_mask) {
         run_args.tensor_args.emplace(ROW_MASK, std::cref(tensor_args.row_mask_table->mesh_tensor()));
+    }
+    if (fused) {
+        run_args.tensor_args.emplace(IX_ROW, std::cref(tensor_args.indexer_qkv_row->mesh_tensor()));
+        run_args.tensor_args.emplace(IX_WQB_T, std::cref(tensor_args.indexer_wq_b->mesh_tensor()));
+        run_args.tensor_args.emplace(IX_K_NORM, std::cref(tensor_args.indexer_k_norm->mesh_tensor()));
+        run_args.tensor_args.emplace(IX_COS, std::cref(tensor_args.indexer_cos->mesh_tensor()));
+        run_args.tensor_args.emplace(IX_SIN, std::cref(tensor_args.indexer_sin->mesh_tensor()));
+        run_args.tensor_args.emplace(IX_TRANS, std::cref(tensor_args.indexer_trans->mesh_tensor()));
     }
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};

@@ -38,6 +38,13 @@ struct FusedLightningSelectKvDeviceOperation {
         uint32_t num_parts = 1;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
+        // Fused DSA indexer (when tensor_args.indexer_qkv_row is given): q_a is the row's first
+        // indexer_q_lora_rank columns, the key its D columns at indexer_key_col, the head weights the Hi after them.
+        uint32_t indexer_q_lora_rank = 0;
+        uint32_t indexer_key_col = 0;
+        uint32_t indexer_rope_dim = 0;
+        float indexer_q_eps = 1e-6F;
+        float indexer_k_eps = 1e-6F;
     };
 
     struct tensor_args_t {
@@ -74,6 +81,19 @@ struct FusedLightningSelectKvDeviceOperation {
         // ``[1, n]`` INT32 mask of the query rows that may select each group of ``max_keys / n`` keys (bit j:
         // row j): a candidate pool several rows share, each seeing only its own blocks.
         std::optional<Tensor> row_mask_table;
+        // The fused DSA indexer's inputs, given together. The op then first computes this step's query, head weights
+        // and key itself (into ``query``, ``head_weights`` and row ``cur_pos[0]`` of ``key_cache``), then selects.
+        //   qkv_row  [1, 1, 32, W] TILE (row 0) or [1, 1, 1, W] ROW_MAJOR bf16 (see indexer_key_col)
+        //   wq_b     [q_lora, Hi * D] TILE, q_a_layernorm's weight folded in
+        //   k_norm   [32, 2 * D] TILE bf16, row 0 [weight | bias]
+        //   cos/sin  [32, rope] TILE bf16, row 0 the angles' cos / sin (each on both of its pair)
+        //   trans    [32, 32] TILE bf16: x @ trans maps each pair (x_2p, x_2p+1) to (-x_2p+1, x_2p)
+        std::optional<Tensor> indexer_qkv_row;
+        std::optional<Tensor> indexer_wq_b;
+        std::optional<Tensor> indexer_k_norm;
+        std::optional<Tensor> indexer_cos;
+        std::optional<Tensor> indexer_sin;
+        std::optional<Tensor> indexer_trans;
     };
 
     // [0] selected kv rows, ``[Sq, Hkv, k, Dh]`` (with num_parts > 1: the local candidates, one page per
@@ -128,6 +148,17 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     const std::optional<ttnn::Tensor>& row_table = std::nullopt,
     const std::optional<ttnn::Tensor>& page_table_row_tensor = std::nullopt,
     const std::optional<ttnn::Tensor>& kv_page_table = std::nullopt,
-    const std::optional<ttnn::Tensor>& row_mask_table = std::nullopt);
+    const std::optional<ttnn::Tensor>& row_mask_table = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_qkv_row = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_wq_b = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_k_norm = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_cos = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_sin = std::nullopt,
+    const std::optional<ttnn::Tensor>& indexer_trans = std::nullopt,
+    uint32_t indexer_q_lora_rank = 0,
+    uint32_t indexer_key_col = 0,
+    uint32_t indexer_rope_dim = 0,
+    float indexer_q_eps = 1e-6F,
+    float indexer_k_eps = 1e-6F);
 
 }  // namespace ttnn::prim

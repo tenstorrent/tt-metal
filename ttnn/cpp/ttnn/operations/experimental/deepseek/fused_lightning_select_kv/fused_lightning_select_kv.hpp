@@ -98,6 +98,17 @@ namespace ttnn::experimental::deepseek {
 //                    may then be ``[num_sessions, max_blocks_per_user]`` and this row is read; with
 //                    ``row_table`` it selects the ``kv_page_table`` row. Read on device, so one traced
 //                    call serves whichever session the tensor names.
+//   indexer_qkv_row, indexer_wq_b, indexer_k_norm, indexer_cos, indexer_sin, indexer_trans: the fused DSA
+//                    indexer (Wormhole, Sq == 1, the plain select). Given together, the op first computes this
+//                    step's indexer query, head weights and key itself and writes them into ``query`` (every
+//                    core's replica), ``head_weights`` and row ``cur_pos[0]`` of ``key_cache``:
+//                        q_a, k_raw, w = qkv_row[:q_lora], qkv_row[key_col : key_col + D], the Hi after it
+//                        query = RoPE(rsqrt(mean(q_a^2) + q_eps) * (q_a @ wq_b))   per head, on its leading rope
+//                        key   = RoPE(LayerNorm(k_raw, k_eps) * weight + bias)      on its leading rope columns
+//                    ``qkv_row`` [1, 1, 32, W] TILE (row 0) or [1, 1, 1, W] ROW_MAJOR bf16; ``wq_b``
+//                    [q_lora, Hi * D] TILE (q_a_layernorm's weight folded in); ``k_norm`` [32, 2D] TILE row 0
+//                    [weight | bias]; ``cos`` / ``sin`` [32, rope] TILE row 0; ``trans`` the [32, 32] pair rotation.
+//   indexer_q_lora_rank, indexer_key_col, indexer_rope_dim, indexer_q_eps, indexer_k_eps: their sizes and epsilons.
 //   kv_page_table:   optional ``[num_sessions, max_blocks]`` INT32 ``kv_cache`` page table. With
 //                    ``row_table`` and ``new_kv_row``, ``new_kv_row_index`` is a logical row mapped
 //                    through its ``page_table_row_tensor`` row instead of a ``kv_cache`` row.
@@ -143,6 +154,17 @@ std::vector<Tensor> fused_lightning_select_kv(
     const std::optional<Tensor>& row_table = std::nullopt,
     const std::optional<Tensor>& page_table_row_tensor = std::nullopt,
     const std::optional<Tensor>& kv_page_table = std::nullopt,
-    const std::optional<Tensor>& row_mask_table = std::nullopt);
+    const std::optional<Tensor>& row_mask_table = std::nullopt,
+    const std::optional<Tensor>& indexer_qkv_row = std::nullopt,
+    const std::optional<Tensor>& indexer_wq_b = std::nullopt,
+    const std::optional<Tensor>& indexer_k_norm = std::nullopt,
+    const std::optional<Tensor>& indexer_cos = std::nullopt,
+    const std::optional<Tensor>& indexer_sin = std::nullopt,
+    const std::optional<Tensor>& indexer_trans = std::nullopt,
+    uint32_t indexer_q_lora_rank = 0,
+    uint32_t indexer_key_col = 0,
+    uint32_t indexer_rope_dim = 0,
+    float indexer_q_eps = 1e-6F,
+    float indexer_k_eps = 1e-6F);
 
 }  // namespace ttnn::experimental::deepseek

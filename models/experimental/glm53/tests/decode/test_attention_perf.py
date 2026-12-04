@@ -17,7 +17,7 @@ from loguru import logger
 
 import ttnn
 from models.experimental.glm53.tests.decode.test_width_sharded_all_reduce import traced_us
-from models.experimental.glm53.tests.helpers import CHECKPOINT_SKIP, PP_CACHE, SNAPSHOT
+from models.experimental.glm53.tests.helpers import CHECKPOINT_SKIP, PP_CACHE, SNAPSHOT, fill_random_caches
 from models.experimental.glm53.tt.common import RM, TPContext, WeightLoader, row_all_reduce
 from models.experimental.glm53.tt.config import Glm53Config
 from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode
@@ -46,6 +46,9 @@ def test_attention_decode_perf(tp_stage) -> None:
         max_seq=MAX_SEQ,
         indexer_source=full,
     )
+    for layer in (full, shared):  # a spread-out selection, as real activations give (GLM_ATTN_ZERO_CACHE=1: zeros)
+        if os.environ.get("GLM_ATTN_ZERO_CACHE", "0") != "1":
+            fill_random_caches(layer, ctx)
     step = DecodeStep.make(ctx, cfg, POS)
     torch.manual_seed(0)
     x = ttnn.from_torch(

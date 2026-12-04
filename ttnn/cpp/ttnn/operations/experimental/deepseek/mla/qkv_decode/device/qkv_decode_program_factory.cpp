@@ -29,8 +29,20 @@
 //                    then its tile's (kc * rstd) * weight + bias, RoPE on the leading rope tiles, written into row
 //                    cache_pos of the paged TILE key cache.
 //             weights: every core copies the head-weight columns of its row into its own shard of idx_w_out.
+//             gather (idx_q_replica): instead of the q_idx row, each core writes its query tiles' 64 B into core 0's
+//                    replica at this chip's heads (ring index * idx_q_heads) and counts them into core 0's `iq`
+//                    semaphore. Core 0 then sends the chip's heads (one contiguous run of the replica) to core 0 of
+//                    every other chip on the line -- one fused write + atomic increment per direction over the fabric
+//                    -- waits for the other chips' runs on its cross-chip semaphore, and multicasts the whole replica
+//                    to the rest of its grid.
 
 #include "qkv_decode_device_operation.hpp"
+
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+
+#include "ttnn/global_semaphore.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -68,8 +80,31 @@ constexpr uint32_t kMaxP1 = 4;  // phase-1 columns per core
 constexpr uint32_t kMaxQ = 4;   // q tiles per core
 constexpr uint32_t kMaxKv = 2;  // kv tiles per core
 constexpr uint32_t kMaxIk = 2;  // indexer key tiles per core
+constexpr uint32_t kMaxA = 4;   // absorb (q_lat) tiles per core
+constexpr uint32_t kMaxKs = 8;  // phase-1 K pieces per column
 
 constexpr uint32_t kArrivedSem = 0;
+constexpr uint32_t kIqSem = 1;      // idx_gather: on core 0, the chip's indexer query pieces written into its replica
+constexpr uint32_t kRowSem = 2;     // qkv_a_split: on core 0, the chip's own row columns landed in its row
+constexpr uint32_t kQnSem = 3;      // absorb: on the q_nope root, the q_nope rows written into its gather buffer
+constexpr uint32_t kQnFlag = 4;     // absorb: on every core, set once the root has multicast every q_nope row
+constexpr uint32_t kQnRoot = 1;     // absorb: the q_nope gather's root (core 0 runs the fabric gathers)
+constexpr uint32_t kP1PartSem = 5;  // K-split phase 1: on a column's owner, its other K pieces landed
+constexpr uint32_t kXSem = 6;       // phase 1: x has landed in this core's CB_X (core 0 reads and multicasts it)
+
+// idx_gather: this chip's place on the line and its fabric route.
+struct Gather {
+    ttnn::MeshCoordinate coord;
+    uint32_t ring_size = 1;
+    uint32_t ring_index = 0;
+    uint32_t num_forward = 0;   // chips after this one on the line
+    uint32_t num_backward = 0;  // chips before it
+    std::optional<ttnn::MeshCoordinate> forward, backward;
+    const tt::tt_metal::GlobalSemaphore* chips_sem = nullptr;      // core 0: the other chips' query heads arrived
+    const tt::tt_metal::GlobalSemaphore* row_chips_sem = nullptr;  // core 0: the other chips' row columns arrived
+    uint32_t row_landing = 0;  // core 0: the other chips' row columns land here (persistent: a fast chip may send
+                               // before this chip's program has started, when the row buffer is another op's L1)
+};
 
 // CB indices (see the kernels).
 enum Cb : uint8_t {
@@ -84,7 +119,7 @@ enum Cb : uint8_t {
     CB_TMP = 8,        // a tile on its way into RoPE / gamma, fp32
     CB_ROT = 9,        // tmp @ trans_mat, fp32
     CB_A = 10,         // tmp * cos, fp32
-    CB_B = 11,         // rot * sin, fp32
+    CB_PART = 11,      // K-split phase 1: a column's other K pieces (owner) / this core's piece, 1x32 fp32
     CB_CS = 12,        // cos tiles then sin tiles (rope_t each)
     CB_TRANS = 13,     // trans_mat
     CB_Q_OUT = 14,     // finished q tiles, bf16
@@ -100,6 +135,11 @@ enum Cb : uint8_t {
     CB_KC = 24,        // the centered key tiles, fp32
     CB_SCALE_IK = 25,  // rstd in [0][0], fp32
     CB_IK_OUT = 26,    // finished key tiles, bf16
+    CB_QN_ROW = 27,    // absorb: every head's q_nope as 1x32 tiles (heads * nope_t), gathered on the root, multicast
+    CB_QN = 28,        // absorb: one head's q_nope as 32x32 tiles, row 0 the data
+    CB_WUK = 29,       // absorb: this core's W_uk columns, nope_t per q_lat tile
+    CB_A_OUT = 30,     // absorb: finished q_lat tiles, bf16
+    CB_IDENT = 31,     // K-split phase 1: an identity tile (the owner adds the pieces as piece @ I)
 };
 
 CBDescriptor make_cb(
@@ -120,8 +160,9 @@ CBDescriptor make_cb(
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
-    const operation_attributes_t& a, const tensor_args_t& t, tensor_return_value_t& outputs) {
+namespace {
+tt::tt_metal::ProgramDescriptor build_descriptor(
+    const operation_attributes_t& a, const tensor_args_t& t, tensor_return_value_t& outputs, const Gather* gather) {
     auto* device = t.x.device();
     const uint32_t k_tiles = a.precomputed_qkv_a ? 1u : t.x.logical_shape()[-1] / TILE;  // CB_X unused then
     const uint32_t q_lora_t = a.q_lora_rank / TILE;
@@ -147,9 +188,22 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
     }
     const uint32_t n_cores = cores.size();
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
-    const uint32_t p1_max = tt::div_up(n1, n_cores);
+    // qkv_a_split: this chip's per_t columns of the row, which then has ring * per_t slots (chip r's at r * per_t)
+    const uint32_t per_t = a.qkv_a_split ? t.w_qkv_a->logical_shape()[-1] / TILE : 0u;
+    const uint32_t row_slots = a.qkv_a_split ? gather->ring_size * per_t : n_row;
+    const uint32_t w1_cols = a.qkv_a_split ? per_t : n1;  // the phase-1 weight's width in tiles
+    // Phase 1 is unpack bound (~150 ns per weight tile): with few columns (a chip's slice under qkv_a_split) each
+    // column's K is split over ks cores and the pieces are summed on the column's owner.
+    const uint32_t ks =
+        !a.precomputed_qkv_a && 2 * w1_cols <= n_cores ? std::min({kMaxKs, n_cores / w1_cols, k_tiles}) : 1u;
+    const uint32_t k_piece = tt::div_up(k_tiles, ks);
+    const uint32_t p1_max = ks > 1 ? 1u : tt::div_up(w1_cols, n_cores);
     const uint32_t t_q = tt::div_up(total_q, n_cores);
     const uint32_t kv_max = tt::div_up(kv_t, n_cores);
+    const uint32_t nope_t = head_t - rope_t;
+    const uint32_t a_tiles = a.absorb ? a.num_heads * kv_lora_t : 0u;  // the q_lat tiles: head-major
+    const uint32_t t_a = tt::div_up(a_tiles, n_cores);
+    TT_FATAL(t_a <= kMaxA, "mla.qkv_decode: {} absorb tiles do not fit {} cores", a_tiles, n_cores);
     TT_FATAL(
         p1_max <= kMaxP1 && t_q <= kMaxQ && kv_max <= kMaxKv && tt::div_up(ik_t + kv_t, n_cores) <= kMaxIk,
         "mla.qkv_decode: {} columns, {} q tiles and {} kv tiles do not fit {} cores",
@@ -158,7 +212,9 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         kv_t,
         n_cores);
 
-    const tt::DataFormat w1_format = tt::tt_metal::datatype_to_dataformat_converter(t.w_qkv_a.dtype());
+    const tt::DataFormat w1_format = t.w_qkv_a.has_value()
+                                         ? tt::tt_metal::datatype_to_dataformat_converter(t.w_qkv_a->dtype())
+                                         : tt::DataFormat::Float16_b;
     const tt::DataFormat wqb_format = tt::tt_metal::datatype_to_dataformat_converter(t.w_q_b.dtype());
     constexpr tt::DataFormat bf16 = tt::DataFormat::Float16_b;
     constexpr tt::DataFormat fp32 = tt::DataFormat::Float32;
@@ -166,17 +222,16 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
     tt::tt_metal::ProgramDescriptor desc;
     desc.cbs = {
         make_cb(CB_X, bf16, k_tiles, all_cores, 1),
-        make_cb(CB_W1, w1_format, a.precomputed_qkv_a ? 1u : p1_max * k_tiles, all_cores),
+        make_cb(CB_W1, w1_format, a.precomputed_qkv_a ? 1u : (ks > 1 ? k_piece : p1_max * k_tiles), all_cores),
         make_cb(CB_P1_OUT, bf16, 2, all_cores, 1),
-        make_cb(CB_ROW, bf16, n_row, all_cores, 1),
+        make_cb(CB_ROW, bf16, std::max(n_row, row_slots), all_cores, 1),
         make_cb(CB_QA, bf16, q_lora_t, all_cores),
         make_cb(CB_WQB, wqb_format, q_lora_t * t_q, all_cores),
         make_cb(CB_SCALE_Q, fp32, 1, all_cores),
         make_cb(CB_MM, fp32, t_q, all_cores),
         make_cb(CB_TMP, fp32, 1, all_cores),
         make_cb(CB_ROT, fp32, 1, all_cores),
-        make_cb(CB_A, fp32, 1, all_cores),
-        make_cb(CB_B, fp32, 1, all_cores),
+        make_cb(CB_A, fp32, 2, all_cores),
         make_cb(CB_CS, bf16, 2 * rope_t, all_cores),
         make_cb(CB_TRANS, bf16, 1, all_cores),
         make_cb(CB_Q_OUT, bf16, 2, all_cores),
@@ -195,8 +250,35 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         desc.cbs.push_back(make_cb(CB_SCALE_IK, fp32, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_IK_OUT, bf16, 2, all_cores));
     }
+    if (ks > 1) {
+        desc.cbs.push_back(make_cb(CB_PART, fp32, ks - 1, all_cores, 1));
+        desc.cbs.push_back(make_cb(CB_IDENT, bf16, 1, all_cores));
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = kP1PartSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    }
+    if (a.absorb) {
+        desc.cbs.push_back(make_cb(CB_QN_ROW, bf16, a.num_heads * nope_t, all_cores, 1));
+        desc.cbs.push_back(make_cb(CB_QN, bf16, nope_t, all_cores));
+        desc.cbs.push_back(
+            make_cb(CB_WUK, tt::tt_metal::datatype_to_dataformat_converter(t.w_uk->dtype()), nope_t * t_a, all_cores));
+        desc.cbs.push_back(make_cb(CB_A_OUT, bf16, 2, all_cores));
+        for (uint32_t id : {kQnSem, kQnFlag}) {
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+        }
+    }
     desc.semaphores.push_back(SemaphoreDescriptor{
         .id = kArrivedSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = kXSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    if (a.idx_gather) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = kIqSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    }
+    if (a.qkv_a_split) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = kRowSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    }
 
     // Tensor accessors: x, w_qkv_a, w_q_b, kv_gamma, cos, sin, trans_mat, kv_cache, cache_pos, q (or q_nope), q_a,
     // idx_wq_b, idx_k_norm, idx_key_cache, idx_page_table, idx_w_out, q_rope, q_idx (absent ones: x as a stand-in).
@@ -204,11 +286,11 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
     auto* qa_buf = outputs.at(1).buffer();
     auto* x_buf = t.x.buffer();
     const auto opt = [&](const std::optional<Tensor>& o) { return o.has_value() ? o->buffer() : x_buf; };
-    auto* q_rope_buf = a.q_heads_tiled ? outputs.at(2).buffer() : x_buf;
+    auto* q_rope_buf = a.q_heads_tiled && !a.absorb ? outputs.at(2).buffer() : x_buf;
     auto* q_idx_buf = a.idx_q_heads > 0 ? outputs.back().buffer() : x_buf;
     const std::vector<tt::tt_metal::Buffer*> buffers = {
         t.x.buffer(),
-        t.w_qkv_a.buffer(),
+        opt(t.w_qkv_a),
         t.w_q_b.buffer(),
         t.kv_gamma.buffer(),
         t.cos.buffer(),
@@ -224,7 +306,28 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         opt(t.idx_page_table),
         opt(t.idx_w_out),
         q_rope_buf,
-        q_idx_buf};
+        q_idx_buf,
+        opt(t.w_uk)};
+    const std::vector<bool> slot_used = {
+        true,
+        !a.precomputed_qkv_a,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        t.idx_wq_b.has_value(),
+        t.idx_k_norm.has_value(),
+        t.idx_key_cache.has_value(),
+        t.idx_page_table.has_value(),
+        t.idx_w_out.has_value(),
+        a.q_heads_tiled && !a.absorb,
+        a.idx_q_heads > 0 && !a.idx_gather,
+        a.absorb};
     std::vector<uint32_t> accessor_args;
     for (const auto* b : buffers) {
         tt::tt_metal::TensorAccessorArgs(*b).append_to(accessor_args);
@@ -235,6 +338,11 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"k_tiles", k_tiles},
         {"n1", n1},
+        {"w1_cols", w1_cols},
+        {"row_wait", a.qkv_a_split ? row_slots : n1},  // the arrived count once every row slot has landed
+        {"row_sem", kRowSem},
+        {"per_t", per_t},
+        {"p2_gate", per_t},
         {"q_lora_t", q_lora_t},
         {"kv_lora_t", kv_lora_t},
         {"rope_t", rope_t},
@@ -262,6 +370,24 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         {"ik_eps_bits", std::bit_cast<uint32_t>(a.idx_k_eps)},
         {"q_tiled", a.q_heads_tiled ? 1u : 0u},
         {"nope_t", head_t - rope_t},
+        {"iq_sem", kIqSem},
+        {"iq_tiles", iq_tiles},
+        {"idx_d_bytes", a.idx_head_dim * 2},  // one indexer head's row in the replica
+        {"idx_chip_bytes", a.idx_q_heads * a.idx_head_dim * 2},
+        {"idx_rep_bytes", gather != nullptr ? gather->ring_size * a.idx_q_heads * a.idx_head_dim * 2 : 0u},
+        {"idx_ring_size", gather != nullptr ? gather->ring_size : 1u},
+        {"absorb", a.absorb ? 1u : 0u},
+        {"t_a", std::max(t_a, 1u)},
+        {"a_cols", a.num_heads * kv_lora_t},  // w_uk's width in tiles
+        {"qn_tiles", a.num_heads * nope_t},   // the q_nope rows the root gathers
+        {"mqa_t", kv_lora_t + rope_t},        // the MQA query's tiles per row of tiles
+        {"qn_sem", kQnSem},
+        {"qn_flag", kQnFlag},
+        {"qn_root", kQnRoot},
+        {"ks", ks},
+        {"p1_part_sem", kP1PartSem},
+        {"x_sem", kXSem},
+        {"x_bytes", a.precomputed_qkv_a ? 0u : k_tiles * 64},  // the row as 1x32 bf16 tiles
     };
 
     KernelDescriptor reader{
@@ -280,6 +406,12 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         .named_compile_time_args = named,
         .config = WriterConfigDescriptor{},
     };
+    if (a.idx_gather) {
+        writer.defines.emplace_back("IDX_GATHER", "1");
+    }
+    if (a.qkv_a_split) {
+        writer.defines.emplace_back("ROW_GATHER", "1");
+    }
     KernelDescriptor compute{
         .kernel_source = std::string(kKernelDir) + "compute.cpp",
         .source_type = KernelDescriptor::SourceType::FILE_PATH,
@@ -302,8 +434,26 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
     for (uint32_t u = 0; u < ik_t; ++u) {
         ik[n_cores - 1 - ((kv_t + u) % n_cores)].push_back(u);
     }
-    for (uint32_t c = 0; c < n1 && !a.precomputed_qkv_a; ++c) {  // precomputed: no phase 1, the reader loads x
-        p1[c % n_cores].push_back(c);
+    // precomputed: no phase 1, the reader loads x. Columns are the weight's (qkv_a_split: this chip's slice; the
+    // writer adds the chip's first slot).
+    // K split: column c's piece s on core c * ks + s, [s * k_piece, ...) of K; piece 0's core owns the column.
+    std::vector<uint32_t> k_lo(n_cores, 0), k_hi(n_cores, k_tiles), piece(n_cores, 0), owner(n_cores);
+    for (uint32_t i = 0; i < n_cores; ++i) {
+        owner[i] = i;
+    }
+    for (uint32_t c = 0; c < w1_cols && !a.precomputed_qkv_a; ++c) {
+        if (ks == 1) {
+            p1[c % n_cores].push_back(c);
+            continue;
+        }
+        for (uint32_t s = 0; s < ks; ++s) {
+            const uint32_t core = c * ks + s;
+            p1[core].push_back(c);
+            k_lo[core] = std::min(s * k_piece, k_tiles);
+            k_hi[core] = std::min((s + 1) * k_piece, k_tiles);
+            piece[core] = s;
+            owner[core] = c * ks;
+        }
     }
     for (uint32_t v = 0; v < kv_t; ++v) {
         kv[n_cores - 1 - (v % n_cores)].push_back(v);
@@ -318,6 +468,13 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         core_noc_xy.push_back(phys.x);
         core_noc_xy.push_back(phys.y);
     }
+
+    // Pushed before their runtime args: the fabric helper adds the writer's connection args by kernel index.
+    constexpr uint32_t kReader = 0, kWriter = 1, kCompute = 2;
+    desc.kernels.push_back(std::move(reader));
+    desc.kernels.push_back(std::move(writer));
+    desc.kernels.push_back(std::move(compute));
+    auto* mesh_device = t.x.device();
 
     for (uint32_t i = 0; i < n_cores; ++i) {
         const uint32_t q_first = std::min(i * t_q, total_q);
@@ -338,13 +495,36 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         for (uint32_t s = 0; s < kMaxIk; ++s) {
             args.push_back(s < ik[i].size() ? ik[i][s] : 0u);
         }
-        compute.emplace_runtime_args(cores[i], args);
+        // absorb: q_lat tiles [a_first, a_first + num_a), core i taking [i * t_a, (i + 1) * t_a); this core's index
+        const uint32_t a_first = std::min(i * t_a, a_tiles);
+        args.push_back(std::min(a_tiles, a_first + t_a) - a_first);
+        args.push_back(a_first);
+        args.push_back(i);
+        // phase 1: this core's K range, its piece of a K-split column (0: the owner / no split), the owner's NoC xy
+        args.push_back(k_lo[i]);
+        args.push_back(k_hi[i]);
+        args.push_back(piece[i]);
+        const auto owner_noc = device->worker_core_from_logical_core(cores[owner[i]]);
+        args.push_back(static_cast<uint32_t>(owner_noc.x));
+        args.push_back(static_cast<uint32_t>(owner_noc.y));
+        desc.kernels[kCompute].emplace_runtime_args(cores[i], args);
 
+        // Each buffer bound once (a cached program re-patches only buffers that sit in one slot): unused slots (the
+        // stand-ins, w_qkv_a when the row is precomputed, which is then x itself) and repeats carry a plain value.
         auto data_args = args;
-        for (auto* b : buffers) {
-            data_args.push_back(b);
+        std::vector<const tt::tt_metal::Buffer*> bound;
+        for (size_t k = 0; k < buffers.size(); ++k) {
+            auto* b = buffers[k];
+            if (!slot_used[k] || std::find(bound.begin(), bound.end(), b) != bound.end()) {
+                // repeat of a buffer bound in an earlier slot, or an unused slot
+                const uint32_t addr = slot_used[k] ? static_cast<uint32_t>(b->address()) : 0u;
+                data_args.push_back(addr);  // smuggled-rta-ok: bound once
+            } else {
+                bound.push_back(b);
+                data_args.push_back(b);
+            }
         }
-        reader.emplace_runtime_args(cores[i], data_args);
+        desc.kernels[kReader].emplace_runtime_args(cores[i], data_args);
 
         auto writer_args = data_args;
         writer_args.push_back(static_cast<uint32_t>(mc_start.x));
@@ -354,13 +534,110 @@ tt::tt_metal::ProgramDescriptor QkvDecodeDeviceOperation::create_descriptor(
         for (uint32_t v : core_noc_xy) {
             writer_args.push_back(v);
         }
-        writer.emplace_runtime_args(cores[i], writer_args);
+        if (gather != nullptr) {
+            // the replica, this chip's first head in it, the cross-chip semaphores, this chip's first row slot, then
+            // (core 0) the fabric route
+            if (a.idx_gather) {
+                writer_args.push_back(t.idx_q_replica->buffer());
+            } else {
+                writer_args.push_back(0u);
+            }
+            writer_args.push_back(gather->ring_index * a.idx_q_heads);
+            const uint32_t chips_sem = gather->chips_sem->address();
+            const uint32_t row_sem = gather->row_chips_sem->address();
+            writer_args.push_back(a.idx_gather ? chips_sem : 0u);  // smuggled-rta-ok: global semaphore
+            writer_args.push_back(a.qkv_a_split ? row_sem : 0u);   // smuggled-rta-ok: global semaphore
+            writer_args.push_back(gather->ring_index * per_t);
+            writer_args.push_back(gather->row_landing);
+            std::vector<uint32_t> route = {i == 0 ? 1u : 0u, gather->num_forward, gather->num_backward};
+            std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
+            if (i == 0) {
+                for (const auto& n : {gather->forward, gather->backward}) {
+                    if (n.has_value()) {
+                        dst_nodes.push_back(mesh_device->get_fabric_node_id(*n));
+                    }
+                }
+            }
+            route.push_back(static_cast<uint32_t>(dst_nodes.size()));
+            if (!dst_nodes.empty()) {
+                tt::tt_metal::KernelHandle writer_id = kWriter;
+                tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
+                    *mesh_device,
+                    mesh_device->get_fabric_node_id(gather->coord),
+                    dst_nodes,
+                    {0},
+                    desc,
+                    writer_id,
+                    cores[i],
+                    route);
+            }
+            writer_args.append(route);
+        }
+        desc.kernels[kWriter].emplace_runtime_args(cores[i], writer_args);
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
     return desc;
+}
+}  // namespace
+
+tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::create_workload_descriptor(
+    const operation_attributes_t& a,
+    const tensor_args_t& t,
+    tensor_return_value_t& outputs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    tt::tt_metal::WorkloadDescriptor workload;
+    if (!a.idx_gather && !a.qkv_a_split) {
+        // every chip runs the same program
+        for (const auto& range : tensor_coords.ranges()) {
+            workload.programs.push_back({range, build_descriptor(a, t, outputs, nullptr)});
+        }
+        return workload;
+    }
+    auto* mesh_device = t.x.device();
+    const auto grid = mesh_device->compute_with_storage_grid_size();
+    // core 0's cross-chip semaphores (the query heads', the row's -- separate: a fast chip's query can arrive while
+    // this one still waits for a slow chip's row): kept by the workload (the program cache), never reinitialized by
+    // a launch, so an early chip's increment cannot be lost; core 0 resets each once it has seen every chip
+    for (int s = 0; s < 2; ++s) {
+        workload.semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(
+            mesh_device, CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})), 0, tt::tt_metal::BufferType::L1));
+    }
+    const uint32_t ring_size = mesh_device->shape()[a.cluster_axis];
+    uint32_t row_landing = 0;
+    if (a.qkv_a_split) {
+        // the row landing area: an L1 shard on core 0 only, held by the workload (same address on every chip)
+        const uint32_t bytes = ring_size * (t.w_qkv_a->logical_shape()[-1] / TILE) * 64;
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, 1, bytes / 2}),
+            tt::tt_metal::TensorLayout(
+                DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+                MemoryConfig(
+                    TensorMemoryLayout::HEIGHT_SHARDED,
+                    BufferType::L1,
+                    tt::tt_metal::ShardSpec(
+                        CoreRangeSet(CoreRange({0, 0}, {0, 0})), {1, bytes / 2}, ShardOrientation::ROW_MAJOR))));
+        auto owner = std::make_shared<Tensor>(create_device_tensor(spec, mesh_device));
+        row_landing = static_cast<uint32_t>(owner->buffer()->address());
+        workload.buffers.push_back({owner, owner->buffer()});
+    }
+    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
+    for (const auto& coord : tensor_coords.coords()) {
+        Gather g{
+            .coord = coord,
+            .ring_size = ring_size,
+            .chips_sem = &workload.semaphores[0],
+            .row_chips_sem = &workload.semaphores[1],
+            .row_landing = row_landing};
+        g.ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(t.x, coord, a.cluster_axis);
+        g.forward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            t.x, coord, 1, tt::tt_fabric::Topology::Linear, a.cluster_axis);
+        g.backward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            t.x, coord, -1, tt::tt_fabric::Topology::Linear, a.cluster_axis);
+        std::tie(g.num_forward, g.num_backward) = ::ttnn::ccl::get_forward_backward_line_mcast_distance(
+            ring_size, g.ring_index, tt::tt_fabric::Topology::Linear, true);
+        workload.programs.push_back({ttnn::MeshCoordinateRange(coord), build_descriptor(a, t, outputs, &g)});
+    }
+    return workload;
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::mla::qkv_decode

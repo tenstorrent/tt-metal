@@ -59,6 +59,21 @@ void bind_qkv_decode(nb::module_& mod) {
                 ``[pages, 1, block, idx_head_dim]``, paged by ``idx_page_table``, int32 ROW_MAJOR ``[1, pages]``);
                 every core copies ``w`` into its shard of ``idx_w_out`` (bf16 ROW_MAJOR ``[cores, 1, 1,
                 idx_w_heads]`` HEIGHT_SHARDED in L1 over the whole worker grid). precomputed_qkv_a only.
+            qkv_a_split, cluster_axis: x is the normed token row and ``w_qkv_a`` this chip's ``[K, per]`` column slice of
+                ``[q_a | c | k_rope (| k | w) | zeros]`` (``per`` a multiple of 32): each chip computes its ``per``
+                columns and the row is gathered over the fabric along ``cluster_axis`` (the mesh must be that line;
+                chip r's columns land at ``[r * per, (r + 1) * per)``), then everything runs as with
+                ``precomputed_qkv_a`` (which it excludes). Only that row crosses chips.
+            idx_q_replica, cluster_axis: gather the indexer query of every chip on the line along
+                ``cluster_axis`` (the mesh must be that line; chip r computes heads ``[r * idx_q_heads, (r + 1) *
+                idx_q_heads)``) over the fabric into ``idx_q_replica``, bf16 ROW_MAJOR ``[cores, ring * idx_q_heads, 1,
+                idx_head_dim]`` HEIGHT_SHARDED in L1, one whole replica on every core of the worker grid (the select
+                op's query input). The q_idx output is then not written.
+            w_uk: the MLA absorb in-op (q_heads_tiled): ``[1, 1, qk_head_dim - rope, heads * kv_lora]`` TILE DRAM, head
+                h's ``W_uk`` (its ``kv_b_proj`` k_nope rows, transposed) at columns ``[h * kv_lora, (h + 1) * kv_lora)``.
+                q then comes out as the MQA query ``[1, 1, heads, kv_lora + rope]`` bf16 TILE, row h =
+                ``[q_nope_h @ W_uk_h | q_rope_h]`` (``q_nope_out`` may preallocate it; rows past ``heads`` are not
+                written), and there is no q_rope output.
 
         Returns:
             [q ``[1, 1, 1, heads * qk_head_dim]`` (q_heads_tiled: q_nope), q_a ``[1, 1, 1, q_lora]`` (unnormalized;
@@ -94,7 +109,11 @@ void bind_qkv_decode(nb::module_& mod) {
         nb::arg("idx_page_table") = nb::none(),
         nb::arg("idx_w_out") = nb::none(),
         nb::arg("idx_w_heads") = 0,
-        nb::arg("idx_k_eps") = 1e-6f);
+        nb::arg("idx_k_eps") = 1e-6f,
+        nb::arg("idx_q_replica") = nb::none(),
+        nb::arg("cluster_axis") = 0,
+        nb::arg("qkv_a_split") = false,
+        nb::arg("w_uk") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::mla::detail

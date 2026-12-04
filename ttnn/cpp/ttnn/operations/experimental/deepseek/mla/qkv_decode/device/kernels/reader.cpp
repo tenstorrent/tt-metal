@@ -8,6 +8,8 @@
 // 32 B halves at the first row of faces 0 and 1); the other rows are never read by anything downstream.
 // Fused indexer: the indexer query's w columns ride with the q tiles (idx_wq_b after w_q_b); the key cores also get
 // the key tiles, k_norm and a ones tile; every core copies the row's head weights into its shard of idx_w_out.
+// Absorb: this core's W_uk columns stream with w_q_b; once the root has multicast every head's q_nope row (qn_flag),
+// each of its q_lat tiles gets its head's q_nope as 32x32 tiles.
 
 #include <cstdint>
 
@@ -16,7 +18,8 @@
 
 namespace {
 constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_ROW = 3, CB_QA = 4, CB_WQB = 5, CB_CS = 12, CB_TRANS = 13, CB_KV = 15,
-                   CB_GAMMA = 16, CB_IK = 20, CB_IKN = 21, CB_ONES = 22;
+                   CB_GAMMA = 16, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_PART = 11, CB_QN_ROW = 27, CB_QN = 28,
+                   CB_WUK = 29, CB_IDENT = 31;
 
 // 1x32 bf16 tile (64 B: 32 B of face 0's row 0, then 32 B of face 1's) -> row 0 of a 32x32 bf16 tile.
 FORCE_INLINE void row_tile_to_full(uint32_t src, uint32_t dst) {
@@ -51,6 +54,19 @@ void kernel_main() {
     constexpr uint32_t ik_t = get_named_compile_time_arg_val("ik_t");
     constexpr uint32_t w_t = get_named_compile_time_arg_val("w_t");
     constexpr uint32_t max_ik = get_named_compile_time_arg_val("max_ik");
+    constexpr uint32_t w1_cols = get_named_compile_time_arg_val("w1_cols");    // phase-1 weight width (tiles)
+    constexpr uint32_t row_wait = get_named_compile_time_arg_val("row_wait");  // arrived once the row is whole
+    // qkv_a_split: the phase-2 weights wait until this chip's phase-1 columns are done (arrived >= p2_gate), so the
+    // critical-path phase-1 reads get the DRAM to themselves; w_q_b then streams while the row is gathered
+    constexpr uint32_t p2_gate = get_named_compile_time_arg_val("p2_gate");
+    constexpr uint32_t absorb = get_named_compile_time_arg_val("absorb");
+    constexpr uint32_t t_a = get_named_compile_time_arg_val("t_a");
+    constexpr uint32_t a_cols = get_named_compile_time_arg_val("a_cols");
+    constexpr uint32_t nope_t = get_named_compile_time_arg_val("nope_t");
+    constexpr uint32_t qn_flag = get_named_compile_time_arg_val("qn_flag");
+    constexpr uint32_t ks = get_named_compile_time_arg_val("ks");
+    constexpr uint32_t p1_part_sem = get_named_compile_time_arg_val("p1_part_sem");
+    constexpr uint32_t x_sem = get_named_compile_time_arg_val("x_sem");
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w1_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -65,6 +81,12 @@ void kernel_main() {
     constexpr auto qa_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto iwq_args = TensorAccessorArgs<qa_args.next_compile_time_args_offset()>();
     constexpr auto ikn_args = TensorAccessorArgs<iwq_args.next_compile_time_args_offset()>();
+    constexpr auto ikc_args = TensorAccessorArgs<ikn_args.next_compile_time_args_offset()>();
+    constexpr auto ipt_args = TensorAccessorArgs<ikc_args.next_compile_time_args_offset()>();
+    constexpr auto iwo_args = TensorAccessorArgs<ipt_args.next_compile_time_args_offset()>();
+    constexpr auto qr_args = TensorAccessorArgs<iwo_args.next_compile_time_args_offset()>();
+    constexpr auto qi_args = TensorAccessorArgs<qr_args.next_compile_time_args_offset()>();
+    constexpr auto wuk_args = TensorAccessorArgs<qi_args.next_compile_time_args_offset()>();
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -81,6 +103,13 @@ void kernel_main() {
     }
     const uint32_t num_ik = get_arg_val<uint32_t>(arg++);
     arg += max_ik;
+    const uint32_t num_a = get_arg_val<uint32_t>(arg++);
+    const uint32_t a_first = get_arg_val<uint32_t>(arg++);
+    arg += 1;  // this core's index
+    const uint32_t k0 = get_arg_val<uint32_t>(arg++);
+    const uint32_t k1 = get_arg_val<uint32_t>(arg++);
+    const uint32_t part = get_arg_val<uint32_t>(arg++);
+    arg += 2;  // the column owner's NoC x / y: the writer's
     const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t w1_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t wqb_addr = get_arg_val<uint32_t>(arg++);
@@ -93,6 +122,8 @@ void kernel_main() {
     const uint32_t ikn_addr = get_arg_val<uint32_t>(arg++);
     arg += 2;  // idx_key_cache, idx_page_table
     const uint32_t w_out_addr = get_arg_val<uint32_t>(arg++);
+    arg += 2;  // q_rope, q_idx: the writer's
+    const uint32_t wuk_addr = get_arg_val<uint32_t>(arg++);
 
     const auto x = TensorAccessor(x_args, x_addr);
     const auto w1 = TensorAccessor(w1_args, w1_addr);
@@ -103,31 +134,62 @@ void kernel_main() {
     const auto trans = TensorAccessor(trans_args, trans_addr);
     const auto iwq = TensorAccessor(iwq_args, iwq_addr);
     const auto ikn = TensorAccessor(ikn_args, ikn_addr);
+    const auto wuk = TensorAccessor(wuk_args, wuk_addr);
 
     CircularBuffer cb_x(CB_X), cb_w1(CB_W1), cb_qa(CB_QA), cb_wqb(CB_WQB), cb_cs(CB_CS), cb_trans(CB_TRANS),
-        cb_kv(CB_KV), cb_gamma(CB_GAMMA), cb_row(CB_ROW), cb_ik(CB_IK), cb_ikn(CB_IKN), cb_ones(CB_ONES);
+        cb_kv(CB_KV), cb_gamma(CB_GAMMA), cb_row(CB_ROW), cb_ik(CB_IK), cb_ikn(CB_IKN), cb_ones(CB_ONES),
+        cb_wuk(CB_WUK), cb_qn(CB_QN), cb_qn_row(CB_QN_ROW);
 
     // ---- phase 1: x and this core's [K, 32] weight columns ----
     if (num_p1 > 0) {
+        // x arrives by core 0's multicast (x_sem): it is one DRAM page, which every phase-1 core reading would
+        // queue on one bank
         cb_x.reserve_back(k_tiles);
-        noc_async_read_page(0, x, cb_x.get_write_ptr());
         const uint32_t w_tile_bytes = get_tile_size(CB_W1);
         for (uint32_t s = 0; s < num_p1; ++s) {
-            cb_w1.reserve_back(k_tiles);
+            cb_w1.reserve_back(k1 - k0);
             uint32_t dst = cb_w1.get_write_ptr();
-            for (uint32_t k = 0; k < k_tiles; ++k) {
-                noc_async_read_page(k * n1 + p1[s], w1, dst);
+            for (uint32_t k = k0; k < k1; ++k) {
+                noc_async_read_page(k * w1_cols + p1[s], w1, dst);
                 dst += w_tile_bytes;
             }
             noc_async_read_barrier();
             if (s == 0) {
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_sem)), 1);
+                invalidate_l1_cache();
                 cb_x.push_back(k_tiles);
             }
-            cb_w1.push_back(k_tiles);
+            cb_w1.push_back(k1 - k0);
+        }
+        if constexpr (ks > 1) {
+            if (part == 0) {
+                // the column's other K pieces land in CB_PART (one 1x32 fp32 tile each, from their cores' writers);
+                // the owner's compute adds them through an identity tile
+                CircularBuffer cb_ident(CB_IDENT), cb_part(CB_PART);
+                cb_ident.reserve_back(1);
+                auto* id = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_ident.get_write_ptr());
+                for (uint32_t w = 0; w < get_tile_size(CB_IDENT) / sizeof(uint32_t); ++w) {
+                    id[w] = 0;
+                }
+                auto* id16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_ident.get_write_ptr());
+                for (uint32_t r = 0; r < 32; ++r) {  // (r, r): face (r / 16) * 3, row r % 16, column r % 16
+                    id16[(r / 16) * 3 * 256 + (r % 16) * 16 + (r % 16)] = 0x3F80;
+                }
+                cb_ident.push_back(1);
+                cb_part.reserve_back(ks - 1);
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p1_part_sem)), ks - 1);
+                invalidate_l1_cache();
+                cb_part.push_back(ks - 1);
+            }
         }
     }
 
-    // ---- phase 2 inputs, streamed while phase 1 runs ----
+    // ---- phase 2 inputs, streamed while phase 1 runs (qkv_a_split: while the row is gathered) ----
+    if constexpr (p2_gate > 0) {
+        if (num_p1 == 0) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(arrived_sem)), p2_gate);
+        }
+    }
     if (num_q > 0) {
         const uint32_t tile_bytes = get_tile_size(CB_WQB);
         cb_wqb.reserve_back(q_lora_t * t_q);
@@ -143,6 +205,19 @@ void kernel_main() {
                     }
                 }
                 dst += tile_bytes;
+            }
+        }
+    }
+    if constexpr (absorb) {
+        if (num_a > 0) {
+            // head h's W_uk at columns [h * kv_lora_t, ...): q_lat tile a is column a, nope_t tiles down
+            const uint32_t tile_bytes = get_tile_size(CB_WUK);
+            cb_wuk.reserve_back(nope_t * t_a);
+            const uint32_t dst = cb_wuk.get_write_ptr();
+            for (uint32_t j = 0; j < num_a; ++j) {
+                for (uint32_t k = 0; k < nope_t; ++k) {
+                    noc_async_read_page(k * a_cols + a_first + j, wuk, dst + (j * nope_t + k) * tile_bytes);
+                }
             }
         }
     }
@@ -200,60 +275,82 @@ void kernel_main() {
     if (num_ik > 0) {
         cb_ikn.push_back(2 * ik_t);
     }
-    if (!phase2 && w_t == 0) {
-        return;
+    if constexpr (absorb) {
+        if (num_a > 0) {
+            cb_wuk.push_back(nope_t * t_a);
+        }
+    }
+    if (phase2 || w_t > 0) {
+        // ---- the gathered row: phase 1's multicasts, or x itself when it is precomputed ----
+        const uint32_t row = cb_row.get_write_ptr();
+        if constexpr (pre_row == 1) {
+            noc_async_read(x.get_noc_addr(0), row, n_row * 64);  // the ROW_MAJOR page's first n_row 1x32 tiles
+            noc_async_read_barrier();
+        } else if constexpr (pre_row == 2) {
+            // row 0 of tile t: the first 32 B of faces 0 and 1
+            constexpr uint32_t kFaceBytes = 16 * 16 * 2;
+            for (uint32_t t = 0; t < n_row; ++t) {
+                noc_async_read(x.get_noc_addr(t, 0), row + t * 64, 32);
+                noc_async_read(x.get_noc_addr(t, kFaceBytes), row + t * 64 + 32, 32);
+            }
+            noc_async_read_barrier();
+        } else {
+            auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(arrived_sem));
+            noc_semaphore_wait(arrived, row_wait);
+            invalidate_l1_cache();
+        }
+        constexpr uint32_t kRowTileBytes = 64;
+        const uint32_t full_tile_bytes = get_tile_size(CB_QA);
+        if constexpr (w_t > 0) {
+            // the head weights into this core's shard of idx_w_out (the same L1 address on every core)
+            auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row + (n1 + ik_t) * kRowTileBytes);
+            auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_out_addr);
+            for (uint32_t w = 0; w < w_t * kRowTileBytes / sizeof(uint32_t); ++w) {
+                d[w] = s[w];
+            }
+        }
+        if (num_ik > 0) {
+            cb_ik.reserve_back(ik_t);
+            const uint32_t dst = cb_ik.get_write_ptr();
+            for (uint32_t u = 0; u < ik_t; ++u) {
+                row_tile_to_full(row + (n1 + u) * kRowTileBytes, dst + u * full_tile_bytes);
+            }
+            cb_ik.push_back(ik_t);
+        }
+        if (num_q > 0) {
+            cb_qa.reserve_back(q_lora_t);
+            const uint32_t dst = cb_qa.get_write_ptr();
+            for (uint32_t t = 0; t < q_lora_t; ++t) {
+                row_tile_to_full(row + t * kRowTileBytes, dst + t * full_tile_bytes);
+            }
+            cb_qa.push_back(q_lora_t);
+        }
+        if (num_kv > 0) {
+            cb_kv.reserve_back(kv_t);
+            const uint32_t dst = cb_kv.get_write_ptr();
+            for (uint32_t v = 0; v < kv_t; ++v) {
+                row_tile_to_full(row + (q_lora_t + v) * kRowTileBytes, dst + v * full_tile_bytes);
+            }
+            cb_kv.push_back(kv_t);
+        }
     }
 
-    // ---- the gathered row: phase 1's multicasts, or x itself when it is precomputed ----
-    const uint32_t row = cb_row.get_write_ptr();
-    if constexpr (pre_row == 1) {
-        noc_async_read(x.get_noc_addr(0), row, n_row * 64);  // the ROW_MAJOR page's first n_row 1x32 tiles
-        noc_async_read_barrier();
-    } else if constexpr (pre_row == 2) {
-        // row 0 of tile t: the first 32 B of faces 0 and 1
-        constexpr uint32_t kFaceBytes = 16 * 16 * 2;
-        for (uint32_t t = 0; t < n_row; ++t) {
-            noc_async_read(x.get_noc_addr(t, 0), row + t * 64, 32);
-            noc_async_read(x.get_noc_addr(t, kFaceBytes), row + t * 64 + 32, 32);
+    // ---- absorb: each q_lat tile's head q_nope, once the root has multicast every head's row ----
+    if constexpr (absorb) {
+        if (num_a > 0) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(qn_flag)), 1);
+            invalidate_l1_cache();
+            const uint32_t qn_row = cb_qn_row.get_write_ptr();
+            const uint32_t full_tile_bytes = get_tile_size(CB_QN);
+            for (uint32_t j = 0; j < num_a; ++j) {
+                const uint32_t head = (a_first + j) / kv_lora_t;
+                cb_qn.reserve_back(nope_t);
+                const uint32_t dst = cb_qn.get_write_ptr();
+                for (uint32_t k = 0; k < nope_t; ++k) {
+                    row_tile_to_full(qn_row + (head * nope_t + k) * 64, dst + k * full_tile_bytes);
+                }
+                cb_qn.push_back(nope_t);
+            }
         }
-        noc_async_read_barrier();
-    } else {
-        auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(arrived_sem));
-        noc_semaphore_wait(arrived, n1);
-        invalidate_l1_cache();
-    }
-    constexpr uint32_t kRowTileBytes = 64;
-    const uint32_t full_tile_bytes = get_tile_size(CB_QA);
-    if constexpr (w_t > 0) {
-        // the head weights into this core's shard of idx_w_out (the same L1 address on every core)
-        auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row + (n1 + ik_t) * kRowTileBytes);
-        auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_out_addr);
-        for (uint32_t w = 0; w < w_t * kRowTileBytes / sizeof(uint32_t); ++w) {
-            d[w] = s[w];
-        }
-    }
-    if (num_ik > 0) {
-        cb_ik.reserve_back(ik_t);
-        const uint32_t dst = cb_ik.get_write_ptr();
-        for (uint32_t u = 0; u < ik_t; ++u) {
-            row_tile_to_full(row + (n1 + u) * kRowTileBytes, dst + u * full_tile_bytes);
-        }
-        cb_ik.push_back(ik_t);
-    }
-    if (num_q > 0) {
-        cb_qa.reserve_back(q_lora_t);
-        const uint32_t dst = cb_qa.get_write_ptr();
-        for (uint32_t t = 0; t < q_lora_t; ++t) {
-            row_tile_to_full(row + t * kRowTileBytes, dst + t * full_tile_bytes);
-        }
-        cb_qa.push_back(q_lora_t);
-    }
-    if (num_kv > 0) {
-        cb_kv.reserve_back(kv_t);
-        const uint32_t dst = cb_kv.get_write_ptr();
-        for (uint32_t v = 0; v < kv_t; ++v) {
-            row_tile_to_full(row + (q_lora_t + v) * kRowTileBytes, dst + v * full_tile_bytes);
-        }
-        cb_kv.push_back(kv_t);
     }
 }
