@@ -32,6 +32,7 @@ from tests.ttnn.unit_tests.operations.experimental.device_determinism import (
 )
 from tests.ttnn.unit_tests.operations.experimental.fabric_topology import get_num_links, per_axis_topology
 
+# Mirrors models/demos/deepseek_v3_d_p/tt/attn_res/attn_res.py.
 STATS_FIDELITY = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
 )
