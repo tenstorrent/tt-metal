@@ -324,6 +324,8 @@ class Qwen4Generator:
             self._warm_prefill()
         self._reset_slot_rows_after_warmup()  # every row idle (POS -1): the warmup step changes no slot's state
         self.ds.run()
+        # the per-step output copy (rows -> output ring) is a program too: compile it before the capture
+        self.copier.copy(self.state.decode.t, self.out_bufs[0], self.out_tbl, 64, 64, 64)
         ttnn.synchronize_device(self.mesh)
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)

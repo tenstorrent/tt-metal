@@ -207,19 +207,35 @@ def main():
                 q = {L: [st.read_qsa(L, k) for k in ("kv", "kc", "tail")] for L in list(st.qsa)[::3]}
                 return g, q, st.decode.get(0).clone()
 
-            def same(x, y):
+            def bits(t):  # bitwise (torch.equal says NaN != NaN)
+                t = t.contiguous()
+                return (
+                    t.view(torch.int16)
+                    if t.element_size() == 2
+                    else t.view(torch.int32)
+                    if t.element_size() == 4
+                    else t
+                )
+
+            def diff(x, y, path=""):
                 if isinstance(x, torch.Tensor):
-                    return torch.equal(x, y)
+                    return [] if torch.equal(bits(x), bits(y)) else [path]
                 if isinstance(x, dict):
-                    return x.keys() == y.keys() and all(same(x[k], y[k]) for k in x)
-                return len(x) == len(y) and all(same(u, v) for u, v in zip(x, y))
+                    return [d for k in x for d in diff(x[k], y[k], f"{path}/{k}")]
+                return [d for i, (u, v) in enumerate(zip(x, y)) for d in diff(u, v, f"{path}[{i}]")]
 
             s0 = snap()
+            ctl = diff(s0, snap())  # control: two reads with nothing in between
+            if ctl:
+                print(f"[gen_e2e] recapture control: state reads differ with nothing run: {ctl[:12]}")
             t0 = time.time()
             gen.ds.capture()
             ttnn.synchronize_device(mesh)
             tc = time.time() - t0
-            ok = same(s0, snap())
+            d = diff(s0, snap())
+            ok = not d and not ctl
+            if d:
+                print(f"[gen_e2e] recapture changed: {d[:12]} ({len(d)} parts)")
             print(f"[gen_e2e] recapture: {1e3 * tc:.1f} ms, state unchanged: {'PASS' if ok else 'FAIL'}")
             if not ok:
                 fails.append("recapture changed device state")
