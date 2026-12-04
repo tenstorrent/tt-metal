@@ -391,10 +391,10 @@ def test_moe_r2(mesh_device):
         outs_mr = []
         split_mr0 = moe_ring.MR["split"]
         hopg_mr0 = moe_ring.MR["hopg"]
-        for rep in range(6):  # (rep 3, 4: split senders; 5: deal groups 0xAA; a70 s23)
+        for rep in range(8):  # (rep 3, 4: split senders; 5-7: deal groups 0xAA, 0x54, 0x24; a70 s23)
             moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
-            moe_ring.MR["split"] = int(rep >= 3)
-            moe_ring.MR["hopg"] = 0xAA if rep == 5 else 0xFE
+            moe_ring.MR["split"] = int(rep in (3, 4))
+            moe_ring.MR["hopg"] = {5: 0xAA, 6: 0x54, 7: 0x24}.get(rep, 0xFE)
             calls = moe_ring.MR["calls"]
             out_mr = tok.to_host(moe(tok.to_device(x), tok.masks))
             moe_ring.MR["on"] = False

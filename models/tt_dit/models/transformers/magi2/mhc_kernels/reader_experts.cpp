@@ -288,7 +288,7 @@ void kernel_main() {
             hp[0] = hunits;  // (unit rows: local rows of the deal's shards, ring_seg::Cursor)
             EX_STORE_FENCE();
             cbplan.push_back(1);
-            if (k > 0 && hunits > 0) {
+            if (glast[k] > 0 && hunits > 0) {  // (a first deal over hops 0 and 1 waits for hop 1 as well)
                 do {
                     invalidate_l1_cache();
                 } while (*ready < glast[k]);
