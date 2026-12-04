@@ -74,6 +74,16 @@ QKV_SPLIT_CKC = lambda ctx: getattr(ctx, os.environ.get("GLM_QKV_SPLIT_FIDELITY"
 # kv_b_proj's absorbed key / value halves (W_uk, W_uv) in bfloat8_b: ~10 + 13 us faster per layer than bf16
 # (both matmuls read their weight once per step); GLM_ABSORB_BF8=0 keeps bf16.
 ABSORB_BF8 = os.environ.get("GLM_ABSORB_BF8", "1") not in ("0", "", "false")
+# The attention projection weights' dtype (q_b, W_uk / W_uv, o_proj, the indexer's wq_b): GLM_ATTN_WDT=bf4 (bfloat4_b,
+# half the DRAM reads of bf8) / bf8 / bf16; GLM_ATTN_WDT_<QKV_A|Q_B|UK|UV|O|IDX> overrides one weight's. qkv_a stays
+# bf8 by default: in bf4 alone it takes the layer's HF rel err from ~2.5% to ~19% (the others: 2.5-3.5% each).
+_DTS = {"bf4": ttnn.bfloat4_b, "bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
+W_DT_DEFAULT = os.environ.get("GLM_ATTN_WDT", "bf4")
+_W_DT_OWN = {"QKV_A": "bf8"}
+W_DT = lambda name: _DTS[os.environ.get(f"GLM_ATTN_WDT_{name}", _W_DT_OWN.get(name, W_DT_DEFAULT))]
+# (the fused indexer reads wq_b with q_b's dtype: IDX follows Q_B unless set)
+if "GLM_ATTN_WDT_IDX" not in os.environ and "GLM_ATTN_WDT_Q_B" in os.environ:
+    os.environ["GLM_ATTN_WDT_IDX"] = os.environ["GLM_ATTN_WDT_Q_B"]
 FLASH_MQA_K_CHUNK = 64
 FLASH_MQA_S_BLOCKS = 8
 # The value up-projection as one wide matmul (flash_mqa path): o_lat [h rows, kv_lora] @ [kv_lora, h * v] (every head's
@@ -369,7 +379,7 @@ class GLM53MLADecode:
                 return torch.cat([w, torch.zeros(w.shape[0], self.qkv_per * tp - cols)], 1)
 
             name = "attn.w_qkv_a_split_kw" if self.fold_kw else "attn.w_qkv_a_split"
-            w_split = load(name, qkv_a_split, dtype=ttnn.bfloat8_b, shard_dim=-1)
+            w_split = load(name, qkv_a_split, dtype=W_DT("QKV_A"), shard_dim=-1)
             # the projection inside qkv_decode reads the interleaved slice; the matmul op (kept for a mirror's export
             # step, which needs the gathered tiles) its DRAM-sharded copy
             self.qkv_inop = QKV_INOP and QKV_FUSED and not (indexer_source is None and IDX_SELECT_FUSED)
@@ -378,11 +388,11 @@ class GLM53MLADecode:
             self.w_qkv_a = None
         else:
             self.qkv_inop = False
-            self.w_qkv_a = load("attn.w_qkv_a", qkv_a, dtype=ttnn.bfloat8_b)  # [D, q_lora + kv_lora + rope], replicated
+            self.w_qkv_a = load("attn.w_qkv_a", qkv_a, dtype=W_DT("QKV_A"))  # [D, q_lora + kv_lora + rope], replicated
         self.w_q_b = load(
             "attn.w_q_b",
             lambda: a("q_a_layernorm.weight")[:, None] * a("q_b_proj.weight").t(),
-            dtype=ttnn.bfloat8_b,
+            dtype=W_DT("Q_B"),
             shard_dim=-1,
         )  # [q_lora, H * hd], heads split over the chips
         gamma = torch.zeros(TILE, kvl)
@@ -395,7 +405,7 @@ class GLM53MLADecode:
         def kv_b():
             return a("kv_b_proj.weight").reshape(H, nope + vd, kvl)
 
-        uk_dt, sfx = (ttnn.bfloat8_b, "_bf8") if ABSORB_BF8 else (ttnn.bfloat16, "")
+        uk_dt, sfx = (W_DT("UK"), "_bf8") if ABSORB_BF8 else (ttnn.bfloat16, "")
         self.q_tiled = self.qkv_split and QKV_FUSED
         self.qkv_absorb = self.q_tiled and QKV_ABSORB and FLASH_MQA
         if self.qkv_absorb:
@@ -414,7 +424,7 @@ class GLM53MLADecode:
             self.w_uv_cat = load(
                 "attn.w_uv_cat_bf8",
                 lambda: kv_b()[:, nope:, :].permute(2, 0, 1).reshape(1, 1, kvl, H * vd),
-                dtype=ttnn.bfloat8_b,
+                dtype=W_DT("UV"),
                 shard_dim=3,
             )  # [1, 1, kv_lora, h * vd] per chip: its heads' W_uv side by side
             h = self.heads
@@ -428,7 +438,7 @@ class GLM53MLADecode:
             )  # [1, H, kv_lora, vd]
         # the absorb on an 8 x 8 grid (bf8: 23 vs 35 us on the default grid; the value matmul is fastest on its default)
         self.absorb_grid = ttnn.CoreGrid(y=8, x=8) if ABSORB_BF8 else None
-        self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=ttnn.bfloat8_b, shard_dim=0)  # [H*vd, D]
+        self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=W_DT("O"), shard_dim=0)  # [H*vd, D]
         self.o_mm = DecodeLinear(ctx, self.w_o, ckc=ctx.hifi2, free_src=True)  # bf8 weight: HiFi2 is exact for it
 
         # ---- caches (replicated: every chip attends the same latent rows) ----
@@ -451,16 +461,16 @@ class GLM53MLADecode:
             self.idx_q_split = self.qkv_split and hi % tp == 0
             idx_q = lambda: a("q_a_layernorm.weight")[:, None] * a("indexer.wq_b.weight").t()  # [q_lora, hi * di]
             if self.idx_q_split:
-                self.w_idx_q = load("idx.wq_b", idx_q, dtype=ttnn.bfloat8_b, shard_dim=-1)  # this chip's heads
+                self.w_idx_q = load("idx.wq_b", idx_q, dtype=W_DT("IDX"), shard_dim=-1)  # this chip's heads
             else:
-                self.w_idx_q = load("idx.wq_b", idx_q, dtype=ttnn.bfloat8_b)
+                self.w_idx_q = load("idx.wq_b", idx_q, dtype=W_DT("IDX"))
             if not self.fold_kw:
                 self.w_idx_kw = load("idx.wk_weights", idx_kw)  # [D, di + hi]
                 self.idx_kw_mm = DecodeLinear(ctx, self.w_idx_kw, ckc=ctx.hifi4, free_src=True)
             # the indexer inside the select op: every chip computes all hi query heads from the whole wq_b
             self.idx_select_fused = self.fold_kw and IDX_SELECT_FUSED
             if self.idx_select_fused:
-                self.w_idx_q_full = load("idx.wq_b_full", idx_q, dtype=ttnn.bfloat8_b)  # [q_lora, hi * di]
+                self.w_idx_q_full = load("idx.wq_b_full", idx_q, dtype=W_DT("IDX"))  # [q_lora, hi * di]
             # the fused path reads w_idx_q itself (the DecodeLinear copy serves the unfused fallback)
             fuse_idx = self.fold_kw and self.idx_q_split and QKV_FUSED
             self.idx_q_mm = DecodeLinear(ctx, self.w_idx_q, ckc=ctx.hifi4, free_src=not fuse_idx)
