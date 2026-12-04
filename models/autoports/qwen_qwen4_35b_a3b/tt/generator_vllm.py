@@ -474,9 +474,9 @@ class Qwen4TTForCausalLM:
             f"Qwen4 warmup_model_decode(batch={max_batch_size}, blocks={num_blocks}, trace={enable_trace}); buckets "
             f"{self.tt_supported_decode_batch_sizes}"
         )
-        if self.real and not self.captured:
-            if not enable_trace:
-                raise ValueError("the real Qwen4 decode runs traced only (trace_mode decode_only)")
+        # the plugin warms up eagerly (enable_trace=False) and then captures (enable_trace=True): the real decode is
+        # one traced step (capture() runs every program once before capturing), so the eager pass is a no-op
+        if self.real and enable_trace and not self.captured:
             self.model.capture()
             self.captured = True
 
