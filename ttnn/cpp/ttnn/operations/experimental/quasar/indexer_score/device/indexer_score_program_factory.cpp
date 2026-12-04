@@ -389,19 +389,19 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
 
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/quasar/indexer_score/device/kernels/";
     KernelDescriptor reader_kernel{};
-    reader_kernel.kernel_source = kdir + "reader_indexer_score.cpp";
+    reader_kernel.kernel_source = kdir + "reader_indexer_score_metal2.cpp";
     reader_kernel.core_ranges = core_ranges;
     reader_kernel.compile_time_args = reader_ct;
     reader_kernel.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer_kernel{};
-    writer_kernel.kernel_source = kdir + "writer_indexer_score.cpp";
+    writer_kernel.kernel_source = kdir + "writer_indexer_score_metal2.cpp";
     writer_kernel.core_ranges = core_ranges;
     writer_kernel.compile_time_args = writer_ct;
     writer_kernel.config = WriterConfigDescriptor{};
 
     KernelDescriptor compute_kernel{};
-    compute_kernel.kernel_source = kdir + "compute_indexer_score.cpp";
+    compute_kernel.kernel_source = kdir + "compute_indexer_score_metal2.cpp";
     compute_kernel.core_ranges = core_ranges;
     compute_kernel.compile_time_args = compute_ct;
     compute_kernel.config = ComputeConfigDescriptor{
