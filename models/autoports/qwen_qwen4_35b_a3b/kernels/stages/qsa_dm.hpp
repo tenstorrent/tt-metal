@@ -39,7 +39,7 @@ constexpr uint32_t SCR_HIST = 15360;     // contributor histogram: 2048 fine + 6
 constexpr uint32_t SCR_MISC = 23808;     // 256 B: report / M staging
 constexpr uint32_t SCR_PLAN_BR = 24064;  // Plan (BRISC)
 constexpr uint32_t SCR_PLAN_NC = 25216;  // Plan (NCRISC)
-constexpr uint32_t SCR_SEGS = 26368;     // NCRISC score segments (BMAX x 32 B)
+constexpr uint32_t SCR_SEGS = 26368;     // NCRISC score segments (BMAX x 36 B)
 constexpr uint32_t SCR_TS = 27648;       // debug timestamps: BRISC words 0-31, NCRISC 32-63
 constexpr uint32_t SCR_TL = 28672;       // contributor: the touched fine bins of the current round (2048 u16)
 constexpr uint32_t SCR_BYTES = 32768;
@@ -65,6 +65,7 @@ struct DmArgs {
     uint32_t osrc;               // NoC of the core receiving out tiles [o_tr, 32] bf16 (32 tiles at out_addr, L1)
     uint32_t o_tr, o_sem;        // ... then semaphore o_sem on that core += 1 from every owner core u < B
     uint32_t ts_addr;            // debug: per-core phase timestamps of the last loop -> DRAM [NC, 64] u32 (0 = off)
+    uint32_t mc;  // the NC cores are exactly this NoC rectangle (x0 | y0 << 8 | x1 << 16 | y1 << 24): multicast; 0 = no
 };
 
 FORCE_INLINE DmArgs read_args(uint32_t a0) {
@@ -92,9 +93,14 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.o_tr = get_arg_val<uint32_t>(a0 + 20);
     a.o_sem = get_arg_val<uint32_t>(a0 + 21);
     a.ts_addr = get_arg_val<uint32_t>(a0 + 22);
-    a.xy_arg0 = a0 + 23;
+    a.mc = get_arg_val<uint32_t>(a0 + 23);
+    a.xy_arg0 = a0 + 24;
     return a;
 }
+
+// out-of-line NoC read / write issue (kernel text budget: one copy of the command-buffer code per RISC)
+__attribute__((noinline)) void rd(uint64_t src, uint32_t dst, uint32_t n) { noc_async_read(src, dst, n); }
+__attribute__((noinline)) void wr(uint32_t src, uint64_t dst, uint32_t n) { noc_async_write(src, dst, n); }
 
 // interleaved DRAM tensor: page p in bank p % NUM_DRAM_BANKS at addr + (p / NUM_DRAM_BANKS) * page (page: a multiple of
 // the 64-B DRAM alignment for every tensor of the stage)
@@ -157,8 +163,16 @@ struct Ctx {
         }
         return get_noc_addr(a.xsrc >> 16, a.xsrc & 0xFFFF, a.x_addr + j * a.x_tr * 128 + row_off_tr(u, h, a.x_tr, 4));
     }
+    // multicast address of addr on every core of the stage (a.mc != 0)
+    uint64_t mcast(uint32_t addr) const {
+        const uint32_t x0 = a.mc & 0xFF, y0 = (a.mc >> 8) & 0xFF, x1 = (a.mc >> 16) & 0xFF, y1 = a.mc >> 24;
+        if (noc_index == 0) {
+            return get_noc_multicast_addr(x0, y0, x1, y1, addr);
+        }
+        return get_noc_multicast_addr(x1, y1, x0, y0, addr);
+    }
     void load_plan(uint32_t slot, uint32_t plan_off) {
-        noc_async_read(posa.get_noc_addr(0), scr + slot, 128);
+        rd(posa.get_noc_addr(0), scr + slot, 128);
         noc_async_read_barrier();
         invalidate_l1_cache();
         pl = reinterpret_cast<Plan*>(scr + plan_off);
@@ -167,7 +181,7 @@ struct Ctx {
     // page-table entry bt[u][blk] (DRAM read of its 64-B aligned word block into slot)
     uint32_t bt_entry(uint32_t u, uint32_t blk, uint32_t slot) const {
         const uint32_t off = blk * 4;
-        noc_async_read(bt.get_noc_addr(u, off & ~63u), scr + slot, 64);
+        rd(bt.get_noc_addr(u, off & ~63u), scr + slot, 64);
         noc_async_read_barrier();
         invalidate_l1_cache();
         return w32(scr + slot)[(off & 63) / 4];
@@ -177,7 +191,7 @@ struct Ctx {
         const uint64_t z = get_noc_addr(zero);
         while (bytes > 0) {
             const uint32_t n = bytes < T32 ? bytes : T32;
-            noc_async_read(z, addr, n);
+            rd(z, addr, n);
             addr += n;
             bytes -= n;
         }
@@ -193,7 +207,7 @@ __attribute__((noinline)) void ts_mark(const Ctx& x, uint32_t risc, uint32_t i) 
 }
 FORCE_INLINE void ts_flush(const Ctx& x, uint32_t risc) {
     if (x.a.ts_addr != 0) {
-        noc_async_write(x.scr + SCR_TS + 128 * risc, dram(x.a.ts_addr, 256).get_noc_addr(x.a.me, 128 * risc), 128);
+        wr(x.scr + SCR_TS + 128 * risc, dram(x.a.ts_addr, 256).get_noc_addr(x.a.me, 128 * risc), 128);
         noc_async_write_barrier();
     }
 }
@@ -257,10 +271,16 @@ FORCE_INLINE void push_cmd(uint32_t op, uint32_t a0, uint32_t a1 = 0, uint32_t a
 FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
     if (x.a.me == 0) {
         sem_wait_ge(SEM_BAR, k * (x.a.NC - 1));
-        for (uint32_t c = 1; c < x.a.NC; ++c) {
-            noc_semaphore_inc(x.core(c, get_semaphore(SEM_REL)), 1);
+        if (x.a.mc != 0) {  // release = the barrier count, multicast
+            w32(x.scr + SCR_MISC + 192)[0] = k;
+            noc_semaphore_set_multicast(x.scr + SCR_MISC + 192, x.mcast(get_semaphore(SEM_REL)), x.a.NC - 1);
+            noc_async_write_barrier();
+        } else {
+            for (uint32_t c = 1; c < x.a.NC; ++c) {
+                noc_semaphore_inc(x.core(c, get_semaphore(SEM_REL)), 1);
+            }
+            noc_async_atomic_barrier();
         }
-        noc_async_atomic_barrier();
     } else {
         noc_semaphore_inc(x.core(0, get_semaphore(SEM_BAR)), 1);
         noc_async_atomic_barrier();
@@ -281,7 +301,7 @@ FORCE_INLINE void br_prefetch(Ctx& x) {
         const uint32_t t0 = t - up.tr0;
         const uint32_t t1 = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - up.tr0;
         const uint32_t b0 = (t0 * 4) & ~63u, b1 = (t1 * 4 + 63) & ~63u;
-        noc_async_read(x.bt.get_noc_addr(u, b0), x.scr + SCR_BTT, b1 - b0);
+        rd(x.bt.get_noc_addr(u, b0), x.scr + SCR_BTT, b1 - b0);
         noc_async_read_barrier();
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* btt = w32(x.scr + SCR_BTT + (t0 * 4 - b0));
@@ -307,7 +327,7 @@ FORCE_INLINE void br_prefetch(Ctx& x) {
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t R = bts[j];
             for (uint32_t d = 0; d < 4; ++d) {
-                noc_async_read(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
             }
         }
         noc_async_read_barrier();
@@ -329,7 +349,7 @@ FORCE_INLINE void br_score(Ctx& x) {
         push_cmd(OP_SCORE, n);
         // the user's indexer q from its owner
         cb_reserve_back(CB_QIS, 4);
-        noc_async_read(x.core(u, cb_base(CB_QI)), get_write_ptr(CB_QIS), 4 * T32);
+        rd(x.core(u, cb_base(CB_QI)), get_write_ptr(CB_QIS), 4 * T32);
         noc_async_read_barrier();
         cb_push_back(CB_QIS, 4);
         // the remaining compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
@@ -348,7 +368,7 @@ FORCE_INLINE void br_score(Ctx& x) {
             for (uint32_t j = 0; j < nb; ++j) {
                 const uint32_t R = bts[trl + i + j];
                 for (uint32_t d = 0; d < 4; ++d) {
-                    noc_async_read(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                    rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
                 }
             }
             noc_async_read_barrier();
@@ -369,30 +389,38 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
     volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
     volatile tt_l1_ptr uint32_t* msg = w32(x.scr + SCR_MSG);
     uint32_t krem = TOPK_G;
-    auto bcast = [&](uint32_t r, uint32_t a0, uint32_t a1) {
+    auto bcast = [&](uint32_t r, uint32_t a0, uint32_t a1, uint32_t fin) {
         msg[0] = a0;
         msg[1] = a1;
-        msg[2] = 0;
+        msg[2] = fin;
         msg[3] = r + 1;
-        for (uint32_t k = 0; k < nc; ++k) {
-            noc_async_write(x.scr + SCR_MSG, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + r) * 16), 16);
+        if (x.a.mc != 0) {  // every core's mailbox slot (u, r): one multicast
+            noc_async_write_multicast_loopback_src(
+                x.scr + SCR_MSG, x.mcast(x.scr + SCR_MBOX + (u * 4 + r) * 16), 16, x.a.NC);
+        } else {
+            for (uint32_t k = 0; k < nc; ++k) {
+                wr(x.scr + SCR_MSG, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + r) * 16), 16);
+            }
         }
         noc_async_write_barrier();
     };
-    sem_wait_ge(SEM_OWN, nc);
-    ts_mark(x, 0, 8);
-    const uint32_t b1 = radix_pick(own + H1F, own + H1C, 32, krem);
-    bcast(0, b1, krem);
-    sem_wait_ge(SEM_OWN, 2 * nc);
-    ts_mark(x, 0, 9);
-    const uint32_t b2 = radix_pick(own + H2F, own + H2C, 32, krem);
-    bcast(1, b2, krem);
-    sem_wait_ge(SEM_OWN, 3 * nc);
-    ts_mark(x, 0, 10);
-    const uint32_t b3 = radix_pick(own + H3F, own + H3C, 64, krem);
-    bcast(2, b3, krem);
+    // digit rounds; FINAL (fin = 1) when the threshold bin is needed whole (v == krem: no ties to break) or after the
+    // last digit: the contributors then select digit > b, keep digit == b as tie candidates and report
+    uint32_t cnt = nc;
+    sem_wait_ge(SEM_OWN, cnt);
+    for (uint32_t r = 0; r < 3; ++r) {
+        ts_mark(x, 0, 8 + r);
+        const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
+        const uint32_t b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
+        const uint32_t fin = (r == 2 || own[hf + b] == krem) ? 1 : 0;
+        bcast(r, b, krem, fin);
+        cnt += nc;
+        sem_wait_ge(SEM_OWN, cnt);
+        if (fin) {
+            break;
+        }
+    }
     // tie round: krem keys equal to the threshold are taken, lowest group first (= contributor order)
-    sem_wait_ge(SEM_OWN, 4 * nc);
     ts_mark(x, 0, 11);
     uint32_t off = 0, rem = krem;
     for (uint32_t k = 0; k < nc; ++k) {
@@ -405,14 +433,14 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
         m[2] = 0;
         m[3] = 4;
         off += ngt + qt;
-        noc_async_write(x.scr + SCR_MSG + 16 * k, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + 3) * 16), 16);
+        wr(x.scr + SCR_MSG + 16 * k, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + 3) * 16), 16);
     }
     noc_async_write_barrier();
-    sem_wait_ge(SEM_OWN, 5 * nc);
+    sem_wait_ge(SEM_OWN, cnt + nc);
     ts_mark(x, 0, 12);
 #if defined(QSA_DEBUG_SEL)
     if (x.a.sel_addr != 0) {
-        noc_async_write(x.scr + SCR_SEL, dram(x.a.sel_addr, 2048).get_noc_addr(u), 2048);
+        wr(x.scr + SCR_SEL, dram(x.a.sel_addr, 2048).get_noc_addr(u), 2048);
         noc_async_write_barrier();
     }
 #endif
@@ -447,11 +475,11 @@ FORCE_INLINE void br_attend(Ctx& x) {
         const bool masked = (k1 == up.nch) && vlast < 32;
         push_cmd(OP_ATT, nch, masked ? 1 : 0);
         cb_reserve_back(CB_QA, 8);
-        noc_async_read(x.core(u, cb_base(CB_Q32)), get_write_ptr(CB_QA), 8 * T32);
+        rd(x.core(u, cb_base(CB_Q32)), get_write_ptr(CB_QA), 8 * T32);
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
         const uint32_t nsel = (up.sparse && ks1 > k0) ? ks1 - k0 : 0;
         if (nsel > 0) {
-            noc_async_read(x.core(u, x.scr + SCR_SEL + 32 * k0), x.scr + SCR_SELL, 32 * nsel);
+            rd(x.core(u, x.scr + SCR_SEL + 32 * k0), x.scr + SCR_SELL, 32 * nsel);
         }
         noc_async_read_barrier();
         cb_push_back(CB_QA, 8);
@@ -466,7 +494,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
             if (up.sparse && kk < 64) {
                 volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
                 for (uint32_t j = 0; j < 8; ++j) {
-                    noc_async_read(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
+                    rd(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
                 }
             } else {
                 // dense chunk kk (tokens 32 kk ..) or the sparse tail chunk (tokens 4 cg .. pos)
@@ -478,7 +506,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
                     const uint32_t vj = v > 4 * j ? (v - 4 * j < 4 ? v - 4 * j : 4) : 0;
                     if (vj == 4) {
                         const uint32_t pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
-                        noc_async_read(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
+                        rd(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
                     } else {
                         uint32_t pg = 0;
                         if (vj > 0) {
@@ -486,7 +514,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
                         }
                         for (uint32_t r = 0; r < 4; ++r) {
                             const uint64_t src = r < vj ? x.kv.get_noc_addr(pg, r * ROW) : frow;
-                            noc_async_read(src, w + j * KV_PAGE + r * ROW, ROW);
+                            rd(src, w + j * KV_PAGE + r * ROW, ROW);
                         }
                     }
                 }
@@ -495,7 +523,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
             cb_push_back(CB_KVRM, 16);
             if (kk + 1 == k1 && masked) {
                 cb_reserve_back(CB_MASK, 1);
-                noc_async_read(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
+                rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
                 noc_async_read_barrier();
                 cb_push_back(CB_MASK, 1);
             }
@@ -566,15 +594,15 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
 // one 64-B row piece of input tile j (user row u, column half) -> local tile row r
 __attribute__((noinline)) void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint32_t r) {
     for (uint32_t h = 0; h < 2; ++h) {
-        noc_async_read(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
+        rd(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
     }
 }
 // cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
 __attribute__((noinline)) void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
     for (uint32_t r = r0; r < r1; ++r) {
         for (uint32_t h = 0; h < 2; ++h) {
-            noc_async_read(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
-            noc_async_read(x.rope.get_noc_addr(q, 128 + 64 * h), st + row_off32(r, h), 64);
+            rd(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
+            rd(x.rope.get_noc_addr(q, 128 + 64 * h), st + row_off32(r, h), 64);
         }
     }
 }
@@ -617,24 +645,23 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
         }
         // raw indexer key -> tail slot staging (128 fp32 contiguous) and, completing, row 3 of the group
         for (uint32_t h = 0; h < 2; ++h) {
-            noc_async_read(x.xin(X_IK + d, u, h), x.scr + SCR_TSLOT + d * 128 + 64 * h, 64);
+            rd(x.xin(X_IK + d, u, h), x.scr + SCR_TSLOT + d * 128 + 64 * h, 64);
         }
         if (comp) {
             xrow(x, X_IK + d, u, xcm + d * T32, 3);
         }
-        noc_async_read(x.cst.get_noc_addr(C_WIX + d), get_write_ptr(CB_WIX) + d * T32, T32);
+        rd(x.cst.get_noc_addr(C_WIX + d), get_write_ptr(CB_WIX) + d * T32, T32);
     }
     rope_rows(x, pos, ro, ro + T32, 0, 5);
     if (comp) {
         rope_rows(x, pos - 3, ro + 2 * T32, ro + 3 * T32, 0, 1);
         for (uint32_t d = 0; d < 4; ++d) {
-            noc_async_read(x.cst.get_noc_addr(C_WKC + d), get_write_ptr(CB_WKC) + d * T32, T32);
+            rd(x.cst.get_noc_addr(C_WKC + d), get_write_ptr(CB_WKC) + d * T32, T32);
             for (uint32_t s = 0; s < 3; ++s) {  // tail slots 0-2: cols 32 d .. 32 d + 31 = 128 B
                 for (uint32_t h = 0; h < 2; ++h) {
-                    noc_async_read(
-                        x.tail.get_noc_addr(u, s * 512 + d * 128 + 64 * h),
-                        xcm + d * T32 + row_off32(s, h),
-                        64);  // fmt: skip
+                    rd(x.tail.get_noc_addr(u, s * 512 + d * 128 + 64 * h),
+                       xcm + d * T32 + row_off32(s, h),
+                       64);  // fmt: skip
                 }
             }
         }
@@ -663,11 +690,11 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
         }
         xrow(x, X_K + d, u, xqk + d * T32, 4);
         xrow(x, X_V + d, u, xv + d * T32, 0);
-        noc_async_read(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+        rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
     }
-    noc_async_read(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
     // tail slot write (raw fp32 key); the page of the new token
-    noc_async_write(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
+    wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
     x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the part-2 inputs)
     cb_push_back(CB_XQK, 8);
     cb_push_back(CB_XG, 8);
@@ -683,7 +710,7 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
         for (uint32_t d = 0; d < 4; ++d) {
             for (uint32_t h = 0; h < 2; ++h) {
                 const uint32_t off = row_off16(r, h);
-                noc_async_read(x.kc.get_noc_addr(R * 4 + d, off & ~63u), x.scr + SCR_RMW + (2 * d + h) * 64, 64);
+                rd(x.kc.get_noc_addr(R * 4 + d, off & ~63u), x.scr + SCR_RMW + (2 * d + h) * 64, 64);
             }
         }
         noc_async_read_barrier();
@@ -692,7 +719,7 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
                 const uint32_t off = row_off16(r, h);
                 const uint32_t blk = x.scr + SCR_RMW + (2 * d + h) * 64;
                 copy_words(blk + (off & 63), kc16 + d * T16 + row_off16(0, h), 8);
-                noc_async_write(blk, x.kc.get_noc_addr(R * 4 + d, off & ~63u), 64);
+                wr(blk, x.kc.get_noc_addr(R * 4 + d, off & ~63u), 64);
             }
         }
         cb_pop_front(CB_KC16, 4);
@@ -711,18 +738,18 @@ FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u) {
     cb_wait_front(CB_QK16, 8);
     cb_wait_front(CB_V16, 8);
     const uint32_t qk16 = get_read_ptr(CB_QK16), v16 = get_read_ptr(CB_V16);
-    for (uint32_t d = 0; d < 8; ++d) {
+    for (uint32_t d = 0; d < 8; ++d) {  // 32-B local NoC copies
         for (uint32_t h = 0; h < 2; ++h) {
-            copy_words(x.scr + SCR_KROW + d * 64 + 32 * h, qk16 + d * T16 + row_off16(4, h), 8);
-            copy_words(x.scr + SCR_KROW + 512 + d * 64 + 32 * h, v16 + d * T16 + row_off16(0, h), 8);
+            rd(get_noc_addr(qk16 + d * T16 + row_off16(4, h)), x.scr + SCR_KROW + d * 64 + 32 * h, 32);
+            rd(get_noc_addr(v16 + d * T16 + row_off16(0, h)), x.scr + SCR_KROW + 512 + d * 64 + 32 * h, 32);
         }
     }
+    noc_async_read_barrier();
     cb_pop_front(CB_QK16, 8);
     cb_pop_front(CB_V16, 8);
-    noc_async_write(
-        x.scr + SCR_KROW,
-        x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW),
-        ROW);  // fmt: skip
+    wr(x.scr + SCR_KROW,
+       x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW),
+       ROW);  // fmt: skip
     cb_wait_front(CB_Q32, 8);
     cb_wait_front(CB_G, 8);
     noc_async_write_barrier();
@@ -733,7 +760,7 @@ FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u) {
 // owner: the combine stacks of this step's nst stacks: m = -1e30 (unused partial slots), l = O = 0 (finite)
 FORCE_INLINE void init_stacks(const Ctx& x, uint32_t nst) {
     for (uint32_t s = 0; s < nst; ++s) {
-        noc_async_read(x.cst.get_noc_addr(C_MASKV), cb_base(CB_MST) + s * T32, T32);  // all -1e30
+        rd(x.cst.get_noc_addr(C_MASKV), cb_base(CB_MST) + s * T32, T32);  // all -1e30
     }
     x.zero_fill(cb_base(CB_LST), nst * T32);
     x.zero_fill(cb_base(CB_OST), 8 * nst * T32);
@@ -741,7 +768,7 @@ FORCE_INLINE void init_stacks(const Ctx& x, uint32_t nst) {
 
 // segment of this core's score range
 struct Seg {
-    uint32_t u, t0, n, koff, nkeys, nsel, ncand, trl;
+    uint32_t u, t0, n, koff, nkeys, nsel, ncand, trl, done;
 };
 
 // send the touched bins of the local histogram (fine digits tl[0, nt); coarse = digit / 32) to the owner's at
@@ -767,13 +794,14 @@ __attribute__((noinline)) void send_hist(
     noc_semaphore_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
 }
 
-FORCE_INLINE void wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
+FORCE_INLINE uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
     volatile tt_l1_ptr uint32_t* m = w32(x.scr + SCR_MBOX + (u * 4 + r) * 16);
     do {
         invalidate_l1_cache();
     } while (m[3] != r + 1);
     a0 = m[0];
     a1 = m[1];
+    return m[2];
 }
 
 FORCE_INLINE void nc_score(Ctx& x) {
@@ -818,20 +846,25 @@ FORCE_INLINE void nc_score(Ctx& x) {
         s.nkeys = nk;
         s.nsel = 0;
         s.ncand = 0;
+        s.done = 0;
         send_hist(x, u, H1F, H1C, nt);
         koff += nk;
         trl += s.n;
         t += s.n;
     }
-    // rounds r = 1, 2: the digit of round r - 1 -> definite selections / candidates, round-(r + 1) histogram;
-    // r = 3: keys above the threshold selected, ties kept; report (selected, ties) to the owner
+    // rounds r = 1, 2, 3: the digit b of round r - 1 -> definite selections (digit > b) / candidates (digit == b),
+    // then (not final) the round-r histogram of the candidates' next digit, or (final: the owner's flag, always after
+    // the last digit) the report (selected, ties) to the owner
     for (uint32_t r = 1; r <= 3; ++r) {
         const uint32_t sh0 = r == 1 ? 21 : (r == 2 ? 11 : 0), m0 = r == 3 ? 2047 : 1023;
         const uint32_t sh1 = r == 1 ? 11 : 0, m1 = r == 1 ? 1023 : 2047;
         for (uint32_t i = 0; i < nseg; ++i) {
             Seg& s = seg[i];
+            if (s.done) {
+                continue;
+            }
             uint32_t b, krem;
-            wait_msg(x, s.u, r - 1, b, krem);
+            const bool fin = wait_msg(x, s.u, r - 1, b, krem) != 0;
             uint32_t nt = 0, nc = 0;
             const uint32_t n = r == 1 ? s.nkeys : s.ncand;
             for (uint32_t j = 0; j < n; ++j) {
@@ -842,7 +875,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
                     seli[s.koff + s.nsel++] = idx;
                 } else if (d == b) {
                     cand[s.koff + nc++] = idx;
-                    if (r < 3) {
+                    if (!fin) {
                         const uint32_t d2 = (k >> sh1) & m1;
                         if (h[d2]++ == 0) {
                             tl[nt++] = d2;
@@ -852,7 +885,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
                 }
             }
             s.ncand = nc;
-            if (r < 3) {
+            if (!fin) {
                 send_hist(x, s.u, r == 1 ? H2F : H3F, r == 1 ? H2C : H3C, nt);
             } else {
                 uint32_t first, ncon;
@@ -862,9 +895,10 @@ FORCE_INLINE void nc_score(Ctx& x) {
                 rep[1] = s.ncand;
                 rep[2] = 0;
                 rep[3] = 0;
-                noc_async_write(x.scr + SCR_MISC, x.core(s.u, x.kvb + KV_OWN + 4 * (HREP + 4 * (x.a.me - first))), 16);
+                wr(x.scr + SCR_MISC, x.core(s.u, x.kvb + KV_OWN + 4 * (HREP + 4 * (x.a.me - first))), 16);
                 noc_async_write_barrier();
                 noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
+                s.done = 1;
             }
         }
     }
@@ -885,7 +919,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
                 const uint32_t tl = idx / 32;  // the segment's tile row (segments start at a tile row)
                 o[j] = bts[s.trl + tl] * PAGES_PER_BLOCK + (idx % 32);
             }
-            noc_async_write(st, x.core(s.u, dst), 4 * ntot);
+            wr(st, x.core(s.u, dst), 4 * ntot);
             noc_async_write_barrier();
         }
         noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
@@ -923,14 +957,13 @@ FORCE_INLINE void nc_attend(Ctx& x) {
             st[hh] = mx[hh * 16];
         }
         const uint32_t mst = cb_base(CB_MST) + s * T32 + (r0 / 16) * 1024 + (r0 % 16) * 4;
-        noc_async_write(x.scr + SCR_MISC + 64, x.core(u, mst), 16);
-        noc_async_write(get_read_ptr(CB_L), x.core(u, cb_base(CB_LST) + s * T32 + row_off32(r0, 0)), 256);
+        wr(x.scr + SCR_MISC + 64, x.core(u, mst), 16);
+        wr(get_read_ptr(CB_L), x.core(u, cb_base(CB_LST) + s * T32 + row_off32(r0, 0)), 256);
         for (uint32_t d = 0; d < 8; ++d) {
             for (uint32_t hh = 0; hh < 2; ++hh) {
-                noc_async_write(
-                    get_read_ptr(CB_O) + d * T32 + row_off32(0, hh),
-                    x.core(u, cb_base(CB_OST) + (s * 8 + d) * T32 + row_off32(r0, hh)),
-                    256);  // fmt: skip
+                wr(get_read_ptr(CB_O) + d * T32 + row_off32(0, hh),
+                   x.core(u, cb_base(CB_OST) + (s * 8 + d) * T32 + row_off32(r0, hh)),
+                   256);  // fmt: skip
             }
         }
         noc_async_write_barrier();
@@ -978,28 +1011,27 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     cb_wait_front(CB_OUT, 8);
     ts_mark(x, 1, 13);
     const uint32_t o = get_read_ptr(CB_OUT);
-    for (uint32_t hh = 0; hh < 4; ++hh) {
+    for (uint32_t hh = 0; hh < 4; ++hh) {  // 32-B local NoC copies
         for (uint32_t d = 0; d < 8; ++d) {
             for (uint32_t half = 0; half < 2; ++half) {
-                copy_words(
-                    x.scr + SCR_OROW + (hh * 256 + d * 32 + 16 * half) * 2,
-                    o + d * T16 + row_off16(hh, half),
-                    8);  // fmt: skip
+                rd(get_noc_addr(o + d * T16 + row_off16(hh, half)),
+                   x.scr + SCR_OROW + (hh * 256 + d * 32 + 16 * half) * 2,
+                   32);  // fmt: skip
             }
         }
     }
+    noc_async_read_barrier();
     cb_pop_front(CB_OUT, 8);
     if (x.a.osrc == 0) {
-        noc_async_write(x.scr + SCR_OROW, x.out.get_noc_addr(u), 2048);
+        wr(x.scr + SCR_OROW, x.out.get_noc_addr(u), 2048);
     } else {
         const uint32_t otb = x.a.o_tr * 64;
         for (uint32_t t = 0; t < 32; ++t) {
             for (uint32_t half = 0; half < 2; ++half) {
-                noc_async_write(
-                    x.scr + SCR_OROW + 64 * t + 32 * half,
-                    get_noc_addr(
-                        x.a.osrc >> 16, x.a.osrc & 0xFFFF, x.a.out_addr + t * otb + row_off_tr(u, half, x.a.o_tr, 2)),
-                    32);  // fmt: skip
+                wr(x.scr + SCR_OROW + 64 * t + 32 * half,
+                   get_noc_addr(
+                       x.a.osrc >> 16, x.a.osrc & 0xFFFF, x.a.out_addr + t * otb + row_off_tr(u, half, x.a.o_tr, 2)),
+                   32);  // fmt: skip
             }
         }
     }
@@ -1010,7 +1042,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
     Ctx x;
     x.init(args);
     // the zero tile
-    noc_async_read(x.cst.get_noc_addr(C_ZERO), x.zero, T32);
+    rd(x.cst.get_noc_addr(C_ZERO), x.zero, T32);
     noc_async_read_barrier();
     uint32_t nbr = 0;
     for (uint32_t it = 0; it < args.loops; ++it) {
@@ -1029,7 +1061,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             cb_reserve_back(CB_OST, 8 * MAXSTACK);
             cb_reserve_back(CB_W01, 1);
             x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
-            noc_async_read(x.cst.get_noc_addr(C_W01), get_write_ptr(CB_W01), T32);
+            rd(x.cst.get_noc_addr(C_W01), get_write_ptr(CB_W01), T32);
         }
         noc_async_read_barrier();
         if (x.a.xw_target != 0) {  // builder mode: x produced in this program (core 0 holds the producer's signal)

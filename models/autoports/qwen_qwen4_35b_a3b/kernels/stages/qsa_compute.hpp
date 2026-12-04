@@ -496,27 +496,59 @@ ALWI void op_combine(uint32_t nst) {
     tile_regs_release();
     cb_push_back(CB_LINV, 1);
     cb_wait_front(CB_LINV, 1);
+    // W'_s = W_s / l (row h scaled by 1 / l_h): the output needs no per-tile normalization
+    cb_reserve_back(CB_WS, nst);
+    for (uint32_t s = 0; s < nst; s += 2) {
+        const uint32_t m = nst - s < 2 ? nst - s : 2;
+        tile_regs_acquire();
+        reconfig_data_format_srca(CB_WS);
+        copy_init(CB_WS);
+        for (uint32_t j = 0; j < m; ++j) {
+            copy_tile(CB_WS, s + j, j);
+        }
+        load(CB_LINV, 0, 2);
+        sfpu_mul_bcast_col_init();
+        for (uint32_t j = 0; j < m; ++j) {
+            sfpu_mul_bcast_col(j, 2, VectorMode::R);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(CB_WS);
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, CB_WS);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(CB_WS, nst);
+    cb_wait_front(CB_WS, 2 * nst);
+    // out tile d = sum_s W'_s O_s * sigmoid(gate) tile d, two tiles per DST acquire
     cb_reserve_back(CB_OUT, 8);
-    for (uint32_t d = 0; d < 8; ++d) {
+    for (uint32_t d = 0; d < 8; d += 2) {
         tile_regs_acquire();
         reconfig_data_format(CB_OST, CB_WS);
         matmul_init(CB_WS, CB_OST, 0);
-        for (uint32_t s = 0; s < nst; ++s) {
-            matmul_tiles(CB_WS, CB_OST, s, 8 * s + d, 0);
+        for (uint32_t j = 0; j < 2; ++j) {
+            for (uint32_t s = 0; s < nst; ++s) {
+                matmul_tiles(CB_WS, CB_OST, nst + s, 8 * s + d + j, j);
+            }
         }
-        load(CB_LINV, 0, 1);
-        sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1, VectorMode::R);
-        load(CB_G, d, 1);
-        sfmul(0, 1, 0);
+        reconfig_data_format_srca(CB_G);
+        copy_init(CB_G);
+        copy_tile(CB_G, d, 2);
+        copy_tile(CB_G, d + 1, 3);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0, VectorMode::R);
+        mul_binary_tile(1, 3, 1, VectorMode::R);
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_OUT);
+        pack_reconfig_data_format(CB_OUT);
+        pack_tile(0, CB_OUT);
+        pack_tile(1, CB_OUT);
         tile_regs_release();
     }
     cb_push_back(CB_OUT, 8);
     cb_pop_front(CB_LINV, 1);
-    cb_pop_front(CB_WS, nst);
+    cb_pop_front(CB_WS, 2 * nst);
     cb_pop_front(CB_MB, 1);
     cb_pop_front(CB_W01, 1);
     cb_pop_front(CB_MST, MAXSTACK);

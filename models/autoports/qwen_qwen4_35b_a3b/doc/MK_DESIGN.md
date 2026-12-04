@@ -60,9 +60,16 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   `ttnn.generic_op(io_tensors, MeshProgramDescriptor)`, one ProgramDescriptor per chip: only runtime args may differ per
   chip). Trace-capturable: every buffer is a persistent tensor created at build (`b.l1_sharded(...)`), no host work in
   run().
-- Activation tiles: [TR, 32] with TR = 16 (B <= 16), 32 (B <= 32) (`b.tr`; FPU time scales with TR). NOT 8: an fp32
-  [8, 32] tile packed from a matmul and unpacked to DST (UnpackToDestFp32) came back with columns 16-31 wrong (TR 16 / 32
-  exact). Rows >= B are zero and must stay zero (no garbage in padding rows a later matmul reads).
+- Activation tiles: [TR, 32] with TR = 16 (B <= 16), 32 (B <= 32) (`b.tr`; FPU time scales with TR). Rows >= B are
+  zero and must stay zero (no garbage in padding rows a later matmul reads). `MkBuilder(tiny=True)` (opt-in): TR =
+  the smallest of 1 / 2 / 4 / 8 / 16 / 32 >= B for the bf16 activations (x, matvec outputs, expert act): an 8192-wide
+  x at B = 1 is 16 KB instead of 256 KB. fp32 tiles that are unpacked to DST (UnpackToDestFp32: stream-K partials,
+  expert partials / accumulators) stay [`b.ptr` = max(TR, 16), 32]: a tiny fp32 tile unpacked to DST comes back with
+  its second face (columns 16-31) misplaced (TR 8 measured; 16 / 32 exact). Mixing tile shapes in one kernel needs
+  `reconfig_full_operand<SrcOrder::Reverse>(in0, in1)` / `reconfig_full_operand_srca(cb)` before the unpack and
+  `pack_reconfig_data_format<true>(cb)` (the <true> also reconfigures the tile dims) before the pack. A stage that
+  assumes a [TR, 32] tile = the first TR rows of a 32x32 tile (e.g. GR) must check `b.tr >= 16` or handle tiny tiles.
+  With PTR 16 (TR <= 16), the SFPU ops on fp32 tiles run with VectorMode::R (rows 0-15 only).
 - Roles: named DISJOINT core sets (`b.role(name, cores)`). "readers" is created by the builder (ReaderSet:
   `place_readers(mesh, rpb)`); its NoC-0 "row" placement puts reader (bank b, j) at the first logical column east of
   bank b's DRAM column on EVERY chip (max over chips of the optimal NOC0 worker) + j along the row. With rpb = 3 the
@@ -76,7 +83,8 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   template `template <class C> FORCE_INLINE void fn()` reading `C::NAME` and `get_arg_val<uint32_t>(C::RT + i)`.
   TRISC prologue: `compute_kernel_hw_startup<SrcOrder::Reverse>(C::HW_A, C::HW_B, C::HW_OUT)` of the role's FIRST
   call (give HW_A / HW_B / HW_OUT in the first compute call's consts). Compute config: fp32_dest_acc_en, HiFi4 default
-  (stages template their own fidelity), UnpackToDestFp32 on every CB declared with fp32_dest=True.
+  (stages template their own fidelity; Matvec / Experts: HiFi4 for bf16 / bf8 weights, LoFi for bf4, `fidelity=`
+  overrides: HiFi2 on bf16 weights biases the gain low by 0.2-0.4% at the same speed, the matvec is DRAM-bound), UnpackToDestFp32 on every CB declared with fp32_dest=True.
 - Python side of a stage: `class X(Stage)`: `setup(b)` (at add: roles, CBs, semaphores, tensors, sem targets),
   `finalize(b)` (after every setup: sizes that depend on other stages), `calls(b)` -> [Call(role, risc, fn, consts,
   rt=lambda chip, core: [...], ct=[...])], `tensors()` (kept alive and passed to generic_op).

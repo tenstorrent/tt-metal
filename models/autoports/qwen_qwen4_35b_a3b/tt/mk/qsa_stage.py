@@ -90,7 +90,7 @@ CB_GROUPS = [
     [("ROPE", FP32, 4096, 4)],
     [("MST", FP32, 4096, MAXSTACK)],  # owner stacks: initialized before barrier 1, written after it (no alias)
     [("LST", FP32, 4096, MAXSTACK)],
-    [("WS", FP32, 4096, MAXSTACK)],
+    [("WS", FP32, 4096, 2 * MAXSTACK)],  # W_s, then W_s / l
     [("WIX", FP32, 4096, 4)],
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
@@ -130,6 +130,16 @@ def pack_xy(xys):
     return out
 
 
+def mc_rect(xys):
+    """the multicast rectangle word of the stage's cores (qsa_dm.hpp DmArgs::mc) if they are exactly a NoC rectangle,
+    else 0 (unicast)"""
+    xs, ys = [x for x, _ in xys], [y for _, y in xys]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if len(set(xys)) != len(xys) or (x1 - x0 + 1) * (y1 - y0 + 1) != len(xys) or len(xys) < 2:
+        return 0
+    return x0 | y0 << 8 | x1 << 16 | y1 << 24
+
+
 def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
@@ -163,6 +173,7 @@ class QsaStage:
         self.cores = [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(self.NC)]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
         self.ndev = mesh.get_num_devices() if hasattr(mesh, "get_num_devices") else 1
+        self.mcast = os.environ.get("QSA_NO_MCAST", "0") != "1"  # A/B switch: unicast messages and barrier release
 
     # ------------------------------------------------------------------------------------------------ tensors
     def _put(self, per_chip, dtype, layout):
@@ -227,13 +238,13 @@ class QsaStage:
             defines.append(("QSA_DEBUG_TS", "1"))
         if "sel" in t:
             defines.append(("QSA_DEBUG_SEL", "1"))
-        xy = pack_xy([(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c))
-                      for c in self.cores])  # fmt: skip
+        xys = [(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c)) for c in self.cores]
+        xy = pack_xy(xys)
         addr = lambda k: int(t[k].buffer_address())  # noqa: E731
         base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
-                addr("ts") if "ts" in t else 0]  # fmt: skip
+                addr("ts") if "ts" in t else 0, mc_rect(xys) if self.mcast else 0]  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base + xy
@@ -410,9 +421,11 @@ def _make_qsa_mk():
             else:
                 oa, os_, otr, osem = addr("out"), 0, 32, 0
             NC = len(self.cores)
+            xys = [tuple(b.noc_xy(c)) for c in self.cores]
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
-                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0]  # fmt: skip
-            xy = pack_xy([tuple(b.noc_xy(c)) for c in self.cores])
+                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0,
+                    mc_rect(xys)]  # fmt: skip
+            xy = pack_xy(xys)
             idx = {c: i for i, c in enumerate(self.cores)}
             rt = lambda chip, core: [idx[core]] + base + xy  # noqa: E731
             hw = dict(HW_A=self.cb["QA"], HW_B=self.cb["KV"], HW_OUT=self.cb["S"])
