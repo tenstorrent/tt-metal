@@ -1808,6 +1808,11 @@ def test_refiner_ab(mesh_device):
                 getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False)) != (
                 rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side")),
                 bool(rm_.RF.get("sbal"))):  # fmt: skip
+            # a66: the old sequences' device tensors freed first (256064: DRAM out of memory with both sets alive)
+            import gc
+
+            seqs = rows = None
+            gc.collect()
             seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
             rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")
