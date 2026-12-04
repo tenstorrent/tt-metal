@@ -65,15 +65,22 @@ fi
 
 VERSION_NODOT="${VERSION//.}"
 
-# Image names
-CI_BUILD_LIGHT_NAME="${DISTRO}-${VERSION}-ci-build-light-${ARCH}"
-CI_BUILD_NAME="${DISTRO}-${VERSION}-ci-build-${ARCH}"
-CI_TEST_LIGHT_NAME="${DISTRO}-${VERSION}-ci-test-light-${ARCH}"
-CI_TEST_NAME="${DISTRO}-${VERSION}-ci-test-${ARCH}"
-DEV_LIGHT_NAME="${DISTRO}-${VERSION}-dev-light-${ARCH}"
-DEV_NAME="${DISTRO}-${VERSION}-dev-${ARCH}"
-BASIC_DEV_NAME="${DISTRO}-${VERSION}-basic-dev-${ARCH}"
-BASIC_TTNN_NAME="${DISTRO}-${VERSION}-basic-ttnn-runtime-${ARCH}"
+# Image names. CI cannot create new GHCR packages, so 26.04 images live in the
+# 24.04 packages under a "2604-" tag prefix; "latest" moves only on main pushes.
+PKG_VERSION="$VERSION"
+TAG_PREFIX=""
+if [ "$VERSION" = "26.04" ]; then
+    PKG_VERSION="24.04"
+    TAG_PREFIX="2604-"
+fi
+CI_BUILD_LIGHT_NAME="${DISTRO}-${PKG_VERSION}-ci-build-light-${ARCH}"
+CI_BUILD_NAME="${DISTRO}-${PKG_VERSION}-ci-build-${ARCH}"
+CI_TEST_LIGHT_NAME="${DISTRO}-${PKG_VERSION}-ci-test-light-${ARCH}"
+CI_TEST_NAME="${DISTRO}-${PKG_VERSION}-ci-test-${ARCH}"
+DEV_LIGHT_NAME="${DISTRO}-${PKG_VERSION}-dev-light-${ARCH}"
+DEV_NAME="${DISTRO}-${PKG_VERSION}-dev-${ARCH}"
+BASIC_DEV_NAME="${DISTRO}-${PKG_VERSION}-basic-dev-${ARCH}"
+BASIC_TTNN_NAME="${DISTRO}-${PKG_VERSION}-basic-ttnn-runtime-${ARCH}"
 
 # Extra files for hash computation.
 # Tool consumers include Dockerfile.tools so tool-layer build behavior remains
@@ -282,14 +289,14 @@ BASIC_TTNN_HASH=$(combine_hashes "$BASIC_TTNN_HASH" "$TOOL_TAGS_HASH")
 MANYLINUX_HASH=$(combine_hashes "$MANYLINUX_HASH" "$TOOL_TAGS_HASH")
 
 # Build tags
-CI_BUILD_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${CI_BUILD_LIGHT_NAME}:${CI_BUILD_LIGHT_HASH}"
-CI_BUILD_TAG="ghcr.io/${REPO}/tt-metalium/${CI_BUILD_NAME}:${CI_BUILD_HASH}"
-CI_TEST_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${CI_TEST_LIGHT_NAME}:${CI_TEST_LIGHT_HASH}"
-CI_TEST_TAG="ghcr.io/${REPO}/tt-metalium/${CI_TEST_NAME}:${CI_TEST_HASH}"
-DEV_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${DEV_LIGHT_NAME}:${DEV_LIGHT_HASH}"
-DEV_TAG="ghcr.io/${REPO}/tt-metalium/${DEV_NAME}:${DEV_HASH}"
-BASIC_DEV_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_DEV_NAME}:${BASIC_DEV_HASH}"
-BASIC_TTNN_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_TTNN_NAME}:${BASIC_TTNN_HASH}"
+CI_BUILD_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${CI_BUILD_LIGHT_NAME}:${TAG_PREFIX}${CI_BUILD_LIGHT_HASH}"
+CI_BUILD_TAG="ghcr.io/${REPO}/tt-metalium/${CI_BUILD_NAME}:${TAG_PREFIX}${CI_BUILD_HASH}"
+CI_TEST_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${CI_TEST_LIGHT_NAME}:${TAG_PREFIX}${CI_TEST_LIGHT_HASH}"
+CI_TEST_TAG="ghcr.io/${REPO}/tt-metalium/${CI_TEST_NAME}:${TAG_PREFIX}${CI_TEST_HASH}"
+DEV_LIGHT_TAG="ghcr.io/${REPO}/tt-metalium/${DEV_LIGHT_NAME}:${TAG_PREFIX}${DEV_LIGHT_HASH}"
+DEV_TAG="ghcr.io/${REPO}/tt-metalium/${DEV_NAME}:${TAG_PREFIX}${DEV_HASH}"
+BASIC_DEV_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_DEV_NAME}:${TAG_PREFIX}${BASIC_DEV_HASH}"
+BASIC_TTNN_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_TTNN_NAME}:${TAG_PREFIX}${BASIC_TTNN_HASH}"
 MANYLINUX_TAG="ghcr.io/${REPO}/tt-metalium/manylinux-${ARCH}:${MANYLINUX_HASH}"
 
 BASE_VENV="ghcr.io/${REPO}/tt-metalium/python-venv"
