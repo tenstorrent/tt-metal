@@ -90,6 +90,26 @@ def test_cache_hit_complex_fft_uses_fresh_args(device, dtype, tol):
     assert rel < tol, f"cache-hit output wrong: rel {rel:.2e} (tol {tol:.0e})"
 
 
+@pytest.mark.parametrize("N, tol", [(2048, 1e-3), (4096, 1e-3)])
+def test_fft_matches_torch_single_pass_large(device, N, tol):
+    """Pow-2 B >= 16 with pow-2 N in (1024, 8192] routes through the
+    single-pass-large path (fp32 only).  Exercises SinglePassLargeStockhamFactory
+    at N=2048 by default and SinglePassLargeR4Factory at N=4096 by default.
+    Phase 2f-A canary: `TT_FFT_R4_N2048=1 pytest -k single_pass_large -v`
+    reroutes the N=2048 case through the r4 + HAS_R2_CLEANUP path."""
+    torch.manual_seed(0)
+    B = 16
+    torch_in = torch.randn(B, N, dtype=torch.float32)
+    tt_in = _from_torch(torch_in, device, ttnn.float32)
+    real, imag = ttnn.experimental.fft(tt_in)
+    got = torch.complex(
+        ttnn.to_torch(real).to(torch.float32),
+        ttnn.to_torch(imag).to(torch.float32),
+    )
+    rel = _rel_err(got, torch.fft.fft(torch_in, dim=-1))
+    assert rel < tol, f"single-pass-large B={B} N={N} rel err {rel:.2e} exceeds {tol:.0e}"
+
+
 @pytest.mark.parametrize("B, N", [(3, 1024), (5, 256), (3, 4096), (6, 2048)])
 def test_non_pow2_batch_is_auto_padded(device, B, N):
     """Leading-dim product is not a power of two: op must auto-pad to next pow-2,
