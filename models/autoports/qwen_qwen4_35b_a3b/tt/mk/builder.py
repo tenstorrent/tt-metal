@@ -73,18 +73,35 @@ def tile_bytes(dtype: str, rows: int = TILE) -> int:
 
 
 def crs(cores) -> ttnn.CoreRangeSet:
-    """CoreRangeSet of logical (x, y) cores (single-core ranges merged per row run)"""
+    """CoreRangeSet of logical (x, y) cores: row runs, then equal runs on consecutive rows merged into rectangles (each
+    range costs dispatch time, doc/MK_DESIGN.md "Program launch cost")"""
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))
+                              for x0, y0, x1, y1 in rects_of(cores)])  # fmt: skip
+
+
+def rects_of(cores) -> list:
+    """[(x0, y0, x1, y1)] covering the cores exactly: row runs merged down while the run below is identical"""
     cores = sorted(set((int(x), int(y)) for x, y in cores), key=lambda c: (c[1], c[0]))
-    ranges, i = [], 0
+    runs, i = [], 0
     while i < len(cores):
         x0, y = cores[i]
         x1 = x0
         while i + 1 < len(cores) and cores[i + 1] == (x1 + 1, y):
             i += 1
             x1 += 1
-        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y), ttnn.CoreCoord(x1, y)))
+        runs.append((x0, x1, y))
         i += 1
-    return ttnn.CoreRangeSet(ranges)
+    open_, out = {}, []  # (x0, x1) -> [x0, y0, x1, y1] still extendable
+    for x0, x1, y in runs:
+        r = open_.get((x0, x1))
+        if r is not None and r[3] == y - 1:
+            r[3] = y
+        else:
+            if r is not None:
+                out.append(tuple(r))
+            open_[(x0, x1)] = [x0, y, x1, y]
+    out += [tuple(r) for r in open_.values()]
+    return sorted(out, key=lambda r: (r[1], r[0]))
 
 
 PROBE_WORDS = 512  # per-core probe array (qmk::mark): legacy words 0-127 + 128 / 256 / 384 + i per RISC
@@ -427,7 +444,8 @@ class MkBuilder:
                     kernels=len(kernels),
                     kernel_ranges=sum(len(k.core_ranges.ranges()) for k in kernels),
                     cbs=len(cbs), cb_ranges=sum(len(c.core_ranges.ranges()) for c in cbs),
-                    sems=len(sems), cores=len(all_cores))  # fmt: skip
+                    sems=len(sems), sem_ranges=sum(len(x.core_ranges.ranges()) for x in sems), cores=len(all_cores),
+                    role_rects={n: len(rects_of(cs)) for n, cs in self.roles.items()})  # fmt: skip
                 if os.environ.get("QMK_DISPATCH_STATS"):
                     print(f"QMK_DISPATCH_STATS {self.dispatch_stats}", flush=True)
             progs.append(ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
