@@ -61,7 +61,7 @@ class Opts:
 
     def __init__(self, **kw):
         self.gr_fid = "hifi4"  # GR matmuls (bf16 weights)
-        self.dense_fid = "hifi2"  # bf8 dense / experts
+        self.dense_fid = "hifi4"  # bf8 dense / experts (HiFi2 biases the gain low: moe.y 0.993 vs 1.0002, layer 0)
         self.router_fid = "hifi4"
         self.moe_chunk = 8192  # tokens per MoE sub-pass (bounds the gathered rows)
         self.router_fp32_x = False  # router matmul on fp32 x (else bf16 x)
@@ -179,8 +179,7 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
-    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,
-                 head=True, ple_table=None):  # fmt: skip
+    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
         (reference) or None (loaded on first use)."""
         self.mesh = mesh
@@ -357,7 +356,7 @@ class Prefill:
         Sl = x.shape[-2]
         Sp = Sl * NCHIP
         x16 = ttnn.typecast(x, ttnn.bfloat16)
-        xr = x if self.o.router_fp32_x else x16  # fp32 activations: fewer near-tie route flips than bf16 x
+        xr = x if self.o.router_fp32_x else x16
         logits = ttnn.matmul(xr, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
                              memory_config=DRAM)  # fmt: skip
         lg = rows_of(logits, S)
@@ -542,7 +541,7 @@ class Prefill:
             if L not in QSA_LAYERS:
                 for k_ in ("z", "g", "beta", "qkv_conv"):
                     rr["gdn." + k_] = sub[k_]
-                o = sub["core_out"]  # [8, Sp, 128] per chip -> [S, 4096] (head-major chips)
+                o = sub["core_out"]
                 rr["gdn.core_out"] = torch.cat([t.float().permute(1, 0, 2).reshape(t.shape[1], -1) for t in chips(o)],
                                                1)[:S]  # fmt: skip
         ttnn.deallocate(xa)
@@ -690,7 +689,7 @@ class Prefill:
                 continue
             rec_t, s_t = dstate.gdn[L]
             S = ttnn.clone(ttnn.narrow(s_t, 0, slot, 1), memory_config=DRAM)
-            recs = [records_to_conv(t.float(), 1)[0] for t in chips(ttnn.narrow(rec_t, 0, 8 * slot, 8))]  # [2048,3]
+            recs = [records_to_conv(t.float(), 1)[0] for t in chips(ttnn.narrow(rec_t, 0, 8 * slot, 8))]
             hist = up_shard(self.mesh, torch.stack([r.t() for r in recs]).reshape(NCHIP, 1, 3, H), ttnn.bfloat16,
                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
             carry.gdn[L] = dict(S=S, hist=hist)
