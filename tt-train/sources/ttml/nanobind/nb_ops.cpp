@@ -442,17 +442,20 @@ void py_module(nb::module_& m) {
             [](const autograd::TensorPtr& query,
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
-               const std::optional<ttnn::Tensor>& mask) -> autograd::TensorPtr {
+               const std::optional<ttnn::Tensor>& mask,
+               const std::vector<uint32_t>& kv_tile_ranges) -> autograd::TensorPtr {
                 std::optional<autograd::TensorPtr> mask_ptr = std::nullopt;
                 if (mask.has_value()) {
                     mask_ptr = autograd::create_tensor(mask.value(), false);
                 }
-                return ttml::ops::scaled_dot_product_attention(query, key, value, mask_ptr);
+                return ttml::ops::scaled_dot_product_attention(
+                    query, key, value, mask_ptr, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, kv_tile_ranges);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
-            nb::arg("mask") = std::nullopt);
+            nb::arg("mask") = std::nullopt,
+            nb::arg("kv_tile_ranges") = std::vector<uint32_t>{});
 
         py_attention.def(
             "scaled_dot_product_attention_composite",

@@ -15,8 +15,36 @@ namespace ttml::metal {
 // Per-row key ranges for the SDPA kernels: each row (a query tile in the forward and dQ ops, a key tile in the dK/dV
 // op) visits at most two half-open ranges of tiles on the other side, written as 4 runtime arguments per row of the
 // core. A core holds at most kMaxRangeRows rows so the arguments stay within the per-core runtime-argument limit.
+// Every token row in a query tile with a restricted range must have at least one unmasked key inside its range; for a
+// query tile containing a fully masked token row, cover all key tiles [0, Kt) to match full-mask finite-(-1e9) output.
 inline constexpr uint32_t kRangeValuesPerRow = 4U;
 inline constexpr uint32_t kMaxRangeRows = 64U;
+
+// Validates that `tile_ranges` holds 4 values per row tile (`num_rows` rows) describing two ordered, disjoint
+// half-open spans [s0, e0) and [s1, e1) within `max_tiles` whose combined length is non-zero.
+inline void validate_tile_ranges(
+    const std::vector<uint32_t>& tile_ranges, uint32_t num_rows, uint32_t max_tiles, const char* op_name) {
+    TT_FATAL(
+        tile_ranges.size() == kRangeValuesPerRow * num_rows,
+        "{}: tile_ranges must hold 4 values per row tile ({} tiles), got {}",
+        op_name,
+        num_rows,
+        tile_ranges.size());
+    for (uint32_t t = 0; t < num_rows; ++t) {
+        const uint32_t* r = &tile_ranges[kRangeValuesPerRow * t];
+        TT_FATAL(
+            r[0] <= r[1] && r[1] <= r[2] && r[2] <= r[3] && r[3] <= max_tiles && (r[1] - r[0]) + (r[3] - r[2]) > 0U,
+            "{}: row tile {}: tile_ranges [{}, {}) [{}, {}) must be ordered, disjoint, within {} tiles and not both "
+            "empty",
+            op_name,
+            t,
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            max_tiles);
+    }
+}
 
 // Row `tile`'s two ranges (4 values, in tiles) as ranges of `chunk`-tile chunks: starts round down, ends round up, and
 // two ranges that touch after rounding merge into the first (the second becomes empty). Wider chunks only add tiles

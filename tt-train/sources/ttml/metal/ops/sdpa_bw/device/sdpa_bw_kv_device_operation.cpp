@@ -199,10 +199,11 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             operation_attributes.mask_type == AttentionMaskType::Arbitrary,
             "tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
-        TT_FATAL(
-            operation_attributes.tile_ranges.size() == 4U * (kS / tt::constants::TILE_HEIGHT),
-            "tile_ranges must hold 4 values per row tile, got {}",
-            operation_attributes.tile_ranges.size());
+        ttml::metal::validate_tile_ranges(
+            operation_attributes.tile_ranges,
+            kS / tt::constants::TILE_HEIGHT,
+            qS / tt::constants::TILE_HEIGHT,
+            "SDPABackwardKV");
         TT_FATAL(
             !tensor_args.preallocated_grad_key.has_value() && !tensor_args.preallocated_grad_value.has_value(),
             "tile_ranges: the op writes fp32 partial sums per head slot (summed by sdpa_bw), not into preallocated "

@@ -4,6 +4,7 @@
 
 #include "sdpa_fw_device_operation.hpp"
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "metal/ops/sdpa_fw/device/sdpa_fw_device_operation_types.hpp"
 #include "sdpa_fw_program_factory.hpp"
@@ -130,24 +131,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             args.mask_type == AttentionMaskType::Arbitrary,
             "kv_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
-        TT_FATAL(
-            args.kv_tile_ranges.size() == 4U * q_tiles,
-            "kv_tile_ranges must hold 4 values per query tile ({} tiles), got {}",
-            q_tiles,
-            args.kv_tile_ranges.size());
-        for (uint32_t t = 0; t < q_tiles; ++t) {
-            const uint32_t* r = &args.kv_tile_ranges[4U * t];
-            TT_FATAL(
-                r[0] <= r[1] && r[1] <= r[2] && r[2] <= r[3] && r[3] <= k_tiles && r[1] - r[0] + r[3] - r[2] > 0U,
-                "query tile {}: kv_tile_ranges [{}, {}) [{}, {}) must be ordered, disjoint, within {} key tiles and "
-                "not both empty",
-                t,
-                r[0],
-                r[1],
-                r[2],
-                r[3],
-                k_tiles);
-        }
+        ttml::metal::validate_tile_ranges(args.kv_tile_ranges, q_tiles, k_tiles, "SDPAForward");
     }
 
     // Validate mask type and mask tensor consistency

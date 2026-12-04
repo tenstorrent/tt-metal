@@ -778,11 +778,12 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
         }
     });
 
-    // Key ranges change per call (they are not in the program hash): rewrite each core's.
+    // Key ranges change per call (they are not in the program hash): validate and rewrite each core's.
     if (!operation_attributes.kv_tile_ranges.empty()) {
         const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
         const uint32_t St = qS / tt::constants::TILE_HEIGHT;
         const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;
+        ttml::metal::validate_tile_ranges(operation_attributes.kv_tile_ranges, St, Kt, "SDPAForward");
         const uint32_t Sk_chunk_t = pick_sk_chunk_t(std::gcd(St, Kt));
         const WorkSplit split = compute_work_split(grid, qB * qNH * St);
         auto& group_1_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);

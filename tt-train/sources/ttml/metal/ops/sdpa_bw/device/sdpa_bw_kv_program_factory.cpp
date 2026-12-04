@@ -776,9 +776,11 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
         }
     });
 
-    // Tile ranges change per call (they are not in the program hash): reassign the LPT units.
+    // Tile ranges change per call (they are not in the program hash): validate and reassign the LPT units.
     if (has_ranges) {
         const auto& query_shape = tensor_args.query.padded_shape();
+        const uint32_t St = query_shape[2] / tt::constants::TILE_HEIGHT;
+        ttml::metal::validate_tile_ranges(operation_attributes.tile_ranges, Kt, St, "SDPABackwardKV");
         const uint32_t rows = kB * kNH * Kt;
         const uint32_t heads = query_shape[1] / kNH;
         const auto units = assign_kv_units(operation_attributes.tile_ranges, rows, Kt, heads, num_cores);

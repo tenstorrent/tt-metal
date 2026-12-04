@@ -14,6 +14,8 @@
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
+#include "metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.hpp"
+#include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
@@ -1774,5 +1776,75 @@ TEST_F(SDPABackwardTest, KeyTileRangesMatchFullMaskAndReassignOnCacheHit) {
         EXPECT_TRUE(xt::allclose(ranged[1], full[1], 5e-2F, 5e-2F));
         EXPECT_TRUE(xt::allclose(ranged[2], full[2], 5e-2F, 5e-2F));
         EXPECT_TRUE(xt::allclose(ranged[3], full[3], 5e-2F, 5e-2F));
+    }
+}
+
+TEST_F(SDPABackwardTest, Validation_KeyTileRangesRejectsMalformedSpans) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    const auto q = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 64U}, -1.0F, 1.0F, 1U),
+        device);
+    const auto k = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 2U),
+        device);
+    const auto v = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 3U),
+        device);
+    const auto mask = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, 32U, 64U}, 1.0F, 1.0F, 4U),
+        device);
+    const auto interm = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 32U}, 0.0F, 1.0F, 5U),
+        device);
+    const auto u_scaler = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 32U}, 0.0F, 1.0F, 6U),
+        device);
+
+    const std::array<std::vector<uint32_t>, 3> bad_q_ranges = {{
+        {0U, 3U, 3U, 3U},  // endpoint > k_tiles (2)
+        {2U, 1U, 2U, 2U},  // reversed span
+        {1U, 1U, 1U, 1U},  // both spans empty
+    }};
+    for (const auto& bad : bad_q_ranges) {
+        EXPECT_ANY_THROW(
+            metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Arbitrary, mask, 0.0F, true, std::nullopt, bad));
+        EXPECT_ANY_THROW(ttnn::prim::ttml_sdpa_q_bw(
+            q,
+            q,
+            q,
+            k,
+            v,
+            metal::AttentionMaskType::Arbitrary,
+            mask,
+            interm,
+            0.0F,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            bad));
+    }
+
+    const std::array<std::vector<uint32_t>, 3> bad_kv_ranges = {{
+        {0U, 2U, 2U, 2U, 0U, 1U, 1U, 1U},  // endpoint > q_tiles (1)
+        {1U, 0U, 1U, 1U, 0U, 1U, 1U, 1U},  // reversed span
+        {0U, 0U, 0U, 0U, 0U, 1U, 1U, 1U},  // both spans empty
+    }};
+    for (const auto& bad : bad_kv_ranges) {
+        EXPECT_ANY_THROW(ttnn::prim::ttml_sdpa_kv_bw(
+            q,
+            q,
+            k,
+            v,
+            metal::AttentionMaskType::Arbitrary,
+            mask,
+            interm,
+            u_scaler,
+            0.0F,
+            std::nullopt,
+            std::nullopt,
+            bad));
     }
 }

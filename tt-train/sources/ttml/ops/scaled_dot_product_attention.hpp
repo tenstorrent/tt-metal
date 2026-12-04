@@ -16,7 +16,8 @@ namespace ttml::ops {
 // sequence may be longer or shorter than the query's (for example a shared context plus the queries' own rows).
 // When `key_tile_ranges` is provided (4 values per query tile: [start0, end0, start1, end1) in key tiles), the fused
 // kernels visit only those key tiles while still applying `mask` to every visited tile, and the KV backward balances
-// per-key-row work across cores via LPT units.
+// per-key-row work across cores via LPT units. Every token row in a query tile with a restricted range must have at
+// least one unmasked key inside its range; for a query tile containing a fully masked token row, cover [0, Kt).
 // When a gate is provided, the output is sdpa(Q, K, V) * sigmoid(gate); gate has the output's
 // shape (B, H, S, Dv) and receives its own gradient in backward. To save memory, the gated backward
 // overwrites the output's value with grad_gate: don't read it after backward, and don't run backward

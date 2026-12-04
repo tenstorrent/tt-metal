@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -191,10 +192,11 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             operation_attributes.mask_type == AttentionMaskType::Arbitrary,
             "tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
-        TT_FATAL(
-            operation_attributes.tile_ranges.size() == 4U * (qS / tt::constants::TILE_HEIGHT),
-            "tile_ranges must hold 4 values per row tile, got {}",
-            operation_attributes.tile_ranges.size());
+        ttml::metal::validate_tile_ranges(
+            operation_attributes.tile_ranges,
+            qS / tt::constants::TILE_HEIGHT,
+            kS / tt::constants::TILE_HEIGHT,
+            "SDPABackwardQ");
     }
 
     // Validate mask type and mask tensor consistency
