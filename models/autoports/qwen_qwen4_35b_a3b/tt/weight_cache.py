@@ -51,7 +51,7 @@ import ttnn
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
 DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
-CAPTURE_VERSION = 3  # bump when this file's capture recipe changes
+CAPTURE_VERSION = 4  # bump when this file's capture recipe changes
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
@@ -112,7 +112,7 @@ def _stage_modules():
 
 RECIPE_KEYS = ("moe.MoeWeights.from_tensors", "moe.MoeWeights.from_checkpoint", "gr.GrWeights",
                "gdn_ref.chip_slice", "layer.GdnLayerWeights.load", "layer.QsaLayerWeights.load", "ple.PleWeights",
-               "head.embedding_tensor", "wc.capture_version")  # fmt: skip
+               "ple._key_perm", "head.embedding_tensor", "wc.capture_version")  # fmt: skip
 
 
 def prep_fingerprints() -> dict:
@@ -142,6 +142,7 @@ def prep_fingerprints() -> dict:
         "qsa_ref.Weights": m["qsa_ref"].Weights,
         "qsa_stage.const_tiles": m["qsa_stage"].const_tiles,
         "ple.PleWeights": m["ple_stage"].PleWeights,
+        "ple._key_perm": m["ple_stage"]._key_perm,
         "head.embedding_tensor": m["head_stage"].embedding_tensor,
         "wc.capture_version": CAPTURE_VERSION,
     }
@@ -449,10 +450,16 @@ def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
     capture_experts(ctx, mesh, rpb, "moe_xp", mw.gu, mw.dn, prec["experts"])
     del mw, lw
     if L == PLE_LAYER:
-        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleWeights
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleWeights, _key_perm
 
         pw = PleWeights(ck)
-        capture_matvec(ctx, mesh, rpb, "pl_key", pw.key_proj.float().T.contiguous(), prec["ple"])
+        # the sfpu glue (add_ple default) permutes the key projection's columns per NG (its _add_glue_sfpu)
+        for bt in variants:
+            lay = Layout(bt)
+            wk = pw.key_proj.float().T[:, _key_perm(lay.NG, lay.T)].contiguous()
+            capture_matvec(ctx, mesh, rpb, "pl_key", wk, prec["ple"])
+            ctx.records[f"pl_key.ng{lay.NG}"] = ctx.records.pop("pl_key")
         capture_matvec(ctx, mesh, rpb, "pl_val", pw.value_proj.float().T.contiguous(), prec["ple"])
         small["ple"] = dict(norm_key=pw.norm_key, norm_query=pw.norm_query, norm_conv=pw.norm_conv, conv=pw.conv)
     return small
