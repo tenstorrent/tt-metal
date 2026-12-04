@@ -1712,3 +1712,36 @@ def test_tilize_retile_sharded_outer_slices_same_padded_height(device):
     torch_input, tt_input, _ = _height_sharded_retile_input(device, [2, 1, 32, 64], 32, 32)
     tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([16, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
     assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+@pytest.mark.parametrize(
+    "tensor_shape, input_tile_height, output_tile_height, shard_height",
+    [
+        ([1, 1, 16, 128], 32, 16, 1024),  # shrink: 1 real output tile-row, 32 input tile-rows in the shard
+        ([1, 1, 64, 128], 16, 32, 512),  # grow: 2 real output tile-rows, 16 in the shard
+    ],
+    ids=str,
+)
+def test_tilize_retile_padded_shard_to_interleaved(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height
+):
+    """A shard far taller than the tensor retiles into an interleaved output: only its real rows reach the output."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [shard_height, tensor_shape[-1]], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=ttnn.Tile([input_tile_height, 32]),
+        memory_config=memory_config,
+    )
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
