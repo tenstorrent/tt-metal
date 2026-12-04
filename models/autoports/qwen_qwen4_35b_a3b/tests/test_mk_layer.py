@@ -49,6 +49,71 @@ def metrics(dev, ref):
     return err, pcc, gain
 
 
+# Router near-ties (tie-aware top-8 check): a device top-8 that differs from the golden one is accepted only when every
+# swapped pair is a near-tie in the golden router logits (gap < TIE_BOUND = 2 x the largest router-logit error measured
+# by tests/test_mk_moe.py, logs/moe_block.json: 0.0095), and then that step's stream is compared (same pcc gate) with
+# an fp32 reference recomputed with the DEVICE's experts. Any other mismatch fails.
+TIE_BOUND = 2 * 0.0095
+
+
+class ForcedMoe:
+    """fp32 reference of one layer's MoE with forced expert ids (reference/model.py moe; experts read one at a time)"""
+
+    def __init__(self, ck, L: int):
+        from models.autoports.qwen_qwen4_35b_a3b.reference.weights import PREFIX
+
+        self.ck, self.names = ck, {k: f"{PREFIX}layers.{L}.mlp.experts.{k}" for k in ("gate_up_proj", "down_proj")}
+        self.cache = {}
+
+    def expert(self, e: int):
+        if e not in self.cache:
+            ws = []
+            for k in ("gate_up_proj", "down_proj"):
+                n = self.names[k]
+                ws.append(self.ck._open(self.ck.weight_map[n]).get_slice(n)[e].float())
+            self.cache[e] = ws
+        return self.cache[e]
+
+    def routed(self, x, logits, ids):
+        """x [2048], logits [256] (golden fp32), ids: the 8 expert ids -> the routed sum [2048]"""
+        probs = torch.softmax(logits.float(), -1)
+        w = probs[ids]
+        w = w / w.sum()
+        out = torch.zeros_like(x)
+        for e, we in zip(ids.tolist(), w):
+            gu, dn = self.expert(e)
+            g_, u_ = (gu @ x).chunk(2)
+            out += (dn @ (torch.nn.functional.silu(g_) * u_)) * we
+        return out
+
+
+def tie_check(gold, t: int, ids_dev, fm: ForcedMoe):
+    """-> (stream_out reference [B, 8192] with near-tie rows recomputed with the device's experts, accepted flips,
+    rejected flips)"""
+    g_ids = gold["moe.topk_ids"][t]
+    lg = gold["moe.router_logits"][t].double()
+    ref = gold["stream_out"][t : t + 1].expand(ids_dev.shape[0], -1).clone()
+    acc_n = rej_n = 0
+    for r in range(ids_dev.shape[0]):
+        G = set(g_ids.tolist()) - set(ids_dev[r].tolist())
+        D = set(ids_dev[r].tolist()) - set(g_ids.tolist())
+        if not G:
+            continue
+        gap = max(float(lg[g]) for g in G) - min(float(lg[d]) for d in D)
+        if gap >= TIE_BOUND:
+            rej_n += 1
+            continue
+        acc_n += 1
+        x = gold["mlp_gr.x"][t].float()
+        y_g = gold["moe.y"][t].float()
+        y_f = y_g - gold["moe.routed"][t].float() + fm.routed(x, gold["moe.router_logits"][t], ids_dev[r].long())
+        c = gold["mlp_gr.c"][t].float()
+        ref[r] = gold["stream_out"][t].float() + ((y_f - y_g)[None, :] * c[:, None]).flatten()
+        print(f"   router near-tie accepted: row {r} golden-only {sorted(G)} device-only {sorted(D)} gap {gap:.4g} "
+              f"< {TIE_BOUND:.4g}", flush=True)  # fmt: skip
+    return ref, acc_n, rej_n
+
+
 def fmt(name, m):
     return f"{name}: err {m[0]:.4g} pcc {m[1]:.6f} gain {m[2]:.5f}"
 
@@ -139,6 +204,7 @@ def run(args):
                 qsa = "qsa.y" in gold
                 if lw is None:
                     lw = (QsaLayerWeights if qsa else GdnLayerWeights).load(ck, L)
+                    fm = ForcedMoe(ck, L)
                 ids = sorted(set(torch.topk(gold["moe.router_logits"], 12, -1).indices.reshape(-1).tolist()))
                 for B in args.B:
                     probe = MkBuilder(mesh, batch=B)
@@ -187,6 +253,7 @@ def run(args):
 
                     times = []
                     agree = []
+                    flips = [0, 0]  # router near-tie flips accepted / mismatches rejected
                     tag = f"L{L} {gname} B={B}"
                     for t in range(args.steps):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
@@ -205,9 +272,12 @@ def run(args):
                         h.prog.run()
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)
-                        mo = acc("stream_out", metrics(out, rep(gold["stream_out"])))
-                        dm = max((stream.get(c) - out).abs().max().item() for c in range(1, 4))
                         ids_d, _, _ = topk_result(h.moe, B, 0)
+                        sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:B], fm)
+                        flips[0] += n_acc
+                        flips[1] += n_rej
+                        mo = acc("stream_out", metrics(out, sref))
+                        dm = max((stream.get(c) - out).abs().max().item() for c in range(1, 4))
                         a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(B))
                         agree.append(a / (8 * B))
                         times.append(stage_times(h))
@@ -241,7 +311,7 @@ def run(args):
                             print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))}", flush=True)
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.obuf)[0]).float().reshape(-1, 1024)[:B]
                             print(
-                                f"   {fmt('qsa out (obuf)', metrics(ob, rep(gold['qsa.attn_out'])[:, :1024]))}",
+                                f"   {fmt('qsa out (obuf)', metrics(ob, rep(gold['qsa.attn_out'])[:, :1024] * torch.sigmoid(rep(gold['qsa.gate'])[:, :1024])))}",
                                 flush=True,
                             )
                     if st is not None:
@@ -251,6 +321,8 @@ def run(args):
                     for k, v in worst.items():
                         print(f"{tag} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
                     good = worst["stream_out"][1] > 0.9999 and ("state" not in worst or worst["state"][1] > 0.999)
+                    good &= flips[1] == 0
+                    print(f"{tag} router top-8 flips: {flips[0]} accepted near-ties, {flips[1]} rejected", flush=True)
                     ok &= good
                     # per stage: median over steps 1.. (step 0 includes the first-launch skew)
                     tt = times[1:] or times
@@ -262,7 +334,8 @@ def run(args):
                           f"-> last stage end); stage last ends (us, median over steps): " +
                           "; ".join(f"{n} {v:.1f}" for n, v in end.items()), flush=True)  # fmt: skip
                     report.append(dict(layer=L, gold=gname, B=B, ok=good, worst=worst, top8_agree=min(agree),
-                                       total_us=tot, stage_end_us=end, stage_delta_us=med))  # fmt: skip
+                                       total_us=tot, stage_end_us=end, stage_delta_us=med, tie_flips=flips[0],
+                                       rejected_flips=flips[1]))  # fmt: skip
                     h = st = stream = hp = ple = None  # free the L1 of this B (incl. the PLE program)
                     if qsa:
                         del qst, qt
