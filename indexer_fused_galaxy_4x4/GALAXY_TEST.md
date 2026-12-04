@@ -21,7 +21,7 @@ Earlier runs:
 - 4x4, runs 1-3 (`README.md`, `run2/`, `run3/` here). Run 3 passed everything: the op's 4x4 test 13 + 13 + 22 and the
   layer's 24 4x4 cases with the fused stem.
 
-What changed since run 3 (commit `3fc93c1d5af`), and why this run:
+What changed since run 3 (commits `3fc93c1d5af` and `a54882512d5`), and why this run:
 - **The op's exchange buffers are now circular buffers.** The send entries and landing zones were an L1 tensor the op
   allocated per call; they are now the program's first circular buffers, at the same L1 address on every core of
   every chip, written by the neighbouring chips over the fabric. This changes how data lands across chips, so it must
@@ -30,8 +30,13 @@ What changed since run 3 (commit `3fc93c1d5af`), and why this run:
   room, else L1 with the warning `Allocating semaphores in L1, which may fragment L1 ...`. The op tests open meshes
   without L1_SMALL (warning expected); the layer tests open them as the models do (no warning expected if there is
   room). Count that warning in each log.
+- **Row blocks.** Above about 5,120 rows per SP chip (Kimi K3.1) / 4,224 (GLM-5.3) the op used to refuse the call
+  (L1). It now runs the rows in several passes ("row blocks"), with a per-block handshake between neighbouring chips
+  over the fabric. The op's 4x4 test has a new `test_galaxy_4x4_row_blocks` (10,240 rows per SP chip, the 40,960-token
+  stage chunk, on each layout's last fabric) that runs this handshake on real carves for the first time.
 - New refusals (non-default tiles, a tensor not on every device of the mesh) and output placement labels. The tests
   cover them; nothing to do here.
+- `test_galaxy_4x4_ring_refused` was dropped by mistake in `3fc93c1d5af` and is back in `a54882512d5`.
 - **Open question this run answers:** on a QuietBox 2 (4 chips) the fused stem saves little untraced, because host
   dispatch to 4 chips is cheap and hides under device time. On the 8x4 (32 chips) run 1 measured large untraced
   savings at 640 rows (stem host time 343 → 89 us Kimi K3.1, 572 → 98 us GLM-5.3). Steps 5 and 6 measure fused vs chain
@@ -64,7 +69,7 @@ git submodule update --init --recursive
 [ -d python_env ] || ./create_venv.sh
 source python_env/bin/activate
 git rev-parse --short HEAD                       # record this: the SHA you tested
-git merge-base --is-ancestor 3fc93c1d5af HEAD && echo HAS_RUN4_CHANGES   # must print HAS_RUN4_CHANGES
+git merge-base --is-ancestor a54882512d5 HEAD && echo HAS_RUN4_CHANGES   # must print HAS_RUN4_CHANGES
 python3 -c "import ttnn; assert not hasattr(ttnn.experimental, 'indexer_fused_scratch_tensor'); print('NEW_OP_LOADED')"
 rm -rf /tmp/glm_5_3_mla_ref_cache /tmp/kimi_k3_1_mla_ref_cache
 rm -rf galaxy_logs && mkdir -p galaxy_logs
@@ -82,7 +87,7 @@ step 5 is skipped.
 ```bash
 OP=tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/run_galaxy_4x4.sh
 op() {  # op <half> <layout>
-  timeout -k 1m 1800 $OP --half "$1" --layouts "$2" -- -v --timeout=600 -rs 2>&1 | tee "galaxy_logs/op_$2_$1.log"
+  timeout -k 1m 3600 $OP --half "$1" --layouts "$2" -- -v --timeout=900 -rs 2>&1 | tee "galaxy_logs/op_$2_$1.log"
   echo "op $2 $1 exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
 }
 op top tray &
@@ -90,7 +95,8 @@ op bottom tray &
 wait
 ```
 
-Each log must end with 13 passed (10 `test_galaxy_4x4`, 3 `test_galaxy_4x4_ring_refused`).
+Each log must end with 19 passed (10 `test_galaxy_4x4`, 6 `test_galaxy_4x4_row_blocks`, 3
+`test_galaxy_4x4_ring_refused`).
 
 ## Step 2: op 4x4 test on the sub-torus
 
@@ -99,12 +105,14 @@ pgrep -af pytest                                 # must print nothing
 op top subtorus                                  # --half does not apply to the sub-torus
 ```
 
-The log must end with 22 passed (20 + 2).
+The log must end with 30 passed (20 `test_galaxy_4x4`, 8 `test_galaxy_4x4_row_blocks`, 2
+`test_galaxy_4x4_ring_refused`).
 
 Case id: `<layout>-<fabric>-<model>-sp<sp_axis>-<linear|ring>`; the production 4x4 stage is
 `tray-FABRIC_2D_TORUS_X-<model>-sp1-linear`. Expected device times (`grep INDEXER-FUSED-PERF`), as in run 3
 (`run3/README.md`, table 1): production stage Kimi K3.1 ≈34.7 us, GLM-5.3 ≈51.3-51.6 us; Kimi K3.1 Ring ≈30 us. A case
-more than 10 % slower than its run 3 median is a finding: list it.
+more than 10 % slower than its run 3 median is a finding: list it. `test_galaxy_4x4_row_blocks` checks accuracy only
+(no timing); a hang there points at the row-block handshake: record its triage report.
 
 ## Step 3: the layer's 4x4 cases with the fused stem
 
@@ -232,7 +240,7 @@ Write `indexer_fused_galaxy_4x4/run4/README.md`:
 - a summary table: step, expected, result;
 - table 1, the op 4x4 test: one row per case id (tray top, tray bottom, sub-torus), result, median / min / max us, and
   the change against run 3's median;
-- table 2, the op refusals;
+- table 2, the op refusals and `test_galaxy_4x4_row_blocks` (case id, result);
 - table 3, the layer 4x4 cases: 24 case ids, result, PCC, change against run 3;
 - table 4, the layer on the 8x4: chain and fused counts, PCC per case;
 - table 5, the stem on the 8x4 by rows per SP chip and model: traced device time chain / fused / saving; untraced
