@@ -28,8 +28,11 @@ namespace msa_cb = ::sparse_sdpa_msa::recipe_cb;
 using tt::tt_metal::CBDescriptor;
 using tt::tt_metal::CBFormatDescriptor;
 
+// An fp8 Q unpacks to the DEST and tilizes from there (tt-metal requires a 32-bit DEST beside an fp8 CB): the recipe
+// runs on a 32-bit DEST (STANDARD / FAST keep their BF16 state, with_fp32_dest).
 recipes::PrecisionPolicy msa_policy(const SparseSDPAMsaParams& attrs, const SparseSDPAMsaInputs& t) {
-    return recipes::resolve_precision_policy(recipes::select_recipe(attrs.precision, t.k.dtype()));
+    const auto policy = recipes::resolve_precision_policy(recipes::select_recipe(attrs.precision, t.k.dtype()));
+    return t.q.dtype() == DataType::FP8_E4M3 ? recipes::with_fp32_dest(policy) : policy;
 }
 
 // Compile-time args filled by index name (sparse_sdpa_msa_common.hpp) so the factory and the kernel share one

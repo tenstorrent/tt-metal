@@ -63,7 +63,7 @@ ttnn::Tensor sparse_sdpa_msa(
             sp_axis);
     }
 
-    // fp8 Q tilizes through the 32-bit DEST, so it defaults to an FP32-state recipe.
+    // fp8 Q tilizes through the 32-bit DEST: it takes the fp8 default (a recipe on a 32-bit DEST).
     const bool q_is_fp8 = (q.dtype() == ttnn::DataType::FP8_E4M3);
     const SDPAPrecision resolved_precision =
         precision.value_or(q_is_fp8 ? kSparseFp8Precision : SDPAPrecision::STANDARD);

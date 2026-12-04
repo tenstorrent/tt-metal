@@ -91,8 +91,13 @@ DataType sparse_k_tile_dtype(const OpDims& d) {
     return !d.scaled_kv && d.kv_df == tt::DataFormat::Fp8_e4m3 ? DataType::BFLOAT8_B : DataType::BFLOAT16;
 }
 
+// fp8 rows (q or kv) unpack to the DEST and tilize from there, and tt-metal requires a 32-bit DEST beside an fp8 CB:
+// fp8 inputs run the precision's recipe on a 32-bit DEST (STANDARD / FAST keep their BF16 state, with_fp32_dest).
 recipes::PrecisionPolicy sparse_policy(const SparseSDPAParams& attrs, const OpDims& d) {
-    return recipes::resolve_precision_policy(recipes::select_recipe(attrs.precision, sparse_k_tile_dtype(d)));
+    const auto policy =
+        recipes::resolve_precision_policy(recipes::select_recipe(attrs.precision, sparse_k_tile_dtype(d)));
+    const bool fp8 = d.q_df == tt::DataFormat::Fp8_e4m3 || d.kv_df == tt::DataFormat::Fp8_e4m3;
+    return fp8 ? recipes::with_fp32_dest(policy) : policy;
 }
 
 // Gathered chunks per recipe step. A step narrower than one full QK subblock (the recipes' widest, 4 tiles:
@@ -145,7 +150,7 @@ SparseLayout sparse_make_layout(
     layout.q_tiles = recipes::recipe_compute_q_tiles(policy, pass_rows, step_kt);
     const uint32_t q_tiles = layout.q_tiles;
     // In-place V needs PV subblocks at least as wide as the BF16 recipes' two-row groups; a narrower V gets its own CB.
-    layout.v_in_k = fp32 || recipes::recipe_subblock_width(d.vDHt) >= 2;
+    layout.v_in_k = fp32 || recipes::recipe_pv_subblock_width(d.vDHt, policy) >= 2;
     const tt::DataFormat q_format =
         d.q_df == tt::DataFormat::Fp8_e4m3 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const auto& grid = attrs.worker_core_grid;

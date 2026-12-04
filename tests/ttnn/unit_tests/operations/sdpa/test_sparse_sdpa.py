@@ -352,6 +352,93 @@ def test_sparse_sdpa_query_groups(device, kind):
     assert_pcc_per_token(ttnn.to_torch(out).float(), expected)
 
 
+# ---- fp8 inputs on each offered precision (a 32-bit DEST): STANDARD (the default) keeps BF16 scores on a 32-bit DEST,
+#      BALANCED / ACCURATE FP32 state. H = 96: a row pair plus a single-row group; peaked q (x 8) moves row maxima
+#      past the reference, so fused chunks redo groups (the O rescale one tile per pass on the 4-tile DEST) ----
+@run_for_blackhole()
+@pytest.mark.parametrize("q_gain", [1.0, 8.0], ids=["randn", "peaked"])
+@pytest.mark.parametrize("kind", ["q_fp8", "kv_fp8", "scaled_kv"])
+@pytest.mark.parametrize(
+    "precision,max_rel_l2",
+    [
+        (None, 0.025),
+        (ttnn.SDPAPrecision.STANDARD, 0.025),
+        (ttnn.SDPAPrecision.BALANCED, 0.015),
+        (ttnn.SDPAPrecision.ACCURATE, 0.015),
+    ],
+    ids=["default", "standard", "balanced", "accurate"],
+)
+def test_sparse_sdpa_fp8_precisions(device, kind, q_gain, precision, max_rel_l2):
+    H, S, T, TOPK, kc = 96, 16, 1024, 512, 128
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK - (s * 29) % 200, seed=11)
+    q = q * q_gain
+    kwargs = dict(scale=SCALE, k_chunk_size=kc)
+    if precision is not None:
+        kwargs["precision"] = precision
+    if kind == "scaled_kv":
+        tt_kv, kv_held = make_scaled_kv_cache(device, 1, T, seed=12)
+        q_held = q.to(torch.bfloat16).float()
+        tt_q = bf16_dev(q, device)
+        kwargs["kv_format"] = SCALED_FP8_KV
+    else:
+        q_fp8, kv_fp8 = kind == "q_fp8", kind == "kv_fp8"
+        tt_q = to_dev(q.float() if q_fp8 else q.to(torch.bfloat16), device, ttnn.fp8_e4m3 if q_fp8 else ttnn.bfloat16)
+        tt_kv = to_dev(
+            kv.float() if kv_fp8 else kv.to(torch.bfloat16), device, ttnn.fp8_e4m3 if kv_fp8 else ttnn.bfloat16
+        )
+        kwargs["kv_format"] = FP8_KV if kv_fp8 else BF16_KV
+        q_held = q.to(torch.float8_e4m3fn if q_fp8 else torch.bfloat16).float()
+        kv_held = kv.to(torch.float8_e4m3fn if kv_fp8 else torch.bfloat16).float()
+    out = ttnn.to_torch(ttnn.transformer.sparse_sdpa(tt_q, tt_kv, idx_dev(indices, device), V_DIM, **kwargs)).float()
+    expected = golden(q_held, kv_held, indices, SCALE, V_DIM)
+    rel_l2 = ((out - expected).norm() / expected.norm()).item()
+    assert torch.isfinite(out).all(), "non-finite output"
+    assert rel_l2 <= max_rel_l2, f"rel-L2 {rel_l2:.4f} > {max_rel_l2}"
+    assert_pcc_per_token(out, expected)
+
+
+# ---- fp8 on STANDARD with a K chunk of an odd number of tiles (unfused: QK subblocks one tile wide), odd and even head
+#      tile rows (H96: the unfused kernel's single-row group on the 32-bit DEST; H128: one row per pass at the L1 floor
+#      of k_chunk_size 800) ----
+@run_for_blackhole()
+@pytest.mark.parametrize("kind", ["kv_fp8", "scaled_kv"])
+@pytest.mark.parametrize(
+    "H,S,T,TOPK,kc", [(96, 16, 2048, 640, 160), (64, 24, 2048, 480, 96), (128, 8, 4096, 1600, 800)]
+)
+def test_sparse_sdpa_fp8_standard_odd_chunk_tiles(device, kind, H, S, T, TOPK, kc):
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK - (s * 37) % (TOPK // 2), seed=13)
+    kwargs = dict(scale=SCALE, k_chunk_size=kc, precision=ttnn.SDPAPrecision.STANDARD)
+    if kind == "scaled_kv":
+        tt_kv, kv_held = make_scaled_kv_cache(device, 1, T, seed=14)
+        kwargs["kv_format"] = SCALED_FP8_KV
+    else:
+        tt_kv = to_dev(kv, device, ttnn.fp8_e4m3)
+        kv_held = kv.to(torch.float8_e4m3fn).float()
+        kwargs["kv_format"] = FP8_KV
+    out = ttnn.transformer.sparse_sdpa(bf16_dev(q, device), tt_kv, idx_dev(indices, device), V_DIM, **kwargs)
+    expected = golden(q.to(torch.bfloat16).float(), kv_held, indices, SCALE, V_DIM)
+    out = ttnn.to_torch(out).float()
+    rel_l2 = ((out - expected).norm() / expected.norm()).item()
+    assert rel_l2 <= 0.025, f"rel-L2 {rel_l2:.4f}"
+    assert_pcc_per_token(out, expected)
+
+
+@run_for_blackhole()
+def test_sparse_sdpa_fp8_rejects_fast(device, expect_error):
+    H, S, T, TOPK = 32, 32, 128, 32
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
+    with expect_error(RuntimeError, "FAST is not offered for fp8"):
+        ttnn.transformer.sparse_sdpa(
+            bf16_dev(q, device),
+            to_dev(kv, device, ttnn.fp8_e4m3),
+            idx_dev(indices, device),
+            V_DIM,
+            kv_format=FP8_KV,
+            k_chunk_size=TOPK,
+            precision=ttnn.SDPAPrecision.FAST,
+        )
+
+
 # ---- minimal PCC vs the sparse_mla golden: single chunk + multi chunk, all-valid + a boundary mask ----
 @run_for_blackhole()
 @pytest.mark.parametrize(
@@ -925,7 +1012,8 @@ def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id
         (64, 32, 4096, 2048, K_DIM, V_DIM, 128, "all", True),  # GLM chunk 1024 per chip: half a token per core
         (64, 32, 1024, 512, K_DIM, V_DIM, 128, "mixed", True),  # sentinel tails
         (64, 40, 1024, 512, K_DIM, V_DIM, 128, "causal", True),  # prefill-like valid counts
-        # Sqt=4: the precision recipe's state leaves no L1 for split-K's merge buffers at 128 heads: whole-token split
+        # Sqt=4: BF16 K/V leaves no L1 for split-K's merge buffers at 128 heads (whole-token split); plain FP8 on
+        # STANDARD (its default; BFP8 K tiles) leaves room for them
         (128, 16, 1024, 512, K_DIM, V_DIM, 64, "mixed", "l1"),
         (32, 1, 4096, 2048, 512, 256, 32, "all", True),  # Qwen 3.8 QSA decode: 1 row, 64 chunks on 2 cores
         (32, 5, 4096, 2080, 512, 256, 32, "mixed", True),  # QSA rows with 65 chunks: 32 + 33 per token
@@ -937,12 +1025,12 @@ def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, 
     """BF16 and plain FP8 KV must use split-K only when 2S <= cores and match the torch golden (PCC)."""
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
-    l1_bound = split == "l1"  # 2S <= cores, but the split-K CBs do not fit L1
-    split = False if l1_bound else split
+    l1_bound = split == "l1"  # 2S <= cores, but the split-K CBs fit L1 only with plain FP8 K/V
+    fp8 = kv_dtype == ttnn.fp8_e4m3
+    split = fp8 if l1_bound else split
     if (split or l1_bound) != (2 * S <= cores):
         pytest.skip(f"case needs 2S {'<=' if split or l1_bound else '>'} cores ({cores})")
     q, kv, indices = make_inputs(H, S, T, TOPK, k_dim, nv_pattern(nv_id, TOPK), seed=77)
-    fp8 = kv_dtype == ttnn.fp8_e4m3
     kv_format = FP8_KV if fp8 else BF16_KV
     tt_q = bf16_dev(q, device)
     tt_kv = to_dev(kv if fp8 else kv.to(torch.bfloat16), device, kv_dtype)

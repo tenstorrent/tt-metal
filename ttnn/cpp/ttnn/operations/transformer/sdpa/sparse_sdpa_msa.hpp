@@ -38,9 +38,9 @@ namespace ttnn::transformer {
 // `enable_kv_block_cache`: per-core L1 cache for re-selected K/V blocks, sized from the free L1 at call time (the
 // streamed kernels run when fewer than topk slots fit). Output is identical either way; full contract on
 // SparseSDPAMsaParams::enable_kv_block_cache.
-// `precision`: the numerics recipe (sdpa_config.hpp). Default STANDARD for bf16 q; fp8 q tilizes through the FP32 dest
-// and accepts only BALANCED (kSparseFp8Precision, its default) or ACCURATE. compute_kernel_config is accepted and
-// ignored (one deprecation warning).
+// `precision`: the numerics recipe (sdpa_config.hpp). Default STANDARD for bf16 q, and kSparseFp8Precision (STANDARD)
+// for fp8 q, which runs the recipe on a 32-bit DEST; fp8 q accepts STANDARD, BALANCED and ACCURATE (not FAST).
+// compute_kernel_config is accepted and ignored (one deprecation warning).
 ttnn::Tensor sparse_sdpa_msa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,
