@@ -72,10 +72,9 @@ class Opts:
         self.gr_tail = True  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
         self.xp_items_dram = True  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
-        self.route_dev = (
-            False  # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values +
-        )
-        # 8 ids per token instead of the 256 logits (host: softmax of the 8)
+        # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values + 8 ids per token
+        # instead of the 256 logits (host: softmax of the 8)
+        self.route_dev = True
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
