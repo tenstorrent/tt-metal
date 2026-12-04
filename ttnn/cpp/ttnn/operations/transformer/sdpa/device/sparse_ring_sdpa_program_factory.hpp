@@ -76,6 +76,38 @@ inline std::string sparse_ring_core_units_env() {
     return e != nullptr ? std::string(e) : std::string();
 }
 
+// a73 "need": per shard, a bitmask of the source shards whose K/V any of its Q blocks keeps
+// (TT_SPARSE_RING_SHARD_NEED="m0,m1,...", one per shard). Ring iterations of other shards are dropped from the
+// active mask, so the first pass's reader no longer waits for their arrival in the fused all-gather (the refiner:
+// radius 2 over 8 T slices reads at most 5 of 8 shards). Default unset; keyed in the program hash.
+inline std::string sparse_ring_shard_need_env() {
+    const char* e = std::getenv("TT_SPARSE_RING_SHARD_NEED");
+    return e != nullptr ? std::string(e) : std::string();
+}
+
+inline std::vector<std::vector<uint32_t>> sparse_ring_core_units();
+
+inline std::vector<uint32_t> sparse_ring_shard_need() {
+    std::vector<uint32_t> out;
+    const std::string s = sparse_ring_shard_need_env();
+    uint32_t v = 0;
+    bool any = false;
+    for (const char c : s) {
+        if (c >= '0' && c <= '9') {
+            v = v * 10 + static_cast<uint32_t>(c - '0');
+            any = true;
+        } else if (c == ',') {
+            out.push_back(any ? v : 0xFFFFFFFFu);
+            v = 0;
+            any = false;
+        }
+    }
+    if (any) {
+        out.push_back(v);
+    }
+    return out;
+}
+
 inline std::vector<std::vector<uint32_t>> sparse_ring_core_units() {
     std::vector<std::vector<uint32_t>> lists;
     const std::string s = sparse_ring_core_units_env();

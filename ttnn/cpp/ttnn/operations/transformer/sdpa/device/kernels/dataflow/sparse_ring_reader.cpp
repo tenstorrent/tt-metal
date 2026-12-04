@@ -553,8 +553,13 @@ void kernel_main() {
         for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
             const bool ring_iter_is_active = ((active_ring_iter_mask >> ring_iter) & 1u) != 0;
             const uint32_t ring_id = [&]() -> uint32_t {
-                if (q_pass > 0) {
+                if (q_pass > 0 || !ring_iter_is_active) {
                     // Every shard arrived (and was read) in the first pass: replay the ring order without waits.
+                    // a73: an inactive iteration's shard is never read, so the first pass does not wait for it either
+                    // (the waits are thresholds: a later active shard's wait covers the arrivals before it).
+                    if (q_pass == 0) {
+                        return fused_op_receiver.seq.get_next_ring_id([](uint32_t, uint32_t) {});
+                    }
                     return ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
                         ring_seq_replay.get_next_ring_id([](uint32_t, uint32_t) {}),
                         mesh_rows,

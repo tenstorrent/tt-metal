@@ -372,6 +372,19 @@ def _set_core_units(routing: dict, q, k, gqa: bool, program_config) -> None:
             routing[key] = lay.core_units(key[1], key[2], key[3], key[4]) or ""
         val = routing[key]
     os.environ["TT_SPARSE_RING_CORE_UNITS"] = val
+    need = ""
+    if NEED["on"] and lay is not None:
+        if "_need" not in routing:
+            routing["_need"] = lay.shard_need()
+        need = routing["_need"]
+    os.environ["TT_SPARSE_RING_SHARD_NEED"] = need
+
+
+# a73 "need": sparse_ring_sdpa's first pass waits only for the K/V shards a device reads (RefinerWindowLayout.shard_need,
+# TT_SPARSE_RING_SHARD_NEED): with 8 passes per call, the first pass otherwise waits for the whole fused all-gather
+# (~13 ms of a ~45 ms call) though the refiner reads at most 5 of 8 shards (radius 2 in T; not with sbal's swaps).
+# Same arithmetic. MAGI2_RF_NEED=1, opt-in until measured.
+NEED = {"on": False}
 
 
 class RefinerWindowLayout:
@@ -570,6 +583,15 @@ class RefinerWindowLayout:
         self.shard_work = [round(float(w) / float(W.mean()), 3) for w in W]
         return start, count, window_of_block
 
+    def shard_need(self) -> str:
+        """a73 "need": TT_SPARSE_RING_SHARD_NEED, per shard the bitmask of source shards any of its mask rows keeps
+        (its own always)."""
+        out = []
+        for s in range(self.sp):
+            cols = self.mask[s, 0].sum(0).view(self.sp, self.nb_pad).sum(1)
+            out.append(str(sum(1 << j for j in range(self.sp) if int(cols[j]) > 0 or j == s)))
+        return ",".join(out)
+
     def core_units(self, heads: int, share: int, cores: int, cap: int) -> str | None:
         """a73 "wsplit": sparse_ring_sdpa's per-core unit counts for TT_SPARSE_RING_CORE_UNITS, one list per shard:
         the op's flat units (GQA-share order, each side unit at its share_side_unit position) cut into `cores`
@@ -715,7 +737,8 @@ def refiner_window_attention(
         block_counts=routing["block_counts"],
         **side_kw,
     )
-    os.environ["TT_SPARSE_RING_CORE_UNITS"] = ""  # a73: wsplit for this call only
+    os.environ["TT_SPARSE_RING_CORE_UNITS"] = ""  # a73: wsplit / need for this call only
+    os.environ["TT_SPARSE_RING_SHARD_NEED"] = ""
     if side is None:
         return out
     ttnn.deallocate(side_kw["side_q"])
