@@ -1382,6 +1382,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["spread"] = "spread" in toks
     rm.RF["share"] = "share" in toks
     rm.RF["qkva2a"] = "qkva2a" in toks
+    rm.RF["kv8"] = "kv8" in toks  # a51 (low precision): K / V of the attention in bfloat8_b
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks

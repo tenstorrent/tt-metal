@@ -276,6 +276,11 @@ class RefinerAttention(Module):
             k = rope.apply(self.k_norm.exact(k_r, m), dtype=ttnn.bfloat16)
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_r)
+        if RF.get("kv8"):  # a51, low precision only: K / V to bfloat8_b (half the attention's K / V bytes)
+            k8, v8 = ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            k, v = k8, v8
         r = q.shape[2]
         hc = max(1, min(RF["hpc"], self.hq))
         if gqa:
@@ -469,10 +474,12 @@ class Magi2RefinerTransformer(Module):
         MAGI2_RLP_BF8 (bf8 weights, default 1)."""
         f = lambda name, d: getattr(ttnn.MathFidelity, os.environ.get(name, d))  # noqa: E731
         return {"fidelity": f("MAGI2_RLP_FIDELITY", "HiFi2"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "HiFi2"),
-                "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1"}  # fmt: skip
+                "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1",
+                "kv8": os.environ.get("MAGI2_RLP_KV8", "0") == "1"}  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, sdpa_fidelity=ttnn.MathFidelity.HiFi2,
-                          bf8_weights: bool = True) -> None:  # fmt: skip
+                          bf8_weights: bool = True, kv8: bool = False) -> None:  # fmt: skip
+        RF["kv8"] = kv8  # a51: the attention's K / V in bfloat8_b
         """The refiner's lossy configuration (a45; the pipeline applies it with MAGI2_LOW_PRECISION=1): the layers'
         linears at `fidelity` (fp32 accumulation kept) with bfloat8_b weights, the window attention at
         `sdpa_fidelity`. Norms, RoPE, residual (fp32) and the adapters stay as they are. Row-split weights are made
