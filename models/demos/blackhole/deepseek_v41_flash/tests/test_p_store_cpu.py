@@ -2489,6 +2489,35 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc, stats):
     monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
     monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
     tst, rec = _trace_emu(fk, monkeypatch)
+    # (route 4, coordinator 12-04: every capture's in-capture allocations still alive after it, by trace id, for the registry check)
+    caps, _begin, _end = {}, fk.begin_trace_capture, fk.end_trace_capture
+
+    def begin_rec(md, cq_id=0):
+        tid = _begin(md, cq_id=cq_id)
+        caps[tid] = set(fk.live)
+        return tid
+
+    def end_rec(md, tid, cq_id=0):
+        _end(md, tid, cq_id=cq_id)
+        caps[tid] = set(fk.live) - caps[tid]
+
+    monkeypatch.setattr(fk, "begin_trace_capture", begin_rec, raising=False)
+    monkeypatch.setattr(fk, "end_trace_capture", end_rec, raising=False)
+    # (the device's bank ranges, as ttnn.reports.get_buffers gives them: every live buffer on 2 devices; and perf-trace's hook)
+    import types as _types
+
+    def get_buffers(md):
+        return [
+            _types.SimpleNamespace(device_id=d, address=u, max_size_per_bank=64 + u % 7, buffer_type="BufferType.DRAM")
+            for u in sorted(fk.live)
+            for d in (0, 1)
+        ]
+
+    monkeypatch.setattr(fk, "reports", _types.SimpleNamespace(get_buffers=get_buffers), raising=False)
+    from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as TOV
+
+    declared = {}
+    monkeypatch.setattr(TOV, "declare_keeps", lambda key, keeps, why: declared.__setitem__(key, keeps), raising=False)
 
     def check_stats(sf, npc, groups, mode, captures_in_bind=0):
         rb = {k: v for k, v in sf.items() if k.startswith("rb_")}
@@ -2595,6 +2624,23 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc, stats):
             set(fk.live) - live0 == keep and len(keep) > 0
         )  # (the KV capture allocates nothing; the keys only their kept outputs)
         assert st.capture_rebuild_traces() == 0  # (idempotent)
+        # (route 4: the registry lists EXACTLY each rebuild capture's in-capture allocations alive after it; KV: none)
+        reg = PV.rebuild_trace_kept()
+        tids = [kvc._tr["tid"]] + [tr["tid"] for tr in kb._trs.values()]
+        assert sorted(caps) == sorted(tids) and all(str(t) in reg for t in tids), (sorted(caps), sorted(reg))
+        for t in tids:
+            assert {e["addr"] for e in reg[str(t)]} == caps[t], (t, reg[str(t)], caps[t])
+            assert all(e["label"].startswith("keys ") and e["layers"] for e in reg[str(t)]), reg[str(t)]
+        assert reg[str(kvc._tr["tid"])] == [] and all(reg[str(tr["tid"])] for tr in kb._trs.values())
+        for (
+            t
+        ) in tids:  # (per-device ranges [addr, addr + max_size_per_bank); the overlap checker got the same, deduped)
+            for e in reg[str(t)]:
+                assert e["reader"] and e["ranges"] == [
+                    dict(device=d, lo=e["addr"], hi=e["addr"] + 64 + e["addr"] % 7) for d in (0, 1)
+                ], e
+            want = sorted({("DRAM", r["lo"], r["hi"]) for e in reg[str(t)] for r in e["ranges"]})
+            assert declared[str(t)] == want, (t, declared.get(str(t)), want)
         wipe(kvc, kb)
         r0 = len(tst["replays"])
         live = set(fk.live)
@@ -2607,6 +2653,7 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc, stats):
         kb.free()
         kvc.free()
         assert not tst["traces"]
+        assert not any(str(t) in PV.rebuild_trace_kept() for t in tids)  # (released traces leave the registry)
         store_api.install(None)
     for L in LS:
         for k in got["0"][0][L]:

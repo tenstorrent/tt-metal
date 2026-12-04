@@ -169,6 +169,89 @@ def _rb_begin(st):
         st.stats["rb_captures_total"] = int(getattr(st, "rb_captures_total", 0))
 
 
+_KEPT: dict = {}  # str(trace id) -> the buffers its capture allocated and kept (rebuild_trace_kept)
+
+
+def rebuild_trace_kept() -> dict:
+    """route (4), coordinator 12-04 (rel8's served gate, TRACE_TRACK=gate): every LIVE store rebuild trace -> EXACTLY the buffers its
+    capture allocated and kept alive after it: {"MeshTraceId(N)": [entry, ...]}; entry = {trace_id, addr (buffer_address(): the mesh
+    buffer, the same base on every device), label ("kv" none / "keys tb" / "keys rm" / "keys emb" / "keys k8"), dtype, layout, shape,
+    layers, ranges: [{device, lo, hi}] (lo = addr, hi = addr + max_size_per_bank, ttnn.reports.get_buffers; absent where that API
+    is not)}. A KV rebuild trace keeps nothing (its list is empty); a key group's capture keeps its ttnn ops' outputs (bf16
+    typecast, untilize, embedding, bfp8 typecast; reshape views folded into their buffer), each written and fully consumed inside
+    every replay of its own trace (no later piece, P chunk or decode replay reads one). Released traces drop out (free_trace).
+    """
+    import copy
+
+    return copy.deepcopy(_KEPT)
+
+
+def _trace_key(tid) -> str:
+    return str(tid)
+
+
+_KEPT_READER = {  # (the op that reads each kept buffer inside the same replay, for the overlap checker's log)
+    "keys tb": "ttnn.to_layout (untilize)",
+    "keys rm": "ttnn.embedding (its table)",
+    "keys emb": "ttnn.typecast (to bfp8)",
+    "keys k8": "copy_multi (or, LOCALSEL, the SP gather into gs)",
+}
+
+
+def _register_kept(st, tid, tensors, layers):
+    """``tensors`` [(label, tensor)] kept by the capture of trace ``tid``: one entry a distinct buffer (+ its per-device bank ranges)
+    into the registry, and one log line for log-parsing gates (PONE_STORE_REBUILD_KEPT)"""
+    import json
+    import re
+
+    key = _trace_key(tid)
+    m = re.search(r"(\d+)", key)
+    by_addr = {}
+    for label, t in tensors:
+        a = int(t.buffer_address())
+        if a in by_addr:  # (a reshape view shares its source's buffer)
+            continue
+        by_addr[a] = dict(
+            trace_id=int(m.group(1)) if m else None,
+            addr=a,
+            label=label,
+            reader=_KEPT_READER.get(label, ""),
+            dtype=str(t.dtype),
+            layout=str(t.layout),
+            shape=[int(x) for x in t.shape],
+            layers=[int(x) for x in layers],
+        )
+    if by_addr:
+        try:  # (the bank ranges the gate exempts: [address, address + max_size_per_bank) on every device)
+            for b in st.ttnn.reports.get_buffers(st.md):
+                a = int(b.address)
+                if a in by_addr and "DRAM" in str(b.buffer_type):
+                    by_addr[a].setdefault("ranges", []).append(
+                        dict(device=int(b.device_id), lo=a, hi=a + int(b.max_size_per_bank))
+                    )
+        except Exception:  # noqa: BLE001 (no reports API: the addresses alone)
+            pass
+    _KEPT[key] = list(by_addr.values())
+    try:  # (perf-trace's overlap checker: the keeps declared right after the capture, matched there against what it observed)
+        from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as _tov
+
+        if hasattr(_tov, "declare_keeps"):
+            keeps = sorted({("DRAM", r["lo"], r["hi"]) for e in _KEPT[key] for r in e.get("ranges", ())})
+            _tov.declare_keeps(key, keeps, "store rebuild trace: each keep written and read inside its own replay")
+    except ImportError:
+        pass
+    try:
+        from loguru import logger
+
+        logger.info(f"PONE_STORE_REBUILD_KEPT trace {key}: {json.dumps(_KEPT[key])}")
+    except ImportError:
+        pass
+
+
+def _unregister_kept(tid):
+    _KEPT.pop(_trace_key(tid), None)
+
+
 def _rb_captured(st, n):
     """a capture of n rebuild pieces: the store's running total (never reset), and the request's count when one is bound"""
     if not n:
@@ -747,6 +830,7 @@ class KVCache:
             return tid
 
         tr["tid"] = _rb_call(st, "capture", cap)
+        _register_kept(st, tr["tid"], [], sorted(self.buf))  # (route 4: the KV piece keeps nothing)
         _rb_captured(st, 1)
         return 1
 
@@ -820,6 +904,7 @@ class KVCache:
             return
         if "tid" in self._tr:
             self.ttnn.release_trace(self.store.md, self._tr["tid"])
+            _unregister_kept(self._tr["tid"])
         for k in ("ids", "stage", "g", "runs"):
             if self._tr[k].is_allocated():
                 self.ttnn.deallocate(self._tr[k])
@@ -1379,6 +1464,16 @@ class BlockKeyCache:
                 return tid
 
             tr["tid"] = _rb_call(st, "capture", cap)
+            # (route 4: the ttnn ops' outputs this capture allocated and keeps, for the served gate's exemption)
+            names = (
+                "keys tb",
+                "keys rm",
+                "keys rm",
+                "keys emb",
+                "keys emb",
+                "keys k8",
+            )  # (tb, rm, tab = rm's view, emb, e4, k8)
+            _register_kept(st, tr["tid"], list(zip(names, tr["keep"])), tr["Ls"])
             n += 1
         _rb_captured(st, n)
         return n
@@ -1520,6 +1615,7 @@ class BlockKeyCache:
         for tr in self._trs.values():
             if "tid" in tr:
                 self.ttnn.release_trace(st.md, tr["tid"])
+                _unregister_kept(tr["tid"])
             st._free(
                 [tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs", "sbase") if k in tr] + tr["keep"], keep=()
             )
