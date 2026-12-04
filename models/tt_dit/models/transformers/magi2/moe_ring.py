@@ -157,7 +157,9 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
                                                ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = io[:-1] + [stamp, out]
     c = expert_kernel.cfg()
-    key = ("mring", id(mesh), MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    from .layers_magi2 import linear_fidelity
+
+    key = ("mring", id(mesh), str(linear_fidelity()), MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -266,7 +268,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     ex_reader_ct += acc(gu) + acc(dn) + acc(x_all) + acc(soff)
     ex_writer_ct = [CB_OUT, CB_PLAN, 9, CB_DN] + acc(dn) + acc(y) + acc(info) + acc(soff)
     ex_compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
-    ex_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    from .layers_magi2 import linear_fidelity  # a74: the experts' lossless fidelity (HiFi2; MAGI2_HIFI4=1 HiFi4)
+
+    ex_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=linear_fidelity(), fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[CB_PART] = ttnn.UnpackToDestMode.UnpackToDestFp32
     ex_cfg.unpack_to_dest_mode = modes
