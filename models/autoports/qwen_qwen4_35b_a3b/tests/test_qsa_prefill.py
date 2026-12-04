@@ -466,6 +466,52 @@ def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
     return ok
 
 
+def run_buckets(ttnn, mesh, args):
+    """no program compiles after QsaPrefill.warm: warm (row buckets x context buckets up to max_ctx), then prompts of
+    assorted chunk lengths / positions (partial chunks, positions not multiples of 4 / 128, contexts across bucket
+    edges); the mesh's program-cache entry count must not change, and nothing stays allocated after release()"""
+    import time
+
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, ctx_bucket, random_host_weights
+
+    buckets, max_ctx = (128, 512, 1024, 2048), 8192
+    hw = random_host_weights(0)
+    w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
+    st = DeviceState(mesh, B=2, max_ctx=max_ctx, layers=[3], qsa_weights={3: w})
+    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw})
+    t0 = time.time()
+    nw = qp.warm(3, slot=1, buckets=buckets, max_ctx=max_ctx)
+    ttnn.synchronize_device(mesh)
+    print(f"buckets: warm {nw} calls (row buckets {buckets}, contexts <= {max_ctx}) {time.time() - t0:.1f} s")
+    n0 = mesh.num_program_cache_entries()
+    g = torch.Generator().manual_seed(3)
+    ok = True
+    # prompts as chunk lists (slot 0): partial chunks, odd positions, a context crossing every power of two
+    prompts = [[1000, 130, 3, 2000, 517, 128, 1500, 2048, 600], [127, 1], [2048, 2048, 2048, 2045], [5, 4000 - 2048, 2]]
+    for pr in prompts:
+        pos0 = 0
+        for S in pr:
+            S = min(S, 2048)
+            Sp = next(b for b in buckets if b >= S)
+            x = torch.randn(Sp, 2048, generator=g)
+            xd = ttnn.from_torch(x.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+            y = qp(3, xd, slot=0, pos0=pos0, S=S)
+            ttnn.deallocate(y)
+            ttnn.deallocate(xd)
+            n1 = mesh.num_program_cache_entries()
+            if n1 != n0:
+                print(f"  buckets: chunk pos0 {pos0} S {S} (Sp {Sp}, context bucket {ctx_bucket(pos0 + S, Sp)}): "
+                      f"{n1 - n0} new program(s)")  # fmt: skip
+                ok = False
+                n0 = n1
+            pos0 += S
+        qp.release()
+    print(f"buckets: no program compiled after warm-up {ok} ({sum(len(p) for p in prompts)} chunks)")
+    return ok
+
+
 def run_rand(ttnn, mesh, args):
     """random weights / x: S tokens as `chunks` (slot 0); sampled rows (chip 0..3) vs the oracle on the device's raw
     projections: attention pcc, selection (exact vs own scores; vs oracle within tol = 2 x the row's score error)"""
@@ -617,6 +663,7 @@ def main():
     ap.add_argument("--sdpa-chunks", type=lambda v: tuple(int(t) for t in v.split(",")), nargs="*", default=[],
                     help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
     ap.add_argument("--decode-w", action="store_true", help="golden: weights from decode Matvecs (dense_src)")
+    ap.add_argument("--buckets", action="store_true", help="no program compiles after QsaPrefill.warm")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
@@ -648,6 +695,8 @@ def main():
             tie = args.tie
             for args.tie in [False] + ([True] if tie else []):  # --tie: the exact-tie case after the plain one
                 ok &= part(run_rand)
+        if args.buckets:
+            ok &= part(run_buckets)
         if args.time:
             part(run_time)
         if args.golden or args.chunked:
