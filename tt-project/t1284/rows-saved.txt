@@ -1,0 +1,24 @@
+Saved decodes joined by /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1284
+  joined bytes equal task 1278's join-new.yuv: True
+A. lossless: L.new (the final code's join of the saved decodes) against the float join (L.cpu):
+  leaves  phase 3 1.058 against 0.997 (+0.061) holds 0.07   R17 1.725 against 1.731 (-0.006) holds 0.05
+  grid    phase 3 1.059 against 1.002 (+0.057) holds 0.07   R17 2.019 against 2.034 (-0.015) holds 0.05
+  text    phase 3 0.996 against 0.965 (+0.031) holds 0.07   R17 1.553 against 1.555 (-0.002) holds 0.05   (given, not judged)
+  lines A1 and A2: PASS
+
+before: L.join (old 8-bit join, CPU redo) against the float join (L.cpu):
+  leaves  phase 3 1.293 against 0.997 (+0.296) OVER 0.07   R17 1.691 against 1.731 (-0.040) holds 0.05
+  grid    phase 3 1.348 against 1.002 (+0.346) OVER 0.07   R17 1.982 against 2.034 (-0.052) OVER 0.05
+  text    phase 3 1.107 against 0.965 (+0.142) OVER 0.07   R17 1.535 against 1.555 (-0.020) holds 0.05   (given, not judged)
+
+before: L.dev (job 366's frames) against the float join (L.cpu):
+  leaves  phase 3 1.264 against 0.997 (+0.267) OVER 0.07   R17 1.702 against 1.731 (-0.029) holds 0.05
+  grid    phase 3 1.307 against 1.002 (+0.305) OVER 0.07   R17 1.925 against 2.034 (-0.109) OVER 0.05
+  text    phase 3 1.091 against 0.965 (+0.126) OVER 0.07   R17 1.547 against 1.555 (-0.008) holds 0.05   (given, not judged)
+
+export (given, not a pass line): L.new against the float join (L.cpu):
+  leaves  phase 3 1.849 against 1.850 (-0.001) holds 0.07   R17 1.083 against 1.085 (-0.002) holds 0.05
+  grid    phase 3 1.868 against 1.984 (-0.116) OVER 0.07   R17 2.027 against 1.955 (+0.072) OVER 0.05
+  text    phase 3 2.310 against 2.203 (+0.107) OVER 0.07   R17 1.811 against 1.792 (+0.019) holds 0.05   (given, not judged)
+
+grid patch of the look: box 10 at [576, 192, 192]: job 366 phase 3 1.550 against 1.022 (+0.528)
