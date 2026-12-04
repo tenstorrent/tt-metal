@@ -88,8 +88,9 @@ SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
 # a59: with auto, the ring SDPA also runs on the reserved CCL row's cores the all-gather leaves free (116 instead of 108
 # workers on the 12 x 10 grid: q chunk 192, 2 per core, busiest core 12 Q tiles instead of 14).
 SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "0") == "1"
-# a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (q384 at full size; 0 keeps q192 / k512)
-SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "384"))
+# a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
+# time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
+SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
 # a59: ring SDPA kernel runs each Q row group's P@V inside the Q@K^T phase (SDPAProgramConfig.interleave_pv;
 # bit-identical; needs even Q chunks, e.g. q192 with MAGI2_SDPA_EXTRA)
 SDPA_INTERLEAVE = os.environ.get("MAGI2_SDPA_IL", "0") == "1"

@@ -76,7 +76,7 @@ def test_ring_sdpa_variants(mesh_device):
         k_chunk = int(os.environ.get("A59_K", "512"))
         extra = (g.x - 2 * links) if os.environ.get("A59_EXTRA", "0") == "1" else 0
         qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, k_chunk, extra=extra)
-        k1 = int(os.environ.get("A59_K1", "384"))  # the model's one-Q-chunk-per-core choice (MAGI2_SDPA_EXTRA_K1)
+        k1 = int(os.environ.get("A59_K1", "0"))  # the model's one-Q-chunk-per-core choice (MAGI2_SDPA_EXTRA_K1)
         if extra and k1 and "A59_Q" not in os.environ and "A59_K" not in os.environ:
             from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_single_chunk
 

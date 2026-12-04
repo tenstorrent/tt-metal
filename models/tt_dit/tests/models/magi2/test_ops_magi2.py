@@ -312,7 +312,7 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
 
         k_auto = int(env.split(",")[1]) if "," in env else 512
         q_auto, w_auto = sdpa_auto_chunks(padded // sp, heads // tp, grid.x, grid.y - 1, k_auto, extra=extra)
-        k1 = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "384"))  # the model's one-Q-chunk-per-core choice
+        k1 = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))  # the model's one-Q-chunk-per-core choice
         if extra and k1:
             from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_single_chunk
 
