@@ -1810,7 +1810,12 @@ class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
 
 @dataclass
 class MATMUL_RING_TILES(RuntimeParameter):
-    """Tiles each matmul L1 buffer (A, B, result) holds; the kernel's running tile index wraps there."""
+    """Tiles each matmul L1 buffer (A, B, result) holds; the kernel's running tile index wraps there.
+
+    Derived from the sweep point, so it stays out of perf reports (it would otherwise change every point's key).
+    """
+
+    perf_report_compile_only = True
 
     ring_tiles_a: int
     ring_tiles_b: int

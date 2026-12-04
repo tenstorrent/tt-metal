@@ -818,7 +818,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_hadamard": "perf_hadamard"},
     },
     "perf_math_matmul": {
-        "version": 7,
+        "version": 6,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -848,9 +848,6 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
-            "ring_tiles_a",
-            "ring_tiles_b",
-            "ring_tiles_res",
             "partial_a",
             "partial_b",
             "partial_face_math",
@@ -1450,9 +1447,6 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
-            "ring_tiles_a",
-            "ring_tiles_b",
-            "ring_tiles_res",
             "partial_a",
             "partial_b",
             "partial_face_math",
