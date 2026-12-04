@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import fcntl
 import glob
 import json
 import os
@@ -206,6 +205,13 @@ class TestConfig:
     STIMULI_MODE: ClassVar[StimuliMode] = StimuliMode.INLINE
     SKIP_JUST_FOR_COMPILE_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_COMPILE"
     SKIP_JUST_FOR_STIMULI_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_STIMULI"
+    SKIP_JUST_FOR_HASH_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_HASH"
+    # --check-variant-collapse: hash every variant, build nothing, and keep the ids the
+    # current test produced so the plugin can compare them across its compile group.
+    HASH_ONLY: ClassVar[bool] = False
+    HASHED_VARIANT_IDS: ClassVar[list[str]] = []
+    # The current test's runtime() axes, set per test by the plugin; empty when it has none.
+    CURRENT_RUNTIME_AXES: ClassVar[tuple[str, ...]] = ()
     _BUILD_DIRS_CREATED: ClassVar[bool] = False
     SPEED_OF_LIGHT: ClassVar[bool] = (
         False  # Should everything be converted to compile-time arguments?
@@ -1316,19 +1322,6 @@ class TestConfig:
                     serialised_data,
                 )
 
-    def collect_hash(self):
-        lock_file = TEMP_DIR / "tt-llk-build-print.lock"
-        lock_file.touch(exist_ok=True)
-
-        with open(lock_file, "w") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                logger.debug("Variant hash: {}", self.variant_id)
-            finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-
-        pytest.skip()
-
     def _barrier_reservation_include(self) -> str:
         """First in the unit, so barrier.h's reservation covers the driver whatever it includes first."""
         if self.profiler_build != ProfilerBuild.Yes:
@@ -1382,7 +1375,11 @@ class TestConfig:
             ]
 
         temp_str = [
-            str(value)
+            str(
+                [t for t in value if getattr(t, "in_variant_hash", True)]
+                if field_name == "templates"
+                else value
+            )
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
         ]
@@ -1463,6 +1460,8 @@ class TestConfig:
             if TestConfig.CODE_SHIFT
             else self.unshifted_variant_id
         )
+        if TestConfig.HASH_ONLY:
+            TestConfig.HASHED_VARIANT_IDS.append(self.variant_id)
 
     def resolve_shared_compile_options(self) -> tuple[str, str, str]:
         """Flags for brisc/coverage. Process-wide ``INCLUDES`` only.
@@ -1883,6 +1882,9 @@ class TestConfig:
         )
 
     def build_elfs(self):
+        # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
+        if TestConfig.HASH_ONLY:
+            return
 
         VARIANT_DIR = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
         if not self.skip_build_header:
@@ -2138,6 +2140,21 @@ class TestConfig:
             else self.boot_mode
         )
 
+    @staticmethod
+    def _collapsed_variant_hint() -> str:
+        """Why a consumer may miss an ELF the producer did build, for a test with runtime() axes."""
+        if (
+            TestConfig.BUILD_MODE != BuildMode.CONSUME
+            or not TestConfig.CURRENT_RUNTIME_AXES
+        ):
+            return ""
+        return (
+            ". The producer builds one id per compile group of ids that differ only in the "
+            f"runtime axes ({', '.join(TestConfig.CURRENT_RUNTIME_AXES)}); if it built this "
+            "test's group, the representative hashed to another variant id, so a hashed input "
+            "follows one of those axes. Find it with --compile-producer --check-variant-collapse"
+        )
+
     def run_elf_files(self) -> list:
         boot_mode = self.resolved_boot_mode()
 
@@ -2154,6 +2171,7 @@ class TestConfig:
         if missing:
             raise FileNotFoundError(
                 f"{VARIANT_ELF_DIR} has no {', '.join(missing)}: the variant did not compile, so it is not run"
+                + TestConfig._collapsed_variant_hint()
             )
 
         # Zero the device print buffer header before each kernel run so the
@@ -2366,6 +2384,8 @@ class TestConfig:
         if self._prepared:
             return
         self.generate_variant_hash()
+        if TestConfig.HASH_ONLY:
+            pytest.skip(TestConfig.SKIP_JUST_FOR_HASH_MARKER)
         if TestConfig.BUILD_MODE in [BuildMode.PRODUCE, BuildMode.DEFAULT]:
             self.build_elfs()
         self._prepared = True
@@ -2383,7 +2403,10 @@ class TestConfig:
         logger.debug("ELF directory: {}", elf_dir)
 
         if TestConfig.BUILD_MODE == BuildMode.CONSUME and not elf_dir.is_dir():
-            pytest.skip("no ELFs: the compile session did not reach this test")
+            pytest.skip(
+                "no ELFs: the compile session did not reach this test"
+                + TestConfig._collapsed_variant_hint()
+            )
 
         if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
             pytest.skip(TestConfig.SKIP_JUST_FOR_COMPILE_MARKER)

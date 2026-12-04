@@ -2,12 +2,15 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Non-causal SDPA with runtime_seq_len: one program serves every Q and K length.
+"""This module tests non-causal SDPA with runtime_seq_len, where one program
+serves every Q and K length.
 
-Each case runs a sequence of (Sq, Sk) pairs against the same configuration in one process and
-compares every output with torch. A new length adds a program only where it changes whether a core
-may get more than one Q chunk, which sizes the Q buffer. The lengths cover whole and partial tiles and chunks, Sq != Sk,
-fewer Q chunks than cores and more, and a GQA case whose K/V chains span several Q heads.
+Each case runs a sequence of (Sq, Sk) pairs against the same configuration in
+one process and compares every output with torch. A new length adds a program
+only where it changes whether a core may get more than one Q chunk, which sizes
+the Q buffer. The lengths cover whole and partial tiles and chunks, Sq != Sk,
+fewer Q chunks than cores and more, and a GQA case whose K/V chains span several
+Q heads.
 """
 
 import os
@@ -23,10 +26,11 @@ PCC_MIN = 0.999
 
 
 def _sdpa_kernel_builds() -> int:
-    """Kernel binaries of the SDPA reader, writer and compute in the JIT cache, over all build keys.
+    """Count the kernel binaries of the SDPA reader, writer and compute in the
+    JIT cache, over all build keys.
 
-    The JIT build writes each new binary to <cache>/<build key>/kernels/<kernel name>/<hash>/, so the
-    count grows by one for every compile of these kernels.
+    The JIT build writes each new binary to <cache>/<build key>/kernels/<kernel
+    name>/<hash>/, so the count grows by one for every compile of these kernels.
     """
     if "TT_METAL_CACHE" in os.environ:
         root = Path(os.environ["TT_METAL_CACHE"]) / "tt-metal-cache"
@@ -78,7 +82,8 @@ def _run(
             compute_kernel_config=compute_kernel_config,
             runtime_seq_len=True,
         )
-        # A new length reuses the program of its Q buffer factor, and the kernels the first length compiled.
+        # A new length reuses the program of its Q buffer factor, and the
+        # kernels the first length compiled.
         q_buffer_factor = 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
         added = device.num_program_cache_entries() - entries
         assert added == (0 if q_buffer_factor in q_buffer_factors else 1), f"Sq {sq}, Sk {sk}: {added} programs"
@@ -95,7 +100,8 @@ def _run(
         assert passing, f"Sq {sq}, Sk {sk}: {pcc}"
 
 
-# The shape of the VAE mid-block attention: one head of 512 channels, local queries against all keys.
+# These lengths use the shape of the VAE mid-block attention, which has one head
+# of 512 channels and attends from local queries to all keys.
 @pytest.mark.parametrize(
     "lengths",
     [
@@ -107,7 +113,8 @@ def test_sdpa_runtime_seq_len_single_head(device, lengths: list[tuple[int, int]]
     _run(device, b=1, nh=1, nkv=1, d=512, lengths=lengths, q_chunk=128, k_chunk=128)
 
 
-# More Q chunks than cores (Q double-buffered), and K/V chains over the Q heads of a KV head.
+# These lengths give more Q chunks than cores (Q double-buffered), and K/V
+# chains over the Q heads of a KV head.
 @pytest.mark.parametrize(
     "lengths",
     [
@@ -125,7 +132,23 @@ def test_sdpa_runtime_seq_len_rejects_causal(device, expect_error) -> None:
         ttnn.transformer.scaled_dot_product_attention(t, t, t, is_causal=True, runtime_seq_len=True)
 
 
-# fp32_dest_acc_en=False selects the streaming compute path, which bakes the K length into its kernel.
+# A sharded output's accessor takes its shape at compile time.
+def test_sdpa_runtime_seq_len_rejects_sharded_output(device, expect_error) -> None:
+    t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    memory_config = ttnn.create_sharded_memory_config(
+        [64, 64],
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    with expect_error(RuntimeError, "sharded output"):
+        ttnn.transformer.scaled_dot_product_attention(
+            t, t, t, is_causal=False, memory_config=memory_config, runtime_seq_len=True
+        )
+
+
+# fp32_dest_acc_en=False selects the streaming compute path, which bakes the K
+# length into its kernel.
 def test_sdpa_runtime_seq_len_rejects_streaming(device, expect_error) -> None:
     t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)

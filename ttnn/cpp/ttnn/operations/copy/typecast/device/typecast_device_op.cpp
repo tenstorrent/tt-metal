@@ -201,7 +201,9 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
-        // The flag leaves out of the full hash: where it has no effect, the program is the same either way.
+        // The flag stays out of the full hash. Where it has no effect, the
+        // program is the same either way. A new field must be copied here too.
+        static_assert(reflect::size<TypecastParams>() == 8);
         const TypecastParams without_flag{
             .input_dtype = args.input_dtype,
             .output_dtype = args.output_dtype,
@@ -213,10 +215,12 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
-    // A shape-free call is one the row-major factory serves: interleaved row major without sub_core_grids.
+    // A shape-free call is one the row-major factory serves, which means an
+    // interleaved row-major input without sub_core_grids.
     TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
-    // The kernels take the row counts at run time. The row width sets the page sizes, and with fewer rows than
-    // cores the core set follows the row count, so those stay in the key.
+    // The kernels take the row counts at run time. The row width sets the page
+    // sizes, and with fewer rows than cores the core set follows the row count,
+    // so those stay in the key.
     const auto grid = input.device()->compute_with_storage_grid_size();
     const uint32_t num_rows = input.physical_volume() / input.padded_shape()[-1];
     const uint32_t rows_key = num_rows >= grid.x * grid.y ? 0 : num_rows;

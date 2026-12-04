@@ -124,7 +124,8 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, operation_attributes, input);
     };
-    // The flag first: without it no call pays for selecting the factory a second time.
+    // The flag is checked first, so that a call without it does not pay for
+    // selecting the factory a second time.
     if (!untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input)) {
         return full_hash();
     }
@@ -132,8 +133,9 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     if (!std::holds_alternative<UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory>(factory)) {
         return full_hash();
     }
-    // The kernels take the counts at run time and the buffers follow the row width; the output end is the
-    // output shape, of which only the last dim shapes the program.
+    // The kernels take the counts at run time and the buffers follow the row
+    // width; the output end is the output shape, of which only the last dim
+    // shapes the program.
     const auto& layout = input.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<UntilizeWithUnpaddingDeviceOperation>(
         factory.index(),

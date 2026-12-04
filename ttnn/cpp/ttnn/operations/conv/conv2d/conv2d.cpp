@@ -414,7 +414,8 @@ class Conv2dSliceAttr : public ttnn::operations::op_slicing::OpSliceAttr {
     Conv2dConfig conv_config;
     DeviceComputeKernelConfig compute_config;
     MeshDevice* device;
-    // Fixed 2D slices (Op2DSliceConfig::slice_height and slice_width), see get_input_slice_and_padding.
+    // Fixed 2D slices (Op2DSliceConfig::slice_height and slice_width), see
+    // get_input_slice_and_padding.
     bool fixed_slices = false;
 
 public:
@@ -461,9 +462,11 @@ public:
         auto [input_height, input_width] = input_shape;
 
         if (fixed_slices) {
-            // Every slice reads (slice - 1) * stride + dilated kernel input pixels per axis, the part past the input
-            // being zeros from padded_slice, which also stand in for the conv's bottom and right padding. Only the
-            // top and left padding, before the input, stays the conv's.
+            // Every slice reads (slice - 1) * stride + dilated kernel input
+            // pixels per axis, the part past the input being zeros from
+            // padded_slice, which also stand in for the conv's bottom and right
+            // padding. Only the top and left padding, before the input, stays
+            // the conv's.
             const auto axis = [&](uint32_t out_start, uint32_t out_end, uint32_t axis_index, uint32_t pad_before) {
                 const int start = static_cast<int>(out_start * stride[axis_index]) - static_cast<int>(pad_before);
                 const int end = start + static_cast<int>(
@@ -634,7 +637,8 @@ public:
         auto [output_slice_height, output_slice_width] = calculate_output_image_size(
             {input_slice_height, input_slice_width}, kernel_size, stride, slice_padding, dilation);
 
-        // Fixed slices are never the whole input: their programs serve every input size.
+        // Fixed slices are never the whole input, so their programs serve every
+        // input size.
         bool single_slice = !fixed_slices && (input_slice_height == std::get<0>(input_shape)) &&
                             (input_slice_width == std::get<1>(input_shape));
 
@@ -782,8 +786,10 @@ Result conv2d_DRAM(
         !conv_config.override_output_sharding_config,
         "Conv2D DRAM slicing doesn't support override_output_sharding_config.");
 
-    // Fixed slices serve every input size with one program set per layer. Folding and the matmul path run on the
-    // whole image, so their programs follow its size; they are rejected rather than the fixed config ignored.
+    // Fixed slices serve every input size with one program set per layer.
+    // Folding and the matmul path run on the whole image, so their programs
+    // follow its size. They are rejected rather than having the fixed config
+    // silently ignored.
     const bool fixed_slices = dram_slice_config_.has_value() && dram_slice_config_->is_fixed();
     TT_FATAL(
         !fixed_slices || !mm_conv,
@@ -792,6 +798,18 @@ Result conv2d_DRAM(
         kernel_size[1],
         stride[0],
         stride[1]);
+    // With folding left on auto, a conv whose stride equals its kernel folds
+    // only at input sizes that divide by the stride, so it is rejected here
+    // for every size instead of only at those.
+    const bool auto_folds_at_some_sizes = !conv_config.enable_kernel_stride_folding.has_value() &&
+                                          stride == kernel_size && (stride[0] > 1 || stride[1] > 1) &&
+                                          dilation[0] == 1 && dilation[1] == 1;
+    TT_FATAL(
+        !fixed_slices || !auto_folds_at_some_sizes,
+        "Conv2D fixed 2D DRAM slices need enable_kernel_stride_folding=False for a conv whose stride equals its "
+        "kernel ({}x{})",
+        kernel_size[0],
+        kernel_size[1]);
     const auto unfolded_stride = stride;
 
     // Fold the input tensor if required - this may update mm_conv after folding
@@ -912,7 +930,8 @@ Result conv2d_DRAM(
     const auto flattened_output_shape = flatten_4d_shape(dram_output_tensor.logical_shape());
     const auto flattened_padded_output_shape = flatten_4d_shape(dram_output_tensor.padded_shape());
 
-    // With fixed slices the whole call is to serve every input size, the flatten included.
+    // With fixed slices the whole call is to serve every input size, the
+    // flatten included.
     dram_output_tensor = ttnn::reshape(
         dram_output_tensor,
         flattened_output_shape,

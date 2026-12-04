@@ -162,6 +162,12 @@ static Op2DSliceConfig determine_slice_config_internal(
     const tt::tt_metal::Layout output_layout,
     MeshDevice* device,
     bool is_retry_attempt) {
+    // A fixed config has num_slices 0, and building a fresh config from it
+    // would drop its slice sizes. Only run_sliced_op runs fixed slices.
+    TT_FATAL(
+        !slice_config_.has_value() || !slice_config_->is_fixed(),
+        "{} does not support fixed 2D DRAM slices",
+        op_slice_attr->name());
     if (slice_config_.has_value() && slice_config_.value().num_slices > 0) {
         return slice_config_.value();
     }
@@ -281,8 +287,10 @@ Op2DSliceConfig determine_slice_config(
         op_slice_attr, input_shape, output_shape, slice_config_, output_layout, device, false);
 }
 
-// The starts of fixed slices of `slice` along an axis of `extent`: one every `slice`, the last shifted back to end at
-// the extent, so all have the same size. An extent of at most one slice gets one slice at 0, which reaches past it.
+// Returns the starts of fixed slices of `slice` along an axis of `extent`, one
+// every `slice`. The last start is shifted back so that its slice ends at the
+// extent, which keeps all slices the same size. An extent of at most one slice
+// gets one slice at 0, which reaches past it.
 static std::vector<uint32_t> fixed_slice_starts(uint32_t extent, uint32_t slice) {
     std::vector<uint32_t> starts;
     if (extent <= slice) {
@@ -317,14 +325,16 @@ static void run_fixed_sliced_op(
         TT_FATAL(output_tensor.get().layout() == Layout::TILE, "Fixed 2D DRAM slices need a tiled output");
     }
 
-    // Along W the slices start on whole tiles of the tiled output, so they cover its width rounded up to whole tiles.
+    // Along W the slices start on whole tiles of the tiled output, so they
+    // cover its width rounded up to whole tiles.
     auto h_starts = fixed_slice_starts(output_height, slice_config.slice_height);
     auto w_starts =
         fixed_slice_starts(tt::round_up(output_width, tt::constants::TILE_HEIGHT), slice_config.slice_width);
 
-    // The input extent of the slice at an output start. A slice whose input window starts in the op's leading
-    // padding reads fewer input rows or columns and pads that part itself; past the leading padding all slices read
-    // the same extent, here taken at a start far from the edge.
+    // input_extent returns the input extent of the slice at an output start. A
+    // slice whose input window starts in the op's leading padding reads fewer
+    // input rows or columns and pads that part itself; past the leading padding
+    // all slices read the same extent, here taken at a start far from the edge.
     const auto input_extent = [&](uint32_t h_start, uint32_t w_start) {
         const auto [input_start, input_end] = op_slice_attr->get_input_slice(
             {h_start, w_start}, {h_start + slice_config.slice_height, w_start + slice_config.slice_width});
@@ -333,19 +343,33 @@ static void run_fixed_sliced_op(
     };
     constexpr uint32_t far_start = 1U << 16;
     const auto [interior_h, interior_w] = input_extent(far_start, far_start);
-    // Only slices at start 0 may lie in the leading padding, so there are at most four kinds (top-left, top, left,
-    // interior) whatever the size. The last slice, shifted back to end at the edge, could land in the padding when
-    // the padding is wider than the stride (a 5x5 kernel with padding 2, say): it is moved forward until it doesn't,
-    // reaching further past the end, which is clipped. Along W it moves by whole tiles.
+    // Only slices at start 0 may lie in the leading padding, so there are at
+    // most four kinds (top-left, top, left, interior) whatever the size. The
+    // last slice, shifted back to end at the edge, could land in the padding
+    // when the padding is wider than the stride (a 5x5 kernel with padding 2,
+    // say). In that case it is moved forward until it doesn't, so it reaches
+    // further past the end, and that part is clipped. Along W it moves by whole
+    // tiles. It must still meet the slice before it, or the rows or columns
+    // between them would not be written.
     if (h_starts.size() > 1) {
         while (input_extent(h_starts.back(), far_start).first < interior_h) {
             h_starts.back()++;
         }
+        TT_FATAL(
+            h_starts.back() <= h_starts[h_starts.size() - 2] + slice_config.slice_height,
+            "{} fixed 2D DRAM slices: the slice height {} is too small for the op's top padding",
+            op_slice_attr->name(),
+            slice_config.slice_height);
     }
     if (w_starts.size() > 1) {
         while (input_extent(far_start, w_starts.back()).second < interior_w) {
             w_starts.back() += tt::constants::TILE_HEIGHT;
         }
+        TT_FATAL(
+            w_starts.back() <= w_starts[w_starts.size() - 2] + slice_config.slice_width,
+            "{} fixed 2D DRAM slices: the slice width {} is too small for the op's left padding",
+            op_slice_attr->name(),
+            slice_config.slice_width);
     }
     for (uint32_t i = 1; i < h_starts.size(); i++) {
         TT_FATAL(
@@ -362,9 +386,11 @@ static void run_fixed_sliced_op(
             slice_config.slice_width);
     }
 
-    // The memory config of a slice depends on its input extent, which tells the slice's leading padding, so the
-    // configs, which take a while to work out, are worked out once per extent. Fixed slices don't check
-    // get_L1_usage: a slice too big for L1 fails when its L1 op allocates, not up front.
+    // The memory config of a slice depends on its input extent, which tells the
+    // slice's leading padding, so the configs, which take a while to work out,
+    // are worked out once per extent. Fixed slices don't check get_L1_usage,
+    // since a slice too big for L1 fails when its L1 op allocates, not up
+    // front.
     std::map<std::pair<uint32_t, uint32_t>, MemoryConfig> input_memory_configs;
     for (const uint32_t h_start : h_starts) {
         for (const uint32_t w_start : w_starts) {
@@ -392,8 +418,9 @@ static void run_fixed_sliced_op(
                     input_memory_configs.emplace(kind, op_slice_attr->get_input_memory_config(output_start, output_end))
                         .first;
             }
-            // The input slice may reach past the input, where padded_slice reads zeros; it and slice_write take
-            // their offsets at run time, so every slice of every input size shares their programs.
+            // The input slice may reach past the input, where padded_slice
+            // reads zeros; it and slice_write take their offsets at run time,
+            // so every slice of every input size shares their programs.
             const Tensor sliced_input_tensor = ttnn::experimental::padded_slice(
                 input_tensor,
                 ttsl::SmallVector<uint32_t>{0, std::get<0>(input_start), std::get<1>(input_start), 0},
@@ -414,7 +441,7 @@ static void run_fixed_sliced_op(
                     sliced_output_tensors[i].is_sharded() && sliced_output_tensors[i].layout() == Layout::TILE,
                     "Fixed 2D DRAM slices need a sharded tiled output from {}",
                     op_slice_attr->name());
-                // Written clipped to the output.
+                // The slice is written clipped to the output.
                 ttnn::experimental::slice_write(
                     sliced_output_tensors[i],
                     output_tensors[i].get(),

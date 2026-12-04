@@ -43,7 +43,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis) {
+    std::optional<uint32_t> second_cluster_axis,
+    float padded_to_real_ratio) {
     // Always launch the fused device op. Width-1 runs local PRE+POST (no fabric);
     // width>1 runs PRE → fabric AG → POST. Packed RM γ/β + input_mask (same as ttnn.group_norm).
     return ttnn::prim::dit_fused_distributed_groupnorm(
@@ -62,7 +63,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
         persistent_output_buffer,
         subdevice_id,
         fused_activation,
-        second_cluster_axis);
+        second_cluster_axis,
+        padded_to_real_ratio);
 }
 
 std::optional<ttnn::Tensor> dit_fused_distributed_groupnorm_create_stats_buffer(
@@ -121,9 +123,11 @@ DitFusedDistributedGroupnormSizing gn_make_sizing(
     s.stick_bytes = ((s.num_groups_per_core * 4u + 63u) / 64u) * 64u;
     // A single forwarder coalesces all masters' sub-sticks into one packet (whole device stat is
     // num_groups*4 B ≤ one fabric packet), so there is one DRAM chunk per device.
-    // With a second axis, a second forwarder exchanges the merged stats over that axis.
+    // With a second axis, a second forwarder exchanges the merged stats over
+    // that axis.
     s.num_forwarders = s.is_local ? 0u : (two_axes ? 2u : 1u);
-    s.num_chunks_per_device = s.is_local ? 0u : 1u;  // per axis, max_rounds == 1
+    s.num_chunks_per_device = s.is_local ? 0u : 1u;  // per axis, max_rounds ==
+                                                     // 1
     s.total_pages = s.is_local ? 0u : ring_size + (two_axes ? second_ring_size : 0u);
     s.page_size_bytes = s.num_masters * s.stick_bytes;
     return s;

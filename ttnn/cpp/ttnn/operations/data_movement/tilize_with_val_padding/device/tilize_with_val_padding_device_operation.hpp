@@ -34,8 +34,9 @@ struct TilizeWithValPaddingDeviceOperation {
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
 
-    // Leaves the shapes out of the key, but for the last dims, when the multi-core interleaved program serves
-    // every shape (tilize_with_val_padding_interleaved_is_shape_free).
+    // Leaves the shapes out of the key, but for the last dims, when the
+    // multi-core interleaved program serves every shape
+    // (tilize_with_val_padding_interleaved_is_shape_free).
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);

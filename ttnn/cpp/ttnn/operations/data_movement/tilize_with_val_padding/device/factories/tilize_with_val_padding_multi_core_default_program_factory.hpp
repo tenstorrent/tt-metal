@@ -17,8 +17,9 @@ struct TilizeWithValPaddingMultiCoreDefaultFactory {
         const Tensor& input_tensor,
         Tensor& tensor_return_value);
 
-    // Rebinds the tensors, and for a shape-free program (tilize_with_val_padding_interleaved_is_shape_free)
-    // rewrites every runtime arg, which then follows the shapes.
+    // Rebinds the tensors, and for a shape-free program
+    // (tilize_with_val_padding_interleaved_is_shape_free) rewrites every
+    // runtime arg, which then follows the shapes.
     static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const TilizeWithValPaddingParams& operation_attributes,
         const Tensor& input_tensor,
@@ -26,8 +27,9 @@ struct TilizeWithValPaddingMultiCoreDefaultFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
-// Whether the multi-core interleaved program serves every shape with the same last dims: runtime_shapes set,
-// interleaved input and output, at most 4D.
+// Returns true when the multi-core interleaved program serves every shape with
+// the same last dims. That needs runtime_shapes, an interleaved input and
+// output of the same rank, at most 4D, and padding in the last two dims only.
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor);
 

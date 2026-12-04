@@ -18,7 +18,8 @@ ttnn::Tensor tilize_with_val_padding(
     bool use_multicore = true,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
-// runtime_shapes opts the multi-core interleaved program into serving every shape with the same last dims (see
+// runtime_shapes opts the multi-core interleaved program into serving every
+// shape with the same last dims (see
 // TilizeWithValPaddingParams::runtime_shapes).
 ttnn::Tensor tilize_with_val_padding(
     const ttnn::Tensor& input_tensor,

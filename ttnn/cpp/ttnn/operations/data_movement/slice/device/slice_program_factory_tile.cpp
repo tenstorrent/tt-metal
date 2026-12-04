@@ -24,8 +24,9 @@ namespace ttnn::prim {
 
 namespace {
 
-// The per-core work split and every runtime argument, which follow the shapes and slice bounds;
-// everything compile-time follows the rank only.
+// This struct holds the per-core work split and every runtime argument, which
+// follow the shapes and slice bounds; everything compile-time follows the rank
+// only.
 struct SliceTileRunArgs {
     CoreRangeSet all_cores;
     ProgramRunArgs run_args;
@@ -150,8 +151,9 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
             return false;
         }
     }
-    // Every value that follows the input's shape and the row bounds is a runtime argument; only the core
-    // set follows the output's tile count (see slice_tile_program_fills_grid).
+    // Every value that follows the input's shape and the row bounds is a
+    // runtime argument; only the core set follows the output's tile count (see
+    // slice_tile_program_fills_grid).
     return true;
 }
 
@@ -269,9 +271,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // A row-free program serves every input row count, and every output row count where
-    // slice_tile_program_fills_grid holds, so its tensors may differ from these in shape. Interleaved
-    // tiles keep their accessors at any shape.
+    // A row-free program serves every input row count, and every output row
+    // count where slice_tile_program_fills_grid holds, so its tensors may
+    // differ from these in shape. Interleaved tiles keep their accessors at any
+    // shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = slice_tile_program_is_row_free(args, tensor_args);
 
@@ -306,9 +309,10 @@ SliceTileProgramFactory::cached_program_t SliceTileProgramFactory::create(
     auto artifacts = create_program_artifacts(args, tensor_args, output);
     tt::tt_metal::Program program(*tensor_args.input.device(), artifacts.spec);
     program.set_program_run_args(artifacts.run_params);
-    // Outside the row-free case the cache key includes the full input/output geometry, slice bounds
-    // and core grid. Reuse the resulting work assignments, but re-apply them on hits to preserve
-    // scalar restoration (#52651); a row-free hit recomputes them instead.
+    // Outside the row-free case the cache key includes the full input/output
+    // geometry, slice bounds and core grid. Reuse the resulting work
+    // assignments, but re-apply them on hits to preserve scalar restoration
+    // (#52651); a row-free hit recomputes them instead.
     // Do not retain non-owning references to the miss's tensors after this call.
     artifacts.run_params.tensor_args.clear();
     return {std::move(program), {.run_args = std::move(artifacts.run_params)}};
@@ -318,9 +322,11 @@ void SliceTileProgramFactory::override_runtime_arguments(
     cached_program_t& cached_program, const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     using namespace ttnn::prim::slice_metal2;
     if (slice_tile_program_is_row_free(args, tensor_args)) {
-        // The hash leaves the rows out, so the counts, start tiles and dims may differ from the miss's.
+        // The hash leaves the rows out, so the counts, start tiles and dims may
+        // differ from the miss's.
         auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
-        cached_program.program.update_program_run_args(run_args, ttnn::device_operation::program_args_validation_mode());
+        cached_program.program.update_program_run_args(
+            run_args, ttnn::device_operation::program_args_validation_mode());
         return;
     }
     auto& run_args = cached_program.shared_variables.run_args;

@@ -46,16 +46,20 @@ void emplace_u32_runtime_args(KernelDescriptor& kernel, const CoreCoord& core, c
     kernel.emplace_runtime_args(core, list);
 }
 
-// The cores of a call and the split of its work over the fabric cores. For a padded dim other than 0 they follow
-// the attributes and the dims before the padded one only, so a shape-free program keeps them (see
+// Holds the cores of a call and the split of its work over the fabric cores.
+// For a padded dim other than 0 they follow the attributes and the dims before
+// the padded one only, so a shape-free program keeps them (see
 // neighbor_pad_async_is_shape_free).
 struct NeighborPadLayout {
-    uint32_t num_links = 0;       // H fabric links, capped so the fabric cores fit the grid width
+    uint32_t num_links = 0;       // H fabric links, capped so the fabric cores
+                                  // fit the grid width
     uint32_t pad2_num_links = 0;  // W fabric links, capped the same way
     uint32_t num_h_fabric_cores = 0;
     uint32_t num_w_fabric_cores = 0;
-    uint32_t outer_dim_size = 1;           // product of the dims before the padded one
-    uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim; splits the work only for dim 0
+    uint32_t outer_dim_size = 1;           // product of the dims before the
+                                           // padded one
+    uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim;
+                                           // splits the work only for dim 0
     CoreRangeSet worker_core_ranges;       // H fabric cores
     CoreRangeSet core_group_1;
     uint32_t dims_per_core_group_1 = 0;
@@ -122,13 +126,15 @@ NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_at
     return layout;
 }
 
-// Dims of the padded dim's outer split that the H fabric core on (core_x, 0) handles.
+// Returns the number of dims of the padded dim's outer split that the H fabric
+// core on (core_x, 0) handles.
 uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
     return layout.core_group_1.contains(CoreCoord(core_x, 0)) ? layout.dims_per_core_group_1
                                                               : layout.dims_per_core_group_2;
 }
 
-// The T batches the W fabric link handles: the outer dims plus the T front padding, split evenly over the links.
+// Returns the range of T batches that the W fabric link handles. The T batches
+// are the outer dims plus the T front padding, split evenly over the links.
 std::pair<uint32_t, uint32_t> w_link_t_range(
     const NeighborPadAsyncParams& operation_attributes, const NeighborPadLayout& layout, uint32_t w_link) {
     const uint32_t w_t_total = layout.outer_dim_size + operation_attributes.t_front_pad;
@@ -137,16 +143,23 @@ std::pair<uint32_t, uint32_t> w_link_t_range(
     return {(w_link * t_per_link) + std::min(w_link, t_extra), t_per_link + (w_link < t_extra ? 1 : 0)};
 }
 
-// The sizes of one call that reach the kernels only as runtime args. The builder writes them with the set_*
-// functions below, and a shape-free cache hit rewrites just them with the same functions.
+// Holds the sizes of one call that reach the kernels only as runtime args. The
+// builder writes them with the set_* functions below, and a shape-free cache
+// hit rewrites just them with the same functions.
 struct NeighborPadShapeValues {
     uint32_t input_halo_dim_size = 0;             // padded dim, input
     uint32_t output_halo_dim_size = 0;            // padded dim, output
-    uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the padded dim, input
-    uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by the W padding for 2D)
-    uint32_t t_front_pad_stick_offset = 0;        // output sticks before the first input T batch
-    uint32_t mask_device_h_offset = 0;            // global index of this device's first row, for logical_h masking
-    uint32_t local_copy_units = 0;                // rows the local-copy cores split
+    uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the
+                                                  // padded dim, input
+    uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by
+                                                  // the W padding for 2D)
+    uint32_t t_front_pad_stick_offset = 0;        // output sticks before the
+                                                  // first input T batch
+    uint32_t mask_device_h_offset = 0;            // global index of this
+                                                  // device's first row, for
+                                                  // logical_h masking
+    uint32_t local_copy_units = 0;                // rows the local-copy cores
+                                                  // split
 };
 
 NeighborPadShapeValues neighbor_pad_shape_values(
@@ -172,12 +185,14 @@ NeighborPadShapeValues neighbor_pad_shape_values(
     return values;
 }
 
-// The positions of the shape values in each kernel's runtime args, for a padded dim other than 0 (the args
-// containers are std::vector<uint32_t> in the builder and RuntimeArgsData on a cache hit). first_dim is the
-// first outer dim of the H fabric core's link.
+// These functions write the shape values to their positions in each kernel's
+// runtime args, for a padded dim other than 0. The args containers are
+// std::vector<uint32_t> in the builder and RuntimeArgsData on a cache hit.
+// first_dim is the first outer dim of the H fabric core's link.
 template <typename Args>
 void set_h_reader_shape_args(Args& args, const NeighborPadShapeValues& v, uint32_t first_dim) {
-    args[0] = first_dim * v.num_sticks_per_halo_dim * v.input_halo_dim_size;  // outer_dim_offset_start_id
+    // outer_dim_offset_start_id
+    args[0] = first_dim * v.num_sticks_per_halo_dim * v.input_halo_dim_size;
     args[2] = v.input_halo_dim_size;
     args[5] = v.num_sticks_per_halo_dim;  // num_sticks_to_read
     args[6] = v.num_sticks_per_halo_dim;
@@ -210,8 +225,10 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeValues& v) {
     args[10] = v.t_front_pad_stick_offset;
 }
 
-// Local-copy core i of num_cores: {unit_offset, units, fill_offset, fill_count}. The units are the rows to copy and
-// the fill the T front padding's zero sticks, each split evenly over the cores. The reader takes the first two.
+// Returns the local-copy args {unit_offset, units, fill_offset, fill_count} of
+// core i of num_cores. The units are the rows to copy and the fill the T front
+// padding's zero sticks, each split evenly over the cores. The reader takes the
+// first two.
 std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeValues& v, uint32_t num_cores, uint32_t i) {
     const uint32_t base = v.local_copy_units / num_cores;
     const uint32_t rem = v.local_copy_units % num_cores;
@@ -232,11 +249,13 @@ void set_w_reader_shape_args(Args& args, const NeighborPadShapeValues& v) {
     args[15] = v.mask_device_h_offset;           // device_h_offset
 }
 
-// The W writer's fabric args sit between its leading and its trailing shape values.
+// The W writer's fabric args sit between its leading and its trailing shape
+// values.
 template <typename Args>
 void set_w_writer_shape_args(Args& args, const NeighborPadShapeValues& v, uint32_t w_t_count) {
     args[2] = v.input_halo_dim_size;
-    args[3] = v.output_num_sticks_per_halo_dim;      // output_halo_dim_size = W'
+    args[3] = v.output_num_sticks_per_halo_dim;      // output_halo_dim_size =
+                                                     // W'
     args[4] = w_t_count * v.output_halo_dim_size;    // outer_dim_size
     args[args.size() - 3] = v.input_halo_dim_size;   // w2_h_in
     args[args.size() - 1] = v.output_halo_dim_size;  // w2_h_out
@@ -264,7 +283,8 @@ ProgramDescriptor build_program_descriptor_at(
 
 bool neighbor_pad_async_is_shape_free(
     const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& /*tensor_args*/) {
-    // The input is never sharded (validated); a sharded output's accessor args would carry its shard shape.
+    // The input is never sharded (validated); a sharded output's accessor args
+    // would carry its shard shape.
     return args.runtime_shapes && args.dim > 0 && !args.output_mem_config.is_sharded();
 }
 
@@ -298,11 +318,13 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
     const NeighborPadAsyncInputs& tensor_args,
     Tensor& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& coord) {
-    // Built once for a shape-free hit and reused for the semaphore refresh below.
+    // The layout is built once for a shape-free hit and reused for the
+    // semaphore refresh below.
     std::optional<NeighborPadLayout> layout;
     if (neighbor_pad_async_is_shape_free(operation_attributes, tensor_args)) {
-        // The program serves every size of the padded dims: rewrite the args that follow them, through the same
-        // functions the builder writes them with. The cores and the rest of the args are the same for every size.
+        // The program serves every size of the padded dims, so rewrite the args
+        // that follow them, through the same functions the builder writes them
+        // with. The cores and the rest of the args are the same for every size.
         TT_FATAL(coord.has_value(), "neighbor_pad_async: a shape-free cache hit needs the mesh coordinate");
         const Tensor& input_tensor = tensor_args.input_tensor;
         const NeighborPadLayout& cores = layout.emplace(neighbor_pad_layout(operation_attributes, input_tensor));
@@ -377,7 +399,9 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
     const uint32_t w_sem_addr = static_cast<uint32_t>(operation_attributes.w_neighbor_semaphore.address());
     const NeighborPadKernelPresence presence =
         layout.has_value()
-            ? NeighborPadKernelPresence{.has_local_copy = !layout->local_copy_cores.empty(), .has_w_fabric = true}
+            ? NeighborPadKernelPresence{
+                  .has_local_copy = !layout->local_copy_cores.empty(),
+                  .has_w_fabric = operation_attributes.pad_dim2.has_value()}
             : neighbor_pad_kernel_presence(operation_attributes, tensor_args.input_tensor);
 
     // Local reader/writer, when present, sit at indices 2 and 3. They have no semaphore CRTAs.
@@ -750,7 +774,8 @@ ProgramDescriptor build_program_descriptor_at(
     // Set per-core runtime args for H fabric cores
     uint32_t link_offset_start_id = 0;
     uint32_t writer_link_offset_start_id = 0;  // separate offset for writer (uses output row width)
-    uint32_t link_first_dim = 0;               // the link's first outer dim, for the shape args
+    uint32_t link_first_dim = 0;               // the link's first outer dim,
+                                               // for the shape args
     for (uint32_t link = 0; link < num_links; link++) {
         uint32_t link_dims_to_read = 0;
 

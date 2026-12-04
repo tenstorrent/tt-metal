@@ -18,7 +18,8 @@ void kernel_main() {
     */
     uint32_t num_blocks_to_read = get_arg(args::num_blocks_to_read);
     uint32_t start_block_id = get_arg(args::start_block_id);
-    // Output height and width are runtime args, so one binary serves every spatial size.
+    // Output height and width are runtime args, so one binary serves every
+    // spatial size.
     const uint32_t height = get_arg(args::height);
     const uint32_t width = get_arg(args::width);
 
@@ -39,8 +40,9 @@ void kernel_main() {
     // reader copied the data from DRAM to CB buffer.
     // writer copy the data from CB buffer to DRAM.
 
-    // Position (batch, x = input row, y = input column) of the first stick; later sticks step
-    // through it, so the divisions run once rather than per stick.
+    // Position (batch, x = input row, y = input column) of the first stick;
+    // later sticks step through it, so the divisions run once rather than per
+    // stick.
     const uint32_t current_stick = block_height * start_block_id;
     const uint32_t curr_index = current_stick % (in_width * in_height);
     uint32_t batch_base = (current_stick / (in_width * in_height)) * width * height;

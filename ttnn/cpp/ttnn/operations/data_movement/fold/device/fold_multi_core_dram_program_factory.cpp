@@ -167,7 +167,8 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     if (fp32_dest_acc_en) {
         compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
     }
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core share one compute kernel.
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = std::filesystem::path{COMPUTE_UNTILIZE},
@@ -180,7 +181,6 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = std::move(compute_cfg),
     };
-    const bool cliff_present = !core_range_cliff.ranges().empty();
 
     KernelRunArgs compute_run{.kernel = COMPUTE};
     for (const auto& core : corerange_to_cores(core_range)) {
@@ -244,19 +244,13 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, src1_dfb, src2_dfb},
         .tensor_parameters = {input_param, output_param},
+        // The full and cliff cores differ only in their runtime args.
         .work_units = {WorkUnitSpec{
             .name = "main",
             .kernels = {READER, WRITER, COMPUTE},
-            .target_nodes = core_range,
+            .target_nodes = all_cores,
         }},
     };
-    if (cliff_present) {
-        spec.work_units.push_back(WorkUnitSpec{
-            .name = "cliff",
-            .kernels = {READER, WRITER, COMPUTE},
-            .target_nodes = core_range_cliff,
-        });
-    }
 
     ProgramRunArgs run_args;
     run_args.kernel_run_args = {reader_run, writer_run, std::move(compute_run)};

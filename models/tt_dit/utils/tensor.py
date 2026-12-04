@@ -518,8 +518,8 @@ def float_to_unit_range(t: ttnn.Tensor) -> ttnn.Tensor:
 
 
 def float_to_uint8(t: ttnn.Tensor, *, runtime_shapes: bool = False) -> ttnn.Tensor:
-    """On-device float-to-uint8: map from [-1.0, 1.0] to [0, 255]. `runtime_shapes` goes to its layout conversions
-    and typecast."""
+    """On-device float-to-uint8: map from [-1.0, 1.0] to [0, 255].
+    `runtime_shapes` goes to its layout conversions and typecast."""
     t = ttnn.to_layout(t, ttnn.TILE_LAYOUT, runtime_shapes=runtime_shapes)
     t = ttnn.add(t, 1.0)  # shift to [0, 2.0]
     t = ttnn.multiply(t, 0.5 * 255.0)  # scale to [0, 1.0] then [0, 255]
@@ -639,7 +639,8 @@ def _reassemble_2d(
             out[tuple(slices)] = shard
         return out
 
-    # A mesh axis without a concat dim holds replicas: take those at its coordinate 0.
+    # A mesh axis without a concat dim holds replicas, so take those at its
+    # coordinate 0.
     if d0 is not None:
         by_pos = sorted(((c, s) for c, s in zip(mesh_coords, shards) if int(c[1]) == 0), key=lambda x: int(x[0][0]))
         return torch.cat([s for _, s in by_pos], dim=d0)
@@ -841,8 +842,8 @@ def upsample(
     memory_config: ttnn.MemoryConfig | None = None,
     runtime_shapes: bool = False,
 ) -> ttnn.Tensor:
-    """Wrapper around ttnn.upsample that allows for padded tensors. `runtime_shapes` goes to its layout conversions
-    and upsample."""
+    """Wrapper around ttnn.upsample that allows for padded tensors.
+    `runtime_shapes` goes to its layout conversions and upsample."""
     change_layout = x.layout == ttnn.TILE_LAYOUT and x.shape != x.padded_shape
 
     if change_layout:

@@ -189,7 +189,8 @@ void kernel_main() {
                                 {});
                             noc.async_read_barrier();
 #ifdef GN_RUNTIME_SIZE_ARGS
-                            // Only bfloat16 and float32 tiles; the fused op takes bfloat16.
+                            // Only bfloat16 and float32 tiles are zeroed. The
+                            // fused op uses bfloat16.
                             if constexpr (src0_tile_bytes == 32 * 32 * 2 || src0_tile_bytes == 32 * 32 * 4) {
                                 if (pad_row) {
                                     zero_tile_rows_from<src0_tile_bytes / (32 * 32)>(l1_write_addr, pad_row_valid_rows);

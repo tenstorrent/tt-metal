@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of the tiled reshape that keeps the last dim (see reshape_tiled_rows.hpp): reads the input tiles the runs
-// of its output tiles come from, once per change of input tile, in the order the writer consumes them. The
-// shape arrives as runtime args, so the binary does not depend on it.
+// This is the reader of the tiled reshape that keeps the last dim (see
+// reshape_tiled_rows.hpp). It reads the input tiles the runs of its output
+// tiles come from, once per change of input tile, in the order the writer
+// consumes them. The shape arrives as runtime args, so for interleaved
+// tensors the binary does not depend on it.
 
 #include <stdint.h>
 
@@ -35,7 +37,8 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dfb_in_tiles(dfb::in_tiles);
 
-    // The input tile the previous run read, kept across output tiles (see rows::output_tile_at).
+    // The input tile the previous run read, kept across output tiles (see
+    // rows::output_tile_at).
     uint32_t previous = UINT32_MAX;
     for (uint32_t k = start_output_page; k < end_output_page; ++k) {
         rows::for_each_run(rows::output_tile_at(k, g), g, [&](uint32_t in_tile, uint32_t, uint32_t, uint32_t) {

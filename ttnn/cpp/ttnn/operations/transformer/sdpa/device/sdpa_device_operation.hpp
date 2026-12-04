@@ -28,9 +28,11 @@ struct SDPAOperation {
             tensor_return_value_t& tensor_return_value);
     };
 
-    // runtime_seq_len: the same program, keyed without the sequence lengths; a cache hit at another length
-    // rebuilds the descriptor and applies its runtime args (the work split and the K/V chains follow the length).
-    // A factory of its own so that the other callers keep the binding-only hit path.
+    // With runtime_seq_len it is the same program, keyed without the sequence
+    // lengths; a cache hit at another length rewrites the cached program's
+    // runtime args (the work split and the K/V chains follow the length). It
+    // is a factory of its own so that the other callers keep the
+    // binding-only hit path.
     struct SDPARuntimeSeqLenFactory {
         static tt::tt_metal::ProgramDescriptor create_descriptor(
             const operation_attributes_t& operation_attributes,
@@ -61,8 +63,10 @@ struct SDPAOperation {
         const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output_tensor);
 };
 
-// 2 when a core may get more than one Q chunk, else 1: it sizes the Q circular buffer, so a runtime_seq_len
-// program keys on it. Mirrors the factory's global Q split for the non-causal calls runtime_seq_len allows.
+// Returns 2 when a core may get more than one Q chunk and 1 otherwise. The
+// factor sizes the Q circular buffer, so a runtime_seq_len program keys on it.
+// Mirrors the factory's global Q split for the non-causal calls runtime_seq_len
+// allows.
 uint32_t sdpa_q_buffer_factor(const SDPAParams& operation_attributes, const SDPAInputs& tensor_args);
 
 Tensor sdpa(

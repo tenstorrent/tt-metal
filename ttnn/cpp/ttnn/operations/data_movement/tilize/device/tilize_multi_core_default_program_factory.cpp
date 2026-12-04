@@ -140,7 +140,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core share one compute kernel.
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
     auto make_compute = [&]() {
         ComputeHardwareConfig compute_cfg;
         compute_cfg.enable_32_bit_dest = fp32_llk_acc;
@@ -190,8 +191,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     kernels.push_back(writer);
     kernels.push_back(make_compute());
 
-    // Reader/writer span all_cores; each compute instance runs on its (disjoint) node group, so each
-    // node's INPUT/OUTPUT DFB instance still sees exactly one producer and one consumer (ordinary 1:1).
+    // Reader, writer and the one compute kernel span all_cores over the two (disjoint) node groups, so
+    // each node's INPUT/OUTPUT DFB instance still sees exactly one producer and one consumer (ordinary 1:1).
     Group<WorkUnitSpec> work_units;
     if (has_full) {
         work_units.push_back(WorkUnitSpec{

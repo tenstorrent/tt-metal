@@ -55,7 +55,7 @@ class Flux2SingleTransformerBlock(Module):
         shard_prompt: bool = False,
         row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity`: see `Flux2Transformer`."""
+        """See `Flux2Transformer` for `row_capacity`."""
         super().__init__()
 
         self._row_capacity = row_capacity
@@ -213,6 +213,11 @@ class Flux2SingleTransformerBlock(Module):
 
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
 class Flux2Transformer(Module):
+    # The weight cache's subfolder. It changes with the layout of the cached
+    # weights, so that a cache of an older layout is rebuilt instead of failing
+    # to load. Version 2 holds proj_out replicated rather than split over TP.
+    WEIGHT_CACHE_SUBFOLDER = "transformer-2"
+
     def __init__(
         self,
         *,
@@ -232,18 +237,20 @@ class Flux2Transformer(Module):
         guidance_embeds: bool = True,
         row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity` is the largest per-device row count of the single blocks' input (spatial,
-        reference and prompt tokens, a multiple of 32), which no other stream exceeds. With it, the
-        norms and the attention's head split and merge take the row count at run time, so a new image
-        size compiles none of them; None keeps one program per row count."""
+        """`row_capacity` is the largest per-device row count of the single
+        blocks' input (spatial, reference and prompt tokens, a multiple of 32),
+        which no other stream exceeds. With it, the norms and the attention's
+        head split and merge take the row count at run time, so a new image size
+        compiles none of them; None keeps one program per row count."""
         super().__init__()
 
         inner_dim = num_attention_heads * attention_head_dim
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self._row_capacity = row_capacity
-        # With the prompt split over SP, the single blocks put it in front of the spatial tokens, so
-        # that padding at the end of the last device's spatial shard ends the whole sequence, where
-        # the attention masks it. A replicated prompt stays behind them.
+        # With the prompt split over SP, the single blocks put it in front of
+        # the spatial tokens, so that padding at the end of the last device's
+        # spatial shard ends the whole sequence, where the attention masks it. A
+        # replicated prompt stays behind them.
         self.prompt_first = shard_prompt and parallel_config.sequence_parallel.factor > 1
         self._mesh_device = device
 
@@ -328,10 +335,13 @@ class Flux2Transformer(Module):
             row_capacity=row_capacity,
         )
 
-        # Replicated rather than split over TP: its input is all-gathered on the channels, which
-        # takes the token count at run time. A split layer would reduce-scatter its 128 output
-        # channels over the token rows (too few channels to scatter over TP 8), and that
-        # reduce-scatter compiles a program per token count. The weights are 0.75 MB.
+        # proj_out is replicated rather than split over TP, since its input is
+        # all-gathered on the channels, and that all-gather reads the token
+        # count at run time. A split layer would reduce-scatter its 128 output
+        # channels over the token rows (too few channels to scatter over TP 8),
+        # and that reduce-scatter compiles a program per token count. The
+        # weights are inner_dim x 128 in bfloat16, 0.75 MiB for klein 4B and
+        # 1.5 MiB for FLUX.2-dev.
         self.proj_out = Linear(
             inner_dim, out_channels, bias=False, mesh_device=device, row_independent_matmul_config=True
         )
@@ -411,10 +421,11 @@ class Flux2Transformer(Module):
             spatial_sequence_length: int.
             prompt_sequence_length: int.
             compute_prompt_output: bool. Whether to compute the prompt output. Final prompt output is typically unused.
-            total_sequence_length: spatial_sequence_length + prompt_sequence_length as a `total_sequence_length_tensor`,
-                for the attention with `row_capacity`. Without it, the transformer builds one for this
-                call, which allocates and writes during trace capture, so a traced caller must pass
-                it as a trace input.
+            total_sequence_length: spatial_sequence_length +
+                prompt_sequence_length as a `total_sequence_length_tensor`, for
+                the attention with `row_capacity`. Without it, the transformer
+                builds one for this call, which allocates and writes during
+                trace capture, so a traced caller must pass it as a trace input.
         """
         if total_sequence_length is None and self._row_capacity is not None:
             total_sequence_length = total_sequence_length_tensor(
@@ -480,11 +491,15 @@ class Flux2Transformer(Module):
             # if i % 6 == 0:
             #     ttnn.ReadDeviceProfiler(spatial.device())
 
-        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat  # spatial rows only
+        # spatial rows only
+        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat
 
         spatial = ttnn.squeeze(
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
         )
 
-        spatial = self._ccl_manager.all_gather(spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True)
+        # Hyperparameters for the row capacity, so every size takes the same program.
+        spatial = self._ccl_manager.all_gather(
+            spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True, hyperparam_rows=self._row_capacity
+        )
         return self.proj_out(spatial)

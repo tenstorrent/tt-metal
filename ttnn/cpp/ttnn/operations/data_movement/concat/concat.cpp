@@ -304,9 +304,11 @@ ttnn::Tensor concat_native(
         return ttnn::operations::data_movement::concat_impl(input_tensors, dim, groups, mem_config, sub_core_grids);
     }
 
-    // With runtime_shapes, a tile-layout row concat is handled natively by ConcatTiledRowShiftProgramFactory,
-    // whose program takes every row count at run time, whole tiles or not. Without it, inputs whose rows are not
-    // whole tiles go through untilize -> row-major concat -> retilize, each of which builds a program per shape.
+    // With runtime_shapes, a tile-layout row concat is handled natively by
+    // ConcatTiledRowShiftProgramFactory, whose program takes every row count at
+    // run time, whole tiles or not. Without it, inputs whose rows are not whole
+    // tiles go through untilize -> row-major concat -> retilize, each of which
+    // builds a program per shape.
     if (runtime_shapes && ttnn::prim::can_use_tiled_row_shift_concat(
                               input_tensors, static_cast<uint32_t>(dim), groups, mem_config, sub_core_grids)) {
         return ttnn::operations::data_movement::concat_impl(
@@ -574,7 +576,9 @@ ttnn::Tensor concat(
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
 
-    // The caller asked for one program across row counts; codegen would build one per shape.
+    // The caller asked for one program across row counts, which the row-shift
+    // factory gives. Codegen takes row-major inputs only, so this changes
+    // nothing today, but keeps the factory if codegen gains tiled inputs.
     if (runtime_shapes &&
         ttnn::prim::can_use_tiled_row_shift_concat(
             prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids)) {

@@ -148,8 +148,8 @@ class ParallelFeedForward(Module):
 
         `default_block_size`, `force_transpose`, the frozen `matmul_config` / `num_workers_per_link` /
         `transpose_core_grid` and `persistent_buffer_rows` are forwarded to ff1 only, for callers that have
-        measured block sizes for their ff1 shape; ff2 keeps the generic path. `ff2_persistent_buffer_rows` is
-        ff2's `persistent_buffer_rows` (see `RowParallelLinear.forward`).
+        measured block sizes for their ff1 shape; ff2 keeps the generic path. `ff2_persistent_buffer_rows`
+        is ff2's `persistent_buffer_rows` (see `RowParallelLinear.forward`).
         """
         ff1_out = self.ff1(
             x,

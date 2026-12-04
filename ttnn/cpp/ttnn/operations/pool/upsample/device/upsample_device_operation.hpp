@@ -31,8 +31,8 @@ struct UpsampleMultiCoreInterleavedProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const UpsampleParams& operation_attributes, const Tensor& input_tensor, Tensor& output_tensor);
 
-    // Rewrites the row counts, start rows and output height and width on a hit at another shape, and rebinds
-    // the tensors.
+    // Rewrites the row counts, start rows and output height and width on a hit
+    // at another shape, and rebinds the tensors.
     static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const UpsampleParams& operation_attributes,
         const Tensor& input_tensor,
@@ -40,10 +40,11 @@ struct UpsampleMultiCoreInterleavedProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
-// Whether an interleaved program can serve another shape with the same channel count: with runtime_shapes, a
-// non-empty, unpadded row-major input and an interleaved output. Its kernels take the row counts and the output
-// height and width at run time, so only the row width (the page size) and, up to one row per core, the row count
-// shape the program.
+// Returns true when an interleaved program can serve another shape with the
+// same channel count. That needs runtime_shapes, a non-empty, unpadded
+// row-major interleaved input and an interleaved output. Its kernels take the
+// row counts and the output height and width at run time, so only the row width
+// (the page size) and, up to one row per core, the row count shape the program.
 bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor);
 
 struct UpsampleMultiCoreShardedProgramFactory {

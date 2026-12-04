@@ -23,7 +23,8 @@ namespace ttnn::prim {
 
 namespace {
 
-const DFBSpecName MCD_IN{"in"};    // legacy src0 buffer c_0: row-major staging for tilize
+const DFBSpecName MCD_IN{"in"};    // legacy src0 buffer c_0: row-major staging
+                                   // for tilize
 const DFBSpecName MCD_OUT{"out"};  // legacy output buffer c_16: tilized output
 const KernelSpecName MCD_READER{"reader"};
 const KernelSpecName MCD_WRITER{"writer"};
@@ -31,11 +32,13 @@ const KernelSpecName MCD_COMPUTE{"compute"};
 const TensorParamName MCD_INPUT{"input"};
 const TensorParamName MCD_OUTPUT{"output"};
 
-// A shape-free program gives every core of the grid this many reader varargs, five words per run of equal
-// BlockReps. A core's blocks are one contiguous range of the row pattern, which is a repeat of one BlockRep:
-// the shape-free check admits padding in the last two dims only, and at most 4D shapes (read as 4D, padded
-// with ones). So a core has at most two pieces of a split rep at either end, one run of whole reps between
-// them and the empty trailing pad entry, six runs; the cap leaves two runs of margin.
+// A shape-free program gives every core of the grid this many reader varargs,
+// five words per run of equal BlockReps. A core's blocks are one contiguous
+// range of the row pattern, which is a repeat of one BlockRep. The shape-free
+// check admits padding in the last two dims only, and at most 4D shapes (read
+// as 4D, padded with ones). So a core has at most two pieces of a split rep at
+// either end, one run of whole reps between them and the empty trailing pad
+// entry, which makes six runs. The cap leaves two runs of margin.
 constexpr uint32_t MCD_MAX_READER_RUNS = 8;
 constexpr uint32_t MCD_WORDS_PER_RUN = 5;
 
@@ -62,9 +65,11 @@ struct McdRunArgs {
     std::map<CoreCoord, uint32_t> reader_varargs_per_node;
 };
 
-// Every runtime arg of the program, which follows the shapes: each core's first page, BlockRep runs, tile range
-// and block count. A shape-free program (tilize_with_val_padding_interleaved_is_shape_free) covers the whole
-// available grid, so cores past the split get no work, and gives every core the same vararg count.
+// Returns every runtime arg of the program, all of which follow the shapes.
+// They are each core's first page, BlockRep runs, tile range and block count. A
+// shape-free program (tilize_with_val_padding_interleaved_is_shape_free) covers
+// the whole available grid, so cores past the split get no work, and gives
+// every core the same vararg count.
 McdRunArgs mcd_run_args(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& a, const Tensor& output, bool shape_free) {
     const CoreRangeSet available_grid = mcd_available_grid(operation_attributes, a);
@@ -101,7 +106,7 @@ McdRunArgs mcd_run_args(
         const auto& core = cores[i];
         // The block-representation stream is a genuine variable-count, loop-indexed collection (the
         // kernel walks it with a running index bounded by the runtime n_block_reps), so it stays
-        // positional: it rides the kernel's runtime varargs rather than being named.
+        // positional, as it rides the kernel's runtime varargs rather than being named.
         AdvancedKernelRunArgs::Varargs block_reps;
         const uint32_t reader_start_page_id = start_page_id;
         uint32_t n_block_reps = 0;
@@ -170,10 +175,13 @@ McdRunArgs mcd_run_args(
 
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
-    // The kernels take every count at run time and the buffers and page sizes follow the row widths alone, and
-    // the program spans the whole available grid, so it serves any shape with the same last dims. That costs host
-    // time on every hit (all cores' runtime args are rebuilt) and idle cores below one block per core, hence the
-    // opt-in. The reader's vararg count (MCD_MAX_READER_RUNS) holds only while the padding is in the last two dims.
+    // The kernels take every count at run time and the buffers and page sizes
+    // follow the row widths alone, and the program spans the whole available
+    // grid, so it serves any shape with the same last dims. That costs host
+    // time on every hit, because all cores' runtime args are rebuilt, and it
+    // leaves cores idle when there is less than one block per core. This is why
+    // the mode is opt-in. The reader's vararg count (MCD_MAX_READER_RUNS) holds
+    // only while the padding is in the last two dims.
     const auto& padded = operation_attributes.output_padded_shape;
     const auto& input_shape = input_tensor.padded_shape();
     if (!operation_attributes.runtime_shapes || input_tensor.is_sharded() ||
@@ -229,7 +237,8 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
 
     bool has_cliff = !core_range_cliff.empty();
 
-    uint32_t unpadded_row_size_bytes = a.logical_shape()[-1] * a.element_size();  // Assuming bfloat16 dataformat
+    // Assuming bfloat16 dataformat
+    uint32_t unpadded_row_size_bytes = a.logical_shape()[-1] * a.element_size();
 
     TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
 
@@ -269,7 +278,8 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     // Tensor parameters (typed bindings replace the Buffer* RTA slots and the
     // TensorAccessorArgs(...).append_to(...) CTA plumbing)
     // ---------------------------------------------------------------------
-    // A shape-free program serves other shapes with the same last dims, so its tensors may differ in shape.
+    // A shape-free program serves other shapes with the same last dims, so
+    // its tensors may differ in shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = shape_free;
     spec.tensor_parameters.push_back(
@@ -347,7 +357,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     // field stayed at its default, which ComputeHardwareConfig's defaults reproduce exactly. The legacy
     // unpack_to_dest_mode vector was Default everywhere except v[c_0] = UnpackToDestFp32 when
     // fp32_llk_acc, i.e. UnpackToDest on the tilize input DFB (Default == UnpackToSrc is expressed by
-    // omitting the entry). Both compute KernelSpecs get the same config, as in legacy.
+    // omitting the entry).
     ComputeHardwareConfig compute_gen1{.enable_32_bit_dest = fp32_llk_acc};
     if (fp32_llk_acc) {
         compute_gen1.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{IN, UnpackMode::UnpackToDest}};
@@ -366,13 +376,14 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         compute_hw = compute_gen2;
     }
 
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core share one compute kernel.
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
     KernelSpec compute{
         .unique_id = COMPUTE,
         .source = "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp",
         // O3 explicitly: the legacy ComputeConfigDescriptor set no opt_level and so resolved to
         // O3, but Metal 2.0's type-agnostic CompilerOptions defaults to O2. Leaving it unset
-        // would drop a level on both compute specs' compile and link.
+        // would drop a level on the compute spec's compile and link.
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {DFBBinding{
@@ -391,8 +402,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     };
 
     McdRunArgs run_args = mcd_run_args(operation_attributes, a, output, shape_free);
-    // A shape-free program gives every core the same vararg count. Otherwise the run count differs per core,
-    // which is what the per-node vararg-count override says.
+    // A shape-free program gives every core the same vararg count. Otherwise
+    // the run count differs per core, which is what the per-node vararg-count
+    // override says.
     if (shape_free) {
         reader.advanced_options.num_runtime_varargs = MCD_MAX_READER_RUNS * MCD_WORDS_PER_RUN;
     } else {
@@ -405,8 +417,8 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     spec.kernels.push_back(std::move(writer));
     spec.kernels.push_back(std::move(compute));
     if (shape_free) {
-        // The whole available grid, the cores past the split with no work, so the core set does not follow the
-        // block count.
+        // The work unit spans the whole available grid, and the cores past the
+        // split get no work, so the core set does not follow the block count.
         spec.work_units.push_back(
             WorkUnitSpec{.name = "all", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = available_grid});
     } else {

@@ -522,7 +522,8 @@ def test_neighbor_pad_async_2d(
     )
 
 
-# Shapes of the FLUX.2 klein VAE's halo exchange: [1, N, H, W, C], H across mesh axis 0, W across axis 1.
+# Shapes of the FLUX.2 klein VAE's halo exchange, [1, N, H, W, C] with H across
+# mesh axis 0, W across axis 1.
 NEIGHBOR_PAD_2D_SIZES = [[1, 1, 16, 32, 64], [1, 1, 24, 48, 64], [1, 1, 10, 40, 64], [1, 1, 16, 32, 64]]
 
 
@@ -555,8 +556,9 @@ def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shapes, persisten
 @pytest.mark.parametrize("persistent", [False, True], ids=["new_output", "persistent"])
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 def test_neighbor_pad_async_2d_runtime_shapes_one_program(mesh_device, pad, persistent, device_params):
-    # One program serves every H and W; each call's outputs match the golden. The input is written by from_torch on
-    # the host, so the counted entries are the op's own.
+    # One program serves every H and W; each call's outputs match the golden.
+    # The input is written by from_torch on the host, so the counted entries are
+    # the op's own.
     entries = run_neighbor_pad_2d_sizes(mesh_device, NEIGHBOR_PAD_2D_SIZES, pad, True, persistent)
     assert entries == [entries[0]] * len(entries), entries
 
@@ -570,8 +572,9 @@ def test_neighbor_pad_async_2d_without_runtime_shapes_keeps_one_program_per_shap
 
 
 def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad):
-    # Each size runs with runtime_shapes, a cache hit after the first, and without it, a program of its own; the
-    # outputs must be equal and the flag's calls must add no cache entry after the first size.
+    # Each size runs with runtime_shapes, a cache hit after the first, and
+    # without it, a program of its own; the outputs must be equal and the flag's
+    # calls must add no cache entry after the first size.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -644,6 +647,7 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
 def test_neighbor_pad_async_runtime_shapes_matches_per_shape_program(
     mesh_device, dims, pads, axes, num_links, logical_h, t_front_pad, device_params
 ):
-    # [1, T, H, W, C] with two T batches, so two H links each take one outer dim.
+    # [1, T, H, W, C] with two T batches, so two H links each take one outer
+    # dim.
     sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
     run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad)

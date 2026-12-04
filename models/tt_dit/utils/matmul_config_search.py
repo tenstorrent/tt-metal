@@ -2,22 +2,27 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Find one `MinimalMatmulConfig` per matmul shape of a model that serves every row count.
+"""Find one `MinimalMatmulConfig` per matmul shape of a model that serves every
+row count.
 
-A model whose rows follow its input size (image or video tokens, reference images) runs each of
-its matmuls at many M. One block config and one pinned grid orientation per matmul shape compile
-one program for all of them. This tool times configs on one chip and picks the configs of all the
-step's matmuls together, so that the step's matmul time at its worst input is as close as possible
-to what the fastest measured config of every call at its rows would give.
+A model whose rows follow its input size (image or video tokens, reference
+images) runs each of its matmuls at many M. One block config and one pinned grid
+orientation per matmul shape compile one program for all of them. This tool
+times configs on one chip and picks the configs of all the step's matmuls
+together, so that the step's matmul time at its worst input is as close as
+possible to what the fastest measured config of every call at its rows would
+give.
 
     python -m models.tt_dit.utils.matmul_config_search SPEC DB.tsv
 
-The specs of FLUX.2 klein 4B's presets are in `matmul_search_specs/` next to this file, for example
+The specs of FLUX.2 klein 4B's presets are in `matmul_search_specs/` next to
+this file, for example
 `models/tt_dit/utils/matmul_search_specs/spec_flux2_klein_4b_bh_2x4.json`.
 
-DB.tsv holds every measurement ever taken, of any spec, machine or model. A search uses the points
-that match its spec and measures only the ones it is missing, so running it again with a narrower
-spec, for example a smaller range of input sizes, costs only the points that are new for it.
+DB.tsv holds every measurement ever taken, of any spec, machine or model. A
+search uses the points that match its spec and measures only the ones it is
+missing, so running it again with a narrower spec, for example a smaller range
+of input sizes, costs only the points that are new for it.
 
 SPEC is a JSON file describing one denoising step on one machine::
 
@@ -35,63 +40,77 @@ SPEC is a JSON file describing one denoising step on one machine::
       ]
     }
 
-- `arch` (`wormhole_b0` or `blackhole`) is the machine the spec is for; the search refuses to run
-  on another one.
+- `arch` (`wormhole_b0` or `blackhole`) is the machine the spec is for; the
+  search refuses to run on another one.
 - `grid` is the core grid the model passes to the op.
-- `variables` are the inputs the step depends on, each a range (`start`, `stop`, `step`) or a list
-  of values. The step is evaluated at every combination of their values.
-- `calls` lists each call per step as (rows, count). Rows are an expression of the variables and
-  `constants` (`+ - * //`, `min`, `max` and integers), padded up to whole tiles.
-- `min_rows` (default 1) drops calls with fewer rows, such as those that run as a 1D matmul.
-- `op` is `plain` (default, `minimal_matmul`), `split` (`minimal_matmul_split`, `chunks` default 3)
-  or `addcmul` (`dit_minimal_matmul_addcmul_fused`). What the model fuses into the matmul is timed
-  with it:
+- `variables` are the inputs the step depends on, each a range (`start`, `stop`,
+  `step`) or a list of values. The step is evaluated at every combination of
+  their values.
+- `calls` lists each call per step as (rows, count). Rows are an expression of
+  the variables and `constants` (`+ - * //`, `min`, `max` and integers), padded
+  up to whole tiles.
+- `min_rows` (default 1) drops calls with fewer rows, such as those that run as
+  a 1D matmul.
+- `op` is `plain` (default, `minimal_matmul`), `split` (`minimal_matmul_split`,
+  `chunks` default 3) or `addcmul` (`dit_minimal_matmul_addcmul_fused`). What
+  the model fuses into the matmul is timed with it:
   - `bias` (default false) adds a bias of width N.
-  - `activation` (plain and split) fuses `gelu`, `gelu_fast` or `gelu_tanh`, as `Linear` does for
-    its `activation_fn` of that name.
+  - `activation` (plain and split) fuses `gelu`, `gelu_fast` or `gelu_tanh`, as
+    `Linear` does for its `activation_fn` of that name.
   - `fuse_swiglu` (plain) fuses the SwiGLU of a packed [gate | up] weight.
-  - `concat` (plain) is the K of the two inputs of a fused concat, `[K_prefix, K_suffix]`, which
-    must add up to K: `minimal_matmul([prefix, suffix], weight)`.
-- `math_fidelity`, `math_approx_mode`, `input_dtype`, `weight_dtype` and `output_dtype` set how a
-  matmul is computed, as the model's layer does. Given on the spec, they are the defaults of its
-  matmuls; the defaults of those are HiFi2, false and bfloat16.
-- `l1_limit` (optional) is the lowest L1 address the model keeps occupied while the matmul runs: its
-  `l1_small` region, CCL semaphores and the like. L1 from there up is reserved before timing, so a
-  config whose static circular buffers would clash with the model's buffers fails here as it does
-  in the model and is never picked. It must be a multiple of 32.
-- `fp32_dest_acc_en` and `packer_l1_acc` (default true) are the compute kernel settings of all
-  matmuls.
+  - `concat` (plain) is the K of the two inputs of a fused concat, `[K_prefix,
+    K_suffix]`, which must add up to K: `minimal_matmul([prefix, suffix],
+    weight)`.
+- `math_fidelity`, `math_approx_mode`, `input_dtype`, `weight_dtype` and
+  `output_dtype` set how a matmul is computed, as the model's layer does. Given
+  on the spec, they are the defaults of its matmuls; the defaults of those are
+  HiFi2, false and bfloat16.
+- `l1_limit` (optional) is the lowest L1 address the model keeps occupied while
+  the matmul runs, such as its `l1_small` region, CCL semaphores and the like.
+  L1 from there up is reserved before timing, so a config whose static circular
+  buffers would clash with the model's buffers fails here as it does in the
+  model and is never picked. It must be a multiple of 32.
+- `fp32_dest_acc_en` and `packer_l1_acc` (default true) are the compute kernel
+  settings of all matmuls.
 
-Matmuls of the same kind (op, K, N, fusions, fidelity and dtypes) share their measurements, and
-matmuls with the same K and N share one config, as the model looks configs up by grid, K and N. The
-search times configs in both grid orientations (`transpose_core_grid` False and True):
+Matmuls of the same kind (op, K, N, fusions, fidelity and dtypes) share their
+measurements, and matmuls with the same K and N share one config, as the model
+looks configs up by grid, K and N. The search times configs in both grid
+orientations (`transpose_core_grid` False and True):
 
-1. a coarse grid of block sizes at the ends of each kind's rows and at the powers of two between,
-2. a local search: the neighbours of the best configs of each orientation so far, at the same row
-   counts, repeated until none is new or for at most MAX_LOCAL_STEPS steps,
-3. the best `--top` configs of each orientation at every row count the step uses, then the
-   selection (below), then the neighbours of the selected configs at the sampled rows. Any of
-   those that ranks among the best is timed at every row count and the selection is repeated,
-   until the selected configs have no untried neighbours.
+1. a coarse grid of block sizes at the ends of each kind's rows and at the
+   powers of two between,
+2. a local search over the neighbours of the best configs of each orientation so
+   far, at the same row counts, repeated until none is new or for at most
+   MAX_LOCAL_STEPS steps,
+3. the best `--top` configs of each orientation at every row count the step
+   uses, then the selection (below), then the neighbours of the selected configs
+   at the sampled rows. Any of those that ranks among the best is timed at every
+   row count and the selection is repeated, until the selected configs have no
+   untried neighbours.
 
-A config compiles once and is then reused at every M, so most of the time goes to compiling the
-candidates. The measurements run in worker subprocesses of bounded size, because the device
-profiler drops programs after about 87,000 in one process. One worker runs on each PCIe chip at
-once, or on each chip given with `--devices`. A new config is measured on one chip only, so that it
-compiles once, and the row counts of configs already measured are dealt to the workers whole. The
-chips must be of one type, since a config's times then come from any of them. A chip behind
-another over Ethernet, such as the second chip of an n300, cannot have a worker of its own. A
-worker that dies or hangs on a batch of configs is replaced, and the batch is retried one config at
-a time; a config that kills a worker on its own is recorded as failed. Reset the device if workers
-keep failing.
+A config compiles once and is then reused at every M, so most of the time goes
+to compiling the candidates. The measurements run in worker subprocesses of
+bounded size, because the device profiler drops programs after about 87,000 in
+one process. One worker runs on each PCIe chip at once, or on each chip given
+with `--devices`. A new config is measured on one chip only, so that it compiles
+once, and the row counts of configs already measured are dealt to the workers
+whole. The chips must be of one type, since a config's times then come from any
+of them. A chip behind another over Ethernet, such as the second chip of an
+n300, cannot have a worker of its own. A worker that dies or hangs on a batch of
+configs is replaced, and the batch is retried one config at a time; a config
+that kills a worker on its own is recorded as failed. Reset the device if
+workers keep failing.
 
-The selection picks one config and orientation per shape by coordinate descent, with moves of one
-and then of two shapes at a time. It minimises the step's extra matmul time at the worst input
-against every call on the fastest config measured at every row count for its rows, then the mean
-over the inputs, then the sum of each matmul's own worst loss, which decides for matmuls too small
-to move the step time. Times are device kernel durations from the device profiler, or with
-`--metric host` the host wall time per op over back-to-back trace executions. Use the host metric
-on Wormhole: its profiler converts cycles at a clock that is wrong while the chip throttles.
+The selection picks one config and orientation per shape by coordinate descent,
+with moves of one and then of two shapes at a time. It minimises the step's
+extra matmul time at the worst input against every call on the fastest config
+measured at every row count for its rows, then the mean over the inputs, then
+the sum of each matmul's own worst loss, which decides for matmuls too small to
+move the step time. Times are device kernel durations from the device profiler,
+or with `--metric host` the host wall time per op over back-to-back trace
+executions. Use the host metric on Wormhole, since its profiler converts cycles
+at a clock that is wrong while the chip throttles.
 """
 
 from __future__ import annotations
@@ -127,26 +146,33 @@ TILE = 32
 MAX_BLOCK = 16
 L1_ALIGNMENT = 32
 REPS = 5
-# A trace repeats the op until it covers this much device time, at most MAX_REPEATS times, so the
-# host time per op is not dominated by the dispatch of each trace execution.
+# A trace repeats the op until it covers this much device time, at most
+# MAX_REPEATS times, so the host time per op is not dominated by the dispatch of
+# each trace execution.
 HOST_WINDOW_NS = 400_000
 MAX_REPEATS = 32
-# Programs per worker process, well below where the profiler starts dropping programs.
+# Programs per worker process, well below where the profiler starts dropping
+# programs.
 PROGRAMS_PER_PROCESS = 50_000
-# Configs compiled per batch, and programs between profiler reads (the device keeps at most 1,000).
+# Configs compiled per batch, and programs between profiler reads (the device
+# keeps at most 1,000).
 CONFIGS_PER_BATCH = 48
 PROGRAMS_PER_READ = 800
-# The coarse pass and the local search time a kind at the ends of its rows and at the row counts
-# nearest to TILE times each power of two in between. Searches over different ranges share those.
+# The coarse pass and the local search time a kind at the ends of its rows and
+# at the row counts nearest to TILE times each power of two in between. Searches
+# over different ranges share those.
 SAMPLE_BASE = 2
-# The local search refines this many of the best configs of each orientation per step.
+# The local search refines this many of the best configs of each orientation per
+# step.
 SEEDS_PER_LAYOUT = 4
 MAX_LOCAL_STEPS = 4
 # Rounds of timing the neighbours of the selected configs.
 MAX_SELECTION_ROUNDS = 6
-# A worker whose results file has not grown for this long is taken to hang and is stopped.
+# A worker whose results file has not grown for this long is taken to hang and
+# is stopped.
 WATCHDOG_SECONDS = 900
-# Worker failures in a row, without any measurement in between, before the search gives up.
+# Worker failures in a row, without any measurement in between, before the
+# search gives up.
 MAX_FAILURES = 3
 
 WORKER_ENV = {
@@ -157,7 +183,8 @@ WORKER_ENV = {
     "TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES": "1",
 }
 
-# The mesh graph descriptor of one Blackhole chip, relative to the tt-metal checkout.
+# The mesh graph descriptor of one Blackhole chip, relative to the tt-metal
+# checkout.
 SINGLE_BLACKHOLE_MESH_GRAPH = (
     Path(__file__).resolve().parents[3] / "tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto"
 )
@@ -168,7 +195,7 @@ FIDELITIES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
 DTYPES = ("bfloat16", "float32", "bfloat8_b", "bfloat4_b")
 
 
-# --- spec ---------------------------------------------------------------------------------------
+# --- spec ---------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -190,8 +217,8 @@ class Config:
 
 @dataclass(frozen=True, order=True)
 class Kind:
-    """What a measurement depends on besides the rows, the config and the settings. Matmuls of the
-    same kind share measurements."""
+    """A kind holds what a measurement depends on besides the rows, the config
+    and the settings. Matmuls of the same kind share measurements."""
 
     op: str
     K: int
@@ -242,7 +269,8 @@ class Kind:
 
 
 KIND_FIELDS = tuple(f.name for f in fields(Kind))
-# How a measurement was taken, besides its kind. Points that differ from the spec in any are ignored.
+# How a measurement was taken, besides its kind. Points that differ from the
+# spec in any are ignored.
 SETTINGS = ("arch", "grid_x", "grid_y", "l1_limit", "fp32_dest_acc_en", "packer_l1_acc")
 DB_FIELDS: tuple[str, ...] = (
     *KIND_FIELDS,
@@ -281,7 +309,8 @@ class Matmul:
         return self.kind.fuse_swiglu
 
 
-# Settings of a matmul that the spec can also give, as the default of all its matmuls.
+# Settings of a matmul that the spec can also give, as the default of all its
+# matmuls.
 _KIND_DEFAULTS = ("math_fidelity", "math_approx_mode", "input_dtype", "weight_dtype", "output_dtype")
 _MATMUL_KEYS = {
     "name",
@@ -309,7 +338,8 @@ _SPEC_KEYS = {
     *_KIND_DEFAULTS,
 }
 
-Point = tuple[tuple[str, int], ...]  # one value per variable, as (name, value) pairs
+# one value per variable, as (name, value) pairs
+Point = tuple[tuple[str, int], ...]
 
 
 @dataclass(frozen=True)
@@ -368,11 +398,12 @@ class Spec:
 
     @property
     def max_subblock_area(self) -> int:
-        """Destination register tiles: 4 with fp32 accumulation, 8 without."""
+        """Return the subblock area limit in destination register tiles, which
+        is 4 with fp32 accumulation and 8 without."""
         return 4 if self.fp32_dest_acc_en else 8
 
     def settings(self) -> dict[str, str]:
-        """The SETTINGS columns as they are written to the database."""
+        """Return the SETTINGS columns as they are written to the database."""
         return {
             "arch": self.arch,
             "grid_x": str(self.grid[0]),
@@ -383,7 +414,8 @@ class Spec:
         }
 
     def calls(self, matmul: Matmul, point: Point) -> list[tuple[int, int]]:
-        """(rows, count) of `matmul`'s calls in the step at `point`, rows padded to tiles."""
+        """Return the (rows, count) pairs of `matmul`'s calls in the step at
+        `point`, with the rows padded to tiles."""
         names = {**self.constants, **dict(point)}
         out = []
         for expr, count in matmul.calls:
@@ -500,11 +532,11 @@ def _evaluate(expr: str, names: dict[str, int]) -> int:
     return walk(ast.parse(expr, mode="eval"))
 
 
-# --- candidates ---------------------------------------------------------------------------------
+# --- candidates ---------------------------------------------------------------
 
 
 def _subblocks(m_block: int, n_block: int, max_area: int) -> list[tuple[int, int]]:
-    """The largest-area subblocks that divide the block."""
+    """Return the largest-area subblocks that divide the block."""
     fits = [
         (h, w)
         for h in range(1, max_area + 1)
@@ -516,13 +548,15 @@ def _subblocks(m_block: int, n_block: int, max_area: int) -> list[tuple[int, int
 
 
 def _n_blocks(matmul: Matmul) -> list[int]:
-    """N blocks up to MAX_BLOCK and the N tiles, even ones only with the fused SwiGLU."""
+    """Return the N blocks up to the smaller of MAX_BLOCK and the N tiles. With
+    the fused SwiGLU, only the even ones are kept."""
     n_tiles = math.ceil(matmul.N / TILE)
     return [n for n in range(1, min(MAX_BLOCK, n_tiles) + 1) if not (matmul.fuse_swiglu and n % 2)]
 
 
 def _k_blocks(matmul: Matmul) -> list[int]:
-    """K blocks that divide the K tiles, from 2 up (K_block 1 only when K is one tile)."""
+    """Return the K blocks that divide the K tiles, from 2 up (K_block 1 only
+    when K is one tile)."""
     k_tiles = math.ceil(matmul.K / TILE)
     divisors = [k for k in range(1, min(MAX_BLOCK, k_tiles) + 1) if k_tiles % k == 0]
     return [k for k in divisors if k > 1] or divisors
@@ -533,7 +567,8 @@ def _nearest(values: list[int], target: int) -> int:
 
 
 def coarse_candidates(matmul: Matmul, max_area: int) -> list[Config]:
-    """A coarse grid over the block sizes in both orientations, for the local search to refine."""
+    """Return a coarse grid over the block sizes in both orientations, for the
+    local search to refine."""
     n_blocks, k_blocks = _n_blocks(matmul), _k_blocks(matmul)
     ms = (4, 8, 12, 16)
     ks = sorted({_nearest(k_blocks, 4), _nearest(k_blocks, 8)})
@@ -546,8 +581,9 @@ def coarse_candidates(matmul: Matmul, max_area: int) -> list[Config]:
 
 
 def neighbours(config: Config, matmul: Matmul, max_area: int) -> Iterator[Config]:
-    """The config's other largest-area subblocks, and configs one or two steps away in M_block or
-    N_block or one step away in K_block, in the same orientation."""
+    """Yield the config's other largest-area subblocks, and the configs one or
+    two steps away in M_block or N_block or one step away in K_block, in the
+    same orientation."""
     n_blocks, k_blocks = _n_blocks(matmul), _k_blocks(matmul)
     c = config
 
@@ -565,7 +601,7 @@ def neighbours(config: Config, matmul: Matmul, max_area: int) -> Iterator[Config
         yield Config(m, k, n, h, w, c.transpose)
 
 
-# --- database -----------------------------------------------------------------------------------
+# --- database -----------------------------------------------------------------
 
 
 Key = tuple[Kind, int, Config]  # (matmul kind, rows, config)
@@ -584,7 +620,8 @@ def _parse_row(row: dict[str, str]) -> Key:
 
 
 class Results:
-    """The points of the database taken with the spec's settings, keyed by (kind, rows, config)."""
+    """This class holds the points of the database taken with the spec's
+    settings, keyed by (kind, rows, config)."""
 
     def __init__(self, path: Path, spec: Spec) -> None:
         self.done: set[Key] = set()
@@ -597,7 +634,9 @@ class Results:
         with path.open(newline="") as f:
             for row in csv.DictReader(f, delimiter="\t"):
                 if None in row or None in row.values():
-                    continue  # a row cut short by a killed worker, or run into the next one
+                    # a row cut short by a killed worker, or run into the next
+                    # one
+                    continue
                 try:
                     if any(row[s] != settings[s] for s in SETTINGS):
                         continue
@@ -616,9 +655,11 @@ class Results:
 
 
 def _append_rows(path: Path, rows: list[dict[str, object]]) -> None:
-    """Append rows in one write, flushed to disk, with the header if the file is new or empty.
+    """Append rows in one write, flushed to disk, with the header if the file is
+    new or empty.
 
-    The file is locked while writing, so workers on other devices never interleave their rows.
+    The file is locked while writing, so workers on other devices never
+    interleave their rows.
     """
     with path.open("a+", newline="") as f:  # readable, to check the last byte
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -629,7 +670,9 @@ def _append_rows(path: Path, rows: list[dict[str, object]]) -> None:
             if size == 0:
                 writer.writeheader()
             elif os.pread(f.fileno(), 1, size - 1) != b"\n":
-                buffer.write("\n")  # ends a row cut short by a killed worker, which is then skipped
+                # The newline ends a row cut short by a killed worker, which is
+                # then skipped.
+                buffer.write("\n")
             writer.writerows([{k: str(v).replace("\t", " ").replace("\n", " ") for k, v in r.items()} for r in rows])
             f.write(buffer.getvalue())
             f.flush()
@@ -654,12 +697,12 @@ def _row(spec: Spec, kind: Kind, rows: int, config: Config, **values: object) ->
     }
 
 
-# --- measurement --------------------------------------------------------------------------------
+# --- measurement --------------------------------------------------------------
 
 
 @dataclass
 class Job:
-    """Configs of one matmul kind to time at one row count."""
+    """A job holds the configs of one matmul kind to time at one row count."""
 
     kind: Kind
     rows: int
@@ -680,8 +723,9 @@ class Job:
 
 
 def _jobs(results: Results, wanted: Iterable[Key], suspects: set[Key]) -> list[Job]:
-    """The wanted points not yet measured, skipping configs that failed at any row count (a program
-    does not depend on M), grouped by matmul kind and rows. Suspects run one at a time."""
+    """Return the wanted points not yet measured, grouped by matmul kind and
+    rows, skipping configs that failed at any row count (a program does not
+    depend on M). Suspects run one at a time."""
     groups: dict[tuple[Kind, int, bool], list[Config]] = defaultdict(list)
     seen = set()
     for key in wanted:
@@ -694,15 +738,17 @@ def _jobs(results: Results, wanted: Iterable[Key], suspects: set[Key]) -> list[J
 
 
 def _split_jobs(jobs: list[Job], n: int, compiled: set[tuple[Kind, Config]]) -> list[list[Job]]:
-    """The jobs split into `n` shares.
+    """Split the jobs into `n` shares.
 
-    A config not measured before is in one share only, so that it is compiled once; a kind's new
-    configs are dealt round robin. A config measured before is in the kernel cache on disk, so
-    its points are dealt by job instead: a job keeps all of them, and every job costs a worker the
-    same to set up (its inputs and a profiler read) however few configs it times.
+    A config not measured before is in one share only, so that it is compiled
+    once; a kind's new configs are dealt round robin. A config measured before
+    is in the kernel cache on disk, so its points are dealt by job instead. A
+    job keeps all of them, and every job costs a worker the same to set up (its
+    inputs and a profiler read) however few configs it times.
     """
     share_of: dict[tuple[Kind, Config], int] = {}
-    dealt = 0  # carried across kinds, so that no share takes every kind's leftover
+    # carried across kinds, so that no share takes every kind's leftover
+    dealt = 0
     for kind in sorted({j.kind for j in jobs}):
         new = sorted(
             {c for j in jobs if j.kind == kind for c in j.configs if (kind, c) not in compiled}, key=Config.as_tuple
@@ -714,7 +760,8 @@ def _split_jobs(jobs: list[Job], n: int, compiled: set[tuple[Kind, Config]]) -> 
     for j in jobs:
         old = [c for c in j.configs if (j.kind, c) not in share_of]
         if old:
-            i = sizes.index(min(sizes))  # the share with the fewest points so far
+            # the share with the fewest points so far
+            i = sizes.index(min(sizes))
             shares[i].append(Job(j.kind, j.rows, old, j.one_at_a_time))
             sizes[i] += len(old)
         for i in range(n):
@@ -726,8 +773,8 @@ def _split_jobs(jobs: list[Job], n: int, compiled: set[tuple[Kind, Config]]) -> 
 
 
 def run_jobs(spec_path: Path, spec: Spec, db: Path, wanted: list[Key], devices: list[int]) -> None:
-    """Measure the `wanted` points that are not in the database yet, in worker subprocesses, one
-    per device at a time."""
+    """Measure the `wanted` points that are not in the database yet, in worker
+    subprocesses, one per device at a time."""
     inflights = {d: db.with_name(f"{db.name}.inflight.{d}.json") for d in devices}
     suspects: set[Key] = set()
     # Rounds in a row in which a device's worker measured nothing.
@@ -740,7 +787,8 @@ def run_jobs(spec_path: Path, spec: Spec, db: Path, wanted: list[Key], devices: 
             return
         print(f"{pending} points to measure", flush=True)
         for inflight in inflights.values():
-            inflight.unlink(missing_ok=True)  # left by a driver that was stopped
+            # These files are left by a driver that was stopped.
+            inflight.unlink(missing_ok=True)
         compiled = {(kind, config) for kind, _, config in results.done}
         shares = dict(zip(devices, _split_jobs(jobs, len(devices), compiled), strict=True))
         shares = {d: share for d, share in shares.items() if share}
@@ -772,14 +820,16 @@ def run_jobs(spec_path: Path, spec: Spec, db: Path, wanted: list[Key], devices: 
             inflight.unlink()
             keys = [(batch.kind, batch.rows, c) for c in batch.configs if (batch.kind, batch.rows, c) not in done]
             if not keys:
-                continue  # the worker was stopped after writing the batch's rows
+                # the worker was stopped after writing the batch's rows
+                continue
             if len(keys) == 1:
                 print(f"recording {batch.configs[0]} as failed: the worker died or hung on it alone", flush=True)
                 _append_rows(
                     db, [_row(spec, *keys[0], device_ns="", host_ns="", repeats="", error="worker died or hung")]
                 )
-                # Not progress: a chip left wedged by a hang would otherwise fail one config after
-                # another without ever reaching MAX_FAILURES.
+                # This does not count as progress, since a chip left wedged by a
+                # hang would otherwise fail one config after another without
+                # ever reaching MAX_FAILURES.
             else:
                 print(
                     f"the worker on device {d} died or hung in a batch of {len(keys)}; retrying them one at a time",
@@ -798,13 +848,16 @@ def run_jobs(spec_path: Path, spec: Spec, db: Path, wanted: list[Key], devices: 
 def _run_workers(args: dict[int, list[str]], inflights: dict[int, Path], arch: str, *, alone: bool) -> None:
     """Run one worker per device at once.
 
-    With several devices, each worker sees only its own chip (`TT_VISIBLE_DEVICES`), since a
-    process opening one chip of several starts and locks all it sees. A single Blackhole chip of a
-    multi-chip card is then a custom cluster to tt-metal, which wants a mesh graph descriptor, the
-    one of a single chip. A lone worker sees every chip and opens its own among them.
+    With several devices, each worker sees only its own chip
+    (`TT_VISIBLE_DEVICES`), since a process opening one chip of several starts
+    and locks all it sees. A single Blackhole chip of a multi-chip card is then
+    a custom cluster to tt-metal, which wants a mesh graph descriptor, the one
+    of a single chip. A lone worker sees every chip and opens its own among
+    them.
 
-    A worker writes its in-flight file before each batch and removes it after, so a worker whose
-    file has not changed for WATCHDOG_SECONDS hangs and is stopped.
+    A worker writes its in-flight file before each batch and removes it after,
+    so a worker whose file has not changed for WATCHDOG_SECONDS hangs and is
+    stopped.
     """
     env = {"TT_METAL_OPERATION_TIMEOUT_SECONDS": "120", **os.environ, **WORKER_ENV}
     if arch == "blackhole" and not alone:
@@ -819,7 +872,8 @@ def _run_workers(args: dict[int, list[str]], inflights: dict[int, Path], arch: s
     procs: dict[int, subprocess.Popen] = {}
     try:
         for d, a in args.items():
-            # Its own session, so a Ctrl-C reaches only the driver, which then stops the worker in order.
+            # Each worker runs in its own session, so a Ctrl-C reaches only the
+            # driver, which then stops the worker in order.
             procs[d] = subprocess.Popen(
                 [sys.executable, "-m", MODULE, "_worker", *a],
                 env=env if alone else {**env, "TT_VISIBLE_DEVICES": str(d)},
@@ -846,7 +900,8 @@ def _run_workers(args: dict[int, list[str]], inflights: dict[int, Path], arch: s
 
 
 def _stop(*procs: subprocess.Popen) -> None:
-    """Terminate the processes, all at once, and kill those still running after 60 s."""
+    """Terminate the processes, all at once, and kill those still running after
+    60 s."""
     running = [p for p in procs if p.poll() is None]
     for p in running:
         p.terminate()
@@ -864,7 +919,8 @@ def _worker(spec_path: Path, jobs_path: Path, db: Path, inflight: Path, device_i
 
     spec = Spec.load(spec_path)
     jobs = [Job.from_json(j) for j in json.loads(jobs_path.read_text())]
-    # The driver hides the other chips from a worker, unless it runs alone (see _run_workers).
+    # The driver hides the other chips from a worker, unless it runs alone (see
+    # _run_workers).
     ids = [] if "TT_VISIBLE_DEVICES" in os.environ else [device_id]
     device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=ids, trace_region_size=8 << 20)
     try:
@@ -878,7 +934,8 @@ def _worker(spec_path: Path, jobs_path: Path, db: Path, inflight: Path, device_i
         programs, t0 = 0, time.time()
 
         def tensor(dtype: str, *shape: int) -> ttnn.Tensor:
-            # On the device: a host tensor of 16k rows takes most of a second to make and copy.
+            # The tensors are made on the device, since a host tensor of 16k
+            # rows needs most of a second to make and copy.
             return ttnn.rand(
                 list(shape), device=device, dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, low=-1.0, high=1.0
             )
@@ -898,7 +955,9 @@ def _worker(spec_path: Path, jobs_path: Path, db: Path, inflight: Path, device_i
                 inputs = [tensor(x, 1, 1, job.rows, K)]
             bias = tensor(kind.weight_dtype, 1, N) if kind.bias else None
             addcmul = (tensor(x, 1, 1, job.rows, N), tensor(x, 1, 1, 1, N)) if kind.op == "addcmul" else ()
-            _read_programs(ttnn, device)  # drops the programs that made the tensors from the profiler
+            # Reading the programs drops the ones that made the tensors from the
+            # profiler.
+            _read_programs(ttnn, device)
             settings = (kind.math_fidelity, kind.math_approx_mode)
             if settings not in compute_configs:
                 compute_configs[settings] = ttnn.init_device_compute_kernel_config(
@@ -941,15 +1000,18 @@ def _worker(spec_path: Path, jobs_path: Path, db: Path, inflight: Path, device_i
         if reserve is not None:
             reserve.deallocate()
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second SIGTERM must not skip closing the device
+        # a second SIGTERM must not skip closing the device
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         ttnn.close_mesh_device(device)
 
 
 def _matmul_runner(
     ttnn, kind: Kind, inputs, weight, bias, addcmul, *, grid, compute, dtype
 ) -> Callable[[Config], None]:
-    """A function running the matmul once with a config and freeing its outputs."""
-    # As `Linear` maps its `activation_fn` to the op's fused activation.
+    """Return a function that runs the matmul once with a config and frees its
+    outputs."""
+    # This maps each activation name to the op's fused activation, as `Linear`
+    # maps its `activation_fn`.
     activation = {
         "": None,
         "gelu": (ttnn.UnaryOpType.GELU, False),
@@ -1013,13 +1075,15 @@ def _matmul_runner(
 
 
 def _reserve_l1(ttnn, device, l1_limit: int | None):
-    """Occupy L1 from `l1_limit` up on every core, as the model does while the matmul runs."""
+    """Occupy L1 from `l1_limit` up on every core, as the model does while the
+    matmul runs."""
     if l1_limit is None:
         return None
     view = ttnn.device.get_memory_view(device, ttnn.BufferType.L1)
 
     def allocate(size: int):
-        # One page of `size` bytes per bank. L1 is allocated top-down, so it ends at the top.
+        # One page of `size` bytes per bank. L1 is allocated top-down, so it
+        # ends at the top.
         shape = ttnn.Shape([view.num_banks, size // 4])
         return ttnn.allocate_tensor_on_device(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.L1_MEMORY_CONFIG)
 
@@ -1037,12 +1101,14 @@ def _reserve_l1(ttnn, device, l1_limit: int | None):
 
 
 def _time_batch(ttnn, device, run, batch: list[Config]) -> tuple[list[tuple[str, str, str, str]], int]:
-    """(device ns, host ns, repeats, error) per config, and the number of programs run.
+    """Time a batch of configs, and return (device ns, host ns, repeats, error)
+    per config and the number of programs run.
 
-    Each config runs once untraced, which compiles it, then as a trace that repeats the op enough
-    times to cover HOST_WINDOW_NS of device time, executed REPS times. The device time is the
-    fastest traced run. The host time is the wall time per op over the trace executions, which the
-    repeats keep from being dominated by the dispatch of each execution.
+    Each config runs once untraced, which compiles it, then as a trace that
+    repeats the op enough times to cover HOST_WINDOW_NS of device time, executed
+    REPS times. The device time is the fastest traced run. The host time is the
+    wall time per op over the trace executions, which the repeats keep from
+    being dominated by the dispatch of each execution.
     """
     errors: dict[Config, str] = {}
     valid = []
@@ -1086,8 +1152,8 @@ def _time_batch(ttnn, device, run, batch: list[Config]) -> tuple[list[tuple[str,
             pending += REPS * repeats[c]
         except Exception as e:  # noqa: BLE001 - recorded, and the trace is released
             errors[c] = f"trace: {_error_text(e)}"
-            # Only the programs of the configs traced since the last read count; the failed one's
-            # partial runs, if any, come after them.
+            # Only the programs of the configs traced since the last read count;
+            # the failed one's partial runs, if any, come after them.
             durations += _read_programs(ttnn, device)[:pending]
             pending = 0
         finally:
@@ -1112,7 +1178,8 @@ def _time_batch(ttnn, device, run, batch: list[Config]) -> tuple[list[tuple[str,
 
 
 def _error_text(e: Exception) -> str:
-    """The message of a TT_THROW or TT_FATAL (the line after `info:`), else the first line."""
+    """Return the message of a TT_THROW or TT_FATAL (the line after `info:`), or
+    else the first line."""
     lines = [line.strip() for line in str(e).splitlines() if line.strip()]
     if "info:" in lines and lines.index("info:") + 1 < len(lines):
         return lines[lines.index("info:") + 1][:300]
@@ -1120,7 +1187,8 @@ def _error_text(e: Exception) -> str:
 
 
 def _read_programs(ttnn, device) -> list[float]:
-    """Kernel durations (ns) of the programs run since the previous read, in execution order."""
+    """Return the kernel durations (ns) of the programs run since the previous
+    read, in execution order."""
     ttnn.synchronize_device(device)
     ttnn.ReadDeviceProfiler(device)
     programs = [p for ps in ttnn.get_latest_programs_perf_data().values() for p in ps]
@@ -1128,7 +1196,7 @@ def _read_programs(ttnn, device) -> list[float]:
     return [p.program_analyses_results["DEVICE KERNEL DURATION [ns]"].duration for p in programs]
 
 
-# --- selection ----------------------------------------------------------------------------------
+# --- selection ----------------------------------------------------------------
 
 
 @dataclass
@@ -1137,7 +1205,8 @@ class Selection:
     worst: float  # extra step matmul time at the worst point
     worst_point: Point
     mean: float  # mean over the points
-    own_losses: dict[str, tuple[float, float]]  # per matmul, its worst and mean loss over its rows
+    # Per matmul, record its worst and mean loss over its rows.
+    own_losses: dict[str, tuple[float, float]]
 
 
 def _total(arrays: list[np.ndarray]) -> np.ndarray:
@@ -1145,8 +1214,9 @@ def _total(arrays: list[np.ndarray]) -> np.ndarray:
 
 
 def select(spec: Spec, results: Results, metric: str) -> Selection:
-    """One config per matmul shape (K, N), minimising the worst extra step matmul time over the
-    points, then the mean, then the sum of the matmuls' own worst losses."""
+    """Select one config per matmul shape (K, N), minimising the worst extra
+    step matmul time over the points, then the mean, then the sum of the
+    matmuls' own worst losses."""
     times = results.times(metric)
     eligible: dict[str, set[Config]] = {}
     for m in spec.matmuls:
@@ -1156,9 +1226,11 @@ def select(spec: Spec, results: Results, metric: str) -> Selection:
         if not eligible[m.name]:
             msg = f"{m.name}: no config is measured at every row count it needs"
             raise ValueError(msg)
-    # The fastest per matmul and rows among the configs measured at every row count of the matmul,
-    # so the baseline is the same set of configs at every point and not tighter at the rows the
-    # search sampled. Per matmul, as two matmuls of one kind can need different rows.
+    # fastest holds the fastest time per matmul and row count among the configs
+    # measured at every row count of the matmul, so the baseline is the same set
+    # of configs at every point and is not tighter at the rows the search
+    # sampled. It is kept per matmul, as two matmuls of one kind can need
+    # different rows.
     fastest = {
         (m.name, r): min(times[(m.kind, r, c)] for c in eligible[m.name])
         for m in spec.matmuls
@@ -1168,7 +1240,8 @@ def select(spec: Spec, results: Results, metric: str) -> Selection:
     floor = _total(
         [np.array([sum(n * fastest[(m.name, r)] for r, n in cs) for cs in calls[m.name]]) for m in spec.matmuls]
     )
-    # Inputs at which no call reaches its matmul's min_rows have no matmul time to compare.
+    # Inputs at which no call reaches its matmul's min_rows have no matmul time
+    # to compare.
     timed = np.flatnonzero(floor > 0)
     if not len(timed):
         msg = "no input of the spec runs any of its matmuls"
@@ -1181,7 +1254,8 @@ def select(spec: Spec, results: Results, metric: str) -> Selection:
         for m in spec.matmuls
     }
 
-    # The model looks configs up by (grid, K, N), so matmuls of one shape share a config.
+    # The model looks configs up by (grid, K, N), so matmuls of one shape share
+    # a config.
     groups: dict[tuple[int, int], list[Matmul]] = defaultdict(list)
     for m in spec.matmuls:
         groups[(m.K, m.N)].append(m)
@@ -1191,7 +1265,8 @@ def select(spec: Spec, results: Results, metric: str) -> Selection:
         if not shared[shape]:
             msg = f"{' / '.join(m.name for m in ms)}: no config is measured at every row count of each"
             raise ValueError(msg)
-    # Per shape and config, its matmuls' time in the step at every point, and their own worst losses.
+    # Per shape and config, its matmuls' time in the step at every point, and
+    # their own worst losses.
     step_time = {
         shape: {
             c: _total([np.array([sum(n * times[(m.kind, r, c)] for r, n in cs) for cs in calls[m.name]]) for m in ms])[
@@ -1216,8 +1291,8 @@ def select(spec: Spec, results: Results, metric: str) -> Selection:
     shapes = list(groups)
     choice = {shape: min(shared[shape], key=lambda c, shape=shape: own_worst[shape][c]) for shape in shapes}
     current = score(choice)
-    # Moves of one shape's config until none improves, then of two; an improving pair goes back to
-    # single moves.
+    # Moves of one shape's config until none improves, then of two; an improving
+    # pair goes back to single moves.
     moves = [[(shape,) for shape in shapes], list(itertools.combinations(shapes, 2))]
     level = 0
     while level < len(moves):
@@ -1269,12 +1344,13 @@ def report(spec: Spec, metric: str, selection: Selection) -> str:
     return "\n".join(lines)
 
 
-# --- search -------------------------------------------------------------------------------------
+# --- search -------------------------------------------------------------------
 
 
 def _sample_rows(rows: list[int]) -> list[int]:
-    """The ends of `rows`, and the row count of `rows` nearest to each TILE * SAMPLE_BASE ** i
-    between them, so that searches over different ranges sample the same row counts."""
+    """Return the ends of `rows` and the row count of `rows` nearest to each
+    TILE * SAMPLE_BASE ** i between them, so that searches over different ranges
+    sample the same row counts."""
     anchors = []
     value = TILE
     while value <= rows[-1]:
@@ -1287,8 +1363,9 @@ def _sample_rows(rows: list[int]) -> list[int]:
 def _best_per_layout(
     results: Results, metric: str, kind: Kind, rows: list[int], configs: Iterable[Config], count: int
 ) -> list[Config]:
-    """The `count` configs of each orientation, among `configs` measured at all `rows`, with the
-    lowest worst time over `rows` against the fastest measured at each."""
+    """Return the `count` configs of each orientation, among `configs` measured
+    at all `rows`, with the lowest worst time over `rows` against the fastest
+    config measured at each row count."""
     times = results.times(metric)
     fastest: dict[int, float] = {}
     for (k, r, _), t in times.items():
@@ -1312,7 +1389,8 @@ def search(spec_path: Path, db: Path, metric: str, top: int, devices: list[int])
         by_kind[m.kind].append(m)
     needed = {kind: sorted({r for m in ms for r in spec.needed_rows(m)}) for kind, ms in by_kind.items()}
     sample = {kind: _sample_rows(rows) for kind, rows in needed.items()}
-    model = {kind: ms[0] for kind, ms in by_kind.items()}  # K, N and SwiGLU, for the candidates
+    # K, N and SwiGLU, for the candidates
+    model = {kind: ms[0] for kind, ms in by_kind.items()}
     for kind, ms in by_kind.items():
         print(f"{' / '.join(m.name for m in ms)}: {kind}, {len(needed[kind])} row counts", flush=True)
 
@@ -1344,8 +1422,9 @@ def search(spec_path: Path, db: Path, metric: str, top: int, devices: list[int])
     selected: set[tuple[Kind, Config]] = set()
     selection = None
     for round_ in range(1, MAX_SELECTION_ROUNDS + 1):
-        # Matmuls of one shape share a config, so each kind of a shape is timed at every row count
-        # with the finalists of all of the shape's kinds, and with the configs selected so far.
+        # Matmuls of one shape share a config, so each kind of a shape is timed
+        # at every row count with the finalists of all of the shape's kinds, and
+        # with the configs selected so far.
         final: dict[tuple[int, int], set[Config]] = defaultdict(set)
         for kind in by_kind:
             final[(kind.K, kind.N)].update(_best_per_layout(results, metric, kind, sample[kind], tried[kind], top))
@@ -1359,8 +1438,8 @@ def search(spec_path: Path, db: Path, metric: str, top: int, devices: list[int])
         if round_ == MAX_SELECTION_ROUNDS:
             break  # no round left to use the neighbours in
 
-        # The selected configs' neighbours, at the sampled rows, to see whether any ranks among the
-        # finalists next round.
+        # The selected configs' neighbours, at the sampled rows, to see whether
+        # any ranks among the finalists next round.
         wanted = []
         for kind, c in selected:
             near = set(neighbours(c, model[kind], area)) - tried[kind]
@@ -1374,11 +1453,12 @@ def search(spec_path: Path, db: Path, metric: str, top: int, devices: list[int])
     return selection
 
 
-# --- command line -------------------------------------------------------------------------------
+# --- command line -------------------------------------------------------------
 
 
 def _all_devices() -> list[int]:
-    """The PCIe ids of the chips of this machine, or chip 0 alone if they cannot be listed."""
+    """Return the PCIe ids of the chips of this machine, or chip 0 alone if they
+    cannot be listed."""
     try:
         ids = sorted(int(name) for name in os.listdir("/dev/tenstorrent") if name.isdigit())
     except OSError:
@@ -1396,7 +1476,8 @@ def _device_ids(text: str) -> list[int]:
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    # SIGTERM unwinds like Ctrl-C: the driver stops its worker, the worker closes the device.
+    # SIGTERM unwinds like Ctrl-C. The driver stops its worker, and the worker
+    # closes the device.
     signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
     if args[:1] == ["_worker"]:
         spec, jobs, db, inflight, device_id = args[1:6]

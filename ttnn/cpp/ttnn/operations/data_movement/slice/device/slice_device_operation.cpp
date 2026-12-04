@@ -464,9 +464,10 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
     auto factory = select_program_factory(operation_attributes, tensor_args);
     if (std::holds_alternative<SliceTileProgramFactory>(factory) &&
         slice_tile_program_is_row_free(operation_attributes, tensor_args)) {
-        // The program takes every row count and row bound at run time, so they stay out of the key. With
-        // fewer output tiles than cores the core set follows the output's tile count, so the output spec,
-        // rows included, stays in.
+        // The program takes every row count and row bound at run time, so they
+        // stay out of the key. With fewer output tiles than cores the core set
+        // follows the output's tile count, so the output spec, rows included,
+        // stays in.
         const bool fills_grid = slice_tile_program_fills_grid(operation_attributes, tensor_args);
         auto start = operation_attributes.slice_start;
         auto end = operation_attributes.slice_end;

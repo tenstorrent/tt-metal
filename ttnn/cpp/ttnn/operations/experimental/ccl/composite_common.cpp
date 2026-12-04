@@ -407,9 +407,12 @@ ttnn::Tensor composite_all_gather(
         topology,
         use_l1_small_for_semaphores);
 
-    // Do the gather itself. This path only runs when the gather dim is not tile-aligned (or the input is row-major),
-    // so a tiled gather on dim -2 gets the row-shift concat: one program for every row count, instead of untilize,
-    // a row-major concat and retilize built for each shape.
+    // Do the gather itself. The experimental gather sends only gathers whose
+    // dim is not tile-aligned (or row-major inputs) here; ttnn::all_gather also
+    // sends whole-tile tiled gathers whose output's padded shape is not the
+    // gathered one. A tiled gather on dim -2 gets the row-shift concat, one
+    // program for every row count, instead of untilize, a row-major concat and
+    // retilize built for each shape.
     ttnn::Tensor all_gather_output_tensor = ttnn::concat(
         broadcasted_tensors,
         gather_dim,

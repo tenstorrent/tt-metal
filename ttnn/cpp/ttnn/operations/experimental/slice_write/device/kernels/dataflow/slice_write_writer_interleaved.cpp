@@ -26,8 +26,9 @@ void kernel_main() {
     const uint32_t padding_width_ntiles = get_arg_val<uint32_t>(per_dim_args_idx + 3 * num_dims);
 #endif
 #ifdef CLIP_SLICE
-    // The slice's tile columns and rows inside the output, after the padding scalar; id_per_dim[1] and id_per_dim[2]
-    // are the current tile's column and row within the slice. The tiles past them are not written.
+    // The slice's tile columns and rows inside the output, after the padding
+    // scalar; id_per_dim[1] and id_per_dim[2] are the current tile's column and
+    // row within the slice. The tiles past them are not written.
     const uint32_t valid_w_tiles = get_arg_val<uint32_t>(per_dim_args_idx + 3 * num_dims + 1);
     const uint32_t valid_h = get_arg_val<uint32_t>(per_dim_args_idx + 3 * num_dims + 2);
 #endif

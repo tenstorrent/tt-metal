@@ -88,8 +88,10 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
         !input_tensor.is_sharded() || input_tensor.padded_shape().rank() == 4,
         "Sharded input tensor should be of rank 4. Got {}",
         input_tensor.padded_shape().rank());
-    // The tiled sharded-input factories need a start on whole tiles. This runs on a cache hit too: the runtime-shapes
-    // factory's key leaves out the start, so a W start of 16 would otherwise reuse a program built for a start of 0.
+    // The tiled sharded-input factories need a start on whole tiles. This runs
+    // on a cache hit too, as the runtime-shapes factory's key leaves out the
+    // start, so a W start of 16 would otherwise reuse a program built for a
+    // start of 0.
     if (input_tensor.is_sharded() && input_tensor.layout() == Layout::TILE) {
         TT_FATAL(
             args.slice_start[-1] == 0,
@@ -100,7 +102,8 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             "Slice write expects output start for the second last dimension to be a multiple of tile height, got {}",
             args.slice_start[-2]);
     }
-    // The runtime-shapes factory compiles the output's accessor args, which a sharded output would tie to its shape.
+    // The runtime-shapes factory compiles the output's accessor args, which a
+    // sharded output would tie to its shape.
     TT_FATAL(
         !clips || !output_tensor.is_sharded(), "slice_write with runtime_shapes needs an interleaved output tensor");
 }
@@ -115,8 +118,9 @@ ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             factory.index(), args.slice_start[-1], args.step, tensor_args);
     }
-    // The runtime-shapes factory takes the start and the output's outer and spatial sizes as runtime args: it keys on
-    // the slice's extent, the input and the output's channels and buffer.
+    // The runtime-shapes factory takes the start and the output's outer and
+    // spatial sizes as runtime args. It keys on the slice's extent, the input
+    // and the output's channels and buffer.
     if (std::holds_alternative<SliceWriteTiledShardedInputRuntimeShapesProgramFactory>(factory)) {
         const auto& output = tensor_args.output;
         ttsl::SmallVector<uint32_t> extent(args.slice_end.rank());

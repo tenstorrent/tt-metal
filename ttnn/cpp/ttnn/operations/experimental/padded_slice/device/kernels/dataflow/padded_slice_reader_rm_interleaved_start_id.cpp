@@ -19,7 +19,8 @@ constexpr bool is_non_aligned = false;
 #endif
 
 #ifdef ZERO_FILL_PAST_END
-// Writes `size` bytes of zeros to L1 at `addr`, which is 16 B aligned: whole words, then the tail byte by byte.
+// Writes `size` bytes of zeros to L1 at `addr`, which is 16 B aligned, in whole
+// words, then the tail byte by byte.
 inline void zero_fill_stick(uint32_t addr, uint32_t size) {
     volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
     const uint32_t num_words = size / sizeof(uint32_t);
@@ -45,8 +46,9 @@ void kernel_main() {
     const uint32_t src_offset_bytes = get_arg(args::src_offset_bytes);
     const uint32_t misalignment = get_arg(args::misalignment);
 #ifdef ZERO_FILL_PAST_END
-    // The slice's columns and rows that lie inside the input; the sticks past them are zeros. id_per_dim[1] and
-    // id_per_dim[2] are the current stick's column and row within the slice.
+    // The slice's columns and rows that lie inside the input; the sticks past
+    // them are zeros. id_per_dim[1] and id_per_dim[2] are the current stick's
+    // column and row within the slice.
     const uint32_t valid_w = get_arg(args::valid_w);
     const uint32_t valid_h = get_arg(args::valid_h);
 #endif
@@ -155,7 +157,8 @@ void kernel_main() {
                         dest_offsets[slot] = current_dest_offset;
 #ifdef ZERO_FILL_PAST_END
                         if (id_per_dim[1] >= valid_w || id_per_dim[2] >= valid_h) {
-                            // Past the input: zeros, done at once, and the slot stays free.
+                            // Past the input, the reader writes the zeros at
+                            // once, so the slot stays free.
                             zero_fill_stick(dfb_out.get_write_ptr() + current_dest_offset, unpadded_stick_size);
                             sticks_read++;
                             sticks_completed++;

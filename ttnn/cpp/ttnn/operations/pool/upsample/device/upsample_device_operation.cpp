@@ -42,7 +42,8 @@ UpsampleOperation::program_factory_t UpsampleOperation::select_program_factory(
 }
 
 ttsl::hash::hash_t UpsampleOperation::compute_program_hash(const operation_attributes_t& args, const Tensor& input) {
-    // The flag leaves out of the full hash: where it has no effect, the program is the same either way.
+    // The flag stays out of the full hash. Where it has no effect, the program
+    // is the same either way.
     const auto full_hash = [&] {
         auto without_flag = args;
         without_flag.runtime_shapes = false;
@@ -56,9 +57,11 @@ ttsl::hash::hash_t UpsampleOperation::compute_program_hash(const operation_attri
     if (!std::holds_alternative<UpsampleMultiCoreInterleavedProgramFactory>(factory)) {
         return full_hash();
     }
-    // The kernels take the row counts and the output height and width at run time. The row width sets the page
-    // sizes, and up to one row per core the core set and the input buffering follow the row count, so those stay
-    // in the key. At exactly one row per core the input is single-buffered, hence `>`.
+    // The kernels take the row counts and the output height and width at run
+    // time. The row width sets the page sizes, and up to one row per core the
+    // core set and the input buffering follow the row count, so those stay in
+    // the key. At exactly one row per core the input is single-buffered, hence
+    // `>`.
     const auto grid = input.device()->compute_with_storage_grid_size();
     const uint32_t num_rows = input.physical_volume() / input.padded_shape()[-1];
     const uint32_t rows_key = num_rows > grid.x * grid.y ? 0 : num_rows;

@@ -10,8 +10,9 @@ import ttnn
 
 from ..utils.tensor import local_device_to_torch
 
-# get_ag_hyperparams gives inputs with at least this many rows (shape[2]) more workers per link. A gather whose
-# rows follow the input size passes it as all_gather's hyperparam_rows to use those at every size.
+# get_ag_hyperparams gives inputs with at least this many rows (shape[2]) more
+# workers per link. A gather whose rows follow the input size passes it as
+# all_gather's hyperparam_rows to use those at every size.
 AG_LARGE_ROWS = 513
 
 
@@ -164,10 +165,11 @@ class CCLManager:
             shape: Tensor shape tuple
             dim: Dimension for the operation
             mesh_axis: Mesh axis for parallelization
-            rows: Rows to allocate the intermediate with along the row dim (-2) instead of `shape`'s,
-                so varying row counts up to it share one pair. Only the line topology's tiled
-                intermediate takes a larger buffer, and the output must match the input's rows, so
-                it needs `return_output_buffer=False`.
+            rows: Rows to allocate the intermediate with along the row dim (-2)
+                instead of `shape`'s, so varying row counts up to it share one
+                pair. Only the line topology's tiled intermediate takes a larger
+                buffer, and the output must match the input's rows, so it needs
+                `return_output_buffer=False`.
 
         Returns:
             Current ping pong buffer (alternates between two buffers)
@@ -177,7 +179,9 @@ class CCLManager:
         dim = self.get_dim(dim, shape)
         if rows is not None:
             row_dim = len(shape) - 2
-            assert self.topology == ttnn.Topology.Linear, "rows= needs the line topology's tiled intermediate"
+            assert (
+                self.reduce_scatter_topology == ttnn.Topology.Linear
+            ), "rows= needs the line topology's tiled intermediate"
             assert not return_output_buffer, "rows= sizes the intermediate only; the output must match the input"
             assert dim != row_dim, f"rows={rows} sizes the row dim, which is the scatter dim {dim} of {shape}"
             assert shape[row_dim] <= rows, f"{shape} has more rows than the pair's capacity {rows}"
@@ -979,9 +983,10 @@ class CCLManager:
         use_persistent_buffer: bool = False,
         rows: int | None = None,
     ) -> ttnn.Tensor:
-        """`rows`, with `use_persistent_buffer` on the line topology, gives the op one persistent
-        intermediate for every row count up to it and lets it allocate its output per call, so
-        varying row counts keep no buffers per shape. Elsewhere it is ignored."""
+        """`rows`, with `use_persistent_buffer` on the line topology, gives the
+        op one persistent intermediate for every row count up to it and lets it
+        allocate its output per call, so varying row counts keep no buffers per
+        shape. Elsewhere it is ignored."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -995,14 +1000,15 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
-        if use_persistent_buffer and rows is not None and self.topology == ttnn.Topology.Linear:
+        if use_persistent_buffer and rows is not None and self.reduce_scatter_topology == ttnn.Topology.Linear:
             intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
             persistent_output_buffers = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis)
         else:
             persistent_output_buffers = None
-        # The op allocates the buffers it is not given, which needs the start barrier.
+        # The op allocates the buffers it is not given, which needs the start
+        # barrier.
         allocates = persistent_output_buffers is None or len(persistent_output_buffers) < 2
 
         tensor = ttnn.experimental.reduce_scatter_minimal_async(

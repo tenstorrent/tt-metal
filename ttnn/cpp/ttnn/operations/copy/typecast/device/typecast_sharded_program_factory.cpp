@@ -226,7 +226,7 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (const CoreCoord& core : corerange_to_cores(all_cores)) {
         AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", num_tile_per_core}});
-        // One block of num_tile_per_core tiles per core.
+        // Each core converts one block of num_tile_per_core tiles.
         AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", 1u}});
     }
 

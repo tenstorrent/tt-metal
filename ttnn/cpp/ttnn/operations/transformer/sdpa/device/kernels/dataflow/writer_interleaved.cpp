@@ -22,8 +22,8 @@ void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NQH = get_compile_time_arg_val(1);
 #ifdef SDPA_RUNTIME_SEQ_LEN
-    // The sequence lengths come at run time (compile-time slots 2, 3, 6 and 8 are 0), so one binary
-    // serves every length.
+    // The sequence lengths come at run time (compile-time slots 2, 3, 6 and 8
+    // are 0), so one binary serves every length.
     const uint32_t valid_Sqt = get_common_arg_val<uint32_t>(sdpa_seq_len_args::VALID_SQT);
     const uint32_t unpadded_Sk = get_common_arg_val<uint32_t>(sdpa_seq_len_args::SK);
     const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(sdpa_seq_len_args::Q_NUM_CHUNKS);

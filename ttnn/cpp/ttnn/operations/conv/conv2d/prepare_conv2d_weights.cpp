@@ -1366,9 +1366,10 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             dram_slice_config_.has_value() ? dram_slice_config_->slice_height : 0,
             dram_slice_config_.has_value() ? dram_slice_config_->slice_width : 0);
         if (dram_slice_config_.has_value() && dram_slice_config_->is_fixed()) {
-            // Fixed 2D slices: every slice has this output size, whatever the input size, and the conv of each
-            // pads only before the input (see Conv2dSliceAttr::get_input_slice_and_padding). The first slice's
-            // layout stands for all.
+            // With fixed 2D slices every slice has this output size, whatever
+            // the input size, and the conv of each pads only before the input
+            // (see Conv2dSliceAttr::get_input_slice_and_padding). The first
+            // slice's layout stands for all.
             TT_FATAL(conv2d_slice_attr->enable_fixed_slices(), "Conv2D does not support fixed 2D DRAM slices");
             TT_FATAL(
                 dram_slice_config_->slice_width % tt::constants::TILE_HEIGHT == 0,
@@ -1407,8 +1408,8 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             uint32_t slice_rounding_value = 1;
             if (conv_config.output_layout == tt_metal::Layout::TILE &&
                 dram_slice_config.slice_type == Conv2dSliceConfig::SliceType::DRAM_WIDTH) {
-                // In Conv2d DRAM with Outputs in Tile layout, we need to round the slice size to a multiple of
-                // TILE_HEIGHT.
+                // In Conv2d DRAM with Outputs in Tile layout, we need to round
+                // the slice size to a multiple of TILE_HEIGHT.
                 slice_rounding_value = tt::constants::TILE_HEIGHT;
             }
 

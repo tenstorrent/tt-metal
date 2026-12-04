@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end run of the persistent-stack port through the reference's own generator (Glm53Generator over
-StackBackend): B users with the same chat prompt of ISL tokens, prefill + OSL greedy tokens; reports TTFT (the batch's
-prefill wall time up to the first token), the decode step and tok/s per user, the per-user text agreement and user 0's
-text. Prefill runs through the backend's decode-program chunks (GLM53_STACK_PREFILL=decode, the default).
+StackBackend): B users with the same chat prompt of ISL tokens (GLM53_MK_DISTINCT=1: user u's filler starts 7 u tokens
+in), prefill + OSL greedy tokens; reports TTFT (the batch's prefill wall time up to the first token), the decode step
+and tok/s per user, the per-user text agreement (gated for identical requests only) and user 0's text. Prefill runs
+through the backend's decode-program chunks (GLM53_STACK_PREFILL=decode, the default).
+Gates: GLM53_MK_EXPECT_IDS (user 0's first ids), GLM53_MK_EXPECT_ALL_IDS (the digest of every user's plain ids),
+GLM53_MK_MIN_TOKS (the plain decode floor, tok/s per user), GLM53_MK_SPEC_TIE and GLM53_MK_EXPECT_SPEC_STEP (below) are
+parsed and checked before anything is built (_expect_env).
 
     GLM53_MESH_SHAPE=8,4 GLM53_FABRIC=1d GLM53_MK_EP=1 GLM53_STACK_DSA=1 GLM53_MK_B=4 GLM53_MK_ISL=128 GLM53_MK_OSL=128 \
         pytest .../test_mk_e2e.py -s
@@ -15,6 +19,11 @@ must equal the cold run's. Logs MK_PREFIX: lines (TTFT of the attach vs the cold
 GLM53_MK_PREFIX_SPILL=1 (with GLM53_MK_PREFIX=1): the host tier's round trip in between -- A's entry 0 exported to host
 (export_snapshot, the state-export staging allocated before the warm-up's captures), entry 0 clobbered with another
 slot's state, the blob imported into entry 1 (import_snapshot) and B attached THERE: B == B_cold proves the restore.
+GLM53_MK_PREFIX_CUT=<rows> (with GLM53_MK_PREFIX=1, GLM53_PF_KDA_SNAPSHOT=1 and GLM53_STACK_PREFIX_CUT=1 -- the TP
+prefill's DSA rings at the cut): A's snapshot at P = PREFIX_LEN + rows is taken INSIDE A's last pass (snapshot_cut: the
+served GLM53_STACK_PREFIX_CUT) and checked against a prefill that ENDED at P (run_prefix_cut): the two entries bitwise
+(every differing tensor logged with its differing elements and first differing index), then B attached there == that
+prefill's continuation (MK_PREFIX_CUT lines).
 
 Image input (GLM53_MK_IMAGE_FEATS=<.pt> and / or GLM53_MK_IMAGE=<png>): every user's prompt is the image prompt (the
 HF processor's ids: chat template + image placeholder run; from the file, else the processor on the png) and its
@@ -31,7 +40,8 @@ Speculative decoding is the DEFAULT on the 8x4 Galaxy (tt/galaxy_defaults.py app
 profile's MTP steps -- B 16: 1..8 live users through the lone 1 x 3, 4 x 3 and 8 x 1 steps; B 4: one live user, K 3):
 a greedy text run decodes once, through the speculative step (GLM53_MK_SPEC_ONLY), and logs MK_ROW: decode spec | plain
 (why), ISL / OSL per user, concurrency, TTFT, tok/s/u, the step. GLM53_SPEC_K=0 = plain; any explicit GLM53_SPEC_*
-knob = the run's own speculation config (no defaults); GLM53_MK_SPEC_AB=1 = the plain pass first and its ids gate.
+knob = the run's own speculation config (no defaults); GLM53_MK_SPEC_AB=1 = the plain pass first and its ids gate,
+and the run FAILS when no speculative pass follows it; GLM53_MK_EXPECT_SPEC_STEP=K,G = the (K, G) step it must run.
 
 Speculative A/B (Stage 17 M0, GLM53_SPEC_K=K with GLM53_MK_LIVE=1 and greedy): after the plain run the same prompt
 decodes through the backend's MTP speculative step on the same build (Glm53Generator.generate_batch(spec_k=K)); the
@@ -56,6 +66,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 
@@ -88,6 +99,10 @@ PREFIX_TAIL = int(os.environ.get("GLM53_MK_PREFIX_TAIL", "256"))
 # and writes garbage into slot 0's state / pages.
 PF_BENCH = int(os.environ.get("GLM53_MK_PF_BENCH", "0") or 0)
 PREFIX_SPILL = os.environ.get("GLM53_MK_PREFIX_SPILL", "0") == "1"
+# GLM53_MK_PREFIX_CUT=<rows> (with GLM53_MK_PREFIX=1, GLM53_PF_KDA_SNAPSHOT=1, GLM53_STACK_PREFIX_CUT=1, GLM53_MK_B >= 4,
+# >= 2 pool entries): the in-pass prefix snapshot (the served GLM53_STACK_PREFIX_CUT) at P = PREFIX_LEN + rows instead --
+# run_prefix_cut
+PREFIX_CUT = int(os.environ.get("GLM53_MK_PREFIX_CUT", "0") or 0)
 _ISL_SEQ = PREFIX_LEN + PREFIX_TAIL if PREFIX else ISL  # the longest prompt the cache must hold
 SEQ = int(os.environ.get("GLM53_MK_SEQ", str(max(2048, 1 << (_ISL_SEQ + OSL + 64).bit_length()))))
 GALAXY = tuple(MESH) == GD.GALAXY
@@ -249,6 +264,138 @@ def _blob_nbytes(blob) -> int:
     if isinstance(blob, (list, tuple)):
         return sum(_blob_nbytes(v) for v in blob)
     return 0
+
+
+def _blob_diff(a, b, path: str = "", bits: bool = False) -> list:
+    """the paths where two export blobs differ: tensors by dtype, shape and every value (bits: every bit -- a -0.0
+    against a +0.0 counts too, which an identity step's S + 0 can make of an exact -0.0); anything else by =="""
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        raw = lambda t: t.reshape(-1).contiguous().view(torch.uint8) if bits else t  # noqa: E731
+        same = (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.dtype == b.dtype
+                and a.shape == b.shape and torch.equal(raw(a), raw(b)))  # fmt: skip
+        return [] if same else [path or "/"]
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return [f"{path}/keys"]
+        return [d for k in a for d in _blob_diff(a[k], b[k], f"{path}/{k}", bits)]
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return [f"{path}/len"]
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in _blob_diff(x, y, f"{path}/{i}", bits)]
+    return [] if a == b else [path or "/"]
+
+
+def _blob_diff_detail(a, b, paths: list, bits: bool = False) -> list:
+    """per path of _blob_diff: (path, differing elements, elements, the first differing index) of two tensors of one
+    shape and dtype (bits: compared as integers of their width -- a -0.0 against a +0.0 counts); (path,) otherwise"""
+    out = []
+    for p in paths:
+        x, y = a, b
+        try:
+            for k in [k for k in p.split("/") if k]:
+                x, y = (x[int(k)], y[int(k)]) if isinstance(x, (list, tuple)) else (x[k], y[k])
+        except (KeyError, IndexError, TypeError, ValueError):
+            out.append((p,))
+            continue
+        if not (isinstance(x, torch.Tensor) and isinstance(y, torch.Tensor) and x.shape == y.shape
+                and x.dtype == y.dtype):  # fmt: skip
+            out.append((p,))
+            continue
+        iv = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]
+        ne = (x.view(iv) != y.view(iv)) if bits else (x != y)
+        out.append((p, int(ne.sum()), int(ne.numel()), torch.nonzero(ne)[0].tolist() if bool(ne.any()) else None))
+    return out
+
+
+def run_prefix_cut(gen, kv, ids_a: list[int], ids_b: list[int], prefix_len: int, cut: int, osl: int, sync) -> dict:
+    """GLM53_MK_PREFIX_CUT: the snapshot at P = prefix_len + cut taken INSIDE A's last pass (prefill_forward's
+    snapshot_cut: the TP prefill's bounded KDA cut scan, GLM53_PF_KDA_SNAPSHOT=1), against a prefill that ENDED at P:
+      A      ids_a in slot 0: [0, prefix_len) head-less, then its tail [prefix_len, end_a) as ONE pass with snapshot_cut
+             -> entry 0 = A's state at P; A released (its blocks stay cached);
+      B_ref  ids_b in slot 2 on its own blocks: [0, P) head-less, its state -> entry 1 (snapshot_slot, upto P) -- a
+             prefill ended at P whose last piece [prefix_len, P) replays the key (bucket, window) of A's tail pass (the
+             precondition, checked) -- then [P, end_b);
+      B      ids_b in slot 1: a NEW request attaching to entry 0 at P on A's first P / 64 blocks, [P, end_b) -- the same
+             piece as B_ref's continuation;
+      B_cold ids_b in slot 3 from position 0 (its own chunks: [prefix_len, end_b) one pass): logged, not gated.
+    Gates (the caller): entry 0 == entry 1 in every value (export_snapshot at P: every KDA layer's recurrent state and
+    conv rows + the DSA pooled keys of the units < P; their bits are compared and logged too), then B's greedy ids ==
+    B_ref's."""
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import GREEDY
+
+    bs, P = gen.backend.block_size, prefix_len + cut
+    assert prefix_len % gen.backend.prefill_chunk_tokens == 0, (prefix_len, gen.backend.prefill_chunk_tokens)
+    common = next((i for i, (x, y) in enumerate(zip(ids_a, ids_b)) if x != y), min(len(ids_a), len(ids_b)))
+    assert cut > 0 and P % 128 == 0 and P < common and P < len(ids_a), (cut, P, common, len(ids_a))
+    tpp = getattr(gen.backend, "tpp", None)
+    if tpp is not None:  # the identity's precondition: both pieces below P replay the same key
+        key_a, key_r = tpp.plan(prefix_len, len(ids_a) - prefix_len), tpp.plan(prefix_len, cut)
+        assert (
+            key_a == key_r
+        ), f"A's tail pass replays {key_a}, the prefill ended at P {key_r}: choose PREFIX_TAIL / CUT"
+    gen.check_context(len(ids_b), osl)
+    nxt = [1]  # block 0 is the null block
+
+    def fresh(n_tok: int) -> list[int]:
+        n = -(-n_tok // bs)
+        nxt[0] += n
+        return list(range(nxt[0] - n, nxt[0]))
+
+    row_a = fresh(len(ids_a))
+    row_b = row_a[: P // bs] + fresh(len(ids_b) + osl - P)
+    row_r, row_c = fresh(len(ids_b) + osl), fresh(len(ids_b) + osl)
+    pt = lambda row: torch.tensor([row], dtype=torch.int64)  # noqa: E731
+    ids = lambda v: torch.tensor([v], dtype=torch.int64)  # noqa: E731
+    gen.shared_pages = True
+    out = {}
+    sync()
+    t0 = time.perf_counter()
+    gen.prefill_forward(ids(ids_a[:prefix_len]), page_table=pt(row_a), kv_cache=kv, prompt_lens=[prefix_len],
+                        empty_slots=[0], start_pos=[0], sampling_params=[GREEDY], sample_rows=[False])  # fmt: skip
+    first = gen.prefill_forward(ids(ids_a[prefix_len:]), page_table=pt(row_a), kv_cache=kv,
+                                prompt_lens=[len(ids_a) - prefix_len], empty_slots=[0], start_pos=[prefix_len],
+                                sampling_params=[GREEDY], snapshot_cut={0: (0, P)})  # fmt: skip
+    out["ttft_a"], out["first_a"] = time.perf_counter() - t0, int(first[0])
+    gen.release_slot(kv, 0)
+    sync()
+    t0 = time.perf_counter()
+    gen.prefill_forward(ids(ids_b[:P]), page_table=pt(row_r), kv_cache=kv, prompt_lens=[P], empty_slots=[2],
+                        start_pos=[0], sampling_params=[GREEDY], sample_rows=[False])  # fmt: skip
+    gen.snapshot_slot(kv, 2, 1, upto=P)
+    sync()
+    out["ttft_ref_p"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    blob_cut, blob_ref = gen.export_snapshot(kv, 0, n_tokens=P), gen.export_snapshot(kv, 1, n_tokens=P)
+    out["export_s"], out["blob_bytes"] = time.perf_counter() - t0, _blob_nbytes(blob_cut)
+    out["entry_diff"], out["entry_bits"] = _blob_diff(blob_cut, blob_ref), _blob_diff(blob_cut, blob_ref, bits=True)
+    out["entry_detail"] = _blob_diff_detail(blob_cut, blob_ref, out["entry_bits"], bits=True)
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b[P:]), page_table=pt(row_r), kv_cache=kv, prompt_lens=[len(ids_b) - P],
+                                empty_slots=[2], start_pos=[P], sampling_params=[GREEDY])  # fmt: skip
+    out["ttft_ref"], first_r = time.perf_counter() - t0, int(first[0])
+    sync()
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b[P:]), page_table=pt(row_b), kv_cache=kv, prompt_lens=[len(ids_b) - P],
+                                empty_slots=[1], start_pos=[P], sampling_params=[GREEDY], prefix_attach={0: 0})  # fmt: skip
+    out["ttft_b"], first_b = time.perf_counter() - t0, int(first[0])
+    sync()
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b), page_table=pt(row_c), kv_cache=kv, prompt_lens=[len(ids_b)],
+                                empty_slots=[3], start_pos=[0], sampling_params=[GREEDY])  # fmt: skip
+    out["ttft_cold"], first_c = time.perf_counter() - t0, int(first[0])
+    toks_b, toks_r, toks_c = [first_b], [first_r], [first_c]
+    pos = len(ids_b)
+    t0 = time.perf_counter()
+    for _ in range(osl - 1):
+        tok = gen.decode_forward(torch.tensor([-1, -1, -1]), torch.tensor([pos, pos, pos]), page_table=None,
+                                 kv_cache=kv, slots=[1, 2, 3], sampling_params=[GREEDY] * 3)  # fmt: skip
+        toks_b.append(int(tok[0]))
+        toks_r.append(int(tok[1]))
+        toks_c.append(int(tok[2]))
+        pos += 1
+    out["decode_s"], out["decode_steps"] = time.perf_counter() - t0, osl - 1
+    out["ids_b"], out["ids_ref"], out["ids_cold"], out["P"] = toks_b, toks_r, toks_c, P
+    return out
 
 
 def image_input(snapshot) -> dict:
@@ -421,6 +568,64 @@ def _spec_timing(tag: str, st: dict, tau: float, plain_ms: float) -> None:
     return dict(step_ms=step_ms, eff=eff)
 
 
+def _expect_env() -> dict:
+    """The run's gate values, parsed and checked before anything is built: a malformed value fails the run in seconds,
+    not after its prefill and decode. GLM53_MK_EXPECT_IDS = user 0's first greedy ids (comma-separated token ids; empty
+    = no pin); GLM53_MK_EXPECT_ALL_IDS = the MK_E2E_ALL_IDS digest of the plain pass (16 hex digits: _ids_sha of every
+    user's greedy ids; empty = no pin); GLM53_MK_MIN_TOKS = the plain decode floor in tok/s per user (a number >= 0;
+    empty or 0 = no floor);
+    GLM53_MK_SPEC_TIE = the plain top-2 gap at or above which a speculative id must equal the plain one (>= 0);
+    GLM53_MK_EXPECT_SPEC_STEP = "K,G": the step (K drafts, G users) the speculative pass must run (empty = any);
+    GLM53_MK_SPEC_AB=1 = a plain pass, then a speculative pass that must run (not with GLM53_MK_SPEC_ONLY=1: that skips
+    the plain pass)."""
+
+    def ints(key: str) -> list[int]:
+        raw = os.environ.get(key, "")
+        try:
+            out = [int(v) for v in raw.split(",") if v.strip()]
+        except ValueError:
+            raise ValueError(f"{key}={raw!r}: not a comma-separated list of integers") from None
+        if any(v < 0 for v in out):
+            raise ValueError(f"{key}={raw!r}: a negative value")
+        return out
+
+    def number(key: str, default: str) -> float:
+        raw = os.environ.get(key, "") or default
+        try:
+            v = float(raw)
+        except ValueError:
+            raise ValueError(f"{key}={raw!r}: not a number") from None
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(f"{key}={raw!r}: not a finite number >= 0")
+        return v
+
+    step = ints("GLM53_MK_EXPECT_SPEC_STEP")
+    if step and (len(step) != 2 or min(step) < 1):
+        raise ValueError(f"GLM53_MK_EXPECT_SPEC_STEP={os.environ['GLM53_MK_EXPECT_SPEC_STEP']!r}: 'K,G' with K, G >= 1")
+    all_ids = os.environ.get("GLM53_MK_EXPECT_ALL_IDS", "").strip()
+    if all_ids and not (len(all_ids) == 16 and all(c in "0123456789abcdef" for c in all_ids)):
+        raise ValueError(f"GLM53_MK_EXPECT_ALL_IDS={all_ids!r}: not a 16-hex MK_E2E_ALL_IDS digest (sha256 of every "
+                         "user's plain ids)")  # fmt: skip
+    ab = os.environ.get("GLM53_MK_SPEC_AB", "0") == "1"
+    if ab and os.environ.get("GLM53_MK_SPEC_ONLY") == "1":
+        raise ValueError("GLM53_MK_SPEC_AB=1 runs the plain pass first: not with GLM53_MK_SPEC_ONLY=1")
+    return dict(ids=ints("GLM53_MK_EXPECT_IDS"), all_ids=all_ids or None, floor=number("GLM53_MK_MIN_TOKS", "0"),
+                tie=number("GLM53_MK_SPEC_TIE", "1.0"), step=tuple(step) or None, ab=ab)  # fmt: skip
+
+
+def _spec_gate(r, gates: dict, why: str) -> None:
+    """GLM53_MK_SPEC_AB=1 / GLM53_MK_EXPECT_SPEC_STEP: the speculative pass ran (r: its row, None = none ran -- an A/B
+    row would otherwise pass on its plain pass alone) and ran the expected (K, G) step"""
+    if gates["ab"] or gates["step"]:
+        assert (
+            r is not None and r["steps"] > 0
+        ), f"GLM53_MK_SPEC_AB=1 / GLM53_MK_EXPECT_SPEC_STEP={gates['step']}: no speculative pass ran ({why})"
+    if gates["step"]:
+        assert (
+            r["kg"] == gates["step"]
+        ), f"the speculative pass ran the step (K, G) {r['kg']}, not GLM53_MK_EXPECT_SPEC_STEP {gates['step']}"
+
+
 def _ids_sha(outs) -> str:
     """every user's generated ids, whole -> the 16-hex digest the MK_*_ALL_IDS lines carry"""
     return hashlib.sha256(repr([list(o) for o in outs]).encode()).hexdigest()[:16]
@@ -451,6 +656,7 @@ def _spec_sampled(gen, backend, mesh_device, tok, prompts, plains, plain_timing,
     ttnn.synchronize_device(mesh_device)
     st = gen.last_batch_timing
     steps = int(st.get("spec_steps", 0))
+    row = dict(steps=steps, kg=tuple(int(v) for v in tuple(st.get("spec_step") or (K, 1))[:2]))
     spec_ms = st["decode_s"] / max(1, steps) * 1e3
     eff = st["decode_steps"] / st["decode_s"] if st["decode_s"] > 0 else 0.0
     committed = st.get("spec_committed_u") or [st.get("spec_emitted", 0)] * G
@@ -476,7 +682,7 @@ def _spec_sampled(gen, backend, mesh_device, tok, prompts, plains, plain_timing,
     min_tau = float(os.environ.get("GLM53_MK_SPEC_MIN_TAU", "1.0") or 1.0)
     assert min(taus) >= min_tau, f"tau per user {taus} below the floor {min_tau}"
     if os.environ.get("GLM53_MK_SPEC_VS_GREEDY", "1") == "0":
-        return
+        return row
     gouts = gen.generate_batch([list(p) for p in prompts], OSL, stop_on_eos=False, enable_trace=True, spec_k=K)
     ttnn.synchronize_device(mesh_device)
 
@@ -495,15 +701,18 @@ def _spec_sampled(gen, backend, mesh_device, tok, prompts, plains, plain_timing,
     assert all(
         d is not None for d in spec_d
     ), f"sampled spec users identical to greedy (their rows did not draw): {spec_d}"
+    return row
 
 
-def _spec_ab_multi(gen, backend, mesh_device, tok, prompts, plains, plain_timing, plain_ms, K, stop) -> None:
+def _spec_ab_multi(
+    gen, backend, mesh_device, tok, prompts, plains, plain_timing, plain_ms, K, stop, tie: float
+) -> None:
     """GLM53_SPEC_MULTI: the G prompts through the backend's multi-user step (generate_batch(spec_k=K) places them on
     the group bases) after the plain run on the same build; per user the ids == its plain ids up to its first near-tie
     (the gate), tau (its committed tokens per step), the plain top-2 gap at a mismatch; MK_SPEC_MULTI lines.
     GLM53_MK_SPEC_SLOTS="0,2,4,6": the users' generator slots (generate_batch then runs the first step whose bases hold
     them: GLM53_SPEC_W8_VERIFY's 4 x 1 step, else the 8 x 1 alternate); GLM53_MK_DUMP_IDS on a spec-only run: its ids as
-    a json (a later run's GLM53_MK_EXPECT_IDS_FILE)"""
+    a json (a later run's GLM53_MK_EXPECT_IDS_FILE). tie: GLM53_MK_SPEC_TIE (_expect_env)"""
     G = len(prompts)
     sl = [int(v) for v in os.environ.get("GLM53_MK_SPEC_SLOTS", "").split(",") if v.strip()] or None
     assert sl is None or len(sl) == G, f"GLM53_MK_SPEC_SLOTS {sl}: one slot per live user ({G})"
@@ -548,8 +757,7 @@ def _spec_ab_multi(gen, backend, mesh_device, tok, prompts, plains, plain_timing
     kg = st.get("spec_step") or (K, G)
     row = dict(tau=sum(taus) / max(1, G), steps=steps, spec_ms=spec_ms, eff=eff, ttft_ms=st["prefill_s"] * 1e3, sha=sha,
                step=f"step (K, G) {tuple(kg)[:2]}", step_ms=tim["step_ms"] if tim else spec_ms,
-               eff_loop=tim["eff"] if tim else eff)  # fmt: skip
-    tie = float(os.environ.get("GLM53_MK_SPEC_TIE", "1.0"))
+               eff_loop=tim["eff"] if tim else eff, kg=tuple(int(v) for v in tuple(kg)[:2]))  # fmt: skip
     assert steps > 0, "the multi-user speculative path ran no step"
     min_tau = float(os.environ.get("GLM53_MK_SPEC_MIN_TAU", "0") or 0)
     if min_tau:
@@ -560,9 +768,9 @@ def _spec_ab_multi(gen, backend, mesh_device, tok, prompts, plains, plain_timing
     return row
 
 
-def _spec_ab(gen, backend, mesh_device, tok, prompt, plain, plain_timing, plain_ms, K, stop) -> dict:
+def _spec_ab(gen, backend, mesh_device, tok, prompt, plain, plain_timing, plain_ms, K, stop, tie: float) -> dict:
     """Stage 17 M0: the same prompt through the speculative step (generate_batch(spec_k=K)) after the plain greedy run
-    on the same build; MK_SPEC line + the gate (ids == plain up to the first near-tie)"""
+    on the same build; MK_SPEC line + the gate (ids == plain up to the first near-tie; tie: GLM53_MK_SPEC_TIE)"""
     souts = gen.generate_batch([list(prompt)], OSL, stop_on_eos=stop, enable_trace=True, spec_k=K)
     ttnn.synchronize_device(mesh_device)
     st = gen.last_batch_timing
@@ -589,8 +797,7 @@ def _spec_ab(gen, backend, mesh_device, tok, prompt, plain, plain_timing, plain_
     logger.info(f"MK_SPEC_ALL_IDS: sha256 {sha} (1 users, {len(sids)} ids)")
     row = dict(tau=tau, steps=steps, spec_ms=spec_ms, eff=eff, ttft_ms=st["prefill_s"] * 1e3, sha=sha,
                step=f"single-user step K {K}", step_ms=tim["step_ms"] if tim else spec_ms,
-               eff_loop=tim["eff"] if tim else eff)  # fmt: skip
-    tie = float(os.environ.get("GLM53_MK_SPEC_TIE", "1.0"))
+               eff_loop=tim["eff"] if tim else eff, kg=(int(K), 1))  # fmt: skip
     assert steps > 0, "the speculative path ran no step"
     # GLM53_MK_SPEC_TTFT_RATIO (e.g. 1.10): the spec request's TTFT (its prefill fills the MTP cache) within that ratio
     # of the plain request's on the same build; GLM53_MK_SPEC_MIN_TAU: a floor on tau
@@ -636,6 +843,7 @@ def test_mk_e2e(mesh_device, monkeypatch):
     from models.autoports.zai_org_glm_5_3_flash.tt.stack_model import StackBackend
     from models.autoports.zai_org_glm_5_3_flash.tt.tokenizer_chat import load_tokenizer
 
+    gates = _expect_env()  # (a malformed gate value fails here, before the build)
     # every knob an explicit environment value does not already set (the prefix run's prompts take the 8,192 buckets)
     DEFAULTS = GD.apply(MESH, SEQ, _ISL_SEQ)
     # the speculative decode is the default (galaxy_defaults.apply_spec: the served profile's MTP steps on the builds they
@@ -652,9 +860,20 @@ def test_mk_e2e(mesh_device, monkeypatch):
                "sampled without the device sampler (GLM53_MK_SAMPLE=1, GLM53_MK_TOPK > 1)" if temp0 > 0 and
                not dev_sampler else "")  # fmt: skip
     spec_set, spec_mode, spec_why = GD.apply_spec(MESH, B, live0, why_not)
+    # (before the build) the speculative pass runs only with GLM53_SPEC_K > 0 on the MTP drafter (the spec block after
+    # the plain pass), never on an image prompt, and a prefix-cache run returns before the decode gates
+    k_env = int(os.environ.get("GLM53_SPEC_K", "0") or 0)
+    drafter = os.environ.get("GLM53_SPEC_KIND") or os.environ.get("GLM53_SPEC_DRAFTER", "mtp")
+    no_spec = ("a prefix-cache run (GLM53_MK_PREFIX)" if PREFIX else
+               "an image prompt" if (IMAGE_FEATS or IMAGE) else
+               f"GLM53_SPEC_K {k_env} ({spec_why})" if k_env <= 0 else
+               f"the {drafter!r} drafter, not the MTP step" if drafter != "mtp" else "")  # fmt: skip
+    if (gates["ab"] or gates["step"]) and no_spec:
+        raise ValueError(f"GLM53_MK_SPEC_AB=1 / GLM53_MK_EXPECT_SPEC_STEP need a speculative pass; this run has none: "
+                         f"{no_spec}")  # fmt: skip
     spec_only_default = False
     if spec_mode == "spec" and spec_set and temp0 == 0 and not why_not:
-        if os.environ.get("GLM53_MK_SPEC_ONLY") is None and os.environ.get("GLM53_MK_SPEC_AB", "0") != "1":
+        if os.environ.get("GLM53_MK_SPEC_ONLY") is None and not gates["ab"]:
             os.environ["GLM53_MK_SPEC_ONLY"] = "1"
             spec_set["GLM53_MK_SPEC_ONLY"] = "1"
             spec_only_default = True
@@ -764,15 +983,26 @@ def test_mk_e2e(mesh_device, monkeypatch):
         G = gen.spec_groups()
         g_max = max((g for _k, g, _b in gen.spec_steps()), default=G)
         if G and (live == G or (live <= g_max and gen.spec_partial_groups())):
-            r = _spec_ab_multi(gen, backend, mesh_device, tok, prompts, ref, nan_t, pms, spec_k0, stop)
+            r = _spec_ab_multi(gen, backend, mesh_device, tok, prompts, ref, nan_t, pms, spec_k0, stop, gates["tie"])
         elif not G and live == 1:
             r = _spec_ab(
-                gen, backend, mesh_device, tok, prompts[0], None if ref is None else ref[0], nan_t, pms, spec_k0, stop
+                gen,
+                backend,
+                mesh_device,
+                tok,
+                prompts[0],
+                None if ref is None else ref[0],
+                nan_t,
+                pms,
+                spec_k0,
+                stop,
+                gates["tie"],
             )
         else:
             raise AssertionError(f"GLM53_MK_SPEC_ONLY: no step serves {live} live users (G {G}, partial "
                                  f"{gen.spec_partial_groups()})")  # fmt: skip
         _spec_row(r, f"{spec_why}; spec only, no plain pass", live, len(ids), spec_k0, pms)
+        _spec_gate(r, gates, spec_why)
         if isinstance(source, MkTileCacheSource) and source._added:
             source.save_manifest()
         return
@@ -791,12 +1021,8 @@ def test_mk_e2e(mesh_device, monkeypatch):
         f"users agree {same}, first {outs[0][:1]} ids {outs[0][:24]}"
     )
     logger.info(f"MK_E2E_TEXT: {text!r}")
-    import hashlib as _hl  # every user's generated ids, whole (the MK_E2E line shows user 0's first 24 only)
-
-    logger.info(
-        f"MK_E2E_ALL_IDS: sha256 {_hl.sha256(repr([list(o) for o in outs]).encode()).hexdigest()[:16]} "
-        f"({len(outs)} users, {sum(len(o) for o in outs)} ids)"
-    )
+    all_sha = _ids_sha(outs)  # every user's generated ids, whole (the MK_E2E line shows user 0's first 24 only)
+    logger.info(f"MK_E2E_ALL_IDS: sha256 {all_sha} ({len(outs)} users, {sum(len(o) for o in outs)} ids)")
     logger.info(f"MK_E2E counters: {gen.counters_report()}")
     dump = os.environ.get("GLM53_MK_DUMP_IDS", "")
     if dump:  # (F20: the reference of a later GLM53_MK_SPEC_ONLY row -- GLM53_MK_EXPECT_IDS_FILE)
@@ -821,17 +1047,38 @@ def test_mk_e2e(mesh_device, monkeypatch):
         tower_gates(mm_in)
         assert got[:1] == exp[:1], f"first token {got[:1]} != the HF reference's {exp[:1]}"
         assert got == exp, f"ids {got} != the HF reference {exp}"
-    # the gates (a PASS means the numerics, not only the run): identical prompts decode identically across the users;
-    # GLM53_MK_EXPECT_IDS="785,1196,702,3267,..." = user 0's first ids of the validated row for this configuration;
-    # GLM53_MK_MIN_TOKS = the decode floor in tok/s per user (a regression below it fails the row)
-    if live > 1 and os.environ.get("GLM53_MK_DISTINCT", "0") != "1":
-        assert same, f"identical prompts, different outputs: {[o[:12] for o in outs]}"
-    expect = [int(v) for v in os.environ.get("GLM53_MK_EXPECT_IDS", "").split(",") if v.strip()]
-    if expect and sampling is None:  # the validated ids are greedy ones
+    # the gates (a PASS means the numerics, not only the run; values from _expect_env): users with identical requests
+    # (one prompt and one sampling config) decode identically -- distinct users (GLM53_MK_DISTINCT, GLM53_MK_SEED_STEP)
+    # share no output, so each is gated against itself only (its speculative ids vs its plain ids, below);
+    # GLM53_MK_EXPECT_IDS="785,1196,702,3267,..." = user 0's first ids of the validated row for this configuration
+    # (user 0's prompt is the same with or without GLM53_MK_DISTINCT: its filler starts at 0); GLM53_MK_EXPECT_ALL_IDS =
+    # the validated digest of every user's plain ids (with distinct users, the pin on users 1..); GLM53_MK_MIN_TOKS =
+    # the plain decode floor in tok/s per user (a regression below it fails the row)
+    identical = (
+        live > 1
+        and all(p == prompts[0] for p in prompts)
+        and (sampling is None or all(s == sampling[0] for s in sampling))
+    )
+    expect = gates["ids"] if sampling is None else []  # (the validated ids are greedy ones)
+    expect_all = gates["all_ids"] if sampling is None else None
+    logger.info(f"MK_E2E_GATES: users agree {'gated (identical requests)' if identical else 'not gated'}"
+                f"{'' if identical else ' (one user)' if live == 1 else ' (distinct requests)'}; user 0's first ids "
+                f"{expect or 'not pinned'}; every user's ids {expect_all or 'not pinned'}; plain decode floor "
+                f"{gates['floor'] or 'none'} tok/s/u; speculative pass "
+                f"{'required' if gates['ab'] or gates['step'] else 'not required'}, step {gates['step'] or 'any'}, "
+                f"spec == plain per user where the plain top-2 gap >= {gates['tie']}")  # fmt: skip
+    if identical:
+        assert same, f"identical requests, different outputs: {[o[:12] for o in outs]}"
+    if expect:
         assert outs[0][: len(expect)] == expect, f"ids {outs[0][: len(expect)]} != the validated {expect}"
-    floor = float(os.environ.get("GLM53_MK_MIN_TOKS", "0") or 0)
-    if floor:
-        assert 1e3 / step_ms >= floor, f"decode {1e3 / step_ms:.1f} tok/s/u < the floor {floor}"
+    if expect_all:
+        assert all_sha == expect_all, (
+            f"every user's plain ids: MK_E2E_ALL_IDS sha256 {all_sha} != the validated {expect_all} "
+            f"(GLM53_MK_EXPECT_ALL_IDS): a user's ids moved; first ids per user {[o[:8] for o in outs]}"
+        )
+    if gates["floor"]:
+        assert 1e3 / step_ms >= gates["floor"], f"decode {1e3 / step_ms:.1f} tok/s/u < the floor {gates['floor']}"
+    spec_r = None  # the speculative pass's row (None: none ran)
     spec_k = int(os.environ.get("GLM53_SPEC_K", "0") or 0)
     if spec_k > 0 and getattr(backend, "spec", None) is not None and backend.spec.drafter == "mtp":
         G = gen.spec_groups()  # GLM53_SPEC_MULTI: the backend's step serves G users (0: one user)
@@ -840,16 +1087,18 @@ def test_mk_e2e(mesh_device, monkeypatch):
         g_max = max((g for _k, g, _b in gen.spec_steps()), default=G)
         multi_ok = bool(G) and (live == G or (live <= g_max and gen.spec_partial_groups()))
         if multi_ok and sampling is None and mm_in is None:
-            r = _spec_ab_multi(gen, backend, mesh_device, tok, prompts, outs, timing, step_ms, spec_k, stop)
-            _spec_row(r, f"{spec_why}; after the plain pass", live, len(ids), spec_k, step_ms)
+            spec_r = _spec_ab_multi(gen, backend, mesh_device, tok, prompts, outs, timing, step_ms, spec_k, stop,
+                                    gates["tie"])  # fmt: skip
+            _spec_row(spec_r, f"{spec_why}; after the plain pass", live, len(ids), spec_k, step_ms)
         elif sampling is not None and gen.spec_samples() and live == max(1, G) and mm_in is None:
             # GLM53_SPEC_SAMPLED + GLM53_MK_TEMP: the sampled verify speculates on sampled requests (no ids gate: a draw
             # differs from the plain run's by construction; the distribution is the host Monte Carlo's)
-            _spec_sampled(gen, backend, mesh_device, tok, prompts, outs, timing, step_ms, spec_k, sampling)
+            spec_r = _spec_sampled(gen, backend, mesh_device, tok, prompts, outs, timing, step_ms, spec_k, sampling)
             logger.info("MK_ROW: decode spec (sampled: see the MK_SPEC_SAMPLED line)")
         elif not G and live == 1 and sampling is None and mm_in is None:
-            r = _spec_ab(gen, backend, mesh_device, tok, prompts[0], outs[0], timing, step_ms, spec_k, stop)
-            _spec_row(r, f"{spec_why}; after the plain pass", live, len(ids), spec_k, step_ms)
+            spec_r = _spec_ab(gen, backend, mesh_device, tok, prompts[0], outs[0], timing, step_ms, spec_k, stop,
+                              gates["tie"])  # fmt: skip
+            _spec_row(spec_r, f"{spec_why}; after the plain pass", live, len(ids), spec_k, step_ms)
         else:  # (an image prompt never speculates: the MTP-cache prefill embeds token ids, not the feature rows)
             logger.info(
                 f"MK_SPEC: skipped (greedy text users: GLM53_MK_LIVE=1, or = GLM53_SPEC_MULTI_USERS {G} with "
@@ -860,6 +1109,7 @@ def test_mk_e2e(mesh_device, monkeypatch):
     else:
         _row("plain", spec_why if spec_mode == "plain" else "no MTP step on this build", live, len(ids), ttft_s * 1e3,
              1e3 / step_ms, step_ms, f"ids {_ids_sha(outs)}")  # fmt: skip
+    _spec_gate(spec_r, gates, spec_why)
     if PF_BENCH > 0:
         _pf_bench(backend, mesh_device, tok, PF_BENCH)
     if isinstance(source, TileCache) and not source.ready:
@@ -928,10 +1178,17 @@ def _prefix_e2e(gen, tok, mesh_device, source) -> None:
     entries = int(getattr(gen.backend, "snapshot_entries", 0))
     if not entries:
         raise ValueError("GLM53_MK_PREFIX needs the device snapshot pool (GLM53_PREFIX_DEVICE_ENTRIES > 0)")
-    if PREFIX_SPILL:  # the host tier's export / import staging: before the warm-up's first capture
-        assert entries >= 2, "GLM53_MK_PREFIX_SPILL restores into pool entry 1"
+    if PREFIX_SPILL or PREFIX_CUT:  # the host tier's export / import staging: before the warm-up's first capture
+        assert entries >= 2, "GLM53_MK_PREFIX_SPILL / _CUT use pool entry 1"
         ensure = getattr(gen.backend, "ensure_state_export", None)
-        assert callable(ensure) and ensure(kv), "GLM53_MK_PREFIX_SPILL needs the backend's KDA export staging"
+        assert callable(ensure) and ensure(kv), "GLM53_MK_PREFIX_SPILL / _CUT need the backend's KDA export staging"
+    if PREFIX_CUT:
+        _prefix_cut_e2e(gen, tok, mesh_device, kv, entries)
+        if isinstance(source, TileCache) and not source.ready:
+            source.complete()  # (as below)
+        if isinstance(source, MkTileCacheSource) and source._added:
+            source.save_manifest()
+        return
     t0 = time.perf_counter()
     gen.warmup(kv, capture=True)
     ttnn.synchronize_device(mesh_device)
@@ -976,3 +1233,56 @@ def _prefix_e2e(gen, tok, mesh_device, source) -> None:
     if isinstance(source, MkTileCacheSource) and source._added:
         source.save_manifest()
         logger.info(f"MkTileCacheSource: {source._added} tensors added to the manifest")
+
+
+def _prefix_cut_e2e(gen, tok, mesh_device, kv, entries: int) -> None:
+    """GLM53_MK_PREFIX_CUT: run_prefix_cut on the serving-style cache; gates: the in-pass snapshot == a prefill ended at
+    P (every value of every exported tensor; the bit-level result logged), B attached == B_ref (greedy ids); B vs
+    B_cold (another chunk geometry past PREFIX_LEN) is logged only"""
+    if B < 4 or not getattr(gen.backend, "kda_checkpoint_in_replay", False):
+        raise ValueError(
+            f"GLM53_MK_PREFIX_CUT needs GLM53_MK_B >= 4 (got {B}) and GLM53_PF_KDA_SNAPSHOT=1 (the TP prefill)"
+        )
+    if os.environ.get("GLM53_STACK_PREFIX_CUT", "0") != "1":  # (before the warm-up: the TP prefill reads it at build)
+        raise ValueError("GLM53_MK_PREFIX_CUT needs GLM53_STACK_PREFIX_CUT=1 (the TP prefill's DSA rings at the cut)")
+    t0 = time.perf_counter()
+    gen.warmup(kv, capture=True)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"generator warm-up on the serving cache {time.perf_counter() - t0:.1f} s")
+    tpp = getattr(gen.backend, "tpp", None)
+    assert tpp is None or not tpp.has_dsa() or tpp.ring_cut, "sparse_dsa layers without their ring cut scratches"
+    ids_a, ids_b = prefix_prompts(tok, PREFIX_LEN)
+    P = PREFIX_LEN + PREFIX_CUT
+    logger.info(f"MK_PREFIX_CUT: mesh {MESH} B {B} cache {SEQ}: A {len(ids_a)} / B {len(ids_b)} tokens, A's tail pass "
+                f"[{PREFIX_LEN}, {len(ids_a)}) snapshots at P {P} (pool entry 0 of {entries}); B_ref = [0, P) -> entry 1, "
+                f"B attaches entry 0; B's suffix {len(ids_b) - P}; OSL {OSL}")  # fmt: skip
+    r = run_prefix_cut(gen, kv, ids_a, ids_b, PREFIX_LEN, PREFIX_CUT, OSL, lambda: ttnn.synchronize_device(mesh_device))
+    ttnn.synchronize_device(mesh_device)
+    c = gen.counters
+    same = r["ids_b"] == r["ids_ref"]
+    diverge = next((i for i, (x, y) in enumerate(zip(r["ids_b"], r["ids_ref"])) if x != y), None)
+    cold = next((i for i, (x, y) in enumerate(zip(r["ids_b"], r["ids_cold"])) if x != y), None)
+    step_ms = r["decode_s"] / max(1, r["decode_steps"]) * 1e3
+    logger.info(f"MK_PREFIX_CUT: entry at P (in-pass) == entry at P (a prefill ended at P): values "
+                f"{not r['entry_diff']}, bits {not r['entry_bits']} ({r['blob_bytes'] / 2**20:.1f} MiB exported in "
+                f"{r['export_s'] * 1e3:.0f} ms; differing values {r['entry_diff']}, bits {r['entry_bits']})")  # fmt: skip
+    if r["entry_bits"]:  # which elements: (path, differing, elements, first differing index), bit-level
+        logger.info(f"MK_PREFIX_CUT: differing tensors (path, differing elements, elements, first index): "
+                    f"{r['entry_detail']}")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT: TTFT A {r['ttft_a'] * 1e3:.0f} ms, B {r['ttft_b'] * 1e3:.0f} ms (attach at {P}), B_ref "
+                f"{r['ttft_ref'] * 1e3:.0f} ms (continuation at {P}), B_cold {r['ttft_cold'] * 1e3:.0f} ms; decode "
+                f"{step_ms:.1f} ms/step (3 users)")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT: ids B == B_ref {same} (first divergence {diverge}); B vs B_cold (other geometry, not "
+                f"gated): first divergence {cold}; B {r['ids_b'][:24]} B_ref {r['ids_ref'][:24]}")  # fmt: skip
+    import hashlib as _hl
+
+    logger.info(f"MK_PREFIX_ALL_IDS: sha256 {_hl.sha256(repr(list(r['ids_b'])).encode()).hexdigest()[:16]} "
+                f"(B attached at the in-pass snapshot {P}, {len(r['ids_b'])} ids)")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT counters: prefix_cut_snapshots {c.get('prefix_cut_snapshots')} kda_snapshot_chunks "
+                f"{c.get('kda_snapshot_chunks')} prefix_attaches {c.get('prefix_attaches')}; {gen.counters_report()}")  # fmt: skip
+    assert not r["entry_diff"], f"the in-pass snapshot at {P} differs from a prefill ended there: {r['entry_diff']}"
+    assert (
+        same
+    ), f"B attached at the in-pass {P} != B_ref from token {diverge}: {r['ids_b'][:12]} vs {r['ids_ref'][:12]}"
+    assert c.get("prefix_cut_snapshots") == 1 and c.get("prefix_attaches") == 1, (
+        c.get("prefix_cut_snapshots"), c.get("prefix_attaches"))  # fmt: skip

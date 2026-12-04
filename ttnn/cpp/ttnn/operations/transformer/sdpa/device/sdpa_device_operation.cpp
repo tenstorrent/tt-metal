@@ -36,9 +36,10 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     if (attrs.runtime_seq_len) {
         TT_FATAL(
             !attrs.is_causal && !use_mla && !attrs.sliding_window_size.has_value() &&
-                attrs.windowed_mode == WindowedMode::None && !attrs.output_concat_heads,
-            "runtime_seq_len supports non-causal, non-MLA SDPA without a sliding window, windows or "
-            "output_concat_heads only");
+                attrs.windowed_mode == WindowedMode::None && !attrs.output_concat_heads &&
+                !attrs.output_mem_config.is_sharded(),
+            "runtime_seq_len supports non-causal, non-MLA SDPA without a sliding window, windows, "
+            "output_concat_heads or a sharded output only");
         TT_FATAL(
             !tensors.attn_mask.has_value() && !tensors.attn_mask_block_map.has_value() &&
                 !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
@@ -617,9 +618,11 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
     if (attrs.runtime_seq_len) {
-        // The kernels and runtime args take the sequence lengths (dim 2 of q, k and v) at run time; only the Q
-        // buffer factor, which sizes a circular buffer, follows them into the program. validate_on_program_cache_miss
-        // allows no other tensor under the flag.
+        // The kernels and runtime args take the sequence lengths (dim 2 of q, k
+        // and v) at run time; only the Q buffer factor, which sizes a circular
+        // buffer, follows them into the program. validate_on_program_cache_miss
+        // allows no other tensor under the flag, which is why the key can leave
+        // the optional tensors out: it also runs on every hit.
         using ttnn::operations::common::hash_spec_without_rows;
         return tt::tt_metal::operation::hash_operation<SDPAOperation>(
             attrs,

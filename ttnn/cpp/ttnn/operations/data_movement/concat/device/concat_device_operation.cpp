@@ -117,7 +117,8 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     auto factory = select_program_factory(operation_attributes, tensor_args);
 
     if (std::holds_alternative<ttnn::prim::ConcatTiledRowShiftProgramFactory>(factory)) {
-        // The program takes every row count at run time, so the inputs' rows stay out of the key.
+        // The program takes every row count at run time, so the inputs' rows
+        // stay out of the key.
         std::vector<ttsl::hash::hash_t> input_hashes;
         input_hashes.reserve(tensor_args.input_tensors.size());
         for (const auto& input : tensor_args.input_tensors) {

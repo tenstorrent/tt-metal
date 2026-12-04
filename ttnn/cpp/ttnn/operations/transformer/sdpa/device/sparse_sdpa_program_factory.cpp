@@ -14,6 +14,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
 #include <array>
+#include <cmath>
 #include <bit>
 #include <string>
 #include <vector>
@@ -59,7 +60,6 @@ enum SparseCB : uint32_t {
     cb_recv_max,
     cb_recv_sum,
     cb_merge_ctrl,  // writer -> compute: the neighbour's semaphore value (SPLIT_PARTIAL_*)
-    cb_corr2,       // exp(recv_max - merged_max)
     cb_count
 };
 
@@ -114,10 +114,10 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     };
 }
 
-// The CB list (fixed ids = SparseCB enum; descriptor insertion order is irrelevant). select_plan sizes the split-K L1
-// footprint from this same list.
+// The CB list (fixed ids = SparseCB enum; descriptor insertion order is irrelevant). select_plan sizes each candidate
+// plan's L1 footprint from this same list.
 tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
-    const SparseSDPAParams& attrs, const SparseSDPAInputs& t, tt::tt_metal::DataType out_dtype, bool split_k) {
+    const SparseSDPAParams& attrs, const SparseSDPAInputs& t, bool split_k, uint32_t k_slabs) {
     tt::tt_metal::ProgramDescriptor::CBDescriptors cbs;
     const OpDims d = op_dims(attrs, t);
     const uint32_t Sqt = d.Sqt, Skt = d.Skt, DHt = d.DHt, vDHt = d.vDHt;
@@ -134,10 +134,6 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     const uint32_t k_in_tile_bytes = tt::tile_size(k_in_df);
     const uint32_t k_in_width_tiles = d.scaled_kv ? vDHt : DHt;
     const tt::DataFormat q_in_df = d.q_df == tt::DataFormat::Fp8_e4m3 ? tt::DataFormat::Bfp8_b : bf;
-    // Output dtype matches q (compute_output_specs). The final untilize packs the bf16 accumulator (cb_out_im) to
-    // this format in cb_out_rm (fp8_e4m3 is a regular float8, not block-float, so it untilizes fine).
-    const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
-
     const auto& core_grid = attrs.worker_core_grid;
     const auto cb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
         cbs.push_back(tt::tt_metal::CBDescriptor{
@@ -152,12 +148,12 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     cb(cb_q_rm, d.k_dim * t.q.element_size(), tt::constants::TILE_HEIGHT, d.q_df);
     cb(cb_q_in, tt::tile_size(q_in_df), Sqt * DHt, q_in_df);
     if (d.scaled_kv) {
-        // One double-buffered allocation with an owning FP8 FIFO and a format-only BF16 RoPE alias. Both use
-        // the physical packed-page stride. Only cb_k_rm advances FIFO state; compute derives the alias read
-        // pointer from the owner before reading RoPE. This lets the reader gather slab N+1 while compute
-        // reconstructs slab N without independent alias pointers drifting at the ring wrap.
+        // One allocation of k_slabs 32-row slabs with an owning FP8 FIFO and a format-only BF16 RoPE alias. Both
+        // use the physical packed-page stride. Only cb_k_rm advances FIFO state; compute derives the alias read
+        // pointer from the owner before reading RoPE, so the alias cannot drift at the ring wrap. With a whole
+        // chunk of slabs the reader gathers the next chunk while compute runs QK, softmax and PV on this one.
         cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = d.packed_page_bytes * tt::constants::TILE_HEIGHT * ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH,
+            .total_size = d.packed_page_bytes * tt::constants::TILE_HEIGHT * k_slabs,
             .core_ranges = core_grid,
             .format_descriptors = {{
                 tt::tt_metal::CBFormatDescriptor{
@@ -185,8 +181,12 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     cb(cb_out_a, tile_bytes, Sqt * vDHt, bf);
     cb(cb_out_b, tile_bytes, Sqt * vDHt, bf);
     cb(cb_corr, tile_bytes, Sqt, bf);
-    cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
-    cb(cb_out_rm, tt::tile_size(out_df), vDHt, out_df);
+    if (d.use_attention_sink) {
+        // Only the sink path's normalize writes tiles here (then untilizes them); otherwise it packs row-major
+        // output straight from DEST.
+        cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
+    }
+    cb(cb_out_rm, tile_bytes, vDHt, bf);
     cb(cb_idx, d.topk * t.indices.element_size(), 1, bf);
     cb(cb_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     cb(cb_col_identity, tile_bytes, 1, bf);
@@ -194,7 +194,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     cb(cb_kreq, ::sparse_sdpa::gather_request::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     cb(cb_kack, ::sparse_sdpa::ACK_PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     if (d.scaled_kv) {
-        const uint32_t scale_pages = scale_blocks * ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH;
+        const uint32_t scale_pages = scale_blocks * k_slabs;  // one slab of scale tiles per K slab
         if (d.fused_dequant) {
             // FP16 scale tiles. Declared UInt16: the JIT rejects an FP16 (A-exponent) CB next to the BF16 ones, and
             // compute reprograms srcB to Float16 for the fused multiply.
@@ -212,7 +212,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     if (split_k) {
         // Split-K merge state: core i+1's HEAD state in, the merge scratch, and the HEAD send handshake.
         cb(cb_recv_out, tile_bytes, Sqt * vDHt, bf);
-        for (uint32_t id : {cb_recv_max, cb_recv_sum, cb_corr2}) {
+        for (uint32_t id : {cb_recv_max, cb_recv_sum}) {
             cb(id, tile_bytes, Sqt, bf);
         }
         cb(cb_merge_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, 1, bf);
@@ -223,44 +223,14 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     return cbs;
 }
 
-// Relative split-K gather speed (%) of Blackhole NoC0 rows y = FIRST_ROW_Y.. when every core gathers K at once: the
-// top rows are the slowest and the bottom row the fastest, the same on every chip measured. Tuned on a p150 12x10
-// grid for the GLM-5.3 (64 heads) and Kimi K3.1 (96 heads) shapes. Rows outside the table weigh 100.
-constexpr std::array<uint32_t, 10> ROW_SPEED_PCT = {85, 84, 88, 97, 102, 107, 110, 112, 114, 115};
-constexpr uint32_t FIRST_ROW_Y = 2;
-
-// Split-K unit boundaries: core i owns units [bounds[i], bounds[i + 1]) of the token-major (token, chunk) order.
-// Equal split, or (row_weighted) in proportion to ROW_SPEED_PCT so the slow top rows do not finish last. The
-// weighted split falls back to the equal one when any core would get less than one token (the S > cores pairwise
-// merge needs a whole token per core).
-std::vector<uint64_t> split_k_unit_bounds(
-    const tt::tt_metal::IDevice& device,
-    const std::vector<CoreCoord>& cores,
-    uint32_t num_used,
-    uint64_t total_units,
-    uint32_t n_chunks,
-    bool row_weighted) {
-    std::vector<uint64_t> cum_w(num_used + 1, 0);  // cum_w[i] = weight of cores [0, i)
-    for (uint32_t i = 0; i < num_used; ++i) {
-        uint64_t w = 1;
-        if (row_weighted) {
-            const uint32_t r = device.worker_core_from_logical_core(cores[i]).y - FIRST_ROW_Y;  // wraps for y < 2
-            w = r < ROW_SPEED_PCT.size() ? ROW_SPEED_PCT[r] : 100u;
-        }
-        cum_w[i + 1] = cum_w[i] + w;
+// CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
+// alignment, not the L1 one).
+uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs, uint64_t cb_align) {
+    uint64_t bytes = 0;
+    for (const auto& c : cbs) {
+        bytes += (c.total_size + cb_align - 1) / cb_align * cb_align;
     }
-    std::vector<uint64_t> bounds(num_used + 1);
-    for (uint32_t i = 0; i <= num_used; ++i) {
-        bounds[i] = total_units * cum_w[i] / cum_w[num_used];
-    }
-    if (row_weighted) {
-        for (uint32_t i = 0; i < num_used; ++i) {
-            if (bounds[i + 1] - bounds[i] < n_chunks) {
-                return split_k_unit_bounds(device, cores, num_used, total_units, n_chunks, /*row_weighted=*/false);
-            }
-        }
-    }
-    return bounds;
+    return bytes;
 }
 
 }  // namespace
@@ -304,19 +274,29 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
             }
         }
     }
-    if (!plan.split_k) {
-        return plan;
-    }
-    // Keep the whole-token split when the merge CBs do not fit in the free L1 (e.g. large H with large k_chunk).
-    // ProgramImpl::allocate_circular_buffers places each CB at the DRAM alignment, not the L1 one.
-    const uint64_t cb_align = t.q.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    uint64_t cb_bytes = 0;
-    for (const auto& c : make_cbs(attrs, t, SparseSDPAOperation::compute_output_specs(attrs, t).data_type(), true)) {
-        cb_bytes += (c.total_size + cb_align - 1) / cb_align * cb_align;
-    }
     // The free L1 already excludes an L1 output: the op's outputs are allocated before its program is hashed or built.
-    if (cb_bytes > ttnn::operations::data_movement::get_max_l1_space(t.q)) {
-        return Plan{.split_k = false, .num_used = num_cores};
+    const uint64_t free_l1 = ttnn::operations::data_movement::get_max_l1_space(t.q);
+    const uint64_t cb_align = t.q.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
+    const auto fits = [&](bool split_k, uint32_t k_slabs) {
+        return cb_footprint(make_cbs(attrs, t, split_k, k_slabs), cb_align) <= free_l1;
+    };
+    // Scaled KV needs at least two 32-row slabs for double buffering.
+    const uint32_t min_slabs = attrs.has_scaled_kv() ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : 0u;
+    // Keep the whole-token split when the merge CBs do not fit in the free L1 (e.g. large H with large k_chunk).
+    if (plan.split_k && !fits(true, min_slabs)) {
+        plan = Plan{.split_k = false, .num_used = num_cores};
+    }
+    plan.k_slabs = min_slabs;
+    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
+    if (attrs.has_scaled_kv()) {
+        // Keep as much of a large chunk resident as fits alongside Q and output in L1.
+        // A whole number of rings per chunk keeps every dequant group contiguous at wrap.
+        for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
+            if (chunk_slabs % slabs == 0 && fits(plan.split_k, slabs)) {
+                plan.k_slabs = slabs;
+                break;
+            }
+        }
     }
     return plan;
 }
@@ -346,7 +326,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const Plan plan = select_plan(attrs, t);
     const auto split_k = static_cast<uint32_t>(plan.split_k);
     const uint32_t num_used = plan.num_used;
-    desc.cbs = make_cbs(attrs, t, output.dtype(), plan.split_k);
+    desc.cbs = make_cbs(attrs, t, plan.split_k, plan.k_slabs);
     if (plan.split_k) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
             .id = 0, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
@@ -400,7 +380,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          cb_recv_max,
          cb_recv_sum,
          cb_merge_ctrl,
-         fused_dequant});
+         fused_dequant,
+         q_elem_bytes});
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -410,6 +391,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         .append_to(writer_ct, writer_crt);
     tt::tt_metal::TensorAccessorArgs(d.use_attention_sink ? t.attention_sink->buffer() : nullptr)
         .append_to(writer_ct, writer_crt);
+    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(writer_ct, writer_crt);  // half of each Q block
 
     // packer_l1_acc has no ComputeConfigDescriptor field (this op does no L1 packer accumulation).
     [[maybe_unused]] auto [math_fidelity, math_approx, fp32_acc, packer_l1_acc, dst_full_sync] =
@@ -426,12 +408,39 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             break;
         }
     }
+    // Scaled FP8 KV has power-of-two scales (an unchecked contract, see sparse_sdpa.hpp), so the dequantized latent
+    // (K's latent and V) carries FP8's four significant bits. With BF16 q, QK's latent matmul and PV then give the same
+    // results at LoFi as at HiFi2 and at HiFi3 as at HiFi4: bit-identical outputs, except values below 1e-30 in
+    // magnitude (measured; FP8 q differs).
+    const bool reduce_k_fidelity = d.scaled_kv && d.q_df != tt::DataFormat::Fp8_e4m3;
+    using tt::tt_metal::MathFidelity;
+    const MathFidelity k_matmul_fidelity = !reduce_k_fidelity                     ? math_fidelity
+                                           : math_fidelity == MathFidelity::HiFi2 ? MathFidelity::LoFi
+                                           : math_fidelity == MathFidelity::HiFi4 ? MathFidelity::HiFi3
+                                                                                  : math_fidelity;
+    // The fused dequant reconstructs this many resident slabs per init (their latent fields, then their RoPE fields):
+    // the largest divisor of the chunk's slabs that fills at most half of cb_k_rm, so the reader keeps gathering into
+    // the other half meanwhile and a group never wraps the FIFO. With the whole-chunk cb_k_rm at k_chunk 128 that is 2
+    // of 4 slabs; with the two-slab fallback it is 1.
+    uint32_t dq_slab_group = 1;
+    if (d.fused_dequant) {
+        for (uint32_t g = std::min(Skt, plan.k_slabs / 2); g >= 1; --g) {
+            if (Skt % g == 0 && plan.k_slabs % g == 0) {
+                dq_slab_group = g;
+                break;
+            }
+        }
+    }
+    // The fused dequant leaves every score 2^FUSED_DEQUANT_EXP_OFFSET times the true one (see prescale_q_rope); the
+    // softmax scale takes the inverse power of two, so scale * score is unchanged bit for bit.
+    const float compute_scale =
+        d.fused_dequant ? std::ldexp(attrs.scale, -::sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET) : attrs.scale;
     const std::vector<uint32_t> compute_ct = {
         H,
         DHt,
         vDHt,
         Skt,
-        std::bit_cast<uint32_t>(attrs.scale),
+        std::bit_cast<uint32_t>(compute_scale),
         cb_q_rm,
         cb_q_in,
         cb_k_rm,
@@ -469,8 +478,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_recv_max,
         cb_recv_sum,
         cb_merge_ctrl,
-        cb_corr2,
-        fused_dequant};
+        fused_dequant,
+        static_cast<uint32_t>(k_matmul_fidelity),
+        dq_slab_group};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
@@ -517,7 +527,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         {output.buffer(),
          t.kv.buffer(),
          kv_batch_page_offset,
-         d.use_attention_sink ? t.attention_sink->buffer() : nullptr});
+         d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
+         t.q.buffer()});
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
@@ -528,12 +539,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // ---- per-core work: whole tokens, or split-K (token, chunk) unit ranges ----
     const uint32_t base = S / num_cores;
     const uint32_t extra = S % num_cores;
-    std::vector<uint64_t> unit_bounds;
-    if (plan.split_k) {
-        const bool row_weighted = S > num_cores && device->arch() == tt::ARCH::BLACKHOLE;
-        unit_bounds =
-            split_k_unit_bounds(*device, cores, num_used, static_cast<uint64_t>(S) * n_chunks, n_chunks, row_weighted);
-    }
+    const uint64_t total_units = static_cast<uint64_t>(S) * n_chunks;
     for (uint32_t i = 0; i < num_cores; ++i) {
         const auto& core = cores[i];
         uint32_t tok_start = i * base + std::min(i, extra);
@@ -544,8 +550,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             tok_count = 0;
         } else if (plan.split_k) {
             // Core i owns units [b0, b1) of the token-major (token, chunk) order.
-            const uint64_t b0 = unit_bounds[i];
-            const uint64_t b1 = unit_bounds[i + 1];
+            const uint64_t b0 = total_units * i / num_used;
+            const uint64_t b1 = total_units * (i + 1) / num_used;
             const uint32_t t0 = b0 / n_chunks, c0 = b0 % n_chunks, t1 = b1 / n_chunks, c1 = b1 % n_chunks;
             // S > cores: >= one token of units per core. S < cores: a range may be shorter than a token but must
             // touch a token boundary, so every token straddles at most two cores (pairwise merge).
@@ -580,7 +586,7 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     const SparseSDPAInputs& tensor_args,
     Tensor& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // Token assignments are fixed by the hashed q shape. Refresh only the uniform dispatch values;
+    // Token assignments are fixed by the hashed q shape and plan. Refresh only the uniform dispatch values;
     // tensor-accessor metadata follows these slots and remains unchanged under the cache key.
     const auto& t = tensor_args;
     const uint32_t offset = operation_attributes.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
@@ -596,6 +602,7 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::KV_BATCH_PAGE_OFFSET] = offset;
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
+    writer_args[::sparse_sdpa::writer_common_arg::Q_ADDRESS] = t.q.mesh_buffer().address();
 }
 
 }  // namespace ttnn::prim

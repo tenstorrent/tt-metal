@@ -334,10 +334,11 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
     // -----------------------------------------------------------------------
     // Compute
     //
-    // The source is config-selected: the chunked kernel when a block's tiles do not fit the L1 budget in
-    // one go, the shared tilize kernel otherwise. The chunked kernel compiles per_core_block_cnt in, so
-    // the two core groups are two KernelSpecs of it. The shared tilize kernel reads it as a runtime arg,
-    // so both groups run one KernelSpec of it.
+    // The config selects the source. It is the chunked kernel when a block's
+    // tiles do not fit the L1 budget in one go, and the shared tilize kernel
+    // otherwise. The chunked kernel compiles per_core_block_cnt in, so the
+    // two core groups are two KernelSpecs of it. The shared tilize kernel
+    // reads it as a runtime arg, so both groups run one KernelSpec of it.
     // -----------------------------------------------------------------------
     const char* compute_kernel_path =
         use_chunked_processing ? "ttnn/cpp/ttnn/operations/embedding/device/kernels/compute/tilize_chunked.cpp"
@@ -451,7 +452,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
         });
     }
 
-    // The shared tilize kernel takes its block count at run time, so group 2 runs group 1's KernelSpec.
+    // The shared tilize kernel takes its block count at run time, so group 2
+    // runs group 1's KernelSpec.
     const KernelSpecName& compute_group_2 = use_chunked_processing ? COMPUTE_G2 : COMPUTE_G1;
     if (num_blocks_per_core_group_2 > 0) {
         if (use_chunked_processing || num_blocks_per_core_group_1 == 0) {

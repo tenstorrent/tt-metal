@@ -43,13 +43,15 @@ class VaeContext:
     w_mesh_axis: int | None = None
     w_factor: int = 1
     use_conv3d: bool = False
-    # VaeAttention always attends from each device's own tokens; this also splits them over tp_axis where even.
+    # VaeAttention always attends from each device's own tokens; this also
+    # splits them over tp_axis where even.
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
-    # Layout conversions of interleaved bfloat16 and float32 activations, row-major upsamples and the convs' halo
-    # exchange use one program for every image size (`runtime_shapes=True` of `ttnn.to_layout`, `ttnn.upsample` and
-    # `ttnn.experimental.neighbor_pad_async`), at more host time per call. Sharded and other activations keep a
-    # program per size.
+    # Layout conversions of interleaved bfloat16 and float32 activations,
+    # row-major upsamples and the convs' halo exchange use one program for every
+    # image size (`runtime_shapes=True` of `ttnn.to_layout`, `ttnn.upsample` and
+    # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
+    # Sharded and other activations keep a program per size.
     runtime_shapes: bool = False
 
 
@@ -89,18 +91,46 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     return x
 
 
-def zero_padding(x: ttnn.Tensor, mask: ttnn.Tensor | None) -> ttnn.Tensor:
-    """`x`, flat [N, 1, H * W, C], with the rows where the column `mask` ([1, 1, H * W, 1]) is zero set
-    to zero: the padding a decoder adds where an image does not split over its devices (see
-    Flux2VaeDecoder.padding_masks). Every conv then reads zeros past the image's edge, as with no
-    padding, and every norm adds zeros. `where` serves every size and channel count with one program,
-    and also clears padding that is not finite."""
-    return x if mask is None else ttnn.where(mask, x, 0.0)
+@dataclass(frozen=True)
+class ImagePadding:
+    """The padding a decoder adds where an image does not split over its
+    devices (see Flux2VaeDecoder.padding_masks), at one resolution. `mask`,
+    [1, 1, H * W, 1] per device with the local (H, W), is one at the image's
+    pixels and zero in the padding. `padded_to_real_ratio` is the padded image's
+    pixel count over the real image's, the same at every resolution."""
+
+    mask: ttnn.Tensor
+    padded_to_real_ratio: float
+
+
+def zero_padding(x: ttnn.Tensor, padding: ImagePadding | None) -> ttnn.Tensor:
+    """Return `x`, flat [N, 1, H * W, C], with the padding rows set to zero.
+    Every conv then reads zeros past the image's edge, as with no padding, and
+    the group norms leave the zeros out of their statistics (see
+    `_VaeSpatialGroupNorm.forward`). `where` serves every size and channel count
+    with one program, and also clears padding that is not finite.
+
+    The mid-block attention's zero keys still take a share of every softmax.
+    Removing them from diffusers' decoder in float32 changes the image by about
+    0.01 of a level RMS (87.6 dB PSNR) at 15% padding, against 32 dB for the
+    group norms' share."""
+    return x if padding is None else ttnn.where(padding.mask, x, 0.0)
+
+
+def _norm_forward(norm: Module, x: ttnn.Tensor, padding: ImagePadding | None) -> ttnn.Tensor:
+    """Run `norm` on `x`, whose padding rows are zero. Only the group norms over
+    the split image keep spatial statistics, so only they take the padding."""
+    if padding is not None and isinstance(norm, _VaeSpatialGroupNorm):
+        return norm.forward(x, padded_to_real_ratio=padding.padded_to_real_ratio)
+    assert padding is None or not isinstance(
+        norm, (GroupNorm, DistributedGroupNorm)
+    ), "a group norm over a padded image must leave the padding out"
+    return norm.forward(x)
 
 
 def warm_zero_padding(ctx: VaeContext) -> None:
-    """Run `zero_padding` once, so that its program, which serves every size and channel count, is not
-    built at the first size whose latents need padding."""
+    """Run `zero_padding` once, so that its program, which serves every size and
+    channel count, is not built at the first size whose latents need padding."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return
     replicate = ttnn.ReplicateTensorToMesh(ctx.device)
@@ -118,20 +148,24 @@ def warm_zero_padding(ctx: VaeContext) -> None:
         device=ctx.device,
         mesh_mapper=replicate,
     )
-    ttnn.deallocate(zero_padding(x, mask))
+    ttnn.deallocate(zero_padding(x, ImagePadding(mask, 1.0)))
     ttnn.deallocate(mask)
     ttnn.deallocate(x)
 
 
 def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
-    """All-gather a token sequence [N, 1, T, C] over the H and W axes: [N, 1, T * h * w, C], in mesh
-    order rather than image order. No-op when both factors are 1."""
+    """All-gather a token sequence [N, 1, T, C] over the H and W axes into
+    [N, 1, T * h * w, C], in mesh order rather than image order. It does
+    nothing when both factors are 1."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return x
     assert ctx.ccl_manager is not None
-    # T follows the image size, and CCLManager's hyperparameters, whose worker count is compiled into
-    # the gather's kernels, change at T = 512, within FLUX.2's size range on a BH Galaxy.
-    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=AG_LARGE_ROWS)
+    # T follows the image size, and CCLManager's hyperparameters, whose worker
+    # count is compiled into the gather's kernels, change at T = 512, within
+    # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shapes uses the
+    # large-row ones at every T; the others keep choosing by T.
+    rows = AG_LARGE_ROWS if ctx.runtime_shapes else None
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
@@ -140,13 +174,16 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
 
 
 def warm_token_gather(ctx: VaeContext, channels: int) -> None:
-    """Gather a token count per chip that is not whole tiles once, as _all_gather_tokens does.
+    """Gather a token count per chip that is not whole tiles once, as
+    _all_gather_tokens does.
 
-    ttnn gathers such rows through all_broadcast and a row-shift concat, whose programs take the row count at run
-    time, but a model warmed at a size whose token rows are whole tiles never runs them, so their kernels would
-    compile at the first size that is not. Calling this during warm-up compiles them there. The gathers over the H
-    and W axes are separate programs, so the count is odd: times a power-of-two H factor it is still not whole
-    tiles, and both take that path."""
+    ttnn gathers such rows through all_broadcast and a row-shift concat, whose
+    programs take the row count at run time, but a model warmed at a size whose
+    token rows are whole tiles never runs them, so their kernels would compile
+    at the first size that is not. Calling this during warm-up compiles them
+    there. The gathers over the H and W axes are separate programs, so the count
+    is odd. Multiplied by a power-of-two H factor up to 16, the count is still
+    not whole tiles, so both gathers follow that path."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return
     x = ttnn.from_torch(
@@ -421,16 +458,18 @@ class VaeConv2d(Module):
         rename_substate(state, "", "inner")
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
-        """The local height and width of the output for an input of local size `hw`."""
+        """Return the local height and width of the output for an input of local
+        size `hw`."""
         top, bottom, left, right = self._padding
         k, s = self._kernel_size, self._stride
         return (hw[0] + top + bottom - k) // s + 1, (hw[1] + left + right - k) // s + 1
 
     def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        """Without `hw`, `x` and the output are [N, H, W, C]. With `hw`, the local (H, W), `x` is
-        [N, 1, H * W, C] or [N, H, W, C] and the output is [N, 1, H_out * W_out, C]: the images are
-        made 4D only in row major, where that is a view, while a tiled reshape moves data whenever W
-        is not whole tiles."""
+        """Without `hw`, `x` and the output are [N, H, W, C]. With `hw`, the
+        local (H, W), `x` is [N, 1, H * W, C] or [N, H, W, C] and the output is
+        [N, 1, H_out * W_out, C]. The images are made 4D only in row major,
+        where that is a view, while a tiled reshape moves data whenever W is not
+        whole tiles."""
         if hw is not None:
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
                 x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
@@ -476,8 +515,8 @@ class VaeConv2d(Module):
         if self._use_conv3d:
             x = self.inner.forward(x)
             if hw is not None:
-                # conv3d returns [N, H_out, W_out, C], tiled: flattening it moves data whenever W_out
-                # is not whole tiles.
+                # conv3d returns [N, H_out, W_out, C], tiled, and flattening it
+                # moves data whenever W_out is not whole tiles.
                 n, h_out, w_out, c = x.shape
                 x = ttnn.reshape(x, (n, 1, h_out * w_out, c))
             return x
@@ -485,9 +524,10 @@ class VaeConv2d(Module):
 
 
 def flat_to_row_major(x: ttnn.Tensor, hw: tuple[int, int], *, runtime_shapes: bool = False) -> ttnn.Tensor:
-    """A flat tiled [N, 1, H * W, C] tensor as row major [N, H, W, C], where `hw` is (H, W). The
-    untilize is of the flat tensor and the reshape a view, so neither depends on whether W is whole
-    tiles. With `runtime_shapes`, the untilize serves every size with one program."""
+    """Convert a flat tiled [N, 1, H * W, C] tensor to row major [N, H, W, C],
+    where `hw` is (H, W). The untilize is of the flat tensor and the reshape a
+    view, so neither depends on whether W is whole tiles. With `runtime_shapes`,
+    the untilize serves every size with one program."""
     x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=runtime_shapes)
     return ttnn.reshape(x, (x.shape[0], hw[0], hw[1], x.shape[-1]))
 
@@ -502,11 +542,12 @@ class VaeUpsampler(Module):
         self._runtime_shapes = ctx.runtime_shapes
 
     def forward(
-        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, mask: ttnn.Tensor | None = None
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
     ) -> ttnn.Tensor:
-        """With `hw` (see VaeConv2d.forward), `x` is flat, and the upsampled image stays in row major
-        for the conv, which wants row major anyway. `mask` (see `zero_padding`) is the input's."""
-        x = zero_padding(x, mask)
+        """With `hw` (see VaeConv2d.forward), `x` is flat, and the upsampled
+        image stays in row major for the conv, which wants row major anyway.
+        `padding` is the input's."""
+        x = zero_padding(x, padding)
         if hw is None:
             x = tensor.upsample(x, scale_factor=2, runtime_shapes=self._runtime_shapes)
             return self.conv.forward(x)
@@ -543,18 +584,19 @@ class VaeResnetBlock(Module):
             state["conv_shortcut.weight"] = state["conv_shortcut.weight"].squeeze(2, 3)
 
     def forward(
-        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, mask: ttnn.Tensor | None = None
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
     ) -> ttnn.Tensor:
-        """With `hw`, the local (H, W), `x` and the output are flat, [N, 1, H * W, C] (see
-        VaeConv2d.forward); without it, [N, H, W, C]. With `mask` (see `zero_padding`), the padding
-        rows are zero in what each norm and conv reads; they are not in the output."""
-        h = zero_padding(x, mask)
+        """With `hw`, the local (H, W), `x` and the output are flat, [N, 1, H *
+        W, C] (see VaeConv2d.forward); without it, [N, H, W, C]. With `padding`
+        (see `zero_padding`), the padding rows are zero in what each norm and
+        conv reads; they are not in the output."""
+        h = zero_padding(x, padding)
 
-        h = self.norm1.forward(h)
-        h = self.conv1.forward(zero_padding(h, mask), hw)
+        h = _norm_forward(self.norm1, h, padding)
+        h = self.conv1.forward(zero_padding(h, padding), hw)
 
-        h = self.norm2.forward(zero_padding(h, mask))
-        h = self.conv2.forward(zero_padding(h, mask), hw)
+        h = _norm_forward(self.norm2, zero_padding(h, padding), padding)
+        h = self.conv2.forward(zero_padding(h, padding), hw)
 
         if self.conv_shortcut is not None:
             x = self.conv_shortcut.forward(x)
@@ -589,17 +631,20 @@ class VaeAttention(Module):
         if ctx.tp_axis is not None:
             assert ctx.ccl_manager is not None
 
-        # The token count follows the image size, so the projections take one matmul config for
-        # every row count where _ROW_INDEPENDENT_CONFIGS has their shape.
+        # The token count follows the image size, so with runtime_shapes the
+        # projections take one matmul config for every row count where
+        # _ROW_INDEPENDENT_CONFIGS has their shape. The table holds only FLUX.2's
+        # shapes.
         linear_args = dict(
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
             ccl_manager=ctx.ccl_manager,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=ctx.runtime_shapes,
         )
 
-        # The norm runs on the local spatial shard before the H+W all-gather, so a group norm takes
-        # the fused distributed path like the other VAE norms.
+        # The norm runs on the local spatial shard before the H+W all-gather, so
+        # a group norm takes the fused distributed path like the other VAE
+        # norms.
         self.norm = _norm(norm, num_channels=num_channels, ctx=ctx)
         # Fused QKV: one ColParallelLinear with chunks=3 replaces three RowParallelLinear+RS+AG
         # round-trips. Each output is fractured on out_dim (channels) and gets AG'd before SDPA.
@@ -642,12 +687,17 @@ class VaeAttention(Module):
         self._num_channels = num_channels
 
     def warm_sdpa(self, max_tokens: int) -> None:
-        """Run the attention's SDPA once at each of its programs that up to ``max_tokens`` tokens per chip reach.
+        """Run the attention's SDPA once at each of its programs that up to
+        ``max_tokens`` tokens per chip reach.
 
-        With runtime_seq_len the SDPA serves every token count from one program, except that its Q circular buffer
-        is doubled once a core gets more than one Q chunk, which takes a second program. A model warmed at a size on
-        one side of that would build the other at the first size on the far side; this builds each side the token
-        counts reach, with one K chunk. Only those: the doubled buffer may not fit beside what else holds L1."""
+        With runtime_seq_len the SDPA serves every token count from one program,
+        except that its Q circular buffer is doubled once a core gets more than
+        one Q chunk, which takes a second program. A model warmed at a size on
+        one side of that would build the other at the first size on the far
+        side; this builds each side the token counts reach, with one K chunk. It
+        builds only those, as the doubled buffer may not fit beside whatever
+        else holds L1.
+        """
         grid = self._sdpa_program_config.compute_with_storage_grid_size
         q_chunk = self._sdpa_program_config.q_chunk_size
         k_chunk = self._sdpa_program_config.k_chunk_size
@@ -719,12 +769,13 @@ class VaeAttention(Module):
 
         return qkv.squeeze(-1) if is_1d else qkv
 
-    def forward(self, x: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
-        """With `mask` (see `zero_padding`), the padding tokens are zero in the norm's input and as keys
-        and values. As keys they still take part in the softmax with a score of zero."""
+    def forward(self, x: ttnn.Tensor, padding: ImagePadding | None = None) -> ttnn.Tensor:
+        """With `padding` (see `zero_padding`), the padding tokens are zero in
+        the norm's input and as keys and values. As keys they still take part in
+        the softmax with a score of zero."""
         identity = x  # [N, H/h, W/w, C/tp] when SP+TP active
 
-        x = self.norm.forward(zero_padding(x, mask))
+        x = _norm_forward(self.norm, zero_padding(x, padding), padding)
 
         n, h, w, _ = x.shape  # the local spatial extent when SP is active
 
@@ -749,14 +800,16 @@ class VaeAttention(Module):
 
         del x
 
-        # Each device attends from its own tokens to all of them, so only K and V are gathered, as
-        # token rows. The attention does not depend on the order of the keys, and gathering rows keeps
-        # the gather's program independent of the image size.
-        k = _all_gather_tokens(self._ctx, zero_padding(k, mask))
-        v = _all_gather_tokens(self._ctx, zero_padding(v, mask))
+        # Each device attends from its own tokens to all of them, so only K and
+        # V are gathered, as token rows. The attention does not depend on the
+        # order of the keys, and gathering rows keeps the gather's program
+        # independent of the image size.
+        k = _all_gather_tokens(self._ctx, zero_padding(k, padding))
+        v = _all_gather_tokens(self._ctx, zero_padding(v, padding))
 
-        # With local_query_attention, the tensor-parallel devices, which hold the same tokens, also split
-        # the queries between them and gather the result.
+        # With local_query_attention, the tensor-parallel devices, which hold
+        # the same tokens, also split the queries between them and gather the
+        # result.
         program_config = self._sdpa_program_config
         tp_split = self._ctx.local_query_attention and self._tp_factor > 1 and (h * w) % (32 * self._tp_factor) == 0
         if tp_split:
@@ -772,8 +825,8 @@ class VaeAttention(Module):
                     exp_approx_mode=program_config.exp_approx_mode,
                 )
 
-        # The token counts change with the image size; with runtime_seq_len a new size builds its
-        # program from the compiled kernels.
+        # The token counts change with the image size; with runtime_seq_len a
+        # new size builds its program from the compiled kernels.
         x = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
@@ -826,13 +879,14 @@ class VaeMidBlock(Module):
         self._num_layers = num_layers
 
     def forward(
-        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, mask: ttnn.Tensor | None = None
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
     ) -> ttnn.Tensor:
-        """`hw` and `mask` as in VaeResnetBlock.forward; the attention works on H * W tokens either way."""
+        """`hw` and `padding` are as in VaeResnetBlock.forward; the attention
+        works on H * W tokens either way."""
         for i in range(self._num_layers + 1):
-            x = self.resnets[i].forward(x, hw, mask)
+            x = self.resnets[i].forward(x, hw, padding)
             if i < self._num_layers:
-                x = self.attentions[i].forward(x, mask)
+                x = self.attentions[i].forward(x, padding)
 
         return x
 
@@ -871,18 +925,19 @@ class VaeUpBlock(Module):
         rename_substate(state, "upsamplers.0", "upsampler")
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
-        """The local height and width of the output for an input of local size `hw`."""
+        """Return the local height and width of the output for an input of local
+        size `hw`."""
         return (2 * hw[0], 2 * hw[1]) if self.upsampler is not None else hw
 
     def forward(
-        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, mask: ttnn.Tensor | None = None
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
     ) -> ttnn.Tensor:
-        """`hw` and `mask` as in VaeResnetBlock.forward."""
+        """`hw` and `padding` are as in VaeResnetBlock.forward."""
         for block in self.resnets:
-            x = block.forward(x, hw, mask)
+            x = block.forward(x, hw, padding)
 
         if self.upsampler is not None:
-            x = self.upsampler.forward(x, hw, mask)
+            x = self.upsampler.forward(x, hw, padding)
 
         return x
 
@@ -922,11 +977,12 @@ class VaeDownBlock(Module):
         self.downsampler = VaeDownsampler(num_channels=out_channels, ctx=ctx) if downsample else None
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
-        """The local height and width of the output for an input of local size `hw`."""
+        """Return the local height and width of the output for an input of local
+        size `hw`."""
         return self.downsampler.conv.output_hw(hw) if self.downsampler is not None else hw
 
     def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        """`hw` as in VaeResnetBlock.forward."""
+        """`hw` is as in VaeResnetBlock.forward."""
         for block in self.resnets:
             x = block.forward(x, hw)
 
@@ -939,8 +995,9 @@ class VaeDownBlock(Module):
 class _VaeSpatialGroupNorm(Module):
     """GroupNorm for spatially sharded VAE activations.
 
-    ``DistributedGroupNorm`` exchanges Welford stats over the sharded spatial mesh
-    axes (H and W if both are sharded), so activations stay sharded throughout.
+    ``DistributedGroupNorm`` exchanges Welford stats over the sharded spatial
+    mesh axes (H and W if both are sharded), so activations stay sharded
+    throughout.
 
     Channel TP is preserved via ``mesh_axis=ctx.tp_axis``. HiFi4 matches Wan/Mochi norms.
     """
@@ -981,11 +1038,16 @@ class _VaeSpatialGroupNorm(Module):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "", "inner")
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, padded_to_real_ratio: float = 1.0) -> ttnn.Tensor:
+        """`padded_to_real_ratio` (see ImagePadding) is for an image extended
+        with zeros to split over the devices; the statistics then leave the
+        zeros out."""
         if x.layout != ttnn.TILE_LAYOUT:
             x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_shapes=self._runtime_shapes)
 
-        return self.inner.forward(x, compute_kernel_config=self._compute_kernel_config)
+        return self.inner.forward(
+            x, compute_kernel_config=self._compute_kernel_config, padded_to_real_ratio=padded_to_real_ratio
+        )
 
 
 def _norm(
@@ -1001,7 +1063,8 @@ def _norm(
     when that path is used and runs it separately otherwise. Callers just call ``forward``.
     """
     if isinstance(norm, VaeNormDescGroup):
-        # SP-active: fused DistributedGroupNorm (stats exchanged over the sharded spatial axes).
+        # With SP active, the norm is a fused DistributedGroupNorm, which
+        # exchanges its stats over the sharded spatial axes.
         if ctx.h_factor > 1 or ctx.w_factor > 1:
             return _VaeSpatialGroupNorm(
                 num_groups=norm.num_groups,

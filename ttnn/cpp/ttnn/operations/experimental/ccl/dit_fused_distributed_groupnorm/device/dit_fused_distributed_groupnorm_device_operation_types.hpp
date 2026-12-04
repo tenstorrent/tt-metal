@@ -31,14 +31,20 @@ struct DitFusedDistributedGroupnormParams {
     uint32_t cluster_axis = 0;
     uint32_t ring_size = 1;
     ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear;
-    // Optional second mesh axis the input is also sharded on (2-D spatial split). After merging
-    // the stats over cluster_axis, the op exchanges the merged stats over this axis and merges
-    // again, so every device ends up with the stats of the whole mesh. second_ring_size == 1
-    // means there is no second axis.
+    // Optional second mesh axis the input is also sharded on (2-D spatial
+    // split). After merging the stats over cluster_axis, the op exchanges the
+    // merged stats over this axis and merges again, so every device ends up
+    // with the stats of the whole mesh. second_ring_size == 1 means there is no
+    // second axis.
     uint32_t second_cluster_axis = 0;
     uint32_t second_ring_size = 1;
     ttnn::ccl::Topology second_topology = ttnn::ccl::Topology::Linear;
-    // [0] serves the cluster_axis exchange, [1] the second_cluster_axis exchange.
+    // Padded / real element count of a group over the mesh, for input whose
+    // spatial extent the caller padded with zeros. 1 means no such padding. It
+    // reaches the kernels as a runtime arg, so the program hash leaves it out.
+    float padded_to_real_ratio = 1.0f;
+    // [0] serves the cluster_axis exchange, [1] the second_cluster_axis
+    // exchange.
     std::vector<GlobalSemaphore> multi_device_global_semaphore;
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
@@ -56,6 +62,7 @@ struct DitFusedDistributedGroupnormParams {
         attrs.emplace_back("second_cluster_axis", second_cluster_axis);
         attrs.emplace_back("second_ring_size", second_ring_size);
         attrs.emplace_back("second_topology", second_topology);
+        attrs.emplace_back("padded_to_real_ratio", padded_to_real_ratio);
         return attrs;
     }
 };
@@ -88,10 +95,13 @@ struct DitFusedDistributedGroupnormSizing {
     uint32_t num_groups = 0;
     uint32_t num_masters = 1;            // mcast-group senders per device = num_virtual_cols
     uint32_t num_groups_per_core = 0;    // groups owned by each master
-    uint32_t num_forwarders = 0;         // one coalescing forwarder per exchanged axis
-    uint32_t num_chunks_per_device = 0;  // pages per device per axis (max_rounds == 1)
+    uint32_t num_forwarders = 0;         // one coalescing forwarder per
+                                         // exchanged axis
+    uint32_t num_chunks_per_device = 0;  // pages per device per axis
+                                         // (max_rounds == 1)
     uint32_t stick_bytes = 0;            // per-master, 64 B-aligned
-    uint32_t total_pages = 0;            // = ring_size + second_ring_size (if > 1)
+    uint32_t total_pages = 0;            // = ring_size + second_ring_size (if >
+                                         // 1)
     uint32_t page_size_bytes = 0;        // = num_masters * stick_bytes
 };
 

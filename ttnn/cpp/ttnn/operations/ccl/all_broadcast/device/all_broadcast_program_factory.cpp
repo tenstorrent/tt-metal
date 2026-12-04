@@ -27,7 +27,8 @@ namespace {
 constexpr tt::tt_metal::KernelHandle kReaderKernel = 0;
 constexpr tt::tt_metal::KernelHandle kWriterKernel = 1;
 
-// Width shards per row for a row-major width- or block-sharded input; 1 otherwise.
+// Returns the number of width shards per row for a row-major width- or
+// block-sharded input, and 1 for any other input.
 uint32_t num_width_shards_of(const Tensor& input) {
     const bool tilized = input.layout() == ttnn::TILE_LAYOUT;
     const auto layout = input.memory_config().memory_layout();
@@ -37,7 +38,8 @@ uint32_t num_width_shards_of(const Tensor& input) {
     return 1;
 }
 
-// The page range [start, end) link `link` copies, before scaling by the width shards.
+// Returns the page range [start, end) that link `link` copies, before scaling
+// by the width shards.
 std::pair<uint32_t, uint32_t> link_page_range(const Tensor& input, uint32_t num_links, uint32_t link) {
     const uint32_t num_pages = input.mesh_buffer().num_pages();
     uint32_t base_pages_per_worker = num_pages / num_links;
@@ -273,8 +275,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
         // Build reader RT args.  The first arg is the input tensor buffer
         // address; push it as Buffer* so the framework records a BufferBinding
-        // and patches it on a cache hit. override_runtime_arguments rewrites it
-        // too, with the page range, for a row-free program.
+        // and patches it on a cache hit. For a row-free program,
+        // override_runtime_arguments rewrites the page range after it.
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
         reader_rt_args.push_back(input_tensor.buffer());                   // tensor_address0
         reader_rt_args.push_back(input_tile_id_start * num_width_shards);  // tile_id_start
@@ -299,8 +301,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         // The fabric helper appends to a plain std::vector<uint32_t>; build the
         // writer args there first, then push them into the kernel descriptor.
         // Index 0 is a placeholder (output buffer base address) that is replaced
-        // with a Buffer* binding before emplace_runtime_args() below;
-        // override_runtime_arguments rewrites it with the page range on a hit.
+        // with a Buffer* binding before emplace_runtime_args() below.
         std::vector<uint32_t> writer_rt_args = {
             output_tensors[ring_index]
                 .buffer()
@@ -421,23 +422,27 @@ void AllBroadcastProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
     const AllBroadcastParams& operation_attributes,
     const Tensor& input,
-    std::vector<Tensor>& output_tensors,
-    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
-    TT_FATAL(mesh_coordinate.has_value(), "all_broadcast builds one program per mesh coordinate");
-    const uint32_t ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(
-        input, *mesh_coordinate, operation_attributes.cluster_axis);
-    const uint32_t num_width_shards = num_width_shards_of(input);
+    std::vector<Tensor>& /*output_tensors*/,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    // Any other program keeps the rows in its hash, so a hit has the same
+    // page ranges. The buffer bindings have already patched the addresses.
+    // They always resolve because the op creates its outputs and takes one
+    // input, so no two tensor slots share a buffer. With this override the
+    // adapter skips its check for unpatchable aliased buffers, so an optional
+    // output tensor would need its address rewritten here.
+    if (!all_broadcast_program_is_row_free(operation_attributes, input)) {
+        return;
+    }
+    // A row-free program is tiled, so there is one width shard per row.
     const auto cores = link_worker_cores(operation_attributes, input);
     for (uint32_t link = 0; link < operation_attributes.num_links; link++) {
         const auto [start, end] = link_page_range(input, operation_attributes.num_links, link);
         auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel, cores[link]);
-        reader_args[0] = input.buffer()->address();
-        reader_args[1] = start * num_width_shards;
-        reader_args[2] = end * num_width_shards;
+        reader_args[1] = start;
+        reader_args[2] = end;
         auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel, cores[link]);
-        writer_args[0] = output_tensors[ring_index].buffer()->address();
-        writer_args[2] = start * num_width_shards;
-        writer_args[3] = end * num_width_shards;
+        writer_args[2] = start;
+        writer_args[3] = end;
     }
 }
 

@@ -1337,7 +1337,7 @@ class TtPrefillRuntime:
     def _real_counts_with_empty_tail(self) -> list:
         """Real-chunk counts 1..F-1 that get a capture of their own besides the full one, for a traced packed forward
         of a model whose packed forward can skip empty positions (packed_trace_skips_empty_positions). Any other
-        model (e.g. Kimi-K3's) has one capture, in which empty positions run in the scratch slot."""
+        model has one capture, in which empty positions run in the scratch slot."""
         cfg = self.config
         if not (cfg.use_trace and cfg.forward_chunks > 1):
             return []
@@ -2308,6 +2308,22 @@ class TtPrefillRuntime:
         """
         return 1
 
+    def release_captures(self) -> None:
+        """Release every trace capture this runtime holds: a packed runtime's captures for forwards with an empty
+        tail (one per real-chunk count), then the full capture. Idempotent; safe to call when use_trace is off.
+
+        The first step of release_trace(), which also drops the model's sub-device managers. Public for a harness
+        that holds several runtimes on ONE mesh: a capture is released under the sub-device managers it was captured
+        with, and the first release_trace() removes managers the models share, so such a harness calls this on every
+        runtime first and release_trace() on each after (in the runner each rank is its own process).
+        """
+        for partial in self._controllers_by_real_count.values():
+            partial.release()
+        self._controllers_by_real_count = {}
+        if self._controller is not None:
+            self._controller.release()
+            self._trace_captured = False
+
     def release_trace(self) -> None:
         """Free the captured trace segments and the sub-device managers that own them, BEFORE the
         driver closes the mesh device. Idempotent; safe to call when use_trace is off.
@@ -2326,12 +2342,7 @@ class TtPrefillRuntime:
         TtPrefillTransformer.release_sub_device_managers() itself; the runner had no equivalent, so a
         traced runner run always segfaulted at shutdown (after a fully successful chunk loop).
         """
-        for partial in self._controllers_by_real_count.values():
-            partial.release()
-        self._controllers_by_real_count = {}
-        if self._controller is not None:
-            self._controller.release()
-            self._trace_captured = False
+        self.release_captures()
         if self._trace_mtp_geometry is not None:
             self._trace_mtp_geometry.deallocate()
             self._trace_mtp_geometry = None
@@ -2768,7 +2779,12 @@ class TtPrefillRuntime:
         layer at a time here, with the chunk's fields bound per prefill_chunk() call. Under trace the captured
         callback reads the published `_trace_*` fields instead."""
         assert self.compiled or self.config.use_trace, "Call compile() before set_layer_completion_sink()"
-        if self.config.use_trace and self.config.forward_chunks > 1:
+        if (
+            self.config.use_trace
+            and self.config.forward_chunks > 1
+            # A non-leader host of a multi-host stage reports nothing (its leader's D2H acks cover the stage).
+            and not isinstance(sink, NullLayerCompletionSink)
+        ):
             # A replay of a packed forward could only report after it finished, all layers at once, behind a
             # device sync per forward. Traced packed forwards report through D2H layer acks instead.
             raise NotImplementedError(

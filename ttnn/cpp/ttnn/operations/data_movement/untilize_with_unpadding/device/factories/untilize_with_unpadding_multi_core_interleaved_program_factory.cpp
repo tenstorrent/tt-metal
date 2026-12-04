@@ -35,11 +35,13 @@ const DFBSpecName MCI_OUT{"mci_out"};
 const TensorParamName MCI_INPUT{"mci_input"};
 const TensorParamName MCI_OUTPUT{"mci_output"};
 
-// A shape-free program gives every core of the grid this many writer varargs, five words per run of equal
-// BlockReps. A core's blocks are one contiguous range of the row pattern, which is a repeat of one BlockRep:
-// the shape-free check admits padding in the last two dims only, and at most 4D shapes (read as 4D, padded
-// with ones). So a core has at most two pieces of a split rep at either end, one run of whole reps between
-// them and the empty trailing pad entry, six runs; the cap leaves two runs of margin.
+// A shape-free program gives every core of the grid this many writer varargs,
+// five words per run of equal BlockReps. A core's blocks are one contiguous
+// range of the row pattern, which is a repeat of one BlockRep. The shape-free
+// check admits padding in the last two dims only, and at most 4D shapes (read
+// as 4D, padded with ones). So a core has at most two pieces of a split rep at
+// either end, one run of whole reps between them and the empty trailing pad
+// entry, which makes six runs. The cap leaves two runs of margin.
 constexpr uint32_t MCI_MAX_WRITER_RUNS = 8;
 constexpr uint32_t MCI_WORDS_PER_RUN = 5;
 
@@ -62,9 +64,11 @@ struct MciRunArgs {
     std::map<CoreCoord, uint32_t> writer_varargs_per_node;
 };
 
-// Every runtime arg of the program, which follows the shapes: each core's tile range, block count, first stick
-// and BlockRep runs. A shape-free program (untilize_with_unpadding_interleaved_is_shape_free) covers the whole
-// available grid, so cores past the split get no work, and gives every core the same vararg count.
+// Builds every runtime arg of the program. The args follow the shapes and hold
+// each core's tile range, block count, first stick and BlockRep runs. A
+// shape-free program (untilize_with_unpadding_interleaved_is_shape_free) covers
+// the whole available grid, so cores past the split get no work, and gives
+// every core the same vararg count.
 MciRunArgs mci_run_args(
     const UntilizeWithUnpaddingParams& operation_attributes,
     const Tensor& input,
@@ -93,7 +97,8 @@ MciRunArgs mci_run_args(
     KernelRunArgs reader_run_args{.kernel = MCI_READER};
     KernelRunArgs writer_run_args{.kernel = MCI_WRITER};
     KernelRunArgs compute_run_args{.kernel = MCI_COMPUTE};
-    // Each arg's per-core table, looked up once: a cache hit at another shape rebuilds them all.
+    // Each arg's per-core table is looked up once here, since a cache hit at
+    // another shape rebuilds them all.
     auto& per_core_block_cnt = compute_run_args.runtime_arg_values["per_core_block_cnt"];
     auto& num_pages = reader_run_args.runtime_arg_values["num_pages"];
     auto& start_id = reader_run_args.runtime_arg_values["start_id"];
@@ -172,15 +177,19 @@ MciRunArgs mci_run_args(
 
 bool untilize_with_unpadding_interleaved_is_shape_free(
     const UntilizeWithUnpaddingParams& operation_attributes, const Tensor& input) {
-    // The kernels take every count at run time and the buffers follow the row width alone, and the program spans
-    // the whole available grid, so it serves any shape with the same last dim. That costs host time on every hit
-    // (all cores' runtime args are rebuilt) and idle cores below one block per core, hence the opt-in.
-    // The writer's vararg count (MCI_MAX_WRITER_RUNS) holds only while the unpadding is in the last two dims.
+    // The kernels take every count at run time and the buffers follow the row
+    // width alone, and the program spans the whole available grid, so it serves
+    // any shape with the same last dim. That costs host time on every hit,
+    // because all cores' runtime args are rebuilt, and it leaves cores idle
+    // when there is less than one block per core. This is why the mode is
+    // opt-in. The writer's vararg count (MCI_MAX_WRITER_RUNS) holds only while
+    // the unpadding is in the last two dims, and the block count assumes
+    // 32-row tiles.
     const auto& padded_shape = input.padded_shape();
     const auto& end = operation_attributes.output_tensor_end;
     if (!operation_attributes.runtime_shapes || input.is_sharded() ||
-        operation_attributes.output_mem_config.is_sharded() || padded_shape.rank() > 4 ||
-        end.rank() != padded_shape.rank()) {
+        operation_attributes.output_mem_config.is_sharded() || input.tensor_spec().tile() != tt::tt_metal::Tile() ||
+        padded_shape.rank() > 4 || end.rank() != padded_shape.rank()) {
         return false;
     }
     for (int i = 0; i + 2 < static_cast<int>(padded_shape.rank()); ++i) {
@@ -231,9 +240,8 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     auto [ncores, all_cores, core_range, core_range_cliff, nblocks_per_core, nblocks_per_core_cliff] =
         ttnn::split_blocks_for_tilize(available_grid, mci_num_blocks(input));
 
-    const uint32_t element_size = a.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(a.dtype())
-                                      ? output.element_size()
-                                      : a.element_size();
+    const uint32_t element_size =
+        a.dtype() == DataType::BFLOAT8_B || tt::tt_metal::is_mx(a.dtype()) ? output.element_size() : a.element_size();
     const uint32_t unpadded_row_size_bytes = output_shape[-1] * element_size;
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
@@ -314,9 +322,9 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
         compute_hw_config.unpack_modes = {{MCI_IN, UnpackMode::UnpackToDest}};
     }
 
-    // One compute kernel for the full and the cliff cores: the block count per core is a runtime
-    // arg, so the groups differ only in their runtime args and the binary does not depend on the
-    // height.
+    // The full and the cliff cores share one compute kernel. The block count
+    // per core is a runtime arg, so the groups differ only in their runtime
+    // args and the binary does not depend on the height.
     Group<KernelSpec> kernels = {
         std::move(reader),
         KernelSpec{
@@ -338,36 +346,24 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
             .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
             .hw_config = compute_hw_config,
         }};
-    // A shape-free program runs on the whole available grid, the cores past the split with no work, so its
-    // core set does not follow the block count. One work unit serves both groups: the block count per core is a
+    // A shape-free program runs on the whole available grid, and the cores past
+    // the split get no work, so its core set does not follow the block count.
+    // One work unit serves both groups, as the block count per core is a
     // runtime arg.
+    const CoreRangeSet& work_unit_nodes = shape_free ? available_grid : all_cores;
     Group<WorkUnitSpec> work_units;
-    if (shape_free) {
+    if (!work_unit_nodes.empty()) {
         work_units.push_back(WorkUnitSpec{
             .name = "all",
             .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-            .target_nodes = available_grid,
+            .target_nodes = work_unit_nodes,
         });
-    } else {
-        if (!core_range.empty()) {
-            work_units.push_back(WorkUnitSpec{
-                .name = "full",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-                .target_nodes = core_range,
-            });
-        }
-        if (!core_range_cliff.empty()) {
-            work_units.push_back(WorkUnitSpec{
-                .name = "cliff",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-                .target_nodes = core_range_cliff,
-            });
-        }
     }
 
     MciRunArgs run_args = mci_run_args(operation_attributes, input, output, shape_free);
-    // A shape-free program gives every core the same vararg count. Otherwise the run count differs per core,
-    // which is what the per-node vararg-count override says.
+    // A shape-free program gives every core the same vararg count. Otherwise
+    // the run count differs per core, which is what the per-node vararg-count
+    // override says.
     if (shape_free) {
         writer.advanced_options.num_runtime_varargs = MCI_MAX_WRITER_RUNS * MCI_WORDS_PER_RUN;
     } else {
@@ -377,7 +373,8 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     }
     kernels.push_back(std::move(writer));
 
-    // A shape-free program serves other shapes with the same last dim, so its tensors may differ in shape.
+    // A shape-free program serves other shapes with the same last dim, so its
+    // tensors may differ in shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = shape_free;
     ProgramSpec spec{

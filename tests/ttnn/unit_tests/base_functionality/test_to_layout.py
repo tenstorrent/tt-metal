@@ -1797,7 +1797,8 @@ def test_to_layout_dtype_uint8_tile_to_rm(device, tensor_shape):
 @pytest.mark.parametrize(
     "shapes, start",
     [
-        # FLUX.2's VAE decoder over the latent sizes, whole tiles first, as the warm size is.
+        # These are the shapes FLUX.2's VAE decoder uses over the latent sizes,
+        # listed with whole tiles first, as the warm size has whole tiles.
         ([(1, 1024, 128), (1, 1014, 128), (1, 1380, 128), (1, 2835, 128)], ttnn.TILE_LAYOUT),
         ([(1, 32, 64, 32), (1, 12, 169, 32), (1, 24, 115, 32), (1, 90, 45, 32)], ttnn.ROW_MAJOR_LAYOUT),
         ([(1, 32, 64, 32), (1, 12, 169, 32), (1, 24, 115, 32)], ttnn.TILE_LAYOUT),
@@ -1808,14 +1809,16 @@ def test_to_layout_dtype_uint8_tile_to_rm(device, tensor_shape):
 )
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
 def test_to_layout_runtime_shapes_one_program(device, shapes, start, dtype):
-    # With runtime_shapes an interleaved tensor takes the padding ops' shape-free programs, so after the first
-    # shape no other shape of the family builds a program.
+    # With runtime_shapes an interleaved tensor takes the padding ops'
+    # shape-free programs, so after the first shape no other shape of the family
+    # builds a program.
     target = ttnn.ROW_MAJOR_LAYOUT if start == ttnn.TILE_LAYOUT else ttnn.TILE_LAYOUT
     new_entries = []
     for shape in shapes:
         torch_input = torch.randn(shape, dtype=torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32)
         x = ttnn.from_torch(torch_input, dtype=dtype, layout=start, device=device)
-        # Counted around to_layout alone, so the upload and readback's own programs stay out.
+        # The entries are counted around to_layout alone, so the programs of the
+        # upload and the readback stay out.
         before = device.num_program_cache_entries()
         y = ttnn.to_layout(x, target, runtime_shapes=True)
         new_entries.append(device.num_program_cache_entries() - before)
@@ -1827,8 +1830,8 @@ def test_to_layout_runtime_shapes_one_program(device, shapes, start, dtype):
 
 @pytest.mark.parametrize("start", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 def test_to_layout_runtime_shapes_ignored_outside_its_conditions(device, start):
-    # An L1 or sharded output or a bfloat8_b tensor takes the usual programs, which convert it as without the
-    # flag and build one per shape.
+    # An L1 or sharded output or a bfloat8_b tensor takes the usual programs,
+    # which convert it as without the flag and build one per shape.
     target = ttnn.ROW_MAJOR_LAYOUT if start == ttnn.TILE_LAYOUT else ttnn.TILE_LAYOUT
 
     def new_entries_per_shape(convert, shapes, dtype=ttnn.bfloat16, check=torch.equal):

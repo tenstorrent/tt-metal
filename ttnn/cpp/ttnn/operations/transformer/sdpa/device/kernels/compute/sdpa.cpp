@@ -16,9 +16,10 @@
 
 void kernel_main() {
 #ifdef SDPA_RUNTIME_SEQ_LEN
-    // The sequence lengths come at run time (compile-time slots 0, 4, 6 and 25 are 0), so one binary
-    // serves every length. Only the standard path supports this; valid_Skt is a compile-time value of
-    // the streaming path alone.
+    // The sequence lengths come at run time (compile-time slots 0, 4, 6 and 25
+    // are 0), so one binary serves every length. Only the standard path
+    // supports this; valid_Skt is a compile-time value of the streaming path
+    // alone.
     const uint32_t Skt = get_common_arg_val<uint32_t>(sdpa_seq_len_args::SKT);
     const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(sdpa_seq_len_args::Q_NUM_CHUNKS);
     const uint32_t k_num_chunks = get_common_arg_val<uint32_t>(sdpa_seq_len_args::K_NUM_CHUNKS);

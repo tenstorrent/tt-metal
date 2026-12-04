@@ -134,7 +134,8 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     SliceWriteRuntimeArgs ret_val(num_cores_total);
 
     uint32_t start_offset = ttnn::operations::data_movement::get_tiled_start_offset(output_tensor, output_tensor_start);
-    // With clip, the slice's tile columns and rows inside the output; the writer skips the others.
+    // With clip, the reader args count the slice's tile columns and rows inside
+    // the output, and the writer skips the others.
     const auto inside = [](uint32_t start, uint32_t extent, uint32_t size) -> uint32_t {
         return start < size ? std::min(extent, size - start) : 0;
     };
@@ -209,7 +210,8 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     return ret_val;
 }
 
-// With clip, the writer skips the slice's tiles past the output's rows and tile columns (CLIP_SLICE).
+// With clip, the writer skips the slice's tiles past the output's rows and tile
+// columns (CLIP_SLICE).
 ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
     const SliceWriteParams& operation_attributes,
     const SliceWriteInputs& tensor_args,
@@ -236,8 +238,8 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
 
     log_debug(tt::LogOp, "Slice Write Input Shape : {} ,Actual Input Shape: {}", input_shape, input_shape);
     TT_FATAL(input.dtype() == output.dtype(), "Input & output should have the same dtype");
-    // The start checks are in validate_on_program_cache_miss, which also runs on a hit: the runtime-shapes factory's
-    // key leaves out the start.
+    // The start checks are in validate_on_program_cache_miss, which also runs
+    // on a hit, as the runtime-shapes factory's key leaves out the start.
 
     TT_FATAL(
         input_padded_shape[-2] % TILE_HEIGHT == 0,
@@ -333,7 +335,8 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
         i++;
     }
 
-    // The runtime-shapes factory's override addresses the kernels by these indices.
+    // The runtime-shapes factory's override addresses the kernels by these
+    // indices.
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
     return desc;
@@ -371,7 +374,8 @@ void SliceWriteTiledShardedInputRuntimeShapesProgramFactory::override_runtime_ar
     const auto all_runtime_args = get_slice_write_runtime_args_tiled_sharded_input(
         input, tensor_return_value, operation_attributes.slice_start, operation_attributes.slice_end, iter_cores, true);
 
-    // With this hook the adapter rebinds nothing itself: every arg, the output address and the input-backed CB.
+    // With this hook the adapter rebinds nothing itself, so the hook rewrites
+    // every arg, the output address and the input-backed CB.
     const auto patch = [&](uint32_t kernel_idx, const CoreCoord& core, const std::vector<uint32_t>& expected) {
         auto& args = GetRuntimeArgs(program, kernel_idx, core);
         TT_FATAL(

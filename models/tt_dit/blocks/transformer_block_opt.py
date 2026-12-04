@@ -52,10 +52,12 @@ class TransformerBlock(Module):
         row_capacity: int | None = None,
         row_independent_matmul_config: bool = False,
     ) -> None:
-        """`row_capacity` is the largest per-device row count of the spatial stream (a multiple of
-        32); with it, its norms and attention serve every row count up to it with one program. The
-        prompt stream has a fixed length and does not need one. `row_independent_matmul_config` gives
-        the spatial stream's matmuls one config for every row count (see `get_matmul_config`)."""
+        """`row_capacity` is the largest per-device row count of the spatial
+        stream (a multiple of 32); with it, its norms and attention serve every
+        row count up to it with one program. The prompt stream has a fixed
+        length and does not need one. `row_independent_matmul_config` gives the
+        spatial stream's matmuls one config for every row count (see
+        `get_matmul_config`)."""
         super().__init__()
 
         if modulation_dim is None:
@@ -390,12 +392,14 @@ class TransformerBlock(Module):
                 persistent_buffer_rows=self.row_capacity,
             )
         else:
-            # A persistent pair would be kept per row count, since the gather returns it as its output.
+            # A persistent pair would be kept per row count, since the gather
+            # returns it as its output.
             spatial_normed = self.ccl_manager.all_gather(
                 spatial_normed,
                 dim=2,
                 mesh_axis=tp_axis,
                 use_hyperparams=True,
+                hyperparam_rows=self.row_capacity,
                 use_persistent_buffer=self.row_capacity is None,
             )
             spatial_ff = ttnn.squeeze(

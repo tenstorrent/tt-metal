@@ -34,19 +34,23 @@ constexpr WelfordStats<T> make_welford_stats(T mean, T variance, std::uint32_t c
 }
 
 /**
- * @brief Statistics over a population that excludes padding zeros, from statistics that include them.
- * @param padded Mean and population variance (bfloat16) and count over the padded population.
+ * @brief Turns statistics that include padding zeros into statistics over
+ *        the population without them.
+ * @param padded Mean and population variance (bfloat16) and count over the
+ *        padded population.
  * @param scale Padded count / logical count, at least 1.
  *
  * With P = scale * N values of which P - N are zeros, sum(x) = P * mean and
- * sum(x^2) = P * (variance + mean^2), so the logical mean is scale * mean and the logical variance is
- * scale * variance - scale * (scale - 1) * mean^2. The second form avoids the cancellation of
- * sum(x^2) / N - mean^2 when scale is close to 1. The bfloat16 inputs still leave a variance error
- * that grows with (scale - 1) * mean^2.
+ * sum(x^2) = P * (variance + mean^2), so the logical mean is scale * mean and
+ * the logical variance is scale * variance - scale * (scale - 1) * mean^2. The
+ * second form avoids the cancellation of sum(x^2) / N - mean^2 when scale is
+ * close to 1. The bfloat16 inputs still leave a variance error that grows with
+ * (scale - 1) * mean^2. The float overload takes statistics not yet rounded to
+ * bfloat16, such as a merge's result.
  */
-inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::uint16_t>& padded, float scale) {
-    const float m = bf16_to_fp32(padded.mean);
-    const float v = bf16_to_fp32(padded.variance);
+inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<float>& padded, float scale) {
+    const float m = padded.mean;
+    const float v = padded.variance;
     float logical_variance = scale * v - scale * (scale - 1.0f) * m * m;
     logical_variance = logical_variance < 0.0f ? 0.0f : logical_variance;
     return {
@@ -55,8 +59,16 @@ inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::u
         .count = static_cast<std::uint32_t>(static_cast<float>(padded.count) / scale + 0.5f)};
 }
 
+inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::uint16_t>& padded, float scale) {
+    return unpad_welford_stats(
+        WelfordStats<float>{
+            .mean = bf16_to_fp32(padded.mean), .variance = bf16_to_fp32(padded.variance), .count = padded.count},
+        scale);
+}
+
 /**
- * @brief Zeroes the rows at and below valid_rows of a 32x32 tile in L1, in the 16x16 face layout.
+ * @brief Zeroes the rows at and below valid_rows of a 32x32 tile in L1, in the
+ *        16x16 face layout.
  * @tparam elem_bytes 2 for bfloat16, 4 for float32.
  */
 template <std::uint32_t elem_bytes>
@@ -181,9 +193,10 @@ inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
 }
 
 /**
- * @brief The equal-count combine of bfloat16 subgroup stats, with the number of subgroups and their
- *        size given at run time, returning fp32 stats. Same arithmetic as the template above, without
- *        its final rounding to bfloat16. array_size must be at least 1.
+ * @brief Combines bfloat16 subgroup stats of equal count, with the number of
+ *        subgroups and their size given at run time, and returns fp32 stats.
+ *        It uses the same arithmetic as the template above but skips its
+ *        final rounding to bfloat16. array_size must be at least 1.
  */
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<float> combine_welford_stats_fp32(
@@ -218,8 +231,9 @@ inline WelfordStats<float> combine_welford_stats_fp32(
 }
 
 /**
- * @brief The bfloat16 combine with the number of subgroups and their size given at run time.
- *        Same arithmetic as the template above. array_size must be at least 1.
+ * @brief Combines bfloat16 subgroup stats with the number of subgroups and
+ *        their size given at run time. It uses the same arithmetic as the
+ *        template above. array_size must be at least 1.
  */
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<std::uint16_t> combine_welford_stats(
@@ -232,12 +246,14 @@ inline WelfordStats<std::uint16_t> combine_welford_stats(
 }
 
 /**
- * @brief Combine array_size bfloat16 subgroup stats whose first num_first subgroups hold first_count
- *        elements each and the others rest_count each.
+ * @brief Combine array_size bfloat16 subgroup stats whose first num_first
+ *        subgroups hold first_count elements each and the others rest_count
+ *        each.
  *
- * Each run of equal counts is combined as above, and the two runs are merged with Chan's parallel
- * algorithm, weighted by their counts. With num_first == 0 this is the equal-count combine, bit for
- * bit. num_first must be below array_size.
+ * Each run of equal counts is combined as above, and the two runs are merged
+ * with Chan's parallel algorithm, weighted by their counts. With num_first == 0
+ * this is the equal-count combine, bit for bit. num_first must be below
+ * array_size.
  */
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<std::uint16_t> combine_welford_stats_two_counts(

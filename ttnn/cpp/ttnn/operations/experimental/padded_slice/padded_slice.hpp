@@ -11,9 +11,11 @@
 
 namespace ttnn::experimental {
 
-// With runtime_shapes, a row-major interleaved input's slice of the same extent and channel range uses one program at
-// every start and input size, which take their effect through runtime args, and the slice's H and W ends may lie past
-// the input, where it reads zeros. It costs host time on every call, to recompute the per-core args.
+// With runtime_shapes, a row-major interleaved input's slice of the same extent
+// and channel range uses one program at every start and input size, which take
+// their effect through runtime args, and the slice's H and W ends may lie past
+// the input, where it reads zeros. It costs host time on every call, to
+// recompute the per-core args.
 template <typename T>
 Tensor padded_slice(
     const ttnn::Tensor& input_tensor,

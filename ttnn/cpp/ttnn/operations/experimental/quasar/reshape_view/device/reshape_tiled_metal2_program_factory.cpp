@@ -91,7 +91,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledMetalV2ProgramFactory::
             operation_attributes.sub_core_grid.has_value()
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(
+        num_cores <= num_output_pages,
+        "num_cores ({}) should be at most num_output_pages ({}) but isn't",
+        num_cores,
+        num_output_pages);
 
     // ---- ProgramSpec ----
     ProgramSpec spec;

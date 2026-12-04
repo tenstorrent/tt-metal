@@ -54,10 +54,11 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     TT_FATAL(args.num_groups >= 1, "num_groups must be >= 1");
     TT_FATAL(C % args.num_groups == 0, "C ({}) must be divisible by num_groups ({})", C, args.num_groups);
     TT_FATAL(C % TILE_WIDTH == 0, "C ({}) must be divisible by TILE_WIDTH ({})", C, TILE_WIDTH);
-    // H*W need not be whole tiles: the readers zero the padding rows of the last tile row, and the
-    // statistics, which cover the padded H*W, are corrected for those zeros. Every device of the
-    // mesh must hold the same H*W, which the even spatial split guarantees. Only the last tile row
-    // may hold padding: the kernels zero padding rows in that row only.
+    // H*W need not be whole tiles. The readers zero the padding rows of the
+    // last tile row, and the statistics, which cover the padded H*W, are
+    // corrected for those zeros. Every device of the mesh must hold the same
+    // H*W, which the even spatial split guarantees. Only the last tile row may
+    // hold padding, as the kernels zero padding rows in that row only.
     TT_FATAL(
         input.padded_shape()[2] == tt::round_up(shape[2], TILE_HEIGHT),
         "H*W is padded to {} rows, but only padding up to the next multiple of {} ({}) is supported",
@@ -213,11 +214,12 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
     auto* mesh_device = tensor_args.input.device();
     auto sd_id = args.sub_device_id.value_or(mesh_device->get_sub_device_ids().at(0));
     auto subdevice_core_range_set = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
-    // The input's spatial size reaches the kernels only as runtime args, which the factory rewrites
-    // on every hit, so the key leaves it out. It keeps what the program is built from: the channel
-    // count, the rank, the input's format and placement, and the reduction grid, which depends on the
-    // spatial size only for inputs with fewer tile rows than the grid has rows. The other tensors'
-    // shapes do not follow the spatial size.
+    // The input's spatial size reaches the kernels only as runtime args, which
+    // the factory rewrites on every hit, so the key leaves it out. It keeps
+    // what the program is built from, the channel count, the rank, the input's
+    // format and placement, and the reduction grid, which depends on the
+    // spatial size only for inputs with fewer tile rows than the grid has rows.
+    // The other tensors' shapes do not follow the spatial size.
     const auto& input = tensor_args.input;
     const auto grid = gn_choose_grid(args, input);
     const auto& input_layout = input.tensor_spec().tensor_layout();
@@ -276,7 +278,8 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis) {
+    std::optional<uint32_t> second_cluster_axis,
+    float padded_to_real_ratio) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
     const auto arch = mesh_device.arch();
@@ -301,6 +304,7 @@ Tensor dit_fused_distributed_groupnorm(
         !second_cluster_axis.has_value() || (*second_cluster_axis < 2 && *second_cluster_axis != cluster_axis),
         "second_cluster_axis must be the other mesh axis than cluster_axis ({})",
         cluster_axis);
+    TT_FATAL(padded_to_real_ratio >= 1.0f, "padded_to_real_ratio ({}) must be at least 1", padded_to_real_ratio);
     const uint32_t second_ring_size = second_cluster_axis.has_value() ? axis_width(*second_cluster_axis) : 1u;
     const uint32_t second_axis = second_cluster_axis.value_or(0);
     tt::tt_fabric::Topology second_topology =
@@ -319,6 +323,7 @@ Tensor dit_fused_distributed_groupnorm(
         .second_cluster_axis = second_axis,
         .second_ring_size = second_ring_size,
         .second_topology = second_topology,
+        .padded_to_real_ratio = padded_to_real_ratio,
         .multi_device_global_semaphore = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };

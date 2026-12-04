@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer of the tiled reshape that keeps the last dim (see reshape_tiled_rows.hpp): assembles each output tile in
-// an L1 scratch page from the runs of the input tiles the reader pushes, then writes it out. An input tile stays at
-// the DFB's front until a run needs another, so consecutive output tiles can share it. The shape arrives as
-// runtime args, so the binary does not depend on it.
+// This is the writer of the tiled reshape that keeps the last dim (see
+// reshape_tiled_rows.hpp). It assembles each output tile in an L1 scratch page
+// from the runs of the input tiles the reader pushes, then writes it out. An
+// input tile stays at the DFB's front until a run needs another, so consecutive
+// output tiles can share it. The shape arrives as runtime args, so for
+// interleaved tensors the binary does not depend on it.
 
 #include <stdint.h>
 
@@ -40,8 +42,10 @@ void kernel_main() {
     DataflowBuffer dfb_in_tiles(dfb::in_tiles);
     Scratchpad<uint8_t> working(scratch::working);
     const auto working_mem = working.local_mem();
+    const uint32_t working_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&*working_mem));
 
-    // The input tile at the DFB's front, kept across output tiles like the reader's (see rows::output_tile_at).
+    // The input tile at the DFB's front, kept across output tiles like the
+    // reader's (see rows::output_tile_at).
     uint32_t previous = UINT32_MAX;
     uint32_t input_base_addr = 0;
     for (uint32_t k = start_output_page; k < end_output_page; ++k) {
@@ -63,8 +67,21 @@ void kernel_main() {
                     noc, out_mem, CoreLocalMem<uint8_t>(in_addr), n * run_row_bytes);
             }
         });
-        // Rows past out_rows keep whatever the scratch page held, as with the page-map writer; reshape.cpp fills
-        // tile padding only on an explicit pad_value or for block-float dtypes.
+        // The last row tile's rows past out_rows are padding, which no run
+        // writes. The scratch page still holds the previous output tile's rows
+        // there, so zero them, as codegen's writer does.
+        const uint32_t first_row = ((out_page / g.c_tiles) % g.out_row_tiles) * rows::TILE_ROWS;
+        if (first_row + rows::TILE_ROWS > g.out_rows) {
+            for (uint32_t row = g.out_rows - first_row; row < rows::TILE_ROWS; ++row) {
+                for (uint32_t face_col = 0; face_col < 2; ++face_col) {
+                    auto* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        working_base + rows::row_offset(row, face_col) * element_sz_bytes);
+                    for (uint32_t w = 0; w < run_row_bytes / sizeof(uint32_t); ++w) {
+                        run[w] = 0;
+                    }
+                }
+            }
+        }
         noc.async_write_barrier();
         enhanced_noc_async_write<Tile_size_bytes, true>(
             noc, working_mem, output_addrgen.get_noc_addr(out_page), Tile_size_bytes);

@@ -5368,13 +5368,23 @@ m2::KernelSpec make_compute_kernel(
         cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
     }
 
+    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+    // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+    auto hw_config = compute_hw_config;
+    for (const auto& binding : dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     return m2::KernelSpec{
         .unique_id = RO_COMPUTE_KERNEL,
         .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
         .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
         .dfb_bindings = std::move(dfb_bindings),
         .compile_time_args = std::move(cta),
-        .hw_config = compute_hw_config,
+        .hw_config = std::move(hw_config),
     };
 }
 

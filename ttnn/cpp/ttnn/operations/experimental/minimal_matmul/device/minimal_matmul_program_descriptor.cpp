@@ -370,7 +370,8 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     auto large_input_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
     auto large_input_risc = tt::tt_metal::DataMovementProcessor::RISCV_0;
 
-    // Transpose core grid if the output is tall (M > N), unless the config pins the orientation.
+    // Transpose core grid if the output is tall (M > N), unless the config pins
+    // the orientation.
     // If transpose core grid, we parallelize M on cores_x and N on cores_y and swap the NOCs and RISCVs
     bool transpose_core_grid = resolve_transpose_core_grid(config, M, N);
 

@@ -13,18 +13,22 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/concat/device/kernels/dataflow/concat_reader_common.hpp"
 
-// Builds the output tiles of a TILE concat along the rows (dim -2) whose inputs' row counts need not be
-// whole tiles, in output page order, into the bound Dataflow Buffer.
+// Builds the output tiles of a TILE concat along the rows (dim -2) whose
+// inputs' row counts need not be whole tiles, in output page order, into the
+// bound Dataflow Buffer.
 //
-// Output row r of a block (the dims before -2) is row r - offset_i of input i, where offset_i is the sum of
-// the earlier inputs' logical rows; rows past the last input's are padding and written as zeros. A run of
-// rows that comes from one source tile is copied from a scratch copy of that tile, face row by face row: in
-// a 32x32 tile, row k is the k % 16-th row of faces 2 * (k / 16) and 2 * (k / 16) + 1, each 16 elements.
-// Every count that follows the rows is a runtime argument, so one program serves every row count.
+// Output row r of a block (the dims before -2) is row r - offset_i of input i,
+// where offset_i is the sum of the earlier inputs' logical rows; rows past the
+// last input's are padding and written as zeros. A run of rows that comes from
+// one source tile is copied from a scratch copy of that tile, face row by face
+// row. In a 32x32 tile, row k is the k % 16-th row of faces 2 * (k / 16) and 2
+// * (k / 16) + 1, each 16 elements. Every count that follows the rows is a
+// runtime argument, so one program serves every row count.
 //
-// Runtime args: start_tile, num_tiles (this core's range of output tiles), out_tile_rows (output tile rows
-// per block). Varargs: in_rows[N] (each input's logical rows), then in_tile_rows[N] (each input's tile
-// rows per block).
+// The runtime args are start_tile, num_tiles (this core's range of output
+// tiles), out_tile_rows (output tile rows per block). The varargs are
+// in_rows[N] (each input's logical rows), then in_tile_rows[N] (each input's
+// tile rows per block).
 void kernel_main() {
     const uint32_t start_tile = get_arg(args::start_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);
@@ -47,9 +51,11 @@ void kernel_main() {
 
     DataflowBuffer dfb_out(dfb::out);
     const uint32_t tile_bytes = dfb_out.get_tile_size();
-    // Two source tiles, so that within one output tile whose rows come from two consecutive tiles of one
-    // input, each is read once. Consecutive output tiles are in other columns, so across output tiles a
-    // shifted source tile is read twice.
+    // The scratchpad holds two source tiles, so that within one output tile
+    // whose rows come from two consecutive tiles of one input, each source tile
+    // is read once. Consecutive output tiles are in other columns, so across
+    // output tiles a shifted source tile is read twice, unless the tensor is
+    // one tile wide and the slot still holds it.
     Scratchpad<uint8_t> scratch(scratch::src);
     const uint32_t scratch_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&*scratch.local_mem()));
     uint32_t slot_tensor[2] = {num_tensors, num_tensors};
@@ -64,7 +70,8 @@ void kernel_main() {
         });
         noc.async_read_barrier();
     };
-    // The L1 address of a scratch copy of the tile, reading it unless a slot already holds it.
+    // Returns the L1 address of a scratch copy of the tile, and reads the tile
+    // unless a slot already holds it.
     auto source_tile = [&](uint32_t tensor_idx, uint32_t page) -> uint32_t {
         for (uint32_t s = 0; s < 2; ++s) {
             if (slot_tensor[s] == tensor_idx && slot_page[s] == page) {
@@ -94,7 +101,8 @@ void kernel_main() {
         while (k < tile_height) {
             const uint32_t row = tile_row * tile_height + k;
             if (row >= out_rows) {
-                // Padding rows past the last input's.
+                // The rows past the last input's rows are padding and get
+                // zeros.
                 for (; k < tile_height; ++k) {
                     for (uint32_t half = 0; half < 2; ++half) {
                         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
@@ -123,7 +131,8 @@ void kernel_main() {
             const uint32_t page =
                 (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + col;
             if (k == 0 && src_in_tile == 0 && run == tile_height) {
-                // A whole source tile in place: read it straight into the output slot.
+                // A whole source tile in place is read straight into the
+                // output slot.
                 read_tile(tensor_idx, page, out_addr);
                 k = tile_height;
                 continue;

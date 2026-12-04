@@ -38,7 +38,8 @@ void kernel_main() {
     const std::uint32_t num_mcast_cores = get_common_arg_val<std::uint32_t>(gn_size_args::NUM_MCAST_CORES);
     const std::uint32_t base_rows = get_common_arg_val<std::uint32_t>(gn_size_args::BASE_ROWS);
     const std::uint32_t num_tall_cores = get_common_arg_val<std::uint32_t>(gn_size_args::NUM_TALL_CORES);
-    // The sender is the first core of its group, so it holds one row more when any core does.
+    // The sender is the first core of its group, so it holds one row more when
+    // any core does.
     const std::uint32_t block_h = base_rows + (num_tall_cores > 0 ? 1 : 0);
     const std::uint32_t per_core_M = block_h;
     const std::uint32_t num_tiles_per_batch = block_h * get_arg_val<std::uint32_t>(4);
@@ -48,6 +49,8 @@ void kernel_main() {
     const std::uint32_t pad_row_valid_rows = get_common_arg_val<std::uint32_t>(gn_size_args::PAD_ROW_VALID_ROWS);
     const float pad_stats_scale =
         __builtin_bit_cast(float, get_common_arg_val<std::uint32_t>(gn_size_args::PAD_STATS_SCALE));
+    const float mesh_pad_stats_scale =
+        __builtin_bit_cast(float, get_common_arg_val<std::uint32_t>(gn_size_args::MESH_PAD_STATS_SCALE));
 #else
     constexpr std::uint32_t num_mcast_cores = get_named_compile_time_arg_val("num_cores_per_mcast_group");
     constexpr std::uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
@@ -71,8 +74,9 @@ void kernel_main() {
     constexpr uint32_t stats_local_cb_id = get_named_compile_time_arg_val("stats_local_cb_id");
     constexpr uint32_t stats_gathered_cb_id = get_named_compile_time_arg_val("stats_gathered_cb_id");
     // Per-device element count per group, the per-subgroup COUNT_PER_VALUE for the cross-device
-    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core count. With
-    // GN_RUNTIME_SIZE_ARGS the cores' rows differ, so count the column's rows instead.
+    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core
+    // count. With GN_RUNTIME_SIZE_ARGS the cores' rows differ, so count the
+    // column's rows instead.
 #ifdef GN_RUNTIME_SIZE_ARGS
     const uint32_t count_per_device =
         num_channels_per_group * tile_height * (base_rows * num_mcast_cores + num_tall_cores);
@@ -87,8 +91,9 @@ void kernel_main() {
     // Appended after src0's positional accessor block.
     constexpr auto stats_dram_args = TensorAccessorArgs<decltype(src0_args)::next_compile_time_args_offset()>();
 #ifdef GN_DISTRIBUTED_AG_2D
-    // Second exchange, over the other mesh axis, of the stats already merged over the first. A
-    // second forwarder lands its sticks in pages [ring_size, ring_size + second_ring_size).
+    // A second exchange runs over the other mesh axis and carries the stats
+    // already merged over the first. A second forwarder lands its sticks in
+    // pages [ring_size, ring_size + second_ring_size).
 #ifndef GN_RUNTIME_SIZE_ARGS
 #error "GN_DISTRIBUTED_AG_2D requires GN_RUNTIME_SIZE_ARGS"
 #endif
@@ -334,7 +339,8 @@ void kernel_main() {
                                 {});
                             noc.async_read_barrier();
 #ifdef GN_RUNTIME_SIZE_ARGS
-                            // Only bfloat16 and float32 tiles; the fused op takes bfloat16.
+                            // Only bfloat16 and float32 tiles are zeroed. The
+                            // fused op uses bfloat16.
                             if constexpr (src0_tile_bytes == 32 * 32 * 2 || src0_tile_bytes == 32 * 32 * 4) {
                                 if (pad_row) {
                                     zero_tile_rows_from<src0_tile_bytes / (32 * 32)>(l1_write_addr, pad_row_valid_rows);
@@ -436,8 +442,8 @@ void kernel_main() {
             auto* p_global_means_read = reinterpret_cast<stats_read_t*>(global_means_ptr);
             auto* p_global_vars_read = reinterpret_cast<stats_read_t*>(global_vars_ptr);
 #ifdef GN_RUNTIME_SIZE_ARGS
-            // The group's cores are in the order of their tile rows; the first num_tall_cores hold
-            // one row more than the others.
+            // The group's cores are in the order of their tile rows; the first
+            // num_tall_cores hold one row more than the others.
             auto global_result = combine_welford_stats_two_counts<global_stride>(
                 p_global_means_read,
                 p_global_vars_read,
@@ -445,12 +451,20 @@ void kernel_main() {
                 num_tall_cores,
                 num_channels_per_group * (base_rows + 1) * tile_height,
                 num_channels_per_group * base_rows * tile_height);
-            // The device's statistics so far include the zeroed padding rows. Every device holds the
-            // same padded and logical extents, so the cross-device merge below can use these
-            // corrected statistics with equal weights.
+            // The device's statistics so far include the zeroed padding rows.
+            // Every device holds the same padded and logical extents, so the
+            // cross-device merge below can use these corrected statistics with
+            // equal weights.
             if (pad_row_valid_rows < tile_height) {
                 global_result = unpad_welford_stats(global_result, pad_stats_scale);
             }
+#ifndef GN_DISTRIBUTED_AG
+            // Without a cross-device merge, these are already the group's
+            // statistics over the mesh.
+            if (mesh_pad_stats_scale > 1.0f) {
+                global_result = unpad_welford_stats(global_result, mesh_pad_stats_scale);
+            }
+#endif
 #else
             auto global_result =
                 combine_welford_stats<num_mcast_cores, num_channels_per_group * num_rows_per_group, global_stride>(
@@ -600,7 +614,21 @@ void kernel_main() {
 #endif
         auto out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
-#ifdef GN_RUNTIME_SIZE_ARGS
+#if defined(GN_RUNTIME_SIZE_ARGS) && !defined(GN_DISTRIBUTED_AG_2D)
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            WelfordStats<std::uint16_t> merged;
+            {
+                const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
+                    gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
+                merged = mesh_pad_stats_scale > 1.0f
+                             ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
+                             : make_welford_stats<std::uint16_t>(
+                                   fp32_to_bf16_truncate(merged_fp32.mean),
+                                   fp32_to_bf16_truncate(merged_fp32.variance),
+                                   merged_fp32.count);
+            }
+#elif defined(GN_RUNTIME_SIZE_ARGS)
             auto merged = combine_welford_stats<stick_stride_u16>(
                 gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
 #else
@@ -620,9 +648,11 @@ void kernel_main() {
         dfb_stats_gathered.pop_front(ring_size);
 
 #ifdef GN_DISTRIBUTED_AG_2D
-        // 5. The same exchange over the second mesh axis, with the stats merged over the first:
-        //    publish to the second forwarder, wait for its gather, read second_ring_size sticks
-        //    from pages [ring_size, ring_size + second_ring_size) and merge them into dfb_ex_global.
+        // 5. Repeat the exchange over the second mesh axis with the stats
+        //    merged over the first. Publish to the second forwarder, wait for
+        //    its
+        //    gather, read second_ring_size sticks from pages [ring_size,
+        //    ring_size + second_ring_size) and merge them into dfb_ex_global.
         //    Each of those sticks covers ring_size devices.
         dfb_stats_local.push_back(1);
         dfb_stats_local.wait_front(1);
@@ -631,7 +661,8 @@ void kernel_main() {
             fwd_ep,
             stick_bytes,
             {},
-            // The second forwarder is another core with its own copy of the same packet CB.
+            // The second forwarder is another core with its own copy of the
+            // same packet CB.
             {.noc_x = second_fwd_x, .noc_y = second_fwd_y, .addr = fwd_packet_buf_addr + my_slot * stick_bytes});
         noc.async_write_barrier();
         second_fwd_arrival_sem.up(noc, second_fwd_x, second_fwd_y, 1);
@@ -658,11 +689,19 @@ void kernel_main() {
         auto second_gathered_u16 = reinterpret_cast<volatile uint16_t*>(second_gbase);
         out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
-            auto merged = combine_welford_stats<stick_stride_u16>(
+            // The last merge: the statistics now cover the whole mesh. The
+            // correction takes them before they are rounded to bfloat16.
+            const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
                 second_gathered_u16 + m * 2,
                 second_gathered_u16 + m * 2 + 1,
                 second_ring_size,
                 count_per_device * ring_size);
+            const auto merged = mesh_pad_stats_scale > 1.0f
+                                    ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
+                                    : make_welford_stats<std::uint16_t>(
+                                          fp32_to_bf16_truncate(merged_fp32.mean),
+                                          fp32_to_bf16_truncate(merged_fp32.variance),
+                                          merged_fp32.count);
             auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;

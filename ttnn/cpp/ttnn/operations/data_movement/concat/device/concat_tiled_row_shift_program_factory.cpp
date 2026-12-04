@@ -10,6 +10,7 @@
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
+#include <tt-metalium/utils/math.hpp>
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -25,7 +26,8 @@ using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRangeSet;
 using tt::tt_metal::MeshTensor;
 
-// Inputs beyond this would need more varargs than a concat of a few pieces calls for.
+// Inputs beyond this would need more varargs than a concat of a few pieces
+// calls for.
 constexpr uint32_t kMaxInputs = 16;
 
 std::vector<tt::tt_metal::TensorParamName> row_shift_input_names(uint32_t num_input_tensors) {
@@ -49,8 +51,9 @@ std::vector<CoreCoord> full_grid_cores(const MeshTensor& output) {
     return cores;
 }
 
-// Everything in a cache entry that follows the row counts: each core's range of output tiles, the
-// output's tile rows per block, each input's logical rows and tile rows, and the tensor bindings.
+// Returns everything in a cache entry that follows the row counts. That is each
+// core's range of output tiles, the output's tile rows per block, each input's
+// logical rows and tile rows, and the tensor bindings.
 tt::tt_metal::ProgramRunArgs row_shift_run_args(
     const std::vector<std::reference_wrapper<const MeshTensor>>& inputs, const MeshTensor& output) {
     using namespace tt::constants;
@@ -71,8 +74,8 @@ tt::tt_metal::ProgramRunArgs row_shift_run_args(
         row_varargs.push_back(input.get().padded_shape()[-2] / TILE_HEIGHT);
     }
 
-    // Every core of the grid, with an empty range where there are fewer tiles than cores, so that the
-    // core set does not follow the tile count.
+    // Every core of the grid, with an empty range where there are fewer tiles
+    // than cores, so that the core set does not follow the tile count.
     const auto cores = full_grid_cores(output);
     const uint32_t base = num_output_tiles / cores.size();
     const uint32_t extra = num_output_tiles % cores.size();
@@ -138,6 +141,20 @@ bool can_use_tiled_row_shift_concat(
             input.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH ||
             input.padded_shape()[-1] != first.padded_shape()[-1]) {
             return false;
+        }
+        // The program sizes every input's pages from the output's padded
+        // width, which is the logical width rounded up to whole tiles, and
+        // steps over the batch dims as if they were unpadded. Inputs padded
+        // beyond that keep the per-shape path.
+        const auto& logical = input.logical_shape();
+        const auto& padded = input.padded_shape();
+        if (padded[-1] != tt::round_up(logical[-1], tt::constants::TILE_WIDTH)) {
+            return false;
+        }
+        for (uint32_t i = 0; i + 2 < rank; ++i) {
+            if (padded[i] != logical[i]) {
+                return false;
+            }
         }
     }
     return true;
@@ -257,8 +274,8 @@ ttnn::device_operation::ProgramArtifacts ConcatTiledRowShiftProgramFactory::crea
     kernels.push_back(std::move(reader_spec));
     kernels.push_back(std::move(writer_spec));
 
-    // The program serves every row count, so its tensors may differ from these in shape; interleaved tiles
-    // keep their accessors at any shape.
+    // The program serves every row count, so its tensors may differ from these
+    // in shape; interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = true;
     Group<TensorParameter> tensor_parameters;

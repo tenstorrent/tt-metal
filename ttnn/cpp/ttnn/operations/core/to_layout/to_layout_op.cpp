@@ -130,11 +130,13 @@ Tensor to_layout_impl(
         bool use_multicore_untilize = true;
         bool use_multicore_tilize = true;
 
-        // runtime_shapes: an interleaved tensor takes the padding ops' shape-free programs whether or not its
-        // last two dims are whole tiles, so one program serves every shape with the same last dim. Whole-tile
-        // shapes thus give up tilize's and untilize's own programs. The output stays in DRAM, since for L1 the
-        // padding ops' factory choice follows the free L1, which follows the shape, and the tiles are 32x32,
-        // which the padding ops count in.
+        // With runtime_shapes an interleaved tensor takes the padding ops'
+        // shape-free programs whether or not its last two dims are whole tiles,
+        // so one program serves every shape with the same last dim. Whole-tile
+        // shapes thus give up tilize's and untilize's own programs. The output
+        // must be in DRAM, since for L1 the padding ops' factory choice follows
+        // the free L1, which follows the shape. The tiles must be 32x32, the
+        // only tile size the padding ops count in.
         const bool float_dtype =
             tensor.dtype() == ttnn::DataType::BFLOAT16 || tensor.dtype() == ttnn::DataType::FLOAT32;
         const auto rank = tensor.logical_shape().rank();

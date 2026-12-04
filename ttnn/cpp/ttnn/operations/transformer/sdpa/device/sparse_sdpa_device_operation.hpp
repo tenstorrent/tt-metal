@@ -24,10 +24,11 @@ struct SparseSDPAOperation {
     using tensor_return_value_t = Tensor;
 
     struct SparseSDPAProgramFactory {
-        // The split-K choice depends on the free L1, so compute_program_hash hashes it.
+        // The split-K choice and the K slab count depend on the free L1, so compute_program_hash hashes them.
         struct Plan {
             bool split_k = false;
             uint32_t num_used = 0;  // cores that get work
+            uint32_t k_slabs = 0;   // 32-row slabs in the scaled-KV cb_k_rm (0 for BF16 / FP8 KV)
         };
         static Plan select_plan(const operation_attributes_t& attrs, const tensor_args_t& t);
 

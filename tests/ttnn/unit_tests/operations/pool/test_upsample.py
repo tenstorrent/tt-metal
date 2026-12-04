@@ -683,16 +683,18 @@ def test_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_fac
 @pytest.mark.parametrize(
     "shapes, scale",
     [
-        # FLUX.2's VAE decoder over image sizes.
+        # These shapes are those of FLUX.2's VAE decoder at several image sizes.
         ([(1, 64, 64, 64), (1, 48, 96, 64), (1, 30, 170, 64), (1, 96, 40, 64)], 2),
         ([(2, 40, 50, 32), (1, 70, 33, 32), (3, 20, 41, 32)], [2, 3]),
-        # Fewer rows than cores: one program per row count.
+        # These shapes have fewer rows than cores, 8 each, so they share a
+        # program though their heights and widths differ.
         ([(1, 2, 4, 64), (1, 4, 2, 64), (2, 2, 2, 64)], 2),
     ],
 )
 def test_upsample_nearest_interleaved_one_program_over_sizes(device, shapes, scale):
-    # With runtime_shapes the row-major interleaved program takes the row counts and the output height and width
-    # at run time, so every image size with the same channel count shares it.
+    # With runtime_shapes the row-major interleaved program takes the row counts
+    # and the output height and width at run time, so every image size with the
+    # same channel count shares it.
     scale_h, scale_w = (scale, scale) if isinstance(scale, int) else scale
     entries = None
     for shape in shapes:

@@ -39,8 +39,8 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
         input_tensor_a.padded_shape().rank() == args.padded_slice_start.rank() &&
             args.padded_slice_start.rank() == args.padded_slice_end.rank(),
         "Padded slice start, end and input tensor must all have the same rank");
-    // With runtime_shapes, the H and W ends of a row-major input may lie past it: the reader fills that part with
-    // zeros.
+    // With runtime_shapes, the H and W ends of a row-major input may lie past
+    // it, and the reader fills that part with zeros.
     const bool ends_may_pass_input = padded_slice_rm_is_shape_free(args, tensor_args);
     for (uint32_t i = 0; i < input_tensor_a.padded_shape().rank(); i++) {
         TT_FATAL(
@@ -84,8 +84,10 @@ ttsl::hash::hash_t PaddedSliceDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<PaddedSliceDeviceOperation>, args, tensor_args);
     }
-    // The program follows the slice's extent, the output sharding, the channel start (whether reads are aligned) and
-    // the input's row (the page size). The start and the input's outer and spatial sizes reach it as runtime args.
+    // The program follows the slice's extent, the output sharding, the channel
+    // start (whether reads are aligned) and the input's row (the page size).
+    // The start and the input's outer and spatial sizes reach it as runtime
+    // args.
     const auto& input = tensor_args.input;
     ttsl::SmallVector<uint32_t> extent(args.padded_slice_end.rank());
     for (uint32_t i = 0; i < extent.size(); i++) {

@@ -665,14 +665,18 @@ def _lookup_nearest_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int, t
     return (Mb, Kb, Nb, sb) if sb is not None else (Mb, Kb, Nb)
 
 
-# One config per (K, N) for every row count, per architecture and mesh shape: the per-chip shapes
-# and their row ranges follow the mesh, so one (K, N) can need different configs on different meshes
-# (on BH 2x4 (3072, 2304) is the split qkv, on BH 4x8 the SwiGLU feed-forward). The FLUX.2 klein
-# tables are the results of the config searches of its presets (`matmul_config_search.py` with
-# `matmul_search_specs/spec_flux2_klein_4b_<arch>_<mesh>.json`), which chose them for one
-# denoising step over the preset's row range, below the L1 the pipeline leaves free.
-# Values are (M_block, K_block, N_block, subblock_h, subblock_w, transpose_core_grid); True is the
-# M > N layout. A BH Galaxy's matmul grid is clamped to 11x10.
+# One config per (K, N) for every row count, per architecture and mesh shape,
+# since the per-chip shapes and their row ranges follow the mesh, so one (K, N)
+# can need different configs on different meshes (on BH 2x4 (3072, 2304) is the
+# split qkv, on BH 4x8 the SwiGLU feed-forward). The FLUX.2 klein tables are the
+# results of the config searches of its presets (`matmul_config_search.py` with
+# `matmul_search_specs/spec_flux2_klein_4b_<arch>_<mesh>.json`), which chose
+# them for one denoising step over the preset's row range, below the L1 the
+# pipeline leaves free. A mesh's table assumes its preset's parallel layout; with
+# other axes a (K, N) can be another op, which its config may not fit.
+# Values are (M_block, K_block, N_block, subblock_h, subblock_w,
+# transpose_core_grid); True is the M > N layout. A BH Galaxy's matmul grid is
+# clamped to 11x10.
 _ROW_INDEPENDENT_CONFIGS: dict[tuple[str, tuple[int, int]], tuple[tuple[int, int], dict[tuple[int, int], tuple]]] = {
     ("wormhole", (2, 4)): (
         (8, 8),
@@ -723,13 +727,22 @@ _ROW_INDEPENDENT_CONFIGS: dict[tuple[str, tuple[int, int]], tuple[tuple[int, int
         },
     ),
 }
-# Shapes whose per-chip (K, N) is the same on every mesh, for any mesh shape of the architecture. The VAE
-# attention's qkv 512 -> 1536 and out 512 -> 512 keep the blocks get_matmul_config picks from M = 256 up
-# on both grids and pin the M > N layout; its rows per chip cross 512 and 1536 within FLUX.2's size range
-# on a BH Galaxy, and stay above them on a T3000 and a QuietBox 2.
+# Shapes whose per-chip (K, N) is the same on every mesh, for any mesh shape of
+# the architecture. The VAE attention's qkv 512 -> 1536 and out 512 -> 512 keep
+# the blocks get_matmul_config picks from M = 256 up on both grids and pin the M
+# > N layout; its rows per chip cross 512 and 1536 within FLUX.2's size range on
+# a BH Galaxy, and stay above them on a T3000 and a QuietBox 2. FLUX.2's
+# post_quant_conv 32 -> 32 keeps the blocks picked from M = 256 up on WH and
+# from M = 1152 up on BH; at 256x256 its rows per chip are 128.
 _ROW_INDEPENDENT_SHARED_CONFIGS: dict[str, tuple[tuple[int, int], dict[tuple[int, int], tuple]]] = {
-    "blackhole": ((11, 10), {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True)}),
-    "wormhole": ((8, 8), {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True)}),
+    "blackhole": (
+        (11, 10),
+        {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True), (32, 32): (8, 8, 2, 2, 2, True)},
+    ),
+    "wormhole": (
+        (8, 8),
+        {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True), (32, 32): (8, 8, 2, 2, 2, True)},
+    ),
 }
 _row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig | None] = {}
 
@@ -737,12 +750,13 @@ _row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig | None] = {}
 def _row_independent_matmul_config(
     K: int, N: int, core_grid, mesh_shape: tuple[int, ...] | None
 ) -> ttnn.MinimalMatmulConfig | None:
-    """One `MinimalMatmulConfig` for every row count of a (K, N) matmul on a mesh, or None for a
-    shape, grid or mesh without a measured config.
+    """Return one `MinimalMatmulConfig` for every row count of a (K, N) matmul
+    on a mesh, or None for a shape, grid or mesh the table has no config for.
 
-    `get_matmul_config` picks blocks by M and the op transposes its grid once M > N, so a matmul whose
-    rows follow the image size compiles a new program at some sizes. This config is fixed per shape
-    and pins the grid orientation, so it compiles one program.
+    `get_matmul_config` picks blocks by M and the op transposes its grid once M
+    > N, so a matmul whose rows follow the image size compiles a new program at
+    some sizes. This config is fixed per shape and pins the grid orientation, so
+    it compiles one program.
     """
     mesh_shape = None if mesh_shape is None else tuple(mesh_shape)
     key = (K, N, core_grid.x, core_grid.y, mesh_shape)
@@ -788,12 +802,14 @@ def get_matmul_config(
     row_independent: bool = False,
     mesh_shape: tuple[int, ...] | None = None,
 ) -> ttnn.MinimalMatmulConfig:
-    """Get the matmul config for the given shape and core grid, see `_compute_matmul_config`.
+    """Get the matmul config for the given shape and core grid (see
+    `_compute_matmul_config`).
 
-    `row_independent` is for a matmul whose row count follows the input size: it returns the
-    shape's one config for every M on the mesh of `mesh_shape` (`_ROW_INDEPENDENT_CONFIGS`), so the
-    op compiles one program, and takes precedence over `default_block_size`, `use_heuristic` and
-    `num_k_shards`. A shape without one warns and gets the config for M.
+    `row_independent` is for a matmul whose row count follows the input size. It
+    returns the shape's one config for every M on the mesh of `mesh_shape`
+    (`_ROW_INDEPENDENT_CONFIGS`), so the op compiles one program, and takes
+    precedence over `default_block_size`, `use_heuristic` and `num_k_shards`. A
+    shape without one warns and gets the config for M.
     """
     if row_independent and core_grid is not None:
         config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)

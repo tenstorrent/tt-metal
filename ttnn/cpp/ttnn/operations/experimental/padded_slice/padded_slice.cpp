@@ -68,7 +68,8 @@ ttnn::Tensor padded_slice(
     std::array<uint32_t, 2> shard_shape = memory_config.shard_spec().value().shape;
     bool no_pad = (shard_shape[1] == input_tensor.padded_shape()[3]);
     bool rm_input = input_tensor.layout() == Layout::ROW_MAJOR;
-    // No-op check. Not with runtime_shapes, whose program serves the other starts and sizes too.
+    // No-op check. It is skipped with runtime_shapes, because that program
+    // serves the other starts and sizes too.
     if (no_step && starts_zero && ends_max && no_pad && rm_input && !runtime_shapes) {
         return ret_adjustment(input_tensor);
     }

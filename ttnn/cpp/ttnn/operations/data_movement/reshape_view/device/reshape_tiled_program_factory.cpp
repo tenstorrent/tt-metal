@@ -144,7 +144,11 @@ std::vector<SegmentMapData> reshape_map_output_page(
     const uint32_t ho_sz = std::min(output_shape[-2] - ho_0, tile_shape[0]);
     const uint32_t wo_sz = std::min(output_shape[-1] - wo_0, tile_shape[1]);
 
-    TT_ASSERT(co_0 < output_shape[0]);
+    TT_FATAL(
+        co_0 < output_shape[0],
+        "co_0 ({}) should be less than output_shape[0] ({}) but isn't",
+        co_0,
+        output_shape[0]);
 
     TileIterator output_tile_iterator(ho_0, wo_0, ho_sz, wo_sz);
 
@@ -155,18 +159,38 @@ std::vector<SegmentMapData> reshape_map_output_page(
         const auto [ho, wo] = *output_tile_iterator;
         const auto offset_o = tensor_idxs_to_faced_tile_offset(ho, wo, tile_shape, face_shape);
 
-        TT_ASSERT(ho < output_shape[1], "{} {}", ho, output_shape[1]);
-        TT_ASSERT(wo < output_shape[2], "{} {}", wo, output_shape[2]);
-        TT_ASSERT(offset_o < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(
+            ho < output_shape[1],
+            "ho ({}) should be less than output_shape[1] ({}) but isn't",
+            ho,
+            output_shape[1]);
+        TT_FATAL(
+            wo < output_shape[2],
+            "wo ({}) should be less than output_shape[2] ({}) but isn't",
+            wo,
+            output_shape[2]);
+        TT_FATAL(
+            offset_o < tile_shape[0] * tile_shape[1],
+            "offset_o ({}) should be less than the tile size ({}x{} = {}) but isn't",
+            offset_o,
+            tile_shape[0],
+            tile_shape[1],
+            tile_shape[0] * tile_shape[1]);
 
         const auto [ci, hi, wi] = idxs_to_reshaped_idxs(co_0, ho, wo, output_shape, input_shape);
         const auto page_idx_i = tensor_idxs_to_page_idx(ci, hi, wi, input_shape, tile_shape, tile_dims_input);
         const auto offset_i = tensor_idxs_to_faced_tile_offset(hi, wi, tile_shape, face_shape);
 
-        TT_ASSERT(ci < input_shape[0]);
-        TT_ASSERT(hi < input_shape[1], "hi: {} input_shape[1]: {} ", hi, input_shape[1]);
-        TT_ASSERT(wi < input_shape[2], "wi: {} input_shape[2]: {} ", wi, input_shape[2]);
-        TT_ASSERT(offset_i < tile_shape[0] * tile_shape[1]);
+        TT_FATAL(ci < input_shape[0], "ci ({}) should be less than input_shape[0] ({}) but isn't", ci, input_shape[0]);
+        TT_FATAL(hi < input_shape[1], "hi ({}) should be less than input_shape[1] ({}) but isn't", hi, input_shape[1]);
+        TT_FATAL(wi < input_shape[2], "wi ({}) should be less than input_shape[2] ({}) but isn't", wi, input_shape[2]);
+        TT_FATAL(
+            offset_i < tile_shape[0] * tile_shape[1],
+            "offset_i ({}) should be less than the tile size ({}x{} = {}) but isn't",
+            offset_i,
+            tile_shape[0],
+            tile_shape[1],
+            tile_shape[0] * tile_shape[1]);
 
         if (map_data.contains(page_idx_i)) {
             if (page_idx_i == prev_page_idx_i && offset_i - prev_offset_i == 1 && offset_o - prev_offset_o == 1) {
@@ -339,7 +363,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
 
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(
+        num_cores <= num_output_pages,
+        "num_cores ({}) should be at most num_output_pages ({}) but isn't",
+        num_cores,
+        num_output_pages);
 
     const uint32_t max_map_entries = mapping_page_size / detail::SegmentMapData::size;
 
@@ -501,7 +529,8 @@ bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attrib
     if (tile_shape[0] != TILE_HEIGHT || tile_shape[1] != TILE_WIDTH || face_shape[0] != 16 || face_shape[1] != 16) {
         return false;
     }
-    // The kernels index tiles assuming each of the last two dims is padded to whole tiles only.
+    // The kernels index tiles assuming each of the last two dims is padded to
+    // whole tiles only.
     const auto& in_padded = input.padded_shape();
     const auto& out_padded = operation_attributes.padded_output_shape;
     return in_padded.rank() == 3 && out_padded.rank() == 3 && in_padded[-1] == tt::round_up(in[-1], TILE_WIDTH) &&
@@ -517,8 +546,10 @@ uint32_t reshape_view_tiled_rows_num_output_pages(const ReshapeViewParams& opera
            tt::div_up(input.logical_shape()[-1], tt::constants::TILE_WIDTH);
 }
 
-// The cores the program runs on: shape-free, the whole grid, the cores past the work getting an empty tile range, so
-// the core set does not follow the shape; otherwise the cores split_work_to_cores gives work.
+// Returns the cores the program runs on. A shape-free program runs on the whole
+// grid, and the cores past the work get an empty tile range, so the core set
+// does not follow the shape. Any other program runs on the cores that
+// split_work_to_cores gives work.
 tt::tt_metal::CoreRangeSet reshape_view_tiled_rows_program_cores(
     const ReshapeViewParams& operation_attributes,
     const Tensor& input,
@@ -530,7 +561,7 @@ tt::tt_metal::CoreRangeSet reshape_view_tiled_rows_program_cores(
     return working_cores;
 }
 
-// Each core's range of output tiles and the shapes, and the tensors.
+// Returns each core's range of output tiles, the shapes and the tensors.
 tt::tt_metal::ProgramRunArgs reshape_view_tiled_rows_run_args(
     const ReshapeViewParams& operation_attributes, const Tensor& input_tensor, const Tensor& output_tensor) {
     using namespace tt::tt_metal;
@@ -592,9 +623,10 @@ tt::tt_metal::ProgramRunArgs reshape_view_tiled_rows_run_args(
 
 }  // namespace
 
-// Parallelized over output tiles like the general tiled factory. Each core gets its range of output tiles and the
-// shapes as runtime args; the reader and writer compute every output tile's runs of input rows from them (see
-// device/dataflow/reshape_tiled_rows.hpp).
+// The program is parallelized over output tiles like the general tiled factory.
+// Each core gets its range of output tiles and the shapes as runtime args; the
+// reader and writer compute every output tile's runs of input rows from them
+// (see device/dataflow/reshape_tiled_rows.hpp).
 ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::create_program_artifacts(
     const ReshapeViewParams& operation_attributes, const ReshapeViewInputs& tensor_args, Tensor& tensor_return_value) {
     using namespace tt::tt_metal;
@@ -634,7 +666,8 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
 
     ProgramSpec spec;
     spec.name = "reshape_view_tiled_rows";
-    // Two input tiles in flight, so the reader fetches the next while the writer copies from the current one.
+    // The buffer keeps two input tiles in flight, so the reader fetches the
+    // next while the writer copies from the current one.
     spec.dataflow_buffers = {
         DataflowBufferSpec{
             .unique_id = IN_TILES,
@@ -683,7 +716,8 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
         .hw_config = create_writer_datamovement_config(),
     };
     spec.kernels = {reader, writer};
-    // Shape-free, the program serves tensors of other shapes; tiled interleaved accessors do not depend on them.
+    // When shape-free, the program serves tensors of other shapes; tiled
+    // interleaved accessors do not depend on them.
     const TensorSpecRelaxations relaxations{
         .dynamic_tensor_shape = reshape_view_tiled_rows_is_shape_free(operation_attributes, input_tensor)};
     spec.tensor_parameters = {

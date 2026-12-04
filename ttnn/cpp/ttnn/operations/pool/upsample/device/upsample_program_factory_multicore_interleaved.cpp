@@ -24,8 +24,9 @@ namespace metal2 = tt::tt_metal;
 
 namespace {
 
-// Each core's row range and, for tiled input, its block count. A block is a row of input tiles for tiled input
-// and one input row (stick) for row-major input.
+// Returns each core's row range and, for tiled input, its block count. A block
+// is a row of input tiles for tiled input and one input row (stick) for
+// row-major input.
 metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
     const metal2::KernelSpecName READER{"reader"};
     const metal2::KernelSpecName WRITER{"writer"};
@@ -95,7 +96,8 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
 }  // namespace
 
 bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor) {
-    // The writer steps through logical rows, so the rows split over the cores must not include padding.
+    // The writer steps through logical rows, so the rows split over the cores
+    // must not include padding.
     return operation_attributes.runtime_shapes && input_tensor.layout() == Layout::ROW_MAJOR &&
            !input_tensor.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            input_tensor.logical_volume() != 0 && input_tensor.padded_shape() == input_tensor.logical_shape();
@@ -282,7 +284,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
             .endpoint_type = metal2::DFBEndpointType::CONSUMER}},
         .tensor_bindings = {metal2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .compile_time_args = std::move(writer_cta),
-        // The output height and width are runtime args, so the binary does not depend on them.
+        // The output height and width are runtime args, so the binary does not
+        // depend on them.
         .runtime_arg_schema = {.runtime_arg_names = {"num_blocks_to_read", "start_block_id", "height", "width"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -306,11 +309,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         spec.dataflow_buffers.push_back(std::move(*out_dfb));
     }
 
-    // WorkUnitSpecs must have disjoint target_nodes, so a shared READER/WRITER can't sit in one
-    // WorkUnitSpec spanning all_cores while COMPUTE sits in another over a sub-range of the same
-    // cores. Row-major (no compute) needs only one WU over all_cores; tiled lists READER, WRITER
-    // and the shared COMPUTE in each per-group WU — their combined placement (the union of the WUs
-    // they appear in) is still all_cores.
+    // One work unit over all_cores, since the core groups differ only in their runtime args.
+    // Row-major has no compute kernel.
     if (!is_tiled_layout) {
         spec.work_units.push_back(metal2::WorkUnitSpec{
             .name = "main",
@@ -321,8 +321,9 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         const std::uint32_t num_input_tiles_in_row =
             input.padded_shape()[-1] / input.tensor_spec().tile().get_tile_shape()[1];
 
-        // One compute kernel for both core groups: the block count per core is a runtime arg, so
-        // the groups differ only in their runtime args and the binary does not depend on the height.
+        // One compute kernel for both core groups. The block count per core is
+        // a runtime arg, so the groups differ only in their runtime args and
+        // the binary does not depend on the height.
         spec.kernels.push_back(metal2::KernelSpec{
             .unique_id = COMPUTE,
             .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},
@@ -336,20 +337,11 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
             .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
             .hw_config = metal2::ComputeHardwareConfig{},
         });
-        if (core_group_1.num_cores() > 0) {
-            spec.work_units.push_back(metal2::WorkUnitSpec{
-                .name = "wu_g1",
-                .kernels = {READER, WRITER, COMPUTE},
-                .target_nodes = core_group_1,
-            });
-        }
-        if (core_group_2.num_cores() > 0) {
-            spec.work_units.push_back(metal2::WorkUnitSpec{
-                .name = "wu_g2",
-                .kernels = {READER, WRITER, COMPUTE},
-                .target_nodes = core_group_2,
-            });
-        }
+        spec.work_units.push_back(metal2::WorkUnitSpec{
+            .name = "main",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = all_cores,
+        });
     }
 
     // Per-core runtime args

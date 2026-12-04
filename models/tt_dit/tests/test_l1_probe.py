@@ -2,17 +2,21 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The L1 a pipeline leaves to its matmuls, the `l1_limit` of `models.tt_dit.utils.matmul_config_search`.
+"""This test measures the L1 a pipeline leaves to its matmuls, which is the
+`l1_limit` of `models.tt_dit.utils.matmul_config_search`.
 
-Each case builds a pipeline with its preset for the mesh, with its warmup, and runs one request,
-the state it serves in. Before every single-chip matmul of every transformer forward it reads the
-lowest allocated L1 address of the matmul's device; the matmuls of the text encoders and the VAE
-are left out. The allocator fills L1 top-down, so a matmul's static circular buffers must end at
-or below the lowest address seen. Pick cases with -k (the model and mesh, e.g. -k "klein and 2x4").
+Each case builds a pipeline with its preset for the mesh, with its warmup, and
+runs one request, the state it serves in. Before every single-chip matmul of
+every transformer forward it reads the lowest allocated L1 address of the
+matmul's device; the matmuls of the text encoders and the VAE are left out. The
+allocator fills L1 top-down, so a matmul's static circular buffers must end at
+or below the lowest address seen. Pick cases with -k (the model and mesh, e.g.
+-k "klein and 2x4").
 
     pytest models/tt_dit/tests/test_l1_probe.py -k "klein and 2x4"
 
-Results go to `generated/outputs/l1_probe/<case>.json` and to a `L1_PROBE` log line.
+Results go to `generated/outputs/l1_probe/<case>.json` and to a `L1_PROBE` log
+line.
 """
 
 from __future__ import annotations
@@ -76,14 +80,16 @@ def _run_wan(mesh_device: ttnn.MeshDevice, model_location_generator: Callable[[s
         width=832,
     )
     image = Image.open(_IMAGE).convert("RGB").resize((832, 480))
-    # Two steps, so that both experts run.
+    # Run two steps, so that both experts run.
     pipeline(prompts=["a watercolor"], image_prompt=[ImagePrompt(image=image, frame_pos=0)], num_inference_steps=2)
 
 
 def _fake_load_torch_state_dict(self: Any, state_dict: Any, *, strict: bool = True) -> Any:
-    """Module.load_torch_state_dict without weights: each parameter gets an unfilled tensor of its shape.
+    """Stand in for Module.load_torch_state_dict without loading any weights.
+    Each parameter gets an unfilled tensor of its shape.
 
-    The L1 a pipeline leaves to its matmuls depends on what it allocates, not on the weight values.
+    The L1 a pipeline leaves to its matmuls depends on what it allocates, not on
+    the weight values.
     """
     import torch
 
@@ -115,10 +121,11 @@ def _fake_load_torch_state_dict(self: Any, state_dict: Any, *, strict: bool = Tr
 
 
 def _run_ideogram(mesh_device: ttnn.MeshDevice, model_location_generator: Callable[[str], str]) -> None:
-    """With fake weights: the fp8 checkpoint is gated and on none of the CI runners' stores.
+    """Run the Ideogram pipeline with fake weights, as the fp8 checkpoint is
+    gated and is on none of the CI runners' stores.
 
-    The configs and the tokenizer come from the public Qwen3-VL checkpoint the pipeline reads its
-    encoder config from.
+    The configs and the tokenizer come from the public Qwen3-VL checkpoint the
+    pipeline reads its encoder config from.
     """
     import tempfile
 
@@ -153,7 +160,8 @@ _MODELS = {
         _run_wan,
         "models.tt_dit.models.transformers.wan2_2.transformer_wan",
         "WanTransformer3DModel",
-        "forward inner_step cache_head cache_body cache_tail",  # DBCache splits a forward in three
+        # DBCache splits a forward in three.
+        "forward inner_step cache_head cache_body cache_tail",
     ),
     "ideogram": (
         _run_ideogram,
@@ -177,12 +185,17 @@ _CASES = [
     ("ideogram", (4, 8), {**ring_params_req_exact_devices, **_IDEOGRAM}),
 ]
 
+# The cases measured on Wormhole. The other presets were measured on Blackhole
+# only, and some do not fit a Wormhole mesh of the same shape.
+_WORMHOLE_CASES = {("klein", (2, 4)), ("wan", (4, 8))}
+
 
 def _lowest_allocated(device: ttnn.MeshDevice) -> int | None:
-    """The lowest allocated L1 address of the device's allocator, or None if nothing is allocated.
+    """Return the lowest allocated L1 address of the device's allocator, or None
+    if nothing is allocated.
 
-    The block table holds addresses relative to the allocator's base. Each mesh device, a submesh
-    too, has an allocator of its own.
+    The block table holds addresses relative to the allocator's base. Each mesh
+    device, a submesh too, has an allocator of its own.
     """
     view = ttnn.device.get_memory_view(device, ttnn.BufferType.L1)
     addresses = [int(b["address"]) for b in view.block_table if b.get("allocated") == "yes"]
@@ -210,17 +223,22 @@ def test_l1_probe(
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
+    if not ttnn.device.is_blackhole() and (model, tuple(mesh_device.shape)) not in _WORMHOLE_CASES:
+        pytest.skip(f"the {model} preset for {tuple(mesh_device.shape)} is measured on Blackhole only")
+
     run, module, cls, method = _MODELS[model]
     lowest: dict[tuple[int, int], int] = {}
     calls: dict[tuple[int, int], int] = defaultdict(int)
-    forwards = 0  # transformer forwards running, so that only their matmuls are recorded
+    # transformer forwards running, so that only their matmuls are recorded
+    forwards = 0
 
     def wrap_matmul(fn: Any) -> Any:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             x = args[0] if args else kwargs.get("input_tensor")
             w = args[1] if len(args) > 1 else kwargs.get("weight_tensor")
-            x = x[0] if isinstance(x, (list, tuple)) else x  # concatenated inputs
+            # concatenated inputs
+            x = x[0] if isinstance(x, (list, tuple)) else x
             assert x is not None and w is not None
             if forwards:
                 key = (int(w.padded_shape[-2]), int(w.padded_shape[-1]))

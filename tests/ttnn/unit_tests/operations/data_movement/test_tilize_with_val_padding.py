@@ -1340,16 +1340,18 @@ def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
 @pytest.mark.parametrize(
     "shapes",
     [
-        # FLUX.2's VAE decoder: [1, h/4, w/2, C] over the latent sizes, whole tiles first, as the warm size is.
+        # FLUX.2's VAE decoder takes [1, h/4, w/2, C] over the latent sizes,
+        # whole tiles first, as the warm size is.
         [(1, 32, 64, 32), (1, 12, 169, 32), (1, 24, 115, 32), (1, 90, 45, 32)],
         [(1, 32, 64, 512), (1, 12, 169, 512), (1, 24, 115, 512)],
-        # Fewer tile rows than cores.
+        # These cases have fewer tile rows than cores.
         [(1, 1, 50, 64), (1, 1, 100, 64), (1, 2, 40, 64)],
     ],
 )
 def test_tilize_with_val_padding_runtime_shapes_one_program(device, shapes):
-    # With runtime_shapes the multi-core interleaved program runs on the whole grid and takes every count at run
-    # time, so one program serves every shape with the same last dims, whole tiles or not.
+    # With runtime_shapes the multi-core interleaved program runs on the whole
+    # grid and takes every count at run time, so one program serves every shape
+    # with the same last dims, whole tiles or not.
     entries = None
     for shape in shapes:
         torch_input = torch.randn(shape, dtype=torch.bfloat16)
@@ -1374,8 +1376,9 @@ def test_tilize_with_val_padding_without_runtime_shapes_keeps_one_program_per_sh
 
 
 def test_tilize_with_val_padding_runtime_shapes_pads_outer_dims(device):
-    # Padding an outer dim is outside the shape-free program, which keeps padding to the last two dims; with
-    # runtime_shapes such a call still runs, on a program of its own per shape.
+    # Padding an outer dim is outside the shape-free program, which keeps
+    # padding to the last two dims; with runtime_shapes such a call still runs,
+    # on a program of its own per shape.
     new_entries = []
     for shape, padded in [((64, 3, 20, 30), [64, 4, 32, 32]), ((64, 5, 20, 30), [64, 6, 32, 32])]:
         torch_input = torch.randn(shape, dtype=torch.bfloat16)

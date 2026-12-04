@@ -39,11 +39,14 @@ class Conv2d(Module):
     # with every cached program, so a model that runs many input sizes fills L1_SMALL without it.
     config_tensors_in_dram: bool = False
 
-    # The output size (height, width) of fixed 2D DRAM slices, or None. When set, conv2d cuts the output into slices
-    # of this size, the last along each axis shifted back to the edge, so every slice of every input size has the same
-    # shape and the conv adds no program-cache entries at a new size (see ttnn.Conv2dSliceConfig.slice_height). The
-    # slice table then does not apply. Needs an interleaved row-major input; the width is whole tiles. Slices along
-    # an axis overlap where the output is not a whole number of them, which is computed twice.
+    # The output size (height, width) of fixed 2D DRAM slices, or None. When
+    # set, conv2d cuts the output into slices of this size, the last along each
+    # axis shifted back to the edge, so every slice of every input size has the
+    # same shape and the conv adds no program-cache entries at a new size (see
+    # ttnn.Conv2dSliceConfig.slice_height). The slice table then does not apply.
+    # It needs an interleaved row-major input, and the width must be whole
+    # tiles. Slices along an axis overlap where the output is not a whole number
+    # of them, and the overlap is computed twice.
     fixed_slice_hw: tuple[int, int] | None = None
 
     # Mesh shape -> (input height, input width, in channels, out channels) -> number of DRAM width
@@ -507,14 +510,15 @@ class Conv2d(Module):
 
         Args:
             x: Input tensor with shape (batch, height, width, channels).
-            flat_output: Return the output flat per image, of shape (batch, 1, out_height * out_width,
-                out_channels). For one image that is conv2d's output as it comes, while making it
-                (1, out_height, out_width, out_channels) moves data in a tiled output whose width is
-                not whole tiles.
+            flat_output: Return the output flat per image, of shape (batch, 1,
+                out_height * out_width, out_channels). For one image that is
+                conv2d's output as it comes, while making it (1, out_height,
+                out_width, out_channels) moves data in a tiled output whose
+                width is not whole tiles.
 
         Returns:
-            Output tensor with shape (batch, out_height, out_width, out_channels), or the flat shape
-            with flat_output.
+            Output tensor with shape (batch, out_height, out_width,
+            out_channels), or the flat shape with flat_output.
 
         Tensor sharding behavior:
 
@@ -549,8 +553,9 @@ class Conv2d(Module):
 
         fixed = self.fixed_slice_hw is not None
         if fixed:
-            # Fixed slices read a row-major input; the channel gather above leaves it tiled. Fixed slices are
-            # size-free, so the untilize is too.
+            # Fixed slices read a row-major input; the channel gather above
+            # leaves it tiled. Fixed slices are size-free, so the untilize is
+            # too.
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
                 x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
             num_slices = None
@@ -574,16 +579,20 @@ class Conv2d(Module):
             config_tensors_in_dram=self.config_tensors_in_dram,
         )
 
-        # The prepared layout depends on the slice config and on the shard scheme and channel alignment conv2d
-        # picks, which follow the input size. Fixed slices have the same shape at every size, so conv2d picks the
-        # same scheme and alignment for them at every size, and one prepared set serves every size, unless the conv
-        # folds its stride (stride equal to the kernel) or gets a sharded input, whose shard spec follows the size.
-        # The input layout and dtype also reach prepare_conv_weights but are not in the key: this assumes each
-        # Conv2d instance always gets inputs with the same memory config, layout and dtype.
+        # The prepared layout depends on the slice config and on the shard
+        # scheme and channel alignment conv2d picks, which follow the input
+        # size. Fixed slices have the same shape at every size, so conv2d picks
+        # the same scheme and alignment for them at every size, and one prepared
+        # set serves every size, unless the conv folds its stride (stride equal
+        # to the kernel) or gets a sharded input, whose shard spec follows the
+        # size. Fixed slices span the batch, so the batch stays in the key. The
+        # input layout and dtype also reach prepare_conv_weights but are not in
+        # the key, which assumes each Conv2d instance always gets inputs with the
+        # same memory config, layout and dtype.
         may_fold = self.stride == self.kernel_size and self.stride != (1, 1)
         size_free = fixed and not may_fold and not x.is_sharded()
         key_slices = ("fixed", *self.fixed_slice_hw) if fixed else num_slices
-        prepared_key = (key_slices,) if size_free else (b, h, w, key_slices)
+        prepared_key = (b, key_slices) if size_free else (b, h, w, key_slices)
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
         if prepared_weight is None:
             base_kwargs = {
@@ -655,7 +664,8 @@ class Conv2d(Module):
         self._prepared[prepared_key] = (prepared_weight, prepared_bias)
 
         if flat_output:
-            # conv2d returns (1, 1, batch * out_height * out_width, out_channels).
+            # conv2d returns (1, 1, batch * out_height * out_width,
+            # out_channels).
             x = ttnn.reshape(x, (b, 1, out_height * out_width, -1))
         else:
             x = ttnn.reshape(x, (b, out_height, out_width, -1))
@@ -671,14 +681,16 @@ class Conv2d(Module):
 def warm_fixed_slice_flatten(
     mesh_device: ttnn.MeshDevice, channels: Sequence[int], dtype: ttnn.DataType = ttnn.bfloat16
 ) -> None:
-    """Build, on small tensors, the program-cache entries of the flatten that ends conv2d's path with fixed 2D slices
-    (Conv2d.fixed_slice_hw), for each output channel count in ``channels``.
+    """Build, on small tensors, the program-cache entries of the flatten that
+    ends conv2d's path with fixed 2D slices (Conv2d.fixed_slice_hw), for each
+    output channel count in ``channels``.
 
-    With fixed slices the flatten is a tiled reshape that serves every shape with the same channel count, but it runs
-    only where the width is not whole tiles, so a model warmed at a size whose widths are whole tiles would build its
-    entries at the first new size. This one covers bfloat16 in DRAM."""
+    With fixed slices the flatten is a tiled reshape that serves every shape
+    with the same channel count, but it runs only where the width is not whole
+    tiles, so a model warmed at a size whose widths are whole tiles would build
+    its entries at the first new size. This one covers bfloat16 in DRAM."""
     for c in dict.fromkeys(channels):
-        # 128 rows of 40 pixels: not whole tiles.
+        # 128 rows of 40 pixels, not whole tiles.
         x = ttnn.from_torch(
             torch.zeros(1, 128, 40, c),
             dtype=dtype,
@@ -704,8 +716,8 @@ def configure_conv2d(
 
     ``slice_params`` (same layout as ``Conv2d.slice_params``) is added on top of the shared table for
     each mesh shape it names, for these instances only; with ``replace`` it takes the place of the
-    shared entries for those mesh shapes. ``config_tensors_in_dram`` and ``fixed_slice_hw`` override the class
-    defaults for them; ``fixed_slice_hw`` of (0, 0) turns fixed slices off.
+    shared entries for those mesh shapes. ``config_tensors_in_dram`` and ``fixed_slice_hw`` override
+    the class defaults for them; ``fixed_slice_hw`` of (0, 0) turns fixed slices off.
     """
     if isinstance(module, Conv2d):
         if slice_params is not None:

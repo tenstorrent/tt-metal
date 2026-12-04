@@ -42,8 +42,8 @@ gaps between the stages are not.
 ## Sizes and editing
 
 `resolutions` (by default 1024x1024 and 2048x2048) are chosen per call with `width` and `height`.
-Every size is warmed up untraced, with and without a reference image, before the first trace is
-captured, and each has its own denoising and VAE traces.
+The default size is warmed up untraced, with and without a reference image. With `trace_warmup`
+every size is, before the first trace is captured, and each has its own denoising and VAE traces.
 
 `images=[image]` edits one reference image. It is center-cropped to the output's aspect ratio,
 resized to the output size capped at one megapixel, and encoded by `Flux2VaeEncoder`. Each device

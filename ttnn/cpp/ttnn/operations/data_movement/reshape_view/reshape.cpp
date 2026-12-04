@@ -94,7 +94,7 @@ static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, fl
 
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 
@@ -585,12 +585,16 @@ namespace {
 
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
 
-// A tiled reshape that keeps the last dim runs natively on ReshapeViewTiledRowsProgramFactory: its kernels take the
-// shapes as runtime args, so they compile once for every shape, and it keeps no page map. On a Wormhole chip it beat
-// codegen's tile-rows program on most such shapes (median 0.78x of codegen's device time, 0.27x to 1.45x over 68
-// shapes), while codegen's tile-rows program compiles per shape. So routing leaves these calls to native. The worst
-// case was a large unflatten with whole-tile C, [1,1,4800,256] to [1,64,75,256], at 1.45x. Must accept only calls
-// that reshape_view_tiled_keeps_last_dim accepts after the squeeze to rank 3, or they land on the page-map factory.
+// A tiled reshape that keeps the last dim runs natively on
+// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
+// args, so they compile once for every shape, and it keeps no page map. On a
+// Wormhole chip it beat codegen's tile-rows program on most such shapes (median
+// 0.78x of codegen's device time, 0.27x to 1.45x over 68 shapes), while
+// codegen's tile-rows program compiles per shape. So routing leaves these calls
+// to native. The worst case was a large unflatten with whole-tile C,
+// [1,1,4800,256] to [1,64,75,256], at 1.45x. This function must accept only
+// calls that reshape_view_tiled_keeps_last_dim accepts after the squeeze to
+// rank 3, or they land on the page-map factory.
 bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;

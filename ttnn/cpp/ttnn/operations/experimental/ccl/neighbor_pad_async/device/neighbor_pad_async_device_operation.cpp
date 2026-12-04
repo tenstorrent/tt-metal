@@ -152,22 +152,26 @@ Tensor NeighborPadAsyncDeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // runtime_shapes is not among the hashed attributes, so this is the default hash.
+    // runtime_shapes is not among the hashed attributes, so this is the default
+    // hash.
     if (!neighbor_pad_async_is_shape_free(args, tensor_args)) {
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<NeighborPadAsyncDeviceOperation>, args, tensor_args);
     }
-    // The sizes of the padded dims and of the dims between them only reach the kernels as runtime args. The dims
-    // before the padded one set the fabric cores' split, and the row width sets the page size, so those stay in.
-    // logical_h stays in through the attributes, though the kernels take it at run time too: a caller that masks
-    // with a logical_h that follows the size gets a program per logical_h.
+    // The sizes of the padded dims and of the dims between them only reach the
+    // kernels as runtime args. The dims before the padded one set the fabric
+    // cores' split, and the row width sets the page size, so those stay in.
+    // logical_h stays in through the attributes, though the kernels take it at
+    // run time too, so a caller that masks with a logical_h that follows the
+    // size gets a program per logical_h.
     const auto& input = tensor_args.input_tensor;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;
     for (uint32_t d = 0; d < args.dim; d++) {
         outer_dim_size *= shape[d];
     }
-    // The 2D receive buffer holds the corner sticks of each row, at most the row's stick count.
+    // The 2D receive buffer holds the corner sticks of each row, at most the
+    // row's stick count.
     uint32_t corner_sticks_per_row = 0;
     if (args.pad_dim2.has_value()) {
         uint32_t num_sticks_per_halo_dim = 1;

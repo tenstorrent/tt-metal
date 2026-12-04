@@ -33,8 +33,9 @@ struct UntilizeWithUnpaddingDeviceOperation {
 
     static void validate_on_program_cache_miss(const operation_attributes_t& operation_attributes, const Tensor& input);
 
-    // Leaves the shape out of the key, but for the last dim, when the multi-core interleaved program serves
-    // every shape (untilize_with_unpadding_interleaved_is_shape_free).
+    // Leaves the shape out of the key, but for the last dim, when the
+    // multi-core interleaved program serves every shape
+    // (untilize_with_unpadding_interleaved_is_shape_free).
     static ttsl::hash::hash_t compute_program_hash(
         const operation_attributes_t& operation_attributes, const Tensor& input);
 

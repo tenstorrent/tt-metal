@@ -73,9 +73,13 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         starting_tile = max_tiles;
     }
     ntiles_per_block = untilize_helper::get_largest_divisor(ntiles_per_row, starting_tile);
-    TT_ASSERT(
+    TT_FATAL(
         ntiles_per_row % ntiles_per_block == 0 and ntiles_per_block >= 1 and ntiles_per_block <= ntiles_per_row and
-        ntiles % ntiles_per_block == 0);
+        ntiles % ntiles_per_block == 0,
+        "ntiles_per_block ({}) should be in [1, ntiles_per_row ({})] and divide both ntiles_per_row and ntiles ({})",
+        ntiles_per_block,
+        ntiles_per_row,
+        ntiles);
 
     uint32_t nblocks = (ntiles / ntiles_per_block);
 
@@ -126,7 +130,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core share one compute kernel.
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
     ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
     if (operations::data_movement::needs_fp32_unpack_to_dest(fp32_dest_acc_en, a.dtype())) {
         compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
@@ -143,23 +148,15 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .hw_config = std::move(compute_cfg),
     };
 
-    const bool full_present = !core_range.ranges().empty();
-    const bool cliff_present = !core_range_cliff.ranges().empty();
-
     ProgramSpec spec{
         .name = "untilize_multi_core_parallelize_column",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, out_dfb},
         .tensor_parameters = {input_param, output_param},
     };
-    if (full_present) {
-        spec.work_units.push_back(
-            WorkUnitSpec{.name = "wu_full", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range});
-    }
-    if (cliff_present) {
-        spec.work_units.push_back(
-            WorkUnitSpec{.name = "wu_cliff", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_range_cliff});
-    }
+    // The full and cliff cores differ only in their runtime args.
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "wu", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
 
     // Per-core runtime args (name-first tables built from the legacy node-first loop).
     KernelRunArgs reader_run{.kernel = READER};

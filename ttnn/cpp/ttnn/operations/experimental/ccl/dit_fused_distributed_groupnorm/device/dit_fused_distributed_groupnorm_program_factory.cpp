@@ -51,12 +51,12 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
 
     // Spatial-row split. Unlike stock GroupNorm — which fills the whole grid.y and FATALs when the
     // input is too short — the per-device shard height Ht may be small (H is sharded across the
-    // cluster). Pick the largest num_virtual_rows that (a) factors as col_replication × num_actual_rows
-    // within the grid (col_replication ≤ grid.x/num_virtual_cols, num_actual_rows ≤ grid.y), (b)
-    // leaves a core free for each fabric forwarder and (c) gives every core at least one tile row.
-    // The rows need not divide evenly: the first Ht % num_virtual_rows cores of each column take one
-    // more. So the grid follows the input size only below grid-many tile rows. vr==1 is always
-    // feasible.
+    // cluster). Pick the largest num_virtual_rows that (a) factors as col_replication ×
+    // num_actual_rows within the grid (col_replication ≤ grid.x/num_virtual_cols, num_actual_rows
+    // ≤ grid.y), (b) leaves a core free for each fabric forwarder and (c) gives every core at
+    // least one tile row. The rows need not divide evenly. The first Ht % num_virtual_rows cores
+    // of each column take one more. So the grid follows the input size only below grid-many tile
+    // rows. vr==1 is always feasible.
     const uint32_t reduction_core_budget = grid_size.x * grid_size.y - num_forwarders;
     for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
         for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
@@ -73,14 +73,16 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
 
 namespace {
 
-// Writes every runtime arg that depends on the input's spatial size, at program creation and on every
-// program cache hit. Each group column's Ht tile rows are split over its num_virtual_rows cores in
-// order, the first Ht % num_virtual_rows of them taking one row more than the others.
+// Writes every runtime arg that depends on the input's spatial size, at program
+// creation and on every program cache hit. Each group column's Ht tile rows are
+// split over its num_virtual_rows cores in order, the first Ht %
+// num_virtual_rows of them taking one row more than the others.
 void write_size_runtime_args(
     Program& program,
     const DitFusedDistributedGroupnormSharedVariables& shared,
     const Tensor& input,
-    uint32_t num_channels_per_group) {
+    uint32_t num_channels_per_group,
+    float padded_to_real_ratio) {
     const auto& shape = input.padded_shape();
     const uint32_t W = shape[-1];
     const uint32_t H = static_cast<uint32_t>(shape.volume() / W);
@@ -101,8 +103,9 @@ void write_size_runtime_args(
         return (first_row * Wt) + (shared.per_core_Nt * static_cast<uint32_t>(v.x));
     };
 
-    // A spatial extent that is not whole tiles leaves padding rows in the last tile row. The readers
-    // zero them and the sender corrects the statistics, which cover the padded extent, for the zeros.
+    // A spatial extent that is not whole tiles leaves padding rows in the last
+    // tile row. The readers zero them and the sender corrects the statistics,
+    // which cover the padded extent, for the zeros.
     const uint32_t logical_H = input.logical_shape()[-2];
     const bool has_pad_rows = logical_H != H;
     std::array<uint32_t, gn_size_args::NUM_ARGS> common{};
@@ -113,6 +116,7 @@ void write_size_runtime_args(
     common[gn_size_args::PAD_ROW_VALID_ROWS] = has_pad_rows ? logical_H - ((Ht - 1) * TILE_HEIGHT) : TILE_HEIGHT;
     common[gn_size_args::PAD_STATS_SCALE] =
         std::bit_cast<uint32_t>(static_cast<float>(H) / static_cast<float>(logical_H));
+    common[gn_size_args::MESH_PAD_STATS_SCALE] = std::bit_cast<uint32_t>(padded_to_real_ratio);
     const auto write_common = [&](KernelHandle kernel) {
         auto& args = GetCommonRuntimeArgs(program, kernel);
         for (uint32_t i = 0; i < gn_size_args::NUM_ARGS; ++i) {
@@ -156,8 +160,8 @@ void write_size_runtime_args(
         w[gn_core_size_args::WRITER_BASE + gn_core_size_args::BLOCK_H] = rows;
         auto& c = compute_args.at(core.x).at(core.y);
         c[gn_core_size_args::COMPUTE_BASE + gn_core_size_args::BLOCK_H] = rows;
-        // The two-pass mean's 1/N over this core's 32 row-columns of each group, each covering
-        // num_channels_per_group * rows elements.
+        // The two-pass mean's 1/N over this core's 32 row-columns of each
+        // group, each covering num_channels_per_group * rows elements.
         c[gn_core_size_args::COMPUTE_BASE + gn_core_size_args::TWO_PASS_RECIPROCAL] =
             std::bit_cast<uint32_t>(1.0f / static_cast<float>(std::max(1U, num_channels_per_group * rows)));
     }
@@ -169,7 +173,7 @@ void write_size_runtime_args(
 // stock ttnn::group_norm mcast path (groupnorm_mcast_program_factory.cpp): cores split into
 // num_virtual_cols group-columns × spatial-row stacks; one mcast-group master per column reduces
 // its column over the spatial rows, NoC-reads its peers' partials, and Welford-combines them into
-// the device-global (mean, var). The additions for the distributed op are, on the master reader:
+// the device-global (mean, var). The distributed op adds two steps on the master reader.
 // (1) after the intra-device combine and BEFORE the mcast-back, the masters coalesce their
 // per-group (mean, var) sub-sticks over one forwarder, ring all-gather every device's stats, and
 // Chan-merge them into the GLOBAL (mean, var); (2) the master then mcasts the GLOBAL stat (not the
@@ -197,8 +201,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
 
     const bool is_local = (args.ring_size <= 1);
     const bool use_mux = !is_local;
-    // Input sharded on both mesh axes: a second forwarder exchanges the merged stats over the
-    // second axis.
+    // For input sharded on both mesh axes, a second forwarder exchanges the
+    // merged stats over the second axis.
     const bool two_axes = use_mux && args.second_ring_size > 1;
     const uint32_t num_forwarders = use_mux ? (two_axes ? 2u : 1u) : 0u;
 
@@ -245,8 +249,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     TT_FATAL(
         num_virtual_rows <= Ht, "internal: num_virtual_rows ({}) exceeds the tile rows ({})", num_virtual_rows, Ht);
 
-    // The tile rows are split unevenly over a column's cores (see write_size_runtime_args), so the
-    // per-core height is a runtime arg; the program depends on the height only through the grid.
+    // The tile rows are split unevenly over a column's cores (see
+    // write_size_runtime_args), so the per-core height is a runtime arg; the
+    // program depends on the height only through the grid.
     const uint32_t per_core_N = W / num_virtual_cols;
     const uint32_t per_core_Nt = (per_core_N + tile_w - 1) / tile_w;
     const uint32_t num_shards_c = W / per_core_N;  // == num_virtual_cols
@@ -259,8 +264,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t per_core_N_bytes_padded =
         tt::round_up(per_core_N * datum_size_bytes, output_tensor.mesh_buffer().alignment());
 
-    // The kernels take the per-core height at run time and process it in one out block, streaming
-    // the height-scaled CBs one tile at a time; the named args they replace are zeroed below.
+    // The kernels take the per-core height at run time and process it in one
+    // out block, streaming the height-scaled CBs one tile at a time; the named
+    // args they replace are zeroed below.
     constexpr uint32_t num_out_blocks = 1;
     constexpr uint32_t per_core_Mt = 0;
     constexpr uint32_t block_ht = 0;
@@ -317,8 +323,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // Ring topology, one line per exchanged mesh axis: forwarder 0 exchanges over cluster_axis,
-    // forwarder 1 (two_axes only) over second_cluster_axis.
+    // There is one exchange per mesh axis, each with its own topology (ring or
+    // linear). Forwarder 0 exchanges over cluster_axis, forwarder 1 (two_axes
+    // only) over second_cluster_axis.
     // ------------------------------------------------------------------------
     struct AxisExchange {
         uint32_t cluster_axis = 0;
@@ -331,8 +338,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         uint32_t device_index = 0;
         uint32_t num_targets_forward = 0;
         uint32_t num_targets_backward = 0;
-        // First stats page this axis's forwarder writes; it gets this as its forwarder_index, so
-        // its pages are page_offset + device_index (num_chunks_per_device == 1, max_rounds == 1).
+        // First stats page this axis's forwarder writes; it gets this as its
+        // forwarder_index, so its pages are page_offset + device_index
+        // (num_chunks_per_device == 1, max_rounds == 1).
         uint32_t page_offset = 0;
     };
     std::vector<AxisExchange> exchanges;
@@ -365,7 +373,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     }
 
     // ------------------------------------------------------------------------
-    // Cores: reduction grid (num_actual_cols × num_actual_rows) + 1 forwarder per exchanged axis.
+    // The cores are the reduction grid (num_actual_cols × num_actual_rows)
+    // plus one forwarder per exchanged axis.
     // ------------------------------------------------------------------------
     const std::vector<CoreCoord> core_coords =
         grid_to_cores(num_reduction_cores, num_actual_cols, num_actual_rows, /*row_wise=*/false);
@@ -378,8 +387,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     }
     const CoreRangeSet all_reduction_cores(reduction_core_ranges);
 
-    // Forwarders: spare cores outside the reduction grid, one per exchanged axis. The reduction
-    // grid was sized to leave them free (reduction_core_budget).
+    // The forwarders are spare cores outside the reduction grid, one per
+    // exchanged axis. The reduction grid was sized to leave them free
+    // (reduction_core_budget).
     std::vector<CoreCoord> forwarder_cores;
     if (use_mux) {
         std::unordered_set<uint32_t> reduction_lookup;
@@ -487,8 +497,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // ------------------------------------------------------------------------
     // Circular buffers
     // ------------------------------------------------------------------------
-    // The input, output and intermediate CBs are streamed one tile at a time by every kernel, so their
-    // depth only sets how far a producer can run ahead. It is fixed so that it does not follow the size.
+    // The input, output and intermediate CBs are streamed one tile at a time
+    // by every kernel, so their depth only sets how far a producer can run
+    // ahead. It is fixed so that it does not follow the size.
     constexpr uint32_t in0_block_tiles = 32;
     const uint32_t interm_block_tiles = in0_block_tiles;
 
@@ -555,13 +566,14 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // fp32 is a byte container here; the payload is bf16 [mean, var] pairs (see stick_bytes).
     constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_1;
     constexpr uint32_t stats_gathered_cb_id = tt::CBIndex::c_10;
-    // Both forwarders use this one packet CB: each is its own core with its own copy of it.
+    // Both forwarders use this one packet CB, as each is its own core with its
+    // own copy of it.
     constexpr uint32_t packet_cb_id = tt::CBIndex::c_7;
     constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_11;
     if (use_mux) {
         create_cb(stats_local_cb_id, program, mcast_sender_cores, stick_bytes, 2, fp32_df);
-        // The second exchange's sticks follow the first's: a reserve cannot wrap, so the CB holds
-        // both back to back.
+        // The second exchange's sticks follow the first's, as a reserve cannot
+        // wrap, so the CB holds both back to back.
         const uint32_t gathered_pages = args.ring_size + (two_axes ? args.second_ring_size : 0u);
         create_cb(stats_gathered_cb_id, program, mcast_sender_cores, stick_bytes, gathered_pages, fp32_df);
         // One coalesced packet = num_masters sub-sticks; ping-ponged (depth 2). Created on the whole
@@ -573,8 +585,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     }
 
     // ------------------------------------------------------------------------
-    // Semaphores: reduce_sender (id 0) + reduce_receiver (id 1); fabric arrival / go on full grid,
-    // one pair per forwarder.
+    // The semaphores are reduce_sender (id 0) and reduce_receiver (id 1), plus
+    // a fabric arrival and a go semaphore on the full grid for each forwarder.
     // ------------------------------------------------------------------------
     const uint32_t reduce_sender_semaphore_id = CreateSemaphore(program, all_reduction_cores, 0u);
     const uint32_t reduce_receiver_semaphore_id = CreateSemaphore(program, all_reduction_cores, 0u);
@@ -588,10 +600,10 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t go_sem_id = use_mux ? go_sem_ids[0] : 0u;
 
     // Kernels are the stock welford GroupNorm kernels plus the shared fused-norm CCL forwarder. The
-    // fused-specific behaviour lives behind two defines: GN_DISTRIBUTED_AG (the cross-device stats
-    // exchange in the two reader kernels, set when ring_size > 1) and GN_RUNTIME_SIZE_ARGS (the
-    // input-size-dependent values as common runtime args, set on all four kernels). The arithmetic
-    // is the stock one.
+    // fused-specific behaviour lives behind two defines, GN_DISTRIBUTED_AG (the
+    // cross-device stats exchange in the two reader kernels, set when ring_size
+    // > 1) and GN_RUNTIME_SIZE_ARGS (the input-size-dependent values as common
+    // runtime args, set on all four kernels). The arithmetic is the stock one.
     const std::string gn_kernel_base = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
     const std::string ccl_kernel_base = "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/";
 
@@ -652,13 +664,16 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         reader_defines["GN_DISTRIBUTED_AG"] = "1";
     }
 
-    // Values that depend on the input's spatial size go to the kernels as runtime args
-    // (gn_runtime_size_args.h) instead of compile-time args, so a new input size reuses the program.
-    // write_size_runtime_args writes them, here and on every program cache hit. The kernels support
-    // this with bf16 stats only, which cb_data_format pins.
+    // Values that depend on the input's spatial size go to the kernels as
+    // runtime args (gn_runtime_size_args.h) instead of compile-time args, so a
+    // new input size reuses the program. write_size_runtime_args writes them,
+    // here and on every program cache hit. The kernels support this with bf16
+    // stats only, which cb_data_format pins.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
     constexpr uint32_t two_pass_reciprocal = 0;
-    // The kernels read these from runtime args instead; zero them so they don't enter the kernel hash.
+    // Zero these so they don't enter the kernel hash. The kernels read most of
+    // them from runtime args instead; block_hw, per_core_M and
+    // num_cores_per_mcast_group are dead compile-time locals.
     const auto zero_size_args = [](std::unordered_map<std::string, uint32_t>& named_ct) {
         for (const char* name :
              {"per_core_M",
@@ -722,7 +737,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
 
     // ------------------------------------------------------------------------
     // Writer (stock welford GN gamma/beta + output) — identical on every reduction core.
-    // Runtime args and CB indices match stock; only GN_RUNTIME_SIZE_ARGS is added.
+    // Runtime args and CB indices match stock; only GN_RUNTIME_SIZE_ARGS is
+    // added.
     // ------------------------------------------------------------------------
     std::unordered_map<std::string, uint32_t> writer_named_ct = {
         {"is_mcast_sender", 1u},  // stock hardcodes 1 on all cores
@@ -764,10 +780,13 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         WriterDataMovementConfig(writer_ct, writer_defines, writer_named_ct));
 
     // ------------------------------------------------------------------------
-    // Forwarders, one per exchanged axis (fabric line all-gather, coalescing all masters' sub-sticks).
+    // There is one forwarder per exchanged axis. Each forwarder runs a fabric
+    // line all-gather and coalesces all masters' sub-sticks.
     // ------------------------------------------------------------------------
     std::vector<KernelHandle> forwarder_kernel_ids(num_forwarders, 0);
-    // Each exchange's fabric routes: forwarder runtime args (with its device index), as the fused rmsnorm passes them.
+    // Each exchange's fabric routes go to its forwarder as runtime args,
+    // together with its device index, in the same way the fused rmsnorm passes
+    // them.
     std::vector<std::array<uint32_t, 6>> forward_routes(num_forwarders);
     std::vector<std::array<uint32_t, 6>> backward_routes(num_forwarders);
     for (uint32_t f = 0; f < num_forwarders; f++) {
@@ -776,10 +795,11 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
             packet_cb_id,
             reserved_packet_header_cb_id,
             ex.ring_size,
-            // forwarder_index: the kernel writes page device_index * num_chunks_per_device +
-            // forwarder_index * max_rounds, so this places the axis's pages at page_offset.
+            // forwarder_index. The kernel writes page device_index *
+            // num_chunks_per_device + forwarder_index * max_rounds, so this
+            // places the axis's pages at page_offset.
             ex.page_offset,
-            1u,  // num_forwarders on this axis
+            1u,           // num_forwarders on this axis
             num_masters,  // group_size (masters coalesced by this forwarder)
             max_rounds,
             stick_bytes,
@@ -788,7 +808,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
             go_sem_ids[f],
         };
         TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
-        // 2D fabric multicasts N hops in one physical direction: each exchanged axis must be a straight physical line.
+        // 2D fabric multicasts N hops in one physical direction, so each
+        // exchanged axis must be a straight physical line.
         TT_FATAL(
             !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
                 ttnn::ccl::is_axis_straight(*mesh_device, ex.cluster_axis),
@@ -870,7 +891,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     KernelHandle compute_kernel_id =
         CreateKernel(program, gn_kernel_base + "compute/welford_groupnorm.cpp", all_reduction_cores, compute_config);
 
-    // Placeholders, filled in by write_size_runtime_args below.
+    // These are placeholders, which write_size_runtime_args fills in below.
     const std::vector<uint32_t> size_args(gn_size_args::NUM_ARGS, 0u);
     SetCommonRuntimeArgs(program, sender_reader_kernel_id, size_args);
     if (has_receivers) {
@@ -919,20 +940,22 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         for (size_t j = 0; j < group.size(); ++j) {
             const CoreCoord core = group[j];
             const CoreCoord virtual_core = virtual_group[j];
-            // The sender weights the group's statistics by tile-row slot in core order, so the j-th core must
-            // hold slot j.
+            // The sender weights the group's statistics by tile-row slot in
+            // core order, so the j-th core must hold slot j.
             TT_FATAL(
                 virtual_core.y == j,
                 "internal: core {} of mcast group {} holds tile-row slot {}",
                 j,
                 i,
                 virtual_core.y);
-            // The start pages are size-dependent: write_size_runtime_args fills them in.
+            // The start pages are size-dependent, and write_size_runtime_args
+            // fills them in.
             constexpr uint32_t in0_start_id = 0;
             constexpr uint32_t out_tile_start_id = 0;
 
             if (j == 0) {  // mcast-group master (sender reader + fabric)
-                // The sender kernel derives its tile rows from being the first core of its group.
+                // The sender kernel derives its tile rows from being the first
+                // core of its group.
                 TT_FATAL(virtual_core.y == 0, "internal: mcast group {} does not start at tile-row slot 0", i);
                 sender_cores_out.push_back(core);
                 sender_virtual_out.push_back(virtual_core);
@@ -1019,7 +1042,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
                     rt.push_back(static_cast<uint32_t>(forwarder_virtual[0].x));
                     rt.push_back(static_cast<uint32_t>(forwarder_virtual[0].y));
                     rt.push_back(static_cast<uint32_t>(i));  // my_slot = master index
-                    rt.push_back(0u);                        // my_forwarder_index (one forwarder per axis)
+                    // my_forwarder_index (one forwarder per axis)
+                    rt.push_back(0u);
                     if (two_axes) {
                         rt.push_back(static_cast<uint32_t>(forwarder_virtual[1].x));
                         rt.push_back(static_cast<uint32_t>(forwarder_virtual[1].y));
@@ -1054,7 +1078,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     for (size_t i = 0; i < core_coords.size(); ++i) {
         const CoreCoord core = core_coords[i];
         const CoreCoord virtual_core = virtual_core_coords[i];
-        constexpr uint32_t out_tile_start_id = 0;  // size-dependent: write_size_runtime_args
+        constexpr uint32_t out_tile_start_id = 0;  // size-dependent:
+                                                   // write_size_runtime_args
 
         if (virtual_core.x > curr_virtual_core_x) {
             curr_virtual_core_x++;
@@ -1152,8 +1177,12 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         .receiver_virtual_cores = receiver_virtual_out,
         .num_virtual_rows = num_virtual_rows,
         .per_core_Nt = per_core_Nt,
+        .num_virtual_cols = num_virtual_cols,
+        .num_actual_rows = num_actual_rows,
+        .col_replication = col_replication,
     };
-    write_size_runtime_args(program, shared, input_tensor, num_channels_per_group);
+    write_size_runtime_args(
+        program, shared, input_tensor, num_channels_per_group, args.padded_to_real_ratio);
     return {std::move(program), std::move(shared)};
 }
 
@@ -1191,9 +1220,26 @@ void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments
         tensor_return_value.size() > 1 ? tensor_return_value[1].mesh_buffer().address() : 0u;
     // Forwarder f uses global semaphore f.
     const auto& global_semaphores = operation_attributes.multi_device_global_semaphore;
+    // The hash holds everything the grid depends on, so a hit must choose the
+    // grid the program was built on; the size-dependent args below are only
+    // valid on that grid.
+    const auto grid = gn_choose_grid(operation_attributes, tensor_args.input);
 
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
         const auto& shared = cached_workload.shared_variables.at(range);
+        TT_FATAL(
+            grid.num_virtual_cols == shared.num_virtual_cols && grid.num_virtual_rows == shared.num_virtual_rows &&
+                grid.num_actual_rows == shared.num_actual_rows && grid.col_replication == shared.col_replication,
+            "internal: a program cache hit chose the grid {}x{} ({} actual rows, column replication {}), but the "
+            "program was built on {}x{} ({}, {})",
+            grid.num_virtual_cols,
+            grid.num_virtual_rows,
+            grid.num_actual_rows,
+            grid.col_replication,
+            shared.num_virtual_cols,
+            shared.num_virtual_rows,
+            shared.num_actual_rows,
+            shared.col_replication);
 
         // Master / sender reader: input, output, and (fabric) stats DRAM address.
         auto& sender_args_by_core = GetRuntimeArgs(program, shared.reader_kernel_ids[0]);
@@ -1240,10 +1286,14 @@ void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments
             fwd_args_by_core.at(fc.x).at(fc.y)[1] = global_semaphores.at(f).address();
         }
 
-        // The program serves every spatial size with this grid, so the size-dependent args follow
-        // the input on every call.
+        // The program serves every spatial size with this grid, so the
+        // size-dependent args follow the input on every call.
         write_size_runtime_args(
-            program, shared, tensor_args.input, tensor_args.input.padded_shape()[-1] / operation_attributes.num_groups);
+            program,
+            shared,
+            tensor_args.input,
+            tensor_args.input.padded_shape()[-1] / operation_attributes.num_groups,
+            operation_attributes.padded_to_real_ratio);
     }
 }
 

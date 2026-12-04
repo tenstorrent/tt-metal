@@ -272,7 +272,7 @@ get_padded_slice_runtime_args_rm_sharded_output(
 
 namespace {
 
-// The slice's extent in every dim.
+// Returns the slice's extent in every dim.
 ttnn::Shape padded_slice_extent(const PaddedSliceParams& operation_attributes) {
     ttnn::Shape extent = operation_attributes.padded_slice_end;
     for (int i = 0; i < extent.rank(); i++) {
@@ -281,7 +281,8 @@ ttnn::Shape padded_slice_extent(const PaddedSliceParams& operation_attributes) {
     return extent;
 }
 
-// Whether the writer pads each output row: when the output shard is wider than the slice's share of the channels.
+// Returns true when the writer pads each output row, which it does when the
+// output shard is wider than the slice's share of the channels.
 bool padded_slice_rm_pads_output_row(const Tensor& input, const Tensor& output, const ttnn::Shape& extent) {
     const uint32_t num_cores_channels =
         ttnn::operations::experimental::detail::get_num_cores_channels_from_sharded_tensor(output);
@@ -289,8 +290,9 @@ bool padded_slice_rm_pads_output_row(const Tensor& input, const Tensor& output, 
     return output_row_size_bytes > (extent[-1] * input.element_size()) / num_cores_channels;
 }
 
-// Every core's reader and writer args, and the tensors. With `zero_fill`, the reader also gets how many of the
-// slice's columns and rows lie inside the input.
+// Returns every core's reader and writer args, along with the tensors. With
+// `zero_fill`, the reader also gets how many of the slice's columns and rows
+// lie inside the input.
 tt::tt_metal::ProgramRunArgs padded_slice_rm_run_args(
     const PaddedSliceParams& operation_attributes, const Tensor& a, Tensor& output, bool zero_fill) {
     using namespace padded_slice_rm_metal2;
@@ -495,7 +497,8 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceRMProgramFactory::create_pro
         });
         reader_defines.emplace("NON_ALIGNED", "1");
     }
-    // With runtime_shapes the slice may reach past the input, which reads zeros there.
+    // With runtime_shapes the slice may reach past the input, where the reader
+    // reads zeros.
     const bool shape_free = padded_slice_rm_is_shape_free(operation_attributes, tensor_args);
     Group<std::string> reader_arg_names = {
         "unpadded_stick_size",
@@ -600,8 +603,8 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceRMProgramFactory::create_pro
         };
     }
 
-    // With runtime_shapes the input's shape varies between the calls this program serves; its page size, one row
-    // of channels, is in the key.
+    // With runtime_shapes the input's shape varies between the calls this
+    // program serves; its page size, one row of channels, is in the key.
     TensorSpecRelaxations input_relaxations;
     input_relaxations.dynamic_tensor_shape = shape_free;
     input_relaxations.match_page_size = shape_free;
@@ -640,7 +643,8 @@ ProgramRunArgs PaddedSliceRMProgramFactory::override_runtime_arguments(
     using namespace padded_slice_rm_metal2;
 
     if (padded_slice_rm_is_shape_free(operation_attributes, tensor_args)) {
-        // The key leaves out the start and the input's sizes, so every per-core arg is recomputed.
+        // The key leaves out the start and the input's sizes, so every per-core
+        // arg is recomputed.
         return padded_slice_rm_run_args(operation_attributes, tensor_args.input, output, true);
     }
 

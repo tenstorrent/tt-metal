@@ -28,7 +28,8 @@ inline void read_two_pass_stats_block(
     std::uint32_t start_tile,
     std::uint32_t row_stride,
     std::uint32_t rows,
-    // Pages at and after pad_first_page get their rows from pad_valid_rows on zeroed; 32 zeroes none.
+    // In pages at and after pad_first_page, the rows from pad_valid_rows on are
+    // zeroed. A pad_valid_rows of 32 zeroes none.
     std::uint32_t pad_first_page = 0xFFFFFFFF,
     std::uint32_t pad_valid_rows = 32) {
     // Calibrated batch sizes, not hardware limits on outstanding NOC reads.
@@ -72,7 +73,8 @@ inline void read_two_pass_stats_block(
             }
         }
         noc.async_read_barrier();
-        // Only bfloat16 and float32 tiles; the fused op, the only one with padding, takes bfloat16.
+        // Only bfloat16 and float32 tiles are zeroed. The fused op, the only
+        // one with padding, uses bfloat16.
         if constexpr (TileBytes == 32 * 32 * 2 || TileBytes == 32 * 32 * 4) {
             if (pad_valid_rows < 32) {
                 for (std::uint32_t i = 0; i < count; ++i) {

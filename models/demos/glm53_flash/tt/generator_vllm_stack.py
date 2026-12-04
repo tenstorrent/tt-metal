@@ -149,8 +149,56 @@ PREFIX_HEAD = int(os.environ.get("GLM53_STACK_PREFIX_HEAD", "16384"))
 # its last 8,192 boundary (AgentX re-prefilled ~4 K tokens per turn there). Only when P gains at least
 # GLM53_STACK_PREFIX_EXACT_MIN tokens over the grid snapshot (the tail costs one more, small-bucket replay). A hit
 # then resumes off the chunk grid, so its text can move at a near-tie vs a cold prefill (chunk boundaries differ).
+# Default 1,024: a turn whose tail gains 1,024 tokens or more snapshots at its end, so the next turn does not
+# re-prefill that tail. The minimum weighs the split's extra replay (the < 128-row remainder, in the smallest bucket)
+# against the tail the next turn then skips; the tail-split cost table (generator._PF_SPLIT_COSTS_DEFAULT) prices both.
 PREFIX_EXACT = os.environ.get("GLM53_STACK_PREFIX_EXACT", "0") == "1"
-PREFIX_EXACT_MIN = int(os.environ.get("GLM53_STACK_PREFIX_EXACT_MIN", "2048"))
+# GLM53_STACK_PREFIX_CUT=1 (with GLM53_STACK_PREFIX_EXACT and the TP prefill's GLM53_PF_KDA_SNAPSHOT=1): the
+# exact split's snapshot at P is taken INSIDE the last chunk's own pass -- the chunk [start, end) runs as the generator
+# plans it, and the replay of the piece that carries P also writes the state at P (the bounded cut scan's KDA state and
+# conv history, the pooled keys of the units below P) into the snapshot entry (Glm53Generator snapshot_cut) -- instead
+# of the head-less inner call [start, P) plus a separate replay of [P, end) (< 128 rows in a 1,024-row bucket). With
+# no tail replay to weigh against the next turn's saving, a snapshot at any 128 boundary past the start pays, so
+# GLM53_STACK_PREFIX_EXACT_MIN defaults to 128 under it (1,024 without): every turn end with a 128 boundary past its
+# start keeps a snapshot. An explicit GLM53_STACK_PREFIX_EXACT_MIN wins either way. Default on for the 8x4 served
+# stack's exact split, off elsewhere (prefix_cut_default; the launch sets the stack modules' side: prefix_cut_env); an
+# explicit value wins and GLM53_STACK_PREFIX_CUT=0 keeps the split. Exact in math, not bitwise: the last chunk runs as
+# one pass instead of [start, P) + [P, end), and the tail's replay pieces differ, so a near-tie id can move.
+
+
+def _pmk_kda_attention(env=os.environ) -> bool:
+    """The PMK prefill chain runs the KDA layers' attention, whose program writes no cut state (PmkStack.attach then
+    refuses GLM53_PF_KDA_SNAPSHOT=1): StackBackend.prepare_prefill builds the chain on GLM53_PF_MODE=pmk or
+    GLM53_PMK_LAYERS > 0, and its attn slot is on the PMK unless GLM53_PMK_SLOTS leaves it out
+    (pmk_stack.slot_modes_from_env: "auto", the default, puts every slot there)."""
+    if env.get("GLM53_PF_MODE", "op") != "pmk" and int(env.get("GLM53_PMK_LAYERS", "0") or 0) <= 0:
+        return False
+    from models.autoports.zai_org_glm_5_3_flash.tt.pmk_stack import slot_modes_from_env  # noqa: PLC0415
+
+    return slot_modes_from_env(env).get("attn") == "pmk"
+
+
+def prefix_cut_default() -> bool:
+    """GLM53_STACK_PREFIX_CUT's default, read at import like the other prefix knobs: on where the exact split runs on
+    the 8x4 Galaxy's TP prefill -- the mesh (_mesh_shape_from_env) is 8x4, GLM53_STACK_PREFIX=1 and
+    GLM53_STACK_PREFIX_EXACT=1 (the served glm53_flash_1m profile) -- unless an explicit value refuses the in-pass cut
+    state (StackPrefixCache, PmkStack.attach): GLM53_PF_KDA_SNAPSHOT other than 1, GLM53_PF_KDA_SCAN other than op,
+    GLM53_STACK_PREFILL other than tp (the 8x4's galaxy default), or the PMK chain on the KDA attention
+    (_pmk_kda_attention)"""
+    env = os.environ
+    return (
+        _mesh_shape_from_env() == (8, 4)
+        and PREFIX_CACHE
+        and PREFIX_EXACT
+        and env.get("GLM53_PF_KDA_SNAPSHOT", "1") == "1"
+        and env.get("GLM53_PF_KDA_SCAN", "op") == "op"
+        and env.get("GLM53_STACK_PREFILL", "tp") == "tp"
+        and not _pmk_kda_attention(env)
+    )
+
+
+PREFIX_CUT = os.environ.get("GLM53_STACK_PREFIX_CUT", "1" if prefix_cut_default() else "0") == "1"
+PREFIX_EXACT_MIN = int(os.environ.get("GLM53_STACK_PREFIX_EXACT_MIN", "128" if PREFIX_CUT else "1024"))
 # GLM53_STACK_PREFIX_EXACT_UNCUT (default 1; F44 C3 fix): the exact split's gain is measured over the last position
 # the request actually holds a snapshot of before its last chunk -- the chunk's start. The plugin's scheduler cuts only
 # a PARTIAL chunk on the snapshot grid (vllm_tt_plugin scheduler._align_prefill_chunk_end leaves the chunk that
@@ -812,6 +860,25 @@ def cache_defaults(env=os.environ) -> dict:
     return {k: v for k, v in want.items() if not env.get(k)}
 
 
+def prefix_cut_active() -> bool:
+    """The in-pass prefix snapshot takes cuts: the prefix cache with its exact split (GLM53_STACK_PREFIX_EXACT,
+    StackPrefixCache.exact_splits: the only source of cuts) and PREFIX_CUT (resolved at import: prefix_cut_default).
+    PREFIX_CUT without the exact split is idle: nothing is set, nothing refused."""
+    return bool(PREFIX_CACHE and PREFIX_EXACT and PREFIX_CUT)
+
+
+def prefix_cut_env(env=os.environ) -> dict:
+    """The in-pass prefix snapshot's settings the stack modules read from the environment when the backend is built:
+    while it takes cuts (prefix_cut_active), GLM53_STACK_PREFIX_CUT=1 (the TP prefill's DSA rings at the cut,
+    TPPrefill.ring_cut) and GLM53_PF_KDA_SNAPSHOT=1 (its KDA state at the cut) -- the keys the environment does not
+    name (an explicit value wins; GLM53_PF_KDA_SNAPSHOT=0 under GLM53_STACK_PREFIX_CUT=1 is refused at launch).
+    Nothing otherwise: without a cut the cut scan would run in every prefill replay for no snapshot."""
+    if not prefix_cut_active():
+        return {}
+    want = {"GLM53_STACK_PREFIX_CUT": "1", "GLM53_PF_KDA_SNAPSHOT": "1"}
+    return {k: v for k, v in want.items() if not env.get(k)}
+
+
 def _snapshot_dir(hf_config, default_snapshot_dir) -> Path:
     """The checkpoint directory: the HF config's ``_name_or_path`` when it is a snapshot, else the default."""
     name = getattr(hf_config, "_name_or_path", "") or ""
@@ -951,7 +1018,9 @@ class StackPrefixCache:
     Exact split (GLM53_STACK_PREFIX_EXACT): a prompt's last chunk is split at its last 128 boundary P when P gains
     ``exact_min`` tokens over the chunk's start -- the last snapshot the request holds: the scheduler never cuts that
     chunk on the grid, so a grid boundary inside it has no snapshot (GLM53_STACK_PREFIX_EXACT_UNCUT=0: the pre-F44
-    gain over that boundary, which left such a turn with no snapshot).
+    gain over that boundary, which left such a turn with no snapshot). GLM53_STACK_PREFIX_CUT=1 (``cut``): no split --
+    ``plan`` reserves the snapshot at P for the whole chunk (``cuts``) and the generator writes it inside the pass
+    that carries P (``snapshot_cut``); the entry is registered at P exactly as the inner call's.
     Keep-prev (GLM53_STACK_PREFIX_KEEP_PREV=1, opt-in): when a request's snapshot above the head supersedes another of
     its chain (the entry it attached, or its own previous chunk-end snapshot), the superseded one is not dominated /
     evicted but KEPT (``Entry.kept_prev``): a next turn that rewrites the previous prompt's tail shares a prefix
@@ -992,6 +1061,12 @@ class StackPrefixCache:
         self.tail: dict = {}  # generator slot -> the key of its request's latest snapshot above the head
         self.exact, self.exact_min = PREFIX_EXACT, PREFIX_EXACT_MIN  # GLM53_STACK_PREFIX_EXACT(_MIN)
         self.exact_uncut = PREFIX_EXACT_UNCUT  # GLM53_STACK_PREFIX_EXACT_UNCUT: the split gain over the chunk start
+        self.cut = PREFIX_CUT  # GLM53_STACK_PREFIX_CUT: the exact split's snapshot inside the last pass
+        if self.cut and self.exact and not getattr(gen.backend, "kda_checkpoint_in_replay", False):
+            raise ValueError(
+                "GLM53_STACK_PREFIX_CUT=1 needs the TP prefill's in-replay cut state (GLM53_STACK_PREFILL=tp, "
+                "GLM53_PF_KDA_SNAPSHOT=1, GLM53_PF_KDA_SCAN=op, no PMK KDA attention)"
+            )
         self.keep_prev = PREFIX_KEEP_PREV  # GLM53_STACK_PREFIX_KEEP_PREV: one kept superseded snapshot per chain
         self.prev_of: dict = {}  # keep-prev: a snapshot's key -> the key of the superseded snapshot kept for it
         self._first: set = set()  # the new paths' first-use log lines, once each
@@ -1022,6 +1097,11 @@ class StackPrefixCache:
             f"GLM53 stack prefix: policy head {self.head}, exact split {'on' if self.exact else 'off'} (min gain "
             f"{self.exact_min}, uncut-grid rule {'on' if self.exact_uncut else 'off'}), keep-prev "
             f"{'on' if self.keep_prev else 'off'} (host spill from {PREFIX_KEEP_PREV_MIN} tokens)"
+            + (
+                "; GLM53_STACK_PREFIX_CUT active: the exact split's snapshot inside the last pass"
+                if self.cut and self.exact
+                else ""
+            )
         )
 
     @property
@@ -1325,13 +1405,15 @@ class StackPrefixCache:
 
     # ---- one prefill call (worker thread)
     def plan(self, tokens: torch.Tensor, rows: torch.Tensor, gslots: list, starts: list, ends: list, skip=(),
-             pslots=None):  # fmt: skip
+             pslots=None, cuts=None):  # fmt: skip
         """-> (the rows' starts: 0 for a hit that cannot attach; the generator keywords ``prefix_attach`` /
-        ``snapshot_after``). A row at start > 0 in a generator slot that holds no live request is a NEW request vLLM
-        admitted with its first ``start`` tokens cached (a continuation's slot is live). ``tokens`` = every row's
-        history from position 0, ``rows`` = the trimmed page-table rows. Rows in ``skip`` (image requests) neither
-        attach (one admitted at start > 0 is prefilled from 0; the multimodal plan already re-runs those) nor
-        snapshot. ``pslots``: the rows' plugin slots, under which the call's holds are found (``holding``)."""
+        ``snapshot_after`` / ``snapshot_cut``). A row at start > 0 in a generator slot that holds no live request is a
+        NEW request vLLM admitted with its first ``start`` tokens cached (a continuation's slot is live). ``tokens`` =
+        every row's history from position 0, ``rows`` = the trimmed page-table rows. Rows in ``skip`` (image requests)
+        neither attach (one admitted at start > 0 is prefilled from 0; the multimodal plan already re-runs those) nor
+        snapshot. ``pslots``: the rows' plugin slots, under which the call's holds are found (``holding``). ``cuts``
+        (GLM53_STACK_PREFIX_CUT: exact_splits' {row: P}): those rows snapshot at P inside their chunk (``snapshot_cut``
+        = (entry, P)) instead of at its end; the entry is reserved, keyed and registered exactly as an end at P."""
         starts = [int(v) for v in starts]
         attach, snap = {}, {}
         obm = self.gen.dsa_shard_map(self.kv)
@@ -1398,8 +1480,12 @@ class StackPrefixCache:
                     logger.warning(f"GLM53 stack prefix: generator slot {g}'s hit at {s0}: {why}, prefilled from 0")
             planned = set()
             rmax = self.resume_max
+            cut_at = {int(i): int(p) for i, p in (cuts or {}).items()}
+            cut = {}  # GLM53_STACK_PREFIX_CUT: row -> (entry, P)
             for i, (s0, end) in enumerate(zip(starts, ends)):
                 end = int(end)
+                if i in cut_at:  # the row's snapshot at its exact-split position, inside this chunk
+                    end = cut_at[i]
                 if end % self.store.boundary or end <= s0 or (end % self.grid and not self.exact):
                     continue
                 if rmax is not None and end > rmax:  # F27: never resumable (confirm caps hits at rmax): no pool entry
@@ -1417,13 +1503,21 @@ class StackPrefixCache:
                     self.stats["snapshots_skipped"] += 1
                     continue
                 planned.add(key)
-                snap[i] = int(ent)
+                if i in cut_at:
+                    cut[i] = (int(ent), end)
+                    self.stats["exact_cuts"] = self.stats.get("exact_cuts", 0) + 1
+                    self._once("exact_cut", f"GLM53 stack prefix: snapshot at {end} inside the chunk [{s0}, "
+                               f"{int(ends[i])}) (GLM53_STACK_PREFIX_CUT, first use)")  # fmt: skip
+                else:
+                    snap[i] = int(ent)
                 self._pending.append((key, end, rows[i, : -(-end // BLOCK_SIZE)].tolist(), int(ent), int(gslots[i])))
         extra = {}
         if attach:
             extra["prefix_attach"] = attach
         if snap:
             extra["snapshot_after"] = snap
+        if cut:
+            extra["snapshot_cut"] = cut
         return starts, extra
 
     @property
@@ -1650,6 +1744,13 @@ class GLM53StackForCausalLM:
         if not 1 <= B <= MAX_DECODE_SLOTS:
             raise ValueError(f"max_num_seqs {B} outside [1, {MAX_DECODE_SLOTS}] (the stack's decode slots)")
         Bb = stack_build_b(B)  # GLM53_STACK_BUILD_B: refused before the mesh / any stack module is touched
+        cut_env = prefix_cut_env()
+        os.environ.update(cut_env)  # the in-pass prefix snapshot's stack-side knobs, before the backend reads them
+        if prefix_cut_active() and os.environ.get("GLM53_PF_KDA_SNAPSHOT", "0") != "1":
+            # (StackPrefixCache refuses it too, after the build: here before the ~11 min boot)
+            raise ValueError(
+                "GLM53_STACK_PREFIX_CUT=1 needs GLM53_PF_KDA_SNAPSHOT=1 (the TP prefill's in-replay cut state)"
+            )
         caches = cache_defaults()
         os.environ.update(caches)  # before the stack modules are imported (their own defaults read the environment)
         from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults as GD
@@ -1666,7 +1767,8 @@ class GLM53StackForCausalLM:
         logger.info(
             f"GLM53 stack vLLM: mesh {shape}, max_num_seqs {B}, build width {Bb}"
             f"{f' ({BUILD_B_ENV})' if Bb != B else ''}, max_model_len {seq}, galaxy defaults {applied}, "
-            f"caches {caches or 'from the environment'}"
+            f"caches {caches or 'from the environment'}, in-pass prefix snapshot "
+            f"{'on' if prefix_cut_active() else 'off'} (set {cut_env or 'nothing'})"
         )
         cfg = load_hf_text_config(str(snapshot))
         source = install_weight_source(snapshot, cfg)
@@ -1880,11 +1982,15 @@ class GLM53StackForCausalLM:
                 f"prefill chunks [start, end) {list(zip(starts, ends))} outside tokens [{B}, {tokens.shape[1]}]"
             )
         # GLM53_STACK_PREFIX_EXACT: split a prompt's last chunk at its last 128-aligned position P (head-less
-        # [start, P) with the snapshot at P, an inner call of this method), then continue the rows below at P
+        # [start, P) with the snapshot at P, an inner call of this method), then continue the rows below at P;
+        # GLM53_STACK_PREFIX_CUT: no split -- the chunk runs whole and its pass writes the snapshot at P (plan's cuts)
         inner = bool(kwargs.pop("_exact_inner", False))
+        cuts = {}
         if self.prefix is not None and self.prefix.exact and not mm and not inner:
             split = self.prefix.exact_splits(starts, ends) if page_table is not None else {}
-            if split:
+            if split and self.prefix.cut:
+                cuts = split
+            elif split:
                 rws = sorted(split)
                 self.prefill_forward(tokens[rws], page_table=torch.as_tensor(page_table)[rws], kv_cache=kv_cache,
                                      enable_trace=enable_trace, prompt_lens=[split[i] for i in rws],
@@ -1921,7 +2027,8 @@ class GLM53StackForCausalLM:
         extra = {"mm_rows": plan["rows"]} if plan is not None and plan["rows"] else {}
         if self.prefix is not None:  # GLM53_STACK_PREFIX: attach confirmed hits, snapshot the on-grid chunk ends
             skip = plan["vision"] if plan is not None else ()  # image requests neither attach nor snapshot
-            gen_starts, pfx = self.prefix.plan(tokens, rows, gslots, gen_starts, ends, skip=skip, pslots=slots)
+            gen_starts, pfx = self.prefix.plan(tokens, rows, gslots, gen_starts, ends, skip=skip, pslots=slots,
+                                               **({"cuts": cuts} if cuts else {}))  # fmt: skip
             extra.update(pfx)
             lens = [e - s for s, e in zip(gen_starts, ends)]
             chunk = torch.zeros(B, max(lens), dtype=torch.int64)

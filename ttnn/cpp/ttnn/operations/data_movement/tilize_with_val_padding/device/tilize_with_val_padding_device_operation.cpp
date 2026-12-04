@@ -119,7 +119,8 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         }
         return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
     };
-    // The flag first: without it no call pays for selecting the factory a second time.
+    // The flag is checked first, so that a call without it does not pay for
+    // selecting the factory a second time.
     if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
         return full_hash();
     }
@@ -127,9 +128,9 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     if (!std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory)) {
         return full_hash();
     }
-    // The kernels take the counts at run time and the buffers and page sizes follow the row widths, so of the
-    // shapes only the last dims and the ranks stay in. enough_space_width steers no factory here, and the pad
-    // value is a runtime arg.
+    // The kernels take the counts at run time and the buffers and page sizes
+    // follow the row widths, so of the shapes only the last dims and the ranks
+    // stay in. The pad value is a runtime arg.
     const auto& layout = input_tensor.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
         factory.index(),

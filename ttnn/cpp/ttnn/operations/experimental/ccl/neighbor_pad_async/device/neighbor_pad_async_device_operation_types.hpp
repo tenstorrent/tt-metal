@@ -36,10 +36,13 @@ struct NeighborPadAsyncParams {
     std::optional<uint32_t> pad2_cluster_axis;
     uint32_t pad2_num_links = 0;
     bool using_persistent_buffers = false;
-    uint32_t logical_h = 0;    // 0 = no masking; >0 zeros interior rows at global index >= logical_h
+    uint32_t logical_h = 0;    // 0 = no masking; >0 zeros interior rows at
+                               // global index >= logical_h
     uint32_t t_front_pad = 0;  // 0 = no T-front padding; >0 prepends zero T-frames to output (B=1 only)
-    // One program for every size of the padded dims (see neighbor_pad_async_is_shape_free); a cache hit then
-    // rebuilds every runtime arg. Not an attribute: where it has no effect, the program is the same either way.
+    // When set, one program serves every size of the padded dims (see
+    // neighbor_pad_async_is_shape_free), and a cache hit then rewrites the
+    // size-dependent runtime args. The flag is not an attribute, since where it has no effect
+    // the program is the same either way.
     bool runtime_shapes = false;
 
     // Constructor required because GlobalSemaphore is not default constructible

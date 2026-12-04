@@ -179,8 +179,10 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // One compute kernel for both core groups: the item count per core is a runtime arg, so the
-    // groups differ only in their runtime args and the binary does not depend on the tensor size.
+    // One compute kernel for both core groups. The item count per core is a
+    // runtime arg, so the groups differ only in their runtime args and the
+    // compute binary does not depend on the item count. A row-major tensor's
+    // width still reaches the binaries through entries_per_page.
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = kComputeSource,
@@ -201,13 +203,10 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     };
 
     Group<KernelSpec> kernels = {reader, writer, compute};
-    Group<WorkUnitSpec> work_units;
-    work_units.push_back(
-        WorkUnitSpec{.name = "typecast_group_1", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_1});
-    if (!core_group_2.ranges().empty()) {
-        work_units.push_back(WorkUnitSpec{
-            .name = "typecast_group_2", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_2});
-    }
+    // The core groups differ only in their runtime args, so one work unit spans
+    // both.
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
 
     // Convert CoreRangeSet to vector of cores in the correct order
     // Use row_wise=true for row-major layout to match row distribution, false for tile layout

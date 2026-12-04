@@ -3177,11 +3177,12 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
 @pytest.mark.parametrize(
     "heads, out_rows",
     [(3, 128), (1, 32)],
-    ids=["fewer_tiles_than_cores", "one_tile"],
+    ids=["fewer_tiles_than_cores", "four_tiles"],
 )
 def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_rows):
-    """A tile slice whose output has fewer tiles than the grid has cores, and the same output at every input
-    row count, builds one program for all of them, and each output is exact."""
+    """A tile slice whose output has fewer tiles than the grid has cores and is
+    the same at every input row count builds one program for all of them, and
+    each output is exact."""
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     assert heads * out_rows * 128 // (32 * 32) < grid.x * grid.y, "the case needs fewer output tiles than cores"
@@ -3200,8 +3201,8 @@ def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_
 
 
 def test_tile_slice_small_outputs_of_different_sizes_get_their_own_programs(device):
-    """Small tile slice outputs follow their tile count in the core set, so one with another tile count builds
-    another program, and each output is exact."""
+    """Small tile slice outputs follow their tile count in the core set, so one
+    with another tile count builds another program, and each output is exact."""
     torch.manual_seed(0)
     torch_input = torch.randn(1, 1, 1024, 128, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
@@ -3211,3 +3212,30 @@ def test_tile_slice_small_outputs_of_different_sizes_get_their_own_programs(devi
         assert torch.equal(ttnn.to_torch(out), torch_input[:, :, :out_rows, :])
         entries.append(device.num_program_cache_entries())
     assert entries[0] < entries[1] < entries[2]
+
+
+def test_tile_slice_large_outputs_one_program_over_output_rows(device):
+    """A tile slice with at least one output tile per core uses the whole grid
+    at every size, so outputs with other row counts, from inputs with other row
+    counts, reuse one program, and each output is exact."""
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+
+    def run(rows, start, out_rows):
+        assert out_rows * 256 // (32 * 32) >= cores, "the case needs at least one output tile per core"
+        torch_input = torch.randn(1, 1, rows, 256, dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, 1, start + out_rows, 256])
+        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, start : start + out_rows, :])
+
+    tiles = 4 * cores
+    run(32 * tiles + 128, 64, 32 * tiles // 8)
+    entries = device.num_program_cache_entries()
+    for rows, start, out_rows in [
+        (32 * tiles, 0, 32 * tiles // 4),
+        (32 * tiles + 640, 96, 32 * tiles // 2 + 32),
+        (64 * tiles, 32 * tiles, 32 * tiles),
+    ]:
+        run(rows, start, out_rows)
+    assert device.num_program_cache_entries() == entries

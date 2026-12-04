@@ -73,7 +73,8 @@ class ModelLocationGenerator(Protocol):
         pytest.param(7, 47, id="single_blocks"),
     ],
 )
-# Pinned: programs built for twice the rows the input has, which take the row count at run time.
+# pinned_rows builds the programs for twice the rows the input has, which
+# take the row count at run time.
 @pytest.mark.parametrize("pinned_rows", [False, True], ids=["input_rows", "pinned_rows"])
 def test_transformer(
     mesh_device: ttnn.MeshDevice,
@@ -159,9 +160,10 @@ def test_transformer(
 
     # HACK: The cache subfolder name modification is to ensure the cache contains all tensors for both the
     # all_blocks and single_blocks test variants. Without this, we would get invalid caches for one or the other.
-    cache_subfolder = (
-        "transformer" if skip_layers == skip_single_layers == 0 else f"transformer_L{num_layers}_S{num_single_layers}"
-    )
+    # The pipeline's subfolder name changes with the weight layout, so a cache of an older layout is rebuilt.
+    cache_subfolder = Flux2Transformer.WEIGHT_CACHE_SUBFOLDER
+    if skip_layers != 0 or skip_single_layers != 0:
+        cache_subfolder += f"_L{num_layers}_S{num_single_layers}"
 
     tt_model = Flux2Transformer(
         in_channels=in_channels,
@@ -382,7 +384,7 @@ def test_transformer_profile(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
         model_name=os.path.basename(model_name),
-        subfolder="transformer",
+        subfolder=Flux2Transformer.WEIGHT_CACHE_SUBFOLDER,
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
         is_fsdp=fsdp,

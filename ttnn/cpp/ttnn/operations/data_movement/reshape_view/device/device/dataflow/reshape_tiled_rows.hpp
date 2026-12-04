@@ -6,10 +6,12 @@
 
 #include <stdint.h>
 
-// A tiled reshape of [A, in_rows, C] to [B, out_rows, C] with A * in_rows == B * out_rows: the last dim stays,
-// so each output row is one input row, and the rows keep their order. Both kernels walk an output tile's rows in
-// runs that stay within one input tile and within one 16-row half of both tiles, so that each run is one
-// contiguous span per face column of 32x32 tiles with 16x16 faces.
+// These helpers serve a tiled reshape of [A, in_rows, C] to [B, out_rows, C]
+// with A * in_rows == B * out_rows. The last dim stays, so each output row is
+// one input row, and the rows keep their order. Both kernels walk an output
+// tile's rows in runs that stay within one input tile and within one 16-row
+// half of both tiles, so that each run is one contiguous span per face column
+// of 32x32 tiles with 16x16 faces.
 namespace ttnn::prim::reshape_rows {
 
 constexpr uint32_t TILE_ROWS = 32;
@@ -25,8 +27,9 @@ struct Geometry {
 
 inline uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
-// Calls f(input_tile, input_row, output_row, num_rows) for each run of output tile out_tile, in row order. The
-// tile's rows past out_rows are padding and get no run.
+// Calls f(input_tile, input_row, output_row, num_rows) for each run of output
+// tile out_tile, in row order. The tile's rows past out_rows are padding and
+// get no run.
 template <typename F>
 inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
@@ -39,7 +42,8 @@ inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     if (r >= g.out_rows) {
         return;
     }
-    // Position of the tile's first row among all rows, and the input row that holds it.
+    // Position of the tile's first row among all rows, and the input row that
+    // holds it.
     const uint32_t flat = b * g.out_rows + r;
     uint32_t a = flat / g.in_rows;
     uint32_t w = flat - a * g.in_rows;
@@ -63,9 +67,10 @@ inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     }
 }
 
-// The cores walk the output tiles column by column within each slab (b, c_tile, row_tile), so that consecutive output
-// tiles share the input tile at their boundary and each kernel keeps it instead of reading it again. Maps that order to
-// the output tile's page index.
+// The cores walk the output tiles column by column within each slab (b, c_tile,
+// row_tile), so that consecutive output tiles share the input tile at their
+// boundary and each kernel keeps it instead of reading it again. Maps that
+// order to the output tile's page index.
 inline uint32_t output_tile_at(uint32_t k, const Geometry& g) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
     const uint32_t b = k / tiles_per_slab;
@@ -75,7 +80,8 @@ inline uint32_t output_tile_at(uint32_t k, const Geometry& g) {
     return (b * g.out_row_tiles + row_tile) * g.c_tiles + c_tile;
 }
 
-// Element offset of row `row` of face column `face_col` in a 32x32 tile of 16x16 faces.
+// Returns the element offset of row `row` of face column `face_col` in a 32x32
+// tile of 16x16 faces.
 inline uint32_t row_offset(uint32_t row, uint32_t face_col) {
     return (((row / FACE_ROWS) * 2 + face_col) * FACE_ROWS * FACE_ROWS) + ((row % FACE_ROWS) * FACE_ROWS);
 }
