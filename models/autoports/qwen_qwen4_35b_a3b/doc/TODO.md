@@ -9,3 +9,8 @@
    ~1.3 ms of the floor!) for 2 extra all-reduces per sub-block (~3 µs each at B=1). Expected ~0.8 ms/step at B=1.
    Alternatively GR bf8 (halves it) if accuracy allows. (est 3 h)
 6. Indexer keys split by sequence across chips for 1M context.
+
+## Refactor requests (weight cache agent; low priority, cache works via interception today)
+- matvec/experts: pure host-blob functions + accept prebuilt device tensors; lazy `wq` reference.
+- gr_stage: `gr_host_weights(w, NG, T)`; head_stage: split embedding host prep from upload.
+- per-chip slicing out of layer.py into gdn_layout / qsa_stage; ple_stage: external ring alloc; static GdnStage state allocator.
