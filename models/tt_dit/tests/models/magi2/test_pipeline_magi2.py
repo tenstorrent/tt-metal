@@ -1056,6 +1056,7 @@ def test_full_size_router_ab(mesh_device):
 
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+    rf.RCMP["n"] = 0  # (the comparison hook would add host time to the timed steps)
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config

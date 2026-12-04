@@ -33,7 +33,9 @@ FPU = {
     "on": os.environ.get("MAGI2_ROUTER_FPU", "0") == "1",
     "wx": int(os.environ.get("MAGI2_ROUTER_FPU_WX", "7")),
     "wg": int(os.environ.get("MAGI2_ROUTER_FPU_WG", "5")),
-    "depth": int(os.environ.get("MAGI2_ROUTER_FPU_DEPTH", "26")),
+    # 30 (19 pairs): error vs fp64 max 6.7e-8 / mean 4.7e-9 of sum |x g| (SFPU kernel 3.4e-7 / 1.0e-8), job 255173;
+    # 26 (15 pairs): 5.0e-7 / 1.6e-8 (x truncation)
+    "depth": int(os.environ.get("MAGI2_ROUTER_FPU_DEPTH", "30")),
     "group": int(os.environ.get("MAGI2_ROUTER_FPU_GROUP", "8")),
 }
 

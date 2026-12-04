@@ -1371,6 +1371,8 @@ def test_router_fpu(mesh_device):
                           sb_max_diff=(back(sb) - back(sb_ref)).abs().max().item(),
                           ms_epi=timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, bias_dev)))  # fmt: skip
         res["route_ms_kernel"] = timed(lambda: moe.route(x_dev))
+        moe.route(x_dev)
+        res["route_kernel_top6_changed_vs_fp64"] = 1.0 - _agreement(_device_topk(moe, rows), ref_idx)
         rf.FPU["on"] = True
         res["route_ms_fpu"] = timed(lambda: moe.route(x_dev))
         moe.route(x_dev)
