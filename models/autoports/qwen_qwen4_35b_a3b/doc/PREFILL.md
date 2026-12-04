@@ -79,29 +79,43 @@ Device PLE lookup == host lookup bitwise (layer 1, S 1024); stream_after_ple pcc
 Dense gather (decode Matvec -> standard TILE): byte-equal on all chips for gdn_in / gdn_out / sh_gu / qsa_qkv; ~175
 us per call, fixed-cost dominated (6.9 MB at 79 GB/s, 0.56 MB at 6 GB/s).
 
-Speed (40 layers, device QSA; tests/test_prefill_speed.py):
+Speed (40 layers, device QSA, device PLE lookup; tests/test_prefill_speed.py; one chunk unless noted):
 | case | s | tok/s | FPU util | note |
 |---|---|---|---|---|
 | v0 4096 | 29.2 | 140 | 0.0007 | MoE per-expert matmul loop (26.9 s) |
-| 4096, experts kernel (fp32 scatter) | 1.135 | 3610 | 0.018 | moe 0.57, ple 0.25 (host), gr 0.16, qsa 0.11 |
-| 32768, host PLE | 11.19 | 2929 | 0.015 | moe 3.99, ple 1.78, qsa 1.77, gr 1.07 |
-| 32768, device PLE | 6.69 | 4902 | 0.025 | profile below |
-| 2048 at 4096 context | 1.27 | 1613 | 0.008 | per-op dispatch / host bound |
+| 4096, experts kernel (fp32 scatter), host PLE | 1.135 | 3610 | 0.018 | |
+| 4096, RM slabs, device PLE | 0.771 | 5313 | 0.027 | |
+| 4096, + in-kernel x rows, GR tail kernel, DRAM item tables (current) | 0.702 | 5836 | 0.029 | |
+| 32768, host PLE | 11.19 | 2929 | 0.015 | ple 1.78 s |
+| 32768, device PLE | 6.69 | 4902 | 0.025 | |
+| 32768, current | 5.72 | 5732 | 0.029 | |
+| 2048 at 4096 context, host PLE | 1.27 | 1613 | 0.008 | cold host n-gram lookup |
+| 2048 at 4096 context, current | 0.549 | 3730 | 0.018 | |
+Correctness of each step: tests/test_prefill_layer.py layers 0 / 1 / 3 pass the bars (stream_out >= 0.9999); the
+experts-kernel variants are bitwise equal to each other (x rows in-kernel vs gathered, item tables in DRAM vs
+runtime args). Resumed prefill (decode_P3000_T8, chunks of 1024, device QSA, slot 1): last-token KL 0.14, top-1
+hit; GDN state worst pcc 0.975 (rec) / 0.959 (conv) at L34 (bf8 profile); DeviceState write -> import bitwise.
+Dense weights from the decode tensors (tt/prefill_dense.py, gdn_in un-permuted exactly): layers 0 / 1 pass with the
+same accuracy as the prefill cache.
 
-## Op table (32768 tokens, one chunk, profiled with a device sync per stage; ms per layer)
-| op | ms/layer | floor ms/layer | why not fused / next |
-|---|---|---|---|
-| QSA (10 layers, partner's tt/qsa_prefill.py) | 176 | 2.4 (attn 0.9 + proj 1.5) | QSA partner |
-| MoE route: router matmul + logits readback (32 MB) + host softmax / top-8 / plan | 30.5 | 0.2 | host routing needs the logits; next: top-k candidates on device, readback of 16 per token |
-| MoE experts kernel (RM bf16 weighted scatter) | 22.4 | 2.75 FPU / 7.6 bytes | x rows via ttnn.embedding (below); weight blocks re-read per item |
-| MoE x gather (ttnn.embedding of 8 x Sp rows) + host tables | 19.3 | 0 (avoidable) | next: experts kernel reads x rows from the RM activations itself (saves 1 GB write + 1 GB read per layer) |
-| GR (2 per layer, ~19 ttnn ops each) | 26.9 | 0.48 | eltwise ops each stream the fp32 [Sl, 8192] branches; a fused GR kernel (one read of r, one write of x) is ~3.5 ms |
-| GDN (30 layers) | 16.3 | 1.6 (proj) + 0.17 (core) | in_proj, conv, chunk rule, norm, gate, out_proj as ttnn ops |
-| CCL (all-gather x, reduce-scatter y; 3-4 per layer) | 11.0 | | ttnn all_gather / reduce_scatter, Linear |
-| inject (2 per layer) | 7.1 | ~1 (bytes) | 4 branch adds + slices; fuse into the GR kernel |
-| MoE shared expert | 6.5 | 0.2 | 4 ttnn ops |
-| MoE combine kernel | 6.5 | ~2 (bytes) | |
-| PLE (layer 1 only) | 66 (once) | | |
+Trace probe (tests/test_prefill_trace.py, GDN-layer pre-route segment, ~90 ops): eager 2.01 / 4.04 ms vs replay
+1.72 / 3.98 ms at 512 / 2048 rows (host enqueue 1.95 / 2.14 ms), replay bitwise equal: dispatch overlaps device
+time, so tracing pays <= 15% of this segment; not pursued.
+
+## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
+| op | 32K | 2K | floor 32K | why not fused / next |
+|---|---|---|---|---|
+| QSA (10 layers; partner's tt/qsa_prefill.py) | 176 | 6.0 | 2.4 | QSA partner |
+| MoE route: router matmul + logits readback + host top-8 | 24.6 | 1.2 | 0.2 | host routing needs the logits (host top-8 on the logits: 8.5 ms at 32K); next: device top-k candidates |
+| MoE experts kernel (x rows in-kernel, weighted bf16 RM scatter) | 21.4 | 3.5 | 2.75 FPU / 7.6 bytes | each item reloads its expert's 835 KB (no double buffer: L1); small S is weight-latency bound |
+| MoE tables + RM activations (host scatter tables, uploads, to_layout) | 8.6 | 1.7 | ~0.3 | host plan per sub-pass of 8192 tokens |
+| GR (2 per layer: 4 rms_norm + glue + 2 matmuls + tail kernel) | 17.9 | 2.1 | 0.48 | head (norms, n16) still ttnn ops; a fused head kernel is next |
+| GDN (30 layers) | 16.2 | 1.3 | 1.8 | in_proj, conv, chunk rule, norm, gate, out_proj as ttnn ops |
+| CCL (all-gather x, reduce-scatter y) | 10.9 | 1.0 | | ttnn all_gather / reduce_scatter, Linear |
+| inject (2 per layer) | 7.1 | 0.8 | ~1 | 4 slices + 4 mul + 4 add; fusable into one kernel |
+| MoE shared expert | 6.5 | 0.5 | 0.2 | 4 ttnn ops |
+| MoE combine kernel | 6.4 | 0.8 | ~2 | |
+| PLE (layer 1 only, per chunk) | 66 | 10 | | |
 
 ## Hours (estimated vs actual per attempt)
 | attempt | est h | actual h |
@@ -113,7 +127,8 @@ Speed (40 layers, device QSA; tests/test_prefill_speed.py):
 | RM bf16 weighted slabs + tilizing combine (srcA reconfig bug found by the layer test at Sp 1024) | 1 | 1.5 |
 | PLE on device (decode table, all-gather + row select), 9-row conv windows | 1 | 1 |
 | decode-weight reuse: experts bank (xp_banks), dense gather + exact column un-permute | 1.5 | 1.5 |
-| trace probe + DRAM item tables for the experts kernel | 1.5 | (running) |
+| trace probe + DRAM item tables for the experts kernel | 1.5 | 1.5 |
+| in-kernel x rows (PFXP_XRM) + GR tail kernel + dense-from-decode wiring and tests | 2.5 | 3 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
