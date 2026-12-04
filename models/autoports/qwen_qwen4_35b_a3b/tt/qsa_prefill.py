@@ -72,7 +72,7 @@ class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
                  mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
-                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 128), dense_src: dict | None = None):  # fmt: skip
+                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 256), dense_src: dict | None = None):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files).
         dense_src: {L: {"qsa_in": decode qkv Matvec (h.mv_in), "qsa_out": decode o_proj Matvec (h.mv_out)}}: the
         projection / o_proj weights are then gathered per call from the decode copy (tt/prefill_gather.py) into one
@@ -82,7 +82,9 @@ class QsaPrefill:
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
         self.mask_tiles = mask_tiles
-        self.sdpa_chunks = sdpa_chunks  # SDPA (q, k) chunk rows when the query chunk is a multiple of q
+        # SDPA (q, k) chunk rows when the query chunk / context are multiples (32K: 128 / 256 65.7 ms, 128 / 128 69.8,
+        # 64 / 256 71.7, 256 / 128 85.5, 256 / 256 does not fit L1)
+        self.sdpa_chunks = sdpa_chunks
         self.mask_dtype = ttnn.bfloat8_b if mask_bf8 else BF16  # tile mask format (0 / -2^99 exact in bfp8_b)
         self.prologue_kernel = prologue_kernel
         self.debug = debug
