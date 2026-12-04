@@ -110,6 +110,11 @@ def _stage_modules():
                 matvec=matvec, moe_stage=moe_stage, ple_stage=ple_stage, qsa_ref=qsa_ref, qsa_stage=qsa_stage)  # fmt: skip
 
 
+RECIPE_KEYS = ("moe.MoeWeights.from_tensors", "moe.MoeWeights.from_checkpoint", "gr.GrWeights",
+               "gdn_ref.chip_slice", "layer.GdnLayerWeights.load", "layer.QsaLayerWeights.load", "ple.PleWeights",
+               "head.embedding_tensor", "wc.capture_version")  # fmt: skip
+
+
 def prep_fingerprints() -> dict:
     """sha256 of the SOURCE of every function that decides a cached layout (not of whole files: kernel-side edits in
     the stage .py files do not stale the cache) + the git blob hash of each stage file (informational / strict)"""
@@ -144,6 +149,43 @@ def prep_fingerprints() -> dict:
     for k, f in fns.items():
         src = f if isinstance(f, int) else inspect.getsource(f)
         out[k] = hashlib.sha256(str(src).encode()).hexdigest()[:16]
+    return out
+
+
+def _blob_hash(host) -> str:
+    h = hashlib.sha256()
+    for sh in ttnn.get_device_tensors(host):
+        t = ttnn.to_torch(sh).float().contiguous()
+        h.update(str(tuple(t.shape)).encode())
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def layout_probe(mesh, rpb: int = 3) -> dict:
+    """BEHAVIOURAL fingerprint of the stages' weight layouts: the stages' own setup code on small seeded weights (real
+    shapes where the layout depends on them), hash of the blobs they would upload. A stage edit that changes a layout
+    changes this; one that does not (kernel args, destinations ...) does not."""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
+
+    g = torch.Generator().manual_seed(1234)
+    r = lambda *sh: torch.randn(*sh, generator=g)  # noqa: E731
+    ctx = _Ctx("capture")
+    out = {}
+    with _patched(ctx):
+        capture_matvec(ctx, mesh, rpb, "p_bf8", [r(2048, 3088) for _ in range(4)], "bf8")
+        capture_matvec(ctx, mesh, rpb, "p_bf16", r(2048, 257), "bf16")
+        capture_matvec(ctx, mesh, rpb, "p_odd", [r(1024, 2048) for _ in range(4)], "bf8")
+        w = GrWeights(r(8192), r(256, 8192), r(8192, 256), r(4, 8192))
+        for bt in (8, 16):
+            capture_gr(ctx, mesh, rpb, "pg", w, "bf16", bt)
+            ctx.records[f"pg_up.ng{bt}"] = ctx.records.pop("pg_up")
+        for ks in (2, 8):
+            capture_experts(ctx, mesh, rpb, f"pe{ks}", [r(3, 2048, 256) for _ in range(4)],
+                            [r(3, 128, 2048) for _ in range(4)], "bf8", ks=ks)  # fmt: skip
+    for name, rec in sorted(ctx.records.items()):
+        out[name] = _blob_hash(rec["host"])
+        out[name + ".sig"] = json.dumps(_stage_sig(rec["stage"]), sort_keys=True)
+        out[name + ".mc"] = json.dumps(_mc_json(rec["mc"]), sort_keys=True)
     return out
 
 
@@ -487,6 +529,9 @@ def build_cache(out_dir=None, layers=range(NLAYERS), precision="v1", head=True, 
     t_all = time.time()
     try:
         head_info["readers"] = _reader_sig(mesh, rpb)
+        t_p = time.time()
+        head_info["layout_probe"] = layout_probe(mesh, rpb)
+        log(f"layout probe {time.time() - t_p:.1f}s")
         gm = _read_global(out_dir)
         gm.update(head_info)
         gm.setdefault("layers", {})
@@ -513,7 +558,7 @@ def build_cache(out_dir=None, layers=range(NLAYERS), precision="v1", head=True, 
             torch.save(small, os.path.join(ldir, "small.pt"))
             man = dict(layer=L, items=items, bytes=sum(i["bytes"] for i in items.values()),
                        prep_s=round(t_conv, 2), dump_s=round(time.time() - t1, 2), **{k: head_info[k] for k in (
-                           "precision", "rpb", "chunk_bytes", "variants", "fingerprints", "checkpoint", "readers")})  # fmt: skip
+                           "precision", "rpb", "chunk_bytes", "variants", "fingerprints", "checkpoint", "readers", "layout_probe")})  # fmt: skip
             json.dump(man, open(mpath, "w"), indent=1)
             gm["layers"][lname] = dict(bytes=man["bytes"], prep_s=man["prep_s"], dump_s=man["dump_s"])
             log(f"{lname}: {man['bytes'] / 1e6:.0f} MB, prep {t_conv:.1f}s dump {man['dump_s']:.1f}s "
@@ -533,8 +578,9 @@ def _read_global(out_dir):
 
 
 def _same_inputs(man, info) -> bool:
-    return all(man.get(k) == info[k] for k in ("precision", "rpb", "chunk_bytes", "variants", "fingerprints",
-                                               "checkpoint", "readers"))  # fmt: skip
+    rec = lambda d: {k: v for k, v in d.get("fingerprints", {}).items() if k in RECIPE_KEYS}  # noqa: E731
+    return rec(man) == rec(info) and all(man.get(k) == info[k] for k in (
+        "precision", "rpb", "chunk_bytes", "variants", "checkpoint", "readers", "layout_probe"))  # fmt: skip
 
 
 def _reader_sig(mesh, rpb):
@@ -552,19 +598,29 @@ _FRESH: dict = {}
 
 
 def check_fresh(out_dir, mesh=None, strict=False) -> dict:
-    """raises StaleCache when the stage prep code / checkpoint / reader placement differ from what built the cache"""
+    """raises StaleCache when the data recipe (per-chip slicing code), the checkpoint, the reader placement or the
+    stages' weight LAYOUTS (behavioural probe, needs mesh) differ from what built the cache. strict: also any source
+    change of the layout functions / stage files"""
     gm = _read_global(out_dir)
     if not gm:
         raise StaleCache(f"{out_dir}: no manifest.json (build the cache first)")
     fp = prep_fingerprints()
-    bad = [k for k in fp if fp[k] != gm["fingerprints"].get(k)]
+    bad = [k for k in RECIPE_KEYS if fp[k] != gm["fingerprints"].get(k)]
     if bad:
-        raise StaleCache(f"{out_dir}: stage prep code changed since the cache was built: {bad}")
+        raise StaleCache(f"{out_dir}: weight recipe changed since the cache was built: {bad}")
     if strict:
+        bad = [k for k in fp if fp[k] != gm["fingerprints"].get(k)]
         fh = stage_file_hashes()
-        bad = [k for k in fh if fh[k] != gm["files"].get(k)]
+        bad += [k for k in fh if fh[k] != gm["files"].get(k)]
         if bad:
-            raise StaleCache(f"{out_dir}: stage files changed (strict): {bad}")
+            raise StaleCache(f"{out_dir}: stage sources changed (strict): {bad}")
+    if mesh is not None:
+        lp = layout_probe(mesh, gm["rpb"])
+        bad = sorted(
+            k for k in set(lp) | set(gm.get("layout_probe", {})) if lp.get(k) != gm.get("layout_probe", {}).get(k)
+        )
+        if bad:
+            raise StaleCache(f"{out_dir}: a stage's weight layout changed since the cache was built: {bad}")
     from models.autoports.qwen_qwen4_35b_a3b.reference.common import CKPT
 
     cid = dict(snapshot=os.path.basename(os.path.normpath(CKPT)),
@@ -754,6 +810,7 @@ def main():
     p.add_argument("--no-head", action="store_true")
     p.add_argument("--head-only", action="store_true")
     p.add_argument("--rpb", type=int, default=3)
+    p.add_argument("--strict", action="store_true")
     a = p.parse_args()
     out = a.out or default_dir(a.precision)
     if a.cmd == "build":
@@ -761,7 +818,13 @@ def main():
         gm = build_cache(out, layers, a.precision, head=not a.no_head, rpb=a.rpb)
         print("built", out, {k: v for k, v in gm.get("layers", {}).items()})
     else:
-        print(check_fresh(out, strict=True).get("checkpoint"), "fresh")
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+        mesh = open_mesh()
+        try:
+            print(check_fresh(out, mesh, strict=a.strict).get("checkpoint"), "fresh")
+        finally:
+            close_mesh(mesh)
 
 
 if __name__ == "__main__":
