@@ -127,6 +127,11 @@ def composed_flags(environ=None):
             "tail T-stair step 0: a zone spanning two chunks becomes one (cut at floor512(n - R))",
         ),
         (
+            "PONE_RESUME_ALIGN",
+            "1",
+            "perf-trace §14: the piece after an off-grid APC resume ends at the next 5120 boundary when that gains replays (plugin 06cc9d9; [M .46 ra_dev])",
+        ),
+        (
             "PONE_P_TRACE_RUN",
             "1",
             "P's non-zone 5120 chunks replay traces (perf-trace; captured after rel7's last capture)",

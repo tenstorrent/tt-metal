@@ -190,11 +190,21 @@ def zone_cut_capability(step_tokens, alignment):
     if unit % ZONE_GRID:
         raise ValueError(f"PONE_TAIL_STAIR=split: the P chunk {unit} is not a multiple of the cut grid {ZONE_GRID}")
     cut = {"rows": int(PT.zone_rows()), "unit": unit, "grid": ZONE_GRID}
-    if (
-        resume_align_on()
-    ):  # (perf-trace §14: the plugin also ends an off-grid piece at the next unit boundary: zone_cut_piece_end align)
+    # (perf-trace §14: the plugin also ends an off-grid piece at the next unit boundary: zone_cut_piece_end align)
+    if resume_align_on() and _plugin_aligns():
         cut["align"] = 1
     return {"prefill_zone_cut": cut}
+
+
+def _plugin_aligns():
+    """the installed vllm_tt_plugin takes the zone cut's "align" (776324b + 06cc9d9: get_tt_prefill_zone_align); an older plugin refuses
+    the key at boot (store_tt_prefill_zone_cut), so it is left out there (its pieces stay unaligned; plan_chunks still aligns multi-chunk
+    pieces). No plugin importable (CPU tests, the demo): True."""
+    try:
+        from vllm_tt_plugin import config as plugin_config
+    except Exception:  # noqa: BLE001 (no plugin / no vLLM)
+        return True
+    return hasattr(plugin_config, "get_tt_prefill_zone_align")
 
 
 def resume_align_on():
