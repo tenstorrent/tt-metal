@@ -551,4 +551,5 @@ jobs:
       module_thresholds: ${{ fromJSON(needs.gate-policy.outputs.nightly)[matrix.arch].module_thresholds }}
       measure_result: ${{ needs.nightly-measure.result }}
       fail_on_regression: false
+      promote_on_pass: ${{ github.event_name == 'schedule' && matrix.arch == 'blackhole' }}
     secrets: inherit
