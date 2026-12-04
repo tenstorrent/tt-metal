@@ -155,27 +155,30 @@ def unipc_linear_coefficients(num_inference_steps: int, shift: float) -> list[li
     coefficients that depend only on the schedule. Runs the same scheduler on coefficient vectors (float64, one basis
     entry for the initial sample and one per step's model output) and returns, per step i, the coefficients
     (a, b, c, d) with  x_{i+1} = a * x_i + b * m_i + c * x_{i-1} + d * m_{i-1}  (x the sample passed to step i, m the
-    model output; c = d = 0 at step 0). Checked exact to 1e-9 relative."""
+    model output, the corrector reaches back to step i - 2: HISTORY steps kept). Checked exact to 1e-9 relative."""
     sched = flow_unipc_scheduler(shift)
     set_flow_timesteps(sched, num_inference_steps, shift)
     nb = num_inference_steps + 1
     x = torch.zeros(1, nb, dtype=torch.float64)
     x[0, 0] = 1.0
-    x_last = m_last = None
+    hist = []  # [(x_j, m_j)] newest first
     out = []
     for i, t in enumerate(sched.timesteps):
         m = torch.zeros(1, nb, dtype=torch.float64)
         m[0, i + 1] = 1.0
         new = sched.step(m, t, x, return_dict=False)[0].to(torch.float64).reshape(-1, 1)
-        vecs = [x, m] + ([x_last, m_last] if x_last is not None else [])
+        hist = [(x, m)] + hist[: UNIPC_HISTORY - 1]
+        vecs = [v for pair in hist for v in pair]
         a = torch.stack([v.reshape(-1) for v in vecs], 1)
         coef = torch.linalg.lstsq(a, new).solution
         resid = float((a @ coef - new).abs().max())
         assert resid <= 1e-9 * max(1.0, float(new.abs().max())), (i, resid)
-        c = [float(v) for v in coef.reshape(-1)] + [0.0] * (4 - len(vecs))
-        out.append(c)
-        x_last, m_last, x = x, m, new.reshape(1, -1)
+        out.append([float(v) for v in coef.reshape(-1)])
+        x = new.reshape(1, -1)
     return out
+
+
+UNIPC_HISTORY = 3  # steps of (sample, model output) the device update combines
 
 
 class DeviceDenoiseState:
@@ -205,7 +208,7 @@ class DeviceDenoiseState:
         g[..., self.nv :, :] = audio_guidance
         self.g = lay.replicated(g)
         self.pad = lay.replicated(torch.zeros(1, 1, abs(self.p1 - self.p0), self.c)) if self.p1 != self.p0 else None
-        self.x_last = self.m_last = None
+        self.hist = []  # [(x_j, m_j)] newest first, device tensors
 
     def _resize(self, x: ttnn.Tensor, p_from: int, p_to: int) -> ttnn.Tensor:
         if p_to == p_from:
@@ -240,25 +243,28 @@ class DeviceDenoiseState:
         m = ttnn.add(unc, ttnn.multiply(diff, self.g, dtype=ttnn.float32), dtype=ttnn.float32)
         for tt in {id(cond): cond, id(unc): unc, id(unc_full): unc_full, id(diff): diff}.values():
             ttnn.deallocate(tt)
-        a, b, c, d = self.coefs[i]
-        new = ttnn.add(ttnn.multiply(self.x, a, dtype=ttnn.float32), ttnn.multiply(m, b, dtype=ttnn.float32),
-                       dtype=ttnn.float32)  # fmt: skip
-        if self.x_last is not None and (c != 0.0 or d != 0.0):
-            new = ttnn.add(new, ttnn.multiply(self.x_last, c, dtype=ttnn.float32), dtype=ttnn.float32)
-            new = ttnn.add(new, ttnn.multiply(self.m_last, d, dtype=ttnn.float32), dtype=ttnn.float32)
-        for tt in (self.x_last, self.m_last):
-            if tt is not None:
+        self.hist = [(self.x, m)] + self.hist
+        for old in self.hist[UNIPC_HISTORY:]:
+            for tt in old:
                 ttnn.deallocate(tt)
-        self.x_last, self.m_last, self.x = self.x, m, new
+        self.hist = self.hist[:UNIPC_HISTORY]
+        new = None
+        for coef, tt in zip(self.coefs[i], [v for pair in self.hist for v in pair]):
+            if coef == 0.0:
+                continue
+            term = ttnn.multiply(tt, coef, dtype=ttnn.float32)
+            new = term if new is None else ttnn.add(new, term, dtype=ttnn.float32)
+        self.x = new
 
     def result(self, latent_shape) -> tuple[torch.Tensor, torch.Tensor]:
         host = ttnn.to_torch(ttnn.get_device_tensors(self.x)[0]).float().reshape(self.p0, self.c)
         t_len, h, w = latent_shape
         v = host[: self.nv, : self.z].reshape(t_len, h, w, self.z).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
         a = host[self.nv : self.nv + self.na].unsqueeze(0).contiguous()
-        for tt in (self.x, self.x_last, self.m_last, self.g, self.pad):
+        for tt in [self.x, self.g, self.pad] + [v for pair in self.hist for v in pair]:
             if tt is not None:
                 ttnn.deallocate(tt)
+        self.hist = []
         return v, a
 
 
