@@ -21,35 +21,15 @@ import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn import metrics
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, x_tensor
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk import builder as BLD
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage, floor_us
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
-class FullSyncBuilder(MkBuilder):
-    """MkBuilder + DST full sync on the roles in state["dst_full_sync"] (until builder.py honours it itself)."""
-
-    def _kernels(self, role, risc, cl, chip, probe_t):
-        if risc != "tr" or role not in self.state.get("dst_full_sync", ()):
-            return super()._kernels(role, risc, cl, chip, probe_t)
-        orig = ttnn.ComputeConfigDescriptor
-
-        def ccd(*a, **kw):
-            kw["dst_full_sync_en"] = True
-            return orig(*a, **kw)
-
-        BLD.ttnn.ComputeConfigDescriptor = ccd
-        try:
-            return super()._kernels(role, risc, cl, chip, probe_t)
-        finally:
-            BLD.ttnn.ComputeConfigDescriptor = orig
-
-
 def build(mesh, B, params, layer_seed=0, probe=False):
     torch.manual_seed(layer_seed)
-    b = FullSyncBuilder(mesh, batch=B, probe=probe)
+    b = MkBuilder(mesh, batch=B, probe=probe)
     tr = b.tr
     x = torch.randn(B, 2048).bfloat16().float()
     w_in = [torch.randn(2048, R.WIDTH) / 2048**0.5 * 1.5 for _ in range(b.chips)]

@@ -122,9 +122,8 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   until `in_target` (OutL1.targets[in_core]); state and conv reads are issued BEFORE the wait (they overlap in_proj).
   Output = o rows [TR, 1024] bf16 into `out_buf` on `out_core` (face-row writes, rows >= B untouched), then every
   GDN core adds 1 to `out_key` there: the out_proj XFeed waits `in_target=gdn.out_target`.
-- REQUEST to the builder: the GDN compute needs DST full sync (8 fp32 tiles). GdnMk adds its role to
-  `b.state["dst_full_sync"]`; `_kernels` should pass `dst_full_sync_en=role in self.state.get("dst_full_sync", ())`
-  to the role's ComputeConfigDescriptor. Until then tests/test_mk_gdn_builder.py uses a subclass doing exactly that.
+- DST full sync: the GDN compute needs 8 fp32 DST tiles. GdnMk adds its role to `b.state["dst_full_sync"]`;
+  MkBuilder._kernels sets `dst_full_sync_en` on the compute config of every role in that set.
   GDN should be the only compute stage on its role (full sync would serialize other stages' math/pack).
 - Persistent state per chip (gdn.make_state): conv records [B*8, 1152] fp32 RM DRAM (compact plane layout, q/k
   duplicated per v-head pair, 4.6 KB/item), state [B, 8, 128, 128] fp32 TILE DRAM (16 pages/item), both updated in
