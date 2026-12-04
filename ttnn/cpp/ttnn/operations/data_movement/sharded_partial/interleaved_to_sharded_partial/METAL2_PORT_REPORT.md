@@ -31,8 +31,9 @@ Nothing else is refreshed. The DRAM writer's constant-0 `start_id_base` is not r
 
 ### Device-op-class edits
 - Pybind entry points removed: none (no binding referenced `create_descriptor`).
-- Custom `compute_program_hash` at `device/interleaved_to_sharded_partial_op.cpp:92-123`: untouched.
-- No device-op file changed. The diff touches only the factory `.cpp` / `.hpp`.
+- Custom `compute_program_hash` at `device/interleaved_to_sharded_partial_op.cpp:92-123`: logic untouched;
+  one comment updated after review (see Open items for downstream).
+- Otherwise the diff touches only the factory `.cpp` / `.hpp`.
 
 ### Open items
 - Relaxations applied per the analysis (`input`: `match_padded_shape_only` + `relax_tensor_layout_alignment`;
@@ -78,9 +79,9 @@ none — no capitulation, no boundary-rule violation, no kernel-lib gap, no pybi
   cache hit on RM would have overwritten it with `starting_idx_h` (legacy `:463`). The RM reader has no
   `start_id_base`, so the port refreshes it on TILE only. No behaviour change today (RM unreachable); flagged
   for the owner.
-- **Stale comment in the cache key.** `device/interleaved_to_sharded_partial_op.cpp:96-104` still talks about
-  "the scratch CB" and "TensorAccessorArgs compile-time words". Off-limits for the port; the reasoning still
-  holds (they are now a scratchpad and a tensor binding).
+- **Stale comment in the cache key (fixed in a follow-up commit).** `device/interleaved_to_sharded_partial_op.cpp:100-102`
+  talked about "the scratch CB" and "TensorAccessorArgs compile-time words". The port left it alone; it was
+  updated afterwards, at review, to say scratchpad, tensor binding and DFB. Comment only, no code change.
 - **Dropped dead resource.** The scratch CB c_1 was allocated on the TILE path on BH/Quasar
   (legacy `:171-184`) but no TILE kernel reads it. The port declares no scratchpad there; this frees L1 on
   BH and changes nothing else.
