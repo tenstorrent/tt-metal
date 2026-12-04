@@ -85,8 +85,14 @@ def _heads(r2_all: ttnn.Tensor, top_k: int) -> tuple[int, int]:
     return (r2_all.shape[1] if pack1 else r2_all.shape[1] // 2), int(pack1)
 
 
+# a67: the scan / combine readers' per-pair loops on 32-bit words through non-volatile pointers (the same entries,
+# lists and rows in the same order: bit-identical). MAGI2_R2_FAST=0: the a58 loops. "cdiag": the combine compute's
+# diagnostics (tests only, wrong results): 2 = no tilize / matmul.
+FAST = {"on": os.environ.get("MAGI2_R2_FAST", "0") == "1", "cdiag": 0}
+
+
 def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1=0):
-    return [("R2_PACK1", str(pack1)), ("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
+    return [("R2_FAST", "1" if FAST["on"] else "0"), ("R2_PACK1", str(pack1)), ("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
             ("IX_NTMAX", str(ntmax)), ("IX_GRID_Y", str(grid.y)), ("R2_K", str(top_k)), ("R2_SP", str(sp)),
             ("EX_FENCE", "1")]  # fmt: skip
 
@@ -107,7 +113,7 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
         ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0")]  # fmt: skip
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
-    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1,
+    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1, FAST["on"],
            repr([str(x.memory_config()) for x in (r2_all, dev_info)]))  # fmt: skip
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -160,13 +166,13 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, out]
     lay = layout(hl)
-    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, repr([str(x.memory_config()) for x in io]))
+    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, FAST["on"], FAST["cdiag"], repr([str(x.memory_config()) for x in io]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         total, dt = t_rows // TILE, d // TILE
         _, cores = _plan(total, grid)
         defines = _work_defines(total, grid) + _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
-            ("EX_SLOTS", str(slots)), ("EX_DZERO", "1"), ("CDIAG", "0"), ("CZERO_REFRESH", "1")]  # fmt: skip
+            ("EX_SLOTS", str(slots)), ("EX_DZERO", "1"), ("CDIAG", str(FAST["cdiag"])), ("CZERO_REFRESH", "1")]  # fmt: skip
 
         def cb(index, pages, dtype, page):
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[
