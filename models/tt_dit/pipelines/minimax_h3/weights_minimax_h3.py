@@ -161,6 +161,7 @@ LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 VIDEO_SHIFT_ENV = "MINIMAX_H3_VIDEO_SHIFT"
 AUDIO_SHIFT_ENV = "MINIMAX_H3_AUDIO_SHIFT"
 VSA_SPARSITY_ENV = "MINIMAX_H3_VSA_SPARSITY"
+CUBE_TOPK_RATIOS_ENV = "MINIMAX_H3_CUBE_TOPK_RATIOS"
 
 
 @dataclass(frozen=True)
@@ -218,3 +219,14 @@ def resolve_vsa_config(trained_sparsity: float) -> MiniMaxH3VSAConfig | None:
     from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
 
     return MiniMaxH3VSAConfig(sparsity=sparsity)
+
+
+def resolve_cube_config() -> MiniMaxH3VSAConfig | None:
+    """Cube sparse attention from `MINIMAX_H3_CUBE_TOPK_RATIOS`, comma-separated keep ratios per denoise step as
+    SGLang's `topk_ratio_list` (e.g. "1.0,1.0,0.8,0.7,0.6,0.5,0.5"); None when unset or empty."""
+    raw = os.environ.get(CUBE_TOPK_RATIOS_ENV, "").strip()
+    if not raw:
+        return None
+    from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
+
+    return MiniMaxH3VSAConfig(topk_ratios=tuple(float(r) for r in raw.split(",")))

@@ -6,8 +6,9 @@
 
 `test_pool`: block means vs the mirror, and their gather: every device holds every shard. `test_route`: the block mask
 against tie-robust top-k bounds, with exact ties in the data, `k = k_max`, a cached second call, and in-place request
-swaps. `test_coarse`: the coarse output vs the mirror. `test_large_rungs`: the production rungs, device only: an eager
-call, a two-call capture replayed back to back and a following all-gather complete. `test_traced_replays`: two
+swaps. `test_route_cube`: cube sparse attention's routing (the forced diagonal, the per-step keep ratio and its dense
+steps) against the plain mask. `test_coarse`: the coarse output vs the mirror. `test_large_rungs`: the production
+rungs, device only: an eager call, a two-call capture replayed back to back and a following all-gather complete. `test_traced_replays`: two
 consecutive calls captured once and replayed back to back reproduce eager, also after an in-place request swap.
 `test_repeated_calls`: many eager calls and trace replays all reproduce the first call (the per-call unit claims, unit
 pages and completion flags).
@@ -26,7 +27,12 @@ from loguru import logger
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRequest, torch_reference
-from ....models.transformers.minimax_h3.vsa_prepass import _round_up, compute_topk, vsa_routing_request
+from ....models.transformers.minimax_h3.vsa_prepass import (
+    _round_up,
+    compute_cube_topk,
+    compute_topk,
+    vsa_routing_request,
+)
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry
 from ....utils.tensor import from_torch
@@ -133,7 +139,7 @@ class _Case:
         return out[:, 0]
 
 
-def _routing(case: _Case, ccl_manager) -> BlockTopKRouting:
+def _routing(case: _Case, ccl_manager, *, k_max: int | None = None, force_diagonal: bool = False) -> BlockTopKRouting:
     return BlockTopKRouting(
         mesh_device=case.mesh_device,
         ccl_manager=ccl_manager,
@@ -141,7 +147,8 @@ def _routing(case: _Case, ccl_manager) -> BlockTopKRouting:
         num_heads=HEADS,
         head_dim=HEAD_DIM,
         rows=case.rows,
-        k_max=case.k_max,
+        k_max=case.k_max if k_max is None else k_max,
+        force_diagonal=force_diagonal,
     )
 
 
@@ -284,6 +291,45 @@ def test_route(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, pref
 
     routing.update(case.request, traced=True)
     assert torch.equal(_routed_mask(case, routing), first), "updating back in place must restore the routing"
+
+
+@GALAXY_RING
+@pytest.mark.parametrize(("prefix_segments", "grid", "rung"), QUICK)
+def test_route_cube(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds
+):
+    """The forced diagonal is the plain mask plus each Q block's own column; the per-step ratio changes only k; a
+    ratio-1.0 step routes every real query block dense; all three through one instance updated in place."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    case = _Case(mesh_device, sp_axis, tp_axis, geometry, seed=0, tie=False)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    candidates = int(geometry.is_candidate.sum())
+    ratios = (0.5, 0.25)
+    # As VSAPrepass sizes it for cube: the widest sparse ratio with every block a candidate.
+    k_max = compute_cube_topk(max(ratios), geometry.n_blocks)
+
+    plain = _routing(case, ccl_manager, k_max=k_max)
+    cube = _routing(case, ccl_manager, k_max=k_max, force_diagonal=True)
+    nb = case.nb_pad
+    diagonal = torch.zeros(sp, HEADS, nb, sp * nb, dtype=torch.bool)
+    for s in range(sp):
+        diagonal[s, :, torch.arange(nb), s * nb + torch.arange(nb)] = True
+
+    for ratio in ratios:
+        k = compute_cube_topk(ratio, candidates)
+        request = vsa_routing_request(geometry, nb, k)
+        plain.update(request, traced=False)
+        cube.update(request, traced=True)
+        expected = (_routed_mask(case, plain) != 0) | diagonal
+        assert torch.equal(_routed_mask(case, cube) != 0, expected), f"ratio {ratio}: forced diagonal"
+        logger.info(f"ratio {ratio}: k {k} of {candidates}, {int((expected & ~diagonal).sum())} off-diagonal kept")
+
+    cube.update(vsa_routing_request(geometry, nb, 1, dense=True), traced=True)
+    mask = _routed_mask(case, cube) != 0
+    real = (case.request.counts > 0)[:, None, :, None].expand_as(mask)
+    real_cols = (case.request.counts > 0).reshape(1, 1, 1, -1).expand_as(mask)
+    assert bool(mask[real & real_cols].all()), "a dense step must keep every real block of every real query block"
 
 
 @GALAXY_RING

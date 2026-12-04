@@ -23,7 +23,8 @@ run two phases on every core but the senders:
 Global padded block ``s * nb_pad + b`` is block ``b`` of shard ``s``. A scored Q block keeps every candidate block
 whose fp32 score reaches its k-th largest candidate score (ties at the k-th value are all kept) plus every exempt
 block; an unscored Q block keeps every block (a dense row) when it holds a real token, and nothing when it is a
-pad block.
+pad block. With ``force_diagonal`` every Q block also keeps its own block ``s * nb_pad + b`` (cube sparse attention);
+on a pad block that column holds no token, so the attention op drops it.
 
 ``update`` writes a request's geometry and ``k`` into buffers whose shapes depend only on the constructor
 arguments, in place when traced, so one capture replays for every request; the sort always runs ``k_max`` wide.
@@ -82,7 +83,9 @@ class RoutingRequest:
     k: int
 
 
-def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest) -> dict:
+def torch_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest, *, force_diagonal: bool = False
+) -> dict:
     """The math of the device op on shards ``[S, H, rows, D]``.
 
     Returns ``q_bar``, ``k_bar``, ``v_bar`` ([S, H, nb_pad, D], bf16-rounded block means), ``scores``
@@ -122,6 +125,9 @@ def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: 
     kept |= exempt
     unscored = ~request.scored[:, None, :].expand(kept.shape[:3])
     kept[unscored] = (request.counts > 0)[:, None, :, None].expand_as(kept)[unscored]
+    if force_diagonal:
+        for s in range(S):
+            kept[s, :, torch.arange(nb_pad), s * nb_pad + torch.arange(nb_pad)] = True
 
     probs = torch.softmax(scores.masked_fill(~real, -float("inf")) / math.sqrt(D), dim=-1)
     coarse = torch.einsum("shbc,hcd->shbd", probs, v_glob)
@@ -149,8 +155,10 @@ class BlockTopKRouting:
         rows: int,
         k_max: int,
         math_fidelity=ttnn.MathFidelity.HiFi4,
+        force_diagonal: bool = False,
     ) -> None:
         assert rows % TILE == 0 and head_dim % TILE == 0, (rows, head_dim)
+        self.force_diagonal = force_diagonal
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.sp_axis = sp_axis
@@ -259,13 +267,14 @@ class BlockTopKRouting:
 
     @staticmethod
     def _kernel(
-        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None
+        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None, defines=None
     ) -> ttnn.KernelDescriptor:
         return ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, name),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=list(ct_args),
+            defines=[] if defines is None else defines,
             runtime_args=[] if runtime_args is None else runtime_args,
             common_runtime_args=list(common),
             config=config,
@@ -529,6 +538,7 @@ class BlockTopKRouting:
                         writer_ct,
                         [0] * (len(outs) + len(writer_tail) + 2 + len(pool_tail)),
                         ttnn.WriterConfigDescriptor(),
+                        defines=[("FORCE_DIAGONAL", "1")] if self.force_diagonal else None,
                     ),
                     self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config),
                     self._kernel(
