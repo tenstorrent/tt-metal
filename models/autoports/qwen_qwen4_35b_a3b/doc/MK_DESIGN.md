@@ -782,3 +782,19 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - W3 (larger, from the cost map) one-pull reducers for round 1 (D1 rework): -2 | -9 expected (round 1 gain
     kept, the second pull removed); W4 selection pushed with the barrier-2 release (D2b): -3 | -3.
   Order by payoff: W3 (32K), W4, W2, W1.
+- Layer bug (2026-12-04, new QSA owner): QsaMk inside the QSA layer program gave |err| ~1e37 (layer test: obuf pcc
+  0.2, y NaN) while the prologue's cache writes were exact. Cause: tt/mk/builder.py set UnpackToDestFp32 on a
+  TRISC for every CB index that ANY role of the program declared fp32_dest; indices are per core, so the QSA TRISC
+  inherited the matvec / GR / experts fp32_dest indices on other cores. Fixed in the builder (a828641c217: each
+  role's own CBs only); regression test `test_mk_qsa --layer-cfg [--builder-tiny]` (build_qsa_layer's wiring: qkv
+  Matvec -> XL1 x with semaphore, the layer's 23-core set, out XL1 on (4, 4) -> o feed -> out_proj, 1x4 mesh). The
+  QSA-only builder tests (any core count, 1x1 or 1x4 mesh) could not see it. Also: golden `qsa.attn_out` is the
+  attention output BEFORE the gate; QsaMk's out = attn_out * sigmoid(qsa.gate).
+- Measured (B=1 µs, 4K | 32K, standalone, --phases build unless noted; baseline plain build 66.1 | 86.6, B=32
+  360 | 655):
+  - W3 one-pull reducers (QSA_RED=2; QSA_RED=1 = D1's two pulls; default 0): expected -2 | -9. Round 1 (h1 in)
+    -3.1 | -8.2 as expected, but the owner's single 33 KB pull (8 x 4.2 KB, one barrier) costs +5.4 | +5.9 in
+    round 2, the same as D1's two 128-B pulls: the cost is the pull's round trip on the owner's critical path,
+    not its size. Net +1.4 | -1.4 (phases 66.5 -> 67.9 | 90.5 -> 89.1). Not kept (default off; exact selection
+    incl. --tie in mode 2). A reducer->owner PUSH (reducer waits its contributors, writes its block + semaphore)
+    would remove the round trip; bounded at -1 | -6, not built.
