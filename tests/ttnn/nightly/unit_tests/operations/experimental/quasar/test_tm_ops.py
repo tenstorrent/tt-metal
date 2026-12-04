@@ -1794,3 +1794,35 @@ def test_quasar_transpose_rm_subaligned_output_wider_than_tensor_raises(device, 
     tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
     with expect_error(RuntimeError, "exceeds the tensor width"):
         ttnn.experimental.quasar.transpose(tt_in, 0, 3, memory_config=_width_shard_config(device, 1, 3072, 4))
+
+
+# ND-sharded DRAM input runs on the optimal worker cores of the DRAM banks. The per-core block count must come from
+# the shards each core processes, not from looking the worker up among the bank coordinates, or every count is 0 and
+# the writer waits forever (the same fix as the mainline factory, #64777).
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [2, 1, 96, 128]])
+@pytest.mark.parametrize("output_kind", ["interleaved_dram", "nd_dram", "interleaved_l1"])
+@pytest.mark.parametrize(
+    "distribution_strategy",
+    [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D],
+    ids=["round_robin_1d", "contiguous_1d"],
+)
+def test_quasar_untilize_nd_shard_dram_input(device, tensor_shape, output_kind, distribution_strategy):
+    torch.manual_seed(0)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR, distribution_strategy
+    )
+    nd_dram_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard_spec)
+
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=nd_dram_config
+    )
+    output_memory_config = {
+        "interleaved_dram": ttnn.DRAM_MEMORY_CONFIG,
+        "nd_dram": nd_dram_config,
+        "interleaved_l1": ttnn.L1_MEMORY_CONFIG,
+    }[output_kind]
+
+    output_tensor = ttnn.experimental.quasar.untilize(input_tensor, memory_config=output_memory_config)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
