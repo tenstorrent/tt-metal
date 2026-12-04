@@ -289,6 +289,7 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str], edc: list[dict]) -> Iterat
     runs: list[TestRun] = []
     errors: list[dict] = []
     chips: dict[str, TestedChips] = {}
+    bank_error_banks: set[tuple[str, int]] = set()
 
     stresstest = "MeshDispatchFixture.TensixDeploymentEthernet05StressTest"
     drambidir = "MeshDispatchFixture.TensixDeploymentEthernet04DataIntegrityDramBidir"
@@ -308,22 +309,32 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str], edc: list[dict]) -> Iterat
             runs.append(TestRun(test, errors, chips, e.extra["status"]))
             errors = []
             chips = {}
+            bank_error_banks = set()
         elif e.typ == EventType.MISMATCH:
             errors.append(e.extra)
+            # A failing bank must show up even when no DRAM_BW line follows. checked_bytes is
+            # unknown here, so DRAM_BW fills it in later. Mismatch counts are uint32 words.
+            ensure_chip(e.extra)
+            banks = chips[e.extra["dev_id"]].banks
+            if (e.extra["dev_id"], e.extra["bank"]) not in bank_error_banks:
+                bank = banks.setdefault(e.extra["bank"], TestedBank(0, 0, 0))
+                bank.write_errors += 4 * e.extra["write_failures"]
+                bank.read_errors += 4 * e.extra["read_failures"]
         elif e.typ == EventType.BDF:
             bdfs[e.extra["dev_id"]] = e.extra["bdf"]
         elif e.typ == EventType.BANKERROR:
             ensure_chip(e.extra)
             b = TestedBank(e.extra["checked_bytes"], e.extra["write_err"], e.extra["read_err"])
             chips[e.extra["dev_id"]].banks[e.extra["bank"]] = b
+            # A BANKERROR record is authoritative: later mismatches do not add to it.
+            bank_error_banks.add((e.extra["dev_id"], e.extra["bank"]))
             # print(chips)
         elif e.typ == EventType.DRAMBW:
             ensure_chip(e.extra)
             banks = chips[e.extra["dev_id"]].banks
-            bank = banks.get(e.extra["bank"])
-            if bank is None:
-                bank = TestedBank(e.extra["bytes"], 0, 0)
-                banks[e.extra["bank"]] = bank
+            bank = banks.setdefault(e.extra["bank"], TestedBank(0, 0, 0))
+            if bank.checked_bytes == 0:
+                bank.checked_bytes = e.extra["bytes"]
             bank.write_gbps = e.extra["write_gbps"]
             bank.read_gbps = e.extra["read_gbps"]
             bank.write_bpc = e.extra["write_bpc"]
