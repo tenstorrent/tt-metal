@@ -7,14 +7,17 @@ Blackhole Galaxy, against the CPU reference of block scoring (models/tt_dit/laye
 
 Seeded Q, K, V ``[56, 8 * rows, 128]`` (bf16 values): in the `peaky` kind runs of 128 tokens share one of 8 directions
 in Q and K, so a query block's weight sits on the blocks of its direction; `flat` is unit noise, whose weights are
-nearly equal. Every device holds 14 heads of one shard of ``rows`` tokens.
+nearly equal; in `segments` runs of 24 to 232 tokens, tied to no cell or block, share one of 12 directions, with a
+scale per head. Every device holds 14 heads of one shard of ``rows`` tokens.
 
 `test_prepass`, per scoring mode, selection rule, rows per device and input kind:
   1. the device mask against the reference's mask from the same Q and K, on the full request: the share of differing
      bits, and how far the differing blocks sit from the selection boundary (`_compare`);
   2. the kept fraction, and the kept blocks per query block;
   3. the attention output with the device mask against float64 block-sparse attention with that mask, and both
-     against float64 dense attention;
+     against float64 dense attention; the same op with every real block kept against float64 dense attention is its
+     own accuracy on these inputs (bf16 arithmetic: about 0.9992 on the peaky kinds, 0.9997 on `flat`), and with the
+     device mask it may not be less accurate than that by more than KEEP_ALL_MARGIN;
   4. one captured call (pre-pass and attention), replayed 12 times back to back and 12 times with a device sync each,
      reproduces the eager call's mask and output on every device; a shorter request (the last shard cut, its last
      block and cell ragged) and another tau or keep ratio written in place are honoured by the same capture with no
@@ -81,6 +84,10 @@ HEAD_DIM = 128
 TOPICS = 8
 TOPIC_RUN = 128
 GAIN = 0.72
+# The `segments` kind: directions, the shortest and the longest run, the scale of Q and K (times 0.9 to 1.1 per head).
+SEGMENT_TOPICS = 12
+SEGMENT_RUN = (24, 232)
+SEGMENT_GAIN = 0.75
 # The two parameters of each rule: the first request's, and the one written in place later.
 TAUS = (0.9, 0.6)
 KEEP_RATIOS = (0.1, 0.2)
@@ -100,8 +107,15 @@ QUICK_ROWS = (512, 1184)
 MAX_MASK_DIFF_FRACTION = 5e-3
 MAX_BOUNDARY_GAP_NATS = 1e-2
 TOP_P_BAND = 4e-3
-# Bound of check 3: the op against its own definition on the device mask.
+# Bounds of check 3. The op against its own definition on the device mask; and against its own accuracy: the PCC it
+# may lose to its float64 reference with the device mask, beyond what it loses to float64 dense attention when it
+# keeps every real block of the same inputs. The op accumulates in bf16 (it refuses fp32_dest_acc_en), which sets its
+# PCC on these inputs whatever the mask (HiFi4 instead of HiFi2 does not raise it), so an absolute bound above that
+# PCC cannot hold and one below it says little about the mask. With the device mask the op measured 5e-6 to 1.2e-4
+# above its keep-all PCC at the quick shapes (the op's own tests allow the sparse op 5e-4 below the dense op:
+# DENSE_FLOOR_MARGIN in tests/nightly/blackhole/sdpa/test_sparse_ring_sdpa.py).
 MIN_PCC_BLOCK_SPARSE = 0.998
+KEEP_ALL_MARGIN = 2e-4
 
 
 def _params(prefix: str, cases: tuple) -> list:
@@ -119,6 +133,8 @@ QUICK = _params(
         (SUBBLOCK, TOP_K, 1184, "peaky"),
         (SUBBLOCK, TOP_K, 1184, "flat"),
         (SUBBLOCK, TOP_P, 1184, "peaky"),
+        (DBA, TOP_P, 1184, "segments"),
+        (SUBBLOCK, TOP_K, 1184, "segments"),
     ),
 )
 PRODUCTION = _params(
@@ -143,7 +159,8 @@ PRODUCTION = _params(
 
 def _tokens(kind: str, heads: int, n: int, seed: int) -> list[torch.Tensor]:
     """Seeded Q, K, V ``[heads, n, D]`` as bf16 values. ``flat``: unit noise. ``peaky``: runs of TOPIC_RUN tokens share
-    one of TOPICS directions in Q and K, scaled by GAIN."""
+    one of TOPICS directions in Q and K, scaled by GAIN. ``segments``: runs of SEGMENT_RUN[0] to SEGMENT_RUN[1] tokens
+    share one of SEGMENT_TOPICS directions, scaled by SEGMENT_GAIN times a factor per head."""
     gen = torch.Generator().manual_seed(seed)
 
     def noise(*shape: int) -> torch.Tensor:
@@ -151,6 +168,13 @@ def _tokens(kind: str, heads: int, n: int, seed: int) -> list[torch.Tensor]:
 
     if kind == "flat":
         q, k = noise(heads, n, HEAD_DIM), noise(heads, n, HEAD_DIM)
+    elif kind == "segments":
+        topics = noise(SEGMENT_TOPICS, HEAD_DIM)
+        runs = torch.randint(SEGMENT_RUN[0], SEGMENT_RUN[1] + 1, (n // SEGMENT_RUN[0] + 1,), generator=gen)
+        topic = torch.randint(0, SEGMENT_TOPICS, runs.shape, generator=gen).repeat_interleave(runs)[:n]
+        scale = SEGMENT_GAIN * (0.9 + 0.2 * torch.rand(heads, 1, 1, generator=gen))
+        q = scale * (topics[topic] + 0.6 * noise(n, HEAD_DIM) + 0.4 * noise(heads, n, HEAD_DIM))
+        k = scale * (topics[topic] + 0.6 * noise(n, HEAD_DIM) + 0.4 * noise(heads, n, HEAD_DIM))
     else:
         topics = noise(TOPICS, HEAD_DIM)
         topic = torch.randint(0, TOPICS, (n // TOPIC_RUN + 1,), generator=gen).repeat_interleave(TOPIC_RUN)[:n]
@@ -433,6 +457,16 @@ class _Mesh:
         axes = [None, self.tp_axis, self.sp_axis, None]
         return from_torch(x[None], device=self.mesh_device, dtype=ttnn.bfloat16, mesh_axes=axes)
 
+    def keep_all_mask(self, tokens: tuple[int, ...], nb_pad: int) -> ttnn.Tensor:
+        """The block mask that keeps every real block for every real query block: uint32, per device
+        ``[1, 14, nb_pad, S * nb_pad]``, as the pre-pass returns its mask."""
+        real = _real_blocks64(tokens, nb_pad).reshape(-1)
+        mask = (real[:, None] & real[None, :]).to(torch.int32).expand(1, self.tp * HEADS, -1, -1).contiguous()
+        axes = [None, self.tp_axis, self.sp_axis, None]
+        return from_torch(
+            mask, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=axes
+        )
+
     def read(self, t: ttnn.Tensor) -> torch.Tensor:
         """Per device ``[1, 14, R, C]`` -> ``[TP * 14, S, R, C]``, every device read."""
         per_device = torch.stack([ttnn.to_torch(x)[0] for x in ttnn.get_device_tensors(t)])
@@ -503,12 +537,15 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
     record = {"mode": mode, "rule": rule, "rows": rows, "kind": kind, "block": block, "nb_pad": prepass.nb_pad}
     record["host_reference_seconds"] = round(host_seconds, 1)
 
-    def call() -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def call() -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         routing = prepass(tq, tk)
-        return routing["block_mask"], mesh.attention(tq, tk, tv, routing)
+        return routing["block_mask"], mesh.attention(tq, tk, tv, routing), routing["block_counts"]
 
-    def attention_checks(mask: torch.Tensor, output: torch.Tensor, tokens: tuple[int, ...]) -> dict:
-        """Check 3 on the reference heads and shards."""
+    def attention_checks(
+        mask: torch.Tensor, output: torch.Tensor, tokens: tuple[int, ...], keep_all: torch.Tensor | None = None
+    ) -> dict:
+        """Check 3 on the reference heads and shards. ``keep_all``: the op's output on the reference heads with every
+        real block kept."""
         got = output[list(ref_heads)]
         nb64 = -(-rows // MASK_BLOCK)
         sparse = _attention(q, k, v, mask[:, :, :nb64, :, :nb64], tokens, rows, ref_heads, ref_shards)
@@ -516,7 +553,7 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
         pcc, rel_l2 = _closeness(got, sparse)
         pcc_dense, rel_l2_dense = _closeness(got, dense)
         ref_pcc_dense, ref_rel_l2_dense = _closeness(sparse, dense)
-        return {
+        result = {
             "pcc_vs_block_sparse": pcc,
             "rel_l2_vs_block_sparse": rel_l2,
             "pcc_vs_dense": pcc_dense,
@@ -524,22 +561,32 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
             "block_sparse_pcc_vs_dense": ref_pcc_dense,
             "block_sparse_rel_l2_vs_dense": ref_rel_l2_dense,
         }
+        if keep_all is not None:
+            result["keep_all_pcc_vs_dense"], result["keep_all_rel_l2_vs_dense"] = _closeness(keep_all, dense)
+        return result
 
-    # Eager: checks 1, 2, 3 and 5 on the full request.
-    mask_t, out_t = call()
+    # Eager: checks 1, 2, 3 and 5 on the full request; then the op alone with a mask that keeps every real block.
+    mask_t, out_t, counts_t = call()
     ttnn.synchronize_device(mesh_device)
     eager_mask, eager_out = mesh.read_mask(mask_t), mesh.read_output(out_t)
     ttnn.deallocate(mask_t)
     ttnn.deallocate(out_t)
+    mask_t = mesh.keep_all_mask(full, prepass.nb_pad)
+    out_t = mesh.attention(tq, tk, tv, {"block_mask": mask_t, "block_counts": counts_t})
+    ttnn.synchronize_device(mesh_device)
+    keep_all_out = mesh.read_output(out_t)[list(ref_heads)]
+    ttnn.deallocate(mask_t)
+    ttnn.deallocate(out_t)
     ref = _reference_selection(mode, rule, scores[full], full, rows, first)
     record["full"] = _compare(mode, rule, eager_mask, ref, full, rows)
-    record["full"].update(attention_checks(eager_mask, eager_out, full))
+    record["full"].update(attention_checks(eager_mask, eager_out, full, keep_all_out))
+    del keep_all_out
     logger.info(f"RESULT-PARTIAL {json.dumps(record)}")
     problems = _violations(record["full"], "full request")
 
     # Check 4: one captured call, replayed back to back, then with a sync after every replay.
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    mask_t, out_t = call()
+    mask_t, out_t, _ = call()
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     ttnn.synchronize_device(mesh_device)
     for _ in range(REPLAYS):
@@ -579,8 +626,11 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
     logger.info(f"RESULT {json.dumps(record)}")
 
     assert not problems, problems
+    keep_all = record["full"]["keep_all_pcc_vs_dense"]
+    assert keep_all >= MIN_PCC_BLOCK_SPARSE, f"the op with every real block kept: PCC {keep_all} against dense"
     for name in ("full", "shorter"):
         assert record[name]["pcc_vs_block_sparse"] >= MIN_PCC_BLOCK_SPARSE, (name, record[name])
+        assert record[name]["pcc_vs_block_sparse"] >= keep_all - KEEP_ALL_MARGIN, (name, keep_all, record[name])
     for name in ("back_to_back", "synced", "restored"):
         assert record[f"{name}_mask_identical"], f"{name}: the replayed mask differs from the eager call's"
         assert record[f"{name}_output_identical"], f"{name}: the replayed output differs from the eager call's"
