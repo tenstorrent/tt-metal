@@ -361,13 +361,21 @@ class QsaPrefill:
         return q16, kv, iq
 
     # -------------------------------------------------------------------------------------------- plan
-    def _plan(self, slot, pos0, S):
-        """host-side geometry of one chunk (shared by the QSA layers of the call): rope tables, copy tables"""
+    def release(self):
+        """free every per-chunk device tensor held between calls (the chunk plan: rope / copy tables; debug outputs).
+        Call after the chunk's last QSA layer (before a decode trace replay): nothing per-call stays allocated."""
+        self._plan_key, self._planv = None, None
+        self.dbg = {}
+
+    def _plan(self, slot, pos0, S, Sp):
+        """host-side geometry of one chunk (shared by the QSA layers of the chunk, kept until release() or the next
+        chunk): rope tables, copy tables. Sp = rows of x (a bucket length >= S; rows >= S are padding: never written
+        to the caches, never selected, their outputs are don't-care)"""
         bt = self.state.bt[slot].long()
-        key = (slot, pos0, S, hash(bt.numpy().tobytes()))
+        key = (slot, pos0, S, Sp, hash(bt.numpy().tobytes()))
         if self._plan_key == key:
             return self._planv
-        Sp = rup(S, 32)
+        self.release()
         T = pos0 + S
         P = {}
         P["Sp"], P["T"] = Sp, T
@@ -458,7 +466,9 @@ class QsaPrefill:
 
     # -------------------------------------------------------------------------------------------- call
     def __call__(self, L, x, *, slot: int, pos0: int, S: int):
-        P = self._plan(slot, pos0, S)
+        Sx = int(tuple(x.shape)[-2])
+        assert Sx % 32 == 0 and Sx >= S > 0, (x.shape, S)
+        P = self._plan(slot, pos0, S, Sx)
         W = self.w[L]
         st = self.state.qsa[L]
         Sp, T, Tp, G, Gp = P["Sp"], P["T"], P["Tp"], P["G"], P["Gp"]

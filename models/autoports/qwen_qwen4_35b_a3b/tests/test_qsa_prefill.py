@@ -399,6 +399,53 @@ def run_golden(ttnn, mesh, args):
         c1_ = kc[bt[1, g // 32] * 32 + g % 32]
         print(f"chunked caches == one-shot caches: kv {torch.equal(a0, a1)} kc {torch.equal(c0_, c1_)}")
         ok &= torch.equal(a0, a1) and torch.equal(c0_, c1_)
+    if args.padded:
+        ok &= run_padded(ttnn, mesh, args, L, hw, w, x, dsrc)
+    return ok
+
+
+def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
+    """bucketed lengths: N tokens in a B-row bucket (rows >= N random garbage) into slot 1 vs the unpadded run of the
+    same N tokens into slot 0: output rows < N, selection rows < N, kv / kc caches of tokens < N and the tail equal"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+    ok = True
+    st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
+    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype, dense_src=dsrc)
+    g = torch.Generator().manual_seed(7)
+    for N, B in ((1000, 1024), (3000, 4096)):
+        ys, sels = [], []
+        for slot, rows in ((0, (N + 31) // 32 * 32), (1, B)):
+            xc = torch.randn(rows, 2048, generator=g) * 3.0
+            xc[:N] = x[:N]
+            xd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, rows, 2048), dtype=ttnn.bfloat16,
+                                                layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)),
+                                mesh)  # fmt: skip
+            y = qp(L, xd, slot=slot, pos0=0, S=N)
+            ys.append(sum(t.float().reshape(rows, 2048) for t in chips(ttnn, y))[:N])
+            sels.append(dev_selection(ttnn, qp, N))
+        bt = st.bt.long()
+        t = torch.arange(N)
+        kv = chips(ttnn, st.qsa[L]["kv"])
+        kc = chips(ttnn, st.qsa[L]["kc"])
+        tl = chips(ttnn, st.qsa[L]["tail"])
+        gg = torch.arange(N // 4)
+        same = True
+        for c in range(4):
+            k4 = kv[c].reshape(-1, 4, 512)
+            same &= torch.equal(
+                k4[bt[0, t // 128] * 32 + (t % 128) // 4, t % 4], k4[bt[1, t // 128] * 32 + (t % 128) // 4, t % 4]
+            )
+            same &= torch.equal(kc[c][bt[0, gg // 32] * 32 + gg % 32], kc[c][bt[1, gg // 32] * 32 + gg % 32])
+            t3 = tl[c].float().reshape(32, 4, 128)
+            same &= torch.equal(t3[0, : N % 4], t3[1, : N % 4])
+        dsel = sum(1 for a, b in zip(sels[0], sels[1]) if a[0] != b[0] or a[2] != b[2])
+        p_y = pcc(ys[0], ys[1])
+        print(f"padded N={N} in {B}: y rows < N pcc vs unpadded {p_y:.7f} max|d| {(ys[0] - ys[1]).abs().max().item():.3g}; "
+              f"selection rows differing {dsel}; caches (kv, kc, tail) of tokens < N equal {same}")  # fmt: skip
+        ok &= same and dsel == 0 and p_y > 0.99999
+    qp.release()
     return ok
 
 
@@ -553,6 +600,7 @@ def main():
     ap.add_argument("--sdpa-chunks", type=lambda v: tuple(int(t) for t in v.split(",")), nargs="*", default=[],
                     help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
     ap.add_argument("--decode-w", action="store_true", help="golden: weights from decode Matvecs (dense_src)")
+    ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
                     help="golden case per kernel path: digits prologue kernel, mask tiles[, bf8 tile mask] (11 = all kernels)")  # fmt: skip
