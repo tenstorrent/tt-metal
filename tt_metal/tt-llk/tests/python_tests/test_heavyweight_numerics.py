@@ -37,9 +37,14 @@ from helpers.golden_generator.heavyweight.operations.pipelines.matmul import (
     tilize_kwargs,
 )
 from helpers.llk_params import format_dict
-from helpers.pack import pack_bfp2_b, pack_bfp4_b, pack_bfp8_b
+from helpers.pack import pack_bfp2_b, pack_bfp4_b, pack_bfp8_b, pack_fp8_e4m3
 from helpers.tilize_untilize import untilize_block
-from helpers.unpack import unpack_bfp2_b, unpack_bfp4_b, unpack_bfp8_b
+from helpers.unpack import (
+    unpack_bfp2_b,
+    unpack_bfp4_b,
+    unpack_bfp8_b,
+    unpack_fp8_e4m3,
+)
 
 FP32_MAX = torch.finfo(torch.float32).max
 TILE = 1024
@@ -151,8 +156,9 @@ def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
 
     The grid is read off the bits rather than by truncating twice, which a rule
     keeping one bit too many would also survive. Only the spacing is checked.
-    Range is not: the function quantizes, and the codec that runs after it is
-    what saturates, so an out-of-range input comes back out of range here.
+    Range is not, and an out-of-range input comes back out of range, which
+    :func:`test_the_e4m3_codec_overflows_rather_than_saturating` pins because
+    the codec's answer there is NaN rather than the format's maximum.
     """
     keep = L1_MANTISSA_BITS[l1_format]
     values = _distribution(distribution)
@@ -517,3 +523,48 @@ def test_the_output_flush_leaves_integers_alone():
         values.float().to(torch.int32), values
     ), "pick a value float32 cannot hold, or this passes either way"
     assert torch.equal(flush_output_subnormals(values, DataFormat.Int32), values)
+
+
+#: e4m3 holds 448 at most, and its steps up there are 32 wide, so round to
+#: nearest sends everything up to 448 + 16 back down to 448.
+E4M3_MAX_FINITE = 448.0
+E4M3_OVERFLOW_ABOVE = 464.0
+
+
+def test_the_e4m3_codec_overflows_rather_than_saturating():
+    """What the packer does past the format's maximum, which
+    :func:`truncate_to_l1_lattice` leaves to it and does not model.
+
+    The answer is NaN, not the largest finite value, so a Blackhole pack of an
+    out-of-range datum to Fp8_e4m3 produces NaN in L1. Whether the device
+    agrees is unverified, and this pins the model's side of it so a change
+    shows up here rather than as a silent NaN in a sweep.
+    """
+    values = torch.tensor(
+        [
+            E4M3_MAX_FINITE,
+            E4M3_OVERFLOW_ABOVE,
+            torch.nextafter(
+                torch.tensor(E4M3_OVERFLOW_ABOVE), torch.tensor(float("inf"))
+            ).item(),
+            1e30,
+        ]
+    )
+    out = torch.tensor(unpack_fp8_e4m3(list(pack_fp8_e4m3(values))))[: values.numel()]
+    assert out[0].item() == E4M3_MAX_FINITE
+    assert out[1].item() == E4M3_MAX_FINITE, "the boundary itself rounds down"
+    assert torch.isnan(out[2]), "just past the boundary has to overflow"
+    assert torch.isnan(out[3])
+
+
+def test_the_l1_lattice_leaves_the_e4m3_range_to_the_codec():
+    """Truncation is spacing only, so it hands the codec a value the format
+    cannot hold and the codec decides. Named so the division of labour is
+    findable from either side."""
+    values = torch.tensor([1e30, -1e30])
+    out = truncate_to_l1_lattice(values, DataFormat.Fp8_e4m3)
+    assert out is not None
+    assert torch.all(out.abs() > E4M3_MAX_FINITE), (
+        "truncate_to_l1_lattice has started clamping, so the codec is no "
+        "longer the only thing deciding range and the docstrings are stale"
+    )

@@ -404,9 +404,12 @@ def truncate_to_l1_lattice(
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
     Used for a packer that truncates where the codec would round, so the
-    codec's own conversion afterwards has nothing left to round. Returns None
-    for formats with no lattice here: the MX family, and the block floats,
-    which go through :func:`round_to_block_lattice` instead.
+    codec's own conversion afterwards has no rounding left to do. Spacing
+    only. Range is untouched, and the codec still decides what happens past
+    the format's maximum, which for Fp8_e4m3 is an overflow to NaN above 464
+    rather than a saturation. Returns None for formats with no lattice here:
+    the MX family, and the block floats, which go through
+    :func:`round_to_block_lattice` instead.
     """
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:
