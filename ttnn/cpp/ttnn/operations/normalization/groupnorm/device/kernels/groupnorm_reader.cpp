@@ -221,9 +221,9 @@ void kernel_main() {
     // Float32 input with compute's SFPU shift: k is the sample itself, all 23 mantissa bits. Compute shifts x by it in
     // fp32 on the SFPU (pass 1 and the centred pass 2), so x - k is exact near the pilot and 0 on a constant group; a
     // k truncated by ~2^-10 |x| would leave a constant group a nonzero d whose normalize does not cancel, and Sigma d^2
-    // overflows fp32 for |x| past ~1e20. The root's -k matmul reads k as tf32, which only reaches mean, i.e. b' of the
-    // folded normalize; under the SFPU shift every group is centred (b''), so nothing consumes it. Without the SFPU
-    // shift (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
+    // overflows fp32 for |x| past ~1e20. The root unpacks k to DEST whole: mean = mean' + k feeds b' of the folded
+    // normalize, which a Float32 block takes when its pilot sits far from its group mean (compute centred_gate).
+    // Without the SFPU shift (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
     constexpr bool F32_IN = get_compile_time_arg_val(reader_ct::SFPU_SHIFT) != 0;
     static_assert(!F32_IN || (!IN_BFP8 && IN_ELEM == 4), "the SFPU shift runs on Float32 input only");
     constexpr uint32_t IN_HDR_BYTES = IN_BFP8 ? BFP8_EXP_BYTES : 0;  // ahead of face 0's elements

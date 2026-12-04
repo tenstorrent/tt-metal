@@ -25,7 +25,8 @@
 //                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
 //   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
 //                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
-//                         fires (|mean|*rstd > 4), centred y = (x - k)*a - b'' (centred_window); resident chunks
+//                         fires (|mean|*rstd > 4; Float32: unless the pilot sits far from its group mean),
+//                         centred y = (x - k)*a - b'' (centred_window); resident chunks
 //                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
 // Shift k: one sample per group, x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), first
 // channel of the group], identical on every core of a unit, so the shifted sums combine with no correction. With
@@ -39,8 +40,9 @@
 // even a bf16 output's variance tens of percent off, or negative. The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
 // Float32 input with SFPU_SHIFT: x never crosses srcA before the shift. It is copied to DEST as fp32 (cb_input_f32),
-// the SFPU forms x - k (pass 1: S, Q directly, no shift correction; pass 2: step A of the centred normalize, which
-// every Float32 group takes); the pilot rows and the group shift then carry k as Float32 (fp32_moments_group).
+// the SFPU forms x - k (pass 1: S, Q directly, no shift correction; pass 2: step A of the centred normalize, unless
+// centred_gate picks the folded form); the pilot rows and the group shift then carry k as Float32
+// (fp32_moments_group).
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
 
@@ -51,6 +53,7 @@
 #if defined(WATCHER_ENABLED) || defined(WATCHER_NOINLINE) || defined(ENABLE_LLK_ASSERT)
 #pragma GCC optimize("no-ipa-cp-clone")
 #endif
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -653,7 +656,7 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
 // x is copied to DEST from cb_input_f32 (UnpackToDestFp32: all 23 mantissa bits) and -k from cb_pilot_rows (Float32,
 // UnpackToDestFp32; the reader writes -k into rows 0..3 of faces 0 / 1, so row-group 0 of each face / parity is the
 // -k vector of that face's 8 columns of one parity). k is the full Float32 pilot sample, so a constant group shifts
-// to exactly 0; the root's -k matmul reads it as tf32, which only reaches mean (b', unused: every group is centred).
+// to exactly 0; the root unpacks k to DEST whole (mean, so b' of the folded normalize, carries it).
 // An SFPU vector at sfpi index 8 * face + 2 * row_group + parity holds 4 rows x 8 columns (one parity) of a face;
 // faces F and F + 2 share columns, so all 8 of their vectors of one parity pair with the same -k vector.
 
@@ -1122,7 +1125,7 @@ ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
 //   A  DEST[t]  = x + (-k)          add_tiles_bcast_rows (the pilot row, held through pass 2)
 //   B  DEST[t]  = DEST[t] * a       mul_reuse_dest_tiles<DEST_TO_SRCA> (DEST -> srcA, a full tile on srcB)
 //   C  DEST[t] += 0 - b''           the seed (p2_seed_*) with b'' (rows 16..31 of cb_bprime) and DEST accumulate
-// Float32 input (SFPU_SHIFT, every group, cnt < CHAIN_BLOCK): step A copies -k into slot t + 1 and x into slot t
+// Float32 input (SFPU_SHIFT, cnt < CHAIN_BLOCK): step A copies -k into slot t + 1 and x into slot t
 // (the next tile's x then overwrites that -k), then fp32_centre_sfpu (d = x - k in fp32, rounded to what srcA
 // multiplies exactly), since srcA would hold x as tf32.
 // Tile t reads x tile xi (xi0, +1 per tile; when w wraps from wrap_at back to reset_to, xi skips the W - (wrap_at -
@@ -1176,21 +1179,35 @@ NOINLINE_BLOCK_OP void centred_window(
 // cb_api read_tile_value pattern; the packer gets it too, so all three threads take the same branches). Below the
 // gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
 // form wins.
+// Float32 (SFPU_SHIFT): both forms are compared, since either can be far above a Float32 output's rounding. The
+// folded form's error is ~2^-11 * (|mean| * rstd + 1) (x truncated to tf32 on srcA); the centred form's is about half
+// of ~2^-11 * (|mean - k| * rstd + 1) (d rounded, not truncated), which a pilot sample tens of std from its group mean
+// (an outlier) makes the larger. Centred while max |mean'| * rstd (rows 16..31 of the page) <= max(2 * max |mean| *
+// rstd, 2), compared as the bits of non-negative floats.
 constexpr uint32_t CENTRE_MR_BITS = 0x40800000u;  // 4.0f
+constexpr uint32_t F32_CENTRE_FLOOR_BITS = 0x40000000u;  // 2.0f
+constexpr uint32_t F32_EXP_ONE = 0x00800000u;            // + 1 in the exponent field: x 2
 ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
-    if constexpr (SFPU_SHIFT) {
-        // Float32: always centred. The folded form's ~2^-11 * |mean| / std term is far above a Float32 output's
-        // rounding at any mean; the centred form's error does not grow with the mean.
-        return true;
-    }
     uint32_t flag = 0;
     UNPACK({
         invalidate_l1_cache();
         volatile uint32_t* v =
             reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_group_stats), page));
-        for (uint32_t j = 0; j < 16; ++j) {
-            flag |= static_cast<uint32_t>((v[j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
-            flag |= static_cast<uint32_t>((v[256 + j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+        if constexpr (SFPU_SHIFT) {
+            uint32_t mf = 0, mc = 0;  // max |mean| * rstd, max |mean'| * rstd (float bits)
+            for (uint32_t j = 0; j < 16; ++j) {
+                mf = std::max(mf, v[j] & 0x7FFFFFFFu);
+                mf = std::max(mf, v[256 + j] & 0x7FFFFFFFu);
+                mc = std::max(mc, v[512 + j] & 0x7FFFFFFFu);
+                mc = std::max(mc, v[768 + j] & 0x7FFFFFFFu);
+            }
+            const uint32_t mf2 = mf >= 0x7F000000u ? 0x7F800000u : mf + F32_EXP_ONE;
+            flag = static_cast<uint32_t>(mc <= std::max(mf2, F32_CENTRE_FLOOR_BITS));
+        } else {
+            for (uint32_t j = 0; j < 16; ++j) {
+                flag |= static_cast<uint32_t>((v[j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+                flag |= static_cast<uint32_t>((v[256 + j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+            }
         }
         mailbox_write(ckernel::ThreadId::MathThreadId, flag);
         mailbox_write(ckernel::ThreadId::PackThreadId, flag);
@@ -1241,7 +1258,6 @@ ALWI uint32_t output_cb_for([[maybe_unused]] uint32_t q) {
 // DEST = x*a - b' for n tiles of x_cb from tile x0 (x0 a multiple of W: tile i is channel tile i mod W) -> out_cb.
 // The caller waits x, a and b'.
 ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_cb, bool centred) {
-    centred = SFPU_SHIFT || centred;
     if (!centred) {
         p2_init(x_cb);
     }
@@ -1309,7 +1325,6 @@ constexpr uint32_t UB_NB = W / UB_CT;
 // the pack thread's kernel start, measured).
 template <uint32_t out_cb>
 ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows, bool centred) {
-    centred = SFPU_SHIFT || centred;
     if (!centred) {
         p2_init(x_cb);
     }
@@ -1583,13 +1598,21 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
     cb_wait_front(cb_group_shift, 1);
     if constexpr (EXACT_MOMENTS) {
         // cb_group_shift and cb_gathered_partials are both Float32: one srcA format and one copy init serve every copy,
-        // and the SFPU constants of the sqrt survive the copies, so all three inits run once per call.
+        // and the SFPU constants of the sqrt survive the copies, so all three inits run once per call. A Float32 k
+        // (SFPU_SHIFT) is unpacked straight to DEST (UnpackToDestFp32), with its own copy init: srcA would truncate
+        // it to tf32, a 2^-11 * |k| error in mean that the folded normalize (centred_gate) passes on.
         reconfig_data_format_srca(cb_gathered_partials);
         copy_init(cb_gathered_partials);
         rsqrt_tile_init();
         for (uint32_t i = 0; i < n_img; ++i) {
             tile_regs_acquire();
-            copy_tile(cb_group_shift, 0, 2);
+            if constexpr (SFPU_SHIFT) {
+                copy_init(cb_group_shift);
+                copy_tile(cb_group_shift, 0, 2);
+                copy_init(cb_gathered_partials);
+            } else {
+                copy_tile(cb_group_shift, 0, 2);
+            }
             if (i == 0) {
                 MaybeDeviceZoneScope("c_wait_gather");
                 cb_wait_front(cb_gathered_partials, 2 * R * NU);

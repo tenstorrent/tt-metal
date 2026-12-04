@@ -497,9 +497,11 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     compute_config.unpack_to_dest_mode[cb::SUM_ACC] = UnpackToDestMode::UnpackToDestFp32;
     compute_config.unpack_to_dest_mode[cb::SUMSQ_ACC] = UnpackToDestMode::UnpackToDestFp32;
     if (plan.sfpu_shift) {
-        // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x).
+        // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x), and so does
+        // the root's k (mean, which the folded normalize's b' carries).
         compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
         compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;
+        compute_config.unpack_to_dest_mode[cb::GROUP_SHIFT] = UnpackToDestMode::UnpackToDestFp32;
         if (is_rm) {
             // Lossless tilize: through srcA the ring would already hold x as tf32. Sharded staged rows tilize from
             // RM_STAGE_IN; its alias RM_STAGE_OUT is only packed to, so the unpack mode is RM_STAGE_IN's alone.
