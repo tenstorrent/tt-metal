@@ -95,6 +95,22 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
                 for e in bad[:4].tolist():
                     print(f"  [{label}] chip {c} {name} {e}: device {d[tuple(e)].item():.6g} oracle "
                           f"{o[tuple(e)].item():.6g} ulp {ulp_bf16(o[tuple(e)]).item():.3g} ({len(bad)} such)")  # fmt: skip
+                    if name == "kv" and e[1] < 256:  # k: float64 reference of the same value (norm + RoPE)
+                        t, j = e
+                        x = xr[t, C_K:C_V].double()
+                        nk = x * torch.rsqrt(x.pow(2).mean() + R.EPS) * (1.0 + w.k_norm.double())
+                        f = (
+                            torch.tensor(float(t)) * R.inv_freq()
+                        ).double()  # the fp32 angle (HF), then exact cos / sin
+                        c2 = torch.cat([f.cos(), f.cos()])
+                        s2 = torch.cat([f.sin(), f.sin()])
+                        rh = torch.cat([-nk[R.ROT // 2 : R.ROT], nk[: R.ROT // 2]])
+                        ex = (nk[: R.ROT] * c2 + rh * s2)[j].item() if j < R.ROT else nk[j].item()
+                        nk32 = R.rms(xr[t, C_K:C_V], w.k_norm)
+                        print(f"      float64 {ex:.8g}; torch fp32 pre-bf16 {R.rope(nk32, *R.rope_cos_sin(torch.tensor(t)))[j].item():.8g}; "
+                              f"norm factor fp32 vs f64 rel {((nk32.double() / nk).median() - 1).item():.3g}; "
+                              f"|x c|, |y s| terms {abs((nk[: R.ROT] * c2)[j].item()) if j < R.ROT else 0:.4g}, "
+                              f"{abs((rh * s2)[j].item()) if j < R.ROT else 0:.4g}")  # fmt: skip
             ok &= within
         tl_ok = torch.equal(dtl, uc.tail[: pos_end % 4])
         ok &= tl_ok
