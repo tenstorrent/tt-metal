@@ -181,6 +181,9 @@ void kernel_main() {
         const uint32_t kt = has_sum ? kp + 1 : (kp == 0 ? 1 : kp);
         cbm.reserve_back(1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[0] = kt;
+        // RC_TILEOUT: the last step's tiles (this device's own shard) are packed as tiles (the output is TILE)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[1] =
+            (RC_TILEOUT && i >= (S - 1) * 2 * RC_C) ? 1 : 0;
         EX_STORE_FENCE();
         cbm.push_back(1);
         for (uint32_t z = 0; z < ZERO_BYTES / 4; ++z) {

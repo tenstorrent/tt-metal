@@ -412,17 +412,22 @@ def test_moe_r2(mesh_device):
         parts0 = ring_rs.RS["parts"]
         ring_rs.RS["parts"] = max(1, min(parts0, ts // 2))
         ring_rs.RS["on"] = True
-        for ring_on in (False, True, True):
-            ring_x.RING["on"] = ring_on
+        tile0 = ring_rs.RS["tile"]
+        outs_rs = []
+        for ring_on, tile in ((False, 0), (True, 0), (True, 1), (True, 1)):
+            ring_x.RING["on"], ring_rs.RS["tile"] = ring_on, tile
             calls = ring_rs.RS["calls"]
             out_rs = tok.to_host(moe(tok.to_device(x), tok.masks))
             assert ring_rs.RS["calls"] > calls, "ring_rs path not engaged"
             pcc = torch.corrcoef(torch.stack([out_rs.flatten().float(), out_r2.flatten().float()]))[0, 1].item()
-            logger.info(f"a70 ring_rs (ring_x {ring_on}, parts {ring_rs.RS['parts']}): max |rs - r2| "
+            logger.info(f"a70 ring_rs (ring_x {ring_on}, tile {tile}, parts {ring_rs.RS['parts']}): max |rs - r2| "
                         f"{float((out_rs - out_r2).abs().max())}, PCC {pcc:.7f}")  # fmt: skip
             check("moe_r2_ringrs", out_rs, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             assert pcc >= 0.9999, pcc
-        ring_rs.RS["parts"] = parts0
+            outs_rs.append(out_rs)
+        logger.info(f"a70 ring_rs tile output bitwise equal to row-major: {torch.equal(outs_rs[2], outs_rs[1])}")
+        assert all(torch.equal(o, outs_rs[0]) for o in outs_rs[1:]), "ring_rs variants differ"
+        ring_rs.RS["parts"], ring_rs.RS["tile"] = parts0, tile0
         assert not getattr(ring_x, "TEST_FAILS", []), ring_x.TEST_FAILS
     finally:
         from models.tt_dit.models.transformers.magi2 import ring_rs, ring_x

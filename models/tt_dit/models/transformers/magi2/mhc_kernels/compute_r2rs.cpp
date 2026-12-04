@@ -44,15 +44,22 @@ void kernel_main() {
     CircularBuffer cbxrm(cb_xrm), cbw(cb_w), cbm(cb_meta), cbx(cb_x), cbo(cb_out);
     for (uint32_t t = 0; t < count; ++t) {
         cbm.wait_front(1);
-        uint32_t kt = 0;
+        uint32_t kt = 0, tile_out = 0;
         UNPACK(({
             asm volatile("fence" ::: "memory");
-            kt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_meta).fifo_rd_ptr << 4)[0];
+            volatile tt_l1_ptr uint32_t* meta =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_meta).fifo_rd_ptr << 4);
+            kt = meta[0];
+            tile_out = meta[1];
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, kt);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, kt);
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, tile_out);
+            ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, tile_out);
         }));
         MATH(kt = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         PACK(kt = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        MATH(tile_out = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        PACK(tile_out = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         cbm.pop_front(1);
 
         reconfig_data_format_srca(cb_xrm);
@@ -72,21 +79,38 @@ void kernel_main() {
         reconfig_data_format(cb_x, cb_w);
         pack_reconfig_data_format(cb_out);
         matmul_init(cb_w, cb_x);
-        pack_untilize_dest_init<OUT_CT, DT>(cb_out);
         cbo.reserve_back(DT);
-        for (uint32_t o = 0; o < DT; o += OUT_CT) {
-            tile_regs_acquire();
-            for (uint32_t k = 0; k < kt; ++k) {
-                for (uint32_t i = 0; i < OUT_CT; ++i) {
-                    matmul_tiles(cb_w, cb_x, k, k * DT + o + i, i);
+        if (tile_out) {  // the final sums of this device's own shard, as tiles
+            for (uint32_t o = 0; o < DT; o += OUT_CT) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < kt; ++k) {
+                    for (uint32_t i = 0; i < OUT_CT; ++i) {
+                        matmul_tiles(cb_w, cb_x, k, k * DT + o + i, i);
+                    }
                 }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < OUT_CT; ++i) {
+                    pack_tile(i, cb_out);
+                }
+                tile_regs_release();
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dest<OUT_CT, DT>(cb_out, 1, o / OUT_CT);
-            tile_regs_release();
+        } else {
+            pack_untilize_dest_init<OUT_CT, DT>(cb_out);
+            for (uint32_t o = 0; o < DT; o += OUT_CT) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < kt; ++k) {
+                    for (uint32_t i = 0; i < OUT_CT; ++i) {
+                        matmul_tiles(cb_w, cb_x, k, k * DT + o + i, i);
+                    }
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_untilize_dest<OUT_CT, DT>(cb_out, 1, o / OUT_CT);
+                tile_regs_release();
+            }
+            pack_untilize_uninit(cb_out);
         }
-        pack_untilize_uninit(cb_out);
         cbo.push_back(DT);
         cbx.pop_front(X_PAGES);
         cbw.pop_front(KTMAX);

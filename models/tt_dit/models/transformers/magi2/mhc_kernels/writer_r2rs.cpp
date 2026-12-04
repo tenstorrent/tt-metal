@@ -29,7 +29,7 @@ void kernel_main() {
     constexpr uint32_t TROW_BYTES = 32 * ROW_BYTES;
     constexpr uint32_t S = RC_S, L = RC_L;
     const auto buf_acc = TensorAccessor(buf_args, buf_addr, TROW_BYTES);
-    const auto out_acc = TensorAccessor(out_args, out_addr, ROW_BYTES);
+    const auto out_acc = TensorAccessor(out_args, out_addr, RC_TILEOUT ? 2048 : ROW_BYTES);
     const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
     // per-item done counters on the senders (persistent L1, same address on each sender core; the sender clears each
     // after use): a core may run items ahead of others, so one running count would not say an item is complete
@@ -47,9 +47,15 @@ void kernel_main() {
             cbo.wait_front(DT);
             if (last) {
                 const uint32_t lt = ring_rs::local_tile<RC_TS>(it, m);
+#if RC_TILEOUT  // output [1, HL, R, d] TILE: the tile-row's DT tiles
+                for (uint32_t j = 0; j < DT; ++j) {
+                    noc.async_write(cbo, out_acc, 2048, {.offset_bytes = j * 2048}, {.page_id = lt * DT + j});
+                }
+#else
                 for (uint32_t q = 0; q < 32; ++q) {
                     noc.async_write(cbo, out_acc, ROW_BYTES, {.offset_bytes = q * ROW_BYTES}, {.page_id = lt * 32 + q});
                 }
+#endif
             } else {
                 const uint32_t tt = ring_rs::token_tile<IX_T, RC_TS>(it, m);
                 noc.async_write(cbo, buf_acc, TROW_BYTES, {.offset_bytes = 0}, {.page_id = tt});
