@@ -63,8 +63,7 @@ constexpr size_t MAX_NUM_SENDER_CHANNELS_VC2 = ACTUAL_VC2_SENDER_CHANNELS;
 constexpr size_t VC1_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS;
 constexpr size_t VC2_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS;
 // The sender channels this router has: the compact indices [0, OWN_SENDER_CHANNELS) are valid, and
-// fabric_position_for_compact_sender is only meaningful for them. NUM_SENDER_CHANNELS can be larger: it is the fabric's
-// configured width for this router family, which a narrower router does not fill.
+// fabric_position_for_compact_sender is only meaningful for them.
 constexpr size_t OWN_SENDER_CHANNELS =
     ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
 

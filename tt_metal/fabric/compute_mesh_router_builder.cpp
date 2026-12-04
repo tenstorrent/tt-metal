@@ -17,7 +17,7 @@
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/builder/injection_policy.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_router_pass.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_router.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "llrt/rtoptions.hpp"
@@ -1069,33 +1069,9 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         eth_chan == ctx.master_router_chan);
 }
 
-manifest::Router ComputeMeshRouterBuilder::collect_manifest_router(const ChipRoutingFacts& chip_facts) const {
-    TT_FATAL(
-        connection_registry_ != nullptr,
-        "Fabric manifest: router on channel {} recorded no connections; FabricBuilder records them when the manifest "
-        "is on",
-        location_.eth_chan);
-    // The registry holds every connection on the chip.
-    std::vector<RouterConnectionRecord> connections;
-    for (const auto& connection : connection_registry_->get_all_connections()) {
-        if (connection.source_eth_chan == location_.eth_chan) {
-            connections.push_back(connection);
-        }
-    }
-    const manifest::RouterArgs args(kernel_inputs_by_erisc_);
-    const PacketHeaderConfig packet_header = fabric_context_.get_packet_header_config();
-    ManifestRouterInputs inputs{
-        .erisc_builder = *erisc_builder_,
-        .vc_shape = vc_shape_,
-        .location = location_,
-        .chip_facts = chip_facts,
-        .connections = connections,
-        .args = args,
-        .packet_header = packet_header,
-        .stream_assignment = fabric_context_.get_builder_context().get_stream_assignment(local_node_.mesh_id),
-        .hal = fabric_context_.get_hal(),
-    };
-    return tt::tt_fabric::collect_manifest_router(inputs);
+manifest::Router ComputeMeshRouterBuilder::describe_for_manifest(
+    const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const {
+    return tt::tt_fabric::describe_router(*this, chip_facts, manifest_context);
 }
 
 FabricDatamoverBuilderBase* ComputeMeshRouterBuilder::get_builder_for_vc_channel(

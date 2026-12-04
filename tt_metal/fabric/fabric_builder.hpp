@@ -81,7 +81,7 @@ public:
     void create_kernels();
 
     /**
-     * Collect this chip's manifest facts from its router builders and publish them to the builder context,
+     * Describe this chip for the manifest (manifest::describe_local_chip) and publish it to the builder context,
      * which outlives this FabricBuilder. Must be called after create_kernels().
      */
     void publish_manifest_chip() const;
@@ -96,6 +96,18 @@ public:
      */
     size_t get_num_routers() const { return routers_.size(); }
 
+    /**
+     * The chip's fabric node, its routers by Ethernet channel, and the facts every router on it was built with.
+     */
+    FabricNodeId get_local_fabric_node_id() const { return local_node_; }
+    const std::unordered_map<chan_id_t, std::unique_ptr<FabricRouterBuilder>>& get_routers() const { return routers_; }
+    const ChipRoutingFacts& get_chip_facts() const { return chip_facts_; }
+
+    /**
+     * What every router kernel on the chip is told about the chip's routers.
+     */
+    virtual KernelCreationContext kernel_creation_context() const;
+
 protected:
     /**
      * The router for one live eth channel.
@@ -108,11 +120,6 @@ protected:
      * The chip's handshake master router, once its routers exist. Stock takes the first in routers_.
      */
     virtual chan_id_t pick_master_router_chan() const;
-
-    /**
-     * What every router kernel on the chip is told about the chip's routers.
-     */
-    virtual KernelCreationContext kernel_creation_context() const;
 
     /**
      * RouterConnectionPair - Internal struct for router connection info

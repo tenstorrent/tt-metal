@@ -42,12 +42,8 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_router_layouts_mock.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
     disaggregation/test_kv_chunk_address_table_protobuf.cpp
-    fabric_manifest/test_fabric_manifest.cpp
-    fabric_manifest/test_fabric_manifest_docs.cpp
-    fabric_manifest/test_fabric_manifest_kernel_inputs.cpp
-    fabric_manifest/test_fabric_manifest_writer.cpp
-    fabric_manifest/test_fabric_manifest_type_registry.cpp
-    fabric_manifest/test_fabric_visualizer_json_reader.cpp
+    fabric_manifest/device/test_manifest_fixtures.cpp
+    fabric_manifest/support/manifest_checks.cpp
     fabric_data_movement/test_basic_fabric_apis.cpp
     fabric_data_movement/test_basic_1d_fabric.cpp
     fabric_data_movement/test_mesh_multicast_source_inject.cpp
@@ -68,6 +64,25 @@ set(UNIT_TESTS_FABRIC_SRC
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_inter_domain.cpp
+)
+
+# The fabric manifest's device-free tests, in their own binary.
+set(FABRIC_MANIFEST_UNIT_TESTS_SRC
+    fabric_manifest/support/manifest_checks.cpp
+    fabric_manifest/support/manifest_test_facts.cpp
+    fabric_manifest/unit/test_docs.cpp
+    fabric_manifest/unit/test_field_sets.cpp
+    fabric_manifest/unit/test_json_reader.cpp
+    fabric_manifest/unit/test_model.cpp
+    fabric_manifest/unit/test_names.cpp
+    fabric_manifest/unit/test_padding.cpp
+    fabric_manifest/unit/test_describe_chip.cpp
+    fabric_manifest/unit/test_reader.cpp
+    fabric_manifest/unit/test_round_trip.cpp
+    fabric_manifest/unit/test_router_args.cpp
+    fabric_manifest/unit/test_serialize.cpp
+    fabric_manifest/unit/test_type_registry.cpp
+    fabric_manifest/unit/test_validators.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)

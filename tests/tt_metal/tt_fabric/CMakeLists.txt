@@ -48,6 +48,30 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_manifest_unit_tests
+    PRIVATE
+        tt_metal
+        test_common_libs
+)
+
+target_include_directories(
+    fabric_manifest_unit_tests
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+)
+
+set_target_properties(
+    fabric_manifest_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 add_executable(test_physical_discovery ${UNIT_TESTS_PHYSICAL_DISCOVERY_SRC})
 
 target_link_libraries(
@@ -316,6 +340,7 @@ foreach(
     IN
     ITEMS
         fabric_unit_tests
+        fabric_manifest_unit_tests
         test_physical_discovery
         test_system_health_smoke
         test_fabric_smoke

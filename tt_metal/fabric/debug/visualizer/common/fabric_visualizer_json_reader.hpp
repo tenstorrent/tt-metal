@@ -10,7 +10,7 @@
 //   - every key of an object must be taken, skipped or checked before the object is done.
 // So a key the writer adds or renames without its reader, or a key the reader expects that the writer doesn't write,
 // fails even when its value is a default such as false, 0 or []. Each failure names the value by its JSON pointer,
-// such as "Fabric manifest: /meshes/M0/chips/C1/routers/E0/shape/num_vcs is missing".
+// such as "Fabric manifest: /meshes/M0/chips/C1/routers/E0/shape/num_active_eriscs is missing".
 //
 // Objects are read only through read_object, which fails on any key the read left untaken once it returns, so no
 // object can be read partly by mistake. Arrays are read whole. docs/JSON_READER.md walks through how to use it.
@@ -46,6 +46,9 @@ public:
     const json_pointer& pointer() const { return pointer_; }
 
     bool is_null() const { return value_->is_null(); }
+
+    // Whether the value is a string, for a value that may be a string or something else.
+    bool is_string() const { return value_->is_string(); }
 
     // The value as T: bool, std::string, or an integer type the value fits. Fails on any other JSON type, such as a
     // number written as a string, a fraction, or a negative number read as unsigned.
@@ -131,8 +134,7 @@ public:
         return take(key).read<T>();
     }
 
-    // A key the writer leaves out where it doesn't apply, such as torus on a mesh that isn't one. Nullopt when the
-    // key is missing.
+    // A key the writer leaves out where it doesn't apply. Nullopt when the key is missing.
     std::optional<JsonValueReader> take_optional(std::string_view key);
 
     // A key the writer derives from what else it writes, which the reader has no use for, such as the manifest's

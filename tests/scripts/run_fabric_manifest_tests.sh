@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs the fabric manifest tests that need no fabric hardware:
-#   - the device-free unit tests
+#   - the device-free unit tests, the whole fabric_manifest_unit_tests binary
 #   - the manifest fixtures on mock clusters, one rank or several
-#   - the schema check on every manifest the above runs write, and the rank check on each run's manifests
+#   - the rank check on each run's manifests
 # CI runs it on a CPU runner, as fabric-cpu-manifest in tests/pipeline_reorg/fabric_cpu_only_unit_tests.yaml. The
 # manifest fixtures are named Manifest*Fixture, outside hardware CI's Fabric*Fixture filters, so they run only here.
 #
@@ -15,8 +15,8 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 BUILD_DIR=${BUILD_DIR:-./build}
 BIN=$BUILD_DIR/test/tt_metal/tt_fabric/fabric_unit_tests
+UNIT_BIN=$BUILD_DIR/test/tt_metal/tt_fabric/fabric_manifest_unit_tests
 OUT_DIR=$PWD/generated/fabric_manifest_tests
-CHECK_SCHEMA=tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_schema.py
 CHECK_RANKS=tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_ranks.py
 # tt-run, without needing it installed.
 TT_RUN=ttnn/ttnn/distributed/ttrun.py
@@ -24,7 +24,7 @@ TT_RUN=ttnn/ttnn/distributed/ttrun.py
 # Mock clusters, one rank each.
 CLUSTER_DESCS=tt_metal/third_party/tt-cluster-descriptors
 T3K=$CLUSTER_DESCS/wormhole/t3k_cluster_desc/t3k_cluster_desc.yaml
-BH_4XP150=tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_4xP150.yaml
+BH_4XP150=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_4xP150.yaml
 WH_GALAXY_Y_WRAP=$CLUSTER_DESCS/wormhole/wh_galaxy_y_wrap_only_cluster_desc/wh_galaxy_y_wrap_only_cluster_desc.yaml
 BH_GALAXY_TORUS_XY=$CLUSTER_DESCS/blackhole/bh_galaxy_torus_xy_cluster_desc/bh_x32_torus_xy_cluster_desc.yaml
 
@@ -82,7 +82,7 @@ mkdir -p "$OUT_DIR"
 # Device-free tests
 # ---------------------------------------------------------------------------
 echo "== Device-free tests"
-"$BIN" --gtest_filter='ManifestNames.*:ManifestTypeRegistry.*:ManifestArgs.*:ManifestRouterArgs.*:ManifestPublishedChips.*:ManifestWriter.*:ManifestReader.*:ManifestModel.*:ManifestDocs.*:VisualizerJsonReader.*'
+"$UNIT_BIN"
 
 # ---------------------------------------------------------------------------
 # Single rank
@@ -140,9 +140,6 @@ run_ranks bh_6u_subcontexts 4 'Manifest2DFixture.*' \
 # ---------------------------------------------------------------------------
 # Manifest checks
 # ---------------------------------------------------------------------------
-echo "== Schema check"
-python3 "$CHECK_SCHEMA" "$OUT_DIR"
-
 # A run's ranks name each other's routers; this checks those names hold across the files.
 echo "== Rank check"
 python3 "$CHECK_RANKS" "$OUT_DIR"

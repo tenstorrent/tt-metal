@@ -12,16 +12,20 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
+#include <reflect>
+#include <tt_stl/assert.hpp>
+#include <tt_stl/reflection.hpp>
 #include <hostdevcommon/fabric_common.h>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-umd/types/arch.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
@@ -30,10 +34,11 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
+#include "tt_metal/fabric/erisc_datamover_builder.hpp"
 
-// The fabric manifest's model. The router pass fills in what the router builders know. The topology pass resolves each
-// router's channels against ControlPlane, the cluster and the chip's other routers, and builds the meshes. The
-// describe file fills the run, fabric and arch, and the writer turns the whole model into JSON.
+// The fabric manifest's model. At build time, describe_router describes each router whole, and each
+// chip's FabricBuilder finishes its chip from them. At write time, describe fills the run, fabric, arch and meshes,
+// placing each chip and copying in its finished local part, and the writer turns the whole model into JSON.
 namespace tt::tt_fabric::manifest {
 
 // What a multi-sampled region's change across capture's rounds says about its router. Capture reads a multi-sampled
@@ -119,25 +124,7 @@ struct StreamReg {
     bool active = true;
 };
 
-struct Number {
-    uint32_t value = 0;
-};
-
-struct Flag {
-    bool value = false;
-};
-
-// A value of a configuration enum the kernel is given, such as a direction. No captured bytes hold it, so its type
-// isn't registered: the manifest writes the value and the name of its enumerator.
-struct Enum {
-    uint32_t value = 0;
-    // The enumerator `value` names, in lower case (lower_name), e.g. "east".
-    std::string value_name;
-};
-
 }  // namespace content
-
-using Content = std::variant<content::L1, content::StreamReg, content::Number, content::Flag, content::Enum>;
 
 // Registers an L1 region of `num_elements` Ts, `element_size` bytes apart from `address`, under T's registered name.
 template <typename T>
@@ -148,6 +135,84 @@ content::L1 register_l1_region(uint32_t address, uint32_t num_elements = 1, uint
         .element_size = element_size,
         .type = std::string(get_manifest_type_name<T>())};
 }
+
+// A field that points to an L1 region holding element(s) of type T.
+template <typename T>
+struct L1At : content::L1 {
+    using value_type = T;
+};
+
+// A field that points to a stream register holding a value of type T.
+template <typename T>
+struct StreamReg : content::StreamReg {
+    using value_type = T;
+};
+
+// Types are only `L1At` if they are a specialization of `L1At<T>`.
+template <typename M>
+inline constexpr bool is_l1_at_v = false;
+template <typename T>
+inline constexpr bool is_l1_at_v<L1At<T>> = true;
+
+// Types are only `StreamReg` if they are a specialization of `StreamReg<T>`.
+template <typename M>
+inline constexpr bool is_stream_reg_v = false;
+template <typename T>
+inline constexpr bool is_stream_reg_v<StreamReg<T>> = true;
+
+// Calls on_region(member_name, const content::L1&) for each L1At member of `fields` that holds a region, and
+// on_region(member_name, const content::StreamReg&) for each StreamReg member that holds a register, in declaration
+// order. A typed fields struct holds each as a std::optional, null when the builder allocated none.
+template <typename Fields, typename OnRegion>
+void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
+    reflect::for_each(
+        [&](auto index) {
+            const auto& member = reflect::get<index>(fields);
+            using Member = std::remove_cvref_t<decltype(member)>;
+
+            // We only care about regions, which are L1At or StreamReg. These will always be wrapped by an optional as
+            // the regions may or may not have been allocated by the builder.
+            if constexpr (ttsl::is_specialization_v<Member, std::optional>) {
+                using Value = typename Member::value_type;
+                if constexpr (is_l1_at_v<Value>) {
+                    // L1 region is allocated
+                    if (member.has_value()) {
+                        on_region(reflect::member_name<index>(fields), static_cast<const content::L1&>(*member));
+                    }
+                } else if constexpr (is_stream_reg_v<Value>) {
+                    // Stream reg is allocated
+                    if (member.has_value()) {
+                        on_region(reflect::member_name<index>(fields), static_cast<const content::StreamReg&>(*member));
+                    }
+                }
+            }
+        },
+        fields);
+}
+
+// Whether E's enumerators are 0, 1, 2, ..., so they can index an array.
+template <typename E>
+consteval bool has_dense_enumerators() {
+    for (size_t index = 0; index < enchantum::count<E>; ++index) {
+        if (enchantum::values<E>[index] != static_cast<E>(index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A T for each enumerator of E. Written as an object keyed by each enumerator's lower_enum_name, in E's order
+// (ManifestSerializer<ByEnum>, fabric_manifest_serialize.hpp).
+template <typename E, typename T>
+    requires(has_dense_enumerators<E>())
+struct ByEnum {
+    using enum_type = E;
+    // Indexed by E.
+    std::array<T, enchantum::count<E>> entries;
+
+    T& get(E key) { return entries.at(static_cast<size_t>(key)); }
+    const T& get(E key) const { return entries.at(static_cast<size_t>(key)); }
+};
 
 // One of a router's L1 credit counter arrays (L1CreditCounters).
 enum class CreditCounterArray : uint8_t {
@@ -172,39 +237,45 @@ enum class CreditCounterIndexedBy : uint8_t {
     PEER_SENDER_CHANNEL,
 };
 
-// One element of a credit counter array on the same router.
-struct CounterRef {
-    CreditCounterArray array = CreditCounterArray::TO_SENDER_ACK;
-    uint32_t index = 0;
-};
-
-// A router on the same chip and routing plane, named by the direction it faces.
-struct SiblingRouterRef {
-    eth_chan_directions direction = eth_chan_directions::EAST;
-};
-
 // What names a router on its chip, and makes its key in the chip's routers, such as "E0" (router_key).
 struct RouterKey {
     // The direction the builder built the router facing.
     eth_chan_directions direction = eth_chan_directions::EAST;
     routing_plane_id_t routing_plane = 0;
+
+    bool operator==(const RouterKey&) const = default;
 };
 
 // A router on any chip, named by its chip and its key there.
 struct RouterRef {
     FabricNodeId node{MeshId{0}, 0};
     RouterKey key;
+
+    bool operator==(const RouterRef&) const = default;
+};
+
+// A sender channel on any router, named by its router, its VC and its index within the VC.
+struct SenderChannelRef {
+    RouterRef router;
+    uint32_t vc = 0;
+    uint32_t channel = 0;
+    bool operator==(const SenderChannelRef&) const = default;
 };
 
 // The chip's local worker, as the producer of a sender channel.
-struct LocalWorker {};
+struct Worker {};
 
 // The router's tensix mux, which in mux mode feeds the worker channel with the worker's and the siblings' VC0
 // traffic.
-struct LocalTensixMux {};
+struct TensixMux {};
+
+// A sibling router on the chip.
+struct SiblingRouter {
+    RouterRef router;
+};
 
 // Who writes into a sender channel.
-using SenderChannelProducer = std::variant<LocalWorker, LocalTensixMux, SiblingRouterRef>;
+using SenderChannelProducer = std::variant<Worker, TensixMux, SiblingRouter>;
 
 // Why a channel's step runs or not.
 enum class ChannelStatus : uint32_t {
@@ -219,89 +290,59 @@ enum class ChannelStatus : uint32_t {
     TRIMMED,
 };
 
-// A router's L1 credit counter arrays, shared by every VC that uses counter credits. k_credit_counter_arrays says whose
-// sender channel indexes each. Active when any of the router's ERISCs is fed VC<n>_USES_COUNTER_CREDITS.
-struct L1CreditCounters {
-    content::L1 to_sender_ack;
-    content::L1 to_sender_completion;
-    content::L1 receiver_ack;
-    content::L1 receiver_completion;
-};
-
-// One credit counter array: where L1CreditCounters holds it, and whose sender channel each element belongs to.
-struct CreditCounterArrayLayout {
-    CreditCounterArray array;
-    content::L1 L1CreditCounters::* member;
-    CreditCounterIndexedBy indexed_by;
-};
-
-// Every credit counter array, in CreditCounterArray's order. The to_sender arrays are indexed by this router's sender
-// compact index, and the receiver arrays by the peer router's (the receiver counts credits for the peer's sender
-// channels).
-inline constexpr std::array<CreditCounterArrayLayout, 4> k_credit_counter_arrays{{
-    {CreditCounterArray::TO_SENDER_ACK, &L1CreditCounters::to_sender_ack, CreditCounterIndexedBy::OWN_SENDER_CHANNEL},
-    {CreditCounterArray::TO_SENDER_COMPLETION,
-     &L1CreditCounters::to_sender_completion,
-     CreditCounterIndexedBy::OWN_SENDER_CHANNEL},
-    {CreditCounterArray::RECEIVER_ACK, &L1CreditCounters::receiver_ack, CreditCounterIndexedBy::PEER_SENDER_CHANNEL},
-    {CreditCounterArray::RECEIVER_COMPLETION,
-     &L1CreditCounters::receiver_completion,
-     CreditCounterIndexedBy::PEER_SENDER_CHANNEL},
-}};
-
-static_assert(
-    k_credit_counter_arrays.size() == enchantum::count<CreditCounterArray>,
-    "k_credit_counter_arrays lists every CreditCounterArray");
-static_assert(
-    [] {
-        for (size_t index = 0; index < k_credit_counter_arrays.size(); ++index) {
-            if (k_credit_counter_arrays[index].array != static_cast<CreditCounterArray>(index)) {
-                return false;
-            }
-        }
-        return true;
-    }(),
-    "k_credit_counter_arrays lists each CreditCounterArray at its own value");
-
-// The region `array` names in `counters`, such as the region a CounterRef's element is in.
-inline const content::L1& credit_counter_region(const L1CreditCounters& counters, CreditCounterArray array) {
-    return counters.*k_credit_counter_arrays.at(static_cast<size_t>(array)).member;
+// Whose sender channel each element of `array` belongs to: this router's for the to_sender arrays, which count
+// credits back to its own senders, and the peer's for the receiver arrays, which count credits for the peer's senders.
+constexpr CreditCounterIndexedBy credit_counter_indexed_by(CreditCounterArray array) {
+    switch (array) {
+        case CreditCounterArray::TO_SENDER_ACK:
+        case CreditCounterArray::TO_SENDER_COMPLETION: return CreditCounterIndexedBy::OWN_SENDER_CHANNEL;
+        case CreditCounterArray::RECEIVER_ACK:
+        case CreditCounterArray::RECEIVER_COMPLETION: return CreditCounterIndexedBy::PEER_SENDER_CHANNEL;
+    }
+    // Every CreditCounterArray is handled above.
+    TT_FATAL(false, "unreachable: every CreditCounterArray is handled above");
 }
 
-// Whose sender channel each element of `array` belongs to.
-inline CreditCounterIndexedBy credit_counter_indexed_by(CreditCounterArray array) {
-    return k_credit_counter_arrays.at(static_cast<size_t>(array)).indexed_by;
-}
+// A router's L1 credit counter arrays, each one region, by CreditCounterArray, shared by every VC that uses counter
+// credits. Whose sender channel each element belongs to is fixed by the array (credit_counter_indexed_by). Active when
+// any of the router's ERISCs is fed VC<n>_USES_COUNTER_CREDITS.
+using L1CreditCounters = ByEnum<CreditCounterArray, content::L1>;
 
-// High level information about a particular router.
-struct RouterIdentity {
+// A core's coordinates on its chip.
+struct CoreCoordinates {
+    uint32_t x = 0;
+    uint32_t y = 0;
+
+    bool operator==(const CoreCoordinates&) const = default;
+};
+
+// Where a router runs on its chip: its Ethernet channel and that channel's core.
+struct RouterPlacement {
     uint32_t eth_chan = 0;
-    RouterKey key;
-    tt::tt_metal::CoreCoord logical_core;
-    tt::tt_metal::CoreCoord virtual_core;
+    CoreCoordinates logical_core;
+    CoreCoordinates virtual_core;
 };
 
 // Ethernet link information about a particular router.
 struct EthLink {
     EdgeCapability edge_capability = EdgeCapability::INTRAMESH_CARDINAL;
-    bool is_dispatch_link = false;
     // Null when ControlPlane connects the channel to nothing, or to a channel the peer's builder built no router on.
     std::optional<RouterRef> peer;
     bool cross_host = false;
     bool wrap = false;
+    bool dispatch_link = false;
 };
 
-// Information about the "shape" of a router, i.e. the number of VCs, senders, receivers, and active ERISCs.
-struct RouterShape {
-    uint32_t num_vcs = 0;
-    std::array<uint32_t, builder_config::MAX_NUM_VCS> senders_per_vc = {};
-    std::array<uint32_t, builder_config::MAX_NUM_VCS> receivers_per_vc = {};
+// The structure of a router beyond its channels (RouterChannels has the VCs and the channels on each): its active
+// ERISCs and its extensions.
+struct RouterStructure {
     uint32_t num_active_eriscs = 0;
     bool channel_trimming_overrides_applied = false;
     bool has_tensix_extension = false;
 };
 
-// The group a field belongs to. Mainly for logical grouping of information in decode / visualizer.
+// The group a fields member belongs to, set by its source table entry. The manifest writes each member's in
+// field_categories, so decode and the UI can group fields by it.
 enum class FieldCategory : uint8_t {
     LIFECYCLE,
     KERNEL_PARAMS,
@@ -310,39 +351,160 @@ enum class FieldCategory : uint8_t {
     DIAGNOSTICS,
 };
 
-// A fact the router kernel is fed, read through the field tables (fabric_manifest_fields.hpp).
-struct Field {
-    std::string key;
-    // Tag used for logical grouping of information in decode / visualizer.
-    FieldCategory category = FieldCategory::LIFECYCLE;
-    // Underlying content that the value the kernel is fed points to. Null when the field is a buffer or stream
-    // register the builder did not allocate, which the kernel is fed as address 0 or k_unused_stream_id.
-    std::optional<Content> content;
+// An element's key in its KeyedList. Not written as a member: the list writes it as the element's key
+// (ManifestSerializer<KeyedList>, fabric_manifest_serialize.hpp).
+template <typename T>
+struct Key {
+    using value_type = T;
+    T value;
+    bool operator==(const Key&) const = default;
 };
 
-// The credits a sender channel receives back from the peer's receiver, as one ERISC is told to read them.
-struct SenderChannelCredits {
-    // Only on VC0, on an ERISC with bubble flow control.
-    std::optional<CounterRef> acked;
-    CounterRef completed;
+// A list whose elements each have one Key member. Written as an object of the elements keyed by that member, in list
+// order (ManifestSerializer<KeyedList>, fabric_manifest_serialize.hpp).
+template <typename T>
+struct KeyedList : std::vector<T> {
+    using std::vector<T>::vector;
 };
 
-// A field table's fields as each ERISC's arguments give them. Indexed by ERISC id.
-using FieldsByErisc = std::vector<std::vector<Field>>;
+// A T for each of a router's ERISCs, indexed by ERISC id. Written as an object keyed erisc<N>, in ERISC id order
+// (ManifestSerializer<ByErisc>, fabric_manifest_serialize.hpp).
+template <typename T>
+struct ByErisc : std::vector<T> {
+    using std::vector<T>::vector;
+};
+
+// A T for each of a router's VCs, indexed by VC. Written as an object keyed vc<N>, in VC order
+// (ManifestSerializer<ByVc>, fabric_manifest_serialize.hpp).
+template <typename T>
+struct ByVc : std::vector<T> {
+    using std::vector<T>::vector;
+};
+
+// A T for each channel of one kind on a VC, indexed by the channel's index on the VC. Written as an object keyed ch<N>,
+// in channel order (ManifestSerializer<ByChannel>, fabric_manifest_serialize.hpp).
+template <typename T>
+struct ByChannel : std::vector<T> {
+    using std::vector<T>::vector;
+};
+
+// What each ERISC is fed for the router as a whole, one member per entry of its source table
+// (SourceTable<RouterFields>, fabric_manifest_fields.hpp).
+struct RouterFields {
+    // Lifecycle
+    std::optional<L1At<EDMStatus>> edm_status;
+    std::optional<L1At<TerminationSignal>> termination_signal;
+    std::optional<L1At<uint32_t>> local_sync;
+    std::optional<L1At<uint32_t>> local_tensix_sync;
+    std::optional<L1At<erisc::datamover::handshake::handshake_info_t>> handshake;
+    bool handshake_sender = false;
+    std::optional<StreamReg<uint32_t>> erisc_sync;
+    std::optional<StreamReg<CoordinatedEriscContextSwitchState>> retrain_sync;
+
+    // Flow control
+    std::optional<L1At<uint32_t>> notify_worker_src;
+
+    // Kernel parameters
+    eth_chan_directions my_direction{};
+    bool wait_for_host_signal = false;
+    bool idle_context_switching = false;
+    uint32_t context_switch_interval = 0;
+    uint32_t handshake_context_switch_timeout = 0;
+    bool txq_spin_wait_completion_ack = false;
+    uint32_t txq_accept_ahead = 0;
+    uint32_t txq_seq_update_timeout = 0;
+    bool risc_cpu_data_cache = false;
+    bool vc0_bubble_flow_control = false;
+    // Fed only with deadlock avoidance on.
+    std::optional<uint32_t> injection_min_free_slots;
+    bool speedy_vc0 = false;
+    // The router's pair of NoC VCs: forwards to the next router go out on one, writes to this chip on the other.
+    uint32_t forward_noc_vc = 0;
+    uint32_t local_write_noc_vc = 0;
+    // Whether every path uses one NoC, which keeps the kernel from presetting its forward command buffers.
+    bool all_paths_use_same_noc = false;
+
+    // Diagnostics
+    std::optional<L1At<std::byte>> perf_telemetry;
+    std::optional<L1At<CodeProfilingTimerResult>> code_profiling;
+    bool channel_trimming_capture_enabled = false;
+    // Fed only with the channel trimming capture on.
+    std::optional<L1At<ChannelTrimmingOverrides>> channel_trimming_capture;
+
+    // What differs between a router's ERISCs by design: each one's role, its handshake, and its context switching.
+    bool local_handshake_master = false;
+    bool handshake_enabled = false;
+    bool context_switch_enabled = false;
+    bool opens_vc0_downstream_connections = false;
+    bool opens_vc1_downstream_connections = false;
+    uint32_t teardown_check_iterations = 0;
+    uint32_t telemetry_stats_mask = 0;
+    bool telemetry_enabled = false;
+    uint32_t perf_telemetry_mode = 0;
+    uint32_t code_profiling_timers = 0;
+    uint32_t sender_txq = 0;
+    uint32_t receiver_txq = 0;
+    bool intermesh_router = false;
+    bool intermesh_edge = false;
+    bool intramesh_edge = false;
+    uint32_t vc0_downstream_edm_size = 0;
+    uint32_t vc1_downstream_edm_size = 0;
+    // Fed only on 2D fabric.
+    std::optional<uint32_t> mesh_x_size;
+    std::optional<uint32_t> mesh_y_size;
+};
+
+// What each ERISC is fed for a sender channel, one member per entry of its source table
+// (SourceTable<SenderChannelFields>, fabric_manifest_fields.hpp).
+struct SenderChannelFields {
+    bool first_level_ack = false;
+    bool is_injection_channel = false;
+    std::optional<StreamReg<uint32_t>> free_slots;
+    uint32_t producer_credit_return_noc = 0;
+    FabricEriscDatamoverConfig::NocCmdBuf producer_credit_return_cmd_buf{};
+    std::optional<L1At<connection_interface::ConnectionValue>> connection;
+    std::optional<L1At<EDMChannelWorkerLocationInfo>> conn_info;
+    std::optional<L1At<SenderChannelProducerCursor>> buffer_index_sem;
+    bool static_connection = false;
+    bool live_check_skip = false;
+};
+
+// What each ERISC is fed for a receiver channel, one member per entry of its source table
+// (SourceTable<ReceiverChannelFields>, fabric_manifest_fields.hpp).
+struct ReceiverChannelFields {
+    bool forwarding_disabled = false;
+    // Fed only on 2D fabric.
+    std::optional<bool> intermesh_ingress;
+    uint32_t forward_noc = 0;
+    FabricEriscDatamoverConfig::NocCmdBuf forward_data_cmd_buf{};
+    FabricEriscDatamoverConfig::NocCmdBuf forward_sync_cmd_buf{};
+    uint32_t downstream_sender_num_slots = 0;
+    uint32_t local_write_noc = 0;
+    FabricEriscDatamoverConfig::NocCmdBuf local_write_cmd_buf{};
+    std::optional<StreamReg<uint32_t>> pkts_sent;
+    uint32_t completion_group_size = 0;
+    uint32_t num_trids = 0;
+    uint32_t trid_start = 0;
+};
 
 // A sender channel that takes packets from its producer and sends them over Ethernet to the peer's receiver.
 struct SenderChannel {
     ChannelStatus status = ChannelStatus::ACTIVE;
     // IDs of the ERISCs that run the channel's step.
-    std::vector<uint32_t> serviced_by;
+    std::vector<uint32_t> serviced_by_eriscs;
     // Null when nothing feeds the channel.
     std::optional<SenderChannelProducer> producer;
     // Null when the channel has no slots.
     std::optional<content::L1> ring_buffer;
-    // Indexed by ERISC id.
-    std::vector<SenderChannelCredits> credits_by_erisc;
-    // Arguments the kernel is fed for the channel, read through the field table.
-    FieldsByErisc fields_by_erisc;
+    // What each ERISC is fed for the channel.
+    ByErisc<SenderChannelFields> fields;
+};
+
+// The slots of a receiver channel on the link peer, as this router is told them. Plain numbers, not a region: the slots
+// are in the peer's L1.
+struct PeerReceiverSlots {
+    uint32_t base_address = 0;
+    uint32_t num_slots = 0;
 };
 
 // A receiver channel that takes packets from the peer's senders over Ethernet, delivers them locally, and forwards
@@ -350,53 +512,69 @@ struct SenderChannel {
 struct ReceiverChannel {
     ChannelStatus status = ChannelStatus::ACTIVE;
     // IDs of the ERISCs that run the channel's step.
-    std::vector<uint32_t> serviced_by;
-    // The VC whose downstream edges each ERISC gives the channel's step, indexed by ERISC id. Null on an ERISC that
-    // doesn't run the step, or whose step forwards to no sibling.
-    std::vector<std::optional<uint32_t>> forwards_on_by_erisc;
+    std::vector<uint32_t> serviced_by_eriscs;
+    // The VC whose downstream edges each ERISC gives the channel's step. Null on an ERISC that doesn't run the step,
+    // or whose step forwards to no sibling.
+    ByErisc<std::optional<uint32_t>> forwards_on_vc;
     // Null when the channel has no slots.
     std::optional<content::L1> ring_buffer;
-    // Arguments the kernel is fed for the channel, read through the field table.
-    FieldsByErisc fields_by_erisc;
+    // The peer's receiver channel at the same index, which the senders writing over Ethernet on its VC fill.
+    ByErisc<PeerReceiverSlots> peer_receiver_slots;
+    // What each ERISC is fed for the channel.
+    ByErisc<ReceiverChannelFields> fields;
 };
 
-// A router's channels.
+// A router's channels, on each of its VCs: the sizes are the router's VC and channel counts.
 struct RouterChannels {
-    // Indexed [vc][channel], over RouterShape's counts.
-    std::vector<std::vector<SenderChannel>> senders;
-    std::vector<std::vector<ReceiverChannel>> receivers;
+    ByVc<ByChannel<SenderChannel>> senders;
+    ByVc<ByChannel<ReceiverChannel>> receivers;
 };
 
-// The sender channel a downstream edge lands on: a sibling's, on the edge's VC.
-struct DownstreamChannel {
-    SiblingRouterRef target;
-    uint32_t landing_channel = 0;
+// What each ERISC is fed for a downstream edge, one member per entry of its source table
+// (SourceTable<DownstreamEdgeFields>, fabric_manifest_fields.hpp).
+struct DownstreamEdgeFields {
+    std::optional<StreamReg<uint32_t>> free_slots;
+    std::optional<L1At<uint32_t>> teardown_sem;
+    // Where the landing channel is, as this router is told. Plain numbers, not regions: the addresses are in the
+    // landing router's L1.
+    uint32_t landing_ring_buffer_base = 0;
+    uint32_t landing_noc_x = 0;
+    uint32_t landing_noc_y = 0;
+    uint32_t landing_connection = 0;
+    uint32_t landing_conn_info = 0;
 };
 
 // A persistent connection on one VC from this router to a sender channel of a router on the same chip and routing
 // plane. The receivers forwarding on the VC write through it. In mux mode a VC0 edge into a sibling ends at the
 // sibling's tensix mux instead.
 struct DownstreamEdge {
-    // The kernel's EDGE_<n>: the sibling's compact index among this router's other directions, plus one.
-    uint32_t edge = 0;
-    DownstreamChannel downstream_channel;
+    // The edge's number, the kernel's EDGE_<n>: the sibling's compact index among this router's other directions,
+    // plus one. Written as the edge's key, edge<n>.
+    Key<uint32_t> number;
+    // The sibling's sender channel the edge lands on, on the edge's VC.
+    SenderChannelRef downstream_channel;
     bool through_tensix_mux = false;
-    FieldsByErisc fields_by_erisc;
+    ByErisc<DownstreamEdgeFields> fields;
 };
 
-// The VCs the kernel has a downstream array for, VC0 and VC1 (VC<v>_DOWNSTREAM_EDM_SIZE): the others never forward to
-// a sibling.
-inline constexpr uint32_t k_num_vcs_with_downstream_array = 2;
+// The VCs the kernel has a downstream array for (VC<v>_DOWNSTREAM_EDM_SIZE): the others never forward to a sibling.
+// Their lower_enum_names are the VCs' keys, vc0 and vc1.
+enum class DownstreamArrayVc : uint8_t {
+    VC0,
+    VC1,
+};
 
-// One 2D router's live downstreams on each VC with a downstream array: the directions it forwards packets to, one
-// Routing2DCodec action bit per direction. The router ignores every other bit of a packet's action.
-using LiveDownstreamMasks = std::array<uint8_t, k_num_vcs_with_downstream_array>;
+inline constexpr uint32_t k_num_vcs_with_downstream_array = enchantum::count<DownstreamArrayVc>;
+
+// For each VC with a downstream array, the directions the router forwards packets to on it. Indexed by
+// DownstreamArrayVc rather than a ByVc: it always has both, whatever VCs the router has.
+using LiveDownstreams = ByEnum<DownstreamArrayVc, std::vector<eth_chan_directions>>;
 
 // One RISC the router's kernel runs on.
 struct Erisc {
     // The processor the kernel is created on, among the ones the HAL defines for the ERISC mode.
     tt::tt_metal::DataMovementProcessor processor = tt::tt_metal::DataMovementProcessor::RISCV_0;
-    // The ERISC on the Ethernet core that the processor runs on, which indexes CoreRegisters::reset_masks.
+    // The ERISC on the Ethernet core that the processor runs on, which indexes SoftResetRegister::reset_masks.
     uint32_t physical_erisc = 0;
     // The level the builder compiled and linked the kernel at (get_kernel_opt_level).
     tt::tt_metal::KernelBuildOptLevel opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
@@ -404,20 +582,25 @@ struct Erisc {
 
 // Information about a router.
 struct Router {
-    RouterIdentity identity;
+    // The router's direction and routing plane, which name it on its chip. Written as <direction><routing_plane>, such
+    // as E0.
+    Key<RouterKey> key;
+    RouterPlacement placement;
     EthLink link;
-    RouterShape shape;
+    RouterStructure shape;
     // Always reserved, although not always used. Whether a VC uses them is its mesh's credit_transport backing.
     L1CreditCounters credit_counters;
     RouterChannels channels;
-    // Indexed [vc], by edge.
-    std::vector<std::vector<DownstreamEdge>> intra_chip_downstream_edges;
-    // Null in 1D, where a packet's route says only whether to forward, to the router's one downstream.
-    std::optional<LiveDownstreamMasks> live_downstreams;
-    // The router's fields passed to the kernel, per ERISC.
-    FieldsByErisc fields_by_erisc;
-    // Indexed by ERISC id.
-    std::vector<Erisc> eriscs;
+    // Each of the router's VCs' edges, ordered by edge.
+    ByVc<KeyedList<DownstreamEdge>> intra_chip_downstream_edges;
+    // The directions the router forwards packets to on each VC with a downstream array, in enum order, each once. The
+    // router ignores a packet's action for any other direction. Null in 1D, where a packet's route says only whether
+    // to forward, to the router's one downstream.
+    std::optional<LiveDownstreams> live_downstreams;
+    // What each ERISC is fed for the router as a whole.
+    ByErisc<RouterFields> fields;
+    // The RISCs the router's kernel runs on.
+    ByErisc<Erisc> eriscs;
     // The L1 past the channel buffers. Null when the router has no leftover L1. Never active: nothing is placed there.
     std::optional<content::L1> leftover_l1;
 };
@@ -426,34 +609,48 @@ struct Router {
 // (KernelCreationContext).
 struct LocalSync {
     // The router that leads the sync.
-    std::optional<RouterRef> master;
+    RouterRef master;
     uint32_t num_routers = 0;
     // Bit N is set for the router on Ethernet channel N.
     uint32_t router_channels_mask = 0;
 };
 
-// Information about a chip. Every chip in the mesh graph is listed, local or not; a chip this rank can't map to a
-// device is remote, and has only its identity.
+// A 64-bit id written as 0x and 16 hex digits (make_asic_id_text), such as an ASIC id.
+struct HexU64 {
+    uint64_t value = 0;
+    bool operator==(const HexU64&) const = default;
+};
+
+// What only a chip this rank drives has: its ids and what its routers are.
+struct LocalChip {
+    // Process-local id for the chip.
+    ChipId physical_chip_id = 0;
+    // Hardware id for the chip.
+    HexU64 asic_id;
+    ZPortRole z_port_role = ZPortRole::NONE;
+    // Null when the chip has no routers.
+    std::optional<LocalSync> local_sync;
+    KeyedList<Router> routers;
+};
+
+// Information about a chip. Every chip in the mesh graph is listed, local or not; a chip this rank doesn't drive is
+// remote, and has only its place.
 struct Chip {
-    // Mesh-local id for the chip.
-    FabricNodeId fabric_node_id{MeshId{0}, 0};
+    // The chip's id in its mesh, written as C<chip_id>. Its FabricNodeId is its mesh's id and this
+    // (get_fabric_node_id).
+    Key<LogicalChipId> chip_id;
     // The chip's coordinates in its mesh.
     std::vector<uint32_t> mesh_coord;
     // Which host rank of the chip's mesh owns it
     std::optional<uint32_t> host_rank;
-    // Process-local id for the chip. Null for a remote chip.
-    std::optional<ChipId> physical_chip_id;
-    // Hardware id for the chip. Null for a remote chip.
-    std::optional<uint64_t> asic_id;
-    ZPortRole z_port_role = ZPortRole::NONE;
-    // Null when the chip has no routers.
-    std::optional<LocalSync> local_sync;
-    std::vector<Router> routers;
+    // Null for a remote chip. A local chip that built no routers has a LocalChip with none.
+    std::optional<LocalChip> local;
 };
 
 // What carries one VC's sender credits on a mesh.
 struct VcCreditTransport {
-    uint32_t vc = 0;
+    // Written as vc<N>.
+    Key<uint32_t> vc;
     CreditBacking backing = CreditBacking::STREAM_REGISTER;
 };
 
@@ -465,16 +662,18 @@ struct MeshTorus {
 
 // A mesh in the mesh graph, and its chips.
 struct Mesh {
-    MeshId mesh_id{0};
+    // The mesh's id, written as M<mesh_id>.
+    Key<MeshId> mesh_id;
     std::vector<uint32_t> shape;
-    // 2D meshes only.
-    std::optional<MeshTorus> torus;
+    // Which axes wrap, as the mesh graph connects the mesh.
+    MeshTorus torus;
     bool express_routing = false;
     // The axis the express links run along (the router's FABRIC_EXPRESS_AXIS define). Null when express routing is off.
     std::optional<Fabric2DAxis> express_axis;
-    // Each VC's credit transport, for meshes on this host only. VCs no router has senders on are left out.
-    std::optional<std::vector<VcCreditTransport>> credit_transport;
-    std::vector<Chip> chips;
+    // Each VC's credit transport, in VC order. VCs no router has senders on are left out. Null on a mesh on another
+    // host, which this host plans no credits for.
+    std::optional<KeyedList<VcCreditTransport>> credit_transport;
+    KeyedList<Chip> chips;
 };
 
 // An L1 area on every router core that the architecture fixes, rather than the builder allocates. The manifest keys
@@ -498,25 +697,8 @@ enum class ArchArea : uint8_t {
     BASE_FW_POSTCODE,
 };
 
-static_assert(
-    [] {
-        for (size_t index = 0; index < enchantum::count<ArchArea>; ++index) {
-            if (enchantum::values<ArchArea>[index] != static_cast<ArchArea>(index)) {
-                return false;
-            }
-        }
-        return true;
-    }(),
-    "ArchArea's enumerators are 0, 1, 2, ..., since ArchAreas indexes its regions by them");
-
 // The region of each ArchArea on a router core. An area is null when the architecture doesn't have it.
-struct ArchAreas {
-    // Indexed by ArchArea.
-    std::array<std::optional<content::L1>, enchantum::count<ArchArea>> regions;
-
-    std::optional<content::L1>& get(ArchArea area) { return regions.at(static_cast<size_t>(area)); }
-    const std::optional<content::L1>& get(ArchArea area) const { return regions.at(static_cast<size_t>(area)); }
-};
+using ArchAreas = ByEnum<ArchArea, std::optional<content::L1>>;
 
 // How the router kernel writes its heartbeat word (ArchArea::HEARTBEAT): magic | its 16-bit iteration count, every
 // period_iters main-loop iterations.
@@ -526,28 +708,24 @@ struct HeartbeatProtocol {
     uint32_t period_iters = 0;
 };
 
-// The addresses of a router core's soft reset and wall clock registers.
-struct CoreRegisters {
-    uint32_t soft_reset = 0;
-    // Indexed by physical ERISC: the soft_reset bit that holds it in reset.
+// A 32-bit register on a router core.
+struct CoreRegister {
+    uint32_t address = 0;
+};
+
+struct SoftResetRegister {
+    uint32_t address = 0;
+    // Indexed by physical ERISC: the bit that holds it in reset.
     std::vector<uint32_t> reset_masks;
+};
+
+// A router core's soft reset and wall clock registers, in the order they're read.
+struct CoreRegisters {
+    SoftResetRegister soft_reset;
     // Reading the low word latches the high word, so the low word is read first.
-    uint32_t wall_clock_low = 0;
-    uint32_t wall_clock_high = 0;
+    CoreRegister wall_clock_low;
+    CoreRegister wall_clock_high;
 };
-
-// One core register: its name in the manifest, and its member of CoreRegisters.
-struct CoreRegisterLayout {
-    std::string_view name;
-    uint32_t CoreRegisters::* address;
-};
-
-// The core registers in the order they're read, which is the order the manifest lists them in.
-inline constexpr std::array<CoreRegisterLayout, 3> k_core_registers{{
-    {"soft_reset", &CoreRegisters::soft_reset},
-    {"wall_clock_low", &CoreRegisters::wall_clock_low},
-    {"wall_clock_high", &CoreRegisters::wall_clock_high},
-}};
 
 // The whole L1 of the Ethernet core a router runs on: size_bytes bytes from address.
 struct EthCoreL1 {
@@ -566,9 +744,9 @@ struct NocAddressLayout {
 
 // What the manifest describes of the architecture the routers run on.
 struct Arch {
-    tt::ARCH arch = tt::ARCH::Invalid;
+    tt::ARCH name = tt::ARCH::Invalid;
     EthCoreL1 l1;
-    ArchAreas areas;
+    ArchAreas l1_areas;
     HeartbeatProtocol heartbeat_protocol;
     CoreRegisters core_registers;
     // FABRIC_TELEMETRY_VERSION: which layout of FabricTelemetry the fabric_telemetry area holds.
@@ -658,13 +836,19 @@ struct ManifestFacts {
     RunInfo run;
     FabricInfo fabric;
     Arch arch;
-    std::vector<Mesh> meshes;
+    KeyedList<Mesh> meshes;
 };
 
 // The facts' mesh, or null when the manifest has none by that id.
 inline const Mesh* find_mesh(const ManifestFacts& facts, MeshId mesh_id) {
-    const auto mesh = std::ranges::find(facts.meshes, mesh_id, &Mesh::mesh_id);
+    const auto mesh =
+        std::ranges::find_if(facts.meshes, [&](const Mesh& candidate) { return candidate.mesh_id.value == mesh_id; });
     return mesh == facts.meshes.end() ? nullptr : &*mesh;
+}
+
+// The FabricNodeId of `chip`, one of `mesh`'s chips.
+inline FabricNodeId get_fabric_node_id(const Mesh& mesh, const Chip& chip) {
+    return FabricNodeId(mesh.mesh_id.value, chip.chip_id.value);
 }
 
 // The facts' chip, or null when the manifest has none by that id.
@@ -673,13 +857,26 @@ inline const Chip* find_chip(const ManifestFacts& facts, FabricNodeId node) {
     if (mesh == nullptr) {
         return nullptr;
     }
-    const auto chip = std::ranges::find(mesh->chips, node, &Chip::fabric_node_id);
+    const auto chip = std::ranges::find_if(
+        mesh->chips, [&](const Chip& candidate) { return candidate.chip_id.value == node.chip_id; });
     return chip == mesh->chips.end() ? nullptr : &*chip;
+}
+
+// The facts' router, or null when the manifest has none by that reference: its chip is remote, or has no such router.
+inline const Router* find_router(const ManifestFacts& facts, const RouterRef& ref) {
+    const Chip* chip = find_chip(facts, ref.node);
+    if (chip == nullptr || !chip->local.has_value()) {
+        return nullptr;
+    }
+    const auto& routers = chip->local->routers;
+    const auto router =
+        std::ranges::find_if(routers, [&](const Router& candidate) { return candidate.key.value == ref.key; });
+    return router == routers.end() ? nullptr : &*router;
 }
 
 // ============ Vocabulary ============
 
-// One vocabulary list: its name, and the type whose names it holds (an enum, or Content for the field kinds).
+// One vocabulary list: its name, and the enum whose enumerators it names.
 // The vocabulary block consists of several lists, each named by name.
 template <typename T>
 struct VocabularyList {
@@ -700,9 +897,7 @@ inline constexpr std::tuple k_vocabulary_lists{
     VocabularyList<CreditBacking>{"credit_backing"},
     VocabularyList<ZPortRole>{"z_port_role"},
     VocabularyList<EdgeCapability>{"edge_capability"},
-    VocabularyList<CreditCounterIndexedBy>{"credit_counter_indexed_by"},
     VocabularyList<FieldCategory>{"field_category"},
-    VocabularyList<Content>{"field_kind"},
     VocabularyList<ChannelStatus>{"channel_status"},
     VocabularyList<tt::tt_metal::DataMovementProcessor>{"erisc_processor"},
     VocabularyList<tt::tt_metal::KernelBuildOptLevel>{"kernel_opt_level"},
@@ -710,6 +905,8 @@ inline constexpr std::tuple k_vocabulary_lists{
     VocabularyList<MultiSampleRole>{"multi_sample_role"},
     VocabularyList<StreamRole>{"stream_role"},
     VocabularyList<ScratchRole>{"scratch_role"},
+    VocabularyList<eth_chan_directions>{"eth_chan_direction"},
+    VocabularyList<FabricEriscDatamoverConfig::NocCmdBuf>{"noc_cmd_buf"},
 };
 
 }  // namespace tt::tt_fabric::manifest
