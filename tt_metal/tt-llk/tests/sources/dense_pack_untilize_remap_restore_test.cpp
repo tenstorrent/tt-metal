@@ -118,7 +118,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
     _llk_pack_untilize_init_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, TILE_C_DIM, true>(formats.pack_src, formats.pack_dst, tensor_shape);
     _llk_packer_wait_for_math_done_();
-    _llk_pack_untilize_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, 0, true>(L1_ADDRESS(dense_untilize_scratch), tensor_shape, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, 0, true>(L1_ADDRESS(dense_untilize_scratch), tensor_shape, 0 /*tile_dst_rt_offset*/);
     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
     _llk_pack_untilize_uninit_(formats.pack_src);
 

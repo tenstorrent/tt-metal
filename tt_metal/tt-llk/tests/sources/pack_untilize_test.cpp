@@ -256,7 +256,7 @@ inline void untilize_block(std::uint32_t output_address, std::uint32_t output_fo
         TILE_C_DIM,
         TILE_DST_CT_OFFSET,
         false /* dense */,
-        is_fp32_dest_acc_en>(output_address, output_format, tensor_shape, 0 /* tile_dst_rt_offset */);
+        is_fp32_dest_acc_en>(output_address, output_format, tensor_shape, 0 /*tile_dst_rt_offset*/);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
