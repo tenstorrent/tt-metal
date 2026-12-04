@@ -699,6 +699,42 @@ void finalize_grad_query_row(
     const uint32_t tiles) {
     // 1. A default-mode copy of the dS sum (its TF32 value is what the FPU reads).
     cb_wait_front(cb_ds_sum, onetile);
+#ifdef SKIP_DS_ROW_CORRECTION
+    // Ring attention processes one K shard at a time using global O/LSE: a shard's dS row sum is generally nonzero,
+    // so leave global u and this shard's dQ uncorrected.
+    cb_pop_front(cb_ds_sum, onetile);
+
+    cb_reserve_back(cb_u_scaler_output, onetile);
+    tile_regs_acquire();
+    reconfig_data_format_srca(cb_u_exact);
+    copy_init(cb_u_exact);
+    copy_tile(cb_u_exact, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_u_scaler_output);
+    pack_tile(0, cb_u_scaler_output);
+    tile_regs_release();
+    cb_push_back(cb_u_scaler_output, onetile);
+
+    cb_wait_front(cb_grad_query_accum, tiles);
+    cb_wait_front(cb_pk_accum, tiles);
+    cb_reserve_back(cb_grad_query, tiles);
+    pack_reconfig_data_format(cb_grad_query);
+    for (uint32_t t = 0; t < tiles; ++t) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_grad_query_accum);
+        copy_init(cb_grad_query_accum);
+        copy_tile(cb_grad_query_accum, t, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_grad_query);
+        tile_regs_release();
+    }
+    cb_push_back(cb_grad_query, tiles);
+    cb_pop_front(cb_grad_query_accum, tiles);
+    cb_pop_front(cb_pk_accum, tiles);
+    return;
+#endif
     cb_reserve_back(cb_ds_default, onetile);
     tile_regs_acquire();
     reconfig_data_format_srca(cb_ds_sum);

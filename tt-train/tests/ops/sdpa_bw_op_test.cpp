@@ -1680,4 +1680,92 @@ TEST_F(SDPABackwardTest, FP32Precision_HighScoreMagnitudeAndFp32Output) {
     EXPECT_TRUE(xt::allclose(fused[1], ref[1], 8e-2F, 8e-2F));
     EXPECT_TRUE(xt::allclose(fused[2], ref[2], 8e-2F, 8e-2F));
     EXPECT_TRUE(xt::allclose(fused[3], ref[3], 8e-2F, 8e-2F));
+
+    // 3. Large constant score offset (raw QK^T ~ 16,000, scaled LSE ~ 2,000): TF32 truncation of
+    // LSE (10-bit mantissa -> ~2.0 error at 2,000) would corrupt exp(S - lse) by ~7x without full-FP32 LSE.
+    {
+        const xt::xarray<float> q_hi = 16.0F + ttml::test_utils::make_uniform_xarray<float>(
+                                                   std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 201U);
+        const xt::xarray<float> k_hi = 16.0F + ttml::test_utils::make_uniform_xarray<float>(
+                                                   std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 202U);
+        const auto v_hi = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 203U);
+        const auto dout_hi = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 204U);
+
+        // Compute FP64 CPU reference for causal SDPA forward + backward.
+        constexpr uint32_t Sh = 64U;
+        const double inv_sqrt_d = 1.0 / std::sqrt(64.0);
+        xt::xarray<float> ref_out = xt::zeros<float>({1U, 2U, Sh, 64U});
+        xt::xarray<float> ref_dq = xt::zeros<float>({1U, 2U, Sh, 64U});
+        xt::xarray<float> ref_dk = xt::zeros<float>({1U, 2U, Sh, 64U});
+        xt::xarray<float> ref_dv = xt::zeros<float>({1U, 2U, Sh, 64U});
+        for (uint32_t h = 0; h < 2U; ++h) {
+            std::vector<double> P(Sh * Sh, 0.0);
+            for (uint32_t i = 0; i < Sh; ++i) {
+                double rmax = -1e300;
+                std::vector<double> scores(i + 1, 0.0);
+                for (uint32_t j = 0; j <= i; ++j) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < 64U; ++d) {
+                        dot += static_cast<double>(q_hi(0, h, i, d)) * static_cast<double>(k_hi(0, h, j, d));
+                    }
+                    scores[j] = dot * inv_sqrt_d;
+                    rmax = std::max(rmax, scores[j]);
+                }
+                double sum = 0.0;
+                for (uint32_t j = 0; j <= i; ++j) {
+                    P[i * Sh + j] = std::exp(scores[j] - rmax);
+                    sum += P[i * Sh + j];
+                }
+                for (uint32_t j = 0; j <= i; ++j) {
+                    P[i * Sh + j] /= sum;
+                }
+                for (uint32_t d = 0; d < 64U; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j <= i; ++j) {
+                        acc += P[i * Sh + j] * static_cast<double>(v_hi(0, h, j, d));
+                    }
+                    ref_out(0, h, i, d) = static_cast<float>(acc);
+                }
+            }
+            for (uint32_t i = 0; i < Sh; ++i) {
+                double u = 0.0;
+                for (uint32_t d = 0; d < 64U; ++d) {
+                    u += static_cast<double>(dout_hi(0, h, i, d)) * static_cast<double>(ref_out(0, h, i, d));
+                }
+                for (uint32_t j = 0; j <= i; ++j) {
+                    double dp = 0.0;
+                    for (uint32_t d = 0; d < 64U; ++d) {
+                        dp += static_cast<double>(dout_hi(0, h, i, d)) * static_cast<double>(v_hi(0, h, j, d));
+                    }
+                    const double ds = P[i * Sh + j] * (dp - u) * inv_sqrt_d;
+                    for (uint32_t d = 0; d < 64U; ++d) {
+                        ref_dq(0, h, i, d) += static_cast<float>(ds * static_cast<double>(k_hi(0, h, j, d)));
+                        ref_dk(0, h, j, d) += static_cast<float>(ds * static_cast<double>(q_hi(0, h, i, d)));
+                        ref_dv(0, h, j, d) +=
+                            static_cast<float>(P[i * Sh + j] * static_cast<double>(dout_hi(0, h, i, d)));
+                    }
+                }
+            }
+        }
+
+        auto q = autograd::create_tensor(core::from_xtensor(q_hi, device), /*requires_grad=*/true);
+        auto k = autograd::create_tensor(core::from_xtensor(k_hi, device), /*requires_grad=*/true);
+        auto v = autograd::create_tensor(core::from_xtensor(v_hi, device), /*requires_grad=*/true);
+        auto out = ops::scaled_dot_product_attention(q, k, v, std::nullopt);
+        out->set_grad(core::from_xtensor(dout_hi, device));
+        out->backward();
+        const auto got_out = core::to_xtensor(out->get_value());
+        const auto got_dq = core::to_xtensor(q->get_grad());
+        const auto got_dk = core::to_xtensor(k->get_grad());
+        const auto got_dv = core::to_xtensor(v->get_grad());
+        autograd::ctx().reset_graph();
+
+        // Under large score offset, check output and dV/dQ/dK stay finite and close to FP64 reference.
+        EXPECT_TRUE(xt::allclose(got_out, ref_out, 5e-2F, 5e-2F));
+        EXPECT_TRUE(xt::allclose(got_dv, ref_dv, 1e-1F, 1e-1F));
+        EXPECT_TRUE(xt::allclose(got_dq, ref_dq, 5e-1F, 2e-1F));
+        EXPECT_TRUE(xt::allclose(got_dk, ref_dk, 5e-1F, 2e-1F));
+    }
 }

@@ -13,6 +13,9 @@ struct SDPABackwardQParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
     bool has_gate{false};
+    // Ring attention calls this kernel on one K shard at a time using global O/LSE: a shard's dS row sum is
+    // generally nonzero, so skip the per-row dS zero-sum correction and export unchanged global u.
+    bool skip_ds_row_correction{false};
 };
 
 struct SDPABackwardQInputs {

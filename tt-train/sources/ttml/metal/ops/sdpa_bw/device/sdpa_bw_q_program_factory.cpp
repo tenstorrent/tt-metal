@@ -405,6 +405,9 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     if (attn_output_fp32) {
         compute_defines["ATTN_OUTPUT_FP32"] = "1";
     }
+    if (args.skip_ds_row_correction) {
+        compute_defines["SKIP_DS_ROW_CORRECTION"] = "1";
+    }
     compute_defines["INV_SCALER_BITS"] = std::to_string(std::bit_cast<uint32_t>(std::sqrt(per_head_dim)));
     compute_defines["REDUCE_OP"] = "PoolType::SUM";
     compute_defines["REDUCE_DIM"] = "ReduceDim::REDUCE_ROW";

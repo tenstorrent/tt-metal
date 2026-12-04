@@ -34,7 +34,8 @@ decltype(auto) with_sdpa_bw_q_args(
     auto& grad_query = std::get<0>(tensor_return_value);
     auto& u_scaler = std::get<1>(tensor_return_value);
     const std::optional<ttnn::Tensor> no_tensor = std::nullopt;
-    const sdpa_q::operation_attributes_t sdpa_attrs{.mask_type = mask_type, .dropout_probability = 0.0F};
+    const sdpa_q::operation_attributes_t sdpa_attrs{
+        .mask_type = mask_type, .dropout_probability = 0.0F, .skip_ds_row_correction = true};
     const sdpa_q::tensor_args_t sdpa_tensor_args{
         .grad_output = tensor_args.grad_output,
         .attn_output = tensor_args.attn_output,

@@ -25,6 +25,7 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
@@ -38,16 +39,10 @@ namespace ttml::ops::distributed {
 
 namespace {
 
-// Pads a (B, H, S, 1) FP32 logsumexp tensor into the (B, H, S, 32) intermediates layout
-// the SDPA kernels expect: lse in column 0, the remaining 31 columns are ignored padding.
+// Expands a (B, H, S, 1) FP32 logsumexp tensor into the (B, H, S, 32) intermediates layout
+// the SDPA kernels expect: lse replicated across every column for full-FP32 unpack-to-dest.
 ttnn::Tensor pad_lse_to_intermediates_layout(const ttnn::Tensor& lse) {
-    const ttsl::SmallVector<ttnn::operations::data_movement::PadSpecDim> padding = {
-        {0, 0},  // batch
-        {0, 0},  // heads
-        {0, 0},  // seq_len
-        {0, 31}  // width: pad 31 zeros on the right (1 -> 32)
-    };
-    return ttnn::pad(lse, padding, 0.0F, false, std::nullopt);
+    return ttnn::repeat(lse, ttnn::Shape{1U, 1U, 1U, 32U});
 }
 
 }  // namespace
