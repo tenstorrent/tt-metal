@@ -177,6 +177,8 @@ def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple 
     own options (``--job-timeout``, ...); ``mpi_extra`` goes to the launcher through ``--mpi-args``."""
     return [
         TTRUN,
+        "--transport",
+        "tcp",
         *ttrun_extra,
         "--rank-binding",
         str(BINDING),
@@ -321,6 +323,8 @@ def ttrun_mpi_cmd(mpi_extra: str = "", np: int = 3, mpi_prefix: str | None = Non
     group-E settings (a transport, a component, an interface) go through --mpi-args."""
     return [
         TTRUN,
+        "--transport",
+        "tcp",
         *ttrun_extra,
         "--rank-binding",
         str(MPI_BINDING),

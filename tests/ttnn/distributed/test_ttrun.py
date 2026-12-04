@@ -2135,27 +2135,45 @@ class TestJobOwnership:
             "/work/build/tools/scaleout/tt-run-rank" in text and "rank 2" in text and "Sync the checkout" in text
         ), text
 
-    def test_run_launcher_ends_a_launch_that_never_completes(self, monkeypatch):
+    @pytest.mark.parametrize("case", ["rank_missing", "all_ranks_up", "disabled"])
+    def test_run_launcher_startup_guard(self, case, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        # Two of three wrappers said "up"; the third host's daemon never completes the launch (PRRTE has no clock for
-        # it). At --launch-timeout tt-run stops the job, names the rank and the hosts, returns 242. The fake launcher
-        # is one process: the stop reaches it directly.
+        wrapper = find_built_tt_run_rank()
+        if wrapper is None:
+            if os.environ.get("CI"):
+                pytest.fail("tt-run-rank is not built: the startup guard cannot run")
+            pytest.skip("tt-run-rank is not built")
+        monkeypatch.setattr(m, "find_tt_run_rank_executable", lambda: wrapper)
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1")
         script = (
             "echo '[rank 0] up (on h0, pid 11)' >&2; echo '[rank 1] up (on h0, pid 12)' >&2; "
-            "echo '[rank 0] mpi: Open MPI v5.0.7rc2, PMIx 5.0.5 (on h0)' >&2; "
+            "echo '[rank 1] up (on h0, pid 12)' >&2; "
             "echo '[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2: a "
-            "mixed MPI install is unsupported and may fail or hang later; the job goes on (on h0)' >&2; sleep 30"
+            "mixed MPI install is unsupported and may fail or hang later; the job goes on (on h0)' >&2; "
         )
+        if case == "all_ranks_up":
+            script += "echo '[rank 2] up (on h1, pid 13)' >&2; "
+        # Keep the launcher alive past the deadline. The guard counts unique ranks and cancels the clock once all
+        # are up. The fake launcher is one process, so it receives the stop directly if a rank is missing.
+        script += "exec sleep 2.5"
         text, rc = self._logged_rc(
             lambda: m.run_launcher(
-                ["bash", "-c", script], cwd=Path.cwd(), direct=True, launch_timeout=1.5, expected_ranks=3
+                ["bash", "-c", script],
+                cwd=Path.cwd(),
+                direct=True,
+                launch_timeout=0 if case == "disabled" else 1.5,
+                expected_ranks=3,
             )
         )
-        assert rc == m.LAUNCH_TIMEOUT_EXIT_CODE == 242, text
-        assert "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
-        assert "the launch did not complete: ranks 2 never started" in text, text
+        if case == "rank_missing":
+            assert rc == m.LAUNCH_TIMEOUT_EXIT_CODE == 242, text
+            assert (
+                "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
+            )
+            assert "the launch did not complete: ranks 2 never started" in text, text
+        else:
+            assert rc == 0, text
         assert text.count("MPI versions differ across the job's hosts (h0") == 1, text
 
     @pytest.mark.parametrize("case", ["done", "ttrun_died", "ranks_ignore_the_stop", "no_helper"])

@@ -370,6 +370,8 @@ def test_ttrun_killed_stops_the_ranks():
 def phase1_cmd(tree: Path, ttrun_extra: tuple = ()) -> list:
     return [
         TTRUN,
+        "--transport",
+        "tcp",
         *ttrun_extra,
         "--mesh-graph-descriptor",
         str(MGD),
@@ -469,6 +471,8 @@ def offline_case(name: str, script: str, deadline: float, **kw):
         pytest.skip("no factory system descriptor in the tree")
     cmd = [
         TTRUN,
+        "--transport",
+        "tcp",
         "-m",
         str(MGD),
         "--factory-system-descriptor",

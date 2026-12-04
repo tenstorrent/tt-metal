@@ -40,6 +40,8 @@ def solve_cmd(mpi_extra: str = "", mgd: Path = MGD) -> list:
     """tt-run in new mode: phase 1 (generate_rank_bindings on the mock descriptors) then the ranks."""
     return [
         TTRUN,
+        "--transport",
+        "tcp",
         "--mesh-graph-descriptor",
         str(mgd),
         "--mock-cluster-rank-binding",

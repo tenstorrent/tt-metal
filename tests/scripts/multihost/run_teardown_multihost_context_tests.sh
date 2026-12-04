@@ -62,7 +62,7 @@ run() {
   LOG="$(mktemp)"
   remote_sh "$H0" "rm -rf $PIDDIR; mkdir -p $PIDDIR" >/dev/null 2>&1
   remote_sh "$H1" "rm -rf $PIDDIR; mkdir -p $PIDDIR" >/dev/null 2>&1
-  env PROBE_PIDDIR="$PIDDIR" "$@" timeout 240 "$TTRUN" \
+  env PROBE_PIDDIR="$PIDDIR" "$@" timeout 240 "$TTRUN" --transport tcp \
     --rank-binding "$BINDING" --mock-cluster-rank-binding "$MAPPING" "${TCP_IF_ARGS[@]}" \
     --mpi-args "--allow-run-as-root --oversubscribe --rankfile $RANKFILE $FORWARD" \
     "$PY" "$PROBE" >"$LOG" 2>&1 &

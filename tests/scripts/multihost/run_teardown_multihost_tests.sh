@@ -144,7 +144,7 @@ ttrun_opts=()  # tt-run's own options for the next ttrun_job (e.g. --job-timeout
 ttrun_job() {
   local run=("${bound[@]}")
   [ -n "${exec_ttrun:-}" ] && run=(exec "${run[@]}")
-  "${run[@]}" "${ttrun_cmd[@]}" "${ttrun_opts[@]}" --rank-binding "$binding" \
+  "${run[@]}" "${ttrun_cmd[@]}" --transport tcp "${ttrun_opts[@]}" --rank-binding "$binding" \
     --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP $*" \
     "$probe"
 }
@@ -342,7 +342,7 @@ else
   done
   rm -f "$grb"
   ( cd "$tree" && export TT_METAL_HOME="$tree" PROBE_SCENARIO=all_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts"
-    exec "${ttrun_cmd[@]}" --mesh-graph-descriptor "$repo/tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto" \
+    exec "${ttrun_cmd[@]}" --transport tcp --mesh-graph-descriptor "$repo/tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto" \
       --hosts "$hosts" --force-rediscovery \
       --mpi-args "--oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP" /bin/true ) >"$p1_log" 2>&1 &
   p1_pid=$!

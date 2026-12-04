@@ -190,6 +190,7 @@ class ReportCode(IntEnum):
     PROGRAM_FAILED = 501
     PROGRAM_SIGNALED = 502
     RANK_NEVER_CHECKED = 601
+    LAUNCH_TIMEOUT = 602
 
 
 @dataclass(frozen=True)
@@ -685,9 +686,9 @@ class LaunchedJob:
         self.cwd = cwd
         # --launch-timeout: every rank's wrapper must have started its program (its "up" line) within this many
         # seconds of the launch, else a host's daemon never completed the launch (PRRTE has no clock for that).
-        self.launch_timeout = launch_timeout if launch_timeout else None
+        self.launch_timeout = launch_timeout
         self.expected_ranks = expected_ranks
-        self.ranks_up: Dict[int, str] = {}  # rank -> host, from the up lines
+        self.launch_report: Optional[RankReport] = None
         self._mismatch_said: set = set()
         self.env = env  # the launcher's environment (default tt-run's own)
         # One process run without MPI (the offline Phase 1): tt-run signals it itself, not through PRRTE job control.
@@ -702,6 +703,7 @@ class LaunchedJob:
         self._hangups_said = 0
         self._guard: Optional[subprocess.Popen] = None  # tt-run-rank --guard: stops the job if tt-run is killed
         self._guard_fd: Optional[int] = None  # the write end of the guard's stdin
+        self._guard_lock = threading.Lock()
         self.ended: List[int] = []  # ranks the teardown had to end itself (the launcher should have)
         self._pidfds: Dict[int, int] = {}  # leftovers' pidfds: every wait and signal goes through them (no pid reuse)
         self._unwatchable: set = set()  # leftovers whose pidfd could not be opened: left alone
@@ -759,8 +761,6 @@ class LaunchedJob:
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
-        self._pump.start()
         # Register the teardown NOW, right after Popen, so even if the setup below raises (a Ctrl-C before the handlers
         # exist, os.getsid, signal.signal) the job is still ended: on failure the launcher is handed to the guard (or
         # forced) and the stack closed before re-raising; __exit__ does the same on the normal path. ExitStack runs
@@ -770,6 +770,8 @@ class LaunchedJob:
         try:
             self._teardown.callback(self._release_guard)  # last: the job is over, whatever the teardown had to do
             self._start_guard()
+            self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
+            self._pump.start()  # any startup reports must reach the guard
             self._teardown.callback(self.remove_stale_launcher_leftovers)
             self._teardown.callback(self._restore_handlers)  # before the sweep, after the survivors are ended
             self._teardown.callback(self._end_survivors)
@@ -803,8 +805,7 @@ class LaunchedJob:
                 f"{TT_RUN_PREFIX} tt-run failed ({exc_type.__name__}) with the job still running; its guard stops the "
                 f"job: SIGTERM to every rank, then the force after {self.grace:g} s"
             )
-            os.close(self._guard_fd)
-            self._guard_fd = None
+            self._close_guard_input()
             self._handed_over = True
             return
         logger.warning(f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) is still running at teardown; forcing it")
@@ -846,9 +847,13 @@ class LaunchedJob:
                     if m:
                         self._rank_stopped(m)
                         self._wake()
-                    u = _UP_LINE.search(line)
-                    if u:
-                        self.ranks_up[int(u.group(1))] = u.group(2)
+                    if self.launch_timeout and self.expected_ranks and (up := _UP_LINE.search(line)):
+                        with self._guard_lock:
+                            if self._guard_fd is not None:
+                                try:
+                                    os.write(self._guard_fd, f"up {up[1]} {up[2]}\n".encode())
+                                except OSError:
+                                    pass  # the guard has exited
                     if _MPI_MISMATCH in line:
                         h = re.search(r"\(on (\S+)\)", line)
                         host = h.group(1) if h else "a host"
@@ -898,19 +903,27 @@ class LaunchedJob:
         """Start tt-run-rank --guard next to a prterun launcher, in its own session: it stops the job if tt-run dies."""
         if not (self.direct or os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))):
             return
+        check_startup = bool(self.launch_timeout and self.expected_ranks)
         wrapper = find_tt_run_rank_executable()
         if wrapper is None:
-            logger.debug(f"{TT_RUN_PREFIX} no tt-run-rank: the job is not guarded against tt-run being killed")
+            if check_startup:
+                logger.warning(f"{TT_RUN_PREFIX} --launch-timeout requires a built tt-run-rank guard")
+            else:
+                logger.debug(f"{TT_RUN_PREFIX} no tt-run-rank: the job is not guarded against tt-run being killed")
             return
+        args = [wrapper, "--guard", str(self.proc.pid)]
+        if self._helper and not self.direct:
+            args.append(self._helper)
+        args.extend(["--stop-grace", f"{self.grace:g}"])
+        if check_startup:
+            args.extend(["--launch-timeout", str(self.launch_timeout), "--expected-ranks", str(self.expected_ranks)])
         read_fd, write_fd = os.pipe()
         # The guard also holds the launcher's stderr (its read end), and drains it once tt-run is gone: with no reader
         # left prterun aborts the job on SIGPIPE, which would turn the guard's graceful stop into a SIGKILL of every rank.
         drain = self.proc.stderr.fileno()
         try:
             self._guard = subprocess.Popen(
-                [wrapper, "--guard", str(self.proc.pid)]
-                + ([self._helper] if self._helper and not self.direct else [])
-                + ["--stop-grace", f"{self.grace:g}"],
+                args,
                 stdin=read_fd,
                 stdout=subprocess.PIPE,  # the ranks' reports, one JSON line each (RankReport)
                 start_new_session=True,
@@ -930,7 +943,12 @@ class LaunchedJob:
     def _read_reports(self, stream) -> None:
         for line in stream:
             report = RankReport.from_json(line)
-            if report is not None:
+            if report is None:
+                continue
+            if report.code == ReportCode.LAUNCH_TIMEOUT:
+                self.launch_report = report
+                self._wake()
+            else:
                 self._reports.append(report)
 
     @property
@@ -940,15 +958,21 @@ class LaunchedJob:
             return list(self._reports)
         return [RankReport.from_stop_line(self.rank_stop)] if self.rank_stop is not None else []
 
+    def _close_guard_input(self, *, done: bool = False) -> None:
+        with self._guard_lock:
+            if self._guard_fd is not None:
+                if done:
+                    try:
+                        os.write(self._guard_fd, b"done\n")
+                    except OSError:
+                        pass
+                os.close(self._guard_fd)
+                self._guard_fd = None
+
     def _release_guard(self) -> None:
         """Teardown step, the last: tell the guard the job is over, so it exits without acting."""
         if self._guard_fd is not None:
-            try:
-                os.write(self._guard_fd, b"done\n")
-            except OSError:
-                pass
-            os.close(self._guard_fd)
-            self._guard_fd = None
+            self._close_guard_input(done=True)
             if self._guard is not None:
                 try:
                     self._guard.wait(timeout=KILL_GRACE_S)  # it exits as soon as it reads "done"
@@ -1153,22 +1177,8 @@ class LaunchedJob:
                     f"{TT_RUN_PREFIX} SIGHUP received (the terminal closed?): the job keeps running under tt-run "
                     f"(pid {os.getpid()}); stop it with kill -INT {os.getpid()}"
                 )
-            if (
-                self.launch_timeout is not None
-                and self.expected_ranks
-                and self.stop_t0 is None
-                and len(self.ranks_up) < self.expected_ranks
-                and now - self.t0 >= self.launch_timeout
-            ):
-                missing = sorted(set(range(self.expected_ranks)) - set(self.ranks_up))
-                self._begin_stop(
-                    "launch",
-                    f"{len(missing)} of {self.expected_ranks} ranks never started within --launch-timeout "
-                    f"{self.launch_timeout:g} s (ranks {', '.join(map(str, missing))}; started: "
-                    f"{', '.join(f'{r} on {h}' for r, h in sorted(self.ranks_up.items())) or 'none'}): a host's daemon did "
-                    "not complete the launch, or the program could not be started there",
-                    ", then forcing",
-                )
+            if self.launch_report is not None and self.stop_t0 is None:
+                self._begin_stop("launch", self.launch_report.message, ", then forcing")
             if self.job_timeout is not None and self.stop_t0 is None and now - self.t0 >= self.job_timeout:
                 self._begin_stop(
                     "timeout", f"the job reached its --job-timeout of {self.job_timeout:g} s", ", then forcing"
@@ -1201,12 +1211,6 @@ class LaunchedJob:
             deadlines = [self._kill_at]
             if self.job_timeout is not None and self.stop_t0 is None:
                 deadlines.append(self.t0 + self.job_timeout)
-            if (
-                self.launch_timeout is not None
-                and self.stop_t0 is None
-                and len(self.ranks_up) < (self.expected_ranks or 0)
-            ):
-                deadlines.append(self.t0 + self.launch_timeout)
             if self.stop_sent and not self.forced_why:
                 deadlines.append(self.stop_t0 + self.grace)
             deadlines = [d for d in deadlines if d is not None]
@@ -1362,16 +1366,20 @@ def run_launcher(
     elapsed, origin, message = time.monotonic() - job.t0, "", ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
     roce = [r for r in job.reports if r.category is Category.ROCE]
-    # run_flow backs out to TCP; never after a stop at tt-run or at its --job-timeout, which keep their code
-    if roce and not job.forwarded and job.stop_reason not in ("launch", "timeout") and isinstance(TRANSPORT, RoceTransport):
+    # A stop at tt-run or a launch/job deadline takes priority over the RoCE fallback.
+    if (
+        roce
+        and not job.forwarded
+        and job.stop_reason not in ("launch", "timeout")
+        and isinstance(TRANSPORT, RoceTransport)
+    ):
         raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
     if job.stop_reason == "launch":  # the ranks did not all start: a host never completed its launch
         rc, cause = LAUNCH_TIMEOUT_EXIT_CODE, "launch-timeout"
         outcome = "forced" if job.forced_why else "stopped"
-        missing = sorted(set(range(job.expected_ranks or 0)) - set(job.ranks_up))
         hosts = re.search(r"(?:--host|-host|-H)\s+(\S+)", " ".join(cmd))
         logger.error(
-            f"{TT_RUN_PREFIX} the launch did not complete: ranks {', '.join(map(str, missing))} never started "
+            f"{TT_RUN_PREFIX} the launch did not complete: ranks {job.launch_report.detail} never started "
             f"(hosts of the job: {hosts.group(1) if hosts else 'the rankfile'}). A host's MPI daemon came up but never "
             f"finished launching, or the program could not be started there. Check that host's ssh login, its "
             f"Open MPI/PMIx install and version, and the checkout and Python environment there. tt-run returns {rc}."

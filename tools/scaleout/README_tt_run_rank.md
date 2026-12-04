@@ -55,11 +55,12 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 [rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
 ```
 
-The first is how tt-run's `--launch-timeout` knows the rank started. The second names the host's own libmpi and
-PMIx; when `TT_RUN_LAUNCH_MPI` (the launch host's Open MPI version, set by tt-run) differs from it, a third line
-warns that a mixed MPI install is unsupported, and the job goes on. When the program cannot be started at all (the
-checkout, the build or the Python environment is missing on that host), the wrapper reports it as the rank's failure
-(`cannot run PROGRAM: No such file or directory`, exit 127) instead of the `up` line.
+tt-run relays the `up` lines to the guard, which checks them against `--launch-timeout` (120 seconds by default,
+`0` disables it). The guard reports missing ranks as a JSON `LAUNCH_TIMEOUT` report. tt-run then stops the job
+and exits 242. The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
+MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
+unsupported. The job goes on. A failed exec produces a rank failure with exit code 127, such as
+`cannot run PROGRAM: No such file or directory`.
 
 When a rank fails, its wrapper prints one line, which tt-run reads:
 
@@ -108,6 +109,7 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 ```
 tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
 tt-run-rank --guard <launcher pid> [<signal tool>] [--stop-grace <s>]
+              [--launch-timeout <s> --expected-ranks <count>]
 tt-run-rank --uri <prterun PMIx server URI> --signal <N>
 ```
 
