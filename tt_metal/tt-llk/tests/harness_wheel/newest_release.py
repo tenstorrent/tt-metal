@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Print the newest release of the harness on PyPI, ``MAJOR.MINOR.PATCH``, and nothing when there is none yet.
+"""Print the newest release of the harness on TestPyPI, ``MAJOR.MINOR.PATCH``, and nothing when there is none yet.
 
     tests/harness_wheel/newest_release.py
 
@@ -19,8 +19,8 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
-PROJECT = "tt-llk-harness"
-PROJECT_URL = f"https://pypi.org/pypi/{PROJECT}/json"
+PROJECT = "tt-llk-test-harness"
+PROJECT_URL = f"https://test.pypi.org/pypi/{PROJECT}/json"
 TIMEOUT_SECONDS = 30
 
 
@@ -35,7 +35,7 @@ def newest_release(versions) -> Optional[tuple[int, ...]]:
 
 
 def published_versions(url: str = PROJECT_URL) -> list[str]:
-    """Every version PyPI has of the project, yanked ones included; none when the project does not exist."""
+    """Every version TestPyPI has of the project, yanked ones included; none when the project does not exist."""
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
             return list(json.load(response)["releases"])
