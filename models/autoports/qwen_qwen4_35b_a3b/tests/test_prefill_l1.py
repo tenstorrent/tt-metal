@@ -48,11 +48,12 @@ def main():
         st = DeviceState(mesh, B=1, max_ctx=a.S + 256, layers=qls)
         qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
         pf = PF.Prefill(mesh, layers=range(a.layers), head=False, qsa=qsa)
+        stream = torch.randn(a.S, 4 * 2048, generator=torch.Generator().manual_seed(0))  # no embedding without the head
         ttnn.synchronize_device(mesh)
         v0 = view(mesh)
         print("L1 before:", v0)
         for name, chunk in (("first call (compile)", 1024), ("second call", 1024), ("chunked call (512)", 512)):
-            carry, _ = pf.run(ids, chunk=chunk, logits=False)
+            carry, _ = pf.run(ids, chunk=chunk, logits=False, stream=stream)
             del carry
             ttnn.synchronize_device(mesh)
             v = view(mesh)
