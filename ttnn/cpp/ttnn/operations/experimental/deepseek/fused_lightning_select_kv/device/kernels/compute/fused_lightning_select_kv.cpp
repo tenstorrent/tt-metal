@@ -149,6 +149,9 @@ void kernel_main() {
 #include "api/compute/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#ifdef FUSED_INDEXER
+#include "indexer_prologue.h"
+#endif
 
 void kernel_main() {
     // ---- Compile-time args ----
@@ -183,6 +186,18 @@ void kernel_main() {
     const uint32_t relu = relu_dfb.get_id();
 
     compute_kernel_hw_startup(query_rm, query_tiled);
+
+#ifdef FUSED_INDEXER
+    {
+        // This core's share of the query and key (see indexer_prologue.h); the writer moves them into place, and
+        // the reader publishes the query only once every core's share has landed.
+        DataflowBuffer ix_in(dfb::ix_in), ix_wqb(dfb::ix_wqb), ix_sc(dfb::ix_sc), ix_mm(dfb::ix_mm),
+            ix_tmp(dfb::ix_tmp), ix_rot(dfb::ix_rot), ix_a(dfb::ix_a), ix_b(dfb::ix_b), ix_out(dfb::ix_out);
+        run_indexer_prologue(ix_in, ix_wqb, ix_sc, ix_mm, ix_tmp, ix_rot, ix_a, ix_b, ix_out);
+        reconfig_full_operand(query_rm, query_rm);
+        pack_reconfig_data_format</*is_tile_dim_reconfig_en=*/true>(query_tiled);
+    }
+#endif
 
     // Tilize the row-major query, 32 heads (one query row's head group) at a time: tile
     // (j * num_head_tiles + g) * d_tiles + i holds query row j's heads [32g, 32g + 32) x D columns [32i, 32i + 32).

@@ -34,7 +34,18 @@ std::vector<Tensor> fused_lightning_select_kv(
     const std::optional<Tensor>& row_table,
     const std::optional<Tensor>& page_table_row_tensor,
     const std::optional<Tensor>& kv_page_table,
-    const std::optional<Tensor>& row_mask_table) {
+    const std::optional<Tensor>& row_mask_table,
+    const std::optional<Tensor>& indexer_qkv_row,
+    const std::optional<Tensor>& indexer_wq_b,
+    const std::optional<Tensor>& indexer_k_norm,
+    const std::optional<Tensor>& indexer_cos,
+    const std::optional<Tensor>& indexer_sin,
+    const std::optional<Tensor>& indexer_trans,
+    uint32_t indexer_q_lora_rank,
+    uint32_t indexer_key_col,
+    uint32_t indexer_rope_dim,
+    float indexer_q_eps,
+    float indexer_k_eps) {
     return ttnn::prim::fused_lightning_select_kv(
         query,
         key_cache,
@@ -61,7 +72,18 @@ std::vector<Tensor> fused_lightning_select_kv(
         row_table,
         page_table_row_tensor,
         kv_page_table,
-        row_mask_table);
+        row_mask_table,
+        indexer_qkv_row,
+        indexer_wq_b,
+        indexer_k_norm,
+        indexer_cos,
+        indexer_sin,
+        indexer_trans,
+        indexer_q_lora_rank,
+        indexer_key_col,
+        indexer_rope_dim,
+        indexer_q_eps,
+        indexer_k_eps);
 }
 
 }  // namespace ttnn::experimental::deepseek

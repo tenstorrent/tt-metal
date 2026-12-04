@@ -35,14 +35,23 @@ from typing import Optional
 import torch
 
 import ttnn
-from models.experimental.glm53.tt.common import DRAM, RM, TL, DecodeLinear, TPContext, WeightLoader, row_tile_mem
+from models.experimental.glm53.tt.common import (
+    DRAM,
+    RM,
+    TL,
+    DecodeLinear,
+    TPContext,
+    WeightLoader,
+    decode_mm,
+    row_tile_mem,
+)
 
 TILE = 32
 KV_BLOCK = 64  # rows per page of the latent cache as fused_lightning_select_kv reads it
-# Attention over the selected rows: ttnn's flash_multi_latent_attention_decode (fp32 DEST), or with GLM_FLASH_MQA=1
-# flash_mqa_decode (DeepSeek V4.1's, ported to Wormhole): ~45-48 us faster per layer, but its bf16 DEST shrinks the
-# attention output by ~1-3% vs HF (test_decoder_layer's |delta| ratio bound fails marginally), so it is opt-in.
-FLASH_MQA = os.environ.get("GLM_FLASH_MQA", "0") not in ("0", "", "false")
+# Attention over the selected rows: flash_mqa_decode (DeepSeek V4.1's, ported to Wormhole; the default), ~45 us per
+# layer faster than ttnn's flash_multi_latent_attention_decode (fp32 DEST, GLM_FLASH_MQA=0). Its bf16 DEST shrinks the
+# attention output by ~1-3% vs HF (HF rel err ~3% vs ~2%); test_decoder_layer's |delta| ratio bound follows this flag.
+FLASH_MQA = os.environ.get("GLM_FLASH_MQA", "1") not in ("0", "", "false")
 # x @ w_qkv_a column-split over the stage (each chip its 1 / tp of [q_a | c | k_rope], all-gathered) instead of every
 # chip reading the whole replicated weight inside qkv_decode; GLM_QKV_SPLIT=0 keeps the replicated form.
 QKV_SPLIT = os.environ.get("GLM_QKV_SPLIT", "1") not in ("0", "", "false")
@@ -50,6 +59,16 @@ QKV_SPLIT = os.environ.get("GLM_QKV_SPLIT", "1") not in ("0", "", "false")
 # with its own indexer, the indexer query of this chip's heads and the indexer key (LayerNorm + RoPE, written into the
 # key cache) and head weights (copied to every core); GLM_QKV_FUSED=0 keeps those as separate ops.
 QKV_FUSED = os.environ.get("GLM_QKV_FUSED", "1") not in ("0", "", "false")
+# The fused indexer in qkv_decode gathers its query heads over the fabric itself, straight into the select op's
+# per-core replicas (only this chip's heads cross chips: 1-2 KB). GLM_IDX_GATHER=0: all_gather + replicate ops instead.
+IDX_GATHER = os.environ.get("GLM_IDX_GATHER", "1") not in ("0", "", "false")
+# With the split, qkv_decode also computes this chip's projection columns itself from the RM row and gathers only the
+# projection row over the fabric (704 B / 1408 B per chip at TP8 / TP4). GLM_QKV_INOP=0: split matmul + all_gather ops.
+QKV_INOP = os.environ.get("GLM_QKV_INOP", "1") not in ("0", "", "false")
+# GLM_IDX_SELECT_FUSED=1 instead runs the whole indexer inside fused_lightning_select_kv: the query of all heads on
+# every chip from the whole wq_b (nothing gathered, but 4-8x the wq_b DRAM reads: slower), the key, the head weights,
+# the score and the selection, in one op.
+IDX_SELECT_FUSED = os.environ.get("GLM_IDX_SELECT_FUSED", "0") not in ("0", "", "false")
 # its matmul's fidelity (GLM_QKV_SPLIT_FIDELITY: hifi4 / hifi2 / lofi)
 QKV_SPLIT_CKC = lambda ctx: getattr(ctx, os.environ.get("GLM_QKV_SPLIT_FIDELITY", "hifi4"))
 # kv_b_proj's absorbed key / value halves (W_uk, W_uv) in bfloat8_b: ~10 + 13 us faster per layer than bf16
@@ -57,6 +76,14 @@ QKV_SPLIT_CKC = lambda ctx: getattr(ctx, os.environ.get("GLM_QKV_SPLIT_FIDELITY"
 ABSORB_BF8 = os.environ.get("GLM_ABSORB_BF8", "1") not in ("0", "", "false")
 FLASH_MQA_K_CHUNK = 64
 FLASH_MQA_S_BLOCKS = 8
+# The value up-projection as one wide matmul (flash_mqa path): o_lat [h rows, kv_lora] @ [kv_lora, h * v] (every head's
+# W_uv side by side) on 64 cores, then each row keeps its own head's columns and the rows are summed into the [1, h * v]
+# row o_proj reads (~19 vs ~40 us for the batched per-head matmul on 8 cores and its permutes / reshape, TP8).
+UV_GROUPED = os.environ.get("GLM_UV_GROUPED", "1") not in ("0", "", "false")
+# The MLA absorb inside mla.qkv_decode (flash_mqa path): it gathers every head's q_nope on-chip, computes q_lat =
+# q_nope_h @ W_uk_h on the whole grid and writes the MQA query [1, 1, h, kv_lora + rope] flash_mqa reads, instead of
+# the batched per-head absorb matmul on 8 cores, its concat and its permute.
+QKV_ABSORB = os.environ.get("GLM_QKV_ABSORB", "1") not in ("0", "", "false")
 
 
 def trans_mat() -> torch.Tensor:
@@ -238,6 +265,15 @@ class IndexerState:
             memory_config=self.w_replica_mem,
             mesh_mapper=ctx.replicate(),
         )
+        # the fused indexer-select's query replicas: the op writes every core's shard in place
+        self.q_buf = ttnn.from_torch(
+            torch.zeros(self.n_cores, hi, 1, di),
+            dtype=ttnn.bfloat16,
+            layout=RM,
+            device=ctx.device,
+            memory_config=self.q_replica_mem,
+            mesh_mapper=ctx.replicate(),
+        )
         self.q_replica = self.w_replica = None  # this step's
         self.export_row = False
         self.flat: Optional[ttnn.Tensor] = None  # this step's flat row (export_row only), bf16 RM [1,1,1,width] L1
@@ -334,9 +370,14 @@ class GLM53MLADecode:
 
             name = "attn.w_qkv_a_split_kw" if self.fold_kw else "attn.w_qkv_a_split"
             w_split = load(name, qkv_a_split, dtype=ttnn.bfloat8_b, shard_dim=-1)
-            self.qkv_a_mm = DecodeLinear(ctx, w_split, ckc=QKV_SPLIT_CKC(ctx), free_src=True)
+            # the projection inside qkv_decode reads the interleaved slice; the matmul op (kept for a mirror's export
+            # step, which needs the gathered tiles) its DRAM-sharded copy
+            self.qkv_inop = QKV_INOP and QKV_FUSED and not (indexer_source is None and IDX_SELECT_FUSED)
+            self.w_qkv_a_split = w_split if self.qkv_inop else None
+            self.qkv_a_mm = DecodeLinear(ctx, w_split, ckc=QKV_SPLIT_CKC(ctx), free_src=not self.qkv_inop)
             self.w_qkv_a = None
         else:
+            self.qkv_inop = False
             self.w_qkv_a = load("attn.w_qkv_a", qkv_a, dtype=ttnn.bfloat8_b)  # [D, q_lora + kv_lora + rope], replicated
         self.w_q_b = load(
             "attn.w_q_b",
@@ -355,12 +396,36 @@ class GLM53MLADecode:
             return a("kv_b_proj.weight").reshape(H, nope + vd, kvl)
 
         uk_dt, sfx = (ttnn.bfloat8_b, "_bf8") if ABSORB_BF8 else (ttnn.bfloat16, "")
-        self.w_uk = load(
-            f"attn.w_uk{sfx}", lambda: kv_b()[:, :nope, :][None], dtype=uk_dt, shard_dim=1
-        )  # [1,H,nope,kvl]
-        self.w_uv = load(
-            f"attn.w_uv{sfx}", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], dtype=uk_dt, shard_dim=1
-        )  # [1, H, kv_lora, vd]
+        self.q_tiled = self.qkv_split and QKV_FUSED
+        self.qkv_absorb = self.q_tiled and QKV_ABSORB and FLASH_MQA
+        if self.qkv_absorb:
+            self.w_uk_cat = load(
+                f"attn.w_uk_cat{sfx}",
+                lambda: kv_b()[:, :nope, :].permute(1, 0, 2).reshape(1, 1, nope, H * kvl),
+                dtype=uk_dt,
+                shard_dim=3,
+            )  # [1, 1, nope, h * kvl] per chip: its heads' W_uk side by side, qkv_decode's absorb weight
+        else:
+            self.w_uk = load(
+                f"attn.w_uk{sfx}", lambda: kv_b()[:, :nope, :][None], dtype=uk_dt, shard_dim=1
+            )  # [1,H,nope,kvl]
+        self.uv_grouped = UV_GROUPED and FLASH_MQA
+        if self.uv_grouped:
+            self.w_uv_cat = load(
+                "attn.w_uv_cat_bf8",
+                lambda: kv_b()[:, nope:, :].permute(2, 0, 1).reshape(1, 1, kvl, H * vd),
+                dtype=ttnn.bfloat8_b,
+                shard_dim=3,
+            )  # [1, 1, kv_lora, h * vd] per chip: its heads' W_uv side by side
+            h = self.heads
+            keep = torch.zeros(1, 1, TILE, h * vd)  # the whole tile row: rows past h keep nothing
+            for r in range(h):
+                keep[0, 0, r, r * vd : (r + 1) * vd] = 1
+            self.uv_keep = ctx.upload(keep)  # row r keeps head r's columns
+        else:
+            self.w_uv = load(
+                f"attn.w_uv{sfx}", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], dtype=uk_dt, shard_dim=1
+            )  # [1, H, kv_lora, vd]
         # the absorb on an 8 x 8 grid (bf8: 23 vs 35 us on the default grid; the value matmul is fastest on its default)
         self.absorb_grid = ttnn.CoreGrid(y=8, x=8) if ABSORB_BF8 else None
         self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=ttnn.bfloat8_b, shard_dim=0)  # [H*vd, D]
@@ -392,6 +457,10 @@ class GLM53MLADecode:
             if not self.fold_kw:
                 self.w_idx_kw = load("idx.wk_weights", idx_kw)  # [D, di + hi]
                 self.idx_kw_mm = DecodeLinear(ctx, self.w_idx_kw, ckc=ctx.hifi4, free_src=True)
+            # the indexer inside the select op: every chip computes all hi query heads from the whole wq_b
+            self.idx_select_fused = self.fold_kw and IDX_SELECT_FUSED
+            if self.idx_select_fused:
+                self.w_idx_q_full = load("idx.wq_b_full", idx_q, dtype=ttnn.bfloat8_b)  # [q_lora, hi * di]
             # the fused path reads w_idx_q itself (the DecodeLinear copy serves the unfused fallback)
             fuse_idx = self.fold_kw and self.idx_q_split and QKV_FUSED
             self.idx_q_mm = DecodeLinear(ctx, self.w_idx_q, ckc=ctx.hifi4, free_src=not fuse_idx)
@@ -408,7 +477,7 @@ class GLM53MLADecode:
 
                 self.idx_rot_rows = load(f"idx.rot_rows{hl}", rot_rows)  # [hl * di, hl * di]
             self.idx_state = IndexerState(ctx, cfg, max_seq)  # key cache + this step's query / weight replicas
-            if fuse_idx:
+            if fuse_idx or self.idx_select_fused:
                 self.k_norm_wb = load(
                     "idx.k_norm_wb",
                     lambda: torch.nn.functional.pad(
@@ -416,8 +485,9 @@ class GLM53MLADecode:
                     ),
                 )  # [32, 2 * di], row 0 [weight | bias]
         # qkv_decode's per-head q outputs (zero padding rows, written in place each step)
-        self.q_tiled = self.qkv_split and QKV_FUSED
-        if self.q_tiled:
+        if self.qkv_absorb:
+            self.q_mqa_buf = ctx.upload(torch.zeros(1, 1, self.heads, kvl + rope))  # the MQA query, padding rows 0
+        elif self.q_tiled:
             self.q_nope_buf = ctx.upload(torch.zeros(1, self.heads, 1, nope))
             self.q_rope_buf = ctx.upload(torch.zeros(1, self.heads, 1, rope))
 
@@ -440,7 +510,7 @@ class GLM53MLADecode:
         """Where the input norm should write the normed token as TILE for the split qkv matmul: its own 16-core row
         grid as one tile row (``row_tile_mem``; sharded_rmsnorm writes only onto its input's grid), which the matmul
         reshards L1 -> L1 into its activation spec -- no tilize. None: pass the ROW_MAJOR row."""
-        return row_tile_mem(self.ctx, self.cfg.hidden_size) if self.qkv_split else None
+        return row_tile_mem(self.ctx, self.cfg.hidden_size) if self.qkv_split and not self.qkv_inop else None
 
     def _rope_cols(self, x: ttnn.Tensor, step: DecodeStep) -> ttnn.Tensor:
         """RoPE on the first ``rope`` columns of every row of ``x [1, 1, R, di]`` TILE (the indexer's layout)."""
@@ -490,9 +560,27 @@ class GLM53MLADecode:
         q_idx = ttnn.reshape(q_idx, (1, hi, 1, di))
         self.idx_state.update(k_row, w, q_idx, step)
 
-    def _select(self, step: DecodeStep) -> ttnn.Tensor:
-        """The top-``index_topk`` latent rows of this layer's cache under its indexer source's selection, TILE."""
+    def _select(self, step: DecodeStep, fused_indexer: bool = False) -> ttnn.Tensor:
+        """The top-``index_topk`` latent rows of this layer's cache under its indexer source's selection, TILE.
+        ``fused_indexer``: the op first runs this layer's indexer itself from the gathered projection row (the query
+        of all heads and the head weights into its replicas, the key into the key cache)."""
         s = self.idx_state if self.own_indexer else self.indexer_source
+        extra = {}
+        if fused_indexer:
+            s.q_replica, s.w_replica = s.q_buf, s.w_buf  # written by the op, read by the shared layers after it
+            extra = dict(
+                indexer_qkv_row=self._qkv_tiles,
+                indexer_wq_b=self.w_idx_q_full,
+                indexer_k_norm=self.k_norm_wb,
+                indexer_cos=step.cos_row,
+                indexer_sin=step.sin_row,
+                indexer_trans=self.trans,
+                indexer_q_lora_rank=self.ql,
+                indexer_key_col=self.n_qkv,
+                indexer_rope_dim=self.rope,
+                indexer_q_eps=self.eps,
+                indexer_k_eps=1e-6,
+            )
         assert s.q_replica is not None, "the indexer source layer has not run this step"
         ttnn.experimental.deepseek.fused_lightning_select_kv(
             s.q_replica,
@@ -505,6 +593,7 @@ class GLM53MLADecode:
             valid_length_tensor=step.valid,
             num_keys_tensor=step.num_keys,
             output_tensor=self.selected,
+            **extra,
         )
         return ttnn.to_layout(self.selected, TL)  # [1, 1, topk, kv_lora + rope]
 
@@ -517,10 +606,24 @@ class GLM53MLADecode:
             x_row = None  # the split path reads only the gathered projection row
         elif x.layout == RM:
             x_row = x  # qkv_decode's input as is; the indexer (full layers only) takes it as a tile row
-            x = ttnn.to_layout(x, TL, memory_config=DRAM) if (self.own_indexer or self.qkv_split) else None
+            # (in-op projection: only a mirror-export step, below, needs the tiles)
+            need_tiles = (self.own_indexer or self.qkv_split) and not self.qkv_inop
+            x = ttnn.to_layout(x, TL, memory_config=DRAM) if need_tiles else None
         else:
             x_row = ttnn.to_layout(ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, x.shape[-1])), RM)  # [1,1,1,D]
-        if self.qkv_split:
+        export = self.own_indexer and self.idx_state.export_row
+        # the projection and its row gather inside qkv_decode (not when this step's indexer row is exported to a
+        # mirror: that reads the gathered tiles)
+        inop = self.qkv_inop and x_row is not None and not export
+        extra = {}
+        if inop:
+            qkv_in, w_in = x_row, self.w_qkv_a_split
+            self._qkv_tiles = None
+            extra.update(qkv_a_split=True, cluster_axis=ctx.axis)
+        elif self.qkv_split:
+            if x is None or not x.memory_config().is_sharded():  # the in-op layer's export step: its activation spec
+                xt = ttnn.to_layout(x_row, TL, memory_config=DRAM) if x is None else x
+                x = ttnn.to_memory_config(xt, row_tile_mem(ctx, self.cfg.hidden_size))
             # this chip's [q_a | c | k_rope (| k | weights)] columns, gathered on every chip as tiles (row 0 the token:
             # x's padding rows are zero), which qkv_decode and the indexer read without a layout change
             row = ttnn.all_gather(
@@ -530,11 +633,17 @@ class GLM53MLADecode:
             qkv_in, w_in = row, row
         else:
             qkv_in, w_in = x_row, self.w_qkv_a
-        # the indexer fused into qkv_decode (not when this step's indexer row is exported to a mirror)
-        fused_idx = self.own_indexer and hasattr(self, "k_norm_wb") and not self.idx_state.export_row
-        extra = {}
+        # the indexer inside the select op, or fused into qkv_decode (neither when this step's indexer row is exported
+        # to a mirror)
+        sel_fused = self.own_indexer and self.idx_select_fused and not export
+        fused_idx = (
+            self.own_indexer and self.q_tiled and self.idx_q_split and QKV_FUSED and not sel_fused and not export
+        )
         if self.q_tiled:
-            extra.update(q_heads_tiled=True, q_nope_out=self.q_nope_buf, q_rope_out=self.q_rope_buf)
+            if self.qkv_absorb:
+                extra.update(q_heads_tiled=True, q_nope_out=self.q_mqa_buf, w_uk=self.w_uk_cat)
+            else:
+                extra.update(q_heads_tiled=True, q_nope_out=self.q_nope_buf, q_rope_out=self.q_rope_buf)
         if fused_idx:
             s = self.idx_state
             extra.update(
@@ -548,6 +657,8 @@ class GLM53MLADecode:
                 idx_w_heads=self.idx_heads,
                 idx_k_eps=1e-6,
             )
+            if IDX_GATHER:
+                extra.update(idx_q_replica=s.q_buf, cluster_axis=ctx.axis)
         outs = ttnn.experimental.deepseek.mla.qkv_decode(
             qkv_in,
             w_in,
@@ -564,23 +675,34 @@ class GLM53MLADecode:
             num_heads=h,
             qk_head_dim=self.hd,
             epsilon=self.eps,
-            precomputed_qkv_a=self.qkv_split,
+            precomputed_qkv_a=self.qkv_split and not inop,
             **extra,
         )
         q, q_a = outs[0], outs[1]
         if self.qkv_split:
             q_a = None  # the op leaves q_a unwritten: the indexer slices it from self._qkv_tiles
-        if self.own_indexer and fused_idx:
+        if self.own_indexer and fused_idx and IDX_GATHER:
+            s = self.idx_state  # every chip's query heads are in every core's replica; key and weights in place
+            s.q_replica, s.w_replica = s.q_buf, s.w_buf
+        elif self.own_indexer and fused_idx:
             # this chip's indexer heads (RoPE'd) gathered in head order; the key and head weights are already in place
             q_idx = ttnn.all_gather(
                 outs[-1], dim=3, cluster_axis=ctx.axis, topology=ttnn.Topology.Linear, memory_config=DRAM
             )  # [1,1,1,hi * di]
             self.idx_state.update_fused(q_idx)
-        elif self.own_indexer:
+        elif self.own_indexer and not sel_fused:
             self._indexer(x, q_a, step)
-        kv = self._select(step)
+        kv = self._select(step, fused_indexer=sel_fused)
 
         # absorb: q_lat = q_nope @ W_uk per head; q = [q_lat | q_rope]
+        if self.qkv_absorb:
+            q = outs[0]  # [1,1,h,kvl+rope] TILE, written by qkv_decode
+        else:
+            q = self._absorb(outs, q, h)
+        return self._attend(q, kv, step, reduce)
+
+    def _absorb(self, outs, q, h: int) -> ttnn.Tensor:
+        ctx = self.ctx
         if self.q_tiled:
             q_nope, q_rope = outs[0], outs[2]  # [1,h,1(32),nope] / [1,h,1(32),rope] TILE
         else:
@@ -594,8 +716,10 @@ class GLM53MLADecode:
             memory_config=DRAM,
             **({"core_grid": self.absorb_grid} if self.absorb_grid else {}),
         )  # [1,h,1,kvl]
-        q = ttnn.permute(ttnn.concat([q_lat, q_rope], dim=-1), (0, 2, 1, 3))  # [1,1,h,kvl+rope]
+        return ttnn.permute(ttnn.concat([q_lat, q_rope], dim=-1), (0, 2, 1, 3))  # [1,1,h,kvl+rope]
 
+    def _attend(self, q: ttnn.Tensor, kv: ttnn.Tensor, step: DecodeStep, reduce: bool) -> ttnn.Tensor:
+        ctx, h = self.ctx, self.heads
         if FLASH_MQA:
             # ttnn.experimental.deepseek.flash_mqa_decode (DeepSeek V4.1's MQA decode, ported to Wormhole): Q's heads
             # in [8, 32] tiles (no padding of the heads to 16 / 32), the selected rows split over
@@ -611,6 +735,15 @@ class GLM53MLADecode:
                 memory_config=DRAM,
                 compute_kernel_config=self.flash_mqa_ckc,
             )  # [1,1,h,kvl] TILE
+            if self.uv_grouped:
+                # every row against every head's W_uv; row r keeps head r's columns and the rows sum to the [1, h * vd]
+                # row. Over the whole tile row (a view: its rows past h, which flash_mqa never writes, hold anything)
+                # with where, not a multiply, so they drop out even as NaN, and the sum needs no padding fill.
+                p = decode_mm(ctx, o_lat, self.w_uv_cat, ckc=ctx.hifi4)  # [1,1,h,h*vd]
+                p = ttnn.reshape(p, ttnn.Shape([1, 1, TILE, p.shape[-1]]))
+                o = ttnn.sum(ttnn.where(self.uv_keep, p, 0.0), dim=2, keepdim=True)  # [1,1,1,h*vd]
+                out = self.o_mm(o)  # partial [1,1,1(32),D]
+                return ctx.all_reduce(out) if reduce else out
             o_lat = ttnn.permute(o_lat, (0, 2, 1, 3))  # [1,h,1,kvl]
         else:
             o_lat = ttnn.transformer.flash_multi_latent_attention_decode(

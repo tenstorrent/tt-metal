@@ -31,11 +31,24 @@ struct operation_attributes_t {
     bool idx_key{false};       // the token's indexer key and head weights from the row (columns after k_rope)
     uint32_t idx_w_heads{0};   // indexer heads: the head-weight columns after the key (32)
     float idx_k_eps{1e-6F};    // the key LayerNorm's epsilon
+    // idx_q_replica given: the indexer query of every chip along cluster_axis (a line, idx_q_heads heads each, in
+    // ring order) is gathered over the fabric into every core's replica, instead of the q_idx output row.
+    bool idx_gather{false};
+    // x is the normed token row and w_qkv_a this chip's [K, per] column slice of [q_a | c | k_rope (| k | w) | 0]:
+    // each chip computes its per columns and the row is gathered over the fabric along cluster_axis (chip r's
+    // columns at [r * per, (r + 1) * per)), the one projection row every chip then reads as if precomputed.
+    bool qkv_a_split{false};
+    uint32_t cluster_axis{0};  // the line both fabric gathers run along
+    // w_uk given (q_heads_tiled): the MLA absorb in-op. q comes out as the MQA query [1, 1, heads, kv_lora + rope]
+    // TILE, row h = [q_nope_h @ W_uk_h | q_rope_h] (rows past heads not written), and there is no q_rope output.
+    bool absorb{false};
 };
 
 struct tensor_args_t {
     const Tensor& x;          // [1, 1, 1, K] bf16 ROW_MAJOR DRAM: the token's hidden state
-    const Tensor& w_qkv_a;    // [K, q_lora + kv_lora + rope] TILE DRAM: [q_a_proj | kv_a_proj_with_mqa]^T
+    // [K, q_lora + kv_lora + rope] TILE DRAM: [q_a_proj | kv_a_proj_with_mqa]^T; absent with precomputed_qkv_a (not
+    // read then, and the caller may pass the row itself, which would alias x)
+    std::optional<Tensor> w_qkv_a;
     const Tensor& w_q_b;      // [q_lora, heads * qk_head_dim] TILE DRAM: diag(q_a_layernorm.weight) @ q_b_proj^T
     const Tensor& kv_gamma;   // [32, kv_lora] bf16 TILE DRAM, row 0 = kv_a_layernorm.weight
     const Tensor& cos;        // [32, rope] bf16 TILE DRAM, row 0 = this position's cos, each angle on its pair
@@ -54,12 +67,18 @@ struct tensor_args_t {
     // idx_key: [cores, 1, 1, idx_w_heads] bf16 ROW_MAJOR L1 HEIGHT_SHARDED over the whole worker grid (one row per
     // core, row-major order): every core gets the token's head weights
     std::optional<Tensor> idx_w_out;
+    // idx_gather: [cores, ring * idx_q_heads, 1, idx_head_dim] bf16 ROW_MAJOR L1 HEIGHT_SHARDED over the whole worker
+    // grid, one [ring * idx_q_heads, idx_head_dim] replica per core: every chip's indexer query heads land in it
+    std::optional<Tensor> idx_q_replica;
     // q_heads_tiled: preallocated q_nope / q_rope outputs (only row 0 of each head's tiles is written)
     std::optional<Tensor> q_nope_out;
     std::optional<Tensor> q_rope_out;
+    // absorb: [1, 1, qk_head_dim - rope, heads * kv_lora] TILE DRAM, head h's W_uk at columns [h * kv_lora, ...)
+    std::optional<Tensor> w_uk;
 };
 
-// {q [1, 1, 1, heads * qk_head_dim] (q_heads_tiled: q_nope), q_a [1, 1, 1, q_lora]} + {q_rope} (q_heads_tiled)
+// {q [1, 1, 1, heads * qk_head_dim] (q_heads_tiled: q_nope; absorb: the MQA query), q_a [1, 1, 1, q_lora]}
+// + {q_rope} (q_heads_tiled, not absorb)
 // + {q_idx [1, 1, 1, idx_q_heads * idx_head_dim]} (idx_q_heads > 0); rows bf16 ROW_MAJOR DRAM.
 using tensor_return_value_t = std::vector<Tensor>;
 using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;

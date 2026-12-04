@@ -5,6 +5,7 @@
 #include "qkv_decode_device_operation.hpp"
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -12,7 +13,12 @@
 namespace ttnn::operations::experimental::deepseek::mla::qkv_decode {
 
 namespace {
-constexpr uint32_t TILE = tt::constants::TILE_WIDTH;
+constexpr uint32_t kTileDim = tt::constants::TILE_WIDTH;
+
+uint32_t n_cores_of(const tensor_args_t& t) {
+    const auto grid = t.x.device()->compute_with_storage_grid_size();
+    return grid.x * grid.y;
+}
 
 void require_dram(const Tensor& t, const char* name) {
     TT_FATAL(t.storage_type() == StorageType::DEVICE, "mla.qkv_decode: {} must be on device", name);
@@ -27,7 +33,6 @@ void require_dram(const Tensor& t, const char* name) {
 void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_attributes_t& a, const tensor_args_t& t) {
     for (const auto& [tensor, name] :
          {std::pair{&t.x, "x"},
-          {&t.w_qkv_a, "w_qkv_a"},
           {&t.w_q_b, "w_q_b"},
           {&t.kv_gamma, "kv_gamma"},
           {&t.cos, "cos"},
@@ -38,18 +43,18 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
         require_dram(*tensor, name);
     }
     TT_FATAL(
-        a.q_lora_rank % TILE == 0 && a.kv_lora_rank % TILE == 0 && a.qk_head_dim % TILE == 0,
+        a.q_lora_rank % kTileDim == 0 && a.kv_lora_rank % kTileDim == 0 && a.qk_head_dim % kTileDim == 0,
         "mla.qkv_decode: q_lora_rank {}, kv_lora_rank {} and qk_head_dim {} must be multiples of {}",
         a.q_lora_rank,
         a.kv_lora_rank,
         a.qk_head_dim,
-        TILE);
+        kTileDim);
     // RoPE rotates pairs inside a tile, so the rope part is whole tiles at the end of each head (and of kv).
     TT_FATAL(
-        a.rope_dim > 0 && a.rope_dim % TILE == 0 && a.rope_dim < a.qk_head_dim,
+        a.rope_dim > 0 && a.rope_dim % kTileDim == 0 && a.rope_dim < a.qk_head_dim,
         "mla.qkv_decode: rope_dim {} must be a positive multiple of {} below qk_head_dim {}",
         a.rope_dim,
-        TILE,
+        kTileDim,
         a.qk_head_dim);
     TT_FATAL(a.num_heads > 0, "mla.qkv_decode: num_heads must be positive");
 
@@ -58,30 +63,62 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
     const bool x_tiled = a.precomputed_qkv_a && t.x.layout() == Layout::TILE;
     TT_FATAL(
         x_tiled || (t.x.layout() == Layout::ROW_MAJOR && t.x.dtype() == DataType::BFLOAT16 && x.volume() == x[-1] &&
-                    x[-1] % TILE == 0),
+                    x[-1] % kTileDim == 0),
         "mla.qkv_decode: x must be one bf16 ROW_MAJOR row [1, 1, 1, K], K a multiple of {}, got {}",
-        TILE,
+        kTileDim,
         x);
     const uint32_t k = x[-1];
     const uint32_t n_qkv = a.q_lora_rank + a.kv_lora_rank + a.rope_dim;
-    const auto& wa = t.w_qkv_a.logical_shape();
     // the fused indexer key also reads [k (idx_head_dim) | head weights (idx_w_heads)] after [q_a | c | k_rope]
     const uint32_t n_row = n_qkv + (a.idx_key ? a.idx_head_dim + a.idx_w_heads : 0u);
     TT_FATAL(
         !a.precomputed_qkv_a || (x_tiled ? (k >= n_row && t.x.dtype() == DataType::BFLOAT16 &&
-                                            t.x.tensor_spec().tile().get_height() == TILE)
+                                            t.x.tensor_spec().tile().get_height() == kTileDim)
                                          : k >= n_row),
         "mla.qkv_decode: with precomputed_qkv_a, x must be the [q_a | c | k_rope (| k | w)] row (at least {} wide; or "
         "bf16 32x32 tiles at least that wide, row 0 the row), got {}",
         n_row,
         k);
     TT_FATAL(
-        a.precomputed_qkv_a ||
-            (t.w_qkv_a.layout() == Layout::TILE && wa[-2] == k && wa[-1] == n_qkv && wa.volume() == wa[-2] * wa[-1]),
-        "mla.qkv_decode: w_qkv_a must be TILE [{}, {}] ([q_a | kv_a]^T), got {}",
-        k,
-        n_qkv,
-        wa);
+        a.precomputed_qkv_a != t.w_qkv_a.has_value(),
+        "mla.qkv_decode: w_qkv_a is given exactly without precomputed_qkv_a");
+    TT_FATAL(
+        !(a.precomputed_qkv_a && a.qkv_a_split),
+        "mla.qkv_decode: precomputed_qkv_a and qkv_a_split exclude each other");
+    if (a.qkv_a_split) {
+        auto* mesh = t.x.device();
+        TT_FATAL(
+            a.cluster_axis < 2 && mesh->shape().dims() == 2 &&
+                mesh->shape().mesh_size() == mesh->shape()[a.cluster_axis],
+            "mla.qkv_decode: qkv_a_split gathers over a line: the mesh {} must have only cluster_axis {}",
+            mesh->shape(),
+            a.cluster_axis);
+        require_dram(*t.w_qkv_a, "w_qkv_a");
+        const auto& wa = t.w_qkv_a->logical_shape();
+        const uint32_t ring = mesh->shape()[a.cluster_axis];
+        TT_FATAL(
+            t.w_qkv_a->layout() == Layout::TILE && wa[-2] == k && wa[-1] % kTileDim == 0 && wa[-1] * ring >= n_row &&
+                wa.volume() == wa[-2] * wa[-1],
+            "mla.qkv_decode: with qkv_a_split, w_qkv_a must be this chip's TILE [{}, per] column slice, {} chips x per "
+            ">= the {}-wide row, got {}",
+            k,
+            ring,
+            n_row,
+            wa);
+        TT_FATAL(
+            ring * wa[-1] / kTileDim <= 4 * n_cores_of(t),
+            "mla.qkv_decode: the {}-tile row does not fit the grid",
+            ring * wa[-1] / kTileDim);
+    } else if (!a.precomputed_qkv_a) {
+        require_dram(*t.w_qkv_a, "w_qkv_a");
+        const auto& wa = t.w_qkv_a->logical_shape();
+        TT_FATAL(
+            t.w_qkv_a->layout() == Layout::TILE && wa[-2] == k && wa[-1] == n_qkv && wa.volume() == wa[-2] * wa[-1],
+            "mla.qkv_decode: w_qkv_a must be TILE [{}, {}] ([q_a | kv_a]^T), got {}",
+            k,
+            n_qkv,
+            wa);
+    }
     const auto& wb = t.w_q_b.logical_shape();
     TT_FATAL(
         t.w_q_b.layout() == Layout::TILE && wb[-2] == a.q_lora_rank && wb[-1] == a.num_heads * a.qk_head_dim &&
@@ -94,14 +131,14 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
          {std::tuple{&t.kv_gamma, "kv_gamma", a.kv_lora_rank},
           {&t.cos, "cos", a.rope_dim},
           {&t.sin, "sin", a.rope_dim},
-          {&t.trans_mat, "trans_mat", TILE}}) {
+          {&t.trans_mat, "trans_mat", kTileDim}}) {
         const auto& s = tensor->logical_shape();
         TT_FATAL(
-            tensor->layout() == Layout::TILE && tensor->dtype() == DataType::BFLOAT16 && s[-2] == TILE &&
-                s[-1] == cols && s.volume() == TILE * cols,
+            tensor->layout() == Layout::TILE && tensor->dtype() == DataType::BFLOAT16 && s[-2] == kTileDim &&
+                s[-1] == cols && s.volume() == kTileDim * cols,
             "mla.qkv_decode: {} must be bf16 TILE [{}, {}] (row 0 used), got {}",
             name,
-            TILE,
+            kTileDim,
             cols,
             s);
     }
@@ -122,14 +159,14 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
 
     // ---- the fused DSA indexer ----
     TT_FATAL(
-        (a.idx_q_heads == 0 && !a.idx_key) || a.precomputed_qkv_a,
-        "mla.qkv_decode: the fused indexer needs precomputed_qkv_a");
+        (a.idx_q_heads == 0 && !a.idx_key) || a.precomputed_qkv_a || a.qkv_a_split,
+        "mla.qkv_decode: the fused indexer needs precomputed_qkv_a or qkv_a_split");
     if (a.idx_q_heads > 0 || a.idx_key) {
         TT_FATAL(
-            a.idx_head_dim % TILE == 0 && a.idx_head_dim > a.rope_dim,
+            a.idx_head_dim % kTileDim == 0 && a.idx_head_dim > a.rope_dim,
             "mla.qkv_decode: idx_head_dim {} must be a multiple of {} above rope_dim {}",
             a.idx_head_dim,
-            TILE,
+            kTileDim,
             a.rope_dim);
     }
     TT_FATAL(
@@ -155,25 +192,25 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
         "mla.qkv_decode: idx_key takes idx_k_norm, idx_key_cache, idx_page_table and idx_w_out (all or none)");
     if (a.idx_key) {
         TT_FATAL(
-            a.idx_w_heads > 0 && a.idx_w_heads % TILE == 0 && n_qkv % TILE == 0,
+            a.idx_w_heads > 0 && a.idx_w_heads % kTileDim == 0 && n_qkv % kTileDim == 0,
             "mla.qkv_decode: idx_w_heads {} must be a positive multiple of {}",
             a.idx_w_heads,
-            TILE);
+            kTileDim);
         require_dram(*t.idx_k_norm, "idx_k_norm");
         require_dram(*t.idx_key_cache, "idx_key_cache");
         require_dram(*t.idx_page_table, "idx_page_table");
         const auto& kn = t.idx_k_norm->logical_shape();
         TT_FATAL(
-            t.idx_k_norm->layout() == Layout::TILE && t.idx_k_norm->dtype() == DataType::BFLOAT16 && kn[-2] == TILE &&
-                kn[-1] == 2 * a.idx_head_dim && kn.volume() == kn[-2] * kn[-1],
+            t.idx_k_norm->layout() == Layout::TILE && t.idx_k_norm->dtype() == DataType::BFLOAT16 &&
+                kn[-2] == kTileDim && kn[-1] == 2 * a.idx_head_dim && kn.volume() == kn[-2] * kn[-1],
             "mla.qkv_decode: idx_k_norm must be bf16 TILE [{}, {}], got {}",
-            TILE,
+            kTileDim,
             2 * a.idx_head_dim,
             kn);
         const auto& kc = t.idx_key_cache->logical_shape();
         TT_FATAL(
             t.idx_key_cache->layout() == Layout::TILE && t.idx_key_cache->dtype() == DataType::BFLOAT16 &&
-                kc.rank() == 4 && kc[1] == 1 && kc[-2] % TILE == 0 && kc[-1] == a.idx_head_dim,
+                kc.rank() == 4 && kc[1] == 1 && kc[-2] % kTileDim == 0 && kc[-1] == a.idx_head_dim,
             "mla.qkv_decode: idx_key_cache must be bf16 TILE [pages, 1, block, {}], got {}",
             a.idx_head_dim,
             kc);
@@ -202,12 +239,73 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             grid.y);
     }
     TT_FATAL(
+        a.idx_gather == t.idx_q_replica.has_value(),
+        "mla.qkv_decode: idx_gather is set exactly when idx_q_replica is given");
+    if (a.idx_gather) {
+        auto* mesh = t.x.device();
+        TT_FATAL(a.idx_q_heads > 0, "mla.qkv_decode: idx_q_replica gathers the indexer query: idx_q_heads must be > 0");
+        TT_FATAL(
+            a.cluster_axis < 2 && mesh->shape().dims() == 2,
+            "mla.qkv_decode: cluster_axis {} must be an axis of a 2D mesh",
+            a.cluster_axis);
+        const uint32_t ring = mesh->shape()[a.cluster_axis];
+        TT_FATAL(
+            mesh->shape().mesh_size() == ring,
+            "mla.qkv_decode: the indexer gather runs over a line: the mesh {} must have only cluster_axis {}",
+            mesh->shape(),
+            a.cluster_axis);
+        const uint32_t heads = ring * a.idx_q_heads;
+        const auto& r = *t.idx_q_replica;
+        const auto& mc = r.memory_config();
+        TT_FATAL(
+            r.storage_type() == StorageType::DEVICE && r.layout() == Layout::ROW_MAJOR &&
+                r.dtype() == DataType::BFLOAT16 && mc.buffer_type() == BufferType::L1 &&
+                mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED && mc.shard_spec().has_value() &&
+                mc.shard_spec()->shape[0] == heads && mc.shard_spec()->shape[1] == a.idx_head_dim &&
+                mc.shard_spec()->grid == CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})) &&
+                mc.shard_spec()->orientation == ShardOrientation::ROW_MAJOR &&
+                r.logical_shape().volume() == n_cores * heads * a.idx_head_dim,
+            "mla.qkv_decode: idx_q_replica must be bf16 ROW_MAJOR [{}, {}, 1, {}] HEIGHT_SHARDED in L1, one "
+            "[{}, {}] replica on each core of the {}x{} grid",
+            n_cores,
+            heads,
+            a.idx_head_dim,
+            heads,
+            a.idx_head_dim,
+            grid.x,
+            grid.y);
+        const uint32_t chip_bytes = a.idx_q_heads * a.idx_head_dim * 2;
+        TT_FATAL(
+            chip_bytes <= tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+            "mla.qkv_decode: a chip's indexer query ({} B) must fit one fabric packet ({} B)",
+            chip_bytes,
+            tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    }
+    TT_FATAL(
         a.q_heads_tiled || !(t.q_nope_out || t.q_rope_out),
         "mla.qkv_decode: q_nope_out / q_rope_out need q_heads_tiled");
+    TT_FATAL(a.absorb == t.w_uk.has_value(), "mla.qkv_decode: absorb is set exactly when w_uk is given");
+    if (a.absorb) {
+        const auto& wu = t.w_uk->logical_shape();
+        const uint32_t nope = a.qk_head_dim - a.rope_dim;
+        TT_FATAL(
+            a.q_heads_tiled && !t.q_rope_out.has_value(),
+            "mla.qkv_decode: w_uk needs q_heads_tiled (and no q_rope_out: q's rope part lands in the MQA query)");
+        TT_FATAL(
+            t.w_uk->layout() == Layout::TILE && t.w_uk->buffer()->buffer_type() == BufferType::DRAM && wu.rank() == 4 &&
+                wu[0] == 1 && wu[1] == 1 && wu[2] == nope && wu[3] == a.num_heads * a.kv_lora_rank,
+            "mla.qkv_decode: w_uk must be TILE DRAM [1, 1, {}, {}], got {}",
+            nope,
+            a.num_heads * a.kv_lora_rank,
+            wu);
+        TT_FATAL(
+            a.num_heads <= kTileDim, "mla.qkv_decode: the MQA query keeps every head in one tile row (<= 32 heads)");
+    }
     if (a.q_heads_tiled) {
         const auto specs = compute_output_specs(a, t);
+        const auto* rope_spec = a.absorb ? &specs[0] : &specs[2];
         for (const auto& [out, name, spec] :
-             {std::tuple{&t.q_nope_out, "q_nope_out", &specs[0]}, {&t.q_rope_out, "q_rope_out", &specs[2]}}) {
+             {std::tuple{&t.q_nope_out, "q_nope_out", &specs[0]}, {&t.q_rope_out, "q_rope_out", rope_spec}}) {
             TT_FATAL(
                 !out->has_value() || ((*out)->tensor_spec() == *spec),
                 "mla.qkv_decode: {} must be {}, got {}",
@@ -217,13 +315,13 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
         }
     }
 
-    const uint32_t q_tiles = (a.num_heads * a.qk_head_dim + a.idx_q_heads * a.idx_head_dim) / TILE;
+    const uint32_t q_tiles = (a.num_heads * a.qk_head_dim + a.idx_q_heads * a.idx_head_dim) / kTileDim;
     TT_FATAL(
-        (a.kv_lora_rank + a.rope_dim) / TILE <= n_cores && q_tiles <= 4 * n_cores,
+        (a.kv_lora_rank + a.rope_dim) / kTileDim <= n_cores && q_tiles <= 4 * n_cores,
         "mla.qkv_decode: the {}-core grid is too small for {} q tiles and {} kv tiles",
         n_cores,
         q_tiles,
-        (a.kv_lora_rank + a.rope_dim) / TILE);
+        (a.kv_lora_rank + a.rope_dim) / kTileDim);
 }
 
 QkvDecodeDeviceOperation::spec_return_value_t QkvDecodeDeviceOperation::compute_output_specs(
@@ -241,9 +339,15 @@ QkvDecodeDeviceOperation::spec_return_value_t QkvDecodeDeviceOperation::compute_
             tt::tt_metal::TensorLayout(DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
     };
     spec_return_value_t specs;
-    specs.push_back(a.q_heads_tiled ? heads(a.qk_head_dim - a.rope_dim) : row(a.num_heads * a.qk_head_dim));
+    if (a.absorb) {
+        specs.push_back(tt::tt_metal::TensorSpec(
+            ttnn::Shape({1, 1, a.num_heads, a.kv_lora_rank + a.rope_dim}),
+            tt::tt_metal::TensorLayout(DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})));
+    } else {
+        specs.push_back(a.q_heads_tiled ? heads(a.qk_head_dim - a.rope_dim) : row(a.num_heads * a.qk_head_dim));
+    }
     specs.push_back(row(a.q_lora_rank));
-    if (a.q_heads_tiled) {
+    if (a.q_heads_tiled && !a.absorb) {
         specs.push_back(heads(a.rope_dim));
     }
     if (a.idx_q_heads > 0) {
@@ -259,7 +363,7 @@ QkvDecodeDeviceOperation::tensor_return_value_t QkvDecodeDeviceOperation::create
     for (size_t i = 0; i < specs.size(); ++i) {
         if (a.q_heads_tiled && i == 0 && t.q_nope_out.has_value()) {
             out.push_back(*t.q_nope_out);
-        } else if (a.q_heads_tiled && i == 2 && t.q_rope_out.has_value()) {
+        } else if (a.q_heads_tiled && !a.absorb && i == 2 && t.q_rope_out.has_value()) {
             out.push_back(*t.q_rope_out);
         } else {
             out.push_back(create_device_tensor(specs[i], t.x.device()));

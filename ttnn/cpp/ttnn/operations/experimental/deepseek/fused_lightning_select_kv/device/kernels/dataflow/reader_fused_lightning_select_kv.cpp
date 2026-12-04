@@ -18,6 +18,10 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/gather_kv_rows.hpp"
+#ifdef FUSED_INDEXER
+#include "api/semaphore.h"
+#include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/indexer_prologue_reader.hpp"
+#endif
 
 void kernel_main() {
     // ---- Compile-time args ----
@@ -77,6 +81,11 @@ void kernel_main() {
     DataflowBuffer sel_dfb(dfb::sel);            // consumer <- writer (selected kv_cache rows)
 
     Noc noc;
+
+#ifdef FUSED_INDEXER
+    // This step's query, head weights and key are made here first (see indexer_prologue_reader.hpp).
+    run_indexer_prologue_reader(weights_dfb);
+#endif
 
     // Scoring inputs for compute. The query and weight rows are already in L1, so publishing them
     // is the whole job.

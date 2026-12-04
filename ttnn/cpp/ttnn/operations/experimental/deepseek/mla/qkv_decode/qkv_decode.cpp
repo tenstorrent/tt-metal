@@ -42,7 +42,11 @@ std::vector<ttnn::Tensor> qkv_decode(
     const std::optional<ttnn::Tensor>& idx_page_table,
     const std::optional<ttnn::Tensor>& idx_w_out,
     uint32_t idx_w_heads,
-    float idx_k_eps) {
+    float idx_k_eps,
+    const std::optional<ttnn::Tensor>& idx_q_replica,
+    uint32_t cluster_axis,
+    bool qkv_a_split,
+    const std::optional<ttnn::Tensor>& w_uk) {
     using namespace ttnn::operations::experimental::deepseek::mla::qkv_decode;
     return ttnn::prim::mla_qkv_decode(
         operation_attributes_t{
@@ -58,10 +62,14 @@ std::vector<ttnn::Tensor> qkv_decode(
             .idx_head_dim = idx_head_dim,
             .idx_key = idx_key_cache.has_value(),
             .idx_w_heads = idx_w_heads,
-            .idx_k_eps = idx_k_eps},
+            .idx_k_eps = idx_k_eps,
+            .idx_gather = idx_q_replica.has_value(),
+            .qkv_a_split = qkv_a_split,
+            .cluster_axis = cluster_axis,
+            .absorb = w_uk.has_value()},
         tensor_args_t{
             .x = x,
-            .w_qkv_a = w_qkv_a,
+            .w_qkv_a = precomputed_qkv_a ? std::nullopt : std::optional<ttnn::Tensor>(w_qkv_a),
             .w_q_b = w_q_b,
             .kv_gamma = kv_gamma,
             .cos = cos,
@@ -74,8 +82,10 @@ std::vector<ttnn::Tensor> qkv_decode(
             .idx_key_cache = idx_key_cache,
             .idx_page_table = idx_page_table,
             .idx_w_out = idx_w_out,
+            .idx_q_replica = idx_q_replica,
             .q_nope_out = q_nope_out,
-            .q_rope_out = q_rope_out});
+            .q_rope_out = q_rope_out,
+            .w_uk = w_uk});
 }
 
 }  // namespace ttnn::experimental::deepseek::mla

@@ -7,15 +7,34 @@
 // is incremented by this core's column count. Then writes the finished q / kv tiles' row 0 (32 B from each of the
 // tile's two upper faces) into the q output row and into row cache_pos of the kv cache. q_heads_tiled: into row 0 of
 // each head's q_nope / q_rope tile; the indexer query's tiles into the q_idx row; the indexer key's into row cache_pos
-// of the paged TILE key cache.
+// of the paged TILE key cache. IDX_GATHER: the indexer query's tiles go into core 0's replica instead; core 0 sends
+// this chip's heads to every other chip on the line over the fabric, waits for theirs and multicasts the replica.
+// ROW_GATHER (qkv_a_split): phase 1 computed only this chip's columns; core 0 sends them (contiguous in its row) to
+// every other chip's core 0 over the fabric, waits for theirs, multicasts the whole row to its grid and counts the
+// other chips' slots into every core's `arrived`.
+// Absorb: each q_nope tile's row 0 goes to its slot of the root's q_nope buffer (+1 on the root's qn_sem); the root
+// multicasts the whole buffer once every row is in and sets every core's qn_flag. q_rope tiles go into row h of the
+// MQA query's last tiles; each finished q_lat tile into row h of its tile.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 
+#if defined(IDX_GATHER) || defined(ROW_GATHER)
+#define FABRIC_GATHER 1
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+using namespace tt::tt_fabric;
+using namespace tt::tt_fabric::linear::experimental;
+#endif
+
 namespace {
-constexpr uint32_t CB_P1_OUT = 2, CB_ROW = 3, CB_Q_OUT = 14, CB_KV_OUT = 18, CB_POS = 19, CB_IK_OUT = 26;
+constexpr uint32_t CB_X = 0, CB_P1_OUT = 2, CB_ROW = 3, CB_Q_OUT = 14, CB_KV_OUT = 18, CB_POS = 19, CB_IK_OUT = 26,
+                   CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11;
 constexpr uint32_t kRowTileBytes = 64;
 constexpr uint32_t kHalfRowBytes = 32;
 constexpr uint32_t kFaceBytes = 16 * 16 * 2;  // a bf16 face; face 1's row 0 starts here
@@ -50,6 +69,17 @@ void kernel_main() {
     constexpr uint32_t ik_t = get_named_compile_time_arg_val("ik_t");
     constexpr uint32_t max_ik = get_named_compile_time_arg_val("max_ik");
     constexpr uint32_t ik_block_t = get_named_compile_time_arg_val("ik_block_t");
+    constexpr uint32_t idx_head_t = get_named_compile_time_arg_val("idx_head_t");
+    constexpr uint32_t absorb = get_named_compile_time_arg_val("absorb");
+    constexpr uint32_t kv_lora_t = get_named_compile_time_arg_val("kv_lora_t");
+    constexpr uint32_t qn_tiles = get_named_compile_time_arg_val("qn_tiles");
+    constexpr uint32_t mqa_t = get_named_compile_time_arg_val("mqa_t");
+    constexpr uint32_t qn_sem = get_named_compile_time_arg_val("qn_sem");
+    constexpr uint32_t qn_flag = get_named_compile_time_arg_val("qn_flag");
+    constexpr uint32_t qn_root = get_named_compile_time_arg_val("qn_root");
+    constexpr uint32_t p1_part_sem = get_named_compile_time_arg_val("p1_part_sem");
+    constexpr uint32_t x_sem = get_named_compile_time_arg_val("x_sem");
+    constexpr uint32_t x_bytes = get_named_compile_time_arg_val("x_bytes");  // 0: no phase 1
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w1_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -88,7 +118,17 @@ void kernel_main() {
     for (uint32_t s = 0; s < max_ik; ++s) {
         ik[s] = get_arg_val<uint32_t>(arg++);
     }
-    arg += 7;  // x, w_qkv_a, w_q_b, kv_gamma, cos, sin, trans_mat: the reader's
+    const uint32_t num_a = get_arg_val<uint32_t>(arg++);
+    const uint32_t a_first = get_arg_val<uint32_t>(arg++);
+    const uint32_t core_index = get_arg_val<uint32_t>(arg++);
+    arg += 2;  // K range: compute's / the reader's
+    const uint32_t part = get_arg_val<uint32_t>(arg++);
+    const uint32_t owner_x = get_arg_val<uint32_t>(arg++);
+    const uint32_t owner_y = get_arg_val<uint32_t>(arg++);
+    // a K piece of a column (part > 0) goes to the column's owner, which multicasts the finished column
+    const uint32_t num_row_p1 = part > 0 ? 0u : num_p1;
+    const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
+    arg += 6;  // w_qkv_a, w_q_b, kv_gamma, cos, sin, trans_mat: the reader's
     const uint32_t cache_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t pos_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t q_addr = get_arg_val<uint32_t>(arg++);
@@ -99,11 +139,69 @@ void kernel_main() {
     arg += 1;  // idx_w_out: the reader's
     const uint32_t qr_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t qi_addr = get_arg_val<uint32_t>(arg++);
+    arg += 1;  // w_uk: the reader's
     const uint32_t mc_start_x = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_start_y = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_end_x = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_end_y = get_arg_val<uint32_t>(arg++);
     const uint32_t core_xy_arg = arg;
+    uint32_t col_base = 0;  // this chip's first row slot (ROW_GATHER)
+#ifdef FABRIC_GATHER
+    constexpr uint32_t iq_sem = get_named_compile_time_arg_val("iq_sem");
+    constexpr uint32_t iq_tiles = get_named_compile_time_arg_val("iq_tiles");
+    constexpr uint32_t idx_d_bytes = get_named_compile_time_arg_val("idx_d_bytes");
+    constexpr uint32_t idx_chip_bytes = get_named_compile_time_arg_val("idx_chip_bytes");
+    constexpr uint32_t idx_rep_bytes = get_named_compile_time_arg_val("idx_rep_bytes");
+    constexpr uint32_t ring_size = get_named_compile_time_arg_val("idx_ring_size");
+    constexpr uint32_t row_sem = get_named_compile_time_arg_val("row_sem");
+    constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
+    size_t garg = core_xy_arg + 2 * n_cores;
+    const uint32_t rep_addr = get_arg_val<uint32_t>(garg++);
+    const uint32_t head_base = get_arg_val<uint32_t>(garg++);
+    const uint32_t chips_sem = get_arg_val<uint32_t>(garg++);
+    const uint32_t row_chips_sem = get_arg_val<uint32_t>(garg++);
+    col_base = get_arg_val<uint32_t>(garg++);
+    const uint32_t row_landing = get_arg_val<uint32_t>(garg++);
+    const bool is_root = get_arg_val<uint32_t>(garg++) != 0;
+    const uint32_t num_forward = get_arg_val<uint32_t>(garg++);
+    const uint32_t num_backward = get_arg_val<uint32_t>(garg++);
+    const uint32_t num_connections = get_arg_val<uint32_t>(garg++);
+    const uint32_t root_x = get_arg_val<uint32_t>(core_xy_arg);
+    const uint32_t root_y = get_arg_val<uint32_t>(core_xy_arg + 1);
+    uint32_t my_iq = 0;
+    // core 0's fabric connection: opened before the first send, closed after the last
+    RoutingPlaneConnectionManager fabric;
+    bool fabric_open = false;
+    uint8_t starts[2] = {1, 1};
+    uint8_t ranges[2] = {static_cast<uint8_t>(num_forward), static_cast<uint8_t>(num_backward)};
+    if (ranges[0] == 0) {  // no chip after this one: the one connection is the backward one
+        starts[0] = starts[1];
+        ranges[0] = ranges[1];
+    }
+    // this chip's run [src, src + bytes) to `dst` on core 0 of every other chip, + 1 on their `sem`
+    auto send_run = [&](uint32_t src, uint32_t dst, uint32_t bytes, uint32_t sem) {
+        if (!fabric_open) {
+            size_t fab_arg = garg;
+            open_connections(fabric, num_connections, fab_arg);
+            fabric_open = true;
+        }
+        const auto route = PacketHeaderPool::allocate_header_n(num_connections);
+        fabric_multicast_noc_fused_unicast_with_atomic_inc(
+            fabric,
+            route,
+            src,
+            bytes,
+            NocUnicastAtomicIncFusedCommandHeader{
+                safe_get_noc_addr(root_x, root_y, dst, 0), safe_get_noc_addr(root_x, root_y, sem, 0), 1, true},
+            starts,
+            ranges);
+    };
+    auto wait_chips = [&](uint32_t sem) {
+        auto* chips = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
+        noc_semaphore_wait(chips, ring_size - 1);
+        noc_semaphore_set(chips, 0);
+    };
+#endif
 
     const auto cache = TensorAccessor(cache_args, cache_addr);
     const auto pos_t = TensorAccessor(pos_args, pos_addr);
@@ -116,38 +214,129 @@ void kernel_main() {
 
     CircularBuffer cb_p1(CB_P1_OUT), cb_row(CB_ROW), cb_q(CB_Q_OUT), cb_kv(CB_KV_OUT), cb_pos(CB_POS), cb_ik(CB_IK_OUT);
 
-    // ---- gather the phase-1 row on every core ----
-    const uint32_t row = cb_row.get_write_ptr();
     // A multicast rectangle is given start-to-end in the direction the NoC routes.
     const uint64_t mc_base = noc_index == 0 ? get_noc_multicast_addr(mc_start_x, mc_start_y, mc_end_x, mc_end_y, 0)
                                             : get_noc_multicast_addr(mc_end_x, mc_end_y, mc_start_x, mc_start_y, 0);
-    for (uint32_t s = 0; s < num_p1; ++s) {
-        const uint32_t c = p1[s];
+    if constexpr (x_bytes > 0) {
+        if (core_index == 0) {
+            // ---- x: read once, multicast into every core's CB_X (the same address everywhere), then x_sem ----
+            const auto x = TensorAccessor(x_args, x_addr);
+            const uint32_t x_l1 = CircularBuffer(CB_X).get_write_ptr();  // this RISC never pushes: the base
+            noc_async_read(x.get_noc_addr(0), x_l1, x_bytes);
+            noc_async_read_barrier();
+            noc_async_write_multicast(x_l1, mc_base | x_l1, x_bytes, n_cores - 1);
+            noc_async_write_barrier();
+            const uint32_t sem = get_semaphore(x_sem);
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
+            noc_semaphore_set_multicast(sem, mc_base | sem, n_cores - 1);
+            noc_async_write_barrier();
+        }
+    }
+
+    // ---- gather the phase-1 row on every core ----
+    const uint32_t row = cb_row.get_write_ptr();
+    if (part > 0) {
+        // this core's K piece (1x32 fp32: 128 B) into slot part - 1 of the owner's CB_PART, + 1 on its semaphore
+        CircularBuffer cb_part(CB_PART);
+        const uint32_t slot = cb_part.get_write_ptr() + (part - 1) * 128;  // this RISC never pushes: the base
+        cb_part.wait_front(1);
+        noc_async_write(cb_part.get_read_ptr(), get_noc_addr(owner_x, owner_y, slot), 128);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(owner_x, owner_y, get_semaphore(p1_part_sem)), 1);
+        noc_async_atomic_barrier();
+        cb_part.pop_front(1);
+    }
+    for (uint32_t s = 0; s < num_row_p1; ++s) {
+        const uint32_t c = col_base + p1[s];  // the column's row slot
         cb_p1.wait_front(1);
         const uint32_t src = cb_p1.get_read_ptr();
         noc_async_write_multicast_loopback_src(src, mc_base | (row + c * kRowTileBytes), kRowTileBytes, n_cores);
+#ifdef ROW_GATHER
+        if (false) {  // the q_a output is not written: the row is the projection
+#else
         if (c < q_lora_t) {
+#endif
             noc_async_write(src, qa_out.get_noc_addr(0, c * kRowTileBytes), kRowTileBytes);
         }
         noc_async_write_barrier();
         cb_p1.pop_front(1);
     }
-    if (num_p1 > 0) {
+    if (num_row_p1 > 0) {
         const uint32_t sem_addr = get_semaphore(arrived_sem);
         for (uint32_t i = 0; i < n_cores; ++i) {
             const uint32_t x = get_arg_val<uint32_t>(core_xy_arg + 2 * i);
             const uint32_t y = get_arg_val<uint32_t>(core_xy_arg + 2 * i + 1);
-            noc_semaphore_inc(get_noc_addr(x, y, sem_addr), num_p1);
+            noc_semaphore_inc(get_noc_addr(x, y, sem_addr), num_row_p1);
+        }
+#ifdef ROW_GATHER
+        noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(row_sem)), num_row_p1);
+#endif
+        noc_async_atomic_barrier();
+    }
+#ifdef ROW_GATHER
+    // ---- the other chips' columns: core 0 swaps runs over the fabric, then fills its grid ----
+    if (is_root) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(row_sem)), per_t);
+        if constexpr (ring_size > 1) {
+            send_run(
+                row + col_base * kRowTileBytes,
+                row_landing + col_base * kRowTileBytes,
+                per_t * kRowTileBytes,
+                row_chips_sem);
+            wait_chips(row_chips_sem);
+            // the other chips' slots, before and after this chip's, from the landing area into every core's row
+            if (col_base > 0) {
+                noc_async_write_multicast_loopback_src(row_landing, mc_base | row, col_base * kRowTileBytes, n_cores);
+            }
+            constexpr uint32_t end = ring_size * per_t;
+            if (col_base + per_t < end) {
+                const uint32_t off = (col_base + per_t) * kRowTileBytes;
+                noc_async_write_multicast_loopback_src(
+                    row_landing + off, mc_base | (row + off), (end - col_base - per_t) * kRowTileBytes, n_cores);
+            }
+            noc_async_write_barrier();
+        }
+        const uint32_t sem_addr = get_semaphore(arrived_sem);
+        for (uint32_t i = 0; i < n_cores; ++i) {
+            const uint32_t x = get_arg_val<uint32_t>(core_xy_arg + 2 * i);
+            const uint32_t y = get_arg_val<uint32_t>(core_xy_arg + 2 * i + 1);
+            noc_semaphore_inc(get_noc_addr(x, y, sem_addr), (ring_size - 1) * per_t);
         }
         noc_async_atomic_barrier();
     }
+#endif
 
     // ---- q: row 0 of each finished tile into the q row ----
+    const uint32_t qn_row = CircularBuffer(CB_QN_ROW).get_write_ptr();  // the same address on every core
+    const uint32_t qn_x = get_arg_val<uint32_t>(core_xy_arg + 2 * qn_root);
+    const uint32_t qn_y = get_arg_val<uint32_t>(core_xy_arg + 2 * qn_root + 1);
+    uint32_t my_qn = 0;
     for (uint32_t j = 0; j < num_q; ++j) {
         cb_q.wait_front(1);
         const uint32_t g = q_first + j;
         if (g >= q_tiles) {  // the indexer query's
+#ifdef IDX_GATHER
+            const uint32_t l = g - q_tiles;
+            const uint32_t dst =
+                rep_addr + (head_base + l / idx_head_t) * idx_d_bytes + (l % idx_head_t) * kRowTileBytes;
+            noc_async_write(cb_q.get_read_ptr(), get_noc_addr(root_x, root_y, dst), kHalfRowBytes);
+            noc_async_write(
+                cb_q.get_read_ptr() + kFaceBytes, get_noc_addr(root_x, root_y, dst + kHalfRowBytes), kHalfRowBytes);
+            ++my_iq;
+#else
             write_row0(cb_q.get_read_ptr(), qi_out, 0, (g - q_tiles) * kRowTileBytes);
+#endif
+        } else if constexpr (absorb) {
+            const uint32_t head = g / head_t, t = g % head_t;
+            if (t < nope_t) {  // into the root's q_nope buffer, slot head * nope_t + t
+                const uint32_t dst = qn_row + (head * nope_t + t) * kRowTileBytes;
+                noc_async_write(cb_q.get_read_ptr(), get_noc_addr(qn_x, qn_y, dst), kHalfRowBytes);
+                noc_async_write(
+                    cb_q.get_read_ptr() + kFaceBytes, get_noc_addr(qn_x, qn_y, dst + kHalfRowBytes), kHalfRowBytes);
+                ++my_qn;
+            } else {  // row `head` of the MQA query's rope tiles
+                write_tile_row(cb_q.get_read_ptr(), q_out, (head / 32) * mqa_t + kv_lora_t + (t - nope_t), head % 32);
+            }
         } else if constexpr (q_tiled) {
             const uint32_t head = g / head_t, t = g % head_t;
             if (t < nope_t) {
@@ -162,45 +351,97 @@ void kernel_main() {
         cb_q.pop_front(1);
     }
 
-    // ---- kv: row 0 of each finished tile into row cache_pos of the cache ----
-    if (num_kv == 0 && num_ik == 0) {
-        return;
-    }
-    cb_pos.reserve_back(2);
-    const uint32_t pos_l1 = cb_pos.get_write_ptr();
-    noc_async_read(pos_t.get_noc_addr(0), pos_l1, sizeof(uint32_t));
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    const uint32_t pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pos_l1);
-    if (num_kv > 0) {
-        for (uint32_t s = 0; s < num_kv; ++s) {
-            cb_kv.wait_front(1);
-            write_row0(cb_kv.get_read_ptr(), cache, pos, kv[s] * kRowTileBytes);
+    if constexpr (absorb) {
+        // ---- every head's q_nope row into every core: counted on the root, multicast, then the flag ----
+        if (my_qn > 0) {
+            noc_semaphore_inc(get_noc_addr(qn_x, qn_y, get_semaphore(qn_sem)), my_qn);
+            noc_async_atomic_barrier();
+        }
+        if (core_index == qn_root) {
+            const uint32_t sem = get_semaphore(qn_sem);
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), qn_tiles);
+            noc_async_write_multicast(qn_row, mc_base | qn_row, qn_tiles * kRowTileBytes, n_cores - 1);
             noc_async_write_barrier();
-            cb_kv.pop_front(1);
+            // qn_sem now holds qn_tiles (non-zero): it is the flag's value, into every core's qn_flag (this one's too)
+            noc_semaphore_set_multicast_loopback_src(sem, mc_base | get_semaphore(qn_flag), n_cores);
+            noc_async_write_barrier();
         }
     }
 
-    // ---- the indexer key: row 0 of each finished tile into row pos of the paged TILE key cache ----
-    if constexpr (ik_t > 0) {
-        if (num_ik > 0) {
-            constexpr uint32_t kBlockRows = ik_block_t * 32;
-            // the page-table entry: a 32 B-aligned chunk of its row, then the word
-            const uint32_t entry_off = (pos / kBlockRows) * sizeof(uint32_t);
-            const uint32_t chunk_l1 = pos_l1 + 128;  // CB_POS tile 1
-            noc_async_read(ik_pt.get_noc_addr(0, entry_off & ~31u), chunk_l1, 32);
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-            const uint32_t page =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk_l1)[(entry_off & 31u) / sizeof(uint32_t)];
-            const uint32_t in_block = pos % kBlockRows;
-            const uint32_t tile_row = page * ik_block_t + in_block / 32;
-            for (uint32_t s = 0; s < num_ik; ++s) {
-                cb_ik.wait_front(1);
-                write_tile_row(cb_ik.get_read_ptr(), ik_cache, tile_row * ik_t + ik[s], in_block % 32);
+#ifdef IDX_GATHER
+    // ---- the indexer query of every chip into every core's replica ----
+    if (my_iq > 0) {
+        noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(iq_sem)), my_iq);
+        noc_async_atomic_barrier();
+    }
+    if (is_root) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(iq_sem)), iq_tiles);
+        if constexpr (ring_size > 1) {
+            send_run(rep_addr + head_base * idx_d_bytes, rep_addr + head_base * idx_d_bytes, idx_chip_bytes, chips_sem);
+            wait_chips(chips_sem);
+        }
+        noc_async_write_multicast(rep_addr, mc_base | rep_addr, idx_rep_bytes, n_cores - 1);
+        noc_async_write_barrier();
+    }
+#endif
+#ifdef FABRIC_GATHER
+    if (fabric_open) {
+        noc_async_writes_flushed();
+        close_connections(fabric);
+    }
+#endif
+
+    // ---- kv: row 0 of each finished tile into row cache_pos of the cache ----
+    if (num_kv > 0 || num_ik > 0) {
+        cb_pos.reserve_back(2);
+        const uint32_t pos_l1 = cb_pos.get_write_ptr();
+        noc_async_read(pos_t.get_noc_addr(0), pos_l1, sizeof(uint32_t));
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pos_l1);
+        if (num_kv > 0) {
+            for (uint32_t s = 0; s < num_kv; ++s) {
+                cb_kv.wait_front(1);
+                write_row0(cb_kv.get_read_ptr(), cache, pos, kv[s] * kRowTileBytes);
                 noc_async_write_barrier();
-                cb_ik.pop_front(1);
+                cb_kv.pop_front(1);
             }
+        }
+
+        // ---- the indexer key: row 0 of each finished tile into row pos of the paged TILE key cache ----
+        if constexpr (ik_t > 0) {
+            if (num_ik > 0) {
+                constexpr uint32_t kBlockRows = ik_block_t * 32;
+                // the page-table entry: a 32 B-aligned chunk of its row, then the word
+                const uint32_t entry_off = (pos / kBlockRows) * sizeof(uint32_t);
+                const uint32_t chunk_l1 = pos_l1 + 128;  // CB_POS tile 1
+                noc_async_read(ik_pt.get_noc_addr(0, entry_off & ~31u), chunk_l1, 32);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                const uint32_t page =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk_l1)[(entry_off & 31u) / sizeof(uint32_t)];
+                const uint32_t in_block = pos % kBlockRows;
+                const uint32_t tile_row = page * ik_block_t + in_block / 32;
+                for (uint32_t s = 0; s < num_ik; ++s) {
+                    cb_ik.wait_front(1);
+                    write_tile_row(cb_ik.get_read_ptr(), ik_cache, tile_row * ik_t + ik[s], in_block % 32);
+                    noc_async_write_barrier();
+                    cb_ik.pop_front(1);
+                }
+            }
+        }
+    }
+
+    // ---- absorb: row 0 of each finished q_lat tile into row `head` of its MQA query tile ----
+    if constexpr (absorb) {
+        CircularBuffer cb_a(CB_A_OUT);
+        for (uint32_t j = 0; j < num_a; ++j) {
+            const uint32_t a = a_first + j;
+            const uint32_t head = a / kv_lora_t;
+            cb_a.wait_front(1);
+            write_tile_row(cb_a.get_read_ptr(), q_out, (head / 32) * mqa_t + a % kv_lora_t, head % 32);
+            noc_async_write_barrier();
+            cb_a.pop_front(1);
         }
     }
 }

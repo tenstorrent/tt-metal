@@ -9,6 +9,7 @@
 //           indexer query tiles (after q's): as q's, RoPE on each head's leading rope tiles.
 //           indexer key: mean = row 0 of (sum_t k_t @ ONES) / d, kc = k - mean, rstd = rsqrt(kc . kc / d + eps),
 //               a tile = (kc * rstd) * weight + bias, RoPE'd when it is one of the leading rope tiles.
+// phase 3   absorb: each of this core's q_lat tiles = q_nope_h @ (head h's W_uk column), q_nope_h gathered on-chip.
 // Phase-2 tiles are 32x32 with the data in row 0 (the reader's layout): every product, sum and RoPE below keeps row
 // 0's result a function of row 0 alone, so the other rows (whatever they hold) never reach the outputs. Every switch
 // between the 1x32 and 32x32 tiles, or between CB formats, reconfigures the packer's tile dims too
@@ -31,9 +32,9 @@
 
 namespace {
 constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_P1_OUT = 2, CB_QA = 4, CB_WQB = 5, CB_SCALE_Q = 6, CB_MM = 7, CB_TMP = 8,
-                   CB_ROT = 9, CB_A = 10, CB_B = 11, CB_CS = 12, CB_TRANS = 13, CB_Q_OUT = 14, CB_KV = 15,
+                   CB_ROT = 9, CB_A = 10, CB_PART = 11, CB_CS = 12, CB_TRANS = 13, CB_Q_OUT = 14, CB_KV = 15,
                    CB_GAMMA = 16, CB_SCALE_KV = 17, CB_KV_OUT = 18, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_MEAN = 23,
-                   CB_KC = 24, CB_SCALE_IK = 25, CB_IK_OUT = 26;
+                   CB_KC = 24, CB_SCALE_IK = 25, CB_IK_OUT = 26, CB_QN = 28, CB_WUK = 29, CB_A_OUT = 30, CB_IDENT = 31;
 
 // scale_cb[0][0] = rsqrt(sum over tiles [0, count) of src's row 0 squared * inv_n + eps), as matmul(src, src^T)
 // accumulated: (src @ src^T)[0][0] is row 0's dot product with itself.
@@ -109,7 +110,7 @@ ALWI void binary_tile(uint32_t a, uint32_t ia, uint32_t b, uint32_t ib, uint32_t
 // out_cb += src[idx] * cos_r + (src[idx] @ trans_mat) * sin_r: the interleaved pairs of the tile rotated in place.
 template <uint32_t rope_t>
 ALWI void rope_tile(uint32_t src, uint32_t idx, uint32_t r, uint32_t out_cb) {
-    CircularBuffer rot(CB_ROT), ca(CB_A), cb(CB_B);
+    CircularBuffer rot(CB_ROT), ca(CB_A);  // CB_A: [src * cos, rot * sin]
     // rot = src @ trans_mat
     reconfig_full_operand(CB_TRANS, src);
     pack_reconfig_data_format<true>(CB_ROT);
@@ -125,13 +126,11 @@ ALWI void rope_tile(uint32_t src, uint32_t idx, uint32_t r, uint32_t out_cb) {
 
     binary_tile<Bin::Mul>(src, idx, CB_CS, r, CB_A);
     rot.wait_front(1);
-    binary_tile<Bin::Mul>(CB_ROT, 0, CB_CS, rope_t + r, CB_B);
+    binary_tile<Bin::Mul>(CB_ROT, 0, CB_CS, rope_t + r, CB_A);
     rot.pop_front(1);
-    ca.wait_front(1);
-    cb.wait_front(1);
-    binary_tile<Bin::Add>(CB_A, 0, CB_B, 0, out_cb);
-    ca.pop_front(1);
-    cb.pop_front(1);
+    ca.wait_front(2);
+    binary_tile<Bin::Add>(CB_A, 0, CB_A, 1, out_cb);
+    ca.pop_front(2);
 }
 }  // namespace
 
@@ -156,6 +155,10 @@ void kernel_main() {
     constexpr uint32_t max_ik = get_named_compile_time_arg_val("max_ik");
     constexpr uint32_t inv_ik_bits = get_named_compile_time_arg_val("inv_ik_bits");
     constexpr uint32_t ik_eps_bits = get_named_compile_time_arg_val("ik_eps_bits");
+    constexpr uint32_t absorb = get_named_compile_time_arg_val("absorb");
+    constexpr uint32_t t_a = get_named_compile_time_arg_val("t_a");
+    constexpr uint32_t nope_t = get_named_compile_time_arg_val("nope_t");
+    constexpr uint32_t ks = get_named_compile_time_arg_val("ks");  // phase-1 K split (1: whole columns)
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -172,6 +175,11 @@ void kernel_main() {
     for (uint32_t s = 0; s < max_ik; ++s) {
         ik[s] = get_arg_val<uint32_t>(arg++);
     }
+    const uint32_t num_a = get_arg_val<uint32_t>(arg++);
+    arg += 2;  // a_first, core index
+    const uint32_t k0 = get_arg_val<uint32_t>(arg++);
+    const uint32_t k1 = get_arg_val<uint32_t>(arg++);
+    const uint32_t part = get_arg_val<uint32_t>(arg++);  // > 0: K piece `part` of a column, summed by its owner
 
     CircularBuffer cb_x(CB_X), cb_w1(CB_W1), cb_p1(CB_P1_OUT), cb_qa(CB_QA), cb_wqb(CB_WQB), cb_sq(CB_SCALE_Q),
         cb_mm(CB_MM), cb_tmp(CB_TMP), cb_cs(CB_CS), cb_trans(CB_TRANS), cb_kv(CB_KV), cb_gamma(CB_GAMMA),
@@ -182,175 +190,218 @@ void kernel_main() {
     // ---- phase 1 ----
     if (num_p1 > 0) {
         cb_x.wait_front(k_tiles);
+        // this core's K range [k0, k1) of each column; a K-split column's owner adds the other pieces (fp32 1x32,
+        // through the identity) before packing, a piece goes out in fp32
+        const uint32_t out_cb = part > 0 ? CB_PART : CB_P1_OUT;
+        CircularBuffer cb_out(out_cb);
         for (uint32_t s = 0; s < num_p1; ++s) {
-            cb_w1.wait_front(k_tiles);
+            cb_w1.wait_front(k1 - k0);
             reconfig_full_operand(CB_W1, CB_X);
-            pack_reconfig_data_format<true>(CB_P1_OUT);
+            pack_reconfig_data_format<true>(out_cb);
             matmul_init(CB_X, CB_W1, /*transpose=*/0);
-            cb_p1.reserve_back(1);
+            cb_out.reserve_back(1);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < k_tiles; ++k) {
-                matmul_tiles(CB_X, CB_W1, k, k, 0);
+            for (uint32_t k = k0; k < k1; ++k) {
+                matmul_tiles(CB_X, CB_W1, k, k - k0, 0);
+            }
+            if constexpr (ks > 1) {
+                if (part == 0) {
+                    CircularBuffer cb_part(CB_PART), cb_ident(CB_IDENT);
+                    cb_part.wait_front(ks - 1);
+                    cb_ident.wait_front(1);
+                    reconfig_full_operand(CB_IDENT, CB_PART);
+                    matmul_init(CB_PART, CB_IDENT, /*transpose=*/0);
+                    for (uint32_t i = 0; i + 1 < ks; ++i) {
+                        matmul_tiles(CB_PART, CB_IDENT, i, 0, 0);
+                    }
+                    cb_part.pop_front(ks - 1);
+                    cb_ident.pop_front(1);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, CB_P1_OUT);
+            pack_tile(0, out_cb);
             tile_regs_release();
-            cb_p1.push_back(1);
-            cb_w1.pop_front(k_tiles);
+            cb_out.push_back(1);
+            cb_w1.pop_front(k1 - k0);
         }
         cb_x.pop_front(k_tiles);
     }
 
-    if (num_q == 0 && num_kv == 0 && num_ik == 0) {
-        return;
-    }
-    cb_cs.wait_front(2 * rope_t);
-    cb_trans.wait_front(1);
+    if (num_q > 0 || num_kv > 0 || num_ik > 0) {
+        cb_cs.wait_front(2 * rope_t);
+        cb_trans.wait_front(1);
 
-    // ---- phase 2: q ----
-    if (num_q > 0) {
-        cb_qa.wait_front(q_lora_t);
-        rms_scale<q_lora_t>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
+        // ---- phase 2: q ----
+        if (num_q > 0) {
+            cb_qa.wait_front(q_lora_t);
+            rms_scale<q_lora_t>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
 
-        cb_wqb.wait_front(q_lora_t * t_q);
-        reconfig_full_operand(CB_WQB, CB_QA);
-        pack_reconfig_data_format<true>(CB_MM);
-        matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
-        cb_mm.reserve_back(num_q);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < q_lora_t; ++k) {
-            for (uint32_t j = 0; j < num_q; ++j) {
-                matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
-            }
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t j = 0; j < num_q; ++j) {
-            pack_tile(j, CB_MM);
-        }
-        tile_regs_release();
-        cb_mm.push_back(num_q);
-
-        cb_sq.wait_front(1);
-        cb_mm.wait_front(num_q);
-        for (uint32_t j = 0; j < num_q; ++j) {
-            const uint32_t g = q_first + j;
-            // q: RoPE on each head's trailing rope tiles; the indexer query: on each head's leading ones
-            bool rope = false;
-            uint32_t r = 0;
-            if (g < q_tiles) {
-                const uint32_t in_head = g % head_t;
-                rope = in_head + rope_t >= head_t;
-                r = in_head + rope_t - head_t;
-            } else {
-                r = (g - q_tiles) % idx_head_t;
-                rope = r < rope_t;
-            }
-            if (rope) {
-                scale_tile(CB_MM, j, CB_SCALE_Q, CB_TMP);
-                cb_tmp.wait_front(1);
-                rope_tile<rope_t>(CB_TMP, 0, r, CB_Q_OUT);
-                cb_tmp.pop_front(1);
-            } else {
-                scale_tile(CB_MM, j, CB_SCALE_Q, CB_Q_OUT);
-            }
-        }
-        cb_mm.pop_front(num_q);
-        cb_sq.pop_front(1);
-        cb_wqb.pop_front(q_lora_t * t_q);
-        cb_qa.pop_front(q_lora_t);
-    }
-
-    // ---- phase 2: kv ----
-    if (num_kv > 0) {
-        cb_kv.wait_front(kv_t);
-        uint32_t num_latent = 0;
-        for (uint32_t s = 0; s < num_kv; ++s) {
-            num_latent += kv[s] < kv_lora_t ? 1u : 0u;
-        }
-        if (num_latent > 0) {
-            rms_scale<kv_lora_t>(CB_KV, CB_SCALE_KV, inv_kv_bits, eps_bits);
-            cb_skv.wait_front(1);
-            cb_gamma.wait_front(num_latent);
-        }
-        uint32_t g = 0;
-        for (uint32_t s = 0; s < num_kv; ++s) {
-            const uint32_t v = kv[s];
-            if (v < kv_lora_t) {
-                binary_tile<Bin::Mul>(CB_KV, v, CB_GAMMA, g++, CB_TMP);
-                cb_tmp.wait_front(1);
-                scale_tile(CB_TMP, 0, CB_SCALE_KV, CB_KV_OUT);
-                cb_tmp.pop_front(1);
-            } else {
-                rope_tile<rope_t>(CB_KV, v, v - kv_lora_t, CB_KV_OUT);
-            }
-        }
-        if (num_latent > 0) {
-            cb_gamma.pop_front(num_latent);
-            cb_skv.pop_front(1);
-        }
-        cb_kv.pop_front(kv_t);
-    }
-
-    // ---- phase 2: the indexer key (LayerNorm, then RoPE on the leading rope tiles) ----
-    if constexpr (ik_t > 0) {
-        if (num_ik > 0) {
-            CircularBuffer cb_ik(CB_IK), cb_ikn(CB_IKN), cb_ones(CB_ONES), cb_mean(CB_MEAN), cb_kc(CB_KC),
-                cb_sik(CB_SCALE_IK), cb_a(CB_A);
-            cb_ik.wait_front(ik_t);
-            cb_ones.wait_front(1);
-            // mean: row 0 of sum_t k_t @ ONES is the row's sum in every column
-            reconfig_full_operand(CB_ONES, CB_IK);
-            pack_reconfig_data_format<true>(CB_MEAN);
-            matmul_init(CB_IK, CB_ONES, /*transpose=*/0);
-            cb_mean.reserve_back(1);
+            cb_wqb.wait_front(q_lora_t * t_q);
+            reconfig_full_operand(CB_WQB, CB_QA);
+            pack_reconfig_data_format<true>(CB_MM);
+            matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
+            cb_mm.reserve_back(num_q);
             tile_regs_acquire();
-            for (uint32_t u = 0; u < ik_t; ++u) {
-                matmul_tiles(CB_IK, CB_ONES, u, 0, 0);
-            }
-            binop_with_scalar_tile_init();
-            mul_unary_tile(0, inv_ik_bits);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, CB_MEAN);
-            tile_regs_release();
-            cb_mean.push_back(1);
-            cb_mean.wait_front(1);
-            for (uint32_t u = 0; u < ik_t; ++u) {
-                binary_tile<Bin::Sub>(CB_IK, u, CB_MEAN, 0, CB_KC);
-            }
-            cb_mean.pop_front(1);
-            cb_kc.wait_front(ik_t);
-            rms_scale<ik_t>(CB_KC, CB_SCALE_IK, inv_ik_bits, ik_eps_bits);
-            cb_sik.wait_front(1);
-            cb_ikn.wait_front(2 * ik_t);
-            for (uint32_t s = 0; s < num_ik; ++s) {
-                const uint32_t u = ik[s];
-                scale_tile(CB_KC, u, CB_SCALE_IK, CB_TMP);
-                cb_tmp.wait_front(1);
-                binary_tile<Bin::Mul>(CB_TMP, 0, CB_IKN, u, CB_A);
-                cb_tmp.pop_front(1);
-                cb_a.wait_front(1);
-                if (u < rope_t) {
-                    binary_tile<Bin::Add>(CB_A, 0, CB_IKN, ik_t + u, CB_TMP);
-                    cb_a.pop_front(1);
-                    cb_tmp.wait_front(1);
-                    rope_tile<rope_t>(CB_TMP, 0, u, CB_IK_OUT);
-                    cb_tmp.pop_front(1);
-                } else {
-                    binary_tile<Bin::Add>(CB_A, 0, CB_IKN, ik_t + u, CB_IK_OUT);
-                    cb_a.pop_front(1);
+            for (uint32_t k = 0; k < q_lora_t; ++k) {
+                for (uint32_t j = 0; j < num_q; ++j) {
+                    matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
                 }
             }
-            cb_ikn.pop_front(2 * ik_t);
-            cb_sik.pop_front(1);
-            cb_kc.pop_front(ik_t);
-            cb_ones.pop_front(1);
-            cb_ik.pop_front(ik_t);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < num_q; ++j) {
+                pack_tile(j, CB_MM);
+            }
+            tile_regs_release();
+            cb_mm.push_back(num_q);
+
+            cb_sq.wait_front(1);
+            cb_mm.wait_front(num_q);
+            for (uint32_t j = 0; j < num_q; ++j) {
+                const uint32_t g = q_first + j;
+                // q: RoPE on each head's trailing rope tiles; the indexer query: on each head's leading ones
+                bool rope = false;
+                uint32_t r = 0;
+                if (g < q_tiles) {
+                    const uint32_t in_head = g % head_t;
+                    rope = in_head + rope_t >= head_t;
+                    r = in_head + rope_t - head_t;
+                } else {
+                    r = (g - q_tiles) % idx_head_t;
+                    rope = r < rope_t;
+                }
+                if (rope) {
+                    scale_tile(CB_MM, j, CB_SCALE_Q, CB_TMP);
+                    cb_tmp.wait_front(1);
+                    rope_tile<rope_t>(CB_TMP, 0, r, CB_Q_OUT);
+                    cb_tmp.pop_front(1);
+                } else {
+                    scale_tile(CB_MM, j, CB_SCALE_Q, CB_Q_OUT);
+                }
+            }
+            cb_mm.pop_front(num_q);
+            cb_sq.pop_front(1);
+            cb_wqb.pop_front(q_lora_t * t_q);
+            cb_qa.pop_front(q_lora_t);
         }
+
+        // ---- phase 2: kv ----
+        if (num_kv > 0) {
+            cb_kv.wait_front(kv_t);
+            uint32_t num_latent = 0;
+            for (uint32_t s = 0; s < num_kv; ++s) {
+                num_latent += kv[s] < kv_lora_t ? 1u : 0u;
+            }
+            if (num_latent > 0) {
+                rms_scale<kv_lora_t>(CB_KV, CB_SCALE_KV, inv_kv_bits, eps_bits);
+                cb_skv.wait_front(1);
+                cb_gamma.wait_front(num_latent);
+            }
+            uint32_t g = 0;
+            for (uint32_t s = 0; s < num_kv; ++s) {
+                const uint32_t v = kv[s];
+                if (v < kv_lora_t) {
+                    binary_tile<Bin::Mul>(CB_KV, v, CB_GAMMA, g++, CB_TMP);
+                    cb_tmp.wait_front(1);
+                    scale_tile(CB_TMP, 0, CB_SCALE_KV, CB_KV_OUT);
+                    cb_tmp.pop_front(1);
+                } else {
+                    rope_tile<rope_t>(CB_KV, v, v - kv_lora_t, CB_KV_OUT);
+                }
+            }
+            if (num_latent > 0) {
+                cb_gamma.pop_front(num_latent);
+                cb_skv.pop_front(1);
+            }
+            cb_kv.pop_front(kv_t);
+        }
+
+        // ---- phase 2: the indexer key (LayerNorm, then RoPE on the leading rope tiles) ----
+        if constexpr (ik_t > 0) {
+            if (num_ik > 0) {
+                CircularBuffer cb_ik(CB_IK), cb_ikn(CB_IKN), cb_ones(CB_ONES), cb_mean(CB_MEAN), cb_kc(CB_KC),
+                    cb_sik(CB_SCALE_IK), cb_a(CB_ROT);  // CB_ROT: free until rope_tile (CB_A's pair stays aligned)
+                cb_ik.wait_front(ik_t);
+                cb_ones.wait_front(1);
+                // mean: row 0 of sum_t k_t @ ONES is the row's sum in every column
+                reconfig_full_operand(CB_ONES, CB_IK);
+                pack_reconfig_data_format<true>(CB_MEAN);
+                matmul_init(CB_IK, CB_ONES, /*transpose=*/0);
+                cb_mean.reserve_back(1);
+                tile_regs_acquire();
+                for (uint32_t u = 0; u < ik_t; ++u) {
+                    matmul_tiles(CB_IK, CB_ONES, u, 0, 0);
+                }
+                binop_with_scalar_tile_init();
+                mul_unary_tile(0, inv_ik_bits);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, CB_MEAN);
+                tile_regs_release();
+                cb_mean.push_back(1);
+                cb_mean.wait_front(1);
+                for (uint32_t u = 0; u < ik_t; ++u) {
+                    binary_tile<Bin::Sub>(CB_IK, u, CB_MEAN, 0, CB_KC);
+                }
+                cb_mean.pop_front(1);
+                cb_kc.wait_front(ik_t);
+                rms_scale<ik_t>(CB_KC, CB_SCALE_IK, inv_ik_bits, ik_eps_bits);
+                cb_sik.wait_front(1);
+                cb_ikn.wait_front(2 * ik_t);
+                for (uint32_t s = 0; s < num_ik; ++s) {
+                    const uint32_t u = ik[s];
+                    scale_tile(CB_KC, u, CB_SCALE_IK, CB_TMP);
+                    cb_tmp.wait_front(1);
+                    binary_tile<Bin::Mul>(CB_TMP, 0, CB_IKN, u, CB_ROT);
+                    cb_tmp.pop_front(1);
+                    cb_a.wait_front(1);
+                    if (u < rope_t) {
+                        binary_tile<Bin::Add>(CB_ROT, 0, CB_IKN, ik_t + u, CB_TMP);
+                        cb_a.pop_front(1);
+                        cb_tmp.wait_front(1);
+                        rope_tile<rope_t>(CB_TMP, 0, u, CB_IK_OUT);
+                        cb_tmp.pop_front(1);
+                    } else {
+                        binary_tile<Bin::Add>(CB_ROT, 0, CB_IKN, ik_t + u, CB_IK_OUT);
+                        cb_a.pop_front(1);
+                    }
+                }
+                cb_ikn.pop_front(2 * ik_t);
+                cb_sik.pop_front(1);
+                cb_kc.pop_front(ik_t);
+                cb_ones.pop_front(1);
+                cb_ik.pop_front(ik_t);
+            }
+        }
+
+        cb_cs.pop_front(2 * rope_t);
+        cb_trans.pop_front(1);
     }
 
-    cb_cs.pop_front(2 * rope_t);
-    cb_trans.pop_front(1);
+    // ---- phase 3: absorb ----
+    if constexpr (absorb) {
+        if (num_a > 0) {
+            CircularBuffer cb_qn(CB_QN), cb_wuk(CB_WUK), cb_out(CB_A_OUT);
+            cb_wuk.wait_front(nope_t * t_a);
+            for (uint32_t j = 0; j < num_a; ++j) {
+                cb_qn.wait_front(nope_t);
+                reconfig_full_operand(CB_WUK, CB_QN);
+                pack_reconfig_data_format<true>(CB_A_OUT);
+                matmul_init(CB_QN, CB_WUK, /*transpose=*/0);
+                cb_out.reserve_back(1);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < nope_t; ++k) {
+                    matmul_tiles(CB_QN, CB_WUK, k, j * nope_t + k, 0);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, CB_A_OUT);
+                tile_regs_release();
+                cb_out.push_back(1);
+                cb_qn.pop_front(nope_t);
+            }
+            cb_wuk.pop_front(nope_t * t_a);
+        }
+    }
 }

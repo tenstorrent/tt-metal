@@ -23,6 +23,10 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/gather_kv_rows.hpp"
+#ifdef FUSED_INDEXER
+#include "api/tensor/local_tensor_accessor.h"
+#include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/indexer_prologue_writer.hpp"
+#endif
 
 // Maps fp32 bits to a uint32 whose unsigned order matches the float order.
 FORCE_INLINE uint32_t topk_order_key(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
@@ -159,6 +163,21 @@ void kernel_main() {
                                             // owner: slices received
 
     Noc noc;
+
+#ifdef FUSED_INDEXER
+    run_indexer_prologue_writer(
+        kv_wr_dfb,
+        noc,
+        core_index,
+        num_cores,
+        coord_x,
+        coord_y,
+        mcast_x_start,
+        mcast_y_start,
+        mcast_x_end,
+        mcast_y_end,
+        num_mcast_dests);
+#endif
 
 #ifdef HAS_NEW_KV_ROW
     // Write this step's closing entries into kv_cache before anything is selected. Every gather, on
@@ -1302,4 +1321,8 @@ void kernel_main() {
     scores_dfb.pop_front(num_local_chunks * num_queries);
     select_ready.set(0);
     alloc_done.set(0);
+#ifdef FUSED_INDEXER
+    // This core's reader saw ix_ready long ago (the scores this kernel consumed need it).
+    Semaphore(sem::ix_ready).set(0);
+#endif
 }

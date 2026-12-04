@@ -95,3 +95,22 @@ def fill_attention_caches(module, ctx, cfg, src, a, t: int):
         module.idx_state.key_cache = ctx.upload(
             keys.reshape(module.max_seq // KV_BLOCK, 1, KV_BLOCK, cfg.index_head_dim)
         )
+
+
+def fill_random_caches(module, ctx, seed: int = 0):
+    """Random latent rows (and index keys, for a layer with its own indexer) in every cache slot of ``module`` (a
+    ``GLM53MLADecode``): timing runs then select a spread-out top-k, as real activations do, instead of the first k
+    keys an all-zero key cache ties on (which piles the whole row gather onto the first cores)."""
+    import torch
+
+    import ttnn
+    from models.experimental.glm53.tt.common import RM
+    from models.experimental.glm53.tt.decode.attention import KV_BLOCK
+
+    g = torch.Generator().manual_seed(seed)
+    width = module.kv_cache.shape[-1]
+    module.kv_cache = ctx.upload(torch.randn(1, 1, module.max_seq, width, generator=g), ttnn.bfloat16, RM)
+    module.kv_pool = ttnn.reshape(module.kv_cache, (module.max_seq // KV_BLOCK, 1, KV_BLOCK, width))
+    if module.own_indexer:
+        s = module.idx_state
+        s.key_cache = ctx.upload(torch.randn(*s.key_cache.shape, generator=g))

@@ -451,15 +451,73 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read(
     }
 }
 
+// Prototype (TT_METAL_WH_READ_BARRIER_SKIP_TRID=<id>): another tile may issue reads whose responses are returned
+// into this tile's L1 with transaction id NOC_READ_BARRIER_SKIP_TRID ("remote-return" reads). Each such response
+// increments this NIU's NIU_MST_RD_RESP_RECEIVED and decrements its NIU_MST_REQS_OUTSTANDING_ID(SKIP_TRID), so the
+// exact-count read barrier (RESP_RECEIVED == reads issued) would spin forever.
+//
+// Dedicated-NoC user kernels: the barrier adopts the remote responses into noc_reads_num_issued. It reads
+// RESP_RECEIVED first, then adds every new decrement of the reserved id's counter since the last look; the counts
+// converge whatever order the NIU updates the two counters in, and the check stays exact. Limits: more than 255
+// remote responses between two looks (or between kernel start and the first) are miscounted, and a kernel that
+// itself issues reads with the reserved id must not use the plain read barrier.
+// Dynamic-NoC kernels (both RISCs share the counters, so adopting would double count): the barrier needs at least
+// as many responses as issued and every other id's outstanding counter at zero (~160 cycles more per barrier); the
+// 8-bit per-id counters can miss 256 * k reads outstanding on one id. -DNOC_READ_BARRIER_SKIP_TRID_PER_ID forces this
+// form for dedicated kernels too.
+// Only user kernels on Tensix data-movement RISCs: dispatch kernels keep reads in flight on their own ids across a
+// plain read barrier, and Ethernet cores are out of scope.
+#if defined(NOC_READ_BARRIER_SKIP_TRID) && !defined(DISPATCH_KERNEL) && \
+    (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC))
+#define NOC_READ_BARRIER_PER_TRID 1
+static_assert(NOC_READ_BARRIER_SKIP_TRID <= NOC_MAX_TRANSACTION_ID, "reserved read trid out of range");
+
+inline __attribute__((always_inline)) bool ncrisc_noc_reads_ids_idle(uint32_t noc) {
+#pragma GCC unroll 16
+    for (uint32_t t = 0; t <= NOC_MAX_TRANSACTION_ID; ++t) {
+        if (t != NOC_READ_BARRIER_SKIP_TRID && NOC_STATUS_READ_REG(noc, NIU_MST_REQS_OUTSTANDING_ID(t)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Last seen value of the reserved id's outstanding counter, per NoC (one copy per kernel image).
+inline __attribute__((always_inline)) uint32_t* noc_remote_read_id_last() {
+    static uint32_t last[NUM_NOCS];
+    return last;
+}
+
+inline __attribute__((always_inline)) uint32_t noc_remote_read_id_count(uint32_t noc) {
+    return NOC_STATUS_READ_REG(noc, NIU_MST_REQS_OUTSTANDING_ID(NOC_READ_BARRIER_SKIP_TRID)) & 0xFF;
+}
+#endif
+
 inline __attribute__((always_inline)) bool ncrisc_dynamic_noc_reads_flushed(uint32_t noc) {
     uint32_t status_reg_val = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
     uint32_t self_risc_acked = get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc);
     uint32_t other_risc_acked = get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc);
+#ifdef NOC_READ_BARRIER_PER_TRID
+    return (int32_t)(status_reg_val - (self_risc_acked + other_risc_acked)) >= 0 && ncrisc_noc_reads_ids_idle(noc);
+#else
     return (status_reg_val == (self_risc_acked + other_risc_acked));
+#endif
 }
 
 inline __attribute__((always_inline)) bool ncrisc_noc_reads_flushed(uint32_t noc) {
+#if defined(NOC_READ_BARRIER_PER_TRID) && defined(NOC_READ_BARRIER_SKIP_TRID_PER_ID)
+    return (int32_t)(NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED) - noc_reads_num_issued[noc]) >= 0 &&
+           ncrisc_noc_reads_ids_idle(noc);
+#elif defined(NOC_READ_BARRIER_PER_TRID)
+    const uint32_t received = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+    const uint32_t now = noc_remote_read_id_count(noc);
+    uint32_t& last = noc_remote_read_id_last()[noc];
+    noc_reads_num_issued[noc] += (last - now) & 0xFF;  // remote responses decrement the reserved id's counter
+    last = now;
+    return received == noc_reads_num_issued[noc];
+#else
     return (NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED) == noc_reads_num_issued[noc]);
+#endif
 }
 
 inline __attribute__((always_inline)) bool ncrisc_noc_read_with_transaction_id_flushed(
@@ -693,8 +751,23 @@ inline __attribute__((always_inline)) void dynamic_noc_init() {
 
 // set noc local memory state for a single kernel from the global state
 inline __attribute__((always_inline)) void noc_local_state_init(int noc) {
+#if defined(NOC_READ_BARRIER_PER_TRID) && !defined(NOC_READ_BARRIER_SKIP_TRID_PER_ID)
+    // Snapshot RESP_RECEIVED and the reserved id's counter consistently: a remote response landing between the two
+    // reads would otherwise be counted in one snapshot and not the other, offsetting every later read barrier.
+    uint32_t reads_num_issued, remote_id;
+    while (true) {
+        const uint32_t id0 = noc_remote_read_id_count(noc);
+        reads_num_issued = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+        remote_id = noc_remote_read_id_count(noc);
+        if (id0 == remote_id && reads_num_issued == NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED)) {
+            break;
+        }
+    }
+    noc_remote_read_id_last()[noc] = remote_id;
+#else
     // Hide latency of NOC reg reads by reading first, writing second
     uint32_t reads_num_issued = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+#endif
     uint32_t nonposted_writes_num_issued = NOC_STATUS_READ_REG(noc, NIU_MST_NONPOSTED_WR_REQ_SENT);
     uint32_t nonposted_writes_acked = NOC_STATUS_READ_REG(noc, NIU_MST_WR_ACK_RECEIVED);
     uint32_t nonposted_atomics_acked = NOC_STATUS_READ_REG(noc, NIU_MST_ATOMIC_RESP_RECEIVED);
