@@ -161,3 +161,21 @@ def test_moreh_clip_grad_norm_nonfinite_gradient(bad_value, norm_type, device, e
     tt_grad = create_ttnn_tilized_tensor(grad, device, ttnn.bfloat16)
     with expect_error(RuntimeError, "The total norm of order"):
         ttnn.moreh_clip_grad_norm([tt_grad], 1.0, norm_type, error_if_nonfinite=True)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_acc", "fp32_acc"])
+def test_moreh_clip_grad_norm_negative_order_zero_element(fp32_dest_acc_en, device):
+    # For p = -2 a zero element makes Sum|x|^p infinite, so the norm is 0, as in torch, and error_if_nonfinite passes.
+    torch.manual_seed(0)
+    grad = (torch.rand(1, 1, 32, 32) + 0.5).bfloat16()
+    grad[0, 0, 0, 0] = 0.0
+    tt_grad = create_ttnn_tilized_tensor(grad, device, ttnn.bfloat16)
+    total_norm = ttnn.moreh_clip_grad_norm(
+        [tt_grad],
+        1.0,
+        -2.0,
+        error_if_nonfinite=True,
+        compute_kernel_config=get_compute_kernel_options(fp32_dest_acc_en),
+    )
+    assert ttnn.to_torch(total_norm).reshape(-1)[0].item() == 0.0
