@@ -293,6 +293,31 @@ def test_conv2d_fixed_slices_rejects_gap(device, expect_error):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("hw", [(64, 64), (63, 64)], ids=["folds", "does_not_fold"])
+def test_conv2d_fixed_slices_rejects_stride_equal_kernel(device, hw, expect_error):
+    """With folding left on auto, a conv whose stride equals its kernel folds
+    only at sizes that divide by the stride, so it is rejected at every size
+    unless folding is turned off."""
+    c, kernel = 32, (2, 2)
+    x = torch.randn(1, c, *hw).bfloat16()
+    weight = ttnn.from_torch(torch.randn(c, c, *kernel, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
+    with expect_error(RuntimeError, "enable_kernel_stride_folding=False"):
+        _run(
+            device,
+            x,
+            weight,
+            None,
+            out_channels=c,
+            kernel=kernel,
+            stride=kernel,
+            dilation=(1, 1),
+            padding=(0, 0, 0, 0),
+            slice_hw=(16, 32),
+            shard=BS,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
 @pytest.mark.parametrize("slice_type", [None, ttnn.Conv2dL1Full], ids=["auto", "l1_full"])
 @pytest.mark.parametrize(
     "pool, extra", [(ttnn.max_pool2d, {"dilation": [1, 1]}), (ttnn.avg_pool2d, {})], ids=["max", "avg"]
