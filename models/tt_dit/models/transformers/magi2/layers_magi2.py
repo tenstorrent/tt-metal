@@ -1159,9 +1159,16 @@ def head_gate_expand(heads: int, head_dim: int, layout: MeshLayout) -> ttnn.Tens
     return layout.replicated(e.view(1, 1, heads, heads * head_dim), dtype=ttnn.bfloat16)
 
 
-def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None):
+# a59: ring SDPA also on the reserved row's cores the ring all-gather leaves free (2 per link from the row's start):
+# 12 x 9 + 8 = 116 workers instead of 108 on a 12 x 10 grid (MAGI2_SDPA_EXTRA=1; program_config.sub_core_grids).
+SDPA_CCL_CORES = 4  # 2 links x 2 directions (CCLManager num_links 2)
+
+
+def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None, extra: bool = False,
+               ccl_cores: int = SDPA_CCL_CORES):  # fmt: skip
     """SDPA program config with one row ("row") or column ("column") of cores left for the ring's collectives, as the
-    stage 1b op tests ran them (HiFi2, fp32_dest_acc off: streaming compute)."""
+    stage 1b op tests ran them (HiFi2, fp32_dest_acc off: streaming compute). extra (row reserve, full width): the
+    reserved row's cores past the all-gather's also run SDPA (sub_core_grids)."""
     grid = mesh_device.compute_with_storage_grid_size()
     if reserve == "row":
         worker, offset = worker or (grid.x, grid.y - 1), (0, grid.y - 1)
@@ -1173,13 +1180,19 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
+    if extra:
+        assert reserve == "row" and worker == (grid.x, grid.y - 1), "extra SDPA cores need the full-width row reserve"
+        program_config.sub_core_grids = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(ccl_cores, grid.y - 1), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+        )
     compute = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
     )
     return program_config, compute, offset
 
 
-def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512) -> tuple[int, int | None]:
+def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512,
+                     extra: int = 0) -> tuple[int, int | None]:  # fmt: skip
     """Ring SDPA Q chunk (rows) and worker grid width (None: full width) for `rows` local Q rows and `heads` local
     heads on a grid_x x grid_y worker grid (a34, measured at 160 W, 4x8 Galaxy). Cost: the busiest core's work,
     (Q chunks per core) x (chunk tiles + 1/3), full width; or, with one head per grid row (the worker grid as wide as
@@ -1188,18 +1201,47 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
     Q chunks up to 8 tiles with 512-row K chunks (12 / 13 tiles do not fit L1), 14 with smaller K chunks.
     Test size (29 tiles), k 512: 96 rows, 10 wide: 340 vs 381 us (128 / 256, full width).
     Full size (226 tiles), k 512: 224 rows, 2 chunks per core: 7.54 vs 9.63 ms.
-    K chunk 512 rather than 256: also closer to the fp32 reference at full size (sink test PCC 0.99988 vs 0.99975)."""
+    K chunk 512 rather than 256: also closer to the fp32 reference at full size (sink test PCC 0.99988 vs 0.99975).
+    extra: worker cores past the grid (sdpa_setup extra, full width only)."""
     max_q_tiles = 8 if k_chunk >= 512 else 14
     t = math.ceil(rows / TILE)
-    cores = grid_x * grid_y
+    cores = grid_x * grid_y + extra
     options = []
     for qt in range(1, max_q_tiles + 1):
         per_head = math.ceil(t / qt)
         options.append((math.ceil(heads * per_head / cores) * (qt + 1 / 3), -qt, None))
-        if qt >= 2 and per_head <= grid_x and heads <= grid_y:
+        if not extra and qt >= 2 and per_head <= grid_x and heads <= grid_y:
             options.append((qt + 1 / 3 - 1, -qt, per_head))
     _, neg_qt, width = min(options, key=lambda o: (o[0], o[1]))
     return -neg_qt * TILE, width
+
+
+def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int, extra: int):
+    """sdpa_auto_chunks with the reserved row's extra cores as an option (full width only): (q chunk rows, width or
+    None, use the extra cores). Same cost model; the extra cores win when they cut the busiest core's Q chunks."""
+    cost = lambda qt, per_core: per_core * (qt + 1 / 3)  # noqa: E731
+    q0, w0 = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk)
+    t = math.ceil(rows / TILE)
+    qt0 = q0 // TILE
+    c0 = qt0 + 1 / 3 - 1 if w0 else cost(qt0, math.ceil(heads * math.ceil(t / qt0) / (grid_x * grid_y)))
+    if extra <= 0:
+        return q0, w0, False
+    q1, _ = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk, extra=extra)
+    qt1 = q1 // TILE
+    c1 = cost(qt1, math.ceil(heads * math.ceil(t / qt1) / (grid_x * grid_y + extra)))
+    return (q1, None, True) if c1 < c0 else (q0, w0, False)
+
+
+def sdpa_single_chunk(rows: int, heads: int, cores: int, busiest_tiles: int, max_q_tiles: int = 12) -> int | None:
+    """Q chunk tiles that give every core at most one Q chunk (K / V then stream once per ring step instead of once
+    per Q chunk, and Q and the running state stay in L1), if one of at least 8 and at most max_q_tiles tiles keeps the
+    busiest core's Q tiles <= busiest_tiles; else None. a59: q384 / k384 on 116 cores at full size, 7.0 vs 7.2 ms, but
+    RMSE/std 2.5 % vs fp32 on the structured preview sink test (bar 2 %): opt-in only (MAGI2_SDPA_EXTRA_K1)."""
+    t = math.ceil(rows / TILE)
+    for qt in range(8, max_q_tiles + 1):
+        if heads * math.ceil(t / qt) <= cores and qt <= busiest_tiles:
+            return qt
+    return None
 
 
 # a50 (row-split residual, transformer_magi2.ROWSPLIT): sequences padded so each SP device's rows split into whole
