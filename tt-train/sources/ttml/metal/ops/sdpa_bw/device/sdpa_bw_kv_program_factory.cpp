@@ -201,9 +201,10 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // TODO[improvement](vmelnykov): explore splitting work over cores using assumption that attn_mask is
     // causal(triangular).
     const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
+    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in key/value seq len dim (rows of dK/dV)
     const uint32_t NC = kB * kNH;
     const uint32_t total_rows_to_process =
-        NC * St;                    // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
+        NC * Kt;                    // total rows to process = batch_size * kv_heads * num_tiles_in_key_seq_len
     const uint32_t kv_heads = kNH;  // number of heads in Key and Value
     const uint32_t heads_per_group = qNH / kv_heads;  // we read heads_per_group heads from Q for one group of K and V
     const uint32_t qWt = qEmbd / tt::constants::TILE_WIDTH;  // num of tiles in Q/K inner dim
@@ -384,6 +385,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         St,               // 3: sequence length in tiles
         qNH,              // 4: number of query heads
         heads_per_group,  // 5: heads per group
+        Kt,               // 6: key/value sequence length in tiles
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -401,7 +403,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     std::vector<uint32_t> writer_compile_args = {
         kWt,             // 0: key width in tiles (grad_K)
         vWt,             // 1: value width in tiles (grad_V)
-        St,              // 2: sequence length in tiles
+        Kt,              // 2: key/value sequence length in tiles (the rows this op writes)
         qNH,             // 3: number of query heads
         heads_per_group  // 4: heads per group
     };

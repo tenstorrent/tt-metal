@@ -1588,3 +1588,88 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
     EXPECT_THROW(
         ops::scaled_dot_product_attention_composite(query, key, value, autograd::TensorPtr{}), std::invalid_argument);
 }
+
+TEST_F(SDPABackwardTest, UnequalQueryAndKeySeqLenMatchesComposite) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    struct Case {
+        uint32_t B;
+        uint32_t qH;
+        uint32_t kvH;
+        uint32_t Sq;
+        uint32_t Sk;
+        uint32_t D;
+    };
+    const std::array<Case, 2> cases = {{
+        {2U, 4U, 2U, 64U, 128U, 64U},
+        {2U, 4U, 2U, 128U, 64U, 64U},
+    }};
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(fmt::format("Sq={} Sk={}", c.Sq, c.Sk));
+        const auto q_data = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -0.5F, 0.5F, 11U + c.Sq);
+        const auto k_data = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -0.5F, 0.5F, 22U + c.Sk);
+        const auto v_data = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -0.5F, 0.5F, 33U + c.Sk);
+        const auto dout_data = ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -0.5F, 0.5F, 44U + c.Sq);
+
+        // Non-trivial mask: each query row attends at least the first 16 keys and a row-varying prefix.
+        xt::xarray<float> mask_data = xt::zeros<float>({1U, 1U, c.Sq, c.Sk});
+        for (uint32_t r = 0; r < c.Sq; ++r) {
+            const uint32_t limit = std::min(c.Sk, 16U + (r % c.Sk));
+            for (uint32_t col = 0; col < limit; ++col) {
+                mask_data(0, 0, r, col) = 1.0F;
+            }
+        }
+
+        auto run = [&](bool fused) {
+            auto q = autograd::create_tensor(core::from_xtensor(q_data, device), /*requires_grad=*/true);
+            auto k = autograd::create_tensor(core::from_xtensor(k_data, device), /*requires_grad=*/true);
+            auto v = autograd::create_tensor(core::from_xtensor(v_data, device), /*requires_grad=*/true);
+            auto mask = autograd::create_tensor(core::from_xtensor(mask_data, device), /*requires_grad=*/false);
+            auto out = fused ? ops::scaled_dot_product_attention(q, k, v, mask)
+                             : ops::scaled_dot_product_attention_composite(q, k, v, mask);
+            out->set_grad(core::from_xtensor(dout_data, device));
+            out->backward();
+            auto res = std::array{
+                core::to_xtensor(out->get_value()),
+                core::to_xtensor(q->get_grad()),
+                core::to_xtensor(k->get_grad()),
+                core::to_xtensor(v->get_grad())};
+            autograd::ctx().reset_graph();
+            return res;
+        };
+
+        const auto fused = run(/*fused=*/true);
+        const auto ref = run(/*fused=*/false);
+        EXPECT_TRUE(xt::allclose(fused[0], ref[0], 3e-2F, 3e-2F));
+        EXPECT_TRUE(xt::allclose(fused[1], ref[1], 5e-2F, 5e-2F));
+        EXPECT_TRUE(xt::allclose(fused[2], ref[2], 5e-2F, 5e-2F));
+        EXPECT_TRUE(xt::allclose(fused[3], ref[3], 5e-2F, 5e-2F));
+    }
+}
+
+TEST_F(SDPABackwardTest, Validation_CausalMaskRejectsUnequalSeqLen) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    const auto q = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 64U}, -1.0F, 1.0F, 1U),
+        device);
+    const auto k = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 2U),
+        device);
+    const auto v = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 3U),
+        device);
+    const auto bad_mask = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, 32U, 32U}, 0.0F, 1.0F, 4U),
+        device);
+
+    EXPECT_ANY_THROW(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Causal));
+    EXPECT_ANY_THROW(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Arbitrary, bad_mask));
+}
