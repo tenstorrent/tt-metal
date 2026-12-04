@@ -1,4 +1,4 @@
-STATUS: item=layer integration (29 GDN layers traced; tiny-tile bug blocks QSA layer) + stage speed + prefill in subagents | started=2026-12-04T17:45Z | next=full 40-layer stack + head, accuracy vs fp32, vLLM generator | decode DRAM util @ b1 ctx32768: n/a (29 GDN layers 4.31 ms/step B=1, 148.7 us/layer)
+STATUS: item=decode stack integration (GDN layers pass; QSA layer bug being fixed) + generator for vLLM + prefill speed + stage speed (subagents) | started=2026-12-04T18:55Z | next=40-layer stack + head end-to-end, accuracy vs fp32, served-check, gpqa10 | decode DRAM util @ b1 ctx32768: n/a (GDN layer 127 us B=1 tiny)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
