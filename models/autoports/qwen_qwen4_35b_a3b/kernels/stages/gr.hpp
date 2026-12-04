@@ -448,7 +448,7 @@ FORCE_INLINE void gr_mid_tr() {
         GR_SFPU(gr2_c, (C::RB, 6, 7));
     }
     if (has_h) {
-        GR_SFPU(gr2_h, (C::RB));
+        GR_SFPU(gr2_h, (C::RB < 2 ? 2 : C::RB));  // one chunk = 2 RB rows of 16 = RB planes, >= 1 plane pair
     }
     tile_regs_commit();
     tile_regs_wait();
