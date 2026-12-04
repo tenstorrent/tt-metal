@@ -1547,6 +1547,15 @@ class ChunkedPrefillPageTableGuardMixin:
                 else:
                     attn._release_sliding_prefill_tail(clear_persistent=clear_persistent)
 
+    def _sliding_tail_pool_slots(self):
+        """Slots in a sliding layer's boot-allocated tail pool, or None when no layer has one."""
+        for model in self.model:
+            for layer in getattr(model, "layers", []):
+                pool = getattr(getattr(layer, "self_attn", None), "_tail_pool", None)
+                if pool:
+                    return len(pool)
+        return None
+
     def _bind_sliding_tail_key(self, req_key):
         for model in self.model:
             for layer in getattr(model, "layers", []):
@@ -1597,27 +1606,37 @@ class ChunkedPrefillPageTableGuardMixin:
                 # slot 0 legitimately starts at block id 0, and a falsy key
                 # would silently bypass the pool for that request.
                 req_key = int(pt2d[0, 0]) + 1
-        # Slot source: global_user_id (lane-sharded paths) or the per-call user_id kwarg. Batched prefill
-        # passes a list and stays on the legacy key (it requires num_cached==0, so cold-start reset isolates it).
-        _slot_src = _gid if isinstance(_gid, int) else kwargs.get("user_id")
-        if req_key is not None and isinstance(_slot_src, int):
-            # Prefix caching lets first-block ids collide across requests, so key the stash on the slot plus a
-            # per-slot generation; a start offset other than the slot's expected continuation begins a new one.
-            _slot = int(_slot_src)
+        # Tail owner: global_user_id on lane-sharded paths, else the request's own page key. The shared sequential
+        # loop's user_id is the row of a one-row page table (always 0), so keying on it hands one request's window to
+        # another. Batched prefill passes a list and stays on the legacy key (it requires num_cached==0, so
+        # cold-start reset isolates it).
+        is_single_request_call = isinstance(_gid, int) or isinstance(kwargs.get("user_id"), int)
+        if req_key is not None and is_single_request_call:
+            # Each owner keeps a generation; a start offset other than the owner's expected continuation begins a
+            # new one. The page key is unique per live request only because bounded rings refuse prefix caching
+            # (generator_vllm.py); requests sharing a first block would share an owner and could bind each other's tail.
+            _owner = int(_gid if isinstance(_gid, int) else req_key)
             _start = int(num_cached_tokens or 0)
-            _gens = getattr(self, "_g4_slot_tail_gen", None)
+            _gens = getattr(self, "_g4_tail_gen_by_owner", None)
             if _gens is None:
                 _gens = {}
-                self._g4_slot_tail_gen = _gens
-            _gen, _expected = _gens.get(_slot, (0, None))
+                self._g4_tail_gen_by_owner = _gens
+            _gen, _expected = _gens.pop(_owner, (0, None))  # re-inserted below, so the dict runs oldest first
             if _start == 0 or _expected is None or _start != _expected:
                 if _gen:
                     # Release the previous generation's tail on every layer, or dead keys exhaust the pool
                     # and grow the spill dict without bound.
-                    self._release_all_sliding_prefill_tails(req_key=((_slot + 1) << 24) + _gen)
+                    self._release_all_sliding_prefill_tails(req_key=((_owner + 1) << 24) + _gen)
                 _gen += 1
-            _gens[_slot] = (_gen, _start + int(tokens.shape[-1]))
-            req_key = ((_slot + 1) << 24) + _gen
+            _gens[_owner] = (_gen, _start + int(tokens.shape[-1]))
+            req_key = ((_owner + 1) << 24) + _gen
+            # Page-keyed owners never learn their request finished, so keep at most a pool's worth of them.
+            tail_pool_slots = self._sliding_tail_pool_slots()
+            if not isinstance(_gid, int) and tail_pool_slots:
+                while len(_gens) > tail_pool_slots:
+                    _oldest, (_oldest_gen, _) = next(iter(_gens.items()))
+                    del _gens[_oldest]
+                    self._release_all_sliding_prefill_tails(req_key=((_oldest + 1) << 24) + _oldest_gen)
         self._bind_sliding_tail_key(req_key)
         if page_table is not None and kv_cache is not None:
             block_size = self._effective_paged_block_size(kv_cache)
