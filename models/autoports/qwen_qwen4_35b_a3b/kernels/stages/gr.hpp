@@ -187,6 +187,17 @@ template <class C>
 FORCE_INLINE void gr_norm_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
+    {  // this core's (1 + w) pages from DRAM (W_ADDR: interleaved [32, 32] fp32 pages, core s: s HV NQ ..)
+        constexpr uint32_t NR = C::HV * C::NQ;
+        const auto wacc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), C::W_ADDR, P32);
+        cb_reserve_back(C::CB_W, NR);
+        const uint32_t wl = get_write_ptr(C::CB_W);
+        for (uint32_t p = 0; p < NR; p++) {
+            noc_async_read(wacc.get_noc_addr(s * NR + p), wl + p * P32, P32);
+        }
+        noc_async_read_barrier();
+        cb_push_back(C::CB_W, NR);
+    }
     if constexpr (C::WAIT_ON) {  // add_gr_read(wait=): r is final once WAIT_SEM reaches WAIT_TGT -> gate the TRISC
         qmk::sem_wait_ge(C::WAIT_SEM, C::WAIT_TGT);
         cb_reserve_back(C::CB_GT, 1);
@@ -464,8 +475,6 @@ FORCE_INLINE void gr_norm_tr() {
         cb_wait_front(C::CB_GT, 1);
         cb_pop_front(C::CB_GT, 1);
     }
-    cb_reserve_back(C::CB_W, NR);  // this GR's (1 + w) (its own tensor-backed CB, used once)
-    cb_push_back(C::CB_W, NR);
     cb_wait_front(C::CB_R, NR);
     cb_wait_front(C::CB_W, NR);
     cb_wait_front(C::CB_MM, 1);

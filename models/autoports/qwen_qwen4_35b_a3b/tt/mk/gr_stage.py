@@ -247,7 +247,7 @@ class _Glue(Stage):
             wt = wt() if callable(wt) else wt
             c = dict(common, WAIT_ON=int(wk is not None), WAIT_SEM=rd.wait_sem, WAIT_TGT=wt, CB_GT=cb["GT"])
             c = dict(c, CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_PT=cb["PT"], CB_INB=cb["INB"],
-                     CB_SB=cb["SB"], CB_NF=cb["NF"], CB_NB=cb["NB"], NI=rd.ni, FIRST=int(rd.first),
+                     CB_SB=cb["SB"], CB_NF=cb["NF"], CB_NB=cb["NB"], NI=rd.ni, FIRST=int(rd.first), W_ADDR=rd.wtile.buffer_address(),
                      INV_H=f32_bits(1.0 / H), EPS_BITS=f32_bits(EPS), SEM_P=rd.sem_p, TGT_P=rd.tgt_p,
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
@@ -345,10 +345,18 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     b.bind_cb(("gr", "R"), stream.r)
     cbs["MM"] = b.cb_tensor(("gr", "MM"), cores, f, tile_rows=32, fp32_dest=True)
     b.bind_cb(("gr", "MM"), stream.mm)
+    # (1 + w): DRAM (interleaved [32, 32] fp32 pages, core s: pages s HV NQ ..), read by gr_norm_nc into the static CB
+    # W (one region shared by every GR read of the program; no persistent L1 per read)
     wt = (1.0 + w.hc_norm.float()).reshape(1, HC * H).expand(HV * RB, -1)
-    rd.wtile = _sharded(b.mesh, cores, lay.host(wt), ttnn.float32)
-    cbs["W"] = b.cb_tensor(("gr", "W", name), cores, f, tile_rows=32, fp32_dest=True)
-    b.bind_cb(("gr", "W", name), rd.wtile)
+    rd.wtile = ttnn.from_torch(
+        lay.host(wt),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=b.mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh),
+    )
+    cbs["W"] = cb("W", f, HV * NQ, True)
     rd.dbg = None
     if debug:  # dump (gr.hpp GR_DBG): partials (packed), S (rsqrt), n page 0
         rd.dbg = _sharded(b.mesh, cores, torch.zeros(NG * 8 * 32, 32), ttnn.float32)
