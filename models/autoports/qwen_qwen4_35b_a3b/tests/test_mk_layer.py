@@ -138,12 +138,13 @@ def run(args):
                 tt = times[1:] or times
                 names = [n for n, _, _ in tt[0]]
                 med = {n: sorted(s[i][2] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
-                tot = sorted(s[-1][1] for s in tt)[len(tt) // 2]
+                end = {n: sorted(s[i][1] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
+                tot = sorted(max(e for _, e, _ in s) for s in tt)[len(tt) // 2]
                 print(f"L{L} B={B}: {'PASS' if good else 'FAIL'}; layer program {tot:.1f} us (chip 0, kernel start -> "
-                      f"last stage end); per stage (+us after the previous end): " +
-                      "; ".join(f"{n} {v:.1f}" for n, v in med.items()), flush=True)  # fmt: skip
+                      f"last stage end); stage last ends (us, median over steps): " +
+                      "; ".join(f"{n} {v:.1f}" for n, v in end.items()), flush=True)  # fmt: skip
                 report.append(dict(layer=L, B=B, ok=good, worst=worst, top8_agree=min(agree), total_us=tot,
-                                   stage_us=med))  # fmt: skip
+                                   stage_end_us=end, stage_delta_us=med))  # fmt: skip
                 del h, st, stream
                 gc.collect()
             del lw
