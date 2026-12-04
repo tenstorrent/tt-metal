@@ -132,8 +132,6 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     b = MkBuilder(mesh, batch=B, probe=probe)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
-    brows = B if B <= 16 else 32
-    vbytes = 64 * brows if brows < 32 else 2048
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
@@ -146,6 +144,18 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
                         in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out"))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
+    h.in_buf, h.out_buf = in_buf, out_buf
+    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
+    return h
+
+
+def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, *, wdtype, xp_wdtype, moe_ids,
+                  n_router):  # fmt: skip
+    """shared tail of a layer program: o feed xo -> out_proj (FarMatvec, w = lw.w_out) -> all-reduce -> attn GR write
+    -> mlp GR read -> MoE -> mlp GR write; then builds h.prog"""
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    brows = b.batch if b.batch <= 16 else 32
+    vbytes = 64 * brows if brows < 32 else 2048
     h.ybuf_a = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
     h.ar_a = FabricAllReduceStage("ar_attn", ArOut(list(stream.cores), h.ybuf_a, sem_key="gr_y_attn"))
     h.mv_out = b.add(FarMatvec("out_proj", lw.w_out, xo, h.ar_a, wdtype=wdtype, fidelity=PROJ_FID))
@@ -158,7 +168,72 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     h.moe = add_moe(b, lw.moe, rd_m.xfeed, ArOut(list(stream.cores), h.ybuf_m, sem_key="gr_y_mlp"),
                     router_cores=rcores, xp_wdtype=xp_wdtype, ids_stored=moe_ids)  # fmt: skip
     h.wr_m = add_gr_write(b, rd_m, ar_out=h.moe.ar.out)
-    h.rd_a, h.rd_m, h.in_buf, h.out_buf, h.b = rd_a, rd_m, in_buf, out_buf, b
+    h.rd_a, h.rd_m, h.b = rd_a, rd_m, b
     h.mark_slot = dense_marks(b)
     h.prog = b.build()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# QSA layer
+# ---------------------------------------------------------------------------------------------------------------------
+@dataclass
+class QsaLayerWeights:
+    L: int
+    w_in: list  # per chip [2048, 3200]: q|gate of q heads 4c..4c+3, k, v of KV head c // 2, indexer q (4 x 128) | k
+    w_out: list  # per chip [1024, 2048] (o_proj input columns of the chip's heads)
+    norms: object  # qsa_ref.Weights (per chip identical except nothing: q/k norms are shared by every head)
+    gr_attn: GrWeights
+    gr_mlp: GrWeights
+    moe: MoeWeights
+
+    @staticmethod
+    def load(ck, L: int) -> "QsaLayerWeights":
+        from . import qsa_ref as Q
+
+        p = f"layers.{L}.self_attn."
+        q, k, v = ck.text(p + "q_proj.weight"), ck.text(p + "k_proj.weight"), ck.text(p + "v_proj.weight")
+        iqk, o = ck.text(p + "indexer.index_qk_proj.weight"), ck.text(p + "o_proj.weight")
+        w_in, w_out = [], []
+        for c in range(4):
+            kv = 256 * (c // 2)
+            rows = torch.cat([q[2048 * c : 2048 * c + 2048], k[kv : kv + 256], v[kv : kv + 256], iqk])
+            assert rows.shape[0] == Q.XW
+            w_in.append(rows.T.contiguous())
+            w_out.append(o[:, 1024 * c : 1024 * c + 1024].T.contiguous())
+        norms = Q.Weights(*(ck.text(p + n) for n in ("q_norm.weight", "k_norm.weight", "indexer.q_layernorm.weight",
+                                                    "indexer.k_layernorm.weight")))  # fmt: skip
+        return QsaLayerWeights(L, w_in, w_out, norms,
+                               GrWeights.from_checkpoint(ck, f"layers.{L}.attn_hyper_connection."),
+                               GrWeights.from_checkpoint(ck, f"layers.{L}.mlp_hyper_connection."),
+                               MoeWeights.from_checkpoint(ck, L))  # fmt: skip
+
+
+def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: dict, *, num_blocks: int,
+                    max_blocks: int, max_pos: int, wdtype="bf8", xp_wdtype="bf8", moe_ids=None, probe=True,
+                    qsa_cores: int | None = None, n_router: int = 8) -> LayerHandle:  # fmt: skip
+    """one program: the whole QSA decode layer: attn GR read -> qkv/indexer projection (fp32 out to the QSA stage's
+    core 0 L1) -> QsaMk (x / out in L1) -> o feed -> out_proj -> all-reduce -> GR write -> mlp GR read -> MoE -> GR
+    write. qsa_t: QsaStage.alloc tensors (paged caches, block table, positions, rope, constants) of this layer."""
+    from . import qsa_ref as Q
+    from .qsa_stage import XL1, QsaMk
+
+    h = LayerHandle()
+    b = MkBuilder(mesh, batch=B, probe=probe)
+    tr = b.tr
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)
+    avail = free_cores(b, [PRODUCER] + lanes)
+    n = qsa_cores if qsa_cores is not None else min(64, len(avail) - n_router)
+    cores = avail[:n]
+    xbuf = b.l1_sharded([cores[0]], [tr, Q.XW], "fp32", tile_rows=tr)
+    obuf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
+    o_in = OutL1([cores[0]], xbuf, "qsa_x")
+    h.mv_in = b.add(Matvec("qkv_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype="fp32", out=o_in,
+                           fidelity=PROJ_FID))  # fmt: skip
+    h.qsa = b.add(QsaMk("qsa", lw.norms, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
+                        x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
+                        out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=qsa_t))  # fmt: skip
+    xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=h.qsa.out_target))
+    h.xbuf, h.obuf = xbuf, obuf
+    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
     return h

@@ -34,7 +34,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import topk_result
 
-GOLD = "/home/ubuntu/bringup/ref/goldens/decode_P200_T8"
+GROOT = "/home/ubuntu/bringup/ref/goldens"
 AICLK = 1350.0
 
 
@@ -85,68 +85,121 @@ def stage_times(h):
     return out
 
 
+def qsa_tensors(mesh, lw, cache: dict, B: int, steps: int):
+    """QsaStage tensors of one QSA layer from cache_after_prefill (qsa.k / qsa.v [2, n, 256] post norm + rope,
+    qsa.idx_ckeys [n // 4, 128], qsa.idx_tail_raw [n % 4, 128]) of one user, replicated to B users (own pages each)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as Q
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import BLOCK_TOK, QsaStage, paged_caches
+
+    n = cache["qsa.k"].shape[1]
+    max_pos = n + steps + 64
+    need = (max_pos + BLOCK_TOK - 1) // BLOCK_TOK
+    max_blocks = (need + 15) // 16 * 16
+    num_blocks = B * need + 16
+    gen = torch.Generator().manual_seed(7)
+    perm = torch.randperm(num_blocks, generator=gen)
+    bt = torch.zeros(32, max_blocks, dtype=torch.int32)
+    for u in range(B):
+        bt[u, :need] = perm[u * need : (u + 1) * need].int()
+    tail = torch.zeros(4, 128)
+    r = cache["qsa.idx_tail_raw"]
+    tail[: r.shape[0]] = r
+    kc = cache["qsa.idx_ckeys"].bfloat16().float()
+    kv, kcs, tails = [], [], []
+    for c in range(4):
+        h = c // 2
+        uc = Q.UserCache(torch.cat([cache["qsa.k"][h], cache["qsa.v"][h]], -1).bfloat16().float(), kc, tail, n)
+        a, bb, t_ = paged_caches([uc] * B + [None] * (32 - B), bt, num_blocks)
+        kv.append(a), kcs.append(bb), tails.append(t_)
+    st = QsaStage(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
+    t = st.alloc(lw.norms, kv=kv, kc=kcs, tail=tails, bt=[bt] * 4, debug_sel=False)
+    return st, t, dict(num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8), n
+
+
 def run(args):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import QsaLayerWeights, build_qsa_layer
+
     ck = Checkpoint()
     mesh = open_mesh("torus")
     ok, report = True, []
     try:
         for L in args.layer:
-            gold = torch.load(f"{GOLD}/layer_{L:02d}.pt")
-            cache = torch.load(f"{GOLD}/cache_after_prefill/layer_{L:02d}.pt")
-            lw = GdnLayerWeights.load(ck, L)
-            ids = sorted(set(torch.topk(gold["moe.router_logits"], 12, -1).indices.reshape(-1).tolist()))
-            for B in args.B:
-                probe = MkBuilder(mesh, batch=B)
-                glue = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])
-                stream = GrStream(mesh, B, glue[: Layout(B).NG])
-                st = GdnLayerState.from_cache(mesh, lw.params, cache, B)
-                h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
-                                    moe_ids=ids)  # fmt: skip
-                worst = {}
+            lw = None
+            for gname in args.gold:
+                gdir = f"{GROOT}/decode_{gname}_T8"
+                gold = torch.load(f"{gdir}/layer_{L:02d}.pt")
+                gold = gold.get("decode", gold)
+                cache = torch.load(f"{gdir}/cache_after_prefill/layer_{L:02d}.pt")
+                qsa = "qsa.y" in gold
+                if lw is None:
+                    lw = (QsaLayerWeights if qsa else GdnLayerWeights).load(ck, L)
+                ids = sorted(set(torch.topk(gold["moe.router_logits"], 12, -1).indices.reshape(-1).tolist()))
+                for B in args.B:
+                    probe = MkBuilder(mesh, batch=B)
+                    glue = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])
+                    stream = GrStream(mesh, B, glue[: Layout(B).NG])
+                    if qsa:
+                        qst, qt, geo, npos = qsa_tensors(mesh, lw, cache, B, args.steps)
+                        h = build_qsa_layer(mesh, lw, B, stream, qt, **geo, wdtype=args.wdtype,
+                                            xp_wdtype=args.xp_wdtype, moe_ids=ids)  # fmt: skip
+                        st = None
+                    else:
+                        st = GdnLayerState.from_cache(mesh, lw.params, cache, B)
+                        h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
+                                            moe_ids=ids)  # fmt: skip
+                    worst = {}
 
-                def acc(k, mtr):
-                    w = worst.setdefault(k, [0.0, 1.0, 0.0])
-                    w[0], w[1], w[2] = max(w[0], mtr[0]), min(w[1], mtr[1]), max(w[2], abs(mtr[2] - 1))
-                    return mtr
+                    def acc(k, mtr):
+                        w = worst.setdefault(k, [0.0, 1.0, 0.0])
+                        w[0], w[1], w[2] = max(w[0], mtr[0]), min(w[1], mtr[1]), max(w[2], abs(mtr[2] - 1))
+                        return mtr
 
-                times = []
-                agree = []
-                for t in range(args.steps):
-                    rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
-                    stream.set(rep(gold["stream_in"]))
-                    h.prog.run()
-                    ttnn.synchronize_device(mesh)
-                    out = stream.get(0)
-                    mo = acc("stream_out", metrics(out, rep(gold["stream_out"])))
-                    dm = max((stream.get(c) - out).abs().max().item() for c in range(1, 4))
-                    ids_d, _, _ = topk_result(h.moe, B, 0)
-                    a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(B))
-                    agree.append(a / (8 * B))
-                    times.append(stage_times(h))
-                    print(f"L{L} B={B} t={t}: {fmt('stream_out', mo)} | top8 agree {agree[-1]:.3f} | chips differ "
-                          f"{dm:.3g}", flush=True)  # fmt: skip
-                    if dm > 0:
-                        ok = False
-                for c in range(4):
-                    _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)
-                    acc("state", metrics(S_d[0], gold["gdn.rec_after"][args.steps - 1, 8 * c : 8 * c + 8]))
-                for k, v in worst.items():
-                    print(f"L{L} B={B} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
-                good = worst["stream_out"][1] > 0.9999 and worst["state"][1] > 0.999
-                ok &= good
-                # per stage: median over steps 1.. (step 0 includes the first-launch skew)
-                tt = times[1:] or times
-                names = [n for n, _, _ in tt[0]]
-                med = {n: sorted(s[i][2] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
-                end = {n: sorted(s[i][1] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
-                tot = sorted(max(e for _, e, _ in s) for s in tt)[len(tt) // 2]
-                print(f"L{L} B={B}: {'PASS' if good else 'FAIL'}; layer program {tot:.1f} us (chip 0, kernel start -> "
-                      f"last stage end); stage last ends (us, median over steps): " +
-                      "; ".join(f"{n} {v:.1f}" for n, v in end.items()), flush=True)  # fmt: skip
-                report.append(dict(layer=L, B=B, ok=good, worst=worst, top8_agree=min(agree), total_us=tot,
-                                   stage_end_us=end, stage_delta_us=med))  # fmt: skip
-                del h, st, stream
-                gc.collect()
+                    times = []
+                    agree = []
+                    tag = f"L{L} {gname} B={B}"
+                    for t in range(args.steps):
+                        rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
+                        stream.set(rep(gold["stream_in"]))
+                        if qsa:
+                            pos = torch.full((1, 32), -1, dtype=torch.int32)
+                            pos[0, :B] = npos + t
+                            qst.write(qt, "pos", [pos] * 4)
+                        h.prog.run()
+                        ttnn.synchronize_device(mesh)
+                        out = stream.get(0)
+                        mo = acc("stream_out", metrics(out, rep(gold["stream_out"])))
+                        dm = max((stream.get(c) - out).abs().max().item() for c in range(1, 4))
+                        ids_d, _, _ = topk_result(h.moe, B, 0)
+                        a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(B))
+                        agree.append(a / (8 * B))
+                        times.append(stage_times(h))
+                        print(f"{tag} t={t}: {fmt('stream_out', mo)} | top8 agree {agree[-1]:.3f} | chips differ "
+                              f"{dm:.3g}", flush=True)  # fmt: skip
+                        if dm > 0:
+                            ok = False
+                    if st is not None:
+                        for c in range(4):
+                            _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)
+                            acc("state", metrics(S_d[0], gold["gdn.rec_after"][args.steps - 1, 8 * c : 8 * c + 8]))
+                    for k, v in worst.items():
+                        print(f"{tag} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
+                    good = worst["stream_out"][1] > 0.9999 and ("state" not in worst or worst["state"][1] > 0.999)
+                    ok &= good
+                    # per stage: median over steps 1.. (step 0 includes the first-launch skew)
+                    tt = times[1:] or times
+                    names = [n for n, _, _ in tt[0]]
+                    med = {n: sorted(s[i][2] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
+                    end = {n: sorted(s[i][1] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
+                    tot = sorted(max(e for _, e, _ in s) for s in tt)[len(tt) // 2]
+                    print(f"{tag}: {'PASS' if good else 'FAIL'}; layer program {tot:.1f} us (chip 0, kernel start "
+                          f"-> last stage end); stage last ends (us, median over steps): " +
+                          "; ".join(f"{n} {v:.1f}" for n, v in end.items()), flush=True)  # fmt: skip
+                    report.append(dict(layer=L, gold=gname, B=B, ok=good, worst=worst, top8_agree=min(agree),
+                                       total_us=tot, stage_end_us=end, stage_delta_us=med))  # fmt: skip
+                    del h, st, stream
+                    if qsa:
+                        del qst, qt
+                    gc.collect()
             del lw
             gc.collect()
     finally:
@@ -162,6 +215,7 @@ def main():
     p.add_argument("--layer", type=int, nargs="+", default=[0, 2])
     p.add_argument("--B", type=int, nargs="+", default=[1, 8])
     p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--gold", nargs="+", default=["P200"], help="golden sets decode_<name>_T8 (P200, P3000)")
     p.add_argument("--wdtype", default="bf8", help="projection weights (GR weights stay bf16)")
     p.add_argument("--xp-wdtype", default="bf8")
     p.add_argument("--json", default=None)
