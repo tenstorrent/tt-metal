@@ -64,11 +64,12 @@ def enabled():
 # Device-gated compositions (c3, coordinator 12-04): each item is composed ON by flipping its ONE line here once its device check passes; an
 # explicit value in the environment always wins. Order of the composed rows stays flag-driven (composed_flags).
 GATES = {
-    "PONE_STORE_REBUILD_TRACE": True,  # (store lever 1, exact [M .45 g1_rebuild_trace]; captured late since c5 (store bee5e67b60b +
-    # capture_store_traces after rel7's last capture): g4e [M .44] had 6 trackgate blocks with the early capture; proof run: 0 blocks)
-    "DSV41_PONE_TRACE_B": False,
+    "PONE_STORE_REBUILD_TRACE": False,  # (store lever 1: OFF in rel8 (coordinator 12-04 ~07:20Z: g4f2's 4 s binds = the trace alloc tracker's
+    # per-replay gc + referrer scan; rel8.1 brings it back with the gate's tracker skipping store traces (sched bca91b53530b)))
+    "DSV41_PONE_TRACE_B": True,  # (USER 12-04: the traced final chunk in rel8; wire tb2 [M .46] on vs off bit-exact, perf-trace tbp / tbr1024
+    # (PIN, near-max_seq guard 78e965198055))
     "PONE_APC_HALO_A": False,  # (apc 8b6f0b0c662's halo A records: g4e2 [M .44] engine died in halo_rows (a record at 1536, carry not kept): OFF)  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
-    "DSV41_PONE_LANE": False,  # (the 1024 lane, tail 12-04, post-rel8: P serves 5120 and 1024; ON after its served device check)
+    "DSV41_PONE_LANE": True,  # (USER 12-04: the 1024 lane in rel8 (tail 3608caf60b26: P serves 5120 and 1024))
 }
 
 
@@ -317,6 +318,11 @@ def composed_flags(environ=None):
                 "PONE_TAIL_TRACE",
                 "1",
                 "trace B: the tail sink's host half in begin_chunk; finish's device half captured and replayed per final key",
+            ),
+            (
+                "PONE_P_TRACE_PIN",
+                "1",
+                "trace B: the window pin's copies indirect (device data), so a replayed final chunk fills the APC tip tap (perf-trace tbp 388/388)",
             ),
         ]
     if env.get("DSV41_APC_PAGED", "0") == "1":
@@ -952,8 +958,11 @@ class PoneBackend:
         # (an armed APC tap (halo_tap.arm: the window pins pointed at the tap position on the host) is filled only by an EAGER chunk: a
         # replayed trace writes the capture's pin rows, so the tip record would be refused (apc f2a0cae13a6 / coordinator 12-04 ~06:00Z);
         # until the pin position is device data in the trace, a chunk with an armed tap runs eager)
-        tap_armed = getattr(rt, "ptraces", None) is not None and any(
-            hasattr(w, "_tap_pin_at") for w in self._windows_of(u).values()
+        # (PONE_P_TRACE_PIN=1: the pin's position is device data inside the trace (perf-trace 825c6fc960c9): a replay fills the tap; no eager)
+        tap_armed = (
+            getattr(rt, "ptraces", None) is not None
+            and os.environ.get("PONE_P_TRACE_PIN", "0") != "1"
+            and any(hasattr(w, "_tap_pin_at") for w in self._windows_of(u).values())
         )
         pt_off = (r.eager_left > 0 or tap_armed) and getattr(rt, "ptraces", None) is not None
         pt_saved = rt.ptraces if pt_off else None

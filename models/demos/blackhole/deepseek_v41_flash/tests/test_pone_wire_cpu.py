@@ -891,7 +891,7 @@ def test_a_chunk_with_an_armed_tap_runs_eager(env, monkeypatch):
     halo tap (a window pin pointed at the tap position) runs eager (P's trace set off for that chunk, restored after, tap_eager_chunks);
     without a tap the same chunk keeps the trace set"""
     ft, m, p, st, tl, be = mk()
-    n = 3 * CH + 1000
+    n = 4 * CH + 1000
     t = toks(41, n)
     be.begin(1, "a", 0, n, False)
     rt = p.runtime
@@ -906,6 +906,11 @@ def test_a_chunk_with_an_armed_tap_runs_eager(env, monkeypatch):
     del w0._tap_pin_at
     be.chunk(1, t, 2 * CH, 3 * CH, CH, False, None, False)
     assert seen == [pt, None, pt] and rt.ptraces is pt and be.stats["tap_eager_chunks"] == 1
+    monkeypatch.setenv("PONE_P_TRACE_PIN", "1")  # (c7: the pin's position is device data in the trace: an armed tap replays, no eager)
+    w0._tap_pin_at = 7
+    be.chunk(1, t, 3 * CH, 4 * CH, CH, False, None, False)
+    del w0._tap_pin_at
+    assert seen[-1] is pt and be.stats["tap_eager_chunks"] == 1
 
 
 def test_switch_halos_dropped_at_release_and_after_warm(env):
@@ -1735,11 +1740,12 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
-    assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"], e["PONE_STORE_REBUILD_SEL"]) == (
-        "1",
-        "1",
-        "1",
-    )  # (c5: late capture)
+    assert "PONE_STORE_REBUILD_TRACE" not in e and "PONE_STORE_REBUILD_KEYS_LOCALSEL" not in e  # (c7: off in rel8)
+    assert e["PONE_STORE_REBUILD_SEL"] == "1"
+    tb = ("DSV41_PONE_TRACE_B", "PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE",
+          "PONE_P_TRACE_PIN")  # fmt: skip
+    assert all(e[k_] == "1" for k_ in tb)  # (c7, USER 12-04: the traced final chunk)
+    assert (e["DSV41_PONE_LANE"], e["DSV41_PONE_LANE_MAX"], e["PONE_P_TRACE_RING_REP"]) == ("1", "1024", "1")  # (c7: the 1024 lane)
     assert (
         "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e
     )  # (gated off: g4e2)
