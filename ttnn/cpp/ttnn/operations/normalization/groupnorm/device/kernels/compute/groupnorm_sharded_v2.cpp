@@ -226,7 +226,6 @@ void kernel_main() {
 
     DataflowBuffer dfb_beta(dfb_beta_id);
     DataflowBuffer dfb_eps(dfb_eps_id);
-    DataflowBuffer dfb_ex(dfb_ex_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
     DataflowBuffer dfb_ex_global_mcast(dfb_ex_global_mcast_id);
@@ -425,12 +424,12 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex_global_id,
+                    dfb_ex_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::single());
-                dfb_ex.reserve_back(1);
-                dfb_ex.push_back(1);
+                // The sender reader copies dfb_ex into this core's dfb_ex_global and multicasts it into the
+                // receivers' dfb_ex_global, so the reader is dfb_ex_global's only filler on every core.
             }
 
             // fp32: reset both srcs so fp32 x/mean aren't read through the partial-E[x] bf16 dfb_ones format.
@@ -560,12 +559,11 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex_global_id,
+                    dfb_ex_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::single());
-                dfb_ex.reserve_back(1);
-                dfb_ex.push_back(1);
+                // The sender reader fills dfb_ex_global from dfb_ex; see the mean reduce above.
             }
 
             // global reduce results

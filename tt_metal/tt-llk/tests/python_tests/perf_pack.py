@@ -2,15 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from helpers.param_config import parametrize
+from helpers.param_config import generate_perf_input_dimensions, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_pack import PACK_SWEEP
 from test_pack import test_pack as run_pack
 
+# Dest-full tall and wide blocks, as in the Quasar pack perf sweep, so both
+# architectures time the same input_dimensions.
+PERF_PACK_SWEEP = {
+    **PACK_SWEEP,
+    "input_dimensions": lambda dest_acc, dest_sync: generate_perf_input_dimensions(
+        dest_acc, dest_sync
+    ),
+    "dest_index": [0],
+}
+
 
 @pytest.mark.perf
 @parametrize(
-    **{**PACK_SWEEP, "dest_index": [0]},
+    **PERF_PACK_SWEEP,
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
     is_perf=[True],

@@ -28,7 +28,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 constexpr bool NEGINF_SRCA       = POOL_TYPE == PoolType::MAX;
 constexpr bool ZERO_SRCA         = false;
-constexpr bool ZERO_SRCA_REDUCE  = POOL_TYPE == PoolType::AVG;
+constexpr bool ZERO_SRCA_REDUCE  = POOL_TYPE == PoolType::AVG || POOL_TYPE == PoolType::SUM;
 constexpr std::uint32_t RELOAD_B = true;
 
 void run_kernel(RUNTIME_PARAMETERS params)

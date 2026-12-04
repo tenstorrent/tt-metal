@@ -30,8 +30,15 @@ std::uint32_t TensAddr::numel() const {
 }
 
 int TensAddr::offs(int n, int c, int h, int w) {
-    TT_ASSERT(
-        std::uint32_t(n) < sh[0] && std::uint32_t(c) < sh[1] && std::uint32_t(h) < sh[2] && std::uint32_t(w) < sh[3]);
+    TT_FATAL(
+        sh.size() >= 4 && std::uint32_t(n) < sh[0] && std::uint32_t(c) < sh[1] && std::uint32_t(h) < sh[2] &&
+            std::uint32_t(w) < sh[3],
+        "Index ({}, {}, {}, {}) is outside the rank-{} shape",
+        n,
+        c,
+        h,
+        w,
+        sh.size());
     return w + (sh[3] * h) + (sh[2] * sh[3] * c) + (sh[1] * sh[2] * sh[3] * n);
 }
 
@@ -494,7 +501,7 @@ std::vector<T> convert_layout(
     const bool transpose_within_face,
     const bool transpose_of_faces) {
     TTZoneScopedD(DATA_FORMAT);
-    TT_ASSERT(shape.size() >= 2, "Shape size {} must be at least rank 2!", shape.size());
+    TT_FATAL(shape.size() >= 2, "Shape size {} must be at least rank 2!", shape.size());
     uint32_t H = shape[shape.size() - 2];
     uint32_t W = shape[shape.size() - 1];
     for (size_t i = 0; i < shape.size() - 2; i++) {
