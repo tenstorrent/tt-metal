@@ -204,6 +204,12 @@ def run(args):
                               f"{dm:.3g}", flush=True)  # fmt: skip
                         if not dm == 0:
                             ok = False
+                        if os.environ.get("QMK_LAYER_DBG"):  # the two all-reduce results vs the goldens' y
+                            for nm, ar, buf, gk in (("attn y", h.ar_a, h.ybuf_a, "qsa.y" if qsa else "gdn.y"),
+                                                    ("moe y", h.moe.ar, h.ybuf_m, "moe.y")):  # fmt: skip
+                                w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)[0]
+                                y = ar.unpack(w, B)
+                                print(f"   {fmt(nm, metrics(y, rep(gold[gk])))}", flush=True)
                         if qsa and os.environ.get("QMK_LAYER_DBG"):
                             for nm, buf in (("qsa x", h.xbuf), ("qsa out", h.obuf)):
                                 v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
