@@ -5,6 +5,7 @@
 """Tests for ttml.core.distributed.borrowed_shards_to_device and borrowed_shards_host."""
 
 import gc
+import weakref
 
 import ml_dtypes
 import numpy as np
@@ -58,15 +59,27 @@ def test_borrowed_shards_host_is_zero_copy():
 def test_borrowed_shards_host_pins_backing_array():
     """The returned host tensor pins its backing numpy array so dropping the Python reference is safe."""
     u16, want = _bf16_u16((1, 1, 32, 64), seed=23)
+    owner_ref = weakref.ref(u16)
     host = ttml.core.distributed.borrowed_shards_host([u16])
     del u16
     gc.collect()
+    assert owner_ref() is not None, "Borrowed host tensor must retain its backing ndarray"
 
     device = ttml.autograd.AutoContext.get_instance().get_device()
     dst = ttnn.empty((1, 1, 32, 64), dtype=ttnn.DataType.BFLOAT16, layout=ttnn.Layout.ROW_MAJOR, device=device)
     ttnn.copy_host_to_device_tensor(host, dst)
     ttnn.synchronize_device(device)
     np.testing.assert_array_equal(_to_f32(dst), want)
+
+
+@pytest.mark.requires_device
+def test_borrowed_shards_accepts_readonly_buffer():
+    """Read-only C-contiguous uint16 arrays (e.g. mmap/bytes) work without copying."""
+    u16, want = _bf16_u16((1, 1, 32, 64), seed=29)
+    ro = np.frombuffer(u16.tobytes(), dtype=np.uint16).reshape(u16.shape)
+    assert not ro.flags["WRITEABLE"]
+    dev = ttml.core.distributed.borrowed_shards_to_device([ro])
+    np.testing.assert_array_equal(_to_f32(dev), want)
 
 
 @pytest.mark.requires_device
@@ -97,6 +110,11 @@ def test_borrowed_shards_rejects_bad_inputs(expect_error):
         ttml.core.distributed.borrowed_shards_host([wrong_dtype])
     with expect_error(ValueError, "C-contiguous uint16"):
         ttml.core.distributed.borrowed_shards_to_device([wrong_dtype])
+    misaligned = np.ndarray((1, 1, 32, 64), dtype=np.uint16, buffer=bytearray(1 * 1 * 32 * 64 * 2 + 1), offset=1)
+    with expect_error(ValueError, "aligned to"):
+        ttml.core.distributed.borrowed_shards_host([misaligned])
+    with expect_error(ValueError, "aligned to"):
+        ttml.core.distributed.borrowed_shards_to_device([misaligned])
 
 
 @pytest.mark.requires_device

@@ -15,6 +15,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -332,7 +333,7 @@ void py_module(nb::module_& m) {
             nb::arg("cluster_axis") = nb::none(),
             "Raw all_reduce without autograd tracking. Returns a new ttnn::Tensor.");
 
-        using BorrowedShard = nb::ndarray<uint16_t, nb::numpy, nb::c_contig, nb::device::cpu>;
+        using BorrowedShard = nb::ndarray<const uint16_t, nb::numpy, nb::c_contig, nb::device::cpu>;
         // Wrap one C-contiguous uint16 (bf16 bits) numpy array per mesh device without copying, then combine them
         // into a mesh host tensor in row-major mesh coordinate order. Each backing numpy array is pinned in the
         // tensor's MemoryPin for the lifetime of the host tensor; do not mutate the array until upload completes.
@@ -386,6 +387,10 @@ void py_module(nb::module_& m) {
                 if (a.size() == 0U) {
                     throw std::invalid_argument(
                         fmt::format("{}: shard {} has zero elements (shape {})", what, idx, shape));
+                }
+                if (reinterpret_cast<std::uintptr_t>(a.data()) % alignof(bfloat16) != 0U) {
+                    throw std::invalid_argument(
+                        fmt::format("{}: shard {} data must be aligned to {} bytes", what, idx, alignof(bfloat16)));
                 }
                 // Pin the backing Python ndarray object until the borrowed host tensor is destroyed so temporary
                 // arrays passed to borrowed_shards_host() cannot be freed before copy_host_to_device_tensor() runs.
