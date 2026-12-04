@@ -326,6 +326,18 @@ struct WorkerToFabricEdmSenderBase {
         uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_from_address_impl<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(source_address, size_bytes, noc);
     }
+    // Publishes a header with no payload, sized by HeaderT rather than PACKET_HEADER_TYPE. For senders whose
+    // header type differs from the build's PACKET_HEADER_TYPE (the Yukon pull header), so it neither assumes
+    // PACKET_HEADER_TYPE's size nor validates the bytes as one.
+    template <typename HeaderT, bool posted = false>
+    FORCE_INLINE void send_header_only_non_blocking_from_address(
+        uint32_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
+        ASSERT(sizeof(HeaderT) <= this->buffer_size_bytes);
+        const uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
+        send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(
+            header_source_l1_addr, 1, sizeof(HeaderT), buffer_address, noc);
+        post_send_payload_increment_pointers(noc);
+    }
     template <bool posted = false>
     FORCE_INLINE void send_payload_blocking_from_address(
         uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {

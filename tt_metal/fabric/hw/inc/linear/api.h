@@ -1250,10 +1250,6 @@ FORCE_INLINE void fabric_pull_multicast_noc_unicast_write_with_state(
     uint8_t transaction_id,
     CommandHeaderT noc_unicast_command_header = nullptr,
     uint32_t size_bytes = 0) {
-    // The EDM slot layout and the publish path are sized by PACKET_HEADER_TYPE, so the Yukon header must match it.
-    static_assert(
-        sizeof(tt::tt_fabric::YukonPacketHeader) == sizeof(PACKET_HEADER_TYPE),
-        "YukonPacketHeader must be the same size as PACKET_HEADER_TYPE to publish through the EDM sender");
     if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr)) {
         auto comps = get_noc_address_components(noc_unicast_command_header.noc_address);
         packet_header->command_fields.unicast_write.noc_address =
@@ -1269,8 +1265,8 @@ FORCE_INLINE void fabric_pull_multicast_noc_unicast_write_with_state(
 
     client_interface->wait_for_empty_write_slot();
     // Header only: payload_size_bytes tells the router how much to pull, nothing rides along.
-    client_interface->send_payload_flush_non_blocking_from_address(
-        (uint32_t)packet_header, sizeof(tt::tt_fabric::YukonPacketHeader));
+    client_interface->send_header_only_non_blocking_from_address<tt::tt_fabric::YukonPacketHeader>(
+        (uint32_t)packet_header);
 }
 
 // clang-format off
