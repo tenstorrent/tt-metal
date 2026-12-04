@@ -133,6 +133,15 @@ def decode_run(gen, B, rows, steps, sampling=None):
     return out, dt / steps
 
 
+def restore(gen, slot, req, P, ids):
+    """slot back to the state after the prompt (the final chunk's window blocks, PLE kept under group 0's block)"""
+    for g in range(3):
+        gen._gdn_xfer(GROUPS[g], slot, req.state[g], to_block=False)
+    gpl = [g for g in range(3) if 1 in GROUPS[g]][0]
+    gen._ring_rmw({slot: gen.ple_store[req.state[gpl]][1]})
+    gen.fresh[slot] = (P, GC.ngram_ctx(ids, P))
+
+
 def pcc(a, b):
     a, b = a.double().flatten(), b.double().flatten()
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
@@ -196,6 +205,7 @@ def main():
             r2, lg2, _ = cold(2)
             if int(lg2.argmax()) != first:
                 fails.append("batched: prefill in slot 2 differs")
+            restore(gen, 0, r0, P, ids)
             out, _ = decode_run(gen, B, {0: (r0, first, P), 2: (r2, first, P)}, a.steps)
             ok = [first] + out[0] == res["solo"] and [first] + out[2] == res["solo"]
             print(f"[gen_e2e] batched == solo: {'PASS' if ok else 'FAIL'} {out}")
@@ -236,11 +246,7 @@ def main():
                 sp.seed = [seed] * B
                 gen.book.admit(0, 1.0, 20, 0.95, seed)
                 first_s = GC.sample_device_rule(lg0, 1.0, 20, 0.95, gen.book.seed[0], P - 1)
-                gen.fresh[0] = (P, GC.ngram_ctx(ids, P))
-                # restore the prompt-end state of slot 0 from the final chunk's window blocks
-                for g in range(3):
-                    gen._gdn_xfer(GROUPS[g], 0, r0.state[g], to_block=False)
-                gen._ring_rmw({0: gen.ple_store[r0.state[0]][1]})
+                restore(gen, 0, r0, P, ids)
                 o, _ = decode_run(gen, B, {0: (r0, first_s, P)}, 8, sp)
                 outs.append([first_s] + o[0])
             ok = outs[0] == outs[1] and outs[0] != outs[2]
