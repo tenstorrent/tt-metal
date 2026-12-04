@@ -41,10 +41,6 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
-// size-optimized (the stage's kernels share the 70 KB kernel config buffer with the data-movement kernels)
-#pragma GCC push_options
-#pragma GCC optimize("Os")
-
 namespace qsa {
 
 constexpr uint32_t F_EPS = 0x358637BDu;         // 1e-6f
@@ -591,5 +587,3 @@ ALWI void qsa_trisc() {
 }
 
 }  // namespace qsa
-
-#pragma GCC pop_options
