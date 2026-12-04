@@ -15,6 +15,9 @@
 #include "fabric/hw/inc/yukon/address_patcher.hpp"
 #include "fabric/hw/inc/yukon/request_expander.hpp"
 #include "fabric/hw/inc/yukon/inflight_tracker.hpp"
+#include "fabric/hw/inc/yukon/router_core.hpp"
+#include <algorithm>
+#include <deque>
 #include <vector>
 
 namespace tt::tt_fabric {
@@ -649,6 +652,360 @@ TEST(Tracker, CommonPoolIsSharedAndFreedOnCompletion) {
     EXPECT_TRUE(t.can_push(0));
     t.push(0, {0, 0, true, true});
     EXPECT_FALSE(t.can_push(0));
+}
+
+// ---- Router core ----
+
+struct Submission {
+    uint8_t queue;
+    yukon::FWWriteDMADescriptor desc;
+};
+
+// Fake DMA backend: each queue accepts up to `capacity[q]` descriptors that have not yet been completed. Tests
+// complete descriptors explicitly with complete(); poll_completion() then reports them in order.
+struct FakeBackend {
+    std::array<uint32_t, yukon::kNumDmaQueues> capacity;
+    std::array<uint32_t, yukon::kNumDmaQueues> unacked{};
+    std::array<std::deque<bool>, yukon::kNumDmaQueues> completions;  // scripted error flags
+    std::vector<Submission> log;
+
+    FakeBackend() { capacity.fill(1000); }
+
+    bool try_submit(uint8_t queue, const yukon::FWWriteDMADescriptor& d) {
+        if (unacked[queue] >= capacity[queue]) {
+            return false;
+        }
+        unacked[queue]++;
+        log.push_back({queue, d});
+        return true;
+    }
+    bool poll_completion(uint8_t queue, bool& error) {
+        if (completions[queue].empty()) {
+            return false;
+        }
+        error = completions[queue].front();
+        completions[queue].pop_front();
+        return true;
+    }
+    // Completes the oldest `n` unacked descriptors of `queue` (all of them by default).
+    void complete(uint8_t queue, bool error = false, uint32_t n = UINT32_MAX) {
+        n = std::min(n, unacked[queue]);
+        for (uint32_t i = 0; i < n; i++) {
+            completions[queue].push_back(error);
+        }
+        unacked[queue] -= n;
+    }
+    void complete_all() {
+        for (uint8_t q = 0; q < yukon::kNumDmaQueues; q++) {
+            complete(q);
+        }
+    }
+    std::vector<yukon::FWWriteDMADescriptor> on_queue(uint8_t queue) const {
+        std::vector<yukon::FWWriteDMADescriptor> out;
+        for (const auto& s : log) {
+            if (s.queue == queue) {
+                out.push_back(s.desc);
+            }
+        }
+        return out;
+    }
+};
+
+// Fake inbound slots: a FIFO of headers per worker. peek() exposes the front; release() frees it.
+struct FakeInbound {
+    std::array<std::deque<ZeroedHeader>, 4> slots;
+    std::array<uint32_t, 4> released{};
+    uint32_t peeks = 0;
+
+    YukonPacketHeader& push(uint8_t worker) { return slots[worker].emplace_back().get(); }
+    bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr) {
+        peeks++;
+        if (slots[worker].empty()) {
+            return false;
+        }
+        hdr = &slots[worker].front().get();
+        return true;
+    }
+    void release(uint8_t worker) {
+        // Scribble over the slot first: the router must not read it after release.
+        std::memset(slots[worker].front().storage, 0xEE, sizeof(YukonPacketHeader));
+        slots[worker].pop_front();
+        released[worker]++;
+    }
+};
+
+struct FakeCredits {
+    std::vector<std::pair<uint8_t, uint8_t>> decrements;  // (worker, txn)
+    void decrement(uint8_t worker, uint8_t txn) { decrements.emplace_back(worker, txn); }
+};
+
+struct FakeStatus {
+    uint32_t fails = 0;
+    yukon::RouterStatus status = yukon::RouterStatus::Ok;
+    uint8_t queue = 0, dest = 0, worker = 0, txn = 0;
+    void fail(yukon::RouterStatus s, uint8_t q, uint8_t d, uint8_t w, uint8_t t, uint32_t /*detail*/) {
+        fails++;
+        status = s;
+        queue = q;
+        dest = d;
+        worker = w;
+        txn = t;
+    }
+};
+
+yukon::RouterConfig MakeConfig(bool common_queue = false) {
+    yukon::RouterConfig c{};
+    c.local_module = kLocal;
+    c.num_workers = 4;
+    c.slots_per_worker = 4;
+    c.common_queue_enabled = common_queue;
+    c.max_chunk_bytes = yukon::kMaxChunkBytes;
+    return c;
+}
+
+template <uint32_t MaxStaged = 32>
+struct RouterFixture {
+    yukon::AddressTable table = MakeFullTable();
+    FakeBackend backend;
+    FakeInbound inbound;
+    FakeCredits credits;
+    FakeStatus status;
+    yukon::RouterCore<FakeBackend, FakeInbound, FakeCredits, FakeStatus, MaxStaged> core;
+
+    explicit RouterFixture(bool common_queue = false) :
+        core(MakeConfig(common_queue), table, TestClusterOfNoc, DecodeNoc, backend, inbound, credits, status) {}
+
+    // Each request is tagged by its destination L1 address so tests can identify its descriptors.
+    void write(uint8_t worker, uint32_t mask, uint32_t tag, uint8_t txn, uint16_t size = 64) {
+        auto& h = inbound.push(worker);
+        MakeWrite(h, size, mask);
+        h.command_fields.unicast_write.noc_address = EncodeNoc(kDstX, kDstY, tag);
+        h.transaction_id = txn;
+    }
+    void atomic(uint8_t worker, uint32_t mask, uint32_t tag) {
+        auto& h = inbound.push(worker);
+        FillCommon(h, NOC_UNICAST_ATOMIC_INC, 0, mask);
+        h.command_fields.unicast_seminc.noc_address = EncodeNoc(kDstX, kDstY, tag);
+        h.command_fields.unicast_seminc.val = 1;
+    }
+    bool steps(uint32_t n) {
+        bool ok = true;
+        for (uint32_t i = 0; i < n; i++) {
+            ok = core.step();
+        }
+        return ok;
+    }
+    // Tags (destination L1 address) of the descriptors submitted to `queue`, in submission order.
+    std::vector<uint32_t> tags_on(uint8_t queue) const {
+        std::vector<uint32_t> out;
+        for (const auto& d : backend.on_queue(queue)) {
+            out.push_back(tag_of(queue, d));
+        }
+        return out;
+    }
+    uint32_t tag_of(uint8_t queue, const yukon::FWWriteDMADescriptor& d) const {
+        const uint64_t base = Xlate(table, queue, kDstX, kDstY, 0, d.end_data_in_desc == 1);
+        return static_cast<uint32_t>(d.dest_addr - base);
+    }
+};
+
+TEST(RouterCore, UnicastEndToEnd) {
+    RouterFixture<> f;
+    f.write(1, 1u << 2, 0x8000, 5);
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.backend.log.size(), 1u);
+    EXPECT_EQ(f.backend.log[0].queue, 2u);
+    EXPECT_EQ(f.backend.log[0].desc.dest_addr, Xlate(f.table, 2, kDstX, kDstY, 0x8000, false));
+    EXPECT_TRUE(f.credits.decrements.empty());
+    f.backend.complete(2);
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.credits.decrements.size(), 1u);
+    EXPECT_EQ(f.credits.decrements[0], std::make_pair(uint8_t{1}, uint8_t{5}));
+    EXPECT_EQ(f.status.fails, 0u);
+}
+
+TEST(RouterCore, MulticastCreditsPerDestination) {
+    RouterFixture<> f;
+    f.write(0, 0b1110, 0x8000, 9, 8704);
+    EXPECT_TRUE(f.core.step());
+    EXPECT_EQ(f.backend.log.size(), 6u);
+    for (uint8_t q = 1; q <= 3; q++) {
+        EXPECT_EQ(f.backend.on_queue(q).size(), 2u);
+    }
+    // Completing only the first chunk of each destination owes nothing yet.
+    for (uint8_t q = 1; q <= 3; q++) {
+        f.backend.complete(q, false, 1);
+    }
+    EXPECT_TRUE(f.core.step());
+    EXPECT_TRUE(f.credits.decrements.empty());
+    f.backend.complete_all();
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.credits.decrements.size(), 3u);
+    for (const auto& d : f.credits.decrements) {
+        EXPECT_EQ(d, std::make_pair(uint8_t{0}, uint8_t{9}));
+    }
+}
+
+TEST(RouterCore, FullQueueDoesNotBlockOtherDestinations) {
+    RouterFixture<> f;
+    f.backend.capacity[2] = 0;
+    f.write(0, 1u << 2, 0x100, 1);
+    f.write(0, 1u << 3, 0x200, 2);
+    f.write(0, 1u << 2, 0x300, 3);
+    EXPECT_TRUE(f.steps(4));
+    EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x200}));
+    EXPECT_TRUE(f.tags_on(2).empty());
+    f.backend.capacity[2] = 8;
+    EXPECT_TRUE(f.core.step());
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x300}));
+}
+
+TEST(RouterCore, AtomicNeverOvertakesParkedWrite) {
+    RouterFixture<> f;
+    f.backend.capacity[2] = 0;
+    f.write(0, 1u << 2, 0x100, 1);
+    f.atomic(0, 1u << 2, 0x200);
+    f.write(0, 1u << 3, 0x300, 3);
+    EXPECT_TRUE(f.steps(4));
+    EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x300}));
+    EXPECT_TRUE(f.tags_on(2).empty());
+    f.backend.capacity[2] = 8;
+    EXPECT_TRUE(f.core.step());
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200}));
+    // The atomic is header-only: it consumes no transaction id and owes no decrement.
+    f.backend.complete_all();
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.credits.decrements.size(), 2u);
+    EXPECT_EQ(f.credits.decrements[0].second, 1u);  // poll order: queue 2 before queue 3
+    EXPECT_EQ(f.credits.decrements[1].second, 3u);
+}
+
+// A multicast parked on its first destination still owes its second one, so a later request from the same worker to
+// that second destination must wait; another worker's request to it need not.
+TEST(RouterCore, ParkedMulticastHoldsLaterSameWorkerRequests) {
+    RouterFixture<> f;
+    f.backend.capacity[2] = 0;
+    f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // expands dest 2 first, which is parked
+    f.atomic(0, 1u << 3, 0x200);
+    f.write(1, 1u << 3, 0x300, 3);
+    EXPECT_TRUE(f.steps(3));
+    EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x300}));
+    f.backend.capacity[2] = 8;
+    EXPECT_TRUE(f.core.step());
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100}));
+    EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x300, 0x100, 0x200}));
+}
+
+TEST(RouterCore, PerWorkerOrderAcrossWorkers) {
+    RouterFixture<> f;
+    f.backend.capacity[2] = 1;
+    f.write(0, 1u << 2, 0x100, 1);  // w1 (worker A)
+    f.write(0, 1u << 2, 0x200, 2);  // w2 (worker A)
+    f.write(1, 1u << 2, 0x300, 3);  // w3 (worker B)
+    for (int i = 0; i < 10; i++) {
+        EXPECT_TRUE(f.core.step());
+        f.backend.complete(2);  // free queue 2 one descriptor at a time
+    }
+    const auto order = f.tags_on(2);
+    ASSERT_EQ(order.size(), 3u);
+    const auto pos = [&](uint32_t tag) { return std::find(order.begin(), order.end(), tag) - order.begin(); };
+    EXPECT_LT(pos(0x100), pos(0x200));
+    EXPECT_NE(pos(0x300), 3);
+    EXPECT_EQ(f.credits.decrements.size(), 3u);
+}
+
+TEST(RouterCore, SlotReleasedOnRead) {
+    RouterFixture<> f;
+    f.backend.capacity[2] = 0;  // nothing can even be submitted, let alone complete
+    f.write(0, 1u << 2, 0x100, 1);
+    f.write(3, 1u << 2, 0x200, 2);
+    EXPECT_TRUE(f.core.step());
+    EXPECT_EQ(f.inbound.released[0], 1u);
+    EXPECT_EQ(f.inbound.released[3], 1u);
+    EXPECT_TRUE(f.backend.log.empty());
+    // The released slots were scribbled over; the router works from its staged copies.
+    f.backend.capacity[2] = 8;
+    EXPECT_TRUE(f.core.step());
+    std::vector<uint32_t> tags = f.tags_on(2);
+    std::sort(tags.begin(), tags.end());
+    EXPECT_EQ(tags, std::vector<uint32_t>({0x100, 0x200}));
+}
+
+TEST(RouterCore, SwqErrorFailStops) {
+    RouterFixture<> f;
+    f.write(1, 1u << 2, 0x100, 7);
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.backend.log.size(), 1u);
+    f.backend.complete(2, /*error=*/true);
+    f.write(1, 1u << 3, 0x200, 8);
+    const uint32_t peeks = f.inbound.peeks;
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.fails, 1u);
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::SwqError);
+    EXPECT_EQ(f.status.queue, 2u);
+    EXPECT_EQ(f.status.dest, 2u);
+    EXPECT_EQ(f.status.worker, 1u);
+    EXPECT_EQ(f.status.txn, 7u);
+    EXPECT_FALSE(f.steps(3));
+    EXPECT_EQ(f.backend.log.size(), 1u);
+    EXPECT_EQ(f.inbound.peeks, peeks);
+    EXPECT_EQ(f.status.fails, 1u);
+    EXPECT_TRUE(f.credits.decrements.empty());
+}
+
+TEST(RouterCore, BadPeerMaskFailStops) {
+    RouterFixture<> f;
+    f.write(2, (1u << kLocal) | (1u << 2), 0x100, 4);
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.fails, 1u);
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::BadPeerMask);
+    EXPECT_EQ(f.status.worker, 2u);
+    EXPECT_EQ(f.status.txn, 4u);
+    EXPECT_TRUE(f.backend.log.empty());
+    f.write(2, 1u << 2, 0x200, 5);
+    EXPECT_FALSE(f.steps(2));
+    EXPECT_TRUE(f.backend.log.empty());
+}
+
+TEST(RouterCore, SpuriousCompletionFailStops) {
+    RouterFixture<> f;
+    f.write(0, 1u << 2, 0x100, 1);
+    EXPECT_TRUE(f.core.step());
+    f.backend.completions[2].push_back(false);
+    f.backend.completions[2].push_back(false);  // one more than was submitted
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::SpuriousCompletion);
+    EXPECT_EQ(f.status.queue, 2u);
+}
+
+TEST(RouterCore, CommonQueueKnob) {
+    for (const bool knob : {false, true}) {
+        RouterFixture<> f(knob);
+        for (uint8_t i = 0; i < yukon::kDmaQueueDepth + 1; i++) {
+            f.write(0, 1u << 2, 0x100 * (i + 1), i);
+        }
+        EXPECT_TRUE(f.steps(yukon::kDmaQueueDepth + 3));
+        EXPECT_EQ(f.backend.log.size(), knob ? yukon::kDmaQueueDepth + 1 : yukon::kDmaQueueDepth) << "knob " << knob;
+        // Freeing one tracker slot lets the parked request go when the knob is off.
+        f.backend.complete(2, false, 1);
+        EXPECT_TRUE(f.core.step());
+        EXPECT_EQ(f.backend.log.size(), yukon::kDmaQueueDepth + 1u);
+    }
+}
+
+TEST(RouterCore, StagingFullStopsIntake) {
+    RouterFixture<2> f;
+    f.backend.capacity[2] = 0;
+    for (uint8_t i = 0; i < 3; i++) {
+        f.write(0, 1u << 2, 0x100 * (i + 1), i);
+    }
+    EXPECT_TRUE(f.steps(5));
+    EXPECT_EQ(f.inbound.released[0], 2u);
+    EXPECT_EQ(f.inbound.slots[0].size(), 1u);
+    f.backend.capacity[2] = 8;
+    EXPECT_TRUE(f.steps(3));
+    EXPECT_EQ(f.inbound.released[0], 3u);
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300}));
 }
 
 }  // namespace
