@@ -3202,7 +3202,9 @@ class Magi2PreviewTransformer(Module):
                     router_matmul=get("ROUTER", "0") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
                     fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
                     bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
-                    bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
+                    # a64: SDPA=LoFi default (-73 ms at full size, 255347 / 255456; LP pipelines fox 34.00 / apple
+                    # 33.14 vs lossless 33.65 / 33.27, frames clean, 255476); MAGI2_LP_SDPA=HiFi2: as before
+                    bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA", "LoFi"),
                     expk_fidelity=fid("EXPK", "LoFi") if get("EXPK", "LoFi") != "0" else None,
                     moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "1") == "1",
                     lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
