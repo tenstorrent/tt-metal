@@ -101,7 +101,7 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     cnt = _u32(device, [hl * p, ROW_WORDS])
     ltab = _u32(device, [hl * t, ROW_WORDS])
-    lists = _u32(device, [hl * p * SLOTS, lmax])
+    lists = _u32(device, [hl * p * SLOTS, lmax // 2])  # uint16 token offsets, LMAX per page
     xri = _u32(device, [1, g2 * n])
     info = _u32(device, [1, lay["words"]])
     defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
@@ -116,14 +116,14 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
             compile_time_args=[0, 1, 2] + acc(r2_all) + acc(cnt) + acc(ltab) + acc(lists) + acc(dev_info),
             runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(),
             defines=defines)  # fmt: skip
-        scan_cbs = [_cb(cores, 0, 4 * BF16_TILE), _cb(cores, 1, (top_k * lmax + SLOTS * 16) * 4),
+        scan_cbs = [_cb(cores, 0, 4 * BF16_TILE), _cb(cores, 1, SLOTS * lmax * 2),
                     _cb(cores, 2, (1 + ntmax) * ROW_WORDS * 4 + 128)]  # fmt: skip
         gather = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_r2_gather.cpp"), core_ranges=cores,
             compile_time_args=[0, 1, 2] + acc(cnt) + acc(ltab) + acc(lists) + acc(xri) + acc(info) + acc(dev_info),
             runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(),
             defines=defines)  # fmt: skip
-        gather_cbs = [_cb(cores, 0, (hl * p + 2 * hl) * ROW_WORDS * 4 + 128), _cb(cores, 1, p * lmax * 4),
+        gather_cbs = [_cb(cores, 0, (hl * p + 2 * hl) * ROW_WORDS * 4 + 128), _cb(cores, 1, p * lmax * 2),
                       _cb(cores, 2, max(n, lay["words"]) * 4 + 64)]  # fmt: skip
         base = zlib.crc32(repr(key[:1] + key[2:]).encode())
         hit = _PROGRAMS[key] = (scan, scan_cbs, base | (0x6D686331 << 32), gather, gather_cbs,
@@ -215,12 +215,64 @@ def y_rows(hl: int, n: int, top_k: int) -> int:
     return hl * n * top_k + 64
 
 
-PACK = {"one": os.environ.get("MAGI2_MOE_R2_PACK1", "1") == "1"}  # ids and weights in one tile column (half the bytes)
+PACK = {"one": os.environ.get("MAGI2_MOE_R2_PACK1", "1") == "1",  # ids and weights in one tile column (half the bytes)
+        "kernel": os.environ.get("MAGI2_MOE_R2_PACKK", "1") == "1",  # one data-movement kernel (pack_kernel)
+        "round": int(os.environ.get("MAGI2_MOE_R2_ROUND", "1"))}  # fp32 -> bf16: 1 nearest even, 0 truncate
+
+
+def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | None = None) -> ttnn.Tensor:
+    """pack_routing's one-column result [1, hl, R, 2k] bf16 TILE as one generic_op (mhc_kernels/reader_r2_pack.cpp)."""
+    _, hl, r, k = indices.shape
+    e = weights.shape[-1]
+    assert indices.dtype == ttnn.uint16 and indices.layout == ttnn.TILE_LAYOUT and weights.dtype == ttnn.float32
+    assert r % TILE == 0 and e % TILE == 0 and 2 * k <= 16, (r, e, k)
+    rm = PACK["round"] if round_mode is None else round_mode
+    device = indices.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, r, 2 * k]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [indices, weights, out]
+    total, et = hl * r // TILE, e // TILE
+    key = ("r2pack", id(device), total, et, k, rm, repr([str(x.memory_config()) for x in io]))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(total, grid)
+        defines = _work_defines(total, grid) + [("R2_K", str(k)), ("R2_ROUND", str(rm)), ("EX_FENCE", "1")]
+        acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
+        kern = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "reader_r2_pack.cpp"), core_ranges=cores,
+            compile_time_args=[0, et] + acc(indices) + acc(weights) + acc(out), runtime_args=ttnn.RuntimeArgs(),
+            common_runtime_args=[0] * 3, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
+        cbs = [_cb(cores, 0, 2 * (BF16_TILE + et * F32_TILE) + 2 * BF16_TILE)]
+        hit = _PROGRAMS[key] = (kern, cbs, zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686334 << 32))
+    kern, cbs, phash = hit
+    kern.common_runtime_args = [indices.buffer_address(), weights.buffer_address(), out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
 
 
 def pack_routing(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
     """indices [1, hl, R, k] uint16 TILE (ttnn.topk), weights [1, hl, R, E] fp32 (dense routing weights) -> [1, 2 hl,
     R, k] bf16 TILE: the ids (exact integers) and bf16 of their weights (the values the dense path all-to-alls)."""
+    if PACK.get("check"):  # tests: the kernel (both roundings) vs the ttnn ops, bitwise on every device
+        ref = ttnn.to_torch(ttnn.get_device_tensors(pack_routing_ops(indices, weights))[0]).view(torch.int16)
+        for rm in (1, 0):
+            got = ttnn.to_torch(ttnn.get_device_tensors(pack_kernel(indices, weights, rm))[0]).view(torch.int16)
+            PACK.setdefault("check_log", []).append((rm, bool(torch.equal(got, ref)), int((got != ref).sum())))
+    if PACK["one"] and PACK["kernel"]:
+        try:
+            return pack_kernel(indices, weights)
+        except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops from then on
+            PACK["kernel"] = False
+            from loguru import logger
+
+            logger.warning(f"ring2 pack kernel failed, using ttnn ops: {type(e).__name__}: {e}")
+    return pack_routing_ops(indices, weights)
+
+
+def pack_routing_ops(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
+    """pack_routing by ttnn ops (typecast, gather, typecast, concat)."""
     try:
         ids = ttnn.typecast(indices, ttnn.bfloat16)
     except RuntimeError:  # uint16 -> bf16 not supported: through uint32 / fp32 (exact for ids < 2^24)

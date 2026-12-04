@@ -361,11 +361,18 @@ def test_moe_r2(mesh_device):
     run = lambda: tok.call_ref(lambda h: torch_moe(h, tok.dispatcher), x)  # noqa: E731
     given, _ = _run_with_routing(torch_moe.moe_mlp, run, dev_idx[:, tok.perm])
     check("moe_r2_base", out, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+    from models.tt_dit.models.transformers.magi2 import ring2
+
     try:
         for bal in (False, True):
             tm.R2["on"], tm.R2["balance"] = True, bal
             calls = tm.R2["calls"]
+            ring2.PACK["check"] = not bal
             out_r2 = tok.to_host(moe(tok.to_device(x), tok.masks))
+            ring2.PACK["check"] = False
+            if not bal:
+                logger.info(f"ring2 pack kernel vs ttnn ops (round mode, bitwise equal, mismatches): {ring2.PACK['check_log']}")
+                assert any(eq for rm, eq, _ in ring2.PACK["check_log"] if rm == ring2.PACK["round"]), ring2.PACK["check_log"]
             assert tm.R2["calls"] > calls, "ring2 path not engaged"
             assert torch.equal(_device_topk(core, tok.n), dev_idx)
             pcc = torch.corrcoef(torch.stack([out_r2.flatten().float(), out.flatten().float()]))[0, 1].item()

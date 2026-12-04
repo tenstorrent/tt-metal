@@ -47,7 +47,7 @@ void kernel_main() {
     }
     const auto cnt_acc = TensorAccessor(cnt_args, cnt_addr, ROW);
     const auto ltab_acc = TensorAccessor(ltab_args, ltab_addr, ROW);
-    const auto list_acc = TensorAccessor(list_args, list_addr, IX_LMAX * 4);
+    const auto list_acc = TensorAccessor(list_args, list_addr, IX_LMAX * 2);
     const auto xri_acc = TensorAccessor(xri_args, xri_addr, G2 * IX_N * 4);
     const auto info_acc = TensorAccessor(info_args, info_addr, r2::INFO_WORDS * 4);
     const auto dev_acc = TensorAccessor(dev_args, dev_addr, 128);
@@ -170,32 +170,37 @@ void kernel_main() {
         return;
     }
 
-    for (uint32_t g = me; g < G2; g += R2_UNIT_CORES) {
+    // the experts that run here with rows (own not moved, previous group moved), dealt round-robin over the cores
+    // (empty ones are not written: the expert kernel reads counts[g] entries only)
+    uint32_t rank = 0;
+    for (uint32_t g = 0; g < G2; ++g) {
         const uint32_t hh = g / r2::SLOTS, j = g % r2::SLOTS;
-        // the chunks' list ranges, 64-byte aligned reads
-        uint32_t first[IX_P];
+        const bool here = j < 32 ? !moved[g] : moved[g];
+        if (!here || tot[g] == 0) {
+            continue;
+        }
+        if (rank++ % R2_UNIT_CORES != me) {
+            continue;
+        }
+        // the chunks' lists (uint16 token offsets in the chunk), 64-byte aligned reads
         for (uint32_t c = 0; c < IX_P; ++c) {
-            uint32_t e0, e1;
-            take(hh, j, c, &e0, &e1);
-            first[c] = e0 & ~15u;
-            if (e1 > e0) {
-                const uint32_t bytes = ((e1 - first[c]) * 4 + 63) & ~63u;
-                noc.async_read(list_acc, CoreLocalMem<uint32_t>(lists_l1 + c * IX_LMAX * 4), bytes,
-                               {.page_id = (hh * IX_P + c) * r2::SLOTS + j, .offset_bytes = first[c] * 4}, {});  // fmt: skip
+            const uint32_t k = cntv[(hh * IX_P + c) * r2::ROW_WORDS + j];
+            if (k > 0) {
+                noc.async_read(list_acc, CoreLocalMem<uint32_t>(lists_l1 + c * IX_LMAX * 2), (k * 2 + 63) & ~63u,
+                               {.page_id = (hh * IX_P + c) * r2::SLOTS + j}, {});  // fmt: skip
             }
         }
         noc.async_read_barrier();
         invalidate_l1_cache();
         uint32_t pos = 0;
         for (uint32_t c = 0; c < IX_P; ++c) {
-            uint32_t e0, e1;
-            take(hh, j, c, &e0, &e1);
-            volatile tt_l1_ptr uint32_t* src =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_l1 + c * IX_LMAX * 4) + (e0 - first[c]);
-            for (uint32_t i = 0; i < e1 - e0; ++i) {
-                run[pos + i] = src[i];
+            const uint32_t k = cntv[(hh * IX_P + c) * r2::ROW_WORDS + j];
+            volatile tt_l1_ptr uint16_t* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(lists_l1 + c * IX_LMAX * 2);
+            const uint32_t base = hh * IX_N + r2::chunk_t0(c) * 32;
+            for (uint32_t i = 0; i < k; ++i) {
+                run[pos + i] = base + src[i];
             }
-            pos += e1 - e0;
+            pos += k;
         }
         const uint32_t nbytes = pos == 0 ? 64 : (pos * 4 + 63) & ~63u;
         for (uint32_t q = pos; q < nbytes / 4; ++q) {
