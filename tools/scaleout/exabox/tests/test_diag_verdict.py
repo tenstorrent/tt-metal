@@ -118,6 +118,7 @@ CASES = {
     "F32": (check("busbar_hsc_poll", WARN, "3 poll gap(s)"), "BMC's load and its I2C bus"),
     "F34": (check("busbar_hang"), "capture the hung state of every chip before any reset"),
     "F33": (check("sel_thermal_trip", WARN, "1 SEL temperature trip(s)"), "fans and airflow of the part the SEL names"),
+    "F33b": (check("sel_thermal_trip", FAIL, "1 SEL temperature trip(s) (power brick)"), "replace that brick"),
 }
 
 
@@ -158,11 +159,12 @@ class TestRows(unittest.TestCase):
                 expected = ([f"  Cause: {cause}"] if cause else []) + (
                     [f"  What: {ROWS[rid].why}"] if ROWS[rid].why else []
                 )
-                stop = next(i for i, l in enumerate(lines) if l.startswith("  Repair"))
+                advice = "  Repair" if c.status == FAIL else "  Note"  # a WARN's advice is a Note
+                stop = next(i for i, l in enumerate(lines) if l.startswith(advice))
                 self.assertEqual(lines[1:stop], expected)
-                self.assertEqual(len([l for l in lines if l.startswith("  Repair")]), 1)
-                self.assertIn(repair, next(l for l in lines if l.startswith("  Repair")))
-                do = next(l for l in lines if l.startswith("  Repair"))
+                self.assertEqual(len([l for l in lines if l.startswith(("  Repair", "  Note"))]), 1)
+                self.assertIn(repair, next(l for l in lines if l.startswith(advice)))
+                do = next(l for l in lines if l.startswith(advice))
                 if rid in ("F04", "F05", "F06", "F08"):  # a lost chip is reset and recounted before any repair
                     self.assertIn("tt-smi -glx_reset and recount", do)
                 if rid == "F02":  # a latch alone is watched, not reset
@@ -258,21 +260,33 @@ class TestVerdict(unittest.TestCase):
 
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
-        self.assertEqual(lines[-2], "Final verdict: WARN: 1 warning(s)")
+        self.assertEqual(
+            lines[-2:],
+            ["Final verdict: PASS: no fault found during this run (1 warning(s) above)", "Repair recommendation: none"],
+        )
         dram = check("dram_status", WARN, "ch3", ip="gddr", parts=[CHIP])
-        self.assertIn(
-            "Repair: re-run",
-            next(l for l in verdict_lines(report(phase("snapshot", dram))) if l.startswith("  Repair")),
+        lines = verdict_lines(report(phase("snapshot", dram)))
+        self.assertIn("  Note: re-run; if it repeats on the same chip, replace UBB2's board", lines)
+        self.assertFalse([l for l in lines if l.startswith("  Repair")])
+
+    def test_a_warning_is_a_note_and_a_failure_a_repair_and_only_the_failure_is_on_the_repair_line(self):
+        warn = check("asic_thermal_precheck", WARN, "hot", parts=[CHIP])
+        fail = check("gddr_act_c3", parts=[CHIP])
+        lines = verdict_lines(report(phase("p", warn, fail)))
+        self.assertIn("  Note: check UBB2's fans and airflow", lines)
+        self.assertIn("  Repair: re-run; if it repeats on the same chip, replace UBB2's board", lines)
+        self.assertEqual(
+            lines[-1], "Repair recommendation: Fault 2: re-run; if it repeats on the same chip, replace UBB2's board"
         )
 
     def test_chips_on_several_trays_keep_that_tray(self):
         two = check("pcie_gen", WARN, "Gen4", ip="pcie", parts=[CHIP, "0000:c3:00.0 (UBB3/U3)"])
         self.assertIn(
             "reseat that tray's host PCIe cable",
-            next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Repair")),
+            next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Note")),
         )
 
-    def test_recommendation_puts_faults_before_warnings_and_merges_repeats(self):
+    def test_recommendation_names_the_failures_only_and_merges_repeats(self):
         lines = verdict_lines(
             report(
                 phase(
@@ -285,8 +299,7 @@ class TestVerdict(unittest.TestCase):
         )
         self.assertEqual(
             lines[-1],
-            "Repair recommendation: Fault 2, 3: re-run; if it repeats on the same chip, replace UBB2's board; "
-            "Fault 1: check UBB2's fans and airflow",
+            "Repair recommendation: Fault 2, 3: re-run; if it repeats on the same chip, replace UBB2's board",
         )
         self.assertEqual(lines[-2], "Final verdict: FAIL: 2 fault(s) (CHIP/BOARD 2), 1 warning(s)")
 
@@ -340,7 +353,8 @@ class TestVerdict(unittest.TestCase):
                 f"Fault 1: {status} gddr_full: not run: skipped: no DRAM filter=x passed=0 failed=0 skipped=1 | host"
                 " | stage tests"
             )
-            self.assertEqual(lines[:2], [fault, "  Repair: see the check's details and its log"])
+            label = "Repair" if status == FAIL else "Note"
+            self.assertEqual(lines[:2], [fault, f"  {label}: see the check's details and its log"])
 
     def test_numeric_errors_at_the_quiet_clock_are_f19_and_above_it_f20(self):
         other = "0000:47:00.0 (UBB2/U7)"
@@ -418,6 +432,9 @@ class TestTrays(unittest.TestCase):
         fail = next(i for i, x in enumerate(lines) if x.startswith("Fault 12: FAIL "))
         self.assertEqual(lines[fail + 1], "  Cause: POWER")
         self.assertIn("replace UBB2's bus bar set", next(l for l in lines[fail:] if l.startswith("  Repair")))
+        # The warnings hidden past the cap are not on the repair line either: it holds the failure's repair only.
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 12: "), lines[-1])
+        self.assertNotIn("; Fault", lines[-1])
         self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
         self.assertFalse([x for x in lines if x.startswith(("Fault 10:", "Fault 11:"))])
 
@@ -496,7 +513,7 @@ class TestCauses(unittest.TestCase):
         lost = check("pcie_enum_count", parts=TRAY2)
         lines = verdict_lines(report(phase("tray_power", warn), phase("snapshot", lost)))
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 2: tt-smi -glx_reset"), lines[-1])
-        self.assertIn("; Fault 1: ", lines[-1])
+        self.assertNotIn("; Fault", lines[-1])  # the WARN's advice is a Note, not on the repair line
 
     def test_the_same_chips_lost_again_are_counted(self):
         lost = check("busbar_chip_lost", parts=[CHIP])
@@ -534,7 +551,7 @@ class TestCauses(unittest.TestCase):
         self.assertIn("Tray 1: FAIL (1 fault(s))", lines)
 
     def test_an_outside_check_brings_its_own_repair(self):
-        ext = check("triage_cpld", WARN, "bad", ip="other", repair="reflash the CPLD of that tray")
+        ext = check("triage_cpld", FAIL, "bad", ip="other", repair="reflash the CPLD of that tray")
         self.assertIn("Fault 1: reflash the CPLD of that tray", verdict_lines(report(phase("triage", ext)))[-1])
         got = normalize_external_check({"name": "cpld", "status": "WARN", "repair": "reflash"}, prefix="triage_")
         self.assertEqual((got.name, got.repair), ("triage_cpld", "reflash"))

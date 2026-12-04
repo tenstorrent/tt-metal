@@ -384,8 +384,16 @@ ROWS: dict[str, Row] = {
         "SEL thermal trip",
         (SEL_THERMAL,),
         "",
-        "check the fans and airflow of the part the SEL names (power brick, PCIe retimer, PSU, inlet air)",
+        "check the fans and airflow of the part the SEL names (PCIe retimer, PSU, inlet air)",
         why="a part hit its thermal trip during the run",
+    ),
+    "F33b": Row(
+        "power brick overheated",
+        (SEL_THERMAL,),
+        "",
+        "check the overheated power brick's heatsink and thermal contact, then replace that brick; not a tray reseat",
+        lambda c: "power brick" in (c.get("details") or ""),
+        "a power brick hit its thermal trip during the run",
     ),
     "F34": Row(
         "whole box stalled under load",
@@ -538,8 +546,9 @@ def _stage_tag(name: str, c: dict) -> str:
 def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str]:
     """Fault, Cause and Repair lines per WARN/FAIL check of a gating phase (one per check and chips, the stages that
     found it named, at most CAP per tray, FAILs first), the Evidence lines, one line per tray, the final verdict
-    (INCOMPLETE when a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only
-    on a known dropped tray is not reported."""
+    (INCOMPLETE when a gating phase errored or an HSC was not read and nothing failed; PASS when only warnings
+    were found) and the repairs. A WARN's advice is a Note: line and never on the repair line, which names FAILs
+    only. A fault only on a known dropped tray is not reported."""
     faults, stages, times, incomplete, unread, ran, setup = {}, {}, Counter(), [], set(), False, []
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
@@ -589,7 +598,8 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         do = dos[key]
         by_cause[cause] += c["status"] == FAIL
         overheat = c["name"] == SEL_THERMAL and "power brick" in c["details"]
-        repairs.setdefault((not overheat, c["status"] != FAIL, do), []).append(i)
+        if c["status"] == FAIL:  # a WARN's advice is a Note on its fault, never on the repair line
+            repairs.setdefault((not overheat, do), []).append(i)
         tray = min(_trays(c), default=0)
         if key not in kept:
             hidden[tray] += 1
@@ -606,7 +616,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
             lines.append(f"  What: {row.why}")  # what the finding means, in one sentence
         for pin in (c.get("data") or {}).get("pinpoint", ()):  # the numeric pinpoint: unit, core and k/N per chip
             lines.append(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}")
-        lines.append(f"  Repair: {do}")
+        lines.append(f"  {'Repair' if c['status'] == FAIL else 'Note'}: {do}")
     lines += [f"  ... {n} more fault(s) on UBB{t}: all are in the report's checks" for t, n in sorted(hidden.items())]
     # One line per fault family with a fault. A fault joins the family of its
     # row's cause class; a row with no cause class joins by its checks' IP block (eth, gddr, thermal).
@@ -637,12 +647,11 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     elif not ran:
         final = "NOT RUN: no check ran"
     elif faults:
-        final = f"WARN: {len(faults)} warning(s)"
+        final = f"PASS: no fault found during this run ({len(faults)} warning(s) above)"
     else:
         final = "PASS"
-    # A brick overheat first, then FAIL repairs; faults with the same repair share one entry.
+    # A brick overheat first, then the other FAIL repairs; faults with the same repair share one entry.
     todo = [
-        f"Fault {', '.join(map(str, ids))}: {do}"
-        for (_, _, do), ids in sorted(repairs.items(), key=lambda kv: kv[0][:2])
+        f"Fault {', '.join(map(str, ids))}: {do}" for (_, do), ids in sorted(repairs.items(), key=lambda kv: kv[0][0])
     ]
     return lines + [f"Final verdict: {final}", f"Repair recommendation: {'; '.join(todo) or 'none'}"]

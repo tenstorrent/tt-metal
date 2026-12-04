@@ -52,7 +52,7 @@ from .sensors import (
     lin11,
     read_hsc,
 )
-from .model import PASS, SKIP, WARN, Check, Phase
+from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .resets import chip_root_ports
 
 # SEL records that bear on a lost chip, tray or host: boot failures (FRB), power, voltage, AC loss, watchdog.
@@ -161,8 +161,8 @@ def check_psu_ac(phase: Phase, before: list[str] | None, after: list[str] | None
 
 
 def check_sel_thermal(phase: Phase, since: datetime, dry_run: bool) -> None:
-    """SEL_THERMAL: WARN on a temperature record over its limit dated since the run began (the sensor's part named),
-    PASS on none, SKIP when the SEL cannot be read."""
+    """SEL_THERMAL: FAIL on a power brick's temperature record over its limit dated since the run began, WARN on
+    another part's (the sensor's part named), PASS on none, SKIP when the SEL cannot be read."""
     out, why_not = _read(["ipmitool", "sel", "elist"], dry_run)
     if out is None:
         phase.add(Check(name=SEL_THERMAL, status=SKIP, details=why_not, ip="thermal"))
@@ -172,7 +172,14 @@ def check_sel_thermal(phase: Phase, since: datetime, dry_run: bool) -> None:
     details = f"{len(hot)} SEL temperature trip(s) since the run began" + (
         f" ({', '.join(parts) or 'part not named'}): {hot[-1][:160]}" if hot else ""
     )
-    phase.add(Check(name=SEL_THERMAL, status=WARN if hot else PASS, details=details, ip="thermal"))
+    phase.add(
+        Check(
+            name=SEL_THERMAL,
+            status=(FAIL if "power brick" in parts else WARN) if hot else PASS,
+            details=details,
+            ip="thermal",
+        )
+    )
 
 
 # PMBus registers: name -> (code, bytes). The two peaks clear when read.

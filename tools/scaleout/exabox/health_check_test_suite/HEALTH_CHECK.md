@@ -861,14 +861,15 @@ never when one reads OFF. With no route the phase is one `skipped: <why>` line.
 ## Verdict
 
 The run ends with one fault per WARN/FAIL check of a gating phase, its cause and repair from `verdict.ROWS` (a check
-no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | WARN | FAIL |
-INCOMPLETE | NOT RUN` and one `Repair recommendation:` line, FAIL repairs first.
+no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | FAIL |
+INCOMPLETE | NOT RUN` and one `Repair recommendation:` line that names FAIL repairs only. A WARN's advice is a `Note:`
+line, and a run with warnings only ends `PASS: no fault found during this run (N warning(s) above)`.
 Each fault names the stage that found it and its chips (at most 10 per tray, then a count); one `Tray N:` line says PASS,
 FAIL, INCOMPLETE (an unread HSC or an unfinished phase is never a PASS), KNOWN-DROP or NOT RUN.
 
 A lost chip or tray gets its cause from its tray's HSC reads, else PCIE/LINK (a whole tray) or CHIP/BOARD (some chips). Repeated drops
 of the same chips say `dropped N times`, a loss beside a tray's HSC trip takes that feed's repair, and the final line counts the FAILs per cause.
-A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33. A bus-bar hang with no chip named (the whole box stalled together) is F34.
+A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a power brick's trip is F33b, a FAIL listed first on the repair line). A bus-bar hang with no chip named (the whole box stalled together) is F34.
 
 Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19) and F23 (GDDR address alias; graded as F21).
 

@@ -29,7 +29,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import aer, captures  # noqa: E402
-from diag.model import PASS, SKIP, WARN, Phase  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 
 SEL = """\
@@ -130,15 +130,25 @@ class TestSelThermal(unittest.TestCase):
             captures.check_sel_thermal(phase, self.SINCE, False)
         return phase
 
-    def test_a_trip_since_the_run_began_warns_and_names_the_part(self):
+    def test_a_brick_trip_since_the_run_began_fails_and_names_the_part(self):
         phase = self.thermal("\n".join([self.OLD, self.HOT, self.COOL]))
         c = phase.checks[0]
-        self.assertEqual((c.name, c.status), (captures.SEL_THERMAL, WARN))
+        self.assertEqual((c.name, c.status), (captures.SEL_THERMAL, FAIL))
         self.assertIn("1 SEL temperature trip(s) since the run began (power brick)", c.details)
         phase.rollup()
         lines = verdict_lines({"phases": {"psu_ac": asdict(phase)}})
-        self.assertIn("SEL thermal trip", lines[0])
-        self.assertIn("fans and airflow", lines[-1])
+        self.assertIn("power brick overheated", lines[0])
+        self.assertIn("replace that brick", lines[-1])
+        self.assertIn("Final verdict: FAIL", "\n".join(lines))
+
+    def test_another_part_trip_warns_only(self):
+        hot = self.HOT.replace("PWRBRK_Temp", "PCIe_RT_Temp")
+        (c,) = self.thermal(hot).checks
+        self.assertEqual((c.status, "PCIe retimer" in c.details), (WARN, True))
+        phase = self.thermal(hot)
+        phase.rollup()
+        lines = verdict_lines({"phases": {"psu_ac": asdict(phase)}})
+        self.assertIn("  Note: check the fans and airflow of the part the SEL names", "\n".join(lines))
 
     def test_an_unreadable_sel_skips(self):
         c = self.thermal(None).checks[0]
