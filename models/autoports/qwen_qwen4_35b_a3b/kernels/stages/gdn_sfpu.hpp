@@ -23,8 +23,11 @@ constexpr int CONV = 0, HC = 2 * PT, VEC = 4 * PT, ACC = 5 * PT, BC = 6 * PT, OD
 constexpr int VQ = 0, VK = 4, VG = 8, VV = 12, VGO = 16, VBETA = 20, VKN = 21, VQK = 25, VA = 28, VB = 29;
 constexpr int VT0 = 26, VT1 = 27;
 constexpr int BC_A = 0, BC_B = 8, BC_MASK = 16;
-constexpr int OD_O = 0, OD_D = 4;
+constexpr int OD_O = 0;
 constexpr int OD_U = 28, OD_W = 29, OD_DL = 30;
+// the delta planes (value tile ni, column group cg: i = 4 ni + cg) live in VEC planes that pass 2 and the norm do not
+// read (q, k, exp(g) copies 1..3, temps, a, b), so pass 2 unpacks VEC2 only (no DELTA tile per key tile)
+constexpr int vd(int i) { return i < 8 ? i : (i < 11 ? i + 1 : i + 15); }  // 0..7, 9..11, 26..30
 constexpr int HC_W = HC + 0, HC_NEGA = HC + 4, HC_DTB = HC + 5, HC_TAP = HC + 8;
 constexpr int sp(int bb, int cg) { return (2 * (bb >> 2) + (cg >> 1)) * 8 + 2 * (bb & 3) + (cg & 1); }
 constexpr int row0(int cg) { return (cg >> 1) * 8 + (cg & 1); }
@@ -265,10 +268,10 @@ inline void gdn_mid() {
         }
         gdn_spread4(
             OD + OD_DL,
-            OD + OD_D + 4 * ni + 0,
-            OD + OD_D + 4 * ni + 1,
-            OD + OD_D + 4 * ni + 2,
-            OD + OD_D + 4 * ni + 3);  // fmt: skip
+            VEC + vd(4 * ni + 0),
+            VEC + vd(4 * ni + 1),
+            VEC + vd(4 * ni + 2),
+            VEC + vd(4 * ni + 3));  // fmt: skip
     }
 }
 
@@ -280,7 +283,7 @@ inline void gdn_pass2() {
     for (int ni = 0; ni < NV; ni++) {
 #pragma GCC unroll 4
         for (int cg = 0; cg < 4; cg++) {
-            const sfpi::vFloat dl = sfpi::dst_reg[OD + OD_D + 4 * ni + cg];
+            const sfpi::vFloat dl = sfpi::dst_reg[VEC + vd(4 * ni + cg)];
 #pragma GCC unroll 8
             for (int bb = 0; bb < 8; bb++) {
                 sfpi::vFloat s = sfpi::dst_reg[ni * PT + sp(bb, cg)];

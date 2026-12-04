@@ -58,6 +58,7 @@ struct GdnRt {
     uint32_t peers_arg0;   // SPLIT > 1: NoC (x, y) of the item's other cores (block order, self skipped)
     uint32_t xbase;        // SPLIT > 1: items exchanged by this core earlier in this launch (cumulative XSEM, PIN slot)
     uint32_t in_x, in_y;   // IN_MODE 1: NoC of the core holding the in_proj tiles (and the WAIT_SEM it waits on)
+    uint32_t pos_addr;     // C::POS: int32 [1, 32] positions (one 128-B page; -1 = inactive row: no state write)
     uint32_t out_x, out_y;  // OUT_MODE 1: NoC of the core holding the output tiles
 };
 
@@ -281,10 +282,26 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
             }
         };
         const auto cv_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.conv_addr, REC_BYTES);
+        // C::POS: rows whose position is -1 (vLLM: padding / a request not scheduled this step) keep their state and
+        // conv record (the compute still runs: its o row is garbage but finite)
+        [[maybe_unused]] volatile tt_l1_ptr uint32_t* posv = nullptr;
+        if constexpr (C::POS) {
+            cb_reserve_back(C::CB_POS, 1);
+            const uint32_t pl = get_write_ptr(C::CB_POS);
+            const auto p_acc =
+                TensorAccessor(tensor_accessor::make_interleaved_dspec<C::POS_DRAM != 0>(), a.pos_addr, 128);
+            noc_async_read(p_acc.get_noc_addr(0), pl, 128);
+            noc_async_read_barrier();
+            posv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pl);
+        }
         GDN_STAMP_DM(64);
         for (uint32_t j = 0; j < a.nb; j++) {
             const uint32_t b = a.b0 + j * a.bstep;
             const uint32_t item = b * NH + a.head;
+            bool live = true;
+            if constexpr (C::POS) {
+                live = posv[b] != 0xFFFFFFFFu;
+            }
             if constexpr (C::SPLIT > 1) {
                 // o exchange: this core's o tile (planes 0..1 = its first 256 B) -> CB_PIN page
                 // (g % 2) (SPLIT - 1) + (this block's rank among the peer's peers) of every peer; XSEM += 1 there
@@ -315,14 +332,16 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
             }
             if (a.blk == 0) {
                 cb_wait_front(C::CB_RECW, 2);
-                noc_async_write(get_read_ptr(C::CB_RECW), cv_acc.get_noc_addr(item), REC_BYTES);
+                if (live) {
+                    noc_async_write(get_read_ptr(C::CB_RECW), cv_acc.get_noc_addr(item), REC_BYTES);
+                }
                 noc_async_writes_flushed();
                 cb_pop_front(C::CB_RECW, 2);
             }
             for (uint32_t mi = 0; mi < 4; mi++) {
                 cb_wait_front(C::CB_ST, NV);
                 const uint32_t rp = get_read_ptr(C::CB_ST);
-                for (uint32_t nl = 0; nl < ((GDN_ABL & 8) ? 0 : NV); nl++) {
+                for (uint32_t nl = 0; nl < (((GDN_ABL & 8) || !live) ? 0 : NV); nl++) {
                     noc_async_write(
                         rp + nl * TILE32,
                         s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
@@ -495,9 +514,7 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
                 copy_tile(C::CB_S, mi * NV + nl, nl);
             }
             copy_init(C::CB_VEC2);
-            copy_tile(C::CB_VEC2, 0, 4);
-            copy_init(C::CB_DELTA);
-            copy_tile(C::CB_DELTA, 0, 7);
+            copy_tile(C::CB_VEC2, 0, 4);  // + the delta planes (gdnv::vd): no DELTA tile in pass 2
             MATH((SFPU_UNARY_INIT(unused)));
             GDN_M(MATH((
                 SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_masks, 0, VectorMode::RC_custom))));
