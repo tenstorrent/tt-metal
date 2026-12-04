@@ -44,19 +44,13 @@ def run_sdxl_base_group_norm_test(
         device=device,
     )
 
-    # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
     # Execute ttnn group_norm
     tt_output_tensor = ttnn.group_norm(
         tt_input_tensor,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
+        epsilon=1e-12,
         memory_config=tt_input_tensor.memory_config(),
-        core_grid=core_grid if specify_grid else None,
         inplace=inplace,
-        use_welford=use_welford,
     )
     ttnn.synchronize_device(device)
 
@@ -124,27 +118,15 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
 
-    # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
-    input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
-        C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B
-    )
-    input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
-
-    gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x)
-    beta = ttnn.create_group_norm_weight_bias_rm(torch_bias, C, grid_size.x)
-
     gamma_t = ttnn.from_torch(
-        gamma,
+        torch_weight.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     beta_t = ttnn.from_torch(
-        beta,
+        torch_bias.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -165,12 +147,11 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     tt_output_tensor = ttnn.group_norm(
         tt_input_tensor,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
-        negative_mask=input_negative_mask_tensor,
+        epsilon=1e-12,
         memory_config=sharded_mem_config,
-        core_grid=grid_size if specify_grid else None,
         weight=gamma_t,
         bias=beta_t,
+        inplace=True,
     )
     ttnn.synchronize_device(device)
 
@@ -189,4 +170,62 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
             rtol=rtol,
             atol=atol,
             frobenius_threshold=frobenius_threshold,
+        )
+
+
+def run_sdxl_vae_dram_group_norm(device, input_shape, num_groups=32, perf_test_mode=False):
+    """DRAM-interleaved TILE group_norm at an SDXL VAE shape, plain (1, 1, 1, C) gamma/beta."""
+    N, C, H, W = input_shape
+    torch.manual_seed(0)
+    if device.core_grid.y == 7:
+        pytest.skip()
+
+    torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+
+    if not perf_test_mode:
+        torch_output_tensor = torch.nn.functional.group_norm(
+            torch_input_tensor, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+        )
+        torch_output_tensor = torch_output_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
+
+    tt_input_tensor = ttnn.from_torch(
+        torch_input_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    gamma_t, beta_t = (
+        ttnn.from_torch(
+            t.reshape(1, 1, 1, C),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for t in (torch_weight, torch_bias)
+    )
+
+    tt_output_tensor = ttnn.group_norm(
+        tt_input_tensor,
+        num_groups=num_groups,
+        epsilon=1e-12,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        inplace=False,
+    )
+    ttnn.synchronize_device(device)
+
+    if not perf_test_mode:
+        tt_output_tensor = ttnn.to_torch(ttnn.from_device(tt_output_tensor))
+        assert_numeric_metrics(
+            torch_output_tensor,
+            tt_output_tensor,
+            pcc_threshold=0.999,
+            rtol=0.060,
+            atol=0.043,
+            frobenius_threshold=0.01,
         )
