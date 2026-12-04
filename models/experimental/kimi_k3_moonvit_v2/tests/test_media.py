@@ -28,6 +28,7 @@ from models.experimental.kimi_k3_moonvit_v2.service.media import (
     _stub_rows,
     tokenizer_source,
 )
+from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
 from models.experimental.kimi_k3_moonvit_v2.tests.common import MEDIA_CONFIG, MEDIA_PAD, random_array
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
@@ -149,6 +150,21 @@ def test_prepare_composites_rgba_as_hf(processor, hw):
     assert (item.height, item.width) == hw and item.pixels.shape[2] == 3
     pixel_values, grid_thws = pixels_to_patches(item.pixels, media.config)
     hf = processor.preprocess([{"type": "image", "image": Image.fromarray(rgba)}])
+    assert torch.equal(grid_thws, hf["grid_thws"]) and torch.equal(pixel_values, hf["pixel_values"])
+
+
+@pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])
+@pytest.mark.parametrize("mode, transparency", (("RGB", False), *NON_RGB), ids=["RGB", *NON_RGB_IDS])
+def test_prepare_image_matches_hf(processor, mode, transparency, size):
+    """prepare_image takes the decoded image in its own mode and matches HF for every mode, resized or not; the
+    item outlives the image."""
+    image = mode_image(mode, *size, transparency=transparency)
+    hf = processor.preprocess([{"type": "image", "image": image.copy()}])
+    media = KimiK3Media(MEDIA_CONFIG)
+    item = media.prepare_image(image)
+    image.close()
+    assert (item.width, item.height) == size and item.pixels.shape[2] == 3
+    pixel_values, grid_thws = pixels_to_patches(item.pixels, media.config)
     assert torch.equal(grid_thws, hf["grid_thws"]) and torch.equal(pixel_values, hf["pixel_values"])
 
 

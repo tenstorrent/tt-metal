@@ -37,10 +37,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from PIL import Image
 
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array
+from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
 
 if TYPE_CHECKING:
@@ -177,10 +178,18 @@ class KimiK3Media:
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
-        # TODO(#66023): the service still converts every image to RGB; it has to pass RGBA for an image with alpha.
         pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB or RGBA array
-        fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         height, width = media.shape[:2]
+        return self._item(pixels, width, height)
+
+    def prepare_image(self, image: Image.Image) -> K3Image:
+        """`prepare` for the decoded PIL image, in whatever mode it was decoded to (`tt/image_prep.py:resize_image`).
+        The image is resized in its own mode and only then made RGB, as HF does, so every mode matches HF bit for
+        bit, with or without a resize. The item holds no reference to `image`, which the caller may close."""
+        return self._item(resize_image(image, self.config), image.width, image.height)
+
+    def _item(self, pixels: np.ndarray, width: int, height: int) -> K3Image:
+        fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         return K3Image(pixels, pixels.shape[0] // fh, pixels.shape[1] // fw, width, height)
 
     def expansion(self, item: K3Image) -> list[tuple[int, int]]:
