@@ -181,7 +181,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
                    pair: bool = False, defer: bool = False, deep: bool = False,
                    v3ss: bool = False, rbatch: bool = False, rmajor: bool = False,
-                   diag: int = 0, rot: bool = False, out_dtype=ttnn.bfloat16) -> tuple:  # fmt: skip
+                   diag: int = 0, rot: bool = False, out_dtype=ttnn.bfloat16,
+                   fpu: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -197,7 +198,9 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     bf16; the compute kernel reconfigures srcA / srcB / the packer between the bf8 and bf16 tiles)."""
     x8 = s.dtype == ttnn.bfloat8_b or out_dtype == ttnn.bfloat8_b
     assert out_dtype in (ttnn.bfloat16, ttnn.bfloat8_b), out_dtype
-    assert not x8 or (pair is True and n == 4 and not v3ss and not deep and not rmajor), (pair, n, v3ss, deep)
+    # fpu (a72, LP only): the mix products on the FPU from the column tiles (compute_mhc_mix.cpp's mode 1)
+    assert not fpu or (not pair and not v3ss and not deep and not rmajor and not rot), (pair, v3ss, deep, rmajor)
+    assert not x8 or ((pair is True or fpu) and n == 4 and not v3ss and not deep and not rmajor), (pair, n, v3ss, deep)
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
         ok = (ttnn.bfloat16, ttnn.bfloat8_b) if name == "s" else (ttnn.bfloat16,)
         assert t.dtype in ok and t.layout == ttnn.TILE_LAYOUT, name
@@ -229,6 +232,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     key = ("post_stats", id(device), rt, ct, n, wt, post_off, nq) + tuple(t.memory_config().buffer_type for t in io)
     if x8:  # a72 LP bf8 streams
         key += ("x8", str(s.dtype), str(out_dtype))
+    if fpu:
+        key += ("fpu",)
     v2 = pair == "v2" and n == 4
     v3 = pair == "v3" and n == 4  # a42: SFPI pair passes from compact coefficient tiles (magi_post_v3_sfpu.hpp)
     pair = bool(pair) and not v2 and not v3 and n == 4
@@ -271,7 +276,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
             [("MHC_ROT", "1")] if rot else [])
         cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))] + (
             [("MHC_V3SS", "1")] if v3ss else []) + ([("MHC_DIAG", str(diag))] if diag else []) + (
-            [("MHC_X8", "1")] if x8 else [])
+            [("MHC_X8", "1")] if x8 else []) + ([("MHC_FPU", "1")] if fpu else [])
         n_coef = n * n + n
         page = lambda dt: BF8_TILE if dt == ttnn.bfloat8_b else BF16_TILE  # noqa: E731
         cbs = [_cb(CB_X, depth * n, s.dtype, page(s.dtype), cores),

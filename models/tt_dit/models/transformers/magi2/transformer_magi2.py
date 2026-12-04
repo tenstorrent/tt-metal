@@ -145,7 +145,8 @@ R2 = {"on": os.environ.get("MAGI2_MOE_R2", "1") == "1", "balance": os.environ.ge
 # the expert sums runs on bf8 (typecast back to bf16 on the local rows), MAGI2_LP_RS8; "tprs": on the row-split
 # residual the MoE output matmul (K-concat) writes bf8 partials and the TP reduce-scatter along the rows runs on bf8,
 # MAGI2_LP_TPRS8. "s8": on the row-split residual the mHC streams are kept in bfloat8_b (the post mix packs bf8, the
-# pre / post mixes read bf8; the post mix in a36's pair mode, the pre mix in mode 4), MAGI2_LP_S8.
+# pre / post mixes read bf8; the pre mix in mode 4, the post mix with its products on the FPU (mhc_mix mode 1,
+# MAGI2_LP_S8=1) or in a36's pair mode (MAGI2_LP_S8=2).
 # A failure switches that item off (the bf16 path from then on).
 LP8 = {"xag": False, "rs": False, "tprs": False, "s8": False}
 
@@ -2796,7 +2797,7 @@ class PreviewLayer(Module):
             target = self._stats_target(where)
             # a72 LP bf8 streams: the post mix writes bf8 (a36 pair mode; lossy, no bitwise self-checks); the last
             # post mix of the block (no next statistics) and the other paths take bf16 streams
-            s8 = LP8["s8"] and n == 4 and target is not None and LAYERFUSE["post"] and not local
+            s8 = bool(LP8["s8"]) and n == 4 and target is not None and LAYERFUSE["post"] and not local
             if s.dtype == ttnn.bfloat8_b and not s8:
                 s = ttnn.typecast(s, ttnn.bfloat16)
             if target is not None and LAYERFUSE["post"]:
@@ -2811,8 +2812,8 @@ class PreviewLayer(Module):
                 elif (n == 4 and a36k.A36["postpair"]
                       and _POST_CHECKED.get((tuple(s.padded_shape), fma, "pair"), True)):  # fmt: skip
                     pair = True
-                if s8:  # a36's pair mode (bit-identical to mode 0 in bf16), with srcA reconfigured for bf8
-                    pair, deep = True, False
+                if s8:  # S8=1: the FPU column-broadcast mix (mhc_mix mode 1); S8=2: a36's pair mode
+                    pair, deep = (True if LP8["s8"] == 2 else False), False
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
                     defer = (bool(a36k.A36["fincoef"]) and layer.mhc_norm.num_modality == 1 and phi.data.shape[-1] <= 32
@@ -2826,7 +2827,8 @@ class PreviewLayer(Module):
                                                   rbatch=bool(a36k.A36["postrb"]) and not a36k.A36["postrm"],
                                                   rmajor=bool(a36k.A36["postrm"]) and not s8,
                                                   rot=bool(a36k.A36["postrot"]) and not s8,
-                                                  out_dtype=ttnn.bfloat8_b if s8 else ttnn.bfloat16)  # fmt: skip
+                                                  out_dtype=ttnn.bfloat8_b if s8 else ttnn.bfloat16,
+                                                  fpu=bool(s8) and LP8["s8"] != 2)  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
                     if s8:
@@ -3579,7 +3581,7 @@ class Magi2PreviewTransformer(Module):
                     bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
                     # a72: bf8 MoE transfers (LP8 above)
                     xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
-                    s8=get("S8", "0") == "1")  # fmt: skip
+                    s8=int(get("S8", "0") or 0))  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
@@ -3588,7 +3590,7 @@ class Magi2PreviewTransformer(Module):
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
                           expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
                           bf4_linears=(), xag8: bool = False, rs8: bool = False, tprs8: bool = False,
-                          s8: bool = False) -> None:  # fmt: skip
+                          s8: int = 0) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:

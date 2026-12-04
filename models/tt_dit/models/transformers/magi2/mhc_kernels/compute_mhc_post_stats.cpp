@@ -238,6 +238,44 @@ void kernel_main() {
 #else
         // the coefficient column tiles broadcast across the columns (exact: bf16 values), as compute_mhc_mix.cpp
         // (a42 MHC_RMAJOR: once per row tile, kept while the core's units stay on that row)
+#if MHC_FPU
+        // a72 (low precision, "mode 1" of compute_mhc_mix.cpp): the products on the FPU straight from the column
+        // tiles (column-broadcast multiply-accumulate into the fp32 dest), no broadcast tiles
+#if MHC_RMAJOR || MHC_PAIR
+#error "MHC_FPU: the plain unit loop only"
+#endif
+        (void)newrow;
+        cbcol.wait_front(N_COEF);
+        cbsn.reserve_back(KC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            cbx.wait_front(N);
+            cby.wait_front(1);
+            for (uint32_t o = 0; o < N; ++o) {
+                tile_regs_acquire();  // (dest released zeroed by the packer: the products accumulate from zero)
+                reconfig_data_format_srca(CB_COL, CB_X);
+                mul_bcast_cols_init(CB_X, CB_COL, true);
+                for (uint32_t i = 0; i < N; ++i) {
+                    mul_tiles_bcast_cols(CB_X, CB_COL, i, o * N + i, D_ACC);
+                }
+                reconfig_data_format_srca(CB_X, CB_Y);
+                mul_bcast_cols_init(CB_Y, CB_COL, true);
+                mul_tiles_bcast_cols(CB_Y, CB_COL, 0, N_COMB + o, D_ACC);
+                typecast_tile_init<TC_F32, TC_BF16>();
+                typecast_tile<TC_F32, TC_BF16>(D_ACC);
+                tile_regs_commit();
+                tile_regs_wait();
+                cbo.reserve_back(1);
+                pack_tile(D_ACC, CB_OUT);
+                cbo.push_back(1);
+                pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
+                tile_regs_release();
+            }
+            cbx.pop_front(N);
+            cby.pop_front(1);
+        }
+        cbsn.push_back(KC);
+        cbcol.pop_front(N_COEF);
+#else
         if (newrow) {
 #if MHC_RMAJOR
             if (cur_r != 0xFFFFFFFFu) {
@@ -340,6 +378,7 @@ void kernel_main() {
 #if !MHC_RMAJOR
         cbb.pop_front(N_COEF);
 #endif
+#endif  // MHC_FPU
 #endif
 
         // statistics of the unit's new tiles (compute_mhc_stats.cpp)

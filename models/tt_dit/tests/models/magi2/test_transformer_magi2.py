@@ -3385,17 +3385,12 @@ def test_a72_bf8_streams(mesh_device):
         phi_h = torch.randn(n4 * c, 24, generator=gen) / 100
         phi = dev(phi_h, ttnn.float32)
 
-        def post(x, **kw):
-            return mhc_post_stats(x, res4, ys, hps, phi, post_off=n4, n=n4, pair=True, rbatch=True, **kw)
+        def post(x, fpu=False, **kw):
+            pair = not fpu if kw.get("out_dtype") == bf8 or x.dtype == bf8 else False
+            return mhc_post_stats(x, res4, ys, hps, phi, post_off=n4, n=n4, pair=pair, rbatch=True, fpu=fpu, **kw)
 
-        def post_bitwise():
-            a, b = post(x8, out_dtype=bf8), post(x8c, out_dtype=bf8)
-            return dict(ok=all(a36k.bitwise(u, v) for u, v in zip(a, b)))
-
-        check(f"post8_vs_copy[{rows}]", post_bitwise)
-
-        def post_close():
-            s8, ss8, p8 = post(xs, out_dtype=bf8)
+        def post_close(fpu):
+            s8, ss8, p8 = post(xs, fpu, out_dtype=bf8)
             s16, _, _ = post(xs)
             a, b = host(s8), host(s16)
             # bf8: 7 mantissa bits, one exponent per 16 values: error within 2^-7 of each 16-value block's max
@@ -3410,8 +3405,17 @@ def test_a72_bf8_streams(mesh_device):
             return dict(ok=rel <= 2**-6 and ss_err < 1e-4 and p_err < 3e-3 and pcc > 0.9999, block_rel=rel,
                         ss_rel=ss_err, p_rel=p_err, pcc=pcc)
 
-        check(f"post8_close[{rows}]", post_close)
+        for fpu in (False, True):
+            tag = "fpu" if fpu else "pair"
+
+            def post_bitwise(fpu=fpu):
+                a, b = post(x8, fpu, out_dtype=bf8), post(x8c, fpu, out_dtype=bf8)
+                return dict(ok=all(a36k.bitwise(u, v) for u, v in zip(a, b)))
+
+            check(f"post8_vs_copy_{tag}[{rows}]", post_bitwise)
+            check(f"post8_close_{tag}[{rows}]", lambda fpu=fpu: post_close(fpu))
         results[f"ms[{rows}]"] = dict(
+            post8fpu=_traced_ms(mesh_device, lambda: post(x8, True, out_dtype=bf8)),
             pre16=_traced_ms(mesh_device, lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=4, n_out=1)),
             pre8=_traced_ms(mesh_device, lambda: mix_mod.mhc_mix(x8, hpre, n4, mode=4, n_out=1)),
             post16=_traced_ms(mesh_device, lambda: post(xs)),
