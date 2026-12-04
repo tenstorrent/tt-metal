@@ -1047,6 +1047,103 @@ def test_full_size_step_time(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_moe_r2_step_time(mesh_device):
+    """a58: same-job A/B of the ring2 MoE block (transformer_magi2.R2) at the full clip length: one CFG step (cond +
+    uncond, untraced) per config in MAGI2_R2_AB (default "off,r2,r2nb,off,r2,r2nb": off = the tip's MoE path, r2 =
+    ring2 with the per-call balance, r2nb = ring2 without it), each after a warm-up step (weights made on a switch),
+    MAGI2_R2_AB_STEPS timed steps. Outputs vs off: PCC and max diff. Writes r2_ab.json."""
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tmod
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    n_steps = int(os.environ.get("MAGI2_R2_AB_STEPS", "2"))
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    res, outs = {"tokens": [s.n for s in seqs]}, {}
+    for name in os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb").split(","):
+        if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
+            for m in model.moes():
+                m._drop_fused()
+            tmod.R2["on"] = name != "off"
+            model.prepare_expert_weights()
+        tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2"
+        calls = tmod.R2["calls"]
+        _, out = step()  # warm-up (compile, weights on a switch)
+        res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
+        res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
+        outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
+        logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+    # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
+    for name in ("r2nb", "r2"):
+        tmod.R2["on"], tmod.R2["balance"], tmod.R2["debug"], tmod.R2["debug_log"] = True, name == "r2", True, []
+        step()
+        ratios = []
+        for e in tmod.R2["debug_log"]:
+            p = torch.tensor(e["pairs_run"], dtype=torch.float64)
+            ratios.append(float(p.max() / p.mean()))
+        res[f"{name}_busiest_over_mean"] = [round(min(ratios), 3), round(sum(ratios) / len(ratios), 3), round(max(ratios), 3)]
+        logger.info(f"R2 AB {name}: busiest / mean device pairs per MoE call min / mean / max {res[f'{name}_busiest_over_mean']}")
+    tmod.R2["debug"] = False
+    if os.environ.get("MAGI2_R2_AB_LP", "1") == "1":  # the low-precision configuration: lp_off / lp_r2 alternated
+        model.set_low_precision(**model.low_precision_env())
+        tmod.R2["on"] = False
+        for m in model.moes():
+            m._drop_fused()
+        model.prepare_expert_weights()
+        for name in ("lp_off", "lp_r2") * 3:
+            on = name == "lp_r2"
+            if on != tmod.R2["on"]:
+                for m in model.moes():
+                    m._drop_fused()
+                tmod.R2["on"], tmod.R2["balance"] = on, True
+                model.prepare_expert_weights()
+            calls = tmod.R2["calls"]
+            _, out = step()
+            res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
+            res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
+            outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
+            logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+        res["pcc_lp_r2_vs_lp_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["lp_off"])
+                                      for a, b in zip(o1, o2)]  # fmt: skip
+        res["pcc_lp_off_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_off"], outs["off"])
+                                    for a, b in zip(o1, o2)]  # fmt: skip
+        res["pcc_lp_r2_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["off"])
+                                   for a, b in zip(o1, o2)]  # fmt: skip
+    for name in outs:
+        if name != "off" and "off" in outs and not name.startswith("lp"):
+            res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
+                                         for a, b in zip(o1, o2)]  # fmt: skip
+            res[f"maxdiff_{name}_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["off"])
+                                             for a, b in zip(o1, o2)]  # fmt: skip
+    for name in list(res):
+        if isinstance(res[name], list) and res[name] and isinstance(res[name][0], float) and not name.startswith(("pcc", "max")):
+            res[f"{name}_min"] = min(res[name])
+    tmod.R2["on"] = False
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "r2_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+    logger.info(f"R2 AB SUMMARY {json.dumps(res, default=str)}")
+
+
+@MESH
 @pytest.mark.timeout(900)
 def test_full_size_router_ab(mesh_device):
     """a60: same-job A/B of the router logits route at full size (test_full_size_step_time's lossless CFG step,

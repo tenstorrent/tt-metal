@@ -291,6 +291,26 @@ def test_preview_moe_layer(mesh_device):
     logger.info(f"expert kernel: max |expk - fused op| {float((out_expk - out_fused).abs().max())}, "
                 f"max |expk - tiered| {float((out_expk - out).abs().max())}")  # fmt: skip
     check("preview_moe_layer_expk", out_expk, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    if layout.sp == 8 and os.environ.get("MAGI2_R2_TEST", "0") == "1":
+        # a58 ring2 (compact routing, own + previous group, per-call split): without the split (balance off), the
+        # same pairs on the same devices (fp32 combine order of a token's pairs only); with it, pairs move to the next
+        # device (bf16 reduce-scatter order). Both at the bars.
+        r2_on, r2_bal = tm.R2["on"], tm.R2["balance"]
+        tm.EXPIDX["on"] = True
+        out_idx = tok.to_host(moe(tok.to_device(x), tok.masks))
+        for bal in (False, True):
+            tm.R2["on"], tm.R2["balance"] = True, bal
+            calls = tm.R2["calls"]
+            out_r2 = tok.to_host(moe(tok.to_device(x), tok.masks))
+            assert tm.R2["calls"] > calls, "ring2 path not engaged"
+            assert torch.equal(_device_topk(core, tok.n), dev_idx)
+            pcc_r2 = torch.corrcoef(torch.stack([out_r2.flatten().float(), out_idx.flatten().float()]))[0, 1].item()
+            logger.info(f"ring2 balance={bal}: max |r2 - expidx| {float((out_r2 - out_idx).abs().max())}, "
+                        f"PCC {pcc_r2:.7f}")  # fmt: skip
+            check(f"preview_moe_layer_r2{'_bal' if bal else ''}", out_r2, given, pcc=BF16_PCC, rmse=BF16_RMSE,
+                  tokens=tok.n, agreement=agreement)  # fmt: skip
+        tm.R2["on"], tm.R2["balance"] = r2_on, r2_bal
+        core._drop_fused()
     if os.environ.get("MAGI2_EXPIDX_TEST") == "1":  # routing index as kernels (a24): bit-identical to the index ops
         tm.EXPIDX["on"] = True
         calls = tm.EXPIDX.get("calls", 0)
@@ -313,6 +333,55 @@ def test_preview_moe_layer(mesh_device):
     logger.info(f"hot experts per local head {core.ranked['k']}: max |hot - tiered| {float((out_hot - out).abs().max())}")
     assert sum(core.ranked["k"]) > 0
     check("preview_moe_layer_hot", out_hot, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+
+
+@GALAXY
+@pytest.mark.timeout(1800)
+def test_moe_r2(mesh_device):
+    """a58 ring2 MoE block (transformer_magi2.R2): the MoE layer (layer 2, random weights) on the default path (expert
+    kernel + routing index kernels) vs ring2 without the balance (compact routing; same pairs per device) and with it
+    (whole experts moved to the next SP device). Each vs the reference fed the device's expert choice, at the bars.
+    MAGI2_R2_TEST_ROWS: rows per device (default the test size's)."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(30)
+    torch_moe = P.TransformerLayer(shim.preview_config(), 2).mlp.eval()
+    shim.randomize_(torch_moe, gen)
+    layout = _layout(mesh_device)
+    if layout.sp != 8:
+        pytest.skip("ring2 needs 8 SP devices")
+    tok = PreviewTokens(layout)
+    x = torch.randn(tok.n, tm.HIDDEN, generator=gen).bfloat16()
+    moe = tm.MultiHeadMoELayer(layout)
+    moe.load_torch_state_dict(torch_moe.state_dict())
+    core = moe.moe_mlp
+    assert core.fused_experts and tm.EXPERT_KERNEL["on"] and tm.EXPIDX["on"]
+    tm.R2["on"] = False
+    out = tok.to_host(moe(tok.to_device(x), tok.masks))
+    dev_idx = _device_topk(core, tok.n)
+    run = lambda: tok.call_ref(lambda h: torch_moe(h, tok.dispatcher), x)  # noqa: E731
+    given, _ = _run_with_routing(torch_moe.moe_mlp, run, dev_idx[:, tok.perm])
+    check("moe_r2_base", out, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+    from models.tt_dit.models.transformers.magi2 import ring2
+
+    try:
+        for bal in (False, True):
+            tm.R2["on"], tm.R2["balance"] = True, bal
+            calls = tm.R2["calls"]
+            ring2.PACK["check"] = not bal
+            out_r2 = tok.to_host(moe(tok.to_device(x), tok.masks))
+            ring2.PACK["check"] = False
+            if not bal:
+                logger.info(f"ring2 pack kernel vs ttnn ops (round mode, bitwise equal, mismatches): {ring2.PACK['check_log']}")
+                assert any(eq for rm, eq, _ in ring2.PACK["check_log"] if rm == ring2.PACK["round"]), ring2.PACK["check_log"]
+            assert tm.R2["calls"] > calls, "ring2 path not engaged"
+            assert torch.equal(_device_topk(core, tok.n), dev_idx)
+            pcc = torch.corrcoef(torch.stack([out_r2.flatten().float(), out.flatten().float()]))[0, 1].item()
+            logger.info(f"ring2 balance={bal}: max |r2 - base| {float((out_r2 - out).abs().max())}, PCC {pcc:.7f}")
+            check(f"moe_r2{'_bal' if bal else ''}", out_r2, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+            if not bal:  # the same pairs on the same devices: only a token's fp32 pair order in the combine changes
+                assert pcc > 0.99999, pcc
+    finally:
+        tm.R2["on"] = False
 
 
 def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch.Generator) -> torch.Tensor:
