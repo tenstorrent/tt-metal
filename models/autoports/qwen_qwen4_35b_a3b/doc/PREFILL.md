@@ -1,0 +1,59 @@
+# Prefill (owner: prefill agent; QSA attention: QSA prefill agent, tt/qsa_prefill.py)
+
+Code: tt/prefill.py (pipeline, chunking, state export / device writes), tt/prefill_weights.py (v0 weight cache),
+tt/prefill_ref.py (reference access without transformers qwen4_moe, stats). Tests: tests/test_prefill_layer.py (per
+layer vs prefill_S4096), tests/test_prefill_state.py (whole model vs decode_*/cache_after_prefill + last logits).
+
+## Design (v0: ttnn ops)
+- Chunks run chunk-outer, layer-inner. A chunk of S tokens is padded to Sp = 128 k (4 chips x 32 rows); each chunk
+  continues from the device state left by the previous one (GDN recurrent state + 3-row conv history, QSA kv / kc /
+  tail in the paged decode caches, PLE n-gram ctx + 9-row conv history). A prefix-reuse suffix is the same call with
+  the carry imported from the decode layouts (Prefill.import_gdn_state).
+- Residual stream TOKEN-SPLIT over the 4 chips (chip c: rows [c Sl, (c + 1) Sl), Sl = Sp / 4), fp32, kept as 4
+  branch tensors [1, 1, Sl, 2048]. Each GR read runs on the local rows only (no 4x redundant GR compute; GR is ~12% of
+  the FPU floor), x is all-gathered (bf16, [Sp, 2048]) for the TP blocks, the TP block partials (fp32 [Sp, 2048]) are
+  reduce-scattered back to rows (same bytes as an all-reduce). The decode state does not contain the stream.
+- GR: per-branch rms_norm (fp32) x (1 + w) fp32 -> bf16 -> [W_down | W_inj] matmul (bf16 W, HiFi4, fp32 out) ->
+  silu(/4) -> W_up -> sigmoid -> x = 1/4 sum_b m_b n_b (fp32); c = 2 sigmoid(inj / 4).
+- GDN (heads 8c..8c+7): in_proj [2048, 3104] bf8 (q|k|v|z|a|b) -> ttnn.experimental.kda.qkv_causal_conv1d_silu
+  (history = previous chunk's last 3 pre-conv rows) -> g, beta (fp32 eltwise; padded rows masked to identity
+  updates) -> ttnn.transformer.chunk_gated_delta_rule (flat q/k/v, in-kernel l2norm + scale, chunk 32: the op's
+  only flat-path chunk; same math as the brief's 64, and the op's authors measured 64 ill-conditioned in the
+  fp32 WY inverse; fp32 state in/out) -> head-major o -> rms_norm(w) -> concat heads -> * sigmoid(z) -> out_proj.
+- MoE: router on local rows (bf16 W, fp32 logits) -> host softmax / top-8 / renormalise (fp32, exact as the
+  reference) -> rows sorted by expert on the host, gathered on device (ttnn.embedding), per-expert matmul pairs on
+  the chip's 128-column slice of every expert, combined back per (token, k) with two bf16 gathers (hi + lo of the
+  fp32 rows) x routing weight; shared expert TP-split, gate replicated.
+- PLE (layer 1): n-gram ids on the host (reference ngram_ids), table rows from the host table (v0), projections /
+  norms / gate on device on local rows, the dilated conv over [9 history rows | local rows] (the 9 predecessors of
+  each chip's block assembled on the host, v0).
+- Last token: final mixer GR + LM head (vocab split, bf8) on the tile row holding it.
+
+## Floors (tools/roofline.py, busiest chip, 110 cores, 1350 MHz, HiFi2)
+| L | FPU floor | GR | GDN proj | QSA proj | router+shared | experts | GDN core | QSA attn | indexer |
+|---|---|---|---|---|---|---|---|---|---|
+| 4096 | 20.4 ms | 2.4 | 6.8 | 1.9 | 1.0 | 6.8 | 0.6 | 0.8 | 0.0 |
+| 32768 | 166 ms | 19.2 | 54.4 | 15.4 | 7.9 | 54.2 | 5.1 | 8.8 | 1.1 |
+| 1048576 | 6.45 s | 615 | 1742 | 493 | 253 | 1735 | 163 | 289 | 1157 |
+At 4K the weight bytes are a floor too: every expert is touched (8 x 4096 / 256 = 128 rows each), ~11 GB/chip of
+weights at 512 GB/s = ~21 ms (> the FPU floor).
+
+## DRAM (decision from the coordinator)
+The served config holds ONE copy of every weight (1M-context budget 32.4 of 34.2 GB/chip). v0 uses its own cache
+(tt/prefill_weights.py, standard TILE layouts) to be correct first; the target is prefill reading the decode
+layouts (experts: tt/mk/experts.py bank layout; dense: tt/mk/matvec.py reader layout).
+
+## Precision
+As decode: dense bf8, experts bf8, GR bf16 (HiFi4), router bf16 (HiFi4, fp32 logits); bf8 matmuls HiFi2 (v0).
+
+## Measured
+(pending)
+
+## Op table (op, time, floor, why not fused)
+(pending)
+
+## Hours (estimated vs actual per attempt)
+| attempt | est h | actual h |
+|---|---|---|
+| reading + design + interface | 1.5 | 1.5 |
+| v0 weight cache + pipeline + tests (first draft) | 4 | (running) |

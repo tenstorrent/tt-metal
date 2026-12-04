@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill speed: seconds and FPU utilization (tools/roofline.py floor) of a whole-model prefill of --len tokens in
+chunks of --chunk, optionally starting at an existing context (--ctx: a first prefill of ctx tokens, then the timed
+suffix), plus a per-stage breakdown (--prof: device sync at stage boundaries, so its total is above the plain run).
+
+  tools/devjob.sh pf_speed 1800 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_speed.py --len 4096
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")))
+
+from models.autoports.qwen_qwen4_35b_a3b.tools.roofline import prefill_tiles  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
+
+
+def floor_s(n, fid_cycles=32):
+    return prefill_tiles(n) * fid_cycles / (110 * 1350e6)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--len", type=int, default=4096)
+    ap.add_argument("--chunk", type=int, default=4096)
+    ap.add_argument("--ctx", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=40)
+    ap.add_argument("--prof", action="store_true")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--out", default="")
+    a = ap.parse_args()
+    base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
+    n = a.ctx + a.len
+    ids = torch.tensor((base * (n // len(base) + 1))[:n])
+    mesh = open_mesh()
+    res = dict(len=a.len, chunk=a.chunk, ctx=a.ctx, layers=a.layers)
+    try:
+        t0 = time.time()
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40)
+        res["load_s"] = time.time() - t0
+        for rep in range(a.reps + 1):  # rep 0 compiles
+            carry = None
+            if a.ctx:
+                carry, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            pf.timing = {}
+            t0 = time.time()
+            carry, lg = pf.run(ids[a.ctx :], carry=carry, chunk=a.chunk)
+            dt = time.time() - t0
+            print(f"rep {rep}: {dt:.3f} s  chunks {pf.timing['chunks']}")
+        res["s"] = dt
+        fl = floor_s(a.len) * a.layers / 40
+        res["floor_s"] = fl
+        res["util"] = fl / dt
+        res["tok_s"] = a.len / dt
+        print(f"len {a.len} ctx {a.ctx} chunk {a.chunk}: {dt:.3f} s, {a.len / dt:.0f} tok/s, floor {fl:.4f} s, "
+              f"FPU util {fl / dt:.4f}")  # fmt: skip
+        if a.prof:
+            pf.prof = True
+            pf.prof_t = {}
+            pf._t_last = time.perf_counter()
+            t0 = time.time()
+            carry, _ = pf.run(ids[a.ctx :] if not a.ctx else ids[a.ctx :], chunk=a.chunk)
+            pt = time.time() - t0
+            res["prof"] = pf.prof_t
+            res["prof_total"] = pt
+            print(f"profiled run {pt:.3f} s: " + ", ".join(f"{k} {v:.3f}" for k, v in sorted(pf.prof_t.items(),
+                                                                                           key=lambda kv: -kv[1])))  # fmt: skip
+    finally:
+        close_mesh(mesh)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

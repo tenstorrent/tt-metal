@@ -201,6 +201,9 @@ class Prefill:
             emb = torch.load(f"{root}/head/embed.pt")
             self.emb = up_rep(mesh, emb, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.timing = {}
+        self.prof = False
+        self.prof_t = {}
+        self._t_last = time.perf_counter()
 
     # ---- small per-layer device constants
     def _small_dev(self):
@@ -493,20 +496,34 @@ class Prefill:
         return self._Mmod
 
     # ---- one layer
+    def mark(self, name):
+        """profiling (self.prof True): device sync, the time since the previous mark is charged to `name`"""
+        if not self.prof:
+            return
+        ttnn.synchronize_device(self.mesh)
+        t = time.perf_counter()
+        self.prof_t[name] = self.prof_t.get(name, 0.0) + t - self._t_last
+        self._t_last = t
+
     def layer(self, L, r, ids, S, pos0, carry: Carry, slot=0, rec=None):
         w = self.w[L]
+        kind = "qsa" if L in QSA_LAYERS else "gdn"
+        self.mark("other")
         rr = {} if rec is not None else None
         if L == PLE_LAYER:
             r = self.ple(r, ids, S, carry, rr.setdefault("ple", {}) if rr is not None else None)
             if rr is not None:
                 rr["stream_after_ple"] = self.stream_rows(r, S)
+            self.mark("ple")
         x, c = self.gr(r, (L, "attn"), w["attn_wdi"], w["attn_wu"])
+        self.mark("gr")
         if rr is not None:
             rr["attn_gr.x"], rr["attn_gr.c"] = rows_of(x, S), rows_of(c, S)[:, :4]
         x16 = ttnn.typecast(x, ttnn.bfloat16)
         ttnn.deallocate(x)
         xa = self.gather(x16)
         ttnn.deallocate(x16)
+        self.mark("ccl")
         sub = {} if rr is not None else None
         if L in QSA_LAYERS:
             if self.qsa_ext is not None:
@@ -515,6 +532,7 @@ class Prefill:
                 yp = self.qsa_t(L, xa, S=S, pos0=pos0, carry=carry, rec=sub)
         else:
             yp = self.gdn(L, xa, S, carry, sub)
+        self.mark(kind)
         if rr is not None:
             ysum = sum(t.float().reshape(-1, H) for t in chips(yp))[:S]
             rr["blk.y"] = ysum
@@ -527,25 +545,31 @@ class Prefill:
             yp = ttnn.typecast(yp, ttnn.float32)
         y = self.rscatter(yp)
         ttnn.deallocate(yp)
+        self.mark("ccl")
         r = self.inject(r, y, c)
         ttnn.deallocate(y)
         ttnn.deallocate(c)
+        self.mark("inject")
         if rr is not None:
             rr["stream_mid"] = self.stream_rows(r, S)
         x, c = self.gr(r, (L, "mlp"), w["mlp_wdi"], w["mlp_wu"])
+        self.mark("gr")
         if rr is not None:
             rr["mlp_gr.x"], rr["mlp_gr.c"] = rows_of(x, S), rows_of(c, S)[:, :4]
         mrec = {} if rr is not None else None
         yp = self.moe(L, x, S, mrec)
         ttnn.deallocate(x)
+        self.mark("moe")
         if rr is not None:
             rr["moe.y"] = sum(t.float().reshape(-1, H) for t in chips(yp))[:S]
             rr.update({"moe." + k: v for k, v in mrec.items()})
         y = self.rscatter(yp)
         ttnn.deallocate(yp)
+        self.mark("ccl")
         r = self.inject(r, y, c)
         ttnn.deallocate(y)
         ttnn.deallocate(c)
+        self.mark("inject")
         if rr is not None:
             rr["stream_out"] = self.stream_rows(r, S)
             rec.setdefault(L, []).append(rr)  # one dict per chunk
