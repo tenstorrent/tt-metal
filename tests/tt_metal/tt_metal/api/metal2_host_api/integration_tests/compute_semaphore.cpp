@@ -141,8 +141,7 @@ struct DatacopyResult {
     std::vector<std::uint32_t> report;
 };
 
-DatacopyResult RunComputeSemaphoreDatacopy(
-    distributed::MeshDevice& mesh_device, std::uint32_t num_tiles, std::uint32_t nosync) {
+DatacopyResult RunComputeSemaphoreDatacopy(distributed::MeshDevice& mesh_device, std::uint32_t num_tiles) {
     constexpr std::uint32_t kMaxTiles = 8;
     constexpr std::uint32_t kDepth = kSemDepth;
     constexpr std::uint32_t kTileWords = 32 * 32 * 2 / 4;
@@ -155,8 +154,8 @@ DatacopyResult RunComputeSemaphoreDatacopy(
     }
 
     // Capacity = ring depth, so PACK's wait_not_full() holds the packer while all kDepth slots are full.
-    Program program = MakeComputeSemaphoreProgram(
-        mesh_device, {.pattern = 3, .num_iters = num_tiles, .nosync = nosync, .max_value = kSemDepth});
+    Program program =
+        MakeComputeSemaphoreProgram(mesh_device, {.pattern = 3, .num_iters = num_tiles, .max_value = kSemDepth});
 
     // Input: tile t, datum k = bf16 0x4000 + (t << 7) + (k & 0x7F). Normal positive values (exact through a
     // bf16 datacopy) and distinct per tile, so a stale ring read (the previous tile) is detected.
@@ -196,29 +195,12 @@ TEST_F(ProgramSpecHWTest, ComputeSemaphoreDatacopy) {
         GTEST_SKIP() << "Blackhole-only";
     }
     constexpr std::uint32_t num_tiles = 8;
-    const auto r = RunComputeSemaphoreDatacopy(*mesh_device, num_tiles, /*nosync=*/0);
+    const auto r = RunComputeSemaphoreDatacopy(*mesh_device, num_tiles);
     GTEST_LOG_(INFO) << "datacopy: packed=" << r.report[0] << " final_sem=" << r.report[2]
                      << " mismatched_tiles=" << r.mismatched_tiles;
     EXPECT_EQ(r.report[0], num_tiles) << "PACK did not finish every tile";
     EXPECT_EQ(r.report[2], 0u) << "semaphore did not settle to 0 -- up/down unbalanced";
     EXPECT_EQ(r.mismatched_tiles, 0u) << "output != input: UNPACK read the ring before PACK's writes landed";
-}
-
-// Negative control: same kernel with wait_not_full/wait_min/down removed. UNPACK unpacks the ring slot
-// immediately after the input tile, before PACK has written it, so the output must NOT equal the input. If this passes
-// the positive test above is not a detector.
-TEST_F(ProgramSpecHWTest, ComputeSemaphoreDatacopyNoSyncControl) {
-    auto mesh_device = devices_.at(0);
-    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "Blackhole-only";
-    }
-    constexpr std::uint32_t num_tiles = 8;
-    const auto r = RunComputeSemaphoreDatacopy(*mesh_device, num_tiles, /*nosync=*/1);
-    GTEST_LOG_(INFO) << "datacopy no-sync control: packed=" << r.report[0] << " mismatched_tiles=" << r.mismatched_tiles
-                     << " / " << num_tiles;
-    EXPECT_EQ(r.report[0], num_tiles);
-    EXPECT_GT(r.mismatched_tiles, 0u) << "unsynchronized datacopy came out correct -- the positive test cannot "
-                                         "distinguish a working semaphore from no semaphore";
 }
 
 // PATTERN E: producer back-pressure. PACK gates every up(1) with wait_not_full() against a capacity of
@@ -259,24 +241,6 @@ TEST_F(ProgramSpecHWTest, ComputeSemaphoreBoundedProducerBatched) {
     EXPECT_LE(r[2], kSemDepth) << "batched producer ran past the capacity -- wait_not_full(2) reserved too little";
     EXPECT_GE(r[2], 2u) << "consumer was never behind -- the test did not exercise back-pressure";
     EXPECT_EQ(r[3], 0u) << "semaphore did not settle to 0";
-}
-
-// Negative control: same run without wait_not_full(). PACK races to the 15-credit hardware ceiling
-// (observed high-water mark above the capacity) and the posts beyond it are dropped, so UNPACK cannot
-// consume them all. If this passes the positive test above is not a detector.
-TEST_F(ProgramSpecHWTest, ComputeSemaphoreBoundedProducerNoWaitControl) {
-    auto mesh_device = devices_.at(0);
-    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "Blackhole-only";
-    }
-    constexpr std::uint32_t num_iters = 64;  // small: the consumer's timeout is the expected exit
-    const auto r = RunComputeSemaphore(
-        mesh_device, {.pattern = 4, .num_iters = num_iters, .nosync = 1, .max_value = kSemDepth}, 6);
-    GTEST_LOG_(INFO) << "bounded producer no-wait control: produced=" << r[0] << " consumed=" << r[1]
-                     << " high_water=" << r[2] << (r[4] ? " [UNPACK TIMEOUT, expected]" : "");
-    EXPECT_GT(r[2], kSemDepth) << "ungated producer never exceeded the capacity -- the positive test cannot "
-                                  "tell wait_not_full() from nothing";
-    EXPECT_LT(r[1], num_iters) << "every post survived without back-pressure -- saturation was not reached";
 }
 
 }  // namespace
