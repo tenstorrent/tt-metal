@@ -1,4 +1,4 @@
-STATUS: item=decode stack integration (GDN layers pass; QSA layer bug being fixed) + generator for vLLM + prefill speed + stage speed (subagents) | started=2026-12-04T18:55Z | next=40-layer stack + head end-to-end, accuracy vs fp32, served-check, gpqa10 | decode DRAM util @ b1 ctx32768: n/a (GDN layer 127 us B=1 tiny)
+STATUS: item=decode stack end-to-end: 40 layers + head traced at B=1, top-1 = golden at every step, logits pcc t0 0.964 (defect being fixed), t1-3 0.998-0.999 | started=2026-12-04T20:37Z | next=step-0 logits fix, B=8/32 stack, accuracy vs fp32, served smoke, gpqa10 | decode DRAM util @ b1 ctx32768: n/a yet (B=1 P200 traced 7.44 ms/step, 186 us/layer avg)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
