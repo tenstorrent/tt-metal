@@ -20,6 +20,7 @@
 #include "internal/firmware_common.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "hostdev/dev_msgs.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "internal/risc_attribs.h"
@@ -472,19 +473,7 @@ inline void start_ncrisc_kernel_run(uint32_t enables) {
 #endif
 }
 
-inline void wait_ncrisc_trisc() {
-    WAYPOINT("NTW");
-    while (subordinate_sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
-#if defined(ARCH_WORMHOLE)
-        // Avoid hammering L1 while other cores are trying to work. Seems not to
-        // be needed on Blackhole, probably because invalidate_l1_cache takes
-        // time.
-        asm volatile("nop; nop; nop; nop; nop");
-#endif
-        invalidate_l1_cache();
-    }
-    WAYPOINT("NTD");
-}
+inline void wait_ncrisc_trisc() { wait_subordinates_done(subordinate_sync); }
 
 inline void trigger_sync_register_init() { subordinate_sync->trisc0 = RUN_SYNC_MSG_INIT_SYNC_REGISTERS; }
 
@@ -617,6 +606,8 @@ int main() {
 #ifdef DEBUG_CHECKPOINT_ENABLED
                 debug_checkpoint_init(enables);
 #endif
+                // The tile counter windows open before any core of the launch can issue a request.
+                TileCountersBegin();
                 run_triscs(enables);
 
                 noc_index = launch_msg_address->kernel_config.brisc_noc_id;
