@@ -60,9 +60,10 @@ ALWI void tc_rewind(uint32_t cb) {
         i.fifo_wr_tile_ptr = 0;
     }));
 }
-// debug timestamps of the pack thread (QSA_DEBUG_TS): words 48 + i of the scratch timestamp area (flushed by the
+// debug timestamps of the pack thread (QSA_DEBUG_TS_TRISC, env QSA_TRISC_TS=1; kept apart from QSA_DEBUG_TS since
+// the B = 32 timing build is at the kernel config limit): words 48 + i of the scratch timestamp area (flushed by the
 // NCRISC)
-#if defined(QSA_DEBUG_TS)
+#if defined(QSA_DEBUG_TS_TRISC)
 ALWI void tts(uint32_t i) {
     PACK(({
         LocalCBInterface& c = get_local_cb_interface(CB_SCR);

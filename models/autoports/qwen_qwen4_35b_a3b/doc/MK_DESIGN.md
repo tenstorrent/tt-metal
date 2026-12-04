@@ -118,9 +118,11 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
 - Top-k contract (router -> experts): uint32 [512] "topk" landing on every rectangle core: ids [B][8] at word 0,
   routing weights (fp32 bits, normalised) [B][8] at word 256, then semaphore "topk_epoch" = epoch (TopkFeed is the test
   stand-in; a router stage writes the same layout and multicasts it like Bcast).
-- Probe: `MkBuilder(probe=True)`: `qmk::mark(i)` stores the wall clock in a 128-word per-core L1 array (BRISC 0-31,
-  NCRISC 32-63, TRISC pack 64-95; word 127 = NoC id); `prog.marks()` -> {chip: {core: words}}. Every stage function
-  marks its stage index at its end.
+- Probe: `MkBuilder(probe=True)`: `qmk::mark(i)` stores the wall clock in a 512-word per-core L1 array; legacy words
+  for i < 32: BRISC 0-31, NCRISC 32-63, TRISC pack 64-95 (word 127 = NoC id); EVERY i < 128 (a whole layer's stage
+  indices, no wrap) also at `MkProgram.mark_word(risc, i)` = 128 / 256 / 384 + i for "br" / "nc" / "tr";
+  `prog.marks()` -> {chip: {core: words}}. Every stage function marks its stage index at its end. TRISC marks are the
+  pack thread's issue time (a pack's tile push may land ~1-2 us later: measured on the experts GU).
   Words 96 / 97 = BRISC / NCRISC kernel start (the device-span reference).
 - Broadcast RISCs (Bcast.risc, default "split"): NCRISC / NOC 1 multicasts the rectangles west of the producer, BRISC /
   NOC 0 those east of it, in parallel, each with its own epoch word. A NOC-0-only feed shares links with the readers'

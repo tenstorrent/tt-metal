@@ -247,6 +247,8 @@ class QsaStage:
         defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
+            if os.environ.get("QSA_TRISC_TS") == "1":
+                defines.append(("QSA_DEBUG_TS_TRISC", "1"))
         if "sel" in t:
             defines.append(("QSA_DEBUG_SEL", "1"))
         xys = [(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c)) for c in self.cores]
