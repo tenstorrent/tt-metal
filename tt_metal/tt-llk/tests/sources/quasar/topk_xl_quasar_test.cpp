@@ -1,0 +1,497 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Top-K XL on Quasar, driven through the metal LLK wrappers (llk_math_eltwise_unary_sfpu_topk_xl.h).
+//
+// Per row, each K-element chunk is copied (A2D datacopy of Float16_b into 32-bit Dest, low 16 bits zero), stamped
+// with its indices and locally sorted; the chunks are then reduced into the survivor at Dest tile 0 and the row's
+// result region is packed out as raw Int32 words. Template parameters come from TOPK_XL (and TOPK_XL_QUASAR).
+//
+// Flows, by TOPK_XL fields:
+//   sort_mode == Columns  K = 1024: early-exit sorts, fused merge, column rebuild; packs the fused (key-encoded) tile.
+//   fused_e2e             runtime chunk-id stamp, fused merge/rebuild, one row-major global split per 32-chunk
+//                         segment. More than 32 chunks: the second segment builds at Dest tile 2 * tps, ends
+//                         ascending, is split with seg_base = 32 * K, and is merged unfused into the first.
+//   fused_reduce          column-major stamp, fused merge/rebuild, then the generic separate_indices<group_id>.
+//   index_op == RowMajor  classic: stamp, sort, row-major split per chunk, unfused merge/rebuild, mark -inf indices.
+//   index_op == Separate / RemoveMsb, one chunk: stamp, sort in TOPK_XL_ASCENDING, generic split or value blanking.
+//                         TOPK_XL_MOVE_SEGMENT (K = 2048) moves the sorted tiles 0-3 to 4-7 before the split.
+
+#include <cstdint>
+
+#include "ckernel.h"
+#include "llk_defs.h"
+#include "llk_memory_checks.h"
+#include "params.h"
+#include "quasar_test_common.h"
+#include "sfpu_stub.h"
+
+constexpr std::uint32_t TILES_PER_SEQ = TOPK_XL_K == 2048 ? 2 : 1;
+
+constexpr bool INDEX_OP_ROW_MAJOR  = TOPK_XL_INDEX_OP == 0;
+constexpr bool INDEX_OP_SEPARATE   = TOPK_XL_INDEX_OP == 1;
+constexpr bool INDEX_OP_REMOVE_MSB = TOPK_XL_INDEX_OP == 2;
+
+constexpr bool SORT_MODE_EARLY_EXIT = TOPK_XL_SORT_MODE == 2;
+constexpr bool SORT_MODE_COLUMNS    = TOPK_XL_SORT_MODE == 3;
+
+#ifdef TOPK_XL_MOVE_SEGMENT
+constexpr bool MOVE_SEGMENT = true;
+#else
+constexpr bool MOVE_SEGMENT = false;
+#endif
+
+// The stimulus arrives sorted in sort-position order, so no local sort runs (and none consumes a SrcB valid).
+#ifdef TOPK_XL_PRESORTED
+constexpr bool PRESORTED = true;
+#else
+constexpr bool PRESORTED = false;
+#endif
+
+constexpr bool COLUMNS      = SORT_MODE_COLUMNS;
+constexpr bool FUSED_E2E    = !COLUMNS && TOPK_XL_FUSED_E2E;
+constexpr bool FUSED_REDUCE = !COLUMNS && !FUSED_E2E && TOPK_XL_FUSED_REDUCE;
+constexpr bool CLASSIC      = !COLUMNS && !FUSED_E2E && !FUSED_REDUCE && INDEX_OP_ROW_MAJOR;
+constexpr bool TERMINAL     = !COLUMNS && !FUSED_E2E && !FUSED_REDUCE && !INDEX_OP_ROW_MAJOR;
+
+// A fused segment holds at most 32 chunks: the stamp's chunk-id field is 5 bits.
+constexpr std::uint32_t SEGMENT_CHUNKS = 32;
+constexpr std::uint32_t NUM_SEGMENTS   = FUSED_E2E ? (TOPK_XL_NUM_CHUNKS + SEGMENT_CHUNKS - 1) / SEGMENT_CHUNKS : 1;
+
+static_assert(!COLUMNS || (TOPK_XL_K == 1024 && TOPK_XL_NUM_CHUNKS >= 2), "the column body is a K = 1024 multi-chunk flow");
+static_assert(!SORT_MODE_EARLY_EXIT || (TERMINAL && TOPK_XL_K >= 1024), "the early-exit sort is a single-chunk K >= 1024 flow");
+static_assert(!TERMINAL || TOPK_XL_NUM_CHUNKS == 1, "the terminal index ops are single-chunk");
+static_assert(NUM_SEGMENTS <= 2, "the harness merges at most two fused segments");
+static_assert(!MOVE_SEGMENT || (TERMINAL && INDEX_OP_SEPARATE && TOPK_XL_K == 2048), "the segment move is a K = 2048 Separate flow");
+static_assert(!PRESORTED || (!COLUMNS && !SORT_MODE_EARLY_EXIT && TOPK_XL_SORT_MODE == 0), "a presorted stimulus replaces the dispatch sort only");
+
+constexpr std::uint32_t LOCAL_SORT_SRCB_VALIDS = PRESORTED ? 0 : 1;
+
+// Fused merges read the second run one sequence further on; unfused ones past the value and index regions.
+constexpr std::uint32_t FUSED_SLOT1   = TILES_PER_SEQ;
+constexpr std::uint32_t UNFUSED_SLOT1 = 2 * TILES_PER_SEQ;
+
+constexpr std::uint32_t segment_base(const std::uint32_t segment)
+{
+    return segment == 0 ? 0 : UNFUSED_SLOT1;
+}
+
+constexpr std::uint32_t segment_first_chunk(const std::uint32_t segment)
+{
+    return segment * SEGMENT_CHUNKS;
+}
+
+constexpr std::uint32_t segment_last_chunk(const std::uint32_t segment)
+{
+    return (segment + 1 == NUM_SEGMENTS) ? TOPK_XL_NUM_CHUNKS - 1 : segment_first_chunk(segment) + SEGMENT_CHUNKS - 1;
+}
+
+constexpr std::uint32_t PACK_BASE            = MOVE_SEGMENT ? 4 : 0;
+constexpr std::uint32_t OUTPUT_TILES_PER_ROW = ((COLUMNS || (TERMINAL && INDEX_OP_REMOVE_MSB)) ? 1 : 2) * TILES_PER_SEQ;
+
+// Dummy SrcB valids the math thread consumes for chunk `chunk`: one per local sort (not the early-exit one) and one
+// per rebuild (not the column rebuild). The row epilogue's rebuilds are counted on the last chunk.
+constexpr std::uint32_t chunk_srcb_valids(const std::uint32_t chunk)
+{
+    const bool last = chunk + 1 == TOPK_XL_NUM_CHUNKS;
+    if constexpr (COLUMNS)
+    {
+        return 0;
+    }
+    else if constexpr (FUSED_E2E)
+    {
+        const std::uint32_t segment = chunk / SEGMENT_CHUNKS;
+        const bool merges           = chunk != segment_first_chunk(segment);
+        const bool segment_merge    = last && NUM_SEGMENTS > 1;
+        return LOCAL_SORT_SRCB_VALIDS + (merges ? 1 : 0) + (segment_merge ? 1 : 0);
+    }
+    else if constexpr (FUSED_REDUCE)
+    {
+        return LOCAL_SORT_SRCB_VALIDS + (chunk > 0 ? 1 : 0);
+    }
+    else if constexpr (CLASSIC)
+    {
+        return LOCAL_SORT_SRCB_VALIDS + ((chunk > 0 || TOPK_XL_NUM_CHUNKS == 1) ? 1 : 0);
+    }
+    else
+    {
+        return SORT_MODE_EARLY_EXIT ? 0 : LOCAL_SORT_SRCB_VALIDS;
+    }
+}
+
+#ifdef LLK_TRISC_UNPACK
+
+#include "ckernel_buf_desc.h"
+#include "llk_math_common.h"
+#include "llk_unpack_common.h"
+#include "llk_unpack_unary_operand.h"
+#include "params.h"
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_A = params.buffer_A;
+#endif
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+    constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
+    // The 32-bit Dest A2D datacopy is an ELWADD, so SrcA and SrcB are configured and made valid together.
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
+    set_up_zero_dest_dvalid_handshake_for_unpack();
+
+    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+    {
+        for (std::uint32_t chunk = 0; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+        {
+            for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
+            {
+                _llk_unpack_unary_operand_<p_unpacr::UNP_A>((row * TOPK_XL_NUM_CHUNKS + chunk) * TILES_PER_SEQ + t, ckernel::DEFAULT_TENSOR_SHAPE);
+            }
+            for (std::uint32_t v = 0; v < chunk_srcb_valids(chunk); ++v)
+            {
+                _llk_unpack_set_srcB_dummy_valid_();
+            }
+        }
+    }
+}
+
+#endif // LLK_TRISC_UNPACK
+
+#ifdef LLK_TRISC_MATH
+
+#include "cfg_defines.h"
+#include "cmath_common.h"
+#include "llk_math_common.h"
+#include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_math_eltwise_unary_sfpu.h"
+#include "params.h"
+
+// The LLK wrappers read the compute kernel's DST_SYNC_MODE / DST_ACCUM_MODE.
+constexpr ckernel::DstSync DST_SYNC_MODE = dest_sync;
+constexpr bool DST_ACCUM_MODE            = is_fp32_dest_acc_en;
+
+#include "llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
+
+using namespace ckernel;
+
+constexpr std::uint32_t K = TOPK_XL_K;
+
+constexpr std::uint32_t CHUNK_BASE_HI16 = (TOPK_XL_CHUNK_BASE >> 16) & 0xFFFF;
+constexpr std::uint32_t CHUNK_BASE_LO16 = TOPK_XL_CHUNK_BASE & 0xFFFF;
+
+DataFormat math_format = DataFormat::Float16_b;
+
+// The topk_xl replays share the replay buffer with the datacopy MOP, and its init programs the MOV-ops ALU format, so
+// the copy restores its ALU format and is re-initialised before each chunk (as the metal datacopy init does).
+inline void copy_chunk(const std::uint32_t slot)
+{
+    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+    for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
+    {
+        _llk_math_eltwise_unary_datacopy_(slot + t);
+    }
+}
+
+inline void stamp(const std::uint32_t slot)
+{
+    llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init();
+    llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, TOPK_XL_CORE_ID, TOPK_XL_LSB_ROW_MAJOR>(slot);
+}
+
+template <std::uint32_t KK = K>
+inline void local_sort(const std::uint32_t slot, const bool ascending)
+{
+    if constexpr (PRESORTED)
+    {
+        return;
+    }
+    llk_math_eltwise_unary_sfpu_topk_xl_init<KK, true>();
+    if constexpr (SORT_MODE_EARLY_EXIT || SORT_MODE_COLUMNS)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<KK, true /*early_exit_K64*/>(slot, ascending);
+    }
+    else if constexpr (TOPK_XL_SORT_MODE == 1)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<KK, false /*early_exit_K64*/>(slot, ascending);
+    }
+    else
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_local_sort<KK>(slot, ascending);
+    }
+}
+
+template <bool FUSED>
+inline void merge_stage_init()
+{
+    if constexpr (TOPK_XL_REINIT_AFTER_COPY)
+    {
+        if constexpr (FUSED)
+        {
+            llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<FUSED>();
+        }
+        else
+        {
+            llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy();
+        }
+    }
+    else
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_init<K, FUSED>();
+    }
+}
+
+template <bool FUSED>
+inline void merge_and_rebuild(const std::uint32_t base, const bool ascending)
+{
+    merge_stage_init<FUSED>();
+    llk_math_eltwise_unary_sfpu_topk_xl_merge<K, FUSED>(base);
+    llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, FUSED>(base, ascending);
+}
+
+inline void chunk_base_init()
+{
+    if constexpr (TOPK_XL_CHUNK_BASE_MODE == 0)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_static<CHUNK_BASE_HI16, CHUNK_BASE_LO16>();
+    }
+    else if constexpr (TOPK_XL_CHUNK_BASE_MODE == 1)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_upper<CHUNK_BASE_HI16>(CHUNK_BASE_LO16);
+    }
+    else
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(TOPK_XL_CHUNK_BASE);
+    }
+}
+
+template <std::uint32_t KK>
+inline void columns_row()
+{
+    // Descending columns merge with ascending ones, so every merged column is bitonic.
+    copy_chunk(0);
+    stamp(0);
+    local_sort<KK>(0, false /*ascending*/);
+    for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+    {
+        copy_chunk(FUSED_SLOT1);
+        stamp(FUSED_SLOT1);
+        local_sort<KK>(FUSED_SLOT1, true /*ascending*/);
+        llk_math_eltwise_unary_sfpu_topk_xl_merge<K, true>(0);
+        llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns<KK>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+    }
+}
+
+template <std::uint32_t KK>
+inline void fused_e2e_row()
+{
+    for (std::uint32_t segment = 0; segment < NUM_SEGMENTS; ++segment)
+    {
+        const std::uint32_t base  = segment_base(segment);
+        const std::uint32_t first = segment_first_chunk(segment);
+        const std::uint32_t last  = segment_last_chunk(segment);
+        // The final run ends in TOPK_XL_ASCENDING; a later segment ends ascending to feed the unfused merge.
+        const bool last_ascending = segment > 0 ? true : (NUM_SEGMENTS == 1 && TOPK_XL_ASCENDING);
+
+        for (std::uint32_t chunk = first; chunk <= last; ++chunk)
+        {
+            const bool lone                            = first == last;
+            const std::uint32_t slot                   = chunk == first ? base : base + FUSED_SLOT1;
+            [[maybe_unused]] const bool sort_ascending = chunk == first ? (lone && segment > 0) : true;
+            copy_chunk(slot);
+            llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init();
+            llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt<K>(slot, chunk % SEGMENT_CHUNKS);
+            if (chunk == first)
+            {
+                llk_math_eltwise_unary_sfpu_topk_xl_init<K, true>();
+            }
+            else
+            {
+                llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp();
+            }
+            if constexpr (!PRESORTED)
+            {
+                llk_math_eltwise_unary_sfpu_topk_xl_local_sort<K>(slot, sort_ascending);
+            }
+            if (chunk != first)
+            {
+                merge_and_rebuild<true>(base, last_ascending && chunk == last);
+            }
+        }
+
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_init();
+        const std::uint32_t seg_base = TOPK_XL_SEG_BASE + segment * SEGMENT_CHUNKS * K;
+        if (seg_base != 0)
+        {
+            llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_base<K>(base, seg_base);
+        }
+        else
+        {
+            llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global<K>(base);
+        }
+
+        if (segment > 0)
+        {
+            merge_and_rebuild<false>(0, TOPK_XL_ASCENDING);
+        }
+    }
+}
+
+template <std::uint32_t KK>
+inline void fused_reduce_row()
+{
+    copy_chunk(0);
+    stamp(0);
+    local_sort<KK>(0, false /*ascending*/);
+    for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+    {
+        copy_chunk(FUSED_SLOT1);
+        stamp(FUSED_SLOT1);
+        local_sort<KK>(FUSED_SLOT1, true /*ascending*/);
+        merge_and_rebuild<true>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+    }
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(TOPK_XL_GROUP_SHIFT);
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, TOPK_XL_GROUP_ID>(0);
+}
+
+template <std::uint32_t KK>
+inline void classic_chunk(const std::uint32_t slot, const bool ascending)
+{
+    copy_chunk(slot);
+    stamp(slot);
+    local_sort<KK>(slot, ascending);
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_reinit();
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major<K>(slot);
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advance_chunk_base<K>();
+}
+
+template <std::uint32_t KK>
+inline void classic_row()
+{
+    chunk_base_init();
+    classic_chunk<KK>(0, false /*ascending*/);
+    for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+    {
+        classic_chunk<KK>(UNFUSED_SLOT1, true /*ascending*/);
+        merge_and_rebuild<false>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+    }
+    if constexpr (TOPK_XL_NUM_CHUNKS == 1)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_init<K, false>();
+        llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, false>(0, TOPK_XL_ASCENDING);
+    }
+    llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init();
+    llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(0);
+}
+
+template <std::uint32_t KK>
+inline void terminal_row()
+{
+    copy_chunk(0);
+    stamp(0);
+    local_sort<KK>(0, TOPK_XL_ASCENDING);
+    if constexpr (MOVE_SEGMENT)
+    {
+        llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result<KK>(0);
+    }
+    if constexpr (INDEX_OP_SEPARATE)
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(TOPK_XL_GROUP_SHIFT);
+        llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, TOPK_XL_GROUP_ID>(PACK_BASE);
+    }
+    else
+    {
+        llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init();
+        llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K>(0);
+    }
+}
+
+// A template, so the flows this variant does not select are never instantiated.
+template <std::uint32_t KK>
+inline void run_row()
+{
+    if constexpr (COLUMNS)
+    {
+        columns_row<KK>();
+    }
+    else if constexpr (FUSED_E2E)
+    {
+        fused_e2e_row<KK>();
+    }
+    else if constexpr (FUSED_REDUCE)
+    {
+        fused_reduce_row<KK>();
+    }
+    else if constexpr (CLASSIC)
+    {
+        classic_row<KK>();
+    }
+    else
+    {
+        terminal_row<KK>();
+    }
+}
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+    math_format = static_cast<DataFormat>(formats.math);
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    _llk_math_eltwise_sfpu_init_();
+
+    // The SFPU phases interleave with the datacopies and face transposes of one Dest section, so only the FPU is a
+    // dvalid client; the SFPU orders behind the FPU through the SFPU start stall.
+    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+    set_up_zero_dest_dvalid_handshake_for_sfpu();
+
+    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+    {
+        run_row<K>();
+
+        wait_sfpu_idle();
+        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+    }
+    wait_sfpu_idle();
+    wait_fpu_idle();
+    wait_mop_idle();
+}
+
+#endif // LLK_TRISC_MATH
+
+#ifdef LLK_TRISC_PACK
+
+#include "cfg_defines.h"
+#include "ckernel_buf_desc.h"
+#include "llk_pack.h"
+#include "llk_pack_common.h"
+#include "params.h"
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_Res = params.buffer_Res;
+#endif
+    // Fused keys, values and indices leave Dest as raw 32-bit words: the packer moves Int32 unconverted.
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+        ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_Res[0]), static_cast<std::uint32_t>(DataFormat::Int32));
+    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Int32, ckernel::ReluConfig::none());
+    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, OUTPUT_TILES_PER_ROW);
+    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+
+    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+    {
+        _llk_pack_(PACK_BASE, row * OUTPUT_TILES_PER_ROW /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+        ckernel::wait_pack_idle();
+    }
+}
+
+#endif // LLK_TRISC_PACK
