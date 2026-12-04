@@ -49,7 +49,27 @@ inline void calculate_minimal_matmul_swiglu(const uint gate_tile_idx, const uint
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
         sfpi::vFloat result;
-        if constexpr (is_fp32_dest_acc_en) {
+#ifdef SWIGLU7
+        constexpr bool kSwiglu7 = true;
+#else
+        constexpr bool kSwiglu7 = false;
+#endif
+        if constexpr (kSwiglu7) {
+            // a66 (MAGI-2 swiglu7, as layers_magi2.swiglu7_halves on the bf16 linear output): gate / up rounded to
+            // bf16, g = min(gate, 7), s = g * sigmoid(1.702 g), out = s * (clamp(up, -7, 7) + 1), fp32 math
+            static_assert(is_fp32_dest_acc_en, "swiglu7 needs the fp32 DST");
+            sfpi::vFloat g = sfpi::convert<sfpi::vFloat16b>(gate, sfpi::RoundMode::Nearest);
+            sfpi::vFloat u = sfpi::convert<sfpi::vFloat16b>(up, sfpi::RoundMode::Nearest);
+            v_if(g > 7.0f) { g = 7.0f; }
+            v_endif;
+            v_if(u > 7.0f) { u = 7.0f; }
+            v_endif;
+            v_if(u < -7.0f) { u = -7.0f; }
+            v_endif;
+            // the bf16 output rounded to nearest even here (as swiglu7's typecast), not by the packer
+            result = sfpi::convert<sfpi::vFloat16b>((g * _sfpu_sigmoid_<true>(g * 1.702f)) * (u + 1.0f),
+                                                    sfpi::RoundMode::Nearest);
+        } else if constexpr (is_fp32_dest_acc_en) {
             result = up * (gate * _sfpu_sigmoid_<true>(gate));
         } else if constexpr (block_float_output) {
             // xlog2 = -gate / ln2 + 127 (less the centring shift), clamped so the integer conversion cannot wrap: 0

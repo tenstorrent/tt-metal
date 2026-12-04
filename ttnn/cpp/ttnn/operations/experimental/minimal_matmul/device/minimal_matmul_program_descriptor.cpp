@@ -584,6 +584,12 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     // one DST subblock, so an odd subblock_w (a pair straddling two subblocks) takes the epilogue too. Quasar always
     // takes the epilogue: the pack-thread path drives the SFPU with WH/BH-only instructions and is compiled out there.
     const bool swiglu_in_k_loop = fuse_swiglu && !use_bias && subblock_w % 2 == 0 && !is_quasar;
+    // a66: fuse_swiglu + fused_activation HARDTANH = MAGI swiglu7 (swiglu_sfpu.hpp), in-loop path only
+    const bool swiglu7 = fuse_swiglu && fused_activation.has_value();
+    if (swiglu7) {
+        TT_FATAL(swiglu_in_k_loop, "minimal_matmul swiglu7 needs the in-loop SwiGLU (no bias, even subblock_w)");
+        defines["SWIGLU7"] = "1";
+    }
     // A block-float output's 7-bit mantissas hide a cheaper sigmoid's error (swiglu_sfpu.hpp); bf16 / fp32 outputs
     // keep silu_tile's.
     const bool swiglu_block_float_output =
@@ -847,7 +853,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
      */
     auto compute_defines = defines;
     std::map<std::string, std::string> compute_activation_defines;
-    if (fused_activation.has_value()) {
+    if (fused_activation.has_value() && !fuse_swiglu) {  // a66: with fuse_swiglu it selects swiglu7 (no activation)
         compute_activation_defines = ttnn::operations::unary::utils::get_defines(
             fused_activation.value().op_type,
             fused_activation.value().params,
@@ -877,7 +883,12 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                                (dfb == DFB_IN2 && use_bias) ||
                                ((dfb == DFB_TERNARY_A || dfb == DFB_TERNARY_B) && use_fused_ternary);
             if (bound && format == tt::DataFormat::Float32) {
-                compute_unpack_modes.emplace(dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
+                // a66 swiglu7: the K partial sums are copied into DST exactly (fp32) before the last K block's
+                // products accumulate on them, instead of the tf32 SrcA add (which rounds them to 10 mantissa bits)
+                compute_unpack_modes.emplace(
+                    dfb,
+                    (swiglu7 && dfb == DFB_INTERMEDIATE) ? tt::tt_metal::UnpackMode::UnpackToDest
+                                                         : tt::tt_metal::UnpackMode::UnpackToSrc);
             }
         }
     }

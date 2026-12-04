@@ -32,6 +32,7 @@ from ....utils import tensor
 from .layers_magi2 import matmul_rf, swiglu7_halves, to_bf16, to_f32
 
 HEAD_DIM = 128
+TILE_W = 32
 
 
 # ---------------------------------------------------------------- row-split tensors
@@ -220,9 +221,30 @@ class RowWeights:
         self.expand = lay.replicated(e.view(1, 1, lay.tp * gl, self.heads * HEAD_DIM), dtype=ttnn.bfloat16)
         self.compute = att.linear_qkv.compute  # the linears' (low precision: its fidelity)
         self.gate_compute = att.compute  # HiFi4 (the 0/1 expand of the gate)
+        self._gl, self._hq = gl, hq
+        self.g32 = None
         if self.m > 1:  # K-concatenated layout [M * K, N] (see _linear)
             for name in ("qkv", "g", "proj", "up_gate", "down"):
                 setattr(self, name, _kcat(getattr(self, name), self.m))
+
+    def compact_gate(self, lay) -> None:
+        """a66 "gexp": the gate weight's real columns only, [.., 32] with column h = head h (= TP rank t's column
+        t * gl + j for h = t * hq + j), made on device by an exact 0/1 selection matmul (HiFi4, fp32 accumulate: every
+        output is one weight times 1 plus zeros); expand32 [32, C] is the matching 0/1 head broadcast (the reference
+        path's gate matmul). The gate linear then writes [R, 32] instead of [R, tp * gl] and the gate multiply reads
+        it directly (a36 gate_mul_g), instead of the [R, C] fp32 expand product."""
+        sel = torch.zeros(lay.tp * self._gl, TILE_W)
+        exp = torch.zeros(TILE_W, self.heads * HEAD_DIM)
+        for t in range(lay.tp):
+            for j in range(self._hq):
+                h = t * self._hq + j
+                sel[t * self._gl + j, h] = 1.0
+                exp[h, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
+        assert self.heads <= TILE_W, self.heads
+        s = lay.replicated(sel.view(1, 1, *sel.shape), dtype=ttnn.bfloat16)
+        self.g32 = ttnn.matmul(self.g, s, dtype=ttnn.bfloat16, compute_kernel_config=self.gate_compute)
+        ttnn.deallocate(s)
+        self.expand32 = lay.replicated(exp.view(1, 1, *exp.shape), dtype=ttnn.bfloat16)
 
 
 def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
@@ -305,6 +327,68 @@ def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: b
     return y
 
 
+# a66 "swfuse": the MLP's up/gate linear and swiglu7 as one minimal_matmul (fuse_swiglu with the swiglu7 variant,
+# selected by fused_activation HARDTANH): the weight's gate / up column tiles interleaved in pairs; the SFPU applies
+# swiglu7 to each pair in the last K block on the pack thread (gate / up rounded to bf16 first, as the linear's bf16
+# output), so the [R, 2 * 11008] bf16 product is never written nor read back. Single-modality layers. Checked against
+# the two-op path on its first call (max diff <= 1 bf16 ulp of the largest value, PCC >= 0.99999); off for good on a
+# mismatch.
+SWFUSE = {"ok": True}
+
+
+def _interleave_pairs(w: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, 1, K, 2n] (gate | up) -> [1, 1, K, 2n] with gate tile p at column tile 2p and up tile p at 2p + 1 (exact
+    copies, on device)."""
+    k, n2 = w.shape[2], w.shape[3]
+    nt = n2 // (2 * TILE_W)
+    # bfloat8_b (low precision): whole tiles move, so each tile's shared exponents stay as they are (exact round trip)
+    w16 = w if w.dtype == ttnn.bfloat16 else ttnn.typecast(w, ttnn.bfloat16)
+    rm_ = ttnn.to_layout(w16, ttnn.ROW_MAJOR_LAYOUT)
+    r = ttnn.reshape(rm_, [k, 2, nt, TILE_W])
+    p = ttnn.permute(r, (0, 2, 1, 3))
+    out = ttnn.to_layout(ttnn.reshape(p, [1, 1, k, n2]), ttnn.TILE_LAYOUT)
+    for t in (rm_, p) + ((w16,) if w16 is not w else ()):  # (reshapes are views)
+        ttnn.deallocate(t)
+    if w.dtype != ttnn.bfloat16:
+        o8 = ttnn.typecast(out, w.dtype)
+        ttnn.deallocate(out)
+        out = o8
+    return out
+
+
+def _up_gate_swiglu(rw: RowWeights, xn: ttnn.Tensor) -> ttnn.Tensor | None:
+    from . import a36_kernels as a36k
+    from . import layers_magi2 as lm
+
+    if not SWFUSE["ok"]:
+        return None
+    if getattr(rw, "up_gate_il", None) is None:
+        rw.up_gate_il = _interleave_pairs(rw.up_gate)
+    wt = rw.up_gate.shape[2] // TILE_W, rw.up_gate.shape[3] // TILE_W
+    cfg = lm.MM_BIG_CFG.get((wt[0], wt[1], str(xn.dtype), str(rw.up_gate.dtype), "DataType.BFLOAT16"))
+    gx, gy, mb, kb, nb, sh, sw = cfg[1:] if cfg else (12, 10, 8, 8, 8, 2, 2)
+    mc = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
+                                  compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))  # fmt: skip
+
+    def fast():
+        return ttnn.experimental.minimal_matmul(
+            input_tensor=xn, weight_tensor=rw.up_gate_il, config=mc, compute_kernel_config=rw.compute,
+            dtype=ttnn.bfloat16, fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDTANH), fuse_swiglu=True,
+        )  # fmt: skip
+
+    def ref():
+        u = matmul_rf(xn, rw.up_gate, compute=rw.compute, dtype=ttnn.bfloat16)
+        s = swiglu7_halves(u)
+        ttnn.deallocate(u)
+        return s
+
+    key = tuple(xn.padded_shape) + tuple(rw.up_gate.padded_shape)
+    got = a36k.checked("rf_swfuse", key, fast, ref, close=True)
+    if got is None or not a36k.CHECKED.get(("rf_swfuse", key), True):
+        SWFUSE["ok"] = False
+    return got
+
+
 def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> ttnn.Tensor:
     """RefinerLayer.forward in the row-split layout: x [1, 1, R / tp, 4096] (bf16 for layer 0, else fp32) -> fp32."""
     from . import transformer_magi2_refiner as rm
@@ -327,7 +411,10 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
         trows = [(b * bsz, (b + 1) * bsz) for b in tl]
     # attention
     xn = rm.norm_bf16(att.pre_norm, x, masks)
-    g = _linear(rw, xn, rw.g, masks, minimal=False, text_rows=trows)
+    gexp = bool(rf.get("gexp"))
+    if gexp and getattr(rw, "g32", None) is None:
+        rw.compact_gate(lay)
+    g = _linear(rw, xn, rw.g32 if gexp else rw.g, masks, minimal=False, text_rows=trows)
     qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
     if qkva2a:  # a51: one all-to-all of [R, 6144] (rank-major columns), then this device's heads
@@ -356,11 +443,28 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
 
         side_write(out, side_rows, att._side, lay, rows=True)
         ttnn.deallocate(side_rows)
-    gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
-    ttnn.deallocate(g)
-    gated = att.gate_out(out, gate)
-    ttnn.deallocate(out)
-    ttnn.deallocate(gate)
+    gated = None
+    if gexp:  # a66: gate_mul with the gate broadcast per head in the reader (a52's preview kernel)
+        from . import a36_kernels as a36k
+
+        def ref():
+            gate = ttnn.matmul(g, rw.expand32, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
+            res = att.gate_out(out, gate)
+            ttnn.deallocate(gate)
+            return res
+
+        if a36k.A36.get("gexp", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(g, ttnn.bfloat16):
+            gated = a36k.checked("rf_gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32), ref)
+        if gated is None:
+            gated = ref()
+        ttnn.deallocate(g)
+        ttnn.deallocate(out)
+    else:
+        gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
+        ttnn.deallocate(g)
+        gated = att.gate_out(out, gate)
+        ttnn.deallocate(out)
+        ttnn.deallocate(gate)
     a = _linear(rw, gated, rw.proj, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(gated)
     if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
@@ -370,10 +474,12 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     ttnn.deallocate(a)
     # MLP
     xn = rm.norm_bf16(mlp.pre_norm, h, masks)
-    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
+    s = _up_gate_swiglu(rw, xn) if rf.get("swfuse") and rw.m == 1 else None
+    if s is None:
+        u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
+        s = swiglu7_halves(u)
+        ttnn.deallocate(u)
     ttnn.deallocate(xn)
-    s = swiglu7_halves(u)
-    ttnn.deallocate(u)
     d = _linear(rw, s, rw.down, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(s)
     out = rm.residual_add(h, d)

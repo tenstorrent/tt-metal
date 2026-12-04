@@ -141,12 +141,17 @@ void kernel_main() {
     constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");
     constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
     const uint32_t side_base = balance_base + (balance_remote ? 3u : 0u);
+    // a66 "side_inline": side_out is [.., vDHt + 2] tiles wide, the stats in its last two tile columns
+    constexpr bool side_inline = get_named_compile_time_arg_val("side_inline") == 1;
+    constexpr uint32_t side_out_wt = side_inline ? vDHt + 2 : vDHt;
+    constexpr uint32_t side_stats_wt = side_inline ? vDHt + 2 : 2;
+    constexpr uint32_t side_stats_d0 = side_inline ? vDHt : 0;
     const auto side_out_generator = PaddedAddrGenerator(
         TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_base) : 0u),
-        TensorTileShape(B, NH, side_Nt, vDHt));
+        TensorTileShape(B, NH, side_Nt, side_out_wt));
     const auto side_stats_generator = PaddedAddrGenerator(
-        TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_base + 1) : 0u),
-        TensorTileShape(B, NH, side_Nt, 2));
+        TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_inline ? side_base : side_base + 1) : 0u),
+        TensorTileShape(B, NH, side_Nt, side_stats_wt));
 
     {
         // Zero the identity tile first: generate_bcast_col_scalar writes column 0 only, and the compute step
@@ -229,10 +234,13 @@ void kernel_main() {
                         tile_bytes,
                         out_subblock_h,
                         /*flush_trid=*/0);
+                    Slice stats_slice = q_chunk_out_slice(qc, decoded_q.nb, decoded_q.nq, Sq_chunk_t, 2);
+                    stats_slice.d3_start += side_stats_d0;
+                    stats_slice.d3_end += side_stats_d0;
                     write_block_row_grouped_trid<false>(
                         noc,
                         side_stats_generator,
-                        q_chunk_out_slice(qc, decoded_q.nb, decoded_q.nq, Sq_chunk_t, 2),
+                        stats_slice,
                         /*end_seq_tile=*/side_Nt,
                         cb_side_stats,
                         get_tile_size(cb_side_stats),

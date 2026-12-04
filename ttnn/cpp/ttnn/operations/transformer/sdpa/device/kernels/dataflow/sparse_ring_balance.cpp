@@ -47,11 +47,11 @@ void kernel_main() {
     constexpr uint32_t max_bins = split.max_bins();
     static_assert(max_bins <= sparse_balance::kMaxBins, "a head's bins fit a byte");
     using Local = sparse_balance::LocalScratch<q_blocks, max_bins>;
-    static_assert(
-        sizeof(Local) <= sparse_balance::local_scratch_bytes(q_blocks, max_bins) &&
-            sparse_balance::local_scratch_bytes(q_blocks, max_bins) <= sparse_balance::kMaxLocalScratchBytes,
-        "the local scratch fits its budget");
-    static Local local;
+    static_assert(sizeof(Local) <= sparse_balance::local_scratch_bytes(q_blocks, max_bins), "the scratch bound holds");
+    // a66: over the local-memory budget the scratch lives in L1 after the layout (TT_SPARSE_RING_BALANCE_L1)
+    constexpr bool kLocalFits =
+        sparse_balance::local_scratch_bytes(q_blocks, max_bins) <= sparse_balance::kMaxLocalScratchBytes;
+    static Local local_storage[kLocalFits ? 1 : 0];
     constexpr auto table_args = TensorAccessorArgs<0>();
     constexpr auto partner_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 
@@ -79,6 +79,15 @@ void kernel_main() {
     uint32_t* const base = reinterpret_cast<uint32_t*>((cb.get_write_ptr() + 63) & ~63u);
     ASSERT((layout.words + 16) * sizeof(uint32_t) <= get_local_cb_interface(cb_scratch).fifo_size);
     uint32_t* const tables = base + layout.tables;
+    Local* local_ptr = local_storage + 0;
+    if constexpr (!kLocalFits) {  // a66: in L1 after the layout, zeroed as the static one would be
+        local_ptr = reinterpret_cast<Local*>((reinterpret_cast<uintptr_t>(base + layout.words) + 63) & ~uintptr_t{63});
+        volatile uint32_t* z = reinterpret_cast<volatile uint32_t*>(local_ptr);
+        for (uint32_t i = 0; i < (sizeof(Local) + 3) / 4; ++i) {
+            z[i] = 0;
+        }
+    }
+    Local& local = *local_ptr;
 
     // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready.
     const auto signal_writers = [&]() {

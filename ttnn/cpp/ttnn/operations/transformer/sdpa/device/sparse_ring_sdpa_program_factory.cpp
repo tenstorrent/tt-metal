@@ -330,14 +330,27 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     if (!core.has_value() || c.units >= (1u << 15) || c.q_blocks > sparse_balance::kMaxUnitsPerHead ||
         max_q > sparse_balance::kMaxCoreUnits || c.cost_words * sizeof(uint32_t) + 63 > plan_page_bytes ||
         split.max_bins() > sparse_balance::kMaxBins ||
-        sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes) {
+        (sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes &&
+         !sparse_ring_balance_l1())) {
+        log_info(
+            tt::LogOp,
+            "SparseRingSDPA balance off: core {} units {} q_blocks {} max_q {} cost_words {} bins {}",
+            core.has_value(),
+            c.units,
+            c.q_blocks,
+            max_q,
+            c.cost_words,
+            split.max_bins());
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
+    // a66: the kernel's LocalScratch after the layout in L1 when it exceeds the local-memory budget (64-byte aligned)
+    const uint32_t local_bytes = sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins());
+    const uint32_t l1_local = local_bytes > sparse_balance::kMaxLocalScratchBytes ? (local_bytes + 63) / 64 * 64 + 64 : 0;
     const auto scratch = [&](uint32_t devices) {
         return sparse_balance::Scratch(devices, c.cores, c.cost_words, c.q_blocks, c.swappable, c.units).words *
                    sizeof(uint32_t) +
-               64;
+               64 + l1_local;
     };
     c.core = *core;
     c.on = scratch(1) <= kMaxScratchBytes;
@@ -349,10 +362,27 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
     }
     // a63: no cross-device swaps with side queries (their unit counts and outputs are this device's own).
-    c.remote = c.on && same_noc && !tensor_args.side_q.has_value() && args.ring_size > 1 &&
+    c.remote = c.on && same_noc && (!tensor_args.side_q.has_value() || sparse_ring_side_remote()) &&
+               args.ring_size > 1 &&
                !args.all_gather_operation_attributes.full_mesh &&
                tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
+    // a66: why cross-device balancing is on or off (once per program build)
+    log_info(
+        tt::LogOp,
+        "SparseRingSDPA balance: on {} remote {} (same_noc {} side {} side_remote {} ring {} full_mesh {} fabric_1d {} "
+        "scratch {} / {} same_banks {})",
+        c.on,
+        c.remote,
+        same_noc,
+        tensor_args.side_q.has_value(),
+        sparse_ring_side_remote(),
+        args.ring_size,
+        args.all_gather_operation_attributes.full_mesh,
+        tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()),
+        c.on ? scratch(args.ring_size) : 0u,
+        kMaxScratchBytes,
+        c.on && same_dram_banks_on_every_device(mesh));
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;
     c.scratch_bytes = scratch(c.devices);
     return c;
@@ -1569,6 +1599,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"side_first", num_main_q_chunks},
         {"side_Nt", side ? side_Nt : 1u},
         {"cb_side_stats", side ? cbs.side_stats : cbs.q_in},
+        // a66: side_out [1, NH, side rows, DH + 64] holds the (max, sum) tiles after the output columns (side_stats is
+        // then the same tensor): one gather and one merge read per side row instead of two.
+        {"side_inline",
+         (side && tensor_args.side_out->logical_shape()[3] == tensor_args.side_q->logical_shape()[3] +
+                                                                  2 * tt::constants::TILE_WIDTH)
+             ? 1u
+             : 0u},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;

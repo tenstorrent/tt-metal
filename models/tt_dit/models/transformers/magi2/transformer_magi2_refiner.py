@@ -126,10 +126,34 @@ RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 # lossless, 5.90 -> 5.23 s LP; velocity PCC vs off 0.999994; layer vs CPU unchanged; refined pipeline CLIP 33.09 vs
 # 33.20 on the same inputs, 255497).
 RF["side"] = os.environ.get("MAGI2_RF_SIDE", _d) == "1"
+# a66 "gexp": row-split layout, the gate linear on the 32 real gate columns and the gate multiply broadcasting them per
+# head in its reader (a36 gate_mul_g), instead of a [R, 128] gate linear + [R, 4096] fp32 expand matmul + gate_mul
+# (bit-identical, self-checked on first use). Off: no gain (255578: gate path 3.03 -> 3.01 ms per layer; the
+# gate_mul_g kernel takes as long as the expand matmul + gate_mul)
+RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", "0") == "1"
+# a66 "swfuse": row-split single-modality layers, up/gate linear + swiglu7 as one minimal_matmul (refiner_rows
+# _up_gate_swiglu; checked against the two-op path on first use)
+RF["swfuse"] = os.environ.get("MAGI2_RF_SWFUSE", _d) == "1"
+# a66 "srem": sparse_ring_sdpa's cross-device load balancing kept on with the side queries (TT_SPARSE_RING_SIDE_REMOTE;
+# the sequence shards at the ends of the T axis have 3-4 neighbour slices of work instead of 5: per-call device times
+# 30 / 37 / 43-46 ms, so every layer waits ~7 ms for the busiest shard). Opt-in until measured.
+RF["srem"] = os.environ.get("MAGI2_RF_SREM", "0") == "1"
+# a66 "bal": sparse_ring_sdpa's load balancing at all at full size (it was off: 513 Q blocks per head overflow the
+# balance kernel's local-memory scratch; TT_SPARSE_RING_BALANCE_L1 puts it in L1). Off: PCC 1.0 vs off but no gain
+# (255700 attention bench 53.0 -> 53-56 ms per call); srem likewise off (53 -> 83 ms).
+RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
+# a66 "sbal": window rows swapped between sequence shards so each shard has the same attention work
+# (RefinerWindowLayout._balance_shards; a reordering of rows: same attention, K/V accumulation order differs).
+# Fixed when a RefinerSequence is made. Attention bench 51.0 -> 49.6 ms per call, shard work within 1 %, text rows
+# vs CPU unchanged (255860). Off: no gain in the full model (256092, functional, alternated: CFG pass 10.19 / 10.22,
+# 10.24 / 10.24 s off vs 10.24 / 10.23, 10.23 / 10.25 s on; velocity PCC 0.999987; refined pipeline CLIP 33.12 with it).
+RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
 
 
 def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
+    os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = "1" if RF.get("srem") else "0"
+    os.environ["TT_SPARSE_RING_BALANCE_L1"] = "1" if RF.get("bal") else "0"
     os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
 
 
@@ -436,7 +460,8 @@ class RefinerSequence:
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=RF["spread"],
                                         spread_parts=layout.tp if RF.get("mmsplit") else 1,
-                                        side=RF.get("side", False))  # fmt: skip
+                                        side=RF.get("side", False),
+                                        balance_shards=RF.get("sbal", False))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row

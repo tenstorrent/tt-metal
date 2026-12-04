@@ -374,19 +374,28 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
             "side_q must be [1, NH, a multiple of block_size, DH] in q's dtype and memory config, got {} {}",
             s,
             sq.dtype());
+        // a66: side_out may be [1, NH, rows, DH + 64] with the (max, sum) tiles in its last 64 columns ("inline";
+        // side_stats is then the same tensor)
+        const auto& sos = so.logical_shape();
+        const bool side_inline = sos[3] == DH + 2 * tt::constants::TILE_WIDTH;
         TT_FATAL(
-            so.logical_shape() == s && so.dtype() == DataType::BFLOAT16,
-            "side_out must be bf16 of side_q's shape {}, got {} {}",
+            sos[0] == s[0] && sos[1] == s[1] && sos[2] == s[2] && (sos[3] == DH || side_inline) &&
+                so.dtype() == DataType::BFLOAT16,
+            "side_out must be bf16 of side_q's shape {} (or DH + 64 wide with the stats inline), got {} {}",
             s,
-            so.logical_shape(),
+            sos,
             so.dtype());
-        TT_FATAL(
-            ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
-                ss.logical_shape()[3] == 2 * tt::constants::TILE_WIDTH && ss.dtype() == DataType::BFLOAT16,
-            "side_stats must be bf16 [1, NH, {}, 64], got {} {}",
-            s[2],
-            ss.logical_shape(),
-            ss.dtype());
+        // With the stats inline side_stats is not written (any DRAM tensor: one buffer passed twice breaks the mesh
+        // adapter's runtime-address patching).
+        if (!side_inline) {
+            TT_FATAL(
+                ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
+                    ss.logical_shape()[3] == 2 * tt::constants::TILE_WIDTH && ss.dtype() == DataType::BFLOAT16,
+                "side_stats must be bf16 [1, NH, {}, 64], got {} {}",
+                s[2],
+                ss.logical_shape(),
+                ss.dtype());
+        }
         TT_FATAL(!tensor_args.pooled_route(), "side queries need the kept-blocks-only mode");
     }
     TT_FATAL(
@@ -526,7 +535,9 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.logical_n_tensor.has_value(),
         tensor_args.side_q.has_value(),
         sparse_ring_kv_chains_enabled(),
-        sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]));
+        sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]),
+        sparse_ring_side_remote(),
+        sparse_ring_balance_l1());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(
