@@ -1591,6 +1591,9 @@ def test_refiner_attn_bench(mesh_device):
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
+            if var.get("lofi") == "1":  # a51: the low-precision attention fidelity
+                comp = ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                                                              math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
             kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))
             assert kvh == h or h // kvh == H // 2, (h, kvh)  # GQA: the refiner's group of 4
             dev = []
@@ -1598,10 +1601,13 @@ def test_refiner_attn_bench(mesh_device):
                 host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]
                 dev.append(tensor.from_torch(host, device=mesh_device, dtype=ttnn.bfloat16,
                                              mesh_axes=[lay.sp_axis, None, None, None]))  # fmt: skip
+            if var.get("kv8") == "1":  # a51: K / V in bfloat8_b (the low-precision option)
+                dev[1], dev[2] = (ttnn.typecast(t, ttnn.bfloat8_b) for t in dev[1:3])
+            kv_dt = dev[1].dtype
             kw = dict(persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(dev[1].shape, 2, lay.sp_axis,
-                                                                              dtype=ttnn.bfloat16),
+                                                                              dtype=kv_dt),
                       persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(dev[2].shape, 2, lay.sp_axis,
-                                                                              dtype=ttnn.bfloat16),
+                                                                              dtype=kv_dt),
                       logical_n=rows.padded_len, program_config=pc, compute_kernel_config=comp, dim=2,
                       multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.sp_axis),
                       num_links=ccl.num_links, cluster_axis=lay.sp_axis, mesh_device=mesh_device,
