@@ -351,8 +351,15 @@ void py_module(nb::module_& m) {
             }
             std::vector<BorrowedShard> shards;
             shards.reserve(shard_objs.size());
-            for (const auto& obj : shard_objs) {
-                shards.push_back(nb::cast<BorrowedShard>(obj));
+            for (size_t idx = 0; idx < shard_objs.size(); ++idx) {
+                BorrowedShard shard;
+                if (!nb::try_cast<BorrowedShard>(shard_objs[idx], shard, /*convert=*/false)) {
+                    throw std::invalid_argument(fmt::format(
+                        "{}: shard {} must be a C-contiguous uint16 CPU ndarray (implicit conversion is not allowed)",
+                        what,
+                        idx));
+                }
+                shards.push_back(std::move(shard));
             }
             const auto& first = shards.front();
             if (first.ndim() == 0U) {

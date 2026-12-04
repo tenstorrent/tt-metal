@@ -85,6 +85,18 @@ def test_borrowed_shards_rejects_bad_inputs(expect_error):
     empty = np.zeros((1, 1, 0, 32), dtype=np.uint16)
     with expect_error(ValueError, "zero elements"):
         ttml.core.distributed.borrowed_shards_host([empty])
+    # Strided (non-C-contiguous) and wrong-dtype arrays must be rejected without implicit copy/conversion.
+    strided = np.zeros((1, 1, 32, 64), dtype=np.uint16)[..., ::2]
+    assert not strided.flags["C_CONTIGUOUS"]
+    with expect_error(ValueError, "C-contiguous uint16"):
+        ttml.core.distributed.borrowed_shards_host([strided])
+    with expect_error(ValueError, "C-contiguous uint16"):
+        ttml.core.distributed.borrowed_shards_to_device([strided])
+    wrong_dtype = np.zeros((1, 1, 32, 32), dtype=np.float32)
+    with expect_error(ValueError, "C-contiguous uint16"):
+        ttml.core.distributed.borrowed_shards_host([wrong_dtype])
+    with expect_error(ValueError, "C-contiguous uint16"):
+        ttml.core.distributed.borrowed_shards_to_device([wrong_dtype])
 
 
 @pytest.mark.requires_device
