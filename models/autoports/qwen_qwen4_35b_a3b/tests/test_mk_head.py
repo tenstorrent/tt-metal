@@ -57,22 +57,23 @@ def stage_times(prog):
 
 
 def topk_profile(prog):
-    """hd_topk / hd_merge probe words (head.hpp), max over cores of chip 0: per RISC scan start (µs from the chip's
-    first kernel start), scan / finish+write cycles summed over users (µs); merge inbox-complete and done (µs)"""
+    """hd_topk / hd_merge probe words (head.hpp), max over cores of chip 0 (µs; absolute ones from the chip's first
+    kernel start): per RISC first slot seen, scan time (summed), list sort + send, scan end; merge inbox full, done"""
     m = list(prog.marks().values())[0]
     t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
 
-    def mx(w, absolute):
+    def mx(w, absolute, fn=max):
         xs = [int(v[w]) for v in m.values() if int(v[w]) > 0]
         if not xs:
             return None
-        return round(max(((x - t0) & 0xFFFFFFFF) if absolute else x for x in xs) / AICLK, 1)
+        return round(fn(((x - t0) & 0xFFFFFFFF) if absolute else x for x in xs) / AICLK, 1)
 
     out = {}
     for r, nm in ((0, "br"), (1, "nc")):
-        out[f"{nm}_start"] = mx(100 + 4 * r, True)
+        out[f"{nm}_first_slot"] = mx(100 + 4 * r, True, min)
         out[f"{nm}_scan"] = mx(101 + 4 * r, False)
-        out[f"{nm}_finish_write"] = mx(102 + 4 * r, False)
+        out[f"{nm}_send"] = mx(102 + 4 * r, False)
+        out[f"{nm}_scan_end"] = mx(103 + 4 * r, True)
     out["merge_inbox_full"] = mx(108, True)
     out["merge_done"] = mx(109, True)
     return out

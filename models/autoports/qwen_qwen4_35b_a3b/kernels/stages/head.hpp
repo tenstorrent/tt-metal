@@ -197,75 +197,169 @@ FORCE_INLINE uint32_t b_of(float f) { return __builtin_bit_cast(uint32_t, f); }
 }  // namespace hd
 
 // ---------------------------------------------------------------------------------------------------------------------
-// C: B, TR, NT (hd cores), M (merge cores), LTB (logit tile bytes), L_SEM, L_TARGET, IN_SEM, SCR (scratch CB), RT.
-// runtime args at RT: rank, n0 (first vocab tile of this core, chip-local), ntiles, lbuf, inbox, then M x (noc x, y)
+// streaming top-k. Tile n of the chip's logits (n < NTILE) lands on top-k core n % NT at slot n / NT ([TR, 32] fp32,
+// LTB bytes, written by hd_mv_io on the LM-head readers) with its flag word (16 B stride) set to 0x00010001. RISC R
+// owns users u = R, R + 2, ..: per user a 32-entry heap in local memory (key = order-preserving u32 of the fp32 bits,
+// id = chip-local vocab id, root = the worst of the kept, (key desc, id asc) order) fed while the LM head streams;
+// a slot is scanned as soon as its flag is up, then its halfword R is cleared (ready for the next launch). At the end
+// the sorted 32 per user -> the user's merge core inbox slot (u / M) NT + rank, + 1 on its HD_IN semaphore.
+namespace hd {
+constexpr uint32_t MAXU = 16;  // users per RISC (B <= 32)
+struct Heap {
+    uint32_t key[KC];
+    uint16_t id[KC];
+    uint32_t n;
+    // a worse than b
+    FORCE_INLINE static bool worse(uint32_t ka, uint32_t ia, uint32_t kb, uint32_t ib) {
+        return ka < kb || (ka == kb && ia > ib);
+    }
+    FORCE_INLINE void push(uint32_t k, uint32_t i) {
+        if (n < KC) {  // sift up
+            uint32_t c = n++;
+            while (c > 0) {
+                const uint32_t p = (c - 1) >> 1;
+                if (!worse(k, i, key[p], id[p])) {
+                    break;
+                }
+                key[c] = key[p];
+                id[c] = id[p];
+                c = p;
+            }
+            key[c] = k;
+            id[c] = static_cast<uint16_t>(i);
+            return;
+        }
+        if (!worse(key[0], id[0], k, i)) {  // not better than the worst kept
+            return;
+        }
+        uint32_t c = 0;  // sift down from the root
+        while (true) {
+            uint32_t l = 2 * c + 1;
+            if (l >= KC) {
+                break;
+            }
+            if (l + 1 < KC && worse(key[l + 1], id[l + 1], key[l], id[l])) {
+                ++l;
+            }
+            if (!worse(key[l], id[l], k, i)) {
+                break;
+            }
+            key[c] = key[l];
+            id[c] = id[l];
+            c = l;
+        }
+        key[c] = k;
+        id[c] = static_cast<uint16_t>(i);
+    }
+    FORCE_INLINE uint32_t thr() const { return n < KC ? 0u : key[0]; }
+};
+}  // namespace hd
+
+// C: B, TR, NT (top-k cores), NTILE (chip logit tiles), M (merge cores), LTB (logit tile bytes), IN_SEM, SCR, RT.
+// runtime args at RT: rank, lbuf, flags, inbox, then M x (noc x, y)
 template <class C>
 FORCE_INLINE void hd_topk() {
-    const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
-    const uint32_t n0 = get_arg_val<uint32_t>(C::RT + 1);
-    const uint32_t ntiles = get_arg_val<uint32_t>(C::RT + 2);
-    const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 3);
-    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 4);
 #if defined(COMPILE_FOR_BRISC)
     constexpr uint32_t R = 0;
 #else
     constexpr uint32_t R = 1;
 #endif
-    // this RISC's half of the tiles
-    const uint32_t half = (ntiles + 1) / 2;
-    const uint32_t t0 = R == 0 ? 0 : half, t1 = R == 0 ? half : ntiles;
+    constexpr uint32_t NU = (C::B + 1 - R) / 2;  // users of this RISC
+    static_assert(NU <= hd::MAXU, "hd_topk: B <= 32");
+    const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
+    const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 1);
+    const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
+    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 3);
+    const uint32_t nslots = (C::NTILE - rank + C::NT - 1) / C::NT;
     const uint32_t scr = get_write_ptr(C::SCR) + R * 2 * hd::KC * 4;
-    qmk::sem_wait_ge(C::L_SEM, C::L_TARGET);
-    invalidate_l1_cache();
-    uint32_t c_scan = 0, c_rest = 0, tp = hd::now();
-    hd::stamp(100 + 4 * R, tp);
-    hd::TopK t;
-    for (uint32_t u = 0; u < C::B; ++u) {
-        t.init();
-        uint32_t tk = t.tk;                                         // the threshold in a register (push can raise it)
-        const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
-        for (uint32_t i = t0; i < t1; ++i) {
-            const uint32_t base = (n0 + i) * 32;
-            for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + i * C::LTB + (row + f * 256) * 4);
-                const uint32_t b0 = base + f * 16;
-                // the 16 loads issue back to back (no store in between), then one compare per row of 16
-                uint32_t v[16];
+    hd::Heap h[NU > 0 ? NU : 1];
+    for (uint32_t j = 0; j < NU; ++j) {
+        h[j].n = 0;
+    }
+    uint64_t pend = nslots >= 64 ? ~0ull : ((1ull << nslots) - 1);
+    uint32_t c_scan = 0, t_first = 0;
+    while (pend) {
+        invalidate_l1_cache();
+        for (uint32_t s = 0; s < nslots; ++s) {
+            if (!((pend >> s) & 1)) {
+                continue;
+            }
+            volatile uint16_t* f = reinterpret_cast<volatile uint16_t*>(flags + s * 16) + R;
+            if (*f == 0) {
+                continue;
+            }
+            const uint32_t t0 = hd::now();
+            if (!t_first) {
+                t_first = t0;
+            }
+            pend &= ~(1ull << s);
+            const uint32_t base = (s * C::NT + rank) * 32;
+            for (uint32_t j = 0; j < NU; ++j) {
+                const uint32_t u = 2 * j + R;
+                const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
+                hd::Heap& hp = h[j];
+                uint32_t tk = hp.thr();
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + s * C::LTB + (row + fc * 256) * 4);
+                    uint32_t v[16];
 #pragma GCC unroll 16
-                for (uint32_t c = 0; c < 16; ++c) {
-                    v[c] = p[c];
-                }
-                uint32_t mx = 0;
-#pragma GCC unroll 16
-                for (uint32_t c = 0; c < 16; ++c) {
-                    v[c] = hd::key_of(v[c]);
-                    mx = v[c] > mx ? v[c] : mx;
-                }
-                if (__builtin_expect(mx >= tk, 0)) {
                     for (uint32_t c = 0; c < 16; ++c) {
-                        if (v[c] >= tk) {
-                            t.push(v[c], b0 + c);
-                            tk = t.tk;
+                        v[c] = p[c];
+                    }
+                    uint32_t mx = 0;
+#pragma GCC unroll 16
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        v[c] = hd::key_of(v[c]);
+                        mx = v[c] > mx ? v[c] : mx;
+                    }
+                    if (__builtin_expect(mx >= tk, 0)) {
+                        for (uint32_t c = 0; c < 16; ++c) {
+                            if (v[c] >= tk) {
+                                hp.push(v[c], base + fc * 16 + c);
+                                tk = hp.thr();
+                            }
                         }
                     }
                 }
             }
+            *f = 0;  // this RISC is done with the slot
+            c_scan += hd::now() - t0;
         }
-        const uint32_t t1 = hd::now();
-        c_scan += t1 - tp;
-        t.finish();
+    }
+    const uint32_t t_end = hd::now();
+    // sorted lists -> merge inboxes
+    for (uint32_t j = 0; j < NU; ++j) {
+        const uint32_t u = 2 * j + R;
+        hd::Heap& hp = h[j];
+        uint32_t k[hd::KC], id[hd::KC];
+        const uint32_t n = hp.n;
+        for (uint32_t a = 0; a < n; ++a) {  // insertion sort, best first
+            const uint32_t kk = hp.key[a], ii = hp.id[a];
+            uint32_t b = a;
+            while (b > 0 && hd::better(kk, ii, k[b - 1], id[b - 1])) {
+                k[b] = k[b - 1];
+                id[b] = id[b - 1];
+                --b;
+            }
+            k[b] = kk;
+            id[b] = ii;
+        }
         noc_async_writes_flushed();  // the previous user's list left the scratch
-        t.store(scr);
-        const uint32_t m = u % C::M, slot = ((u / C::M) * C::NT + rank) * 2 + R;
-        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 5 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 6 + 2 * m);
+        volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(scr);
+        for (uint32_t a = 0; a < hd::KC; ++a) {
+            o[a] = a < n ? k[a] : 0u;
+            o[hd::KC + a] = a < n ? id[a] : 0xFFFFu;
+        }
+        const uint32_t m = u % C::M, slot = (u / C::M) * C::NT + rank;
+        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 4 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 5 + 2 * m);
         noc_async_write(scr, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
         noc_async_write_barrier();
         qmk::sem_inc(mx, my, C::IN_SEM);
-        tp = hd::now();
-        c_rest += tp - t1;
     }
+    hd::stamp(100 + 4 * R, t_first);
     hd::stamp(101 + 4 * R, c_scan);
-    hd::stamp(102 + 4 * R, c_rest);
+    hd::stamp(102 + 4 * R, hd::now() - t_end);
+    hd::stamp(103 + 4 * R, t_end);
     noc_async_write_barrier();
     qmk::mark(C::MARK);
 }
@@ -283,7 +377,7 @@ FORCE_INLINE void hd_merge() {
     const uint32_t cbuf = get_arg_val<uint32_t>(C::RT + 2);
     const uint32_t px = get_arg_val<uint32_t>(C::RT + 3), py = get_arg_val<uint32_t>(C::RT + 4);
     const uint32_t nu = (C::B - m + C::M - 1) / C::M;  // users of this merge core
-    constexpr uint32_t SLOTS = 2 * C::NT, SLOT_W = 2 * hd::KC;
+    constexpr uint32_t SLOTS = C::NT, SLOT_W = 2 * hd::KC;  // one list per (top-k core, user)
     constexpr uint32_t XTB = C::TR * 32 * 2;  // [TR, 32] bf16 tile bytes
     qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
     invalidate_l1_cache();

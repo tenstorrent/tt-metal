@@ -132,6 +132,39 @@ class SplitOutMatvec(Matvec):
         return cl
 
 
+class HeadMatvec(Matvec):
+    """the LM head: a Matvec whose output mover is head_mv.hpp's hd_mv_io: tile n -> top-k core n % NT at slot
+    n // NT, then that slot's ready flag (flags tensor, 16 B per slot), so the top-k scans while the LM head streams"""
+
+    headers = ("stages/matvec.hpp", "stages/head_mv.hpp")
+
+    def __init__(self, *a, flags=None, **kw):
+        super().__init__(*a, **kw)
+        self.flags = flags
+
+    def tensors(self):
+        return super().tensors() + [self.flags]
+
+    def calls(self, b):
+        cl = super().calls(b)
+        cores = self.out.cores
+        nd = len(cores)
+        la, fa = self.out.addr.buffer_address(), self.flags.buffer_address()
+        dargs = [v for c in cores for v in (*b.noc_xy(c), la, fa, 0)]
+        for c in cl:
+            if c.risc == "nc":
+                assert c.fn == "mv_io"
+                c.fn = "hd_mv_io"
+                inner = c.rt
+
+                def rt(chip, core, inner=inner):
+                    v = list(inner(chip, core))
+                    return v[: len(v) - 5 * nd] + dargs
+
+                c.rt = rt
+        return cl
+
+
 class _TopkMerge(Stage):
     headers = ("stages/head.hpp",)
 
@@ -146,16 +179,16 @@ class _TopkMerge(Stage):
         lb, ib, cb = hd.lbuf.buffer_address(), hd.inbox.buffer_address(), hd.cbuf.buffer_address()
         px, py = b.noc_xy(hd.producer)
 
+        fl = hd.flags.buffer_address()
+
         def rt_t(chip, core):
-            r = rank[core]
-            n0, n1 = hd.ranges[r]
-            return [r, n0, n1 - n0, lb, ib] + mxy
+            return [rank[core], lb, fl, ib] + mxy
 
         def rt_m(chip, core):
             return [mrank[core], ib, cb, px, py]
 
-        tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, LTB=b.tr * TILE * 4, L_SEM=hd.l_sem,
-                  L_TARGET=hd.l_out.targets[hd.tk[0]], IN_SEM=hd.in_sem, SCR=hd.scr)  # fmt: skip
+        tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, NTILE=VCHIP // TILE, M=hd.m, LTB=b.tr * TILE * 4, IN_SEM=hd.in_sem,
+                  SCR=hd.scr)  # fmt: skip
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
         cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ("br", "nc")]
@@ -244,16 +277,17 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.merge = hd.cores[: hd.m]
     tr = b.tr
     hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
-    # LM head: chip c's vocab slice, output tiles split over the hd cores
+    # LM head: chip c's vocab slice; output tile n -> top-k core n % NT, slot n // NT (+ its ready flag)
     nt_v = VCHIP // TILE
-    hd.ranges = [(r * nt_v // hd.nt, (r + 1) * nt_v // hd.nt) for r in range(hd.nt)]
-    wmax = max(n1 - n0 for n0, n1 in hd.ranges)
+    hd.nslots = -(-nt_v // hd.nt)
+    assert hd.nslots <= 64, f"top-k: {hd.nt} cores -> {hd.nslots} slots per core (<= 64)"
     b.role("hd", hd.cores)
-    hd.lbuf = b.l1_sharded(hd.tk, [tr, wmax * TILE], "fp32", tile_rows=tr)
+    hd.lbuf = b.l1_sharded(hd.tk, [tr, hd.nslots * TILE], "fp32", tile_rows=tr)
+    hd.flags = b.l1_sharded(hd.tk, [1, hd.nslots * 4], "u32")
     hd.l_out = OutL1(list(hd.tk), hd.lbuf, "hd_l")
     ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
-    hd.lm = b.add(SplitOutMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
-                                  ranges=hd.ranges))  # fmt: skip
+    hd.lm = b.add(HeadMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
+                             flags=hd.flags))  # fmt: skip
     del ws
     hd.l_sem = b.sem("hd_l", hd.tk)
     hd.in_sem = b.sem("hd_in", hd.cores)
@@ -262,7 +296,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
         "hd_scr", list(dict.fromkeys(hd.tk + [tuple(c) for c in stream.cores])), "u32", 1, page_bytes=SCR_BYTES
     )
     nu = -(-b.batch // hd.m)
-    hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * 2 * KC], "u32")
+    hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * KC], "u32")
     hd.cbuf = b.l1_sharded([hd.producer], [tr, 512], "bf16", tile_rows=tr)
     hd.c_sem = b.sem("hd_c", [hd.producer])
     b.add(_TopkMerge(hd))
@@ -288,8 +322,9 @@ def read_logits(hd, B: int, chip: int) -> torch.Tensor:
     t = ttnn.to_torch(ttnn.get_device_tensors(hd.lbuf)[chip]).float()  # [nt * TR, wmax * 32] tile layout undone
     rows = t.shape[0] // hd.nt
     out = torch.zeros(B, VCHIP)
-    for r, (n0, n1) in enumerate(hd.ranges):
-        out[:, n0 * TILE : n1 * TILE] = t[r * rows : r * rows + B, : (n1 - n0) * TILE]
+    for n in range(VCHIP // TILE):
+        r, s = n % hd.nt, n // hd.nt
+        out[:, n * TILE : (n + 1) * TILE] = t[r * rows : r * rows + B, s * TILE : (s + 1) * TILE]
     return out
 
 
