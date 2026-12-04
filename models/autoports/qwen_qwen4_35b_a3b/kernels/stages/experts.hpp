@@ -198,6 +198,33 @@ FORCE_INLINE void xp_io() {
                 hp_front -= C::M * C::NP;
             }
         }
+        // mover: (c) before (b), as in the compute (D before RED): the owner's (b) waits for the compute's act tiles of
+        // RED(s - L1), which the compute produces after D(s - L2), which needs (c)'s act tiles
+        // (c) D(i), i = s - L2: pull the block's act tiles from the owners (expert el, tile j -> el * 4 + j)
+        if (s >= C::L2) {
+            const uint32_t i = s - C::L2;
+            const uint32_t mb = bsize(i);
+            acr_need += 4 * oj(mb);
+            qmk::sem_wait_ge(C::S_ACR, acr_need);
+            qmk::mark(25);  // the block's act tiles ready
+            cb_reserve_back(C::CB_ACT, 4 * mb);
+            const uint32_t dst = get_write_ptr(C::CB_ACT);
+            const uint32_t src = ao_base + (i % C::DA) * OPB * C::ATB;
+            for (uint32_t j = 0; j < 4; ++j) {
+                for (uint32_t el = 0; el < mb; ++el) {
+                    const uint32_t ob = obank(j, el);
+                    noc_async_read(
+                        get_noc_addr(mx(ob), my(ob), src + (el >> SH) * C::ATB), dst + (el * 4 + j) * C::ATB, C::ATB);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(C::CB_ACT, 4 * mb);
+            for (uint32_t j = 0; j < 4; ++j) {
+                for (uint32_t o = 0; o < oj(mb); ++o) {
+                    qmk::sem_inc(mx(j + 4 * o), my(j + 4 * o), C::S_ACD);
+                }
+            }
+        }
         // (b) owners: RED(i), i = s - L1, of the block's experts this bank owns
         if (owner && s >= C::L1 && s - C::L1 < nb && owns(0) | (bsize(s - C::L1) > 1)) {
             const uint32_t i = s - C::L1;
@@ -257,31 +284,6 @@ FORCE_INLINE void xp_io() {
                 qmk::sem_wait_ge(C::S_ACD, qmkx::NGRP * (own_blocks + 1 - C::DA));
                 cb_pop_front(C::CB_AO, OPB);
                 ao_front -= OPB;
-            }
-        }
-        // (c) D(i), i = s - L2: pull the block's act tiles from the owners (expert el, tile j -> el * 4 + j)
-        if (s >= C::L2) {
-            const uint32_t i = s - C::L2;
-            const uint32_t mb = bsize(i);
-            acr_need += 4 * oj(mb);
-            qmk::sem_wait_ge(C::S_ACR, acr_need);
-            qmk::mark(25);  // the block's act tiles ready
-            cb_reserve_back(C::CB_ACT, 4 * mb);
-            const uint32_t dst = get_write_ptr(C::CB_ACT);
-            const uint32_t src = ao_base + (i % C::DA) * OPB * C::ATB;
-            for (uint32_t j = 0; j < 4; ++j) {
-                for (uint32_t el = 0; el < mb; ++el) {
-                    const uint32_t ob = obank(j, el);
-                    noc_async_read(
-                        get_noc_addr(mx(ob), my(ob), src + (el >> SH) * C::ATB), dst + (el * 4 + j) * C::ATB, C::ATB);
-                }
-            }
-            noc_async_read_barrier();
-            cb_push_back(C::CB_ACT, 4 * mb);
-            for (uint32_t j = 0; j < 4; ++j) {
-                for (uint32_t o = 0; o < oj(mb); ++o) {
-                    qmk::sem_inc(mx(j + 4 * o), my(j + 4 * o), C::S_ACD);
-                }
             }
         }
     }
