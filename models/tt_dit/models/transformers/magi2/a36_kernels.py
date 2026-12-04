@@ -311,8 +311,9 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
 # gseg: gate_mul_g reading the SDPA's per-segment outputs (no concat, no nlp_concat_heads).
 # MAGI2_A68=0 turns both off, MAGI2_A68_QKH / MAGI2_A68_GSEG each.
 _A68 = os.environ.get("MAGI2_A68", "1") == "1"
+# rtp: with ring2, rtw1 writing ring2.pack_routing's packed ids / bf16 weights (no dense weights, no pack op)
 # rtw1: route()'s tail after top-k (route_probs, ttnn.sum, clamp, route_divide) as one op (route_weights mode 3)
-for _k in ("qkh", "gseg", "rtw1"):
+for _k in ("qkh", "gseg", "rtw1", "rtp"):
     A36[_k] = os.environ.get(f"MAGI2_A68_{_k.upper()}", "1" if _A68 else "0") == "1"
 QK_V = 8
 
@@ -442,7 +443,7 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
     return _launch([a0, a1, g, res] if len(outs) == 2 else [a0, g, res], kernels, cbs, phash, [a0, a1, g], [res])
 
 
-RT_S, RT_M, RT_RAW, RT_D, RT_OUT = 0, 1, 2, 3, 16
+RT_S, RT_M, RT_RAW, RT_D, RT_OUT, RT_PK = 0, 1, 2, 3, 16, 4
 
 
 def route_probs(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int) -> ttnn.Tensor:
@@ -457,14 +458,17 @@ def route_divide(probs: ttnn.Tensor, denom: ttnn.Tensor, scale: float) -> ttnn.T
     return route_weights(probs, denom, 0, scale, mode=2)
 
 
-def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float, mode: int = 0) -> ttnn.Tensor:
+def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float, mode: int = 0,
+                  pack: bool = False) -> ttnn.Tensor:  # fmt: skip
     """a36 "rtw": MultiHeadMoE.route()'s tail after ttnn.topk as one op: scores [1, h, S, E] fp32 (sigmoid of the
     logits), indices [1, h, S, k] uint16 / uint32 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask
     / clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
     tilize, multiply, sum, clamp, divide, multiply. The row sum is exact fp32 adds (ttnn.sum's reduce rounds the
     terms otherwise): close, not bit-identical (and the pass's routing then diverges: use modes 1 + 2).
     mode 1: route_probs; mode 2: route_divide (indices = the denominator); mode 3 (a68 "rtw1"): mode 0 with the
-    row sum as ttnn.sum's own SFPU path (running tile sum + sfpu_reduce ROW): bit-identical to modes 1 + 2."""
+    row sum as ttnn.sum's own SFPU path (running tile sum + sfpu_reduce ROW): bit-identical to modes 1 + 2.
+    pack (a68 "rtp", mode 3 only): instead of the dense weights, ring2.pack_routing(indices, weights)'s [1, h, S, 2k]
+    bf16 tile (ids, bf16 weights rounded to nearest even), packed by the writer from the weight tiles in L1."""
     import numpy as np
 
     assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
@@ -479,9 +483,14 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
     assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
     units, et = _rows(scores) // TILE, E // TILE
     device = scores.device()
-    out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
+    assert not pack or mode == 3, mode
+    if pack:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(scores.shape)[:-1] + [2 * k]), ttnn.bfloat16,
+                                             ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    else:
+        out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
     io = [scores, indices, out]
-    key = ("route", id(device), units, et, k, f32_bits(scale), idx32, mode) + tuple(
+    key = ("route", id(device), units, et, k, f32_bits(scale), idx32, mode, pack) + tuple(
         t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -490,11 +499,19 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         wd = _work_defines(units, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
+        if pack:  # the writer's private index tile + packed tile
+            cbs.append(ttnn.CBDescriptor(total_size=TILE * TILE * (4 if idx32 else 2) + BF16_TILE, core_ranges=cores,
+                                         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=RT_PK,
+                                         data_format=ttnn.bfloat16, page_size=BF16_TILE)]))  # fmt: skip
         reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 or mode == 2 else 2)]
         wd = wd + [("RT_MODE", str(mode))]
         reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
         reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
         writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        if pack:
+            writer_ct = [RT_OUT, RT_PK, et, k, TILE * TILE * (4 if idx32 else 2)]
+            writer_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
+            writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args()
         fmax = float(np.finfo(np.float32).max)
         compute_ct = [RT_S, RT_M, RT_D, RT_OUT, et, f32_bits(1e-12), f32_bits(fmax), f32_bits(scale)]
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
@@ -508,9 +525,10 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
                                   defines=wd + [("RT_IDX32", str(int(idx32)))]),
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
-                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_a68_rtp.cpp" if pack else "writer_mhc_mix.cpp"),
+                                  core_ranges=cores, compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0] if pack else [0], config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + [("RT_IDX32", str(int(idx32)))]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_route.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
                                   defines=wd),
@@ -518,7 +536,7 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686342 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [scores, indices], [out])
+    return _launch(io, kernels, cbs, phash, [scores, indices], [indices, out] if pack else [out])
 
 
 EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16

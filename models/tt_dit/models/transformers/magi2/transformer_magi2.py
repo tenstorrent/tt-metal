@@ -1004,12 +1004,13 @@ class CoreMultiHeadMoE(Module):
                 ttnn.deallocate(t)
         return self._r2_w
 
-    def _use_r2(self, x_heads: ttnn.Tensor) -> bool:
+    def _use_r2(self, x_heads: ttnn.Tensor, pre: bool = False) -> bool:
+        """`pre`: before route() (last_indices not yet set by this call)."""
         from . import ring2
 
         return (R2["on"] and self.fused_experts and self._use_expk() and (self.lp_expk_fidelity is None or R2["lp"])
                 and not NAN_WATCH["on"] and not LOADSTATS["on"] and self.local_experts == 32
-                and getattr(self, "last_indices", None) is not None and x_heads.layout == ttnn.TILE_LAYOUT
+                and (pre or getattr(self, "last_indices", None) is not None) and x_heads.layout == ttnn.TILE_LAYOUT
                 and ring2.supported(x_heads.device(), self.local_heads, x_heads.shape[2] * self.layout.sp,
                                     self.layout.sp, self.top_k))  # fmt: skip
 
@@ -1025,7 +1026,9 @@ class CoreMultiHeadMoE(Module):
         if self._r2_dev is None:
             self._r2_dev = ring2.device_info(lay)
         x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
-        packed = ring2.pack_routing(self.last_indices, weights)
+        packed, self._r2_packed = getattr(self, "_r2_packed", None), None  # a68 rtp: packed by route()
+        if packed is None:
+            packed = ring2.pack_routing(self.last_indices, weights)
         r2_all = lm.all_gather(lay.ccl_manager, packed, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         ttnn.deallocate(packed)
         if sec:
@@ -1761,8 +1764,9 @@ class CoreMultiHeadMoE(Module):
             logger.warning(f"top-k mask scatter not supported, using comparisons: {e}")
             return None
 
-    def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
-        """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
+    def route(self, x_heads: ttnn.Tensor, pack_ok: bool = False) -> ttnn.Tensor | None:
+        """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k). pack_ok (ring2
+        will run): may instead leave ring2.pack_routing(indices, weights) in self._r2_packed and return None (a68 rtp)."""
         h, s = x_heads.shape[1], x_heads.shape[2]
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         scores = sb = None
@@ -1796,6 +1800,17 @@ class CoreMultiHeadMoE(Module):
                 denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
                 return a36k.route_divide(probs, denom, self.route_scale)
 
+            from . import ring2
+
+            if (pack_ok and a36k.A36["rtw1"] and a36k.A36["rtp"] and ring2.PACK["one"] and ring2.PACK["kernel"]
+                    and ring2.PACK["round"] == 1 and 2 * self.top_k <= 16):  # fmt: skip
+                # a68 rtp: the 4 ops + ring2's pack as one, checked bitwise against rtw1 + pack_kernel
+                got = a36k.checked("rtp", tuple(scores.padded_shape), lambda: a36k.route_weights(
+                    scores, indices, self.top_k, self.route_scale, mode=3, pack=True), lambda: ring2.pack_kernel(
+                    indices, a36k.route_weights(scores, indices, self.top_k, self.route_scale, mode=3)))  # fmt: skip
+                if got is not None:
+                    self._r2_packed = got
+                    return None
             if a36k.A36["rtw1"]:  # a68: the 4 ops as one (mode 3), checked bitwise against them
                 got = a36k.checked("rtw1", tuple(scores.padded_shape), lambda: a36k.route_weights(
                     scores, indices, self.top_k, self.route_scale, mode=3), fast)  # fmt: skip
@@ -1856,7 +1871,8 @@ class CoreMultiHeadMoE(Module):
                 logger.warning(f"MoE head split by nlp_create_qkv_heads failed: {type(e).__name__}: {e}")
         if x_heads is None:
             x_heads = _heads(x, hl, d, True)  # [1, hl, R, d]
-        weights = self.route(x_heads)  # [1, hl, R, E] fp32
+        # a68 rtp: with ring2, route() may return None and leave the packed routing in self._r2_packed
+        weights = self.route(x_heads, pack_ok=self._use_r2(x_heads, pre=True))  # [1, hl, R, E] fp32
         if sec:
             sec.mark("route_topk_weights")
         if self._use_r2(x_heads):
@@ -1869,6 +1885,9 @@ class CoreMultiHeadMoE(Module):
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out
+        if weights is None:  # (rtp packed for ring2, which then did not apply: the dense weights after all)
+            self._r2_packed = None
+            weights = self.route(x_heads)
         # Every row of the ring for this head group; then this device's experts on all of them.
         from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
