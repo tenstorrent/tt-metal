@@ -54,6 +54,11 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 #define SDPA_RING_ABLATE 0
 #endif
 constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
+// a65 (host env TT_SDPA_RING_P1_GROUP=1): phase 1 runs the previous row's softmax as one group per row.
+#ifndef SDPA_RING_P1_GROUP
+#define SDPA_RING_P1_GROUP 0
+#endif
+constexpr bool kSdpaP1Group = SDPA_RING_P1_GROUP == 1;
 #ifdef SDPA_RING_ZONES
 constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
 constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
@@ -1117,7 +1122,7 @@ static void sdpa_inner_loop_step(
         const uint32_t first_half_last_sb = (active_Sk / 2 - 1) / actual_sbw;
 
         for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
-            if (q_subblock > 0) {
+            if (!kSdpaP1Group && q_subblock > 0) {
                 uint32_t prev_q_subblock = q_subblock - 1;
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
@@ -1148,7 +1153,7 @@ static void sdpa_inner_loop_step(
                     qkt_subblock_h,
                     in0_block_w,
                     in0_block_w,
-                    /*skip_pack_configure=*/q_subblock == 0);
+                    /*skip_pack_configure=*/kSdpaP1Group || q_subblock == 0);
                 // Signal the first half is committed so run()#1 overlaps the second-half
                 // pack. STALL_PACK drains the L1 writes before the token retires.
                 if (overlap_first_half && kt_subblock == first_half_last_sb) {
@@ -1159,6 +1164,27 @@ static void sdpa_inner_loop_step(
         }
         // Restore float16b for mask/reduce after Q@KT.
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+
+        // Grouped phase 1 (SDPA_RING_P1_GROUP): the previous row's in-place softmax runs after this row's whole
+        // Q@K^T instead of one column block before each matmul block, so each row pays one sub init and one
+        // matmul init instead of one per column block. Same tiles, same order per tile: bit-identical.
+        if constexpr (kSdpaP1Group) {
+            if (q_subblock > 0) {
+                for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
+                    sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                        cb_qkt_im,
+                        cur.max,
+                        cur.sum,
+                        KT_stride,
+                        q_subblock - 1,
+                        kt_subblock * actual_sbw,
+                        qkt_subblock_h,
+                        actual_sbw,
+                        /*skip_pack_configure=*/false);
+                }
+                sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
+            }
+        }
 
         // Mask stamp/apply: L1-accumulate the mask onto cb_qkt_im for this row group. A dense
         // user-provided mask and the structured lightweight palette are mutually exclusive — the

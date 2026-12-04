@@ -2522,6 +2522,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && (zones[0] == '1' || zones[0] == '2')) {
         defines["SDPA_RING_ZONES"] = std::string(1, zones[0]);  // 1: all K-step zones, 2: the K step and its phases
     }
+    if (const char* g = std::getenv("TT_SDPA_RING_P1_GROUP"); g != nullptr && g[0] == '1') {
+        defines["SDPA_RING_P1_GROUP"] = "1";
+    }
     if (const char* ra = std::getenv("TT_SDPA_RING_READER_ABLATE"); ra != nullptr && *ra != '\0') {
         defines["SDPA_RING_READER_ABLATE"] = std::to_string(std::strtoul(ra, nullptr, 0));
     }
