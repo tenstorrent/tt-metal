@@ -233,3 +233,35 @@ def test_quasar_upsample_bilinear(device, batch_size, channels, height, width, s
 
     assert_with_pcc(expected, actual, 0.999)
     assert torch.allclose(actual, expected, atol=1e-1, rtol=5e-2)
+
+
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1_input", "dram_input"])
+@pytest.mark.parametrize("B, C, HW", [(1, 3, 64), (2, 4, 128)])
+def test_quasar_convert_to_hwc(device, buffer_type, B, C, HW):
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, B, C, HW], dtype=torch.bfloat16)
+    expected = torch_input.transpose(2, 3).reshape(1, 1, B * HW, C)
+
+    # Output on two cores; an L1 input is sharded over the same cores, a DRAM input sits in one bank.
+    out_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    if buffer_type == ttnn.BufferType.L1:
+        in_grid, in_shard_width = out_grid, HW // 2
+    else:
+        in_grid, in_shard_width = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}), HW
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        buffer_type,
+        ttnn.ShardSpec(in_grid, (B * C, in_shard_width), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(out_grid, (B * HW // 2, 8), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.Tensor(
+        torch_input, ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, mem_config=input_mem_config
+    )
+    tt_output = ttnn.experimental.quasar.convert_to_hwc(tt_input, memory_config=output_mem_config, dtype=ttnn.bfloat16)
+
+    # Channels past C are padding to the 8-channel output row and are not written.
+    assert torch.equal(ttnn.to_torch(tt_output)[..., :C], expected)
