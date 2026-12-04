@@ -207,9 +207,13 @@ chunked calls (layers 0-3 incl. the device QSA stage).
   exact (ties -> lower index), 36 / 37 == oracle, the other within tol, attention pcc 0.99996.
 - OPEN: the random cases fail the strict "kv within 1 bf16 ulp" cache check on ONE value per run (chip 1 kv [7844, 15]:
   device 1.25766e-05, oracle 1.26958e-05, 2 ulp; tie case chip 3 [6378, 16]: 4.35114e-06 vs 4.41074e-06): RoPE output
-  near 0 (cancellation), absolute error ~1e-7 from fp32 SFPU vs torch fp32. My change of the bound to 1 ulp + 1e-6 abs
-  (as the q16 check) was denied (treated as loosening a check), so the test reports FAIL on those cases; the golden
-  case passes every check. Decision left to the coordinator.
+  near 0 (cancellation), absolute error ~1e-7. The bound stays (coordinator); the random cases honestly report FAIL
+  until the source matches. Cause analysis: the device already uses host-computed fp32 cos / sin tables (as the
+  oracle); the difference is in the RMSNorm factor, the sum of squares in a different (equally valid) fp32 order
+  (8-tile column accumulation + 32-wide row reduce vs torch's vectorized CPU reduction) and the SFPU rsqrt. A CPU
+  emulation of exactly that (torch math, only the device's summation order + a correctly rounded rsqrt) puts 6 of 12.6M
+  rotated values past 1 bf16 ulp of torch, the device's rate (2 of ~4M). Matching would need torch's CPU summation
+  order (ISA-dependent vector-lane / accumulator layout) reproduced on the SFPU: not done.
 - Time per QSA layer (busiest chip, synchronized sections, 2nd run): 4K 16.7-17.6 ms, 32K 193-196 ms (bf8 mask; bf16
   mask 201-203 ms; ttnn-only path 23.4 ms at 4K, the RM-mask path 1.26 s at 32K). Floor ~0.32 ms / ~3.2 ms: ~52x / ~60x
   off.
@@ -233,4 +237,5 @@ chunked calls (layers 0-3 incl. the device QSA stage).
 | score kernel, tile-mask selection, prologue kernel | 2.5 | 2.5 |
 | debug: VectorMode::R rows 0-15, head concat, lost edits (stash races), SDPA block-map trap | 1 | 2.5 |
 | perf: zero-fill removal, query chunk, bf8 mask, constant tiles | 1 | 1 |
-| 1M design (sparse slab attention + SFPU selection) | 3 | not built |
+| 1M design (sparse slab attention + SFPU selection) | 3 | NOT DONE (out of scope; estimate 2-3 s / QSA layer with it) |
+| kv 1-ulp cause analysis (rope tables, norm order emulation) | 0.5 | 0.75 |
