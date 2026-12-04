@@ -184,38 +184,51 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   (~6k) -> prologue + pass 1 (~5-7k) -> pass 2 (~3-4k) -> norm (~2.5k).
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
-- r [B, 8192] fp32 is replicated per chip and lives in L1 on NG = 16 glue cores (role "gr", `GrStream(mesh, B,
-  cores)`, `.set(r)` / `.get(chip)`): core s owns column tiles s*4 .. s*4+3 of each of the 4 branches as [32, 32]
-  fp32 tiles (rows >= B zero). The glue works on full [32, 32] tiles (an [TR, 32] activation tile is byte-identical
-  to the first TR rows of one); when TR <= 16 its elementwise SFPU work runs on faces 0-1 only (VectorMode::R).
-- `rd = add_gr_read(b, name, stream, GrWeights, producer, wdtype="bf16", fidelity="hifi4")`: norm glue -> XFeed(n,
-  K 8192) -> Matvec W_down|W_inj (8192 x 260, fp32 out, OutL1 to every glue core) -> mid glue (c = 2 sigmoid(inj/4)
-  per-branch broadcast tiles kept for the write; core 0: h = silu(d/4)) -> XFeed(h, K 256) -> Matvec W_up (256 x
-  8192, columns permuted core-major, per-destination OutL1 ranges: core s gets its 16 tiles) -> x glue (x = 1/4
-  sum_b sigmoid(u_b) n_b, fp32 n) -> XFeed(x, K 2048) = `rd.xfeed` (feed it to the block's first matvec).
-  `add_gr_write(b, rd, ar_out=ar.out)` (the FabricAllReduceStage result, packed, on the glue cores: ArOut(cores =
-  stream.cores, addr, sem_key)) or `y=` a [TR, 2048] bf16 DRAM stub: r_b += c_b * y in place. Final mixer = the read
-  with GrWeights(inject=None) (not yet tested).
-- Glue math: fp32 in DST, SFPU only (no FPU: matmul row sums lost precision). gr_sfpu.hpp: 8-lane row sums with
-  subvec_shflror1, "packed" 4-value row tiles, column broadcast with lane-mask tiles (GrStream.mm). The per-core
-  sums of r^2 are all-gathered over the 16 cores (semaphore "gr_p") and summed in the same order everywhere, so all
-  cores and chips agree bitwise. The compute pack thread owns the persistent tensor-backed CBs (R, MM): it does
-  their reserve/push. copy() must reconfigure the srcA format (copy_init does not; y is bf16, the rest fp32).
-- L1: the n broadcast needs x_land [TR, 8192] bf16 (256 KB at TR 16, 512 KB at TR 32) on every rectangle core;
-  TR 32 (B > 16) does not fit next to the weight ring yet (open). Everything else is small (W_up output: 32 KB/core).
-- Measured, tests/test_mk_gdn_layer.py: the attention half of a GDN layer in ONE program (GR read -> in_proj -> GDN
-  -> out_proj (FarMatvec) -> fabric all-reduce -> GR write), 1x4 torus, bf16 weights, vs decode_P200_T8 goldens
-  (8 steps, GDN state carried; B = 4 is the user replicated; B = 1 and 4 bitwise equal). Worst pcc / |gain - 1|
-  over steps, L0 | L2, in_proj/out_proj at the matvec default HiFi2: x 0.999998 / 7.6e-4 | 0.999998 / 2.3e-4; GDN
-  out 0.999991 / 2.3e-3 | 0.999991 / 2.1e-3; y 0.999987 / 4.4e-3 | 0.999989 / 3.5e-3; stream_mid 0.999989 / 4.3e-3
-  | 0.999999 / 2.9e-4; state 0.999996 / 1.9e-3 | 0.999994 / 1.7e-3. HiFi2 on bf16 weights biases y low (gain
-  0.996-0.998); with --fidelity hifi4 (same time: DRAM-bound): y 0.999995 / 7.5e-4 | 0.999995 / 3.6e-4, stream_mid
-  0.999996 / 7.3e-4 | 0.9999995 / 8.9e-5, state |gain - 1| 2.4e-4 | 2.6e-4.
-  Stage ends (µs from the first mark, B = 1 | B = 4): gr_norm 3.6, n 11.2, down 18.2, gr_mid 27.5, h 28.5, up 33.9,
-  gr_x 50.7, x 53.2, in_proj 65.2, gdn 84.2 | 103.9, o 85.9 | 105.4, out_proj 90.6 | 110.2, ar 94.3 | 117.6,
-  gr_write 99.6 | 122.9. Weight floors at 512 GB/s (bf16 | bf8): down|inj 8.3 | 4.2, up 8.2 | 4.1, in_proj 24.7 |
-  12.4, out_proj 8.2 | 4.1; GDN state 2.2 (B 1) | 8.8 (B 4): sub-block ~52 | ~27 µs. The GR read is serial glue
-  (~45 µs before in_proj gets x): n broadcast 7.5, mid 9.2, x glue 16.8 are the levers.
+v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
+`GrStream(mesh, B, cores)` (`Layout(B).NG` cores: 16 for B <= 8, 32 for B <= 16), `rd = add_gr_read(b, name,
+stream, GrWeights, wdtype="bf16", fidelity="hifi4", wait=None)` -> `rd.xfeed`, `add_gr_write(b, rd, ar_out= | y=)`.
+`wait=(sem_key, target)`: the norm starts once that semaphore (on every glue core) reaches target (PLE updating r
+earlier in the same program); NCRISC waits, then releases the TRISC through a 1-page gate CB.
+- r [B, 8192] fp32 lives in L1 on the NG glue cores in a FLAT layout: RB = B rounded up to a power of 2; core s owns
+  T = 64 / NG column tiles of each branch as chunks of 32 RB values (a tiny [RB, 32] tile), back to back in NQ fp32
+  pages. All glue math is fp32 SFPU on the flat layout (gr_sfpu.hpp), so its cost scales with RB, not 32 rows.
+- One read: norm (per-core r^2 sums per (branch, row) -> 256 B all-gather over the NG cores, same summation order
+  everywhere -> rsqrt -> n = r (1 + w) S, fp32 kept for x) -> n feed -> W_down|W_inj (OutL1: core s < 8 gets tiles
+  s..8, the others tile 8 = inj) -> mid (every core: c = 2 sigmoid(inj / 4), kept for the write; core s < 8: h chunk
+  s = silu(d_s / 4)) -> h feed -> W_up (core s gets its 4 T tiles) -> x = 1/4 sum_b sigmoid(u_b) n_b -> x feed.
+- Feeds (n, h, x): every glue core writes the RB valid rows of its landing tiles into the leader's gather buffer
+  (CB G, 256 landing tiles, same address on every glue core) and incs the leader's semaphore; the leader's NCRISC
+  (NOC 1, rectangles west of it) and BRISC (NOC 0, east) each multicast the whole buffer to their rectangles once and
+  set the x epoch there. 16 glue cores multicasting their own pieces (v2 first cut) took 10-40 µs per feed even for
+  256 B (16 x 2 rects x 4 multicasts into rectangles whose readers stream weights at the same time).
+- Measured, tests/test_mk_gr.py (chain 2, steps 3, r ready -> x ready of the 2nd read, bf16 W, hifi4; x pcc
+  0.999998, mid pcc 1.0, same bars as v1): non-tiny TR 16: B 1 / 4 / 8: 32.0 / 36.4 / 43.4 µs (v1: ~53 at B 1);
+  tiny tiles (MkBuilder(tiny=True), TR = RB): B 1 / 4 / 8 / 16: 22.1 / 27.0 / 35.5 / 46.1 µs. bf8 W_down / W_up:
+  same time (the weights sit in the readers' rings before x arrives; the read is latency-bound here) and the bf16
+  bars fail (stream_mid |gain - 1| 3.1e-2, x 2.3e-3): GR stays bf16 (doc/PRECISION.md).
+  B 1 tiny breakdown (µs): norm 3.7 (r^2 partials + 256 B exchange 1.7, total + rsqrt + apply 2.0), n gather 0.4,
+  n multicast 1.4, W_down|inj 6.4, mid + h feed 2.1, W_up 5.2, x glue 1.1, x gather + multicast 1.6.
+  B 16 tiny: norm 8.3, n gather 2.5, n multicast 7.8 (256 KB of real rows), down 7.5, mid 3.5, up 7.1, x glue 6.3,
+  x feed 3.1. The two matvecs (latency after x lands: reduce + OutL1 writes) are 11.6 µs of the 22 at B 1: the
+  12 µs target needs their latency cut (matvec owner) and the norm off the critical path (below).
+- Ideas, expected -> measured (B 1, 2nd read): feeds split by NoC direction: 2x -> 1.1x (91 -> 91, non-tiny 100 ->
+  91); gather to the leader + one multicast per rectangle: ~3x -> 2.8x (91 -> 32); tiny tiles (1 row multicast,
+  not 16): -6 µs -> -10 µs (32 -> 22); h spread over 8 cores: B 16 mid 8.0 -> ~3 expected -> 3.5 measured (B 1:
+  2.8 -> 2.1). Not done: norm off the critical path (multicast r (1 + w) at once and apply the per-group s_g after
+  W_down) needs W_down to emit 4 K-group partial outputs (one per 2048 branch) - a matvec feature (owner: matvec);
+  expected -3 µs at B 1, -8 µs at B 16. Faster sigmoid in x / mid (B 16 x glue 6.3 µs: 128 sigmoid planes per core).
+- B > 16 (TR 32): plan: two 16-row halves on the same 32 glue cores (each glue function loops over 2 halves; a
+  half's flat chunk = faces 2-3 of the [32, 32] landing tile, so the gather writes it at +1 KB and the matvec
+  outputs are read from row 16 on). x_land [32, 8192] bf16 = 512 KB on every rectangle core (the open L1 problem):
+  the n feed must stay a broadcast (W_down needs all 8192 columns on every reader).
+- Hours (GR speed task): estimated 4, actual ~5.5 so far (v2 design + bring-up 2, feed diagnosis + gather 2, mid,
+  tiny, wait hook, sweeps 1.5).
+- v1 numbers (for reference, test_mk_gdn_layer.py, non-tiny, B 1): n broadcast 7.5, mid 9.2, x glue 16.8, GR read
+  ~53 µs before in_proj gets x. GDN sub-block: B 1 ~52 / B 4 ~27 µs over its weight floor (unchanged, not worked on).
+- Glue details: fp32 in DST, SFPU only (no FPU: matmul row sums lost precision). The compute pack thread owns the
+  persistent tensor-backed CBs (R, MM): it does their reserve/push. copy() reconfigures the srcA format (y is bf16).
+  Runtime args: the NCRISC and leader-feed calls carry the NoC map (4 + 2 NG + 6 per rectangle words); the others 2
+  words (program-size limit at NG 32 with two reads per program).
 
 ## Fabric all-reduce stage (tt/mk/far_stage.py; kernels stages/fabric_ar.hpp + far_mk.hpp + far_mv.hpp)
 - Mesh: open with `tt/mk/mesh.py open_mesh()` (default "torus": FABRIC_2D_TORUS_X + tools/qb2_1x4_ring_mgd.textproto,

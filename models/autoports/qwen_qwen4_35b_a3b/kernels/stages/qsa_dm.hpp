@@ -1176,10 +1176,10 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
                 sem_wait_ge(x.a.xw_sem, x.a.xw_target);
                 for (uint32_t c = 0; c < p.B; ++c) {
                     sem_inc(x.core(c, get_semaphore(SEM_X)), 1);
-                    if (p.hlp) {
+                    if (p.hlp && c < p.Bh) {
                         sem_inc(x.core(p.qcore(c), get_semaphore(SEM_X)), 1);
                     }
-                    if (p.hlp == 2) {
+                    if (p.hlp == 2 && c < p.Bh) {
                         sem_inc(x.core(p.gcore(c), get_semaphore(SEM_X)), 1);
                     }
                 }

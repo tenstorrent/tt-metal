@@ -84,9 +84,11 @@ struct UserPlan {
 
 struct Plan {
     uint32_t B, NC, TR, CH, q, qt, any_sparse;
-    uint32_t hlp;  // helpers per user: 2 (B <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
-                   // core NC - 1 - B - u part 2b (v row, gates); 1 (B <= NC / 4): core NC - 1 - u both; 0: the owner
-                   // does. Helpers score nothing (the score cores are [0, NC - hlp B))
+    uint32_t Bh;   // 1 + the last active slot (slots are often mostly empty: helpers follow the active span, not B)
+    uint32_t hlp;  // helpers per user: 2 (Bh <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
+                   // core NC - 1 - Bh - u part 2b (v row, gates); 1 (Bh <= NC / 4): core NC - 1 - u both; 0: the
+                   // owner does. Helpers score nothing (the score cores are [0, NC - hlp Bh)) and never are an owner
+                   // slot's core (NC - hlp Bh >= B)
     UserPlan u[BMAX];
 
     void make(const volatile int32_t* pos, uint32_t B_, uint32_t NC_) {
@@ -94,6 +96,7 @@ struct Plan {
         NC = NC_;
         TR = CH = 0;
         any_sparse = 0;
+        Bh = 0;
         for (uint32_t i = 0; i < B; ++i) {
             UserPlan& p = u[i];
             const int32_t ps = pos[i];
@@ -108,9 +111,10 @@ struct Plan {
             TR += p.ntr;
             CH += p.nch;
             any_sparse |= p.sparse;
+            Bh = p.active ? i + 1 : Bh;
         }
-        hlp = 8 * B <= NC ? 2 : (4 * B <= NC ? 1 : 0);
-        const uint32_t NS = NC - hlp * B;
+        hlp = (8 * Bh <= NC && NC >= 2 * Bh + B) ? 2 : ((4 * Bh <= NC && NC >= Bh + B) ? 1 : 0);
+        const uint32_t NS = NC - hlp * Bh;
         qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
         q = (CH + NC - 1) / NC;
         if (q < MINCH) {
@@ -120,17 +124,17 @@ struct Plan {
     // the cores holding user u's q (part 2a) and gates (part 2b); the user whose part 2 core c runs (or B) and which
     // parts (mask: 1 = q / k, 2 = v / gates)
     uint32_t qcore(uint32_t u) const { return hlp ? NC - 1 - u : u; }
-    uint32_t gcore(uint32_t u) const { return hlp == 2 ? NC - 1 - B - u : qcore(u); }
+    uint32_t gcore(uint32_t u) const { return hlp == 2 ? NC - 1 - Bh - u : qcore(u); }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;
         mask = 3;
         if (hlp == 0) {
             v = c < B ? c : B;
-        } else if (c + B >= NC) {
+        } else if (c + Bh >= NC) {
             v = NC - 1 - c;
             mask = hlp == 2 ? 1 : 3;
-        } else if (hlp == 2 && c + 2 * B >= NC) {
-            v = NC - 1 - B - c;
+        } else if (hlp == 2 && c + 2 * Bh >= NC) {
+            v = NC - 1 - Bh - c;
             mask = 2;
         }
         return (v < B && u[v].active) ? v : B;
