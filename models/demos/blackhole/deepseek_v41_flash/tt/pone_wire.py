@@ -376,6 +376,14 @@ def check_env(environ=None, layers=None):
         bad.append(
             "PONE_STORE_SNAP_AT=n needs DS41_POS_DYNAMIC=on and DS41_CHEAP_CCL=on (one owner-only send program for every pattern)"
         )
+    if env.get("PONE_WIRE_CAPTURE_RESUME") == "1" and env.get("DS41_RING_CARRY_FIXED", "1") != "0":
+        # (perf-trace audit_trace §14.1 [C]: since tail's 59f320e77d7 an eager carry read takes _ring_carry_fixed and only a capture takes the
+        # page-copy path, whose programs nothing builds before rel7's capture: capturing the resumed chunk (it reads its carry from the ring)
+        # would hit "Cannot load new binaries during trace capture". Off until those programs are built at boot.)
+        bad.append(
+            "PONE_WIRE_CAPTURE_RESUME=1 with DS41_RING_CARRY_FIXED on: the resumed chunk's capture needs the ring carry's page-copy programs "
+            "built before rel7's capture (perf-trace §14.1)"
+        )
     if env.get("PONE_WIRE_RESUME") == "1" and env.get("PONE_STORE_IDS_DATA") != "1":
         bad.append("PONE_WIRE_RESUME=1 (Phase B) needs PONE_STORE_IDS_DATA=1 (the store's trace-ready ids)")
     if env.get("PONE_STORE_CARRY_SRC") == "ring":

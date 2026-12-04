@@ -1334,6 +1334,9 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     PW.compose_env(e3, log=lambda s: None)
     with expect_error(ValueError, "PONE_STORE_IDS_DATA"):
         PW.check_env(e3)
+    with expect_error(ValueError, "PONE_WIRE_CAPTURE_RESUME=1 with DS41_RING_CARRY_FIXED"):  # (perf-trace §14.1)
+        PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1"))
+    assert PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1", DS41_RING_CARRY_FIXED="0"))
     ft, m, p, st, tl, be = mk()
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
     st.resume_ok = lambda: False
