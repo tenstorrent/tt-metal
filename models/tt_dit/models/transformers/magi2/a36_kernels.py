@@ -70,8 +70,9 @@ A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if k in S18_ON or (k not in S18_OFF and ((_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET)))
                          else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
-# a73 "qkrmg": qkrm also with GQA k (the refiner's 8 q + 2 kv heads; qk_norm_rope). Opt-in until measured.
-A36["qkrmg"] = os.environ.get("MAGI2_A36_QKRMG", "0") == "1"
+# a73 "qkrmg": qkrm also with GQA k (the refiner's 8 q + 2 kv heads; qk_norm_rope). Default on: bit-identical
+# (velocity maxdiff 0), refiner CFG pass 9.96-10.03 -> 9.83-9.97 s (256911, functional c03u14, 3x alternated)
+A36["qkrmg"] = os.environ.get("MAGI2_A36_QKRMG", "1") == "1"
 # a73 "gexpc": gate_mul_g's reader builds a head's fp32 gate tile once and copies it in L1 for the head's other column
 # tiles (1024 scalar stores per tile before). Opt-in until measured; with the refiner's gexp (MAGI2_RF_GEXP).
 A36["gexpc"] = os.environ.get("MAGI2_A36_GEXPC", "0") == "1"
