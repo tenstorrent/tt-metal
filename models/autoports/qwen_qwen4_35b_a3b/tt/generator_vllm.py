@@ -50,6 +50,7 @@ try:  # the plugin applies fabric_config before opening the mesh; importing ttnn
 except Exception:  # host-only unit tests
     _FABRIC = None
 
+_BACKEND = os.environ.get("QWEN4_BACKEND", "real")  # real: tt/generator.py (the TT model); stub: tt/stub_model.py
 _PREFIX_CACHING = os.environ.get("QWEN4_PREFIX_CACHING", "0") == "1"  # skeleton default off; flip once the model's
 # prefill resumes from a state block (see "prefix caching" in doc/SERVING.md)
 _MAX_CONTEXT = 1048576
@@ -83,7 +84,8 @@ class Qwen4TTForCausalLM:
         "supports_chunked_prefill": True,  # prefill_forward resumes at any start_pos (needed for align + prefix cache)
         # >>> REAL MODEL: set False if prefill cannot continue from inside an attention KV block; the scheduler then
         # aligns every non-final chunk to the attention block size.
-        "supports_prefill_resume_inside_kv_block": True,
+        # real: QSA prefill never resumes inside an indexer group (non-final chunks end on 1024-token blocks)
+        "supports_prefill_resume_inside_kv_block": _BACKEND == "stub",
         "supports_prefix_caching": _PREFIX_CACHING,
         "supports_async_decode": True,  # split decode_forward(read_from_device=False)/read_decode_output/process_*
         "supports_sample_on_device": True,
@@ -115,7 +117,16 @@ class Qwen4TTForCausalLM:
         env = os.environ.get("QWEN4_KV_POOL_TOKENS")
         if env:
             return int(env)
-        return max(262144, int(max_model_len or 0))
+        if _BACKEND != "real":
+            return max(262144, int(max_model_len or 0))
+        from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+
+        plan = GC.dram_plan(slots=int(max_num_seqs or 32))
+        pool = plan["pool_tokens"]
+        logger.info(f"Qwen4 DRAM plan (per chip): {plan}")
+        if max_model_len and pool < int(max_model_len):
+            raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {max_num_seqs} seqs ({plan})")
+        return pool
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
@@ -180,21 +191,31 @@ class Qwen4TTForCausalLM:
                 f"serving dimensions outside the model contract: batch {max_batch_size}, context {max_seq_len}"
             )
         t0 = time.time()
-        # >>> REAL MODEL: build the TT model here (weights -> mesh_device), return cls(model, ...).
+        if _BACKEND == "real":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
+
+            gen = Qwen4Generator(mesh_device, max_batch_size=max_batch_size, max_seq_len=max_seq_len)
+            logger.info(f"Qwen4 generator (real) constructed in {time.time() - t0:.1f}s")
+            return cls(gen, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)), real=True)
         model = Qwen4StubModel(max_batch_size, vocab_size=int(_text_cfg(hf_config).vocab_size))
         logger.info(f"Qwen4 stub model constructed in {time.time() - t0:.1f}s (mesh shape {tuple(mesh_device.shape)})")
         return cls(model, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)))
 
-    def __init__(self, model, max_batch_size, max_seq_len, request_specific_rope=False, *, vllm_config=None, prefix=""):
+    def __init__(self, model, max_batch_size, max_seq_len, request_specific_rope=False, *, vllm_config=None, prefix="",
+                 real=False):  # fmt: skip
         # `vllm_config` in the signature is REQUIRED: vLLM's is_vllm_model() checks for it, and without it
         # `--runner generate` fails ("This model does not support --runner generate").
         self.model = model
+        self.real = real  # model is a tt/generator.py Qwen4Generator
+        self.captured = False
         self.max_batch_size, self.max_seq_len = max_batch_size, max_seq_len
         self.request_specific_rope = request_specific_rope  # prefill must then return (out, rope_deltas)
         # Decode batch buckets the model has traces for; decode pads to the nearest one that fits (else max_num_seqs).
         self.tt_supported_decode_batch_sizes = sorted(
             {b for b in (1, 2, 4, 8, 16, 32) if b < max_batch_size} | {max_batch_size}
         )
+        if real:  # one traced bucket (= max_num_seqs) until decode stacks of several B share one PLE ring
+            self.tt_supported_decode_batch_sizes = [max_batch_size]
         self.model_capabilities = dict(type(self).model_capabilities)  # instance copy: runtime reads it directly
         self.cache = None
         self._step_log = os.environ.get(
@@ -215,6 +236,10 @@ class Qwen4TTForCausalLM:
         K/V buffers of attention layer slot j, at its own block ids).  The return value is passed back as `kv_cache`.
         >>> REAL MODEL: allocate ttnn K/V per tensor_idx (bfp8, TILE, DRAM), alias the GDN state pages inside them; allocate
         only after the weights are loaded and warm up/capture traces over THIS cache."""
+        if self.real:
+            self.model.allocate(list(per_layer_specs), _is_mamba_entry)
+            self.cache = self.model.state
+            return self.cache
         attn = [e for e in per_layer_specs if not _is_mamba_entry(e)]
         mamba = [e for e in per_layer_specs if _is_mamba_entry(e)]
         shape = tuple(int(x) for x in attn[0][0])
@@ -230,6 +255,9 @@ class Qwen4TTForCausalLM:
     def zero_kv_cache_blocks(self, kv_cache=None, block_ids=()):
         """vLLM lists blocks newly given to attention groups: zero them in every K/V buffer, ordered before the step's
         forward (a reused block can hold fp32 state bytes that read as NaN/Inf in bf16)."""
+        if self.real:
+            self.model.zero_blocks(block_ids)
+            return
         (kv_cache or self.cache).zero_blocks(block_ids)
 
     # ---- prefill ----------------------------------------------------------------------------------------------------
@@ -258,6 +286,8 @@ class Qwen4TTForCausalLM:
         ends = torch.as_tensor(prompt_lens).reshape(-1).tolist()
         starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
         slots = list(range(len(ends))) if empty_slots is None else [int(s) for s in empty_slots]
+        if self.real:
+            return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0)
         groups = mamba_state.groups if mamba_state is not None else []
         rows = [(tokens[i], int(starts[i]), int(ends[i]), slots[i]) for i in range(len(ends))]
         # >>> REAL MODEL: self.model.prefill(...) over the real caches
@@ -285,6 +315,28 @@ class Qwen4TTForCausalLM:
             ms=(time.time() - t0) * 1e3,
         )
         return (out, torch.zeros(len(ends), dtype=torch.int64)) if self.request_specific_rope else out
+
+    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0):
+        n = len(ends)
+        mask = getattr(mamba_state, "intermediate_prefill_mask", None) if mamba_state is not None else None
+        inter = [bool(mask[i]) for i in range(n)] if mask is not None else [False] * n
+        if sampling_params is not None and any(inter):
+            raise ValueError("device sampling requested for an intermediate prefill chunk")
+        pt = torch.as_tensor(page_table)
+        outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter)
+        self.stats["prefill"] += 1
+        if sampling_params is not None:
+            out = torch.tensor([int(o) for o in outs], dtype=torch.int64).reshape(n, 1)
+            self.stats["device_sampled"] += 1
+        else:
+            V = next((int(o.numel()) for o in outs if o is not None), 248320)
+            out = torch.stack([o.reshape(-1).float() if o is not None else torch.zeros(V) for o in outs]).reshape(
+                n, 1, V
+            )
+            self.stats["host_sampled"] += 1
+        self._log_step(kind="prefill", rows=n, starts=starts, ends=ends, intermediate=inter,
+                       device_sampling=sampling_params is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+        return (out, torch.zeros(n, dtype=torch.int64)) if self.request_specific_rope else out
 
     # ---- decode -----------------------------------------------------------------------------------------------------
     def decode_forward(
@@ -319,6 +371,22 @@ class Qwen4TTForCausalLM:
             raise TypeError("decode_input_update_contract=1 uses reload_inputs, not reset_batch")
         if reset_sampling_state and not reload_inputs:
             raise ValueError("reset_sampling_state requires reload_inputs (host positions authoritative)")
+        if self.real:
+            if not self.captured:
+                raise RuntimeError("decode before warmup_model_decode(enable_trace=True) captured the decode trace")
+            t0 = time.time()
+            h = self.model.decode(tokens, start_pos, torch.as_tensor(page_table), sampling_params,
+                                  reload_inputs=bool(reload_inputs), reload_page_table=bool(reload_page_table),
+                                  reload_sampling_params=bool(reload_sampling_params),
+                                  reset_sampling_state=bool(reset_sampling_state), slot_remap=slot_remap)  # fmt: skip
+            device_sampling = sampling_params is not None
+            self.stats["decode"] += 1
+            self.stats["device_sampled" if device_sampling else "host_sampled"] += 1
+            self._log_step(kind="decode", rows=h["nb"], active=len(h["active"]), device_sampling=device_sampling,
+                           reload_inputs=bool(reload_inputs), reload_page_table=bool(reload_page_table),
+                           remap=slot_remap is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+            result = _Handle(h, device_sampling)
+            return self.process_decode_output_host(result, is_tokens=device_sampling) if read_from_device else result
         m = self.model
         B = tokens.shape[0]
         if (
@@ -380,6 +448,10 @@ class Qwen4TTForCausalLM:
     def process_decode_output_host(self, tt_out, is_tokens=False, **kw):
         """Handle -> host torch: tokens [B,1] int64, or logits [B,1,V]."""
         d = tt_out.data if isinstance(tt_out, _Handle) else tt_out
+        if self.real:
+            if is_tokens:
+                return self.model.read_tokens(d).reshape(-1, 1).to(torch.int64)
+            return d["logits"].reshape(d["nb"], 1, -1)
         return d.reshape(-1, 1).to(torch.int64) if is_tokens else d
 
     # ---- warmup, lifecycle ------------------------------------------------------------------------------------------
@@ -396,6 +468,11 @@ class Qwen4TTForCausalLM:
             f"Qwen4 warmup_model_decode(batch={max_batch_size}, blocks={num_blocks}, trace={enable_trace}); buckets "
             f"{self.tt_supported_decode_batch_sizes}"
         )
+        if self.real and not self.captured:
+            if not enable_trace:
+                raise ValueError("the real Qwen4 decode runs traced only (trace_mode decode_only)")
+            self.model.capture()
+            self.captured = True
 
     def release_request(
         self, slot
@@ -408,4 +485,8 @@ class Qwen4TTForCausalLM:
         pass
 
     def release_persistent_capture(self):  # release traces while the mesh is still open (called at shutdown)
+        if self.real:
+            logger.info(f"Qwen4 stats: {self.stats} generator timing: {self.model.timing}")
+            self.model.release()
+            return
         logger.info(f"Qwen4 stats: {self.stats} stub counters: {self.model.counters}")
