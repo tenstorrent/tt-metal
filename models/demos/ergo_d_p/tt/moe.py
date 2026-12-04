@@ -10,8 +10,9 @@ all of it with ``n_groups=1`` and sentinel-marks the pad rows of a chunk. Dispat
 reduce are the DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one
 dispatch group per mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by
 each expert's real token count on device: its ReLU-GLU activation ``relu(gate) * up`` with the up weights passed
-as the gate weights is ``relu(x @ up)^2``. Each expert's output RMSNorm then runs as extract -> norm -> insert;
-it has to sit between the expert and the weighted sum, so it cannot fold into the down projection.
+as the gate weights is ``relu(x @ up)^2``. Each expert's output RMSNorm then runs in place on its real rows, all
+local experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it
+cannot fold into the down projection.
 """
 
 import ttnn
@@ -245,7 +246,7 @@ class ErgoMoE:
         return self._padding[key]
 
     def _experts(self, dispatched, counts, offsets):
-        """All local experts in one launch, then each expert's RMSNorm in place on its rows."""
+        """All local experts in one launch, then all their output RMSNorms in place in another."""
         out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             dispatched,
             offsets,
@@ -258,27 +259,15 @@ class ErgoMoE:
             compute_kernel_config=self.expert_compute,
             activation=ttnn.RoutedExpertActivation.ReluGlu,
         )
-        for local in range(self.experts_per_chip):
-            y = ttnn.experimental.deepseek_prefill.extract(
-                out,
-                offsets,
-                counts,
-                self.global_expert_idx,
-                local_expert_id=local,
-                max_dispatched_tokens_per_expert=self.max_tokens,
-            )
-            y_norm = ttnn.rms_norm(
-                y,
-                weight=self.expert_norm[local],
-                epsilon=self.config.rms_norm_eps,
-                compute_kernel_config=self.norm_compute,
-            )
-            y.deallocate(True)
-            ttnn.experimental.deepseek_prefill.insert(
-                out, y_norm, offsets, counts, self.global_expert_idx, local_expert_id=local
-            )
-            y_norm.deallocate(True)
-        return out
+        return ttnn.experimental.deepseek_prefill.routed_expert_rms_norm(
+            out,
+            offsets,
+            counts,
+            self.global_expert_idx,
+            self.expert_norm,
+            epsilon=self.config.rms_norm_eps,
+            compute_kernel_config=self.norm_compute,
+        )
 
     def route(self, x, actual_start: int, actual_len: int):
         """Top-k weights and expert ids [chunk/SP, k] of ``x``; pad rows get the sentinel expert."""
