@@ -237,10 +237,22 @@ def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor | None, cos: ttnn.Tensor, sin: t
     return ttnn.generic_op(io, program)
 
 
-def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+def _remap(rows, rt_src: int) -> tuple[int, list[tuple[str, str]], tuple]:
+    """a52: rows = (n0, d0, d1, n_out) (row-tile ranges [d0, d0 + n0) and [d1, d1 + n_out - n0) of the source, as
+    patch_rows) or None -> (output row-tiles, kernel defines, key part)."""
+    if rows is None:
+        return rt_src, [], ()
+    n0, d0, d1, n_out = (int(v) for v in rows)
+    assert 0 < n0 <= n_out and d0 + n0 <= rt_src and (n0 == n_out or d1 + n_out - n0 <= rt_src), (rows, rt_src)
+    defs = [("A52_REMAP", "1"), ("A52_N0", f"{n0}u"), ("A52_D0", f"{d0}u"), ("A52_D1", f"{d1}u")]
+    return n_out, defs, (("remap", n0, d0, d1, n_out),)
+
+
+def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tensor:
     """a [1, H, R, Da] bf16 (heads), b [1, 1, R, Cb] bf16, c [1, 1, R, Cc] bf16, masks: M fp32 [1, 1, R, 1] 0/1 row
     masks -> [1, 1, R, H * Da + Cb + M * Cc] bf16 = concat([a's heads side by side, b, c * mask_0, ..., c * mask_M-1])
-    (MultiHeadMoELayer's K-concatenated input: merge_heads(a), the shared hidden, mask_kcat(c)), c's memory config."""
+    (MultiHeadMoELayer's K-concatenated input: merge_heads(a), the shared hidden, mask_kcat(c)), c's memory config.
+    a52: rows = (n0, d0, d1, n_out): only those row-tiles of the inputs (see `_remap`), output [1, 1, n_out * 32, ..]."""
     for name, t in (("a", a), ("b", b), ("c", c)):
         _interleaved(name, t, ttnn.bfloat16)
     M = len(masks)
@@ -257,16 +269,17 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
     ct = H * dt + cb + M * cc
     mlist = (list(masks) * 3)[:3]
     device = c.device()
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, ct * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
-                                         c.memory_config())  # fmt: skip
+    rt_out, rdefs, rkey = _remap(rows, rt)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rt_out * TILE, ct * TILE]), ttnn.bfloat16,
+                                         ttnn.TILE_LAYOUT, device, c.memory_config())  # fmt: skip
     io = [a, b, c, *masks, out]
     key = ("moe_kcat", id(device), H, dt, cb, cc, rt, M, rtm) + tuple(
-        t.memory_config().buffer_type for t in [a, b, c, masks[0], out])
+        t.memory_config().buffer_type for t in [a, b, c, masks[0], out]) + rkey
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(rt, grid)  # one row-tile per work unit
-        wd = _work_defines(rt, grid)
+        _, cores = _plan(rt_out, grid)  # one row-tile per work unit
+        wd = _work_defines(rt_out, grid)
         cbs = [_cb(cores, KC_OUT, 2 * ct, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
         reader_ct = [KC_OUT, KC_RAW, M, H, dt, cb, cc, rt, rtm]
         for t in [a, b, c, *mlist]:
@@ -275,7 +288,8 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_moe_kcat.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + rdefs),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
@@ -291,9 +305,11 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
     return ttnn.generic_op(io, program)
 
 
-def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tensor:
     """x [1, 1, R, C] bf16, masks: M fp32 [1, 1, R, 1] 0/1 row masks -> [1, 1, R, M * C] bf16 (block k = x on the
-    rows of modality k, zeros elsewhere), x's memory config."""
+    rows of modality k, zeros elsewhere), x's memory config. a52: rows = (n0, d0, d1, n_out): only those row-tiles
+    of x and the masks (see `_remap`; x [1, 1, R, C]), output [1, 1, n_out * 32, M * C]."""
+    remap = rows
     _interleaved("x", x, ttnn.bfloat16)
     M = len(masks)
     assert 1 <= M <= 3
@@ -306,20 +322,24 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
     assert rows % TILE == 0 and (rows // TILE) % rtm == 0, (x.padded_shape, masks[0].padded_shape)
     mlist = (list(masks) * 3)[:3]
     device = x.device()
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [M * C]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
-                                         device, x.memory_config())  # fmt: skip
+    if remap is not None:
+        assert list(x.padded_shape)[:2] == [1, 1], x.padded_shape
+    rt_out, rdefs, rkey = _remap(remap, rows // TILE)
+    shape = list(x.shape)[:-1] + [M * C] if remap is None else [1, 1, rt_out * TILE, M * C]
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         x.memory_config())  # fmt: skip
     io = [x, *masks, out]
     runs = bool(MIXROWS["on"])
     key = ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm) + (("runs",) if runs else ()) + tuple(
-        t.memory_config().buffer_type for t in [x, masks[0], out])
+        t.memory_config().buffer_type for t in [x, masks[0], out]) + rkey
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         ct = C // TILE
-        total = (rows // TILE) * ct
+        total = rt_out * ct
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid)
-        rd = wd + ([("A46_RUNS", "1")] if runs else [])
+        rd = wd + ([("A46_RUNS", "1")] if runs else []) + rdefs
         cbs = [_cb(cores, KC_OUT, 2 * M, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
         reader_ct = [KC_OUT, KC_RAW, M, ct, rtm]
         for t in [x, *mlist]:
