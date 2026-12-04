@@ -70,7 +70,7 @@ void recipe_run(uint32_t jobs) {
 void kernel_main() {
     const uint32_t jobs = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_out);
-    matmul_init(cb_q, cb_k);
+    recipe_mm_init(cb_q, cb_k, true, 1, 1, 1);  // no MOP matmul code (see normalize_row_streaming)
     cb_wait_front(cb_q, q_tiles * d_tiles);
     cb_wait_front(cb_identity_scale, 1);
     cb_wait_front(cb_col_identity, 1);
