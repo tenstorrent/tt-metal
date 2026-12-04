@@ -94,6 +94,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
         kw.tt_only = tt_only;
+        kw.bias = epi_.bias && !w_.out_perm;  // NAT: 2D fuses a bias when the columns are in order
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
@@ -194,10 +195,12 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*pr);
         }
     }
-    if (epi_.bias) {  // NAT: these modes add a bias after the call (BANDS / GATHER fuse it)
+    if (epi_.bias) {  // NAT: these modes add a bias after the call (BANDS / GATHER / 2D in column order fuse it)
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         for (auto& p : out) {
-            p.t_us += bias_add_us(M, out_N, epi_.odt);
+            if (p.mode != "2D" || w_.out_perm) {
+                p.t_us += bias_add_us(M, out_N, epi_.odt);
+            }
         }
     }
     return out;

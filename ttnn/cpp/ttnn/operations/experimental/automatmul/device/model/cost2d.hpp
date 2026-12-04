@@ -40,6 +40,7 @@ struct Cfg {
     uint32_t ocbv() const { return ocb.value_or(2048); }
     std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
     uint32_t atbv() const { return atb.value_or(2048); }
+    bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
 };
 
 struct Terms {
@@ -67,6 +68,7 @@ struct CandKw {
     uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)
     bool amm_only = false;  // candidates' in0s=("amm",) (_ccl.plan_2d: the fused programs extend automatmul's sender)
     bool tt_only = false;   // in0s=("tt",) (NAT: an L1-sharded input is read through the tt sender's TensorAccessor)
+    bool bias = false;      // NAT: a fused bias (C++ only)
 };
 
 std::vector<Cfg> candidates(

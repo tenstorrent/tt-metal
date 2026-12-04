@@ -4846,6 +4846,26 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   TensorAccessor's page address costs no more issue cycles than the interleaved one (C_PG_L1 per page); writes into
   output shards priced as L1-interleaved writes (destination sharing not priced). Both to be measured (§4 NAT-8).
 - **DRAM-sharded stays converted** (tt-metal refuses it, above).
+- **Fused bias in BANDS / GATHER (IO-2, partial).** A row bias ([N], [1, N], [1, 1, 1, N]; bf16, 32x32 tiles,
+  interleaved; an interleaved output) is io 3 of the device operation (AutomatmulInputs.bias, the arg tables' io
+  fix-ups take any io index). The output RISC (astream_out / l1s_astream) reads its core's w bias tiles (output
+  columns through AMM_OCOL) into cb 5 before the stream; compute.cpp adds them after all of K: SPILL 1 replaces the
+  partials copy-out's copy_tile with add_tiles_bcast_rows(partials, bias) (row 0 broadcast, as tt-metal's FUSE_BIAS),
+  SPILL 0 first packs Dst to the partials (cb_part then holds MR x W tiles); the activation and the pack follow, so
+  act(a W + b) as ttnn.linear. K split: band 0's copy-out only. With a bias the partials are unpacked to SrcA (tf32),
+  not to Dst, also for an fp32 output (as tt-metal's fused bias). Priced: one more SrcB unpack per output tile
+  (C_BIAS_UNPACK 16 cycles [A], the SrcA unpack time measured for weight tiles), plus the accumulating pack of Dst
+  without spill. **2D** (also the native 2D route on shards) fuses it with tt-metal's own FUSE_BIAS data movement in
+  the in1 kernels (the sender reads the block's pcn bias tiles after the K loop and multicasts them like an in1 block,
+  rt args 18 / 19, compile-time arg 29, the bias accessor after the output's; the receivers' in3_block_w) and a bias
+  pass in mm2d_compute's last K block: each subblock's fp32 sum is packed to a scratch CB (8), added to the bias row
+  into Dst, then the epilogue and the pack, and the matmul configuration is restored for the next subblock. Priced per
+  subblock (`bias_sub_cycles`: the BANDS copy-out constants per tile and per pass [A]) and in the CB budget. Not with
+  an in-place interleaved weight (its output-column permutation would need the bias permuted), not with several
+  output blocks per core. 1D / ROWS have no fused bias yet: the planner adds `bias_add_us` (the add priced as a
+  conversion of the output's bytes [A]) to their price, they run without the bias and the activation, and matmul_io
+  adds both after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
+  sharded bias or output (§4 NAT-1).
 - **IO-6 closed: a test bug, not the op.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast cache prepared
   weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped, so within one
   pytest process a later test's device can be allocated at a closed device's address: the same id() returned the
@@ -5007,14 +5027,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
-- **NAT-1: fused bias (IO-2) is still an add after the call.** tt-metal fuses it (2D / 1D / reuse / DS). Design: the
-  bias as a 4th io tensor (AutomatmulInputs, io_addresses, the arg tables' common io slots: amm_args.h already takes an
-  io index per fixup); a bias CB of the core's output columns filled by the output RISC at kernel start (BANDS / GATHER /
-  ROWS: astream_out / l1s_astream; 2D / 1D: the tt copies' FUSE_BIAS reads exist, after the K loop); compute: the final
-  pass from the fp32 partials (SPILL 0 first packs Dst to them) as `add_tiles_bcast_rows(part, bias)` into Dst, then the
-  activation and the pack (tt-metal's order; K split: band 0's copy-out only); priced as one more unpack (2 tiles),
-  eltwise add and pack per output tile, plus the bias tiles' read. Not done: the arg-table / io-slot plumbing and four
-  compute paths need their own hardware validation.
+- **NAT-1: fused bias outside BANDS / GATHER / 2D.** tt-metal fuses it in 2D / 1D / reuse / DS; automatmul fuses a row
+  bias in BANDS / GATHER / 2D (§2.24); 1D and ROWS add it after the call, and so does 2D on an in-place interleaved
+  weight (permuted columns). 1D shares mm2d_in1_sender_writer / mm2d_compute with 2D (its program builder needs the
+  same FUSE_BIAS args and CBs); ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args
+  and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
+  passes' cycle constants are BANDS-measured [A] (NAT-8).
 - **NAT-2: transpose_a / transpose_b.** tt-metal reads the transposed operand natively in 1D / 2D / reuse (tile index
   swap + a tile transpose in compute). automatmul transposes a with ttnn.transpose per call and needs
   prepare_weight(transpose_b=True) for b.

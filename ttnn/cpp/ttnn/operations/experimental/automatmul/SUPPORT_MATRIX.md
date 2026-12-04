@@ -83,7 +83,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 | cell | tt-metal | automatmul |
 |---|---|---|
-| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | converted (ttnn::add after the call) |
+| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | row bias (bf16, interleaved, interleaved output): **native** (fused) in BANDS / GATHER / 2D (NAT); 1D / ROWS, 2D on an in-place interleaved weight, a full [M, N] bias, a sharded bias / output: converted (ttnn::add after the call) |
 | fused activation: relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid, hardsigmoid, hardtanh | fused (program_config.fused_activation, 2D / 1D / DS / BHS); `activation=` runs ttnn::unary_chain after, unless core_grid (MM:399-406) | **native** (fused in the pack) |
 | fused activation: selu, softplus | fused | refused |
 | SwiGLU pair | not a matmul option | native (automatmul only) |
@@ -104,16 +104,16 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 |---|---|---|---|
 | compute_kernel_config argument | ~110 | refused (no argument) | native (fidelity of a plain weight; fp32 accumulation always) |
 | program_config argument (1D / 2D / DRAMSharded), incl. fused_activation | ~84 (~13 with SILU) | refused (no argument) | accepted; fused_activation fused, the rest ignored |
-| output dtype bfloat8_b | ~31 | refused | converted (typecast) |
+| output dtype bfloat8_b | ~31 | refused | NAT: native (packed from Dst, 32x32 tiles) |
 | leading dims > 1 against one weight ([1, S/c, c, K], fuse_batch) | ~18 (+2 sharded) | refused | native (view) |
-| input dtype bfloat8_b | ~17 | refused | converted (typecast) |
+| input dtype bfloat8_b | ~17 | refused | NAT: native (unpacked as given, 32x32 tiles) |
 | dtype=None with a bf8 / fp32 input (ttnn: output = input dtype) | ~2 | bf16 out | input's dtype |
 | transpose_b ([N, K] DRAM interleaved weights) | 9 | refused | prepare_weight(transpose_b=True) once, then linear(transpose_b=True) |
-| bias (fused in ttnn.linear) | 7 | refused | converted (add after, activation after the add) |
+| bias (fused in ttnn.linear) | 7 | refused | NAT: fused in BANDS / GATHER / 2D; 1D / ROWS: converted (add after, activation after the add) |
 | core_grid argument | ~6 | refused | accepted, ignored |
 | DRAM width-sharded weight with a partial last shard (Llama-70B BH W1W3: 3584 as 8 x 480) | 2 | TT_FATAL | native (in place; ValueError naming prepare_weight where the cut leaves 3 strip widths) |
 | DRAM interleaved weight with ceil(N/32) % 8 != 0 | 6 | refused in matmul | refused in matmul; prepare_weight converts once |
-| input dtype float32 | 4 | refused | converted (typecast to bf16) |
+| input dtype float32 | 4 | refused | NAT: native (unpacked as tf32, as tt-metal) |
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout), but those rows also use global_cb (refused) |
 | batched weight (per head / per expert) | ~14 | refused | refused (ttnn.matmul's) |
 | global_cb / sub_device_id (prefetcher) | ~12 | refused | refused |
@@ -211,7 +211,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 |---|---|---|---|---|---|---|---|
 | activation= / program_config.fused_activation: relu, silu, gelu, gelu_tanh, tanh, sigmoid, relu6, hardsigmoid, hardtanh | **native** | fused in the pack (SFPU form H / packer ReLU) | any | - | native (activation=; program_config not accepted) | 13 | `test_automatmul_act.py; test_automatmul_io.py::test_io_program_config` |
 | SwiGLU on a paired weight | **native** | fused pair fold | any | - | native | 2 | `test_automatmul_epi.py` |
-| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **converted** | ttnn.add after the matmul, with the activation as its post-activation (act(a W + b)) | any | QB2 M=32 2560x4096: +3.52; QB2 M=32 4096x2048: +2.28; QB2 M=512 2560x4096: +21.8; QB2 M=128 2048x3072: +4.88; GLX M=32 2560x4096: +3.57; GLX M=32 4096x2048: +2.59; GLX M=512 2560x4096: +22.85; GLX M=128 2048x3072: +6.07 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias` |
+| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **native** (row bias: BANDS / GATHER / 2D) / converted | a row bias (bf16, 32x32 tiles, interleaved; interleaved output) is added to the fp32 result in the kernels before the activation when the planner picks BANDS / GATHER / 2D (NAT); otherwise (1D / ROWS, 2D on an in-place interleaved weight, a full [M, N] bias, sharded bias or output) ttnn.add after the matmul with the activation as its post-op | BANDS / GATHER / 2D fused; 1D / ROWS: + add | QB2 M=32 2560x4096: +3.52; QB2 M=32 4096x2048: +2.28; QB2 M=512 2560x4096: +21.8; QB2 M=128 2048x3072: +4.88; GLX M=32 2560x4096: +3.57; GLX M=32 4096x2048: +2.59; GLX M=512 2560x4096: +22.85; GLX M=128 2048x3072: +6.07 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias`, `::test_io_bias_fused_paths` |
 | bias with activation='swiglu' | **refused** | ValueError | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32 accumulation always; the rest are the planner's choice | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
 | program_config (1D / 2D / DRAMSharded / ...), core_grid | **native** | accepted and ignored except fused_activation and untilize_out (automatmul plans the grid) | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |

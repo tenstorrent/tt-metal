@@ -89,6 +89,11 @@ Mm2dProgram build_mm2d_program(
     // NAT: a sharded input is read only through the tt in0 sender's TensorAccessor (automatmul's sender walks the
     // interleaved banks); a sharded output only through the writers' TensorAccessor (all 2D writers)
     TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
+    // NAT: a fused bias (tt-metal's FUSE_BIAS data movement in the in1 kernels: the sender reads the block's pcn bias
+    // tiles after the K loop and multicasts them like an in1 block; mm2d_compute adds them per subblock of the last K
+    // block). One output block per core, columns in order (no in-place interleaved weight permutation), no SwiGLU.
+    const bool bias = epi.bias;
+    constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
     const bool pair = hw::is_pair(epi.act);
     TT_FATAL(!pair || (pcn % 2 == 0 && sw % 2 == 0 && nt0 % 2 == 0 && Nt % 2 == 0 && NF % 2 == 0), "automatmul 2D: "
              "SwiGLU needs even blocks");
@@ -101,6 +106,8 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
+    TT_FATAL(!bias || (nobt == 1 && !w.out_perm && !pair), "automatmul 2D: a fused bias needs one output block per core, "
+             "columns in order and no SwiGLU");
     const bool l1acc_en = c.l1acc && num_blocks > 2;
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
@@ -111,8 +118,9 @@ Mm2dProgram build_mm2d_program(
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
+    const uint32_t bias_cb_b = bias ? pcn * 2048 + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
-                              pcm * (nsw * sw - pcn) * (out_tb / q) >
+                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
         nslot0 = dbuf;
     }
@@ -180,9 +188,16 @@ Mm2dProgram build_mm2d_program(
     in1_s_ct.insert(in1_s_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
     in1_s_ct.insert(in1_s_ct.end(), {0, 0});
     in1_s_ct.insert(in1_s_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // FUSE_BIAS: the bias tile stride along N (compile-time arg 29), then its accessor after the output's
+        in1_s_ct[29] = 1;
+        in1_s_ct.insert(in1_s_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
     const std::vector<uint32_t> in0_r_ct{ibw * pcm, num_blocks, nobw, nob, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_r_ct{pcn * ibw, num_blocks, nobw,   nob,  SEM_IN1_S, SEM_IN1_R, 1,        1,    NFo, swo,
                                    sh * NFo,  pcno,       pcm * NFo, swo, sh,  swo * sh,  Mt * NFo, 0,    0};
+    if (bias) {
+        in1_r_ct[17] = pcn;  // FUSE_BIAS: the bias block's tiles
+    }
     in1_r_ct.insert(in1_r_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
     std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, num_blocks, 1,
                                   1,   sh,       sw,        sh * sw,  1,        pcm * pcn, 0,   0,   0};
@@ -197,6 +212,9 @@ Mm2dProgram build_mm2d_program(
         in1_s_def.emplace_back("SKIP_MCAST", "1");
     }
     in1_s_def.emplace_back("IN1_STRIPS", "1");
+    if (bias) {
+        in1_s_def.emplace_back("FUSE_BIAS", "1");
+    }
     if (w.kt8) {
         in1_s_def.emplace_back("IN1_KPERM", std::to_string(w.kt8));
         in1_s_def.emplace_back("IN1_KPERM_R", std::to_string(w.kr));
@@ -327,7 +345,8 @@ Mm2dProgram build_mm2d_program(
                     args.insert(args.end(), {pcn, pcm / sh, sh, 0});
                     args.insert(args.end(), rem_wb.begin(), rem_wb.end());
                 }
-                args.insert(args.end(), {0, 0, validw});  // bias addr, bias start, N blocks inside the tensor
+                // bias addr, bias start tile (NAT: FUSE_BIAS), N blocks inside the tensor
+                args.insert(args.end(), {bias ? io.bias_addr : 0u, bias ? nt0 + pcn * nobw * x : 0u, validw});
                 std::vector<uint32_t> seg_bases;
                 for (const auto& sg : segs[x]) {
                     seg_bases.push_back(args.size());
@@ -339,6 +358,9 @@ Mm2dProgram build_mm2d_program(
                 }
                 rt_in1_s[pc] = args;
                 slots.push_back({"in1_s", pc, 7, 2, 0});
+                if (bias) {
+                    slots.push_back({"in1_s", pc, 18, 3, 0});
+                }
                 // weight-address args (io 1): arg 0 and every segment's address
                 slots.push_back({"in1_s", pc, 0, 1, 0});
                 for (size_t b = 0; b < segs[x].size(); ++b) {
@@ -430,6 +452,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_r);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (bias) {
+            k.defines.emplace_back("FUSE_BIAS", "1");
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, n_in1r);
         pd.kernels.push_back(std::move(k));
@@ -454,6 +479,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_ro);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (bias) {
+            k.defines.emplace_back("FUSE_BIAS", "1");
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, wr);
         pd.kernels.push_back(std::move(k));
@@ -489,6 +517,9 @@ Mm2dProgram build_mm2d_program(
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
         k.defines.emplace_back("AMM_FASTBLK", "1");  // AMM_2D_FASTBLK default
+        if (bias) {
+            k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
@@ -499,6 +530,10 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));
+    if (bias) {
+        pd.cbs.push_back(cb(pcn * 2048, all_cores, CB_BIAS, tt::DataFormat::Float16_b, 2048));
+        pd.cbs.push_back(cb(sh * sw * 4096, all_cores, CB_BTMP, tt::DataFormat::Float32, 4096));
+    }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
         s.id = i;

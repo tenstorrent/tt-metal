@@ -27,6 +27,10 @@
 // partials stay compact (r tiles for the remainder); the output CB keeps one full sw-wide slot per subblock (sh x sw
 // tiles reserved and pushed, the remainder's r tiles first), so the writers read the remainder as the padded last
 // subblock they already handle (host: last subblock width r, skip of sw - r tiles), on every core.
+// AMM_BIAS (= the scratch CB; NAT 2026-12-04): a fused bias (cb_bias: this core's pcn bias tiles, multicast by the in1
+// sender after the K loop, tt-metal's FUSE_BIAS data movement). In the last K block each subblock's fp32 result is
+// packed to the scratch CB, added to the bias row (add_tiles_bcast_rows, row 0 broadcast) back into Dst, then the
+// epilogue and the pack; the matmul configuration is restored for the next subblock.
 // AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
 // block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
 #include <cstdint>
@@ -37,6 +41,9 @@
 #include "api/compute/pack.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "mm_fast.h"
+#ifdef AMM_BIAS
+#include "api/compute/bcast.h"
+#endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0
 #endif
@@ -185,6 +192,60 @@ void kernel_main() {
 #endif
                 tile_regs_commit();
                 DeviceZoneScopedN("C_PACK");
+#ifdef AMM_BIAS
+                if (last_out) {
+                    constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
+                    constexpr uint32_t btmp_cb = AMM_BIAS;
+                    // the subblock's fp32 sum -> the scratch CB (no ReLU on this pack)
+                    cb_reserve_back(btmp_cb, nt_);
+                    tile_regs_wait();
+#ifdef AMM_PACK_RELU
+                    pack_relu_config(ReluConfig::none());
+#endif
+                    pack_reconfig_data_format(btmp_cb);
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile(i, btmp_cb);
+                    }
+                    tile_regs_release();
+                    cb_push_back(btmp_cb, nt_);
+                    // + the bias row of each column -> Dst
+                    if (sbr == 0 && sbc == 0) {
+                        cb_wait_front(bias_cb, in1_block_w);
+                    }
+                    reconfig_data_format(in1_cb, btmp_cb, in0_cb, bias_cb);
+                    add_bcast_rows_init(btmp_cb, bias_cb);
+                    cb_wait_front(btmp_cb, nt_);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        add_tiles_bcast_rows(btmp_cb, bias_cb, i, in1_off + i % sw_, i);
+                    }
+                    tile_regs_commit();
+                    cb_pop_front(btmp_cb, nt_);
+                    cb_reserve_back(out_cb, out_sub_tiles);
+                    pack_reconfig_data_format(btmp_cb, out_cb);
+#ifdef AMM_PACK_RELU
+                    pack_relu_config(ReluConfig::zero());
+#endif
+#if defined(AMM_SFPU_ACT)
+                    amm_act::epi_pack<1>(nt_, out_cb);
+#else
+                    tile_regs_wait();
+                    pack_block(0, out_cb, nt_);
+#endif
+                    tile_regs_release();
+                    cb_push_back(out_cb, out_sub_tiles);
+                    // the matmul's configuration for the next subblock
+                    reconfig_data_format(btmp_cb, in1_cb, bias_cb, in0_cb);
+                    matmul_block_init(in0_cb, in1_cb, 0, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                } else
+#endif
                 if (last_out) {
                     cb_reserve_back(out_cb, out_sub_tiles);
 #if defined(AMM_SWIGLU) || defined(AMM_SFPU_ACT)
@@ -302,6 +363,9 @@ void kernel_main() {
         cb_pop_front(in1_cb, in1_block_num_tiles);
     }
     }  // phases
+#ifdef AMM_BIAS
+    cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);
+#endif
 #ifdef AMM_PACK_RELU
     pack_relu_config(ReluConfig::none());
 #endif

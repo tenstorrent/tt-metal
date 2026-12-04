@@ -400,6 +400,12 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 }
 }  // namespace
 
+// NAT: one subblock's bias pass in mm2d_compute (fp32 pack to the scratch CB, the bcast add's unpack of both tiles and
+// its math, the configuration switches to the add and back to the matmul), from the BANDS copy-out constants: per tile
+// an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
+// kernel's pass not measured]
+double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
+
 double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
 }
@@ -419,8 +425,9 @@ std::pair<double, Terms> simulate(
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
-                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
+                             (cfg.bias ? double(pcn * 2048 + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
     const bool din = io.din, dout = io.dout;
@@ -775,9 +782,10 @@ std::pair<double, Terms> simulate(
     const double per_sub = (t_blk + reload) / double(nsub);
     double wr = std::max(risc1, last_start);
     const double p_act = tiles * act_cyc / fk;
+    const double p_bias = cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0;  // NAT: each subblock's bias pass
     double avail = last_start;
     for (int64_t j = 0; j < nsub; ++j) {
-        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act + p_bias;
         wr = std::max(wr, avail) + w;
     }
     const double span = std::max({wr, C_end.back(), avail});
@@ -892,7 +900,8 @@ std::pair<double, double> lower_bound(
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
-    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
+    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc) +
+                            (cfg.bias ? double(n_subblocks(cfg)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
     const double atb = cfg.atbv();
     const double B0 = double(pcm * ibw) * atb;
     const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
@@ -901,8 +910,9 @@ std::pair<double, double> lower_bound(
     const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
-                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
+                             (cfg.bias ? double(pcn * 2048 + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
     const double B1 = double(ibw * pcn * w_tb);
@@ -1065,8 +1075,9 @@ std::vector<Cfg> candidates_one(
                                 const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                                 // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                                 const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
+                                const double bias_b = kw.bias ? double(pcn * 2048 + sh_ * sw_ * 4096) : 0.0;
                                 if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
-                                        double(pcm * (pcn_o - pcn) * kw.ocb) >
+                                        double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                                     double(budget)) {
                                     continue;
                                 }
@@ -1095,6 +1106,7 @@ std::vector<Cfg> candidates_one(
                                 if (kw.atb != 2048) {
                                     c.atb = kw.atb;
                                 }
+                                c.bias = kw.bias;
                                 c.rem = rw;
                                 c.tr = tr;
                                 c.nob = nob;

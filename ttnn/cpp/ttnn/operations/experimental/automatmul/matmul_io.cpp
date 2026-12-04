@@ -300,7 +300,7 @@ Tensor io_impl(
     // the kernels pack every float dtype from the fp32 Dst (NAT, IO-1) in 32x32 tiles; block-float outputs in tiny
     // tiles, or with a bias added after the call (rounded once, after the add), are packed bf16 and converted
     const bool bfp_out = out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B;
-    // NAT: a bias the kernels can fuse (BANDS / GATHER, when the planner picks them): one bf16 tile row [N] in 32x32
+    // NAT: a bias the kernels can fuse (BANDS / GATHER / 2D, when the planner picks them): one bf16 tile row [N] in 32x32
     // tiles, interleaved, an interleaved output; matmul() reports whether it fused it (else: added after, below)
     bool bias_try = false;
     if (bias.has_value()) {
