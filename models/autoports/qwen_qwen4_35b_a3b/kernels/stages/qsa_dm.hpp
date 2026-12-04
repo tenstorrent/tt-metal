@@ -151,7 +151,7 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* w32(uint32_t addr) {
 struct Ctx {
     DmArgs a;
     Plan* pl;
-    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0, npre = 0;
+    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0, npre = 0, qpre = 0;
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
 
     void init(const DmArgs& args) {
@@ -551,6 +551,17 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
 #endif
 }
 
+// a partial's Q (rows 0-3 of the 8 fp32 tiles of the q core's CB_Q32) -> CB_QA (reserved; pushed after the read
+// barrier by the caller)
+__attribute__((noinline)) void br_read_q(const Ctx& x, uint32_t qc) {
+    ocb_reserve_back(CB_QA, 8);
+    for (uint32_t d = 0; d < 8; ++d) {  // rows 0-3 only (the q heads; other rows never reach an output row)
+        for (uint32_t h = 0; h < 2; ++h) {
+            rd(x.core(qc, cb_base(CB_Q32) + d * T32 + 1024 * h), get_write_ptr(CB_QA) + d * T32 + 1024 * h, 256);
+        }
+    }
+}
+
 // attention gathers of this core's chunks; one OP_ATT per partial
 __attribute__((noinline)) void br_attend(Ctx& x) {
     const Plan& p = *x.pl;
@@ -579,16 +590,13 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
         const uint32_t vlast = up.sparse ? ((up.n % 4) ? up.n % 4 : 32) : (up.n - 32 * (up.nch - 1));
         const bool masked = (k1 == up.nch) && vlast < 32;
         push_cmd(OP_ATT, nch, masked ? 1 : 0);
-        ocb_reserve_back(CB_QA, 8);
-        for (uint32_t d = 0; d < 8; ++d) {  // rows 0-3 only (the q heads; other rows never reach an output row)
-            for (uint32_t h = 0; h < 2; ++h) {
-                rd(x.core(p.qcore(u), cb_base(CB_Q32) + d * T32 + 1024 * h),
-                   get_write_ptr(CB_QA) + d * T32 + 1024 * h,
-                   256);  // fmt: skip
-            }
+        if (x.qpre) {  // W4: Q read before barrier 2 (its barrier below)
+            x.qpre = 0;
+        } else {
+            br_read_q(x, p.qcore(u));
         }
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
-        const uint32_t nsel = (up.sparse && ks1 > k0) ? ks1 - k0 : 0;
+        const uint32_t nsel = (up.sparse && ks1 > k0 && !p.w4()) ? ks1 - k0 : 0;  // W4: already in SCR_SELL
         if (nsel > 0) {
             rd(x.core(u, x.scr + SCR_SEL + 32 * k0), x.scr + SCR_SELL, 32 * nsel);
         }
@@ -690,7 +698,11 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
                 br_coordinate(x, x.a.me);
             }
             ts_mark(5);
-            sem_wait_ge(SEM_NC, ++nnc);
+            sem_wait_ge(SEM_NC, ++nnc);  // (this core's score and prologue TRISC work is done: CB_QA is free)
+            if (p.w4() && p.ch_lo(x.a.me) < p.ch_lo(x.a.me + 1)) {
+                br_read_q(x, p.qcore(0));  // overlaps barrier 2
+                x.qpre = 1;
+            }
             global_barrier(x, ++x.nbar);
             sem_inc_local(SEM_BR);
             ts_mark(6);
@@ -1095,6 +1107,19 @@ QSA_HOT void nc_score(Ctx& x) {
                 o[j] = bts[s.trl + tl] * PAGES_PER_BLOCK + (idx % 32);
             }
             wr(st, x.core(s.u, dst), 4 * ntot);
+            if (p.w4()) {  // ... and straight into the attention cores' SCR_SELL (chunk kk = i / 8 on core kk / q)
+                for (uint32_t i = off; i < off + ntot;) {
+                    const uint32_t kk = i / 8, c = kk / p.q;
+                    uint32_t e = 8 * p.q * (c + 1);
+                    if (e > off + ntot) {
+                        e = off + ntot;
+                    }
+                    wr(st + 4 * (i - off),
+                       x.core(c, x.scr + SCR_SELL + 32 * (kk - p.q * c) + 4 * (i % 8)),
+                       4 * (e - i));
+                    i = e;
+                }
+            }
             noc_async_write_barrier();
         }
         sem_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);

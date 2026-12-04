@@ -79,6 +79,13 @@ constexpr uint32_t NRED = 8;  // histogram reducer cores (Plan::red)
 #define QSA_RED_MODE 0
 #endif
 constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
+// W4 (define QSA_W4, env QSA_W4): one active user whose attention cores hold one partial each (q <= CHMAX): the top-k
+// contributors write the final page ids straight into the attention cores' SCR_SELL (not only the owner's list) and
+// the attention cores read their first partial's Q before barrier 2: no dependent reads between barrier 2 and the
+// gathers
+#ifndef QSA_W4
+#define QSA_W4 0
+#endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;
@@ -137,6 +144,7 @@ struct Plan {
     // OFF: measured round 1 -2.4 / -9.5 µs (4K / 32K) but the owner's two dependent pulls added ~6.5 µs to round 2
     // (net +5 / -1); kept for a one-shot pull (coarse + all fine bins in one read per reducer)
     uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= 24) ? NRED : 0; }
+    bool w4() const { return QSA_W4 && Bh == 1 && q <= CHMAX; }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;
         mask = 3;
