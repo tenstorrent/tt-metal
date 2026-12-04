@@ -653,17 +653,27 @@ def _qstem_call(shape, mesh_device, resources, seed):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.post_commit
-def test_qstem_resources_too_small_refused(mesh_device, device_params, expect_error):
-    """Resources made for a smaller chunk do not hold the landing slots of a larger one: refused before anything is
-    compiled (the ports would otherwise write past the end of the landing scratch)."""
-    mesh_device.enable_program_cache()
-    H, K, R, N, _ = QSTEM_SMALL
-    *_, small_res = _qstem_call((H, K, R, N, 128), mesh_device, None, seed=40)
-    _, _, q_tt, w_tt, kw, _ = _qstem_call((H, K, R, N, 512), mesh_device, small_res, seed=41)
-    before = mesh_device.num_program_cache_entries()
-    with expect_error(ValueError, "landing scratch holds"):
-        ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=small_res, **kw)
-    assert mesh_device.num_program_cache_entries() == before, "a refused call compiled a program"
+def test_qstem_resources_keep_no_landing_l1(mesh_device, device_params):
+    """The resources hold only global semaphores (a word per core each; L1_SMALL when the mesh has it): the landing
+    ring is a circular buffer of the call's program, so no L1 stays occupied below the semaphores between calls, and
+    a call leaves L1 as it found it apart from its outputs."""
+    shape = KIMI
+    H, K, R, N, S = shape
+    q, w = qstem_inputs(shape, seed=44)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=R, compute_kernel_config=compute_config())
+    before = mesh_device.lowest_occupied_compute_l1_address()
+    resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
+    with_res = mesh_device.lowest_occupied_compute_l1_address()
+    if before is not None and with_res is not None:
+        # a few semaphore words per core (none in L1 with an L1_SMALL region), not a landing ring of the S/G rows
+        assert before - with_res <= 4096, f"resources took {before - with_res} B of L1 per core"
+    outs = ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=resources, **kw)
+    check_qstem(*outs, qstem_reference(q, w, shape), ttnn.bfloat16, "semaphore-only resources")
+    for t in outs:
+        ttnn.deallocate(t)
+    assert mesh_device.lowest_occupied_compute_l1_address() == with_res, "a call left L1 occupied"
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")

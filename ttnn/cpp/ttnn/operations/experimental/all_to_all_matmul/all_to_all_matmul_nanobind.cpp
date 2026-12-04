@@ -96,11 +96,11 @@ void bind_all_to_all_matmul(nb::module_& mod) {
 
     using Resources = ttnn::experimental::AllToAllMatmulResources;
     nb::class_<Resources>(mod, "AllToAllMatmulResources", R"doc(
-        The L1 that calls of ``ttnn.experimental.all_to_all_matmul`` with one set of arguments keep between calls: the
-        forward direction's landing scratch and both directions' global semaphores. Made by
+        What calls of ``ttnn.experimental.all_to_all_matmul`` with one set of arguments keep between calls: the global
+        semaphores whose counts carry from one call to the next (in L1_SMALL when the mesh has it). Everything else a
+        call uses in L1 is a circular buffer of its program, held only while it runs. Made by
         ``ttnn.experimental.all_to_all_matmul_resources``; dropping the last reference frees it.
         )doc")
-        .def_ro("scratch", &Resources::scratch, "The landing scratch (forward direction), or None (converse).")
         .def_ro("semaphores", &Resources::semaphores, "The global semaphores, in the order the op reads them.")
         .def_ro("in_dim", &Resources::in_dim)
         .def_ro("out_dim", &Resources::out_dim);
@@ -190,8 +190,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
     ttnn::bind_function<"all_to_all_matmul_resources", "ttnn.experimental.">(
         mod,
         R"doc(
-        Allocates the L1 that ``ttnn.experimental.all_to_all_matmul`` with these arguments keeps between calls (the
-        forward direction's landing scratch, both directions' global semaphores) and returns it as an
+        Allocates the global semaphores that ``ttnn.experimental.all_to_all_matmul`` with these arguments keeps between
+        calls (in L1_SMALL when the mesh has it) and returns them as an
         ``AllToAllMatmulResources``, to pass as ``resources`` to every such call, traced or not. Make it once per set of
         arguments, before ``begin_trace_capture`` (making it writes to the device and synchronizes the mesh, which a
         trace capture refuses). Calls sharing one object must not run concurrently. Resources made for a call site's

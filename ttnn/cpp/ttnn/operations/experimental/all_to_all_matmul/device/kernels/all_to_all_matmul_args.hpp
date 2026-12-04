@@ -8,14 +8,15 @@
 // Circular buffers, kernels and argument slots of the all_to_all_matmul kernels. The kernels and the program
 // factory index every slot through these names.
 //
-// Every call-varying value is a common runtime arg: the tensor addresses and the landing scratch base. Per-core
-// args hold only what the plan fixes (slot work, entry lists, routes, semaphore addresses of the per-mesh global
-// semaphores, slot OFFSETS from the landing base), so a cache hit writes common args only.
+// Every call-varying value is a common runtime arg: the tensor addresses. Per-core args hold only what the plan fixes
+// (slot work, entry lists, routes, semaphore addresses of the caller's global semaphores, slot OFFSETS from the landing
+// base), so a cache hit writes common args only. The landing base is cb_a_landed's, the program's first circular
+// buffer: the same L1 address on every core of every chip, read by the kernels with get_write_ptr before any push.
 namespace all_to_all_matmul {
 
 // Circular buffer ids, dense from 0.
 namespace cb {
-constexpr uint32_t A_LANDED = 0;      // backed by the landing scratch (height-sharded L1 over the compute cores)
+constexpr uint32_t A_LANDED = 0;      // landing ring (first CB: same address everywhere); compute + port cores
 constexpr uint32_t WEIGHT = 1;        // weight blocks
 constexpr uint32_t OUT = 2;           // output row groups
 constexpr uint32_t PORT_CHUNKS = 3;   // port cores: one page = one fabric packet
@@ -76,14 +77,14 @@ enum : uint32_t {
 }  // namespace reader_ct
 namespace reader_common {
 // ARRIVAL_BASE + s: arrival counter address of slot s (slots_per_core_max entries). ROPE_ADDR: rope_seq (0: off).
-enum : uint32_t { IN_ADDR, W_ADDR, MY_Q, LANDING_ADDR, ROPE_ADDR, ARRIVAL_BASE };
+enum : uint32_t { IN_ADDR, W_ADDR, MY_Q, ROPE_ADDR, ARRIVAL_BASE };
 }  // namespace reader_common
 namespace reader_rt {
 enum : uint32_t { N_SLOTS, SLOTS_BASE };
 }  // namespace reader_rt
 // One record per slot at SLOTS_BASE + s * COUNT.
 // WORD = h | wait << WAIT_SHIFT | prefetch_blocks << PRE_SHIFT. FWD_SLOT_OFFSET is the helper slot's byte offset
-// from the landing base (the kernel adds reader_common::LANDING_ADDR).
+// from the landing base (the kernel adds cb_a_landed's base).
 namespace reader_slot {
 enum : uint32_t { WORD, NBW, FWD, FWD_X, FWD_Y, FWD_SLOT_OFFSET, FWD_ARRIVAL_ADDR, COUNT };
 constexpr uint32_t HEAD_MASK = 0xFFFF;
@@ -194,12 +195,13 @@ enum : uint32_t {
     MQ_T,
     ROW_BLOCKS,
     MQ_T_FULL,
-    COUNT  // then TensorAccessorArgs(rope_seq; RT = 0: a placeholder)
+    CB_A_LANDED,  // only for its base: the landing base on every chip
+    COUNT         // then TensorAccessorArgs(rope_seq; RT = 0: a placeholder)
 };
 }  // namespace port_sender_ct
 namespace port_sender_common {
 // ROPE_ADDR: rope_seq (0: off); ROPE_SEM_ADDR: the rope arrival counter (port cores; 0: off).
-enum : uint32_t { LANDING_ADDR, ROPE_ADDR, ROPE_SEM_ADDR, COUNT };
+enum : uint32_t { ROPE_ADDR, ROPE_SEM_ADDR, COUNT };
 }  // namespace port_sender_common
 // Per-core layout (variable length):
 //   HAS_CONN, N_DEST, HDRS_PER_DEST, ROPE_WAIT,
@@ -224,7 +226,7 @@ namespace port_sender_ready {
 enum : uint32_t { DEST_INDEX, X, Y, ADDR, COUNT };
 }  // namespace port_sender_ready
 // WORD0 = destination index | tiles << SUB_TILES_SHIFT. SLOT_OFFSET is the byte offset from the landing base (the
-// kernel adds port_sender_common::LANDING_ADDR).
+// kernel adds its own cb_a_landed base, the destination's too).
 namespace port_sender_sub {
 enum : uint32_t { WORD0, X, Y, SLOT_OFFSET, ARRIVAL_ADDR, COUNT };
 constexpr uint32_t DEST_MASK = 0xFFFF;

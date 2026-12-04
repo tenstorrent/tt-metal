@@ -65,7 +65,6 @@ ProgramDescriptor build_chip_program(
     const AllToAllMatmulInputs& tensor_args,
     std::vector<Tensor>& outputs,
     const ttnn::MeshCoordinate& coord) {
-    TT_FATAL(tensor_args.scratch.has_value(), "all_to_all_matmul: the landing scratch_tensor is required");
     TT_FATAL(
         cb::ROPE_STAGE < hal::get_num_dataflow_buffers(),
         "all_to_all_matmul: circular-buffer id {} exceeds the {} circular buffers of this architecture",
@@ -74,7 +73,6 @@ ProgramDescriptor build_chip_program(
 
     const Tensor& input = tensor_args.input;
     const Tensor& weight = tensor_args.weight;
-    const Tensor& scratch = *tensor_args.scratch;
     Tensor& output = outputs.at(0);
     auto* mesh_device = input.device();
 
@@ -84,16 +82,10 @@ ProgramDescriptor build_chip_program(
     const Plan& plan = solve_plan(topology, inputs);
     const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);
     const ChipPlan& chip = plan.chips.at(coord);
-    // The landing ring holds the caller's whole scratch shard: more than plan.cap_tiles with resources made for a
-    // larger call or fewer row blocks. Row blocks wait for the whole ring to be consumed before signalling "slots
-    // freed" (else the ports refill slots compute still reads) and pad each block to the ring's end (so the next
-    // block starts at the landing base, where the senders write): both by its real size.
-    const uint32_t landing_tiles = scratch.memory_config().shard_spec()->shape[0] / tt::constants::TILE_HEIGHT;
-    TT_FATAL(
-        landing_tiles >= plan.cap_tiles,
-        "all_to_all_matmul: landing scratch {} < {} tiles",
-        landing_tiles,
-        plan.cap_tiles);
+    // The landing ring: one block's slots of a core. Row blocks wait for the whole ring to be consumed before
+    // signalling "slots freed" (else the ports refill slots compute still reads) and pad each block to the ring's end
+    // (so the next block starts at the landing base, where the senders write).
+    const uint32_t landing_tiles = plan.cap_tiles;
     const bool qstem = plan.Rt > 0;
     TT_FATAL(
         outputs.size() == (qstem ? 2u : 1u), "all_to_all_matmul: {} outputs for q-stem mode {}", outputs.size(), qstem);
@@ -109,7 +101,18 @@ ProgramDescriptor build_chip_program(
     ProgramDescriptor desc;
 
     // ---- circular buffers ----
-    desc.cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(cb::A_LANDED), scratch));
+    // The landing ring is the program's first circular buffer, so it sits at the circular-buffer base, the same L1
+    // address on every core of every chip: a port sender writes a remote core's slot at its own cb_a_landed base plus
+    // the slot offset. It exists only while the program runs; the senders write into it only after the destination
+    // chip's ready, which that chip sends from inside this program. It spans the port cores too (they read the base
+    // from it; a port core that does not compute never touches the space).
+    desc.cbs.push_back(plain_cb(
+        cb::A_LANDED,
+        landing_tiles * in_tile,
+        plan.active_cores.merge(plan.all_port_cores),
+        input.dtype(),
+        in_tile,
+        in_tile_shape));
     desc.cbs.push_back(plain_cb(
         cb::WEIGHT,
         plan.weight_depth * plan.Kt * plan.block_n * w_tile,
@@ -187,7 +190,6 @@ ProgramDescriptor build_chip_program(
         common.push_back(input.buffer());    // IN_ADDR
         common.push_back(weight.buffer());   // W_ADDR
         common.push_back(chip.q);            // MY_Q
-        common.push_back(scratch.buffer());  // LANDING_ADDR
         if (qstem) {
             common.push_back(rope_buffer);  // ROPE_ADDR
         } else {
@@ -367,11 +369,11 @@ ProgramDescriptor build_chip_program(
         ct[port_sender_ct::MQ_T] = plan.Mq_t;
         ct[port_sender_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[port_sender_ct::MQ_T_FULL] = plan.Mq_t_full;
+        ct[port_sender_ct::CB_A_LANDED] = cb::A_LANDED;
     }
     TensorAccessorArgs(qstem ? *rope_buffer : *output.buffer()).append_to(port_sender.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(scratch.buffer());  // LANDING_ADDR
         if (qstem) {
             common.push_back(rope_buffer);    // ROPE_ADDR
             common.push_back(res.rope_addr);  // ROPE_SEM_ADDR

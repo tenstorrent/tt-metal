@@ -187,10 +187,6 @@ struct Plan {
 // than kMaxPacketHeaders, and on internal inconsistencies.
 const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs);
 
-// The landing scratch a call uses: HEIGHT_SHARDED L1 over topology.compute_cores, ROW_MAJOR, shard
-// (cap_tiles * TILE_HEIGHT, TILE_WIDTH), shape [n_compute * cap_tiles * TILE_HEIGHT, TILE_WIDTH], `dtype`, TILE.
-tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& plan, tt::tt_metal::DataType dtype);
-
 // The caller-owned global semaphores a plan needs (all_to_all_matmul_resources makes them; zero-initialised): arrival
 // counters on topology.compute_cores, one per head slot; ready counters on the port cores, one per destination of a
 // port; and, in q-stem mode, one rope arrival counter on the port cores.

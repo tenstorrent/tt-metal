@@ -8,8 +8,8 @@
 //   load_weight_block(slot, nb)  Kt x block_n weight tiles -> cb_weight for the first w_prefetch_blocks n-blocks
 //                                (issued before the slot lands: the dominant DRAM read fills the fabric wait),
 //                                weight_chunk_tiles reads in flight at a time
-//   land_block(slot)             cb_a_landed is backed on the persistent landing scratch (zero-copy): slot s sits at
-//                                base + s * slot_bytes, where the remote port writes it.
+//   land_block(slot)             cb_a_landed is the landing ring (zero-copy): slot s sits at base + s * slot_bytes,
+//                                where the remote port writes it (the same base on every chip).
 //                                local head:  read the own quarter of the head's rows (all batches, all K) from DRAM
 //                                remote head: wait for the slot's arrival counter (fused inc on the entry's last
 //                                             packet), re-arm it (-1)
@@ -79,7 +79,7 @@ void kernel_main() {
     const uint32_t in_addr = get_common_arg_val<uint32_t>(reader_common::IN_ADDR);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(reader_common::W_ADDR);
     const uint32_t my_q = get_common_arg_val<uint32_t>(reader_common::MY_Q);  // this chip's position in its group
-    const uint32_t landing_addr = get_common_arg_val<uint32_t>(reader_common::LANDING_ADDR);
+    const uint32_t landing_addr = get_write_ptr(cb_a_landed);       // the ring's base: nothing reserved or pushed yet
     constexpr uint32_t arrival_base = reader_common::ARRIVAL_BASE;  // arrival counter address of slot s
     // Per slot: (h | wait << 16), (nb0 | nb1 << 16), forward, helper x, helper y, helper slot addr, helper arrival
     // addr; weight blocks read before the landing wait (tail M-split piece slots read all of theirs; else

@@ -1041,22 +1041,6 @@ const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs) {
     return map.emplace(key, build_plan(topology, inputs)).first->second;
 }
 
-tt::tt_metal::TensorSpec scratch_spec(const MeshTopology& topology, const Plan& plan, tt::tt_metal::DataType dtype) {
-    using tt::constants::TILE_HEIGHT;
-    using tt::constants::TILE_WIDTH;
-    const auto n = static_cast<uint32_t>(topology.compute_cells.size());
-    const tt::tt_metal::MemoryConfig mc(
-        tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
-        tt::tt_metal::BufferType::L1,
-        tt::tt_metal::ShardSpec(
-            topology.compute_cores,
-            {plan.cap_tiles * TILE_HEIGHT, TILE_WIDTH},
-            tt::tt_metal::ShardOrientation::ROW_MAJOR));
-    return tt::tt_metal::TensorSpec(
-        ttnn::Shape({n * plan.cap_tiles * TILE_HEIGHT, TILE_WIDTH}),
-        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), mc));
-}
-
 ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan) {
     return ForwardSemaphoreCounts{
         .arrival = plan.slots_per_core_max,

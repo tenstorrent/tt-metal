@@ -24,6 +24,7 @@
 #include "device/converse_planner.hpp"
 #include "device/converse_program_factory.hpp"
 #include "ttnn/global_semaphore.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -302,8 +303,16 @@ AllToAllMatmulParams resolve_params(
 namespace a2a = ttnn::operations::experimental::all_to_all_matmul;
 using tt::tt_metal::GlobalSemaphore;
 
-GlobalSemaphore make_semaphore(MeshDevice* mesh, const CoreRangeSet& cores) {
-    return ttnn::global_semaphore::create_global_semaphore(mesh, cores, 0);
+// The counters carry their values across calls, so they live as long as the resources: in L1_SMALL, out of the L1
+// that circular buffers (the landing ring included) and other ops use, unless the mesh was opened without it.
+BufferType semaphore_buffer_type(const MeshDevice& mesh) {
+    const BufferType type = ttnn::ccl::prefer_l1_small_buffer_type(mesh);
+    ttnn::ccl::warn_if_semaphores_fall_back_to_l1(type);
+    return type;
+}
+
+GlobalSemaphore make_semaphore(MeshDevice* mesh, const CoreRangeSet& cores, BufferType type) {
+    return ttnn::global_semaphore::create_global_semaphore(mesh, cores, 0, type);
 }
 
 uint32_t address_of(const GlobalSemaphore& sem) {
@@ -381,29 +390,6 @@ std::vector<Tensor> launch(
             need.ready,
             need.rope));
     }
-    if (!resources.scratch.has_value()) {
-        throw std::invalid_argument("all_to_all_matmul: resources hold no landing scratch");
-    }
-    // The landing scratch must hold this call's landed slots on every compute core (the ports write slot s at
-    // base + s * slot_bytes): resources made for a larger call fit, a smaller scratch would be written past its end.
-    {
-        const Tensor& scratch = *resources.scratch;
-        const auto& spec = scratch.memory_config().shard_spec();
-        const uint64_t have_bytes =
-            spec.has_value()
-                ? static_cast<uint64_t>(spec->shape[0] / tt::constants::TILE_HEIGHT) * scratch.buffer()->page_size()
-                : 0;
-        const uint64_t need_bytes =
-            static_cast<uint64_t>(plan.cap_tiles) * static_cast<uint64_t>(input_tensor.buffer()->page_size());
-        if (!spec.has_value() || spec->grid != mesh_topo.compute_cores || scratch.dtype() != input_tensor.dtype() ||
-            have_bytes < need_bytes) {
-            throw std::invalid_argument(fmt::format(
-                "all_to_all_matmul: the resources' landing scratch holds {} B per compute core; this call needs {} B: "
-                "make the resources with this call's arguments (or with a larger one's)",
-                have_bytes,
-                need_bytes));
-        }
-    }
     const CoreRangeSet ports = a2a::port_cores(mesh_topo);
     check_semaphores_on(resources, mesh, 0, need.arrival, mesh_topo.compute_cores, "arrival");
     check_semaphores_on(resources, mesh, resources.num_arrival, need.ready, ports, "ready");
@@ -420,10 +406,10 @@ std::vector<Tensor> launch(
     for (uint32_t i = 0; i < need.rope; ++i) {
         params.semaphore_addresses.push_back(address_of(resources.semaphores[rope_index + i]));
     }
-    return ttnn::prim::all_to_all_matmul(input_tensor, weight, resources.scratch, params);
+    return ttnn::prim::all_to_all_matmul(input_tensor, weight, params);
 }
 
-// The forward direction's resources: the landing scratch and the semaphores the plan needs, zeroed on every chip.
+// The forward direction's resources: the semaphores the plan needs, zeroed on every chip.
 ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     const Tensor& input_tensor, const Tensor& weight, const AllToAllMatmulParams& params) {
     MeshDevice* mesh = input_tensor.device();
@@ -439,15 +425,15 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     ttnn::experimental::AllToAllMatmulResources resources{
         .in_dim = 1, .out_dim = 2, .num_arrival = need.arrival, .num_ready = need.ready, .num_rope = need.rope};
     resources.semaphores.reserve(static_cast<size_t>(need.arrival) + need.ready + need.rope);
+    const BufferType sem_type = semaphore_buffer_type(*mesh);
     for (uint32_t i = 0; i < need.arrival; ++i) {
-        resources.semaphores.push_back(make_semaphore(mesh, mesh_topo.compute_cores));
+        resources.semaphores.push_back(make_semaphore(mesh, mesh_topo.compute_cores, sem_type));
     }
     for (uint32_t i = 0; i < need.ready + need.rope; ++i) {
-        resources.semaphores.push_back(make_semaphore(mesh, ports));
+        resources.semaphores.push_back(make_semaphore(mesh, ports, sem_type));
     }
     // every chip's counters are zero before any chip's first increment can arrive
     tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
-    resources.scratch = create_device_tensor(a2a::scratch_spec(mesh_topo, plan, input_tensor.dtype()), mesh);
     return resources;
 }
 
@@ -569,9 +555,6 @@ Tensor all_to_all_matmul_converse(
     MeshDevice* mesh = input_tensor.device();
     const uint32_t heads_per_core = plan.core_plan.heads_per_core;
     check_direction(resources, 2, 1);
-    if (resources.scratch.has_value()) {
-        throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): resources hold a scratch tensor");
-    }
     if (resources.num_counters < heads_per_core || resources.semaphores.size() != 2u + resources.num_counters) {
         throw std::invalid_argument(fmt::format(
             "all_to_all_matmul (in_dim=2, out_dim=1): resources hold {} block counters; this call needs {}: make the "
@@ -584,7 +567,7 @@ Tensor all_to_all_matmul_converse(
     for (uint32_t i = 0; i < 2u + heads_per_core; ++i) {
         params.semaphore_addresses.push_back(address_of(resources.semaphores[i]));
     }
-    return ttnn::prim::all_to_all_matmul(input_tensor, weight, std::nullopt, params).at(0);
+    return ttnn::prim::all_to_all_matmul(input_tensor, weight, params).at(0);
 }
 
 }  // namespace
@@ -692,8 +675,9 @@ AllToAllMatmulResources all_to_all_matmul_resources(
         const CoreRangeSet cores = a2a::converse_semaphore_cores(mesh);
         AllToAllMatmulResources resources{.in_dim = 2, .out_dim = 1, .num_counters = counters};
         resources.semaphores.reserve(2u + counters);
+        const BufferType sem_type = semaphore_buffer_type(*mesh);
         for (uint32_t i = 0; i < 2u + counters; ++i) {  // ready, done, then the block counters
-            resources.semaphores.push_back(make_semaphore(mesh, cores));
+            resources.semaphores.push_back(make_semaphore(mesh, cores, sem_type));
         }
         tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
         return resources;

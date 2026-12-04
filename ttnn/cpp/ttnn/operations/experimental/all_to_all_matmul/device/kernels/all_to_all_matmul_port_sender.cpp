@@ -77,7 +77,8 @@ void kernel_main() {
     constexpr uint32_t row_blocks = get_compile_time_arg_val(port_sender_ct::ROW_BLOCKS);
     constexpr uint32_t MqF_t = get_compile_time_arg_val(port_sender_ct::MQ_T_FULL);
     constexpr auto rope_args = TensorAccessorArgs<port_sender_ct::COUNT>();  // RT = 0: a placeholder, unused
-    const uint32_t landing_addr = get_common_arg_val<uint32_t>(port_sender_common::LANDING_ADDR);
+    // cb_a_landed's base: the first circular buffer, at the same address on every core of every chip
+    const uint32_t landing_addr = get_write_ptr(get_compile_time_arg_val(port_sender_ct::CB_A_LANDED));
     const uint32_t rope_sem_addr = get_common_arg_val<uint32_t>(port_sender_common::ROPE_SEM_ADDR);
     static_assert(max_headers >= 1 && max_headers <= 12, "packet header pool: <= 12 headers per RISC");
     static_assert(!pack || packet_tiles <= slot_tiles, "packing needs packet_tiles <= slot_tiles");

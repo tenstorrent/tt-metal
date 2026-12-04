@@ -53,9 +53,6 @@ struct AllToAllMatmulInputs {
     // converse: (1, H, T, L) bf16 ROW_MAJOR, DRAM or L1 interleaved (all heads, this chip's tokens)
     const Tensor& input;
     const Tensor& weight;  // (1, H, K, N), replicated, TILE interleaved
-    // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header): the caller's,
-    // from all_to_all_matmul_resources. The converse direction takes none (nullopt).
-    const std::optional<Tensor>& scratch;
 };
 
 // A valid call outside what the op supports today (dtype, layout, placement, topology, ring size, num_links): raised

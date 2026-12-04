@@ -17,14 +17,14 @@
 
 namespace ttnn::experimental {
 
-// What a call keeps in L1 between calls, owned by the caller: made once by all_to_all_matmul_resources for one set of
-// call arguments and passed to every such call (traced or not). Resources made for the largest chunk (tokens per
-// device) of a call site also serve its smaller ones: a call takes as many semaphores and as much landing scratch as
-// it needs and refuses resources that hold too few. The op allocates no persistent L1 of its own; freeing this object
-// frees all of it. Calls sharing one object must not run concurrently.
+// What a call keeps between calls, owned by the caller: the global semaphores whose counts carry from one call to the
+// next (in L1_SMALL when the mesh has it). Made once by all_to_all_matmul_resources for one set of call arguments and
+// passed to every such call (traced or not). Resources made for the largest chunk (tokens per device) of a call site
+// also serve its smaller ones: a call takes as many semaphores as it needs and refuses resources that hold too few.
+// Everything else a call uses in L1 (the forward direction's landing ring included) is a circular buffer of its
+// program, held only while it runs. Freeing this object frees all of it. Calls sharing one object must not run
+// concurrently.
 struct AllToAllMatmulResources {
-    // Forward direction: the landing scratch (height-sharded L1 over the compute cores). Converse: none.
-    std::optional<Tensor> scratch;
     // Forward: arrival[num_arrival] on the compute cores, ready[num_ready] and rope[num_rope] on the port cores.
     // Converse: ready, done, then counters[num_counters], on the program cores.
     std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
@@ -103,11 +103,11 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const std::optional<MemoryConfig>& rope_memory_config = std::nullopt,
     int32_t row_blocks = 1);
 
-// The L1 a call with these arguments keeps between calls (the forward direction's landing scratch, both directions'
-// global semaphores), allocated now. Creating semaphores writes to the device and synchronizes the mesh, so it is
-// refused while a trace is being captured: make the resources before begin_trace_capture. qk_rope_head_dim: the q-stem
-// call's (nullopt: the plain call's); in_dim, out_dim: the call's direction; row_blocks: the q-stem call's (resources
-// made with fewer row blocks, e.g. the default 1, also serve the call).
+// The global semaphores a call with these arguments keeps between calls, allocated now. Creating semaphores writes to
+// the device and synchronizes the mesh, so it is refused while a trace is being captured: make the resources before
+// begin_trace_capture. qk_rope_head_dim: the q-stem call's (nullopt: the plain call's); in_dim, out_dim: the call's
+// direction; row_blocks: the q-stem call's (resources made with fewer row blocks, e.g. the default 1, also serve the
+// call).
 AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,

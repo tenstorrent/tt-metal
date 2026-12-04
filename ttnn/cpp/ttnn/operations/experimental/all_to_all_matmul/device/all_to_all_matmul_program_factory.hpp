@@ -27,8 +27,7 @@ constexpr tt::tt_metal::NOC kPortSenderNoc = tt::tt_metal::NOC::RISCV_0_default;
 // one program for the whole mesh with per-device runtime args (ttnn/per_device_program_merge.hpp): the chips'
 // programs differ only in runtime-arg values and in which port cores run the port kernels, so a call dispatches one
 // program instead of one per chip. Every per-core arg comes from the plan; the key pins everything but the tensor
-// addresses, which the buffer bindings (input, weight, output, the landing scratch and its circular buffer) patch on
-// a cache hit.
+// addresses, which the buffer bindings (input, weight, output) patch on a cache hit.
 struct AllToAllMatmulProgramFactory {
     static constexpr bool merge_per_device_programs = true;
     // The kernels read their slot, entry, destination and port counts from their args.

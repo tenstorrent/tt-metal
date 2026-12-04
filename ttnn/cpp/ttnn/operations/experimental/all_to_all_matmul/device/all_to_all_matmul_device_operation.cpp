@@ -31,18 +31,6 @@ void refuse_unless(bool supported, std::string_view axis, const auto& value, std
     }
 }
 
-// A scratch tensor sharing memory with another tensor of the call: same buffer type, overlapping per-bank ranges.
-bool shares_memory(const Tensor& scratch, const Tensor& other) {
-    const Buffer* a = scratch.buffer();
-    const Buffer* b = other.buffer();
-    if (a->buffer_type() != b->buffer_type()) {
-        return false;
-    }
-    const uint64_t a0 = a->address();  // smuggled-rta-ok: aliasing check, not a runtime arg
-    const uint64_t b0 = b->address();  // smuggled-rta-ok: aliasing check, not a runtime arg
-    return a0 < b0 + b->aligned_size_per_bank() && b0 < a0 + a->aligned_size_per_bank();
-}
-
 // The planners and kernels count 32 x 32 tiles of four 16 x 16 faces in the default order.
 void refuse_unless_default_tile(const Tensor& t, std::string_view what) {
     const Tile& tile = t.tensor_spec().tile();
@@ -68,22 +56,6 @@ void validate_placement(const AllToAllMatmulInputs& t) {
     const auto* mesh = t.input.device();
     check_on_full_mesh(t.input, mesh, "input_tensor");
     check_on_full_mesh(t.weight, mesh, "weight");
-    if (t.scratch.has_value()) {
-        check_on_full_mesh(*t.scratch, mesh, "the resources' scratch");
-    }
-}
-
-void validate_scratch_placement(const AllToAllMatmulInputs& t) {
-    TT_FATAL(
-        t.scratch.has_value(),
-        "all_to_all_matmul: the landing scratch is required (resources from all_to_all_matmul_resources)");
-    const Tensor& scratch = *t.scratch;
-    TT_FATAL(
-        scratch.device() == t.input.device(),
-        "all_to_all_matmul: the resources' scratch must be on the input's mesh device");
-    TT_FATAL(
-        !shares_memory(scratch, t.input) && !shares_memory(scratch, t.weight),
-        "all_to_all_matmul: the resources' scratch shares memory with an input");
 }
 
 // Interleaved in DRAM or L1: the reader fetches the attn rows through a TensorAccessor, which addresses either.
@@ -283,7 +255,6 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_placement(t);
     if (attrs.is_converse()) {
-        TT_FATAL(!t.scratch.has_value(), "all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch");
         check_converse_support(t.input, t.weight, attrs.cluster_axis, attrs.num_links, attrs.fp32_dest_acc_en);
         return;
     }
@@ -294,39 +265,17 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
         attrs.out_dim);
     // The public entry checked the caller errors and the contract before launching; a direct prim caller has not.
     check_support(attrs, t.input, t.weight);
-    validate_scratch_placement(t);
     auto* mesh_device = t.input.device();
     const MeshTopology& topology = mesh_topology(
         mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
-    const Plan& plan = solve_plan(topology, plan_inputs_of(attrs, topology, t.input, t.weight));
-    // The scratch of resources made for this call or a larger one: the same layout as the plan's (L1 height-sharded
-    // over the compute cores, the input's dtype, tiles one wide) with at least the plan's cap_tiles per core. The
-    // ports write slot s at base + s * slot_bytes, so a larger shard only leaves its tail unused.
-    const TensorSpec expected = scratch_spec(topology, plan, t.input.dtype());
-    const TensorSpec& have = t.scratch->tensor_spec();
-    const auto& have_shard = have.memory_config().shard_spec();
-    const auto& want_shard = expected.memory_config().shard_spec();
-    const bool fits = have.data_type() == expected.data_type() && have.layout() == expected.layout() &&
-                      have.memory_config().buffer_type() == expected.memory_config().buffer_type() &&
-                      have.memory_config().memory_layout() == expected.memory_config().memory_layout() &&
-                      have_shard.has_value() && want_shard.has_value() && have_shard->grid == want_shard->grid &&
-                      have_shard->orientation == want_shard->orientation &&
-                      have_shard->shape[1] == want_shard->shape[1] && have_shard->shape[0] >= want_shard->shape[0];
-    TT_FATAL(
-        fits,
-        "all_to_all_matmul: the resources' scratch spec {} does not hold the plan's {}; make the resources with this "
-        "call's arguments (or a larger call's)",
-        have,
-        expected);
+    // Throws on a plan that cannot be built (refused before anything is compiled).
+    solve_plan(topology, plan_inputs_of(attrs, topology, t.input, t.weight));
 }
 
 void AllToAllMatmulDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
     validate_placement(t);  // not in the key
-    if (attrs.is_converse()) {
-        return;  // an equal key already passed the miss check: every spec and attribute is in it
-    }
-    validate_scratch_placement(t);
+    // an equal key already passed the miss check: every spec and attribute is in it
 }
 
 AllToAllMatmulDeviceOperation::spec_return_value_t AllToAllMatmulDeviceOperation::compute_output_specs(
@@ -394,11 +343,10 @@ namespace ttnn::prim {
 std::vector<Tensor> all_to_all_matmul(
     const Tensor& input,
     const Tensor& weight,
-    const std::optional<Tensor>& scratch,
     const ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulParams& params) {
     using OperationType = ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        params, OperationType::tensor_args_t{.input = input, .weight = weight, .scratch = scratch});
+        params, OperationType::tensor_args_t{.input = input, .weight = weight});
 }
 
 }  // namespace ttnn::prim
