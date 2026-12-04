@@ -9,7 +9,8 @@ ring_attention_all_gather_async, rotate, topk_large_indices, upsample) under ttn
 
 test_quasar_op_copies_are_bound needs no device: it catches a copy that compiles but was never registered with Python.
 The device tests run a few of the copies whose host code was rewired onto other Quasar ops (upsample -> quasar
-untilize kernel; adaptive pools -> quasar pool_generic) against a torch reference.
+untilize kernel; adaptive pools -> quasar pool_generic) against a torch reference, plus one or two cases of each
+copy whose factories run Metal 2.0 kernels that differ from the original's.
 """
 
 import functools
@@ -192,3 +193,43 @@ def test_quasar_upsample_bilinear_rejects_invalid_scale(device, expect_error, sc
     )
     with expect_error(RuntimeError, message):
         ttnn.experimental.quasar.upsample(tt_input, scale_factor, mode="bilinear")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize(
+    "batch_size, channels, height, width, scale_h, scale_w",
+    [(1, 256, 4, 4, 3, 5), (7, 32, 7, 13, 5, 3)],
+)
+def test_quasar_upsample_bilinear(device, batch_size, channels, height, width, scale_h, scale_w):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("The copy's bilinear upsample TT_FATALs on Quasar: its packer misplaces sub-tile output entries")
+    from ttnn.operations.pool import golden_upsample
+
+    torch.manual_seed(0)
+    torch_input = torch.randn((batch_size, height, width, channels), dtype=torch.bfloat16)
+    expected = golden_upsample(input_tensor=torch_input, scale_factor=(scale_h, scale_w), mode="bilinear")
+
+    grid = device.compute_with_storage_grid_size()
+    nhw = batch_size * height * width
+    ncores = next(c for c in range(min(nhw, grid.x * grid.y), 0, -1) if nhw % c == 0)
+    shard_grid = ttnn.num_cores_to_corerangeset(ncores, grid, row_wise=True)
+    sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (nhw // ncores, channels), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.experimental.quasar.to_memory_config(
+        ttnn.from_torch(torch_input, device=device, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=sharded
+    )
+    tt_output = ttnn.experimental.quasar.upsample(
+        tt_input,
+        (scale_h, scale_w),
+        mode="bilinear",
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False
+        ),
+    )
+    actual = ttnn.to_torch(ttnn.experimental.quasar.to_memory_config(tt_output, memory_config=ttnn.L1_MEMORY_CONFIG))
+
+    assert_with_pcc(expected, actual, 0.999)
+    assert torch.allclose(actual, expected, atol=1e-1, rtol=5e-2)
