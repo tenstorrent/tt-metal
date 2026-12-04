@@ -240,6 +240,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         ttsl::hash::hash_objects_with_default_seed(
             t.a.logical_shape(), t.a.dtype(), t.a.tensor_spec().tile(), t.a.memory_config(), t.output.memory_config(),
             t.output.dtype(), t.output.tensor_spec().tile()));
+    if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
+        combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
+                                                               t.bias->tensor_spec().tile(), t.bias->memory_config()));
+    }
     return h;
 }
 
