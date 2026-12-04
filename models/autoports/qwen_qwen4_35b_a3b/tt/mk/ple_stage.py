@@ -155,6 +155,14 @@ def f32_bits(x: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(x)))[0]
 
 
+SIG_N = 2049
+
+
+def _i32_as_f32(x: torch.Tensor) -> torch.Tensor:
+    """round(x) as int32 (saturating), bit-viewed as fp32 (the row-major fp32 upload copies the bits)"""
+    return x.round().clamp(-(2**31) + 1, 2**31 - 1).to(torch.int32).view(torch.float32).contiguous()
+
+
 def _l1_rows(mesh, cores, host: torch.Tensor):
     """per-core rows host [n, words] fp32 -> L1 height-sharded row-major tensor (one row per core), replicated"""
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
@@ -232,14 +240,16 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
     pl.k_sem, pl.v_sem = b.sem("pl_k", pl.workers), b.sem("pl_v", pl.workers)
     pl.agg_sem, pl.res_sem_g = b.sem("pl_agg", pl.workers), b.sem("pl_gres", pl.workers)
     ch = pl.kt * 32
-    wt = torch.zeros(NW, 6 * ch)
-    wkq = (1 + w.norm_key.float()) * (1 + w.norm_query.float())
+    # int32 per worker: wkq, 1 + wc, conv taps (F24), then the sigmoid table (Q30, x = -16 + i / 64, i < 2049)
+    wt = torch.zeros(NW, 6 * ch + SIG_N, dtype=torch.float64)
+    wkq = (1 + w.norm_key.double()) * (1 + w.norm_query.double())
     for i in range(NW):
         sl = slice(i * ch, (i + 1) * ch)
-        wt[i, :ch] = wkq[sl]
-        wt[i, ch : 2 * ch] = 1 + w.norm_conv.float()[sl]
-        wt[i, 2 * ch :] = w.conv.float()[sl].reshape(-1)
-    pl.wtab = _l1_rows(b.mesh, pl.workers, wt)
+        wt[i, :ch] = wkq[sl] * 2**24
+        wt[i, ch : 2 * ch] = (1 + w.norm_conv.double()[sl]) * 2**24
+        wt[i, 2 * ch : 6 * ch] = w.conv.double()[sl].reshape(-1) * 2**24
+        wt[i, 6 * ch :] = torch.sigmoid(torch.arange(SIG_N, dtype=torch.float64) / 64 - 16) * 2**30
+    pl.wtab = _l1_rows(b.mesh, pl.workers, _i32_as_f32(wt))
     pl.inbox = b.l1_sharded(pl.workers, [1, 2 * NW * b.batch * 4], "u32")
     pl.res = b.l1_sharded(pl.workers, [1, 32 * 8], "u32")
     pl.gdbg = b.l1_sharded(pl.workers, [1, 128], "u32")
@@ -253,11 +263,11 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
 
 
 def set_ring(pl, rings: list):
-    """rings: per user [9, 8192] (ring_rows)"""
-    host = torch.zeros(32 * 9, 8192)
+    """rings: per user [9, 8192] (ring_rows), stored as int32 F24 (value x 2^24) bit patterns"""
+    host = torch.zeros(32 * 9, 8192, dtype=torch.float64)
     for u, r in enumerate(rings):
-        host[u * 9 : u * 9 + 9] = r
-    h = ttnn.from_torch(host, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        host[u * 9 : u * 9 + 9] = r.double() * 2**24
+    h = ttnn.from_torch(_i32_as_f32(host), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                         mesh_mapper=ttnn.ReplicateTensorToMesh(pl.state.mesh))  # fmt: skip
     ttnn.copy_host_to_device_tensor(h, pl.ring)
 

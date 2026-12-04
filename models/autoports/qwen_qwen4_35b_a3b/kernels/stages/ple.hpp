@@ -98,25 +98,23 @@ FORCE_INLINE void ple_unpack() {
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
     invalidate_l1_cache();
     if constexpr (C::BROWS >= 32 || C::BROWS == C::TR) {  // identical layouts
-        const volatile uint32_t* s = reinterpret_cast<const volatile uint32_t*>(abuf);
-        volatile uint32_t* d = reinterpret_cast<volatile uint32_t*>(xe);
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(abuf);
+        uint32_t* d = reinterpret_cast<uint32_t*>(xe);
         for (uint32_t i = 0; i < 64 * C::TR * 16; ++i) {
             d[i] = s[i];
         }
     } else {
+        // (tile n, face f): BROWS rows of 32 B, contiguous on both sides
+        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 2), my = get_arg_val<uint32_t>(C::RT + 3);
         for (uint32_t n = 0; n < 64; ++n) {
             for (uint32_t f = 0; f < 2; ++f) {
-                for (uint32_t u = 0; u < C::BROWS; ++u) {
-                    const volatile uint32_t* s = reinterpret_cast<const volatile uint32_t*>(
-                        abuf + n * 64 * C::BROWS + f * C::BROWS * 32 + u * 32);
-                    volatile uint32_t* d =
-                        reinterpret_cast<volatile uint32_t*>(xe + n * C::TR * 64 + f * C::TR * 32 + u * 32);
-                    for (uint32_t w = 0; w < 8; ++w) {
-                        d[w] = s[w];
-                    }
-                }
+                noc_async_read(
+                    get_noc_addr(mx, my, abuf + n * 64 * C::BROWS + f * C::BROWS * 32),
+                    xe + n * C::TR * 64 + f * C::TR * 32,
+                    C::BROWS * 32);
             }
         }
+        noc_async_read_barrier();
     }
     qmk::sem_inc(get_arg_val<uint32_t>(C::RT + 2), get_arg_val<uint32_t>(C::RT + 3), C::OUT_SEM);
     noc_async_write_barrier();
@@ -126,16 +124,17 @@ FORCE_INLINE void ple_unpack() {
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------------
-// ple_glue (BRISC + NCRISC of the NW glue workers; v1: scalar fp32 in software, see doc/MK_DESIGN.md "PLE stage"):
-// worker w owns key column tiles [w KT, w KT + KT) (branch b = w KT / 64, never crossing a branch) and the matching
-// value tiles; RISC R the half [R KT / 2, (R + 1) KT / 2). Per user:
-//   phase 1: r of its channels (NoC reads from the r cores, flat layout), partial sums over its channels A = sum k^2,
-//            D = sum k r (1 + wk)(1 + wq), Q = sum r^2 (+ V = sum v^2 on branch 0) -> the aggregator's inbox slot
-//   aggregator (worker 0 BRISC): per user and branch, fixed order: gate = D rsqrt(A/H + eps) rsqrt(Q/H + eps) /
-//   sqrt(H),
-//            signed sqrt, s = sigmoid(gate), a = s rsqrt(s^2 V / H + eps) -> (s, a) to every worker
-//   phase 3: g = v s; gvn = v (1 + wc) a; conv = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] + w3 gvn (ring of 9 per user in
-//            DRAM, slot = position % 9); r += g + silu(conv) (written back to the r cores); h[t] = gvn
+// ple_glue (BRISC + NCRISC of the NW glue workers; fixed-point integer math, the DM RISCs have no FPU): worker w owns
+// key column tiles [w KT, w KT + KT) (branch b = w KT / 64, never crossing a branch) and the matching value tiles;
+// RISC R the half [R KT / 2, (R + 1) KT / 2). Formats: F24 = int32 x 2^24; sums in int64 (A = sum k^2 with k at 2^16,
+// D = sum k (r (1 + wk)(1 + wq)), Q = sum r^2, V = sum v^2 at 2^40), converted to fp32 once per user. Per user:
+//   phase 1: r of its channels (NoC reads from the r cores, flat layout) -> partials (A, D, Q, V on branch 0) -> the
+//            aggregator's inbox slot
+//   aggregator (worker 0 BRISC, fp32 in software, 4 values per user and branch): gate = D rsqrt(A/H + eps)
+//            rsqrt(Q/H + eps) / sqrt(H), signed sqrt, s = sigmoid(gate), a = s rsqrt(s^2 V / H + eps) -> (s Q30, a Q20)
+//   phase 3: g = v s; gvn = v (1 + wc) a; conv = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] + w3 gvn (F24 ring of 9 per user
+//            in DRAM, slot = position % 9); silu via a 2049-entry sigmoid table on [-16, 16] (step 1/64, Q30, linear
+//            interpolation); r += g + silu(conv) at 2^40 (int64), rounded to fp32; h[t] = gvn
 namespace ple {
 FORCE_INLINE float f_of(uint32_t b) { return __builtin_bit_cast(float, b); }
 FORCE_INLINE uint32_t b_of(float f) { return __builtin_bit_cast(uint32_t, f); }
@@ -163,15 +162,64 @@ FORCE_INLINE float frsqrt(float x) {  // x > 0
     y = y * (1.5f - h * y * y);
     return y;
 }
+// fp32 bits -> round(value * 2^S) as int64 (|value| * 2^S < 2^62; |value| * 2^S < 2^-1 -> 0)
+FORCE_INLINE int64_t q64(uint32_t b, int32_t S) {
+    const int32_t e = static_cast<int32_t>((b >> 23) & 0xFF);
+    if (e == 0) {
+        return 0;
+    }
+    const uint64_t m = (b & 0x7FFFFFu) | 0x800000u;
+    const int32_t sh = e - 150 + S;
+    uint64_t v;
+    if (sh >= 0) {
+        v = sh > 38 ? (1ull << 62) : (m << sh);
+    } else if (sh > -26) {
+        v = (m + (1ull << (-sh - 1))) >> (-sh);
+    } else {
+        v = 0;
+    }
+    return (b & 0x80000000u) ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
+}
+FORCE_INLINE int32_t q32(uint32_t b, int32_t S) {  // saturating
+    const int64_t v = q64(b, S);
+    return v > 0x7FFFFFFF ? 0x7FFFFFFF : (v < -0x7FFFFFFF ? -0x7FFFFFFF : static_cast<int32_t>(v));
+}
+// int64 x 2^-S -> fp32 bits (round half up on the magnitude)
+FORCE_INLINE uint32_t f64q(int64_t x, int32_t S) {
+    if (x == 0) {
+        return 0;
+    }
+    const uint32_t sign = x < 0 ? 0x80000000u : 0;
+    uint64_t u = x < 0 ? static_cast<uint64_t>(-x) : static_cast<uint64_t>(x);
+    int32_t n = 63 - __builtin_clzll(u);  // msb
+    uint64_t m;
+    if (n > 23) {
+        m = (u + (1ull << (n - 24))) >> (n - 23);
+        if (m == (1ull << 24)) {
+            m >>= 1;
+            ++n;
+        }
+    } else {
+        m = u << (23 - n);
+    }
+    const int32_t ex = n - S + 127;
+    if (ex <= 0) {
+        return sign;
+    }
+    return sign | (static_cast<uint32_t>(ex) << 23) | (static_cast<uint32_t>(m) & 0x7FFFFFu);
+}
 // fp32 tile element (row u, column c) of a [TR, 32] tile, in floats
 FORCE_INLINE uint32_t tel(uint32_t u, uint32_t c) { return ((u >> 4) * 2 + (c >> 4)) * 256 + (u & 15) * 16 + (c & 15); }
+FORCE_INLINE int32_t mulq(int32_t a, int32_t b, uint32_t sh) {
+    return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> sh);
+}
 }  // namespace ple
 
 // C: B, TR, RB (r rows), T (r column tiles per branch per r core), KT (key tiles per worker), NW, H_INV (1/2048 bits),
 // EPS (bits), K_SEM, K_TARGET, V_SEM, V_TARGET, AGG_SEM, AGG_TARGET (2 NW), RES_SEM, SCR, CT (state, conv ring), RT.
-// runtime args at RT: rank, kbuf, vbuf, wtab (per worker: wkq[KT 32], cw[KT 32], taps[KT 32][4] fp32), state, ring,
-// r address, agg inbox, agg noc x, y, res buffer, dbg (gate [32][4] on the aggregator), then NW (x, y) workers, then
-// the r cores (x, y)
+// runtime args at RT: rank, kbuf, vbuf, wtab (per worker int32: wkq[KT 32], cw[KT 32] (F24), taps[KT 32][4] (F24),
+// sigmoid table [2049] (Q30)), state, ring (int32 F24 [32 x 9, 8192]), r address, agg inbox, agg noc x, y, res buffer,
+// dbg (gate [32][4] fp32 on the aggregator), then NW (x, y) workers, then the r cores (x, y)
 template <class C>
 FORCE_INLINE void ple_glue() {
 #if defined(COMPILE_FOR_BRISC)
@@ -183,7 +231,7 @@ FORCE_INLINE void ple_glue() {
     constexpr uint32_t LTB = C::TR * 32 * 4;
     const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
     const uint32_t kbuf = get_arg_val<uint32_t>(C::RT + 1), vbuf = get_arg_val<uint32_t>(C::RT + 2);
-    const volatile float* wt = reinterpret_cast<const volatile float*>(get_arg_val<uint32_t>(C::RT + 3));
+    const int32_t* wt = reinterpret_cast<const int32_t*>(get_arg_val<uint32_t>(C::RT + 3));
     constexpr auto sargs = TensorAccessorArgs<C::CT>();
     const auto st = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 4), ple::S_WORDS * 4);
     constexpr auto rargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
@@ -191,22 +239,27 @@ FORCE_INLINE void ple_glue() {
     const uint32_t raddr = get_arg_val<uint32_t>(C::RT + 6);
     const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 7);
     const uint32_t ax = get_arg_val<uint32_t>(C::RT + 8), ay = get_arg_val<uint32_t>(C::RT + 9);
-    const volatile float* res = reinterpret_cast<const volatile float*>(get_arg_val<uint32_t>(C::RT + 10));
+    const int32_t* res = reinterpret_cast<const int32_t*>(get_arg_val<uint32_t>(C::RT + 10));
     volatile float* dbg = reinterpret_cast<volatile float*>(get_arg_val<uint32_t>(C::RT + 11));
     constexpr uint32_t WXY = C::RT + 12, RXY = C::RT + 12 + 2 * C::NW;
     const uint32_t ct0 = rank * C::KT + R * (C::KT / 2);  // first global key tile of this RISC
     const uint32_t b = (rank * C::KT) / 64;
     const uint32_t i0 = (ct0 % 64) * 32;  // first column within the branch
     const uint32_t q0 = R * (C::KT / 2);  // first local tile
-    // scratch (per RISC, 64-byte aligned pieces): rsave [B][CH], partials [B][4], taps 3 x CH, rn CH, gvn CH, state row
+    const int32_t* wkq = wt + R * CH;
+    const int32_t* cw = wt + C::KT * 32 + R * CH;
+    const int32_t* tw = wt + 2 * C::KT * 32 + 4 * R * CH;
+    const int32_t* sigt = wt + 6 * C::KT * 32;
+    // scratch (per RISC, 64-byte aligned pieces): rsave [B][CH] (fp32 bits), partials [B][4], taps 3 x CH, rn CH,
+    // gvn CH, state row
     constexpr uint32_t PART_B = (C::B * 16 + 63) & ~63u;
     constexpr uint32_t PER_RISC = C::B * CH * 4 + PART_B + 5 * CH * 4 + 64;
     const uint32_t scr = ((get_write_ptr(C::SCR) + 63) & ~63u) + R * PER_RISC;
-    volatile float* rsave = reinterpret_cast<volatile float*>(scr);
-    volatile float* part = reinterpret_cast<volatile float*>(scr + C::B * CH * 4);
-    volatile float* taps = reinterpret_cast<volatile float*>(scr + C::B * CH * 4 + PART_B);
-    volatile float* rn = taps + 3 * CH;
-    volatile float* gvn = rn + CH;
+    uint32_t* rsave = reinterpret_cast<uint32_t*>(scr);
+    uint32_t* part = reinterpret_cast<uint32_t*>(scr + C::B * CH * 4);
+    int32_t* taps = reinterpret_cast<int32_t*>(scr + C::B * CH * 4 + PART_B);
+    uint32_t* rn = reinterpret_cast<uint32_t*>(taps + 3 * CH);
+    int32_t* gvn = reinterpret_cast<int32_t*>(rn + CH);
     const uint32_t srow_a = reinterpret_cast<uint32_t>(gvn + CH);
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(srow_a);
     const float eps = ple::f_of(C::EPS), hinv = ple::f_of(C::H_INV);
@@ -216,7 +269,7 @@ FORCE_INLINE void ple_glue() {
     invalidate_l1_cache();
     // ---- phase 1
     for (uint32_t u = 0; u < C::B; ++u) {
-        volatile float* rv = rsave + u * CH;
+        uint32_t* rv = rsave + u * CH;
         for (uint32_t q = 0; q < C::KT / 2; ++q) {
             const uint32_t ctb = (ct0 % 64) + q;  // column tile within the branch
             const uint32_t s = ctb / C::T, t = ctb % C::T;
@@ -228,21 +281,21 @@ FORCE_INLINE void ple_glue() {
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
-        float A = 0.0f, D = 0.0f, Q = 0.0f, V = 0.0f;
+        int64_t A = 0, D = 0, Q = 0, V = 0;
         for (uint32_t j = 0; j < CH; ++j) {
             const uint32_t q = q0 + j / 32, c = j % 32;
-            const float k = reinterpret_cast<const volatile float*>(kbuf + q * LTB)[ple::tel(u, c)];
-            const float v = reinterpret_cast<const volatile float*>(vbuf + q * LTB)[ple::tel(u, c)];
-            const float r = rv[j];
-            A += k * k;
-            D += k * r * wt[R * CH + j];
-            Q += r * r;
-            V += v * v;
+            const int32_t k = ple::q32(reinterpret_cast<const uint32_t*>(kbuf + q * LTB)[ple::tel(u, c)], 16);
+            const int32_t v = ple::q32(reinterpret_cast<const uint32_t*>(vbuf + q * LTB)[ple::tel(u, c)], 24);
+            const int32_t r = ple::q32(rv[j], 24);
+            A += static_cast<int64_t>(k) * k;
+            D += static_cast<int64_t>(k) * ple::mulq(r, wkq[j], 24);
+            Q += (static_cast<int64_t>(r) * r) >> 8;
+            V += (static_cast<int64_t>(v) * v) >> 8;
         }
-        part[u * 4 + 0] = A;
-        part[u * 4 + 1] = D;
-        part[u * 4 + 2] = Q;
-        part[u * 4 + 3] = b == 0 ? V : 0.0f;
+        part[u * 4 + 0] = ple::f64q(A, 32);
+        part[u * 4 + 1] = ple::f64q(D, 40);
+        part[u * 4 + 2] = ple::f64q(Q, 40);
+        part[u * 4 + 3] = b == 0 ? ple::f64q(V, 40) : 0;
     }
     const uint32_t slot = rank * 2 + R;
     noc_async_write(reinterpret_cast<uint32_t>(part), get_noc_addr(ax, ay, inbox + slot * C::B * 16), C::B * 16);
@@ -253,7 +306,7 @@ FORCE_INLINE void ple_glue() {
         qmk::sem_wait_ge(C::AGG_SEM, C::AGG_TARGET);
         invalidate_l1_cache();
         const volatile float* in = reinterpret_cast<const volatile float*>(inbox);
-        volatile float* out = taps;           // [B][4][2] (fits: 3 CH >= 8 B)
+        volatile int32_t* out = taps;         // [B][4][2] (fits: 3 CH >= 8 B)
         constexpr uint32_t WPB = 64 / C::KT;  // workers per branch
         for (uint32_t u = 0; u < C::B; ++u) {
             float V = 0.0f;
@@ -273,8 +326,9 @@ FORCE_INLINE void ple_glue() {
                 g = g < 0.0f ? -sq : (g > 0.0f ? sq : 0.0f);
                 dbg[u * 4 + bb] = g;
                 const float sg = 1.0f / (1.0f + ple::fexp(-g));
-                out[(u * 4 + bb) * 2 + 0] = sg;
-                out[(u * 4 + bb) * 2 + 1] = sg * ple::frsqrt(sg * sg * V * hinv + eps);
+                const float al = sg * ple::frsqrt(sg * sg * V * hinv + eps);
+                out[(u * 4 + bb) * 2 + 0] = static_cast<int32_t>(ple::q64(ple::b_of(sg), 30));
+                out[(u * 4 + bb) * 2 + 1] = ple::q32(ple::b_of(al), 20);
             }
         }
         for (uint32_t w = 0; w < C::NW; ++w) {
@@ -303,19 +357,34 @@ FORCE_INLINE void ple_glue() {
         noc_async_read(ring.get_noc_addr(u * 9 + s6, off), reinterpret_cast<uint32_t>(taps + 2 * CH), CH * 4);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        const float sg = res[(u * 4 + b) * 2 + 0], al = res[(u * 4 + b) * 2 + 1];
-        const volatile float* rv = rsave + u * CH;
-        const volatile float* cw = wt + C::KT * 32;
-        const volatile float* tw = wt + 2 * C::KT * 32;
+        const int32_t sg = res[(u * 4 + b) * 2 + 0], al = res[(u * 4 + b) * 2 + 1];
+        const uint32_t* rv = rsave + u * CH;
         for (uint32_t j = 0; j < CH; ++j) {
-            const uint32_t q = q0 + j / 32, c = j % 32, jj = R * CH + j;
-            const float v = reinterpret_cast<const volatile float*>(vbuf + q * LTB)[ple::tel(u, c)];
-            const float gn = v * cw[jj] * al;
-            const float cv = tw[4 * jj] * taps[j] + tw[4 * jj + 1] * taps[CH + j] + tw[4 * jj + 2] * taps[2 * CH + j] +
-                             tw[4 * jj + 3] * gn;
-            const float si = cv / (1.0f + ple::fexp(-cv));
+            const uint32_t q = q0 + j / 32, c = j % 32;
+            const int32_t v = ple::q32(reinterpret_cast<const uint32_t*>(vbuf + q * LTB)[ple::tel(u, c)], 24);
+            const int32_t gn = ple::mulq(ple::mulq(v, cw[j], 24), al, 20);
+            int64_t cv64 =
+                (static_cast<int64_t>(tw[4 * j]) * taps[j] + static_cast<int64_t>(tw[4 * j + 1]) * taps[CH + j] +
+                 static_cast<int64_t>(tw[4 * j + 2]) * taps[2 * CH + j] + static_cast<int64_t>(tw[4 * j + 3]) * gn) >>
+                24;
+            cv64 = cv64 > 0x7FFFFFFF ? 0x7FFFFFFF : (cv64 < -0x7FFFFFFF ? -0x7FFFFFFF : cv64);
+            const int32_t cv = static_cast<int32_t>(cv64);
+            // sigmoid(cv), Q30: table on [-16, 16], step 2^-6 (2^18 in F24)
+            int32_t sgm;
+            if (cv >= (16 << 24)) {
+                sgm = 1 << 30;
+            } else if (cv < -(16 << 24)) {
+                sgm = sigt[0];
+            } else {
+                const uint32_t x = static_cast<uint32_t>(cv + (16 << 24));
+                const uint32_t i = x >> 18, fr = x & 0x3FFFF;
+                const int32_t a0 = sigt[i], a1 = sigt[i + 1];
+                sgm = a0 + static_cast<int32_t>((static_cast<int64_t>(a1 - a0) * fr) >> 18);
+            }
+            const int32_t si = ple::mulq(cv, sgm, 30);
+            const int32_t o = ple::mulq(v, sg, 30) + si;  // F24
             gvn[j] = gn;
-            rn[j] = rv[j] + (v * sg + si);
+            rn[j] = ple::f64q(ple::q64(rv[j], 40) + (static_cast<int64_t>(o) << 16), 40);
         }
         for (uint32_t q = 0; q < C::KT / 2; ++q) {
             const uint32_t ctb = (ct0 % 64) + q;
