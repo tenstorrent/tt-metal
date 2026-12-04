@@ -2127,8 +2127,10 @@ class ttMLA:
         wkv_b2: it acts in v_head_dim space, and g*(attn @ W_b2) != (g*attn) @ W_b2.
         """
         # o_proj reads it right away (after K3's gate): L1 when small (GLM-5.3 640 rows, bf8: 2.6 MB; K3.1: 3.9 MB;
-        # sized as bf16, an upper bound).
-        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20)
+        # sized as bf16, an upper bound). Only for an o_proj with a fixed program: an auto-configured matmul runs an
+        # L1 input on far fewer cores.
+        o_proj_tuned = self.tp_factor > 1 or self._resolve_mm_cfg("o_proj", seq_len_local) is not None
+        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20) if o_proj_tuned else ttnn.DRAM_MEMORY_CONFIG
         v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=v_out_mem)
         if self._use_gate:
             assert hidden_states is not None, "gated MLA needs hidden_states to compute g_proj"
