@@ -105,7 +105,8 @@ using AddMath =
  * @brief SrcS float ADD with raw TTI instructions: all SFPLOADs, then SFPADDs, then SFPSTOREs per slice.
  *
  * Declared here, not in ckernel_sfpu_srcs.h, because AddFloatMath is defined in this header (same placement as the
- * SrcS LoadMacro EXP in ckernel_sfpu_exp.h). Int32 add (AddIntMath) keeps the generic Sfpi path.
+ * SrcS LoadMacro EXP in ckernel_sfpu_exp.h). Int32 add (AddIntMath) has only the generic Sfpi path, which also stays
+ * selectable for float as the reference.
  *
  * Per slice, with N = Layout::ops (<= 4): in0[k] -> LREG k, in1[k] -> LREG 4+k (SFPLOAD, done=1 on the very last
  * one only), LREG k = LREG k * 1.0 + LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k
@@ -113,8 +114,8 @@ using AddMath =
  * bank + dvalid (assembly.yaml SFPLOAD/SFPSTORE "done"), so the SFPNOP clear-valids is dropped (hw_clears_valids).
  */
 template <sfpi::DataLayout LAYOUT>
-struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>
-    : SfpuSrcsBinaryOp<SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>> {
+struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Tti>
+    : SfpuSrcsBinaryOp<SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Tti>> {
     using Layout = SrcsLayout<LAYOUT>;
     static constexpr int IN1_LREG_BASE = 4;
     static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
@@ -174,8 +175,12 @@ struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>
     }
 };
 
-/** @brief SrcS ADD op type (float or Int32 by LAYOUT); Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+/**
+ * @brief SrcS ADD op type (float or Int32 by LAYOUT).
+ *
+ * @tparam IMPL: Tti (default for float) or Sfpi (reference, and the only choice for Int32).
+ */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = (LAYOUT == sfpi::DataLayout::I32 ? SfpuImpl::Sfpi : SfpuImpl::Tti)>
 using AddSrcs = SrcsBinary<AddMath<LAYOUT>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu

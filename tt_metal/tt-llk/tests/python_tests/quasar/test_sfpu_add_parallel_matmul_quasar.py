@@ -365,7 +365,7 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(Transpose.No),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # AddSrcs is plain SFPI; there is no SFPLOADMACRO variant of this kernel.
+            # AddSrcs picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
             SFPU_IMPL(SfpuImpl.Sfpi),
         ],
         "runtimes": [
