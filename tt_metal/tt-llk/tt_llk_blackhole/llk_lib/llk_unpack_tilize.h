@@ -494,8 +494,8 @@ inline void _llk_unpack_tilizeA_B_init_(
     config_unpacker_x_end<p_setadc::UNP_A>(1);
     config_unpacker_x_end<p_setadc::UNP_B>(unpB_face_r_dim);
 
-    // Set Y stride for SrcA to be one 1x16 row of datums
-    std::uint32_t unpA_ch1_y_stride = SCALE_DATUM_SIZE(unpack_dst_format, FACE_C_DIM);
+    // Set Y stride for SrcA to be one 1x16 row of datums; datum_size_in_bytes gives Tf32 its 4-byte datum
+    std::uint32_t unpA_ch1_y_stride = FACE_C_DIM * datum_size_in_bytes(unpack_dst_format);
     cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_XY_REG_1_Ystride_RMW>(unpA_ch1_y_stride);
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0);
 
