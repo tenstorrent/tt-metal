@@ -136,7 +136,18 @@ void kernel_main() {
 #else
     // process rows of K and V assigned to this core
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+#ifdef KV_RANGES
+        // Units (key row, query heads [head_begin, head_end), the row's query tile ranges): 7 runtime arguments each
+        // after the 9 fixed ones, whose 8th holds the unit count.
+        const uint32_t unit_arg = 9U + 7U * i;
+        const uint32_t global_row_idx = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t head_begin = get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t head_end = get_arg_val<uint32_t>(unit_arg + 2U);
+#else
         const uint32_t global_row_idx = start_row + i;
+        constexpr uint32_t head_begin = 0U;
+        constexpr uint32_t head_end = heads_per_group;
+#endif
         const uint32_t k_start_idx = global_row_idx * kWt;
         const uint32_t v_start_idx = global_row_idx * vWt;
 
@@ -164,14 +175,13 @@ void kernel_main() {
         const uint32_t mask_offset = k_row_tile;
 #endif
 
-        uint32_t intermediates_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * num_of_interm_tiles;
+        uint32_t intermediates_offset =
+            (batch_idx * q_heads + first_q_head_idx + head_begin) * Ht * num_of_interm_tiles;
 
-        for (uint32_t q_head_idx = 0; q_head_idx < heads_per_group; ++q_head_idx) {
+        for (uint32_t q_head_idx = head_begin; q_head_idx < head_end; ++q_head_idx) {
             const uint32_t u_scaler_head_offset = (batch_idx * q_heads + first_q_head_idx + q_head_idx) * Ht;
 
-            for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_read; ++q_idx) {
-                const uint32_t h = q_start_tile + q_idx;
-
+            auto read_q_tile = [&](const uint32_t h) {
                 const uint32_t q_start_idx = q_offset + (q_head_idx * Ht + h) * qWt;
                 read_tiles_by_row(cb_query, query_address_generator, q_start_idx, qWt, tile_bytes, qWt);
 
@@ -192,7 +202,21 @@ void kernel_main() {
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
                 read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+            };
+#ifdef KV_RANGES
+            // Only this key row's query tile ranges.
+            const uint32_t range_arg = unit_arg + 3U;
+            for (uint32_t r = 0; r < 2U; ++r) {
+                const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+                for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {
+                    read_q_tile(h);
+                }
             }
+#else
+            for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_read; ++q_idx) {
+                read_q_tile(q_start_tile + q_idx);
+            }
+#endif
             intermediates_offset += Ht * num_of_interm_tiles;
         }
     }

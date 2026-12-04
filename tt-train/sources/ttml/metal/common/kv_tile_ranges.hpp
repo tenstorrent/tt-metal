@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "metal/ttnn_all_includes.hpp"
+
+namespace ttml::metal {
+
+// Per-row key ranges for the SDPA kernels: each row (a query tile in the forward and dQ ops, a key tile in the dK/dV
+// op) visits at most two half-open ranges of tiles on the other side, written as 4 runtime arguments per row of the
+// core. A core holds at most kMaxRangeRows rows so the arguments stay within the per-core runtime-argument limit.
+inline constexpr uint32_t kRangeValuesPerRow = 4U;
+inline constexpr uint32_t kMaxRangeRows = 64U;
+
+// Row `tile`'s two ranges (4 values, in tiles) as ranges of `chunk`-tile chunks: starts round down, ends round up, and
+// two ranges that touch after rounding merge into the first (the second becomes empty). Wider chunks only add tiles
+// the mask zeroes.
+inline std::array<uint32_t, 4> chunk_ranges(const std::vector<uint32_t>& tile_ranges, uint32_t tile, uint32_t chunk) {
+    const uint32_t* r = &tile_ranges[kRangeValuesPerRow * tile];
+    std::array<uint32_t, 4> c = {r[0] / chunk, (r[1] + chunk - 1U) / chunk, r[2] / chunk, (r[3] + chunk - 1U) / chunk};
+    if (c[0] == c[1]) {  // empty first range: move the second one up
+        c = {c[2], c[3], c[3], c[3]};
+    }
+    if (c[2] < c[3] && c[2] <= c[1]) {
+        c[1] = std::max(c[1], c[3]);
+        c[2] = c[3] = c[1];
+    }
+    return c;
+}
+
+// SDPA backward dK/dV under key tile ranges: a key row's query heads are split into up to this many pieces (a power of
+// two dividing heads_per_group, at most 4), each piece's partial sums written to its own slot and the slots summed.
+inline uint32_t kv_partial_slots(uint32_t heads_per_group) {
+    uint32_t slots = 1U;
+    while (slots < 4U && heads_per_group % (2U * slots) == 0U) {
+        slots *= 2U;
+    }
+    return slots;
+}
+
+inline uint32_t range_length(const std::array<uint32_t, 4>& c) {
+    return (c[1] - c[0]) + (c[3] - c[2]);
+}
+
+// Appends, for rows [start_row, start_row + num_rows) of a core, each row's chunk ranges (4 values) to `reader_args`
+// and each row's chunk count to `compute_args`. A row's position in its sequence is `row % rows_per_sequence`.
+inline void append_range_args(
+    const std::vector<uint32_t>& tile_ranges,
+    uint32_t chunk,
+    uint32_t start_row,
+    uint32_t num_rows,
+    uint32_t rows_per_sequence,
+    std::vector<uint32_t>& reader_args,
+    std::vector<uint32_t>& compute_args) {
+    TT_FATAL(
+        num_rows <= kMaxRangeRows,
+        "SDPA key ranges: a core holds {} rows, more than the {} its runtime arguments fit",
+        num_rows,
+        kMaxRangeRows);
+    for (uint32_t i = 0; i < num_rows; ++i) {
+        const auto c = chunk_ranges(tile_ranges, (start_row + i) % rows_per_sequence, chunk);
+        reader_args.insert(reader_args.end(), c.begin(), c.end());
+        compute_args.push_back(range_length(c));
+    }
+}
+
+// Overwrites the range arguments appended by append_range_args, starting at `reader_base` / `compute_base`.
+inline void write_range_args(
+    const std::vector<uint32_t>& tile_ranges,
+    uint32_t chunk,
+    uint32_t start_row,
+    uint32_t num_rows,
+    uint32_t rows_per_sequence,
+    tt::tt_metal::RuntimeArgsData& reader_args,
+    uint32_t reader_base,
+    tt::tt_metal::RuntimeArgsData& compute_args,
+    uint32_t compute_base) {
+    for (uint32_t i = 0; i < num_rows; ++i) {
+        const auto c = chunk_ranges(tile_ranges, (start_row + i) % rows_per_sequence, chunk);
+        for (uint32_t k = 0; k < kRangeValuesPerRow; ++k) {
+            reader_args[reader_base + kRangeValuesPerRow * i + k] = c[k];
+        }
+        compute_args[compute_base + i] = range_length(c);
+    }
+}
+
+// The dK/dV op's ranges: for each key tile, the query tiles whose ranges hold it, as up to two runs (more runs are
+// covered by widening the second; the extra query tiles see the key tile only through the mask). A key tile no query
+// tile visits gets query tile 0, whose fully masked scores add exact zeros, so every row still produces its output.
+inline std::vector<uint32_t> transpose_tile_ranges(
+    const std::vector<uint32_t>& tile_ranges, uint32_t q_tiles, uint32_t k_tiles) {
+    std::vector<std::vector<uint32_t>> seen(k_tiles);
+    for (uint32_t q = 0; q < q_tiles; ++q) {
+        const uint32_t* r = &tile_ranges[kRangeValuesPerRow * q];
+        for (uint32_t k = r[0]; k < r[1]; ++k) {
+            seen[k].push_back(q);
+        }
+        for (uint32_t k = r[2]; k < r[3]; ++k) {
+            seen[k].push_back(q);
+        }
+    }
+    std::vector<uint32_t> out(kRangeValuesPerRow * k_tiles);
+    for (uint32_t k = 0; k < k_tiles; ++k) {
+        uint32_t* o = &out[kRangeValuesPerRow * k];
+        const auto& qs = seen[k];  // ascending
+        if (qs.empty()) {
+            o[0] = 0U, o[1] = 1U, o[2] = o[3] = 1U;
+            continue;
+        }
+        o[0] = qs.front(), o[1] = qs.front() + 1U, o[2] = o[3] = o[1];
+        for (size_t i = 1; i < qs.size(); ++i) {
+            const uint32_t q = qs[i];
+            if (o[2] == o[3]) {  // still in the first run
+                if (q == o[1]) {
+                    o[1] = q + 1U;
+                } else {
+                    o[2] = q, o[3] = q + 1U;
+                }
+            } else {
+                o[3] = q + 1U;  // extend the second run over any gap
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace ttml::metal

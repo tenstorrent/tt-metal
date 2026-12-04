@@ -124,6 +124,32 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             kSt);
     }
 
+    if (!args.kv_tile_ranges.empty()) {
+        const uint32_t q_tiles = qSt / tt::constants::TILE_HEIGHT;
+        const uint32_t k_tiles = kSt / tt::constants::TILE_HEIGHT;
+        TT_FATAL(
+            args.mask_type == AttentionMaskType::Arbitrary,
+            "kv_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        TT_FATAL(
+            args.kv_tile_ranges.size() == 4U * q_tiles,
+            "kv_tile_ranges must hold 4 values per query tile ({} tiles), got {}",
+            q_tiles,
+            args.kv_tile_ranges.size());
+        for (uint32_t t = 0; t < q_tiles; ++t) {
+            const uint32_t* r = &args.kv_tile_ranges[4U * t];
+            TT_FATAL(
+                r[0] <= r[1] && r[1] <= r[2] && r[2] <= r[3] && r[3] <= k_tiles && r[1] - r[0] + r[3] - r[2] > 0U,
+                "query tile {}: kv_tile_ranges [{}, {}) [{}, {}) must be ordered, disjoint, within {} key tiles and "
+                "not both empty",
+                t,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                k_tiles);
+        }
+    }
+
     // Validate mask type and mask tensor consistency
     TT_FATAL(
         !(args.mask_type == AttentionMaskType::Arbitrary && !tensor_args.mask.has_value()),
@@ -247,6 +273,15 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
     return output_specs;
 }
 
+// Every attribute and tensor spec except the range values: they change per call and are runtime arguments of the
+// cached program (the program factory rewrites them), so only whether ranges are given selects a program.
+ttsl::hash::hash_t SDPAForwardDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.kv_tile_ranges.assign(args.kv_tile_ranges.empty() ? 0U : 1U, 0U);
+    return tt::tt_metal::operation::hash_operation<SDPAForwardDeviceOperation>(keyed, tensor_args);
+}
+
 tensor_return_value_t SDPAForwardDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     tensor_return_value_t output_tensors;
@@ -285,14 +320,16 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const std::vector<uint32_t>& kv_tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .return_intermediates = return_intermediates,
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
-        .has_gate = gate.has_value()};
+        .has_gate = gate.has_value(),
+        .kv_tile_ranges = kv_tile_ranges};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,
