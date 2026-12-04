@@ -551,10 +551,14 @@ def rebuild_head(ix, users_rows, n_entries, ids_cache):
         gp = ttnn.permute(g, (0, 2, 1, 3))
         if gp is not g:
             done(g)
-        tab = ttnn.reshape(gp, [1, 1, HL * cols, KEY_DIM])  # (a view of gp)
+        tab = ttnn.reshape(gp, [1, 1, HL * cols, KEY_DIM])  # (a view of gp where reshape can; a copy otherwise)
         tt_ = ttnn.to_layout(tab, ttnn.TILE_LAYOUT)
         if tt_ is not tab:
-            done(gp)
+            # (c9z [M]: +4 live buffers a head restore = one per owner: tab was never freed. A view is gone with gp (done skips a
+            # deallocated tensor); a copy is freed here)
+            done(gp, tab)
+        elif tab.buffer_address() != gp.buffer_address():
+            done(gp)  # (tab is a copy that lives on as tt_: gp is not needed any more)
         hsrc = ttnn.typecast(tt_, ttnn.bfloat8_b)
         if hsrc is not tt_:
             done(tt_)

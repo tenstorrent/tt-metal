@@ -1306,8 +1306,12 @@ class _OpTTNN(FakeTTNN):
         assert t.is_allocated()
         return self._dev([t.shape[d] for d in dims], {}, t.dtype, t.layout)
 
+    reshape_copy = False  # (True: reshape allocates its own buffer, as some ttnn builds do for this layout)
+
     def reshape(self, t, shape):
         assert t.is_allocated()
+        if self.reshape_copy:
+            return self._dev(list(shape), {}, t.dtype, t.layout)
         return _T(shape, {}, t.dtype, t.layout, buf=t.buf)  # (a view: same buffer)
 
 
@@ -1745,11 +1749,14 @@ def test_touch_path_keeps_shared_records(fk, monkeypatch, touch):
     _all_refs_zero(pa)
 
 
-def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
+@pytest.mark.parametrize("reshape_copy", [False, True])
+def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch, reshape_copy):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
-    then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
+    then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call, whether
+    reshape returns a view or its own buffer (c9z [M]: the trace tracker saw +4 live buffers a head restore, one per owner: the reshape output)
     """
     fk = _OpTTNN()
+    fk.reshape_copy = reshape_copy
     monkeypatch.setitem(sys.modules, "ttnn", fk)
     kx = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy")
     kx.row_copy_raw = (
