@@ -40,6 +40,13 @@ def main():
     ap.add_argument("--chunk", type=int, default=8192)
     ap.add_argument("--layers", type=int, default=40)
     ap.add_argument("--out", default="")
+    ap.add_argument(
+        "--slot",
+        type=int,
+        default=-1,
+        help=">= 0: also write the GDN state into a DeviceState slot and " "read it back (decode layouts round trip)",
+    )
+    ap.add_argument("--qsa", default="torch", choices=["torch", "device"])
     a = ap.parse_args()
     gd = os.path.join(GROOT, a.case)
     idx = json.load(open(os.path.join(gd, "index.json")))
@@ -49,7 +56,16 @@ def main():
     res = {}
     try:
         t0 = time.time()
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40)
+        qsa, st_dev = None, None
+        if a.qsa == "device" or a.slot >= 0:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+
+            st_dev = DeviceState(mesh, B=max(1, a.slot + 1), max_ctx=P + 256, layers=range(a.layers))
+        if a.qsa == "device":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+            qsa = QsaPrefill(mesh, st_dev, layers=[L for L in PF.QSA_LAYERS if L < a.layers])
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa)
         print(f"load {time.time() - t0:.0f}s")
         t0 = time.time()
         carry, lg = pf.run(ids, chunk=a.chunk)
@@ -80,6 +96,18 @@ def main():
             res["logits"] = dict(stats(lg, fin["logits"][0]), kl=kl, top1=top1)
             print(f"last-token logits: {res['logits']}")
         print("worst pcc per state kind:", worst)
+        if a.slot >= 0:  # decode-layout round trip of the GDN state
+            pf.write_gdn_state(st_dev, a.slot, carry)
+            back = PF.Carry()
+            pf.import_gdn_state(st_dev, a.slot, back)
+            rt_ok = True
+            for L, cs in carry.gdn.items():
+                for k in ("S", "hist"):
+                    x0 = torch.cat([PF.ttnn.to_torch(t).float().flatten() for t in PF.chips(cs[k])])
+                    x1 = torch.cat([PF.ttnn.to_torch(t).float().flatten() for t in PF.chips(back.gdn[L][k])])
+                    rt_ok &= bool(torch.equal(x0, x1))
+            res["state_roundtrip_equal"] = rt_ok
+            print(f"GDN state -> DeviceState slot {a.slot} -> back: equal {rt_ok}")
         res["timing"] = pf.timing
     finally:
         close_mesh(mesh)
