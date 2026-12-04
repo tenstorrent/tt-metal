@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.jobs import InMemoryProvider, JobCallback, SFTJobConfig, TrainingJob
@@ -145,6 +146,16 @@ def test_an_unknown_data_provider_is_refused_before_a_device_opens(hf_dir, expec
     with expect_error(ValueError, "no dataset provider named 'in_memory'"):
         job.setup(_config(hf_dir))
     assert not job._mesh_open
+    job.cleanup()
+
+
+def test_a_tensor_parallel_split_the_model_cannot_take_is_refused_before_a_device_opens(hf_dir, expect_error):
+    record = Record()
+    job = TrainingJob([record], dataset=_provider())
+    config = {**_config(hf_dir), "device": {"mesh_shape": [1, 4], "enable_tp": True}}  # 2 key/value heads
+    with expect_error(ValueError, "key/value heads must be divisible by TP size"):
+        job.setup(config)
+    assert record.events == [("setup_error", "ValueError")] and not job._mesh_open
     job.cleanup()
 
 
@@ -301,3 +312,34 @@ def test_a_tt_checkpoint_is_the_dcp_state_alone(hf_dir, tmp_path, lora):
         assert adapters and weights == adapters, "a LoRA run saves its adapters, not the frozen base"
     else:
         assert weights and not adapters, "a full fine-tune saves every weight"
+
+
+@pytest.mark.requires_device
+def test_a_data_parallel_job_trains_as_one_device_does(hf_dir, fresh_metal_env):
+    """Two devices with half of every batch each give the losses one device gives: the collate splits each batch,
+    pads the short last validation batch so that it splits too, and the trainer averages the gradients."""
+
+    class Losses(JobCallback):
+        def __init__(self) -> None:
+            self.train: list[float] = []
+            self.val: list[float] = []
+            self.rows: set[tuple[int, ...]] = set()  # each device's rows of a training batch
+
+        def on_after_forward(self, trainer, batch, loss):
+            self.rows.add(tuple(shard.shape[0] for shard in ttnn.get_device_tensors(batch.input_ids.get_value())))
+
+        def on_step_end(self, trainer, step, loss, lr):
+            self.train.append(loss)
+
+        def on_eval_end(self, trainer, step, eval_loss):
+            self.val.append(eval_loss)
+
+    one, two = Losses(), Losses()
+    _run(TrainingJob([one], dataset=_provider()), _config(hf_dir, max_steps=3))  # batches of 2, 3 validation examples
+    config = {**_config(hf_dir, max_steps=3), "device": {"mesh_shape": [1, 2], "enable_ddp": True}}
+    with fresh_metal_env((1, 2), what="a data-parallel job"):
+        _run(TrainingJob([two], dataset=_provider()), config)
+    assert one.rows == {(2,)} and two.rows == {(1, 1)}, "each of the two devices holds half of every batch"
+    assert len(two.train) == 3 and len(two.val) == 2, "three steps, validated before the first and after the last"
+    assert two.train == pytest.approx(one.train, rel=2e-2)
+    assert two.val == pytest.approx(one.val, rel=2e-2)
