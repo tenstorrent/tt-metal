@@ -64,7 +64,8 @@ def enabled():
 # Device-gated compositions (c3, coordinator 12-04): each item is composed ON by flipping its ONE line here once its device check passes; an
 # explicit value in the environment always wins. Order of the composed rows stays flag-driven (composed_flags).
 GATES = {
-    "PONE_STORE_REBUILD_TRACE": True,  # (store lever 1: g1_rebuild_trace PASSED [M .45, 36985561a19]: bit-equal 8/8, h 6144 27.2 -> 5.2 ms)
+    "PONE_STORE_REBUILD_TRACE": False,  # (store lever 1: exact [M .45 g1_rebuild_trace], but g4e [M .44] trackgate: 6 post-capture blocks
+    # at its traces (captured in PD.build, before rel7's warm-up compiles); off until the captures move after rel7's last capture)
     "DSV41_PONE_TRACE_B": False,  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
 }
 
