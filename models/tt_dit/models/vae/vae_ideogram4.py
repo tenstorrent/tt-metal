@@ -200,6 +200,8 @@ SUPPORTED_SIZES: dict[tuple[int, int], frozenset[tuple[int, int]]] = {
 
 
 class Ideogram4VAEDecoder(Module):
+    supported_sizes = SUPPORTED_SIZES
+
     def __init__(self, *, post_quant_conv: Conv2d, decoder: VAEDecoder) -> None:
         super().__init__()
         # The reference Decoder applies post_quant_conv (1x1, replicated) first; diffusers keeps
@@ -233,7 +235,7 @@ class Ideogram4VAEDecoder(Module):
     def check_output_size(self, width: int, height: int) -> None:
         """Raise ValueError if this mesh has a slice table and it does not cover the output size."""
         mesh_shape = tuple(self.post_quant_conv.mesh_device.shape)
-        sizes = SUPPORTED_SIZES.get(mesh_shape)
+        sizes = self.supported_sizes.get(mesh_shape)
         if sizes is not None and (width, height) not in sizes:
             msg = (
                 f"Ideogram 4 VAE: output size {width}x{height} is not supported on mesh {mesh_shape}; "

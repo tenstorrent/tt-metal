@@ -797,6 +797,7 @@ class Ideogram4Transformer(Module):
         output_image_mask: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
+        token_bias: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """Velocity prediction.
 
@@ -809,6 +810,7 @@ class Ideogram4Transformer(Module):
             llm_token_mask, output_image_mask: [B, L/sp, 1] bf16 (0/1).
             attn_mask: segment mask (see Ideogram4TransformerBlock.forward).
             spatial_sequence_length: logical full sequence length (required for SP).
+            token_bias: [B, L/sp, emb_dim] added to the token embeddings before the blocks.
 
         Returns [B, L/sp, in_channels] velocity (only OUTPUT_IMAGE positions are meaningful).
         """
@@ -819,6 +821,8 @@ class Ideogram4Transformer(Module):
 
         h = x + llm
         h = h + self.embed_image_indicator(image_indicator_index)
+        if token_bias is not None:
+            h = h + token_bias
 
         adaln_input = ttnn.silu(self.adaln_proj(self.t_embedding(t_sin)))
 

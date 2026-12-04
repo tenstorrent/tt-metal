@@ -355,6 +355,7 @@ class _SeqBuffers:
     llm: ttnn.Tensor  # [1, L, llm_features_dim] SP-sharded
     cond_llm_mask: ttnn.Tensor  # [1, L, 1] SP-sharded
     uncond_llm_mask: ttnn.Tensor  # all zeros
+    token_bias: ttnn.Tensor | None = None  # [1, L, emb_dim] SP-sharded
 
 
 class Ideogram4Pipeline(PipelineAPIMixin):
@@ -512,7 +513,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         leftover_missing = [k for k in incompat.missing_keys if not k.startswith("bn.")]
         assert not leftover_missing, f"VAE weights not loaded (key-map drift?): {leftover_missing[:8]}"
         akl = akl.to(torch.bfloat16).eval()
-        vae = Ideogram4VAEDecoder.from_torch(
+        vae = self._VAE_DECODER.from_torch(
             akl,
             mesh_device=mesh_device,
             parallel_config=self._config.vae_parallel_config,
@@ -582,6 +583,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
     # A subclass for another checkpoint of the same architecture overrides these.
     _HAS_UNCOND = True
+    _VAE_DECODER = Ideogram4VAEDecoder
 
     def _load_encoder_state_dict(self, weights_dir: str) -> dict[str, torch.Tensor]:
         return _dq(f"{weights_dir}/text_encoder/model.safetensors")
@@ -716,12 +718,11 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     # writes in place into buffers allocated before any trace capture.
     # ------------------------------------------------------------------------------------------
 
-    def _build_size_state(self, width: int, height: int) -> _SizeState:
-        cfg = self.model_config
-        grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
-        num_img = grid_h * grid_w
-        L = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+    def _padded_len(self, num_img: int) -> int:
+        return get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
 
+    def _position_ids(self, grid_h: int, grid_w: int, L: int) -> torch.Tensor:
+        num_img = grid_h * grid_w
         pos = torch.zeros(1, L, 3, dtype=torch.long)
         hh = torch.arange(grid_h).repeat_interleave(grid_w)
         ww = torch.arange(grid_w).repeat(grid_h)
@@ -733,6 +734,14 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         # rows, which logical_n masks out of attention and whose outputs are never read, no longer
         # depend on the prompt length, so cos/sin are a per-size constant.
         pos[:, num_img:] = torch.arange(L - num_img).unsqueeze(-1).expand(-1, 3)
+        return pos
+
+    def _build_size_state(self, width: int, height: int) -> _SizeState:
+        cfg = self.model_config
+        grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
+        num_img = grid_h * grid_w
+        L = self._padded_len(num_img)
+        pos = self._position_ids(grid_h, grid_w, L)
 
         head_dim = cfg.emb_dim // cfg.num_heads
         rope = modeling_ideogram4.Ideogram4MRoPE(
@@ -793,6 +802,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             llm_token_mask=llm_mask,
             output_image_mask=st.img_mask,
             spatial_sequence_length=logical_n,
+            token_bias=sb.token_bias,
         )  # [1, L/sp, in_ch] sequence-sharded
         out = self.dit_ccl.all_gather_persistent_buffer(out, dim=1, mesh_axis=self.sp_axis)
         # Image tokens are at the FRONT [0:num_img].
@@ -826,8 +836,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         for t in (st.z, st.cos, st.sin, st.img_mask, st.idx, st.uncond_logical_n):
             ttnn.deallocate(t)
         if sb is not None:
-            for t in (sb.llm, sb.cond_llm_mask, sb.uncond_llm_mask):
-                ttnn.deallocate(t)
+            for t in (sb.llm, sb.cond_llm_mask, sb.uncond_llm_mask, sb.token_bias):
+                if t is not None:
+                    ttnn.deallocate(t)
 
     def _check_size(self, width: int, height: int) -> None:
         # The latent grid is (height, width) // (patch*ae); a non-divisible size would silently
