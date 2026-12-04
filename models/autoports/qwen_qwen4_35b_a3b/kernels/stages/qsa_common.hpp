@@ -90,6 +90,10 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #ifndef QSA_W4
 #define QSA_W4 0
 #endif
+// KEEPQ (define QSA_KEEPQ, env QSA_KEEPQ): a core's consecutive partials of one user share one Q read (B > 1)
+#ifndef QSA_KEEPQ
+#define QSA_KEEPQ 0
+#endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;

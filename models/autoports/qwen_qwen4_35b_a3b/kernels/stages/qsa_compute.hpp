@@ -351,7 +351,7 @@ ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
     tts(1);
 }
 
-ALWI void op_attend(uint32_t nch, bool masked) {
+ALWI void op_attend(uint32_t nch, bool masked, bool popq) {
     tc_rewind(CB_KV);
     tc_rewind(CB_S);
     tc_rewind(CB_P);
@@ -505,7 +505,9 @@ ALWI void op_attend(uint32_t nch, bool masked) {
     cb_pop_front(CB_S, nch);
     cb_pop_front(CB_P, nch);
     cb_pop_front(CB_E, nch);
-    cb_pop_front(CB_QA, 8);
+    if (popq) {  // QSA_KEEPQ: the core's next partial of the same user keeps this Q
+        cb_pop_front(CB_QA, 8);
+    }
 }
 
 ALWI void op_combine(uint32_t nst) {
@@ -659,7 +661,7 @@ ALWI void qsa_trisc_loop() {
         } else if (op == OP_SCORE) {
             op_score(a0, kc_rd);
         } else if (op == OP_ATT) {
-            op_attend(a0, a1 != 0);
+            op_attend(a0, (a1 & 1) != 0, (a1 & 2) == 0);
         } else if (op == OP_COMB) {
             op_combine(a0);
         }

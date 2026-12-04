@@ -156,6 +156,7 @@ struct Ctx {
     DmArgs a;
     Plan* pl;
     uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0, npre = 0, qpre = 0;
+    uint32_t q_u = 0xFFFFFFFF;  // QSA_KEEPQ: the user whose Q CB_QA holds for the next partial
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
 
     void init(const DmArgs& args) {
@@ -597,10 +598,15 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
         // the user's last chunk is masked when it holds fewer than 32 valid rows
         const uint32_t vlast = up.sparse ? ((up.n % 4) ? up.n % 4 : 32) : (up.n - 32 * (up.nch - 1));
         const bool masked = (k1 == up.nch) && vlast < 32;
-        push_cmd(OP_ATT, nch, masked ? 1 : 0);
+        // QSA_KEEPQ: consecutive partials of one user on this core share one Q in CB_QA (read once, popped by the
+        // TRISC after the user's last partial here), so the next partial's gathers start while this one computes
+        const bool keepq = QSA_KEEPQ && k1 < up.nch && up.ch0 + k1 < hi;
+        const bool newq = !QSA_KEEPQ || u != x.q_u;
+        x.q_u = keepq ? u : 0xFFFFFFFF;
+        push_cmd(OP_ATT, nch, (masked ? 1 : 0) | (keepq ? 2 : 0));
         if (x.qpre) {  // W4: Q read before barrier 2 (its barrier below)
             x.qpre = 0;
-        } else {
+        } else if (newq) {
             br_read_q(x, p.qcore(u));
         }
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
@@ -609,7 +615,9 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
             rd(x.core(u, x.scr + SCR_SEL + 32 * k0), x.scr + SCR_SELL, 32 * nsel);
         }
         noc_async_read_barrier();
-        ocb_push_back(CB_QA, 8);
+        if (newq) {
+            ocb_push_back(CB_QA, 8);
+        }
         invalidate_l1_cache();
         // all chunks of the partial in flight at once (CB_KVRM holds CHMAX chunks; chunk j: transaction id 1 + j),
         // each pushed as soon as its reads land
