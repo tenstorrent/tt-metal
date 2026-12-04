@@ -10,7 +10,7 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/types.hpp"
-#include "groupnorm_v2_device_operation_types.hpp"
+#include "groupnorm_device_operation_types.hpp"
 #include "groupnorm_program_factory.hpp"
 
 namespace ttnn::operations::normalization::group_norm {
