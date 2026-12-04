@@ -361,7 +361,7 @@ inline void plg_gate() {
 // out of data page Q: slot 0 = r, 1 = value (half page 0), 2 = S (s planes v, a planes 16 + v), 3 = cv0, 4 = 1 + wc,
 // 5 = w3 (their page of Q). Out: slot 0 = r + v s + silu(cv), slot 6 = gn. Slot 7: cv (scratch). Needs
 // sigmoid_tile_init.
-template <int RB, int T, int Q>
+template <int RB, int T, int Q, int SIGF>
 inline void plg_o2() {
     constexpr int TP = T * RB, KC = plg_kc<RB>();
     constexpr int NPL = 4 * TP - 32 * Q < 32 ? 4 * TP - 32 * Q : 32;
@@ -387,7 +387,7 @@ inline void plg_o2() {
     for (int p = 0; p < NPL; p++) {
         const sfpi::vFloat cv = sfpi::dst_reg[224];
         const sfpi::vFloat r = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = r + cv * _sfpu_sigmoid_<true>(cv);
+        sfpi::dst_reg[0] = r + cv * _sfpu_sigmoid_ < SIGF == 0 > (cv);  // SIGF: bf16-accurate exp, 1 Newton step
         sfpi::dst_reg++;
     }
 }
@@ -402,6 +402,13 @@ ALWI void copy(uint32_t cb, uint32_t i, uint32_t d) {
     copy_init(cb);
     copy_tile(cb, i, d);
 }
+// every CB of this stage is fp32 [32, 32]: one unpacker init per acquire, then plain copies
+ALWI void copy_first(uint32_t cb, uint32_t i, uint32_t d) {
+    reconfig_data_format_srca(cb);
+    copy_init(cb);
+    copy_tile(cb, i, d);
+}
+ALWI void copy_more(uint32_t cb, uint32_t i, uint32_t d) { copy_tile(cb, i, d); }
 ALWI void pack_to(uint32_t cb, uint32_t d) {
     pack_reconfig_data_format(cb);
     pack_tile(d, cb);
@@ -419,12 +426,12 @@ ALWI void o1_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
         constexpr uint32_t HN = C::HV * C::NQ, WP = wpage<C::RB>(Q);
         tile_regs_acquire();
-        copy(C::CB_H, v * C::NQ + Q, 0);
-        copy(C::CB_H, HN + v * C::NQ + Q, 1);
-        copy(C::CB_H, 2 * HN + v * C::NQ + Q, 2);
-        copy(C::CB_W, 2 * C::NWP + WP, 3);
-        copy(C::CB_W, 3 * C::NWP + WP, 4);
-        copy(C::CB_W, 4 * C::NWP + WP, 5);
+        copy_first(C::CB_H, v * C::NQ + Q, 0);
+        copy_more(C::CB_H, HN + v * C::NQ + Q, 1);
+        copy_more(C::CB_H, 2 * HN + v * C::NQ + Q, 2);
+        copy_more(C::CB_W, 2 * C::NWP + WP, 3);
+        copy_more(C::CB_W, 3 * C::NWP + WP, 4);
+        copy_more(C::CB_W, 4 * C::NWP + WP, 5);
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_o1, (C::RB, C::T, Q));
         tile_regs_commit();
@@ -441,14 +448,14 @@ ALWI void part_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
         constexpr uint32_t WP = wpage<C::RB>(Q);
         tile_regs_acquire();
-        copy(C::CB_R, v * C::NQ + Q, 0);
-        copy(C::CB_K, v * C::NQ + Q, 1);
-        copy(C::CB_W, WP, 2);
-        copy(C::CB_V, v, 3);
-        copy(C::CB_MM, 0, 4);
+        copy_first(C::CB_R, v * C::NQ + Q, 0);
+        copy_more(C::CB_K, v * C::NQ + Q, 1);
+        copy_more(C::CB_W, WP, 2);
+        copy_more(C::CB_V, v, 3);
+        copy_more(C::CB_MM, 0, 4);
         if constexpr (Q > 0) {
             cb_wait_front(C::CB_PA, 1);
-            copy(C::CB_PA, 0, 5);
+            copy_more(C::CB_PA, 0, 5);
             cb_pop_front(C::CB_PA, 1);
         }
         MATH((SFPU_UNARY_INIT(unused)));
@@ -509,14 +516,14 @@ ALWI void o2_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
         constexpr uint32_t WP = wpage<C::RB>(Q);
         tile_regs_acquire();
-        copy(C::CB_R, 0, 0);
-        copy(C::CB_V, v, 1);
-        copy(C::CB_S, 0, 2);
-        copy(C::CB_CV, 0, 3);
-        copy(C::CB_W, C::NWP + WP, 4);
-        copy(C::CB_W, 5 * C::NWP + WP, 5);
+        copy_first(C::CB_R, 0, 0);
+        copy_more(C::CB_V, v, 1);
+        copy_more(C::CB_S, 0, 2);
+        copy_more(C::CB_CV, 0, 3);
+        copy_more(C::CB_W, C::NWP + WP, 4);
+        copy_more(C::CB_W, 5 * C::NWP + WP, 5);
         sigmoid_tile_init();
-        PLG_SFPU(plg_o2, (C::RB, C::T, Q));
+        PLG_SFPU(plg_o2, (C::RB, C::T, Q, C::SIGF));
         tile_regs_commit();
         cb_pop_front(C::CB_R, 1);
         cb_pop_front(C::CB_CV, 1);

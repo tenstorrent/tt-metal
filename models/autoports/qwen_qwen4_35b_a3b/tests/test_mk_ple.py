@@ -71,6 +71,7 @@ def main():
         help="+ layer 1's attention GR read / write in the same program, "
         "gated by the PLE (add_gr_read wait=): x vs golden attn_gr.x, r vs golden stream_mid",
     )
+    p.add_argument("--sigf", type=int, nargs="+", default=[0], help="silu sigmoid: 0 fp32-accurate, 1 fast (bf16 exp)")
     p.add_argument("--both", action="store_true", help="each B standalone, then with the attention GR (one mesh open)")
     args = p.parse_args()
     ck = Checkpoint()
@@ -95,8 +96,8 @@ def main():
         table = PS.PleTable(mesh)
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
-        cases = [(B, g) for B in args.B for g in ([False, True] if args.both else [args.gr])]
-        for B, with_gr in cases:
+        cases = [(B, g, f) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf]
+        for B, with_gr, sigf in cases:
             b = MkBuilder(mesh, batch=B, probe=True)
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
@@ -104,6 +105,8 @@ def main():
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
                             stream, w, wdtype=args.wdtype, glue=args.glue)  # fmt: skip
+            pl.sigf = sigf
+            print(f"--- B={B} gr={with_gr} sigf={sigf}", flush=True)
             pl.sub = int(not with_gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
             if with_gr:
                 ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
