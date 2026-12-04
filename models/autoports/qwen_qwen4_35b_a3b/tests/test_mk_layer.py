@@ -164,7 +164,7 @@ def run(args):
                             h.ple, h.pre = hp.ple, hp.prog
                             P = json.load(open(f"{gdir}/index.json"))["P"]
                             tok_ids = json.load(open(f"{gdir}/index.json"))["token_ids"]
-                            PS.set_ring(h.ple, [PS.ring_rows(cache["ple.conv_state"], P)] * B)
+                            PS.set_ring(h.ple, [PS.ring_rows(cache["ple.conv_state"], P)] * B, pos=P)
                     worst = {}
 
                     def acc(k, mtr):

@@ -33,7 +33,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     build_qsa_layer,
     free_cores,
 )
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleTable
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleTable, set_ring
 from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import PLE_LAYER, load_layer
 
 
@@ -70,7 +70,9 @@ class DecodeStack:
                             self.ple_table = PleTable(mesh)
                         ple = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)
                         hp = build_ple_program(mesh, B, self.stream, ple, probe=probe, tiny=tiny, l1_pool={})
-                        state.apply_ple(hp.ple)
+                        # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the
+                        # rings onto its step counter)
+                        set_ring(hp.ple, state.ple_rings, pos=[int(p) for p in state.pos[0, : len(state.ple_rings)]])
                         self.programs.append(hp.prog)
                     gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
                     h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=moe_ids,
