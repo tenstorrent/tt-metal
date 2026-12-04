@@ -70,6 +70,8 @@ class Experts(Stage):
         self.wdtype, self.out_dtype = wdtype, out_dtype
         self.out = out if out is not None else OutDram()
         self.l1, self.l2 = lag1, lag2
+        if not 1 <= lag1 < lag2:
+            raise ValueError("experts: need 1 <= lag1 < lag2 (compute runs D(s - lag2) before RED(s - lag1) in a step)")
         if ks not in (2, 8):
             raise ValueError("experts: ks (GU K split over banks) must be 2 (column pairs) or 8")
         self.ks, self.M = ks, block
