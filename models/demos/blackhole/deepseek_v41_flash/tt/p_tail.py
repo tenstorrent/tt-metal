@@ -1389,7 +1389,10 @@ def run_request(
             ids = torch.full((C,), pad_id, dtype=torch.int64)
             ids[: hi - lo] = tokens[lo:hi]
             state.note_tokens(ids, lo, hi)
-            p_model.begin_chunk(ids, lo, last=last)
+            # (``valid``: the chunk's real end for P's chunk scalars, as the served adapter passes it: without it a partial chunk's Ind words
+            #  use start + chunk (eager falls back to its host values; a capture / replay would not), and its device-scalar forms
+            #  (END_MASK) are declared only at their first real partial chunk: tail CLASS_AB runs 1-2)
+            p_model.begin_chunk(ids, lo, last=last, valid=hi - lo)
             h = p_model.embed(ids, lo)
             for i in p_model.layers:
                 h2 = p_model.layer(i, h, lo, state, end=hi)
