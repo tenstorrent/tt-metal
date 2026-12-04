@@ -120,6 +120,7 @@
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/routed_expert_rms_norm/routed_expert_rms_norm_nanobind.hpp"
 
 namespace ttnn::operations::experimental {
 
@@ -200,6 +201,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::attn_res_block_stats::detail::bind_attn_res_block_stats(mod);
     deepseek_prefill::attn_res_gather_softmax::detail::bind_attn_res_gather_softmax(mod);
     deepseek_prefill::attn_res_weighted_reduce_nc::detail::bind_attn_res_weighted_reduce_nc(mod);
+    deepseek_prefill::routed_expert_rms_norm::detail::bind_routed_expert_rms_norm(mod);
     deepseek_prefill::pack_scaled_fp8_kv_cache::detail::bind_pack_scaled_fp8_kv_cache(mod);
     deepseek_prefill::per_token_cast_to_fp8::detail::bind_experimental_per_token_cast_to_fp8_operation(mod);
     deepseek_prefill::per_token_cast_back::detail::bind_experimental_per_token_cast_back_operation(mod);
