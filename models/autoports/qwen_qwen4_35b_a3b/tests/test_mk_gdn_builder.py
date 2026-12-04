@@ -27,9 +27,9 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage,
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
-def build(mesh, B, params, layer_seed=0, probe=False):
+def build(mesh, B, params, layer_seed=0, probe=False, tiny=False):
     torch.manual_seed(layer_seed)
-    b = MkBuilder(mesh, batch=B, probe=probe)
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     tr = b.tr
     x = torch.randn(B, 2048).bfloat16().float()
     w_in = [torch.randn(2048, R.WIDTH) / 2048**0.5 * 1.5 for _ in range(b.chips)]
@@ -84,7 +84,7 @@ def run(args):
     try:
         params = [R.chip_slice(layer, c) for c in range(4)]
         for B in args.B:
-            prog, T = build(mesh, B, params, probe=args.time)
+            prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny)
             st = T["st"]
             print(f"B={B}: GDN on {st.n} cores, split {st.sp}, tile rows {prog.b.tr}", flush=True)
             conv_r = [T["conv"][c].clone() for c in range(4)]
@@ -144,6 +144,7 @@ def main():
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--layer", type=int, default=0)
     p.add_argument("--time", action="store_true")
+    p.add_argument("--tiny", action="store_true", help="tiny tiles (B 1: [1, 32] bf16 in_proj rows)")
     args = p.parse_args()
     ok = run(args)
     print("ALL PASS" if ok else "SOME FAIL")
