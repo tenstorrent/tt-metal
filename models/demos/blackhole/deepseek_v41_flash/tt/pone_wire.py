@@ -1405,13 +1405,15 @@ class PoneBackend:
         self.req[u] = r
         self.last_slot[u] = slot
         try:
-            self.p.seed_history(slot, tokens, r.pos)
+            with self._sized(r.size):  # (a lane request never parks today (can_park); its size's state if it ever does)
+                self.p.seed_history(slot, tokens, r.pos)
             if (
                 r.park_mode == "apc"
             ):  # (the record's carry -> put_carry (rel7's rings) + carry_restored(rows=): ApcBackend.unpark)
                 self._apc.unpark(u)
             else:
-                self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
+                with self._sized(r.size):
+                    self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
         except BaseException:
             self.drop(u)
             raise
@@ -1618,8 +1620,12 @@ class PoneBackend:
     def seed_history(self, user, tokens, h, image_spans=None, sentinel=None):
         """row 8: P's slot id history [0, h) from the request's tokens (the Engram tails of the chunk at h)"""
         t0 = time.perf_counter()
+        r = self._req_of(user)
         try:
-            return self.p.seed_history(self._req_of(user).slot, tokens, int(h), image_spans, sentinel)
+            with self._sized(
+                r.size
+            ):  # (the 1024 lane: the request's size's slot state, PInProc reads runtime.state(self.kv, slot))
+                return self.p.seed_history(r.slot, tokens, int(h), image_spans, sentinel)
         finally:
             self._sp_add(user, "seed_history_ms", t0)
 
@@ -1698,10 +1704,11 @@ class PoneBackend:
         """
         r = self._req_of(user)
         t0 = time.perf_counter()
-        if rows is not None:
-            out = self.p.carry_restored(self.store, r.slot, part, int(h), layers, rows)
-        else:
-            out = self.p.carry_restored(self.store, r.slot, part, int(h), layers)
+        with self._sized(r.size):  # (the 1024 lane: the request's size's window caches load the carry)
+            if rows is not None:
+                out = self.p.carry_restored(self.store, r.slot, part, int(h), layers, rows)
+            else:
+                out = self.p.carry_restored(self.store, r.slot, part, int(h), layers)
         self._sp_add(user, f"carry_restored_{part}_ms", t0)
         if str(part) == "B":
             r.carry_b = int(h)

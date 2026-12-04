@@ -2281,3 +2281,24 @@ def test_lane_warm_and_park(env):
     be.drop(4)
     env.delenv("DSV41_PONE_LANE")
     assert be._lane_requests() == ()
+
+
+def test_lane_resume_hooks_use_the_requests_size(env):
+    """Phase B (PONE_WIRE_RESUME=1): an APC hit at h whose suffix is a lane request; the APC's restore hooks (row 8 seed_history, rows 4-6
+    carry_restored) reach P's slot state of the request's size (PInProc reads runtime.state(self.kv, slot) under as_size)
+    """
+    env.setenv("DSV41_PONE_LANE", "1")
+    env.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    seen = []
+    p.seed_history = lambda slot, tokens, h, *a: seen.append(("seed", p.kv, p.chunk, int(h)))
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: seen.append(("carry", p.kv, p.chunk, int(h)))
+    for u, (h, total) in enumerate([(5120, 5800), (5120, 12000)]):
+        assert be.begin(u, f"h{u}", h, total, False) == h
+        want = LANE if total - h <= 1024 else CH
+        assert be.req[u].size == want
+        be.seed_history(u, toks(u, total), h)
+        be.carry_restored(u, "A", h, [0, 1])
+        kv = p._lane["kv"] if want == LANE else p.kv
+        assert seen[-2:] == [("seed", kv, want, h), ("carry", kv, want, h)], seen[-2:]
+        be.drop(u)
