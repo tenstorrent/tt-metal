@@ -140,14 +140,21 @@ FORCE_INLINE void gather_done() {  // after every half's writes (barrier + CB po
 }
 template <class C>
 FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch);
-// leader: wait for the gather, gather buffer tiles [0, ntiles) -> x landing on this RISC's rectangles, epoch there
+// leader, round r of nr: wait for the round's gather, gather buffer tiles [0, ntiles) -> x landing tiles r ntiles ..
+// on this RISC's rectangles; after the last round the epoch there
+template <class C>
+FORCE_INLINE void leader_round(uint32_t r, uint32_t nr, uint32_t ntiles, uint32_t val_sem) {
+    constexpr uint32_t TB = 32 * C::TRB * 2;
+    qmk::sem_wait_ge(C::SEM_F, C::TGT_F - (nr - 1 - r) * (C::TGT_F_STEP));
+    mcast_land<C>(cb_base(C::CB_G), r * ntiles * TB, ntiles * TB);
+    noc_async_write_barrier();
+    if (r == nr - 1) {
+        epoch_set<C>(val_sem, C::EPOCH);
+    }
+}
 template <class C>
 FORCE_INLINE void leader_bcast(uint32_t ntiles, uint32_t val_sem) {
-    constexpr uint32_t TB = 32 * C::TRB * 2;
-    qmk::sem_wait_ge(C::SEM_F, C::TGT_F);
-    mcast_land<C>(cb_base(C::CB_G), 0, ntiles * TB);
-    noc_async_write_barrier();
-    epoch_set<C>(val_sem, C::EPOCH);
+    leader_round<C>(0, 1, ntiles, val_sem);
 }
 // x epoch semaphore := epoch on the reader rectangle cores of this RISC (val_sem: a local semaphore word used as the
 // source)
@@ -206,21 +213,37 @@ FORCE_INLINE void gr_norm_nc() {
         cb_reserve_back(C::CB_INB, C::NI);
         cb_push_back(C::CB_INB, C::NI);
     }
-    // n (bf16, flat) -> gather buffer tiles b 64 + s T + t
-    for (uint32_t v = 0; v < C::HV; v++) {
-        cb_wait_front(C::CB_NB, C::NQ);
-        qmk::mark(26);
-        const uint32_t nb = get_read_ptr(C::CB_NB);
-        for (uint32_t b = 0; b < 4; b++) {
-            gather<C>(nb + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T, C::T, v);
+    // n (bf16, flat; both halves) -> gather buffer tiles b 64 + s T + t, in NRN rounds of 256 / NRN tiles (the gather
+    // buffer holds one round: B > 16): round r = branches [4 r / NRN, 4 (r + 1) / NRN); the leader frees the buffer
+    // for the next round (GFREE_SEM on every glue core) once both its RISCs multicast it
+    constexpr uint32_t NRN = C::NRN, GT = 256 / NRN, BPR = 4 / NRN;
+    cb_wait_front(C::CB_NB, C::HV * C::NQ);
+    qmk::mark(26);
+    const uint32_t nb = get_read_ptr(C::CB_NB);
+    for (uint32_t r = 0; r < NRN; r++) {
+        if (r > 0) {
+            qmk::sem_wait_ge(C::GFREE_SEM, C::TGT_GFREE - (NRN - 1) + r);
+        }
+        for (uint32_t v = 0; v < C::HV; v++) {
+            for (uint32_t b = r * BPR; b < (r + 1) * BPR; b++) {
+                gather<C>(nb + v * C::NQ * P16 + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T - r * GT, C::T, v);
+            }
         }
         noc_async_write_barrier();
-        cb_pop_front(C::CB_NB, C::NQ);
+        gather_done<C>();
+        if (s == 0) {
+            leader_round<C>(r, NRN, GT, C::VAL_SEM);
+            if (r < NRN - 1) {
+                qmk::sem_wait_ge(C::LDONE_SEM, C::TGT_LDONE - (NRN - 1) + r + 1);  // the BRISC's east half
+                for (uint32_t i = 0; i < C::NG; i++) {
+                    noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::GFREE_SEM)), 1);
+                }
+            }
+        }
     }
-    gather_done<C>();
+    cb_pop_front(C::CB_NB, C::HV * C::NQ);
     qmk::mark(27);
     if (s == 0) {
-        leader_bcast<C>(256, C::VAL_SEM);
         qmk::mark(31);
     }
     qmk::mark(C::MARK);
@@ -275,7 +298,16 @@ template <class C>
 FORCE_INLINE void gr_feed_br() {
     using namespace gr;
     if (arg<C>(0) == 0) {
-        leader_bcast<C>(C::FEED_KIND == 0 ? 256 : C::FEED_KIND == 1 ? 8 : 64, C::VAL_SEM_BR);
+        if constexpr (C::FEED_KIND == 0) {
+            for (uint32_t r = 0; r < C::NRN; r++) {
+                leader_round<C>(r, C::NRN, 256 / C::NRN, C::VAL_SEM_BR);
+                if (r < C::NRN - 1) {
+                    noc_semaphore_inc(leader_addr<C>(get_semaphore(C::LDONE_SEM)), 1);
+                }
+            }
+        } else {
+            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : 64, C::VAL_SEM_BR);
+        }
         qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: east half + epoch done
     }
     qmk::mark(C::MARK);

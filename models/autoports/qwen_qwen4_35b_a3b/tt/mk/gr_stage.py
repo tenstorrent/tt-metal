@@ -21,6 +21,7 @@ inject=False (the final mixer): no W_inj, no c.
 
 from __future__ import annotations
 
+import os
 import struct
 from dataclasses import dataclass
 
@@ -233,7 +234,8 @@ class _Glue(Stage):
         cb = rd.cbs
         land = b.state["x"]["land"].buffer_address()
         common = dict(NG=lay.NG, T=lay.T, RB=lay.RB, TRB=b.tr, B=b.batch, NQ=lay.NQ, HV=lay.HV,
-                      NRECT=len(b.readers.rects),
+                      NRECT=len(b.readers.rects), NRN=rd.nrn, TGT_F_STEP=lay.NG, GFREE_SEM=rd.gfree_sem,
+                      TGT_GFREE=rd.tgt_gfree, LDONE_SEM=rd.ldone_sem, TGT_LDONE=rd.tgt_ldone,
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"])  # fmt: skip
         if self.kind == "norm":
@@ -324,10 +326,13 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     def cb(key, dtype, pages, fp32_dest=False):
         return b.cb(("gr", key), cores, dtype, pages, tile_rows=32, fp32_dest=fp32_dest)
 
-    gbytes = 256 * 32 * tr * 2  # the leader's gather buffer: 256 bf16 landing tiles (same address on every glue core)
+    # the leader's gather buffer (same address on every glue core): 256 bf16 landing tiles, or a quarter (one branch per
+    # round of the n feed) when B > 16 (512 KB at TR 32 does not fit next to x_land)
+    rd.nrn = int(os.environ.get("QMK_GR_NRN", 1 if HV == 1 else 4))  # env: test the rounds at B <= 16
+    gbytes = 256 // rd.nrn * 32 * tr * 2
     # per half: PT, SB, NB, DIN, HB, UIN, XB, YIN cycle once per half; INB, NF, C hold both halves
     cbs = dict(PT=cb("PT", f, 1), INB=cb("INB", f, HV * rd.ni, True), SB=cb("SB", f, 1, True),
-               NF=cb("NF", f, HV * NQ, True), NB=cb("NB", "bf16", NQ), DIN=cb("DIN", f, rd.nd, True),
+               NF=cb("NF", f, HV * NQ, True), NB=cb("NB", "bf16", HV * NQ), DIN=cb("DIN", f, rd.nd, True),
                C=cb("C", f, HV, True),
                HB=cb("HB", "bf16", rd.nh), UIN=cb("UIN", f, NQ, True), XB=cb("XB", "bf16", 1),
                YIN=cb("YIN", "bf16", 1),
@@ -366,7 +371,14 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     rd.dland = b.l1_sharded(cores, [tr, 9 * 32], "fp32", tile_rows=tr)
     rd.uland = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
     b.add(_Glue(rd, "norm"))
-    rd.feeds["n"] = feed("n", HC * H, NG)
+    rd.feeds["n"] = feed("n", HC * H, NG * rd.nrn)
+    # n feed rounds: GFREE (every glue core, from the leader's NCRISC) and LDONE (leader, from its BRISC) per round but
+    # the last
+    rd.gfree_sem, rd.ldone_sem = b.sem(("gr_gfree",), cores), b.sem(("gr_ldone",), cores)
+    rd.tgt_gfree = 0
+    for c in cores:
+        rd.tgt_gfree = b.sem_add(("gr_gfree",), c, rd.nrn - 1)
+    rd.tgt_ldone = b.sem_add(("gr_ldone",), leader, rd.nrn - 1)
     wd = w.down.float().T
     if rd.inject:
         wd = torch.cat([wd, w.inject.float().T], 1)  # [8192, 260]
