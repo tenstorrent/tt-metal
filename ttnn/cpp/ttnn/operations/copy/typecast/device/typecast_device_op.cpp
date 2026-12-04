@@ -175,10 +175,10 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
             input_tensor.layout(),
             preallocated_output_tensor.value().layout());
         TT_FATAL(
-            input_tensor.is_sharded() ||
+            input_tensor.layout() != Layout::TILE || input_tensor.is_sharded() ||
                 preallocated_output_tensor.value().padded_shape() == input_tensor.padded_shape(),
-            "Typecast operation copies pages in order, so an interleaved preallocated output needs the input's padded "
-            "shape. Input padded shape: {}, Preallocated output padded shape: {}",
+            "Typecast operation copies tiles in order, so an interleaved preallocated TILE output needs the input's "
+            "padded shape. Input padded shape: {}, Preallocated output padded shape: {}",
             input_tensor.padded_shape(),
             preallocated_output_tensor.value().padded_shape());
     }
@@ -193,11 +193,12 @@ tt::tt_metal::TensorSpec TypecastDeviceOperation::compute_output_specs(
     const Layout output_layout = tensor_args.input.layout();
 
     const Shape output_shape = tensor_args.input.logical_shape();
-    if (args.output_memory_config.is_sharded()) {
+    // The row-major factory maps logical rows to padded pages on both sides, so only TILE needs this.
+    if (args.output_memory_config.is_sharded() || output_layout != Layout::TILE) {
         return tt::tt_metal::TensorSpec(
             output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
     }
-    // Interleaved pages are copied in order, so the output keeps the input's padded shape: a padded shape
+    // Interleaved tiles are copied in order, so the output keeps the input's padded shape: a padded shape
     // with whole padding tiles past the logical one would otherwise shift every later tile row.
     return tt::tt_metal::TensorSpec(
         output_shape,
