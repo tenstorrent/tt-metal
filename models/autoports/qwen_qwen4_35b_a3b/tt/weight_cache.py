@@ -20,7 +20,7 @@ its layout changes the fingerprint of this cache (stale -> StaleCache) instead o
 
 Stage names (the `name` of the Matvec / Experts as the stages build them): GR "attn" / "mlp" / "mix" ->
 "{gr}_down", "{gr}_up"; MoE add_moe(name="moe") -> "moe_router", "moe_xp"; GDN "in_proj", "out_proj"; QSA "qkv_proj",
-"o_proj"; PLE "pl_key", "pl_val"; head "lm_head". `lw.inject(rename={"their_name": "cached_name"})` maps other names.
+"out_proj"; PLE "pl_key", "pl_val"; head "lm_head". `lw.inject(rename={"their_name": "cached_name"})` maps other names.
 Files: ttnn.dump_tensor insists on the .tensorbin extension: layer_XX/<name>.<chip>.tensorbin (replicated tensors: one
 file <name>.rep.tensorbin), layer_XX/small.pt (norm vectors, GDN constants: tiny), layer_XX/manifest.json.
 """
@@ -46,7 +46,7 @@ import ttnn
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
 DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
-CAPTURE_VERSION = 1  # bump when this file's capture recipe changes
+CAPTURE_VERSION = 2  # bump when this file's capture recipe changes
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
@@ -404,7 +404,7 @@ def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
     if is_qsa(L):
         w_qkv, w_o, qn = qsa_chip_weights(ck, L)
         capture_matvec(ctx, mesh, rpb, "qkv_proj", w_qkv, prec["dense"])
-        capture_matvec(ctx, mesh, rpb, "o_proj", w_o, prec["dense"])
+        capture_matvec(ctx, mesh, rpb, "out_proj", w_o, prec["dense"])
         small["qsa"] = qn
     else:
         w_in, w_out, params, layer = chip_weights(ck, L)
@@ -713,6 +713,17 @@ class Placeholders:
         w.key_proj, w.value_proj = ph(8192, 2048), ph(2048, 2048)
         w.norm_key, w.norm_query, w.norm_conv, w.conv = s["norm_key"], s["norm_query"], s["norm_conv"], s["conv"]
         return w
+
+    def layer_weights(self):
+        """tt/mk/layer.py GdnLayerWeights / QsaLayerWeights (placeholders for the big matrices; the real tensors come
+        from inject())"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import GdnLayerWeights, QsaLayerWeights
+
+        L = self.lw.layer
+        common = dict(L=L, gr_attn=self.gr("attn"), gr_mlp=self.gr("mlp"), moe=self.moe)
+        if is_qsa(L):
+            return QsaLayerWeights(w_in=self.qsa_proj, w_out=self.qsa_o, norms=self.qsa_weights, **common)
+        return GdnLayerWeights(w_in=self.gdn_in, w_out=self.gdn_out, params=self.gdn_params, **common)
 
     @property
     def lm_head(self):

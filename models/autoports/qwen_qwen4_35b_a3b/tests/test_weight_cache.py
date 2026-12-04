@@ -38,11 +38,11 @@ def check_inject(mesh, lw, ck, L, batch, rpb):
 
     prec = lw.man["precision"]
     bad = 0
-    names = [n for n in ("in_proj", "out_proj", "qkv_proj", "o_proj", "moe_router") if n in lw.tensors]
-    ph = {"in_proj": lw.weights.gdn_in if "in_proj" in names else None,
-          "out_proj": lw.weights.gdn_out if "out_proj" in names else None,
-          "moe_router": lw.weights.moe.wr}  # fmt: skip
-    wd = {"in_proj": prec["dense"], "out_proj": prec["dense"], "moe_router": prec["router"]}
+    names = [n for n in ("in_proj", "out_proj", "qkv_proj", "moe_router") if n in lw.tensors]
+    qsa = WC.is_qsa(L)
+    ph = {"in_proj": None if qsa else lw.weights.gdn_in, "qkv_proj": lw.weights.qsa_proj if qsa else None,
+          "out_proj": lw.weights.qsa_o if qsa else lw.weights.gdn_out, "moe_router": lw.weights.moe.wr}  # fmt: skip
+    wd = {"in_proj": prec["dense"], "qkv_proj": prec["dense"], "out_proj": prec["dense"], "moe_router": prec["router"]}
     ctx = WC._Ctx("inject", items={n: (lw.tensors[n], lw.man["items"][n]) for n in names}, batch=batch)
     for n in names:
         if n not in ph or ph[n] is None:
