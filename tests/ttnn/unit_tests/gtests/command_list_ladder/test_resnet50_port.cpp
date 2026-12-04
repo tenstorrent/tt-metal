@@ -38,12 +38,15 @@ namespace {
 constexpr uint32_t kWeightSeed = 50;
 constexpr uint32_t kInputSeed = 7;
 
-// A program that makes no dispatch progress for this long is taken to have hung.
+// A program that makes no dispatch progress for this long is taken to have hung. The timeout is a runtime option of
+// the MetalEnv, not of the device: it stays set for later tests for as long as they share that MetalEnv.
 constexpr std::chrono::seconds kHangTimeout{300};
 
 // The Stable model is bfloat8_b and the Quasar model bfloat16, both LoFi, on random weights. The Python tests hold
 // each model to its torch golden, not to the other; their thresholds for LoFi at batch 16 are 0.8846 (stable,
-// resnet50_test_infra.py golden_pcc) and 0.98 (quasar validate()). This threshold has not been measured.
+// resnet50_test_infra.py golden_pcc) and 0.98 (quasar validate()). This threshold is a guess below both: the test
+// passed with it on a Wormhole n150, and the PCC it measured (the test's "pcc" property) was not written down.
+// TODO: tighten to the measured value less a margin.
 constexpr double kStableQuasarPcc = 0.85;
 
 class Resnet50PortFixture : public tt::tt_metal::MeshDeviceFixtureBase {

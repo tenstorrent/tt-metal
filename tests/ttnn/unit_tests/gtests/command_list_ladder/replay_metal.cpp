@@ -26,7 +26,17 @@ Bytes sentinel_for(const Slot& slot) { return Bytes(slot.spec.compute_packed_buf
 // One replay, with the list's inputs, outputs and scratch at `where`. Writes the case's inputs, and a sentinel to the
 // outputs and the scratch, so that a program that did not run leaves the sentinel for the next one. Then replays and
 // compares every output.
+//
+// The sentinels go last, so this is only for recordings whose inputs share no memory with an output or the scratch.
+// That holds for every Metal rung: each allocates its inputs apart. The TTNN replay_case() (replay_ttnn.cpp) writes
+// in the other order because its outputs can lie on its inputs; a Metal rung that works in place needs that order.
+// TODO: the two helpers, and the patch sequences of replay_M1, replay_then_patch and replay_T2, should become one of
+// each, with the TTNN write order. Left alone because it reorders device writes and has not been run since.
 void replay_case(ReplaySession& session, const Manifest& where, const Case& test_case, const std::string& what) {
+    for (const Slot& slot : where.outputs) {
+        ASSERT_TRUE(test_case.expected.at(slot.name) != sentinel_for(slot))
+            << what << ": the case expects the sentinel in slot " << slot.name;
+    }
     for (const Slot& slot : where.inputs) {
         session.write(slot, test_case.inputs.at(slot.name));
     }
@@ -132,8 +142,11 @@ void replay_M3_bystander(ReplaySession& session) {
 
     const MeshTensor bystander =
         MeshTensor::allocate_on_device(*session.list->command_queue().device(), intermediate.spec);
+    // Not a skip: a skip here would read as one more known gap while the rung had stopped testing anything. Every
+    // test opens a fresh device, so where this lands is fixed for a given allocator.
     if (bystander.address() != intermediate.address) {
-        GTEST_SKIP() << "The bystander did not land on the freed intermediate";
+        FAIL() << "The bystander did not land on the freed intermediate, so this rung tests nothing: the allocator "
+                  "no longer hands out the lowest free block first";
     }
 
     // The scratch is now the bystander, and replay_case() fills it with the sentinel. Today the checked replay only
@@ -158,8 +171,11 @@ void replay_M4_unlisted(ReplaySession& session) {
     session.write(input, test_case.inputs.at("input"));
     session.write(output, sentinel_for(output));
     session.enqueue();
-    EXPECT_FALSE(bit_exact(test_case.expected.at("output"), session.read(output)))
+    const Bytes actual = session.read(output);
+    EXPECT_FALSE(bit_exact(test_case.expected.at("output"), actual))
         << "the replay is right although nothing restored the weights it reads";
+    // A replay that did not run would also leave something other than the expected output.
+    EXPECT_FALSE(bit_exact(sentinel_for(output), actual)) << "the replay did not write its output";
 }
 
 void replay_M5(ReplaySession& session) { replay_then_patch(session, {"input1", "output1"}); }
@@ -190,8 +206,10 @@ void replay_M8(ReplaySession& session) {
     session.patch("input", current.inputs[0]);
     replay_case(session, current, session.cases[2], "replay after patching input");
 
+    // Not a skip, for the reason given in replay_M3_bystander().
     if (!lands_on_intermediate) {
-        GTEST_SKIP() << "The allocator did not hand out the freed intermediate: allocate_like() had nothing to avoid";
+        FAIL() << "The allocator did not hand out the freed intermediate: allocate_like() had nothing to avoid, so "
+                  "this rung tests nothing";
     }
 }
 

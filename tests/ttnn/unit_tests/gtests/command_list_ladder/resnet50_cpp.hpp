@@ -13,6 +13,11 @@
 //           ttnn_functional_resnet50.py (ttnn::operations::experimental::quasar, bfloat16, LoFi)
 // Only the Wormhole branches of the two Python models are ported.
 //
+// What is checked. The structure follows the Python models; the numerics are not checked against torch. The port tests
+// (test_resnet50_port.cpp) check that each piece runs, is deterministic and finite, and that the logits of the two op
+// sets correlate. The forward pass is shared by both op sets, so a mistake in it (a wrong stride, a dropped ReLU)
+// passes all of that. The ladder needs a ResNet50-shaped workload, not a correct classifier.
+//
 // Weights. random_host_params() makes host tensors in the form the Python models hold them after batch-norm folding.
 // A prepare_*() call turns them into device tensors the way the Python models do: it runs the piece once with the host
 // tensors, the convolutions prepare and upload their own weights, and the device tensors they return are kept. A piece

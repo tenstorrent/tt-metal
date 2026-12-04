@@ -103,10 +103,28 @@ Allocation allocation_of(const Buffer& buffer) {
 // Destroys the record half's allocations, overwrites the memory they held, and writes back the persistent state.
 //
 // What is overwritten is found from the allocator, not from the manifest: every allocation that is live before the
-// owners are destroyed and gone after. Memory the list itself holds (kernel binaries, its command buffer) stays live
-// and is not touched. What is written back is only what the manifest lists as persistent, read just before. So a
-// list that reads device state the manifest does not list replays garbage here, where Teardown would still find the
-// stale bytes.
+// owners are destroyed and gone after. What is written back is only what the manifest lists as persistent, read just
+// before. So a list that reads a tensor that is in the owners and not in manifest.persistent replays garbage here,
+// where Teardown would still find the stale bytes. M4_UnlistedConstantIsScrubbed is the control for that.
+//
+// What this does not overwrite:
+//  - Memory the record half freed before cross_seam(): tensors that died when record_X returned, and anything an op
+//    uploaded and freed while it ran. Their stale bytes survive.
+//  - Memory the list itself holds: kernel binaries, its command buffer, and tensors its ops' factories allocated.
+// The TTNN and ResNet record halves (record_ops, record_piece) put only the manifest's own tensors in the owners, so
+// on T1 to T18 the overwritten set is the listed set: those rungs show that the listed weights are needed and
+// restored, and cannot show that an unlisted one is missing.
+//
+// TODO: needs a hardware run, because it can turn passing rungs red. (1) Have the TTNN and ResNet record halves put
+// every device tensor they still hold when the record scope closes into Recording::owners (the whole rn::Params,
+// the tensors made in front of the piece), keeping manifest.persistent as the subset the list is believed to read.
+// (2) Add the control M4 has to a TTNN rung and a ResNet rung. (3) Sweep free memory here: after owners.clear(),
+// allocate, poison and free DRAM and L1 up to the highest address the record half ever used in each. That is not
+// the highest manifest address: the ResNet weights are prepared first and sit lowest, and the inputs, the
+// intermediates and anything an op uploads inside the record scope are allocated above them and above the output. So
+// the record half has to measure the bound (the largest end address over allocator()->get_allocated_buffers(),
+// sampled after each reference run and when the record scope closes, kept in Recording), or the sweep has to cover
+// all of L1 and a DRAM budget well above the model's peak.
 void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) {
     auto& device = *cq.device();
 
@@ -177,6 +195,9 @@ ReplaySession cross_seam(Recording recording, Transport transport) {
         case Transport::Disk:
             // Save and load go here: write the list, manifest, cases and the bytes of the persistent slots to disk,
             // destroy the recording, then load them back and wrap the loaded list in a ReplayList.
+            //
+            // Not reached today: CommandListLadder::SetUp skips Disk before the device opens. Remove that skip when
+            // this is filled in. seam.hpp lists what else save and load need that this function cannot reach.
             TT_THROW("The Disk transport needs the light Metal API to save and load a command list");
     }
 
@@ -204,6 +225,9 @@ void ReplaySession::write(const Slot& slot, const Bytes& bytes) { write_slot(lis
 Bytes ReplaySession::read(const Slot& slot) { return read_slot(list->command_queue(), slot); }
 
 Slot ReplaySession::allocate_like(const Slot& like) {
+    TT_FATAL(
+        manifest.footprint_known,
+        "allocate_like() cannot keep a tensor off memory the list writes: the manifest does not list all of it");
     auto& device = *list->command_queue().device();
     std::vector<Range> taken;
     for (const auto* slots : {&manifest.inputs, &manifest.outputs, &manifest.persistent, &manifest.scratch}) {

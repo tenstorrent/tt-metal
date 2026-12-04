@@ -228,7 +228,8 @@ setup_ttnn_test_target(unit_tests_ttnn_mock_allocator)
 # unit_tests_ttnn_command_list_ladder
 
 # The replay half of the ladder. It links Metalium and gtest but not TTNN, and reuses no TTNN precompiled header, so
-# it cannot come to depend on anything a serialised command list would not carry.
+# it cannot come to depend on TTNN. That is all this enforces: the replay sources can still reach the record-half
+# helpers declared in seam.hpp and allocate from the device directly.
 add_library(command_list_ladder_replay STATIC)
 target_sources(command_list_ladder_replay PRIVATE ${COMMAND_LIST_LADDER_REPLAY_SOURCES})
 target_link_libraries(command_list_ladder_replay PUBLIC test_common_libs)

@@ -15,7 +15,17 @@
 // serialised command list would have to carry: the list, the manifest (named slots at raw device addresses, and the
 // persistent state the list reads) and the test data. The replay half is a library that does not link TTNN.
 //
-// Replaying a list that was saved to disk and loaded back changes cross_seam(), at Transport::Disk, and nothing else.
+// Replaying a list that was saved to disk and loaded back goes in at cross_seam(), under Transport::Disk. That is
+// where the work starts, not all of it. What else has to change, as far as can be told without the save API:
+//  - CommandListLadder::SetUp (ladder_fixture.hpp) skips Disk before the device opens, so cross_seam() is not reached
+//    for it today. That skip has to go.
+//  - cross_seam() sees a list only as a ReplayList, which can replay and patch and nothing else. Saving needs a way
+//    from there to the Metal list. For the Metal rungs that is MetalList in seam.cpp. For the TTNN rungs it is TtnnList
+//    in ttnn_list.cpp, outside the replay library, and ttnn::command_list::CommandList has no accessor for the Metal
+//    list it wraps.
+//  - A loaded list is a Metal list. The TTNN rungs that patch (T2, T18) do it by TTNN parameter name, through the
+//    layout the TTNN list keeps beside its Metal list. Nothing in the manifest carries that mapping.
+//  - The manifest does not account for device state the list itself keeps allocated (see Transport below).
 
 #include <cstddef>
 #include <map>
@@ -52,6 +62,12 @@ struct Manifest {
     // Memory the list writes before it reads it: its freed intermediates. Nothing has to be there, but anything that
     // is there is overwritten, and a tensor the list is patched to must not overlap it.
     std::vector<Slot> scratch;
+    // Whether inputs, outputs, persistent and scratch together are everything the list reads or writes. Only the Metal
+    // record halves set it: they allocate every tensor themselves. A TTNN recording leaves scratch empty although its
+    // ops write many freed intermediates, and its input slots can be free memory that an intermediate or the output
+    // reuses. The list knows its footprint (registry.tensor_regions in tt_metal/distributed/command_list.cpp) but has
+    // no accessor for it; a serialised list needs one.
+    bool footprint_known = false;
 };
 
 // One set of input data, and the outputs the same workload gave for it when run normally. Keyed by slot name.
@@ -85,11 +101,17 @@ struct Recording {
 };
 
 enum class Transport {
-    // The recording is handed over as it is, its allocations still owned.
+    // The recording is handed over as it is, with Recording::owners still alive. On the ResNet rungs T7 to T17 that
+    // does not include the input slots, which nothing owns on any transport: the recorded piece freed them.
     InProcess,
     // Everything but the device and the list is destroyed, so the manifest's addresses are free memory.
     Teardown,
-    // Teardown, then the memory it freed is overwritten and only the manifest's persistent state is written back.
+    // Teardown, then the memory that Recording::owners held is overwritten and only the manifest's persistent state is
+    // written back. This shows that the persistent state that is listed is needed and is restored correctly. It does
+    // not show that the list is complete: memory the record half freed before cross_seam() is never overwritten, and
+    // neither is anything the list itself keeps allocated (op-owned tensors, see test_ladder_ttnn.cpp). On the TTNN
+    // and ResNet rungs the owners are the manifest's own tensors, so nothing unlisted is overwritten there at all. A
+    // pass under ScrubRestore is therefore not a statement that the manifest is enough for a replay from disk.
     ScrubRestore,
     // The list and manifest are saved, destroyed and loaded back. Skipped until the light Metal API can do that.
     Disk,
@@ -118,7 +140,8 @@ struct ReplaySession {
     Bytes read(const Slot& slot);
 
     // Allocates a tensor with the spec of `like`, clear of every manifest slot, scratch included, and returns its
-    // slot. The session owns the tensor.
+    // slot. The session owns the tensor. Refuses a manifest whose footprint_known is false: there it cannot tell
+    // which memory the list writes. Such a recording has to bring its own patch targets (T2's spares).
     Slot allocate_like(const Slot& like);
 
     // Points the list's tensor parameter `name` at `target` for later replays.
@@ -134,7 +157,8 @@ struct ReplaySession {
 // The one place a recording becomes a replay session.
 ReplaySession cross_seam(Recording recording, Transport transport);
 
-// Record-half helpers. The session's write() and read() are these on the list's command queue.
+// Helpers of the record half. The session's write() and read() are these on the list's command queue. The hazard
+// rungs of the replay half (M3 bystander, M8) also call slot_of(), on tensors they allocate straight from the device.
 Slot slot_of(std::string name, const tt::tt_metal::MeshTensor& tensor);
 void write_slot(tt::tt_metal::distributed::MeshCommandQueue& cq, const Slot& slot, const Bytes& bytes);
 Bytes read_slot(tt::tt_metal::distributed::MeshCommandQueue& cq, const Slot& slot);
