@@ -1407,7 +1407,12 @@ def test_refiner_ab(mesh_device):
     n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
+    # the A/B loads the lossless refiner (low precision is the lp2 / lp0 tokens), even when the session's
+    # MAGI2_LOW_PRECISION=1 is meant for a later test
+    lp_env = os.environ.pop("MAGI2_LOW_PRECISION", None)
     pipe.load_refiner(_refiner_cache())
+    if lp_env is not None:
+        os.environ["MAGI2_LOW_PRECISION"] = lp_env
     model = pipe.refiner
     (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
     thw = pipe.refiner_latent_shape(t_len)
