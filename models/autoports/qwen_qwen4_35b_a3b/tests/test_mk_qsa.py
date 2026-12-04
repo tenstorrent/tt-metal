@@ -149,7 +149,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     kv, kc, tail = paged_caches(caches + [None] * (32 - B), bt, num_blocks)
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
     nd = st.ndev
-    t = st.alloc(w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd)
+    # the selection dump (QSA_DEBUG_SEL) exists only in the standalone program
+    t = st.alloc(w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd, debug_sel=not args.builder)
     step, read_out = make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos + 8)
     ok = True
     worst = dict(err=0.0, pcc=1.0, gain=0.0)
@@ -177,7 +178,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
                 per.append(f"u{u}(n={extras[u]['pos'] + 1}) pcc {p_u:.4f} heads {hs}")
             print("   per user: " + "; ".join(per))
         sel_note = ""
-        if any(e["sel"].numel() > 0 and (e["pos"] + 1) // 4 > R.TOPK_G for e in extras):
+        if "sel" in t and any(e["sel"].numel() > 0 and (e["pos"] + 1) // 4 > R.TOPK_G for e in extras):
             seld = st.read(t, "sel")[0].reshape(32, 512).to(torch.int64) & 0xFFFFFFFF
             nmis, nmis_ok, wgap = 0, True, 0.0
             for u in range(B):
