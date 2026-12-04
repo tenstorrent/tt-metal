@@ -45,6 +45,11 @@ struct RingStridedReduceScatterMeshWorkloadFactory {
 // Defined in namespace ttnn (strided_reduce_scatter_async_program.cpp). The detail factory calls these.
 namespace ttnn {
 
+// A 2-device ring on an axis without wrap-around (a pair carved from a larger mesh) has one neighbour: both ring
+// directions then target it. Returns whether it copied the missing neighbour over.
+bool ring_pair_share_neighbour(
+    uint32_t ring_size, std::optional<MeshCoordinate>& forward_coord, std::optional<MeshCoordinate>& backward_coord);
+
 // Builder function for ring topology - creates program artifacts
 operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts
 build_ring_strided_reduce_scatter_async_program_artifacts(
@@ -88,7 +93,10 @@ build_ring_strided_reduce_scatter_async_program_artifacts(
     const std::optional<const Tensor>& addcmul_input_tensor1 = std::nullopt,  // residual a [M, D/tp]
     const std::optional<const Tensor>& addcmul_input_tensor2 = std::nullopt,  // gate b [1, D/tp]
     // Caller-owned scratch for the per-MM-core progress counters (fused MM->RS signaling only): uint32
-    const std::optional<const Tensor>& mm_progress_counters = std::nullopt);
+    const std::optional<const Tensor>& mm_progress_counters = std::nullopt,
+    // ring_pair_share_neighbour copied the neighbour over: the backward direction's mux takes the links after the
+    // forward direction's (link + num_links), so each mux owns its own channel
+    bool pair_shared_neighbour = false);
 
 // Cache-hit refresh (ring): rewrites the three kernels' common runtime args, nothing per core.
 // slice_Ht is the reduce-scattered height in tiles (the activations', not the windowed MM output's).
