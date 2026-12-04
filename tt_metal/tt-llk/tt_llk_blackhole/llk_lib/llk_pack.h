@@ -337,14 +337,14 @@ inline void _llk_pack_reconfig_data_format_(
     const bool partial_face                 = false)
 {
     LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_reconfig_data_format_", tensor_shape);
-    LLK_ASSERT(
-        tensor_shape.total_num_faces() == 1 || tensor_shape.total_num_faces() == 2 || tensor_shape.total_num_faces() == 4, "num_faces must be 1, 2, or 4");
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     hal_lib::reconfig_packer_data_format<is_fp32_dest_acc_en>(
         pack_src_format, pack_dst_format, tile_size, tensor_shape.total_col_dim(), tensor_shape.total_num_faces(), partial_face);
 }
 
-// Legacy-argument overload: kept for the experimental/ and 2_0/ callers that still pass a flat
+// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
 // tile width and face count. New code passes a TensorShape.
 template <bool is_fp32_dest_acc_en>
 inline void _llk_pack_reconfig_data_format_(
@@ -394,8 +394,8 @@ inline void _llk_pack_hw_configure_(
     const std::uint32_t relu_config         = 0)
 {
     LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_hw_configure_", tensor_shape);
-    LLK_ASSERT(
-        tensor_shape.total_num_faces() == 1 || tensor_shape.total_num_faces() == 2 || tensor_shape.total_num_faces() == 4, "num_faces must be 1, 2, or 4");
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
     hal_lib::configure_pack<is_fp32_dest_acc_en, pack_mode>(
@@ -412,7 +412,7 @@ inline void _llk_pack_hw_configure_(
     hal_lib::addr_mod::set_invariants();
 }
 
-// Legacy-argument overload: kept for the experimental/ and 2_0/ callers that still pass a flat
+// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
 // face geometry. New code passes a TensorShape.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_hw_configure_(
@@ -474,7 +474,6 @@ inline void _llk_pack_init_(
         "which the mutex cannot cover");
 
     LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_init_", tensor_shape);
-    // face_r_dim / tile_c_dim / num_faces are consumed inside pack_init_apply.
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     const DataFormat src_format = static_cast<DataFormat>(pack_src_format);
@@ -501,7 +500,7 @@ inline void _llk_pack_init_(
     }
 }
 
-// Legacy-argument overload: kept for the experimental/ and 2_0/ callers that still pass a flat
+// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
 // face geometry. New code passes a TensorShape.
 template <
     PackMode pack_mode       = PackMode::Default,
