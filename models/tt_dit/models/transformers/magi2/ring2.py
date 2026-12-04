@@ -79,8 +79,14 @@ def device_info(layout_, ) -> ttnn.Tensor:
                            mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims))  # fmt: skip
 
 
-def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp):
-    return [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
+def _heads(r2_all: ttnn.Tensor, top_k: int) -> tuple[int, int]:
+    """(hl, pack1) of a packed routing tensor: [1, hl, n, 2k] (ids and weights in one tile column) or [1, 2 hl, n, k]."""
+    pack1 = r2_all.shape[-1] == 2 * top_k
+    return (r2_all.shape[1] if pack1 else r2_all.shape[1] // 2), int(pack1)
+
+
+def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1=0):
+    return [("R2_PACK1", str(pack1)), ("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
             ("IX_NTMAX", str(ntmax)), ("IX_GRID_Y", str(grid.y)), ("R2_K", str(top_k)), ("R2_SP", str(sp)),
             ("EX_FENCE", "1")]  # fmt: skip
 
@@ -88,7 +94,7 @@ def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp):
 def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int, balance: bool = True):
     """r2_all [1, 2 hl, n, 32] bf16 TILE (ids | weights, all rows) -> (x_row_index [1, hl * 64 * n], info, tables)."""
     device = r2_all.device()
-    hl, n = r2_all.shape[1] // 2, r2_all.shape[2]
+    (hl, pack1), n = _heads(r2_all, top_k), r2_all.shape[2]
     grid, ncores, t, p, lmax, ntmax = _geometry(device, hl, n)
     lay = layout(hl)
     g2 = lay["g2"]
@@ -98,10 +104,10 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     lists = _u32(device, [hl * p * SLOTS, lmax])
     xri = _u32(device, [1, g2 * n])
     info = _u32(device, [1, lay["words"]])
-    defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp) + [
+    defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
         ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0")]  # fmt: skip
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
-    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance,
+    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1,
            repr([str(x.memory_config()) for x in (r2_all, dev_info)]))  # fmt: skip
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -145,7 +151,7 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
     """sum over the pairs this device computed of weight * y row -> [1, 1, hl * n, d] bf16 TILE (fp32 W @ Y)."""
     cnt, ltab, p = tables
     d = y.shape[-1]
-    hl, n = r2_all.shape[1] // 2, r2_all.shape[2]
+    (hl, pack1), n = _heads(r2_all, top_k), r2_all.shape[2]
     device = y.device()
     grid, ncores, t, p2, lmax, ntmax = _geometry(device, hl, n)
     assert p2 == p
@@ -154,12 +160,12 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, out]
     lay = layout(hl)
-    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, repr([str(x.memory_config()) for x in io]))
+    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, repr([str(x.memory_config()) for x in io]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         total, dt = t_rows // TILE, d // TILE
         _, cores = _plan(total, grid)
-        defines = _work_defines(total, grid) + _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp) + [
+        defines = _work_defines(total, grid) + _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
             ("EX_SLOTS", str(slots)), ("EX_DZERO", "1"), ("CDIAG", "0"), ("CZERO_REFRESH", "1")]  # fmt: skip
 
         def cb(index, pages, dtype, page):
@@ -209,6 +215,9 @@ def y_rows(hl: int, n: int, top_k: int) -> int:
     return hl * n * top_k + 64
 
 
+PACK = {"one": os.environ.get("MAGI2_MOE_R2_PACK1", "1") == "1"}  # ids and weights in one tile column (half the bytes)
+
+
 def pack_routing(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
     """indices [1, hl, R, k] uint16 TILE (ttnn.topk), weights [1, hl, R, E] fp32 (dense routing weights) -> [1, 2 hl,
     R, k] bf16 TILE: the ids (exact integers) and bf16 of their weights (the values the dense path all-to-alls)."""
@@ -217,7 +226,14 @@ def pack_routing(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
     except RuntimeError:  # uint16 -> bf16 not supported: through uint32 / fp32 (exact for ids < 2^24)
         ids = ttnn.typecast(ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32), ttnn.bfloat16)
     w =ttnn.typecast(ttnn.gather(weights, -1, index=indices), ttnn.bfloat16)
-    out = ttnn.concat([ids, w], dim=1)
+    out = None
+    if PACK["one"]:
+        try:
+            out = ttnn.concat([ids, w], dim=-1)  # [1, hl, R, 2k]
+        except RuntimeError:
+            PACK["one"] = False
+    if out is None:
+        out = ttnn.concat([ids, w], dim=1)
     ttnn.deallocate(ids)
     ttnn.deallocate(w)
     return out

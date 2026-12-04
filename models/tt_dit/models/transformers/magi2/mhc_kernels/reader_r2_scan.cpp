@@ -70,7 +70,9 @@ void kernel_main() {
     const auto issue = [&](uint32_t k) {
         const uint32_t b = tile_l1 + (k & 1) * 2 * TB;
         noc.async_read(r2_acc, CoreLocalMem<uint32_t>(b), TB, {.page_id = id_page0 + k}, {});
+#if !R2_PACK1
         noc.async_read(r2_acc, CoreLocalMem<uint32_t>(b + TB), TB, {.page_id = w_page0 + k}, {});
+#endif
     };
 
     uint32_t cnt[r2::SLOTS + 8];
@@ -94,7 +96,11 @@ void kernel_main() {
             }
             const uint32_t b = tile_l1 + (k & 1) * 2 * TB;
             volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(b);
+#if R2_PACK1  // ids in columns 0 .. K - 1, weights in K .. 2K - 1 of the same tile
+            volatile tt_l1_ptr uint16_t* ws = ids + R2_K;
+#else
             volatile tt_l1_ptr uint16_t* ws = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(b + TB);
+#endif
             const uint32_t tok0 = h * IX_N + (t0 + k) * 32;
             for (uint32_t i = 0; i < 32; ++i) {
                 const uint32_t base = (i >> 4) * 512 + (i & 15) * 16;

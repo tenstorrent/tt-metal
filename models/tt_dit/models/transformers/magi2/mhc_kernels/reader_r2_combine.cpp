@@ -88,7 +88,9 @@ void kernel_main() {
         }
         const uint32_t bb = buf_l1 + b * BUF;
         noc.async_read(r2_acc, CoreLocalMem<uint32_t>(bb), TB, {.page_id = h * IX_T + t}, {});
+#if !R2_PACK1
         noc.async_read(r2_acc, CoreLocalMem<uint32_t>(bb + TB), TB, {.page_id = (IX_HL + h) * IX_T + t}, {});
+#endif
         noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(bb + 2 * TB), 256, {.page_id = tt}, {});
     };
 
@@ -117,7 +119,11 @@ void kernel_main() {
         }
         const uint32_t bb = buf_l1 + b * BUF;
         const uint16_t* ids = reinterpret_cast<const uint16_t*>(bb);
+#if R2_PACK1
+        const uint16_t* ws = ids + R2_K;
+#else
         const uint16_t* ws = reinterpret_cast<const uint16_t*>(bb + TB);
+#endif
         const uint32_t* ltrow = reinterpret_cast<const uint32_t*>(bb + 2 * TB);
         for (uint32_t j = 0; j < r2::SLOTS; ++j) {
             rank[j] = pre[j] + ltrow[j];
