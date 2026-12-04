@@ -184,7 +184,7 @@ void kernel_main() {
             interm_tile_bytes,
             num_of_interm_tiles);
 
-        for (uint32_t h = 0; h < num_kv_tiles_to_read; ++h) {
+        auto read_kv_tile = [&](const uint32_t h) {
             // Read one row of K (Q/K-dim width)
             read_tiles_by_row(cb_key, key_addr_generator, key_offset + h * qWt, qWt, tile_bytes, qWt);
 
@@ -197,7 +197,21 @@ void kernel_main() {
 
             // Read one row of V (V-dim width)
             read_tiles_by_row(cb_value, value_addr_generator, value_offset + h * vWt, vWt, tile_bytes, vWt);
+        };
+#ifdef KV_RANGES
+        // Only this row's key tile ranges: runtime arguments after the 10 fixed ones, 4 per row of this core.
+        const uint32_t range_arg = 10U + i * 4U;
+        for (uint32_t r = 0; r < 2U; ++r) {
+            const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+            for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {
+                read_kv_tile(h);
+            }
         }
+#else
+        for (uint32_t h = 0; h < num_kv_tiles_to_read; ++h) {
+            read_kv_tile(h);
+        }
+#endif
     }
 #endif
 }

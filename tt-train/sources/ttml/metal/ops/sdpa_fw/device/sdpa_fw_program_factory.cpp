@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/program_utils.hpp"
 #include "sdpa_fw_device_operation.hpp"
 
@@ -33,6 +34,10 @@ constexpr uint32_t kKeyBufferIdx = 1U;
 constexpr uint32_t kValueBufferIdx = 2U;
 constexpr uint32_t kMaskBufferIdx = 3U;
 constexpr uint32_t kGateBufferIdx = 4U;
+// With KV_RANGES the reader's per-row ranges follow its 7 fixed arguments, and the compute kernel's per-row chunk
+// counts follow its start row.
+constexpr uint32_t kReaderRangeArgsBase = 7U;
+constexpr uint32_t kComputeRangeArgsBase = 1U;
 
 // writer runtime args
 constexpr uint32_t kOutputBufferIdx = 0;
@@ -519,6 +524,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     if (use_balanced_parallelism) {
         defines[kBalancedParallelismDefKey] = "1";
     }
+    const bool has_ranges = !args.kv_tile_ranges.empty();
+    if (has_ranges) {
+        defines["KV_RANGES"] = "1";
+    }
 
     // Per-arch math fidelity. Wormhole has HW bug TT #38306: HiFi4 + fp32_dest_acc + matmul_block
     // corrupts FP32 dest accumulation, so we use HiFi3 there. Blackhole is unaffected and uses HiFi4.
@@ -691,6 +700,13 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 reader_args.push_back(gate_buffer);
                 reader_args.push_back(num_rows);
                 reader_args.push_back(start_row);
+                std::vector<uint32_t> reader_extra;
+                std::vector<uint32_t> compute_args = {start_row};
+                if (has_ranges) {
+                    ttml::metal::append_range_args(
+                        args.kv_tile_ranges, Sk_chunk_t, start_row, num_rows, St, reader_extra, compute_args);
+                    reader_args.append(reader_extra);
+                }
                 desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
                 tt::tt_metal::KernelDescriptor::RTArgList writer_args;
                 writer_args.push_back(output_buffer);
@@ -698,8 +714,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 writer_args.push_back(num_rows);
                 writer_args.push_back(start_row);
                 desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
+                tt::tt_metal::KernelDescriptor::RTArgList compute_rt;
+                compute_rt.append(compute_args);
                 desc.kernels[in_group_1 ? kComputeGroup1Kernel : kComputeGroup2Kernel].emplace_runtime_args(
-                    core, {start_row});
+                    core, compute_rt);
             });
     }
 
@@ -759,6 +777,33 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
                 intermediates_buffer != nullptr ? intermediates_buffer->address() : 0;
         }
     });
+
+    // Key ranges change per call (they are not in the program hash): validate and rewrite each core's.
+    if (!operation_attributes.kv_tile_ranges.empty()) {
+        const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
+        const uint32_t St = qS / tt::constants::TILE_HEIGHT;
+        const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;
+        ttml::metal::validate_tile_ranges(operation_attributes.kv_tile_ranges, St, Kt, "SDPAForward");
+        const uint32_t Sk_chunk_t = pick_sk_chunk_t(std::gcd(St, Kt));
+        const WorkSplit split = compute_work_split(grid, qB * qNH * St);
+        auto& group_1_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);
+        for_each_core_with_work(split, [&](const CoreWork& work) {
+            const auto& [core, core_index, num_rows, start_row, in_group_1] = work;
+            auto& compute_args = in_group_1
+                                     ? group_1_args[core.x][core.y]
+                                     : tt::tt_metal::GetRuntimeArgs(program, kComputeGroup2Kernel)[core.x][core.y];
+            ttml::metal::write_range_args(
+                operation_attributes.kv_tile_ranges,
+                Sk_chunk_t,
+                start_row,
+                num_rows,
+                St,
+                reader_runtime_args[core.x][core.y],
+                kReaderRangeArgsBase,
+                compute_args,
+                kComputeRangeArgsBase);
+        });
+    }
 }
 
 }  // namespace ttml::metal::ops::sdpa_fw::device

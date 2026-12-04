@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -187,6 +188,17 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
             kS);
     }
 
+    if (!operation_attributes.tile_ranges.empty()) {
+        TT_FATAL(
+            operation_attributes.mask_type == AttentionMaskType::Arbitrary,
+            "tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        ttml::metal::validate_tile_ranges(
+            operation_attributes.tile_ranges,
+            qS / tt::constants::TILE_HEIGHT,
+            kS / tt::constants::TILE_HEIGHT,
+            "SDPABackwardQ");
+    }
+
     // Validate mask type and mask tensor consistency
     TT_FATAL(
         !(operation_attributes.mask_type == AttentionMaskType::Arbitrary && !tensor_args.attn_mask.has_value()),
@@ -283,6 +295,14 @@ SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::
     return {grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec};
 }
 
+// Every attribute and tensor spec except the range values, which are runtime arguments of the cached program.
+ttsl::hash::hash_t SDPABackwardQDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.tile_ranges.assign(args.tile_ranges.empty() ? 0U : 1U, 0U);
+    return tt::tt_metal::operation::hash_operation<SDPABackwardQDeviceOperation>(keyed, tensor_args);
+}
+
 SDPABackwardQDeviceOperation::tensor_return_value_t SDPABackwardQDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     auto [grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec] =
@@ -327,11 +347,15 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    const std::vector<uint32_t>& tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .has_gate = gate.has_value()};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .has_gate = gate.has_value(),
+        .tile_ranges = tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

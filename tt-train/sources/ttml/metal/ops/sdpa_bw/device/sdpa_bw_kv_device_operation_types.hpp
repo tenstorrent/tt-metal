@@ -12,6 +12,9 @@ namespace ttml::metal::ops::sdpa_bw::device::kv {
 struct SDPABackwardKVParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
+    // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of query tiles for each key tile (see
+    // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
+    std::vector<uint32_t> tile_ranges{};
 };
 
 struct SDPABackwardKVInputs {
