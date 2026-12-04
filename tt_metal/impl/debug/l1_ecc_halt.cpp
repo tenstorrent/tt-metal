@@ -296,6 +296,12 @@ std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
                 const CoreCoord core(
                     e.source & device_event_source_coord_mask,
                     e.source >> device_event_source_y_shift & device_event_source_coord_mask);
+                // Only a Tensix BRISC halts on an L1 ECC error and has a halt record.
+                if (!ctx.get_cluster().get_virtual_worker_cores(device_id).contains(core)) {
+                    log_warning(
+                        tt::LogMetal, "Chip {}: halt event from {}, which is not a Tensix core", device_id, core.str());
+                    return;
+                }
                 std::optional<std::string> message;
                 try {
                     message = read_halt_message(ctx, device_id, core);
