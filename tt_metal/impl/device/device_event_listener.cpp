@@ -7,19 +7,22 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <set>
 #include <utility>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd-workload/cluster_device_event_listener.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
+#include <tt_stl/assert.hpp>
 
 namespace tt::tt_metal::internal {
 
 namespace {
 
 constexpr size_t events_per_read = 16;
-// KMD's TT_EVENT_TYPE_FW_EVENTS_LOST: ARC dropped records before KMD read them; data[0] counts them.
+// TENSTORRENT_EVENT_TYPE_FW_EVENTS_LOST in tt-kmd ioctl.h: ARC dropped records before KMD read them; data[0] counts
+// them.
 constexpr uint16_t fw_events_lost_event_type = 0x8000;
 
 }  // namespace
@@ -27,6 +30,10 @@ constexpr uint16_t fw_events_lost_event_type = 0x8000;
 DeviceEventListener::DeviceEventListener(
     umd::Cluster& cluster, const std::set<ChipId>& device_ids, std::vector<DeviceEventHandler> handlers) :
     handlers_(std::move(handlers)) {
+    std::set<uint16_t> types;
+    for (const DeviceEventHandler& handler : handlers_) {
+        TT_FATAL(types.insert(handler.type).second, "Two device event handlers for type 0x{:x}", handler.type);
+    }
     if (handlers_.empty()) {
         return;
     }
