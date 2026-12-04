@@ -31,6 +31,9 @@ def _metrics(out: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
 
 def _variants() -> list[tuple[str, dict]]:
     spec = os.environ.get("A59_VARIANTS", "base")
+    override = os.path.join(os.path.dirname(__file__), "a65_variants.txt")  # a65 scratch: replaces a queued job's list
+    if os.path.exists(override):
+        spec = open(override).read().strip()
     if os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1":  # the job's prof step
         spec = os.environ.get("A59_PROF_VARIANTS", spec)
     out = []
