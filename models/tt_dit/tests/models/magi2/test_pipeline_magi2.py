@@ -62,7 +62,19 @@ TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
 
 MESH = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768,
+    # MAGI2_L1_SMALL=0 for the full-size refiner (stage 1b: its 1024-token K pieces fit L1 only without l1_small)
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices,
+                           "l1_small_size": int(os.environ.get("MAGI2_L1_SMALL", 32768)),
+                           "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}, id="4x8")],  # fmt: skip
+    indirect=True,
+)
+
+
+# The full-size refiner tests: no l1_small reservation (stage 1b: sparse_ring_sdpa's K pieces at 65,536 rows per device
+# fit L1 only without it), so they share a pytest session with the 32 KB tests (the VAE) without MAGI2_L1_SMALL.
+MESH_R = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 0,
                            "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}, id="4x8")],  # fmt: skip
     indirect=True,
 )
@@ -1273,7 +1285,7 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1200)
 def test_refiner_pass_time(mesh_device):
     """One refiner CFG pass (cond and uncond) at the refined test size (1 s: 7 latent frames at 68x120, 57,120 video
@@ -1338,6 +1350,445 @@ def test_refiner_pass_time(mesh_device):
         json.dump(summary, f, indent=1)
     logger.info(f"PASS TIME refiner {json.dumps(summary)}")
     assert finite
+
+
+def _refiner_switch(cfg: str, model=None) -> None:
+    """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
+    per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter), mm (minimal_matmul), addss (fused residual
+    add + sumsq), rows (row-split layout); lp2 / lp0 (low precision, bf8 weights, HiFi2 / LoFi linears and
+    attention; irreversible: put them last)."""
+    toks0 = set(cfg.split("+"))
+    if model is not None and (toks0 & {"lp2", "lp0"}):
+        f = ttnn.MathFidelity.LoFi if "lp0" in toks0 else ttnn.MathFidelity.HiFi2
+        if getattr(model, "low_precision", None) is None or model.low_precision.get("fidelity") != str(f):
+            model.set_low_precision(fidelity=f, sdpa_fidelity=f, bf8_weights=True)
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+
+    toks = set(cfg.split("+"))
+    rm.RF["on"] = "rf" in toks
+    rm.RF["hpc"] = next((int(t[3:]) for t in toks if t.startswith("hpc")), 4)
+    rm.RF["mm"] = "mm" in toks
+    rm.RF["addss"] = "addss" in toks
+    rm.RF["rows"] = "rows" in toks
+    rm.RF["nochain"] = "nochain" in toks
+    rm.RF["syncattn"] = "syncattn" in toks
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+
+    om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+
+    rr.IO["rm"] = "tileio" not in toks
+    if "timing" in toks:
+        os.environ["MAGI2_RF_TIMING"] = "1"
+    else:
+        os.environ.pop("MAGI2_RF_TIMING", None)
+    rm.RF["kc"] = next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0)
+    g = next((t[4:] for t in toks if t.startswith("grid")), "")  # grid10x10
+    rm.RF["grid"] = tuple(int(v) for v in g.split("x")) if g else None
+    if model is not None and hasattr(model, "_seq_kc"):  # layer-level tests call the layers directly
+        model._set_k_chunk(rm.RF["kc"] or model._seq_kc)
+    lm.MMRS["on"] = "mmrs" in toks
+
+
+@MESH_R
+@pytest.mark.timeout(1200)
+def test_refiner_ab(mesh_device):
+    """Same-job A/B of refiner configurations (MAGI2_RF_AB, comma-separated, see _refiner_switch; the first is the
+    reference) at MAGI2_SECONDS (default 10 s): per configuration one warm-up CFG pass, then MAGI2_AB_PASSES timed CFG
+    passes (cond + uncond), and the velocity's PCC / max diff vs the first configuration."""
+    spec = os.environ.get("MAGI2_RF_AB", "base:rf")  # ':' also (sbatch --export splits ',')
+    # a queued job's list can be replaced by <stage>/workers/a45-refiner/ab_configs.txt (stage = MAGI2_OUTPUT/../..)
+    ab_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                           "workers", "a45-refiner", "ab_configs.txt")  # fmt: skip
+    if os.path.exists(ab_file) and os.environ.get("MAGI2_RF_AB_NOFILE") != "1":
+        spec = open(ab_file).read().strip() or spec
+    configs = re.split(r"[,:]", spec)
+    n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_refiner(_refiner_cache())
+    model = pipe.refiner
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(thw[0] * thw[1] * thw[2], pipe.config.z_dim, generator=gen)
+    seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    logger.info(f"refiner A/B {configs} at {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
+                f"rows per device {seqs[0].rows.rows_per_shard}")  # fmt: skip
+
+    def cfg_pass():
+        t0 = time.time()
+        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, outs
+
+    # A hang ends the job fast: a watchdog thread exits the process after MAGI2_AB_STALL s (default 240) without
+    # progress (each layer of a configuration's first pass is synchronized and logged; each pass counts too).
+    import threading
+
+    beat = {"t": time.time(), "what": "start"}
+    stall = float(os.environ.get("MAGI2_AB_STALL", "240"))
+
+    def watchdog():
+        while True:
+            time.sleep(10)
+            if time.time() - beat["t"] > stall:
+                logger.error(f"REFINER AB STALL: no progress for {stall:.0f} s after {beat['what']}; exiting")
+                os._exit(3)
+
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    def first_pass(cfg):
+        """cfg_pass with each layer synchronized and logged (memory / hang diagnosis at full size)."""
+        originals = []
+        for i, layer in enumerate(model.layers):
+            fwd = layer.forward
+
+            def logged(*a, _fwd=fwd, _i=i, **k):
+                out = _fwd(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                beat.update(t=time.time(), what=f"{cfg} layer {_i}")
+                if _i in (0, 1, 2, 29):
+                    logger.info(f"REFINER AB progress {cfg}: layer {_i} done")
+                return out
+
+            originals.append((layer, fwd))
+            layer.forward = logged
+        from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+
+        rows_fwd = rr.layer_forward_rows
+
+        def rows_logged(layer, *a, **k):
+            out = rows_fwd(layer, *a, **k)
+            ttnn.synchronize_device(mesh_device)
+            beat.update(t=time.time(), what=f"{cfg} rows layer")
+            return out
+
+        rr.layer_forward_rows = rows_logged
+        try:
+            return cfg_pass()
+        finally:
+            rr.layer_forward_rows = rows_fwd
+            for layer, fwd in originals:
+                layer.forward = fwd
+
+    results, ref_out = {}, None
+    for cfg in configs:
+        _refiner_switch(cfg, model)
+        beat.update(t=time.time(), what=f"{cfg} switch")
+        try:
+            first, outs = first_pass(cfg)
+            beat.update(t=time.time(), what=f"{cfg} first pass")
+            times = []
+            if "once" in cfg.split("+"):  # one (per-layer synchronized) pass only: its time is the measurement
+                times = [first]
+            for _ in range(0 if times else n_pass):
+                times.append(cfg_pass()[0])
+                beat.update(t=time.time(), what=f"{cfg} timed pass")
+        except Exception as e:  # noqa: BLE001 - one configuration failing does not stop the others
+            logger.exception(f"REFINER AB {cfg} failed")
+            results[cfg] = {"error": f"{type(e).__name__}: {str(e)[:300]}", "finite": True}
+            continue
+        res = {"first_s": round(first, 3), "cfg_pass_s": [round(t, 3) for t in times],
+               "finite": all(bool(torch.isfinite(o).all()) for o in outs)}  # fmt: skip
+        if ref_out is None:
+            ref_out = outs
+        else:
+            for i, (a, b) in enumerate(zip(outs, ref_out)):
+                a, b = a.double().flatten(), b.double().flatten()
+                ac, bc = a - a.mean(), b - b.mean()
+                res[f"pcc{i}"] = round(float((ac @ bc) / (ac.norm() * bc.norm() + 1e-300)), 6)
+                res[f"maxdiff{i}"] = round(float((a - b).abs().max()), 4)
+        results[cfg] = res
+        logger.info(f"REFINER AB {cfg}: {json.dumps(res)}")
+    _refiner_switch("base")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "refiner_ab.json"), "w") as f:
+        json.dump({"seconds": seconds, "latent_thw": list(thw), "results": results}, f, indent=1)
+    logger.info(f"REFINER AB SUMMARY {json.dumps(results)}")
+    assert all(r["finite"] for r in results.values())
+
+
+@MESH_R
+@pytest.mark.timeout(1500)
+def test_refiner_attn_bench(mesh_device):
+    """a45: the refiner's window attention (sparse_ring_sdpa) alone at MAGI2_SECONDS (default 10 s), random q / k / v
+    (cond sequence's geometry), per variant in MAGI2_ATTN_VARIANTS / <stage>/workers/a45-refiner/attn_variants.txt
+    (';'-separated, each 'k=v,...': h heads per call, gx / gy worker grid, bm blocks-per-shard multiple, kc K chunk,
+    qbp q_blocks_per_pass): time per call and PCC vs the first variant (outputs compared in token order)."""
+    import math
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import SPARSE_BLOCK, RefinerWindowLayout
+    from models.tt_dit.utils import tensor
+    from models.tt_dit.models.transformers.magi2.reference_magi2 import RefinerWindowGeometry
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import BLOCK_SIZES, RADIUS
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    lay = pipe.layout
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    g = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, TEXT_TOKENS[0])
+    spec = os.environ.get("MAGI2_ATTN_VARIANTS", "h=4,gx=8,gy=8,bm=8")
+    vf = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                      "workers", "a45-refiner", "attn_variants.txt")  # fmt: skip
+    if os.path.exists(vf):
+        spec = open(vf).read().strip() or spec
+    variants = [dict(kv.split("=") for kv in v.split(",")) for v in spec.split(";") if v.strip()]
+    gen = torch.Generator().manual_seed(SEED)
+    H = 8
+    q_t, k_t, v_t = (torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen) * s for s in (1.0, 1.0, 1.0))
+    ccl = lay.ccl_manager
+    ref, results = None, []
+    for var in variants:
+        h, gx, gy = int(var.get("h", 4)), int(var.get("gx", 8)), int(var.get("gy", 8))
+        bm = int(var.get("bm", 8))
+        bs = int(var.get("bs", SPARSE_BLOCK))  # a45: block size (Q chunk); 128 = one block per window
+        natural = RefinerWindowLayout(g, lay.sp, block=bs).bps
+        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs)
+        kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
+        qbp = int(var["qbp"]) if "qbp" in var else None
+        tag = ",".join(f"{a}={b}" for a, b in var.items())
+        os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
+        try:
+            routing = rows.upload(mesh_device, h, lay.sp_axis)
+            pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
+            dev = []
+            for t in (q_t, k_t, v_t):
+                host = rows.to_rows(t[:h].to(torch.bfloat16))  # [sp, h, rps, D]
+                dev.append(tensor.from_torch(host.reshape(1, lay.sp * h, rows.rows_per_shard, HEAD_DIM_T)
+                                             .reshape(lay.sp, h, rows.rows_per_shard, HEAD_DIM_T), device=mesh_device,
+                                             dtype=ttnn.bfloat16, mesh_axes=[lay.sp_axis, None, None, None]))  # fmt: skip
+            kw = dict(persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(dev[1].shape, 2, lay.sp_axis,
+                                                                              dtype=ttnn.bfloat16),
+                      persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(dev[2].shape, 2, lay.sp_axis,
+                                                                              dtype=ttnn.bfloat16),
+                      logical_n=rows.padded_len, program_config=pc, compute_kernel_config=comp, dim=2,
+                      multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.sp_axis),
+                      num_links=ccl.num_links, cluster_axis=lay.sp_axis, mesh_device=mesh_device,
+                      topology=ccl.topology, subdevice_id=ccl.ccl_sub_device_id, ccl_core_grid_offset=off,
+                      use_column_major_ccl=True, block_counts=routing["block_counts"], block_size=bs)  # fmt: skip
+            if qbp is not None:
+                kw["q_blocks_per_pass"] = qbp
+            call = lambda: ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)  # noqa: E731
+            out = call()
+            ttnn.synchronize_device(mesh_device)
+            times = []
+            for _ in range(3):
+                t0 = time.time()
+                o2 = call()
+                ttnn.synchronize_device(mesh_device)
+                times.append(time.time() - t0)
+                ttnn.deallocate(o2)
+            y = tensor.to_torch(out, mesh_axes=[lay.sp_axis, None, None, None]).float()  # [sp, h, rps, D]
+            y = rows.from_rows(y)  # [h, n, D]
+            res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
+            if ref is None:
+                ref = y
+            else:
+                hh = min(ref.shape[0], y.shape[0])
+                a, b = y[:hh].double().flatten(), ref[:hh].double().flatten()
+                ac, bc = a - a.mean(), b - b.mean()
+                res["pcc"] = round(float((ac @ bc) / (ac.norm() * bc.norm())), 6)
+            for t in dev + [out]:
+                ttnn.deallocate(t)
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"ATTN BENCH {tag} failed")
+            res = {"variant": tag, "error": f"{type(e).__name__}: {str(e)[:400]}"}
+        results.append(res)
+        logger.info(f"ATTN BENCH {json.dumps(res)}")
+    logger.info(f"ATTN BENCH SUMMARY {json.dumps(results)}")
+
+
+HEAD_DIM_T = 128
+
+
+@MESH_R
+@pytest.mark.timeout(1500)
+def test_refiner_op_times(mesh_device):
+    """Without tracy (a45 diagnosis): one warm refiner layer (single-modality layer 2 of a 3-layer model, cond
+    sequence) at MAGI2_SECONDS (default 10 s), every ttnn op synchronized and timed on the host, summed per op name;
+    per configuration in MAGI2_PROF_CFGS / prof_configs.txt (_refiner_switch tokens)."""
+    from collections import defaultdict
+
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2RefinerTransformer(pipe.layout, num_layers=3)
+    model.load_cache(_refiner_cache())
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
+    seq = model.sequence(thw, TEXT_TOKENS[0])
+    model._set_k_chunk(seq.k_chunk)
+    model._seq_kc = seq.k_chunk
+    rows = model.prepare_text(seq, text)
+    tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
+    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+    x[: seq.n_video, :48] = tv[seq.video_order]
+    h0 = ttnn.add(ttnn.multiply(model.pre_adapter.video_embedder(seq.to_device(x), dtype=ttnn.float32),
+                                seq.masks[0]), rows)  # fmt: skip
+    spec = os.environ.get("MAGI2_PROF_CFGS", "base")
+    cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+    if os.path.exists(cfg_file):
+        spec = open(cfg_file).read().strip() or spec
+    h_rs = {}
+
+    def run_layer(i):
+        if rm.RF["rows"]:
+            if "x" not in h_rs:
+                rseq = seq._rows = rr.RowSeq(seq)
+                h_rs["seq"] = rseq
+                h_rs["x"] = ttnn.multiply(model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32),
+                                          rseq.masks[0])  # fmt: skip
+            return rr.layer_forward_rows(model.layers[i], h_rs["x"], seq, h_rs["seq"], rm.RF)
+        return model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+
+    # the op entry points the refiner layer uses
+    targets = [(ttnn, n) for n in ("matmul", "linear", "add", "multiply", "typecast", "slice", "permute", "reshape",
+                                    "concat", "sum", "rsqrt", "sigmoid", "clamp", "repeat_interleave", "generic_op",
+                                    "reduce_scatter", "all_gather")]  # fmt: skip
+    targets += [(ttnn.experimental, n) for n in ("nlp_create_qkv_heads", "nlp_concat_heads", "minimal_matmul",
+                                                  "all_to_all_async_generic", "reduce_scatter_minimal_async",
+                                                  "all_gather_async", "minimal_matmul_strided_reduce_scatter_async")]
+    targets += [(ttnn.transformer, "sparse_ring_sdpa")]
+    targets = [(m, n) for m, n in targets if hasattr(m, n)]
+
+    for cfg in re.split(r"[,:]", spec):
+        _refiner_switch(cfg, model)
+        try:
+            for _ in range(2):  # compile, warm
+                ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            plain = time.time() - t0
+        except Exception:  # noqa: BLE001
+            logger.exception(f"OP TIMES {cfg} failed")
+            continue
+        acc = defaultdict(lambda: [0.0, 0])
+        saved = []
+        for mod, name in targets:
+            fn = getattr(mod, name)
+
+            def timed(*a, _fn=fn, _name=name, **k):
+                ttnn.synchronize_device(mesh_device)
+                t1 = time.time()
+                out = _fn(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                acc[_name][0] += time.time() - t1
+                acc[_name][1] += 1
+                return out
+
+            saved.append((mod, name, fn))
+            setattr(mod, name, timed)
+        try:
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            ttnn.deallocate(run_layer(2))
+            ttnn.synchronize_device(mesh_device)
+            synced = time.time() - t0
+        finally:
+            for mod, name, fn in saved:
+                setattr(mod, name, fn)
+        table = sorted(((n, round(1000 * v[0], 1), v[1]) for n, v in acc.items()), key=lambda r: -r[1])
+        logger.info(f"OP TIMES {cfg}: layer {1000 * plain:.1f} ms (synchronized per op: {1000 * synced:.1f} ms); "
+                    f"per op name [name, ms, calls]: {table}")  # fmt: skip
+    _refiner_switch("base")
+
+
+@MESH_R
+@pytest.mark.timeout(1200)
+def test_refiner_layer_profile(mesh_device):
+    """Device profile (run under tracy) of warm refiner layers at MAGI2_SECONDS (default 10 s: 63x68x120, the
+    production size), cond sequence: a 3-layer refiner from MAGI2_REFINER_CACHE (layers 0, 1 multi-modality, 2
+    single); one warm-up call of layer 2 and layer 1, then the profiled calls (layer 2, then layer 1), each drained
+    from the profiler and synchronized (signposts `rlayer2` / `rlayer1`; PROF_PARTS=2 keeps the profiled calls)."""
+    from tracy import signpost
+
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
+
+    cache = _refiner_cache()
+    if not cache:
+        pytest.skip("set MAGI2_REFINER_CACHE")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2RefinerTransformer(pipe.layout, num_layers=3)
+    model.load_cache(cache)
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
+    seq = model.sequence(thw, TEXT_TOKENS[0])
+    model._set_k_chunk(seq.k_chunk)
+    model._seq_kc = seq.k_chunk
+    rows = model.prepare_text(seq, text)
+    tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
+    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+    x[: seq.n_video, :48] = tv[seq.video_order]
+    v = model.pre_adapter.video_embedder(seq.to_device(x), dtype=ttnn.float32)
+    h0 = ttnn.add(ttnn.multiply(v, seq.masks[0]), rows)  # fp32 residual, as after layer 0
+    logger.info(f"refiner profile {seconds} s: latent {thw}, tokens {seq.n}, rows per device "
+                f"{seq.rows.rows_per_shard}, k chunk {seq.k_chunk}")  # fmt: skip
+    order = [2, 1]
+    # configurations to profile in turn (a45, _refiner_switch tokens): MAGI2_PROF_CFGS or
+    # <stage>/workers/a45-refiner/prof_configs.txt, default base
+    spec = os.environ.get("MAGI2_PROF_CFGS", "base")
+    cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+    if os.path.exists(cfg_file):
+        spec = open(cfg_file).read().strip() or spec
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+
+    h_rs = None
+
+    def call(i, tag=None):
+        nonlocal h_rs
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        if tag:
+            signpost(f"{tag}_start")
+        t0 = time.time()
+        if rm.RF["rows"]:
+            if h_rs is None:
+                rseq = seq._rows = rr.RowSeq(seq)
+                h_rs = (rseq, ttnn.multiply(model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32),
+                                            rseq.masks[0]))  # fmt: skip
+            out = rr.layer_forward_rows(model.layers[i], h_rs[1], seq, h_rs[0], rm.RF)
+        else:
+            out = model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+        ttnn.synchronize_device(mesh_device)
+        ms = 1000 * (time.time() - t0)
+        if tag:
+            signpost(f"{tag}_stop")
+        ttnn.ReadDeviceProfiler(mesh_device)
+        ttnn.deallocate(out)
+        return ms
+
+    for cfg in re.split(r"[,:]", spec):
+        _refiner_switch(cfg, model)
+        try:
+            warm = [call(i) for i in order]
+        except Exception:  # noqa: BLE001 - the other configurations still get profiled
+            logger.exception(f"refiner profile {cfg} failed")
+            continue
+        logger.info(f"refiner {cfg} warm-up layers {order}: {[round(t, 1) for t in warm]} ms")
+        time.sleep(1.0)
+        prof = [call(i, f"{cfg}_rlayer{i}") for i in order]
+        logger.info(f"PROFILED refiner {cfg} layers {order}: {[round(t, 1) for t in prof]} ms (synchronized)")
+    _refiner_switch("base")
 
 
 @MESH

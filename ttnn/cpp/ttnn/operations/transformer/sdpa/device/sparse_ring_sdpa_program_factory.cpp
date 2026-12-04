@@ -89,6 +89,8 @@ constexpr uint32_t kWriterKernelIndex = 1;
 constexpr uint32_t kComputeKernelIndex = 2;
 // Q blocks a core may hold in L1 at once (the kernels' per-block state is a 32-bit bitmask).
 constexpr uint32_t kResidentMaxSlots = 32;
+// Piece-bit words per plan record at most (a45): 256 K pieces per shard.
+constexpr uint32_t kMaxPieceWords = 8;
 
 // The all-gather appends reader-forward, writer-forward, reader-backward, writer-backward after the three SDPA kernels.
 constexpr uint32_t kFirstAllGatherKernelIndex = 3;
@@ -447,8 +449,12 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // MHA only (validated): no GQA grouped chains. One local K head shares K over every core (shared-K chain).
     constexpr bool gqa_grouped_kv = false;
     const bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
-    const bool use_head_chain =
-        ring_joint::uses_v_head_chain(/*enable_kv_chains=*/true, gqa_grouped_kv, /*v_shares_k_buffer=*/false);
+    // TT_SPARSE_RING_KV_CHAINS=0 (keyed in the program hash): no head-group K/V chains. With chains every member
+    // streams every live piece of every shard in every Q pass (a superset of the members' union, needing no mask
+    // reads); without them each core reads only its own resident blocks' kept pieces from DRAM. Many passes (large
+    // shards, one or two Q blocks per pass) make the superset the cost.
+    const bool use_head_chain = ring_joint::uses_v_head_chain(
+        /*enable_kv_chains=*/sparse_ring_kv_chains_enabled(), gqa_grouped_kv, /*v_shares_k_buffer=*/false);
 
     const uint32_t q_local_padded_Nt = q_local_padded_N / tt::constants::TILE_HEIGHT;
     const uint32_t kv_local_padded_Nt = kv_local_padded_N / tt::constants::TILE_HEIGHT;
@@ -485,7 +491,9 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The reader reads whole mask rows.
     const uint32_t mask_row_bytes = tensor_args.block_mask.logical_shape()[3] * sizeof(uint32_t);
     // Validated on the op.
-    TT_ASSERT(mask_nkc <= 64);
+    TT_ASSERT(mask_nkc <= 32 * kMaxPieceWords);
+    // Words of piece bits in each plan record (a45: was 2 fixed, at most 64 pieces per shard).
+    const uint32_t plan_piece_words = std::max(2u, tt::div_up(mask_nkc, 32u));
     TT_ASSERT(mask_nb <= mask_nb_pad);
     TT_ASSERT(Sk_chunk_t % block_tiles == 0);
     TT_ASSERT(Sq_chunk_t == block_tiles);
@@ -596,7 +604,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
 
     // The plan page's header carries the shard's kept-block bits (one word per 32 blocks) plus the union piece bits
     // (2 words) and the pooled flag. A multiple of 16 words keeps the mask-row scratch after it 64 B aligned.
-    const uint32_t plan_header_words = tt::round_up(tt::div_up(mask_nb, 32u) + 3, 16u);
+    const uint32_t plan_header_words = tt::round_up(tt::div_up(mask_nb, 32u) + plan_piece_words + 1, 16u);
     // Group delivery: one producer per head group multicasts each piece. The K/V CBs hold 3 pieces with it (the
     // producer sends the next piece while members compute), 2 without.
     const bool group_mcast = use_head_chain;
@@ -1296,7 +1304,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint32_t cb_kv_pad_derived = inactive_cb;
     // All Q blocks' plan records go in one page per ring iteration, after the header and the shard slice
     // (mask_nb_pad words), when they fit in the page; otherwise each block gets its own page (plan_rec_base = 0).
-    const uint32_t plan_rec_words = tt::div_up(mask_nb, 32u) + 3;
+    const uint32_t plan_rec_words = tt::div_up(mask_nb, 32u) + plan_piece_words + 1;
     const bool plan_fits_one_page =
         (plan_header_words + mask_nb_pad + resident_slots * plan_rec_words) * sizeof(uint32_t) <=
         plan_header_words * sizeof(uint32_t) + mask_row_bytes;
@@ -1498,10 +1506,14 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"kv_cb_pages", kv_cb_pages},
         // Words of per-shard kept-block bits in each plan page (block b: word b/32, bit b%32).
         {"plan_block_words", tt::div_up(mask_nb, 32u)},
+        // Words of union piece bits in each plan record (piece k: word k/32, bit k%32).
+        {"plan_piece_words", plan_piece_words},
         // Words of the plan page header, a multiple of 16 (see plan_header_words above).
         {"plan_header_words", plan_header_words},
         // Group delivery by multicast (see group_mcast above).
         {"group_mcast", group_mcast ? 1u : 0u},
+        // Head-group K/V chains (sparse_ring_kv_chains_enabled).
+        {"kv_chains", use_head_chain ? 1u : 0u},
         // The one-page plan's record base word (0 = a page per block); see plan_rec_base above.
         {"plan_rec_base", plan_rec_base},
         {"mask_nb", mask_nb},

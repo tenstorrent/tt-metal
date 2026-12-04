@@ -357,6 +357,8 @@ class Magi2Pipeline:
             t0 = time.time()
             self.refiner.save_cache(cache_dir)
             logger.info(f"refiner DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
+        if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1":  # the lossy configuration (a45; lossless default)
+            self.refiner.set_low_precision(**self.refiner.low_precision_env())
 
     def refiner_latent_shape(self, preview_t: int) -> tuple[int, int, int]:
         rc = self.refiner_config

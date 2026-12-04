@@ -345,7 +345,7 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad,
         mask.logical_shape());
     const uint32_t nkc_local = tt::div_up(N_local_kv, args.get_k_chunk_size());
-    TT_FATAL(nkc_local <= 64, "SparseRingSDPA: at most 64 K pieces per shard ({} given)", nkc_local);
+    TT_FATAL(nkc_local <= 256, "SparseRingSDPA: at most 256 K pieces per shard ({} given)", nkc_local);
     if (tensor_args.logical_n_tensor.has_value()) {
         const auto& t = *tensor_args.logical_n_tensor;
         TT_FATAL(
@@ -463,7 +463,8 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
-        tensor_args.logical_n_tensor.has_value());
+        tensor_args.logical_n_tensor.has_value(),
+        sparse_ring_kv_chains_enabled());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(
