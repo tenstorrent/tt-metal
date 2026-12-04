@@ -77,14 +77,23 @@ void kernel_main() {
     const uint32_t slot_base = get_common_arg_val<uint32_t>(4);
     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(READY_SEM));
 
+    // SEND_K pages per bank, two banks: a bank's packets go out back to back (one header per page slot, in this
+    // core's own L1, CB 1), and one flush per bank before it is refilled (the first version flushed every packet)
+    constexpr uint32_t K = SEND_K;
+    constexpr uint32_t HDR_STRIDE = (PACKET_HEADER_MAX_SIZE + 31) & ~31u;  // <= 192 (CB 1: 192 B per header)
     Noc noc;
-    CircularBuffer cbs(cb_send);
-    cbs.reserve_back(2);
+    CircularBuffer cbs(cb_send), cbh(1);
+    cbs.reserve_back(2 * K);
+    cbh.reserve_back(1);
     const uint32_t buf = cbs.get_write_ptr();
+    const uint32_t hdr_l1 = cbh.get_write_ptr();
+    auto hdr_of = [&](uint32_t slot) {
+        return reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(hdr_l1 + slot * HDR_STRIDE);
+    };
+    volatile PACKET_HEADER_TYPE* hdr = hdr_of(2 * K);
 
     fabric.open_finish();
     auto& link = fabric.has_forward_connection() ? fabric.get_forward_connection() : fabric.get_backward_connection();
-    volatile PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
 
     for (uint32_t i = 0; i < n_items; ++i) {
         const uint32_t t = it_t[i];
@@ -112,21 +121,31 @@ void kernel_main() {
                 noc.async_read(xa, CoreLocalMem<uint32_t>(dst), PAGE_BYTES, {.page_id = xa_page(q)}, {});
             }
         };
-        if (first < q1) {
-            read_page(first, 0);
-        }
-        uint32_t slot = 0;
-        for (uint32_t q = first; q < q1; q += L, slot ^= 1) {
-            noc.async_read_barrier();
-            if (q + L < q1) {
-                read_page(q + L, slot ^ 1);
+        const uint32_t n = first < q1 ? (q1 - first + L - 1) / L : 0;  // this link's pages: q = first + j L
+        auto read_bank = [&](uint32_t b, uint32_t j0) {
+            for (uint32_t i = 0; i < K && j0 + i < n; ++i) {
+                read_page(first + (j0 + i) * L, b * K + i);
             }
-            const uint64_t dst = tt::tt_fabric::linear::addrgen_detail::get_noc_address(xa, xa_page(q), 0);
-            fabric_unicast_noc_unicast_write(
-                &link, hdr, buf + slot * PAGE_BYTES, PAGE_BYTES, tt::tt_fabric::NocUnicastCommandHeader{dst}, 1);
-            // the header and this slot are reused: their L1 reads must have left before the next packet / read
-            noc.async_writes_flushed();
+        };
+        if (n > 0) {
+            read_bank(0, 0);
         }
+        uint32_t b = 0;
+        for (uint32_t j0 = 0; j0 < n; j0 += K, b ^= 1) {
+            noc.async_read_barrier();
+            // the other bank's packets (sent last round) must have left its L1 before it is refilled
+            noc.async_writes_flushed();
+            if (j0 + K < n) {
+                read_bank(b ^ 1, j0 + K);
+            }
+            for (uint32_t i = 0; i < K && j0 + i < n; ++i) {
+                const uint32_t q = first + (j0 + i) * L;
+                const uint64_t dst = tt::tt_fabric::linear::addrgen_detail::get_noc_address(xa, xa_page(q), 0);
+                fabric_unicast_noc_unicast_write(&link, hdr_of(b * K + i), buf + (b * K + i) * PAGE_BYTES, PAGE_BYTES,
+                                                 tt::tt_fabric::NocUnicastCommandHeader{dst}, 1);
+            }
+        }
+        noc.async_writes_flushed();
         noc.async_read_barrier();
         const uint64_t slot_noc = safe_get_noc_addr(gate_x, gate_y, slot_base + 4 * (t * L + l), 0);
         fabric_unicast_noc_unicast_atomic_inc(&link, hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{slot_noc, 1},

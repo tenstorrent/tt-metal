@@ -646,29 +646,6 @@ def test_ring_experts(mesh_device):
         res["max_diff_second_call"] = float((on2.float() - off.float()).abs().max())
         res["finite"] = bool(torch.isfinite(on1.float()).all())
         logger.info(f"RING EXPERTS rows {rows}: {res}")
-        if os.environ.get("MAGI2_RING_COMBINE_TEST", "0") == "1":  # (254743: wrong results, slower: off)  # v2: combine + reduce-scatter as a ring program
-            ring_experts.COMBINE["on"] = True
-            calls = ring_experts.COMBINE["calls"]
-            try:
-                c1 = tensor.to_torch(run(True), mesh_axes=axes).float()
-                c2 = tensor.to_torch(run(True), mesh_axes=axes).float()
-                res["combine_engaged"] = ring_experts.COMBINE["calls"] > calls and ring_experts.COMBINE["on"]
-                a, b = c1.flatten(), off.float().flatten()
-                res["combine_max_diff"] = float((a - b).abs().max())
-                res["combine_pcc"] = round(torch.corrcoef(torch.stack([a, b]))[0, 1].item(), 8)
-                res["combine_rel_rmse"] = round(((a - b).pow(2).mean().sqrt() / b.std()).item(), 6)
-                res["combine_repeat_equal"] = bool(torch.equal(c1, c2))
-                if timing:
-                    for rep in range(2):
-                        res[f"dev_ms_combine_{rep}"] = _traced_ms(mesh_device, lambda: run(True))
-                        res[f"dev_ms_on_nocombine_{rep}"] = None
-                        ring_experts.COMBINE["on"] = False
-                        res[f"dev_ms_on_nocombine_{rep}"] = _traced_ms(mesh_device, lambda: run(True))
-                        ring_experts.COMBINE["on"] = True
-            except Exception as ex:  # noqa: BLE001 - recorded (v2 is opt-in)
-                res["combine_error"] = f"{type(ex).__name__}: {str(ex)[:300]}"
-            ring_experts.COMBINE["on"] = False
-            logger.info(f"RING EXPERTS rows {rows} combine: {res}")
         if timing:
             import time
 
@@ -714,10 +691,18 @@ def test_ring_experts(mesh_device):
                                                                               dn, n, g, hl)  # fmt: skip
             for name, fn in parts.items():
                 res[f"part_ms_{name}"] = _traced_ms(mesh_device, fn)
-            for diag in [int(v) for v in os.environ.get("MAGI2_RING_DIAGS", "1,2").split(",") if v]:
+            for diag in [int(v) for v in os.environ.get("MAGI2_RING_DIAGS", "1:2:4").replace(":", ",").split(",") if v]:
                 ring_experts.DIAG["v"] = diag
                 res[f"part_ms_ring_program_diag{diag}"] = _traced_ms(mesh_device, parts["ring_program"])
                 ring_experts.DIAG["v"] = 0
+            k0 = ring_experts.SEND["k"]
+            for k in [int(v) for v in os.environ.get("MAGI2_RING_SENDK", "1:8").replace(":", ",").split(",") if v]:
+                ring_experts.SEND["k"] = k  # sender pages per bank: the program, and transfers alone (diag 4)
+                res[f"part_ms_ring_program_k{k}"] = _traced_ms(mesh_device, parts["ring_program"])
+                ring_experts.DIAG["v"] = 4
+                res[f"part_ms_ring_program_diag4_k{k}"] = _traced_ms(mesh_device, parts["ring_program"])
+                ring_experts.DIAG["v"] = 0
+            ring_experts.SEND["k"] = k0
             logger.info(f"RING EXPERTS rows {rows} parts: {res}")
         results[rows] = res
         ring_experts.RING["on"] = False

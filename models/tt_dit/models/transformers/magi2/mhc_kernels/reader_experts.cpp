@@ -176,6 +176,14 @@ void kernel_main() {
             if (me < EX_NCORES) {
                 hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, hp + 1);
             }
+#if EX_RDIAG & 4  // timing diagnostic: transfers only (no expert work; the end waits for every arrival)
+            hunits = 0;
+            if (k == S - 1) {
+                do {
+                    invalidate_l1_cache();
+                } while (*ready < S - 1);
+            }
+#endif
             ASSERT(hunits <= EX_PLAN_CAP);
             for (uint32_t u = 0; u < hunits; ++u) {
                 volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;

@@ -64,6 +64,8 @@ CB_RSCR = 10
 READY_SEM = 0
 # timing diagnostics only (wrong results): bit 1 the expert readers do not wait for arrivals, bit 2 no transfers
 DIAG = {"v": 0}
+# sender: pages per bank (2 banks; one flush per bank: 254704's sender flushed per packet)
+SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4"))}
 ROW_BYTES = 512  # one bf16 row of d = 256
 
 _STATE: dict = {}  # mesh id -> {"slots": tensor, "x_all": {shape: tensor}}
@@ -168,7 +170,7 @@ def routed_experts_ring(layout, x_local: ttnn.Tensor, x_row_index: ttnn.Tensor, 
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_local, x_row_index, counts, gu, dn, x_all, cnt, ltab, st["slots"], y]
-    key = ("ring", id(mesh), DIAG["v"], groups, n, d, inter, nb, mt_max, xrows, wcost, il, pr, p_chunks, hl,
+    key = ("ring", id(mesh), DIAG["v"], SEND["k"], groups, n, d, inter, nb, mt_max, xrows, wcost, il, pr, p_chunks, hl,
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -246,7 +248,8 @@ def _build(layout, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, hl,
         cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups)),
         cb(CB_IDX, 1, ttnn.uint32, rounded(4 * mt_max * TILE + 128)),
         cb(CB_RSCR, 1, ttnn.uint32, rounded(4 * scr_words)),
-        cb(0, 2, ttnn.bfloat16, page_bytes, cores=send_cores),
+        cb(0, 2 * SEND["k"], ttnn.bfloat16, page_bytes, cores=send_cores),
+        cb(1, 1, ttnn.uint32, 192 * (2 * SEND["k"] + 1), cores=send_cores),  # packet headers
     ]
     acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
     reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_local) + acc(x_row_index) + acc(counts)
@@ -292,7 +295,8 @@ def _build(layout, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, hl,
                    defs=defines),
                 kd("compute_experts.cpp", expert_cores, compute_ct, [], compute_cfg, defs=defines),
                 kd("ring_x_send.cpp", send_cores, send_ct, [0, 0, gate_noc.x, gate_noc.y, 0],
-                   ttnn.WriterConfigDescriptor(), rt=send_rt, defs=[("RDIAG", str(DIAG["v"]))]),
+                   ttnn.WriterConfigDescriptor(), rt=send_rt,
+                   defs=[("RDIAG", str(DIAG["v"])), ("SEND_K", str(SEND["k"]))]),
                 kd("ring_gate.cpp", gate_cores, gate_ct, [0, r, *corners, gate_noc.x, gate_noc.y],
                    ttnn.ReaderConfigDescriptor(), defs=[("RDIAG", str(DIAG["v"]))]),
             ]  # fmt: skip
@@ -311,7 +315,11 @@ def _build(layout, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, hl,
     return mesh_prog, per_prog
 
 
-# ---- v2: the combine and the reduce-scatter as one ring program (MAGI2_RING_COMBINE=1 with the ring experts)
+# ---- v2 (NOT WIRED INTO THE MODEL): the combine and the reduce-scatter as one ring program. First run (job 254743):
+# wrong values (inf; likely the sum's copy into dest under the matmul's reversed source order) and slower than
+# combine_idx + reduce-scatter (34.94 vs 34.60 ms per MoE call at 14,496 rows, 4.84 vs 4.43 at 512): each item's
+# sum must reach the next device before its next step, so with 2 x 2 parts in flight the steps serialize compute and
+# transfer. Kept for reference only (unhooked; commit 70c3aafa had the model hook and its test).
 #
 # combine_idx's dense combine (W @ Y per token tile) per item of ring_combine_sched.hpp: the partial sum of a part of
 # shard s starts at s + 1 (forward parts) / s - 1 (backward parts), each device adds its experts' combine of the
