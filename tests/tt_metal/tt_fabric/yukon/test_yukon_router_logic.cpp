@@ -14,6 +14,7 @@
 #include "fabric/hw/inc/yukon/router_types.hpp"
 #include "fabric/hw/inc/yukon/address_patcher.hpp"
 #include "fabric/hw/inc/yukon/request_expander.hpp"
+#include "fabric/hw/inc/yukon/inflight_tracker.hpp"
 #include <vector>
 
 namespace tt::tt_fabric {
@@ -512,6 +513,142 @@ TEST(Expander, ResumeAfterStop) {
     // The original is independent of the copy and still yields the same remainder.
     auto rest2 = Drain(ex, t);
     EXPECT_EQ(rest2.out.size(), 5u);
+}
+
+using yukon::InflightRecord;
+using yukon::InflightTracker;
+using yukon::kCommonQueueDepth;
+using yukon::kDmaQueueDepth;
+using yukon::kNumDmaQueues;
+using yukon::RouterStatus;
+
+TEST(Tracker, FifoPerQueue) {
+    InflightTracker t;
+    t.push(0, {1, 10, true, true});
+    t.push(0, {2, 11, true, true});
+    t.push(3, {9, 99, true, true});
+    EXPECT_EQ(t.outstanding(0), 2u);
+    EXPECT_EQ(t.outstanding(3), 1u);
+    InflightRecord p{};
+    bool credit = false;
+    RouterStatus err = RouterStatus::Ok;
+    ASSERT_TRUE(t.on_completion(0, false, p, credit, err));
+    EXPECT_EQ(p.worker, 1);
+    EXPECT_EQ(p.txn_id, 10);
+    ASSERT_TRUE(t.on_completion(0, false, p, credit, err));
+    EXPECT_EQ(p.worker, 2);
+    EXPECT_EQ(p.txn_id, 11);
+    EXPECT_EQ(t.outstanding(0), 0u);
+    EXPECT_EQ(t.outstanding(3), 1u);
+}
+
+TEST(Tracker, CreditOnlyOnLastChunk) {
+    InflightTracker t;
+    t.push(1, {4, 7, false, true});
+    t.push(1, {4, 7, false, true});
+    t.push(1, {4, 7, true, true});
+    InflightRecord p{};
+    bool credit = true;
+    RouterStatus err = RouterStatus::Ok;
+    ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+    EXPECT_FALSE(credit);
+    ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+    EXPECT_FALSE(credit);
+    ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+    EXPECT_TRUE(credit);
+}
+
+TEST(Tracker, HeaderOnlyNoCredit) {
+    InflightTracker t;
+    t.push(2, {4, 0, true, false});
+    InflightRecord p{};
+    bool credit = true;
+    RouterStatus err = RouterStatus::Ok;
+    ASSERT_TRUE(t.on_completion(2, false, p, credit, err));
+    EXPECT_FALSE(credit);
+    EXPECT_FALSE(p.counted);
+}
+
+TEST(Tracker, ErrorCompletionPopsWithoutCredit) {
+    InflightTracker t;
+    t.push(2, {5, 6, true, true});
+    InflightRecord p{};
+    bool credit = true;
+    RouterStatus err = RouterStatus::Ok;
+    ASSERT_TRUE(t.on_completion(2, true, p, credit, err));
+    EXPECT_FALSE(credit);
+    EXPECT_EQ(p.worker, 5);
+    EXPECT_EQ(p.txn_id, 6);
+    EXPECT_EQ(t.outstanding(2), 0u);
+}
+
+TEST(Tracker, SpuriousCompletionIsError) {
+    InflightTracker t;
+    InflightRecord p{42, 43, false, false};
+    bool credit = true;
+    RouterStatus err = RouterStatus::Ok;
+    EXPECT_FALSE(t.on_completion(5, false, p, credit, err));
+    EXPECT_EQ(err, RouterStatus::SpuriousCompletion);
+    EXPECT_TRUE(credit);  // outputs other than err untouched
+    EXPECT_EQ(p.worker, 42);
+    // Out-of-range queue is treated the same way.
+    err = RouterStatus::Ok;
+    EXPECT_FALSE(t.on_completion(kNumDmaQueues, false, p, credit, err));
+    EXPECT_EQ(err, RouterStatus::SpuriousCompletion);
+}
+
+TEST(Tracker, CapacityHonoursCommonQueueKnob) {
+    InflightTracker off;
+    for (uint32_t i = 0; i < kDmaQueueDepth; i++) {
+        ASSERT_TRUE(off.can_push(0));
+        off.push(0, {0, static_cast<uint8_t>(i), true, true});
+    }
+    EXPECT_FALSE(off.can_push(0));
+    off.push(0, {0, 99, true, true});  // caller bug: guarded no-op
+    EXPECT_EQ(off.outstanding(0), kDmaQueueDepth);
+    EXPECT_TRUE(off.can_push(1));  // other queues unaffected
+
+    InflightTracker on(true);
+    for (uint32_t i = 0; i < kDmaQueueDepth + 5; i++) {
+        ASSERT_TRUE(on.can_push(0)) << i;
+        on.push(0, {0, static_cast<uint8_t>(i), true, true});
+    }
+    EXPECT_EQ(on.outstanding(0), kDmaQueueDepth + 5);
+    EXPECT_FALSE(on.can_push(kNumDmaQueues));
+}
+
+TEST(Tracker, CommonPoolIsSharedAndFreedOnCompletion) {
+    InflightTracker t(true);
+    // Queue 0 takes its own 8 plus the entire 200-slot pool.
+    for (uint32_t i = 0; i < kDmaQueueDepth + kCommonQueueDepth; i++) {
+        ASSERT_TRUE(t.can_push(0)) << i;
+        t.push(0, {0, static_cast<uint8_t>(i), true, true});
+    }
+    EXPECT_FALSE(t.can_push(0));
+    // Queue 1 still has its own 8, then none (pool exhausted by queue 0).
+    for (uint32_t i = 0; i < kDmaQueueDepth; i++) {
+        ASSERT_TRUE(t.can_push(1));
+        t.push(1, {1, 0, true, true});
+    }
+    EXPECT_FALSE(t.can_push(1));
+    // A completion on queue 0 returns one common slot, which queue 1 can use.
+    InflightRecord p{};
+    bool credit = false;
+    RouterStatus err = RouterStatus::Ok;
+    ASSERT_TRUE(t.on_completion(0, false, p, credit, err));
+    EXPECT_TRUE(t.can_push(1));
+    t.push(1, {1, 1, true, true});
+    EXPECT_FALSE(t.can_push(1));
+    EXPECT_FALSE(t.can_push(0));
+    // Draining queue 1 below its own depth does not free a common slot.
+    for (uint32_t i = 0; i < 3; i++) {
+        ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+    }
+    EXPECT_EQ(t.outstanding(1), kDmaQueueDepth + 1 - 3);
+    // Queue 1's single spilled entry freed exactly one common slot: one more push fits, then the pool is full.
+    EXPECT_TRUE(t.can_push(0));
+    t.push(0, {0, 0, true, true});
+    EXPECT_FALSE(t.can_push(0));
 }
 
 }  // namespace
