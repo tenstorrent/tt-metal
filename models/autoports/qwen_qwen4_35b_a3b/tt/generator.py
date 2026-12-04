@@ -287,6 +287,11 @@ class Qwen4Generator:
                 assert r.wdtype == "bf16" and r.nt == 9, (L, r.wdtype, r.nt)
                 assert h.moe.experts.wt.buffer_address() == xp[L].buffer_address(), L
                 dense[L] = dict(mv_in=h.mv_in, mv_out=h.mv_out, router=r, bank=xp[L], bank_experts=257)
+            # the last-token logits from the decode head's lm_head (tt/prefill.py head=True: no prefill copy)
+            lm = self.ds.head.hd.lm
+            for a in ("tile_src", "shard_tiles", "kt", "nt", "wdtype", "wt"):
+                assert getattr(lm, a, None) is not None, ("lm_head", a)
+            dense.setdefault(39, {})["lm_head"] = lm
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
                                   xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
         t3 = time.time()
