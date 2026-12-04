@@ -85,7 +85,16 @@ PACK_L1_ACC_SWEEP = dict(
     tilize=get_valid_tilize_datacopy,
     tile_dimensions=get_valid_tile_dimensions_pack_l1_acc,
     dest_index=0,
-    input_dimensions=[[32, 32], [32, 64], [128, 32], [128, 64], [128, 256]],
+    # [512, 64] and [192, 512] are the sizes the Quasar sweep also runs.
+    input_dimensions=[
+        [32, 32],
+        [32, 64],
+        [128, 32],
+        [128, 64],
+        [128, 256],
+        [512, 64],
+        [192, 512],
+    ],
 )
 
 
