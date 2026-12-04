@@ -1063,15 +1063,8 @@ class TestConfig:
 
     @staticmethod
     def check_toolchain() -> None:
-        """Once per session, on the controller: the SFPI release is one the harness builds with.
-
-        Also says so when it is not the release ``LLK_HOME`` pins or, when
-        consuming, not the release the ELFs were built with: consuming never
-        rebuilds, so ELFs of an earlier toolchain would otherwise run unnoticed.
-
-        A compiler the harness cannot build with stops a producer here. Any
-        other session may never compile (a consumer, host-only tests), so it
-        is told and stopped by require_toolchain() if it does.
+        """Once per session, on the controller: check the SFPI release, and report one that
+        differs from the ``LLK_HOME`` pin or from the release the consumed ELFs were built with.
         """
         if not Path(TestConfig.GXX).is_file():
             return
