@@ -31,6 +31,7 @@ _spec = importlib.util.spec_from_file_location(
 )
 sweep = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sweep)
+gddr = sweep.gddr
 
 CTRLS = 8
 HDR_WORDS = 96
@@ -939,6 +940,7 @@ def run_act(chips, cfg):
         logger.info(f"asic map: host {host_line}")
         for c in chips:
             logger.info(f"asic map: chip {c} = {ident_str(idents[c])}")
+        margins = {"open": gddr.snapshot(chips, "open")}
         runs = [ActRun(c, devices[c], cfg) for c in chips]
         for r in runs:
             r.ident = idents[r.chip]
@@ -947,6 +949,8 @@ def run_act(chips, cfg):
             drv.self_test()
         try:
             run_patterns(drv, cfg)
+            # Not after an exception: a hung chip could stall the read, and the report below must still be written.
+            margins["end"] = gddr.snapshot(chips, "end", margins["open"])
         finally:
             out = os.environ.get("DIAG_RESULT_JSON") or (
                 OUT_DIR / f"act_{os.environ.get('SLURM_JOB_ID', 'local')}_{int(time.time())}.json"
@@ -959,6 +963,7 @@ def run_act(chips, cfg):
                         "host": host_line,
                         "asics": idents,
                         "results": drv.results,
+                        "gddr_margins": margins,
                     },
                     indent=1,
                     default=str,

@@ -24,6 +24,7 @@ field at a time. ``--csv DIR`` writes that table.
     python compare_test_and_perf.py --full
     python compare_test_and_perf.py --dir quasar --arch quasar
     python compare_test_and_perf.py --csv reports/
+    python compare_test_and_perf.py --blockers-detail
     python compare_test_and_perf.py <functional.py> <perf.py>
     python compare_test_and_perf.py --cross-arch blackhole quasar --kind perf
     python compare_test_and_perf.py --cross-arch blackhole quasar --kind func
@@ -49,6 +50,8 @@ _SELF = Path(__file__).resolve()
 _HERE = _SELF.parent
 _BANNER_WIDTH = 88
 _VALUE_PREVIEW_LIMIT = 8
+# Set by ``--blockers-detail``: list, per blocker axis, the values that block each side.
+BLOCKER_DETAIL = False
 _ARCH_CHOICES = ("wormhole", "blackhole", "quasar")
 _ARCH_LABELS = {"wormhole": "W", "blackhole": "B", "quasar": "Q"}
 
@@ -801,6 +804,28 @@ class StrictOverlap:
     def matched(self) -> set[tuple]:
         return self.left_keys & self.right_keys
 
+    def unlocked_values(self, axis: str) -> tuple[Counter, Counter]:
+        """Values of ``axis`` on the unmatched configurations that pair up once it is dropped, per side."""
+        index = self.shared_axes.index(axis)
+
+        def project(key: tuple) -> tuple:
+            return key[:index] + key[index + 1 :]
+
+        left_projected = {project(key) for key in self.left_keys}
+        right_projected = {project(key) for key in self.right_keys}
+        matched = self.matched
+        left = Counter(
+            str(key[index])
+            for key in self.left_keys - matched
+            if project(key) in right_projected
+        )
+        right = Counter(
+            str(key[index])
+            for key in self.right_keys - matched
+            if project(key) in left_projected
+        )
+        return left, right
+
     def unlocked_without(self, axis: str) -> int:
         """Unmatched configurations, on either side, that find a partner once ``axis`` is dropped."""
         index = self.shared_axes.index(axis)
@@ -875,6 +900,18 @@ def print_strict_overlap(
             f"    blockers  : {', '.join(blockers)} "
             "(unmatched configurations that pair up if only that axis is ignored)"
         )
+    if BLOCKER_DETAIL:
+        for gain, axis in gains:
+            if gain <= 0:
+                continue
+            left, right = overlap.unlocked_values(axis)
+            limit = None if full else _VALUE_PREVIEW_LIMIT
+            print(f"    detail {axis} ({gain}):")
+            for label, counts in ((sides.left, left), (sides.right, right)):
+                shown = ", ".join(
+                    f"{value} x{count}" for value, count in counts.most_common(limit)
+                )
+                print(f"      {label}-only values: {shown or '-'}")
     if full:
         for key in sorted(matched):
             print(
@@ -1208,6 +1245,11 @@ def main() -> int:
         "--full", action="store_true", help="print full value lists (no truncation)"
     )
     ap.add_argument(
+        "--blockers-detail",
+        action="store_true",
+        help="under each blocker axis, list the values that keep each side's rows unmatched",
+    )
+    ap.add_argument(
         "--csv",
         type=Path,
         metavar="DIR",
@@ -1232,6 +1274,8 @@ def main() -> int:
         help="module kind for a --cross-arch directory sweep",
     )
     args = ap.parse_args()
+    global BLOCKER_DETAIL
+    BLOCKER_DETAIL = args.blockers_detail
 
     if bool(args.functional) ^ bool(args.perf):
         ap.error("provide both paths for single-pair mode, or neither to sweep")
