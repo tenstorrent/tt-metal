@@ -116,7 +116,10 @@ def gaps(args, mesh, st, ds, B):
     for (kind, L), prog in zip(ds.keys, ds.programs):
         m = prog.marks()[0]
         st0 = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
-        ends = [int(v[o + k]) for v in m.values() for o in (0, 32) for k in range(32) if int(v[o + k]) > 0]
+        # the latest wall-clock mark of any slot (legacy 0-95, per-RISC 128-511; 96 / 97 = starts, 127 = NoC id)
+        lo = min(st0)
+        ends = [int(v[w]) for v in m.values() for w in list(range(96)) + list(range(128, 512))
+                if int(v[w]) > 0 and 0 <= (int(v[w]) - lo) % (1 << 32) < 1350 * 5000]  # fmt: skip
         rows.append((f"{kind}{'' if L is None else L}", min(st0), max(ends)))
     W, f = 1 << 32, 1350.0  # 32-bit wall clock at AICLK MHz
     base = rows[0][1]
