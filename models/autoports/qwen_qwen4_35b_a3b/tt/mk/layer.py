@@ -335,13 +335,14 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     if nh > 0:
         in_buf, o_in = gdn_input(b, avail[:nh], in_dt)
         hold = list(o_in.cores)
-        in_core, in_target = hold, o_in.targets[hold[0]]
+        in_core = hold
     else:
         in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
         o_in = OutL1([PRODUCER], in_buf, "gdn_in")
-        in_core, in_target = PRODUCER, o_in.targets[PRODUCER]
+        in_core = PRODUCER
     h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
                            fidelity=PROJ_FID))  # fmt: skip
+    in_target = o_in.targets[hold[0] if nh > 0 else PRODUCER]  # set by the matvec's setup
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=in_core, in_key="gdn_in",
                         in_target=in_target, out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
                         in_perm=True, pos_t=pos_t))  # fmt: skip
