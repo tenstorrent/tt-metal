@@ -58,3 +58,31 @@ Read this file alone after a compact. Times are PST. No device job, no broker su
   `decision-guard.txt` or the probe's log, fix, relaunch (delete nothing but my own decision files). Exit 75: memory
   floor: relaunch `ttp detach auto1296 ...` (it resumes). Exit 76: the 36 h deadline: report what is on disk (latent
   rows), never restart past the cap.
+
+## Forward-1 like-for-like check (run 4742, 06:35 PST 12-04; coordinator's steer of 06:15 PST)
+
+Full lines: `/home/smarton/fasth3/private/lx-ref-dark/cpu/FWD1-CHECK.txt`. Numbers: `/home/smarton/fasth3/data/t1296/fwd1-check.json`
+(logs `fwd1-check.log`, `fwd1-check-text.log` beside it). Tools: `chk1296.py`, `chk1296_text.py` (reads only).
+- Same: start noise video and audio (max abs diff 0), the noise mixed into the picture rows (0), sigma of forward 1
+  (video 1.0 to 0.97297, audio 1.0 to 0.9; model time 1 - sigma, pictures at 0.999), the Euler step (CPU factor
+  0.027027, residual 9e-07; device state in bf16, worth about 0.06 rel L2), layout and row order (packing bit-equal on
+  the noise), adapter fold by code (alpha / rank 0.0625).
+- Different inputs: reference-picture latents rel L2 0.057, PCC 0.9984 (clean encode, device bf16 against CPU fp32);
+  text conditioning: 2288 rows line up row for row, the 268 prompt-text rows agree (rel L2 0.015), the 2020 rows that
+  carry the two pictures do not (rel L2 0.78; 0.18 without the 9 very large rows; 685 rows over 10%, 241 over 30%;
+  very large rows at CPU 62, 82 against device 60, 135, 444, 1118). Device token tags are not saved.
+- Stage: device st-fwd1 = state after the step; both sides turned into the x0 estimate: the same quantity. ref1296.py
+  takes the device's before-state from the fp32 host rows (in-video), not the bf16 copy (dev0-video): 0.6663 becomes
+  0.6638. No fix needed; nothing changed in the running job.
+- So the DIFFERENT rows of forwards 1 to 4 are about the inputs, not placed on the transformer; RULE-CPU.txt has no row
+  for this: word them as unexplained at the final read, and say the inputs differ.
+- Split: video rows 0.664 / PCC 0.774, audio rows 0.214 / 0.977; latent frames 0-4 0.57, 5-8 0.78, 9-36 0.68, 37-46
+  (past frame 124) 0.62: does not grow past frame 124.
+- Named, not submitted: one blx04 job of job 574's clip with the CPU's text conditioning rows and picture encode put
+  in. CPU block outputs of forward 1 are not on disk (block-ckpt.pt is one file, overwritten): a per-block twin needs
+  one more CPU forward 1 after auto1296 ends (it can be fed the device's saved inputs: st-in-video, st-in-audio,
+  st-prompt rows 0-2287 with the CPU tags). Not started.
+- The reads ran as `FASTH3_CPU_THREADS=2 TTP_TASK_ID=1296-read tt-project/harness/bin/fasth3-cpu <venv-ref python> -I
+  tt-project/t1296/chk1296.py` (own lock name: the task's fasth3-cpu lock is held by the running job).
+- auto1296 untouched; at 06:27 PST it was in forward 3 of 4. The "Next wake" steps above still hold; add to the final
+  read: the latent rows against the device compare runs whose inputs differ (this section).
