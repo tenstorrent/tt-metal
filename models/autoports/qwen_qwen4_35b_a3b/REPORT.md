@@ -1,4 +1,4 @@
-STATUS: item=decode stack: 40 layers + head traced B=1 top-1 = golden 8/8, KL mean 0.006; t0 logits pcc 0.964 = late-layer MoE near-tie flip (tie-aware gate in progress); B=8 CB clash, B=32 cache variant rebuild; ~2 ms/step between programs | started=2026-12-04T20:37Z | next=program-gap fix, B=8/32 stack, served smoke (park-before-first-run crash), gpqa10 | decode DRAM util @ b1 ctx32768: 0.23 (8.47 ms/step vs floor 1.97 ms)
+STATUS: item=decode stack: B=1 40 layers + head PASS (tie-aware gate: pcc >= 0.99946, top-1 8/8, KL mean 0.00058, 19 flips accepted, 0 rejected); kernel config window 200 KB removes the ~40 us program gaps; B=8/32 L1 fit in progress; served run on the real backend being debugged | started=2026-12-04T21:45Z | next=B=8/32 stack, GDN/QSA layer programs vs floor, served smoke, gpqa10 | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step vs floor 1.97 ms)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -15,7 +15,11 @@ STATUS: item=decode stack: 40 layers + head traced B=1 top-1 = golden 8/8, KL me
   KL mean < 0.01 and top-1 100%. Every accepted flip is listed. Why: bf8 drift flips MoE near-ties deep in the stack
   (t0 golden pcc 0.964 while the tie-following fp32 reference itself is 0.965 from golden); the plain golden pcc
   gate cannot separate that from a defect. B=1: pcc 0.99946-0.99973, KL mean 0.00058, 17 flips accepted; 2 flips
-  at gap 0.020/0.022 (L31/L33 t7) still FAIL and are being judged on the device's own router input (bound unchanged).
+  at gap 0.020/0.022 (L31/L33 t7) judged on the device's own router input (fp32 router on the device stream, bound
+  unchanged) have gap 0.0026 / 0: upstream drift. Gate PASSES at B=1, 19 flips accepted (logs/tie_e2e_b1.json).
+- Kernel config window 200 KB (was 96): at 96 KB a fused layer program's config (~68 KB kernel text + args) could not
+  be prefetched while the previous program ran: ~40 us gap per program boundary, ~1.4 ms/step. 200 KB is the smallest
+  tested size that removes every gap (0.2 us); costs +104 KB L1 per core. B=1 4K 7.77 -> 6.38 ms/step.
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
