@@ -9,7 +9,7 @@
 #include <filesystem>
 #include <string>
 
-namespace multihost::common {
+namespace mpi_transport {
 
 // If GTEST_OUTPUT names a directory, give this rank a subdirectory of its own, so the ranks of one job never write the
 // same report. Call it before ::testing::InitGoogleTest.
@@ -29,4 +29,4 @@ inline void set_rank_gtest_output(int rank) {
     GTEST_FLAG_SET(output, prefix + path.string() + "/");
 }
 
-}  // namespace multihost::common
+}  // namespace mpi_transport

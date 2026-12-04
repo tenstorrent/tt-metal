@@ -9,7 +9,7 @@
 #include <mpi.h>
 #include <sys/resource.h>
 
-#include "tests/tt_metal/multihost/common/gtest_rank_output.hpp"
+#include "gtest_rank_output.hpp"
 
 #include <cstddef>
 #include <vector>
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &g_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &g_size);
-    multihost::common::set_rank_gtest_output(g_rank);
+    mpi_transport::set_rank_gtest_output(g_rank);
     ::testing::InitGoogleTest(&argc, argv);
     if (g_rank != 0) {  // one report per job: rank 0's (every test's result is already agreed by all ranks)
         delete ::testing::UnitTest::GetInstance()->listeners().Release(
