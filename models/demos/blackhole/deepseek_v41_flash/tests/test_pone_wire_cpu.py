@@ -1968,6 +1968,30 @@ def test_check_mesh_l1_small(monkeypatch, expect_error):
     assert PW.check_mesh_l1_small("none", True, log=logs.append) is None  # (KeyError: no view)
 
 
+def test_check_env_refuses_direct_int_positions_under_p_traces(expect_error):
+    """store's direct-int sweep (12-04, after Z5): with P's chunk traces (PONE_P_TRACE=1) a catalog may not turn off the indirect fabric
+    positions, keep P's slabs without the full traced history, or run the device Engram path (each takes direct position values)
+    """
+    e = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert e["PONE_P_TRACE"] == "1" and PW.check_env(e)  # (the composition is safe)
+    with expect_error(ValueError, "needs PONE_P_IND_FABRIC=1"):
+        PW.check_env(dict(e, PONE_P_IND_FABRIC="0"))
+    assert PW.check_env(dict(e, PONE_P_TRACE_HIST="ring"))  # (Z1: no slab read left)
+    with expect_error(ValueError, "needs PONE_P_TRACE_HIST=full"):
+        PW.check_env(dict(e, PONE_P_TRACE_HIST="ring", PONE_P_SLABS_OFF="0"))
+    with expect_error(ValueError, "DS41_ENGRAM_DEVICE=on"):
+        PW.check_env(dict(e, DS41_ENGRAM_DEVICE="on"))
+    assert PW.check_env(
+        dict(e, PONE_P_TRACE="0", PONE_P_IND_FABRIC="0", PONE_P_TRACE_HIST="ring", PONE_P_SLABS_OFF="0")
+    )  # (eager)
+    a = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0"}  # (Phase A: slabs kept, HIST=full composed)
+    PW.compose_env(a, log=lambda s: None)
+    assert PW.check_env(a)
+    with expect_error(ValueError, "needs PONE_P_TRACE_HIST=full"):
+        PW.check_env(dict(a, PONE_P_TRACE_HIST=""))
+
+
 def test_release_p_slabs_all_sizes(monkeypatch):
     """store Z1 in build_backend: every P size's slot states (the 1024 lane's are its own, under PInProc.as_size) release their slabs
     with that size's KV caches; a P without as_size releases its one size"""

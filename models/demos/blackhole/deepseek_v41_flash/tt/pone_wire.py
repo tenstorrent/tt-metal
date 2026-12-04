@@ -698,6 +698,29 @@ def check_env(environ=None, layers=None):
         )
     if env.get("PONE_STORE_LAT_ONCE") == "1" and env.get("PONE_WIRE_RESUME") != "1":
         bad.append("PONE_STORE_LAT_ONCE=1 needs PONE_WIRE_RESUME=1 (a KVCache attached: the pool copy reads the view)")
+    if env.get("PONE_P_TRACE", "0") == "1":
+        # (store's direct-int sweep 12-04 after Z5: position values passed to a device op as a plain int are baked into a capture; these
+        #  are safe only because of the composition, so a catalog that changes one of them must not replay P's chunk traces)
+        if env.get("PONE_P_IND_FABRIC", "0") != "1":
+            bad.append(
+                "PONE_P_TRACE=1 needs PONE_P_IND_FABRIC=1 (window_send / snapshot_send take direct position values without it: a "
+                "replay would use the capture's positions)"
+            )
+        slabs_off = (
+            env.get("PONE_P_SLABS_OFF") == "1"
+            and env.get("PONE_WIRE_RESUME") == "1"
+            and env.get("DS41_STATIC_TABLES", "off") == "off"
+        )
+        if not slabs_off and env.get("PONE_P_TRACE_HIST", "") != "full":
+            bad.append(
+                "PONE_P_TRACE=1 with P's slabs kept needs PONE_P_TRACE_HIST=full (the slab history reads take direct positions "
+                "otherwise: a replay would read the capture's rows)"
+            )
+        if env.get("DS41_ENGRAM_DEVICE", "off") == "on":
+            bad.append(
+                "PONE_P_TRACE=1 with DS41_ENGRAM_DEVICE=on: the device Engram path takes direct position values (a replay would "
+                "use the capture's)"
+            )
     if env.get("PONE_STORE_CARRY_SRC") == "ring":
         bad.append(
             "PONE_STORE_CARRY_SRC=ring builds programs per cap pattern on the request path, after rel7's captures (F-S10)"
