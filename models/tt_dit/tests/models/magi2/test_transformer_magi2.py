@@ -335,6 +335,8 @@ def test_preview_moe_layer(mesh_device):
     check("preview_moe_layer_hot", out_hot, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
 
 
+@GALAXY
+@pytest.mark.timeout(1800)
 def test_moe_r2(mesh_device):
     """a58 ring2 MoE block (transformer_magi2.R2): the MoE layer (layer 2, random weights) on the default path (expert
     kernel + routing index kernels) vs ring2 without the balance (compact routing; same pairs per device) and with it
