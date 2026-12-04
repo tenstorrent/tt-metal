@@ -387,12 +387,11 @@ class Prefill:
             actual_start=self.zero_start, predecessor_carry=cs["hist"], memory_config=DRAM,
         )  # fmt: skip
         # next conv history: the last 3 VALID pre-conv rows (rows S-3..S-1; earlier history if S < 3)
-        qkv_rm = ttnn.to_layout(ttnn.slice(proj, [0, 0, max(0, S - 32), 0], [1, 1, S, H]), ttnn.ROW_MAJOR_LAYOUT)
-        tail = ttnn.reshape(qkv_rm, (1, qkv_rm.shape[-2], H))
-        if S >= 3:
-            hist = ttnn.slice(tail, [0, tail.shape[1] - 3, 0], [1, tail.shape[1], H])
-        else:
-            hist = ttnn.concat([ttnn.slice(cs["hist"], [0, S, 0], [1, 3, H]), tail], dim=1)
+        # (row offsets are gather-table data: one program per bucket for every S)
+        tr0 = max(0, S - 3) // 32
+        qkv_rm = ttnn.to_layout(self.tile_rows(proj, [tr0, tr0 + 1 if tr0 + 1 < Sp // 32 else tr0], 2048,
+                                               ttnn.bfloat16, ntile=H // 32), ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+        hist = self.hist_rows(qkv_rm, cs["hist"], [S - 3 + i - tr0 * 32 for i in range(3)])
         z = ttnn.slice(proj, [0, 0, 0, 2048], [1, 1, Sp, 3072])
         ab = ttnn.typecast(ttnn.slice(proj, [0, 0, 0, 3072], [1, 1, Sp, 3104]), ttnn.float32)
         a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, Sp, 8])
@@ -660,9 +659,12 @@ class Prefill:
             a, b = max(g0, c * Sl) - c * Sl, min(S, (c + 1) * Sl) - c * Sl
             if b - a == 9 and b == Sl:
                 win.append(tails[c].float().reshape(9, 4 * H))
-            else:
-                t_ = ttnn.slice(gvn, [0, 0, a, 0], [1, 1, b, 4 * H])
-                win.append(ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(b - a, 4 * H))
+            else:  # rows a..b-1 of chip c: its 1-2 tile rows by a table gather (no per-offset slice program)
+                t0r = a // 32
+                trs = [t0r, t0r + 1 if t0r + 1 < Sl // 32 else t0r]
+                t_ = self.tile_rows(gvn, trs, 4096, ttnn.float32, ntile=4 * H // 32)
+                rows = ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(64, 4 * H)
+                win.append(rows[a - 32 * t0r : b - 32 * t0r])
                 ttnn.deallocate(t_)
         carry.ple_conv = torch.cat([hist0] + win)[-9:].t().contiguous().clone()
         hist_t = up_shard(self.mesh, torch.stack(hists).reshape(NCHIP, 1, 9, 4 * H), ttnn.float32)
@@ -840,17 +842,41 @@ class Prefill:
                 for b in range(4)]  # fmt: skip
 
     # ---- final mixer + LM head on the last token
-    def tile_row(self, t, tr, page, dtype):
-        """[1, 1, R, H] TILE (interleaved) -> its tile row tr [1, 1, 32, H] via pf_gather (tr is table data)"""
-        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather, upload_table, word
+    def _gather(self):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather
 
         if not hasattr(self, "_rowg"):
             self._rowg = Gather(self.mesh)
-        nt = H // 32
-        k = np.arange(nt)
-        tab = upload_table(self.mesh, word(0, tr * nt + k), word(1, k))
-        out = ttnn.empty([1, 1, 32, H], dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
-        self._rowg.run(tab, nt, page, [(t, 0, 1), (out, 0, 1)])
+        return self._rowg
+
+    def tile_rows(self, t, trs, page, dtype, ntile=H // 32):
+        """[1, 1, R, W] TILE (interleaved, W / 32 tiles per tile row) -> the first ntile tiles of its tile rows trs
+        [1, 1, 32 len(trs), 32 ntile] via pf_gather (the rows are table data, not op attributes: one program for
+        every offset; a ttnn.slice compiles per offset)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import upload_table, word
+
+        wt = t.padded_shape[-1] // 32
+        k = np.arange(ntile)
+        src = np.concatenate([word(0, tr * wt + k) for tr in trs])
+        dst = np.concatenate([word(1, i * ntile + k) for i in range(len(trs))])
+        tab = upload_table(self.mesh, src, dst)
+        out = ttnn.empty([1, 1, 32 * len(trs), 32 * ntile], dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+        self._gather().run(tab, len(src), page, [(t, 0, 1), (out, 0, 1)])
+        ttnn.deallocate(tab)
+        return out
+
+    def tile_row(self, t, tr, page, dtype):
+        return self.tile_rows(t, [tr], page, dtype)
+
+    def hist_rows(self, rows_rm, old, idx):
+        """conv history [1, 3, H] bf16 RM: row i = rows_rm row idx[i] ([1, 1, 64, H] RM), or old row 3 + idx[i] when
+        idx[i] < 0 (fewer than 3 new rows)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import upload_table, word
+
+        src = np.array([word(0, j) if j >= 0 else word(1, 3 + j) for j in idx], dtype=np.int64)
+        tab = upload_table(self.mesh, src, word(2, np.arange(3)))
+        out = ttnn.empty([1, 3, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
+        self._gather().run(tab, 3, H * 2, [(rows_rm, 0, 1), (old, 0, 1), (out, 0, 1)])
         ttnn.deallocate(tab)
         return out
 
