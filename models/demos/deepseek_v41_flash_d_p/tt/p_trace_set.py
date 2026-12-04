@@ -124,7 +124,10 @@ def chunk_key(
         (acks, "acks (per-layer sink / d2h)"),
         (vis, "vision chunk"),
         (gap_feed, "gapped bring-up subset"),
-        (keep_last_out, "keep_last_out (the caller takes the last output)"),
+        (
+            keep_last_out and (last is False or not trace_b_on()),
+            "keep_last_out (the caller takes the last output)",
+        ),
         (first_layer != 0, "not from layer 0"),
         (not host_ids, "no host ids (ENGRAM_DEVICE)"),
         (dev_ids, "POS_DYNAMIC device ids"),
@@ -140,6 +143,8 @@ def chunk_key(
     key = key_of(start, run_end, chunk, n_chips, bool(bsel), last=last)
     if key is None:
         return None, "not a full continued / cold chunk, or the tail zone"
+    if keep_last_out:  # (trace B §15.5: the final chunk's last output as the trace's kept output: its own key)
+        key = replace(key, kind=key.kind + "+out")
     if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
         key = replace(key, store=tuple(store_plan))
     if win_sig and os.environ.get("PONE_P_TRACE_WIN_KEY", "1") != "0":  # (=0: TEST ONLY, the key without the pattern)

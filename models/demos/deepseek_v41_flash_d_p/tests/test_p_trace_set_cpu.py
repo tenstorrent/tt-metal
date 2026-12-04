@@ -459,3 +459,32 @@ def test_ring_carry_ids_prewritten_before_a_traced_chunk(monkeypatch):
         "DS41_RING_CARRY_FIXED", "0"
     )  # (no fixed read: the capture path is the eager one, nothing to pre-write)
     assert not AD._ring_carry_traced() and not AD._ring_carry_blocked()
+
+
+def test_trace_b_final_chunk_keeps_its_last_output(monkeypatch):
+    """§15.5: under PONE_P_TRACE_B a final / zone chunk with keep_last_out is traceable on its own key (kind "+out": the capture keeps
+    the last layer's output); a non-last chunk with keep_last_out and the flag off stay refused"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+    )
+    monkeypatch.delenv("PONE_P_TRACE_B", raising=False)
+    key, why = PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert key is None and why.startswith("keep_last_out")
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    key, why = PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert why is None and key.kind == "zone_p+out"
+    assert (
+        PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=False, win_sig=((), (0,)), **ok)[0].kind
+        == "zone_p"
+    )
+    key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert key is None and why.startswith("keep_last_out")  # (a non-last chunk: the caller never takes its output)

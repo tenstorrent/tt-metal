@@ -438,6 +438,9 @@ class DS41PrefillRuntime:
         # pone perf-trace (relpf/pone/audit_trace.md §9.5): P's chunk traces, off unless enable_ptraces() is called
         self.ptraces = None  # tt/p_trace_set.PTraceSet
         self.ptrace_capture = False  # True: an eligible chunk whose key has no trace yet is captured (then replayed)
+        self.last_out_traced = (
+            False  # (trace B §15.5: last_out is a final-chunk trace's kept output: read it, never free it)
+        )
         self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
         self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
         self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
@@ -611,6 +614,9 @@ class DS41PrefillRuntime:
         if hasattr(model, "wait_engram"):  # (ENGRAM_ASYNC: the rows' h2d copy runs on a worker thread; it must land
             model.wait_engram()  # before the capture / replay: no write may happen during a capture)
         buf, layers = self._ptrace_ids, list(self.layer_ids)
+        # (trace B, §15.5: a final-chunk key with keep_last_out keeps the last layer's output as the trace's kept output; after every
+        #  replay ``last_out`` is that same DevH, trace-owned: the caller reads it (tail.finish) and must not free it)
+        keep = str(key.kind).endswith("+out")
 
         def device_half():
             h = model.embed(None, start, dev_ids=buf)
@@ -618,9 +624,15 @@ class DS41PrefillRuntime:
                 h2 = model.layer(i, h, start, st, end=run_end)
                 model.free(h)
                 h = h2
-            model.free(h)
-            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it, inside the trace)
-            return None
+            if not keep:
+                model.free(h)
+            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it but the kept output, inside the trace)
+            return h if keep else None
+
+        def kept_out(ok):
+            if ok and keep:
+                self.last_out, self.last_out_traced = ts.traces[key].out, True
+            return ok
 
         if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
             book = _HostBook(st, layers, start, run_end, partial=int(run_end) < int(start) + int(key.chunk))
@@ -631,11 +643,11 @@ class DS41PrefillRuntime:
             self._ptrace_books[key] = book
             if not book.ok:
                 print(f"PONE_PTRACE {key}: host book not replayable ({book.why}); the key runs eager", flush=True)
-            return ts.run(key, lambda: None)
+            return kept_out(ts.run(key, lambda: None))
         ok = ts.run(key, lambda: None)
         if ok:  # (a replay runs no Python: the chunk's host bookkeeping, as its capture recorded it, at this start)
             self._ptrace_books[key].apply(model, st, start, run_end)
-        return ok
+        return kept_out(ok)
 
     # ------------------------------------------------------------------ engine hooks
     def set_layer_completion_sink(self, sink) -> None:
@@ -781,7 +793,7 @@ class DS41PrefillRuntime:
         if getattr(
             self, "keep_last_out", False
         ):  # (P1D T1: the caller takes the last layer's output, DevH, and frees it)
-            self.last_out = h
+            self.last_out, self.last_out_traced = h, False
         else:
             model.free(h)
         if V is not None:
