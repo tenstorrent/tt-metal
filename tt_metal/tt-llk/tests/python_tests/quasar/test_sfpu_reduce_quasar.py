@@ -3,7 +3,6 @@
 
 import pytest
 import torch
-from helpers.constraints import is_valid_quasar_unpack_to_dest
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -21,7 +20,14 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.logger import logger
-from helpers.param_config import DEST_DEPTH_BLOCK_COUNTS, parametrize, runtime
+from helpers.param_config import (
+    DEST_DEPTH_BLOCK_COUNTS,
+    QuasarSfpuVariant,
+    _resolve_quasar_direct_sfpu_variant,
+    _resolve_quasar_fpu_sfpu_variant,
+    parametrize,
+    runtime,
+)
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -214,6 +220,38 @@ def get_reduce_tolerance(
     return max(0.05, atol), None
 
 
+def get_reduce_variant(
+    formats: InputOutputFormat, dest_acc: DestAccumulation
+) -> QuasarSfpuVariant:
+    """The route into Dest, picked as the host test (test_sfpu_reduce.cpp) picks it.
+
+    The host sets UnpackToDestEn for Int32 only. Floats go through SrcA and the FPU datacopy, which
+    narrows Float32 to Tf32 on the way; Int32 unpacks straight to Dest.
+    """
+    if formats.input_format.is_integer():
+        variant = _resolve_quasar_direct_sfpu_variant(
+            formats, dest_acc, DataFormat.Int32
+        )
+    else:
+        dest_format = (
+            DataFormat.Float32
+            if dest_acc == DestAccumulation.Yes
+            else formats.input_format
+        )
+        variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
+    assert (
+        variant is not None
+    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} has no legal route into Dest"
+    return variant
+
+
+def quantize_to_srca(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
+    """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32)."""
+    if variant.unpack_to_dest or variant.formats.input_format != DataFormat.Float32:
+        return src
+    return (src.view(torch.int32) & ~0x1FFF).view(torch.float32)
+
+
 def _reduce_test_config_kwargs(
     formats,
     mathop,
@@ -225,16 +263,20 @@ def _reduce_test_config_kwargs(
     dest_acc,
     loop_factor=1,
 ):
-    """Kernel configuration shared by the sweep and the Int32 range-end guard."""
+    """Kernel configuration shared by the sweep and the Int32 range-end guard.
+
+    The caller applies get_reduce_variant(...).apply_formats to the configuration it builds.
+    """
+    unpack_to_dest = get_reduce_variant(formats, dest_acc).unpack_to_dest
     return {
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(input_dimensions, input_dimensions),
-            # SFPU-only op: operands reach Dest through unpack-to-dest, with no FPU
-            # datacopy staging them via SrcA.
-            UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
+            UNPACKER_ENGINE_SEL(
+                UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
+            ),
             DEST_SYNC(),
         ],
         "runtimes": [
@@ -258,7 +300,7 @@ def _reduce_test_config_kwargs(
             twos_complement=formats.input_format == DataFormat.Int32,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": True,
+        "unpack_to_dest": unpack_to_dest,
         "compile_time_formats": True,
     }
 
@@ -299,11 +341,7 @@ def test_sfpu_reduce_quasar(
     # Dest: the SFPU still folds in fp32 lanes and stores once per output element, so it only
     # rounds what the packer would have rounded anyway.
     dest_acc = dest_acc_for(formats.input_format)
-    # Checked against the harness's own rule, so a format whose legal width does not follow from
-    # is_32_bit() fails here rather than on device.
-    assert is_valid_quasar_unpack_to_dest(
-        formats.input_format, formats.input_format, dest_acc
-    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} is not a legal unpack-to-dest pairing"
+    variant = get_reduce_variant(formats, dest_acc)
 
     min_value, max_value = input_bounds
     torch_format = format_dict[formats.input_format]
@@ -342,7 +380,9 @@ def test_sfpu_reduce_quasar(
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     # Golden runs on the untilized view - torch knows nothing about tilization.
-    src_A_untilized = untilize_block(src_A, formats.input_format, dst_dim)
+    src_A_untilized = quantize_to_srca(
+        untilize_block(src_A, formats.input_format, dst_dim), variant
+    )
 
     # The padded rows must not reach the golden.
     golden_input = src_A_untilized
@@ -377,6 +417,7 @@ def test_sfpu_reduce_quasar(
             loop_factor,
         ),
     )
+    variant.apply_formats(configuration.formats_config)
 
     if is_perf:
         configuration.run(perf_report)
@@ -472,6 +513,7 @@ def _run_int32_reduce(mathop, pool_type, injected_value, base_range):
             dest_acc,
         ),
     )
+    get_reduce_variant(formats, dest_acc).apply_formats(configuration.formats_config)
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
