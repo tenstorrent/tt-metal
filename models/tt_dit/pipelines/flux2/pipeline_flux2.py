@@ -774,7 +774,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             )
             masks = self._vae_decoder.padding_masks(height=latents_height, width=latents_width)
 
-            if self._keeps_size_state(traced):
+            if self._keeps_size_state(traced, width=width, height=height):
                 tracer = self._vae_decoder_tracers.get((width, height))
                 if tracer is None:
                     tracer = Tracer(self._vae_decoder.forward, device=self._mesh_device, clone_prep_inputs=False)
@@ -801,16 +801,19 @@ class Flux2Pipeline(PipelineAPIMixin):
         on_event(SectionEnd("total"))
         return output
 
-    def _keeps_size_state(self, traced: bool) -> bool:
-        """Return whether a call keeps its size's denoising state and VAE
-        tracers. A trace fixes its inputs' buffers, so a traced size needs its
-        own. A pipeline with trace warmup also keeps them for its untraced
-        calls, which allocate them before the first capture."""
-        return traced or self._trace_warmup
+    def _keeps_size_state(self, traced: bool, *, width: int, height: int) -> bool:
+        """Return whether a call at output size (width, height) keeps its
+        size's denoising state and VAE tracers. A trace fixes its inputs'
+        buffers, so a traced size needs its own. A pipeline with trace warmup
+        also keeps them for untraced calls at its resolutions, which allocate
+        them before the first capture. Untraced calls at other sizes keep
+        nothing, since any size is accepted and kept state would grow with
+        each new one."""
+        return traced or (self._trace_warmup and (width, height) in self._resolutions)
 
     def _denoise_state(self, width: int, height: int, *, edit: bool, traced: bool) -> _DenoiseState:
         # The step updates the latents in place, so the run before the capture works on copies.
-        if not self._keeps_size_state(traced):
+        if not self._keeps_size_state(traced, width=width, height=height):
             return _DenoiseState(step_tracer=Tracer(self._step, device=self._mesh_device, clone_prep_inputs=True))
         state = self._denoise_states.get((width, height, edit))
         if state is None:
@@ -917,7 +920,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             mesh_axes=[None, h_axis, w_axis, None],
         )
 
-        if self._keeps_size_state(traced):
+        if self._keeps_size_state(traced, width=width, height=height):
             tracer = self._vae_encoder_tracers.get((reference_width, reference_height))
             if tracer is None:
                 tracer = Tracer(self._vae_encoder.forward, device=self._mesh_device, clone_prep_inputs=False)
