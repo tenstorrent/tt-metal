@@ -1,5 +1,5 @@
 #!/bin/bash
-# run1290.sh <label> <budget s, at most 570>|check <start>[,keyerror] <tree sha12>
+# run1290.sh <label> <budget s, at most 570>|check <start>[,keyerror|,repotest] <tree sha12>
 # One blx04 broker job of task #1290 (user order, message id 3004): serving's fast ErosMax/Mystic switch on a tree
 # of ltx-rt (drive_t1290.py). One fresh load of the start model, renders, serving's own hotswap.h3_dit_swap
 # (ltx-server 9c22d25fa, a read-only copy under the data folder) to the other model, renders, the switch back,
@@ -11,6 +11,9 @@
 #           v1tm025  the Mystic fuse serving runs, /home/sulphur/models/v1/v1tm025.safetensors
 #   ,keyerror  the first render after the switch must raise KeyError (the reproduction on the base head); its
 #           trace is kept in keyerror.txt and the job ends there.
+#   ,repotest  not the driver: the tree's own device test of the switch, test_transformer_switch_minimax_h3.py::
+#           test_transformer_file_switch_renders_each_way, with MINIMAX_H3_SWITCH_FILES naming the two files and
+#           the plugin sigterm1290.py (a clean end on the job's clock; cached weights load as a hit or it fails).
 # Load switches, as serving sets them for every ErosMax and Mystic mode: H3_SOL_ATTN=0,
 # MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi,
 # MINIMAX_H3_SDPA_MM_FIDELITY=lofi. Per request the driver sets MINIMAX_H3_SAMPLER=euler and, for the Mystic
@@ -53,7 +56,7 @@ v1t | v1tm025) ;;
 *) echo "T1290_INPUT unknown start $STEM"; exit 2 ;;
 esac
 case $EXPECT in
-'' | keyerror) ;;
+'' | keyerror | repotest) ;;
 *) echo "T1290_INPUT unknown expectation $EXPECT"; exit 2 ;;
 esac
 export T1290_FILE_v1t=/home/sulphur/models/v1/v1t.safetensors T1290_FILE_v1tm025=/home/sulphur/models/v1/v1tm025.safetensors
@@ -74,6 +77,11 @@ done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1290_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
 [ "$BUDGET" != check ] || { echo "T1290 check ok: $LABEL on $SHA, build $BUILD, start $STEM, expect ${EXPECT:-served}, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
 DRIVER=$D/drive_t1290.py
+REPOTEST=$W/models/tt_dit/tests/models/minimax_h3/test_transformer_switch_minimax_h3.py::test_transformer_file_switch_renders_each_way
+[ "$EXPECT" != repotest ] || export MINIMAX_H3_SWITCH_FILES=$T1290_FILE_v1t,$T1290_FILE_v1tm025 PYTHONPATH=$PYTHONPATH:$D
+if [ "${T1290_COLLECT:-}" = 1 ] && [ "$EXPECT" = repotest ]; then  # CPU only: the test's imports and names
+  (cd $R/tmp && python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider -p sigterm1290 --collect-only "$REPOTEST"); exit $?
+fi
 if [ "${T1290_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1290_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0
@@ -88,11 +96,18 @@ export T1290_COMMIT=$want
 export HOME=$O/home T1290_DEADLINE=$((START + BUDGET - 40)) T1290_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1290_JOB" cache "$TT_DIT_CACHE_DIR" start "$STEM" expect "${EXPECT:-served}" \
   load_switches "$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
-DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1290_${LABEL}_job.py
-cp $DRIVER $DRV
-timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-  --timeout=$((left - 15)) "$DRV" -k test_t1290 2>&1 | tee run.last.log | tee -a run.log
-prc=${PIPESTATUS[0]}
+if [ "$EXPECT" = repotest ]; then
+  timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+    -p sigterm1290 "$REPOTEST" 2>&1 | tee run.last.log | tee -a run.log
+  prc=${PIPESTATUS[0]}
+  [ $prc != 0 ] || ! grep -qE '^=+ 1 passed' run.last.log || echo "the tree's switch test passed" > $O/done
+else
+  DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1290_${LABEL}_job.py
+  cp $DRIVER $DRV
+  timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+    --timeout=$((left - 15)) "$DRV" -k test_t1290 2>&1 | tee run.last.log | tee -a run.log
+  prc=${PIPESTATUS[0]}
+fi
 : # the driver copy stays in the data tree; the next job writes over it
 if [ $prc = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE '^=+ .*(failed|error|skipped)' run.last.log; then
   if [ -e $O/done ]; then echo "T1290 $LABEL: ok"; exit 0; fi
