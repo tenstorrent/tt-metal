@@ -56,6 +56,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
 BLOCK_TOK = 128
@@ -266,7 +267,8 @@ class QsaStage:
         for c in self.cores:
             rt_c[c.x][c.y] = []
         kd = lambda src, rta, cfg: ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "stages", src)),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rta, defines=defines, config=cfg)  # fmt: skip
         dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)  # noqa: E731
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
