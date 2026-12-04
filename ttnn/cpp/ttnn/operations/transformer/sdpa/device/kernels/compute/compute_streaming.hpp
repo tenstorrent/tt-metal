@@ -59,6 +59,12 @@ constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
 #define SDPA_RING_P1_GROUP 0
 #endif
 constexpr bool kSdpaP1Group = SDPA_RING_P1_GROUP == 1;
+// a65 (host env TT_SDPA_RING_REORDER=1): each in-place softmax column block runs after the matmul block it used to
+// precede (phase 1 and the phase 2 drain), hiding the max round trips. Bit-identical.
+#ifndef SDPA_RING_REORDER
+#define SDPA_RING_REORDER 0
+#endif
+constexpr bool kSdpaReorder = SDPA_RING_REORDER == 1 && !kSdpaP1Group;
 #ifdef SDPA_RING_ZONES
 constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
 constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
@@ -1122,7 +1128,7 @@ static void sdpa_inner_loop_step(
         const uint32_t first_half_last_sb = (active_Sk / 2 - 1) / actual_sbw;
 
         for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
-            if (!kSdpaP1Group && q_subblock > 0) {
+            if (!kSdpaP1Group && !kSdpaReorder && q_subblock > 0) {
                 uint32_t prev_q_subblock = q_subblock - 1;
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
@@ -1160,6 +1166,26 @@ static void sdpa_inner_loop_step(
                     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::UNPACK_MATH_DONE)));
                 }
                 kt_index_offset += actual_sbw;
+            }
+            // Reordered phase 1 (SDPA_RING_REORDER): the previous row's column block j runs after this row's matmul
+            // block j, not before it, so the matmul hides the previous row's max round trip (reduce -> pack ->
+            // unpack); the last block is deferred past this row's reduce (below), so the reduce does not wait
+            // behind its exp in the pack queue. Same tiles, same per-tile order: bit-identical.
+            if (kSdpaReorder && q_subblock > 0 && kt_subblock + 1 < kt_num_full_subblocks) {
+                sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+                sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                    cb_qkt_im,
+                    cur.max,
+                    cur.sum,
+                    KT_stride,
+                    q_subblock - 1,
+                    kt_subblock * actual_sbw,
+                    qkt_subblock_h,
+                    actual_sbw,
+                    /*skip_pack_configure=*/false);
+                sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
+                sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+                sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
             }
         }
         // Restore float16b for mask/reduce after Q@KT.
@@ -1285,6 +1311,23 @@ static void sdpa_inner_loop_step(
             }
         }
 
+        // Reordered phase 1: the previous row's last column block, deferred past this row's reduce.
+        if (kSdpaReorder && q_subblock > 0) {
+            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_qkt_im, cb_identity_scale_in, cb_qkt_im>();
+            sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                cb_qkt_im,
+                cur.max,
+                cur.sum,
+                KT_stride,
+                q_subblock - 1,
+                (kt_num_full_subblocks - 1) * actual_sbw,
+                qkt_subblock_h,
+                actual_sbw,
+                /*skip_pack_configure=*/false);
+            sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
+            // Back to the post-reduce unpack formats the next row and phase 2 assume.
+            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_qkt_im, cb_qkt_im, cb_identity_scale_in>();
+        }
 
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
@@ -1358,16 +1401,22 @@ static void sdpa_inner_loop_step(
             if constexpr (!kt_inplace_v) {
                 // Split-drain (common, materialized-V path): interleave each column-subblock's
                 // sub_exp with its partial V matmul; partial products accumulate across kt_sub via L1.
+                // Reordered drain (SDPA_RING_REORDER, only when the first V row group does not read the drained
+                // row): column block kt's softmax runs after its V matmul block, which hides the last row's max
+                // round trip behind the matmul.
+                constexpr bool drain_reorder = kSdpaReorder && !qktv_first_group_reads_inplace_row;
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
-                    sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
-                        cb_qkt_im,
-                        cur.max,
-                        cur.sum,
-                        KT_stride,
-                        q_num_subblocks - 1,
-                        kt_sub * actual_sbw,
-                        qkt_subblock_h,
-                        actual_sbw);
+                    if constexpr (!drain_reorder) {
+                        sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                            cb_qkt_im,
+                            cur.max,
+                            cur.sum,
+                            KT_stride,
+                            q_num_subblocks - 1,
+                            kt_sub * actual_sbw,
+                            qkt_subblock_h,
+                            actual_sbw);
+                    }
                     if constexpr (qktv_first_group_reads_inplace_row) {
                         // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
                         // UNPACK half waits just before the matmul instead of stalling the setup
@@ -1420,6 +1469,17 @@ static void sdpa_inner_loop_step(
 
                     if (kt_sub > 0) {
                         PACK((llk_pack_reconfig_l1_acc(0)));
+                    }
+                    if constexpr (drain_reorder) {
+                        sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                            cb_qkt_im,
+                            cur.max,
+                            cur.sum,
+                            KT_stride,
+                            q_num_subblocks - 1,
+                            kt_sub * actual_sbw,
+                            qkt_subblock_h,
+                            actual_sbw);
                     }
                 }
             } else {

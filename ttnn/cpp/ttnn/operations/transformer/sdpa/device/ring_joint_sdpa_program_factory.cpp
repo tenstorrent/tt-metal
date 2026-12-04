@@ -2525,6 +2525,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* g = std::getenv("TT_SDPA_RING_P1_GROUP"); g != nullptr && g[0] == '1') {
         defines["SDPA_RING_P1_GROUP"] = "1";
     }
+    if (const char* r = std::getenv("TT_SDPA_RING_REORDER"); r != nullptr && r[0] == '1') {
+        defines["SDPA_RING_REORDER"] = "1";
+    }
     if (const char* ra = std::getenv("TT_SDPA_RING_READER_ABLATE"); ra != nullptr && *ra != '\0') {
         defines["SDPA_RING_READER_ABLATE"] = std::to_string(std::strtoul(ra, nullptr, 0));
     }
