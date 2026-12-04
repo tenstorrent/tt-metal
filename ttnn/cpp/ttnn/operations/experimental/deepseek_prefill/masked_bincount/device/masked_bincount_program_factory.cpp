@@ -10,6 +10,9 @@
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/work_split.hpp>
+#include <cstdlib>
+#include <string>
+#include <algorithm>
 
 namespace ttnn::experimental::prim {
 
@@ -34,8 +37,24 @@ tt::tt_metal::ProgramDescriptor MaskedBincountProgramFactory::create_descriptor(
     const uint32_t tile_h = input.tensor_spec().page_config().get_tile().get_height();
     const uint32_t tokens = input.padded_shape()[0];
 
+    // jw: JW_BC_CORES picks a smaller grid (1/2/4/8/16/32/64; default 64). At V4.1's 512 tokens/chip the op is
+    // fixed-overhead bound (61 us at 512 tokens vs 66 us at 4096): the 6-level tree, not the counting.
+    uint32_t jw_bc = 64;
+    if (const char* e = std::getenv("JW_BC_CORES")) {
+        if (std::string(e) == "auto") {
+            // ~128 rows per core, 4..16 cores: measured best at 512 (4 cores, 19.7 us vs 61.4) and 4096 tokens
+            // (16 cores, 49.5 us vs 65.6); fewer cores lose to per-core counting, more to the tree depth.
+            jw_bc = std::max(4u, std::min(16u, tokens / 128));
+        } else {
+            jw_bc = std::max(1u, std::min(64u, static_cast<uint32_t>(std::atoi(e))));
+        }
+    }
+    while (jw_bc > 1 && tokens % jw_bc != 0) {
+        jw_bc >>= 1;
+    }
+    const uint32_t jw_gx = std::min(jw_bc, 8u), jw_gy = (jw_bc + 7) / 8;
     tt::tt_metal::CoreRangeSet all_cores(
-        tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord(0, 0), tt::tt_metal::CoreCoord(7, 7)));
+        tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord(0, 0), tt::tt_metal::CoreCoord(jw_gx - 1, jw_gy - 1)));
     uint32_t num_cores = all_cores.num_cores();
     TT_FATAL(tokens % num_cores == 0, "Token count ({}) must be divisible by the {}-core grid", tokens, num_cores);
     uint32_t shard_height = tokens / num_cores;  // rows per core
