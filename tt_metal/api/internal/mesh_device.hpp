@@ -34,13 +34,15 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_
 
 // Holds `owner`, which owns `workload`, just enqueued to `mesh_cq` but not in the program cache (for example because
 // the cache is disabled), until the device has finished `workload`: the host must keep everything its program factory
-// allocated for it (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until then.
+// allocated for it (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until then. A workload that was only
+// prepared, or recorded into a command list, is held the same way.
 //
 // Its completion is recorded on `mesh_cq` right before `mesh_cq` next enqueues a workload on the same sub-device, whose
 // go signal already waits for it, so holding never delays work on other sub-devices. It is then released by the first
 // release_completed_workloads for `mesh_cq` after it has finished. A finish() of `mesh_cq` that covers its sub-device
-// releases it too. On a mesh that spans several hosts, which allocate in lockstep, only finish() releases, so every
-// host frees at the same point.
+// releases it too, as do a sub-device manager switch and a quiesce, which wait for it first. On a mesh that spans
+// several hosts, which allocate in lockstep, only those release, each after a cross-host barrier, so every host frees
+// at the same point.
 void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,

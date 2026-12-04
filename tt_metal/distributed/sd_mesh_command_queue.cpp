@@ -422,13 +422,16 @@ void SDMeshCommandQueue::enqueue_mesh_workload(
 void SDMeshCommandQueue::enqueue_mesh_workload_impl(
     MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
-        return;  // Skip workload execution for mock devices
+        // Skip workload execution for mock devices. They run nothing, so no workload held for this queue still runs.
+        auto lock = lock_api_function_();
+        this->release_all_held_workloads_nolock();
+        return;
     }
 
     auto lock = lock_api_function_();
 
     // Recorded before the wait below, which then confirms the held workloads have finished.
-    mesh_device_->impl().record_held_completions_nolock(*this, SubDeviceId{0});
+    this->record_held_completions_nolock(SubDeviceId{0});
     if (!asynchronous_slow_dispatch_enabled_) {
         wait_for_cores_idle();
     }
@@ -589,23 +592,22 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
         // Mock devices run nothing, but the workloads held for this queue are still released here.
         auto lock = lock_api_function_();
-        mesh_device_->impl().release_completed_workloads_nolock(*this, finished_sub_device_ids);
+        this->release_held_workloads_nolock(finished_sub_device_ids);
         return;
     }
     auto lock = lock_api_function_();
-    drain_emule_run(mesh_device_, get_target_device_type());
-    finish_nolock();
+    wait_idle_nolock();
 
     // Barrier across all active hosts of the mesh
     active_distributed_context_->barrier();
 
-    mesh_device_->impl().release_completed_workloads_nolock(*this, finished_sub_device_ids);
+    this->release_held_workloads_nolock(finished_sub_device_ids);
 }
 
-void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
-        return;
-    }
+void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {}
+
+void SDMeshCommandQueue::wait_idle_nolock() {
+    drain_emule_run(mesh_device_, get_target_device_type());
     wait_for_cores_idle();
     auto& cluster = mesh_device_->impl().metal_env().get_cluster();
     for (auto device_id : mesh_device_->get_device_ids()) {
@@ -613,6 +615,18 @@ void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {
         cluster.l1_barrier(device_id);
     }
 }
+
+void SDMeshCommandQueue::wait_for_held_workloads_nolock() {
+    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+        return;
+    }
+    wait_idle_nolock();
+    if (spans_hosts()) {
+        active_distributed_context_->barrier();
+    }
+}
+
+bool SDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
 
 void SDMeshCommandQueue::reset_worker_state(
     bool, uint32_t, const std::vector<std::pair<CoreRangeSet, uint32_t>>&, ttsl::Span<const uint32_t>) {}

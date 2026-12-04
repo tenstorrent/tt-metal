@@ -47,6 +47,9 @@ protected:
     MeshEvent enqueue_record_event_to_host_nolock(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
+    void wait_for_held_workloads_nolock() override;
+    bool spans_hosts() const override;
+    bool event_completed(const MeshEvent& event) override;
 
 public:
     SDMeshCommandQueue(
@@ -79,7 +82,6 @@ public:
         bool blocking,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
     void finish(ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
-    bool event_completed(const MeshEvent& event) override;
     void reset_worker_state(
         bool reset_launch_msg_state,
         uint32_t num_sub_devices,
@@ -101,6 +103,8 @@ public:
 
 private:
     void wait_for_cores_idle();
+    // What finish() waits for, before its cross-host barrier. Called with lock_api_function_() held.
+    void wait_idle_nolock();
     void enqueue_mesh_workload_impl(
         MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 

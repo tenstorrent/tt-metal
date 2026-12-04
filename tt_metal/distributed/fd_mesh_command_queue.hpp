@@ -273,6 +273,8 @@ protected:
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
     void invalidate_prefetcher_cache_after_pinned_write() override;
     void prepare_shard_reads() override;
+    void wait_for_held_workloads_nolock() override;
+    bool spans_hosts() const override;
 
 public:
     FDMeshCommandQueue(

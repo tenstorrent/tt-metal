@@ -20,8 +20,6 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/execution/mesh_event.hpp>
-#include <tt-metalium/utils/program_cache.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -379,14 +377,6 @@ void push_corruptible_allocation_scope(MeshDevice* device) { device->impl().push
 void pop_corruptible_allocation_scope(MeshDevice* device) { device->impl().pop_corruptible_allocation_scope(); }
 
 }  // namespace trace_allocation_tracker
-
-struct MeshDeviceImpl::HeldWorkload {
-    SubDeviceId sub_device_id;
-    // A host-notify event on sub_device_id, recorded right before the command queue that ran the workload enqueued its
-    // next workload on that sub-device.
-    std::optional<MeshEvent> completion;
-    program_cache::detail::CachedProgramFactory workload;
-};
 
 MeshDeviceImpl::MeshDeviceImpl(
     std::shared_ptr<ScopedDevices> mesh_handle,
@@ -1246,6 +1236,13 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
         }
 
+        {
+            // Nothing allocates on this mesh after it closes, and waiting for the device could hang if it has failed.
+            auto lock = lock_api();
+            for (auto& command_queue : mesh_command_queues_) {
+                command_queue->release_all_held_workloads_nolock();
+            }
+        }
         mesh_command_queues_.clear();
     }
 
@@ -1399,64 +1396,6 @@ void MeshDeviceImpl::disable_and_clear_program_cache() {
 
 size_t MeshDeviceImpl::num_program_cache_entries() { return program_cache_->num_entries(); }
 
-bool MeshDeviceImpl::spans_hosts() const { return *active_distributed_context_->size() > 1; }
-
-void MeshDeviceImpl::hold_until_complete(
-    const MeshCommandQueue& mesh_cq,
-    SubDeviceId sub_device_id,
-    program_cache::detail::CachedProgramFactory&& workload) {
-    auto lock = lock_api();
-    held_workloads_.at(mesh_cq.id())
-        .push_back(HeldWorkload{.sub_device_id = sub_device_id, .workload = std::move(workload)});
-}
-
-void MeshDeviceImpl::record_held_completions_nolock(MeshCommandQueueBase& mesh_cq, SubDeviceId sub_device_id) {
-    // Only finish() releases on a mesh that spans hosts, and it needs no event.
-    if (spans_hosts()) {
-        return;
-    }
-    auto& held = held_workloads_.at(mesh_cq.id());
-    const auto unrecorded = [&](const HeldWorkload& h) {
-        return h.sub_device_id == sub_device_id && !h.completion.has_value();
-    };
-    if (std::none_of(held.begin(), held.end(), unrecorded)) {
-        return;
-    }
-    const std::array sub_device_ids{sub_device_id};
-    const MeshEvent completion = mesh_cq.enqueue_record_event_to_host_nolock(sub_device_ids);
-    for (auto& h : held) {
-        if (unrecorded(h)) {
-            h.completion = completion;
-        }
-    }
-}
-
-void MeshDeviceImpl::release_completed_workloads(
-    const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
-    auto lock = lock_api();
-    release_completed_workloads_nolock(mesh_cq, finished_sub_device_ids);
-}
-
-void MeshDeviceImpl::release_completed_workloads_nolock(
-    const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
-    auto& held = held_workloads_.at(mesh_cq.id());
-    auto& command_queue = *mesh_command_queues_[mesh_cq.id()];
-    // Releasing on completion would free, and so let later allocations reuse, at different points on different hosts.
-    const bool release_on_completion = !spans_hosts();
-    std::erase_if(held, [&](const HeldWorkload& h) {
-        if (std::find(finished_sub_device_ids.begin(), finished_sub_device_ids.end(), h.sub_device_id) !=
-            finished_sub_device_ids.end()) {
-            return true;
-        }
-        return release_on_completion && h.completion.has_value() && command_queue.event_completed(*h.completion);
-    });
-}
-
-std::size_t MeshDeviceImpl::num_held_workloads(const MeshCommandQueue& mesh_cq) {
-    auto lock = lock_api();
-    return held_workloads_.at(mesh_cq.id()).size();
-}
-
 void MeshDeviceImpl::validate_sub_device_manager_tracker() const {
     if (!sub_device_manager_tracker_) {
         TT_THROW(
@@ -1540,11 +1479,7 @@ void MeshDeviceImpl::drain_held_workloads_nolock() {
     // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
     // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
     for (auto& command_queue : mesh_command_queues_) {
-        auto& held = held_workloads_.at(command_queue->id());
-        if (!held.empty()) {
-            command_queue->finish_nolock(get_sub_device_ids());
-            held.clear();
-        }
+        command_queue->drain_held_workloads_nolock();
     }
 }
 
@@ -1970,7 +1905,6 @@ bool MeshDeviceImpl::initialize_impl(
             distributed::multihost::Color(1), distributed::multihost::Key(*distributed_context_->rank()));
         mesh_command_queues_.push_back(
             std::make_unique<DummyMeshCommandQueue>(pimpl_wrapper, 0, std::bind(&MeshDeviceImpl::lock_api, this)));
-        held_workloads_.resize(mesh_command_queues_.size());
         Inspector::mesh_device_initialized(this);
         is_internal_state_initialized = true;
         return true;
@@ -2029,7 +1963,6 @@ bool MeshDeviceImpl::initialize_impl(
                 active_distributed_context_));
         }
     }
-    held_workloads_.resize(mesh_command_queues_.size());
     Inspector::mesh_device_initialized(this);
 
     // DRAM-sender state arena: always constructed up-front where this mesh runs DRAM-sender endpoints,
