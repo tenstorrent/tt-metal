@@ -46,7 +46,7 @@ def glue_marks(prog, pl):
     t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
     out = {}
     for name, w in (("br_key", 20), ("nc_sent", 32 + 21), ("tr_cv0", 64 + 20), ("tr_part", 64 + 21),
-                    ("tr_gate", 64 + 22)):  # fmt: skip
+                    ("tr_gate", 64 + 22), ("tr_out", 64 + 23), ("br_gn", 21)):  # fmt: skip
         xs = [int(v[w]) for v in m.values() if int(v[w]) > 0]
         if xs:
             out[name] = round(((max(xs) - t0) & 0xFFFFFFFF) / 1350.0, 1)

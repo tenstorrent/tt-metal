@@ -95,6 +95,9 @@ FORCE_INLINE void ple2_br() {
     // gn (pushed after the r pages: r is final) -> DONE, ring slot c
     cb_wait_front(C::CB_GN, C::HV * C::NQ);
     noc_semaphore_inc(get_noc_addr(get_semaphore(C::DONE_SEM)), 1);
+    if constexpr (C::SUB) {
+        qmk::mark(21);
+    }
     noc_async_write(get_read_ptr(C::CB_GN), ring.get_noc_addr(c * C::NG + s), ROW);
     noc_async_write_barrier();
     cb_pop_front(C::CB_GN, C::HV * C::NQ);
@@ -571,6 +574,9 @@ FORCE_INLINE void ple2_tr() {
         cb_wait_front(C::CB_CV, C::NQ);
         o2_pages<C, 0>(v);
         cb_pop_front(C::CB_S, 1);
+        if constexpr (C::SUB) {
+            qmk::mark(23);
+        }
     }
     cb_pop_front(C::CB_V, C::HV);
     qmk::mark(C::MARK);
