@@ -20,6 +20,102 @@ def _pcc(a, b):
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
 
 
+def test_unipc_linear_cpu():
+    """No device: the host scheduler loop (fp32 tensors, model outputs that depend on the sample) vs the linear
+    recombination with unipc_linear_coefficients in fp32, at 4, 5 and 100 steps."""
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import (UNIPC_HISTORY, flow_unipc_scheduler, set_flow_timesteps,
+                                                              unipc_linear_coefficients)  # fmt: skip
+
+    res = {}
+    for steps in (4, 5, 100):
+        sched = flow_unipc_scheduler(7.0)
+        set_flow_timesteps(sched, steps, 7.0)
+        coefs = unipc_linear_coefficients(steps, 7.0)
+        gen = torch.Generator().manual_seed(0)
+        x0 = torch.randn(1, 48, 3, 8, 8, generator=gen)
+        w = torch.randn(48, 48, generator=gen) / 7
+        model = lambda x: torch.einsum("bcthw,cd->bdthw", torch.tanh(x), w) + 0.3 * x  # noqa: E731
+        xh, xd, hist = x0.clone(), x0.clone(), []
+        worst = 0.0
+        for i, t in enumerate(sched.timesteps):
+            mh = model(xh)
+            xh = sched.step(mh, t, xh, return_dict=False)[0]
+            md = mh  # same model output: isolates the update
+            hist = [(xd, md)] + hist[: UNIPC_HISTORY - 1]
+            new = None
+            for c_, tt in zip(coefs[i], [v for p in hist for v in p]):
+                new = c_ * tt if new is None else new + c_ * tt
+            xd = new
+            worst = max(worst, float((xd - xh).abs().max()))
+            xd = xh.clone()  # continue from the host's sample (one-step error only)
+        res[steps] = worst
+    logger.info(f"A57 UNIPC CPU one-step max |dev - host| {json.dumps(res)}")
+    assert all(v < 1e-4 for v in res.values()), res
+
+
+@MESH
+def test_device_latents_steps(mesh_device):
+    """1 s, 4 steps: host loop and DeviceDenoiseState side by side from the same latents; after every step the
+    device latents vs the host ones, and the device CFG output vs the host's on the same input."""
+    import ttnn
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import (DeviceDenoiseState, flow_unipc_scheduler,
+                                                              set_flow_timesteps, unipc_linear_coefficients)  # fmt: skip
+
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, c = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen).to(torch.bfloat16) * 0.5 for n in TEXT_TOKENS]
+    (t_len, h, w), n_audio = pipe.latent_shape(1.0, WIDTH, HEIGHT)
+    latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
+    audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    steps = 4
+    vs, as_ = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
+    set_flow_timesteps(vs, steps, c.shift)
+    set_flow_timesteps(as_, steps, c.shift)
+    st = DeviceDenoiseState(model, pair, latent, audio, c.video_guidance, c.audio_guidance,
+                            unipc_linear_coefficients(steps, c.shift))  # fmt: skip
+    nv, na = st.nv, st.na
+    # the chaos floor: a second host trajectory from latents perturbed at fp32 rounding level (1e-7 relative)
+    vs2, as2 = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
+    set_flow_timesteps(vs2, steps, c.shift)
+    set_flow_timesteps(as2, steps, c.shift)
+    latent2 = latent * (1 + 1e-7 * torch.randn(latent.shape, generator=gen))
+    audio2 = audio * (1 + 1e-7 * torch.randn(audio.shape, generator=gen))
+
+    def host_step(sv, sa, lat, aud, t):
+        tv = lat[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+        (vc, ac), (vu, au) = model.forward_cfg(pair, pair_rows, tv, aud[0], float(t))
+        v = vu + c.video_guidance * (vc - vu)
+        a = au + c.audio_guidance * (ac - au)
+        lat = sv.step(v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0), t, lat, return_dict=False)[0]
+        return v, a, lat, sa.step(a.unsqueeze(0), t, aud, return_dict=False)[0]
+
+    out = []
+    for i, t in enumerate(vs.timesteps):
+        v, a, latent, audio = host_step(vs, as_, latent, audio, t)
+        _, _, latent2, audio2 = host_step(vs2, as2, latent2, audio2, t)
+        st.step(i, pair_rows, float(t))
+        m = ttnn.to_torch(ttnn.get_device_tensors(st.hist[0][1])[0]).float().reshape(-1, 64)
+        xs = [ttnn.to_torch(d).float().reshape(-1, 64) for d in ttnn.get_device_tensors(st.x)]
+        x = xs[0]
+        dv = x[:nv, :48].reshape(t_len, h, w, 48).permute(3, 0, 1, 2).unsqueeze(0)
+        da = x[nv : nv + na].unsqueeze(0)
+        r = {"step": i, "m_video_maxabs": float((m[:nv, :48] - v).abs().max()), "m_audio_maxabs": float((m[nv : nv + na] - a).abs().max()),
+             "m_video_pcc": _pcc(m[:nv, :48], v), "x_video_pcc": _pcc(dv, latent), "x_audio_pcc": _pcc(da, audio),
+             "x_video_maxabs": float((dv - latent).abs().max()), "x_dev_spread": max(float((d - x).abs().max()) for d in xs),
+             "m_cols48_absmax": float(m[:nv, 48:].abs().max()), "m_other_rows_absmax": float(m[nv + na :].abs().max()),
+             "host_perturbed_video_pcc": _pcc(latent2, latent), "host_perturbed_audio_pcc": _pcc(audio2, audio)}  # fmt: skip
+        logger.info(f"A57 STEPS {json.dumps(r)}")
+        out.append(r)
+    assert out[-1]["x_video_pcc"] >= 0.9999 and out[-1]["x_audio_pcc"] >= 0.9999, out[-1]
+
+
 @MESH
 def test_device_latents_debug(mesh_device):
     """One step at 1 s, each stage of DeviceDenoiseState.step compared with the host path."""
