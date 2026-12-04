@@ -57,6 +57,7 @@ from ._hw import (
 from ._mm2d import L1_CB_BUDGET as L1_CB_BUDGET_2D, plan_2d, program_2d
 from . import _cost_bands
 from . import _debug
+from . import _guards
 from . import _dispatch
 
 # BANDS CB budget. The hard limit is the CB room: the allocator base (0x1b480, ~109 KB) up to the lowest L1 buffer,
@@ -487,9 +488,12 @@ class AutoMatmulWeight:
         """_cost_bands.build for one variant; its "l1b" key (smaller CB budget) reaches shape5 through self._l1b."""
         self._l1b = v.get("l1b")
         try:
-            return _cost_bands.build(self, M, P, th, cs, ks, in_l1, out_l1, **{k: x for k, x in v.items() if k != "l1b"})
+            pl = _cost_bands.build(self, M, P, th, cs, ks, in_l1, out_l1, **{k: x for k, x in v.items() if k != "l1b"})
         finally:
             self._l1b = None
+        # GRD: a candidate whose activation broadcasts can refuse each other's path reservation >= 2 hops out (K6) is
+        # dropped before pricing (DESIGN.md §1.2 K6)
+        return pl if _guards.bands_ok(self, pl) else None
 
     def cb_budget2d(self):
         return L1_CB_BUDGET_2D if self.cb_room is None else min(L1_CB_BUDGET_2D, self.cb_room)

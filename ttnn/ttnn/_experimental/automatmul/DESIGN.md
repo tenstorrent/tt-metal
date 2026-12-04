@@ -133,8 +133,94 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
 - **K5. Without path reservation, keep each NoC's multicast trees disjoint.** [CAT NOC-25; EXP "What path reservation is"]
   - Two no-PR senders into one 70-core rectangle deadlocked.
   - No-PR 2D on one NoC starved (61 vs 7.7 B/clk).
+  - (GRD) Enforced as K6's pair test below with both sides non-reserving: any shared link with an equal VC refuses.
+    automatmul issues no non-reserving broadcast (every multicast and semaphore multicast is tt-metal's default,
+    `multicast_path_reserve = true`), so K5 refuses nothing today; it guards a future kernel.
 - **K6.** A PR multicast can lose a flit and hang if its reservation is refused at ≥ 2 hops while another multicast holds the buffer (ISA erratum). [EXP "What path reservation is"]
+  - **(GRD, 2026-12-02) The exact condition, enforced at plan time and before every launch.** Source: tt-isa-documentation
+    BlackholeA0/NoC/MemoryMap.md `NOC_CMD_PATH_RESERVE` (internal BH-85; ttsim `tile.cpp` notes it unmodelled): a
+    path-reserving broadcast can lose a flit when its reservation is refused at a router two or more hops past the
+    initiating tile's router because another broadcast (reserving or not, any initiator) holds the VC the reservation
+    needs there; posted or not makes no difference. Refined for automatmul:
+    1. **Resources are links, not routers.** A VC number is assigned per link (router -> router, router -> NIU) and held
+       until the packet has crossed it (NoC README "Virtual channels"; a linked transaction keeps it per hop until its
+       last packet has crossed). Two broadcasts through one router on different links share nothing ("Congestion"
+       does not occur on distinct links), so the README's stricter "only broadcast passing through each router" is the
+       mitigation, not the condition.
+    2. **Equal VC number.** dateline x class x buddy: every broadcast is class 0b10, so a non-broadcast never holds
+       one. With `NOC_CMD_VC_STATIC` the buddy bit is fixed for all hops: tt-metal's kernel multicasts use
+       `NOC_MULTICAST_WRITE_VC` = 4 (buddy 0), dispatch `NOC_DISPATCH_MULTICAST_WRITE_VC` = 5 (buddy 1), so the
+       dispatcher's broadcasts (next program's config while ours runs) never meet ours. Every automatmul broadcast is
+       VC 4. The dateline bit is never used to clear a pair: its flip points are documented only as "statically
+       predetermined" (N10's rule is fitted on unicast requests), so two trees on one link are taken to share the VC.
+       A dynamic-VC broadcast (buddy may flip per hop) would match any buddy; none is issued.
+    3. **The tree** (ISA `Diagrams/Src/NoC.lua` plot_broadcast_path; tt-metal never sets `NOC_CMD_BRCST_XY`, so X is
+       the major axis): from the sender along X to the rectangle's start column (NoC0 x0, NoC1 x1) unless the sender's
+       column is inside the rectangle; then along Y from the sender's row (NoC0 +y, NoC1 -y, torus), and at each
+       wanted row along X from that column until every wanted column is covered (round the ring when the sender is
+       inside). Deliveries only at Tensix workers (firmware masks the rest), never at the initiator (no loopback
+       source). A start-corner sender's tree is its rectangle's column x_start plus every row; an inside sender's
+       wraps both rings (depth (17 - 1) + (12 - 1) = 27, NOC-19's measured H). `_noc.mc_tree` (both NoCs) and
+       `_cost_bands.reserved_links` (NoC0) model the transpose (row spine, column fills): pricing only, §4 GRD-2.
+    4. **Hop distance.** A link's distance is its downstream router's hop count from the initiating router along the
+       tree, a delivery's its router's. A shared resource is dangerous for broadcast A when A reserves and its
+       distance there is >= 2. (Taking the downstream router for a router link over-counts by one if the refusal is
+       made at the upstream router: the safe side.) Only the first link out of the initiator's router and deliveries
+       at it or its tree neighbours are exempt; test `test_pass_refusal_within_one_hop` is the only kind of layout
+       the exemption clears (both initiators one hop from one shared delivery).
+    5. **Concurrently live = different sequencing chains.** Two broadcasts are refused together only when nothing
+       orders one after the other has drained. A chain is a set of transactions where each starts only after an
+       event in the previous one: an astream group (its senders take the chunks in turn, each after the previous
+       chunk's valid word; a sender's rectangles in turn), one 2D / 1D / CCL in0 or in1 sender, one wdist sender.
+       Different chains (BANDS bands, aside sides, 2D columns / rows, the two wdist sides, a collective's senders) run
+       unordered. The fused MLP's phase B starts after every phase-A writer has counted its hidden tiles (mlp_astream
+       hidden barrier): the phases are separate epochs. Pairs inside one chain are reported (K6-chain), not refused:
+       §4 GRD-1.
+    - **Where it is enforced.** (a) Planner: `_bands._build5` / C++ `BandsPlanner::build5` and the direct build in
+      `Planner::plan` drop a BANDS candidate (any P / cs / ks / variant, L1S gather and MLP phases included: they
+      price through the same build) whose activation broadcasts break K5 / K6 / K7 before it is priced. Other modes
+      need no filter: 2D's NoC0 column trees and NoC1 row trees (even the far-corner ones, which wrap only through
+      their own row), 1D's one sender and ROWS' two start-corner wdist rectangles are disjoint by construction, and
+      the launch check proves it per program. (b) Launch: `_guards.check_program(..., geo)` (`_dispatch.Launcher` /
+      `MeshLauncher`) and C++ `guard::check_program` (`native_create`, the collectives' `convert`) read every
+      broadcasting kernel's rectangles from the built program's per-core runtime args (astream_out / l1s_astream /
+      mlp_astream args 7-8, 9-12, 13-23; the 2D / 1D / CCL in0 and in1 senders args 2-5 with the destination count
+      from compile arg 18 / 13; wdist args 0, 2-6), route them on the die's physical map, and raise on K5 / K6 / K7.
+      A kernel whose source calls a broadcast API and is not in that table is refused, which also refuses a fabric
+      `NocMulticast` header (today every fabric header is NocUnicast*: the receiving router's local writes are
+      unicast, class 0b00 / 0b01, and cannot hold a broadcast VC). Hook `K6=0` turns both off (A/B of a refused plan
+      only). C++ `device/amm_guard.hpp` (header-only), Python `_pyref/_guards.py`; gtest
+      `cpp-op/tests/test_automatmul_guard.cpp` replays 3000 random sets against the Python rule.
+      The C++ source scan does not use `std::regex`: its recursive matcher overflowed the stack on the GCL-era fabric
+      kernels (segfault in `matmul_reduce_scatter`'s launch on QB2, b73cba7 / c2c4f53; gone with the plain scan).
+    - **Hardware (QB2, main 21a3626 + release + GCL merge b87056f45f0 + GRD, tree 7626328896c, p03t08, reset first):**
+      the automatmul suite 1022 passed / 147 skipped / 0 failed (test_automatmul 164, _1d 82, _act 127, _act_fast 241,
+      _ccl 49, _epi 118, _guard 22, _l1room 11, _l1s 81, _mlp 17, _raw 110; _glxmesh 142 skipped: Galaxy only);
+      test_automatmul_kargs (device-free, sandbox) 7 / 7 with the guard and 7 / 7 with `K6=0`.
+    - **L1S gather (forced decode K split).** The gather builder picks its own senders (up to 2 / 4 per band among
+      the members, start-corner first). With `plan="gather:ks=2"` the second sender of each K part sits at its
+      column's far corner and its tree wraps through the other K part's column: K6, on either NoC (the unfiltered
+      price picked the activation on NoC0; with the filter every K-split BANDS variant is dropped, so the gather builds
+      its default variant, NoC1). The hazard predates the guard (`K6=0` builds the NoC0 program, which breaks K6 too). The QB2 suite caught it at launch
+      (`test_automatmul_epi::test_swiglu_sharded[gather_ks-*]`, 2 failures on febf18b2f2d). Fix (C++ `bands_program`
+      gather path, `_pyref._l1s.program_gather`): when the bands' senders would break K6, every group keeps its
+      start-corner sender only (S = 1); an explicit `S=` (s_force) is left as asked and refused at launch. Offline:
+      1200 forced gather structures (P 1-3, cs 1-2, ks 1-2 on the L1S signatures, M 1-32) build no violating
+      program; no auto pick changes (the auto gather plans never had a violating sender set).
+    - **Fabric multicast (GCL `CCL_MC`).** `to_chip_multicast` routes one packet to several dies; each router's local
+      delivery is the header's NocUnicast* write: no NoC broadcast on any die, nothing for K6 to check.
+    - **Effect (offline, every sweep shape, Qwen 27B QB2 and Galaxy per-chip shapes, M 1-4096, DRAM / L1 I/O, L1S,
+      ROWS-forced, epilogue and MLP signatures; QB2 anchors 7 and 6 and the 12 x 10 Galaxy grid):** 0 picks change and
+      no current pick breaks K5 / K6 / K7 (`qwen38-mm-bw/fp_model/GRD_HANDOVER.md`). The filter drops only BANDS
+      candidates that never won (counts in the handover). RELEASE_STATE's "0 overlaps in 238 BANDS picks" is now
+      checked on every candidate and program.
 - **K7.** A 1x1 loopback multicast to self hangs. [CAT NOC-16]
+  - (GRD) ISA `NOC_CMD_BRCST_SRC_INCLUDE`: a broadcast whose rectangle holds only the initiator never completes
+    unless it includes the source *without* path reservation, and with path reservation it can also stall other
+    tiles' reserving broadcasts through that router (a P150 hit it; AIHWE-8727). automatmul's broadcasts exclude the
+    source and reserve, so: every broadcast needs a destination other than its initiator, and the kernel's destination
+    count must equal the receiving workers in the rectangle less the initiator (a mismatch never completes its acks).
+    Checked by the launch check (above); `_bands.mc_rect_args` already drops self-only rectangles (F3).
 - **K8. Flush before reuse.** Call `noc_async_writes_flushed()` before any of: [CAT NOC-16; K/wstream.cpp line 130-135, 195; K/astream_out.cpp line 225-227, 279; K/mm2d_in0_sender.cpp line 161; K/mm2d_in1_sender_writer.cpp line 612-617]
   - signalling a semaphore or valid word;
   - refilling a slot whose multicast or forward may still be leaving;
@@ -4849,6 +4935,29 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **GRD-1 (2026-12-02): K6 inside one broadcast chain is not enforced.** The ISA rule names "another broadcast ... from
+  any initiator", which includes a chain's own previous transaction; its mitigation is to have every broadcast
+  acknowledged before an unlinked one starts. The 2D / 1D / CCL in0 and in1 senders meet it: a block waits for every
+  receiver's ready increment, which each receiver sends after it saw the previous block's VALID, so the previous
+  tail has passed every link of the tree. The astream family and wdist do not:
+  (i) S > 1 senders of a group into one rectangle: sender s + 1 reserves chunk c + 1 after chunk c's valid word reached
+  it, i.e. one destination; (ii) a sender's two rectangles in turn (L1S gather groups, `AMM_ONERECT=0`): the second
+  reservation follows the first's closing packet after a flush; (iii) a resident single-sender group (Da >= NB) and
+  wdist: block b + 1 after a flush of block b, on the same tree. Ring groups (Da < NB) are credit-gated by every
+  member, which drains chunks < c, but not (i) / (ii) inside a round. Count: K6-chain pairs in 606 of the 1474 sweep
+  signatures (anchor 7; BANDS onerect 244, aside 15; GATHER 334; MLP 13), plus every (iii) chain (not counted: one
+  tree). No hang has been attributed to it (every BANDS / ROWS / gather / MLP release test and benchmark; GLX-11 is a
+  1D plan, whose sender is credit-gated). Refusing it would refuse every BANDS, L1S and ROWS plan. Fix candidates,
+  kernel-side, each to be priced and measured: (a) wait for the previous transaction's acknowledgements before the
+  next reservation (a tree round trip per chunk: ~2 + 16.06 H cycles plus the acks' return, 0.3-0.5 us at H 10-20);
+  (b) S = 1 and one rectangle per group removes (i) / (ii) and leaves (iii). Coordinator's decision; reported by
+  `_guards.mcast_violations(..., chains=True)`.
+- **GRD-2: the pricing models' multicast trees are transposed.** `_noc.mc_tree` (both NoCs: start row, then every
+  column) and `_cost_bands.reserved_links` on NoC0 (start row east, then every column south) route the fan-out with a
+  row spine; the ISA's X-major broadcast (`Diagrams/Src/NoC.lua`) has a column spine at the start column and fills
+  rows. Link totals per rectangle agree, so single-tree costs are unchanged; which other flows a tree shares links
+  with differs (`_noc.Sim`, `mc_resources`). The guard uses the ISA tree. Re-price with it (parity) when a conflict
+  term next moves.
 - **REL (2026-11-27): release state and the 11-27 gap ledger.** Floors rebuilt on each die's own contour with the measured k(1) (CLK-1 / CLK-3 for the floor), the live model's split of every point's gap, the strongest-tt comparison of the live tree (ABBA, stamped AICLK, 10-call and P ratios), the pick changes since MAIN's 09:45 tree with a same-die A/B, and the hang / incident inventory: `qwen38-mm-bw/fp_model/RELEASE_STATE.md`, `qwen38-mm-bw/fp_model/ledger/LEDGER_1127.md` (tools and data `qwen38-mm-bw/fp_model/rel/`). No op code changed.
 - **CLK-1: the floor's DUTY_K.** `fp_model/ledger/joint_bound_1126.py` extrapolates the live table to the floor
   kernel's duty 1: k(1) = 1.29 (bf8 LoFi) / 1.23 (bf4) / 1.06 (bf8 HiFi2) / 1.00 (bf16 HiFi4). The measured points
@@ -5093,6 +5202,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | FIX-4 | ~~README: bank-major K order, "N % 256"~~ **Closed (FIX)** | wording | natural K order; ceil(N / 32) % 8 == 0 | — |
 | FIX-5 | ~~Preallocated output unchecked; call key by tile height and output config only~~ **Closed (FIX, §2.22)** | fp32 / wider output, 32x16-tile input replayed a memoized call | `_check_out`; key with the whole tile and the output's spec | test_automatmul output_tensor_checked, tile_width_checked [M] |
 | FIX-8 | Input on another device than the weight | not checked: a memoized call would replay the weight device's programs at the input's address | a `device()` comparison per memoized call costs host time | open: check in the slow path and key on the device id if a model ever mixes devices |
+| GRD-1 | Broadcast chains not acknowledged before the next reservation (K6 inside one chain) | K6-chain pairs in 606 / 1474 sweep signatures + every resident astream / wdist chain; no hang attributed | ISA NOC_CMD_PATH_RESERVE covers one's own previous transaction ("any initiator"); 2D / 1D / CCL senders are credit-gated by every receiver, astream / wdist are not | price ack-gated astream / wdist (a tree round trip per chunk), or S = 1 / one rectangle per group; decide [GRD] |
 
 - **(N9) d_small: the resident-weight loss outside request head-of-line.** ff2_8b M=128 P2c1k1: D 64 94.05 us vs D 8
   91.51 with the head-of-line wait removed by the VC colouring (exabox 234476; 95.15 / 91.59 with vc = bank & 3); L1

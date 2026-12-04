@@ -11,6 +11,7 @@
 #include <regex>
 #include <stdexcept>
 
+#include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
@@ -273,6 +274,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         a.l1b_kb = v.l1b;
                         a.cb_room = cb_room_;
                         auto pl = build(w_, epi_, a);
+                        if (pl && !guard::bands_ok(w_, *pl)) {  // GRD: K6 (DESIGN.md §1.2), as BandsPlanner::build5
+                            pl.reset();
+                        }
                         if (pl) {
                             const double lb = lower_bound(w_, epi_, *pl);
                             jobs.push_back(Job{lb, P, cs, ks, v, std::move(*pl), *sh});
