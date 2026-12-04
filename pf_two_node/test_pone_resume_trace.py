@@ -16,11 +16,17 @@ Env: RS_H (chunks before h, 2), RS_AFTER (chunks after h, 3), RS_ARMS (win,nowin
 perf-trace §14 (resume alignment, PONE_RESUME_ALIGN): RS_HOFF (tokens past RS_H chunks: an off-grid h, e.g. 1536 -> h 11776) and RS_MODES
 (default "plain": B's chunks every chunk from h, as before). Modes: ``unaligned`` / ``aligned``: B's chunks are pone_driver.plan_chunks(h, n)
 with PONE_RESUME_ALIGN 0 / 1 (aligned: [h, ceil(h / chunk) * chunk), then on the grid). Each mode has its own E1 / E2 and its own fresh trace
-set per arm; the gates are per mode (traced == eager of the same mode, bitwise); 'b_replays_want' = B's chunks on the grid, full, not last."""
+set per arm; the gates are per mode (traced == eager of the same mode, bitwise); 'b_replays_want' = B's chunks on the grid, full, not last.
+
+perf-trace §15.6 (start classes at the full chunk, PONE_P_TRACE_START_CLASS): RS_SHIFT (tokens, default 0 = off; a multiple of
+lcm(chunk, 192), 15360 at 5120): one more eager pass E3 and, per arm after T2, a frozen pass T3, both with A on [0, h + RS_SHIFT) and B
+resumed at h + RS_SHIFT up to n + RS_SHIFT: every chunk of B starts in the bucket (start mod chunk, start mod 192) of the chunk RS_SHIFT
+before it, so T3 replays T1's traces (the resume chunk at h included) at other positions of their classes; gate T3 == E3 bitwise."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
@@ -37,6 +43,7 @@ NH = int(os.environ.get("RS_H", "2"))
 NA = int(os.environ.get("RS_AFTER", "3"))
 HOFF = int(os.environ.get("RS_HOFF", "0"))
 MODES = [m for m in os.environ.get("RS_MODES", "plain").split(",") if m]
+SHIFT = int(os.environ.get("RS_SHIFT", "0"))
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
 OUT = os.environ.get("PT_OUT", "/tmp")
 
@@ -81,7 +88,11 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
     h, n = NH * chunk + HOFF, (NH + NA) * chunk
-    max_seq = -(-max(n + chunk, 131072) // (4 * chunk)) * 4 * chunk
+    assert SHIFT % math.lcm(chunk, 192) == 0, (
+        SHIFT,
+        chunk,
+    )  # (RS_SHIFT: same (start mod chunk, start mod 192) for every chunk)
+    max_seq = -(-max(n + SHIFT + chunk, 131072) // (4 * chunk)) * 4 * chunk
     if os.environ.get("PT_ART"):
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 
@@ -103,7 +114,10 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
     settings.refresh()
     rt = P.runtime
-    d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(n + 256) // 128))
+    # (RS_SHIFT: the key owners' head slab covers n + RS_SHIFT, so the shifted chunks keep T1's store write plan (a chunk past the head
+    # writes no head rows: another plan, another key, eager))
+    head_pos = max(32768, -(-(n + SHIFT) // 4096) * 4096) if SHIFT else 32768
+    d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=head_pos, pages=-(-(n + SHIFT + 256) // 128))
     store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
     store.warm()
     # (the store's read views + the ring loader, as wire's build_backend under PONE_WIRE_RESUME=1, before any capture)
@@ -125,18 +139,20 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     nwin = min(P.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else P.n_layers
     from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 
-    def b_plan(mode):
-        """B's chunks [(lo, hi)]: every chunk from h (plain), or pone_driver.plan_chunks with PONE_RESUME_ALIGN 0 / 1"""
+    def b_plan(mode, sh=0):
+        """B's chunks [(lo, hi)]: every chunk from h (plain), or pone_driver.plan_chunks with PONE_RESUME_ALIGN 0 / 1 (``sh``: RS_SHIFT)"""
+        h_, n_ = h + sh, n + sh
         if mode == "plain":
-            return [(lo, min(lo + chunk, n)) for lo in range(h, n, chunk)]
+            return [(lo, min(lo + chunk, n_)) for lo in range(h_, n_, chunk)]
         assert mode in ("unaligned", "aligned"), mode
         monkeypatch.setenv("PONE_RESUME_ALIGN", "1" if mode == "aligned" else "0")
         try:
-            return [(c.lo, c.hi) for c in PD.plan_chunks(h, n, (chunk,), total=n)]
+            return [(c.lo, c.hi) for c in PD.plan_chunks(h_, n_, (chunk,), total=n_)]
         finally:
             monkeypatch.delenv("PONE_RESUME_ALIGN")
 
     plans = {m: b_plan(m) for m in MODES}
+    plans_sh = {m: b_plan(m, SHIFT) for m in MODES} if SHIFT else {}
     hdr = dict(
         chunk=chunk,
         h=h,
@@ -147,30 +163,35 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         carried=nwin,
         plans=plans,
     )
+    if SHIFT:
+        hdr.update(shift=SHIFT, plans_shifted=plans_sh, head_pos=head_pos)
     print(f"PONE_RTRACE build {json.dumps(hdr)}", flush=True)
     g = torch.Generator().manual_seed(31)
-    ids = torch.randint(100, 120000, (n + 1,), generator=g, dtype=torch.int64).numpy()
+    ids = torch.randint(100, 120000, (n + SHIFT + 1,), generator=g, dtype=torch.int64).numpy()
     from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
     from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
 
     keys_b = []
+    cur_h = [h]  # (B's h of the running pass: h, or h + RS_SHIFT)
     _key_of = rt._ptrace_key
 
     def _rec_key(st, start, *a, **k):  # (the key each chunk of B gets: its window carry pattern at its start)
         key = _key_of(st, start, *a, **k)
-        if int(start) >= h:
+        if int(start) >= cur_h[0]:
             keys_b.append((int(start), None if key is None else str(key.win)))
         return key
 
     monkeypatch.setattr(rt, "_ptrace_key", _rec_key)
 
-    def resume_b(rid, plan):
-        """request B: bound at h (views rebuilt), the slot history seeded, the window carry loaded from the rings, chunks ``plan`` of [h, n)"""
+    def resume_b(rid, plan, sh=0):
+        """request B: bound at h (views rebuilt), the slot history seeded, the window carry loaded from the rings, chunks ``plan`` of [h, n)
+        (``sh``: both moved by RS_SHIFT)"""
+        h_, n_ = h + sh, n + sh
         prev = store_api.install(store)
         try:
-            store.bind(user, None, h, n, False)
-            P.seed_history(0, torch.as_tensor(ids[:n]), h)
-            P.carry_restored(store, 0, None, h, list(range(nwin)))
+            store.bind(user, None, h_, n_, False)
+            P.seed_history(0, torch.as_tensor(ids[:n_]), h_)
+            P.carry_restored(store, 0, None, h_, list(range(nwin)))
             req_ids = ids if P.ids_ctx is not None else None
             for lo, hi in plan:
                 store.chunk(lo, hi, chunk)
@@ -182,7 +203,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                     actual_start=lo,
                     actual_end=hi,
                     request_id=rid,
-                    last=hi == n,
+                    last=hi == n_,
                     global_write_start=lo,
                     req_ids=req_ids,
                 )
@@ -200,12 +221,12 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
             else x
         )
 
-    def snap():
+    def snap(n_=n):
         out = {}
         for L in sorted(PS.SRC_RATIO):
             if L >= P.n_layers:
                 continue
-            e = torch.arange(n // PS.SRC_RATIO[L])
+            e = torch.arange(n_ // PS.SRC_RATIO[L])
             cols = d.gather(d.pool.phys_rows(user, L, e), mrow)
             out[f"lat{L}"] = torch.stack([cols[c] for c in range(len(cols))])
         for L, o in d.index_owner.items():
@@ -233,19 +254,23 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
         return out
 
-    def run(name, rid, mode=MODES[0]):
+    def run(name, rid, mode=MODES[0], sh=0):
         keys_b.clear()
+        cur_h[0] = h + sh
+        plan = plans_sh[mode] if sh else plans[mode]
         tw = time.time()
-        tm_a = P.prefill_store(rid, ids[: h + 1], h, store, user=user)  # (A: [0, h), its carries at h -> the rings)
+        tm_a = P.prefill_store(
+            rid, ids[: h + sh + 1], h + sh, store, user=user
+        )  # (A: [0, h), its carries at h -> the rings)
         tb = time.time()
-        tm_b = resume_b(rid + 1, plans[mode])
+        tm_b = resume_b(rid + 1, plan, sh)
         wall_req = (time.time() - tb) * 1e3
-        wall_b = round(wall_req / len(plans[mode]), 2)
-        sn = snap()
+        wall_b = round(wall_req / len(plan), 2)
+        sn = snap(n + sh)
         store.pool.release(int(user))
         store.pool.sync_page_table()
         print(
-            f"PONE_RTRACE pass {name} [{mode}] B {wall_b} ms a chunk, {round(wall_req, 1)} ms the request, {len(plans[mode])} chunks "
+            f"PONE_RTRACE pass {name} [{mode}] B {wall_b} ms a chunk, {round(wall_req, 1)} ms the request, {len(plan)} chunks "
             f"(A+B {round((time.time() - tw) * 1e3, 1)} ms; B store {tm_b}; B keys {keys_b})",
             flush=True,
         )
@@ -261,6 +286,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         return out
 
     rec = dict(hdr, arms={}, modes={})
+    e3s = {}
     arms = [a for a in os.environ.get("RS_ARMS", "win,nowin").split(",") if a]
     try:
         e2s = {}
@@ -285,6 +311,10 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 eager_deterministic=diff(e1, e2s[mode]),
             )
             del e1
+            if SHIFT:  # (§15.6: the shifted geometry's eager reference)
+                e3s[mode], rec["modes"][mode]["eager_shift_b_ms"], _, rec["modes"][mode]["eager_shift_b_req_ms"] = run(
+                    f"E3-{mode}", 8504 + 20 * j, mode, SHIFT
+                )
         if MODES == ["plain"]:
             rec["eager_b_ms"], rec["eager_deterministic"] = (
                 rec["modes"]["plain"]["eager_b_ms"],
@@ -329,6 +359,17 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 a["t2_vs_eager"] = diff(t2, e2)
                 del t2
                 a["t2_b_keyed"] = sum(kk is not None for _, kk in a["t2_b_keys"])
+                if (
+                    SHIFT
+                ):  # (§15.6: frozen, A and B moved by RS_SHIFT: B's chunks replay T1's traces at other starts of their classes)
+                    s0 = dict(rt.ptraces.stats)
+                    t3, a["t3_b_ms"], a["t3_b_keys"], a["t3_b_req_ms"] = run(
+                        f"T3-{arm}-{mode}", 9510 + 20 * j + 4 * k, mode, SHIFT  # (ids apart from every other pass's)
+                    )
+                    a["t3_vs_eager"] = diff(t3, e3s[mode])
+                    del t3
+                    a["t3_b_keyed"] = sum(kk is not None for _, kk in a["t3_b_keys"])
+                    a["t3_stats"] = {kk: int(v) - int(s0.get(kk, 0)) for kk, v in dict(rt.ptraces.stats).items()}
                 a["keys"] = [str(x) for x in rt.ptraces.traces]
                 a["stats"] = dict(rt.ptraces.stats)
                 a["why_eager"] = dict(rt.ptrace_why)
