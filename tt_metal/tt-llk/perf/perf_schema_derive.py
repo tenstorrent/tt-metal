@@ -97,18 +97,6 @@ def class_field_specs() -> dict:
             ):
                 continue
             fields = []
-            # A class that sets ``perf_report_compile_only`` adds no report columns
-            # (core.py's _dataclass_name_and_values returns nothing for it).
-            if any(
-                isinstance(s, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id == "perf_report_compile_only"
-                    for t in s.targets
-                )
-                for s in node.body
-            ):
-                specs.setdefault(node.name, fields)
-                continue
             for s in node.body:
                 if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
                     name = s.target.id

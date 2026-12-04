@@ -193,8 +193,10 @@ def matmul_ring_tile_counts(
     The real counts (A rt*kt, B kt*ct, result ``res_tiles``) when they fit in
     [l1_start, l1_end), so the kernel never wraps. Otherwise each buffer keeps
     the tiles one block touches (A: the (rt-1)*kt+1 tile span of one unpack
-    call, B: ct, result: ``block_tiles``) and the rest of L1 is shared in
-    proportion to the real bytes.
+    call, B: ct, result: ``block_tiles``) and the rest of L1 is shared between
+    A and B in proportion to the real bytes; the result takes what is left.
+    The kernel reads these counts back from the buffer addresses (A and B)
+    and from the end of L1 (result), so they are not passed to it.
     """
     wanted = (rt_dim * kt_dim, kt_dim * ct_dim, res_tiles)
     sizes = (tile_bytes_a, tile_bytes_b, tile_bytes_res)
@@ -211,9 +213,12 @@ def matmul_ring_tile_counts(
         )
     spare = budget - minimum_bytes
     counts = []
-    for want, floor, size in zip(wanted, minimum, sizes):
+    for want, floor, size in zip(wanted[:2], minimum[:2], sizes[:2]):
         share = spare * want * size // wanted_bytes
         counts.append(min(want, floor + share // size))
+    # The result buffer holds what is left of L1, as the kernel derives it from its base address
+    left = budget - counts[0] * tile_bytes_a - counts[1] * tile_bytes_b
+    counts.append(min(res_tiles, left // tile_bytes_res))
     return tuple(counts)
 
 

@@ -20,6 +20,18 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// Tiles a buffer holds: from the gap to the next buffer, or to the top of the stimuli region
+inline std::uint32_t buffer_tiles(const Operand& buffer, const Operand& next)
+{
+    return (next[0] - buffer[0]) / (buffer[1] - buffer[0]);
+}
+
+inline std::uint32_t result_buffer_tiles(const Operand& buffer_Res, std::uint32_t num_tiles)
+{
+    const std::uint32_t to_l1_end = (PERF_COUNTERS_BASE_ADDR - buffer_Res[0]) / (buffer_Res[1] - buffer_Res[0]);
+    return std::min(num_tiles, to_l1_end);
+}
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
@@ -84,8 +96,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool PARTIAL_FACE_A = params.PARTIAL_FACE_A;
     const bool PARTIAL_FACE_B = params.PARTIAL_FACE_B;
 
-    const std::uint32_t RING_TILES_A       = params.RING_TILES_A;
-    const std::uint32_t RING_TILES_B       = params.RING_TILES_B;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t num_faces_A        = params.num_faces_A;
@@ -98,6 +108,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool UNPACK_TRANSPOSE_FACES = params.UNPACK_TRANSPOSE_FACES;
     const Operand& buffer_A           = params.buffer_A;
     const Operand& buffer_B           = params.buffer_B;
+    const Operand& buffer_Res         = params.buffer_Res;
 #endif
 
     {
@@ -137,6 +148,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
+            const std::uint32_t RING_TILES_A = buffer_tiles(buffer_A, buffer_B);
+            const std::uint32_t RING_TILES_B = buffer_tiles(buffer_B, buffer_Res);
             LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_A[RING_TILES_A - 1])), "unpack A buffer top address is outside L1");
             LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[RING_TILES_B - 1])), "unpack B buffer top address is outside L1");
             std::uint32_t tile_a = 0;
@@ -298,7 +311,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t in0_tile_r_dim     = params.in0_tile_r_dim;
     const bool PARTIAL_FACE_PACK           = params.PARTIAL_FACE_PACK;
-    const std::uint32_t RING_TILES_RES     = params.RING_TILES_RES;
     const std::uint32_t TILE_SIZE_PACK     = params.TILE_SIZE_PACK;
     const int num_faces                    = params.num_faces;
     const int DST_INDEX                    = params.DST_INDEX;
@@ -329,6 +341,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
+            const std::uint32_t RING_TILES_RES = result_buffer_tiles(buffer_Res, NUM_BLOCKS * NUM_TILES_IN_BLOCK);
             LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[RING_TILES_RES - 1])), "pack result buffer top address is outside L1");
             std::uint32_t tile_res = 0;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)

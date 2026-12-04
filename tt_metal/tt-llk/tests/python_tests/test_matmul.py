@@ -37,7 +37,6 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATMUL_RING_TILES,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -137,7 +136,6 @@ def _matmul_test_config_kwargs(
     matmul_dims,
     variant_stimuli,
     loop_factor,
-    ring_tiles,
 ):
     return {
         "test_name": "sources/matmul_test.cpp",
@@ -156,7 +154,6 @@ def _matmul_test_config_kwargs(
             NUM_FACES(),
             PARTIAL_FACE(),
             IN_TILE_DIMS(),
-            MATMUL_RING_TILES(*ring_tiles),
             TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
             NUM_BLOCKS(),
             NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim),
@@ -216,7 +213,6 @@ def _run_matmul_test(
                     tile_count_res=ring_tiles[2],
                 ),
                 loop_factor,
-                ring_tiles,
             ),
         )
         configuration.run(perf_report)
@@ -280,7 +276,6 @@ def _run_matmul_test(
                 tile_count_res=matmul_dims.output_tile_cnt,
             ),
             loop_factor,
-            ring_tiles,
         ),
         boot_mode=boot_mode,
     )

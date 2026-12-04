@@ -41,7 +41,6 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATMUL_RING_TILES,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -326,16 +325,6 @@ def test_perf_math_matmul(
                 matmul_config.tile_dimensions.in0_tile_c_dim,
                 matmul_config.tile_dimensions.in1_tile_r_dim,
                 matmul_config.tile_dimensions.in1_tile_c_dim,
-            ),
-            MATMUL_RING_TILES(
-                # Tile counts the kernel indexes (a tiny tile is a whole tile there), so it never wraps
-                matmul_config.tile_dimensions.rt_dim
-                * matmul_config.tile_dimensions.kt_dim,
-                matmul_config.tile_dimensions.kt_dim
-                * matmul_config.tile_dimensions.ct_dim,
-                matmul_config.tile_dimensions.rt_dim
-                * matmul_config.tile_dimensions.ct_dim
-                * num_blocks,
             ),
         ],
         variant_stimuli=StimuliConfig(

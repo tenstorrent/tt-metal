@@ -8,7 +8,6 @@ import pytest
 from helpers.matmul_sweep import matmul_ring_tile_counts
 from helpers.test_variant_parameters import (
     LOOP_FACTOR,
-    MATMUL_RING_TILES,
     RuntimeParameter,
     TemplateParameter,
 )
@@ -30,6 +29,7 @@ def test_ring_shrinks_to_the_l1_budget_and_keeps_one_block():
     a, b, res = counts(1, 16, 32, 16, 16, end)
     assert (a, b, res) != (32, 512, 16)
     assert a >= 1 and b >= 16 and res >= 16
+    assert (a + b + res) * TILE == end - START or res == 16
     assert (a + b + res) * TILE <= end - START
     assert b < 512
 
@@ -47,9 +47,3 @@ def test_loop_factor_is_a_template_and_a_runtime_parameter():
     assert isinstance(param, RuntimeParameter)
     assert param.convert_to_cpp() == "constexpr std::uint32_t LOOP_FACTOR = 7;"
     assert param.convert_to_struct_fields() == ("std::uint32_t LOOP_FACTOR;", "I")
-
-
-def test_matmul_ring_tiles_struct_layout():
-    fields, fmt = MATMUL_RING_TILES(1, 2, 3).convert_to_struct_fields()
-    assert fmt == "III"
-    assert fields.count("std::uint32_t") == 3

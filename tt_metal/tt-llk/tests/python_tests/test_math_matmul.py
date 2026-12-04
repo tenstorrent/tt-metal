@@ -53,7 +53,6 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATMUL_RING_TILES,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -414,16 +413,6 @@ def run_math_matmul(
             runtimes=[
                 TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
                 NUM_BLOCKS(num_blocks),
-                MATMUL_RING_TILES(
-                    # Tile counts the kernel indexes (a tiny tile is a whole tile there), so it never wraps
-                    matmul_config.tile_dimensions.rt_dim
-                    * matmul_config.tile_dimensions.kt_dim,
-                    matmul_config.tile_dimensions.kt_dim
-                    * matmul_config.tile_dimensions.ct_dim,
-                    matmul_config.tile_dimensions.rt_dim
-                    * matmul_config.tile_dimensions.ct_dim
-                    * num_blocks,
-                ),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
                 UNPACK_TRANS_FACES(transpose),

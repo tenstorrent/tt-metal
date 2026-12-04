@@ -1809,37 +1809,6 @@ class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
 
 
 @dataclass
-class MATMUL_RING_TILES(RuntimeParameter):
-    """Tiles each matmul L1 buffer (A, B, result) holds; the kernel's running tile index wraps there.
-
-    Derived from the sweep point, so it stays out of perf reports (it would otherwise change every point's key).
-    """
-
-    perf_report_compile_only = True
-
-    ring_tiles_a: int
-    ring_tiles_b: int
-    ring_tiles_res: int
-
-    def convert_to_cpp(self) -> str:
-        return "\n".join(
-            [
-                f"constexpr std::uint32_t RING_TILES_A = {self.ring_tiles_a};",
-                f"constexpr std::uint32_t RING_TILES_B = {self.ring_tiles_b};",
-                f"constexpr std::uint32_t RING_TILES_RES = {self.ring_tiles_res};",
-            ]
-        )
-
-    def convert_to_struct_fields(self) -> tuple[str, str]:
-        lines = [
-            "std::uint32_t RING_TILES_A;",
-            "std::uint32_t RING_TILES_B;",
-            "std::uint32_t RING_TILES_RES;",
-        ]
-        return "\n".join(lines), "III"
-
-
-@dataclass
 class TOP32_GEOMETRY(RuntimeParameter):
     """Top32 row geometry: runtime in normal builds, generated constants in SoL."""
 
