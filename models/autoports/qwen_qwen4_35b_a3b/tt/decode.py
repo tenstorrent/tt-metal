@@ -32,6 +32,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     build_gdn_layer,
     build_head_program,
     build_ple_program,
+    build_pos_program,
     build_programs,
     build_qsa_layer,
     free_cores,
@@ -60,6 +61,11 @@ class DecodeStack:
         self.cache_dir, self.probe, self.moe_ids, self.verbose = cache_dir, probe, moe_ids, verbose
         self.pools["ple"] = {}
         fns, keys = [], []
+        self.pools["pos"] = {}
+        if any(L in QSA_LAYERS for L in self.layers):  # the step's first program: QSA positions from the decode rows
+            fns.append(lambda ex: build_pos_program(mesh, B, state.decode.t, state.shared_pos, probe=probe, tiny=tiny,
+                                                    l1_pool=self.pools["pos"], l1_extra=ex))  # fmt: skip
+            keys.append(("pos", None))
         for L in self.layers:
             if L == PLE_LAYER:  # layer 1: the PLE program first
                 fns.append(lambda ex, L=L: self._build(L, ex, ple=True))
@@ -75,7 +81,9 @@ class DecodeStack:
         hs = build_programs(fns)
         for (kind, L), h in zip(keys, hs):
             self.programs.append(h.prog)
-            if kind == "head":
+            if kind == "pos":
+                self.pos_handle = h
+            elif kind == "head":
                 self.head = h
             elif kind == "ple":
                 self.ple_handle = h

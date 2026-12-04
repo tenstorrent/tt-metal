@@ -19,7 +19,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.decode import DecodeStack
-from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS, DeviceState
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import default_dir
@@ -63,12 +63,10 @@ def run(args):
         res["state_s"] = time.time() - t0
         ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False, head=args.head)
         res["weights_s"], res["build_s"] = ds.load_s, ds.build_s
-        has_qsa = any(L in QSA_LAYERS for L in layers)
         worst = [0.0, 1.0, 0.0]
         traced = False
         for t in range(args.steps):
-            if has_qsa:
-                st.set_positions([P + t] * B)
+            # QSA positions: the stack's first program copies them from the decode rows (no host write per step)
             # teacher forcing: every step's decode rows = the golden token / position / n-gram ctx (PLE, head)
             p_ = P + t
             st.decode.set(HS.DecodeState.rows([ids[p_]] * B + [0] * (32 - B), [p_] * B + [0] * (32 - B),

@@ -21,7 +21,7 @@ import torch
 import ttnn
 
 from . import gdn_ref as R
-from .builder import TILE, MkBuilder
+from .builder import TILE, Call, MkBuilder, Stage
 from .far_stage import DEFAULT_LANES, ArOut, FabricAllReduceStage, FarMatvec
 from .gdn_layout import in_proj_perm
 from .gdn_stage import GdnMk, GdnStage
@@ -235,6 +235,47 @@ def build_head_program(mesh, B: int, stream: GrStream, state, lw, *, probe=True,
     cores = [c for c in free_cores(b, [PRODUCER] + lanes) if c not in glue]
     h.hd = add_head(b, stream, lw.weights.gr("mix"), lw.weights.lm_head, PRODUCER, cores, state, lw["emb"],
                     wdtype=wdtype)  # fmt: skip
+    h.b = b
+    h.mark_slot = dense_marks(b)
+    h.prog = b.build()
+    return h
+
+
+class PosSync(Stage):
+    """the step's QSA positions from the head's decode state rows (kernels/stages/pos_sync.hpp): one BRISC on `core`
+    copies word S_POS of every slot's DecodeState row into the QSA "pos" tensor (one device position source: the head
+    advances S_POS, every QSA layer reads "pos"; the host writes nothing per step)"""
+
+    headers = ("stages/pos_sync.hpp",)
+
+    def __init__(self, core, decode_t, pos_t):
+        self.name, self.core, self.dec, self.pos = "pos_sync", tuple(core), decode_t, pos_t
+
+    def setup(self, b):
+        b.role("pos", [self.core])
+        self.scr = b.cb("pos_scr", [self.core], "u32", 1, page_bytes=32 * 64 + 128 + 64)
+
+    def tensors(self):
+        return [self.dec, self.pos]
+
+    def calls(self, b):
+        from .head_stage import STATE_WORDS
+
+        args = [self.dec.buffer_address(), self.pos.buffer_address()]
+        ct = list(ttnn.TensorAccessorArgs(self.dec).get_compile_time_args())
+        ct += list(ttnn.TensorAccessorArgs(self.pos).get_compile_time_args())
+        c = dict(B=b.batch, ROW_B=4 * STATE_WORDS, S_POS=1, SCR=self.scr)
+        return [Call("pos", "br", "pos_sync", c, rt=lambda chip, core: list(args), ct=ct)]
+
+
+def build_pos_program(mesh, B: int, decode_t, pos_t, *, probe=False, tiny: bool = False, l1_pool=None, l1_extra=None):
+    """the step's first program: PosSync on one free core (layer.PosSync)"""
+    h = LayerHandle()
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
+    use_l1_pool(b, l1_pool, l1_extra)
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    core = free_cores(b, [PRODUCER] + lanes)[-1]
+    b.add(PosSync(core, decode_t, pos_t))
     h.b = b
     h.mark_slot = dense_marks(b)
     h.prog = b.build()
