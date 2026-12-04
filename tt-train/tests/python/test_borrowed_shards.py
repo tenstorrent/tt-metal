@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for ttml.core.distributed.borrowed_shards_to_device and borrowed_shards_host."""
+
+import ml_dtypes
+import numpy as np
+import pytest
+
+import ttnn
+import ttml
+
+
+def _bf16_u16(shape, seed):
+    """Random bf16 values as both float32 reference and C-contiguous uint16 bit-pattern view."""
+    arr_bf16 = np.random.default_rng(seed).uniform(-2.0, 2.0, shape).astype(ml_dtypes.bfloat16)
+    arr_u16 = np.ascontiguousarray(arr_bf16.view(np.uint16))
+    return arr_u16, arr_bf16.astype(np.float32)
+
+
+def _to_f32(t):
+    return ttnn.to_torch(t).float().numpy()
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize("memory_config", [None, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+def test_borrowed_shards_to_device_round_trip(memory_config):
+    """Uploading a borrowed uint16 bf16 array preserves every bit and honors memory_config."""
+    u16, want = _bf16_u16((1, 1, 32, 64), seed=7)
+    dev = ttml.core.distributed.borrowed_shards_to_device([u16], memory_config=memory_config)
+    assert dev.layout == ttnn.Layout.ROW_MAJOR
+    assert dev.dtype == ttnn.DataType.BFLOAT16
+    if memory_config is not None:
+        assert dev.memory_config() == memory_config
+    np.testing.assert_array_equal(_to_f32(dev), want)
+
+
+@pytest.mark.requires_device
+def test_borrowed_shards_host_is_zero_copy():
+    """Mutating the backing numpy array before copy_host_to_device_tensor changes what lands on device."""
+    u16, _ = _bf16_u16((1, 1, 32, 64), seed=11)
+    host = ttml.core.distributed.borrowed_shards_host([u16])
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    dst = ttnn.empty((1, 1, 32, 64), dtype=ttnn.DataType.BFLOAT16, layout=ttnn.Layout.ROW_MAJOR, device=device)
+
+    # Overwrite the numpy buffer in place AFTER creating the borrowed host tensor: a copy would miss this write.
+    u16_after, want_after = _bf16_u16((1, 1, 32, 64), seed=19)
+    u16[...] = u16_after
+    ttnn.copy_host_to_device_tensor(host, dst)
+    ttnn.synchronize_device(device)
+    np.testing.assert_array_equal(_to_f32(dst), want_after)
+
+
+@pytest.mark.requires_device
+def test_borrowed_shards_rejects_bad_inputs(expect_error):
+    """Empty list, wrong shard count, and 0-D shards raise ValueError."""
+    u16, _ = _bf16_u16((1, 1, 32, 32), seed=1)
+    with expect_error(ValueError, "must not be empty"):
+        ttml.core.distributed.borrowed_shards_to_device([])
+    with expect_error(ValueError, "must not be empty"):
+        ttml.core.distributed.borrowed_shards_host([])
+    with expect_error(ValueError, "expected one shard per mesh device"):
+        ttml.core.distributed.borrowed_shards_host([u16, u16])
+    scalar = np.array(0x3F80, dtype=np.uint16)
+    with expect_error(ValueError, "rank >= 1"):
+        ttml.core.distributed.borrowed_shards_host([scalar])
+
+
+@pytest.mark.requires_device
+def test_borrowed_shards_per_device_on_mesh(tp_mesh, expect_error):
+    """Each device on a 1x2 mesh receives its own shard in row-major coordinate order, and shape mismatches fail."""
+    u0, want0 = _bf16_u16((1, 1, 32, 64), seed=31)
+    u1, want1 = _bf16_u16((1, 1, 32, 64), seed=32)
+
+    dev = ttml.core.distributed.borrowed_shards_to_device([u0, u1])
+    shards = [_to_f32(s) for s in ttnn.get_device_tensors(dev.cpu())]
+    assert len(shards) == 2
+    np.testing.assert_array_equal(shards[0], want0)
+    np.testing.assert_array_equal(shards[1], want1)
+
+    # Same element count (64) but different per-dimension shapes must still be rejected.
+    a, _ = _bf16_u16((1, 1, 2, 32), seed=33)
+    b, _ = _bf16_u16((1, 1, 4, 16), seed=34)
+    with expect_error(ValueError, "shape differs"):
+        ttml.core.distributed.borrowed_shards_host([a, b])
