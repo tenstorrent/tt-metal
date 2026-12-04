@@ -249,7 +249,7 @@ constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNT
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, const ckernel::TensorShape tensor_shape)
 {
     _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, tensor_shape, 0 /* tile_dst_rt_offset */);
+        output_address, output_format, tensor_shape, 0 /*tile_dst_rt_offset*/);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
