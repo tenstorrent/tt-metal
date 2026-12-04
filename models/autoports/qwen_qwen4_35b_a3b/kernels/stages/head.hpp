@@ -169,6 +169,20 @@ FORCE_INLINE uint32_t byte_to_bf16(uint32_t v) {
     const uint32_t e = 31 - __builtin_clz(v);
     return ((127 + e) << 7) | ((v << (7 - e)) & 0x7F);
 }
+// byte -> bf16 bits as a table (the merge encodes 192 bytes per user; no clz on the DM RISCs)
+struct ByteBf16Tab {
+    uint16_t v[256];
+    constexpr ByteBf16Tab() : v() {
+        for (uint32_t b = 1; b < 256; ++b) {
+            uint32_t e = 0;
+            while ((b >> (e + 1)) != 0) {
+                ++e;
+            }
+            v[b] = static_cast<uint16_t>(((127 + e) << 7) | ((b << (7 - e)) & 0x7F));
+        }
+    }
+};
+constexpr ByteBf16Tab B2BF{};
 FORCE_INLINE uint32_t bf16_to_byte(uint32_t b) {
     b &= 0xFFFF;
     if (b == 0) {
@@ -546,12 +560,12 @@ FORCE_INLINE void hd_merge() {
                 hi[0] = 0xFFFFFFFFu;
             }
             sift(0, SLOTS);
-            e[6 * i + 0] = hd::byte_to_bf16(k & 0xFF);
-            e[6 * i + 1] = hd::byte_to_bf16((k >> 8) & 0xFF);
-            e[6 * i + 2] = hd::byte_to_bf16((k >> 16) & 0xFF);
-            e[6 * i + 3] = hd::byte_to_bf16(k >> 24);
-            e[6 * i + 4] = hd::byte_to_bf16(id & 0xFF);
-            e[6 * i + 5] = hd::byte_to_bf16((id >> 8) & 0xFF);
+            e[6 * i + 0] = hd::B2BF.v[k & 0xFF];
+            e[6 * i + 1] = hd::B2BF.v[(k >> 8) & 0xFF];
+            e[6 * i + 2] = hd::B2BF.v[(k >> 16) & 0xFF];
+            e[6 * i + 3] = hd::B2BF.v[k >> 24];
+            e[6 * i + 4] = hd::B2BF.v[id & 0xFF];
+            e[6 * i + 5] = hd::B2BF.v[(id >> 8) & 0xFF];
         }
         // row u of the [TR, 512] tile buffer: run r (columns 16 r .. 16 r + 15) -> tile r / 2, face (u/16)*2 + r%2
         for (uint32_t r = 0; r < 12; ++r) {
