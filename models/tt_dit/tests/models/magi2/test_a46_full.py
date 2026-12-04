@@ -241,7 +241,7 @@ def test_full_ab(mesh_device):
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model = pipe.transformer
-    model.speculate, model.trace = False, False
+    model.speculate, model.trace = False, os.environ.get("MAGI2_FULL_AB_TRACE") == "1"  # a48: traced A/B option
     pair, pair_rows, tv, ta = _full_inputs(pipe, model, seconds)
 
     def step():

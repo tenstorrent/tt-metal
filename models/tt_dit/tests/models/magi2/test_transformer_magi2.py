@@ -646,7 +646,7 @@ def test_ring_experts(mesh_device):
         res["max_diff_second_call"] = float((on2.float() - off.float()).abs().max())
         res["finite"] = bool(torch.isfinite(on1.float()).all())
         logger.info(f"RING EXPERTS rows {rows}: {res}")
-        if os.environ.get("MAGI2_RING_COMBINE_TEST", "1") == "1":  # v2: combine + reduce-scatter as a ring program
+        if os.environ.get("MAGI2_RING_COMBINE_TEST", "0") == "1":  # (254743: wrong results, slower: off)  # v2: combine + reduce-scatter as a ring program
             ring_experts.COMBINE["on"] = True
             calls = ring_experts.COMBINE["calls"]
             try:
@@ -670,10 +670,22 @@ def test_ring_experts(mesh_device):
             ring_experts.COMBINE["on"] = False
             logger.info(f"RING EXPERTS rows {rows} combine: {res}")
         if timing:
+            import time
+
             for rep in range(2):
                 for on in (False, True):
                     res[f"dev_ms_{'on' if on else 'off'}_{rep}"] = _traced_ms(mesh_device, lambda: run(on))
                     logger.info(f"RING EXPERTS rows {rows} so far: {res}")
+            for on in (False, True):  # untraced: host dispatch included; host_ms: the calls' host time alone
+                run(on)
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):
+                    run(on)
+                t1 = time.time()
+                ttnn.synchronize_device(mesh_device)
+                res[f"untraced_ms_{'on' if on else 'off'}"] = round((time.time() - t0) * 100, 3)
+                res[f"host_ms_{'on' if on else 'off'}"] = round((t1 - t0) * 100, 3)
             # the parts: gathered path (x all-gather, untilize of the gathered rows, expert kernel) vs the ring
             # program (local untilize, ring experts); MAGI2_RING_DIAG variants of the ring program (wrong results)
             from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
