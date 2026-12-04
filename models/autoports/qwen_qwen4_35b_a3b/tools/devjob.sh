@@ -12,6 +12,7 @@ HANG_S=${HANG_S:-600}
 exec 9>$LOCK
 echo "[devjob] waiting for board lock ($NAME)" >&2
 flock 9
+LOCKED=$(date -u +%T)
 # pre-commit stashes unstaged edits of the whole shared tree while its hooks run: wait until no commit is in progress
 # (git holds .git/index.lock while the hooks run), at most 60 s, so the job does not import or JIT-compile a
 # half-stashed tree. (Not pgrep: other agents' shell command lines mention pre-commit and matched falsely.)
@@ -49,6 +50,6 @@ fi
 # commits made by other agents while this job ran may have stashed files it read: flag them (rerun if results look odd)
 NCOMMITS=$(git -C $REPO rev-list --count --since="$START" HEAD 2>/dev/null || echo 0)
 TREE=""; [ "$NCOMMITS" != "0" ] && TREE=" tree_changed=$NCOMMITS"
-echo "$NAME start=$START end=$END rc=$RC unclean=$UNCLEAN commit=$COMMIT log=$LOG$TREE" >> $JL
+echo "$NAME start=$START end=$END rc=$RC unclean=$UNCLEAN commit=$COMMIT log=$LOG$TREE locked=$LOCKED" >> $JL
 echo "[devjob] end $NAME rc=$RC unclean=$UNCLEAN" >&2
 exit $RC
