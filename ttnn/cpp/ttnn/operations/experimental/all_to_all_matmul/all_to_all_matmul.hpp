@@ -18,7 +18,7 @@
 namespace ttnn::experimental {
 
 // What a call keeps between calls, owned by the caller: the global semaphores whose counts carry from one call to the
-// next (in L1_SMALL when the mesh has it). Made once by all_to_all_matmul_resources for one set of call arguments and
+// next. Made once by all_to_all_matmul_resources for one set of call arguments and
 // passed to every such call (traced or not). Resources made for the largest chunk (tokens per device) of a call site
 // also serve its smaller ones: a call takes as many semaphores as it needs and refuses resources that hold too few.
 // Everything else a call uses in L1 (the forward direction's landing ring included) is a circular buffer of its
@@ -106,8 +106,9 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
 // The global semaphores a call with these arguments keeps between calls, allocated now. Creating semaphores writes to
 // the device and synchronizes the mesh, so it is refused while a trace is being captured: make the resources before
 // begin_trace_capture. qk_rope_head_dim: the q-stem call's (nullopt: the plain call's); in_dim, out_dim: the call's
-// direction; row_blocks: the q-stem call's (resources made with fewer row blocks, e.g. the default 1, also serve the
-// call).
+// direction; row_blocks: the call's (a plan with more row blocks can need more counters, so make the resources with
+// the row_blocks of the calls they serve); semaphore_buffer_type: L1 (default) or L1_SMALL, for a caller that sized its
+// L1_SMALL region to hold them (the op only takes their addresses).
 AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -119,6 +120,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     const std::optional<int32_t>& qk_rope_head_dim = std::nullopt,
     int32_t in_dim = 1,
     int32_t out_dim = 2,
-    int32_t row_blocks = 1);
+    int32_t row_blocks = 1,
+    tt::tt_metal::BufferType semaphore_buffer_type = tt::tt_metal::BufferType::L1);
 
 }  // namespace ttnn::experimental

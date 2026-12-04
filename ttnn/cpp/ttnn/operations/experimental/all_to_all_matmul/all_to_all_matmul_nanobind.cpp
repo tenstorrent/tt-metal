@@ -97,7 +97,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
     using Resources = ttnn::experimental::AllToAllMatmulResources;
     nb::class_<Resources>(mod, "AllToAllMatmulResources", R"doc(
         What calls of ``ttnn.experimental.all_to_all_matmul`` with one set of arguments keep between calls: the global
-        semaphores whose counts carry from one call to the next (in L1_SMALL when the mesh has it). Everything else a
+        semaphores whose counts carry from one call to the next. Everything else a
         call uses in L1 is a circular buffer of its program, held only while it runs. Made by
         ``ttnn.experimental.all_to_all_matmul_resources``; dropping the last reference frees it.
         )doc")
@@ -192,14 +192,17 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         mod,
         R"doc(
         Allocates the global semaphores that ``ttnn.experimental.all_to_all_matmul`` with these arguments keeps between
-        calls (in L1_SMALL when the mesh has it) and returns them as an
+        calls and returns them as an
         ``AllToAllMatmulResources``, to pass as ``resources`` to every such call, traced or not. Make it once per set of
         arguments, before ``begin_trace_capture`` (making it writes to the device and synchronizes the mesh, which a
         trace capture refuses). Calls sharing one object must not run concurrently. Resources made for a call site's
         largest chunk (tokens per device) also serve its smaller chunks; a call refuses resources too small for it.
 
         Takes the call's arguments: ``qk_rope_head_dim`` for a q-stem call, ``in_dim=2, out_dim=1`` for the converse.
-        Resources made with fewer ``row_blocks`` (e.g. the default 1) also serve a q-stem call with more.
+        Make them with the ``row_blocks`` of the calls they serve: a plan with more row blocks can need more counters,
+        and a call refuses resources that hold too few.
+        ``semaphore_buffer_type``: ``ttnn.BufferType.L1`` (default) or ``ttnn.BufferType.L1_SMALL``, for a caller that
+        sized its L1_SMALL region (``l1_small_size`` at device open) to hold them; the op only takes their addresses.
         )doc",
         &ttnn::experimental::all_to_all_matmul_resources,
         nb::arg("input_tensor"),
@@ -213,7 +216,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("qk_rope_head_dim") = nb::none(),
         nb::arg("in_dim") = 1,
         nb::arg("out_dim") = 2,
-        nb::arg("row_blocks") = 1);
+        nb::arg("row_blocks") = 1,
+        nb::arg("semaphore_buffer_type") = tt::tt_metal::BufferType::L1);
 }
 
 }  // namespace ttnn::operations::experimental

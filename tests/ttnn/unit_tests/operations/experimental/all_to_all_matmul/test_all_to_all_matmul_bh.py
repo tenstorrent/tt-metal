@@ -653,6 +653,28 @@ def _qstem_call(shape, mesh_device, resources, seed):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.post_commit
+def test_resources_semaphore_buffer_type(mesh_device, device_params, expect_error):
+    """The caller picks where the semaphores live: L1 by default; a buffer type other than L1 or L1_SMALL is refused
+    before anything is allocated."""
+    H, K, R, N, S = QSTEM_SMALL
+    q, w = qstem_inputs(QSTEM_SMALL, seed=45)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=R, compute_kernel_config=compute_config())
+    res = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, semaphore_buffer_type=ttnn.BufferType.L1, **kw)
+    check_qstem(
+        *ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=res, **kw),
+        qstem_reference(q, w, QSTEM_SMALL),
+        ttnn.bfloat16,
+        "L1 semaphores",
+    )
+    with expect_error(ValueError, "semaphore_buffer_type"):
+        ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, semaphore_buffer_type=ttnn.BufferType.DRAM, **kw)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.post_commit
 def test_qstem_resources_keep_no_landing_l1(mesh_device, device_params):
     """The resources hold only global semaphores (a word per core each; L1_SMALL when the mesh has it): the landing
     ring is a circular buffer of the call's program, so no L1 stays occupied below the semaphores between calls, and
@@ -716,18 +738,24 @@ def test_qstem_resources_from_larger_chunk(mesh_device, device_params, shape):
 )
 @pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
 def test_qstem_row_blocks(mesh_device, device_params, shape, S, row_blocks):
-    """Row blocks: the torch reference, bit-identical to one block, on resources made for one block, twice in a row
-    (the "slots freed" counters return to zero) and from a replayed trace."""
+    """Row blocks: the torch reference, bit-identical to one block, twice in a row (the "slots freed" counters return to
+    zero) and from a replayed trace, on resources made with the call's row_blocks (a plan with more row blocks can need
+    more arrival counters: with the antipode split, Kimi at S=1280 in 2 blocks needs 2 per core, in 1 block 1)."""
     H, K, R, N, _ = shape
     shape = (H, K, R, N, S)
     q, w = qstem_inputs(shape, seed=50)
     q_tt = qstem_to_mesh(q, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     ref = qstem_reference(q, w, shape)
+    one = [per_device(x) for x in qstem(q_tt, w_tt, shape)]
     resources = resources_for(
-        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), qk_rope_head_dim=R
+        q_tt,
+        w_tt,
+        cluster_axis=CLUSTER_AXIS,
+        compute_kernel_config=compute_config(),
+        qk_rope_head_dim=R,
+        row_blocks=row_blocks,
     )
-    one = [per_device(x) for x in qstem(q_tt, w_tt, shape, resources=resources)]
 
     def same_as_one(outs, tag):
         check_qstem(*outs, ref, ttnn.bfloat16, tag)
