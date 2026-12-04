@@ -98,3 +98,19 @@ def test_concat_row_shift_default_unchanged(device, row_counts):
         entries = device.num_program_cache_entries()
         _run(device, [rows + 32 for rows in row_counts], 64, [1], ttnn.bfloat16, runtime_shapes=False)
         assert device.num_program_cache_entries() == entries + 1
+
+
+@pytest.mark.parametrize("row_counts", [[17, 15], [3, 40]])
+def test_concat_row_shift_extra_width_padding(device, row_counts):
+    # Inputs padded wider than their tile-rounded width keep the per-shape
+    # path, since the row-shift program sizes their pages from the output's
+    # width.
+    torch.manual_seed(0)
+    torch_inputs = [torch.randn(1, 1, rows, 17, dtype=torch.bfloat16) for rows in row_counts]
+    inputs = []
+    for t in torch_inputs:
+        row_major = ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        padded_rows = -(-t.shape[-2] // 32) * 32
+        inputs.append(ttnn.tilize_with_val_padding(row_major, [1, 1, padded_rows, 64], 0.0))
+    output = ttnn.concat(inputs, dim=-2, runtime_shapes=True)
+    assert torch.equal(ttnn.to_torch(output), torch.cat(torch_inputs, dim=-2)), f"rows {row_counts}"
