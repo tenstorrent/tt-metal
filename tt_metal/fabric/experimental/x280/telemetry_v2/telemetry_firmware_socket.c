@@ -5,9 +5,16 @@
 #include "noc.h"
 #include "rt/x280_idle.h"
 
+#include "arc_info.h"
 #include "common/heart_beat.h"
 #include "common/telemetry_protocol.h"
 #include "telemetry_helpers.h"
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+static ArcInfo g_arc_info = {.do_not_put_into_bss_pal = 1867, .version = 0, .length = 0};
+static uint32_t g_arc_values[256] = {1867};
+
 
 // TODO: Put in common place so both sides can grab it.
 #define kConfigAddr 0x08133000
@@ -46,6 +53,7 @@ const uint64_t g_ticks_per_ms = X280_MTIME_HZ / 1000;
 const uint64_t g_ticks_per_2s = g_ticks_per_ms * 2000;
 uint64_t g_next_heartbeat = 1867;
 
+
 void heart_beat() {
     if (x280_mtime() >= g_next_heartbeat) {
         g_next_heartbeat += g_ticks_per_ms;
@@ -56,23 +64,94 @@ void heart_beat() {
     }
 }
 
+
+bool read_arc() {
+    bool result = true;
+
+    x280_noc_coord_t coords = {.x = 8, .y = 0};
+    volatile uint32_t* arc_table_ptr = NULL;
+    noc_window_status_t win_status = noc_open_window_2m(
+        16, /* ARC can overwrite 0-15. */
+        coords,
+        0x80030434, /* SCRATCH_RAM_13 on ARC. */
+        NOC_ORDER_DEFAULT,
+        (volatile void**)&arc_table_ptr);
+    if (win_status != NOC_WINDOW_OPEN) {
+        result = false;
+        goto cleanup;
+    }
+
+    // Just keep looping untl we see the value goto non-zero.
+    // TODO: We should give up at some point?
+    while (*arc_table_ptr == 0) {
+        heart_beat();
+    }
+
+    // We now have the address of the table, map that in.
+    volatile uint32_t* arc_table = NULL;
+    win_status = noc_open_window_2m(
+        16, /* ARC can overwrite 0-15. */
+        coords,
+        *arc_table_ptr, /* value in SCRATCH_RAM_13 on ARC. */
+        NOC_ORDER_DEFAULT,
+        (volatile void**)&arc_table);
+    if (win_status != NOC_WINDOW_OPEN) {
+        result = false;
+        goto cleanup;
+    }
+
+    g_arc_info.version = arc_table[0];
+    g_arc_info.length = arc_table[1] > 256 ? 256 : arc_table[1];
+    copy_u32_memory(g_arc_info.data, arc_table + 2, g_arc_info.length);
+
+cleanup:
+    noc_clear_tlb_2m(16);
+
+    return result;
+}
+
+uint32_t get_arc_value(uint16_t value_index) {
+    uint32_t value = 0;
+
+    x280_noc_coord_t coords = {.x = 8, .y = 0};
+    volatile uint32_t* arc_value_table_ptr = NULL;
+    noc_window_status_t win_status = noc_open_window_2m(
+        16, /* ARC can overwrite 0-15. */
+        coords,
+        0x80030430, /* SCRATCH_RAM_12 on ARC. */
+        NOC_ORDER_DEFAULT,
+        (volatile void**)&arc_value_table_ptr);
+    if (win_status != NOC_WINDOW_OPEN) {
+        goto cleanup;
+    }
+
+    // We now have the address of the value table, map that in.
+    volatile uint32_t* arc_value_table = NULL;
+    win_status = noc_open_window_2m(
+        16, /* ARC can overwrite 0-15. */
+        coords,
+        *arc_value_table_ptr, /* value in SCRATCH_RAM_12 on ARC. */
+        NOC_ORDER_DEFAULT,
+        (volatile void**)&arc_value_table);
+    if (win_status != NOC_WINDOW_OPEN) {
+        goto cleanup;
+    }
+
+    value = arc_value_table[value_index];
+
+cleanup:
+    noc_clear_tlb_2m(16);
+
+    return value;
+}
+
 uint32_t calculate_pages(uint32_t bytes_to_send) {
-    if (bytes_to_send <= kPageSizeBytes) {
-        return 1;
+    if (bytes_to_send == 0) {
+        return 0;
     }
 
-    uint32_t num_pages = 0;
-    int64_t bytes_left = bytes_to_send;
-    for(;;) {
-        bytes_left -= kPageSizeBytes;
-        if (bytes_left >= 0) {
-            ++num_pages;
-        } else {
-            break;
-        }
-    }
-
-    return num_pages;
+    uint32_t padding = (kPageSizeBytes - bytes_to_send % kPageSizeBytes) % kPageSizeBytes;
+    return (bytes_to_send + padding) / kPageSizeBytes;
 }
 
 void wait_for_room(
@@ -114,7 +193,10 @@ void write_data_to_socket(
     uint64_t bytes_sent_addr
 ) {
     heart_beat();
-    // Write the data.
+
+    wait_for_room(num_bytes);
+
+    
     volatile uint8_t* fifo_ptr = NULL;
     noc_window_status_t win_status = noc_open_window_2m(
         16,             
@@ -126,17 +208,31 @@ void write_data_to_socket(
         goto cleanup;
     }
 
-    heart_beat();
-    copy_memory(fifo_ptr + g_socket_config->write_ptr, src_bytes, num_bytes);
-
-    // 0 Pad any left-over data.
-    uint32_t total_bytes = num_bytes;
+    // The total bytes includes the padding.
     uint32_t pad_bytes = (kPageSizeBytes - num_bytes % kPageSizeBytes) % kPageSizeBytes;
-    for(int i = num_bytes; i < num_bytes + pad_bytes; ++i) {
-        *(fifo_ptr + g_socket_config->write_ptr + i) = 0;
-        ++total_bytes;
-        heart_beat();
+    uint32_t total_bytes = num_bytes + pad_bytes;
+    uint32_t fifo_size = g_socket_config->fifo_size;
+    uint32_t offset = g_socket_config->write_ptr;
+  
+    for (uint32_t i = 0; i < total_bytes; ++i) {
+        if (i < num_bytes) {
+            fifo_ptr[offset] = src_bytes[i];
+        } else {
+            // This is the padding we need to write to be on 64-byte page boundaries.
+            fifo_ptr[offset] = 0;
+        }
+    
+        ++offset;
+        if (offset >= fifo_size) {
+            offset = 0;
+        }
+
+        // Send a heartbeat every page.
+        if (i % kPageSizeBytes == 0) {
+            heart_beat();
+        }
     }
+    g_socket_config->write_ptr = offset;
 
     x280_fence_iorw();
 
@@ -155,52 +251,10 @@ void write_data_to_socket(
     heart_beat();
     *bytes_sent_ptr = g_socket_config->bytes_sent + total_bytes;
     g_socket_config->bytes_sent += total_bytes;
-
-    // This sets up the write pointer for the next write, if we reach end wrap around.
-    g_socket_config->write_ptr += total_bytes;
-    if (g_socket_config->write_ptr >= g_socket_config->fifo_size) {
-        g_socket_config->write_ptr = 0;
-    }
     
 cleanup:
     noc_clear_tlb_2m(16);
 }
-
-bool write_static_string_message_to_socket(
-    MetricsStaticStrings* static_strs,
-    uint32_t size,
-    const x280_noc_coord_t* coords,
-    uint64_t fifo_addr,
-    uint64_t bytes_sent_addr) {
-    
-    MetricsMessageHeader header;
-
-    header.message_type = 1;
-
-    uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
-    header.message_pages = (size + padding) / kPageSizeBytes;
-
-    write_data_to_socket(
-        (const uint8_t*) &header,
-        sizeof(MetricsMessageHeader),
-        coords,
-        fifo_addr,
-        bytes_sent_addr);
-
-    
-    // Write the static strings to the socket.
-    write_data_to_socket(
-        (const uint8_t*) static_strs,
-        size,
-        coords,
-        fifo_addr,
-        bytes_sent_addr);
-
-
-
-    return true;
-}
-
 
 
 uint32_t build_static_strings(MetricsStaticStrings* static_strs) {
@@ -221,14 +275,211 @@ uint32_t build_static_strings(MetricsStaticStrings* static_strs) {
     return static_strs->num_strs * sizeof(MetricString) + sizeof(uint32_t);
 }
 
-uint32_t build_initial_metrics(MetricsInitial* initial) {
+bool write_protocol_message_to_socket(
+    const uint8_t* message,
+    uint32_t size,
+    uint32_t message_type,
+    const x280_noc_coord_t* coords,
+    uint64_t fifo_addr,
+    uint64_t bytes_sent_addr
+) {
+    MetricsMessageHeader header;
+
+    header.message_type = message_type;
+    header.protocol_version = PROTOCOL_VERSION;
+    header.message_pages = calculate_pages(size);
+
+    write_data_to_socket(
+        (const uint8_t*) &header,
+        sizeof(MetricsMessageHeader),
+        coords,
+        fifo_addr,
+        bytes_sent_addr);
+
+    
+    // Write the static strings to the socket.
+    write_data_to_socket(
+        message,
+        size,
+        coords,
+        fifo_addr,
+        bytes_sent_addr);
+
+    return true;
+}
+
+// bool write_static_string_message_to_socket(
+//     MetricsStaticStrings* static_strs,
+//     uint32_t size,
+//     const x280_noc_coord_t* coords,
+//     uint64_t fifo_addr,
+//     uint64_t bytes_sent_addr
+// ) {
+//     MetricsMessageHeader header;
+
+//     header.message_type = 1;
+//     header.protocol_version = PROTOCOL_VERSION;
+
+//     // uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
+//     // header.message_pages = (size + padding) / kPageSizeBytes;
+//     header.message_pages = calculate_pages(size);
+
+//     write_data_to_socket(
+//         (const uint8_t*) &header,
+//         sizeof(MetricsMessageHeader),
+//         coords,
+//         fifo_addr,
+//         bytes_sent_addr);
+
+    
+//     // Write the static strings to the socket.
+//     write_data_to_socket(
+//         (const uint8_t*) static_strs,
+//         size,
+//         coords,
+//         fifo_addr,
+//         bytes_sent_addr);
+
+//     return true;
+// }
+
+
+uint32_t build_bonjour_message(Bonjour* hello) {
+    hello->page_size = kPageSizeBytes;
+    hello->fifo_size = g_socket_config->fifo_size;
+
+    return sizeof(Bonjour);
+}
+
+// bool write_bonjour_message_to_socket(
+//     const Bonjour* hello,
+//     uint32_t size,
+//     const x280_noc_coord_t* coords,
+//     uint64_t fifo_addr,
+//     uint64_t bytes_sent_addr 
+// ) {
+//     MetricsMessageHeader header;
+
+//     header.message_type = 0;
+//     header.protocol_version = PROTOCOL_VERSION;
+
+//     // uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
+//     // header.message_pages = (size + padding) / kPageSizeBytes;
+//     header.message_pages = calculate_pages(size);
+
+//     write_data_to_socket(
+//         (const uint8_t*) &header,
+//         sizeof(MetricsMessageHeader),
+//         coords,
+//         fifo_addr,
+//         bytes_sent_addr);
+
+    
+//     // Write the static strings to the socket.
+//     write_data_to_socket(
+//         (const uint8_t*) hello,
+//         size,
+//         coords,
+//         fifo_addr,
+//         bytes_sent_addr);
+
+//     return true;
+// }
+
+uint32_t build_initial_metrics_message(MetricsInitial* initial) {
+    // Make a message to fire out the arc data.
+    for(int i = 0; i < g_arc_info.length && i < ARRAY_SIZE(initial->metrics); ++i) {
+        uint32_t curr_word = g_arc_info.data[i];
+        uint16_t tag_index = curr_word & 0xFFFF;
+        uint16_t value_offset = curr_word >> 16;
+        if (tag_index >= NUMBER_OF_TAGS) {
+            initial->metrics[i].metric_tag = UNKNOWN_TAG;
+            initial->metrics[i].metric_value = 0;
+            g_arc_values[i] = 0;
+        } else {
+            initial->metrics[i].subsystem = 1;
+            initial->metrics[i].metric_tag = tag_index;
+            initial->metrics[i].metric_value = get_arc_value(value_offset);
+            g_arc_values[i] = initial->metrics[i].metric_value;
+        }
+    }
+    initial->num_metrics = g_arc_info.length;
+    initial->table_version = g_arc_info.version;
+
+    return (initial->num_metrics * sizeof(Metric)) + sizeof(uint32_t);
+}
+
+// bool write_initial_metrics_message_to_socket(
+//     const MetricsInitial* initial,
+//     uint32_t size,
+//     const x280_noc_coord_t* coords,
+//     uint64_t fifo_addr,
+//     uint64_t bytes_sent_addr 
+// ) {
+//     return true;
+// } 
+
+uint32_t build_updated_metrics_message(MetricsUpdated* updated) {
+    clear_memory(updated, sizeof(MetricsUpdated));
+
     return 2;
 }
 
-void build_updated_metrics(MetricsUpdated* updated) {
-    clear_memory(updated, sizeof(MetricsUpdated));
+// bool write_updated_metrics_message_to_socket(
+//     const MetricsUpdated* updated,
+//     uint32_t size,
+//     const x280_noc_coord_t* coords,
+//     uint64_t fifo_addr,
+//     uint64_t bytes_sent_addr 
+// ) {
+//     return true;
+// } 
 
-}
+
+
+// size_t init_arc_data_in_table(size_t start_index) {
+//     size_t curr_idx = start_index;
+//     size_t str_idx = start_index;
+//     size_t num_idx = 0;
+//     for (int i = 0; i < g_arc_info.length && curr_idx < 128; ++i) {
+//         uint32_t curr_word = g_arc_info.data[i];
+//         uint16_t tag_index = curr_word & 0xFFFF;
+//         uint16_t value_offset = curr_word >> 16;
+
+//         if (tag_index >= NUMBER_OF_TAGS) {
+//             copy_memory(g_table->labels[curr_idx].metric_name, TT_ARC_TAG_NAME_STR, str_len(TT_ARC_TAG_NAME_STR));
+//             copy_memory(
+//                 g_table->str_values[str_idx].str_value, TT_ARC_UNKNOWN_TAG_STR, str_len(TT_ARC_UNKNOWN_TAG_STR));
+//             g_table->labels[curr_idx].metric_type = 1;
+//             g_table->labels[curr_idx].value_index = str_idx;
+//             g_table->labels[curr_idx].arc_index = 999;
+//             ++curr_idx;
+//             ++str_idx;
+//         } else {
+//             copy_memory(
+//                 g_table->labels[curr_idx].metric_name, g_arc_tag_names[tag_index], str_len(g_arc_tag_names[tag_index]));
+//             g_table->labels[curr_idx].arc_index = value_offset;
+//             if (value_offset >= g_arc_info.length) {
+//                 copy_memory(
+//                     g_table->str_values[str_idx].str_value,
+//                     TT_ARC_INVALID_VALUE_STR,
+//                     str_len(TT_ARC_INVALID_VALUE_STR));
+//                 g_table->labels[curr_idx].metric_type = 1;
+//                 g_table->labels[curr_idx].value_index = str_idx;
+//                 g_table->labels[curr_idx].arc_index = 999;
+//                 ++str_idx;
+//             } else {
+//                 g_table->num_values[num_idx].num_value = get_arc_value(value_offset);
+//                 g_table->labels[curr_idx].metric_type = 0;
+//                 g_table->labels[curr_idx].value_index = num_idx;
+//                 ++num_idx;
+//             }
+//             ++curr_idx;
+//         }
+//     }
+
+//     return curr_idx;
+// }
 
 int main(uint64_t hartid) {
     if (hartid == 0) {
@@ -268,25 +519,67 @@ int main(uint64_t hartid) {
             .y = (pcie_xy_enc >> 6) & 0x3F
         };
 
-        // Send the static strings.
-        // MetricsInitial initial_metrics;
-        // size_t num_bytes = build_initial_metrics(&initial_metrics);
-        // write_data_to_socket(
-        //     (const uint8_t*) &initial_metrics, 
-        //     num_bytes,
+        // Send the hello message.
+        Bonjour hello;
+        uint32_t bytes = build_bonjour_message(&hello);
+        // write_bonjour_message_to_socket(
+        //     &hello,
+        //     bytes,
+        //     &coords,
+        //     fifo_addr,
+        //     bytes_sent_addr            
+        // );
+
+        write_protocol_message_to_socket(
+            (const uint8_t*) &hello,
+            bytes,
+            0,
+            &coords,
+            fifo_addr,
+            bytes_sent_addr            
+        );
+
+        // Send the first static strings table.
+        MetricsStaticStrings static_strs;
+        bytes = build_static_strings(&static_strs);
+        // write_static_string_message_to_socket(
+        //     &static_strs,
+        //     bytes,
         //     &coords,
         //     fifo_addr,
         //     bytes_sent_addr
         // );
-
-        MetricsStaticStrings static_strs;
-        uint32_t bytes = build_static_strings(&static_strs);
-        write_static_string_message_to_socket(
-            &static_strs,
+        write_protocol_message_to_socket(
+            (const uint8_t*) &static_strs,
             bytes,
+            1,
             &coords,
             fifo_addr,
-            bytes_sent_addr
+            bytes_sent_addr            
+        );
+
+        // Send the initial metrics snapshot.
+        bool result = read_arc();
+        if (!result) {
+            // Not sure what I can do.
+        }
+
+        MetricsInitial initial;
+        bytes = build_initial_metrics_message(&initial);
+        // write_initial_metrics_message_to_socket(
+        //     &initial,
+        //     bytes,
+        //     &coords,
+        //     fifo_addr,
+        //     bytes_sent_addr
+        // );
+        write_protocol_message_to_socket(
+            (const uint8_t*) &initial,
+            bytes,
+            2,
+            &coords,
+            fifo_addr,
+            bytes_sent_addr            
         );
 
         uint64_t next_work = x280_mtime() + g_ticks_per_2s;
@@ -295,7 +588,7 @@ int main(uint64_t hartid) {
             if (x280_mtime() >= next_work) {
                 next_work += g_ticks_per_2s;
 
-//                wait_for_room(1);
+
 
             }
 

@@ -8,6 +8,7 @@ typedef struct {
 } ArcInfo;
 
 enum TelemetryTag {
+    UNKNOWN_TAG = 0,
     BOARD_ID_HIGH = 1,
     BOARD_ID_LOW = 2,
     ASIC_ID = 3,

@@ -66,6 +66,60 @@ void dump_page(const std::vector<uint8_t>& page) {
     }
 }
 
+
+std::map<std::string, std::string> g_static_strs;
+
+bool process_static_str_message(
+    const MetricsMessageHeader& header,
+    D2HSocket& socket
+) {
+    std::cout << "Message Type: " << header.message_type << "\n";
+    std::cout << "Message Pages: " << header.message_pages << "\n";
+
+    if (header.message_type != 1) {
+        std::cout << "Hey wha happen, this is the wrong message type\n";
+        return false;
+    }
+
+    if (header.message_pages == 0) {
+        std::cout << "Empty message body\n";
+        return false;
+    }
+    
+
+    std::vector<uint8_t> static_str_pages(kPageSize * header.message_pages);
+    socket.read(static_str_pages.data(), header.message_pages);
+    for(int i = 0; i < header.message_pages; ++i) {
+        std::cout << "Page: " << i << "\n";
+        dump_page(static_str_pages);
+    }
+
+    MetricsStaticStrings strs;
+    std::memcpy(&strs, static_str_pages.data(), kPageSize * header.message_pages);
+    std::cout << "Number of strings: " << strs.num_strs << "\n";
+    for(int i = 0; i < strs.num_strs; ++i) {
+        std::cout << "String Name: " << strs.strs[i].metric_name << "\n";
+        std::cout << "String Value: " << strs.strs[i].str_value << "\n";
+        g_static_strs[strs.strs[i].metric_name] = strs.strs[i].str_value;
+    }
+
+    return true;
+}
+
+bool process_metrics_initial_message(
+    const MetricsMessageHeader& ,
+    D2HSocket& 
+) {
+    return true;
+}
+
+bool process_metrics_updated_message(
+    const MetricsMessageHeader& ,
+    D2HSocket& 
+) {
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -107,51 +161,74 @@ int main() {
     if (!heart_beat.has_value()) {
         std::cout << "No heartbeat \n";
         return 1;
-    }    
-
-    // Get static strings header.
+    }
+    
+    // Get the hello message header, and then body.
     std::vector<uint8_t> header_page(kPageSize);
     socket.read(header_page.data(), 1);
     dump_page(header_page);
 
-    MetricsMessageHeader header;
-    std::memcpy(&header, header_page.data(), sizeof(MetricsMessageHeader));
-    std::cout << "Message Type: " << header.message_type << "\n";
-    std::cout << "Message Pages: " << header.message_pages << "\n";
-    
-
-    std::vector<uint8_t> static_str_pages(kPageSize * header.message_pages);
-    socket.read(static_str_pages.data(), header.message_pages);
-    for(int i = 0; i < header.message_pages; ++i) {
-        std::cout << "Page: " << i << "\n";
-        dump_page(static_str_pages);
-    }
-
-    MetricsStaticStrings strs;
-    std::memcpy(&strs, static_str_pages.data(), kPageSize * header.message_pages);
-    std::cout << "Number of strings: " << strs.num_strs << "\n";
-    for(int i = 0; i < strs.num_strs; ++i) {
-        std::cout << "String Name: " << strs.strs[i].metric_name << "\n";
-        std::cout << "String Value: " << strs.strs[i].str_value << "\n";
-    }
-
-
-    // std::vector<uint8_t> page(kPageSize);
-    // //const auto deadline = std::chrono::steady_clock::now() + kRunTime;
-    // uint32_t pages_read = 0;
-    // for(;;) {
-    //     if (socket.has_data()) {
-    //         socket.read(page.data(), 1);
-    //         ++pages_read;
-    //         //std::cout << "page " << pages_read << ": word0=0x" << std::hex << page[0] << std::dec << "\n";
-    //         std::cout << "page: " << pages_read << "\n";
-    //         dump_page(page);  
-    //     } else {
-    //         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    //     }
+    // std::vector<uint8_t> static_str_pages(kPageSize * header->message_pages);
+    // socket.read(static_str_pages.data(), header->message_pages);
+    // for(int i = 0; i < header.message_pages; ++i) {
+    //     std::cout << "Page: " << i << "\n";
+    //     dump_page(static_str_pages);
     // }
 
-    // std::cout << "Read " << pages_read << " pages; device bytes_sent=" << socket.bytes_sent() << "\n";
+    MetricsMessageHeader header;
+    std::memcpy(&header, header_page.data(), sizeof(MetricsMessageHeader));
+    if (header.message_type != 0) {
+        std::cout << "This is an unexpected message.  Expected hello\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> hello_pages(kPageSize * header.message_pages);
+    socket.read(hello_pages.data(), header.message_pages);
+    Bonjour hello;
+    std::memcpy(&hello, hello_pages.data(), sizeof(Bonjour));
+
+    std::cout << "page_size = " << hello.page_size << "\n";
+    std::cout << "fifo_size = " << hello.fifo_size << "\n";
+
+
+    for(;;) {
+        std::vector<uint8_t> header_page(kPageSize);
+        socket.read(header_page.data(), 1);
+        dump_page(header_page);
+
+        MetricsMessageHeader header;
+        std::memcpy(&header, header_page.data(), sizeof(MetricsMessageHeader));
+
+        bool result = false;
+        if (header.message_type == 0) {
+            std::cout << "Error: You already sent hello, knock it off\n";
+        } else if (header.message_type == 1) {
+            std::cout << "Received static string message, can occur more than once but string should not change.\n";
+            result = process_static_str_message(
+                header,
+                socket
+            );
+        } else if (header.message_type == 2) {
+            std::cout << "Received an initial metrics snapshot message.\n";
+            result = process_metrics_initial_message(
+                header,
+                socket
+            );
+        } else if (header.message_type == 3) {
+            std::cout << "Received metrics update.\n";
+            result = process_metrics_updated_message(
+                header,
+                socket
+            );
+        } else {
+            std::cout << "I have no idea what header.message_type = " << header.message_type << "\n";
+        }
+
+        if (!result) {
+            std::cout << "Error processing message\n";
+        }
+    } // for()
+
     mesh->close();
     return 0;
 }

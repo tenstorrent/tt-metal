@@ -5,9 +5,10 @@
 
 #include <stdint.h>
 
+#define PROTOCOL_VERSION 20261203 // Dec 3, 2026 is the current protocol version.
+
 // The first message we send.
 typedef struct {
-    uint32_t boot_count;
     uint32_t page_size;
     uint32_t fifo_size;
 } Bonjour;
@@ -26,17 +27,19 @@ typedef struct {
 // The metric values we read from the various subsystems.
 typedef struct {
     uint16_t subsystem;         // 0 = Unknown, 1 = ARC
-    uint32_t metric_code;
+    uint32_t metric_tag;
     uint32_t metric_value;
 } Metric;
 
 typedef struct {
     uint32_t num_metrics;
+    uint32_t table_version;
     Metric metrics[256];
 } MetricsInitial;
 
 typedef struct {
     uint32_t num_metrics;
+    uint32_t table_version;
     Metric updated_metrics[256];
     Metric original_metrics[256];
 } MetricsUpdated;
