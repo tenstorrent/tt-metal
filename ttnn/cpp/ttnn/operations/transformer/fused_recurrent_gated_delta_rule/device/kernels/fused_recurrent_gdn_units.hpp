@@ -37,7 +37,8 @@ constexpr Range core_units(uint32_t N, uint32_t C, uint32_t c) {
     return Range{c * q + (c < r ? c : r), q + (c < r ? 1u : 0u)};
 }
 
-constexpr uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+// Not (a + b - 1) / b: that wraps for a large b.
+constexpr uint32_t ceil_div(uint32_t a, uint32_t b) { return a / b + (a % b != 0u ? 1u : 0u); }
 
 // Cores for N units with at most units_per_core on a core.
 constexpr uint32_t cores_for(uint32_t N, uint32_t units_per_core) { return ceil_div(N, units_per_core); }

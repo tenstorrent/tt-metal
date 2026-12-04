@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -77,6 +78,15 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         grid_x,
         grid_y);
     TT_FATAL(value_dim >= 32 && value_dim % 32 == 0, "{}: V must be a non-zero multiple of 32, got {}", kOp, value_dim);
+    constexpr uint64_t max32 = std::numeric_limits<uint32_t>::max();
+    TT_FATAL(
+        uint64_t{batch_size} * num_value_heads <= max32 / 4 && uint64_t{grid_x} * grid_y <= max32,
+        "{}: B * HV * 4 and the grid's cores must fit 32 bits, got B {} HV {} grid {}x{}",
+        kOp,
+        batch_size,
+        num_value_heads,
+        grid_x,
+        grid_y);
     const uint32_t Vt = value_dim / 32;
     const uint32_t grid_cores = grid_x * grid_y;
     const uint32_t heads = batch_size * num_value_heads;

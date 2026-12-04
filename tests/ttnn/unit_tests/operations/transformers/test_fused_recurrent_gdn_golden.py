@@ -185,7 +185,7 @@ mirror = fused_recurrent_gated_delta_rule_geometry_golden
 GRIDS = [(x, y) for x in range(1, 14) for y in range(1, 11)]  # 1 x 1 to 13 x 10
 HEADS = (1, 6, 12, 24, 32, 96, 192, 384)  # B * HV
 SLICES = (1, 2, 4)
-UNITS_PER_CORE = (None, 1, 2, 3, 4, 12)
+UNITS_PER_CORE = (None, 1, 2, 3, 4, 12, 2**32 - 1)  # the last is above every N: one core
 
 
 def _geometry(heads, grid, num_slices, units_per_core):
@@ -293,6 +293,8 @@ RULES = [
     ),
     ("value_dim", dict(value_dim=100), r"V must be a non-zero multiple of 32"),
     ("batch", dict(batch_size=0), r"must be at least 1"),
+    ("units past 32 bits", dict(batch_size=65536, num_value_heads=65536), r"must fit 32 bits"),
+    ("grid past 32 bits", dict(grid_size=ttnn.CoreCoord(65536, 65536)), r"must fit 32 bits"),
 ]
 
 
