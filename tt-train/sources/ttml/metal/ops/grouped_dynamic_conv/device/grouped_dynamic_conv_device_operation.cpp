@@ -5,6 +5,7 @@
 #include "grouped_dynamic_conv_device_operation.hpp"
 
 #include <algorithm>
+#include <tt-metalium/data_formats/tile.hpp>
 
 #include "grouped_dynamic_conv_layout.hpp"
 #include "metal/common/tensor_validation.hpp"
@@ -24,6 +25,11 @@ void check(const ttnn::Tensor& t, const char* name) {
         {.dtypes = {tt::tt_metal::DataType::BFLOAT16},
          .layout = tt::tt_metal::Layout::TILE,
          .buffer_type = tt::tt_metal::BufferType::DRAM});
+    TT_FATAL(
+        t.logical_shape().rank() == 4U, "GroupedDynamicConv: {} must have rank 4, got {}", name, t.logical_shape());
+    check_tile_padding(t, "GroupedDynamicConv", name);
+    TT_FATAL(
+        t.tensor_spec().tile() == tt::tt_metal::Tile(), "GroupedDynamicConv: {} must use standard 32x32 tiles", name);
 }
 
 }  // namespace
