@@ -70,7 +70,7 @@ If you need to close the device before destroying the object, you should simply 
 You should replace all mentions of `tt::tt_metal::IDevice` or `tt::tt_metal::Device` in your codebase with `tt::tt_metal::distributed::MeshDevice
 
 ### 3. Remove command_queue() calls
-All calls to `device->command_queue()` are fundamentally incompatible with MeshDevice, and an exception will be thrown on any such call. You should replace all usages of `command_queue()` with `mesh_command_queue()` in your codebase. Some specific use-cases may require special attention as listed below.
+All calls to `device->command_queue()` are fundamentally incompatible with MeshDevice, and an exception will be thrown on any such call. You should replace all usages of `command_queue()` with `mesh_command_queue(cq_id)` in your codebase. Some specific use-cases may require special attention as listed below.
 
 ### 4. Event synchronization
 

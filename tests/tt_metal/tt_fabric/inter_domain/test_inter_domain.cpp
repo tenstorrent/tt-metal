@@ -489,7 +489,7 @@ void run(Mode mode) {
                                  : "another mesh");
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(send.from)), std::move(single));
-                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
             }
         }
         for (auto& [_, programs] : waves) {
@@ -498,7 +498,7 @@ void run(Mode mode) {
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
             }
             // not waited on until the checks: where a send stalls, the routers' counts show the link
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, false);
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: {} sends", *domain, my_mesh, round, sent.sent.size());
         write_file(mine(std::to_string(round) + ".sent"), to_text(sent));
@@ -641,7 +641,7 @@ void run(Mode mode) {
                 longest);
         }
         if (all_at_once) {
-            distributed::Finish(mesh->mesh_command_queue());
+            distributed::Finish(mesh->mesh_command_queue(0));
         }
         step("received");
 
