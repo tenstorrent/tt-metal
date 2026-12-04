@@ -17,8 +17,8 @@ from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     qkv_reference,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import to_device
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda.sequence_parallel_test_utils import (
+from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import to_device
+from tests.ttnn.integration_tests.kda.sequence_parallel_test_utils import (
     assert_immutable,
     device_shards,
     sp_rank,

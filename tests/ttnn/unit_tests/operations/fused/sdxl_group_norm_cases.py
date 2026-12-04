@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""SDXL-shaped group-norm runners local to the ttnn unit tests."""
+"""SDXL-shaped group-norm runners local to the ttnn unit tests. Source: models/demos/stable_diffusion_xl_base/tests/sdxl_group_norm.py."""
 
 import pytest
 import torch

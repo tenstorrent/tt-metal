@@ -26,9 +26,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -37,13 +35,9 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/integration_tests/deepseek_moe"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
-from op_checks import (  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -54,6 +48,7 @@ from op_checks import (  # noqa: E402
     perf_failure,
     traced_op_device_times,
 )
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

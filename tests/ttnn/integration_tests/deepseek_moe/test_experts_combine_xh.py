@@ -9,19 +9,12 @@ outputs (block_stages.py, uniform routing):
 * test_experts_combine_xh_perf: the op's device time on a traced replay (a barrier ahead of the op), WARMUP replays
   first, then the median of RUNS replays (XH_PERF lines; the op's slowest chip). No baseline."""
 
-import sys
-from pathlib import Path
-
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import comp_pcc
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from block_stages import (  # noqa: E402
+from tests.ttnn.integration_tests.deepseek_moe.block_stages import (
     MESHES,
     MODELS,
     PCC,
@@ -31,7 +24,13 @@ from block_stages import (  # noqa: E402
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
 )
-from op_checks import BLOCK_OPS, MeshBarrier, median_us, traced_op_device_times  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
+    BLOCK_OPS,
+    MeshBarrier,
+    median_us,
+    traced_op_device_times,
+)
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

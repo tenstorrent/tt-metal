@@ -12,7 +12,7 @@ from typing import Any, Callable
 import torch
 
 import ttnn
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
+from tests.ttnn.integration_tests.kda import kda_performance_model_test_utils as perf_model
 
 _addresses = count(0x1000, 0x1000)
 

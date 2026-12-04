@@ -6,8 +6,9 @@
 Roundtrip tests for overlapped tensor serialization
 (dump_overlapped_tensors / load_overlapped_tensors).
 
-Views are ttnn.OverlappedTensor metadata over one fused buffer. Dump and load
-must preserve that metadata and the fused bytes.
+The fused buffer is an L1 HEIGHT_SHARDED tensor in the parametrized dtype.
+Dump and load must preserve the view metadata, the packed bytes, and that
+memory config when the load places the buffer back on device.
 """
 
 import pytest
@@ -16,6 +17,7 @@ import torch
 import ttnn
 
 NUM_DEVICES_4x2 = 4 * 2
+_TILE = 32
 
 
 def _core_range_set_eq(a: ttnn.CoreRangeSet, b: ttnn.CoreRangeSet) -> bool:
@@ -60,19 +62,38 @@ def _assert_views_roundtrip(views, loaded):
     assert torch.equal(orig_torch, loaded_torch)
 
 
-def _fused_tensor(device, seed, shape=(1, 1, 1, 1024), mesh_mapper=None):
-    # Raw byte container. View shapes passed by callers are metadata, not this buffer's shape.
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    data = torch.arange(numel, dtype=torch.int32).reshape(shape) + seed
-    return ttnn.from_torch(
+def _cores(x_end, y_end, x_start=0, y_start=0):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x_start, y_start), ttnn.CoreCoord(x_end, y_end))})
+
+
+def _height_sharded(crs):
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(crs, [_TILE, _TILE], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+def _fused_shape(crs, width_mult=1):
+    return (1, 1, _TILE * crs.num_cores(), _TILE * width_mult)
+
+
+def _fused_tensor(device, seed, shape, dtype, memory_config, mesh_mapper=None):
+    generator = torch.Generator().manual_seed(seed)
+    data = torch.randn(shape, generator=generator)
+    fused = ttnn.from_torch(
         data,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
         device=device,
+        memory_config=memory_config,
         mesh_mapper=mesh_mapper,
     )
+    assert fused.dtype == dtype
+    assert fused.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert fused.memory_config().buffer_type == ttnn.BufferType.L1
+    assert fused.is_sharded()
+    return fused
 
 
 def _view(
@@ -97,15 +118,22 @@ def _view(
     )
 
 
-def _cores(x_end, y_end, x_start=0, y_start=0):
-    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x_start, y_start), ttnn.CoreCoord(x_end, y_end))})
+def _assert_device_reload(original, loaded, crs):
+    assert loaded.is_allocated()
+    assert loaded.is_sharded()
+    assert loaded.dtype == original.dtype
+    assert loaded.memory_config() == original.memory_config()
+    shard = loaded.memory_config().shard_spec
+    assert shard is not None
+    assert _core_range_set_eq(shard.grid, crs)
+    assert torch.equal(ttnn.to_torch(original), ttnn.to_torch(loaded))
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
 def test_overlapped_tensor_roundtrip_single_lane(tmp_path, device, dtype):
     """Roundtrip: two sub-tensors on same cores, single lane."""
     crs = _cores(3, 3)
-    fused = _fused_tensor(device, seed=0)
+    fused = _fused_tensor(device, 0, _fused_shape(crs), dtype, _height_sharded(crs))
     views = {
         "t1": _view(fused, (512, 512), (512, 32), crs, dtype, byte_offset=0, total_size=2048),
         "t2": _view(fused, (256, 512), (256, 32), crs, dtype, byte_offset=2048, total_size=2048),
@@ -120,9 +148,10 @@ def test_overlapped_tensor_roundtrip_single_lane(tmp_path, device, dtype):
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
 def test_overlapped_tensor_roundtrip_multi_lane(tmp_path, device, dtype):
     """Roundtrip: two lanes with different core ranges, primary dtype parameterized."""
-    fused = _fused_tensor(device, seed=42)
+    crs = _cores(3, 3)
+    fused = _fused_tensor(device, 42, _fused_shape(crs), dtype, _height_sharded(crs))
     views = {
-        "primary": _view(fused, (512, 512), (512, 32), _cores(3, 3), dtype, byte_offset=0, total_size=2048),
+        "primary": _view(fused, (512, 512), (512, 32), crs, dtype, byte_offset=0, total_size=2048),
         "bf16": _view(
             fused,
             (128, 128),
@@ -142,39 +171,39 @@ def test_overlapped_tensor_roundtrip_multi_lane(tmp_path, device, dtype):
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
 def test_overlapped_tensor_roundtrip_to_device(tmp_path, device, dtype):
-    """Roundtrip with load-to-device: loads directly onto device."""
+    """Roundtrip with load-to-device: re-uploads the sharded L1 memory config."""
     crs = _cores(3, 3)
-    fused = _fused_tensor(device, seed=7)
+    fused = _fused_tensor(device, 7, _fused_shape(crs), dtype, _height_sharded(crs))
     views = {"t1": _view(fused, (256, 512), (256, 32), crs, dtype, byte_offset=0, total_size=2048)}
 
     file_name = str(tmp_path / "to_device.overlappedtensorbin")
     ttnn._ttnn.tensor.dump_overlapped_tensors(file_name, views)
     loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name, device=device)
-    assert loaded["t1"].fused_tensor.is_allocated()
-    _assert_views_roundtrip(views, loaded)
+    _assert_overlapped_metadata_eq(views["t1"], loaded["t1"], "t1")
+    _assert_device_reload(views["t1"].fused_tensor, loaded["t1"].fused_tensor, crs)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
 def test_overlapped_tensor_roundtrip_height_sharded(tmp_path, device, dtype):
-    """Roundtrip a view whose shard is a row slice of the logical tensor."""
+    """Roundtrip a HEIGHT_SHARDED L1 fused buffer and place it back on device."""
     crs = _cores(3, 3)
-    fused = _fused_tensor(device, seed=13)
+    fused = _fused_tensor(device, 13, _fused_shape(crs), dtype, _height_sharded(crs))
     views = {"t1": _view(fused, (512, 256), (32, 256), crs, dtype, byte_offset=0, total_size=2048)}
 
     file_name = str(tmp_path / "height_sharded.overlappedtensorbin")
     ttnn._ttnn.tensor.dump_overlapped_tensors(file_name, views)
-    loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name)
-    _assert_views_roundtrip(views, loaded)
+    loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name, device=device)
+    _assert_overlapped_metadata_eq(views["t1"], loaded["t1"], "t1")
+    _assert_device_reload(views["t1"].fused_tensor, loaded["t1"].fused_tensor, crs)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
 def test_overlapped_tensor_roundtrip_mixed_tiles(tmp_path, device, dtype):
     """Roundtrip views with 32x32 and 1x32 tiles."""
-    fused = _fused_tensor(device, seed=99)
+    crs = _cores(3, 3)
+    fused = _fused_tensor(device, 99, _fused_shape(crs), dtype, _height_sharded(crs))
     views = {
-        "main": _view(
-            fused, (256, 512), (256, 32), _cores(3, 3), dtype, tile_shape=(32, 32), byte_offset=0, total_size=2048
-        ),
+        "main": _view(fused, (256, 512), (256, 32), crs, dtype, tile_shape=(32, 32), byte_offset=0, total_size=2048),
         "gamma": _view(
             fused,
             (1, 32),
@@ -203,7 +232,7 @@ def test_overlapped_tensor_roundtrip_mixed_tiles(tmp_path, device, dtype):
     ttnn.get_num_devices() < NUM_DEVICES_4x2, reason=f"Requires at least {NUM_DEVICES_4x2} devices (4x2 mesh)"
 )
 def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
-    """Roundtrip a mesh-sharded fused buffer; each device keeps its own bytes."""
+    """Roundtrip a fused buffer replicated on mesh rows and sharded on mesh columns."""
     mesh = bh_2d_mesh_device
     if mesh.shape[0] * mesh.shape[1] < NUM_DEVICES_4x2:
         pytest.skip(f"Test requires 4x2 mesh ({NUM_DEVICES_4x2} devices)")
@@ -213,9 +242,11 @@ def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
     crs = _cores(3, 3)
     fused = _fused_tensor(
         submesh,
-        seed=42,
-        shape=(1, 1, mesh_rows, mesh_cols * 64),
-        mesh_mapper=ttnn.ShardTensor2dMesh(submesh, mesh_shape=(mesh_rows, mesh_cols), dims=(2, 3)),
+        42,
+        _fused_shape(crs, width_mult=mesh_cols),
+        dtype,
+        _height_sharded(crs),
+        mesh_mapper=ttnn.ShardTensor2dMesh(submesh, mesh_shape=(mesh_rows, mesh_cols), dims=(None, 3)),
     )
     views = {
         "t1": _view(fused, (512, 512), (512, 32), crs, dtype, byte_offset=0, total_size=2048),
@@ -227,12 +258,22 @@ def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
     loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name, device=submesh)
     for name in views:
         _assert_overlapped_metadata_eq(views[name], loaded[name], name)
-    assert loaded["t1"].fused_tensor.is_allocated()
+    loaded_fused = loaded["t1"].fused_tensor
+    assert loaded_fused.is_allocated()
+    assert loaded_fused.is_sharded()
+    assert loaded_fused.memory_config() == views["t1"].fused_tensor.memory_config()
+    assert _core_range_set_eq(loaded_fused.memory_config().shard_spec.grid, crs)
 
     orig_shards = ttnn.get_device_tensors(views["t1"].fused_tensor)
-    loaded_shards = ttnn.get_device_tensors(loaded["t1"].fused_tensor)
+    loaded_shards = ttnn.get_device_tensors(loaded_fused)
     assert len(orig_shards) == len(loaded_shards) == mesh_rows * mesh_cols
     for dev_idx, (orig_shard, loaded_shard) in enumerate(zip(orig_shards, loaded_shards)):
         assert torch.equal(ttnn.to_torch(orig_shard), ttnn.to_torch(loaded_shard)), f"Data mismatch on device {dev_idx}"
+    for row in range(1, mesh_rows):
+        for col in range(mesh_cols):
+            assert torch.equal(
+                ttnn.to_torch(loaded_shards[col]),
+                ttnn.to_torch(loaded_shards[row * mesh_cols + col]),
+            ), f"Replicated row {row} column {col} drifted"
 
     ttnn.close_mesh_device(submesh)

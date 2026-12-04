@@ -27,7 +27,7 @@ from loguru import logger
 import ttnn
 from tt_py_test_utils_common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
-from block_cases import MESHES, MODELS
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock
 

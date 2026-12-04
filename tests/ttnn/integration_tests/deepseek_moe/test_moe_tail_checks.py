@@ -9,23 +9,17 @@ alone (a latent model's W_up seeded random as well). Cases, routings, weights an
 * test_moe_tail_determinism: CALLS tails of the same inputs; the output bit-identical across calls, compared on the
   device."""
 
-import sys
-from pathlib import Path
-
 import pytest
 
 import ttnn
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from block_stages import (  # noqa: E402
+from tests.ttnn.integration_tests.deepseek_moe.block_stages import (
     CALLS,
     PARAMS,
     BlockStages,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
 )
-from op_checks import DeterminismMarker  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import DeterminismMarker
 
 
 @PARAMS

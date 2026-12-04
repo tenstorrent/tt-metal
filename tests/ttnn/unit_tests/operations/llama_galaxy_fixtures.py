@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Local copy of galaxy placement data so ttnn unit tests do not import the llama model package."""
+"""Local copy of galaxy placement data so ttnn unit tests do not import the llama model package. Source: models/demos/llama3_70b_galaxy/tt/model_config.py and models/demos/llama3_70b_galaxy/tests/all_reduce_core_ranges.py."""
 
 import ttnn
 

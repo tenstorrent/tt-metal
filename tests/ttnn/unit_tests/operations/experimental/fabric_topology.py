@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fabric link count and per-axis topology used by attn-res unit tests."""
+"""Fabric link count and per-axis topology used by attn-res unit tests. Source: models/demos/deepseek_v3_d_p/tt/tt_ccl.py."""
 
 from typing import Optional
 
@@ -59,7 +59,7 @@ def per_axis_topology(
 
 
 # =============================================================================
-# Device name / link count helpers (copied from TTTv1 ccl.py + model_config.py
+# Device name / link count helpers (copied from models/demos/deepseek_v3_d_p/tt/tt_ccl.py
 # to avoid importing from tt_transformers)
 # =============================================================================
 
