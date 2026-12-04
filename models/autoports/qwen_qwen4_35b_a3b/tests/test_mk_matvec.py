@@ -125,10 +125,12 @@ def test_matvec_kgroups(mesh, K, N, G, B, tiny):
         check(f"kgroups sum {K}x{N} G{G} B{B} chip{chip}", y, full)
 
 
+@pytest.mark.parametrize("form", ["list", "grouped"])
 @pytest.mark.parametrize("B,tiny", [(1, True), (32, False)])
-def test_matvec_kgroups_multidest(mesh, B, tiny):
+def test_matvec_kgroups_multidest(mesh, B, tiny, form):
     """OutL1.dests with a list of ranges per core: the producer core takes partial tiles s and NT - 1 of every K group
-    (W_down 8192 x 260, G 4: the GR glue's tiles), absolute, in one fp32 L1 buffer"""
+    (W_down 8192 x 260, G 4: the GR glue's tiles), absolute, in one fp32 L1 buffer. grouped: one word (s, NT, True, G)
+    = tiles s..NT-1 of every group"""
     K, N, G = 8192, 260, 4
     torch.manual_seed(5)
     b = MkBuilder(mesh, batch=B, rpb=3, tiny=tiny)
@@ -137,8 +139,12 @@ def test_matvec_kgroups_multidest(mesh, B, tiny):
     nt = -(-N // TILE)
     buf = b.l1_sharded([PRODUCER], [b.tr, G * nt * TILE], "fp32", tile_rows=b.tr)
     s0 = 2
-    rng = [(g * nt + n, g * nt + n + 1, True) for g in range(G) for n in (s0, nt - 1)]
-    out = OutL1([PRODUCER], buf, "md", dests=[rng])
+    if form == "list":
+        rng = [(g * nt + n, g * nt + n + 1, True) for g in range(G) for n in (s0, nt - 1)]
+        out = OutL1([PRODUCER], buf, "md", dests=[rng])
+    else:
+        rng = [(g * nt + n, 0, 0) for g in range(G) for n in range(s0, nt)]
+        out = OutL1([PRODUCER], buf, "md", dests=[(s0, nt, True, G)])
     xf = b.add(XFeed("x", PRODUCER, K, x_dram=x_tensor(mesh, x, b.tr)))
     mv = b.add(Matvec("mv", w, xf, wdtype="bf16", out_dtype="fp32", kgroups=G, out=out))
     b.build().run()
@@ -147,7 +153,7 @@ def test_matvec_kgroups_multidest(mesh, B, tiny):
         got = ttnn.to_torch(ttnn.get_device_tensors(buf)[chip]).float()[:B]
         ref = mv.reference(x, chip)
         cols = [c for n0, _, _ in rng for c in range(n0 * TILE, n0 * TILE + TILE) if c < ref.shape[1]]
-        check(f"kgroups multidest B{B} chip{chip}", got[:, cols], ref[:, cols])
+        check(f"kgroups multidest {form} B{B} chip{chip}", got[:, cols], ref[:, cols])
 
 
 @pytest.mark.parametrize("wdtype,out_dtype", [("bf16", "fp32"), ("bf4", "bf16"), ("bf8", "fp32")])
