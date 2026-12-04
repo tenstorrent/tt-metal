@@ -8,6 +8,9 @@
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
 #include "llk_defs.h"
 #include "llk_math_common.h"
 #include "tensor_shape.h"
@@ -17,8 +20,10 @@ namespace ckernel
 
 inline void _llk_math_eltwise_mul_scalar_block_init_()
 {
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    namespace cfg = hal::cfg;
+
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f();
 }
 
 /**
@@ -29,12 +34,9 @@ inline void _llk_math_eltwise_mul_scalar_block_init_()
  */
 inline void _llk_math_eltwise_mul_scalar_block_addrmod_set_()
 {
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_7);
+    // SrcB holds the scalar, so only SrcA and Dest step.
+    constexpr hal_lib::addr_mod::Math step_rows {.srca = {.incr = 8}, .dest = {.incr = 8}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod7, step_rows>();
 }
 
 /**
@@ -44,7 +46,7 @@ inline void _llk_math_eltwise_mul_scalar_block_addrmod_set_()
  */
 inline void _llk_math_eltwise_mul_scalar_block_addrmod_restore_()
 {
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+    hal_lib::addr_mod::restore_addr_mod7();
 }
 
 /**
@@ -58,7 +60,16 @@ inline void _llk_math_eltwise_mul_scalar_block_addrmod_restore_()
 template <AddrModScope addrmod_scope = AddrModScope::PerCall>
 inline void _llk_math_eltwise_mul_scalar_block_(const std::uint32_t dst_index, const std::uint32_t block_size)
 {
+    namespace rwc = hal::counters::rwc;
+
     constexpr std::uint32_t kOpsPerTile = 8;
+    constexpr hal::fpu::Eltwise mul_bcast_scalar {
+        .operation        = hal::fpu::EltwiseOperation::Multiply,
+        .broadcast        = hal::fpu::SrcBBroadcast::Scalar,
+        .dest_write       = hal::fpu::DestWriteMode::Overwrite,
+        .address_modifier = hal::AddressModifier::AddrMod7,
+        .dest_row_offset  = 0,
+        .release          = hal::fpu::SourceRelease::None};
 
     if constexpr (addrmod_scope == AddrModScope::PerCall)
     {
@@ -67,17 +78,17 @@ inline void _llk_math_eltwise_mul_scalar_block_(const std::uint32_t dst_index, c
 
     for (std::uint32_t i = 0; i < block_size; ++i)
     {
-        math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + i);
-        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD);
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + i);
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0)}>();
         for (std::uint32_t op = 0; op < kOpsPerTile; ++op)
         {
-            TTI_ELWMUL(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_BCAST_ALL, ADDR_MOD_7, 0);
+            hal::fpu::MatrixUnit.eltwise<mul_bcast_scalar>();
         }
-        TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AB);
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = rwc::Src::A}>();
     }
 
-    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
-    math::clear_dst_reg_addr();
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
+    hal_lib::clear_dst_reg_addr();
 
     if constexpr (addrmod_scope == AddrModScope::PerCall)
     {

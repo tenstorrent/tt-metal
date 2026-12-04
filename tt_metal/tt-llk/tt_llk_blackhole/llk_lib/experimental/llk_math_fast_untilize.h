@@ -29,32 +29,60 @@
 #include "ckernel_ops.h"
 #include "cmath_common.h"
 #include "experimental/llk_fast_untilize_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
 #include "llk_math_common.h"
+
+namespace hal_lib
+{
+namespace fast_untilize_math
+{
+
+namespace move = hal::move;
+namespace rwc  = hal::counters::rwc;
+
+// Dest rows the copies address: the 256-row fast-untilize layout plus a Dest-section base offset fit in 10 bits.
+inline constexpr std::uint32_t MAX_DEST_ROW = 1023;
+
+// Eight SrcA rows into Dest at dest_row through the adder (SrcA + zero SrcB), for native fp32 Dest; SrcA advances by
+// AddrMod5.
+inline __attribute__((always_inline)) void srca_8_rows_to_dest_by_add(const std::uint32_t dest_row)
+{
+    LLK_ASSERT(dest_row + 8 <= MAX_DEST_ROW + 1, "Dest row out of range");
+    hal::run(hal::fpu::MatrixUnit.operation().eltwise(hal::fpu::Eltwise {
+        .operation        = hal::fpu::EltwiseOperation::Add,
+        .broadcast        = hal::fpu::SrcBBroadcast::None,
+        .dest_write       = hal::fpu::DestWriteMode::Overwrite,
+        .address_modifier = hal::AddressModifier::AddrMod5,
+        .dest_row_offset  = static_cast<std::uint16_t>(dest_row),
+        .release          = hal::fpu::SourceRelease::None}));
+}
+
+inline constexpr rwc::MathCounter CLR_A_SET_AB  = rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = rwc::Src::A};
+inline constexpr rwc::MathCounter CLR_AB_SET_AB = rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B};
+
+} // namespace fast_untilize_math
+} // namespace hal_lib
 
 namespace ckernel
 {
 
 inline void _llk_math_fast_untilize_configure_addrmod_()
 {
+    namespace addr_mod = hal_lib::addr_mod;
+
     // Explicit MOVA2D source/destination row immediates drive all placement.
     // Keep RWCs unchanged so each face copy starts from SrcA rows 0/8 and
     // writes to the immediate Dst row selected below.
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0},
-    }
-        .set(ADDR_MOD_4);
+    constexpr addr_mod::Math hold {};
+    addr_mod::set<hal::AddressModifier::AddrMod4, hold>();
 
     // Native fp32 DEST uses ELWADD as SrcA + zero-SrcB -> DEST. ELWADD has no
     // SrcA row immediate, so the first copy advances SrcA to row 8 and the
     // second copy consumes that row. DEST placement still uses immediates.
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0},
-    }
-        .set(ADDR_MOD_5);
+    constexpr addr_mod::Math next_srca_rows {.srca = {.incr = 8}};
+    addr_mod::set<hal::AddressModifier::AddrMod5, next_srca_rows>();
 }
 
 template <bool configure_remap = true>
@@ -67,33 +95,35 @@ inline void _llk_math_fast_untilize_init_()
         _llk_math_reconfig_remap_(true);
     }
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
     _llk_math_fast_untilize_configure_addrmod_();
 }
 
 inline void _llk_math_fast_untilize_copy_face_(const std::uint32_t dst_row)
 {
-    // MOVA2D moves eight rows at a time, so one 16-row face is placed with two
-    // copies. The source row immediates pick SrcA rows 0 and 8; ADDR_MOD_4 keeps
-    // SrcA/DEST RWCs fixed so the destination row immediate controls placement.
-    TTI_MOVA2D(0, 0, ADDR_MOD_4, p_mova2d::MOV_8_ROWS, dst_row);
-    TTI_MOVA2D(0, 8, ADDR_MOD_4, p_mova2d::MOV_8_ROWS, dst_row + 8);
+    namespace fast_untilize_math = hal_lib::fast_untilize_math;
+    namespace move               = hal::move;
+    // The SrcA face into Dest at dst_row. ADDR_MOD_4 keeps the SrcA/DEST RWCs fixed, so the row immediates control
+    // placement.
+    hal::fpu::MatrixUnit.transfer(
+        move::Span<move::SrcA, move::Dst> {.from_row = 0, .to_row = dst_row, .rows = move::rows::Face, .address_modifier = hal::AddressModifier::AddrMod4});
 
     // SrcA has been consumed for this face. Clear its dvalid so unpack can
     // reuse the bank for the next face without waiting on stale validity state.
-    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AB);
+    hal::counters::rwc::set<fast_untilize_math::CLR_A_SET_AB>();
 }
 
 inline void _llk_math_fast_untilize_copy_face_fp32_(const std::uint32_t dst_row)
 {
-    // Native fp32 DEST cannot use MOVA2D here; use ELWADD with zero SrcB as a
-    // copy. ADDR_MOD_5 advances SrcA between the two half-face operations.
-    TTI_ELWADD(0, p_elwise::DEST_ACCUM_DIS, p_elwise::SRCB_NO_BCAST, ADDR_MOD_5, dst_row);
-    TTI_ELWADD(0, p_elwise::DEST_ACCUM_DIS, p_elwise::SRCB_NO_BCAST, ADDR_MOD_5, dst_row + 8);
+    namespace fast_untilize_math = hal_lib::fast_untilize_math;
+    // Native fp32 DEST cannot use the move here; copy through the adder with zero SrcB. ADDR_MOD_5 advances SrcA
+    // between the two half-face operations.
+    fast_untilize_math::srca_8_rows_to_dest_by_add(dst_row);
+    fast_untilize_math::srca_8_rows_to_dest_by_add(dst_row + 8);
 
     // ELWADD consumes both source operands, including the dummy zero SrcB face.
-    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB);
+    hal::counters::rwc::set<fast_untilize_math::CLR_AB_SET_AB>();
 }
 
 template <bool is_fp32_dest_acc_en>
@@ -126,8 +156,8 @@ inline void _llk_math_fast_untilize_block_(const std::uint32_t dst_index, const 
 {
     LLK_ASSERT(block_ct_dim >= 2 && block_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM, "BH fast-untilize supports block_ct_dim 2, 3, or 4");
 
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::reset_counters_abd_f();
 
     _llk_math_fast_untilize_copy_tile_<is_fp32_dest_acc_en>(0);
     _llk_math_fast_untilize_copy_tile_<is_fp32_dest_acc_en>(1);
@@ -140,7 +170,7 @@ inline void _llk_math_fast_untilize_block_(const std::uint32_t dst_index, const 
         _llk_math_fast_untilize_copy_tile_<is_fp32_dest_acc_en>(3);
     }
 
-    math::clear_dst_reg_addr();
+    hal_lib::clear_dst_reg_addr();
 }
 
 inline void _llk_math_fast_untilize_uninit_()

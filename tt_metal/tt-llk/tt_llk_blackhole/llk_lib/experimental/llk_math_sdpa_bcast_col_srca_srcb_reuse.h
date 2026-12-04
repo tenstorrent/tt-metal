@@ -8,58 +8,92 @@
 
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
+#include "hal_lib/sdpa_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
 
+namespace hal_lib
+{
+template <EltwiseBinaryType eltwise_binary_type>
+constexpr std::uint32_t sdpa_bcast_col_srca_elw(
+    const hal::fpu::SourceRelease release, const hal::fpu::DestWriteMode dest_write, const hal::AddressModifier addr_mod)
+{
+    constexpr hal::fpu::EltwiseOperation operation = (eltwise_binary_type == EltwiseBinaryType::ELWADD)   ? hal::fpu::EltwiseOperation::Add
+                                                     : (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ? hal::fpu::EltwiseOperation::Subtract
+                                                                                                          : hal::fpu::EltwiseOperation::Multiply;
+    return hal::fpu::MatrixUnit.operation().eltwise(hal::fpu::Eltwise {
+        .operation        = operation,
+        .broadcast        = hal::fpu::SrcBBroadcast::Column,
+        .dest_write       = dest_write,
+        .address_modifier = addr_mod,
+        .dest_row_offset  = 0,
+        .release          = release});
+}
+
+inline constexpr hal::replay::BufferRange sdpa_bcast_col_srca_d2a_replay {ckernel::math::replay_buf_offset, 2};
+
+// Dst face 0, rows 0..7 -> SrcA face 0, rows 0..7: two four-row MOVD2A.
+inline __attribute__((always_inline)) void sdpa_bcast_col_srca_d2a()
+{
+    hal_lib::move<hal::move::Span<hal::move::Dst, hal::move::SrcA> {
+        .from_row         = hal::move::face(0).row(0),
+        .to_row           = hal::move::face(0).row(0),
+        .rows             = hal::move::rows::Eight,
+        .address_modifier = hal::AddressModifier::AddrMod1}>();
+}
+} // namespace hal_lib
+
 template <EltwiseBinaryType eltwise_binary_type, std::uint32_t num_tiles, MathFidelity math_fidelity>
 inline void sdpa_bcast_col_srca_srcb_reuse_configure_mop(const std::uint32_t num_faces = 4, const std::uint32_t acc_to_dest = 0)
 {
+    namespace move = hal::move;
+
     LLK_ASSERT(num_faces == 2, "num_faces must be 2");
-    constexpr bool high_fidelity  = is_high_fidelity(math_fidelity);
-    constexpr auto broadcast_type = p_elwise::SRCB_BCAST_COL;
+    LLK_ASSERT(acc_to_dest <= 1, "acc_to_dest is the one-bit dest-accumulate field");
+    constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
     // Scalar broadcast should not Clear B within a mop.  This is controlled outside of MOP.
-    load_replay_buf<NoExec>(
-        ckernel::math::replay_buf_offset,
-        2,
-        []
-        {
-            TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 0, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 0);
-            TTI_MOVD2A(0, p_mova2d::MATH_HALO_ROWS + 4, ADDR_MOD_1, p_movd2a::MOV_4_ROWS, 4);
-        });
+    // load_replay_buf<NoExec>(replay_buf_offset, 2, ...): record only.
+    hal::replay::record<hal_lib::sdpa_bcast_col_srca_d2a_replay>([] { hal_lib::sdpa_bcast_col_srca_d2a(); });
 
-    std::uint32_t d2a_instr = TT_OP_REPLAY(ckernel::math::replay_buf_offset, 2, 0, 0);
-    if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWADD)
+    constexpr std::uint32_t d2a_instr        = hal::replay::get_operation<hal_lib::sdpa_bcast_col_srca_d2a_replay>();
+    const hal::fpu::DestWriteMode accumulate = acc_to_dest ? hal::fpu::DestWriteMode::Accumulate : hal::fpu::DestWriteMode::Overwrite;
+    if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
     {
-        ckernel_template tmp(1, num_faces, d2a_instr, TT_OP_ELWADD(p_setrwc::CLR_NONE, acc_to_dest, broadcast_type, ADDR_MOD_0, 0));
-        tmp.set_last_outer_loop_instr(TT_OP_ELWADD(p_setrwc::CLR_NONE, acc_to_dest, broadcast_type, ADDR_MOD_2, 0));
-        tmp.program();
-    }
-    else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWSUB)
-    {
-        ckernel_template tmp(1, num_faces, d2a_instr, TT_OP_ELWSUB(p_setrwc::CLR_NONE, acc_to_dest, broadcast_type, ADDR_MOD_0, 0));
-        tmp.set_last_outer_loop_instr(TT_OP_ELWSUB(p_setrwc::CLR_NONE, acc_to_dest, broadcast_type, ADDR_MOD_2, 0));
-        tmp.program();
+        const std::uint32_t op =
+            hal_lib::sdpa_bcast_col_srca_elw<eltwise_binary_type>(hal::fpu::SourceRelease::None, accumulate, hal::AddressModifier::AddrMod0);
+        const std::uint32_t op_outer =
+            hal_lib::sdpa_bcast_col_srca_elw<eltwise_binary_type>(hal::fpu::SourceRelease::None, accumulate, hal::AddressModifier::AddrMod2);
+        hal::mop::program(hal::mop::loop(1, hal::mop::loop(num_faces, d2a_instr, op)).patch(hal::mop::last_outer, op_outer));
     }
     else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL)
     {
+        const std::uint32_t op = hal_lib::sdpa_bcast_col_srca_elw<eltwise_binary_type>(
+            hal::fpu::SourceRelease::None, hal::fpu::DestWriteMode::Overwrite, hal::AddressModifier::AddrMod0);
+        const std::uint32_t op_inner = hal_lib::sdpa_bcast_col_srca_elw<eltwise_binary_type>(
+            hal::fpu::SourceRelease::None, hal::fpu::DestWriteMode::Overwrite, hal::AddressModifier::AddrMod2);
         if constexpr (high_fidelity)
         {
-            ckernel_template tmp(num_faces, to_underlying(math_fidelity), TT_OP_ELWMUL(p_setrwc::CLR_NONE, 0, broadcast_type, ADDR_MOD_0, 0));
-            tmp.set_start_op(d2a_instr);
-            tmp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_setrwc::CLR_NONE, 0, broadcast_type, ADDR_MOD_2, 0));
-            tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_setrwc::CLR_NONE, 0, broadcast_type, ADDR_MOD_3, 0));
-            tmp.program();
+            // num_faces == 2, so last_inner is issued.
+            const std::uint32_t op_outer = hal_lib::sdpa_bcast_col_srca_elw<eltwise_binary_type>(
+                hal::fpu::SourceRelease::None, hal::fpu::DestWriteMode::Overwrite, hal::AddressModifier::AddrMod3);
+            hal::mop::program(hal::mop::loop(num_faces, d2a_instr, hal::mop::loop(to_underlying(math_fidelity), op))
+                                  .patch(hal::mop::last_outer, op_outer)
+                                  .patch(hal::mop::last_inner, op_inner));
         }
         else
         {
-            ckernel_template tmp(1, num_faces, d2a_instr, TT_OP_ELWMUL(p_setrwc::CLR_NONE, 0, broadcast_type, ADDR_MOD_0, 0));
-            tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_setrwc::CLR_NONE, 0, broadcast_type, ADDR_MOD_2, 0));
-            tmp.program();
+            hal::mop::program(hal::mop::loop(1, hal::mop::loop(num_faces, d2a_instr, op)).patch(hal::mop::last_outer, op_inner));
         }
     }
 }
@@ -67,25 +101,21 @@ inline void sdpa_bcast_col_srca_srcb_reuse_configure_mop(const std::uint32_t num
 template <DstSync DST, bool IS_FP32_MATH_DEST_EN, bool clear_dest = false>
 inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_preamble_(std::uint32_t isrc)
 {
-    TTI_STALLWAIT(
-        p_stall::STALL_MATH,
-        p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD); // MOVD2B for a whole face assumes unpacker will set a dummy
-                                                                                     // data_valid, so we want to wait on that
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+    namespace move = hal::move;
+    // MOVD2B for a whole face assumes unpacker will set a dummy data_valid, so we want to wait on that
+    sync::wait::stall<
+        sync::StallTarget::Math,
+        sync::StallCondition::SfpuIdle | sync::StallCondition::MathIdle | sync::StallCondition::SrcAValid | sync::StallCondition::SrcBValid>();
     std::uint32_t src_index = isrc + get_dest_buffer_base();
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, src_index);
-    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 0, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 4, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(src_index);
+    // Dst face 0, rows 0..7 -> SrcB face 0, rows 0..7: two four-row MOVD2B
+    hal_lib::move<move::Span<move::Dst, move::SrcB> {
+        .from_row = move::face(0).row(0), .to_row = move::face(0).row(0), .rows = move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1}>();
     if constexpr (clear_dest)
     {
-        if constexpr (DST == DstSync::SyncFull)
-        {
-            TT_ZEROACC(p_zeroacc::CLR_ALL, IS_FP32_MATH_DEST_EN, 0, ADDR_MOD_1, 0);
-        }
-        else
-        {
-            static_assert(DST == DstSync::SyncHalf);
-            TT_ZEROACC(p_zeroacc::CLR_HALF, IS_FP32_MATH_DEST_EN, 0, ADDR_MOD_1, dest_offset_id);
-        }
+        hal_lib::sdpa_clear_dest<DST, IS_FP32_MATH_DEST_EN>();
     }
 }
 
@@ -100,11 +130,14 @@ template <
     std::uint32_t output_granularity>
 inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_(std::uint32_t dst_index)
 {
+    namespace cfg = hal::cfg;
+    namespace rwc = hal::counters::rwc;
+
     static_assert(output_granularity >= 1, "output_granularity must be >= 1");
     static_assert(num_tiles % output_granularity == 0, "num_tiles must be divisible by output_granularity");
 
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_index + get_dest_buffer_base());
-    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(dst_index + get_dest_buffer_base());
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0)}>();
 
     // output_granularity tiles are computed per FPU->SFPU signal. output_granularity == 1
     // recovers the per-tile signalling cadence.
@@ -112,59 +145,42 @@ inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_(std::uint32_t dst_index)
     {
         for (std::uint32_t g = 0; g < output_granularity; g++)
         {
-            ckernel_template::run();
+            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
         if constexpr (!skip_signalling)
         {
-            t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
+            hal_lib::sdpa_post_fpu_sfpu();
         }
     }
-    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}>();
 }
 
 template <EltwiseBinaryType eltwise_binary_type, MathFidelity math_fidelity, std::uint32_t FIDELITY_INCREMENT>
 inline void sdpa_bcast_col_srca_srcb_reuse_configure_addrmod([[maybe_unused]] const std::uint32_t num_faces)
 {
+    namespace addr_mod           = hal_lib::addr_mod;
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
     // Use srcA for data movement
     if constexpr (
         (eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ||
         (eltwise_binary_type == EltwiseBinaryType::ELWMUL))
     {
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 0},
-        }
-            .set(ADDR_MOD_1);
+        constexpr addr_mod::Math hold {};
+        addr_mod::set<hal::AddressModifier::AddrMod1, hold>();
 
         if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL && high_fidelity)
         {
-            addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .cr = 1}, .fidelity = {.incr = FIDELITY_INCREMENT}}.set(ADDR_MOD_0);
-
-            addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 8, .clr = 0, .cr = 0, .c_to_cr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(
-                ADDR_MOD_2);
-            addr_mod_t {
-                .srca     = {.incr = 0},
-                .srcb     = {.incr = 0},
-                .dest     = {.incr = static_cast<std::int16_t>(8), .clr = 0, .cr = 0, .c_to_cr = 1},
-                .fidelity = {.incr = 0, .clr = 1}}
-                .set(ADDR_MOD_3);
+            constexpr addr_mod::Math rewind_dest_next_fidelity {.dest = {.cr = 1}, .fidelity = {.incr = FIDELITY_INCREMENT}};
+            addr_mod::set<hal::AddressModifier::AddrMod0, rewind_dest_next_fidelity>();
+            constexpr addr_mod::Math next_dest_rows_reset_fidelity {.dest = {.incr = 8, .c2cr = 1}, .fidelity = {.clr = 1}};
+            addr_mod::set<hal::AddressModifier::AddrMod2, next_dest_rows_reset_fidelity>();
+            addr_mod::set<hal::AddressModifier::AddrMod3, next_dest_rows_reset_fidelity>();
         }
         else
         {
-            addr_mod_t {
-                .srca = {.incr = 0},
-                .srcb = {.incr = 0},
-                .dest = {.incr = 8},
-            }
-                .set(ADDR_MOD_0);
-            addr_mod_t {
-                .srca = {.incr = 0},
-                .srcb = {.incr = 0},
-                .dest = {.incr = static_cast<std::int16_t>(8)},
-            }
-                .set(ADDR_MOD_2);
+            constexpr addr_mod::Math step_dest_rows {.dest = {.incr = 8}};
+            addr_mod::set<hal::AddressModifier::AddrMod0, step_dest_rows>();
+            addr_mod::set<hal::AddressModifier::AddrMod2, step_dest_rows>();
         }
     }
 }
@@ -172,6 +188,7 @@ inline void sdpa_bcast_col_srca_srcb_reuse_configure_addrmod([[maybe_unused]] co
 template <EltwiseBinaryType eltwise_binary_type, std::uint32_t num_tiles, MathFidelity math_fidelity, bool skip_addrmod = false>
 inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_init_(const std::uint32_t num_faces, const std::uint32_t acc_to_dest)
 {
+    namespace cfg = hal::cfg;
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     constexpr std::uint32_t math_fidelity_increment = 1;
 
@@ -187,7 +204,8 @@ inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_init_(const std::uint32_t n
         sdpa_bcast_col_srca_srcb_reuse_configure_mop<eltwise_binary_type, num_tiles, math_fidelity>(num_faces, acc_to_dest);
     }
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+    hal_lib::enable_src_dvalid_clear();
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 }
