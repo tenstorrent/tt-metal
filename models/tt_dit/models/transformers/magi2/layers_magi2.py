@@ -396,7 +396,15 @@ class MeshLayout:
         return ttnn.mesh_partition(s, 2, cluster_axis=self.tp_axis)
 
     def rows_full(self, s: ttnn.Tensor) -> ttnn.Tensor:
-        """Inverse of `rows_local`: the rows all-gathered over TP in device order."""
+        """Inverse of `rows_local`: the rows all-gathered over TP in device order. ROWS_AG (MAGI2_ROWS_AG, default on):
+        by ttnn.all_gather (job 254716: rowsplit CFG step 3.112 -> 3.091 s; data movement only)."""
+        if ROWS_AG["on"] and self.tp > 1:
+            try:
+                return ttnn.all_gather(s, 2, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                       num_links=self.ccl_manager.num_links, topology=self.ccl_manager.topology)  # fmt: skip
+            except Exception as e:  # noqa: BLE001 - the async op from then on
+                ROWS_AG["on"] = False
+                logger.warning(f"ttnn.all_gather of the row-split rows failed, using the async op: {e}")
         return all_gather(self.ccl_manager, s, dim=2, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
@@ -1126,6 +1134,9 @@ ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI
            # CFG pair (Magi2PreviewTransformer.cfg_sequences): "each" sequence to whole tiles per TP device, or only
            # the pair's total ("last": the extra tiles on the last sequence)
            "mode": os.environ.get("MAGI2_ROW_PAD_MODE", "each"), "force": None}
+
+
+ROWS_AG = {"on": os.environ.get("MAGI2_ROWS_AG", "1") == "1"}  # a50: MeshLayout.rows_full by ttnn.all_gather
 
 
 def padded_len(n: int, sp: int) -> int:
