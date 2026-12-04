@@ -9,9 +9,9 @@
 //   sparse (cg  > 512): score the cg groups (ntr = ceil(cg / 32) compressed-key tile rows), top-512 groups
 //                       -> 64 chunks of 8 groups, + 1 tail chunk if n % 4 (tokens 4 cg .. pos)
 // Score work: the flattened list of all sparse users' tile rows, split evenly over the NC cores (core c takes
-// [TR c / NC, TR (c + 1) / NC)). Attention work: the flattened chunk list, q = max(ceil(CH / NC), MINCH) chunks per
-// core; a core's range is cut at user boundaries and every CHMAX chunks into PARTIALS (online-softmax partials
-// combined by the user's owner core u).
+// [qt c, qt (c + 1)) with qt = ceil(TR / NC): a prefix of the cores, so each user's contributors are consecutive).
+// Attention work: the flattened chunk list, q = max(ceil(CH / NC), MINCH) chunks per core; a core's range is cut at
+// user boundaries and every CHMAX chunks into PARTIALS (online-softmax partials combined by the user's owner core u).
 #pragma once
 
 #include <cstdint>
@@ -82,7 +82,7 @@ struct UserPlan {
 };
 
 struct Plan {
-    uint32_t B, NC, TR, CH, q, any_sparse;
+    uint32_t B, NC, TR, CH, q, qt, any_sparse;
     UserPlan u[BMAX];
 
     void make(const volatile int32_t* pos, uint32_t B_, uint32_t NC_) {
@@ -105,13 +105,17 @@ struct Plan {
             CH += p.nch;
             any_sparse |= p.sparse;
         }
+        qt = (TR + NC - 1) / NC;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
         q = (CH + NC - 1) / NC;
         if (q < MINCH) {
             q = MINCH;
         }
     }
     // score range of core c: [tr_lo(c), tr_lo(c + 1))
-    uint32_t tr_lo(uint32_t c) const { return (TR * c) / NC; }
+    uint32_t tr_lo(uint32_t c) const {
+        const uint32_t v = qt * c;
+        return v < TR ? v : TR;
+    }
     uint32_t ch_lo(uint32_t c) const {
         const uint32_t v = q * c;
         return v < CH ? v : CH;

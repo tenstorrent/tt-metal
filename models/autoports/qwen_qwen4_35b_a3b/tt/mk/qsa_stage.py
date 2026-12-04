@@ -86,7 +86,8 @@ CB_GROUPS = [
     [("MST", FP32, 4096, MAXSTACK)],  # owner stacks: initialized before barrier 1, written after it (no alias)
     [("LST", FP32, 4096, MAXSTACK)],
     [("WS", FP32, 4096, MAXSTACK)],
-    [("WIX", FP32, 4096, 4), ("MX", FP32, 4096, 1)],
+    [("WIX", FP32, 4096, 4)],
+    [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
     [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 32)],
     [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8)],
@@ -265,7 +266,9 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int):
 
 def unpage_selection(page_ids: torch.Tensor, bt_row: torch.Tensor) -> torch.Tensor:
     """KV page ids of one user -> group ids (inverse block table)."""
-    inv = {int(b): i for i, b in enumerate(bt_row.tolist())}
+    inv = {}
+    for i, b in enumerate(bt_row.tolist()):
+        inv.setdefault(int(b), i)  # first occurrence (unused trailing entries are 0)
     return torch.tensor([inv[int(p) // PAGES_PER_BLOCK] * 32 + int(p) % PAGES_PER_BLOCK for p in page_ids])
 
 

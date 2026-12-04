@@ -73,7 +73,18 @@ def check_sel(dev_pages, bt_row, ex, tol):
     thr = sc[ex["sel"]].min().item()
     diff = dev ^ ref
     worst = max(abs(sc[g].item() - thr) if g < len(sc) else float("inf") for g in diff)
+    if worst > tol and check_sel.verbose > 0:
+        check_sel.verbose -= 1
+        dl = unpage_selection(dev_pages, bt_row).tolist()
+        f = lambda gs: [(g, round(sc[g].item(), 5) if g < len(sc) else "OOR") for g in sorted(gs)][:12]  # noqa: E731
+        print(f"   dev entries {len(dl)} unique {len(set(dl))} cg {len(sc)} thr {thr:.5f}")
+        print(f"   dev-ref {len(dev - ref)}: {f(dev - ref)}")
+        print(f"   ref-dev {len(ref - dev)}: {f(ref - dev)}")
+        print(f"   raw pages head {dev_pages[:16].tolist()}")
     return len(dev - ref), worst <= tol, worst
+
+
+check_sel.verbose = 2
 
 
 def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
@@ -157,6 +168,14 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         worst["err"] = max(worst["err"], err)
         worst["pcc"] = min(worst["pcc"], pcc)
         worst["gain"] = max(worst["gain"], abs(gain - 1))
+        if pcc < 0.999:
+            per = []
+            for u in range(B):
+                e_u, p_u, g_u, _ = metrics(o_dev[u], o_ref[u])
+                hs = [round(metrics(o_dev[u, 256 * h : 256 * h + 256], o_ref[u, 256 * h : 256 * h + 256])[1], 3)
+                      for h in range(4)]  # fmt: skip
+                per.append(f"u{u}(n={extras[u]['pos'] + 1}) pcc {p_u:.4f} heads {hs}")
+            print("   per user: " + "; ".join(per))
         sel_note = ""
         if any(e["sel"].numel() > 0 and (e["pos"] + 1) // 4 > R.TOPK_G for e in extras):
             seld = st.read(t, "sel")[0].reshape(32, 512).to(torch.int64) & 0xFFFFFFFF

@@ -375,7 +375,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
         const uint32_t nch = k1 - k0;
         const uint32_t pos = up.n - 1;
         // the user's last chunk is masked when it holds fewer than 32 valid rows
-        const uint32_t vlast = up.sparse ? (up.n % 4) : (up.n - 32 * (up.nch - 1));
+        const uint32_t vlast = up.sparse ? ((up.n % 4) ? up.n % 4 : 32) : (up.n - 32 * (up.nch - 1));
         const bool masked = (k1 == up.nch) && vlast < 32;
         push_cmd(OP_ATT, nch, masked ? 1 : 0);
         cb_reserve_back(CB_QA, 8);
