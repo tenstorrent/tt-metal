@@ -4,17 +4,28 @@
 
 #include "groupnorm_nanobind.hpp"
 
+#include <exception>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
 
 #include <tuple>
 #include <cstdint>
+#include <variant>
+
+#include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "device/groupnorm_v2_device_operation.hpp"
+#include "device/groupnorm_planner.hpp"
+#include "device/groupnorm_program_factory.hpp"
 #include "groupnorm.hpp"
 #include "groupnorm_grid_utils.hpp"
 #include "groupnorm_input_mask.hpp"
@@ -22,8 +33,159 @@
 namespace ttnn::operations::normalization::detail {
 
 namespace {
-void bind_normalization_group_norm_operation(nb::module_& mod) {
-    const auto* doc = R"doc(
+
+namespace gn = ttnn::operations::normalization::group_norm;
+
+// Every support refusal reaches Python as the builtin NotImplementedError; structural errors stay ValueError
+// (std::invalid_argument). Any other exception falls through to the next translator.
+void translate_group_norm_refusal(const std::exception_ptr& exception, void* /*payload*/) {
+    try {
+        std::rethrow_exception(exception);
+    } catch (const gn::SupportRefusal& refusal) {
+        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
+    } catch (const gn::PlanNotImplemented& refusal) {
+        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
+    } catch (...) {
+        throw;
+    }
+}
+
+// ttnn.group_norm's inplace default. Native's Python default was true while an explicit None reached C++ as nullopt
+// (out of place), so leaving the argument out must stay distinguishable from passing None.
+struct InplaceNotGiven {};
+using PythonInplace = std::variant<std::monostate, bool, InplaceNotGiven>;
+
+Tensor group_norm_python(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& input_mask,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    PythonInplace inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<Tensor>& negative_mask,
+    bool use_welford,
+    const std::optional<Tensor>& output_tensor) {
+    const auto* given = std::get_if<bool>(&inplace);
+    const std::optional<bool> value = given != nullptr ? std::optional(*given) : std::nullopt;
+    auto* const entry = std::holds_alternative<InplaceNotGiven>(inplace) ? &gn::python_group_norm : &ttnn::group_norm;
+    return entry(
+        input_tensor,
+        num_groups,
+        epsilon,
+        input_mask,
+        weight,
+        bias,
+        memory_config,
+        dtype,
+        core_grid,
+        value,
+        output_layout,
+        num_out_blocks,
+        compute_kernel_config,
+        negative_mask,
+        use_welford,
+        output_tensor);
+}
+
+// The planner group_norm runs, without a launch: raises the op's refusals, returns the solved plan's scalars. Tests
+// use it to check which residency regime a shape lands in.
+nb::dict plan_group_norm(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    std::optional<bool> inplace,
+    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<Tensor> no_output;
+    const bool in_place = inplace.value_or(gn::default_in_place(input_tensor, false, std::nullopt));
+    const gn::ResolvedCall call =
+        gn::resolve_call(input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output);
+    const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
+    gn::planner::PlanInputs plan_in = gn::plan_inputs(call.params, tensors);
+    if (call.sharded_fallback.has_value()) {
+        // The interleaved run on the input's DRAM copy: the same geometry and formats with no shard.
+        plan_in.sharded = plan_in.height_sharded = plan_in.col_major = plan_in.shard_in_l1 = false;
+        plan_in.shard_h = plan_in.shard_w = plan_in.shard_x0 = plan_in.shard_y0 = 0;
+        plan_in.shard_bw = plan_in.shard_bh = plan_in.shard_num_cores = 0;
+    }
+    const gn::planner::Plan plan = gn::planner::solve_plan(plan_in);
+
+    nb::dict out;
+    out["N"] = plan.N;
+    out["HW"] = plan.HW;
+    out["C"] = plan.C;
+    out["G"] = plan.G;
+    out["Ht"] = plan.Ht;
+    out["Wt"] = plan.Wt;
+    out["Cg"] = plan.Cg;
+    out["span_tiles"] = plan.span_tiles;
+    out["gps"] = plan.gps;
+    out["S"] = plan.S;
+    out["gx"] = plan.gx;
+    out["W"] = plan.W;
+    out["G_core"] = plan.G_core;
+    out["U"] = plan.U;
+    out["P"] = plan.P;
+    out["cpi"] = plan.cpi;
+    out["h"] = plan.h;
+    out["T"] = plan.T;
+    out["R"] = plan.R;
+    out["rows_core_max"] = plan.rows_core_max;
+    out["B_max"] = plan.B_max;
+    out["K_max"] = plan.K_max;
+    out["K_alloc"] = plan.K_alloc;
+    out["stream"] = plan.stream;
+    out["is_rm"] = plan.is_rm;
+    out["has_gamma"] = plan.has_gamma;
+    out["has_beta"] = plan.has_beta;
+    out["gamma_one"] = plan.gamma_one;
+    out["grid_x"] = plan.grid_x;
+    out["grid_y"] = plan.grid_y;
+    out["l1_budget"] = plan.l1_budget;
+    out["footprint"] = plan.footprint;
+    out["out_writer_chunks"] = plan.out_writer_chunks;
+    out["out_l1"] = plan.out_l1;
+    out["sharded"] = plan.sharded;
+    out["in_place"] = plan.in_place;
+    out["map_period"] = plan.map_period;
+    out["vc_last"] = plan.vc_last;
+    out["NU"] = plan.NU;
+    out["NSEG"] = plan.NSEG;
+    out["ops_path"] = plan.ops_path;
+    out["stage_pages"] = plan.stage_pages;
+    out["col_mask"] = plan.col_mask;
+    out["mcast_row_major"] = plan.mcast_row_major;
+    out["ring_pages"] = plan.ring_pages;
+    out["pilot_cols"] = plan.pilot_cols;
+    out["gather_rows"] = plan.gather_rows;
+    out["exact_moments"] = plan.exact_moments;
+    out["sfpu_shift"] = plan.sfpu_shift;
+    out["in_depth"] = plan.in_depth;
+    out["pad_hr"] = plan.pad_hr;
+    out["map_aliased"] = plan.map_aliased;
+    // Whether the call runs the interleaved op on a DRAM copy of its sharded input (the plan above is that run's).
+    out["sharded_fallback"] = call.sharded_fallback.has_value();
+    return out;
+}
+
+void bind_group_norm(nb::module_& mod) {
+    nb::register_exception_translator(&translate_group_norm_refusal);
+
+    nb::class_<InplaceNotGiven>(mod, "_GroupNormInplaceNotGiven").def("__repr__", [](const InplaceNotGiven&) {
+        return "<not given>";
+    });
+
+    ttnn::bind_function<"group_norm">(
+        mod,
+        R"doc(
                 Computes group_norm over :attr:`input_tensor`.
                 See `Group Normalization <https://arxiv.org/abs/1803.08494>`_ for more details.
 
@@ -122,15 +284,11 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
               - When generating inputs (e.g. weight, bias) for block sharded tensors, the number of cores in a column should draw upon core.x rather than core.y.
               - When generating inputs (e.g. weight, bias) for height sharded tensors, the number of cores in a column should be 1 rather than core.y.
               - Width-sharding is not supported
-        )doc";
-
-    ttnn::bind_function<"group_norm">(
-        mod,
-        doc,
-        &ttnn::group_norm,
+)doc",
+        &group_norm_python,
         nb::arg("input_tensor"),
-        nb::kw_only(),
         nb::arg("num_groups"),
+        nb::kw_only(),
         nb::arg("epsilon") = 1e-12,
         nb::arg("input_mask") = nb::none(),
         nb::arg("weight") = nb::none(),
@@ -138,12 +296,38 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("core_grid") = nb::none(),
-        nb::arg("inplace") = true,
+        // nanobind rejects None before any caster runs unless the argument opts in; only std::optional and a bare
+        // std::monostate opt in implicitly, not a variant holding one.
+        nb::arg("inplace").sig("<not given>").none() = InplaceNotGiven{},
         nb::arg("output_layout") = nb::none(),
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("negative_mask") = nb::none(),
-        nb::arg("use_welford") = false);
+        nb::arg("use_welford") = false,
+        nb::arg("output_tensor") = nb::none());
+
+    mod.def(
+        "_group_norm_reset_deprecation_warnings",
+        &gn::reset_deprecation_warnings,
+        "Test hook: forget which once-per-process group_norm deprecation warnings were already logged.");
+
+    mod.def(
+        "group_norm_plan",
+        &plan_group_norm,
+        "The plan group_norm would run for these inputs, without a launch. inplace=None plans group_norm with inplace "
+        "left out; memory_config=None is group_norm's default. Raises the op's refusals; returns the plan's scalars as "
+        "a dict.",
+        nb::arg("input_tensor"),
+        nb::arg("num_groups"),
+        nb::kw_only(),
+        nb::arg("epsilon") = 1e-12,
+        nb::arg("weight") = nb::none(),
+        nb::arg("bias") = nb::none(),
+        nb::arg("inplace") = nb::none(),
+        nb::arg("memory_config") = nb::none());
+}
+
+void bind_normalization_group_norm_helpers(nb::module_& mod) {
     mod.def(
         "create_group_norm_input_mask",
         [](std::int64_t num_channel,
@@ -282,6 +466,9 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
 }
 }  // namespace
 
-void bind_normalization_group_norm(nb::module_& mod) { bind_normalization_group_norm_operation(mod); }
+void bind_normalization_group_norm(nb::module_& mod) {
+    bind_group_norm(mod);
+    bind_normalization_group_norm_helpers(mod);
+}
 
 }  // namespace ttnn::operations::normalization::detail
