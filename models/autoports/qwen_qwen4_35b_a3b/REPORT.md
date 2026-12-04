@@ -1,8 +1,15 @@
-STATUS: item=layer integration (GDN layer done 146.5 us B=1; QSA layer next) + stage speed in subagents | started=2026-12-04T15:35Z | next=40-layer traced decode stack, head+sampler | decode DRAM util @ b1 ctx32768: n/a (first full GDN layer 146.5 us B=1)
+STATUS: item=layer integration (29 GDN layers traced; tiny-tile bug blocks QSA layer) + stage speed + prefill in subagents | started=2026-12-04T17:45Z | next=full 40-layer stack + head, accuracy vs fp32, vLLM generator | decode DRAM util @ b1 ctx32768: n/a (29 GDN layers 4.31 ms/step B=1, 148.7 us/layer)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
 (in progress)
+
+## Choices (running list)
+- Weight precision v1: dense bf8, experts bf8, GR bf16, router bf16, LM head bf8. Basis (doc/PRECISION.md): the model
+  as normally deployed (HF, bf16 weights + activations) is itself KL 0.23 / top-1 88.7% from fp32 (3 texts, n=512);
+  v1 weights-only is KL 0.12 / 91.5%. bf4 experts (KL 0.56 on the golden text vs native 0.44) rejected for now.
+- Residual stream replicated per chip in v1; branch-sharded GR in progress (cuts GR DRAM floor 1.31 -> 0.33 ms/step).
+- Fabric 2D torus with a custom 1x4 ring descriptor (FABRIC_1D_RING unusable off galaxy).
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
