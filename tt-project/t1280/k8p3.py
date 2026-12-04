@@ -362,6 +362,55 @@ def do_look(L):
         del col
 
 
+def do_vbench():  # the added VBench row (RULE-8P3.txt: for information, a miss is reported, never dropped)
+    dims = [("subject_consistency", 0.005), ("background_consistency", 0.005), ("imaging_quality", 0.010),
+            ("motion_smoothness", 0.005), ("dynamic_degree", None)]
+    out = ["== VBench on the served exports, LCM | Euler (for information: RULE-8P3.txt keeps it out of the verdict) ==",
+           "Scored through harness/bin/fasth3-score, five dimensions, one clip per cell and sampler. 'lower' marks an Euler",
+           "figure under LCM's by more than arm S's E11 margin (0.005; 0.010 for imaging_quality; set in RULE-EULER.txt, not",
+           "measured). dynamic_degree is 0 or 1 per clip (whether the clip moves at all) and carries no margin."]
+    low, miss = [], []
+    for L in MODELS:
+        out.append(f"{MODELS[L][0]}:")
+        mean = {d: [[], []] for d, _ in dims}
+        for cid, case, seed, label in CELLS:
+            v = []
+            for _, arm in ARMS:
+                f = X / "rows" / "vb" / f"{L}-{case}s-10-f8-{arm}-s{seed}.log"
+                ln = [x for x in (f.read_text().splitlines() if f.exists() else []) if x.startswith("VB ")]
+                v.append(json.loads(ln[-1][3:]) if ln else None)
+            if None in v:
+                miss.append(f"{L} {cid}")
+                out.append(f"  {label}: not scored")
+                continue
+            parts = []
+            for d, mg in dims:
+                a, b = v[0].get(d), v[1].get(d)
+                if a is None or b is None:
+                    parts.append(f"{d} not scored")
+                    continue
+                mean[d][0].append(a), mean[d][1].append(b)
+                tag = ""
+                if mg is not None and b < a - mg:
+                    tag = " lower"
+                    low.append(f"{MODELS[L][2]} {cid} {d} {b - a:+.4f}")
+                parts.append(f"{d} {a:.4f} | {b:.4f} ({b - a:+.4f}{tag})" if mg is not None else f"{d} {a:.0f} | {b:.0f}")
+            out.append(f"  {label}: " + "; ".join(parts))
+        parts = []
+        for d, mg in dims:
+            if mean[d][0] and mg is not None:
+                a, b = np.mean(mean[d][0]), np.mean(mean[d][1])
+                parts.append(f"{d} {a:.4f} | {b:.4f} ({b - a:+.4f}{' lower' if b < a - mg else ''})")
+        out.append(f"  mean of {len(mean[dims[0][0]][0])} cells: " + "; ".join(parts))
+    out.append("VBench row: " + ("Euler lower than LCM by more than the margin on: " + ", ".join(low) + "." if low else
+                                 "no Euler figure is under LCM's by more than the margin.")
+               + (" Not scored: " + ", ".join(miss) + "." if miss else ""))
+    tmp = X / "rows" / "vbench.tmp"
+    tmp.write_text("\n".join(out) + "\n")
+    tmp.replace(X / "rows" / "vbench.txt")
+    print("\n".join(out[4:]))
+
+
 def do_table():
     out = ["TABLE-8P3: the served two-pass start-picture recipe (8 small + 3 full), LCM step (as served) against the Euler step",
            "Task 1280, order of user message id 2955. Rule: RULE-8P3.txt beside this file (sha256 in RULE-8P3.sha256), written",
@@ -438,4 +487,4 @@ if __name__ == "__main__":
         assert sys.argv[2] in MODELS, sys.argv[2]
         {"rows": do_rows, "look": do_look}[what](sys.argv[2])
     else:
-        {"table": do_table, "page": do_page}[what]()
+        {"table": do_table, "page": do_page, "vbench": do_vbench}[what]()
