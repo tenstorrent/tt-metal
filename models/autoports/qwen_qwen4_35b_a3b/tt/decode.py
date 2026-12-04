@@ -30,6 +30,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     PRODUCER,
     GdnLayerState,
     build_gdn_layer,
+    build_head_program,
     build_ple_program,
     build_programs,
     build_qsa_layer,
@@ -47,7 +48,7 @@ def glue_cores(mesh, B: int, tiny: bool = False):
 
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
-                 moe_ids=None, verbose=True):  # fmt: skip
+                 moe_ids=None, verbose=True, head: bool = False):  # fmt: skip
         self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.pools = {"gdn": {}, "qsa": {}}
@@ -65,11 +66,18 @@ class DecodeStack:
                 keys.append(("ple", L))
             fns.append(lambda ex, L=L: self._build(L, ex))
             keys.append(("layer", L))
+        self.pools["head"] = {}
+        self.head = None
+        if head:  # the head program last (mixer -> LM head -> sample -> next embedding into the stream)
+            fns.append(lambda ex: self._build("head", ex))
+            keys.append(("head", None))
         # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
         hs = build_programs(fns)
         for (kind, L), h in zip(keys, hs):
             self.programs.append(h.prog)
-            if kind == "ple":
+            if kind == "head":
+                self.head = h
+            elif kind == "ple":
                 self.ple_handle = h
                 # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the rings onto
                 # its step counter)
@@ -82,9 +90,12 @@ class DecodeStack:
         t0 = time.time()
         lw = load_layer(mesh, self.cache_dir, L, batch=B)
         t1 = time.time()
-        W = lw.weights.layer_weights()
+        W = lw.weights.layer_weights() if L != "head" else None
         with lw.inject():
-            if ple:
+            if L == "head":
+                h = build_head_program(mesh, B, self.stream, state.decode, lw, probe=probe, tiny=tiny,
+                                       l1_pool=self.pools["head"], l1_extra=l1_extra)  # fmt: skip
+            elif ple:
                 if self.ple_table is None:
                     self.ple_table = PleTable(mesh)
                 pd = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)

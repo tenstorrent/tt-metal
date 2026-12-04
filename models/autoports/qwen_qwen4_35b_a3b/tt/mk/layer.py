@@ -220,6 +220,27 @@ def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, 
     return h
 
 
+def build_head_program(mesh, B: int, stream: GrStream, state, lw, *, probe=True, tiny: bool = False,
+                       l1_pool: dict | None = None, l1_extra=None, wdtype: str = "bf8"):  # fmt: skip
+    """the head (head_stage.add_head: final mixer -> LM head -> top-k -> sample -> next embedding into the stream) as the
+    step's last program. lw: weight_cache.load_layer(mesh, dir, "head", batch=B) (call inside lw.inject()); state:
+    head_stage.DecodeState. hd cores: the free cores after the stream's glue cores. h.hd = the Head handle."""
+    from .head_stage import add_head
+
+    h = LayerHandle()
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
+    use_l1_pool(b, l1_pool, l1_extra)
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    glue = {tuple(c) for c in stream.cores}
+    cores = [c for c in free_cores(b, [PRODUCER] + lanes) if c not in glue]
+    h.hd = add_head(b, stream, lw.weights.gr("mix"), lw.weights.lm_head, PRODUCER, cores, state, lw["emb"],
+                    wdtype=wdtype)  # fmt: skip
+    h.b = b
+    h.mark_slot = dense_marks(b)
+    h.prog = b.build()
+    return h
+
+
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
                     n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None,
