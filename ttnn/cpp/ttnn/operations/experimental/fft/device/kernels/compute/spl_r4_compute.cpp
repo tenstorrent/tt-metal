@@ -161,17 +161,30 @@ FORCE_INLINE void cmul(AR ar, AI ai, BR br, BI bi, OutR outr, OutI outi) {
     cb_tmp_i.pop_front(1);
 }
 
+// Phase 2f-A: r2 cleanup butterflies per row (used only when LOG2_N is odd:
+// N=2048 → 1 cleanup bfly/row (NUM_TILES/2 = 1); N=8192 → 4/row).
+// Each cleanup bfly is a standard r2 butterfly across one pair of tiles
+// at stride N/2.  Reuses X0/X1 (as even/odd) and W_HALF (as r2 twiddle)
+// and packs 2 tiles into Y_OUT slots 0,1.  Zero new CBs.
+constexpr uint32_t R2_CLEANUP_BFLYS_PER_ROW = HAS_R2_CLEANUP ? (NUM_TILES / 2u) : 0u;
+
 void kernel_main() {
     const uint32_t batch_per_core = get_arg(args::batch_per_core);
 
+    // Phase 2f-A: N=4096 (LOG2_N=12, NUM_TILES=4) and N=2048 (LOG2_N=11,
+    // NUM_TILES=2) are supported.  N=8192 (LOG2_N=13, NUM_TILES=8) still
+    // requires a reader loop restructure (CROSS_TILE_R4_STAGES must iterate
+    // multiple 4-tile groups) — deferred.
     static_assert(
-        !HAS_R2_CLEANUP,
-        "spl_r4_compute: HAS_R2_CLEANUP branch (odd LOG2_N, e.g. N=8192) "
-        "not yet implemented; gate the factory to even LOG2_N for now.");
+        NUM_TILES == 2u || NUM_TILES == 4u,
+        "spl_r4_compute Phase 2f-A: supports NUM_TILES ∈ {2, 4} "
+        "(N ∈ {2048, 4096}).  NUM_TILES=8 (N=8192) needs reader cross-tile "
+        "r4 loop to handle multiple 4-tile groups per stage — deferred.");
     static_assert(
-        LOG2_N == 12u,
-        "spl_r4_compute first commit: only N=4096 (LOG2_N=12) is wired up.  "
-        "Factory must gate on this.");
+        LOG2_N == 11u || LOG2_N == 12u,
+        "spl_r4_compute Phase 2f-A: supports LOG2_N ∈ {11, 12}.  "
+        "LOG2_N=11 (N=2048) uses HAS_R2_CLEANUP=true; LOG2_N=12 (N=4096) "
+        "uses HAS_R2_CLEANUP=false.");
     // Cross-tile r4 stages use the SAME butterfly code as in-tile stages;
     // the reader just DMAs full tiles from different positions into X0..X3
     // rather than scattering a within-tile stride.  No kernel-side branch
@@ -194,8 +207,10 @@ void kernel_main() {
     DataflowBuffer cb_d1_r(dfb::d1_r), cb_d1_i(dfb::d1_i);
     DataflowBuffer cb_tw_r(dfb::tw_r), cb_tw_i(dfb::tw_i);
 
-    const uint32_t total_butterflies = batch_per_core * BUTTERFLIES_PER_ROW;
-    for (uint32_t k = 0; k < total_butterflies; ++k) {
+    // Per-row structure (Phase 2f-A): BUTTERFLIES_PER_ROW r4 butterflies,
+    // then (if HAS_R2_CLEANUP) R2_CLEANUP_BFLYS_PER_ROW r2 butterflies.
+    for (uint32_t row = 0; row < batch_per_core; ++row) {
+    for (uint32_t k = 0; k < BUTTERFLIES_PER_ROW; ++k) {
         // ── Wait for all 4 inputs and 3 twiddles ────────────────────────
         cb_x0_r.wait_front(1); cb_x0_i.wait_front(1);
         cb_x1_r.wait_front(1); cb_x1_i.wait_front(1);
@@ -273,5 +288,42 @@ void kernel_main() {
         // Commit all 4 output slots at once.
         cb_y_r.push_back(4);
         cb_y_i.push_back(4);
+    }  // end r4 butterfly loop for this row
+
+    // ── r2 cleanup butterflies (only when LOG2_N is odd) ────────────────
+    // Reuses X0/X1 as (even, odd) tile pair and W_HALF as r2 twiddle.
+    // Reader scatters tile_a→X0, tile_b→X1 for each pair, loads r2 twiddle
+    // into W_HALF, and gathers 2 Y_OUT slots per butterfly.
+    if constexpr (HAS_R2_CLEANUP) {
+        for (uint32_t c = 0; c < R2_CLEANUP_BFLYS_PER_ROW; ++c) {
+            cb_x0_r.wait_front(1); cb_x0_i.wait_front(1);
+            cb_x1_r.wait_front(1); cb_x1_i.wait_front(1);
+            cb_wh_r.wait_front(1); cb_wh_i.wait_front(1);
+
+            // tw_odd = x1 * w_half  (complex multiply, uses TMP internally)
+            cmul(dfb::x1_r, dfb::x1_i, dfb::w_half_r, dfb::w_half_i,
+                 dfb::tw_r, dfb::tw_i);
+            cb_tw_r.wait_front(1); cb_tw_i.wait_front(1);
+
+            // Reserve 2 output slots for y0 (even+tw*odd) and y1 (even-tw*odd).
+            cb_y_r.reserve_back(2);
+            cb_y_i.reserve_back(2);
+
+            // y0 = x0 + tw_odd → slot 0
+            sfpu_binop_pack_at_slot<OP_ADD, 0>(dfb::x0_r, dfb::tw_r, dfb::y_out_r);
+            sfpu_binop_pack_at_slot<OP_ADD, 0>(dfb::x0_i, dfb::tw_i, dfb::y_out_i);
+            // y1 = x0 - tw_odd → slot 1
+            sfpu_binop_pack_at_slot<OP_SUB, 1>(dfb::x0_r, dfb::tw_r, dfb::y_out_r);
+            sfpu_binop_pack_at_slot<OP_SUB, 1>(dfb::x0_i, dfb::tw_i, dfb::y_out_i);
+
+            cb_tw_r.pop_front(1); cb_tw_i.pop_front(1);
+            cb_x0_r.pop_front(1); cb_x0_i.pop_front(1);
+            cb_x1_r.pop_front(1); cb_x1_i.pop_front(1);
+            cb_wh_r.pop_front(1); cb_wh_i.pop_front(1);
+
+            cb_y_r.push_back(2);
+            cb_y_i.push_back(2);
+        }
     }
+    }  // end per-row loop
 }
