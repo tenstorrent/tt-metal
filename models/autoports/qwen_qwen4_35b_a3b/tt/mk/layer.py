@@ -248,7 +248,9 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
                            fidelity=PROJ_FID))  # fmt: skip
     # GDN also takes the reader rectangles' idle cores (no role yet: B 8 GDN 53.7 -> 37.0 us, one item per core)
-    avail = free_cores(b, [PRODUCER] + lanes) + b.rect_idle_cores([PRODUCER] + lanes)
+    # the MoE router's cores are reserved first (GDN would take every free core at B >= 8)
+    rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
+    avail = free_cores(b, [PRODUCER] + lanes + rcores) + b.rect_idle_cores([PRODUCER] + lanes + rcores)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
@@ -256,12 +258,13 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
                         in_perm=True))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
     h.in_buf, h.out_buf = in_buf, out_buf
-    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
+    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router,
+                  router_cores=rcores)  # fmt: skip
     return h
 
 
 def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, *, wdtype, xp_wdtype, moe_ids,
-                  n_router):  # fmt: skip
+                  n_router, router_cores=None):  # fmt: skip
     """shared tail of a layer program: o feed xo -> out_proj (FarMatvec, w = lw.w_out) -> all-reduce -> attn GR write
     -> mlp GR read -> MoE -> mlp GR write; then builds h.prog"""
     lanes = [tuple(l) for l in DEFAULT_LANES]
@@ -274,7 +277,7 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     h.wr_a = add_gr_write(b, rd_a, ar_out=h.ar_a.out)
     # ---- MoE half
     rd_m = add_gr_read(b, "mlp", stream, lw.gr_mlp, fidelity=PROJ_FID)
-    rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
+    rcores = router_cores if router_cores is not None else free_cores(b, [PRODUCER] + lanes)[:n_router]
     h.ybuf_m = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
     # both all-reduces count on one glue-core semaphore (cumulative targets: the attention write waits for L, the MLP
     # write for 2 L): the glue cores are short of semaphore ids (layer 1: + the PLE glue)
