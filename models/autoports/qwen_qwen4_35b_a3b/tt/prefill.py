@@ -822,7 +822,7 @@ class Prefill:
             rec_t, s_t = dstate.gdn[L]
             ttnn.copy(cs["S"], ttnn.narrow(s_t, 0, slot, 1))
             recs = torch.stack([conv_to_records(t.float().reshape(3, H).t()[None]) for t in chips(cs["hist"])])
-            ttnn.copy(up_shard(self.mesh, recs, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
+            ttnn.copy(up_shard(self.mesh, recs.reshape(NCHIP * 8, -1), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
                       ttnn.narrow(rec_t, 0, 8 * slot, 8))  # fmt: skip
 
     def import_gdn_state(self, dstate, slot: int, carry: Carry):
@@ -835,6 +835,6 @@ class Prefill:
             rec_t, s_t = dstate.gdn[L]
             S = ttnn.clone(ttnn.narrow(s_t, 0, slot, 1), memory_config=DRAM)
             recs = [records_to_conv(t.float(), 1)[0] for t in chips(ttnn.narrow(rec_t, 0, 8 * slot, 8))]
-            hist = up_shard(self.mesh, torch.stack([r.t() for r in recs]).reshape(NCHIP, 1, 3, H), ttnn.bfloat16,
+            hist = up_shard(self.mesh, torch.stack([r.t() for r in recs]).reshape(NCHIP, 3, H), ttnn.bfloat16,
                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
             carry.gdn[L] = dict(S=S, hist=hist)
