@@ -396,8 +396,8 @@ class MeshLayout:
         return ttnn.mesh_partition(s, 2, cluster_axis=self.tp_axis)
 
     def rows_full(self, s: ttnn.Tensor) -> ttnn.Tensor:
-        """Inverse of `rows_local`: the rows all-gathered over TP in device order. ROWS_AG (MAGI2_ROWS_AG, default on):
-        by ttnn.all_gather (job 254716: rowsplit CFG step 3.112 -> 3.091 s; data movement only)."""
+        """Inverse of `rows_local`: the rows all-gathered over TP in device order. ROWS_AG (MAGI2_ROWS_AG=1): by
+        ttnn.all_gather (data movement only)."""
         if ROWS_AG["on"] and self.tp > 1:
             try:
                 return ttnn.all_gather(s, 2, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -1136,7 +1136,8 @@ ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI
            "mode": os.environ.get("MAGI2_ROW_PAD_MODE", "each"), "force": None}
 
 
-ROWS_AG = {"on": os.environ.get("MAGI2_ROWS_AG", "1") == "1"}  # a50: MeshLayout.rows_full by ttnn.all_gather
+# a50: MeshLayout.rows_full by ttnn.all_gather: mixed (254716 -21 ms, 254769 +15 ms per CFG step): off by default
+ROWS_AG = {"on": os.environ.get("MAGI2_ROWS_AG", "0") == "1"}
 
 
 def padded_len(n: int, sp: int) -> int:
