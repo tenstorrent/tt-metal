@@ -340,7 +340,8 @@ FORCE_INLINE void br_prefetch(Ctx& x) {
     }
     // prefetch tile rows [0, npre) (core-local order)
     uint32_t n = 0;
-    for (t = lo; t < hi && n < KC_PAGES / 4; ++t, ++n) {
+    const uint32_t room = (KC_PAGES - x.kc_wr) / 4;  // never straddle the ring end (loops: kc_wr carries over)
+    for (t = lo; t < hi && n < room; ++t, ++n) {
         const uint32_t u = p.user_of_tr(t);
         const UserPlan& up = p.u[u];
         if ((up.n - 1) % 4 == 3 && t == up.tr0 + up.ntr - 1) {
