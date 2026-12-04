@@ -264,7 +264,9 @@ MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
 # 320: the other two blocks multiply exact zeros on video rows) on every row, then the MODSPLIT tail row-tiles (the
 # audio / text rows) again with the full K-concatenated weight, written over those rows (eltwise_kernel.patch_rows).
 # Video rows: the same products, another K blocking (summation order). For >= min_rows rows per device; MAGI2_MOE_KSPLIT=0.
-MOE_KSPLIT = {"on": os.environ.get("MAGI2_MOE_KSPLIT", "1") != "0", "min_rows": 4096}
+# Opt-in (MAGI2_MOE_KSPLIT=1): no gain measured (254810 -8 ms, 254837 +9 ms, noise ~15 ms; the tail's moe_kcat +
+# matmul eat the K saving).
+MOE_KSPLIT = {"on": os.environ.get("MAGI2_MOE_KSPLIT", "0") == "1", "min_rows": 4096}
 # Attention gate projection (linear_g, 32 local columns: a 1-tile-wide matmul, ~37 us at 928 rows) inside the qkv matmul
 # as one extra 128-column q "head" [q | g, 0 | k | v]: one matmul, nlp_create_qkv_heads splits it (hl + 1 q heads),
 # then q and the gate head are sliced apart. The same bf16 weights and outputs (fp32 accumulation, rounded once to

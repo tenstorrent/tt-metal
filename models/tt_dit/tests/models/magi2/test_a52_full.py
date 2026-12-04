@@ -147,12 +147,12 @@ def _a52_switches(model):
     sw["mmtune"] =(lambda on: lm.A52.update(tune=on), lambda: [lm.A52["tune"], len(lm.MM_TUNE)])
     if hasattr(tm, "ROWSPLIT"):  # a50's row-split residual, when merged
         sw["rowsplit"] = (lambda on: tm.ROWSPLIT.update(on=on), lambda: dict(tm.ROWSPLIT))
-    group = [k for k in ("a52remap", "moeksplit", "mmtune", "gexp") if k in sw]
+    group = [k for k in ("a52remap", "mmtune", "gexp") if k in sw]
     sw["a52all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
 
 
-_DEFAULT_OFF = ("sdpalofi", "lpexactnorm", "xrmag4", "gqkv", "tailreal")
+_DEFAULT_OFF = ("sdpalofi", "lpexactnorm", "xrmag4", "gqkv", "tailreal", "moeksplit")
 
 
 @MESH
