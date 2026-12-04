@@ -150,7 +150,7 @@ def check_q_mask(ttnn, qp, w, rows, pos0, S, label):
                 break
             ib = i // qc
             pm = pos0 + c0 + min((ib + 1) * qc, S - c0) - 1
-            vis = min((pm // 128 + 1) * 128, Tp)
+            vis = Tp  # the whole row: SDPA may ignore the block map (K/V chains) and read every block
             sp, cg, sel, _ = rows[c0 + i]
             p = pos0 + c0 + i
             exp = torch.full((vis,), NEG)

@@ -7,8 +7,7 @@
 //   cg > 512: radix select over scores[i, 0 .. cg) (16-bit digit histogram, then 8 + 8 bits among the threshold
 //   bin's candidates, then the tie scan: the `need` lowest-index groups equal to the threshold) -> selection bits;
 //   attend t: (t < 4 cg and group t / 4 selected) or 4 cg <= t <= p.   cg <= 512: attend t <= p.
-// Tiles written per tile-row: key tiles 0 .. the end of the last k-chunk the SDPA block map shows to the row's
-// q-chunk (qc rows, kc keys); others are never read.
+// Tiles written per tile-row: all Tp / 32 key tiles (SDPA reads every block when it ignores the block map).
 // Runtime args: sc_addr, sc_page (Gp * 4), mask_addr, dbg_addr (0 = off; [nrows, 16] u32: tau, gcut, cg, sparse), p0,
 // nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, qc, kc.
 #include <cstdint>
@@ -50,6 +49,8 @@ void kernel_main() {
     const uint32_t gmax = get_arg_val<uint32_t>(11);
     const uint32_t qc = get_arg_val<uint32_t>(12);
     const uint32_t kc = get_arg_val<uint32_t>(13);
+    (void)qc;  // block-map chunk sizes: no longer used (every tile is written)
+    (void)kc;
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
     const uint32_t keys_a = scr;
@@ -159,21 +160,10 @@ void kernel_main() {
                 noc_async_write(dbg_a + 64 * r, pg(dbg_addr, 64, i, 0), 64);
             }
         }
-        // mask tiles: key tiles 0 .. jend - 1 (the k-chunks the block map shows to this tile-row's q-chunk)
-        const uint32_t qrow_last = ((32 * k) / qc) * qc + qc - 1;  // last row of the q-chunk
-        uint32_t pmax = 0;
-        for (uint32_t r = 0; r < 32; r++) {
-            pmax = pr[r] > pmax ? pr[r] : pmax;
-        }
-        {
-            const uint32_t il = qrow_last < nvalid ? qrow_last : (nvalid ? nvalid - 1 : 0);
-            const uint32_t pq = p0 + il;
-            pmax = pq > pmax ? pq : pmax;
-        }
-        uint32_t jend = ((pmax / kc) + 1) * kc / 32;
-        if (jend > ntc) {
-            jend = ntc;
-        }
+        // mask tiles: all key tiles of the tile-row
+        // SDPA ignores the block map (streams every block) when its K/V chains win (< ~40 % of the blocks masked,
+        // e.g. a later query chunk against the whole context): every tile must hold the true mask.
+        const uint32_t jend = ntc;
         for (uint32_t j = 0; j < jend; j++) {
             if (tb == 0) {
                 noc_async_write_barrier();  // the ring of tile buffers is free again
