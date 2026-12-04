@@ -242,7 +242,7 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - Final list: S2P ErosMax 1344x768 4, 5, 6, 8, 10, 15 s; Mystic 1344x768 5 s; ErosMax 768x1344 4, 5, 6, 8 s; ErosMax
   768x768 4, 10, 15 s. S2P-CPU 7, 9, 11-14 s; Mystic elsewhere. S1P 1536x672, 1024x768, 768x1024. OPEN 7, 9, 11-14 s,
   Mystic beyond 5 s 16:9.
-- result.json written in runs/4652 (status done) at 16:25 PST; five follow-ups named there. Nothing is left in this task.
-- 16:15 PST: the times above and the stamps in TABLE-SHAPES.txt (lines 393, 614) and STAGE4.txt (line 1) were set to
+- result.json written in runs/4652 (status done) at 16:16 PST; five follow-ups named there. Nothing is left in this task.
+- 16:13 PST: the times above and the stamps in TABLE-SHAPES.txt (lines 393, 614) and STAGE4.txt (line 1) were set to
   the files' real write times (they had been written from a guessed clock, 5 to 22 minutes ahead). No sent notice
   carried a time. Nothing else in those files changed.
