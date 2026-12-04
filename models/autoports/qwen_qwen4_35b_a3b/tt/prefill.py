@@ -158,6 +158,15 @@ class Carry:
         self.ple_conv = None  # torch [8192, 9] fp32 (last 9 norm_conv(gated_value) rows, oldest first)
         self.last_logits = None
 
+    def release(self):
+        """free the device tensors (GDN S / hist per layer); call once the state is in DeviceState
+        (write_gdn_state) and the prompt will not be continued from this carry"""
+        for cs in self.gdn.values():
+            for t in cs.values():
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+        self.gdn = {}
+
 
 class TorchQsa:
     """QSA prefill fallback (host fp32 reference qsa()) with the QSA agent's contract: returns the per-chip partial
