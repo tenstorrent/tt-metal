@@ -470,12 +470,14 @@ class Magi2RefinerTransformer(Module):
 
     @staticmethod
     def low_precision_env() -> dict:
-        """MAGI2_RLP_FIDELITY (HiFi2 default / LoFi / HiFi4), MAGI2_RLP_SDPA (attention fidelity, default HiFi2),
-        MAGI2_RLP_BF8 (bf8 weights, default 1)."""
+        """MAGI2_RLP_FIDELITY (LoFi default / HiFi2 / HiFi4), MAGI2_RLP_SDPA (attention fidelity, default LoFi),
+        MAGI2_RLP_BF8 (bf8 weights, default 1), MAGI2_RLP_KV8 (attention K / V in bf8, default 1)."""
         f = lambda name, d: getattr(ttnn.MathFidelity, os.environ.get(name, d))  # noqa: E731
-        return {"fidelity": f("MAGI2_RLP_FIDELITY", "HiFi2"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "HiFi2"),
+        # a51 defaults LoFi + K / V bf8 (254686, functional node: lossless 11.95 s -> LP 7.16 s per CFG pass, velocity
+        # PCC vs lossless 0.9986; HiFi2 without kv8: 9.27 s, 0.99997)
+        return {"fidelity": f("MAGI2_RLP_FIDELITY", "LoFi"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "LoFi"),
                 "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1",
-                "kv8": os.environ.get("MAGI2_RLP_KV8", "0") == "1"}  # fmt: skip
+                "kv8": os.environ.get("MAGI2_RLP_KV8", "1") == "1"}  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, sdpa_fidelity=ttnn.MathFidelity.HiFi2,
                           bf8_weights: bool = True, kv8: bool = False) -> None:  # fmt: skip
