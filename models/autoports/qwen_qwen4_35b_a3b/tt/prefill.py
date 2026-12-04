@@ -73,13 +73,13 @@ class Opts:
 # ----------------------------------------------------------------------------------------------------- host helpers
 def up_shard(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
     """t [NCHIP, ...] -> mesh tensor, chip c holds t[c] (shape t.shape[1:] with a leading 1)"""
-    return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=DRAM,
-                           mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    h = ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+    return ttnn.to_device(h, mesh, memory_config=DRAM)  # two steps: a large from_torch(device=mesh) can stall
 
 
 def up_rep(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
-    return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=DRAM,
-                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    h = ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    return ttnn.to_device(h, mesh, memory_config=DRAM)
 
 
 def chip(t, c=0):
