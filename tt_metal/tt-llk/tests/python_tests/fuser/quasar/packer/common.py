@@ -38,7 +38,7 @@ def relu_config(
     config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
     # The hardware's reset state is no relu and no L1 accumulation, which production keeps unless an op sets one.
-    if not config.pack_relu_l1_acc_used:
+    if not config.pack_relu_used:
         return ""
     dest_acc = config.dest_acc.cpp_enum_value
     pack_src_format = config.sentinel._pack_src
@@ -52,7 +52,7 @@ def relu_config(
 def l1_accumulation_config(
     config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
-    if not config.pack_relu_l1_acc_used:
+    if not config.pack_l1_acc_used:
         return ""
     l1_acc = node.pack_l1_accumulation.cpp_enum_value
     return f"_llk_pack_set_l1_acc_<p_pacr::PACK0>({l1_acc});\n"

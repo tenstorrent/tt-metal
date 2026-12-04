@@ -52,7 +52,8 @@ class GlobalConfig:
     loop_factor: int = 16
     quasar_use_dvalid: bool = False
     quasar_unpack_to_dest: bool = field(default=False, init=False)
-    pack_relu_l1_acc_used: bool = field(default=False, init=False)
+    pack_relu_used: bool = field(default=False, init=False)
+    pack_l1_acc_used: bool = field(default=False, init=False)
     skip_for_perf: bool = False
     # The pipeline's datacopies unpack to Dest as production resolves them, not as the case's YAML wrote.
     unpack_routed: bool = False
@@ -110,14 +111,17 @@ class FuserConfig(TestConfig):
         if self.global_config.architecture is None:
             self.global_config.architecture = self.CHIP_ARCH
         self._configure_unpack_to_dest_sync()
-        self.global_config.pack_relu_l1_acc_used = any(
-            isinstance(node, PackNode)
-            and (
-                node.pack_relu != PackerReluType.NoRelu
-                or node.pack_l1_accumulation == L1Accumulation.Yes
-            )
+        pack_nodes = [
+            node
             for operation in self.pipeline
             for node in operation.pack_nodes
+            if isinstance(node, PackNode)
+        ]
+        self.global_config.pack_relu_used = any(
+            node.pack_relu != PackerReluType.NoRelu for node in pack_nodes
+        )
+        self.global_config.pack_l1_acc_used = any(
+            node.pack_l1_accumulation == L1Accumulation.Yes for node in pack_nodes
         )
         self.pipeline_plans = [
             plan_pipeline(
