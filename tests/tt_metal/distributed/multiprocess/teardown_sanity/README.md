@@ -121,17 +121,18 @@ are passed on (also to a leftover during the wait after the launcher), a leftove
 the job fail (one that exits within it does not), and the pre-launch stale-segment sweep removes an unmapped
 `/dev/shm` segment while keeping a mapped one.
 
-### Group D — multi-host (runs on SC4, needs ≥ 2 hosts)
-What a single host cannot show: a fault on a **remote** host, and whether tt-run tears the **whole** job down
-across every host — the right exit code **and** nothing left alive on **any** host. `run_teardown_multihost_tests.sh`
-launches the C probe through tt-run, one rank per host (the SC4 job "SC4 MPI Teardown tests"), and runs:
-| case | the additional thing it tests |
+### Group D — tt-run and MPI launcher teardown
+
+The `teardown-sanity-mpi` group runs a C++ MPI probe through tt-run. Each case also checks for surviving probe processes on every selected host.
+
+| Case | Behavior checked |
 |---|---|
-| `multihost_clean` | a healthy cross-host job finishes 0 with nothing left on any host (baseline) |
-| `multihost_remote_rank_death` | a rank is SIGKILLed on a **remote** host → its wrapper stops the job, tt-run returns 137, nothing left on any host |
-| `multihost_remote_hang_timeout` | a rank hangs on a remote host → tt-run stops the job at its `--job-timeout` (exit 241), nothing left |
-| `multihost_remote_daemon_death` | the launch daemon (`prted`) on a remote host is killed while the ranks wait → the wrapper of the rank there stops it (a rank never outlives its daemon), and tt-run fails the job although prterun exits 0 after losing a daemon; nothing left |
-| `multihost_interrupt_forwarded_to_ranks` | Ctrl-C at tt-run → every rank, on every host, catches SIGTERM; nothing left |
+| Clean finish | All ranks finish and tt-run returns 0. |
+| Rank receives SIGKILL | The last rank dies and tt-run returns 137. |
+| Hung rank | The 30-second job deadline stops the job with exit 241. |
+| Remote daemon dies | The injector finds and kills this job’s worker `prted`. The job fails before the harness deadline. Requires two hosts. |
+| Ctrl-C at tt-run | Every workload rank catches SIGTERM and tt-run returns 130. |
+| Ctrl-C during Phase 1 | Every discovery rank catches SIGTERM and tt-run returns 130. Discovery starts one rank per host. |
 
 ### Group E — MPI install & configuration requirements
 Gates that check the OpenMPI / PRRTE install itself (no job fault injected), so a host with the wrong MPI on
@@ -171,13 +172,39 @@ probes are built with the tests (`BUILD_TESTS`) into `build/test/tt_metal/distri
 `test_mpi_delivers_proc_failed_ulfm` (in `test_teardown_sanity_mpi.py`): under ULFM a dead rank is delivered to the
 survivors as a process failure, which the rank side's polled waits rely on.
 
-### Group H — multi-host job stop (SC4)
-`run_teardown_multihost_context_tests.sh` runs the Python mesh probe with rank 1 on a remote host and checks every
-row of the table above across hosts. `TEARDOWN_REMOTE=srun` runs both multi-host scripts inside a Slurm allocation.
+### Group H — DistributedContext teardown with a mock mesh
 
----
+The `teardown-sanity-ttmetal` group launches two Python ranks through tt-run. Each case checks the launcher exit code and looks for surviving probe processes on the selected hosts.
+
+| Case | Behavior checked |
+|---|---|
+| Clean finish | The launcher reports a clean exit with code 0. |
+| Ctrl-C or SIGTERM at tt-run | Both blocked ranks enter teardown. The launcher reports a stopped job and returns 130 or 143. |
+| SIGTERM to rank 1 | Both ranks enter teardown. Rank 1’s wrapper reports exit 143 on its host. |
+| Python exit or exception on rank 1 | Both ranks enter teardown. Rank 1’s wrapper reports `SystemExit: 1` or `RuntimeError` and tt-run returns 1. |
+| SIGKILL or SIGSEGV on rank 1 | Rank 0 enters teardown. Rank 1’s wrapper identifies the signal and tt-run returns 137 or 139. |
+| Second Ctrl-C with an unresponsive rank | Rank 0 enters teardown. The launcher reports forced shutdown on the second interrupt and returns 130. |
+| Rank 1 skips all-gather | Rank 0 reports that the call exceeded its 15-second deadline. Both ranks enter teardown and tt-run returns 1. |
 
 ## Running it
+
+From a built checkout with the tt-metal Python environment and Open MPI available, each command runs independently.
+
+```bash
+# Run all applicable cases with two local workload ranks.
+./tests/scripts/multihost/run_teardown_multihost_tests.sh
+
+# Run only the launcher cases, one workload rank per listed host.
+./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-mpi --hosts host1,host2
+
+# Run only the context cases, two ranks on the selected host.
+./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal --hosts localhost
+
+# Run the context ranks on separate hosts.
+./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal --hosts host1,host2
+```
+
+Both groups accept the same `--hosts` option. The launcher uses every listed host. The two-rank context binding uses the first two hosts when more are listed. The runner uses SSH for remote setup and checks by default. Set `TEARDOWN_REMOTE=srun` inside a Slurm allocation. The context group requires the `tt-cluster-descriptors` submodule.
 
 Locally (a built tree and the python environment):
 ```
