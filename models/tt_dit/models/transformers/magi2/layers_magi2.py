@@ -123,7 +123,10 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # TP order (fp32 accumulation over the whole K instead of 4 bf16-rounded partial sums). The fused CCL matmuls of
 # tt-metal gather / scatter along the last dim only, so they do not apply to row collectives. MAGI2_TP_A2A=1.
 # "mm": blockings (MM_BIG_CFG format) per (K tiles, N tiles) of the full-K matmul (test_a61_tpccl.py).
-TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1", "mm": {}}
+# "mmrs_min_k": from this many K tiles per device (the MoE output's 64) instead the fused matmul + reduce-scatter
+# along the columns (minimal_matmul_strided_reduce_scatter_async) and an all-to-all columns -> rows of its output.
+TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1", "mm": {},
+          "mmrs_min_k": int(os.environ.get("MAGI2_TP_A2A_MMRS_K", "1000000"))}
 # a61: on the row-split residual, the rows all-gather of a sublayer's normalised input + its first column-parallel
 # linear (attention qkv, MoE split) as an all-to-all rows -> columns ([R / tp, C] -> [R, C / tp], 1 / tp of the
 # all-gather's bytes) and tt-metal's all_gather_minimal_matmul_async (the K all-gather under the matmul); its gathered
@@ -530,6 +533,17 @@ class MeshLayout:
         """all_reduce(x @ w) (bf16 out); on the row-split residual with TP_A2A: the all-to-all + full-K matmul."""
         if self.a2a_ok(x):
             try:
+                if x.padded_shape[-1] // TILE >= TP_A2A["mmrs_min_k"] and w.dtype == ttnn.bfloat16:
+                    # fused matmul + reduce-scatter along the columns, then the all-to-all columns -> rows (the
+                    # reduce-scatter's bf16 partial sums as before, another order)
+                    rs_rows, self.rs_rows = self.rs_rows, False
+                    try:
+                        yc = self.matmul_all_reduce(x, w, compute)  # [1, 1, R, N / tp]
+                    finally:
+                        self.rs_rows = rs_rows
+                    y = self.tp_all_to_all(yc, 2, 3)
+                    ttnn.deallocate(yc)
+                    return y
                 xa = self.tp_all_to_all(x, 2, 3)  # [1, 1, R / tp, tp * K_local]
                 wf = self.full_k_weight(w)
                 cfg = TP_A2A["mm"].get((wf.padded_shape[-2] // TILE, wf.padded_shape[-1] // TILE))
