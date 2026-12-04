@@ -1161,9 +1161,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         (tt::round_up(act_block_w_logical_scalars, tt::constants::TILE_WIDTH) - act_block_w_logical_scalars) *
         a.element_size();
     const uint32_t act_block_w_extra_align_scalars = act_block_w_extra_align_bytes / a.element_size();
-    // When using block float format, we must handle cases where the data doesn't align to 16-scalar boundaries.
-    const bool needs_act_block_zero_out =
-        act_block_w_extra_align_scalars % 16 != 0 && tt::tt_metal::is_block_float(output.dtype());
+    // The reader fills only the logical part of each act row, so zero the CB once up front whenever the row is
+    // padded to the tile width. Stale L1 in the pad meets zero weights in the matmul, but 0 * NaN is NaN.
+    const bool needs_act_block_zero_out = act_block_w_extra_align_scalars != 0;
 
     const uint32_t tilized_act_tile_size = tt::tile_size(tilized_act_df);
 
@@ -2263,12 +2263,23 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         }
     }
 
+    // Every DFB the conv compute kernel consumes is read through SrcA/SrcB (matmul, tilize, partials
+    // reload, untilize copy, bias add); none is unpacked straight into Dest. Metal 2.0 requires an explicit unpack mode
+    // for each consumed Float32 DFB when 32-bit Dest is on, so state UnpackToSrc (the TT-1.x default) for
+    // all of them. UnpackToDest would be wrong here: on Quasar it switches every unpack in the kernel to Dest.
+    auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    for (const auto& binding : compute_dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            compute_hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     m2::KernelSpec compute_kernel_spec{
         .unique_id = KERNEL_COMPUTE,
         .source = std::filesystem::path(compute_kernel),
         .compiler_options = {.defines = m2::KernelSpec::CompilerOptions::Defines(compute_defines)},
         .dfb_bindings = std::move(compute_dfb_bindings),
-        .hw_config = ttnn::to_compute_hardware_config(compute_kernel_config),
+        .hw_config = std::move(compute_hw_config),
     };
 
     if (is_conv_1d_depthwise_conv) {

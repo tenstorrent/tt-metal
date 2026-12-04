@@ -11,7 +11,8 @@
 // FS_SUBPC / FS_SUBD (GLM53_DSA_SHARD_RSNP, the scatter only; fs_send.cpp): a chunk's sub-chunks of FS_SUBPC pages
 // stage only their first FS_SUBD (data) pages, in order -- the pad pages are never read nor sent. FS_SPAN0 /
 // FS_SPANN (GLM53_DSA_SHARD_RS1_TSPLIT, on FS_SUBD; fs_send.cpp): only the staged pages [FS_SPAN0, FS_SPAN0 + FS_SPANN)
-// of every chunk -- the split RS1's half of each destination block.
+// of every chunk -- the split RS1's half of each destination block. FS_KP_OWNER (rev 84, on FS_KEYPACK, below): the
+// owners packed the key pages already -- the lane stages the q pages + one key page per chunk and packs nothing.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -63,6 +64,19 @@ static_assert(FS_KP_QPAGES * TB + KP_REC_HDR + KP_CAND_MAX * KP_REC_BYTES <= PPC
 #error "FS_KEYPACK: the all-gather only"
 #endif
 #endif
+#if defined(FS_KP_OWNER)
+// rev 84, THE OWNERS' KEY PAGES (GLM53_DSA_SHARD_AG1_OWNERPACK, tt/fabric_stream.py kp_owner=; the 8x4 DSA shard's AG
+// round 1, kernels/mla/dsa_shard.hpp AG1 OWNERPACK): every group-0 owner core already wrote its kept keys into words
+// [off, off + n) of token t's key page in THIS chip's own y_ag block (agk_key_page), the lane's last chunk core also
+// the zero tail [off + n, KP_CAND_MAX), each before its FS_WAIT increment -- the page FS_KEYPACK's pack leaves in the
+// batch. So the lane stages x chunk c's FS_KP_QPAGES q pages from x and its key page from y (page ky0 + c FS_KEYPACK,
+// the page fs_send.cpp writes it to again) into the batch's pages [0, FS_KEYPACK) and packs nothing; the record pages
+// stay home (only this chip's merge helper reads them, from x_ag). Runtime args after the wait count: y's address, ky0.
+#if !defined(FS_KEYPACK) || !defined(FS_WAIT)
+#error "FS_KP_OWNER: on FS_KEYPACK, gated by FS_WAIT (the owners' writes land before their increments)"
+#endif
+static_assert(FS_KEYPACK == FS_KP_QPAGES + 1 && FS_KEYPACK <= NB, "owner pack: the q pages + one key page per batch");
+#endif
 
 void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<3>();
@@ -71,6 +85,12 @@ void kernel_main() {
     const uint32_t c_n = get_arg_val<uint32_t>(2);
     const uint32_t src_base = get_arg_val<uint32_t>(3);  // the block's first chunk (row tile) in x
     const auto x = TensorAccessor(x_args, x_addr);
+#if defined(FS_KP_OWNER)  // y (this chip's y_ag) after x's accessor args; its address and the first key page after
+    // the wait count (FS_KP_OWNER: FS_WAIT, never FS_SCATTER)
+    constexpr auto y_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(5));
+    const uint32_t ky0 = get_arg_val<uint32_t>(6);
+#endif
 #if defined(FS_WAIT)  // tt/fabric_stream.py wait=: the block is complete once FS_WAIT reached runtime arg 4
     const uint32_t wait_count = get_arg_val<uint32_t>(4);
     volatile tt_l1_ptr uint32_t* wsem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FS_WAIT));
@@ -131,13 +151,18 @@ void kernel_main() {
                 const uint32_t idx = b * NB + i;
                 noc_async_read_page((base + c_lo + idx / DPC) * PPC + sub_col(idx % DPC), x, wp + i * TB);
             }
+#elif defined(FS_KP_OWNER)  // x chunk c_lo + b's q pages, then its key page from y (batch b = x chunk b)
+            for (uint32_t i = 0; i < FS_KP_QPAGES; i++) {
+                noc_async_read_page((base + c_lo) * PPC + b * NB + i, x, wp + i * TB);
+            }
+            noc_async_read_page(ky0 + b * FS_KEYPACK, y, wp + FS_KP_QPAGES * TB);
 #else
             for (uint32_t i = 0; i < NB; i++) {
                 noc_async_read_page((base + c_lo) * PPC + b * NB + i, x, wp + i * TB);
             }
 #endif
             noc_async_read_barrier();
-#if defined(FS_KEYPACK)
+#if defined(FS_KEYPACK) && !defined(FS_KP_OWNER)
             {
                 invalidate_l1_cache();  // the landed pages, not stale cached words
                 volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wp + FS_KP_QPAGES * TB);

@@ -64,6 +64,8 @@ size_t l1_small_floor_address(const tt::tt_metal::distributed::MeshDevice& mesh_
 
 // Resolve the topology (Ring vs Linear) for a single mesh axis
 tt::tt_fabric::Topology get_axis_topology(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, tt::tt_fabric::FabricConfig fabric_config, uint32_t axis);
+tt::tt_fabric::Topology get_axis_topology(
     const Tensor& tensor, tt::tt_fabric::FabricConfig fabric_config, uint32_t axis);
 
 tt::tt_fabric::Topology convert_2d_to_1d_topology(tt::tt_fabric::Topology topology);
@@ -310,12 +312,12 @@ public:
     ~RingReduceScatterBaseTensorSlicer() override = default;
 
     ccl::InterleavedTensorWorkerSlice get_worker_slice(std::size_t global_worker_index, bool wrapped) {
-        TT_ASSERT(
+        TT_FATAL(
             global_worker_index < this->worker_slice_shapes.size(),
             "Invalid worker index {} in `worker_slice_shapes` of size {}",
             global_worker_index,
             worker_slice_shapes.size());
-        TT_ASSERT(
+        TT_FATAL(
             global_worker_index < this->worker_slice_offsets.size(),
             "Invalid worker index {} in `worker_slice_offsets` of size {}",
             global_worker_index,
@@ -335,7 +337,7 @@ public:
 
     std::vector<tt_xy_pair> get_worker_slice_shapes() const { return this->worker_slice_shapes; }
     uint32_t get_worker_slice_size_bytes(std::size_t worker_index) {
-        TT_ASSERT(
+        TT_FATAL(
             this->worker_slice_shapes.size() > worker_index,
             "Invalid worker index {} in `worker_slice_shapes` of size {}",
             worker_index,
