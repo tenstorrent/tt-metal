@@ -102,7 +102,9 @@ inline void gr2_partials() {
                 const sfpi::vFloat x1 = sfpi::dst_reg[TP * b + 2 * q + 1];
                 acc = acc + (x0 * x0 + x1 * x1);
             }
-            acc = gr_rowsum8(acc);
+            // rowsum8 leaves the group sum on every lane but in a lane-dependent add order: broadcast lane 0's (exact:
+            // the other lanes are masked to 0) so every batch row gets bit-identical sums (batch invariance)
+            acc = gr_rowsum8(gr_rowsum8(acc) * sfpi::dst_reg[M * 32]);
             const int v = b * KC + k;
             const sfpi::vFloat m = sfpi::dst_reg[M * 32 + v % 8];
             const sfpi::vFloat cur = sfpi::dst_reg[PS * 32 + v / 8];
