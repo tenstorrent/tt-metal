@@ -23,6 +23,12 @@ STATUS: item=B=8/32 L1 fit of the 40-layer stack (critical path for serving) + s
 - PLE n-gram table stays bf16 (10.24 GB/chip, already split by head across chips, not replicated). bf8 would free
   ~4.8 GB/chip (KV pool 820K -> ~1.26M tokens at 32 slots) but on CPU vs fp32 (n=512) top-1 dropped 1.8 pt (golden)
   and 1.0 pt (reasoning) on top of v1 (gate: <= 0.5 pt; KL +0.003 / -0.004 passed). No outlier rows to keep in bf16.
+- Serving, prefill chunk lengths bucketed (128 / 512 / 1K / 2K / 4K / 8K; pad masked out of state / KV writes) and
+  every bucket warmed before the decode trace capture, so prefill compiles nothing (and allocates no CCL semaphores)
+  after the capture. INTERIM, to be dropped once the QSA prefill is fixed-shape (context bucketing, scheduled with the
+  QSA prefill agent): the generator re-captures the decode trace after every prefill (capture records, executes
+  nothing: e2e --cases recapture checks slot state bitwise), and fails on any device-memory growth across a prefill
+  vs the post-warm-up level. Cost per prefill: recapture time in the TTFT numbers (SERVING.md 10).
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
