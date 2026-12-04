@@ -788,6 +788,27 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     hold the buffer).
   - Weight cache v5: PLE key captured with the sfpu glue's column permutation (the stack's layer 1 had pcc 0.43
     before), GR variants per (NG, HV) incl. B = 32 (HV 2: own W_down); rebuild 2 min 55 s, 37 GB.
+- Per-part roofline, B = 1, ctx 4096 | 32000 (2026-12-04 22:00Z; snapshot 0d2b493548d+, 200 KB kernel config window;
+  durations: --gaps --time-pos, device probe marks, first kernel start to last mark of the program; ms/step: --trace
+  --time-pos; bytes and floors: tools/roofline.py decode_bytes at 512 GB/s per chip):
+
+  | program  | count | measured us (4K / 32K) | DRAM MB per chip | floor us  | x floor   | us/step over floor |
+  |----------|------:|------------------------|------------------|-----------|-----------|--------------------|
+  | GDN      |    30 | 129.2 / 129.2          | 21.48            | 42.0      | 3.1       | 2616 / 2616        |
+  | QSA      |    10 | 204.8 / 271.9          | 21.77 / 22.22    | 42.5/43.4 | 4.8 / 6.3 | 1623 / 2285        |
+  | PLE      |     1 | 59.9 / 59.5            | 5.57             | 10.9      | 5.5       | 49 / 49            |
+  | head     |     1 | 309.8 / 309.0          | 137.18           | 267.9     | 1.16      | 42 / 41            |
+  | PosSync  |     1 | no marks (1 core)      | ~0               | -         | -         | in the remainder   |
+  | sum      |    43 | 6294 / 6964            | 1004.9 / 1009.5  | 1963/1972 | 3.2 / 3.5 | 4330 / 4991        |
+  | measured |       | 6360 / 7041 ms/step    |                  |           |           | util 0.31 / 0.28   |
+
+  - Gap: end of one program -> first kernel start of the next 0.1-0.2 us on the device timeline at every boundary
+    except GDN -> QSA, 32.5 us (seen at layer 38 -> 39). Step - sum of durations = 66 / 77 us for 42 boundaries
+    + PosSync (~1.6 us per boundary). The window still costs time inside the program durations: at 256 KB the
+    step is 6262 us at 4K (-98 us vs 200 KB). Cost +56 KB L1 per core; not the default while B = 8 / 32 are L1-bound.
+  - Where the time goes: GDN 30 x 87 us over its floor = 2.6 ms of the 4.3 ms over the floor; QSA 1.6 ms at 4K, 2.3
+    ms at 32K (its duration grows 67 us from 4K to 32K at 0.9 MB more DRAM: the top-k / attention compute, not bytes).
+    Head and PLE are within 50 us of their floors combined with the gaps.
 - B=1 restructure, results (expected -> measured, phase deltas at 4K | 32K from the --phases marks; 2026-12-04):
   - D1 histogram reducers (8 cores, owner pulls coarse + threshold block): round 1 expected -3 | -12, measured
     -2.4 | -9.5; but the owner's two dependent pulls added +6.5 | +6.5 to round 2 (not expected), net +5 | -1:
