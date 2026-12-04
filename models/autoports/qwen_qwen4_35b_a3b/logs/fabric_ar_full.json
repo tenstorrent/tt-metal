@@ -1,0 +1,268 @@
+{
+ "topo": "torus",
+ "lanes": 2,
+ "aiclk": [
+  800.0,
+  800.0,
+  800.0,
+  800.0
+ ],
+ "1": {
+  "one_launch": {
+   "same": true,
+   "mism_rha": 102700,
+   "mism_rne": 0,
+   "n": 2048000
+  },
+  "launches_A": {
+   "same": true,
+   "mism_rha": 21258,
+   "mism_rne": 0,
+   "n": 409600
+  },
+  "launches_B": {
+   "same": true,
+   "mism_rha": 21368,
+   "mism_rne": 0,
+   "n": 409600
+  },
+  "trace_A": {
+   "same": true,
+   "mism_rha": 21258,
+   "mism_rne": 0,
+   "n": 409600
+  },
+  "trace_B": {
+   "same": true,
+   "mism_rha": 21368,
+   "mism_rne": 0,
+   "n": 409600
+  },
+  "clock_slope_mhz": 1348.3127208486394,
+  "timing_run": {
+   "same": true,
+   "mism_rha": 66,
+   "mism_rne": 0,
+   "n": 2048
+  },
+  "clock_cal_mhz": 1313.4510598996642,
+  "phases_chip0": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.925,
+   "lane_own_ready": 0.904,
+   "lane_sent": 1.224,
+   "lane_all_arrived": 3.279,
+   "lane_res_packed": 3.853,
+   "lane_pushed": 4.506,
+   "prod_result_seen_max": 4.321,
+   "prod_unpacked_max": 4.66
+  },
+  "phases_chip1": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.928,
+   "lane_own_ready": 0.9,
+   "lane_sent": 1.22,
+   "lane_all_arrived": 2.654,
+   "lane_res_packed": 3.227,
+   "lane_pushed": 3.702,
+   "prod_result_seen_max": 3.533,
+   "prod_unpacked_max": 3.871
+  },
+  "phases_chip2": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.931,
+   "lane_own_ready": 0.901,
+   "lane_sent": 1.221,
+   "lane_all_arrived": 2.342,
+   "lane_res_packed": 3.011,
+   "lane_pushed": 3.426,
+   "prod_result_seen_max": 3.256,
+   "prod_unpacked_max": 3.595
+  },
+  "phases_chip3": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.924,
+   "lane_own_ready": 0.895,
+   "lane_sent": 1.215,
+   "lane_all_arrived": 3.05,
+   "lane_res_packed": 3.762,
+   "lane_pushed": 4.184,
+   "prod_result_seen_max": 4.01,
+   "prod_unpacked_max": 4.348
+  },
+  "us_per_ar": 4.029272296296297,
+  "pass": true
+ },
+ "8": {
+  "one_launch": {
+   "same": true,
+   "mism_rha": 812635,
+   "mism_rne": 0,
+   "n": 16384000
+  },
+  "launches_A": {
+   "same": true,
+   "mism_rha": 163644,
+   "mism_rne": 0,
+   "n": 3276800
+  },
+  "launches_B": {
+   "same": true,
+   "mism_rha": 160200,
+   "mism_rne": 0,
+   "n": 3276800
+  },
+  "trace_A": {
+   "same": true,
+   "mism_rha": 163644,
+   "mism_rne": 0,
+   "n": 3276800
+  },
+  "trace_B": {
+   "same": true,
+   "mism_rha": 160200,
+   "mism_rne": 0,
+   "n": 3276800
+  },
+  "clock_slope_mhz": 1351.6014239506248,
+  "timing_run": {
+   "same": true,
+   "mism_rha": 637,
+   "mism_rne": 0,
+   "n": 16384
+  },
+  "clock_cal_mhz": 1330.8695672647807,
+  "phases_chip0": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.928,
+   "lane_own_ready": 0.902,
+   "lane_sent": 2.137,
+   "lane_all_arrived": 3.603,
+   "lane_res_packed": 7.936,
+   "lane_pushed": 8.722,
+   "prod_result_seen_max": 8.539,
+   "prod_unpacked_max": 8.884
+  },
+  "phases_chip1": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.934,
+   "lane_own_ready": 0.908,
+   "lane_sent": 2.142,
+   "lane_all_arrived": 4.139,
+   "lane_res_packed": 8.47,
+   "lane_pushed": 9.161,
+   "prod_result_seen_max": 8.982,
+   "prod_unpacked_max": 9.327
+  },
+  "phases_chip2": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.939,
+   "lane_own_ready": 0.91,
+   "lane_sent": 2.175,
+   "lane_all_arrived": 4.65,
+   "lane_res_packed": 9.076,
+   "lane_pushed": 10.015,
+   "prod_result_seen_max": 9.844,
+   "prod_unpacked_max": 10.188
+  },
+  "phases_chip3": {
+   "prod_start": 0.0,
+   "prod_written_max": 0.93,
+   "lane_own_ready": 0.903,
+   "lane_sent": 2.137,
+   "lane_all_arrived": 3.964,
+   "lane_res_packed": 8.436,
+   "lane_pushed": 9.256,
+   "prod_result_seen_max": 9.086,
+   "prod_unpacked_max": 9.43
+  },
+  "us_per_ar": 9.431217185185185,
+  "pass": true
+ },
+ "32": {
+  "one_launch": {
+   "same": true,
+   "mism_rha": 3250152,
+   "mism_rne": 0,
+   "n": 65536000
+  },
+  "launches_A": {
+   "same": true,
+   "mism_rha": 650889,
+   "mism_rne": 0,
+   "n": 13107200
+  },
+  "launches_B": {
+   "same": true,
+   "mism_rha": 647546,
+   "mism_rne": 0,
+   "n": 13107200
+  },
+  "trace_A": {
+   "same": true,
+   "mism_rha": 650889,
+   "mism_rne": 0,
+   "n": 13107200
+  },
+  "trace_B": {
+   "same": true,
+   "mism_rha": 647546,
+   "mism_rne": 0,
+   "n": 13107200
+  },
+  "clock_slope_mhz": 1349.7473605940445,
+  "timing_run": {
+   "same": true,
+   "mism_rha": 3204,
+   "mism_rne": 0,
+   "n": 65536
+  },
+  "clock_cal_mhz": 1342.0075973484718,
+  "phases_chip0": {
+   "prod_start": 0.0,
+   "prod_written_max": 1.138,
+   "lane_own_ready": 1.255,
+   "lane_sent": 6.065,
+   "lane_all_arrived": 9.627,
+   "lane_res_packed": 21.887,
+   "lane_pushed": 23.863,
+   "prod_result_seen_max": 23.682,
+   "prod_unpacked_max": 23.96
+  },
+  "phases_chip1": {
+   "prod_start": 0.0,
+   "prod_written_max": 1.239,
+   "lane_own_ready": 2.197,
+   "lane_sent": 7.002,
+   "lane_all_arrived": 10.018,
+   "lane_res_packed": 22.939,
+   "lane_pushed": 25.087,
+   "prod_result_seen_max": 24.909,
+   "prod_unpacked_max": 25.187
+  },
+  "phases_chip2": {
+   "prod_start": 0.0,
+   "prod_written_max": 1.236,
+   "lane_own_ready": 1.201,
+   "lane_sent": 6.059,
+   "lane_all_arrived": 9.624,
+   "lane_res_packed": 21.819,
+   "lane_pushed": 24.351,
+   "prod_result_seen_max": 24.182,
+   "prod_unpacked_max": 24.46
+  },
+  "phases_chip3": {
+   "prod_start": 0.0,
+   "prod_written_max": 1.226,
+   "lane_own_ready": 1.217,
+   "lane_sent": 6.076,
+   "lane_all_arrived": 9.359,
+   "lane_res_packed": 22.221,
+   "lane_pushed": 23.43,
+   "prod_result_seen_max": 23.259,
+   "prod_unpacked_max": 23.536
+  },
+  "us_per_ar": 24.35415866666667,
+  "pass": true
+ }
+}
