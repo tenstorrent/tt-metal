@@ -38,6 +38,9 @@ PLE_LAYER = 1
 TOPK = 8
 NEXP = 256
 DRAM = ttnn.DRAM_MEMORY_CONFIG
+# QWEN4_PF_SLICE=1: the row reads at S-dependent offsets (GDN conv history, PLE conv windows, last-token rows) by
+# ttnn.slice (a program per offset) instead of the table gathers (bisect switch)
+SLICE_ROWS = os.environ.get("QWEN4_PF_SLICE", "0") == "1"
 ROWQ = 32 * NCHIP  # chunk row quantum: every chip holds whole tiles
 
 
@@ -387,11 +390,19 @@ class Prefill:
             actual_start=self.zero_start, predecessor_carry=cs["hist"], memory_config=DRAM,
         )  # fmt: skip
         # next conv history: the last 3 VALID pre-conv rows (rows S-3..S-1; earlier history if S < 3)
-        # (row offsets are gather-table data: one program per bucket for every S)
-        tr0 = max(0, S - 3) // 32
-        qkv_rm = ttnn.to_layout(self.tile_rows(proj, [tr0, tr0 + 1 if tr0 + 1 < Sp // 32 else tr0], 2048,
-                                               ttnn.bfloat16, ntile=H // 32), ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-        hist = self.hist_rows(qkv_rm, cs["hist"], [S - 3 + i - tr0 * 32 for i in range(3)])
+        # (row offsets are gather-table data: one program per bucket for every S; QWEN4_PF_SLICE=1: ttnn.slice)
+        if SLICE_ROWS:
+            qkv_rm = ttnn.to_layout(ttnn.slice(proj, [0, 0, max(0, S - 32), 0], [1, 1, S, H]), ttnn.ROW_MAJOR_LAYOUT)
+            tail = ttnn.reshape(qkv_rm, (1, qkv_rm.shape[-2], H))
+            if S >= 3:
+                hist = ttnn.slice(tail, [0, tail.shape[1] - 3, 0], [1, tail.shape[1], H])
+            else:
+                hist = ttnn.concat([ttnn.slice(cs["hist"], [0, S, 0], [1, 3, H]), tail], dim=1)
+        else:
+            tr0 = max(0, S - 3) // 32
+            qkv_rm = ttnn.to_layout(self.tile_rows(proj, [tr0, tr0 + 1 if tr0 + 1 < Sp // 32 else tr0], 2048,
+                                                   ttnn.bfloat16, ntile=H // 32), ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            hist = self.hist_rows(qkv_rm, cs["hist"], [S - 3 + i - tr0 * 32 for i in range(3)])
         z = ttnn.slice(proj, [0, 0, 0, 2048], [1, 1, Sp, 3072])
         ab = ttnn.typecast(ttnn.slice(proj, [0, 0, 0, 3072], [1, 1, Sp, 3104]), ttnn.float32)
         a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, Sp, 8])
@@ -659,6 +670,10 @@ class Prefill:
             a, b = max(g0, c * Sl) - c * Sl, min(S, (c + 1) * Sl) - c * Sl
             if b - a == 9 and b == Sl:
                 win.append(tails[c].float().reshape(9, 4 * H))
+            elif SLICE_ROWS:
+                t_ = ttnn.slice(gvn, [0, 0, a, 0], [1, 1, b, 4 * H])
+                win.append(ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(b - a, 4 * H))
+                ttnn.deallocate(t_)
             else:  # rows a..b-1 of chip c: its 1-2 tile rows by a table gather (no per-offset slice program)
                 t0r = a // 32
                 trs = [t0r, t0r + 1 if t0r + 1 < Sl // 32 else t0r]
@@ -887,11 +902,17 @@ class Prefill:
         t0 = (j // 32) * 32
         # the tile rows are copied by a table-driven gather (the offsets are data, not op attributes: one program for
         # every S of a bucket; a ttnn.slice would compile per offset)
-        rt = [self.tile_row(t, t0 // 32, 4096, ttnn.float32) for t in r]  # every chip its tile row t0
+        if SLICE_ROWS:
+            rt = [ttnn.slice(t, [0, 0, t0, 0], [1, 1, t0 + 32, H]) for t in r]
+        else:
+            rt = [self.tile_row(t, t0 // 32, 4096, ttnn.float32) for t in r]  # every chip its tile row t0
         x, _ = self.gr(rt, "mix", self.head["mix_wdi"], self.head["mix_wu"], inject=False)
         xa = self.gather(ttnn.typecast(x, ttnn.bfloat16))  # [1,1,128,2048]
         row = cl * 32 + (j - t0)
-        xr = self.tile_row(xa, row // 32, 2048, ttnn.bfloat16)
+        if SLICE_ROWS:
+            xr = ttnn.slice(xa, [0, 0, (row // 32) * 32, 0], [1, 1, (row // 32) * 32 + 32, H])
+        else:
+            xr = self.tile_row(xa, row // 32, 2048, ttnn.bfloat16)
         if self.lm_dec is not None:
             lg = self.lm_dec.logits(xr, cfg[self.o.dense_fid])
         else:
