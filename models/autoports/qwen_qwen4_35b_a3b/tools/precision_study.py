@@ -7,6 +7,7 @@ weight load. Run with the reference venv:
 """
 import argparse
 import json
+import os
 import time
 
 import torch
@@ -131,9 +132,21 @@ def main():
     ap.add_argument("--text", default="golden", help="golden | reasoning | code (/home/ubuntu/bringup/ref/accuracy)")
     ap.add_argument("--save-ref", default=None, help="save fp32 logits [n, vocab] here (for the HF bf16 comparison)")
     ap.add_argument("--out", default="/home/ubuntu/bringup/ref/precision_study.json")
+    ap.add_argument(
+        "--save-logits",
+        default=None,
+        help="dir: each variant's logits as <dir>/<text>_<variant>.pt in "
+        "the accuracy scorer's TT format (reference/accuracy/score.py: per-bucket / category vs the stored "
+        "fp32 reference); --n 0 = the whole text",
+    )
+    ap.add_argument(
+        "--no-fp32",
+        action="store_true",
+        help="skip the fp32 stream (with --save-logits: score against " "the stored reference instead)",
+    )
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
-    names = ["fp32"] + a.variants.split(",")
+    names = ([] if a.no_fp32 else ["fp32"]) + a.variants.split(",")
     cfg = M.Cfg()
     ckpt = Checkpoint()
     table = ckpt.ngram_table()
@@ -141,7 +154,8 @@ def main():
     if a.text == "golden":
         ids = golden_text_ids(a.n)
     else:
-        ids = torch.load(f"/home/ubuntu/bringup/ref/accuracy/{a.text}.pt")["token_ids"][: a.n].long()
+        ids = torch.load(f"/home/ubuntu/bringup/ref/accuracy/{a.text}.pt", mmap=True)["token_ids"]
+        ids = (ids[: a.n] if a.n else ids).long().clone()
     streams = {n: head.embed_stream(ids) for n in names}
     tables = {
         n: QuantTable(table, VARIANTS[n]["ple_tab"]) if VARIANTS.get(n, {}).get("ple_tab") else table for n in names
@@ -156,10 +170,10 @@ def main():
         print(f"layer {L} {time.time()-t0:.0f}s", flush=True)
     res = {}
     lm = head.lm_head
-    ref = head.logits(streams["fp32"])
-    if a.save_ref:
+    ref = None if a.no_fp32 else head.logits(streams["fp32"])
+    if a.save_ref and ref is not None:
         torch.save(dict(ids=ids, logits=ref), a.save_ref)
-    for n in names[1:]:
+    for n in names[0 if a.no_fp32 else 1 :]:
         hw = head.lm_head
         hf_ = VARIANTS[n]["head"]
         head.lm_head = (
@@ -167,8 +181,13 @@ def main():
         )
         lg = head.logits(streams[n])
         head.lm_head = hw
-        res[n] = kl_stats(ref[16:], lg[16:])
-        print(n, res[n], flush=True)
+        if a.save_logits:
+            os.makedirs(a.save_logits, exist_ok=True)
+            torch.save(dict(positions=torch.arange(len(ids)), logits=lg.to(torch.float16), token_ids=ids),
+                       f"{a.save_logits}/{a.text}_{n}.pt")  # fmt: skip
+        if ref is not None:
+            res[n] = kl_stats(ref[16:], lg[16:])
+            print(n, res[n], flush=True)
     print("total layer-major time", time.time() - t0, "s for", len(names), "streams", flush=True)
     res["_time_s"] = time.time() - t0
     json.dump(dict(n=a.n, text=a.text, results=res), open(a.out, "w"), indent=1)
