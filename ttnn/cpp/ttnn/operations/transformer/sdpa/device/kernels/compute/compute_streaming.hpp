@@ -1108,8 +1108,11 @@ static void sdpa_inner_loop_step(
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
     {
-    MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P1");
-    CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
+    MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph1");
+    {
+        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwk");  // compute waiting for K
+        CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
+    }
 
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)");
@@ -1323,7 +1326,7 @@ static void sdpa_inner_loop_step(
 
         if constexpr (il_ct) {
             if (interleave_pv && q_subblock > 0) {
-                MaybeDeviceZoneScopedN(profiling_enabled, "IL P@V");
+                MaybeDeviceZoneScopedN(profiling_enabled, "a59-ilpv");
                 il_pv_row(q_subblock - 1);
             }
         }
@@ -1355,7 +1358,7 @@ static void sdpa_inner_loop_step(
     // ========== P@V interleave: drain the last row group, then push all rows ==========
     if constexpr (il_ct) {
         if (interleave_pv) {
-            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2IL");
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2il");
             const uint32_t r = q_num_subblocks - 1;
             if (!il_v_ready) {
                 CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
@@ -1422,7 +1425,7 @@ static void sdpa_inner_loop_step(
     // After Phase 1: all rows are pushed (via hold_wr_ptr) in cb_qkt_im.
     // Rows 0..N-2 are softmax'd in-place; row N-1 has raw matmul output.
     {
-        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2");
+        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2");
         constexpr uint32_t qktv_h =
             ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
         constexpr uint32_t qktv_remainder_h = Sq_chunk_t % qktv_h;
@@ -1484,6 +1487,7 @@ static void sdpa_inner_loop_step(
                     }
                     if (kt_sub == 0) {
                         CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
+                        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwv");  // compute waiting for V
                         CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
                     }
                     if (kt_sub > 0) {
@@ -2843,7 +2847,7 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
-            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "KSTEP");
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-kstep");
             sdpa_inner_loop_step<
                 kSdpaRingZones,  // profiling_enabled
                 Sq_chunk_t,
