@@ -553,7 +553,7 @@ ALWI void sdpa_fixed_max_exp_pack(
     uint32_t sbh,
     uint32_t sbw) {
     PACK((llk_pack_relu_config(ReluConfig::zero())));
-    {
+    if constexpr (!(kSdpaAblate & 32u)) {
         uint32_t dst_index = 0;
         for (uint32_t i = 0; i < sbh; i++) {
             for (uint32_t j = 0; j < sbw; j++) {
@@ -567,7 +567,7 @@ ALWI void sdpa_fixed_max_exp_pack(
     configure_single_tile_pack(sum_cb);
     uint32_t dst_index = 0;
 #pragma GCC unroll 1
-    for (uint32_t i = 0; i < sbh; i++) {
+    for (uint32_t i = 0; i < sbh && !(kSdpaAblate & 64u); i++) {
         PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < sbw; ++j) {
@@ -599,7 +599,7 @@ void sdpa_fixed_max_qk_block(
     tile_regs_acquire();
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+    for (uint32_t inner = 0; inner < inner_dim && !(kSdpaAblate & 1u); ++inner) {
         sdpa_matmul_block_no_mop(in0_cb, in1_cb, in0_index, in1_index, 0, true, sbw, sbh, inner_dim);
         in0_index++;
         in1_index += in1_stride;
