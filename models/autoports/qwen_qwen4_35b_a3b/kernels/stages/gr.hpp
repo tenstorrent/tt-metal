@@ -36,9 +36,11 @@ constexpr uint32_t P32 = 4096, P16 = 2048;  // [32, 32] fp32 / bf16 pages
 // cores' NoC (x, y), then NRECT x (x0, y0, x1, y1, cores, risc) of the reader rectangles (NoC coordinates; risc 1:
 // this core's NCRISC / NOC 1 multicasts to it (not east of the core), 0: BRISC / NOC 0 (east): each NoC's direct
 // direction, as matvec.Bcast "split" - a NOC 1 multicast to the east wraps the torus through the readers' traffic).
-// Feeds: NCRISC stages the data (CB -> landing-tile layout if TRB != RB), publishes its address in MBOX_SEM and the
-// feed ordinal FEED_K in RDY_SEM, multicasts west; BRISC (gr_feed_br) multicasts east and sets DONE_SEM = FEED_K;
-// NCRISC then signals the leader once and frees the CB.
+// Feeds (gather to the leader): every glue core writes its rows of the feed (the RB valid rows of each landing
+// tile, from its flat CB) into the leader's gather buffer CB_G (landing-tile layout, same address on every glue core),
+// then incs the leader's SEM_F; the leader's NCRISC (NOC 1, west rectangles) and BRISC (NOC 0, east) each wait for
+// all of them, multicast the buffer to their rectangles and set the x epoch there: one multicast per rectangle per
+// feed (16 concurrent multicasters into the readers, which stream weights meanwhile, took 10-40 us per feed).
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 namespace gr {
 FORCE_INLINE uint32_t cb_base(uint32_t cb) {
@@ -101,26 +103,46 @@ FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
         noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 6 * r + 4));
     }
 }
-// NCRISC side of a feed: hand src to the BRISC (gr_feed_br) / wait for its east half
+// this core's n_chunks flat chunks at src (bf16, RB rows) -> the leader's gather buffer, landing tiles tile0 ..
 template <class C>
-FORCE_INLINE void feed_publish(uint32_t src) {
-    *qmk::sem_ptr(C::MBOX_SEM) = src;
-    *qmk::sem_ptr(C::RDY_SEM) = C::FEED_K;
-}
-template <class C>
-FORCE_INLINE void feed_join() {
-    noc_async_write_barrier();
-    if constexpr (C::FEED_KIND != 1) {
-        qmk::mark(C::FEED_KIND == 0 ? 31 : 28);  // own (west) half done: 31 n, 28 x
+FORCE_INLINE void gather(uint32_t src, uint32_t tile0, uint32_t n_chunks) {
+    constexpr uint32_t TB = 32 * C::TRB * 2, CH = 32 * C::RB * 2;
+    const uint32_t g = cb_base(C::CB_G) + tile0 * TB;
+    if constexpr (C::TRB == C::RB) {
+        noc_async_write(src, leader_addr<C>(g), n_chunks * TB);
+    } else {
+        for (uint32_t i = 0; i < n_chunks; i++) {
+            noc_async_write(src + i * CH, leader_addr<C>(g + i * TB), CH / 2);
+            noc_async_write(src + i * CH + CH / 2, leader_addr<C>(g + i * TB + TB / 2), CH / 2);
+        }
     }
-    qmk::sem_wait_ge(C::DONE_SEM, C::FEED_K);
 }
-// x epoch semaphore := epoch on every reader rectangle core (val_sem: a local semaphore word used as the source)
+template <class C>
+FORCE_INLINE void gather_done() {
+    noc_async_write_barrier();
+    noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
+}
+template <class C>
+FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch);
+// leader: wait for the gather, gather buffer tiles [0, ntiles) -> x landing on this RISC's rectangles, epoch there
+template <class C>
+FORCE_INLINE void leader_bcast(uint32_t ntiles, uint32_t val_sem) {
+    constexpr uint32_t TB = 32 * C::TRB * 2;
+    qmk::sem_wait_ge(C::SEM_F, C::TGT_F);
+    mcast_land<C>(cb_base(C::CB_G), 0, ntiles * TB);
+    noc_async_write_barrier();
+    epoch_set<C>(val_sem, C::EPOCH);
+}
+// x epoch semaphore := epoch on the reader rectangle cores of this RISC (val_sem: a local semaphore word used as the
+// source)
 template <class C>
 FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch) {
     constexpr uint32_t R0 = 4 + 2 * C::NG;
     *qmk::sem_ptr(val_sem) = epoch;
     for (uint32_t r = 0; r < C::NRECT; r++) {
+        if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
+            continue;
+        }
         const uint64_t dst = qmk::mcast_addr(
             arg<C>(R0 + 6 * r),
             arg<C>(R0 + 6 * r + 1),
@@ -135,7 +157,7 @@ FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch) {
 #endif
 
 #if defined(COMPILE_FOR_NCRISC)
-// norm exchange + n feed. C: CB_PT, CB_INB, CB_NB, CB_STG (TRB != RB), NG, T, RB, TRB, NQ, NI, SEM_P, TGT_P,
+// norm exchange + n feed. C: CB_PT, CB_INB, CB_NB, CB_G, NG, T, RB, TRB, NQ, NI, SEM_P, TGT_P,
 // X_LAND, X_SEM, SEM_F, TGT_F, VAL_SEM, EPOCH, NRECT
 template <class C>
 FORCE_INLINE void gr_norm_nc() {
@@ -158,111 +180,67 @@ FORCE_INLINE void gr_norm_nc() {
     qmk::mark(25);
     cb_reserve_back(C::CB_INB, C::NI);
     cb_push_back(C::CB_INB, C::NI);
-    // n (bf16, flat) -> x landing tiles b 64 + s T + t
-    constexpr uint32_t TB = 32 * C::TRB * 2;  // landing tile bytes
+    // n (bf16, flat) -> gather buffer tiles b 64 + s T + t
     cb_wait_front(C::CB_NB, C::NQ);
     qmk::mark(26);
-    uint32_t nb = get_read_ptr(C::CB_NB);
-    if constexpr (C::TRB != C::RB) {
-        const uint32_t stg = get_write_ptr(C::CB_STG);
-        from_flat<C::TRB, C::RB, 2>(stg, nb, 4 * C::T);
-        noc_async_read_barrier();
-        nb = stg;
-    }
-    feed_publish<C>(nb);
+    const uint32_t nb = get_read_ptr(C::CB_NB);
     for (uint32_t b = 0; b < 4; b++) {
-        mcast_land<C>(nb + b * C::T * TB, (b * 64 + s * C::T) * TB, C::T * TB);
+        gather<C>(nb + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T, C::T);
     }
-    feed_join<C>();
+    gather_done<C>();
     qmk::mark(27);
-    noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_NB, C::NQ);
     if (s == 0) {
-        qmk::sem_wait_ge(C::SEM_F, C::TGT_F);
-        epoch_set<C>(C::VAL_SEM, C::EPOCH);
+        leader_bcast<C>(256, C::VAL_SEM);
+        qmk::mark(31);
     }
     qmk::mark(C::MARK);
 }
 
-// h feed (core 0). C: CB_HB, CB_STG, RB, TRB, NH, X_LAND, X_SEM, VAL_SEM, EPOCH, NRECT, NG
+// h feed (core 0: gather tiles 0..7 + its west half). C: CB_HB, CB_G, RB, TRB, NH, X_LAND, X_SEM, SEM_F, TGT_F,
+// VAL_SEM, EPOCH, NRECT, NG
 template <class C>
 FORCE_INLINE void gr_mid_nc() {
     using namespace gr;
     if (arg<C>(1)) {
-        constexpr uint32_t TB = 32 * C::TRB * 2;
         cb_wait_front(C::CB_HB, C::NH);
-        uint32_t hb = get_read_ptr(C::CB_HB);
-        if constexpr (C::TRB != C::RB) {
-            const uint32_t stg = get_write_ptr(C::CB_STG);
-            from_flat<C::TRB, C::RB, 2>(stg, hb, 8);
-            noc_async_read_barrier();
-            hb = stg;
-        }
-        feed_publish<C>(hb);
-        mcast_land<C>(hb, 0, 8 * TB);
-        feed_join<C>();
-        epoch_set<C>(C::VAL_SEM, C::EPOCH);
+        gather<C>(get_read_ptr(C::CB_HB), 0, 8);
+        gather_done<C>();
         cb_pop_front(C::CB_HB, C::NH);
-    } else {
-        feed_publish<C>(0);  // keeps the feed ordinals in step (the BRISC side only acknowledges)
+        leader_bcast<C>(8, C::VAL_SEM);
     }
     qmk::mark(C::MARK);
 }
 
-// x feed. C: CB_XB, CB_STG, T, RB, TRB, X_LAND, X_SEM, SEM_F, TGT_F, VAL_SEM, EPOCH, NRECT, NG
+// x feed. C: CB_XB, CB_G, T, RB, TRB, X_LAND, X_SEM, SEM_F, TGT_F, VAL_SEM, EPOCH, NRECT, NG
 template <class C>
 FORCE_INLINE void gr_x_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
-    constexpr uint32_t TB = 32 * C::TRB * 2;
     cb_wait_front(C::CB_XB, 1);
     qmk::mark(29);
-    uint32_t xb = get_read_ptr(C::CB_XB);
-    if constexpr (C::TRB != C::RB) {
-        const uint32_t stg = get_write_ptr(C::CB_STG);
-        from_flat<C::TRB, C::RB, 2>(stg, xb, C::T);
-        noc_async_read_barrier();
-        xb = stg;
-    }
-    feed_publish<C>(xb);
-    mcast_land<C>(xb, s * C::T * TB, C::T * TB);
-    feed_join<C>();
+    gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T);
+    gather_done<C>();
     qmk::mark(30);
-    noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_XB, 1);
     if (s == 0) {
-        qmk::sem_wait_ge(C::SEM_F, C::TGT_F);
-        epoch_set<C>(C::VAL_SEM, C::EPOCH);
+        leader_bcast<C>(64, C::VAL_SEM);
+        qmk::mark(28);
     }
     qmk::mark(C::MARK);
 }
 #endif  // NCRISC
 
 #if defined(COMPILE_FOR_BRISC)
-// east half of a feed (see the NCRISC side). C: FEED_KIND (0: n, tiles b 64 + s T; 1: h, core 0 only, tiles 0..7;
-// 2: x, tiles s T), T, TRB, X_LAND, NRECT, NG, MBOX_SEM, RDY_SEM, DONE_SEM, FEED_K
+// the leader's east half of a feed (see the data-movement notes above). C: FEED_KIND (0: n, 256 tiles; 1: h, 8; 2: x,
+// 64), CB_G, TRB, X_LAND, X_SEM, SEM_F, TGT_F, VAL_SEM_BR, EPOCH, NRECT, NG
 template <class C>
 FORCE_INLINE void gr_feed_br() {
     using namespace gr;
-    const uint32_t s = arg<C>(0);
-    constexpr uint32_t TB = 32 * C::TRB * 2;
-    qmk::sem_wait_ge(C::RDY_SEM, C::FEED_K);
-    const uint32_t src = *qmk::sem_ptr(C::MBOX_SEM);
-    if constexpr (C::FEED_KIND == 0) {
-        for (uint32_t b = 0; b < 4; b++) {
-            mcast_land<C>(src + b * C::T * TB, (b * 64 + s * C::T) * TB, C::T * TB);
-        }
-    } else if constexpr (C::FEED_KIND == 1) {
-        if (arg<C>(1)) {
-            mcast_land<C>(src, 0, 8 * TB);
-        }
-    } else {
-        mcast_land<C>(src, s * C::T * TB, C::T * TB);
+    if (arg<C>(0) == 0) {
+        leader_bcast<C>(C::FEED_KIND == 0 ? 256 : C::FEED_KIND == 1 ? 8 : 64, C::VAL_SEM_BR);
+        qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: east half + epoch done
     }
-    qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: source received
-    noc_async_write_barrier();
-    qmk::mark(24 + C::FEED_KIND);  // 24 n, 25 h, 26 x: east half done
-    *qmk::sem_ptr(C::DONE_SEM) = C::FEED_K;
     qmk::mark(C::MARK);
 }
 
