@@ -37,7 +37,7 @@ void kernel_main() {
     const uint64_t mc_a = rect(2), mc_b = rect(6);
     const uint64_t self = get_noc_addr(get_common_arg_val<uint32_t>(10), get_common_arg_val<uint32_t>(11), ready_addr);
 
-    uint32_t hop = 1;
+    uint32_t hop = (RDIAG & 2) ? S : 1;  // RDIAG 2 (timing diagnostic): no transfers to wait for
     for (uint32_t d = 1; hop < S; ++d) {
         for (uint32_t side = 0; side < 2 && hop < S; ++side) {
             const uint32_t s = side == 0 ? (r + S - d) % S : (r + d) % S;

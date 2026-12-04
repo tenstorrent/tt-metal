@@ -184,7 +184,7 @@ void kernel_main() {
             hp[0] = hunits;
             EX_STORE_FENCE();
             cbplan.push_back(1);
-            if (k > 0 && hunits > 0) {
+            if (k > 0 && hunits > 0 && !(EX_RDIAG & 3)) {  // (EX_RDIAG: timing diagnostics, wrong results)
                 do {
                     invalidate_l1_cache();
                 } while (*ready < k);

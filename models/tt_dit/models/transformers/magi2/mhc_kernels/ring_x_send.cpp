@@ -65,7 +65,7 @@ void kernel_main() {
         it_own[i] = get_arg_val<uint32_t>(arg++);
         it_ready[i] = get_arg_val<uint32_t>(arg++);
     }
-    if (n_items == 0) {
+    if (n_items == 0 || (RDIAG & 2)) {  // RDIAG 2 (timing diagnostic): no transfers
         return;
     }
     auto fabric = FabricConnectionManager::build_from_args<

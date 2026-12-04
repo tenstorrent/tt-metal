@@ -651,6 +651,39 @@ def test_ring_experts(mesh_device):
                 for on in (False, True):
                     res[f"dev_ms_{'on' if on else 'off'}_{rep}"] = _traced_ms(mesh_device, lambda: run(on))
                     logger.info(f"RING EXPERTS rows {rows} so far: {res}")
+            # the parts: gathered path (x all-gather, untilize of the gathered rows, expert kernel) vs the ring
+            # program (local untilize, ring experts); MAGI2_RING_DIAG variants of the ring program (wrong results)
+            from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+            ring_experts.RING["on"] = False
+            x_heads = tm._heads(x_dev, hl, d, True)
+            wl = core._local_weights(tm.to_bf16(core.route(x_heads)))
+            xri, cnts, tables = expert_kernel.routing_index(wl)
+            gu, dn = core._expk_weights()
+            n, g = wl.shape[2], hl * core.local_experts
+            rm = ttnn.ROW_MAJOR_LAYOUT
+            parts = {
+                "x_all_gather": lambda: lm.all_gather(layout.ccl_manager, x_heads, dim=2, mesh_axis=layout.sp_axis,
+                                                      use_hyperparams=lm.CCL_HYPER["on"]),
+                "gathered_untilize": None,
+                "expert_kernel": None,
+                "local_untilize": lambda: ttnn.reshape(ttnn.to_layout(x_heads, rm), [hl * rows, d]),
+                "ring_program": None,
+            }  # fmt: skip
+            x_all = parts["x_all_gather"]()
+            x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+            x_loc = parts["local_untilize"]()
+            parts["gathered_untilize"] = lambda: ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+            parts["expert_kernel"] = lambda: expert_kernel.routed_experts(x_rm, xri, cnts, gu, dn, n, g)
+            parts["ring_program"] = lambda: ring_experts.routed_experts_ring(layout, x_loc, xri, cnts, tables, gu,
+                                                                              dn, n, g, hl)  # fmt: skip
+            for name, fn in parts.items():
+                res[f"part_ms_{name}"] = _traced_ms(mesh_device, fn)
+            for diag in [int(v) for v in os.environ.get("MAGI2_RING_DIAGS", "1,2").split(",") if v]:
+                ring_experts.DIAG["v"] = diag
+                res[f"part_ms_ring_program_diag{diag}"] = _traced_ms(mesh_device, parts["ring_program"])
+                ring_experts.DIAG["v"] = 0
+            logger.info(f"RING EXPERTS rows {rows} parts: {res}")
         results[rows] = res
         ring_experts.RING["on"] = False
         assert res["finite"] and res["max_diff"] == 0.0 and res["max_diff_second_call"] == 0.0, res

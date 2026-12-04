@@ -62,6 +62,8 @@ RING = {"on": os.environ.get("MAGI2_RING_EXPERTS", "0") == "1", "calls": 0,
         "min_rows": int(os.environ.get("MAGI2_RING_MIN_ROWS", "8192"))}
 CB_RSCR = 10
 READY_SEM = 0
+# timing diagnostics only (wrong results): bit 1 the expert readers do not wait for arrivals, bit 2 no transfers
+DIAG = {"v": 0}
 ROW_BYTES = 512  # one bf16 row of d = 256
 
 _STATE: dict = {}  # mesh id -> {"slots": tensor, "x_all": {shape: tensor}}
@@ -166,7 +168,7 @@ def routed_experts_ring(layout, x_local: ttnn.Tensor, x_row_index: ttnn.Tensor, 
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_local, x_row_index, counts, gu, dn, x_all, cnt, ltab, st["slots"], y]
-    key = ("ring", id(mesh), groups, n, d, inter, nb, mt_max, xrows, wcost, il, pr, p_chunks, hl,
+    key = ("ring", id(mesh), DIAG["v"], groups, n, d, inter, nb, mt_max, xrows, wcost, il, pr, p_chunks, hl,
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -218,6 +220,7 @@ def _build(layout, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, hl,
         ("EX_RING", str(s_ring)), ("EX_PR", str(pr)), ("EX_R", str(r_rows)), ("EX_IXP", str(p_chunks)),
         ("EX_IXT", str(t_tiles)), ("EX_TS", str(r_rows // TILE)), ("EX_HL", str(hl)),
         ("EX_READY_SEM", str(READY_SEM)), ("EX_RSCR", str(CB_RSCR)), ("EX_PLAN_BYTES", str(plan_bytes)),
+        ("EX_RDIAG", str(DIAG["v"])),
     ]  # fmt: skip
     assert groups == hl * IX_EC, (groups, hl)
 
@@ -289,9 +292,9 @@ def _build(layout, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, hl,
                    defs=defines),
                 kd("compute_experts.cpp", expert_cores, compute_ct, [], compute_cfg, defs=defines),
                 kd("ring_x_send.cpp", send_cores, send_ct, [0, 0, gate_noc.x, gate_noc.y, 0],
-                   ttnn.WriterConfigDescriptor(), rt=send_rt),
+                   ttnn.WriterConfigDescriptor(), rt=send_rt, defs=[("RDIAG", str(DIAG["v"]))]),
                 kd("ring_gate.cpp", gate_cores, gate_ct, [0, r, *corners, gate_noc.x, gate_noc.y],
-                   ttnn.ReaderConfigDescriptor()),
+                   ttnn.ReaderConfigDescriptor(), defs=[("RDIAG", str(DIAG["v"]))]),
             ]  # fmt: skip
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
             src = mesh.get_fabric_node_id(coord)
