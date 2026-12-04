@@ -547,46 +547,55 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   `ple_glue` -> r += out (in place, GrStream flat layout).
   Why all-gather + replicated projections and not a K-split: see ple_stage.py (one all-reduce instead of five; the
   projection outputs are complete and identical on every chip, so the glue runs replicated and r stays replicated).
-- `ple_glue` (BRISC + NCRISC of the NW workers; integer fixed point, the DM RISCs have no FPU): per user partial
-  sums in int64 (A = sum k^2, D = sum k r (1 + wk)(1 + wq), Q = sum r^2, V = sum v^2) -> the (user, branch)
-  aggregator (worker b WPB + u % WPB, BRISC; branch-0 workers also send V to the other branches' aggregators) ->
-  gate = D rsqrt(A/H + eps) rsqrt(Q/H + eps) / sqrt(H) -> signed sqrt -> s = sigmoid(gate), a = s rsqrt(s^2 V/H + eps)
-  (soft-float, a handful of values) -> (s Q31, a Q20) to the branch's workers -> per channel: gvn = v (1 + wc) a;
-  conv = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] + w3 gvn (dilation 3, kernel 4); out = v s + silu(conv) (sigmoid table
-  2049 x Q31 on [-16, 16], linear interpolation); r += out (F24 when |r| < 64, else 2^40, rounded to fp32); h[t] =
-  gvn into the ring. Formats: F24 = int32 x 2^24; wkq Q28, conv taps Q32 (host asserts |w| < 1/2, |wkq| < 8).
-- Conv state contract: DRAM int32 F24 [32 users x 9, 8192] (`pl.ring`, replicated): row u 9 + (pos % 9) holds
-  h[pos] (the gated, normed value of position pos; pos = the state row's POS = position of the token being decoded);
-  taps read slots (pos + 0, + 3, + 6) % 9 = h[pos - 9], h[pos - 6], h[pos - 3] before writing slot pos % 9.
-  `set_ring(pl, [ring_rows(conv_state, pos)] * B)` loads the prefill cache (reference conv_state [8192, 9]).
-- Integration: PLE runs inside layer 1's program before the attention GR read; that read's norm must wait for the
-  glue's r update. Needed from the builder / GR owner: an `add_gr_read(..., wait=(sem_key, target))` hook (the GR
-  norm's first wait). Until then PLE is its own program (one extra launch at layer 1).
-- B: 1..16 (r is the GrStream layout: GR v2 takes B <= 16); every PLE kernel takes B <= 32.
+- `ple_glue` (default `glue="sfpu"`, kernels/stages/ple_sfpu.hpp): on the NG r cores themselves (role "gr", before
+  the GR calls), exact fp32 on the SFPU in the GR flat layout (RB rows, chunk j = b T + t; HV = 2 halves of 16 rows
+  when B > 16). The key projection's columns are permuted core-major (r core s gets key tiles b 64 + s T + t, value
+  tiles s T + t, compact `OutL1.dests`); the BRISC turns the [TR, 32] landing tiles into flat chunks.
+  TRISC: o1 cv0 = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] (taps read from DRAM at the start: done before the projections
+  land) -> partials per (branch, row) A = sum k^2, D = sum k r wkq, Q = sum r^2, V = sum v^2 (packed vectors, lane 0
+  of each lane group) -> NCRISC all-gathers them to every r core (inbox slot s, fixed summation order: every core
+  computes the same gate) -> gate g = D rsqrt(A/H + eps) rsqrt(Q/H + eps) / sqrt(H), signed sqrt, s = sigmoid(g),
+  a = s rsqrt(s^2 V/H + eps) as S vectors -> o2 per page: gn = v (1 + wc) a, cv = cv0 + w3 gn, r += v s + silu(cv) in
+  place (own CB index on stream.r), gn -> CB -> BRISC: DONE +1 (this core's r is final) and the ring write.
+  Weights (wkq = (1 + wk)(1 + wq), 1 + wc, w0..w3) fp32, flat with min(RB, 4) replicated rows (<= 48 KB per core).
+  The rotation row sums leave the same sum in a different order on each lane: partials take lane 0's (exact
+  broadcast) for every vector, else batch rows of different k round differently (found by the users-equal check).
+- Conv state contract (sfpu glue): DRAM fp32 [9 NG, HV NQ 1024] (`pl.ring`, replicated): row slot NG + s = r core s's
+  flat page set of h at that slot; slot = a device step counter (`pl.step`, one word per r core, +1 mod 9 per run,
+  batch-uniform): taps read slots c, c + 3, c + 6 (= h[t-9], h[t-6], h[t-3]), then h[t] goes to slot c.
+  `set_ring(pl, [ring_rows(conv_state_u, pos_u)], pos)` rotates every user's ring onto counter 0 and resets the
+  counter (pos is required: a call without it raises). A user admitted mid-run: rotate its rows onto `read_step(pl)`.
+  (glue "dm": the old per-user slot = POS % 9 contract, int32 F24.)
+- Integration: PLE runs inside layer 1's program before the attention GR read: `add_gr_read(..., wait=(pl.done_key,
+  pl.done_target))` (done_target = 1: each r core's own DONE, after its r pages are packed).
+- B: 1..32 (GR v2 halves for B > 16).
 - Test: tests/test_mk_ple.py (golden decode_P200_T8 layer_01: 8 decode steps, ring from cache_after_prefill carried
   on device): rows exact and emb exact on all chips; out = r_after - r_in vs golden ple.out (pcc, gain), gate, value,
-  key (vs emb @ key_proj^T); equal on all chips and users.
-- Results: rows / emb exact on all chips; out pcc >= 0.999963, |gain - 1| <= 5.5e-4, gate max |err| <= 9.0e-4, value
-  pcc >= 0.999954, key pcc >= 0.99999 (bf8 projections); equal on all chips and users; B = 1 and 8 identical.
-- Speed (µs, stage ends from the chip's first kernel start, max over chips; commit 62ad9afca21; own program):
+  key (vs emb @ key_proj^T); equal on all chips and users. --gr: + the attention GR read / write in the same program
+  (x vs golden attn_gr.x, r vs stream_mid); --both: both per B in one mesh open; --sigf 0 1: silu sigmoid variants.
+- Results (sfpu glue, 443de587141): B = 1 / 8 / 16 / 32 ALL PASS: out pcc >= 0.999963, |gain - 1| <= 5.5e-4, gate max
+  |err| <= 9.1e-4, value pcc >= 0.999954, key pcc >= 0.99999 (bf8 projections); bitwise equal on all chips and users.
+- Speed (µs, stage ends from the chip's first kernel start, max over chips; own program). DM glue (62ad9afca21) vs
+  sfpu glue (443de587141); "r final" = the BRISC's DONE (sub-mark), the program end adds the ring's DRAM write:
 
-  | stage end | B=1 | B=8 | B=16 |
-  |---|---|---|---|
-  | ple_ids (rows + table reads) | 3.5 | 5.3 | 9.4 |
-  | pl_ar (embedding all-gather) | 24.8 | 33.4 | 24.1 |
-  | ple_unpack | 26.1 | 34.7 | 23.8 |
-  | pl_key | 56.7 | 65.4 | 54.4 |
-  | pl_val | 64.0 | 72.8 | 61.8 |
-  | ple_glue (program end) | 108.7 | 375.1 | 668.6 |
+  | | B=1 | B=8 | B=16 | B=32 |
+  |---|---|---|---|---|
+  | pl_val (projections end) | 58.8 | 67.4 | 78.6 | 106.2 |
+  | DM glue end | 108.7 | 375.1 | 668.6 | (~1.2 ms projected) |
+  | sfpu: cv0 done (before the projections) | 4.0 | 9.6 | 12.6 | 25.5 |
+  | sfpu: partials done | 53.5 | 66.2 | 74.0 | 108.7 |
+  | sfpu: partials all-gathered | 55.0 | 67.7 | 78.5 | 113.3 |
+  | sfpu: r final (DONE) | 58.7 | 80.6 | 94.7 | 144.9 |
+  | sfpu: glue end (ring written) | 66.3 | 89.6 | 108.9 | 160.0 |
 
+  Glue after the projections (r final - pl_val): ~0 / 13.2 / 16.1 / 38.7 µs (target <= 15). The o2 pass is ~2.6 µs
+  per [32, 32] page (B 8 / 16: 4 pages, B 32: 8): 6 tile copies, ~16 SFPU ops per plane, then silu with the fp32
+  sigmoid per plane (~half), 2 packs. Expected for the whole sfpu glue: ~10 µs after the projections at any B
+  (estimate 5-6 agent-hours); measured 0 / 13 / 16 / 39.
   Floor: projection weights 22.3 MB bf8 = 43.5 µs (+ 16 table rows of 256 B and one [B, 2048] all-reduce ~3 µs):
-  ~47 µs. Projections end at 65 / 71 µs (B 1 / 8). The glue is DM-bound (worker 0 profile, B = 1: phase 1 14 µs,
-  aggregate 7.5, phase 3 22; ~6 L1 loads per channel at ~25 cycles each): +45 µs at B = 1, +300 µs at B = 8, ~+1.2
-  ms projected at B = 32 (worker 0, B = 16: phase 1 215 µs, phase 3 342). NW is capped at 32 by the free cores (the matvec reader rectangles hold the rest).
-  Next: the glue on the compute engine of the glue workers (key / value tiles are already in their L1 in tile
-  layout: sum-of-squares / dot as tile reductions, the conv and silu as SFPU ops on [TR, 32] tiles, the DM only
-  moves r and the ring): estimate ~5 agent-hours, glue to ~10 µs at any B.
+  ~47 µs. The projections end at 59 / 67 / 79 / 106 µs (B 1 / 8 / 16 / 32).
 - Estimated 2.5 agent-hours for PLE; actual ~0.9 (incl. the DRAM probe, the converter run and the fixed-point glue rewrite).
+  SFPU glue: estimated 5-6 agent-hours, actual ~2 so far.
 - B=1 restructure (design before building; 2026-12-04, from 16:45Z). Measured critical path at p15 with all marks
   (--phases, QSA_TRISC_TS=1; µs, latest core; 4K | 32K): barrier 1 16.9 | 16.6; score TRISC done 19.8 | 23.2;
   round-1 histograms complete at the owner 25.8 | 39.5; round 2 29.1 | 48.9; tie reports 31.9 | 52.2; selection
