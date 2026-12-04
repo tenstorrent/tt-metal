@@ -151,6 +151,7 @@ def main():
     p.add_argument("--precision", default="v1")
     p.add_argument("--build", action="store_true")
     p.add_argument("--head", action="store_true")
+    p.add_argument("--stack", action="store_true", help="load_layers over --layers (keeps them all), time it")
     p.add_argument("--direct", action="store_true", help="compare with the stages' own uploads (needs the checkpoint)")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--rpb", type=int, default=3)
@@ -162,6 +163,22 @@ def main():
             t = time.time()
             WC.build_cache(a.out, a.layers, a.precision, head=a.head, rpb=a.rpb, mesh=mesh)
             print(f"build {time.time() - t:.1f}s", flush=True)
+        if a.stack:
+            t = time.time()
+            keep, per = [], []
+            for lw in WC.load_layers(mesh, a.out, a.layers, batch=a.batch):
+                per.append(lw.load_s)
+                keep.append(lw)
+            tot = time.time() - t
+            nb = sum(i["bytes"] for lw in keep for i in lw.man["items"].values())
+            print(
+                f"STACK load {len(keep)} layers: {tot:.1f}s total ({nb / 1e9:.1f} GB files, {nb / 1e9 / tot:.2f} GB/s), "
+                f"per layer min/med/max {min(per):.2f}/{sorted(per)[len(per) // 2]:.2f}/{max(per):.2f}s",
+                flush=True,
+            )
+            for lw in keep[:: max(1, len(keep) // 6)]:
+                bad += check_roundtrip(lw, lw.dir)
+            del keep
         from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
         ck = Checkpoint()

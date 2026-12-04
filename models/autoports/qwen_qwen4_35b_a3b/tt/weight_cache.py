@@ -621,41 +621,61 @@ def _load_host(ldir, it, pool=None):
     return hs
 
 
-def load_layer(mesh, out_dir, L, batch: int = 1, check: bool = True, sync: bool = True, names=None, pool=None):
-    """Uploads layer L (L = "head": mixer, lm_head, embedding) -> LayerWeights. batch decides which W_up variant
-    (NG 16 for batch <= 8, 32 for <= 16) of the GR reads is loaded."""
+def _plan(out_dir, L, batch):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
 
-    if check and out_dir not in _FRESH:
-        _FRESH[out_dir] = check_fresh(out_dir, mesh)
     lname = L if isinstance(L, str) else f"layer_{L:02d}"
     ldir = os.path.join(out_dir, lname)
     man = json.load(open(os.path.join(ldir, "manifest.json")))
     ng = Layout(batch).NG
-    t0 = time.time()
     want = {}
     for name, it in man["items"].items():
         if it["ng"] is not None and it["ng"] != ng:
             continue
-        key = name.split(".ng")[0]
-        if names is None or key in names:
-            want[key] = (name, it)
+        want[name.split(".ng")[0]] = (name, it)
+    return ldir, man, want
+
+
+def read_host(out_dir, L, batch: int = 1, names=None, pool=None):
+    """disk -> host tensors of layer L (no device work: can run ahead on a thread): a handle for load_layer(host=)"""
+    ldir, man, want = _plan(out_dir, L, batch)
     pool = pool or ThreadPoolExecutor(8)
-    futs = {k: pool.submit(_load_host, ldir, it) for k, (n, it) in want.items()}
+    futs = {k: pool.submit(_load_host, ldir, it) for k, (n, it) in want.items() if names is None or k in names}
+    return dict(ldir=ldir, man=man, want=want, futs=futs, small=pool.submit(torch.load, os.path.join(ldir, "small.pt")))
+
+
+def load_layer(mesh, out_dir, L, batch: int = 1, check: bool = True, sync: bool = True, names=None, host=None):
+    """Uploads layer L (L = "head": mixer, lm_head, embedding) -> LayerWeights. batch decides which W_up variant
+    (NG 16 for batch <= 8, 32 for <= 16) of the GR reads is loaded. host: a read_host() handle (prefetched)."""
+    if check and out_dir not in _FRESH:
+        _FRESH[out_dir] = check_fresh(out_dir, mesh)
+    t0 = time.time()
+    h = host or read_host(out_dir, L, batch, names)
     tensors, items = {}, {}
     ncores = mesh.shape[0] * mesh.shape[1]
-    for k, (n, it) in want.items():
-        hs = futs[k].result()
+    for k, fut in h["futs"].items():
+        it = h["want"][k][1]
+        hs = fut.result()
         if it["rep"]:
             hs = hs * ncores
-        host = ttnn.from_host_shards(hs, mesh.shape)
-        tensors[k] = ttnn.to_device(host, mesh, memory_config=_mc_from_json(it["mc"]))
+        tensors[k] = ttnn.to_device(ttnn.from_host_shards(hs, mesh.shape), mesh, memory_config=_mc_from_json(it["mc"]))
         items[k] = it
     if sync:
         ttnn.synchronize_device(mesh)
-    small = torch.load(os.path.join(ldir, "small.pt"))
-    lw = LayerWeights(mesh, ldir, dict(man, items=items), tensors, small, batch, time.time() - t0)
-    return lw
+    return LayerWeights(mesh, h["ldir"], dict(h["man"], items=items), tensors, h["small"].result(), batch,
+                        time.time() - t0)  # fmt: skip
+
+
+def load_layers(mesh, out_dir, layers, batch: int = 1, ahead: int = 1):
+    """generator over LayerWeights with the NEXT `ahead` layers' files read while the current one uploads"""
+    layers = list(layers)
+    pool = ThreadPoolExecutor(8)
+    pend = {}
+    for i, L in enumerate(layers):
+        for j in range(i, min(len(layers), i + 1 + ahead)):
+            if j not in pend:
+                pend[j] = read_host(out_dir, layers[j], batch, pool=pool)
+        yield load_layer(mesh, out_dir, L, batch, host=pend.pop(i))
 
 
 class Placeholders:
