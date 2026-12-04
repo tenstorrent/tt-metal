@@ -231,6 +231,21 @@ MM_BIG_CFG: dict[tuple, tuple] = {  # job 254109 (b04u08, 160 W): ms current -> 
     (44, 96, *_BF): ("mm", 12, 10, 8, 4, 8, 2, 2),  # a52 MoE output, video K (MOE_KSPLIT): not swept
     (96, 76, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # a52 qkv + gate head (GQKV): not swept
 }
+# a52 sweeps 254810 (14,496 rows) / 254814 (row split, 14,592 rows), TDP off, ms current -> chosen (same winner in
+# both); used with A52["tune"] (MAGI2_A52_TUNE=0: the a46 entries above)
+MM_BIG_A52: dict[tuple, tuple] = {
+    (96, 72, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # MoE-layer qkv 1.76 -> 1.68 / 1.84 -> 1.82
+    (24, 96, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # attention proj 0.86 -> 0.74 / 0.90 -> 0.77 (was ttnn's wide config)
+    (96, 128, *_BF): ("mm", 12, 10, 16, 8, 4, 1, 4),  # dense up_gate video 2.96 -> 2.86 / 3.25 -> 3.10
+    (64, 96, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # MoE output K-concat 1.64 -> 1.51 / 1.75 -> 1.56
+    (44, 96, *_BF): ("mm", 12, 10, 8, 4, 4, 1, 4),  # MoE output video K (MOE_KSPLIT) 1.26 -> 1.16 / 1.28 -> 1.21
+}
+# MODSPLIT tails (1,024 .. min_rows rows: 1,280 rows, 2,048 with the row split), with A52["tune"]
+MM_TAIL_A52: dict[tuple, tuple] = {
+    (288, 1, *_BF): ("mm", 12, 10, 8, 8, 1, 1, 1),  # dense linear_g tail 0.48 -> 0.19 / 0.23 -> 0.23
+    (288, 128, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # dense up_gate tail 0.79 -> 0.76 / 1.44 -> 1.30
+    (288, 20, *_BF): ("mm", 12, 10, 8, 4, 8, 2, 2),  # modality fc1 tail 0.18 -> 0.18 / 0.29 -> 0.25
+}
 # a52: exact-shape blockings (M tiles, K tiles, N tiles, in dtype, weight dtype, out dtype) -> MM_BIG_CFG format,
 # looked up first with A52["tune"] at any row count (the MODSPLIT tails' 1,280 rows too). Filled by
 # test_a52_full.py's sweep (in-job) or the table below.
@@ -246,11 +261,19 @@ def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):
         return None
     k, n, m = xs[-1] // TILE, ws[-1] // TILE, xs[-2] // TILE
     dts = (str(x.dtype), str(w.dtype), str(dtype))
-    cfg = MM_TUNE.get((m, k, n, *dts)) if A52["tune"] and MM_TUNE else None
+    tune = A52["tune"]
+    cfg = MM_TUNE.get((m, k, n, *dts)) if tune and MM_TUNE else None
     if cfg is None:
         if xs[-2] < MM_BIG["min_rows"]:
-            return None
-        cfg = MM_BIG_CFG.get((k, n, *dts))
+            if not tune or xs[-2] < 1024:
+                return None
+            cfg = MM_TAIL_A52.get((k, n, *dts[:1], "DataType.BFLOAT16", *dts[2:])) if dts[1] in (
+                "DataType.BFLOAT16", "DataType.BFLOAT8_B") else None
+        else:
+            key = (k, n, *dts)
+            key16 = (k, n, dts[0], "DataType.BFLOAT16", dts[2])
+            cfg = (MM_BIG_A52.get(key16) if tune and dts[1] in ("DataType.BFLOAT16", "DataType.BFLOAT8_B") else None) \
+                or MM_BIG_CFG.get(key)  # fmt: skip
     if cfg is None:
         return None
     return run_mm_cfg(x, w, cfg, compute, dtype)
