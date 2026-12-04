@@ -562,6 +562,11 @@ def _lane_flags(env):
             "1024",
             "the 1024 lane: requests computing <= this many tokens run at 1024 (sched 12-04)",
         ),
+        (
+            "PONE_P_SHARE_KBUF",
+            "1",
+            "the 1024 lane: its indexers use the main model's 1M-capacity gathered-key buffers (score scratch; 110 MiB/bank, g4i2 B=16 OOM)",
+        ),
     ]
     if gate_on("DSV41_PONE_TRACE_B", env):
         out.append(

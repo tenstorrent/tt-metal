@@ -2426,11 +2426,13 @@ def test_lane_composition(env, monkeypatch):
     assert (
         e["DSV41_PONE_SIZES"] == "5120" and "PONE_P_SIZES" not in e and "DSV41_PONE_LANE" not in e
     )  # (gated off by default)
+    assert "PONE_P_SHARE_KBUF" not in e  # (only with the lane)
     e = {"DSV41_PONE": "1", "DSV41_PONE_LANE": "1"}
     PW.compose_env(e, log=lambda s: None)
     assert (
         e["DSV41_PONE_SIZES"] == "1024,5120" and e["PONE_P_SIZES"] == "5120,1024" and e["DSV41_PONE_LANE_MAX"] == "1024"
     )
+    assert e["PONE_P_SHARE_KBUF"] == "1"  # (tail 12-04: g4i2 B=16 OOM)
     assert "PONE_P_TRACE_RING_REP" not in e  # (only with trace B)
     e = {"DSV41_PONE": "1", "DSV41_PONE_LANE": "1", "DSV41_PONE_TRACE_B": "1"}
     PW.compose_env(e, log=lambda s: None)
