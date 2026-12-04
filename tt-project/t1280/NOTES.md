@@ -96,18 +96,84 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
 - Clips land in `/home/smarton/fasth3/data/t1280/out/v1te/v1te-<token>.yuv|.json|.aud.npy` beside the pair's.
 - Jobs so far: 2 ended (7.5 box-minutes); cap 5 jobs and 50 box-minutes in all.
 
+## Run 4673 (from 18:10 PST 12-03): arm S
+
+- Job A: chain `s-ex4`, blx04 job 553, exit 0, 324.2 s, ended 18:12 PST. 22 ex4 clips kept in `out/v1te`
+  (`v1te-ex4fl-10-f4-eu-s<seed>-c<k>` = one pass 4 as served, record arm `eu`; `v1te-ex4fl-10-f4r2-2e-s<seed>-c<k>`
+  = 4 small + 2 full Euler, record arm `2e`; `-w` = the dropped warm-up of each block). 3 jobs ended, 776.4 s =
+  12.9 box-minutes so far.
+- Job B: chain `s-ex2`, blx04 job 557, submitted 18:14 PST by the `s-ex2` waiter. Done file `t1280/s-ex2.done`,
+  results `t1280/s-ex2.results`. Job B is the last arm S job planned (4 jobs in all; cap 5).
+- Coordinator update 18:12 PST (acked): the hand-off's first 12 lines hold PAIR-V, PAIR-K, PAIR-C (why the pair ran
+  on 51a4e808fa4c: see "Update 2" above), PAIR-N (a proposal, from rows on hand, no new job) and the pair's per-cell
+  head rows; no time figures for the pair.
+- Post scripts (commit a7e22b2ddd40): `posts1280.sh <ex4|ex2> [export|rows|bg|look|table|all|clean]` and
+  `ks1280.py <rows|bgpairs|vblist|look|table|page> [case]`. Run as
+  `ttp detach post-<case> -- tt-project/harness/bin/fasth3-cpu bash tt-project/t1280/posts1280.sh <case> all`.
+  Outputs in `euler/`: `clips/` (exports + each clip's start picture), `warmup/`, `rows/rows-s-<case>.json|.txt`,
+  `rows/bg/` (pairs, rows-<case>.jsonl, viz), `rows/vb/` (list `vb-s.list`, a log per clip), `pairs/`
+  (`<case>-s<seed>-c<k>-pair.mp4`, `-diff.mp4` = each side's frame minus the frame before it x8, `-absdiff.mp4` =
+  |base - arm| x4, `<case>-s<seed>-join.mp4`), `crops/` (`-head.png`, `-fur.png`/`-hair.png`, `-join.png`),
+  `TABLE-EULER.txt`, `index.html`.
+- Choices made at measure time (the rule names none): a 50 ms block under -60 dBFS counts as near silent (sound row,
+  for information unless the arm clips or goes silent where its base does not); E10 counts a pair only when the tool
+  calls it valid and both sides' camera move is at least 0.5 px and within 3x (the sheet's rule); the limit is
+  2 x SD/mean of the base's own swim, held between 0.3 and 0.5; no counting pair = "not judged by the sheet rule; E6
+  stands". E9 is judged on the whole-clip seconds only when the text-encode footing is the same in both arms on
+  every clip, else with the text encode taken out (the base block's c1 clips paid it, the arm block's reused it).
+- The look (E12) is written by hand to `euler/rows/look-s-<case>.json`:
+  `{"E12": "pass"|"fail", "text": "...", "void": [...]}`; then `ks1280.py table` and `page`.
+- Detached in run 4673: `post-ex4` (rc `state/runs/4673/post-ex4.rc`), `vb-s-ex4` (`fasth3-score --list
+  euler/rows/vb/vb-s.list`, 20 ex4 clips, four dimensions; rc `state/runs/4673/vb-s-ex4.rc`). After job B:
+  `ks1280.py vblist` again (adds ex2's 8 clips) and the same list again (it resumes).
+- The pair's VBench list `vb8p3` (run 4667) was still on its first clip at 18:25 PST (five dimensions, one clip at a
+  time on blx04; it hands the rest to exabox at its next clip if the route is up).
+- PAIR-N material (no new job): one-pass Euler clips read 0-2 px (task 1271); 8+3 Euler dips 18 / 16 px at ex4 seed
+  42 (ErosMax / Mystic) and 0 at seed 44. Both samplers share the small pass at 2/3 size, the learned upscaler and
+  the refine start's re-noising with fresh noise (seed + 1000; 8+3: 3 forwards from sigma 0.813; 4+2: 2 forwards from
+  sigma 0.861; pipeline_minimax_h3.py:4061-4078 on 51a4e808fa4c). No row on hand separates the three. Smallest next
+  check, keys only (no code change): ErosMax ex4 seed 42, same noise, three clips in one blx04 job: 8+3 Euler as is;
+  the same with MINIMAX_H3_LOWRES_UPSCALE=bicubic (the learned upscaler out); one pass 8 Euler at 896x512 (the small
+  pass alone, if its noise hash equals the pair's first one, 8373e3a614).
+
+## ex4 result (read 18:35 PST 12-03): MISS by the letter of RULE-EULER.txt section 4
+
+- `TABLE-EULER.txt` line 8: `VERDICT scene ex4: MISS (E1 broken on s45-c1; E2 broken on s46-c2).` 10 of 10 pairs
+  read, noise equal on all, 0 program cache misses on kept clips.
+- E1/E2 (pulse base | arm; sink base | arm, px): s44-c1 +0.6 | -4.7, 2 | 6; s44-c2 -0.9 | -2.7, 1 | 6; s42-c1 0 | 0,
+  0 | 0; s42-c2 -2.9 | +2.2, 3 | 0; s43-c1 +5.2 | 0.0, 0 | 0; s43-c2 -0.8 | -1.0, 0 | 0; s45-c1 +6.5 | +12.5,
+  14 | 15 (E1 broken); s45-c2 -4.8 | -5.0, 19 | 10; s46-c1 -6.1 | -4.7, 2 | 7; s46-c2 -5.6 | +0.8, 9 | 16 (E2 broken).
+- E3-E9 all hold and favour the arm: detail ratio f2 1.10, f4 1.11, f8 1.19; hair 1.12-1.23, edge 1.07-1.09; mean
+  |luma| 7.7 | 5.7 (f0) ... 6.2 | 5.6 (f120); sign-text flicker 0.45 | 0.30, leaves 0.33 | 0.25; last frame PSNR
+  29.2 | 30.6 dB; mean |join step| 7.47 | 5.21; whole clip 9.81 | 9.29 s (text encode out: 9.57 | 9.09 s).
+- E10: no counting pair (camera 0.01 px a frame on both sides): "not judged by the sheet rule; E6 stands".
+- E11: not scored at 18:35 PST (list `vb-s.list`, exabox Slurm job 254515 waiting; blx04's places score meanwhile).
+- E12 (the look, `rows/look-s-ex4.json`): pass, from stills only (10 head strips, 5 join strips, 10 fur crops; the
+  videos were not played). No void window. On s45-c1 and s46-c2 the base shows the same motion (the same duck,
+  smaller; the same head turn, about 2 frames later): the eye sees no new artefact, the numbers break the rule. The
+  rule is not rewritten: ex4 is a MISS, so no pick goes to sulphur; the numbers go back as a proposal.
+- Sound: one full-scale sample flagged on s46-c2 in both arms' count (base 2, arm 2 over the scene): not a section 4
+  line, given beside the verdict.
+- Script fixes in this run (uncommitted until the commit after this note): `ks1280.py` (1) sound line wording,
+  (2) `vblist <case>` writes `rows/vb/vb-s-<case>.list` for one scene, so a list a running driver reads is never
+  rewritten, (3) `text_rows` reads frame keys as numbers or text (`post-ex4` ended rc 5 on `KeyError: 2` when the
+  table re-rendered the rows from the json; table and page were then run by hand and are current).
+- `waitposts1280.sh` (new): waits for `s-ex2.done`, then `posts1280.sh ex2 all`, `vblist ex2` + `fasth3-score --list
+  rows/vb/vb-s-ex2.list`, table and page. Running detached as `post-ex2` (log and rc in `state/runs/4673/`).
+- Scoring: `vb-s-ex4` (20 clips; exabox job 254515) and the pair's `vb8p3` (exabox job 254521 for 10 clips) both
+  waited in Slurm's queue at 18:23 PST.
+
 ## Next step
 
-When `t1280/s-ex4.done` exists: read `s-ex4.results` and the job's Runtime (`tt-device-mcp status -j <id>`; if it
-failed: last 20 lines of the broker log and of `out/v1te/run.log` and the first error line). Then write arm S's
-post scripts from task 1271's (`t1271/post1271.sh, k1271.py, measure1271.py, join1271.py, joinwin1271.py`):
-export (x264 veryfast crf 17 from the lossless frames), E1-E12 of RULE-EULER.txt per clip, seconds per clip by its
-section 5 (each arm's first request and warm-up left out; text encode paid or reused), the background-stability row
-(`/home/smarton/fasth3/private/background-stability/TOOL`, row added to the sheet beside it), VBench on the exports
-(`fasth3-score --list`, four dimensions: subject_consistency, background_consistency, imaging_quality,
-motion_smoothness), TABLE-EULER.txt, the pairs (base left, arm right, about 1280 px wide) and index.html with each
-difference video under its colour video, all in `/home/smarton/fasth3/private/stream-split/euler/`. Look at the head
-strips and join strips before any figure is quoted as a pass (E12). Verdict per scene by section 4. Both scenes
-pass: one `ttp note --to sulphur` with the keys, the rows and the limits as the proposed stream pick, the pair's
-MISS in it as a finding, ending `[Authored by AI]`. Else no pick: the numbers come back as a proposal.
-Also then: the VBench row of the pair (see `vb8p3` above). Hand-off lines: V, S, F, D, T, B, W, N, J, P, X.
+1. Wake when `state/runs/4673/post-ex2.rc` exists (`ttp detach --check`). Read `post-ex2.log` (its `WAITPOSTS`
+   lines), `s-ex2.results` and job 557's Runtime (failed: last 20 log lines and the first error line); `progress:`
+   note with jobs and box-minutes (3 ended = 12.9 min before 557).
+2. Look at `crops/ex2-s<seed>-c<k>-head.png`, `-hair.png`/`-fur.png`, `ex2-s<seed>-join.png`; write
+   `rows/look-s-ex2.json`; `ks1280.py table` and `page` (through `fasth3-cpu`).
+3. E11: when the logs under `euler/rows/vb/` end with `VB` lines, `ks1280.py table` reads them.
+4. Verdict per scene by section 4. ex4 is a MISS, so no pick whatever ex2 reads: the numbers come back as a
+   proposal in the hand-off; no `ttp note --to sulphur` pick (the pair's MISS already went out in run 4667's notify).
+5. The pair's VBench row when all 12 logs under `web-8plus3/rows/vb/` end with a `VB` line: write
+   `web-8plus3/rows/vbench.txt`, then `k8p3.py table` and `page`.
+6. Hand-off: first 12 lines PAIR-V, PAIR-K, PAIR-H (per-cell head rows), PAIR-C, PAIR-N; then V, S, F, D, T, B, W, N,
+   J, P, X. `tp-commit` NOTES.md and new files; `tp-commit --check` clean. `ttp obligation receipt o379` then.

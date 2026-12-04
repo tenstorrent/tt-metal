@@ -7,7 +7,7 @@ ErosMax (v1t) stream jobs: per seed a chain of two first+last-frame clips, 10 s,
  rows <case>    E1-E9 of the rule per clip and scene, seconds per clip (section 5), sound rows -> rows/rows-s-<case>.json
                 and the text rows on stdout. Measured on the served export (x264 veryfast crf 17 from the lossless frames).
  bgpairs <case> the pair list for the background-stability tool (base as its 'dense' side, the arm as its 'arm' side).
- vblist         the list for harness/bin/fasth3-score --list (four dimensions of E11).
+ vblist [case]  the list for harness/bin/fasth3-score --list (four dimensions of E11); with a case: that scene alone.
  look <case>    pairs (base left, arm right), difference videos, join videos, head strips, join strips, detail crops.
  table          TABLE-EULER.txt with E10 (background stability rows), E11 (VBench) and the verdict per scene.
  page           index.html, each difference video under its colour video.
@@ -260,7 +260,23 @@ def do_rows(case):
     print(text_rows(out))
 
 
+class _K(dict):
+    """A dict read back from the rows json has text keys; the rows text also looks frames up by number."""
+    def __getitem__(self, k):
+        return dict.__getitem__(self, k if dict.__contains__(self, k) else str(k))
+
+    def get(self, k, d=None):
+        return dict.get(self, k if dict.__contains__(self, k) else str(k), d)
+
+
+def _soft(v):
+    if isinstance(v, dict):
+        return _K({str(k): _soft(x) for k, x in v.items()})
+    return [_soft(x) for x in v] if isinstance(v, (list, tuple)) else v
+
+
 def text_rows(o):
+    o = _soft(o)
     case, R, E = o["case"], o["pairs"], o["E"]
     ks = sorted(R, key=lambda x: (o["seeds"].index(int(x[1:x.index("-")])), x[-1]))
     T = [f"== Arm S, scene {o['words']}: arm = 4 small + 2 full forwards, Euler step in both passes; base = one pass 4 as served ==",
@@ -350,8 +366,10 @@ def text_rows(o):
                  f"  quiet {100 * b['quiet_share']:.0f}% | {100 * a['quiet_share']:.0f}%  cosine {c:.2f}")
         if (a["clipped"] > 0 and b["clipped"] == 0) or (a["rms_dbfs"] < QUIET_DB <= b["rms_dbfs"]):
             flag.append(x)
-    T.append("  " + (f"The arm clips or goes silent where its base does not on {', '.join(flag)}: this enters the verdict." if flag
-                    else "The arm neither clips nor goes silent where its base does not. Speech and lip sync were not judged by a listener."))
+    full = lambda side: sum(R[x][side]["sound"].get("clipped", 0) for x in ks)
+    T.append("  " + (f"Named, as the rule asks: the arm has samples at full scale or goes silent where its base does not on {', '.join(flag)}"
+                     f" (samples at full scale over the scene's clips: base {full('base')}, arm {full('arm')}). Section 4 of the rule has no line for it: it is given beside the verdict."
+                     if flag else "The arm neither clips nor goes silent where its base does not.") + " Speech and lip sync were not judged by a listener.")
     T.append("")
     T.append("First pass only (never decides): arm against base of the same seed and clip number, PSNR dB / PCC at frames 8, 24, 120, last; start noise the same in the records")
     for x in ks:
@@ -375,16 +393,16 @@ def do_bgpairs(case):
     print(f"{len(lines)} pairs listed")
 
 
-def do_vblist():
+def do_vblist(only=None):  # one scene alone -> vb-s-<case>.list (a list a running driver reads is never rewritten)
     (X / "rows" / "vb").mkdir(parents=True, exist_ok=True)
     lines = []
-    for case in SCENES:
+    for case in ([only] if only else SCENES):
         for seed, k in keys(case):
             for _, tok, _ in ARMS:
                 n = name(case, tok, seed, k)
                 if mp4(n).exists():
                     lines.append(f"{mp4(n)} {n} {','.join(VBD)} {X / 'rows' / 'vb' / (n + '.log')}")
-    (X / "rows" / "vb" / "vb-s.list").write_text("\n".join(lines) + "\n")
+    (X / "rows" / "vb" / (f"vb-s-{only}.list" if only else "vb-s.list")).write_text("\n".join(lines) + "\n")
     print(f"{len(lines)} clips listed")
 
 
@@ -663,5 +681,8 @@ if __name__ == "__main__":
     if what in ("rows", "bgpairs", "look"):
         assert sys.argv[2] in SCENES, sys.argv[2]
         {"rows": do_rows, "bgpairs": do_bgpairs, "look": do_look}[what](sys.argv[2])
+    elif what == "vblist":
+        assert len(sys.argv) < 3 or sys.argv[2] in SCENES, sys.argv[2]
+        do_vblist(sys.argv[2] if len(sys.argv) > 2 else None)
     else:
-        {"vblist": do_vblist, "table": do_table, "page": do_page}[what]()
+        {"table": do_table, "page": do_page}[what]()
