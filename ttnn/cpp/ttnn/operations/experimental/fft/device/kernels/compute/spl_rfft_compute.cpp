@@ -39,10 +39,12 @@
 //                                        index 0 is garbage from Z_MK[0]=0,
 //                                        writer patches it with X[HALF])
 //
-// PHASE 2c-1 SCOPE: HALF_TILES = 1 only (N_logical = 4096).  For
-// HALF_TILES > 1 (N_logical = 8192) we'd need per-tile outer_tw offsets
-// via a copy_tile(..., tile_idx, ...) variant.  Factory enforces the
-// scope today.
+// PHASE 2c-2 SCOPE: HALF_TILES ∈ {1, 2} (N_logical ∈ {4096, 8192}).
+// The unscramble is a `for t ∈ [0, HALF_TILES)` loop using indexed
+// copy_tile / pack_tile on the multi-tile CBs (Z_K/Z_MK/UNSCR hold one
+// entry of HALF_TILES tiles; OUTER_TW holds one entry of NUM_TILES tiles
+// of which we read the first HALF_TILES).  The INT_A/D/TMP/TW_ODD CBs
+// stay single-tile scratch and are rotated per-iteration.
 //
 // CB design notes:
 //   - The existing cmul() primitive uses dfb::tmp_r / tmp_i internally as
@@ -80,15 +82,34 @@ constexpr uint32_t BUTTERFLIES_PER_ROW =
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 
+// ─────────────────────────────────────────────────────────────────────
+// SFPU binary op primitives.
+//
+// Two axes of generalization vs the simple Phase 2c-1 version:
+//
+//   1. Input tile indexing — copy_tile(cb, ai, dst) for ai > 0 so we can
+//      read tile `ai` of a multi-tile CB entry (Z_K/Z_MK hold HALF_TILES
+//      tiles per entry; OUTER_TW holds NUM_TILES tiles per entry).
+//
+//   2. Output packing — pack_tile(src, cb, oi) for oi > 0 so we can pack
+//      to a specific tile slot within an already-reserved multi-tile out
+//      entry (UNSCR_K/MK hold HALF_TILES tiles per entry; we reserve the
+//      entry once outside the HALF_TILES loop, pack per-iteration into
+//      slot `oi`, and push once after the loop).
+//
+// `*_push_at` wraps reserve+pack+push for single-tile output CBs.
+// `*_pack_at` does only pack — caller handles reserve/push around a loop.
+// ─────────────────────────────────────────────────────────────────────
+
 template <uint32_t OP, typename DfbA, typename DfbB, typename DfbOut>
-FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
+FORCE_INLINE void sfpu_binop_pack_at(DfbA a, uint32_t ai, DfbB b, uint32_t bi, DfbOut out, uint32_t oi) {
     tile_regs_acquire();
 
     copy_init(a);
-    copy_tile(a, 0, 0);
+    copy_tile(a, ai, 0);
     reconfig_data_format_srca(a, b);
     copy_init(b);
-    copy_tile(b, 0, 1);
+    copy_tile(b, bi, 1);
 
     if constexpr (OP == OP_ADD) {
         add_binary_tile_init();
@@ -102,32 +123,47 @@ FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
     }
 
     tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, out, oi);
+    tile_regs_release();
+}
 
+// Reserve-pack-push wrapper for single-tile output CBs.
+template <uint32_t OP, typename DfbA, typename DfbB, typename DfbOut>
+FORCE_INLINE void sfpu_binop_push_at(DfbA a, uint32_t ai, DfbB b, uint32_t bi, DfbOut out) {
     DataflowBuffer cb_out(out);
     cb_out.reserve_back(1);
-    tile_regs_wait();
-    pack_tile(0, out);
-    tile_regs_release();
+    sfpu_binop_pack_at<OP>(a, ai, b, bi, out, 0);
     cb_out.push_back(1);
 }
 
-// Complex tile multiply: (ar + i·ai) · (br + i·bi) = outr + i·outi.
-// IMPORTANT: uses dfb::tmp_r and dfb::tmp_i internally.  Callers must not
-// hold any valid data in TMP_R/I across a cmul() call.
+// Convenience wrapper: tile 0 everywhere.  Matches the butterfly-loop usage.
+template <uint32_t OP, typename DfbA, typename DfbB, typename DfbOut>
+FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
+    sfpu_binop_push_at<OP>(a, 0u, b, 0u, out);
+}
+
+// Complex tile multiply with per-input tile indices.  Output goes to
+// single-tile outr/outi CBs (reserve+push inside sfpu_binop_push).
+// Uses dfb::tmp_r/tmp_i internally — callers must not hold valid data
+// in TMP_R/I across a cmul_at() call.
 template <typename AR, typename AI, typename BR, typename BI, typename OutR, typename OutI>
-FORCE_INLINE void cmul(AR ar, AI ai, BR br, BI bi, OutR outr, OutI outi) {
+FORCE_INLINE void cmul_at(
+    AR ar, uint32_t ari, AI ai, uint32_t aii,
+    BR br, uint32_t bri, BI bi, uint32_t bii,
+    OutR outr, OutI outi) {
     DataflowBuffer cb_tmp_r(dfb::tmp_r);
     DataflowBuffer cb_tmp_i(dfb::tmp_i);
-    sfpu_binop_push<OP_MUL>(ar, br, dfb::tmp_r);
-    sfpu_binop_push<OP_MUL>(ai, bi, dfb::tmp_i);
+    sfpu_binop_push_at<OP_MUL>(ar, ari, br, bri, dfb::tmp_r);
+    sfpu_binop_push_at<OP_MUL>(ai, aii, bi, bii, dfb::tmp_i);
     cb_tmp_r.wait_front(1);
     cb_tmp_i.wait_front(1);
     sfpu_binop_push<OP_SUB>(dfb::tmp_r, dfb::tmp_i, outr);
     cb_tmp_r.pop_front(1);
     cb_tmp_i.pop_front(1);
 
-    sfpu_binop_push<OP_MUL>(ar, bi, dfb::tmp_r);
-    sfpu_binop_push<OP_MUL>(ai, br, dfb::tmp_i);
+    sfpu_binop_push_at<OP_MUL>(ar, ari, bi, bii, dfb::tmp_r);
+    sfpu_binop_push_at<OP_MUL>(ai, aii, br, bri, dfb::tmp_i);
     cb_tmp_r.wait_front(1);
     cb_tmp_i.wait_front(1);
     sfpu_binop_push<OP_ADD>(dfb::tmp_r, dfb::tmp_i, outi);
@@ -135,14 +171,22 @@ FORCE_INLINE void cmul(AR ar, AI ai, BR br, BI bi, OutR outr, OutI outi) {
     cb_tmp_i.pop_front(1);
 }
 
-// combine_and_scale: tmp_r = (a OP b);  out = tmp_r * scale;  pops tmp_r.
-// Encapsulates the 2-op serial sequence we do 4× for the X_k/X_mk outputs.
+// Convenience: cmul with tile 0 everywhere (used in the butterfly loop).
+template <typename AR, typename AI, typename BR, typename BI, typename OutR, typename OutI>
+FORCE_INLINE void cmul(AR ar, AI ai, BR br, BI bi, OutR outr, OutI outi) {
+    cmul_at(ar, 0u, ai, 0u, br, 0u, bi, 0u, outr, outi);
+}
+
+// combine_and_scale_pack_at:
+//   tmp_r = (a OP b);  pack to out[oi] = tmp_r * scale;  pops tmp_r.
+// Caller handles reserve_back(1)/push_back(1) around the loop over `oi`.
 template <uint32_t OP, typename DfbA, typename DfbB, typename DfbScale, typename DfbOut>
-FORCE_INLINE void combine_and_scale(DfbA a, DfbB b, DfbScale scale, DfbOut out) {
+FORCE_INLINE void combine_and_scale_pack_at(
+    DfbA a, DfbB b, DfbScale scale, DfbOut out, uint32_t oi) {
     DataflowBuffer cb_tmp_r(dfb::tmp_r);
     sfpu_binop_push<OP>(a, b, dfb::tmp_r);
     cb_tmp_r.wait_front(1);
-    sfpu_binop_push<OP_MUL>(dfb::tmp_r, scale, out);
+    sfpu_binop_pack_at<OP_MUL>(dfb::tmp_r, 0u, scale, 0u, out, oi);
     cb_tmp_r.pop_front(1);
 }
 
@@ -226,67 +270,96 @@ void kernel_main() {
         // ─────────────────────────────────────────────────────────────
         // PASS B — SFPU unscramble.  Writer has built Z_K/Z_MK from the
         //          STATE tile(s) via integer memcpy; it blocks us on them.
+        //
+        // Z_K/Z_MK/UNSCR CBs hold ONE entry of HALF_TILES tiles per row
+        // (see spec: entry_size = half_tiles * kTileBytesFp32).  So we
+        // wait_front(1) for ONE multi-tile entry — NOT wait_front(HALF_TILES)
+        // which would deadlock for HALF_TILES > 1.
         // ─────────────────────────────────────────────────────────────
-        cb_z_k_r.wait_front(HALF_TILES);
-        cb_z_k_i.wait_front(HALF_TILES);
-        cb_z_mk_r.wait_front(HALF_TILES);
-        cb_z_mk_i.wait_front(HALF_TILES);
+        cb_z_k_r.wait_front(1);
+        cb_z_k_i.wait_front(1);
+        cb_z_mk_r.wait_front(1);
+        cb_z_mk_i.wait_front(1);
 
-        // Phase 2c-1 unrolled for HALF_TILES = 1.  For HALF_TILES > 1
-        // we need per-tile indexed copies — deferred to Phase 2c-2.
-        // Compile-time check so N_logical = 8192 path fails loudly if
-        // the factory scope widens before this kernel is generalized.
-        static_assert(HALF_TILES == 1u,
-                      "spl_rfft_compute.cpp Phase 2c-1 only supports "
-                      "HALF_TILES = 1 (N_logical = 4096).  Generalize the "
-                      "unscramble loop before raising the factory scope.");
+        // Reserve ONE multi-tile entry on each UNSCR CB.  We pack tiles
+        // 0..HALF_TILES-1 into it inside the loop via pack_tile(..., oi).
+        DataflowBuffer unscr_k_r_reserve(dfb::unscr_k_r);
+        DataflowBuffer unscr_k_i_reserve(dfb::unscr_k_i);
+        DataflowBuffer unscr_mk_r_reserve(dfb::unscr_mk_r);
+        DataflowBuffer unscr_mk_i_reserve(dfb::unscr_mk_i);
+        unscr_k_r_reserve.reserve_back(1);
+        unscr_k_i_reserve.reserve_back(1);
+        unscr_mk_r_reserve.reserve_back(1);
+        unscr_mk_i_reserve.reserve_back(1);
 
-        // ── A, D doubles (4 push ops) ──
-        //   A_r_dbl = Z_K_r + Z_MK_r ;  A_i_dbl = Z_K_i - Z_MK_i
-        //   D_r_dbl = Z_K_r - Z_MK_r ;  D_i_dbl = Z_K_i + Z_MK_i
-        sfpu_binop_push<OP_ADD>(dfb::z_k_r, dfb::z_mk_r, dfb::int_a_r);
-        sfpu_binop_push<OP_SUB>(dfb::z_k_i, dfb::z_mk_i, dfb::int_a_i);
-        sfpu_binop_push<OP_SUB>(dfb::z_k_r, dfb::z_mk_r, dfb::int_d_r);
-        sfpu_binop_push<OP_ADD>(dfb::z_k_i, dfb::z_mk_i, dfb::int_d_i);
+        // Phase 2c-2: HALF_TILES ∈ {1, 2}.  The sfpu_binop_push_at /
+        // cmul_at / combine_and_scale_pack_at primitives above are
+        // generic for any HALF_TILES ≤ NUM_TILES, but widening beyond
+        // HALF_TILES = 2 would need CB entry-count audit + likely
+        // double-buffering of Z_K/Z_MK/UNSCR to keep the writer and
+        // compute pipelined.  Guard loudly for now.
+        static_assert(HALF_TILES == 1u || HALF_TILES == 2u,
+                      "spl_rfft_compute.cpp Phase 2c-2 supports "
+                      "HALF_TILES ∈ {1, 2} (N_logical ∈ {4096, 8192}).");
+
+        for (uint32_t t = 0; t < HALF_TILES; ++t) {
+            // ── A, D doubles (4 push ops) ──
+            //   A_r_dbl = Z_K_r + Z_MK_r ;  A_i_dbl = Z_K_i - Z_MK_i
+            //   D_r_dbl = Z_K_r - Z_MK_r ;  D_i_dbl = Z_K_i + Z_MK_i
+            // Read tile `t` from Z_K/Z_MK, write to single-tile INT_A/D.
+            sfpu_binop_push_at<OP_ADD>(dfb::z_k_r, t, dfb::z_mk_r, t, dfb::int_a_r);
+            sfpu_binop_push_at<OP_SUB>(dfb::z_k_i, t, dfb::z_mk_i, t, dfb::int_a_i);
+            sfpu_binop_push_at<OP_SUB>(dfb::z_k_r, t, dfb::z_mk_r, t, dfb::int_d_r);
+            sfpu_binop_push_at<OP_ADD>(dfb::z_k_i, t, dfb::z_mk_i, t, dfb::int_d_i);
+
+            cb_int_d_r.wait_front(1);
+            cb_int_d_i.wait_front(1);
+
+            // ── W·D double via cmul — read outer_tw tile `t` (OUTER_TW CB
+            //    holds NUM_TILES tiles in one entry; indices 0..HALF_TILES-1
+            //    hold the W^k we need, k ∈ [t·1024, (t+1)·1024)).  Uses
+            //    TMP_R/I internally; TW_ODD_R/I (single-tile scratch) as
+            //    output.
+            cmul_at(dfb::outer_tw_r, t, dfb::outer_tw_i, t,
+                    dfb::int_d_r, 0u, dfb::int_d_i, 0u,
+                    dfb::tw_odd_r, dfb::tw_odd_i);
+
+            cb_int_d_r.pop_front(1);
+            cb_int_d_i.pop_front(1);
+
+            cb_int_a_r.wait_front(1);
+            cb_int_a_i.wait_front(1);
+            cb_tw_odd_r.wait_front(1);  // WD_r_dbl
+            cb_tw_odd_i.wait_front(1);  // WD_i_dbl
+
+            // ── Combine + scale → UNSCR[t] ──
+            //   X_k_r       =  0.5 · (A_r_dbl + WD_i_dbl)
+            //   X_k_i       =  0.5 · (A_i_dbl - WD_r_dbl)
+            //   X_mk_r      =  0.5 · (A_r_dbl - WD_i_dbl)
+            //   X_mk_i_abs  =  0.5 · (A_i_dbl + WD_r_dbl)   // writer negates sign bit
+            // Pack into slot `t` of the reserved UNSCR_K/MK entries.
+            combine_and_scale_pack_at<OP_ADD>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_k_r,  t);
+            combine_and_scale_pack_at<OP_SUB>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_k_i,  t);
+            combine_and_scale_pack_at<OP_SUB>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_mk_r, t);
+            combine_and_scale_pack_at<OP_ADD>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_mk_i, t);
+
+            cb_int_a_r.pop_front(1);
+            cb_int_a_i.pop_front(1);
+            cb_tw_odd_r.pop_front(1);
+            cb_tw_odd_i.pop_front(1);
+        }
+
+        // Commit the HALF_TILES-tile UNSCR entries; writer waits on them.
+        unscr_k_r_reserve.push_back(1);
+        unscr_k_i_reserve.push_back(1);
+        unscr_mk_r_reserve.push_back(1);
+        unscr_mk_i_reserve.push_back(1);
 
         // Done with Z_K / Z_MK for this row.
-        cb_z_k_r.pop_front(HALF_TILES);
-        cb_z_k_i.pop_front(HALF_TILES);
-        cb_z_mk_r.pop_front(HALF_TILES);
-        cb_z_mk_i.pop_front(HALF_TILES);
-
-        cb_int_d_r.wait_front(1);
-        cb_int_d_i.wait_front(1);
-
-        // ── W·D double via cmul (uses TMP_R/I internally; safe because
-        //    no valid data lives in TMP_R/I at this point).  Output to
-        //    TW_ODD_R/I (reused scratch, empty after butterfly loop).
-        cmul(dfb::outer_tw_r, dfb::outer_tw_i,
-             dfb::int_d_r, dfb::int_d_i,
-             dfb::tw_odd_r, dfb::tw_odd_i);
-
-        cb_int_d_r.pop_front(1);
-        cb_int_d_i.pop_front(1);
-
-        cb_int_a_r.wait_front(1);
-        cb_int_a_i.wait_front(1);
-        cb_tw_odd_r.wait_front(1);  // WD_r_dbl
-        cb_tw_odd_i.wait_front(1);  // WD_i_dbl
-
-        // ── Combine + scale → UNSCR ──
-        //   X_k_r       =  0.5 · (A_r_dbl + WD_i_dbl)
-        //   X_k_i       =  0.5 · (A_i_dbl - WD_r_dbl)
-        //   X_mk_r      =  0.5 · (A_r_dbl - WD_i_dbl)
-        //   X_mk_i_abs  =  0.5 · (A_i_dbl + WD_r_dbl)   // writer negates sign bit
-        combine_and_scale<OP_ADD>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_k_r);
-        combine_and_scale<OP_SUB>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_k_i);
-        combine_and_scale<OP_SUB>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_mk_r);
-        combine_and_scale<OP_ADD>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_mk_i);
-
-        cb_int_a_r.pop_front(1);
-        cb_int_a_i.pop_front(1);
-        cb_tw_odd_r.pop_front(1);
-        cb_tw_odd_i.pop_front(1);
+        cb_z_k_r.pop_front(1);
+        cb_z_k_i.pop_front(1);
+        cb_z_mk_r.pop_front(1);
+        cb_z_mk_i.pop_front(1);
     }
 
     // CONST_HALF / OUTER_TW intentionally never popped —

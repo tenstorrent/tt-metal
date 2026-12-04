@@ -64,15 +64,16 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
         B *= static_cast<uint32_t>(shape[d]);
     }
 
-    // Phase 2c-1 scope: N_logical = 4096 ONLY.  The SFPU unscramble compute
-    // kernel currently requires HALF_TILES = 1 (= num_tiles_inner / 2 = 1),
-    // which pins NUM_TILES_INNER = 2 and N_inner = 2048 and N_logical = 4096.
-    // Phase 2c-2 will widen to N_logical = 8192 via a per-tile indexed
-    // sfpu_binop_push variant.  See notes/07 for the generalization plan.
+    // Phase 2c-2 scope: N_logical ∈ {4096, 8192}.  The SFPU unscramble
+    // compute kernel uses an `sfpu_binop_push_at` / `cmul_at` /
+    // `combine_and_scale_pack_at` primitive set that loops over
+    // HALF_TILES ∈ {1, 2} with indexed copy_tile/pack_tile.  Widening
+    // to HALF_TILES > 2 (N_logical ≥ 16384) requires auditing CB entry
+    // counts and probably double-buffering Z_K/Z_MK/UNSCR — see notes/07.
     TT_FATAL(
-        is_pow2_rfft(N_logical) && N_logical == 4096u,
-        "SinglePassLargeRfftFactory: N_logical={} must be exactly 4096 (Phase 2c-1 scope). "
-        "Widening to N_logical=8192 is tracked as Phase 2c-2.",
+        is_pow2_rfft(N_logical) && (N_logical == 4096u || N_logical == 8192u),
+        "SinglePassLargeRfftFactory: N_logical={} must be in {{4096, 8192}} (Phase 2c-2 scope). "
+        "Widening to N_logical ≥ 16384 is tracked as Phase 2c-3.",
         N_logical);
     TT_FATAL(is_pow2_rfft(B) && B >= 1u, "SinglePassLargeRfftFactory: B={} must be pow-2.", B);
     TT_FATAL(

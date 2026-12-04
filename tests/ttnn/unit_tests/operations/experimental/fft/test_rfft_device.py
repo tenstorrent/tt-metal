@@ -58,9 +58,9 @@ def scipy_packed_to_full(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.Te
 # Correctness
 # ─────────────────────────────────────────────────────────────────────
 
-# Phase 2c-1 scope: N_logical = 4096 ONLY.  N=8192 is tracked as Phase 2c-2
-# (requires per-tile indexed SFPU copy_tile variant — see notes/07).
-@pytest.mark.parametrize("N", [4096])
+# Phase 2c-2 scope: N_logical ∈ {4096, 8192}.  Compute kernel loops over
+# HALF_TILES ∈ {1, 2} using indexed copy_tile/pack_tile — see notes/07.
+@pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_device_correctness(device, N, B):
     torch.manual_seed(42)
@@ -92,7 +92,7 @@ def test_rfft_device_correctness(device, N, B):
 # Perf
 # ─────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("N", [4096])
+@pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_vs_spl_inner(device, N, B):
     """
@@ -151,7 +151,7 @@ def test_rfft_vs_spl_inner(device, N, B):
     print(f"  overhead vs SPL(N_inner):    {overhead_us:+8.1f} us ({overhead_pct:+.1f}%)")
 
 
-@pytest.mark.parametrize("N", [4096])
+@pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_device_perf(device, N, B):
     """Perf comparison: torch.fft.rfft (CPU) vs ttnn complex fft vs ttnn rfft."""
@@ -209,7 +209,7 @@ def test_rfft_device_perf(device, N, B):
 # the DC / Nyquist convention matches what we document).
 # ─────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("N", [4096])
+@pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_dc_and_nyquist_packing(device, N, B):
     torch.manual_seed(7)

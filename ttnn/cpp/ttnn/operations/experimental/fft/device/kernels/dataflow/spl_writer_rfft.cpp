@@ -30,9 +30,10 @@
 //   9. DMA UNSCR_K_R/I → out tile 0; DMA UNSCR_MK_R/I → out tile 1.
 //  10. Pop STATE, UNSCR_K/MK.
 //
-// Phase 2c-1 scope: NUM_TILES = 2 only (N_logical = 4096, HALF = 1024).
-// For N_logical = 8192 (NUM_TILES = 4), we'd process HALF_TILES = 2 output
-// tiles per side.  Factory enforces the scope.
+// Phase 2c-2 scope: NUM_TILES ∈ {2, 4} (N_logical ∈ {4096, 8192}).
+// HALF_TILES = NUM_TILES / 2 output tiles per side.  The reversal and
+// re-reversal loops are indexed over the flat HALF-element range so
+// they are correct for both scopes.  Factory enforces the hard limit.
 //
 // Total writer-side FP cost per row: ~3 scalar FP ops (DC, Nyquist, HALF
 // negate) — negligible vs the old ~12 ops × 1023 iterations.
@@ -53,7 +54,8 @@ constexpr uint32_t HALF = N_INNER / 2u;
 constexpr uint32_t HALF_TILES = NUM_TILES / 2u;
 constexpr uint32_t HALF_BYTES = HALF_TILES * kTileBytes;
 
-static_assert(NUM_TILES == 2u, "Phase 2c-1 spl_writer_rfft supports NUM_TILES = 2 only (N_logical = 4096).");
+static_assert(NUM_TILES == 2u || NUM_TILES == 4u,
+              "Phase 2c-2 spl_writer_rfft supports NUM_TILES ∈ {2, 4} (N_logical ∈ {4096, 8192}).");
 
 FORCE_INLINE void async_local_memcpy(
     Noc& noc, uint32_t src_l1, uint32_t dst_l1, uint32_t n_bytes,
@@ -126,9 +128,14 @@ void kernel_main() {
         async_local_memcpy(noc, state_r_l1, z_k_r_l1, HALF_BYTES, my_noc_x, my_noc_y);
         async_local_memcpy(noc, state_i_l1, z_k_i_l1, HALF_BYTES, my_noc_x, my_noc_y);
 
-        // ── Build Z_MK (= state tile 1 reversed) via scalar integer-copy ──
-        // Z_MK[i] = Z[N_INNER - i] = state_tile1[HALF - i] for i ∈ [1, HALF-1]
-        // Z_MK[0] = 0 (unused — k=0 is DC/Nyquist handled by writer patch)
+        // ── Build Z_MK (= Z reversed over the upper half) via scalar integer-copy ──
+        // Z_MK[i] = Z[N_INNER - i]        for i ∈ [1, HALF-1]
+        // Z_MK[0] = 0                     (unused — DC/Nyquist handled by writer patch)
+        //
+        // We index STATE as a flat N_INNER-element array (tiles are
+        // contiguous in L1) so this loop is correct for any HALF_TILES:
+        //   HALF_TILES = 1 (N=4096): HALF = 1024, N_INNER = 2048
+        //   HALF_TILES = 2 (N=8192): HALF = 2048, N_INNER = 4096
         cb_z_mk_r.reserve_back(1);
         cb_z_mk_i.reserve_back(1);
         const uint32_t z_mk_r_l1 = cb_z_mk_r.get_write_ptr();
@@ -137,15 +144,15 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(z_mk_r_l1);
         volatile tt_l1_ptr uint32_t* const z_mk_i_u32 =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(z_mk_i_l1);
-        volatile tt_l1_ptr uint32_t* const state_r_tile1_u32 =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_r_l1 + HALF * 4u);
-        volatile tt_l1_ptr uint32_t* const state_i_tile1_u32 =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_i_l1 + HALF * 4u);
+        volatile tt_l1_ptr uint32_t* const state_r_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_r_l1);
+        volatile tt_l1_ptr uint32_t* const state_i_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_i_l1);
         z_mk_r_u32[0] = 0u;
         z_mk_i_u32[0] = 0u;
         for (uint32_t i = 1; i < HALF; ++i) {
-            z_mk_r_u32[i] = state_r_tile1_u32[HALF - i];
-            z_mk_i_u32[i] = state_i_tile1_u32[HALF - i];
+            z_mk_r_u32[i] = state_r_u32[N_INNER - i];
+            z_mk_i_u32[i] = state_i_u32[N_INNER - i];
         }
 
         // Make sure Z_K DMA has landed before compute reads it.
