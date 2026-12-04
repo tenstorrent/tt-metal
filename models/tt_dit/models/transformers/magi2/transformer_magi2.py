@@ -95,6 +95,40 @@ SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1"
 # a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
 # time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
 SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
+# a71: ring SDPA softmax with one constant offset per layer instead of the running row max (SDPAProgramConfig.fixed_max):
+# exp(scale * q.k - c), c = the Cauchy-Schwarz bound of the scaled score from the q / k norm weights (|q| <= sqrt(d) *
+# max|1 + w_q| after the RMSNorm, RoPE keeps norms), so no exp input exceeds 0. No max reduce, max subtraction or
+# rescale; the exp runs on the Q@K^T output in DEST. Same exp and matmul fidelity. Layers whose bound exceeds `limit`
+# keep the online softmax (terms below exp(c - 88) of the bound underflow, as terms below the row max do today).
+SDPA_FIXMAX = {
+    "on": os.environ.get("MAGI2_SDPA_FIXMAX", "0") == "1",
+    "limit": float(os.environ.get("MAGI2_SDPA_FIXMAX_LIMIT", "60")),
+}
+
+
+def sdpa_score_bound(q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, head_dim: int) -> float:
+    """Upper bound of |q.k| / sqrt(d) for q, k after MAGI's per-head RMSNorm (weights zero-centred, [M * d]) and RoPE:
+    sum_c gq_c gk_c qh_c kh_c <= max_c |gq_c gk_c| * |qh| |kh| = max_c |gq_c gk_c| * d (|qh| = sqrt(d) at most)."""
+    gq = q_norm_w.float().view(-1, head_dim) + 1.0
+    gk = k_norm_w.float().view(-1, head_dim) + 1.0
+    prod = (gq.abs().unsqueeze(1) * gk.abs().unsqueeze(0)).amax()  # over modality pairs and channels
+    return float(prod) * head_dim**0.5
+
+
+def sdpa_fixed_offset(bound: float) -> float:
+    """The exp offset for a score bound: 2 % + 0.25 margin for bf16 q / k / RoPE rounding, rounded up to 1/8."""
+    return math.ceil((bound * 1.02 + 0.25) * 8) / 8
+
+
+def sdpa_with_fixed_max(pc, c: float):
+    """A copy of SDPAProgramConfig `pc` with fixed_max = c."""
+    return ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=pc.compute_with_storage_grid_size, sub_core_grids=pc.sub_core_grids,
+        q_chunk_size=pc.q_chunk_size, k_chunk_size=pc.k_chunk_size, exp_approx_mode=pc.exp_approx_mode,
+        max_cores_per_head_batch=pc.max_cores_per_head_batch, k_splits=pc.k_splits,
+        matmul_math_fidelity=pc.matmul_math_fidelity, segmented_accumulation=pc.segmented_accumulation,
+        min_blocked_pack_tiles=pc.min_blocked_pack_tiles, fixed_max=c,
+    )  # fmt: skip
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
 # MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
 # different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
@@ -412,6 +446,9 @@ class PreviewAttention(Module):
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
         self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
+        self._sdpa_fix_configs = {}  # id(program config) -> (it, its fixed_max copy) (a71)
+        self.fix_c = None  # a71: this layer's fixed softmax offset (from the q / k norm weights)
+        self.sink_fix = None
         self.sdpa_extra = SDPA_EXTRA  # a59: auto mode also on the CCL row's free cores (reset _sdpa_configs to toggle)
         sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
@@ -435,6 +472,53 @@ class PreviewAttention(Module):
         sinks = state.pop("sinks", None)
         if sinks is not None:
             self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
+        # a71 fixed-offset softmax: the layer's score bound from the norm weights (still in `state` for the children
+        # when loading from the checkpoint; from the loaded parameters otherwise, see fixed_offset_from_device)
+        if sinks is not None:
+            self._sinks_host = sinks.float().view(-1).clone()
+        qw, kw = state.get("q_norm.weight"), state.get("k_norm.weight")
+        if sinks is not None and qw is not None and kw is not None:
+            self._set_fixed_offset(sdpa_fixed_offset(sdpa_score_bound(qw, kw, HEAD_DIM)))
+
+    def _set_fixed_offset(self, c: float) -> None:
+        """Offset c and the sink as the kernel adds it with fixed_max: -exp(sink - c) (sinks are scaled logits)."""
+        self.fix_c = c
+        logger.debug(f"a71 fixed-offset SDPA: c {c} (limit {SDPA_FIXMAX['limit']}, used: {c <= SDPA_FIXMAX['limit']})")
+        dims = [None, None]
+        if self.layout.tp_axis is not None:
+            dims[self.layout.tp_axis] = 1
+        dev = self.layout.mesh_device
+        self.sink_fix = ttnn.from_torch(
+            (-torch.exp(self._sinks_host - c)).view(1, -1, 1, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims),
+        )  # fmt: skip
+
+    def fixed_offset_from_device(self) -> float | None:
+        """The fixed softmax offset from the loaded q / k norm parameters (1 + w, fp32), once (a71; cache loads carry
+        no norm weights in their state). Call outside a trace."""
+        if self.fix_c is None and getattr(self, "_sinks_host", None) is not None:
+            def host(p):
+                return ttnn.to_torch(ttnn.get_device_tensors(p.data)[0]).float().reshape(-1) - 1.0
+
+            self._set_fixed_offset(sdpa_fixed_offset(sdpa_score_bound(host(self.q_norm.weight),
+                                                                      host(self.k_norm.weight), HEAD_DIM)))  # fmt: skip
+        return self.fix_c
+
+    def _sdpa_fixed(self, program_config):
+        """(program config, sink) of a ring call: with MAGI2_SDPA_FIXMAX and this layer's offset within the limit, the
+        fixed-offset softmax (a71); else the online softmax."""
+        if not SDPA_FIXMAX["on"]:
+            return program_config, self.sink
+        c = self.fixed_offset_from_device()
+        if c is None or c > SDPA_FIXMAX["limit"]:
+            return program_config, self.sink
+        key = id(program_config)
+        hit = self._sdpa_fix_configs.get(key)
+        if hit is None or hit[0] is not program_config:
+            hit = (program_config, sdpa_with_fixed_max(program_config, c))
+            self._sdpa_fix_configs[key] = hit
+        return hit[1], self.sink_fix
 
     def _qkv_weight(self, kcat: bool) -> ttnn.Tensor:
         """linear_qkv's weight with each q and k head's columns in `head_perm` order (v unchanged), made on device
@@ -604,8 +688,9 @@ class PreviewAttention(Module):
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
             program_config, offset = self._sdpa_config(b - a, hl)
+            program_config, sink = self._sdpa_fixed(program_config)
             outs.append(ring_attention_with_sink(
-                part(q), part(k), part(v), self.sink, ccl_manager=ccl,
+                part(q), part(k), part(v), sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
             ))  # fmt: skip
@@ -716,8 +801,9 @@ class PreviewAttention(Module):
         ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager
         for (q, k, v), (a, b, n_tokens) in zip(segs, self._segments(r, logical_n)):
             program_config, offset = self._sdpa_config(b - a, self.local_heads)
+            program_config, sink = self._sdpa_fixed(program_config)
             outs.append(ring_attention_with_sink(
-                q, k, v, self.sink, ccl_manager=ccl,
+                q, k, v, sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
             ))  # fmt: skip
@@ -3348,6 +3434,15 @@ class Magi2PreviewTransformer(Module):
             if state:
                 module.load_torch_state_dict(state, strict=False)
         self._mark_loaded()
+        self.prepare_sdpa_fixed()
+
+    def prepare_sdpa_fixed(self) -> None:
+        """a71: each preview attention's fixed softmax offset from its loaded norm weights (host reads), so no host
+        read happens inside a forward. Only with MAGI2_SDPA_FIXMAX=1."""
+        if not SDPA_FIXMAX["on"]:
+            return
+        offsets = [m.fixed_offset_from_device() for m in self._all_modules() if isinstance(m, PreviewAttention)]
+        logger.info(f"a71 fixed-offset SDPA: offsets {offsets} (limit {SDPA_FIXMAX['limit']})")
 
     def prepare_expert_weights(self) -> int:
         """The expert kernel's gate / up and down weights of every MoE layer (CoreMultiHeadMoE._expk_weights), made

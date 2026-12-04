@@ -2419,6 +2419,25 @@ def test_preview_real_weights(mesh_device):
                   asserted=False, **details)  # fmt: skip
         check(f"real_layer_chain[{i}]", out_chain, ref_out.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
               **details)  # fmt: skip
+        if os.environ.get("MAGI2_REAL_FIXMAX_AB") == "1":
+            # a71: the same layer input with the ring SDPA's fixed-offset softmax the other way round; both vs the CPU
+            # reference (fp32 attention), and against each other.
+            was = tm.SDPA_FIXMAX["on"]
+            tm.SDPA_FIXMAX["on"] = not was
+            out_other = seq.to_host(dev_layer(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.rope, seq.masks, n))
+            tm.SDPA_FIXMAX["on"] = was
+            fix, onl = (out_other, out_local) if not was else (out_local, out_other)
+            fd = {**details, "fix_c": dev_layer.attention.fix_c, "limit": tm.SDPA_FIXMAX["limit"]}
+            for tag, o in (("online", onl), ("fixmax", fix)):
+                check(f"real_layer_local_{tag}[{i}]", o, ref_out.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False,
+                      **fd)  # fmt: skip
+                check(f"real_layer_update_local_{tag}[{i}]", o - s_ref.float(), d_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE,
+                      asserted=False, **fd)  # fmt: skip
+                for name, rows in (("video", video_idx), ("audio", audio_idx), ("text", text_idx)):
+                    check(f"real_layer_update_local_{tag}[{i}][{name}]", (o - s_ref.float())[rows], d_ref[rows],
+                          pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False, **fd)  # fmt: skip
+            check(f"real_layer_update_fixmax_vs_online[{i}]", fix - s_ref.float(), onl - s_ref.float(), pcc=ATTN_PCC,
+                  rmse=ATTN_RMSE, asserted=False, finite=bool(torch.isfinite(fix).all()), **fd)  # fmt: skip
         logger.info(f"REAL layer {i}: |s| ref {ref_out.float().abs().mean():.4g} max {ref_out.float().abs().max():.4g},"
                     f" dev {out_local.abs().mean():.4g} max {out_local.abs().max():.4g}; load {t1 - t0:.0f} s, device "
                     f"{t2 - t1:.0f} s, ref {time.time() - t2:.0f} s")  # fmt: skip
