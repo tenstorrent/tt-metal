@@ -13,9 +13,11 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
 
 #include <tuple>
 #include <cstdint>
+#include <variant>
 
 #include <tt-logger/tt-logger.hpp>
 
@@ -46,6 +48,50 @@ void translate_group_norm_refusal(const std::exception_ptr& exception, void* /*p
     } catch (...) {
         throw;
     }
+}
+
+// ttnn.group_norm's inplace default. Native's Python default was true while an explicit None reached C++ as nullopt
+// (out of place), so leaving the argument out must stay distinguishable from passing None.
+struct InplaceNotGiven {};
+using PythonInplace = std::variant<std::monostate, bool, InplaceNotGiven>;
+
+Tensor group_norm_python(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& input_mask,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    PythonInplace inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<Tensor>& negative_mask,
+    bool use_welford,
+    const std::optional<Tensor>& output_tensor) {
+    const auto* given = std::get_if<bool>(&inplace);
+    const std::optional<bool> value = given != nullptr ? std::optional(*given) : std::nullopt;
+    auto* const entry = std::holds_alternative<InplaceNotGiven>(inplace) ? &gn::python_group_norm : &ttnn::group_norm;
+    return entry(
+        input_tensor,
+        num_groups,
+        epsilon,
+        input_mask,
+        weight,
+        bias,
+        memory_config,
+        dtype,
+        core_grid,
+        value,
+        output_layout,
+        num_out_blocks,
+        compute_kernel_config,
+        negative_mask,
+        use_welford,
+        output_tensor);
 }
 
 // The planner group_norm runs, without a launch: raises the op's refusals, returns the solved plan's scalars. Tests
@@ -133,6 +179,10 @@ nb::dict plan_group_norm(
 void bind_group_norm(nb::module_& mod) {
     nb::register_exception_translator(&translate_group_norm_refusal);
 
+    nb::class_<InplaceNotGiven>(mod, "_GroupNormInplaceNotGiven").def("__repr__", [](const InplaceNotGiven&) {
+        return "<not given>";
+    });
+
     ttnn::bind_function<"group_norm">(
         mod,
         R"doc(
@@ -158,11 +208,12 @@ void bind_group_norm(nb::module_& mod) {
                 sharded config the result is moved to (ttnn.to_memory_config); defaults to the input's own. Sharded
                 input: None or the input's own config; ignored, with a warning, when the op runs in place.
             inplace (bool, optional): True: sharded input only; write the result over the input shard and return
-                the input. False: always allocate a new output. Defaults to None: in place for a sharded input
-                when no output_tensor is given and output_layout (if set) keeps the input's layout, so the
-                returned tensor aliases the input's buffer, as the previous default (True) did; out of place
-                otherwise, where the previous default raised. C++ callers: ttnn::group_norm's std::nullopt runs
-                out of place, as before, and warns once on a sharded input that it will change to this.
+                the input. False: always allocate a new output. Left out: in place for a sharded input when no
+                output_tensor is given and output_layout (if set) keeps the input's layout, so the returned
+                tensor aliases the input's buffer, as the previous default (True) did; out of place otherwise,
+                where the previous default raised. None: out of place, as before (the C++ std::nullopt); deprecated,
+                warns once on an input the left-out default would run in place, since None will come to mean the
+                same as leaving inplace out.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): accepted and ignored, with a
                 warning once per process; the kernels need fp32 Dest accumulation and pick their own math fidelity.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
@@ -183,7 +234,7 @@ void bind_group_norm(nb::module_& mod) {
 
         Returns:
             ttnn.Tensor: the normalized tensor, with the input's dtype, the input's layout unless output_layout
-            is given, and the input's memory config unless memory_config is given. With inplace=None a sharded
+            is given, and the input's memory config unless memory_config is given. With inplace left out a sharded
             input's result is the input itself. A zero-volume input is cloned to memory_config, whatever inplace
             says, or returned as output_tensor.
 
@@ -192,7 +243,7 @@ void bind_group_norm(nb::module_& mod) {
                 memory_config).
             NotImplementedError: inputs outside the support contract, or no plan that fits (L1, shard grid).
         )doc",
-        &gn::python_group_norm,
+        &group_norm_python,
         nb::arg("input_tensor"),
         nb::arg("num_groups"),
         nb::kw_only(),
@@ -203,36 +254,13 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("core_grid") = nb::none(),
-        nb::arg("inplace") = nb::none(),
+        nb::arg("inplace").sig("<not given>") = InplaceNotGiven{},
         nb::arg("output_layout") = nb::none(),
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("negative_mask") = nb::none(),
         nb::arg("use_welford") = false,
         nb::arg("output_tensor") = nb::none());
-
-    mod.def(
-        "_group_norm_cpp",
-        &ttnn::group_norm,
-        "Test hook: the C++ ttnn::group_norm, whose inplace=None keeps native's C++ default (out of place).",
-        nb::arg("input_tensor"),
-        nb::arg("num_groups"),
-        nb::kw_only(),
-        nb::arg("epsilon") = 1e-12,
-        nb::arg("input_mask") = nb::none(),
-        nb::arg("weight") = nb::none(),
-        nb::arg("bias") = nb::none(),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("dtype") = nb::none(),
-        nb::arg("core_grid") = nb::none(),
-        nb::arg("inplace") = nb::none(),
-        nb::arg("output_layout") = nb::none(),
-        nb::arg("num_out_blocks") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("negative_mask") = nb::none(),
-        nb::arg("use_welford") = false,
-        nb::arg("output_tensor") = nb::none(),
-        nb::call_guard<nb::gil_scoped_release>());
 
     mod.def(
         "_group_norm_reset_deprecation_warnings",
@@ -242,8 +270,9 @@ void bind_group_norm(nb::module_& mod) {
     mod.def(
         "group_norm_plan",
         &plan_group_norm,
-        "The plan group_norm would run for these inputs, without a launch, with group_norm's defaults (inplace=None, "
-        "memory_config=None). Raises the op's refusals; returns the plan's scalars as a dict.",
+        "The plan group_norm would run for these inputs, without a launch. inplace=None plans group_norm with inplace "
+        "left out; memory_config=None is group_norm's default. Raises the op's refusals; returns the plan's scalars as "
+        "a dict.",
         nb::arg("input_tensor"),
         nb::arg("num_groups"),
         nb::kw_only(),
