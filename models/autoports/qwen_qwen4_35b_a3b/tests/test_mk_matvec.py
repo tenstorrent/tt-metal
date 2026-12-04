@@ -105,6 +105,26 @@ def test_matvec_shapes(mesh, K, N, B, tiny):
         check(f"{K}x{N} B{B} chip{chip}", mv.result(chip, B), mv.reference(x, chip))
 
 
+@pytest.mark.parametrize("K,N,G", [(8192, 260, 4), (2048, 2048, 2)])
+@pytest.mark.parametrize("B,tiny", [(1, True), (5, True), (32, False)])
+def test_matvec_kgroups(mesh, K, N, G, B, tiny):
+    """one partial output per K group (W_down with the norm scale applied after the matvec)"""
+    torch.manual_seed(3)
+    b = MkBuilder(mesh, batch=B, rpb=3, tiny=tiny)
+    x = torch.randn(B, K).bfloat16().float()
+    w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
+    xf = b.add(XFeed("x", PRODUCER, K, x_dram=x_tensor(mesh, x, b.tr)))
+    mv = b.add(Matvec("mv", w, xf, wdtype="bf16", out_dtype="fp32", kgroups=G))
+    b.build().run()
+    for chip in (0, b.chips - 1):
+        check(f"kgroups {K}x{N} G{G} B{B} chip{chip}", mv.result(chip, B), mv.reference(x, chip))
+        # the group partials sum to the full product
+        nt = -(-N // TILE)
+        y = mv.result(chip, B).reshape(B, G, nt * TILE)[:, :, :N].sum(1)
+        full = x @ torch.cat([mv.wq[chip][:, g * nt * TILE : g * nt * TILE + N] for g in range(G)], 0)
+        check(f"kgroups sum {K}x{N} G{G} B{B} chip{chip}", y, full)
+
+
 @pytest.mark.parametrize("wdtype,out_dtype", [("bf16", "fp32"), ("bf4", "bf16"), ("bf8", "fp32")])
 def test_matvec_dtypes(mesh, wdtype, out_dtype):
     b, x, mv = build_single(mesh, 2048, 2048, 8, wdtype=wdtype, out_dtype=out_dtype)

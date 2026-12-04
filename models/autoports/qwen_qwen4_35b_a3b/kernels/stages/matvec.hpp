@@ -213,7 +213,9 @@ FORCE_INLINE void mv_compute() {
                 open = true;
                 k0 = k;
             }
-            qmk_mv::mm_block<F>(C::CB_X, C::CB_W, k, i, C::NC);
+            // K groups (Matvec kgroups): virtual column group g * NC belongs to K group g * NC / XG_NT (x offset)
+            const uint32_t xk = k + (u / C::KT) * C::NC / C::XG_NT * C::KT;
+            qmk_mv::mm_block<F>(C::CB_X, C::CB_W, xk, i, C::NC);
             if (k == C::KT - 1 || u == u1 - 1) {  // end of a segment
                 open = false;
                 const bool complete = (k0 == 0) && (k == C::KT - 1);

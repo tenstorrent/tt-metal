@@ -191,7 +191,7 @@ class Matvec(Stage):
     headers = ("stages/matvec.hpp",)
 
     def __init__(self, name, w, xfeed: XFeed, *, wdtype="bf8", out_dtype="bf16", out=None, fidelity=None,
-                 nc: int | None = None, layout: str = "contig"):  # fmt: skip
+                 nc: int | None = None, layout: str = "contig", kgroups: int = 1):  # fmt: skip
         self.name, self.xfeed = name, xfeed
         self.w = w if isinstance(w, (list, tuple)) else None
         self.w1 = w if not isinstance(w, (list, tuple)) else None
@@ -200,6 +200,10 @@ class Matvec(Stage):
         self.fid = os.environ.get("QMK_MV_FID") or fidelity or DEFAULT_FID[wdtype]  # env: experiments only
         self.nc_req = nc
         self.layout = layout
+        # kgroups G > 1: one partial output per K group (K tiles [g K/G, (g + 1) K/G)): output tile g * NT + n (NT =
+        # ceil(N / 32)) = x[:, group g] @ W[group g, n]. Runs as a matvec over [K/G, G * NT * 32] "virtual" columns
+        # whose x tiles are offset by g * K/G (wq / N / nt are the virtual ones)
+        self.kgroups = kgroups
 
     # ---- partition ---------------------------------------------------------------------------------------------
     def _split(self, R, nc):
@@ -211,6 +215,24 @@ class Matvec(Stage):
 
     def setup(self, b: MkBuilder):
         ws = self.w if self.w is not None else [self.w1] * b.chips
+        G = self.kgroups
+        self.xg_nt = None
+        if G > 1:
+            K0, N0 = int(ws[0].shape[0]), int(ws[0].shape[1])
+            if K0 % (G * TILE):
+                raise ValueError(f"{self.name}: K {K0} not a multiple of {G} x 32")
+            if K0 > self.xfeed.k:
+                raise ValueError(f"{self.name}: K {K0} > x width {self.xfeed.k}")
+            nt0, kg = -(-N0 // TILE), K0 // G
+            self.xg_nt = nt0
+
+            def virt(w):
+                v = torch.zeros(kg, G * nt0 * TILE, dtype=w.dtype)
+                for g in range(G):
+                    v[:, g * nt0 * TILE : g * nt0 * TILE + N0] = w[g * kg : (g + 1) * kg]
+                return v
+
+            ws = [virt(w) for w in ws]
         self.K, self.N = int(ws[0].shape[0]), int(ws[0].shape[1])
         if self.K % TILE:
             raise ValueError(f"{self.name}: K {self.K} not a multiple of 32")
@@ -220,6 +242,8 @@ class Matvec(Stage):
         rd = b.readers
         R = rd.n
         cands = [self.nc_req] if self.nc_req else [c for c in (4, 2, 1) if self.nt % c == 0]
+        if self.xg_nt is not None:  # a column group must not straddle K groups
+            cands = [c for c in cands if self.xg_nt % c == 0]
         for nc in cands:
             rng, split = self._split(R, nc)
             if not split or nc == 1:
@@ -364,7 +388,7 @@ class Matvec(Stage):
         c_consts = dict(CB_X=self.cb_x, XCAP=xcap, X_POP=int(self.x_pop), CB_W=self.cb_w, CAP=cap, CH=self.ch,
                         NC=self.nc, KT=self.kt, FID=int(FID[self.fid].value), CB_OUT=self.cb_out, CB_PART=self.cb_part,
                         CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out,
-                        PTR=b.ptr)  # fmt: skip
+                        PTR=b.ptr, XG_NT=self.xg_nt or self.nt)  # fmt: skip
         out = self.out
         if isinstance(out, OutDram):
             mode, ndest, dsem = 0, 0, 0
@@ -409,7 +433,12 @@ class Matvec(Stage):
 
     # ---- reference / readback ------------------------------------------------------------------------------------
     def reference(self, x: torch.Tensor, chip: int = 0) -> torch.Tensor:
-        """x [B, K] (bf16-rounded as the device sees it) @ the quantized W, fp32"""
+        """x [B, K] (bf16-rounded as the device sees it) @ the quantized W, fp32 (kgroups: the G partials side by
+        side, [B, G * NT * 32])"""
+        if self.kgroups > 1:
+            G, kg, w = self.kgroups, self.K, self.wq[chip]
+            cw = w.shape[1] // G
+            return torch.cat([x.float()[:, g * kg : (g + 1) * kg] @ w[:, g * cw : (g + 1) * cw] for g in range(G)], 1)
         return x.float()[:, : self.K] @ self.wq[chip]
 
     def result(self, chip: int = 0, rows: int | None = None) -> torch.Tensor:
