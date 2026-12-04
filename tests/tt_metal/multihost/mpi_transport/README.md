@@ -26,12 +26,12 @@ One script runs every case, on this host alone or one rank per host:
 ./tests/scripts/multihost/run_mpi_transport_tests.sh                       # this host: tcp, ucx (shared memory), roce
 ./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts host1,host2   # across hosts: tcp, roce
 ```
-`--dry-run` prints each case's command. roce runs over RDMA when every host has an ACTIVE port with its verbs device
-(`/dev/infiniband`), and `tt_metal_roce` must stay on RoCE. Otherwise the roce cases check the fallback: the raw job
-under tt-run-rank must stop with each such host's E101, and tt-run must warn and pass over TCP. They never skip; a host
-the check cannot reach fails the run. With an Open MPI without the UCX PML, only tt-run's fallback to TCP is checked
-(the raw roce case cannot load the PML). roce takes the installed Open MPI, or `TT_RUN_ROCE_HOME=<dir>` naming a separate
-install (`ompi-ucx/`, `ucx/`), which tt-run also takes as its `--roce-home`. Only rank 0 writes a gtest report.
+`--dry-run` prints each case's command. Every case checks the transport it ran on, from MPI's own report: the PML its
+ranks selected, and for roce that each send went over rc (`rc_mlx5`/`rc_verbs`). On one host each transport the host
+has is tested, roce only with an ACTIVE RDMA port and an Open MPI with the UCX PML. Across hosts roce is required: a
+host without RDMA, one the check cannot reach, or an Open MPI without the UCX PML fails the run. roce takes the installed
+Open MPI, or `TT_RUN_ROCE_HOME=<dir>` naming a separate install (`ompi-ucx/`, `ucx/`), which tt-run also takes as its
+`--roce-home`. Only rank 0 writes a gtest report. tt-run's fallback to TCP is unit-tested in `test_ttrun.py`.
 
 In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_unit_tests.sh`) runs it on one host
-(no RDMA: the roce cases check the fallback); the SC4 lane's "SC4 MPI transport tests" entry runs it across hosts.
+(tcp and ucx; it has no RDMA); the SC4 lane's "SC4 MPI transport tests" entry runs it across hosts, roce required.

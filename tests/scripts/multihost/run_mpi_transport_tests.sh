@@ -2,13 +2,13 @@
 # MPI transport: does data arrive between ranks over each transport? On this host alone, or one rank per host with
 # --hosts. The cases, one command each below:
 #   raw_mpi_tcp     mpirun (pml ob1, btl self,tcp) runs mpi_transport_raw_tests
-#   raw_mpi_ucx     one host only: mpirun (pml ucx, UCX_TLS=sm,self), the UCX path without RDMA
+#   raw_mpi_ucx     one host, with the UCX PML: mpirun (pml ucx, UCX_TLS=sm,self), the UCX path without RDMA
 #   tt_metal_tcp    tt-run --transport tcp runs mpi_transport_distributed_context_tests (two ranks)
 #   raw_mpi_roce    mpirun (pml ucx, UCX_TLS=rc,self: only RDMA can carry it) runs mpi_transport_raw_tests
 #   tt_metal_roce   tt-run --transport roce runs mpi_transport_distributed_context_tests, and must stay on RoCE
-# The roce cases are never skipped. When a host has no RDMA port they check the fallback instead: under tt-run-rank the
-# raw job must stop with that host's E101, and tt-run must report it and pass over TCP. A host the check cannot reach
-# fails the run. With an Open MPI without the UCX PML, tt-run must fall back to TCP (no raw roce case can run).
+# On one host, each transport it has is tested: roce only when it has an ACTIVE RDMA port and the Open MPI has the UCX
+# PML. Across hosts roce is required: a host without an RDMA port, one the check cannot reach, or an Open MPI without
+# the UCX PML fails the run.
 # The tests are gtest binaries: every rank checks every byte it receives (tests/tt_metal/multihost/mpi_transport).
 # Every case also checks the transport it ran on, from MPI's own report (pml_base_verbose: the PML each rank selected;
 # UCX_PROTO_INFO: the UCX transport of each send): ob1 for tcp, ucx with rc (rc_mlx5/rc_verbs) for roce.
@@ -132,49 +132,42 @@ echo "=== hosts: ${HOSTS:-$(hostname) (this host alone)}  mpirun: $MPIRUN  tt-ru
 run_case raw_mpi_tcp --require "$OB1" --reject "$UCX" "$MPIRUN" --mca pml ob1 --mca btl self,tcp "${TCP_IFACE[@]}" "${RAW_ARGS[@]}" \
   "$TESTS/mpi_transport_raw_tests"
 
-if [ "$NUM_HOSTS" -eq 0 ]; then
-  run_case raw_mpi_ucx --require "$UCX" --reject "$OB1" --reject "$RC" "$MPIRUN" --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=sm,self \
-    "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
+# the UCX PML: in the roce Open MPI (TT_RUN_ROCE_HOME's, else tt-run's)
+UCX_PML=1
+[ "$DRY_RUN" -eq 1 ] || LD_LIBRARY_PATH=$ROCE_LD "$(dirname "$ROCE_MPIRUN")/ompi_info" --parsable 2>/dev/null \
+  | grep -q "mca:pml:ucx:" || UCX_PML=0
+if [ "$NUM_HOSTS" -eq 0 ] && [ "$UCX_PML" -eq 0 ]; then
+  echo "  ucx: $ROCE_MPIRUN has no UCX PML: not tested"
+elif [ "$NUM_HOSTS" -eq 0 ]; then
+  run_case raw_mpi_ucx --require "$UCX" --reject "$OB1" --reject "$RC" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" \
+    --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any -x UCX_TLS=sm,self -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" \
+    "$TESTS/mpi_transport_raw_tests"
 fi
 
 run_case tt_metal_tcp --require "$OB1" --reject "$UCX" "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
   "$TESTS/mpi_transport_distributed_context_tests"
 
 ######################################
-# roce: the UCX PML over RC verbs (the raw case allows rc only, so the data has to cross RDMA). Hosts without RDMA:
-# the same launches must stop with each such host's E101 (tt-run-rank's check) and tt-run must fall back to TCP.
+# roce: the UCX PML over RC verbs (the raw case allows rc only, so the data has to cross RDMA)
 ######################################
-ROCE_PML_OK=1
-[ "$DRY_RUN" -eq 1 ] || LD_LIBRARY_PATH=$ROCE_LD "$(dirname "$ROCE_MPIRUN")/ompi_info" --parsable 2>/dev/null \
-  | grep -q "mca:pml:ucx:" || ROCE_PML_OK=0
-NO_RDMA=""
-[ "$DRY_RUN" -eq 1 ] || NO_RDMA=$(hosts_without_rdma) || { fail "roce: $NO_RDMA"; NO_RDMA=unreachable; }
-if [ "$NO_RDMA" = unreachable ]; then
-  :
-elif [ "$ROCE_PML_OK" -eq 0 ]; then
-  # no raw roce case without the UCX PML (its MPI_Init cannot load it); tt-run must say so and run over TCP
-  echo "  roce: $ROCE_MPIRUN has no UCX PML: checking that tt-run falls back to TCP (the raw roce case needs the PML)"
-  run_case tt_metal_roce_falls_back --require "runs over TCP instead" --require "$OB1" --reject "$UCX" "${TTRUN[@]}" --transport roce \
-    --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
-elif [ -z "$NO_RDMA" ]; then
-  run_case raw_mpi_roce --require "$UCX" --require "$RC" --reject "$OB1" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH \
-    "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
+WHY_NOT=""
+if [ "$DRY_RUN" -eq 0 ]; then
+  [ "$UCX_PML" -eq 1 ] || WHY_NOT="$ROCE_MPIRUN has no UCX PML (TT_RUN_ROCE_HOME names one that has)"
+  NO_RDMA=$(hosts_without_rdma) || WHY_NOT="$NO_RDMA"
+  [ -n "$WHY_NOT" ] || [ -z "$NO_RDMA" ] || WHY_NOT="no ACTIVE RDMA port with its verbs device on $NO_RDMA"
+fi
+if [ -n "$WHY_NOT" ] && [ "$NUM_HOSTS" -eq 0 ]; then
+  echo "  roce: not available on this host ($WHY_NOT): not tested"
+elif [ -n "$WHY_NOT" ]; then
+  fail "roce: $WHY_NOT"
+else
+  run_case raw_mpi_roce --require "$UCX" --require "$RC" --reject "$OB1" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" \
+    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
 
-  # a job tt-run ran again over TCP passed without RoCE: that is a failure here
   # across hosts its sends go over rc; on one host its two ranks share memory (UCX_TLS=rc,sm,self), so only the PML counts
   [ "$NUM_HOSTS" -eq 0 ] && CROSS="$UCX" || CROSS="$RC"
-  run_case tt_metal_roce --require "$UCX" --require "$CROSS" --reject "$OB1" --reject "runs over TCP instead" "${TTRUN[@]}" --transport roce --rank-binding "$BINDING" \
-    --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
-else
-  echo "  roce: no ACTIVE RDMA port on $NO_RDMA: checking that the RoCE launches stop there and tt-run falls back to TCP"
-  # no rank may reach MPI_Init: the check stops it first
-  run_case raw_mpi_roce_stops --fails --require "E101 ROCE_NO_RDMA_PORT" --reject "$UCX" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" \
-    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" \
-    "$(pwd)/build/tools/scaleout/tt-run-rank" -- "$TESTS/mpi_transport_raw_tests"
-
-  # the RoCE attempt stops before MPI_Init; only the TCP rerun selects a PML, and it is ob1
-  run_case tt_metal_roce_falls_back --require "runs over TCP instead.*E101" --require "$OB1" --reject "$UCX" "${TTRUN[@]}" --transport roce \
-    --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
+  run_case tt_metal_roce --require "$UCX" --require "$CROSS" --reject "$OB1" --reject "runs over TCP instead" "${TTRUN[@]}" \
+    --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then echo "=== dry run: nothing was run"

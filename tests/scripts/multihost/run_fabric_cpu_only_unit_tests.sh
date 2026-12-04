@@ -1266,8 +1266,7 @@ fi # teardown-sanity-ttmetal
 ######################################
 if run_group "mpi-transport"; then
 
-# This host alone: raw MPI over tcp and ucx (shared memory), tt-run over tcp, and roce, which on this lane (no RDMA)
-# checks that each rank reports E101 and tt-run falls back to TCP
+# This host alone, each transport it has: raw MPI over tcp and ucx (shared memory), tt-run over tcp (no RDMA here)
 TT_FABRIC_TEST_TIMEOUT=300s run_test bash tests/scripts/multihost/run_mpi_transport_tests.sh
 
 fi # mpi-transport
