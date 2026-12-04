@@ -32,6 +32,7 @@ from ....utils import tensor
 from .layers_magi2 import matmul_rf, swiglu7_halves, to_bf16, to_f32
 
 HEAD_DIM = 128
+TILE_W = 32
 
 
 # ---------------------------------------------------------------- row-split tensors
@@ -220,9 +221,30 @@ class RowWeights:
         self.expand = lay.replicated(e.view(1, 1, lay.tp * gl, self.heads * HEAD_DIM), dtype=ttnn.bfloat16)
         self.compute = att.linear_qkv.compute  # the linears' (low precision: its fidelity)
         self.gate_compute = att.compute  # HiFi4 (the 0/1 expand of the gate)
+        self._gl, self._hq = gl, hq
+        self.g32 = None
         if self.m > 1:  # K-concatenated layout [M * K, N] (see _linear)
             for name in ("qkv", "g", "proj", "up_gate", "down"):
                 setattr(self, name, _kcat(getattr(self, name), self.m))
+
+    def compact_gate(self, lay) -> None:
+        """a66 "gexp": the gate weight's real columns only, [.., 32] with column h = head h (= TP rank t's column
+        t * gl + j for h = t * hq + j), made on device by an exact 0/1 selection matmul (HiFi4, fp32 accumulate: every
+        output is one weight times 1 plus zeros); expand32 [32, C] is the matching 0/1 head broadcast (the reference
+        path's gate matmul). The gate linear then writes [R, 32] instead of [R, tp * gl] and the gate multiply reads
+        it directly (a36 gate_mul_g), instead of the [R, C] fp32 expand product."""
+        sel = torch.zeros(lay.tp * self._gl, TILE_W)
+        exp = torch.zeros(TILE_W, self.heads * HEAD_DIM)
+        for t in range(lay.tp):
+            for j in range(self._hq):
+                h = t * self._hq + j
+                sel[t * self._gl + j, h] = 1.0
+                exp[h, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
+        assert self.heads <= TILE_W, self.heads
+        s = lay.replicated(sel.view(1, 1, *sel.shape), dtype=ttnn.bfloat16)
+        self.g32 = ttnn.matmul(self.g, s, dtype=ttnn.bfloat16, compute_kernel_config=self.gate_compute)
+        ttnn.deallocate(s)
+        self.expand32 = lay.replicated(exp.view(1, 1, *exp.shape), dtype=ttnn.bfloat16)
 
 
 def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
@@ -327,7 +349,10 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
         trows = [(b * bsz, (b + 1) * bsz) for b in tl]
     # attention
     xn = rm.norm_bf16(att.pre_norm, x, masks)
-    g = _linear(rw, xn, rw.g, masks, minimal=False, text_rows=trows)
+    gexp = bool(rf.get("gexp"))
+    if gexp and getattr(rw, "g32", None) is None:
+        rw.compact_gate(lay)
+    g = _linear(rw, xn, rw.g32 if gexp else rw.g, masks, minimal=False, text_rows=trows)
     qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
     if qkva2a:  # a51: one all-to-all of [R, 6144] (rank-major columns), then this device's heads
@@ -356,11 +381,28 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
 
         side_write(out, side_rows, att._side, lay, rows=True)
         ttnn.deallocate(side_rows)
-    gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
-    ttnn.deallocate(g)
-    gated = att.gate_out(out, gate)
-    ttnn.deallocate(out)
-    ttnn.deallocate(gate)
+    gated = None
+    if gexp:  # a66: gate_mul with the gate broadcast per head in the reader (a52's preview kernel)
+        from . import a36_kernels as a36k
+
+        def ref():
+            gate = ttnn.matmul(g, rw.expand32, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
+            res = att.gate_out(out, gate)
+            ttnn.deallocate(gate)
+            return res
+
+        if a36k.A36.get("gexp", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(g, ttnn.bfloat16):
+            gated = a36k.checked("rf_gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32), ref)
+        if gated is None:
+            gated = ref()
+        ttnn.deallocate(g)
+        ttnn.deallocate(out)
+    else:
+        gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
+        ttnn.deallocate(g)
+        gated = att.gate_out(out, gate)
+        ttnn.deallocate(out)
+        ttnn.deallocate(gate)
     a = _linear(rw, gated, rw.proj, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(gated)
     if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch

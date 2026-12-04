@@ -126,6 +126,10 @@ RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 # lossless, 5.90 -> 5.23 s LP; velocity PCC vs off 0.999994; layer vs CPU unchanged; refined pipeline CLIP 33.09 vs
 # 33.20 on the same inputs, 255497).
 RF["side"] = os.environ.get("MAGI2_RF_SIDE", _d) == "1"
+# a66 "gexp": row-split layout, the gate linear on the 32 real gate columns and the gate multiply broadcasting them per
+# head in its reader (a36 gate_mul_g), instead of a [R, 128] gate linear + [R, 4096] fp32 expand matmul + gate_mul
+# (bit-identical, self-checked on first use)
+RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", _d) == "1"
 
 
 def _set_chains() -> None:
