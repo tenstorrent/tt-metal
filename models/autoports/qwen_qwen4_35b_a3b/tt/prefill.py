@@ -120,27 +120,25 @@ def route_host(logits, top_k=TOPK, norm=True):
 
 def expert_plan(ids, S, Sp):
     """ids [S, 8] -> (experts [(e, row0, nrows_padded, n)], idx [Npad] token per sorted row, pos [Sp, 8] row of each
-    (token, k) pair; padded tokens point at row 0 with weight 0)"""
-    e = ids.reshape(-1)
+    (token, k) pair; padded tokens point at row 0 with weight 0). Vectorized (host time ~1 ms at 8K tokens)."""
+    e = ids.reshape(-1).long()
     tok = torch.arange(S).repeat_interleave(TOPK)
-    kk = torch.arange(TOPK).repeat(S)
     order = torch.argsort(e * (S + 1) + tok, stable=True)
     counts = torch.bincount(e, minlength=NEXP)
-    plan, idx, pos = [], [], torch.zeros(Sp, TOPK, dtype=torch.int64)
-    row = 0
-    o = 0
-    for ex in range(NEXP):
-        n = int(counts[ex])
-        if n == 0:
-            continue
-        np_ = (n + 31) // 32 * 32
-        sel = order[o : o + n]
-        o += n
-        idx += tok[sel].tolist() + [0] * (np_ - n)
-        pos[tok[sel], kk[sel]] = torch.arange(row, row + n)
-        plan.append((ex, row, np_, n))
-        row += np_
-    return plan, torch.tensor(idx, dtype=torch.int64), pos
+    padded = (counts + 31) // 32 * 32
+    row0 = torch.cumsum(padded, 0) - padded  # first sorted row of each expert
+    first = torch.cumsum(counts, 0) - counts  # first index in `order` of each expert
+    es = e[order]
+    rank = torch.arange(order.numel()) - first[es]  # rank of each pair within its expert
+    rows = row0[es] + rank
+    npad = int(padded.sum())
+    idx = torch.zeros(npad, dtype=torch.int64)
+    idx[rows] = tok[order]
+    pos = torch.zeros(Sp, TOPK, dtype=torch.int64)
+    pos.view(-1)[: S * TOPK][order] = rows
+    nz = torch.nonzero(counts).flatten().tolist()
+    plan = [(ex, int(row0[ex]), int(padded[ex]), int(counts[ex])) for ex in nz]
+    return plan, idx, pos
 
 
 # ----------------------------------------------------------------------------------------------------- state carry
@@ -380,6 +378,7 @@ class Prefill:
         lg = rows_of(logits, S)
         ttnn.deallocate(logits)
         ids, wts = route_host(lg)
+        self.mark("moe.route")
         xa = self.gather(x16)  # [1,1,Sp,2048] bf16 replicated
         ttnn.deallocate(x16)
         f = cfg[self.o.dense_fid]
@@ -394,6 +393,7 @@ class Prefill:
         y = ttnn.multiply(sh, sgs, memory_config=DRAM)
         for t in (hs, act, sh, sg, sgs):
             ttnn.deallocate(t)
+        self.mark("moe.shared")
         # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
         # returns shared + routed for its tokens
         mc = max(128, self.o.moe_chunk // 128 * 128)
@@ -432,13 +432,16 @@ class Prefill:
             xg = ttnn.reshape(ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), (1, 1, npad, H))
             ttnn.deallocate(xrm)
             ttnn.deallocate(idx_t)
+            self.mark("moe.xgather")
             if self.o.xp_rm:  # weighted bf16 row-major slabs (256-B row writes), combine tilizes
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import rm_table
 
                 tab_t = up_rep(self.mesh, rm_table(dst, wsr), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
                 self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True)
+                self.mark("moe.experts")
                 out = self.combr.run(slabs, ysh)
+                self.mark("moe.combine")
                 for t in (xg, tab_t, slabs, ysh):
                     ttnn.deallocate(t)
                 return out
@@ -653,7 +656,12 @@ class Prefill:
         sub = {} if rr is not None else None
         if L in QSA_LAYERS:
             if self.qsa_ext is not None:
-                yp = self.qsa_ext(L, xa, slot=slot, pos0=pos0, S=S)
+                Sp, Sq = xa.shape[-2], (S + 31) // 32 * 32  # the QSA stage takes S rounded to 32 rows
+                xq = ttnn.slice(xa, [0, 0, 0, 0], [1, 1, Sq, H]) if Sq < Sp else xa
+                yp = self.qsa_ext(L, xq, slot=slot, pos0=pos0, S=S)
+                if Sq < Sp:
+                    ttnn.deallocate(xq)
+                    yp = ttnn.pad(yp, [(0, 0), (0, 0), (0, Sp - Sq), (0, 0)], 0.0)
             else:
                 yp = self.qsa_t(L, xa, S=S, pos0=pos0, carry=carry, rec=sub)
         else:
