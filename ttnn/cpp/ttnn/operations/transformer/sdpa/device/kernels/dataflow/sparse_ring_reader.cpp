@@ -357,6 +357,8 @@ void kernel_main() {
     constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
     static_assert(kGqaShare == 1 || (kGqaShare == q_heads_per_k && !enable_kv_chains && !balance), "GQA sharing");
     static_assert(kGqaShare == 1 || !use_zigzag_balancing, "GQA sharing without zigzag");
+    // a73 diagnosis (TT_SPARSE_RING_DIAG=1): K/V pages pushed without their DRAM reads.
+    constexpr bool kDiagNoKv = get_named_compile_time_arg_val("diag_nokv") == 1;
 
     // Throttle Q DRAM reads so many readers don't saturate the NoC outstanding-read budget.
     constexpr uint32_t q_barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_q_readers>();
@@ -778,6 +780,8 @@ void kernel_main() {
                 }
                 if (k_rx) {
                     k_chain.wait_data();
+                } else if (kDiagNoKv) {
+                    // a73 diagnosis: no K/V DRAM read
                 } else if (source_is_local) {
                     fetch_block(local_k_generator, k_slice, end_seq_tile, cb_k_in, k_addr, k_tile_bytes, true);
                 } else {
@@ -808,6 +812,8 @@ void kernel_main() {
                 }
                 if (v_rx) {
                     v_chain.wait_data();
+                } else if (kDiagNoKv) {
+                    // a73 diagnosis: no K/V DRAM read
                 } else if (source_is_local) {
                     fetch_block(local_v_generator, v_slice, end_seq_tile, cb_v_in, v_addr, v_tile_bytes, false);
                 } else {
@@ -923,7 +929,7 @@ void kernel_main() {
                 cb_v.reserve_back(v_chunk_tiles);
                 const uint32_t k_addr = cb_k.get_write_ptr();
                 const uint32_t v_addr = cb_v.get_write_ptr();
-                {
+                if (!kDiagNoKv) {
                     if (source_is_local) {
                         fetch_block(local_k_generator, k_slice, end_seq_tile, cb_k_in, k_addr, k_tile_bytes, true);
                         fetch_block(local_v_generator, v_slice, end_seq_tile, cb_v_in, v_addr, v_tile_bytes, false);

@@ -49,6 +49,13 @@ inline bool sparse_ring_balance_l1() {
     return e != nullptr && e[0] == '1';
 }
 
+// a73 diagnosis only (TT_SPARSE_RING_DIAG, default 0; keyed in the program hash): 1 = the reader skips the K/V DRAM
+// reads (pages pushed with stale contents: wrong output), to time the op without its K/V streaming.
+inline uint32_t sparse_ring_diag() {
+    const char* e = std::getenv("TT_SPARSE_RING_DIAG");
+    return e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
+}
+
 namespace detail {
 
 struct SparseRingSDPADescriptorAdapterOperation {

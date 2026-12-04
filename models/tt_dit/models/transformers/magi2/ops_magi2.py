@@ -330,7 +330,7 @@ class RefinerWindowLayout:
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
                  block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1,
-                 side: bool = False, balance_shards: bool = False):  # fmt: skip
+                 side: bool = False, balance_shards: bool = False, band: int = 0):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
         `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
         quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
@@ -352,11 +352,24 @@ class RefinerWindowLayout:
         start = torch.zeros(sp * self.bps, dtype=torch.int64)
         count = torch.zeros(sp * self.bps, dtype=torch.int64)
         window_of_block = torch.full((sp * self.bps,), -1, dtype=torch.int64)
+        # a73 "band": windows in bands of `band` window rows, column by column inside a band (t, h // band, w,
+        # h % band) instead of raster (t, h, w). sparse_ring_sdpa deals each core consecutive Q blocks and streams,
+        # per pass, the union of the K/V pieces its resident blocks keep: a raster run of ~14 windows keeps 5 x 18
+        # windows per neighbour slice, a band patch of the same count ~8 x 8. With an even band, a K piece of two
+        # blocks is two vertically adjacent windows. A reordering of rows: the same attention.
+        self.band = int(band) if band and int(band) > 1 else 0
+        worder = torch.arange(g.n_windows)
+        if self.band:
+            nt, nh, nw = g.grid
+            t, h, w = worder // (nh * nw), (worder // nw) % nh, worder % nw
+            nbands = math.ceil(nh / self.band)
+            key = ((t * nbands + h // self.band) * nw + w) * self.band + h % self.band
+            worder = worder[torch.argsort(key)]
         for j in range(bpw):
             blk = torch.arange(g.n_windows) * bpw + j
-            start[blk] = g.block_start + j * B
-            count[blk] = (g.block_len - j * B).clamp(0, B)
-            window_of_block[blk] = torch.arange(g.n_windows)
+            start[blk] = g.block_start[worder] + j * B
+            count[blk] = (g.block_len[worder] - j * B).clamp(0, B)
+            window_of_block[blk] = worder
         tail0 = g.n_windows * bpw
         for j in range(n_tail_blocks):
             start[tail0 + j] = g.n_video + j * B

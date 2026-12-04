@@ -148,6 +148,10 @@ RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
 # vs CPU unchanged (255860). Off: no gain in the full model (256092, functional, alternated: CFG pass 10.19 / 10.22,
 # 10.24 / 10.24 s off vs 10.24 / 10.23, 10.23 / 10.25 s on; velocity PCC 0.999987; refined pipeline CLIP 33.12 with it).
 RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
+# a73 "band<N>": windows ordered in bands of N window rows, column-major inside a band (RefinerWindowLayout band):
+# each core's consecutive Q blocks form compact patches, so sparse_ring_sdpa streams fewer K/V pieces per pass
+# (MAGI2_RF_BAND=N; 0 = raster). Fixed when a RefinerSequence is made.
+RF["band"] = int(os.environ.get("MAGI2_RF_BAND", "0"))
 
 
 def _set_chains() -> None:
@@ -461,7 +465,8 @@ class RefinerSequence:
                                         spread_tail=RF["spread"],
                                         spread_parts=layout.tp if RF.get("mmsplit") else 1,
                                         side=RF.get("side", False),
-                                        balance_shards=RF.get("sbal", False))  # fmt: skip
+                                        balance_shards=RF.get("sbal", False),
+                                        band=RF.get("band", 0))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
