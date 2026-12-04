@@ -46,7 +46,7 @@ from typing import NamedTuple
 
 from diag.busbar import GALAXY_DIR, LOADS, READBACKS, hook_load, part_ok
 from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
-from diag.links import CABLE_PORTS
+from diag.links import CABLE_PORTS, FAMILY_PORTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -603,14 +603,18 @@ STAGE_CONFIG_KEYS = (
 
 
 def _cable_layouts_ok(v) -> bool:
-    """cable_layouts: a list of {"name": str, "cables": {port: [[tray, tray], ...]}, optional "ring": [port, ...], optional "confirmed": bool}."""
+    """cable_layouts: a list of {"name": str, "cables": {port: [[tray, tray], ...]}, optional "ring": [port, ...], optional
+    "confirmed": bool, optional "family": {port: [[tray, tray], ...]} of ports 1-6}."""
     pair = lambda p: isinstance(p, list) and len(p) == 2 and all(t in (1, 2, 3, 4) for t in p)  # noqa: E731
-    port = lambda p: isinstance(p, str) and p.isdigit() and int(p) in CABLE_PORTS  # noqa: E731
+    cabled = lambda c, ports: isinstance(c, dict) and all(  # noqa: E731
+        isinstance(p, str) and p.isdigit() and int(p) in ports and isinstance(ps, list) and all(map(pair, ps))
+        for p, ps in c.items()
+    )
     return isinstance(v, list) and all(
         isinstance(x, dict)
         and isinstance(x.get("name"), str)
-        and isinstance(x.get("cables"), dict)
-        and all(port(p) and isinstance(ps, list) and all(map(pair, ps)) for p, ps in x["cables"].items())
+        and cabled(x.get("cables"), CABLE_PORTS)
+        and cabled(x.get("family", {}), FAMILY_PORTS)
         and isinstance(x.get("ring", []), list)
         and all(r in CABLE_PORTS for r in x.get("ring", []))
         and isinstance(x.get("confirmed", True), bool)

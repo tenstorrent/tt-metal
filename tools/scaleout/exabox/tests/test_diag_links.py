@@ -175,6 +175,27 @@ class TestCableCheck(unittest.TestCase):
         self.assertEqual((c.status, [m["port"] for m in c.data["missing"]]), (WARN, [9]))
         self.assertIn("not confirmed, absent cables not judged", c.details)
 
+    def test_a_box_of_a_family_with_every_cable_port_down_fails_on_the_ring_ports(self):
+        family = [
+            {**LAYOUTS[0], "name": "full", "family": {"5": P13}},
+            {"name": "bare", "cables": {}, "family": {"5": P13}},
+        ]
+        up = [(5, 1, 3), (5, 2, 4)]  # only the family ports are up; no cable port is
+        c = self.check(up, family)
+        self.assertEqual((c.status, c.data["layout"]), (FAIL, "full"))
+        self.assertEqual([(m["port"], m["ring"]) for m in c.data["missing"] if m["ring"]][:1], [(9, True)])
+        c = self.check([], family)  # no family port up: no floor, so the layout with no cables fits
+        self.assertEqual((c.status, c.data["layout"]), (PASS, "bare"))
+        # the same box without a family key matches the layout with no cables and passes: the gap the floor closes
+        c = self.check(up, [{k: v for k, v in lay.items() if k != "family"} for lay in family])
+        self.assertEqual((c.status, c.data["layout"]), (PASS, "bare"))
+
+    def test_a_family_floor_keeps_a_layout_with_more_cables_and_prefers_the_floor_on_a_tie(self):
+        more = {"name": "more", "cables": {"9": P13, "13": P13, "10": P12 + [[1, 4]], "14": P12}, "ring": [9, 13]}
+        family = [{**LAYOUTS[0], "family": {"5": P13}}, more]
+        c = self.check(self.ALL + [(5, 1, 3), (5, 2, 4)], family)
+        self.assertEqual((c.status, c.data["layout"]), (PASS, "a"))
+
     def test_a_chip_off_the_bus_does_not_make_its_cable_absent(self):
         d = cable_disc([k for k in self.ALL if k[1:] != (3, 4)])
         d["bdfs"] = {i: b for i, b in d["bdfs"].items() if not b.startswith("0000:8")}  # tray 4 gone
@@ -517,14 +538,18 @@ class TestRunnerWiring(unittest.TestCase):
 
     def test_cable_layouts_reach_the_links_stage_and_are_checked(self):
         self.assertIsNone(self.run_with([])["cable_layouts"])
-        cfg = json.dumps({"pair_s": 3, "cable_layouts": LAYOUTS})
-        self.assertEqual(self.run_with([], cfg=cfg)["cable_layouts"], LAYOUTS)
+        layouts = [{**LAYOUTS[0], "family": {"5": P13}}, LAYOUTS[1]]
+        cfg = json.dumps({"pair_s": 3, "cable_layouts": layouts})
+        self.assertEqual(self.run_with([], cfg=cfg)["cable_layouts"], layouts)
         for bad in (
             {"name": "x", "cables": {"9": [[1, 5]]}},
             {"name": "x", "cables": {"3": [[1, 2]]}},
             {"cables": {}},
             {"name": "x", "cables": {}, "ring": ["9"]},
             {"name": "x", "cables": {}, "confirmed": "no"},
+            {"name": "x", "cables": {}, "family": {"9": [[1, 2]]}},
+            {"name": "x", "cables": {}, "family": {"5": [[1, 5]]}},
+            {"name": "x", "cables": {}, "family": [[1, 2]]},
         ):
             with self.assertRaises(ValueError):
                 stage_config(json.dumps({"cable_layouts": [bad]}))

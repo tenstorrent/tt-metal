@@ -124,45 +124,59 @@ def name_chips(report: dict) -> None:
 
 
 CABLE_PORTS = (9, 10, 13, 14)
+FAMILY_PORTS = range(1, 7)  # the QSFP-DD ports whose cables tell a layout's family
 
 
 def cable_check(disc: dict, layouts: list[dict]) -> Check:
     """links_cables: the closest of the caller's *layouts* ({"name", "cables": {port: [[tray, tray], ...]}, "ring": [port,
-    ...]}) to the lanes up on CABLE_PORTS (fewest expected lanes absent plus lanes not its own; a tie to the layout with
-    more lanes). One WARN per absent cable, both ends by tray, port, ASIC and BDF; FAIL when it is on a ring port of a
+    ...], optional "family": {port: [[tray, tray], ...]} of ports 1-6}) to the lanes up on CABLE_PORTS (fewest expected
+    lanes absent plus lanes not its own; a tie to the layout with more lanes), none with fewer cables than the floor the
+    box's family sets: the first layout whose "family" lanes hold the box's ports 1-6 lanes (none up: no floor), which wins a tie.
+    One WARN per absent cable, both ends by tray, port, ASIC and BDF; FAIL when it is on a ring port of a
     layout not marked "confirmed": false (that layout's absent cables are WARNs, not judged); WARN
     'layout unknown' with the lanes seen when the closest leaves lanes unexplained. A lane is absent only when both its
     chips are on PCIe."""
     on = {c: parse_bdf_physical(b) for c, b in disc["bdfs"].items()}
     bdf = {on[c]: b for c, b in disc["bdfs"].items() if on[c]}
-    up = set()  # (port, lower tray, higher tray, ASIC, channel)
-    for c, m in disc["links"].items():
-        for ch, (rc, rch) in m.items():
-            if on.get(c) and on.get(rc) and on[c][0] < on[rc][0]:
-                e, f = UBB_ETH_PORT_OF.get((on[c][1], ch)), UBB_ETH_PORT_OF.get((on[rc][1], rch))
-                if e == f and e and e[0] == "QSFP_DD" and e[1] in CABLE_PORTS:
-                    up.add((e[1], on[c][0], on[rc][0], on[c][1], ch))
-    fits = []
-    for i, lay in enumerate(layouts):
-        want = {
+
+    def lanes(spec: dict) -> set:  # (port, lower tray, higher tray, ASIC, channel)
+        return {
             (int(p), a, b, asic, ch)
-            for p, pairs_ in lay["cables"].items()
+            for p, pairs_ in spec.items()
             for a, b in pairs_
             for asic, ch in UBB_ETH_PORTS[("QSFP_DD", int(p))]
             if (a, asic) in bdf and (b, asic) in bdf
         }
-        fits.append((len(want - up) + len(up - want), -len(want), i, want))
-    _, _, i, want = min(fits)
+
+    def seen_on(ports) -> set:
+        found = set()
+        for c, m in disc["links"].items():
+            for ch, (rc, rch) in m.items():
+                if on.get(c) and on.get(rc) and on[c][0] < on[rc][0]:
+                    e, f = UBB_ETH_PORT_OF.get((on[c][1], ch)), UBB_ETH_PORT_OF.get((on[rc][1], rch))
+                    if e == f and e and e[0] == "QSFP_DD" and e[1] in ports:
+                        found.add((e[1], on[c][0], on[rc][0], on[c][1], ch))
+        return found
+
+    up, low = seen_on(CABLE_PORTS), seen_on(FAMILY_PORTS)
+    cables = [sum(map(len, lay["cables"].values())) for lay in layouts]
+    floor = next((i for i, lay in enumerate(layouts) if low and low <= lanes(lay.get("family", {}))), None)
+    fits = []
+    for i, lay in enumerate(layouts):
+        if floor is None or cables[i] >= cables[floor]:
+            want = lanes(lay["cables"])
+            fits.append((len(want - up) + len(up - want), -len(want), i != floor, i, want))
+    *_, i, want = min(fits)
     name, ring = layouts[i]["name"], layouts[i].get("ring", [])
+    confirmed = layouts[i].get("confirmed", True)
     missing = []
     for p, a, b in sorted({k[:3] for k in want - up}):
-        lanes = sorted(k[3:] for k in want - up if k[:3] == (p, a, b))
-        ends = [{"a": link_end(bdf[(a, asic)], ch), "b": link_end(bdf[(b, asic)], ch)} for asic, ch in lanes]
-        missing.append({"port": p, "trays": [a, b], "ring": p in ring, "ends": ends})
+        absent = sorted(k[3:] for k in want - up if k[:3] == (p, a, b))
+        ends = [{"a": link_end(bdf[(a, asic)], ch), "b": link_end(bdf[(b, asic)], ch)} for asic, ch in absent]
+        missing.append({"port": p, "trays": [a, b], "ring": confirmed and p in ring, "ends": ends})
     unknown = up - want
     seen = ", ".join(f"tray {a}<->{b} port {p} ASIC U{asic} ch {ch}" for p, a, b, asic, ch in sorted(up))
-    confirmed = layouts[i].get("confirmed", True)
-    status = FAIL if confirmed and any(m["ring"] for m in missing) else WARN if missing or unknown else PASS
+    status = FAIL if any(m["ring"] for m in missing) else WARN if missing or unknown else PASS
     details = (
         f"cable layout {name}{'' if confirmed else ' (not confirmed, absent cables not judged)'}: {len(missing)} cables absent"
         + (f"; layout unknown, lanes up: {seen}" if unknown else "")
