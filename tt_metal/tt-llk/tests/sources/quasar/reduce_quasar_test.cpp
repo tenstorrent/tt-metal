@@ -97,6 +97,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+    // As llk_unpack_AB_reduce_uninit: both unpackers back to the table format.
+    if (reduce_src_2x<POOL_TYPE, REDUCE_DIM>(formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst))
+    {
+        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(formats.unpack_A_src, formats.unpack_A_dst);
+        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(formats.unpack_A_src, formats.unpack_A_dst);
+    }
 }
 
 #endif
