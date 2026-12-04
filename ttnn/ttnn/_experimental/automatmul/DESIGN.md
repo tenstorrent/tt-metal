@@ -195,7 +195,8 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
       kernels (segfault in `matmul_reduce_scatter`'s launch on QB2, b73cba7 / c2c4f53; gone with the plain scan).
     - **Hardware (QB2, main 21a3626 + release + GCL merge b87056f45f0 + GRD, tree 7626328896c, p03t08, reset first):**
       the automatmul suite 1022 passed / 147 skipped / 0 failed (test_automatmul 164, _1d 82, _act 127, _act_fast 241,
-      _ccl 49, _epi 118, _guard 22, _l1room 11, _l1s 81, _mlp 17, _raw 110; _glxmesh 142 skipped: Galaxy only).
+      _ccl 49, _epi 118, _guard 22, _l1room 11, _l1s 81, _mlp 17, _raw 110; _glxmesh 142 skipped: Galaxy only);
+      test_automatmul_kargs (device-free, sandbox) 7 / 7 with the guard and 7 / 7 with `K6=0`.
     - **L1S gather (forced decode K split).** The gather builder picks its own senders (up to 2 / 4 per band among
       the members, start-corner first). With `plan="gather:ks=2"` the second sender of each K part sits at its
       column's far corner and its tree wraps through the other K part's column: K6, on either NoC (the unfiltered
