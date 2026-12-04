@@ -30,6 +30,18 @@ PTail built for both sizes (bind(chunk=) per request). Two runs, the same tokens
                          is the gate; plus the same request on the main 5120 model (first token, logits / taps PCC: another chunking, not a
                          gate) and both latencies (synced wall per request, zone chunk ms, PTail.finish ms; median of TAILG2_REPS).
 The sink tracker (programs built after warm + a dry request on each size) must stay 0, as in the base test.
+
+TAILG2_PROF=1 (coordinator 12-04 ~01:10Z: size trace B): the zone / final chunk's time split, per size (the main model, and the 1024 sibling with
+TAILG2_LANE=1024 cmp), per n of TAILG2_PROF_NS (default: one full and one partial zone chunk at start 0 of each size):
+  served  the request as served (tail bound), synced per request (median of TAILG2_REPS): wall, chunk, PTail.finish
+  layers  the same chunk with a sync before and after every layer (and begin_chunk / embed): per layer the host enqueue ms (call -> return,
+          the device idle at the call) and the drain ms (return -> synced): host-bound when the drain is ~0
+  steps   for the layers of TAILG2_PROF_STEPS (default 10, 20, 30), the same split per block step (engram / attention / MoE / shared expert ...)
+  pipe    the chunk with no sync inside (one at the end), the host enqueue ms of every layer: the eager served path's host total
+  trace   (TAILG2_PROF_TRACE=1) every layer captured as its own trace (tail unbound: its select-ids write is a host write) and replayed:
+          the device-only ms per layer (median of 5 replays) = what a traced chunk pays; a layer whose capture fails is logged with the error
+          and run eager. Engram jobs: ENGRAM_TABLE as the run sets it (their waits land in layers 1 / 14; model.engram_times logged).
+Out: res["prof"] + 'TAILG2 ... prof' lines. No gate (diagnostics).
 """
 
 from __future__ import annotations
@@ -81,6 +93,10 @@ RESUME_PCC = float(os.environ.get("TAILG2_RESUME_PCC", "0.995"))
 LANE = int(os.environ.get("TAILG2_LANE", "0"))  # (0: off; 1024: the lane test above)
 LANE_MODE = os.environ.get("TAILG2_LANE_MODE", "cmp")
 LANE_REF = os.environ.get("TAILG2_LANE_REF", OUT)
+PROF = os.environ.get("TAILG2_PROF", "0") == "1"
+PROF_NS = [int(v) for v in os.environ.get("TAILG2_PROF_NS", "").split(",") if v.strip()]
+PROF_STEPS = [int(v) for v in os.environ.get("TAILG2_PROF_STEPS", "10,20,30").split(",") if v.strip()]
+PROF_TRACE = os.environ.get("TAILG2_PROF_TRACE", "1") == "1"
 
 
 def _pcc(a, b) -> float:
@@ -356,6 +372,13 @@ def test_tail_g2(mesh_device, monkeypatch):
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         assert good, res["resume"]
         return
+    if PROF:
+        _prof_zone(PT, model, lane_model, tail, request, res, rid, mesh_device)
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        res["result"] = "PROF_DONE"
+        logger.info(f"TAILG2_RESULT {rid}: PROF_DONE")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        return
     if LANE:
         good = _lane_g1(request, stash_rows, cs_rows, m, model, lane_model, res, rid, cols)
         res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
@@ -467,6 +490,247 @@ def test_tail_g2(mesh_device, monkeypatch):
     logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
     json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
     assert ok, per
+
+
+_STEP_GROUP = {
+    "engram_rows": "engram",
+    "engram_kv": "engram",
+    "engram_add": "engram",
+    "router": "moe",
+    "experts": "moe",
+    "shared_expert": "shared_expert",
+    "moe_add": "moe",
+}
+
+
+def _step_group(name: str) -> str:
+    if name in _STEP_GROUP:
+        return _STEP_GROUP[name]
+    if name.startswith("ffn") or name == "ffn_residual":
+        return "ffn_glue"
+    return "attention"  # (attn_hc .. attn_residual: q_a, kv, compressor, indexer, attention)
+
+
+def _prof_zone(PT, model, lane_model, tail, request, res, rid, md):
+    """TAILG2_PROF: see the module docstring. Every timing is synced wall clock on the host (time.perf_counter)."""
+    import ttnn
+
+    med = lambda xs: round(sorted(xs)[len(xs) // 2], 3) if xs else None  # noqa: E731
+    seq = int(S.data["target"]["seq"])
+    sizes = [(model.chunk, model)] + ([(lane_model.chunk, lane_model)] if lane_model is not None else [])
+    out = {}
+
+    def sync():
+        ttnn.synchronize_device(md)
+
+    def groups_of(per):
+        g = {"L0-19": 0.0, "L20": 0.0, "L21-36": 0.0, "L37-39": 0.0}
+        for i, v in per.items():
+            k = "L0-19" if i < 20 else "L20" if i == 20 else "L21-36" if i < 37 else "L37-39"
+            g[k] += v
+        return {k: round(v, 3) for k, v in g.items()}
+
+    for c, pm in sizes:
+        ns = PROF_NS or [c, c - 300]
+        for n in ns:
+            if n > c:
+                continue  # (one zone chunk at start 0: the request is its own final chunk)
+            key = f"{c}/n{n}"
+            tokens = torch.randint(
+                100, 120000, (n,), generator=torch.Generator().manual_seed(2468 + n), dtype=torch.int64
+            )
+            rec = {}
+            # ---- served (tail bound), synced per request
+            lat = [request("rel7", n, tokens, timed=True, pm=pm) for _ in range(REPS)]
+            rec["served"] = dict(
+                wall_ms=med([x["wall"] for x in lat]),
+                chunk_ms=med([v for x in lat for v in x["times"]["zone"]]),
+                finish_ms=med([x["fin"] for x in lat]),
+            )
+            # ---- layers / steps: a sync around every layer (and every step of PROF_STEPS); pipe: no sync inside
+            orig_layer, orig_begin, orig_embed = pm.layer, pm.begin_chunk, pm.embed
+            step_tab, patched = {}, []
+
+            def timed_steps(L):
+                blk = pm.blocks[L]
+                saved = dict(blk.fns)
+                for name, fn in saved.items():
+
+                    def wrap(*a, _fn=fn, _name=name, **k):
+                        if not mode["sync"]:
+                            return _fn(*a, **k)
+                        sync()
+                        t0 = time.perf_counter()
+                        r_ = _fn(*a, **k)
+                        t1 = time.perf_counter()
+                        sync()
+                        step_tab.setdefault(L, []).append((_name, (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3))
+                        return r_
+
+                    blk.fns[name] = wrap
+                blk.__dict__.pop("_lean_ov", None)
+                patched.append((blk, saved))
+
+            mode = {"sync": True, "host": {}, "drain": {}}
+
+            def layer_w(i, h, start, st, end=None):
+                if mode["sync"]:
+                    sync()
+                t0 = time.perf_counter()
+                o = orig_layer(i, h, start, st, end=end)
+                t1 = time.perf_counter()
+                mode["host"][i] = mode["host"].get(i, 0.0) + (t1 - t0) * 1e3
+                if mode["sync"]:
+                    sync()
+                    mode["drain"][i] = mode["drain"].get(i, 0.0) + (time.perf_counter() - t1) * 1e3
+                return o
+
+            def wrap_plain(fn, label):
+                def w(*a, **k):
+                    if mode["sync"]:
+                        sync()
+                    t0 = time.perf_counter()
+                    o = fn(*a, **k)
+                    t1 = time.perf_counter()
+                    mode["host"][label] = mode["host"].get(label, 0.0) + (t1 - t0) * 1e3
+                    if mode["sync"]:
+                        sync()
+                        mode["drain"][label] = mode["drain"].get(label, 0.0) + (time.perf_counter() - t1) * 1e3
+                    return o
+
+                return w
+
+            for L in PROF_STEPS:
+                if L in pm.blocks:
+                    timed_steps(L)
+            pm.layer, pm.begin_chunk, pm.embed = (
+                layer_w,
+                wrap_plain(orig_begin, "begin_chunk"),
+                wrap_plain(orig_embed, "embed"),
+            )
+            try:
+                request("rel7", n, tokens, pm=pm)  # (one pass with every sync)
+                lay = {k: (round(mode["host"][k], 3), round(mode["drain"].get(k, 0.0), 3)) for k in mode["host"]}
+                host_l = {i: v[0] for i, v in lay.items() if isinstance(i, int)}
+                tot_l = {i: v[0] + v[1] for i, v in lay.items() if isinstance(i, int)}
+                rec["layers"] = dict(
+                    per_layer={str(k): v for k, v in lay.items()},
+                    host_by_group=groups_of(host_l),
+                    synced_by_group=groups_of(tot_l),
+                    host_sum=round(sum(host_l.values()), 3),
+                    synced_sum=round(sum(tot_l.values()), 3),
+                )
+                steps = {}
+                for L, rows in step_tab.items():
+                    g = {}
+                    for name, h_, d_ in rows:
+                        a = g.setdefault(_step_group(name), [0.0, 0.0])
+                        a[0] += h_
+                        a[1] += d_
+                    steps[str(L)] = dict(
+                        by_group={k: (round(v[0], 3), round(v[1], 3)) for k, v in g.items()},
+                        per_step=[(nm, round(h_, 3), round(d_, 3)) for nm, h_, d_ in rows],
+                    )
+                rec["steps"] = steps
+                step_tab.clear()
+                # pipe: no sync inside the chunk; the host enqueue per layer (one sync at the end, in request)
+                mode.update(sync=False, host={}, drain={})
+                tp = time.perf_counter()
+                request("rel7", n, tokens, pm=pm)
+                rec["pipe"] = dict(
+                    wall_ms=round((time.perf_counter() - tp) * 1e3, 3),
+                    host_by_group=groups_of({i: v for i, v in mode["host"].items() if isinstance(i, int)}),
+                    host_sum=round(sum(v for i, v in mode["host"].items() if isinstance(i, int)), 3),
+                    begin_embed_host=round(mode["host"].get("begin_chunk", 0.0) + mode["host"].get("embed", 0.0), 3),
+                )
+            finally:
+                pm.layer, pm.begin_chunk, pm.embed = orig_layer, orig_begin, orig_embed
+                for blk, saved in patched:
+                    blk.fns.clear()
+                    blk.fns.update(saved)
+                    blk.__dict__.pop("_lean_ov", None)
+            et = getattr(pm, "engram_times", None)
+            rec["engram_times"] = {str(k): v for k, v in et.items()} if isinstance(et, dict) else None
+            # ---- trace: every layer its own capture, replayed (tail unbound)
+            if PROF_TRACE:
+                rec["trace"] = _prof_trace(pm, tokens, n, seq, md, groups_of, med)
+            out[key] = rec
+            logger.info(f"TAILG2 {rid} prof {key}: {json.dumps(rec, default=str)}")
+    res["prof"] = out
+
+
+def _prof_trace(pm, tokens, n, seq, md, groups_of, med):
+    """one zone chunk at start 0 layer by layer, each layer captured as a trace and replayed (median of 5 synced replays = its device ms)"""
+    import ttnn
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+    C = pm.chunk
+    plan = PT_zone_plan(pm, n)
+    assert len(plan) == 1 and plan[0][2] is None, plan
+    prev = tail_api.install(None)
+    st = pm.new_state(seq)
+    dev, errs, cap_ms = {}, {}, {}
+    try:
+        ids = torch.full((C,), 0xFFFFFFFF, dtype=torch.int64)
+        ids[:n] = tokens[:n]
+        st.note_tokens(ids, 0, n)
+        pm.begin_chunk(ids, 0, last=None)
+        if hasattr(pm, "wait_engram"):
+            pm.wait_engram()
+        h = pm.embed(ids, 0)
+        ttnn.synchronize_device(md)
+        for i in pm.layers:
+            t0 = time.perf_counter()
+            tid, h2 = None, None
+            try:
+                tid = ttnn.begin_trace_capture(md, cq_id=0)
+                try:
+                    h2 = pm.layer(i, h, 0, st, end=n)
+                finally:
+                    ttnn.end_trace_capture(md, tid, cq_id=0)
+                cap_ms[i] = round((time.perf_counter() - t0) * 1e3, 1)
+                ttnn.execute_trace(md, tid, cq_id=0, blocking=True)  # (the capture recorded only: this computes h2)
+                ts = []
+                for _ in range(5):
+                    ttnn.synchronize_device(md)
+                    tr = time.perf_counter()
+                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(md)
+                    ts.append((time.perf_counter() - tr) * 1e3)
+                dev[i] = med(ts)
+            except Exception as e:  # noqa: BLE001 - a layer that cannot be captured is a finding; it runs eager
+                errs[str(i)] = f"{type(e).__name__}: {str(e)[:400]}"
+                if h2 is None:
+                    h2 = pm.layer(i, h, 0, st, end=n)
+            finally:
+                if tid is not None:
+                    try:
+                        ttnn.release_trace(md, tid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            pm.free(h)
+            h = h2
+        ttnn.synchronize_device(md)
+        pm.free(h)
+        if hasattr(pm, "end_chunk"):
+            pm.end_chunk(st)
+    finally:
+        st.free()
+        tail_api.install(prev)
+    return dict(
+        device_ms_by_layer={str(k): v for k, v in dev.items()},
+        device_by_group=groups_of(dev),
+        device_sum=round(sum(dev.values()), 3),
+        layers_traced=len(dev),
+        capture_errors=errs,
+        capture_ms_median=med(list(cap_ms.values())),
+    )
+
+
+def PT_zone_plan(pm, n):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    return PT.zone_plan(n, pm.chunk, exact_rows=pm.exact_rows() if pm.decoder else 2668)
 
 
 def _lane_g1(request, stash_rows, cs_rows, m, model, lane_model, res, rid, cols):
