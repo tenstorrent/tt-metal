@@ -80,7 +80,7 @@ FORCE_INLINE void ple_ids() {
         // column j of the 512 (slot j / 128): run q (16 columns) -> tile q / 2, face (u / 16) * 2 + q % 2
         for (uint32_t q = 0; q < 32; ++q) {
             const uint32_t face = (u >> 4) * 2 + (q & 1);
-            const uint32_t dst = xl + (q >> 1) * XTB + (face * 256 + (u & 15) * 16) * 2;
+            const uint32_t dst = xl + (q >> 1) * XTB + (face * (C::TR < 16 ? C::TR * 16 : 256) + (u & 15) * 16) * 2;
             noc_async_write(rows + q * 32, get_noc_addr(px, py, dst), 32);
         }
     }
@@ -358,11 +358,14 @@ FORCE_INLINE void ple_glue() {
         invalidate_l1_cache();
         lap(0);
         int64_t A = 0, D = 0, Q = 0, V = 0;
-        const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // tile words of row u, face column 0
+        const uint32_t row =
+            ((u >> 4) * 2) * (C::TR < 16 ? C::TR * 16 : 256) + (u & 15) * 16;  // tile words of row u, face column 0
         for (uint32_t q = 0; q < C::KT / 2; ++q) {
             for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t* kp = reinterpret_cast<const uint32_t*>(kbuf + (q0 + q) * LTB) + row + f * 256;
-                const uint32_t* vp = reinterpret_cast<const uint32_t*>(vbuf + (q0 + q) * LTB) + row + f * 256;
+                const uint32_t* kp = reinterpret_cast<const uint32_t*>(kbuf + (q0 + q) * LTB) + row +
+                                     f * (C::TR < 16 ? C::TR * 16 : 256);
+                const uint32_t* vp = reinterpret_cast<const uint32_t*>(vbuf + (q0 + q) * LTB) + row +
+                                     f * (C::TR < 16 ? C::TR * 16 : 256);
                 const uint32_t j0 = q * 32 + f * 16;
                 for (uint32_t c = 0; c < 16; ++c) {
                     const int32_t k = ple::q32(kp[c], 16);
@@ -475,10 +478,11 @@ FORCE_INLINE void ple_glue() {
         lap(3);
         const int32_t sg = res[(u * 4 + b) * 4 + 0], al = res[(u * 4 + b) * 4 + 1];
         const uint32_t* rv = rsave + u * CH;
-        const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;
+        const uint32_t row = ((u >> 4) * 2) * (C::TR < 16 ? C::TR * 16 : 256) + (u & 15) * 16;
         for (uint32_t q = 0; q < C::KT / 2; ++q) {
             for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t* vp = reinterpret_cast<const uint32_t*>(vbuf + (q0 + q) * LTB) + row + f * 256;
+                const uint32_t* vp = reinterpret_cast<const uint32_t*>(vbuf + (q0 + q) * LTB) + row +
+                                     f * (C::TR < 16 ? C::TR * 16 : 256);
                 const uint32_t j0 = q * 32 + f * 16;
                 for (uint32_t c = 0; c < 16; ++c) {
                     const uint32_t j = j0 + c;

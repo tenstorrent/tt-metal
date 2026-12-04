@@ -350,11 +350,13 @@ FORCE_INLINE uint32_t scan(Heap* h, uint32_t rank, uint32_t lbuf, uint32_t flags
             const uint32_t base = (s * C::NT + rank) * 32;
             for (uint32_t j = 0; j < NU; ++j) {
                 const uint32_t u = C::NR * j + R;
-                const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
+                const uint32_t row = ((u >> 4) * 2) * (C::TR < 16 ? C::TR * 16 : 256) +
+                                     (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
                 Heap& hp = h[j];
                 uint32_t tk = hp.thr();
                 for (uint32_t fc = 0; fc < 2; ++fc) {
-                    const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + s * C::LTB + (row + fc * 256) * 4);
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(
+                        lbuf + s * C::LTB + (row + fc * (C::TR < 16 ? C::TR * 16 : 256)) * 4);
                     uint32_t v[16];
 #pragma GCC unroll 16
                     for (uint32_t c = 0; c < 16; ++c) {
@@ -570,7 +572,7 @@ FORCE_INLINE void hd_merge() {
         // row u of the [TR, 512] tile buffer: run r (columns 16 r .. 16 r + 15) -> tile r / 2, face (u/16)*2 + r%2
         for (uint32_t r = 0; r < 12; ++r) {
             const uint32_t face = (u >> 4) * 2 + (r & 1);
-            const uint32_t dst = cbuf + (r >> 1) * XTB + (face * 256 + (u & 15) * 16) * 2;
+            const uint32_t dst = cbuf + (r >> 1) * XTB + (face * (C::TR < 16 ? C::TR * 16 : 256) + (u & 15) * 16) * 2;
             noc_async_write(enc + r * 32, get_noc_addr(px, py, dst), 32);
         }
         noc_async_write_barrier();
