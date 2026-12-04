@@ -237,6 +237,11 @@ class BlockTopKRouting:
                 [ttnn.create_global_semaphore(mesh_device, ccl_manager.ccl_cores, 0) for _ in range(2)]
                 for _ in range(2)
             ]
+            # The reduced tensors and the gathered pair exist from here on, before any trace can be captured: a
+            # replay writes to its capture-time addresses. Two fetches leave the pair's turn where it was.
+            self._reduced = [self._alloc([1, num_heads, self.cells_pad, self.reduced_dim]) for _ in range(2)]
+            for _ in range(2):
+                ccl_manager.get_ag_ping_pong_buffer(tuple(self._reduced[1].shape), 2, sp_axis)
 
     # ------------------------------------------------------------------ per-request constants
 
@@ -761,10 +766,7 @@ class BlockTopKRouting:
         its shape, so consecutive calls alternate between two buffers: a peer's gather for the next call never lands
         in the buffer this device still reads. Neither is the caller's to deallocate."""
         assert self.reduce_mode != "mean64", "mean64 pools inside the routing program"
-        H, C = self.num_heads, self.reduced_dim
-        assert tuple(q.shape) == (1, H, self.rows, self.head_dim), (q.shape, self.rows)
-        if self._reduced is None:
-            self._reduced = [self._alloc([1, H, self.cells_pad, C]) for _ in range(2)]
+        assert tuple(q.shape) == (1, self.num_heads, self.rows, self.head_dim), (q.shape, self.rows)
         reduced_q, reduced_k = self._reduced
         self._run_reduce(q, k, None, reduced_q, reduced_k)
         return reduced_q, self._gather(reduced_k)
