@@ -813,6 +813,57 @@ def test_group_norm_with_offset_shard_grid(device, shape, core_grid, grid_offset
 
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("use_welford", statistics_backend_values, ids=statistics_backend_ids)
+def test_group_norm_block_sharded_row_major_non_aligned_channels_with_mask(device, use_welford):
+    # C=48 with 6 groups on 2 channel cores is 24 channels (3 whole groups) per core, so each core's masks must
+    # start at columns 0, 8, 16. A mask built for padded 32-wide slices (4 groups per core) would shift core 1.
+    N, C, H, W, num_groups = 1, 48, 1, 64, 6
+    grid_size = ttnn.CoreGrid(y=2, x=2)
+    channel_cores = grid_size.x  # ROW_MAJOR shard orientation splits C across grid.x
+
+    torch.manual_seed(0)
+    torch_input_tensor = torch.randn((N, C, H, W))
+    group_size = C // num_groups
+    for g in range(num_groups):  # each group gets its own scale and offset, so a wrong mask changes the result
+        sl = slice(g * group_size, (g + 1) * group_size)
+        torch_input_tensor[:, sl] = torch_input_tensor[:, sl] * (g + 1) + 2 * g
+    torch_output_tensor = torch.nn.functional.group_norm(torch_input_tensor, num_groups)
+    torch_output_tensor = torch_output_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
+
+    input_tensor = torch_input_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
+    input_tensor = ttnn.from_torch(
+        input_tensor,
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, channel_cores, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
+
+    shard_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size.x - 1, grid_size.y - 1))}
+    )
+    shard_shape = N * H * W // grid_size.y, C // grid_size.x
+    shard_spec = ttnn.ShardSpec(shard_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    sharded_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.BLOCK_SHARDED, ttnn.types.BufferType.L1, shard_spec
+    )
+    input_tensor = ttnn.to_memory_config(input_tensor, sharded_mem_config)
+
+    output_tensor = ttnn.group_norm(
+        input_tensor,
+        num_groups=num_groups,
+        input_mask=input_mask_tensor,
+        memory_config=sharded_mem_config,
+        core_grid=grid_size,
+        use_welford=use_welford,
+    )
+    output_tensor = ttnn.to_torch(ttnn.from_device(ttnn.to_memory_config(output_tensor, ttnn.L1_MEMORY_CONFIG))).float()
+    assert (output_tensor - torch_output_tensor.float()).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
 @pytest.mark.parametrize("N, C, H, W, num_groups", BLOCK_SHARDED_V2_8X8_SANITY_SHAPES)
 @pytest.mark.parametrize("use_welford", statistics_backend_values, ids=statistics_backend_ids)
 @pytest.mark.parametrize("specify_grid", [True])

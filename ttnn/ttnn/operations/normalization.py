@@ -470,6 +470,9 @@ def dram_group_norm_params_from_torch(
     # Calculate number of virtual columns that will be used
     dev_core_grid = core_grid or device.core_grid
     num_virtual_cols = dram_group_norm_virtual_columns(dev_core_grid, channels_per_device, groups_per_device)
+    # Non-aligned C: gamma/beta and the mask are built as one chunk (gamma/beta padded to a multiple of 32).
+    # Every slice the op splits across cores reads the same groups, so one chunk serves all of them.
+    num_param_chunks = num_virtual_cols if channels_per_device % 32 == 0 else 1
     tt_params = []
     torch_params_itr = [torch_params] if isinstance(torch_params, torch.Tensor) else torch_params
 
@@ -480,10 +483,7 @@ def dram_group_norm_params_from_torch(
             computed_channels_per_device == channels_per_device
         ), f"Computed number of channels per device: {computed_channels_per_device} not equal to provided number of channels per device: {channels_per_device}"
         torch_sharded_lst = [
-            # Non-aligned C: gamma/beta are one chunk padded to a multiple of 32, matching the padded input.
-            ttnn.create_group_norm_weight_bias_rm(
-                t, channels_per_device, num_virtual_cols if channels_per_device % 32 == 0 else 1
-            )
+            ttnn.create_group_norm_weight_bias_rm(t, channels_per_device, num_param_chunks)
             for t in torch_param.chunk(num_devices)
         ]
         tensor_to_shard = torch.cat(torch_sharded_lst, dim=0)
@@ -499,7 +499,7 @@ def dram_group_norm_params_from_torch(
 
     tt_params = tt_params[0] if isinstance(torch_params, torch.Tensor) else tt_params
     if return_mask:
-        tt_mask = ttnn.create_group_norm_input_mask(channels_per_device, groups_per_device, num_virtual_cols, dtype)
+        tt_mask = ttnn.create_group_norm_input_mask(channels_per_device, groups_per_device, num_param_chunks, dtype)
         tt_mask = ttnn.to_device(tt_mask, device)
         return tt_params, tt_mask
     else:
