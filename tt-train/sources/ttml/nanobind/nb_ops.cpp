@@ -566,7 +566,7 @@ void py_module(nb::module_& m) {
             &ttml::ops::split,
             nb::arg("tensor"),
             nb::arg("sizes"),
-            nb::arg("dim"),
+            nb::arg("dim") = 0,
             "Split a tensor (rank >= 1) into contiguous chunks of positive `sizes` along `dim` (negative dim counts "
             "from the end; sizes must sum to shape[dim], raising ValueError otherwise). Backward reconstructs the "
             "input "
