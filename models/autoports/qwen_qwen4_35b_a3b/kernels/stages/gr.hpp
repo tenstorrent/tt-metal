@@ -237,9 +237,14 @@ ALWI void copy(uint32_t cb, uint32_t i, uint32_t d) {
     copy_init(cb);
     copy_tile(cb, i, d);
 }
-ALWI void scale(uint32_t d, uint32_t bits) {
+ALWI void scale(uint32_t d, uint32_t bits, VectorMode vm = VectorMode::RC) {
     binop_with_scalar_tile_init();
-    mul_unary_tile(d, bits);
+    mul_unary_tile(d, bits, vm);
+}
+// rows >= 16 of every glue tile are padding when TR <= 16 (B <= 16): elementwise SFPU work on faces 0, 1 only
+template <class C>
+constexpr VectorMode vm_of() {
+    return C::TR <= 16 ? VectorMode::R : VectorMode::RC;
 }
 ALWI void pack_from(uint32_t cb, uint32_t d0, uint32_t n) {
     pack_reconfig_data_format(cb);
@@ -267,6 +272,7 @@ FORCE_INLINE void gr_norm_tr() {
     using namespace gr;
     static_assert(C::T == 4, "GR glue: 4 column tiles per branch per core");
     constexpr uint32_t NT = 4 * C::T;
+    constexpr VectorMode VM = vm_of<C>();
     if constexpr (C::FIRST) {  // the persistent CBs: the pack thread owns their counters (r is updated in place)
         cb_reserve_back(C::CB_R, NT);
         cb_push_back(C::CB_R, NT);
@@ -283,13 +289,13 @@ FORCE_INLINE void gr_norm_tr() {
     for (uint32_t b = 0; b < 4; b++) {
         copy(C::CB_R, b * C::T, b);
         mul_binary_tile_init();
-        mul_binary_tile(b, b, b);
+        mul_binary_tile(b, b, b, VM);
         for (uint32_t t = 1; t < C::T; t++) {
             copy(C::CB_R, b * C::T + t, 4);
             mul_binary_tile_init();
-            mul_binary_tile(4, 4, 4);
+            mul_binary_tile(4, 4, 4, VM);
             add_binary_tile_init();
-            add_binary_tile(b, 4, b);
+            add_binary_tile(b, 4, b, VM);
         }
     }
     MATH((SFPU_UNARY_INIT(unused)));
@@ -338,10 +344,10 @@ FORCE_INLINE void gr_norm_tr() {
         for (uint32_t t = 0; t < C::T; t++) {
             copy(C::CB_R, b * C::T + t, t);
             mul_binary_tile_init();
-            mul_binary_tile(t, 4, t);
+            mul_binary_tile(t, 4, t, VM);
             copy(C::CB_W, b * C::T + t, 5);
             mul_binary_tile_init();
-            mul_binary_tile(t, 5, t);
+            mul_binary_tile(t, 5, t, VM);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -364,6 +370,7 @@ template <class C>
 FORCE_INLINE void gr_mid_tr() {
     using namespace gr;
     const bool has_h = get_arg_val<uint32_t>(C::RT + 1) != 0;
+    constexpr VectorMode VM = vm_of<C>();
     cb_wait_front(C::CB_DIN, C::ND);
     if constexpr (C::INJECT) {  // c = 2 sigmoid(inj / 4) (d tile 8, columns 0..3) -> per-branch broadcast tiles
         cb_wait_front(C::CB_MM, 2);
@@ -396,11 +403,11 @@ FORCE_INLINE void gr_mid_tr() {
         }
         binop_with_scalar_tile_init();
         for (uint32_t j = 0; j < 8; j++) {
-            mul_unary_tile(j, F_QUARTER);
+            mul_unary_tile(j, F_QUARTER, VM);
         }
         silu_tile_init();
         for (uint32_t j = 0; j < 8; j++) {
-            silu_tile(j);
+            MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), j, VM)));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -420,22 +427,23 @@ FORCE_INLINE void gr_x_tr() {
     cb_wait_front(C::CB_UIN, NT);
     cb_wait_front(C::CB_NF, NT);
     cb_reserve_back(C::CB_XB, C::T);
+    constexpr VectorMode VM = vm_of<C>();
     for (uint32_t t = 0; t < C::T; t++) {
         tile_regs_acquire();
         for (uint32_t b = 0; b < 4; b++) {
             const uint32_t d = b == 0 ? 0 : 1;
             copy(C::CB_UIN, b * C::T + t, d);
             sigmoid_tile_init();
-            sigmoid_tile(d);
+            sigmoid_tile<VM>(d);
             copy(C::CB_NF, b * C::T + t, 2);
             mul_binary_tile_init();
-            mul_binary_tile(d, 2, d);
+            mul_binary_tile(d, 2, d, VM);
             if (b) {
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                add_binary_tile(0, 1, 0, VM);
             }
         }
-        scale(0, F_QUARTER);
+        scale(0, F_QUARTER, VM);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(C::CB_XB);
@@ -454,6 +462,7 @@ FORCE_INLINE void gr_write_tr() {
     using namespace gr;
     cb_wait_front(C::CB_YIN, C::T);
     cb_wait_front(C::CB_C, 4);
+    constexpr VectorMode VM = vm_of<C>();
     for (uint32_t b = 0; b < 4; b++) {
         tile_regs_acquire();
         copy(C::CB_C, b, 4);
@@ -461,9 +470,9 @@ FORCE_INLINE void gr_write_tr() {
             copy(C::CB_R, t, t);
             copy(C::CB_YIN, t, 5);
             mul_binary_tile_init();
-            mul_binary_tile(5, 4, 5);
+            mul_binary_tile(5, 4, 5, VM);
             add_binary_tile_init();
-            add_binary_tile(t, 5, t);
+            add_binary_tile(t, 5, t, VM);
         }
         tile_regs_commit();
         cb_pop_front(C::CB_R, C::T);

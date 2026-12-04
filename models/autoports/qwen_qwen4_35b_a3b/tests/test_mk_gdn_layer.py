@@ -70,7 +70,7 @@ def gated_norm_ref(core, z, norm_w, eps=1e-6):
     return (hs * torch.sigmoid(z.reshape(-1, 128))).reshape(core.shape)
 
 
-def build(mesh, ck, L, B, gold, wdtype):
+def build(mesh, ck, L, B, gold, wdtype, fid=None):
     b = MkBuilder(mesh, batch=B, probe=True)
     tr = b.tr
     w_in, w_out, params, layer = chip_weights(ck, L)
@@ -82,7 +82,7 @@ def build(mesh, ck, L, B, gold, wdtype):
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
-    mv_in = b.add(Matvec("in_proj", w_in, rd.xfeed, wdtype=wdtype, out=o_in))
+    mv_in = b.add(Matvec("in_proj", w_in, rd.xfeed, wdtype=wdtype, out=o_in, fidelity=fid))
     gdn = GdnStage(mesh, params)
     cache = torch.load(f"{GOLD}/cache_after_prefill/layer_{L:02d}.pt")
     conv = torch.stack([cache["gdn.conv_state"][chip_channels(c), 1:4] for c in range(4)])  # [4, 2048, 3]
@@ -96,7 +96,7 @@ def build(mesh, ck, L, B, gold, wdtype):
     vbytes = 64 * brows if brows < 32 else 2048
     ybuf = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
     ar = FabricAllReduceStage("ar", ArOut(list(stream.cores), ybuf, sem_key="gr_y"))
-    mv_out = b.add(FarMatvec("out_proj", w_out, xo, ar, wdtype=wdtype))
+    mv_out = b.add(FarMatvec("out_proj", w_out, xo, ar, wdtype=wdtype, fidelity=fid))
     b.add(ar)
     add_gr_write(b, rd, ar_out=ar.out)
     prog = b.build()
@@ -134,7 +134,7 @@ def run(args):
         for L in args.layer:
             gold = torch.load(f"{GOLD}/layer_{L:02d}.pt")
             for B in args.B:
-                prog, T = build(mesh, ck, L, B, gold, args.wdtype)
+                prog, T = build(mesh, ck, L, B, gold, args.wdtype, args.fidelity)
                 stream, rd = T["stream"], T["rd"]
                 worst = {}
 
@@ -189,6 +189,7 @@ def main():
     p.add_argument("--B", type=int, nargs="+", default=[1, 4])
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--wdtype", default="bf16")
+    p.add_argument("--fidelity", default=None, help="in_proj / out_proj math fidelity (default: matvec DEFAULT_FID)")
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
