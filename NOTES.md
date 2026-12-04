@@ -25,7 +25,7 @@ Obligation o488: milestone `fix-landed` due 23:45 PST 12-03 (receipt after the l
     from Mystic with serving's call (`out/fin/{renders,switches}.jsonl`, `run.last.log`, marker `done`).
     Job exit 0 only when both passed; 6 = the tree's test or the driver failed; 7 = the clock or a signal.
 
-## Final state at 22:45 PST 12-03: landed, nothing left to do
+## Final state at 22:15 PST 12-03: landed, nothing left to do
 - Landed: origin/ltx-rt = d929be7e91de8c63211a30febe69b09f0a4504ab since 22:01 PST 12-03 (`ttp push` by `land1290.sh`
   after job 583's gate was met at 21:59 PST; `tt-project/t1290/landed.sha`). Landed note, o488 receipts `repro-blx04`
   and `fix-landed`, and note 9003f22dacc959cc to sulphur (delivered and read) are filed.
