@@ -408,9 +408,11 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     for i, wv in enumerate(ws):
         f = _flat(wv.reshape(1, -1).expand(RW, -1), NG, T)
         st[:, i, : f.shape[1]] = f
-    # QMK_PLE_WT_DRAM=1 (off by default until validated on device): DRAM fp32 tiles, interleaved: core s's 6 NWP
+    # wt_dram (validated on device at B 1 / 8 / 32 both ways, s13): DRAM fp32 tiles, interleaved: core s's 6 NWP
     # pages = tiles s 6 NWP .. (the BRISC reads them into the pool; no lockstep L1 tensor); else an L1 tensor
-    pl.wt_dram = os.environ.get("QMK_PLE_WT_DRAM", "0") == "1"
+    # default: on at TR >= 8 (the B 8 stack's L1 fit needs the 48 KB; +4..7 µs), off below; QMK_PLE_WT_DRAM=0/1 forces
+    ev = os.environ.get("QMK_PLE_WT_DRAM", "")
+    pl.wt_dram = ev == "1" if ev in ("0", "1") else tr >= 8
     pl.wt = _sharded_tiles(b.mesh, cores, st.reshape(NG, -1)) if not pl.wt_dram else ttnn.from_torch(_stream_to_mat(st.reshape(NG, -1).contiguous()), dtype=ttnn.float32,
                             layout=ttnn.TILE_LAYOUT, device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
