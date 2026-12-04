@@ -77,6 +77,7 @@ struct GdnRt {
     uint32_t peers_arg0;   // SPLIT > 1: NoC (x, y) of the item's other cores (block order, self skipped)
     uint32_t xbase;        // SPLIT > 1: items exchanged by this core earlier in this launch (cumulative XSEM, PIN slot)
     uint32_t in_x, in_y;   // IN_MODE 1: NoC of the core holding the in_proj tiles (and the WAIT_SEM it waits on)
+    uint32_t hold_arg0;    // IN_MODE 2: runtime-arg index of the holders' NoC (x, y) pairs
     uint32_t pos_addr;     // C::POS: int32 [1, 32] positions (one 128-B page; -1 = inactive row: no state write)
     uint32_t out_x, out_y;  // OUT_MODE 1: NoC of the core holding the output tiles
 };
@@ -105,11 +106,20 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
     }
     constexpr uint32_t E = C::IN_FP32 ? 4 : 2;
     constexpr uint32_t IN_TILE = C::IN_TR * 32 * E;
-    // IN_MODE 0: interleaved tensor (L1 / DRAM); 1: tiles at in_addr + t * IN_TILE on core (in_x, in_y) (matvec OutL1)
+    // IN_MODE 0: interleaved tensor (L1 / DRAM); 1: tiles at in_addr + t * IN_TILE on core (in_x, in_y) (matvec OutL1);
+    // 2: split over IN_H holder cores (holder i: tiles [i IN_P, (i + 1) IN_P) at in_addr + (t - i IN_P) * IN_TILE; NoC
+    // (x, y) pairs from runtime arg hold_arg0): the GDN cores' small reads spread over the holders (one holder serving
+    // every GDN core's ~33 reads was the input bottleneck: arrival spread ~8.5 ns per read in the core count)
     const auto in_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<C::IN_DRAM != 0>(), a.in_addr, IN_TILE);
     auto in_noc = [&](uint32_t page, uint32_t off) -> uint64_t {
         if constexpr (C::IN_MODE == 1) {
             return get_noc_addr(a.in_x, a.in_y, a.in_addr + page * IN_TILE + off);
+        } else if constexpr (C::IN_MODE == 2) {
+            const uint32_t hi = page / C::IN_P;
+            return get_noc_addr(
+                get_arg_val<uint32_t>(a.hold_arg0 + 2 * hi),
+                get_arg_val<uint32_t>(a.hold_arg0 + 2 * hi + 1),
+                a.in_addr + (page - hi * C::IN_P) * IN_TILE + off);  // fmt: skip
         } else {
             return in_acc.get_noc_addr(page, off);
         }
@@ -156,7 +166,8 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         noc_async_read(cv_acc.get_noc_addr(item), cv, REC_BYTES);
         if constexpr (sem_on(C::WAIT_SEM)) {
             if (!waited) {
-                if constexpr (C::IN_MODE == 1) {  // the holder's semaphore (OutL1 signals the holder), polled (trid 3)
+                if constexpr (C::IN_MODE >= 1) {  // the (first) holder's semaphore (OutL1 signals the holder), polled
+                                                  // (trid 3)
                     const uint64_t ra = get_noc_addr(a.in_x, a.in_y, get_semaphore(C::WAIT_SEM));
                     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + 33 * 64);
                     noc_async_read_set_trid(3);

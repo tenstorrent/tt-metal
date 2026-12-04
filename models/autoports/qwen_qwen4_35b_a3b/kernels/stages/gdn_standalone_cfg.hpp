@@ -36,7 +36,7 @@ struct GdnStandaloneCfg {
     static constexpr uint32_t CB_PIN = get_compile_time_arg_val(21);
     static constexpr uint32_t XSEM = get_compile_time_arg_val(22);
     static constexpr bool IN_PERM = get_compile_time_arg_val(23) != 0;
-    static constexpr uint32_t IN_MODE = 0, OUT_MODE = 0;
+    static constexpr uint32_t IN_MODE = 0, OUT_MODE = 0, IN_P = 1, IN_H = 1;
     static constexpr uint32_t POLL = 32;
     static constexpr uint32_t POS = 0, POS_DRAM = 0, CB_POS = 0;
     static constexpr uint32_t CB_TS = 9;

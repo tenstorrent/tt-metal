@@ -9,7 +9,7 @@
 //   0 head, 1 blk, 2 b0, 3 bstep, 4 nb, 5 in addr, 6 conv, 7 hc, 8 state, 9 out addr, 10 in_x, 11 in_y, 12 out_x,
 //   13 out_y, 14 wait target (cumulative, on the in holder's WAIT_SEM), 15 n_cons, 16.. peers (x, y) x (SPLIT - 1),
 //   then the consumers (x, y) x n_cons (SIGNAL_SEM += 1 on each when this core's output rows have landed), then
-//   (C::POS) the position tensor's address
+//   (C::POS) the position tensor's address, then (IN_MODE 2) the input holders (x, y) x IN_H
 #pragma once
 
 template <class C>
@@ -36,6 +36,7 @@ FORCE_INLINE GdnRt gdn_mk_rt() {
     a.cons_arg0 = r + 16 + 2 * (C::SPLIT - 1);
     a.xbase = 0;
     a.pos_addr = C::POS ? get_arg_val<uint32_t>(a.cons_arg0 + 2 * a.n_cons) : 0;  // after the consumers
+    a.hold_arg0 = a.cons_arg0 + 2 * a.n_cons + (C::POS ? 1 : 0);                  // IN_MODE 2: holders (x, y)
     return a;
 }
 

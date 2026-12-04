@@ -24,12 +24,22 @@ from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, x
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import in_proj_perm
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage, floor_us
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage, floor_us, gdn_input
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
 def build(
-    mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16", gdn_cores=None, rect=False, inactive=()
+    mesh,
+    B,
+    params,
+    layer_seed=0,
+    probe=False,
+    tiny=False,
+    inmode="bf16",
+    gdn_cores=None,
+    rect=False,
+    inactive=(),
+    holders=1,
 ):
     torch.manual_seed(layer_seed)
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
@@ -41,10 +51,16 @@ def build(
     # inmode: bf16 / fp32 in_proj output tiles, or perm (fp32, columns permuted by gdn_layout.in_proj_perm)
     in_dt = "bf16" if inmode == "bf16" else "fp32"
     perm = in_proj_perm() if inmode == "perm" else None
-    in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     xf = b.add(XFeed("x", PRODUCER, 2048, x_dram=x_tensor(mesh, x, tr)))
-    o_in = OutL1([PRODUCER], in_buf, "gdn_in")
+    workers = gdn_workers(b, gdn_cores, rect)
+    if holders > 1:  # the in_proj output split over the first GDN cores (GdnMk IN_MODE 2)
+        hold = workers[:holders]
+        in_buf, o_in = gdn_input(b, hold, in_dt)
+    else:
+        hold = [PRODUCER]
+        in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], in_dt, tile_rows=tr)
+        o_in = OutL1([PRODUCER], in_buf, "gdn_in")
     w_mv = [w[:, perm] for w in w_in] if perm is not None else w_in
     mv_in = b.add(Matvec("in_proj", w_mv, xf, out=o_in, out_dtype=in_dt))
     gdn = GdnStage(mesh, params)
@@ -52,14 +68,6 @@ def build(
     conv = torch.randn(b.chips, B, R.CONV_CH, 3, generator=gen).bfloat16().float() * 2.0
     S = torch.randn(b.chips, B, R.NV, 128, 128, generator=gen) * 0.02
     rec_t, s_t = gdn.make_state(conv, S)
-    used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs}
-    gx, gy = b.grid
-    workers = [(x_, y_) for y_ in range(gy) for x_ in range(gx) if (x_, y_) not in used]
-    if gdn_cores is not None:  # the layer's budget (outside the reader rectangles)
-        workers = workers[:gdn_cores]
-    if rect:  # + the reader rectangles' non-reader cores (idle while GDN runs: x feeds land there before / after)
-        busy = set(b.readers.cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
-        workers += [c for c in b.rect_cores if tuple(c) not in busy]
     pos_t = None
     if inactive:  # rows at position -1 keep their state / conv record
         pos = torch.zeros(1, 32, dtype=torch.int32)
@@ -72,14 +80,36 @@ def build(
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-    st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
-                     in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
+    st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=hold, in_key="gdn_in",
+                     in_target=o_in.targets[hold[0]], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
                      in_perm=perm is not None, pos_t=pos_t))  # fmt: skip
     xf2 = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=st.out_target))
     mv_out = b.add(Matvec("out_proj", w_out, xf2))
     prog = b.build()
     return prog, dict(x=x, mv_in=mv_in, mv_out=mv_out, st=st, gdn=gdn, in_buf=in_buf, out_buf=out_buf, rec_t=rec_t,
                       s_t=s_t, conv=conv, S=S, nt_in=nt_in, perm=perm)  # fmt: skip
+
+
+def gdn_workers(b, gdn_cores=None, rect=False):
+    """the GDN cores: outside the reader rectangles and other roles (capped at gdn_cores), + (rect) the rectangles'
+    non-reader cores"""
+    used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs}
+    gx, gy = b.grid
+    workers = [(x_, y_) for y_ in range(gy) for x_ in range(gx) if (x_, y_) not in used]
+    if gdn_cores is not None:  # the layer's budget (outside the reader rectangles)
+        workers = workers[:gdn_cores]
+    if rect:  # + the reader rectangles' non-reader cores (idle while GDN runs: x feeds land there before / after)
+        busy = set(b.readers.cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
+        workers += [c for c in b.rect_cores if tuple(c) not in busy]
+    return workers
+
+
+def in_rows(t, chip, rows, cols):
+    """the in_proj output rows from in_buf: one holder's shard [TR, P 32], or the holders' shards side by side"""
+    full = ttnn.to_torch(ttnn.get_device_tensors(t)[chip]).float()
+    tr, w = int(t.memory_config().shard_spec.shape[0]), full.shape[-1]
+    h = full.shape[0] // tr
+    return full.reshape(h, tr, w).permute(1, 0, 2).reshape(tr, h * w)[:rows, :cols]
 
 
 def shard(t, chip, rows, cols):
@@ -117,7 +147,7 @@ def run(args):
         params = [R.chip_slice(layer, c) for c in range(4)]
         for B in args.B:
             prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny, inmode=args.inmode,
-                            gdn_cores=args.gdn_cores, rect=args.rect, inactive=args.inactive)  # fmt: skip
+                            gdn_cores=args.gdn_cores, rect=args.rect, inactive=args.inactive, holders=args.holders)  # fmt: skip
             act = [r for r in range(B) if r not in args.inactive]
             inv = torch.argsort(T["perm"]) if T["perm"] is not None else None
             st = T["st"]
@@ -128,7 +158,7 @@ def run(args):
             for t in range(args.steps):
                 prog.run()
                 for c in range(4):
-                    raw = shard(T["in_buf"], c, B, R.WIDTH)
+                    raw = in_rows(T["in_buf"], c, B, R.WIDTH)
                     xin = raw[:, inv] if inv is not None else raw
                     o_dev = shard(T["out_buf"], c, B, 1024)
                     c0, s0 = conv_r[c].clone(), S_r[c].clone()
@@ -189,6 +219,7 @@ def main():
     p.add_argument("--inactive", type=int, nargs="*", default=[], help="rows at position -1 (state must not change)")
     p.add_argument("--gdn-cores", type=int, default=None, help="cap the cores outside the reader rectangles")
     p.add_argument("--rect", action="store_true", help="+ the reader rectangles' non-reader cores")
+    p.add_argument("--holders", type=int, default=1, help="in_proj output split over this many GDN cores (IN_MODE 2)")
     p.add_argument("--inmode", default="bf16", choices=["bf16", "fp32", "perm"], help="in_proj output format")
     args = p.parse_args()
     ok = run(args)

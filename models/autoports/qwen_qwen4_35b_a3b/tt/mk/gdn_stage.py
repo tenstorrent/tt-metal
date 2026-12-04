@@ -271,6 +271,22 @@ def floor_us(B: int, dram_gbs: float = 512.0) -> dict:
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage  # noqa: E402
 
 
+def gdn_input(b, holders, dtype: str, key="gdn_in"):
+    """The in_proj output split over several holder cores (GdnMk IN_MODE 2): -> (in_buf, OutL1) for
+    Matvec(out=OutL1, out_dtype=dtype) and GdnMk(in_buf=in_buf, in_core=holders, in_key=key,
+    in_target=OutL1.targets[holders[0]]). Holder i keeps tiles [i P, (i + 1) P), P = ceil(97 / len(holders)), in a
+    P-tile L1 shard (one tensor, same address on every holder). Spreading the GDN cores' ~33 small input reads per
+    item over the holders removes the single-holder hotspot (B 8, 64 GDN cores: input arrival spread 15 us)."""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import OutL1
+
+    holders = [tuple(int(v) for v in c) for c in holders]
+    nt = -(-R.WIDTH // 32)
+    P = -(-nt // len(holders))
+    buf = b.l1_sharded(holders, [b.tr, P * 32], dtype, tile_rows=b.tr)
+    dests = [(i * P, min((i + 1) * P, nt), False) for i in range(len(holders))]
+    return buf, OutL1(holders, buf, key, dests=dests)
+
+
 class GdnMk(Stage):
     """The GDN stage as a builder stage (kernels/stages/gdn_mk.hpp). Input: the in_proj output tiles [TR, 32] bf16,
     tile t at in_buf + t * tile bytes on core in_core (a matvec OutL1 with n0 = 0 into an L1 tensor there), ready when
@@ -292,7 +308,15 @@ class GdnMk(Stage):
                  pos_t=None):  # fmt: skip
         self.gdn, self.rec_t, self.s_t = gdn, rec_t, s_t
         self.cores_avail = [tuple(int(v) for v in c) for c in cores]
-        self.in_buf, self.in_core, self.in_key, self.in_target = in_buf, tuple(in_core), in_key, int(in_target)
+        # in_core: one holder core, or a list of holders (gdn_input: tiles split in IN_P-tile chunks over them)
+        hold = (
+            [tuple(int(v) for v in c) for c in in_core] if isinstance(in_core[0], (tuple, list)) else [tuple(in_core)]
+        )
+        self.in_holders, self.in_core = hold, hold[0]
+        self.in_key, self.in_target = in_key, int(in_target)
+        self.in_buf = in_buf
+        nt = -(-R.WIDTH // 32)
+        self.in_p = -(-nt // len(hold))
         self.out_buf, self.out_core, self.out_key = out_buf, tuple(out_core), out_key
         self.split_req, self.role_name = split, role
         self.in_perm = in_perm
@@ -348,7 +372,7 @@ class GdnMk(Stage):
         else:
             self.cb["PSUM"] = self.cb["PIN"] = self.cb["SCR"]  # unused
             self.xsem = 0
-        self.wait_sem = b.sem(self.in_key, [self.in_core])
+        self.wait_sem = b.sem(self.in_key, self.in_holders)
         self.sig_sem = b.sem(self.out_key, [self.out_core])
         self.out_target = b.sem_add(self.out_key, self.out_core, n)
 
@@ -359,7 +383,7 @@ class GdnMk(Stage):
                       CB_DELTA=cb["DELTA"], CB_ST=cb["ST"], CB_ON=cb["ON"], CB_SCR=cb["SCR"], CB_RECW=cb["RECW"],
                       CB_PSUM=cb["PSUM"], CB_PIN=cb["PIN"], XSEM=self.xsem, IN_FP32=int(self.in_fp32), IN_PERM=int(self.in_perm),
                       IN_DRAM=0, OUT_DRAM=0,
-                      IN_MODE=1, OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
+                      IN_MODE=2 if len(self.in_holders) > 1 else 1, IN_P=self.in_p, IN_H=len(self.in_holders), OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
                       SIGNAL_SEM=self.sig_sem, CB_TS=0, POLL=int(os.environ.get("QMK_GDN_POLL", "32")), POS=int(self.pos_t is not None), CB_POS=cb["POS"],
                       POS_DRAM=int(self.pos_t is not None
@@ -374,7 +398,8 @@ class GdnMk(Stage):
             _, h, blk, b0, bstep, nb, peers = by[tuple(core)]
             pn = [v for p in peers for v in b.noc_xy(p)]
             pos = [self.pos_t.buffer_address()] if self.pos_t is not None else []
-            return [h, blk, b0, bstep, nb] + addrs + [ix, iy, ox, oy, self.in_target, 1] + pn + [ox, oy] + pos
+            hold = [v for c in self.in_holders for v in b.noc_xy(c)] if len(self.in_holders) > 1 else []
+            return [h, blk, b0, bstep, nb] + addrs + [ix, iy, ox, oy, self.in_target, 1] + pn + [ox, oy] + pos + hold
 
         r = self.role_name
         return [
