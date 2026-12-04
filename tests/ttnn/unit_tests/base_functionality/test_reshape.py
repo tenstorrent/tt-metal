@@ -560,6 +560,50 @@ def test_reshape_view_of_over_padded_tile_input(shape, padded_shape, output_shap
     assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32], ids=["bfloat16", "float32", "int32"])
+@pytest.mark.parametrize(
+    "shape, padded_shape, output_shape",
+    [
+        ((2, 32, 64), (2, 64, 64), (64, 64)),
+        ((2, 64, 64), (2, 96, 64), (128, 64)),
+        ((2, 32, 40), (2, 32, 96), (64, 40)),
+        ((2, 32, 64), (2, 64, 64), (1, 64, 64)),
+        ((2, 16, 64), (2, 64, 64), (32, 64)),
+        ((2, 32, 64), (2, 64, 64), (4, 16, 64)),
+        ((2, 32, 64), (2, 64, 64), (2, 2048)),
+        ((2, 32, 64), (2, 64, 64), (4096,)),
+    ],
+    ids=[
+        "height_tile_multiples",
+        "height_tile_multiples_64",
+        "width_over_padded",
+        "rank_kept",
+        "height_to_tile_multiple",
+        "height_from_tile_multiple",
+        "width_changes",
+        "rank_1",
+    ],
+)
+def test_reshape_over_padded_tile_input_changing_last_two_dims(shape, padded_shape, output_shape, dtype, device):
+    """ttnn.reshape that changes either of the last two dims of a TILE tensor padded past the next multiple of 32, as
+    ttnn.tilize_with_val_padding gives. The output holds the input's values in row-major order, in TILE layout with
+    its padded shape rounded up to the next tile multiple."""
+    torch_input = full_range_input(shape, dtype)
+    row_major = ttnn.from_torch(torch_input, dtype=dtype, device=device)
+    input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0.0 if dtype != ttnn.int32 else 0)
+    assert tuple(input_tensor.padded_shape) == padded_shape
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.reshape(input_tensor, output_shape)
+
+    assert tuple(output.shape) == output_shape
+    assert output.dtype == dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    if len(output_shape) > 1:
+        assert list(output.padded_shape)[-2:] == [math.ceil(dim / 32) * 32 for dim in output_shape[-2:]]
+    assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
+
+
 @pytest.mark.parametrize(
     "input_shape, output_shape",
     [
