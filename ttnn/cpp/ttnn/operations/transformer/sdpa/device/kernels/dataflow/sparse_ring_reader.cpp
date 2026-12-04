@@ -576,9 +576,15 @@ void kernel_main() {
                         : decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
                 res_nb[i] = d.nb;
                 res_nq[i] = d.nq;
-                // a63: side blocks spread over the static (GQA sharing) order
-                res_qc[i] = (kGqaShare > 1 && side_on) ? sparse_balance::side_spread_chunk(d.q_chunk, num_q_chunks, side_first)
-                                                       : d.q_chunk;
+                res_qc[i] = d.q_chunk;
+                if constexpr (kGqaShare > 1 && side_on) {
+                    // a63 / a73: each side unit (side block, q head) at its own spread position of the GQA order
+                    const uint32_t per_g = kGqaShare * num_q_chunks;
+                    const uint32_t r = unit_at(pass_q_start + i) % (NH * num_q_chunks);
+                    const auto u = sparse_balance::share_side_unit(r % per_g, num_q_chunks, side_first, kGqaShare);
+                    res_qc[i] = u.q_chunk;
+                    res_nq[i] = (r / per_g) * kGqaShare + u.head;
+                }
                 if constexpr (balance_remote) {
                     res_imported |= swapped_in(pass_q_start + i) ? 1u << i : 0u;
                 }
