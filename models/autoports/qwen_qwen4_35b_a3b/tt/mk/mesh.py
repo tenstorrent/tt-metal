@@ -40,7 +40,7 @@ def set_mesh_env(topology: str = "torus"):
 # between 69 / 96 / 141 KB windows.
 L1_SIZE = 1536 * 1024
 KCFG_BASE = 41888  # Blackhole: L1 allocator base 112576 at the default window of 70688 B
-KERNEL_CONFIG_KB = int(os.environ.get("QMK_KERNEL_CONFIG_KB", "96"))  # 0: tt-metal's default
+KERNEL_CONFIG_KB = int(os.environ.get("QMK_KERNEL_CONFIG_KB", "200"))  # 0: tt-metal's default; 200: no gap
 
 
 def worker_l1_size(kernel_config_kb: int) -> int:
