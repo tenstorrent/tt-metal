@@ -5,6 +5,38 @@ factory + dispatch gate all wired; awaiting WH build + correctness
 validation.  Phases 2f-B through 2f-F still PLAN (blocked on CB budget
 decision — see appendix).
 
+## Phase 2f-A decision: COMMIT to rfft-r4 refactor (2026-12-05 ~02:15 IST)
+
+**Measurement** (`test_fft_perf_n2048_r4_vs_r2`, WH, B=16, N=2048, fp32):
+
+| path                                | time     | ns/pt  | rel_err  |
+|-------------------------------------|----------|--------|----------|
+| r2 SPL (shipped)                    | 0.709 ms | 21.63  | 1.67e-07 |
+| r4 SPL + HAS_R2_CLEANUP (2f-A)      | 0.566 ms | 17.28  | 1.67e-07 |
+| **r4 win**                          | **1.25×** | | bit-identical accuracy |
+
+Verdict: **r4 at NUM_TILES=2 is 1.25× faster than r2 at the same workload**,
+and accuracy is literally identical (both 1.67e-7).  The DMA-reduction
+benefit wins against the 50% SFPU-util cost.  The CB budget battle for
+the rfft-r4 refactor is justified.
+
+**Projected cryo-EM end-to-end impact** (applying measured 1.25× to the
+row_rfft stage, PASS A dominated):
+
+| stage        | current | after rfft-r4 | notes |
+|--------------|---------|---------------|-------|
+| row_rfft     | 48.6 ms | ~40 ms        | measured 1.25× on inner butterfly |
+| col_fft      | 30.8 ms | 30.8 ms       | already r4 (Phase 2e) |
+| corner-turn  | 7.4 ms  | 7.4 ms        | separate item (notes/13 #4) |
+| other        | 0.4 ms  | 0.4 ms        | |
+| **total**    | **~87 ms** | **~79 ms** | **1.10× end-to-end** |
+
+Combined with killing corner-turn (notes/13 item 4): ~72 ms → 1.21×
+end-to-end total.  Beyond that we need a fundamentally different lever
+(bf16, 2D blocked FFT, chipset change).
+
+Decision: proceed with Phase 2f-B+ (rfft-r4 kernel refactor) when fresh.
+
 ## Phase 2f-A landed (2026-12-05 ~01:40 IST)
 
 Scope: extend the r4 kernels to handle **odd LOG2_N** (needed for the
