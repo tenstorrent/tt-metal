@@ -168,11 +168,6 @@ struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Tti>
              ...);
         }(std::make_index_sequence<N>{});
     }
-
-    sfpi_inline static void calculate() {
-        load();
-        op_store();
-    }
 };
 
 /**
