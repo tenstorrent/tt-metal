@@ -242,6 +242,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     // For query backward pass we split work over rows of Q
     const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
+    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in key/value seq len dim
     const uint32_t NC = qB * qNH;
     const uint32_t total_rows_to_process =
         NC * St;                   // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
@@ -496,6 +497,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         St,               // 2: sequence length in tiles
         q_heads,          // 3: number of query heads
         heads_per_group,  // 4: heads per group
+        Kt,               // 5: key/value sequence length in tiles
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(attn_output_buffer).append_to(reader_compile_args);
@@ -548,7 +550,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
             scaler,              // 4: sqrt(Et) - sdpa scaler factor
             minus_one,           // 5: used to transform mask from 1/0 to 0/-1
             custom_inf,          // 6: used to transform mask from 0/-1 to 0/-inf
-            block_size           // 7: block size
+            block_size,          // 7: block size
+            Kt                   // 8: key/value seq len in tiles
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -570,7 +573,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
             scaler,                     // 4: sqrt(Et) - sdpa scaler factor
             minus_one,                  // 5: used to transform mask from 1/0 to 0/-1
             custom_inf,                 // 6: used to transform mask from 0/-1 to 0/-inf
-            block_size                  // 7: block size
+            block_size,                 // 7: block size
+            Kt                          // 8: key/value seq len in tiles
         };
         desc.kernels.push_back(make_compute_kernel_descriptor(
             core_group_1,
@@ -592,7 +596,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 scaler,                     // 4: sqrt(Et) - sdpa scaler factor
                 minus_one,                  // 5: used to transform mask from 1/0 to 0/-1
                 custom_inf,                 // 6: used to transform mask from 0/-1 to 0/-inf
-                block_size                  // 7: block size
+                block_size,                 // 7: block size
+                Kt                          // 8: key/value seq len in tiles
             };
             desc.kernels.push_back(make_compute_kernel_descriptor(
                 core_group_2,

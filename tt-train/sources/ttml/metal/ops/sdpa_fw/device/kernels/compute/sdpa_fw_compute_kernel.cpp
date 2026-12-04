@@ -43,7 +43,8 @@ constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(7);  // used to tr
     get_compile_time_arg_val(8);  // multi-tile K/V chunking factor (1 = single-tile inner loop)
 constexpr uint32_t pv_block_size = get_compile_time_arg_val(9);  // PV matmul_block ct_dim (cap = dst_size)
 constexpr uint32_t scaler_bf16_bits =
-    get_compile_time_arg_val(10);  // host-side RNE BF16 of scaler_bits, for the WH fused scale+exp
+    get_compile_time_arg_val(10);                      // host-side RNE BF16 of scaler_bits, for the WH fused scale+exp
+constexpr uint32_t Kt = get_compile_time_arg_val(11);  // key/value seq len / TILE_H; equals Ht for causal
 constexpr uint32_t pairs_per_seq = Ht / 2;
 
 constexpr uint32_t cb_query = tt::CBIndex::c_0;
@@ -89,8 +90,8 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     // out via the all-(-1e9) mask tile (cb_attn_mask[1]).
     const uint32_t num_kv_tiles_to_process = round_up(q_row_tile + 1U, Sk_chunk_t);
 #else
-    // Non-causal: process every K/V chunk in the sequence.
-    const uint32_t num_kv_tiles_to_process = Ht;
+    // Non-causal: process every K/V chunk of the key sequence.
+    const uint32_t num_kv_tiles_to_process = Kt;
 #endif
     const uint32_t num_kv_chunks = num_kv_tiles_to_process / Sk_chunk_t;
 

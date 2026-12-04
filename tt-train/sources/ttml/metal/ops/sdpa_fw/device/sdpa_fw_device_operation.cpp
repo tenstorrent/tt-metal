@@ -73,13 +73,19 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         kHt);
 
     TT_FATAL(
-        qBt == kBt && qBt == vBt && qSt == kSt && qSt == vSt && qEt == kEt,
-        "Query and Key must have the same batch size, sequence length, and inner dimension. "
-        "Value must have the same batch size and sequence length (inner dimension can differ). Got "
+        qBt == kBt && qBt == vBt && qEt == kEt,
+        "Query, Key and Value must have the same batch size, and Query and Key the same inner dimension. Got "
         "shapes: Query={}, Key={}, Value={}",
         query_shape,
         key_shape,
         value_shape);
+    // Queries may attend a key sequence of another length (for example a context plus the queries' own rows), unless
+    // the mask is causal: the causal diagonal assumes row i of Q and row i of K sit at the same position.
+    TT_FATAL(
+        qSt == kSt || args.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got Query={}, Key={}. Pass an arbitrary mask instead.",
+        query_shape,
+        key_shape);
 
     TT_FATAL(
         kBt == vBt && kHt == vHt && kSt == vSt,
@@ -98,7 +104,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
             "Full (B, H, S, S) masks will be supported in a future PR.",
             mB,
@@ -107,15 +113,15 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             mS2);
 
         TT_FATAL(
-            mS1 == qSt && mS2 == qSt,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qSt && mS2 == kSt,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qSt,
-            qSt);
+            kSt);
     }
 
     // Validate mask type and mask tensor consistency
