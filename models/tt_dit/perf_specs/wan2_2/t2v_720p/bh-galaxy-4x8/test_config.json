@@ -1,0 +1,63 @@
+{
+  "note": "test_performance_wan.py ring_bh_4x8_sp1tp0 resolution_720p t2v",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "bh-galaxy-4x8",
+  "input_spec": {
+    "case": "t2v-720p",
+    "task": "t2v",
+    "prompt": "A close-up of a beautiful butterfly landing on a flower, wings gently moving in the breeze.",
+    "seeds": [
+      42
+    ],
+    "width": 1280,
+    "height": 720,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.04,
+      "high": 0.19,
+      "unit": "s"
+    },
+    "time.denoising_s": {
+      "low": 86.0,
+      "high": 164.0,
+      "unit": "s"
+    },
+    "time.vae_s": {
+      "low": 0.37,
+      "high": 0.73,
+      "unit": "s"
+    },
+    "time.total_s": {
+      "low": 87.0,
+      "high": 165.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 4x8, 720, bh)"
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    }
+  }
+}

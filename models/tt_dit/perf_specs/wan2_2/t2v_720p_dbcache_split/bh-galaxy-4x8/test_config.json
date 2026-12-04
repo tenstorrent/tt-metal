@@ -1,0 +1,49 @@
+{
+  "note": "test_pipeline_wan_dbcache.py 'split_nocache': the head/body/tail split with caching disabled",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "dbcache_split_nocache",
+    "dbcache": {
+      "residual_diff_threshold": 0.0,
+      "max_warmup_steps": 0
+    }
+  },
+  "machine_spec": "bh-galaxy-4x8",
+  "input_spec": {
+    "case": "t2v-720p-seed0",
+    "task": "t2v",
+    "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+    "seeds": [
+      0
+    ],
+    "width": 1280,
+    "height": 720,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.denoising_s": {
+      "gate": "report",
+      "unit": "s"
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    }
+  }
+}
