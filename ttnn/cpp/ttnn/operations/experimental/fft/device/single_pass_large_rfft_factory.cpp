@@ -64,10 +64,15 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
         B *= static_cast<uint32_t>(shape[d]);
     }
 
-    // N_logical >= 4096 so N_inner > 1024 → inner engine is SPL.
+    // Phase 2c-1 scope: N_logical = 4096 ONLY.  The SFPU unscramble compute
+    // kernel currently requires HALF_TILES = 1 (= num_tiles_inner / 2 = 1),
+    // which pins NUM_TILES_INNER = 2 and N_inner = 2048 and N_logical = 4096.
+    // Phase 2c-2 will widen to N_logical = 8192 via a per-tile indexed
+    // sfpu_binop_push variant.  See notes/07 for the generalization plan.
     TT_FATAL(
-        is_pow2_rfft(N_logical) && N_logical >= 4u * spec::kTileElems && N_logical <= 8192u,
-        "SinglePassLargeRfftFactory: N_logical={} must be pow-2 in [4096, 8192].",
+        is_pow2_rfft(N_logical) && N_logical == 4096u,
+        "SinglePassLargeRfftFactory: N_logical={} must be exactly 4096 (Phase 2c-1 scope). "
+        "Widening to N_logical=8192 is tracked as Phase 2c-2.",
         N_logical);
     TT_FATAL(is_pow2_rfft(B) && B >= 1u, "SinglePassLargeRfftFactory: B={} must be pow-2.", B);
     TT_FATAL(
@@ -122,7 +127,8 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
              {.tensor_parameter_name = spec::OUTER_TW_R, .accessor_name = "outer_tw_r"},
              {.tensor_parameter_name = spec::OUTER_TW_I, .accessor_name = "outer_tw_i"}},
         .compile_time_args = {{"N", N_inner}, {"num_tiles_per_row", num_tiles_inner}},
-        .runtime_arg_schema = {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
         .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
 
     KernelSpec compute = spec::make_compute(log2_N_inner, num_tiles_inner);
@@ -145,7 +151,10 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftFactory::create_prog
         AddRuntimeArgsForNode(
             writer_args.runtime_arg_values,
             logical,
-            {{"base_row_idx", base_row}, {"batch_per_core", batch_per_core}});
+            {{"base_row_idx", base_row},
+             {"batch_per_core", batch_per_core},
+             {"noc_x", static_cast<uint32_t>(physical.x)},
+             {"noc_y", static_cast<uint32_t>(physical.y)}});
         AddRuntimeArgsForNode(
             compute_args.runtime_arg_values, logical, {{"batch_per_core", batch_per_core}});
     }

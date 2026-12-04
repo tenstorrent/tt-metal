@@ -1,50 +1,75 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// spl_writer_rfft.cpp — BRISC1 writer for the SPL rfft path.
+// spl_writer_rfft.cpp — BRISC1 writer for the SPL rfft path (Phase 2c).
 //
-// Difference vs spl_writer.cpp:
-//   - Preloads outer unscramble twiddles W[k] = exp(-2πik/N_logical),
-//     k ∈ [0, N_inner), from tensor::outer_tw_r / outer_tw_i ONCE at
-//     kernel start into dfb::outer_tw_r / outer_tw_i (persistent across
-//     all batch rows handled by this core).
-//   - For each batch row, converts the inner FFT result Z[k] in STATE
-//     into the half-length rfft output X[k] via in-place unscramble:
+// PHASE 2c REWRITE — unscramble FP moved to compute kernel (SFPU).  This
+// writer now does ONLY integer-memcpy + L1↔L1 DMA + a tiny number of
+// scalar FP patches for the DC, Nyquist, and HALF special cases
+// (constant-time, independent of N).
 //
-//       Z[0]                   → X[0]   (slot 0 — scipy packing)
-//       X[N_inner] (Nyquist)   → also packed into slot 0 (imag)
-//       pair (k, mk=N_inner-k) → slots k and mk  for k ∈ [1, half-1]
-//       X[half] (self-mirror)  → slot half  for k = half = N_inner/2
+// Per batch row:
+//   1. Preload OUTER_TW_R/I ONCE at kernel start (lifetime-persistent for
+//      the compute kernel).
+//   2. Wait STATE (reader has finished inner FFT).  STATE holds Z[0..N-1]
+//      in NUM_TILES = 2 tiles (N_INNER = 2048).
+//   3. Build Z_K (= STATE tile 0, direct) via L1↔L1 DMA — compute reads it.
+//   4. Build Z_MK (= STATE tile 1 reversed so Z_MK[i] = Z[N-i]) via scalar
+//      integer-copy loop (reversed → can't use DMA).  Set Z_MK[0] = 0.
+//   5. Push Z_K_R/I, Z_MK_R/I → compute picks them up.
+//   6. Wait UNSCR_K_R/I, UNSCR_MK_R/I (compute pushes once SFPU unscramble
+//      is done).
+//   7. Patch:
+//        UNSCR_K[0].re  = Zr[0] + Zi[0]   (DC)
+//        UNSCR_K[0].im  = Zr[0] - Zi[0]   (Nyquist, scipy packing)
+//      (These overwrite the compute-produced junk at k=0 — the W^0 = 1+0i
+//       case of the general formula doesn't land on scipy packing.)
+//   8. In-place re-reverse UNSCR_MK so UNSCR_MK[i] holds X[HALF + i]
+//      (direct output layout for tile 1).  Patch UNSCR_MK[0] with
+//      X[HALF] = (Re(Z[HALF]), -Im(Z[HALF])) — scalar 2 loads + 1 negate.
+//   9. DMA UNSCR_K_R/I → out tile 0; DMA UNSCR_MK_R/I → out tile 1.
+//  10. Pop STATE, UNSCR_K/MK.
 //
-//   - Writes the resulting (B, N_inner) fp32 tensors to out_r / out_i.
+// Phase 2c-1 scope: NUM_TILES = 2 only (N_logical = 4096, HALF = 1024).
+// For N_logical = 8192 (NUM_TILES = 4), we'd process HALF_TILES = 2 output
+// tiles per side.  Factory enforces the scope.
 //
-// Unscramble math (derived in notes/06-rfft-design.md):
-//
-//   A = ½(Z[k] + Z*[mk])                                       (Hermitian even)
-//   D = ½(Z[k] - Z*[mk])                                       (Hermitian odd)
-//   X[k]  = A        − i·W^k · D
-//   X[mk] = (Ar + iWDr, -Ai - iWDi)                            (derived from W^mk = -conj(W^k))
-//
-// k=0:    X[0].re = Re(Z[0]) + Im(Z[0])   (DC,      real)
-//         X[N_inner].re = Re(Z[0]) − Im(Z[0])  (Nyquist, real, packed into slot 0 imag)
-// k=half: (self-mirror) X[half] = (Re(Z[half]), -Im(Z[half]))  (via general formula)
-//
-// N here refers to the INNER FFT length (N_inner = N_logical / 2).
+// Total writer-side FP cost per row: ~3 scalar FP ops (DC, Nyquist, HALF
+// negate) — negligible vs the old ~12 ops × 1023 iterations.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "api/core_local_mem.h"
 #include "experimental/kernel_args.h"
 
 constexpr uint32_t kTileBytes = 4096u;
+constexpr uint32_t kTileElems = 1024u;
 constexpr uint32_t N_INNER = get_arg(args::N);
 constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
+constexpr uint32_t HALF = N_INNER / 2u;
+constexpr uint32_t HALF_TILES = NUM_TILES / 2u;
+constexpr uint32_t HALF_BYTES = HALF_TILES * kTileBytes;
+
+static_assert(NUM_TILES == 2u, "Phase 2c-1 spl_writer_rfft supports NUM_TILES = 2 only (N_logical = 4096).");
+
+FORCE_INLINE void async_local_memcpy(
+    Noc& noc, uint32_t src_l1, uint32_t dst_l1, uint32_t n_bytes,
+    uint32_t my_noc_x, uint32_t my_noc_y) {
+    CoreLocalMem<uint32_t> src(src_l1);
+    UnicastEndpoint dst;
+    noc.async_write(src, dst, n_bytes, {}, {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = dst_l1});
+}
 
 void kernel_main() {
     const uint32_t base_row_idx = get_arg(args::base_row_idx);
     const uint32_t batch_per_core = get_arg(args::batch_per_core);
+    // Writer also gets noc_x/noc_y from the factory for L1↔L1 DMA fast path.
+    // (Added via factory runtime args — see single_pass_large_rfft_factory.cpp.)
+    const uint32_t my_noc_x = get_arg(args::noc_x);
+    const uint32_t my_noc_y = get_arg(args::noc_y);
 
     const auto out_r_gen = TensorAccessor(tensor::out_r);
     const auto out_i_gen = TensorAccessor(tensor::out_i);
@@ -56,12 +81,18 @@ void kernel_main() {
     DataflowBuffer cb_state_i(dfb::state_i);
     DataflowBuffer cb_outer_tw_r(dfb::outer_tw_r);
     DataflowBuffer cb_outer_tw_i(dfb::outer_tw_i);
+    DataflowBuffer cb_z_k_r(dfb::z_k_r);
+    DataflowBuffer cb_z_k_i(dfb::z_k_i);
+    DataflowBuffer cb_z_mk_r(dfb::z_mk_r);
+    DataflowBuffer cb_z_mk_i(dfb::z_mk_i);
+    DataflowBuffer cb_unscr_k_r(dfb::unscr_k_r);
+    DataflowBuffer cb_unscr_k_i(dfb::unscr_k_i);
+    DataflowBuffer cb_unscr_mk_r(dfb::unscr_mk_r);
+    DataflowBuffer cb_unscr_mk_i(dfb::unscr_mk_i);
 
-    // ── Preload outer twiddles ONCE (persistent for kernel lifetime) ──
+    // ── Preload OUTER_TW ONCE (persistent for kernel lifetime) ──────
     cb_outer_tw_r.reserve_back(1);
     cb_outer_tw_i.reserve_back(1);
-    const uint32_t outer_tw_r_l1 = cb_outer_tw_r.get_write_ptr();
-    const uint32_t outer_tw_i_l1 = cb_outer_tw_i.get_write_ptr();
     for (uint32_t t = 0; t < NUM_TILES; ++t) {
         noc.async_read(outer_tw_r_gen, cb_outer_tw_r, kTileBytes,
                        {.page_id = t}, {.offset_bytes = t * kTileBytes});
@@ -72,16 +103,10 @@ void kernel_main() {
     cb_outer_tw_r.push_back(1);
     cb_outer_tw_i.push_back(1);
 
-    volatile tt_l1_ptr float* const Wr =
-        reinterpret_cast<volatile tt_l1_ptr float*>(outer_tw_r_l1);
-    volatile tt_l1_ptr float* const Wi =
-        reinterpret_cast<volatile tt_l1_ptr float*>(outer_tw_i_l1);
-
-    const uint32_t HALF = N_INNER / 2u;
-
     for (uint32_t b = 0; b < batch_per_core; ++b) {
         const uint32_t row = base_row_idx + b;
 
+        // ── Wait for inner FFT result ──
         cb_state_r.wait_front(1);
         cb_state_i.wait_front(1);
         const uint32_t state_r_l1 = cb_state_r.get_read_ptr();
@@ -92,91 +117,135 @@ void kernel_main() {
         volatile tt_l1_ptr float* const Zi =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
-        // ── k = 0: DC + Nyquist, both real, packed into slot 0 ──
-        const float Zr0 = Zr[0], Zi0 = Zi[0];
-        Zr[0] = Zr0 + Zi0;   // X[0].re        (DC)
-        Zi[0] = Zr0 - Zi0;   // X[N_inner].re  (Nyquist, scipy convention)
+        // ── Build Z_K (= state tile 0 direct) via L1→L1 DMA ──
+        cb_z_k_r.reserve_back(1);
+        cb_z_k_i.reserve_back(1);
+        const uint32_t z_k_r_l1 = cb_z_k_r.get_write_ptr();
+        const uint32_t z_k_i_l1 = cb_z_k_i.get_write_ptr();
+        // State tile 0 is at offset 0; HALF_BYTES = 4096 for HALF_TILES = 1.
+        async_local_memcpy(noc, state_r_l1, z_k_r_l1, HALF_BYTES, my_noc_x, my_noc_y);
+        async_local_memcpy(noc, state_i_l1, z_k_i_l1, HALF_BYTES, my_noc_x, my_noc_y);
 
-        // ── Pair loop: k ∈ [1, HALF - 1], mk = N_INNER - k ──
-        // Reads slots k and mk, writes slots k and mk.  Since k < HALF ≤ mk and
-        // the next iteration touches slots (k+1, mk-1) which are strictly
-        // inside [k+1, mk-1] (i.e. ≠ k and ≠ mk), the in-place update is safe.
-        for (uint32_t k = 1; k < HALF; ++k) {
-            const uint32_t mk = N_INNER - k;
-            const float Zrk = Zr[k];
-            const float Zik = Zi[k];
-            const float Zrm = Zr[mk];
-            const float Zim = Zi[mk];
-
-            // A = ½(Z[k] + Z*[mk]) ;  D = ½(Z[k] - Z*[mk])
-            const float Ar = 0.5f * (Zrk + Zrm);
-            const float Ai = 0.5f * (Zik - Zim);
-            const float Dr = 0.5f * (Zrk - Zrm);
-            const float Di = 0.5f * (Zik + Zim);
-
-            // i · W^k = (-Wi[k], Wr[k])
-            const float Wrk = Wr[k];
-            const float Wik = Wi[k];
-            const float iWr = -Wik;
-            const float iWi = Wrk;
-
-            // i · W^k · D = (iWr·Dr - iWi·Di,  iWr·Di + iWi·Dr)
-            const float iWDr = iWr * Dr - iWi * Di;
-            const float iWDi = iWr * Di + iWi * Dr;
-
-            // X[k]  = A − i·W^k·D
-            const float Xkr = Ar - iWDr;
-            const float Xki = Ai - iWDi;
-
-            // X[mk] derived with W^mk = -conj(W^k) → X[mk] = (Ar + iWDr, -Ai - iWDi)
-            const float Xmkr = Ar + iWDr;
-            const float Xmki = -Ai - iWDi;
-
-            Zr[k] = Xkr;
-            Zi[k] = Xki;
-            Zr[mk] = Xmkr;
-            Zi[mk] = Xmki;
+        // ── Build Z_MK (= state tile 1 reversed) via scalar integer-copy ──
+        // Z_MK[i] = Z[N_INNER - i] = state_tile1[HALF - i] for i ∈ [1, HALF-1]
+        // Z_MK[0] = 0 (unused — k=0 is DC/Nyquist handled by writer patch)
+        cb_z_mk_r.reserve_back(1);
+        cb_z_mk_i.reserve_back(1);
+        const uint32_t z_mk_r_l1 = cb_z_mk_r.get_write_ptr();
+        const uint32_t z_mk_i_l1 = cb_z_mk_i.get_write_ptr();
+        volatile tt_l1_ptr uint32_t* const z_mk_r_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(z_mk_r_l1);
+        volatile tt_l1_ptr uint32_t* const z_mk_i_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(z_mk_i_l1);
+        volatile tt_l1_ptr uint32_t* const state_r_tile1_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_r_l1 + HALF * 4u);
+        volatile tt_l1_ptr uint32_t* const state_i_tile1_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state_i_l1 + HALF * 4u);
+        z_mk_r_u32[0] = 0u;
+        z_mk_i_u32[0] = 0u;
+        for (uint32_t i = 1; i < HALF; ++i) {
+            z_mk_r_u32[i] = state_r_tile1_u32[HALF - i];
+            z_mk_i_u32[i] = state_i_tile1_u32[HALF - i];
         }
 
-        // ── Self-mirror k = HALF (only hit when N_INNER is even, always true here) ──
-        // General formula reduces to X[HALF] = (Re(Z[HALF]), -Im(Z[HALF])) since
-        // W^HALF = exp(-πi/2) = -i.  Compute via the full formula anyway so there's
-        // one less special case to maintain.
-        {
-            const uint32_t k = HALF;
-            const float Zrk = Zr[k];
-            const float Zik = Zi[k];
-            // mk = k, so Z[mk] = Z[k]
-            const float Ar = Zrk;          // ½(Zrk + Zrk)
-            const float Ai = 0.0f;         // ½(Zik - Zik)
-            const float Dr = 0.0f;         // ½(Zrk - Zrk)
-            const float Di = Zik;          // ½(Zik + Zik)
-            const float Wrk = Wr[k];
-            const float Wik = Wi[k];
-            const float iWr = -Wik;
-            const float iWi = Wrk;
-            const float iWDr = iWr * Dr - iWi * Di;
-            const float iWDi = iWr * Di + iWi * Dr;
-            Zr[k] = Ar - iWDr;
-            Zi[k] = Ai - iWDi;
-        }
-
-        // ── DMA STATE (now the unscrambled X) to output tensors ──
-        for (uint32_t t = 0; t < NUM_TILES; ++t) {
-            const uint32_t src_off = t * kTileBytes;
-            const uint32_t dst_off = t * kTileBytes;
-            noc.async_write(
-                cb_state_r, out_r_gen, kTileBytes,
-                {.offset_bytes = src_off}, {.page_id = row, .offset_bytes = dst_off});
-            noc.async_write(
-                cb_state_i, out_i_gen, kTileBytes,
-                {.offset_bytes = src_off}, {.page_id = row, .offset_bytes = dst_off});
-        }
+        // Make sure Z_K DMA has landed before compute reads it.
         noc.async_write_barrier();
+        cb_z_k_r.push_back(1);
+        cb_z_k_i.push_back(1);
+        cb_z_mk_r.push_back(1);
+        cb_z_mk_i.push_back(1);
 
+        // ── Capture special-case scalars from STATE before popping ──
+        // We need Z[0], Z[HALF] for the DC/Nyquist/HALF patches, and we
+        // can pop STATE while compute runs the unscramble (compute only
+        // sees Z_K/Z_MK — STATE is no longer needed after this point).
+        const float Zr0 = Zr[0];
+        const float Zi0 = Zi[0];
+        const float Zr_half = Zr[HALF];  // state tile 1 index 0
+        const float Zi_half = Zi[HALF];
         cb_state_r.pop_front(1);
         cb_state_i.pop_front(1);
+
+        // ── Wait for compute to deliver UNSCR_K / UNSCR_MK ──
+        cb_unscr_k_r.wait_front(1);
+        cb_unscr_k_i.wait_front(1);
+        cb_unscr_mk_r.wait_front(1);
+        cb_unscr_mk_i.wait_front(1);
+        const uint32_t unscr_k_r_l1 = cb_unscr_k_r.get_read_ptr();
+        const uint32_t unscr_k_i_l1 = cb_unscr_k_i.get_read_ptr();
+        const uint32_t unscr_mk_r_l1 = cb_unscr_mk_r.get_read_ptr();
+        const uint32_t unscr_mk_i_l1 = cb_unscr_mk_i.get_read_ptr();
+
+        volatile tt_l1_ptr float* const Xkr =
+            reinterpret_cast<volatile tt_l1_ptr float*>(unscr_k_r_l1);
+        volatile tt_l1_ptr float* const Xki =
+            reinterpret_cast<volatile tt_l1_ptr float*>(unscr_k_i_l1);
+        volatile tt_l1_ptr float* const Xmkr =
+            reinterpret_cast<volatile tt_l1_ptr float*>(unscr_mk_r_l1);
+        volatile tt_l1_ptr float* const Xmki =
+            reinterpret_cast<volatile tt_l1_ptr float*>(unscr_mk_i_l1);
+
+        // ── Patch k=0 (DC + Nyquist), scipy packing ──
+        Xkr[0] = Zr0 + Zi0;
+        Xki[0] = Zr0 - Zi0;
+
+        // ── In-place re-reverse UNSCR_MK so UNSCR_MK[i] = X[HALF + i] ──
+        // After compute, UNSCR_MK[i] = X[N_INNER - i] for i ∈ [1, HALF-1],
+        // and UNSCR_MK[0] is garbage from Z_MK[0]=0.  We want output tile 1
+        // layout: out[i] = X[HALF + i] for i ∈ [0, HALF-1].
+        //   out[0]     = X[HALF]            (writer patch below)
+        //   out[i]     = X[HALF + i]        (i ∈ [1, HALF-1])
+        //            = X[N_INNER - (HALF - i)]
+        //            = UNSCR_MK[HALF - i]
+        // Swap-based reversal: swap (i, HALF - i) for i ∈ [1, HALF/2 - 1].
+        // After swap:
+        //   new UNSCR_MK[i]        = old UNSCR_MK[HALF - i] = X[HALF + i]  ✓
+        //   new UNSCR_MK[HALF - i] = old UNSCR_MK[i]        = X[HALF + (HALF-i)] = X[N_INNER - i]
+        //   The second write produces X[N_INNER - i] in slot HALF-i, which for i ∈ [1, HALF/2-1]
+        //   maps to slot j ∈ [HALF/2+1, HALF-1].  We need out[j] = X[HALF + j] for all j.
+        //   For j = HALF - i: X[N_INNER - i] = X[HALF + (HALF - i)] = X[HALF + j]  ✓
+        // So one swap pass suffices.  UNSCR_MK[HALF/2] stays put (self-swap).
+        volatile tt_l1_ptr uint32_t* const Xmkr_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(unscr_mk_r_l1);
+        volatile tt_l1_ptr uint32_t* const Xmki_u32 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(unscr_mk_i_l1);
+        for (uint32_t i = 1; i < HALF / 2u; ++i) {
+            const uint32_t j = HALF - i;
+            const uint32_t tr = Xmkr_u32[i]; Xmkr_u32[i] = Xmkr_u32[j]; Xmkr_u32[j] = tr;
+            const uint32_t ti = Xmki_u32[i]; Xmki_u32[i] = Xmki_u32[j]; Xmki_u32[j] = ti;
+        }
+
+        // ── Patch slot 0 of UNSCR_MK with X[HALF] = (Re(Z[HALF]), -Im(Z[HALF])) ──
+        // Derivation: at k = HALF, mk = N_INNER - HALF = HALF (self-mirror).
+        //   A = (Z[HALF] + Z*[HALF]) / 2 = (Re(Z[HALF]), 0)
+        //   D = (Z[HALF] - Z*[HALF]) / 2 = (0, Im(Z[HALF]))
+        //   W^HALF = exp(-πi/2) = (0, -1)
+        //   iW = i · W^HALF = (1, 0)
+        //   iWD = iW · D = (0, Im(Z[HALF]))
+        //   X[HALF] = A - iWD = (Re(Z[HALF]), -Im(Z[HALF]))
+        // NOTE: slot HALF (= k = HALF in 0..N_INNER-1 indexing) is also the
+        // FIRST slot of output tile 1 (tile 1 covers output indices HALF..N_INNER-1).
+        Xmkr[0] = Zr_half;
+        Xmki[0] = -Zi_half;
+
+        // ── DMA out ──
+        // Output tensor pages are N_INNER fp32 = NUM_TILES tiles per row.
+        //   out tile 0 (indices 0..HALF-1)       ← UNSCR_K
+        //   out tile 1 (indices HALF..N_INNER-1) ← UNSCR_MK (re-reversed)
+        noc.async_write(cb_unscr_k_r, out_r_gen, HALF_BYTES,
+                        {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
+        noc.async_write(cb_unscr_k_i, out_i_gen, HALF_BYTES,
+                        {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
+        noc.async_write(cb_unscr_mk_r, out_r_gen, HALF_BYTES,
+                        {.offset_bytes = 0}, {.page_id = row, .offset_bytes = HALF_BYTES});
+        noc.async_write(cb_unscr_mk_i, out_i_gen, HALF_BYTES,
+                        {.offset_bytes = 0}, {.page_id = row, .offset_bytes = HALF_BYTES});
+        noc.async_write_barrier();
+
+        cb_unscr_k_r.pop_front(1);
+        cb_unscr_k_i.pop_front(1);
+        cb_unscr_mk_r.pop_front(1);
+        cb_unscr_mk_i.pop_front(1);
     }
-    // Outer twiddles are intentionally never popped — they live for the
-    // kernel lifetime so successive batch rows reuse the preloaded data.
+    // OUTER_TW intentionally never popped — persistent for kernel lifetime.
 }

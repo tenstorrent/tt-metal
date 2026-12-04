@@ -13,6 +13,29 @@
 //                          — one tile worth (N_inner elements) per core,
 //                          reused across all batch rows handled by that core
 //
+// PHASE 2c additions — compute-side SFPU unscramble:
+//
+//   Z_K_R/I, Z_MK_R/I    : writer builds from STATE (integer memcpy, NO FP
+//                          on NCRISC).  Compute reads these tiles instead
+//                          of STATE because Metal 2.0 Gen2 forbids
+//                          multi-consumer per node.
+//                            Z_K  holds Z[0..HALF-1]        (direct order)
+//                            Z_MK holds Z[N-1..HALF+1]      (REVERSED so
+//                              Z_MK[i] = Z[N-i], aligned with Z_K[i] on
+//                              SFPU tile lanes).
+//   UNSCR_K_R/I          : compute writes X[k] for k ∈ [0, HALF-1].
+//   UNSCR_MK_R/I         : compute writes X[mk] for mk ∈ [HALF+1, N-1],
+//                          in REVERSED layout (UNSCR_MK[i] = X[N-i]).
+//                          Writer re-reverses in-place before DMA.
+//   CONST_HALF, CONST_ZERO : scalar-filled tiles (0.5f / 0.0f) preloaded
+//                          by reader ONCE per kernel lifetime; compute
+//                          wait_front's but never pops.
+//   INT_A_R/I, INT_D_R/I, INT_WD_R/I : compute-only scratch CBs for the
+//                          A/D/W·D intermediates. These must NOT reuse
+//                          TMP_R/I because the existing `cmul()` primitive
+//                          clobbers TMP_R/I internally and we need to call
+//                          cmul() with D as an input.
+//
 // Tensor parameter names:
 //   IN_REAL              : (B, N_logical) real fp32 ROW_MAJOR, user input
 //   OUT_R, OUT_I         : (B, N_inner) fp32 ROW_MAJOR, scipy layout
@@ -59,7 +82,7 @@ inline const TensorParamName OUTER_TW_I{"rfft_outer_tw_imag"};
 // ── DataflowBuffer names ───────────────────────────────────────────
 // Reuse the SPL names for the shared CBs so the kernel code can use
 // the same dfb::state_r / dfb::even_r / etc. identifiers.  Add our own
-// for the rfft-specific staging CB.
+// for the rfft-specific staging CB and the Phase 2c unscramble CBs.
 using spl_spec::STATE_R;
 using spl_spec::STATE_I;
 using spl_spec::EVEN_R;
@@ -83,6 +106,33 @@ inline const DFBSpecName STAGING_RFFT{"rfft_staging"};           // raw real row
 inline const DFBSpecName OUTER_TW_R_CB{"rfft_outer_tw_r_cb"};    // outer twiddles (N_inner fp32)
 inline const DFBSpecName OUTER_TW_I_CB{"rfft_outer_tw_i_cb"};
 
+// Phase 2c: writer → compute input tiles (built by writer via integer memcpy).
+inline const DFBSpecName Z_K_R{"rfft_z_k_r"};     // Z[0..HALF-1] (direct)
+inline const DFBSpecName Z_K_I{"rfft_z_k_i"};
+inline const DFBSpecName Z_MK_R{"rfft_z_mk_r"};   // Z[N-i] reversed (Z_MK[i] = Z[N-i])
+inline const DFBSpecName Z_MK_I{"rfft_z_mk_i"};
+
+// Phase 2c: compute → writer unscramble outputs.
+inline const DFBSpecName UNSCR_K_R{"rfft_unscr_k_r"};    // X[k] direct
+inline const DFBSpecName UNSCR_K_I{"rfft_unscr_k_i"};
+inline const DFBSpecName UNSCR_MK_R{"rfft_unscr_mk_r"};  // X[N-i] reversed
+inline const DFBSpecName UNSCR_MK_I{"rfft_unscr_mk_i"};
+
+// Phase 2c: compute-side constants preloaded by reader (1 tile each,
+// lifetime-persistent — wait_front but never pop_front).
+inline const DFBSpecName CONST_HALF{"rfft_const_half"};        // all-0.5f tile
+inline const DFBSpecName CONST_ZERO{"rfft_const_zero"};        // all-0.0f tile (reserved, not used yet)
+inline const DFBSpecName CONST_NEG_HALF{"rfft_const_neg_half"};  // all-(-0.5f) tile (for X_mk_i unary negate)
+
+// Phase 2c: compute-only scratch (self-loop: compute is both PRODUCER and
+// CONSUMER).  These avoid the TMP_R/I race inside cmul().
+inline const DFBSpecName INT_A_R{"rfft_int_a_r"};
+inline const DFBSpecName INT_A_I{"rfft_int_a_i"};
+inline const DFBSpecName INT_D_R{"rfft_int_d_r"};
+inline const DFBSpecName INT_D_I{"rfft_int_d_i"};
+inline const DFBSpecName INT_WD_R{"rfft_int_wd_r"};
+inline const DFBSpecName INT_WD_I{"rfft_int_wd_i"};
+
 // STAGING holds the full raw real row (2 · N_inner · 4 B).  STATE still
 // holds N_inner tiles after pack.  OUTER_TW CBs hold one tile of outer
 // unscramble twiddles each (N_inner fp32 = num_tiles_inner · 4 KB).
@@ -91,6 +141,10 @@ inline const DFBSpecName OUTER_TW_I_CB{"rfft_outer_tw_i_cb"};
 //   N_logical = 2048 → N_inner = 1024 → num_tiles = 1
 //   N_logical = 4096 → N_inner = 2048 → num_tiles = 2
 //   N_logical = 8192 → N_inner = 4096 → num_tiles = 4
+//
+// Phase 2c-1 scope: ONLY N_logical = 4096 (num_tiles = 2, half_tiles = 1).
+// The 2c additions (Z_K/Z_MK, UNSCR, INT scratch) are all sized for
+// half_tiles = num_tiles / 2 tiles each.  For N_logical=4096: 1 tile.
 inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     // Start with the full SPL set (reusing all shared CBs unchanged).
     auto buffers = spl_spec::make_dataflow_buffers(num_tiles);
@@ -105,16 +159,47 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     const uint32_t raw_row_bytes = 2u * num_tiles * kTileBytesFp32;
     const uint32_t outer_tw_bytes = num_tiles * kTileBytesFp32;
 
+    // Phase 2c-1 sizing: half_tiles always == num_tiles / 2.  The CBs
+    // sized to half_tiles tiles hold HALF_TILES tiles per entry.
+    const uint32_t half_tiles = num_tiles / 2u;  // 1 for N_logical=4096
+    const uint32_t half_bytes = half_tiles * kTileBytesFp32;
+
     // Append rfft-specific CBs.
     buffers.push_back(fp32(STAGING_RFFT, 1, raw_row_bytes));
     buffers.push_back(fp32(OUTER_TW_R_CB, 1, outer_tw_bytes));
     buffers.push_back(fp32(OUTER_TW_I_CB, 1, outer_tw_bytes));
 
+    // Phase 2c compute-input tiles (half_tiles sized).
+    buffers.push_back(fp32(Z_K_R, 1, half_bytes));
+    buffers.push_back(fp32(Z_K_I, 1, half_bytes));
+    buffers.push_back(fp32(Z_MK_R, 1, half_bytes));
+    buffers.push_back(fp32(Z_MK_I, 1, half_bytes));
+
+    // Phase 2c compute-output tiles.
+    buffers.push_back(fp32(UNSCR_K_R, 1, half_bytes));
+    buffers.push_back(fp32(UNSCR_K_I, 1, half_bytes));
+    buffers.push_back(fp32(UNSCR_MK_R, 1, half_bytes));
+    buffers.push_back(fp32(UNSCR_MK_I, 1, half_bytes));
+
+    // Phase 2c constant tiles (1 tile each, persistent).
+    buffers.push_back(fp32(CONST_HALF, 1, kTileBytesFp32));
+    buffers.push_back(fp32(CONST_ZERO, 1, kTileBytesFp32));
+    buffers.push_back(fp32(CONST_NEG_HALF, 1, kTileBytesFp32));
+
+    // Phase 2c scratch CBs (single-tile, compute self-loop).
+    buffers.push_back(fp32(INT_A_R, 1, kTileBytesFp32));
+    buffers.push_back(fp32(INT_A_I, 1, kTileBytesFp32));
+    buffers.push_back(fp32(INT_D_R, 1, kTileBytesFp32));
+    buffers.push_back(fp32(INT_D_I, 1, kTileBytesFp32));
+    buffers.push_back(fp32(INT_WD_R, 1, kTileBytesFp32));
+    buffers.push_back(fp32(INT_WD_I, 1, kTileBytesFp32));
+
     return buffers;
 }
 
-// Reader bindings — producer of STATE and STAGING; consumer of OUT0/1
-// (unchanged from SPL except: no IN_I tensor, STAGING is new).
+// Reader bindings — producer of STATE, STAGING, CONST_HALF, CONST_ZERO;
+// consumer of OUT0/1 (unchanged from SPL except: no IN_I tensor,
+// STAGING + CONST_HALF + CONST_ZERO are new).
 inline Group<DFBBinding> reader_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::PRODUCER},
@@ -132,36 +217,114 @@ inline Group<DFBBinding> reader_bindings() {
         {.dfb_spec_name = TWIDDLE_R, .accessor_name = "tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = TWIDDLE_I, .accessor_name = "tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::PRODUCER},
+        // Phase 2c: reader preloads CONST_HALF/CONST_ZERO once (persistent).
+        {.dfb_spec_name = CONST_HALF, .accessor_name = "const_half", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = CONST_ZERO, .accessor_name = "const_zero", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = CONST_NEG_HALF, .accessor_name = "const_neg_half", .endpoint_type = DFBEndpointType::PRODUCER},
     };
 }
 
-// Writer bindings — writer is both PRODUCER and CONSUMER of the OUTER_TW
-// CBs because it DMA-reads them from DRAM at kernel start (producer) and
-// then reads the values during the per-row unscramble loop (consumer).
-// Same pattern the SPL reader uses for the inner TWIDDLE CBs.
+// Writer bindings — Phase 2c:
+//   - CONSUMER of STATE_R/I (for integer mirror-copy to Z_K/Z_MK + scalar
+//     DC/Nyquist/HALF patches).
+//   - PRODUCER of OUTER_TW (DMA-reads from DRAM at start) + self CONSUMER
+//     for the compute-side read.
+//   - PRODUCER of Z_K_R/I, Z_MK_R/I (writer builds, compute consumes).
+//   - CONSUMER of UNSCR_K_R/I, UNSCR_MK_R/I (writer DMAs out).
 inline Group<DFBBinding> writer_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
-        {.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::CONSUMER},
-        {.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::CONSUMER},
+        // Phase 2c: writer → compute input tiles.
+        {.dfb_spec_name = Z_K_R, .accessor_name = "z_k_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = Z_K_I, .accessor_name = "z_k_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = Z_MK_R, .accessor_name = "z_mk_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = Z_MK_I, .accessor_name = "z_mk_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        // Phase 2c: compute → writer unscramble outputs.
+        {.dfb_spec_name = UNSCR_K_R, .accessor_name = "unscr_k_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = UNSCR_K_I, .accessor_name = "unscr_k_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = UNSCR_MK_R, .accessor_name = "unscr_mk_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = UNSCR_MK_I, .accessor_name = "unscr_mk_i", .endpoint_type = DFBEndpointType::CONSUMER},
     };
 }
 
-// Compute bindings — identical to SPL (inner FFT is unchanged).
+// Compute bindings — base SPL (EVEN/ODD/TW/OUT/TW_ODD/TMP) plus Phase 2c:
+//   - CONSUMER of Z_K_R/I, Z_MK_R/I, OUTER_TW_R/I, CONST_HALF, CONST_ZERO
+//   - PRODUCER of UNSCR_K_R/I, UNSCR_MK_R/I
+//   - self (both PRODUCER + CONSUMER) of INT_A_R/I, INT_D_R/I, INT_WD_R/I
+//     — same pattern as TW_ODD / TMP in spl_spec::compute_bindings().
 inline Group<DFBBinding> compute_bindings() {
-    return spl_spec::compute_bindings();
+    Group<DFBBinding> b = spl_spec::compute_bindings();
+
+    // Phase 2c compute-input CBs.
+    b.push_back({.dfb_spec_name = Z_K_R, .accessor_name = "z_k_r", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = Z_K_I, .accessor_name = "z_k_i", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = Z_MK_R, .accessor_name = "z_mk_r", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = Z_MK_I, .accessor_name = "z_mk_i", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = CONST_HALF, .accessor_name = "const_half", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = CONST_ZERO, .accessor_name = "const_zero", .endpoint_type = DFBEndpointType::CONSUMER});
+    b.push_back({.dfb_spec_name = CONST_NEG_HALF, .accessor_name = "const_neg_half", .endpoint_type = DFBEndpointType::CONSUMER});
+
+    // Phase 2c compute-output CBs.
+    b.push_back({.dfb_spec_name = UNSCR_K_R, .accessor_name = "unscr_k_r", .endpoint_type = DFBEndpointType::PRODUCER});
+    b.push_back({.dfb_spec_name = UNSCR_K_I, .accessor_name = "unscr_k_i", .endpoint_type = DFBEndpointType::PRODUCER});
+    b.push_back({.dfb_spec_name = UNSCR_MK_R, .accessor_name = "unscr_mk_r", .endpoint_type = DFBEndpointType::PRODUCER});
+    b.push_back({.dfb_spec_name = UNSCR_MK_I, .accessor_name = "unscr_mk_i", .endpoint_type = DFBEndpointType::PRODUCER});
+
+    // Phase 2c scratch CBs — self-loop (PRODUCER + CONSUMER on the same
+    // compute kernel).  Same pattern as TW_ODD_R/I and TMP_R/I in SPL.
+    const DFBSpecName int_names[] = {INT_A_R, INT_A_I, INT_D_R, INT_D_I, INT_WD_R, INT_WD_I};
+    const char* int_accessors[] = {"int_a_r", "int_a_i", "int_d_r", "int_d_i", "int_wd_r", "int_wd_i"};
+    for (size_t i = 0; i < 6; ++i) {
+        b.push_back({.dfb_spec_name = int_names[i], .accessor_name = int_accessors[i], .endpoint_type = DFBEndpointType::PRODUCER});
+        b.push_back({.dfb_spec_name = int_names[i], .accessor_name = int_accessors[i], .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+    return b;
 }
 
-// Compute kernel spec — identical to SPL, reuses the same source file.
-// We only change the kernel name so JIT cache is distinct.
+// Compute kernel spec — Phase 2c uses a NEW source (spl_rfft_compute.cpp)
+// that runs the inner butterfly loop AND the SFPU unscramble pass.  The
+// inner butterfly code is copied from spl_compute.cpp verbatim.  A new
+// compile-time arg `half_tiles` is added (= num_tiles_inner / 2).
+//
+// hw_config: extend the SPL unpack_modes with all Phase 2c CBs that the
+// compute kernel reads via copy_tile — Z_K/Z_MK, OUTER_TW, CONST_HALF/ZERO,
+// and the INT scratch CBs.  UNSCR outputs are packed via pack_tile and
+// don't need unpack mode set.
 inline KernelSpec make_compute(uint32_t log2_N_inner, uint32_t num_tiles_inner) {
-    KernelSpec k = spl_spec::make_compute(log2_N_inner, num_tiles_inner);
-    k.unique_id = COMPUTE;
-    return k;
+    ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    // Match spl_spec::make_compute for the butterfly CBs.
+    for (const auto& name : {EVEN_R, EVEN_I, ODD_R, ODD_I, TWIDDLE_R, TWIDDLE_I,
+                             TW_ODD_R, TW_ODD_I, TMP_R, TMP_I}) {
+        gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+    }
+    // Phase 2c compute-input CBs (read via copy_tile in sfpu_binop_push).
+    for (const auto& name : {Z_K_R, Z_K_I, Z_MK_R, Z_MK_I,
+                             OUTER_TW_R_CB, OUTER_TW_I_CB,
+                             CONST_HALF, CONST_ZERO, CONST_NEG_HALF,
+                             INT_A_R, INT_A_I, INT_D_R, INT_D_I, INT_WD_R, INT_WD_I}) {
+        gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+    }
+    ComputeHardwareConfig compute_hw = std::move(gen1);
+
+    const uint32_t half_tiles = num_tiles_inner / 2u;
+    return KernelSpec{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/compute/spl_rfft_compute.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = compute_bindings(),
+        .compile_time_args =
+            {{"log2_N", log2_N_inner},
+             {"num_tiles_per_row", num_tiles_inner},
+             {"half_tiles", half_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"batch_per_core"}},
+        .hw_config = std::move(compute_hw),
+    };
 }
 
 }  // namespace ttnn::experimental::prim::spl_rfft_spec
