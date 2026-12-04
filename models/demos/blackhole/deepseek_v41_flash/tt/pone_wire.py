@@ -64,8 +64,8 @@ def enabled():
 # Device-gated compositions (c3, coordinator 12-04): each item is composed ON by flipping its ONE line here once its device check passes; an
 # explicit value in the environment always wins. Order of the composed rows stays flag-driven (composed_flags).
 GATES = {
-    "PONE_STORE_REBUILD_TRACE": False,  # (store lever 1: exact [M .45 g1_rebuild_trace], but g4e [M .44] trackgate: 6 post-capture blocks
-    # at its traces (captured in PD.build, before rel7's warm-up compiles); off until the captures move after rel7's last capture)
+    "PONE_STORE_REBUILD_TRACE": True,  # (store lever 1, exact [M .45 g1_rebuild_trace]; captured late since c5 (store bee5e67b60b +
+    # capture_store_traces after rel7's last capture): g4e [M .44] had 6 trackgate blocks with the early capture; proof run: 0 blocks)
     "DSV41_PONE_TRACE_B": False,  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
 }
 
@@ -257,7 +257,14 @@ def composed_flags(environ=None):
                 (
                     "PONE_STORE_REBUILD_TRACE",
                     "1",
-                    "Phase B (gated): the rebuild at bind replays captured fixed-shape pieces (store lever 1 07acaeda25c; boot captures in build_backend)",
+                    "Phase B (gated): the rebuild at bind replays captured fixed-shape pieces (store lever 1 07acaeda25c; captured after rel7's last capture)",
+                )
+            )
+            out.append(
+                (
+                    "PONE_STORE_REBUILD_KEYS_LOCALSEL",
+                    "1",
+                    "Phase B (with REBUILD_TRACE): traced key pieces select before the SP gather (store lever 3 9185fe0f89b; [M .45] 8/8 bit-equal, keys trace 76.8 -> 41.4 MiB/chip)",
                 )
             )
     if gate_on("DSV41_PONE_TRACE_B", env):
@@ -1368,15 +1375,18 @@ class PoneBackend:
         self._store_traces_done = True
         st = self.store
         views, seen = [getattr(st, "kv_cache", None), getattr(st, "key_block", None), *(getattr(st, "key_blocks", None) or {}).values()], set()
-        n = 0
-        for v in views:
-            if v is None or id(v) in seen or not getattr(v, "_late_capture", False):
-                continue
-            seen.add(id(v))
-            v.capture_rebuild_trace()
-            n += 1
-        if n:
-            self.log(f"pone wire: store rebuild traces captured after rel7's last capture ({n} views)")
+        views = [v for v in views if v is not None and not (id(v) in seen or seen.add(id(v)))]
+        if not any(getattr(v, "_late_capture", False) for v in views):
+            return 0
+        if hasattr(st, "capture_rebuild_traces"):  # (store bee5e67b60b: every attached view, the per-size key caches included; idempotent)
+            n = int(st.capture_rebuild_traces() or 0)
+        else:
+            n = 0
+            for v in views:
+                if getattr(v, "_late_capture", False):
+                    n += int(v.capture_rebuild_trace() or 0)
+        mib = {type(v).__name__: round(v.trace_bytes_per_chip() / 2**20, 1) for v in views if hasattr(v, "trace_bytes_per_chip")}
+        self.log(f"pone wire: store rebuild traces captured after rel7's last capture ({n} captures; MiB a chip {mib})")
         return n
 
     def capture_traces(self, user):
@@ -1807,8 +1817,7 @@ def build_backend(m, vision_install=None, log=print):
             kb.set_gathers_out(ag_tp, ag_sp)
             kb.warm_rebuild_trace(**kw_)
             kvc._late_capture = kb._late_capture = late
-            mib_kv, mib_k = kvc.trace_bytes_per_chip() / 2**20, kb.trace_bytes_per_chip() / 2**20
-            log(f"pone wire: store rebuild pieces warmed (lever 1, capture {'after rel7' if late else 'now'}): KV {mib_kv:.1f} MiB, keys {mib_k:.1f} MiB a chip")
+            log(f"pone wire: store rebuild pieces warmed (lever 1, capture {'after rel7' if late else 'now'})")
         store.attach_key_block(kb)
         if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
             # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)

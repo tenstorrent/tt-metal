@@ -499,6 +499,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             logger.info(f"DSV4.1 vLLM: vision tower traces captured in {time.perf_counter() - t1:.1f} s")
             if hasattr(self.m, "mem_report"):
                 self.m.mem_report("after the vision traces (end of the build)")
+        if self.pp is not None:  # pone: store lever 1's rebuild traces, after rel7's LAST capture (whatever PONE_P_TRACE_RUN is)
+            from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
+
+            getattr(_pw.inner_of(self.pp.backend), "capture_store_traces", lambda: 0)()
         if (
             self.pp is not None and os.environ.get("PONE_P_TRACE_RUN", "0") == "1"
         ):  # pone: P's chunk traces, after rel7's LAST capture

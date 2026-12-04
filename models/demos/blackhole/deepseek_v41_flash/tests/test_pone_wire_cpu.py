@@ -1247,6 +1247,10 @@ def test_store_rebuild_traces_captured_after_rels_last_capture_once(env):
     ft2, m2, p2, st2, tl2, be2 = mk()
     st2.kv_cache = V("old", False)
     assert be2.capture_store_traces() == 0 and calls == ["kv", "kb", "kb1024"]
+    ft3, m3, p3, st3, tl3, be3 = mk()  # (store bee5e67b60b: PagedPStore.capture_rebuild_traces covers every attached view, once)
+    st3.kv_cache, st3.key_block = V("kv3", True), V("kb3", True)
+    st3.capture_rebuild_traces = lambda: (calls.append("store"), 3)[1]
+    assert be3.capture_store_traces() == 3 and be3.capture_store_traces() == 0 and calls[-1] == "store" and calls.count("store") == 1
 
 
 def test_capture_traces_captures_the_resumed_class_in_phase_b(env, monkeypatch):
@@ -1619,7 +1623,7 @@ def test_gated_compositions_flip_with_one_line(env, monkeypatch):
     monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", True)
     e = dict(base)
     PW.compose_env(e, log=lambda s: None)
-    assert (e["PONE_STORE_REBUILD_TRACE"], e["DSV41_PONE_TRACE_B"]) == ("1", "1")
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["DSV41_PONE_TRACE_B"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"]) == ("1", "1", "1")
     names = [n for n, _, _ in PW.composed_flags(e)]
     tb = ["PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE"]
     assert [n for n in names if n in tb] == tb  # (perf-trace's order, state/pone_trace_to_wire.md 02:30Z)
@@ -1647,7 +1651,7 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
-    assert "PONE_STORE_REBUILD_TRACE" not in e and e["PONE_STORE_REBUILD_SEL"] == "1"  # (lever 1 gate back off: g4e trackgate [M .44])
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"], e["PONE_STORE_REBUILD_SEL"]) == ("1", "1", "1")  # (c5: late capture)
     assert (e["PONE_APC_DENSE_HEAD"], e["PONE_APC_BRANCH_RECORD"], e["PONE_APC_TOUCH_PATH"]) == ("65536", "1", "1")  # (apc 8b6f0b0c662)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
