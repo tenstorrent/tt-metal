@@ -351,6 +351,16 @@ class Qwen4Generator:
                 t1 = time.time()
                 qp.warm(QSA_LAYERS[0], 0, GC.PREFILL_BUCKETS, self.max_seq_len)  # slot 0's layer-3 QSA caches
                 self.timing["qsa_warm_s"] = time.time() - t1
+            # the state hand-off programs a real prefill runs (write / import of the carry's GDN state, the
+            # one-launch slot <-> block copy): slot 0 -> null block 0 -> slot 0 (block 0 is the remap scratch region)
+            carry, _ = self.pf.run(torch.randint(0, 1000, (GC.PREFILL_BUCKETS[0] - 1,)), slot=0,
+                                   chunk=self.prefill_chunk, logits=False)  # fmt: skip
+            self.pf.write_gdn_state(self.state, 0, carry)
+            lset = self._gdn_layer_sets()[0]
+            self._gdn_xfer(lset, 0, 0, to_block=True)
+            self._gdn_xfer(lset, 0, 0, to_block=False)
+            self.pf.import_gdn_state(self.state, 0, carry)
+            carry.release()
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
@@ -623,6 +633,18 @@ class Qwen4Generator:
             self._ring_write(dev)
 
     # ------------------------------------------------------------------------------------------------ decode
+    def _gdn_layer_sets(self):
+        """GDN layers grouped so that no two in a set share a kv tensor (a block region holds one layer per tensor)"""
+        sets = []
+        for L in self.gdn_qsa:
+            for st_ in sets:
+                if all(self.gdn_qsa[M] != self.gdn_qsa[L] for M in st_):
+                    st_.append(L)
+                    break
+            else:
+                sets.append([L])
+        return sets
+
     def _remap(self, remap):
         """slot i takes old slot j's state: GDN rows (device page copies via the null block 0 region as the cycle
         temporary), QSA tails, PLE ring rows, decode rows, host mirrors"""
@@ -635,15 +657,7 @@ class Qwen4Generator:
             return
         n = len(remap)
         # block 0's region holds ONE GDN layer per kv tensor: the cycle runs once per set of layers on distinct tensors
-        sets = []
-        for L in self.gdn_qsa:
-            for st_ in sets:
-                if all(self.gdn_qsa[M] != self.gdn_qsa[L] for M in st_):
-                    st_.append(L)
-                    break
-            else:
-                sets.append([L])
-        for lset in sets:
+        for lset in self._gdn_layer_sets():
             for cyc in cycles:
                 # temp <- first; first <- second; ...; last <- temp
                 seq = [("tmp", cyc[0])] + [(cyc[k], cyc[k + 1]) for k in range(len(cyc) - 1)] + [(cyc[-1], "tmp")]
