@@ -24,6 +24,7 @@
 
 #ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #endif
@@ -71,6 +72,112 @@ void sfpu_row_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, Op
         tile_regs_release();
         dfb_out_obj.push_back(static_cast<uint16_t>(n));
     }
+}
+
+// Column 0 of Dest tile `col_dst` spread across all 32 columns of Dest tile `out_dst` (0 + bcast_col(col)), so the
+// per-tile steps can use a plain elementwise SFPU op instead of rebuilding the column broadcast for every tile.
+ALWI void broadcast_col_to_full(std::uint32_t out_dst, std::uint32_t col_dst) {
+    fill_tile_init();
+    fill_tile(out_dst, 0.0f);
+    sfpu_bcast_col_init();
+    sfpu_add_bcast_col(out_dst, col_dst);
+}
+
+// Replaces the 1-tile column vector at the front of `dfb` (column 0 valid) with the full broadcast tile.
+template <typename DFB>
+ALWI void broadcast_col_in_place(DFB& dfb_obj) {
+    const std::uint32_t dfb = dfb_obj.get_id();
+    dfb_obj.wait_front(1);
+    reconfig_data_format_srca(dfb);
+    pack_reconfig_data_format(dfb);
+    tile_regs_acquire();
+    copy_init(dfb);
+    copy_tile(dfb, 0, 1);
+    broadcast_col_to_full(0, 1);
+    tile_regs_commit();
+    dfb_obj.pop_front(1);
+    dfb_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, dfb);
+    tile_regs_release();
+    dfb_obj.push_back(1);
+}
+
+// exp(x - max) of a row into dfb_out, the max a full broadcast tile. The row sum 0 + e0 + e1 + ... (elementwise, the
+// reduce fold's order) is built in Dest as it goes and carried between groups through dfb_acc, which holds it after.
+template <typename InDFB, typename OutDFB, typename MaxDFB, typename AccDFB>
+void exp_sum_row_pass(
+    InDFB& dfb_in_obj, OutDFB& dfb_out_obj, MaxDFB& dfb_max_obj, AccDFB& dfb_acc_obj, std::uint32_t len) {
+    const std::uint32_t dfb_in = dfb_in_obj.get_id();
+    const std::uint32_t dfb_out = dfb_out_obj.get_id();
+    const std::uint32_t dfb_acc = dfb_acc_obj.get_id();
+    pack_reconfig_data_format(dfb_out);
+    for (std::uint32_t t = 0; t < len; t += aux_dst) {
+        const std::uint32_t n = (t + aux_dst > len) ? (len - t) : aux_dst;
+        tile_regs_acquire();
+        reconfig_data_format_srca(dfb_in);
+        copy_init(dfb_in);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_tile(dfb_in, t + i, i);
+        }
+        copy_to_aux(dfb_max_obj, 0);
+        sub_binary_tile_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            sub_binary_tile(i, aux_dst, i);
+        }
+        exp_tile_init<EXP_APPROX>();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            exp_tile<EXP_APPROX>(i);
+        }
+        // aux_dst is free once the max is subtracted: it holds the running sum.
+        if (t == 0) {
+            fill_tile_init();
+            fill_tile(aux_dst, 0.0f);
+        } else {
+            dfb_acc_obj.wait_front(1);
+            copy_to_aux(dfb_acc_obj, 0);
+            dfb_acc_obj.pop_front(1);
+        }
+        add_binary_tile_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            add_binary_tile(aux_dst, i, aux_dst);
+        }
+        tile_regs_commit();
+        dfb_acc_obj.reserve_back(1);
+        dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
+        tile_regs_wait();
+        pack_tile(aux_dst, dfb_acc);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dfb_out);
+        }
+        tile_regs_release();
+        dfb_acc_obj.push_back(1);
+        dfb_out_obj.push_back(static_cast<uint16_t>(n));
+    }
+}
+
+// The row sum left in dfb_sum by exp_sum_row_pass: reduce it along the row, take 1/sum and spread it across the tile.
+template <typename SumDFB>
+void finish_recip_sum(SumDFB& dfb_sum_obj) {
+    const std::uint32_t dfb_sum = dfb_sum_obj.get_id();
+    dfb_sum_obj.wait_front(1);
+    reconfig_data_format_srca(dfb_sum);
+    pack_reconfig_data_format(dfb_sum);
+    tile_regs_acquire();
+    copy_init(dfb_sum);
+    copy_tile(dfb_sum, 0, 0);
+    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0, 1, 1);
+    recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
+    recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(0);
+    broadcast_col_to_full(1, 0);
+    tile_regs_commit();
+    dfb_sum_obj.pop_front(1);
+    dfb_sum_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(1, dfb_sum);
+    tile_regs_release();
+    dfb_sum_obj.push_back(1);
 }
 #endif
 
@@ -431,12 +538,20 @@ void kernel_main() {
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
             ReduceFp32Mode::Accurate>(
             dfb_src_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(block_w));
+        broadcast_col_in_place(dfb_max_obj);
         dfb_max_obj.wait_front(1);
+#ifdef FP32_SFPU_POST_EXP
+        exp_sum_row_pass(dfb_src_obj, dfb_exps_obj, dfb_max_obj, dfb_recip_sum_exps_obj, block_w);
+        dfb_src_obj.pop_front(block_w);
+        dfb_max_obj.pop_front(1);
+        dfb_exps_obj.wait_front(block_w);
+        finish_recip_sum(dfb_recip_sum_exps_obj);
+#else
         sfpu_row_pass(dfb_src_obj, dfb_exps_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_max_obj, 0);
-            sfpu_bcast_col_init();
+            sub_binary_tile_init();
             for (std::uint32_t j = 0; j < n; ++j) {
-                sfpu_sub_bcast_col(j, aux_dst);
+                sub_binary_tile(j, aux_dst, j);
             }
             exp_tile_init<EXP_APPROX>();
             for (std::uint32_t j = 0; j < n; ++j) {
@@ -446,6 +561,8 @@ void kernel_main() {
         dfb_src_obj.pop_front(block_w);
         dfb_max_obj.pop_front(1);
 #endif
+#endif
+#if !defined(NUMERIC_STABLE) || !defined(FP32_SFPU_POST_EXP)
         compute_kernel_lib::reduce<
             PoolType::SUM,
             ReduceDim::REDUCE_ROW,
@@ -465,13 +582,17 @@ void kernel_main() {
                 recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
                 recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst_idx);
             });
+#endif
 #ifdef FP32_SFPU_POST_EXP
+#ifndef NUMERIC_STABLE
+        broadcast_col_in_place(dfb_recip_sum_exps_obj);  // the reduce packs column 0 only
+#endif
         dfb_recip_sum_exps_obj.wait_front(1);
         sfpu_row_pass(dfb_exps_obj, dfb_out0_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_recip_sum_exps_obj, 0);
-            sfpu_bcast_col_init();
+            mul_binary_tile_init();
             for (std::uint32_t j = 0; j < n; ++j) {
-                sfpu_mul_bcast_col(j, aux_dst);
+                mul_binary_tile(j, aux_dst, j);
             }
         });
         dfb_exps_obj.pop_front(block_w);

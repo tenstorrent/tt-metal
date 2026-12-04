@@ -181,6 +181,147 @@ ALWI void sfpu_add_mask_padded(MaskPaddedDFB& dfb_mask_padded_obj, std::uint32_t
     sfpu_bcast_row_init();
     sfpu_add_bcast_row(dst, aux_dst);
 }
+
+// Column 0 of Dest tile `col_dst` spread across all 32 columns of Dest tile `out_dst` (0 + bcast_col(col)), so the
+// per-tile steps can use a plain elementwise SFPU op instead of rebuilding the column broadcast for every tile.
+ALWI void broadcast_col_to_full(std::uint32_t out_dst, std::uint32_t col_dst) {
+    fill_tile_init();
+    fill_tile(out_dst, 0.0f);
+    sfpu_bcast_col_init();
+    sfpu_add_bcast_col(out_dst, col_dst);
+}
+
+// Replaces the 1-tile column vector at the front of `dfb` (column 0 valid) with the full broadcast tile.
+template <typename DFB>
+ALWI void broadcast_col_in_place(DFB& dfb_obj) {
+    const std::uint32_t dfb = dfb_obj.get_id();
+    dfb_obj.wait_front(1);
+    reconfig_data_format_srca(dfb);
+    pack_reconfig_data_format(dfb);
+    tile_regs_acquire();
+    copy_init(dfb);
+    copy_tile(dfb, 0, 1);
+    broadcast_col_to_full(0, 1);
+    tile_regs_commit();
+    dfb_obj.pop_front(1);
+    dfb_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, dfb);
+    tile_regs_release();
+    dfb_obj.push_back(1);
+}
+
+// Dest tiles 0..n-1 = exp(x - max), the max a full broadcast tile (see broadcast_col_in_place), loaded to aux_dst.
+ALWI void sub_max_exp([[maybe_unused]] std::uint32_t dfb_max, std::uint32_t n) {
+#ifdef NUMERIC_STABLE
+    reconfig_data_format_srca(dfb_max);
+    copy_init(dfb_max);
+    copy_tile(dfb_max, 0, aux_dst);
+    sub_binary_tile_init();
+    for (std::uint32_t i = 0; i < n; ++i) {
+        sub_binary_tile(i, aux_dst, i);
+    }
+#endif
+    exp_tile_init<EXP_APPROX>();
+    for (std::uint32_t i = 0; i < n; ++i) {
+        exp_tile<EXP_APPROX>(i);
+    }
+}
+
+// Sum pass: exp(x - max) of one pass of the row, summed in Dest without writing the exps out. The elementwise sum
+// 0 + e0 + e1 + ... (the reduce fold's order) is carried between Dest groups through dfb_acc; on the pass's last group
+// it is reduced along the row and added to the earlier passes' sum, which dfb_pass_sum carries, as reduce_cb does.
+template <typename InDFB, typename AccDFB, typename PassSumDFB>
+void exp_sum_pass(
+    InDFB& dfb_in_obj,
+    AccDFB& dfb_acc_obj,
+    PassSumDFB& dfb_pass_sum_obj,
+    std::uint32_t dfb_max,
+    std::uint32_t len,
+    std::uint32_t blk,
+    bool use_prev) {
+    const std::uint32_t dfb_in = dfb_in_obj.get_id();
+    const std::uint32_t dfb_acc = dfb_acc_obj.get_id();
+    const std::uint32_t dfb_pass_sum = dfb_pass_sum_obj.get_id();
+    pack_reconfig_data_format(dfb_acc);
+    for (std::uint32_t cur_blk = 0; cur_blk < len; cur_blk += blk) {
+        const std::uint32_t rem = (cur_blk + blk > len) ? (len - cur_blk) : blk;
+        dfb_in_obj.wait_front(static_cast<uint16_t>(rem));
+        for (std::uint32_t sub = 0; sub < rem; sub += aux_dst) {
+            const std::uint32_t n = (sub + aux_dst > rem) ? (rem - sub) : aux_dst;
+            const bool first = cur_blk + sub == 0;
+            const bool last = cur_blk + sub + n == len;
+            tile_regs_acquire();
+            reconfig_data_format_srca(dfb_in);
+            copy_init(dfb_in);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                copy_tile(dfb_in, sub + i, i);
+            }
+            sub_max_exp(dfb_max, n);
+            // aux_dst is free once the max is subtracted: it holds the running sum.
+            if (first) {
+                fill_tile_init();
+                fill_tile(aux_dst, 0.0f);
+            } else {
+                dfb_acc_obj.wait_front(1);
+                reconfig_data_format_srca(dfb_acc);
+                copy_init(dfb_acc);
+                copy_tile(dfb_acc, 0, aux_dst);
+                dfb_acc_obj.pop_front(1);
+            }
+            add_binary_tile_init();
+            for (std::uint32_t i = 0; i < n; ++i) {
+                add_binary_tile(aux_dst, i, aux_dst);
+            }
+            if (last) {
+                sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+                sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(aux_dst, 1, 1);
+                if (use_prev) {
+                    dfb_pass_sum_obj.wait_front(1);
+                    reconfig_data_format_srca(dfb_pass_sum);
+                    copy_init(dfb_pass_sum);
+                    copy_tile(dfb_pass_sum, 0, 0);
+                    dfb_pass_sum_obj.pop_front(1);
+                    add_binary_tile_init();
+                    add_binary_tile(aux_dst, 0, aux_dst);  // this pass + earlier passes, as reduce_cb
+                }
+            }
+            tile_regs_commit();
+            if (last) {
+                dfb_pass_sum_obj.reserve_back(1);
+            } else {
+                dfb_acc_obj.reserve_back(1);
+            }
+            tile_regs_wait();
+            pack_tile(aux_dst, last ? dfb_pass_sum : dfb_acc);
+            tile_regs_release();
+            if (last) {
+                dfb_pass_sum_obj.push_back(1);
+            } else {
+                dfb_acc_obj.push_back(1);
+            }
+        }
+        dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
+    }
+}
+
+// Output pass: exp(x - max) * (1/sum) in one Dest pass, 1/sum a full broadcast tile, packed straight to the output.
+template <typename InDFB, typename RecipDFB, typename OutDFB>
+void exp_recip_pass(
+    InDFB& dfb_in_obj, RecipDFB& dfb_recip_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, std::uint32_t len, std::uint32_t blk) {
+    const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
+    dfb_recip_obj.wait_front(1);
+    sfpu_pass(dfb_in_obj, dfb_out_obj, len, blk, [dfb_max, dfb_recip](std::uint32_t n, std::uint32_t) {
+        sub_max_exp(dfb_max, n);
+        reconfig_data_format_srca(dfb_recip);
+        copy_init(dfb_recip);
+        copy_tile(dfb_recip, 0, aux_dst);
+        mul_binary_tile_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            mul_binary_tile(i, aux_dst, i);
+        }
+    });
+}
 #endif
 
 // for scale+mask+softmax:
@@ -385,20 +526,9 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
     //      Also if numeric stable calcs e^(dfb_in- BCASTCOL(dfb_max))
     //   A partial final block (dfb_length_t not a multiple of blk) is handled by clamping rem below.
 #ifdef FP32_SFPU_PRE_EXP
+    // With FP32_SFPU_POST_EXP the passes run exp_sum_pass / exp_recip_pass instead.
     sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_max](std::uint32_t n, std::uint32_t) {
-#ifdef NUMERIC_STABLE
-        reconfig_data_format_srca(dfb_max);
-        copy_init(dfb_max);
-        copy_tile(dfb_max, 0, aux_dst);
-        sfpu_bcast_col_init();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            sfpu_sub_bcast_col(i, aux_dst);
-        }
-#endif
-        exp_tile_init<EXP_APPROX>();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            exp_tile<EXP_APPROX>(i);
-        }
+        sub_max_exp(dfb_max, n);
     });
 #else
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
@@ -528,19 +658,7 @@ ALWI void reduce_dfb_pass(
 template <typename InDFB, typename RecipDFB, typename OutDFB>
 void apply_recip(
     InDFB& dfb_in_obj, RecipDFB& dfb_recip_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
-#ifdef FP32_SFPU_POST_EXP
-    const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
-    dfb_recip_obj.wait_front(1);
-    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_recip](std::uint32_t n, std::uint32_t) {
-        reconfig_data_format_srca(dfb_recip);
-        copy_init(dfb_recip);
-        copy_tile(dfb_recip, 0, aux_dst);
-        sfpu_bcast_col_init();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            sfpu_mul_bcast_col(i, aux_dst);
-        }
-    });
-#else
+    // FP32_SFPU_POST_EXP runs exp_recip_pass instead.
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
     const std::uint32_t dfb_out = dfb_out_obj.get_id();
@@ -571,7 +689,6 @@ void apply_recip(
         dfb_out_obj.push_back(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
-#endif
 }
 
 void kernel_main() {
@@ -643,8 +760,14 @@ void kernel_main() {
     // the unused slot to a valid DFB (dfb_exps) so the handle resolves without dfb_max (c_8) being allocated.
     const std::uint32_t dfb_max_final = dfb_exps;
 #endif
+#ifdef FP32_SFPU_POST_EXP
+    // exp_sum_pass carries the running sum through dfb_sumexps and each pass's row sum through dfb_prev_reduce.
+    const std::uint32_t dfb_sum_final = dfb_prev_reduce;
+    auto& dfb_sum_final_obj = dfb_prev_reduce_obj;
+#else
     const std::uint32_t dfb_sum_final = ((num_dfb_passes & 1) != 0) ? static_cast<std::uint32_t>(dfb_sumexps) : static_cast<std::uint32_t>(dfb_prev_reduce);
     auto& dfb_sum_final_obj = ((num_dfb_passes & 1) != 0) ? dfb_sumexps_obj : dfb_prev_reduce_obj;
+#endif
     // Tiles needed after Wt to finish each CB's cycle, named for the capacity they align.
     // The streamed CBs all share dfb_length_t; the reader pushes dfb_in0/dfb_fused_attn's pad.
     const std::uint32_t stream_pad = (dfb_length_t - (Wt % dfb_length_t)) % dfb_length_t;
@@ -708,6 +831,9 @@ void kernel_main() {
         cur_dfb_length_t = dfb_length_t;
 #endif
 #ifdef NUMERIC_STABLE
+#ifdef FP32_SFPU_PRE_EXP
+        broadcast_col_in_place(dfb_max_final_obj);
+#endif
         dfb_max_final_obj.wait_front(1);
 #endif
 
@@ -724,19 +850,34 @@ void kernel_main() {
             apply_fused_scale_mask(dfb_in0_obj, dfb_fused_scale, dfb_scale_mask_obj, cur_dfb_length_t, blk);
             apply_fused_attn_mask(
                 dfb_scale_mask_obj, dfb_fused_attn_obj, dfb_x_obj, dfb_mask_padded_obj, cur_dfb_length_t, blk, do_mask);
+#ifdef FP32_SFPU_POST_EXP
+            exp_sum_pass(
+                dfb_x_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, dfb_max_final, cur_dfb_length_t, blk, use_prev_reduce);
+#else
             exp_cb(dfb_x_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
             reduce_dfb_pass<PoolType::SUM, dfb_exps, dfb_sum_scaler, dfb_sumexps, dfb_prev_reduce>(
                 dfb_exps_obj, dfb_sum_scaler_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, cur_pass, use_prev_reduce, cur_dfb_length_t);
+#endif
 #else
             if (do_mask && cur_pass == num_dfb_passes - 1) {
                 pad_input(dfb_in0_obj, dfb_x_obj, dfb_mask_padded_obj, cur_dfb_length_t, blk);
+#ifdef FP32_SFPU_POST_EXP
+                exp_sum_pass(
+                    dfb_x_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, dfb_max_final, cur_dfb_length_t, blk, use_prev_reduce);
+#else
                 exp_cb(dfb_x_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
                 reduce_dfb_pass<PoolType::SUM, dfb_exps, dfb_sum_scaler, dfb_sumexps, dfb_prev_reduce>(
                     dfb_exps_obj, dfb_sum_scaler_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, cur_pass, use_prev_reduce, cur_dfb_length_t);
+#endif
             } else {
+#ifdef FP32_SFPU_POST_EXP
+                exp_sum_pass(
+                    dfb_in0_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, dfb_max_final, cur_dfb_length_t, blk, use_prev_reduce);
+#else
                 exp_cb(dfb_in0_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
                 reduce_dfb_pass<PoolType::SUM, dfb_exps, dfb_sum_scaler, dfb_sumexps, dfb_prev_reduce>(
                     dfb_exps_obj, dfb_sum_scaler_obj, dfb_sumexps_obj, dfb_prev_reduce_obj, cur_pass, use_prev_reduce, cur_dfb_length_t);
+#endif
             }
 #endif
             use_prev_reduce = true;  // We want to accumulate the previous cb reductions
@@ -744,7 +885,9 @@ void kernel_main() {
             cur_dfb_length_t = std::min(cur_dfb_length_t, length_left_t);
         }
         drain_dfb_pad(dfb_in0_obj, stream_pad);
-        cycle_dfb_pad(dfb_exps_obj, stream_pad);
+#ifndef FP32_SFPU_POST_EXP
+        cycle_dfb_pad(dfb_exps_obj, stream_pad);  // the FP32 passes do not use dfb_exps
+#endif
 #ifdef FUSED_SCALE_MASK
         drain_dfb_pad(dfb_fused_attn_obj, stream_pad);
         cycle_dfb_pad(dfb_scale_mask_obj, stream_pad);
@@ -785,12 +928,18 @@ void kernel_main() {
             recip_tile_init();
             recip_tile(dst0);
         }
+#ifdef FP32_SFPU_POST_EXP
+        constexpr std::uint32_t recip_dst = 1;
+        broadcast_col_to_full(recip_dst, dst0);  // exp_recip_pass multiplies by the full tile
+#else
+        constexpr std::uint32_t recip_dst = dst0;
+#endif
 
         tile_regs_commit();
         tile_regs_wait();
 
         dfb_recip_obj.reserve_back(1);
-        pack_tile(dst0, dfb_recip);
+        pack_tile(recip_dst, dfb_recip);
         dfb_recip_obj.push_back(1);
 
         tile_regs_release();
@@ -811,21 +960,37 @@ void kernel_main() {
             apply_fused_scale_mask(dfb_in0_obj, dfb_fused_scale, dfb_scale_mask_obj, cur_dfb_length_t, blk);
             apply_fused_attn_mask(
                 dfb_scale_mask_obj, dfb_fused_attn_obj, dfb_x_obj, dfb_mask_padded_obj, cur_dfb_length_t, blk, do_mask);
+#ifdef FP32_SFPU_POST_EXP
+            exp_recip_pass(dfb_x_obj, dfb_recip_obj, dfb_out0_obj, dfb_max_final, cur_dfb_length_t, blk);
+#else
             exp_cb(dfb_x_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
+#endif
 #else
             if (do_mask && cur_pass == num_dfb_passes - 1) {
                 pad_input(dfb_in0_obj, dfb_x_obj, dfb_mask_padded_obj, cur_dfb_length_t, blk);
+#ifdef FP32_SFPU_POST_EXP
+                exp_recip_pass(dfb_x_obj, dfb_recip_obj, dfb_out0_obj, dfb_max_final, cur_dfb_length_t, blk);
+#else
                 exp_cb(dfb_x_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
+#endif
             } else {
+#ifdef FP32_SFPU_POST_EXP
+                exp_recip_pass(dfb_in0_obj, dfb_recip_obj, dfb_out0_obj, dfb_max_final, cur_dfb_length_t, blk);
+#else
                 exp_cb(dfb_in0_obj, dfb_exps_obj, dfb_max_final, cur_dfb_length_t, blk);
+#endif
             }
 #endif
+#ifndef FP32_SFPU_POST_EXP
             apply_recip(dfb_exps_obj, dfb_recip_obj, dfb_out0_obj, cur_dfb_length_t, blk);
+#endif
             length_left_t -= cur_dfb_length_t;
             cur_dfb_length_t = std::min(cur_dfb_length_t, length_left_t);
         }
         drain_dfb_pad(dfb_in0_obj, stream_pad);
-        cycle_dfb_pad(dfb_exps_obj, stream_pad);
+#ifndef FP32_SFPU_POST_EXP
+        cycle_dfb_pad(dfb_exps_obj, stream_pad);  // the FP32 passes do not use dfb_exps
+#endif
 #ifdef FUSED_SCALE_MASK
         drain_dfb_pad(dfb_fused_attn_obj, stream_pad);
         cycle_dfb_pad(dfb_scale_mask_obj, stream_pad);
