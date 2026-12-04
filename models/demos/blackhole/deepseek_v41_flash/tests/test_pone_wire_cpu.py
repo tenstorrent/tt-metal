@@ -1627,6 +1627,83 @@ def test_prebind_hook_resolves_the_user_and_cancel_releases(env, monkeypatch):
     assert PD.prebind_hook(gen, "b", -1, h, n) == h  # (the user is free again)
 
 
+def test_switch_preunpark_and_timing_parts(env, monkeypatch):
+    """rr switch cost (coordinator 12-04 ~06:40Z): every park / unpark logs one 'pone wire switch:' line with its host-ms parts (park:
+    carries + store_finish; unpark: free_slot + bind + seed + restore); PD.prebind_hook for a live PARKED rid -> PPrefill.preunpark: at a
+    decode step the holder is parked and the parked request bound at c with its rebuild deferred (ticks run it); its next piece runs only
+    the seed + carry restore (no second bind) and continues bit-for-bit as an ordinary unpark; declined for a request that is not parked"""
+    import types
+
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    _deferring_store(st, pieces=3)
+    lines = []
+    be.log = lines.append
+
+    class Halos:
+        def __init__(self):
+            self.held = {}
+
+    sh = st.switch_halos = Halos()
+    put0 = st.put_carry
+
+    def put_carry(L, rows, end, order="natural"):
+        sh.held[(st.binding.user, int(L))] = int(end)
+        return put0(L, rows, end, order)
+
+    st.put_carry = put_carry
+    calls = []
+    p.seed_history = lambda slot, tokens, h, *a: calls.append(("seed", int(h)))
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: calls.append(("load", part, int(h)))
+    pp = pp_of(be)
+    gen = types.SimpleNamespace(pp=pp, m=types.SimpleNamespace(release_user=lambda u: None))
+    nA, nB = 3 * CH + 4000, 2 * CH + 3700
+    tA, tB = toks(51, nA), toks(52, nB)
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)  # (B parks A at CH)
+    park_l = [x for x in lines if x.startswith("pone wire switch: park user 1")]
+    assert park_l and "carries" in park_l[0] and "store_finish" in park_l[0]
+    assert PD.prebind_hook(gen, "B", -1, CH, nB) is None and pp.stats["preunpark_declined"] == 1  # (B holds the slot: not parked)
+    n_b = len(st.binds)
+    assert PD.prebind_hook(gen, "A", -1, CH, nA) == CH  # (decode step: B parked, A bound at CH, rebuild deferred)
+    assert st.binds[-1] == dict(write_from=CH, defer_rebuild=True) and len(st.binds) == n_b + 1 and 2 in be.parked
+    assert be.req[1].unpark_pending and calls == [] and be.rebuild_pending()
+    assert [pp.rebuild_tick() for _ in range(3)] == [True, False, False]
+    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    assert len(st.binds) == n_b + 1 and calls == [("seed", CH), ("load", "A", CH)] and not be.req[1].unpark_pending
+    un_l = [x for x in lines if x.startswith("pone wire switch: unpark user 1")]
+    assert un_l and all(k in un_l[-1] for k in ("free_slot", "bind", "seed", "restore"))
+    assert be.stats["preunparks"] == 1 and pp.stats["preunparks"] == 1 and st.drained == []
+    assert be.stats["host_ms_switch_bind"] >= 0.0 and be.stats["host_ms_switch_carries"] >= 0.0
+    pp.abort(1)
+    pp.abort(2)
+
+
+def test_park_mode_knob(env, monkeypatch):
+    """PONE_WIRE_PARK_MODE (rr switch-cost sweep): auto -> a text holder parks through the switch halos; apc -> through the APC record when an
+    APC park exists (halo without one); an image holder parks through the APC either way"""
+    import types
+
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    st.switch_halos = types.SimpleNamespace(held={})
+    be.begin(1, "a", 0, 3 * CH, False)
+    assert be._park_mode(1) == ("halo", None)
+    monkeypatch.setenv("PONE_WIRE_PARK_MODE", "apc")
+    assert be._park_mode(1) == ("halo", None)  # (no APC park: halo)
+    be._apc = types.SimpleNamespace(park=lambda u: None)
+    assert be._park_mode(1) == ("apc", None)
+    monkeypatch.setenv("PONE_WIRE_PARK_MODE", "auto")
+    assert be._park_mode(1) == ("halo", None)
+    be.req[1].img = True
+    assert be._park_mode(1) == ("apc", None)
+    be._apc = None
+    be.drop(1)
+
+
 def test_view_prefix_keys_and_src_at_every_bind(env, monkeypatch):
     """VIEW_PREFIX plumbing (store 60ac9510753): with PONE_STORE_VIEW_PREFIX=1 PPrefill passes the request's token ids as keys to a backend
     whose begin takes them; a cold bind's src is its own rid, a resume without the APC's src passes None (the store rebuilds in full), an

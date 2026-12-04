@@ -649,6 +649,9 @@ class _Req:
         "img",
         "park_mode",
         "size",
+        "unpark_pending",
+        "sw_parts",
+        "sw_t0",
     )
 
     def __init__(self, rid, slot, total, nocommit, start=0):
@@ -670,6 +673,51 @@ class _Req:
         self.park_mode = None  # ("halo": wire's switch halos; "apc": a halo record through ApcBackend.park)
         self.size = (
             None  # (the request's ONE P chunk size, set at begin: pone_driver.request_size under DSV41_PONE_LANE)
+        )
+        # (an unpark's second half (seed + carry restore) still to run at the next chunk: preunpark bound it at a decode step)
+        self.unpark_pending, self.sw_parts, self.sw_t0 = False, {}, None
+
+
+class _SwitchClock:
+    """per-switch timing parts (rr park / unpark, coordinator 12-04 ~06:40Z): ``with clock("part"):`` adds the part's host ms (and, under
+    PONE_WIRE_SWITCH_SYNC=1, a device sync before and after it: synced ms, measurement runs only) to ``parts`` and to the backend's
+    stats host_ms_switch_<part>; ``line`` logs one 'pone wire switch:' line per park / unpark (the rr sweep parses it)"""
+
+    def __init__(self, be, parts):
+        self.be, self.parts = be, parts
+        self.sync = os.environ.get("PONE_WIRE_SWITCH_SYNC", "0") == "1"
+
+    def _sync(self):
+        if self.sync:
+            self.be.tt.synchronize_device(self.be.md)
+
+    def __call__(self, part):
+        import contextlib
+
+        @contextlib.contextmanager
+        def cm():
+            self._sync()
+            t = time.perf_counter()
+            try:
+                yield
+            finally:
+                self._sync()
+                ms = 1e3 * (time.perf_counter() - t)
+                self.parts[part] = round(self.parts.get(part, 0.0) + ms, 2)
+                k = f"host_ms_switch_{part}"
+                self.be.stats[k] = self.be.stats.get(k, 0.0) + ms
+
+        return cm()
+
+    def line(self, what, u, rid, c, total, mode, t0):
+        st = getattr(self.be.store, "stats", {}) or {}
+        extra = {}
+        if what == "unpark":
+            extra = {k: round(float(st.get(k, 0.0)), 2) for k in ("host_ms_bind_rebuild",) if k in st}
+            extra.update(rebuild_kv_from=st.get("rebuild_kv_from"), rebuild_keys_from=st.get("rebuild_keys_from"))
+        self.be.log(
+            f"pone wire switch: {what} user {u} (request {rid}) at {c} of {total} ({mode}){' synced' if self.sync else ''}: "
+            f"total {round(1e3 * (time.perf_counter() - t0), 2)} ms, parts {dict(self.parts)}{', ' + str(extra) if extra else ''}"
         )
 
 
@@ -919,7 +967,8 @@ class PoneBackend:
 
         tt = self.tt
         u, lo, hi = int(user), int(lo), int(hi)
-        if u in self.parked:  # (its next piece: P's slot back, the request re-bound at its position)
+        if u in self.parked or getattr(self.req.get(u), "unpark_pending", False):
+            # (its next piece: P's slot back, the request re-bound at its position; pre-unparked: only the seed + carry restore)
             self._unpark(u, tokens, lo)
         r = self.req.get(u)
         if r is None:
@@ -1251,9 +1300,15 @@ class PoneBackend:
             return None, "the tail holds taps / prev_cs of this request"
         if not self.resume_ok():
             return None, "not Phase B (resume_ok False)"
+        # (PONE_WIRE_PARK_MODE (rr switch cost, coordinator 12-04 ~06:40Z): auto (default: halo for text, the APC for images) | apc (the
+        # APC record first, halo as the fallback) | halo (text only): which path parks a text holder, for the switch-cost sweep)
+        pm = os.environ.get("PONE_WIRE_PARK_MODE", "auto")
+        apc_ok = self._apc is not None and hasattr(self._apc, "park")
+        if pm == "apc" and apc_ok:
+            return "apc", None
         if not r.img and getattr(self.store, "switch_halos", None) is not None:
             return "halo", None
-        if self._apc is not None and hasattr(self._apc, "park"):
+        if apc_ok:
             return "apc", None
         if r.img:
             return None, "an image request and no APC park (set_apc)"
@@ -1293,8 +1348,11 @@ class PoneBackend:
         if mode is None:
             raise RuntimeError(f"pone wire: user {u} cannot park: {why}")
         t0 = time.perf_counter()
+        parts = {}
+        sw = _SwitchClock(self, parts)
         if mode == "apc":
-            why = self._apc.park(u)
+            with sw("apc_record"):
+                why = self._apc.park(u)
             if why is not None:
                 if refusable:
                     return f"APC park refused: {why}"
@@ -1303,8 +1361,10 @@ class PoneBackend:
         r.park_mode = mode
         try:
             if mode == "halo":
-                self.carries(u, r, n=r.pos, layers=self._part_a())
-            self.store.finish()
+                with sw("carries"):
+                    self.carries(u, r, n=r.pos, layers=self._part_a())
+            with sw("store_finish"):
+                self.store.finish()
             if r.tail_bound:  # (nothing tapped yet (can_park): the binding goes, the next chunk binds the tail again)
                 self.tail.req = None
                 r.tail_bound = False
@@ -1320,6 +1380,7 @@ class PoneBackend:
         self.stats[f"parks_{mode}"] = self.stats.get(f"parks_{mode}", 0) + 1
         self.stats["host_ms_park"] = self.stats.get("host_ms_park", 0.0) + 1e3 * (time.perf_counter() - t0)
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total} ({mode})")
+        sw.line("park", u, r.rid, r.pos, r.total, mode, t0)
         return None
 
     def _bind_store(self, u, h, total, rid, defer=False, keys=None, src=None, size=None):
@@ -1408,14 +1469,49 @@ class PoneBackend:
     def _unpark(self, u, tokens, lo):
         """the parked request of user u back on a P slot at its position c (lo): the store bound at c (write_from = c: the views
         rebuilt), P's Engram history [0, c) seeded, the window carry of the part-A layers loaded from the switch halos (store_api.
-        load_window_carry with rows None: exact), the chunk at c and the next eager (as a resume)"""
-        r = self.parked[u]
+        load_window_carry with rows None: exact), the chunk at c and the next eager (as a resume). A request pre-unparked at a decode
+        step (preunpark: the slot + the bind, its rebuild deferred) only runs the second half here."""
+        r = self.parked.get(u)
+        if r is None:  # (pre-unparked: bound already)
+            r = self.req[u]
+            if int(lo) != r.pos:
+                raise RuntimeError(f"pone wire: pre-unparked user {u} (request {r.rid}) is at {r.pos}, its next chunk starts at {lo}")
+            return self._unpark_finish(u, tokens)
         if int(lo) != r.pos:
             raise RuntimeError(
                 f"pone wire: parked user {u} (request {r.rid}) is at {r.pos}, its next chunk starts at {lo}"
             )
+        self._unpark_bind(u, defer=False)
+        return self._unpark_finish(u, tokens)
+
+    def preunpark(self, u):
+        """switch pre-bind (rr, coordinator 12-04 ~06:40Z; PONE_WIRE_DEFER_REBUILD=1): at a DECODE step before user u's parked request takes
+        its next P step: P's slot (parking the holder if it must), the store bound at c with its rebuild DEFERRED (the pieces run between
+        D's replays: rebuild_tick); the Engram history seed and the carry restore stay for the first chunk. -> c, or None (declined: not
+        parked, DEFER off, no slot without a park the holder refuses)."""
+        u = int(u)
+        r = self.parked.get(u)
+        if r is None or os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") != "1":
+            return None
+        from models.demos.blackhole.deepseek_v41_flash.tt.pone_driver import PBusy
+
+        try:
+            self._unpark_bind(u, defer=True)
+        except PBusy:
+            self.stats["preunpark_declined_busy"] = self.stats.get("preunpark_declined_busy", 0) + 1
+            return None
+        self.stats["preunparks"] = self.stats.get("preunparks", 0) + 1
+        return int(r.pos)
+
+    def _unpark_bind(self, u, defer=False):
+        """the first half of an unpark: a P slot (parking the oldest holder if it must) and the store bound at c"""
+        r = self.parked[u]
         t0 = time.perf_counter()
-        self._free_a_slot(u, r.rid)
+        parts = r.sw_parts = {}
+        r.sw_t0 = t0
+        sw = _SwitchClock(self, parts)
+        with sw("free_slot"):
+            self._free_a_slot(u, r.rid)
         self.parked.pop(u)
         slot = self.free_slots.pop(0)
         try:
@@ -1428,32 +1524,48 @@ class PoneBackend:
                 keys = vk(u) if vk is not None else None
                 if keys is None and r.ids is not None:
                     keys = torch.as_tensor(r.ids)
-            self._bind_store(u, r.pos, r.total, r.rid, keys=keys, src=r.rid, size=r.size)
+            with sw("bind"):
+                self._bind_store(u, r.pos, r.total, r.rid, defer=defer, keys=keys, src=r.rid, size=r.size)
         except BaseException:
             self.free_slots.insert(0, slot)
             self.parked[u] = r
             raise
         r.slot = slot
+        r.unpark_pending = True
         self.req[u] = r
         self.last_slot[u] = slot
+
+    def _unpark_finish(self, u, tokens):
+        """the second half: P's Engram history [0, c) seeded, the part-A carry restored (switch halos, or the APC record)"""
+        r = self.req[u]
+        if not getattr(r, "unpark_pending", False):
+            return None
+        parts = getattr(r, "sw_parts", {})
+        sw = _SwitchClock(self, parts)
+        t1 = time.perf_counter()
         try:
-            with self._sized(r.size):  # (a lane request never parks today (can_park); its size's state if it ever does)
-                self.p.seed_history(slot, tokens, r.pos)
-            if (
-                r.park_mode == "apc"
-            ):  # (the record's carry -> put_carry (rel7's rings) + carry_restored(rows=): ApcBackend.unpark)
-                self._apc.unpark(u)
-            else:
-                with self._sized(r.size):
-                    self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
+            with sw("seed"), self._sized(r.size):  # (a lane request never parks today (can_park); its size's state if it ever does)
+                self.p.seed_history(r.slot, tokens, r.pos)
+            with sw("restore"):
+                if (
+                    r.park_mode == "apc"
+                ):  # (the record's carry -> put_carry (rel7's rings) + carry_restored(rows=): ApcBackend.unpark)
+                    self._apc.unpark(u)
+                else:
+                    with self._sized(r.size):
+                        self.p.carry_restored(self.store, r.slot, "A", r.pos, self._part_a())
         except BaseException:
             self.drop(u)
             raise
+        r.unpark_pending = False
         r.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
+        t0 = getattr(r, "sw_t0", t1)
         self._sp_add(u, "unpark_ms", t0)
         self._bind_line(f"unparked ({r.park_mode})", u, r.rid, r.pos, r.total)
         self.stats["unparks"] = self.stats.get("unparks", 0) + 1
         self.stats["host_ms_unpark"] = self.stats.get("host_ms_unpark", 0.0) + 1e3 * (time.perf_counter() - t0)
+        sw.line("unpark", u, r.rid, r.pos, r.total, r.park_mode, t0)
+        return None
 
     def _sp(self, u):
         return self._splits.setdefault(int(u), {"chunks": [], "n_chunks": 0}) if self.split_on else None
