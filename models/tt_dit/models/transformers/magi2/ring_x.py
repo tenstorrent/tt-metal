@@ -36,7 +36,9 @@ from . import expert_kernel
 from .expert_kernel import BF16_TILE, CB_CNT, CB_DN, CB_GU, CB_H, CB_IDX, CB_OUT, CB_PART, CB_PLAN, CB_X, CB_XRM, CB_YBASE, F32_TILE, TILE
 from .mhc_mix import KERNEL_DIR
 
-RING = {"on": os.environ.get("MAGI2_R2_RING", "0") == "1", "calls": 0}
+# wauto: the per-hop deal's EX_WAUTO (-1: the expert kernel's; 0: one budget search per hop instead of two)
+RING = {"on": os.environ.get("MAGI2_R2_RING", "0") == "1", "calls": 0,
+        "wauto": int(os.environ.get("MAGI2_R2_RING_WAUTO", "-1"))}
 CB_RSCR = 11
 READY_SEM = 0
 SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4"))}  # sender: pages per bank (2 banks)
@@ -139,6 +141,8 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_local, xri, info, gu, dn, x_all, soff, st["slots"], y]
     c = expert_kernel.cfg()
+    if RING["wauto"] >= 0:
+        c = {**c, "wauto": RING["wauto"]}
     key = ("r2ring", id(mesh), SEND["k"], groups, n, d, y_rows, pr, hl, info.shape[-1],
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)

@@ -1103,10 +1103,17 @@ def test_moe_r2_step_time(mesh_device):
         from models.tt_dit.models.transformers.magi2 import ring_x as rxmod
 
         rxmod.RING["on"] = "ring" in name
+        rxmod.RING["wauto"] = 0 if "ringw0" in name else -1  # a70: "ringw0" = one budget search per hop deal
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 
-        rsmod.RS["on"] = name.endswith("rs")
+        import re
+
+        mrs = re.search(r"rs(t?)(?:p(\d+))?$", name) if "ring" in name or name.startswith("r2rs") else None
+        rsmod.RS["on"] = mrs is not None  # "...rs[t][p<parts>]": t = tile output, p = parts per direction
+        if mrs:
+            rsmod.RS["tile"] = 1 if mrs.group(1) else 0
+            rsmod.RS["parts"] = int(mrs.group(2)) if mrs.group(2) else 4
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
@@ -1114,6 +1121,9 @@ def test_moe_r2_step_time(mesh_device):
         outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
         logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
     # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
+    from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod2, ring_x as rxmod2
+
+    rxmod2.RING["on"], rsmod2.RS["on"] = False, False  # (a70: the debug read is on the plain ring2 path)
     for name in ("r2nb", "r2"):
         tmod.R2["on"], tmod.R2["balance"], tmod.R2["debug"], tmod.R2["debug_log"] = True, name == "r2", True, []
         step()
