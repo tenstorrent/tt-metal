@@ -56,15 +56,13 @@ void kernel_main() {
     const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
     const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
     const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(ca::MAILBOX_ADDR);
-    const uint32_t send_base = get_common_arg_val<uint32_t>(ca::SCRATCH_ADDR);
+    // The exchange CBs sit at the same address on this port and on every A cell of every chip (the program's first
+    // CBs); nothing on a port pushes or pops them, so their pointers are their bases.
+    const uint32_t send_base = get_read_ptr(cb::KW_SEND);
     uint32_t landing_base[2][2], arrive_addr[2][2];
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t dir = 0; dir < 2; ++dir) {
-            landing_base[part][dir] = send_base + get_common_arg_val<uint32_t>(ca::LAND_K_FWD + 2 * part + dir);
-        }
-    }
-    for (uint32_t part = 0; part < 2; ++part) {
-        for (uint32_t dir = 0; dir < 2; ++dir) {
+            landing_base[part][dir] = get_write_ptr(cb::LAND_K_FWD + 2 * part + dir);
             arrive_addr[part][dir] = get_common_arg_val<uint32_t>(ca::ARRIVE_K_FWD + 2 * part + dir);
         }
     }

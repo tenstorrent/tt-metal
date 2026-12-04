@@ -7,7 +7,8 @@
 # descriptor once; each process opens every 2D fabric its layout allows):
 #   tray      a tray half, [LINE, RING]: FABRIC_2D, FABRIC_2D_TORUS_X (the 4x4 prefill stage)
 #   subtorus  the 16-chip sub-torus, [RING, RING]: the three torus fabrics (needs its ring cables)
-# The tray half -> chip map is per host: gen_pipeline_binding.py --layout 4x4 writes it once (Galaxy idle).
+# The tray half -> chip map is per host: gen_pipeline_binding.py --layout 4x4 writes it once (Galaxy idle). A manual run,
+# not in CI.
 #
 # Usage, from TT_METAL_HOME:
 #   tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/run_galaxy_4x4.sh \
