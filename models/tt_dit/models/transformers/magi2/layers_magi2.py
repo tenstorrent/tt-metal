@@ -93,6 +93,10 @@ MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # row-tiles that hold audio / text rows (MagiLinear._modsplit), for >= min_rows rows. MAGI2_MODSPLIT=1 (opt-in until
 # measured).
 MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096}
+# a46: the low-precision configuration's fused pre-norms only below this many rows per device; above it the exact
+# norms (norm_apply), which lets the column-split residual run in LP too (job 254290, full size: LP CFG step 2.317 ->
+# 2.141 s, PCC 0.9995 vs the fused norms). MAGI2_LP_NORM_ROWS=0: fused at every size (as before).
+LP_NORM = {"fused_max_rows": int(os.environ.get("MAGI2_LP_NORM_ROWS", "4096")) or (1 << 30)}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
 # link, chunked syncs) instead of the op defaults: no gain (job 251199) with the old reduce-scatter; with
 # ttnn.reduce_scatter (CCL_OPS rs) on by default (a38): TP all-reduce 235 -> 218 us traced at 1888 rows (shared host),
@@ -675,7 +679,8 @@ class MultiModalityRMSNorm(Module):
         internals). `rope`: RoPE on its interleaved tables after the norm (x must be in `rope_head_perm` order, `perm`
         the same order for the weight). heads > 1 with per_head: x [1, 1, R, heads * dim] -> [1, heads, R, dim]
         (norm per head); else x [1, B, R, dim] -> same shape (norm per row of each B)."""
-        if not self.can_fuse(masks) or (rope is None and not (FUSED_NORM or self.lp_fused)):
+        lp_fused = self.lp_fused and x.padded_shape[-2] < LP_NORM["fused_max_rows"]
+        if not self.can_fuse(masks) or (rope is None and not (FUSED_NORM or lp_fused)):
             assert rope is None and not per_head
             return self.exact(x, masks if self.num_modality > 1 else None, dtype=dtype)
         kw = {} if rope is None else dict(transformation_mat=rope.trans_mat, rope_cos=rope.cos_i, rope_sin=rope.sin_i)

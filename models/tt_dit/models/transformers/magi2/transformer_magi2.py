@@ -106,10 +106,11 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # both kernels above. Bit-identical; 0.560-0.584 -> 0.508-0.510 s per CFG step (job 251657). MAGI2_EXPIDX=0 to turn off.
 EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
 # a46: the MoE x all-gather row-major with 4 rows per page (see CoreMultiHeadMoE.forward); opt-in MAGI2_XRMAG4=1
+# (job 254290 full size: 2.3889 -> 2.3891 s, bit-identical: no gain, rejected)
 XRMAG4 = {"on": os.environ.get("MAGI2_XRMAG4", "0") == "1"}
 # a46: no routing mask (gtz of the routing weights) when the routing-index path runs: it is not read there (a44's
-# nomask, bit-identical). MAGI2_NOMASK=1 (opt-in until measured).
-NOMASK = {"on": os.environ.get("MAGI2_NOMASK", "0") == "1"}
+# nomask, bit-identical; job 254290 full size: 2.3883 -> 2.3818 s). MAGI2_NOMASK=0: the mask as before.
+NOMASK = {"on": os.environ.get("MAGI2_NOMASK", "1") != "0"}
 # Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
 # of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
@@ -1965,7 +1966,7 @@ class PreviewLayer(Module):
         self._folded[("local", id(phi))] = (folded, dev)
         return dev
 
-    def colsplit_ok(self) -> bool:
+    def colsplit_ok(self, rows: int | None = None) -> bool:
         """The column-split residual applies: TP > 1, the fused mHC path (fold, fused mixes, one-pass coefficients),
         the fused sublayers with the exact pre-norms (norm_apply), bf16 linear weights for the reduce-scatter path."""
         from . import layers_magi2 as lm
@@ -1973,7 +1974,9 @@ class PreviewLayer(Module):
         subs = (self.attention, self.mlp)
         return (self.layout.tp > 1 and HIDDEN % (self.layout.tp * 32) == 0 and self.fold_norm and self.fused_mix
                 and MHC_COEF["on"] and FAST_SUBLAYERS and lm.ELTWISE["on"] and not lm.FUSED_NORM
-                and not any(sub.pre_norm.lp_fused for sub in subs) and bool(self.affine))  # fmt: skip
+                and not (any(sub.pre_norm.lp_fused for sub in subs)  # (fused LP norms only below LP_NORM rows)
+                         and (rows is None or rows < lm.LP_NORM["fused_max_rows"]))
+                and bool(self.affine))  # fmt: skip
 
     def _h(self, s: ttnn.Tensor, phi: Parameter, masks, local: bool = False) -> ttnn.Tensor:
         """The mHC projection of rms(s) * (1 + w) -> [1, 1, R, 24] fp32. fold_norm: rsqrt(mean(s^2) + eps) *
@@ -2593,7 +2596,7 @@ class PreviewBlock(Module):
     def forward(self, s, rope, masks, logical_n):
         layers = list(self.layers)
         big = 0 < COLSPLIT.get("min_rows", 0) <= s.padded_shape[-2]
-        if (COLSPLIT["on"] or big) and layers and all(layer.colsplit_ok() for layer in layers):
+        if (COLSPLIT["on"] or big) and layers and all(layer.colsplit_ok(s.padded_shape[-2]) for layer in layers):
             lay = layers[0].layout
             try:
                 x = lay.cols_local(s, MHC_STREAMS)
