@@ -73,6 +73,11 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     # (pone M1: ST_SIZE = the request's chunk size, a lane of a multi-size P (PONE_P_SIZES) when it is not the main one)
     size = int(os.environ.get("ST_SIZE", str(chunk)))
     cap = NCH * size
+    # (trace B, audit_trace.md §15.3: ST_TAILS="t1,t2,..": each pass runs one request per tail, cap = NCH x size + t, its last chunk
+    #  a partial zone / final chunk; their items are compared per request. Empty: the one request of NCH whole chunks, as before)
+    tails = [int(x) for x in os.environ.get("ST_TAILS", "").split(",") if x.strip()]
+    caps = [cap + t for t in tails] if tails else [cap]
+    cap = max(caps)
     # (ST_SEQ_SIZES: the sizes whose lcm sets max_seq, so a single-size reference run and a multi-size run share every shape)
     seq_sizes = os.environ.get("ST_SEQ_SIZES", "") + "," + os.environ.get("PONE_P_SIZES", "")
     lcm = math.lcm(chunk, size, *[int(x) for x in seq_sizes.split(",") if x.strip()])
@@ -102,6 +107,11 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     hdr = dict(
         chunk=chunk,
         chunks=NCH,
+        caps=caps,
+        trace_b={
+            k: os.environ.get(k)
+            for k in ("PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "DS41_DECODER_SKIP")
+        },
         build_s=round(time.time() - t0, 1),
         key_ids=os.environ.get("PONE_STORE_KEY_IDS"),
         user=user,
@@ -111,12 +121,13 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     g = torch.Generator().manual_seed(29)
     ids = torch.randint(100, 120000, (cap + 1,), generator=g, dtype=torch.int64).numpy()
 
-    def snap():
+    def snap(n=None):
+        n = cap if n is None else int(n)
         out = {}
         for L in sorted(PS.SRC_RATIO):
             if L >= P.n_layers:
                 continue
-            e = torch.arange(cap // PS.SRC_RATIO[L])
+            e = torch.arange(n // PS.SRC_RATIO[L])
             cols = d.gather(d.pool.phys_rows(user, L, e), mrow)
             out[f"lat{L}"] = torch.stack([cols[c] for c in range(len(cols))])
         for L, o in d.index_owner.items():
@@ -153,14 +164,23 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
 
     def run(name, rid):
         chunk_keys.clear()
-        tw = time.time()
-        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user, size=size)
-        ttnn.synchronize_device(md)
-        wall = round((time.time() - tw) * 1e3 / NCH, 2)
-        sn = snap()
-        store.pool.release(int(user))
-        store.pool.sync_page_table()
-        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm}); keys {chunk_keys}", flush=True)
+        sn, walls, tms = {}, [], []
+        for j, c in enumerate(caps):  # (one request per cap; ST_TAILS: per-request items "r<j>/<item>")
+            tw = time.time()
+            tm = P.prefill_store(rid + 100 * j, ids[: c + 1], c, store, user=user, size=size)
+            ttnn.synchronize_device(md)
+            walls.append(round((time.time() - tw) * 1e3, 1))
+            tms.append(tm)
+            one = snap(c)
+            sn.update(one if len(caps) == 1 else {f"r{j}/{k}": v for k, v in one.items()})
+            store.pool.release(int(user))
+            store.pool.sync_page_table()
+        nch = sum(-(-c // size) for c in caps)
+        wall = round(sum(walls) / nch, 2)
+        print(
+            f"PONE_STRACE pass {name} {wall} ms a chunk, {walls} ms per request (caps {caps}; prefill_store {tms}); keys {chunk_keys}",
+            flush=True,
+        )
         return sn, wall
 
     def bits(x):  # (bit patterns: NaN rows, e.g. never-written fp8 pool rows, compare equal to themselves)
