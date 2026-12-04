@@ -406,8 +406,12 @@ class MkBuilder:
             kw["tile"] = ttnn.Tile([tile_rows, TILE])
         torch_dt = torch.int32 if dtype == "u32" else torch.float32
         host = torch.zeros(shape, dtype=torch_dt)
-        t = ttnn.from_torch(host, dtype=DTYPES[dtype], layout=lay, device=self.mesh, memory_config=mc,
-                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw)  # fmt: skip
+        # tilize on the host: a device tilize allocates a row-major L1 temporary of the same size first (L1 allocates
+        # top-down), leaving a hole of the tensor's size above it
+        h = ttnn.from_torch(
+            host, dtype=DTYPES[dtype], layout=lay, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw
+        )
+        t = ttnn.to_device(h, self.mesh, memory_config=mc)
         self.extra_tensors.append(t)
         return t
 
