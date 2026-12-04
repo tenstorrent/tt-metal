@@ -52,3 +52,88 @@ QSA q(+gate) 2048x2048, k,v 2048x256 each, indexer 2048x640, o 1024x2048 (~10.6 
 MoE router 2048x256 bf16 (1 MB) -> 2 µs; shared 2048x256 + 128x2048 (0.8 MB); routed 8 x (2048x256 + 128x2048)
 (6.7 MB) -> 13 µs (cannot start before the router)
 All-reduce [1,2048] bf16 over 1x4: to be measured (hardware.md: stock CCL 18–23 µs; own fabric kernels cheaper).
+
+## Composition contract (builder v1: tt/mk/builder.py; refinements of the above, owner: the builder)
+Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/experts.py); measured numbers in
+"Builder measurements" below. Other stages plug in the same way.
+- Program = `MkBuilder(mesh, batch=B)`, `b.add(stage)` in execution order, `prog = b.build()`, `prog.run()` (one
+  `ttnn.generic_op(io_tensors, MeshProgramDescriptor)`, one ProgramDescriptor per chip: only runtime args may differ per
+  chip). Trace-capturable: every buffer is a persistent tensor created at build (`b.l1_sharded(...)`), no host work in
+  run().
+- Activation tiles: [TR, 32] with TR = 16 (B <= 16), 32 (B <= 32) (`b.tr`; FPU time scales with TR). NOT 8: an fp32
+  [8, 32] tile packed from a matmul and unpacked to DST (UnpackToDestFp32) came back with columns 16-31 wrong (TR 16 / 32
+  exact). Rows >= B are zero and must stay zero (no garbage in padding rows a later matmul reads).
+- Roles: named DISJOINT core sets (`b.role(name, cores)`). "readers" is created by the builder (ReaderSet:
+  `place_readers(mesh, rpb)`); its NoC-0 "row" placement puts reader (bank b, j) at the first logical column east of
+  bank b's DRAM column on EVERY chip (max over chips of the optimal NOC0 worker) + j along the row. With rpb = 3 the
+  readers occupy logical columns 0-2 and 7-9 (rows = the banks' rows). The READER RECTANGLES (`b.readers.rects`: the
+  full columns spanned by readers, here x 0-2 and 7-9, all rows; `b.rect_cores`) are reserved: broadcasts write into
+  every core of them, so no other role may live there. Workers / producers: logical columns 3-6 (and 10).
+- Per (role, RISC) the builder generates ONE kernel source: `kernels/mk/qmk_common.hpp` + the stage headers inlined
+  (`Stage.headers`, paths under kernels/, e.g. "stages/matvec.hpp"), then for every call a
+  `struct S<stage>_<fn>_<i> { static constexpr uint32_t NAME = ...; RT = <runtime-arg offset>; CT = <compile-time-arg
+  offset>; MARK = <stage index>; }` and `kernel_main() { <prologue>; fn<S...>(); ... }`. A stage function is a
+  template `template <class C> FORCE_INLINE void fn()` reading `C::NAME` and `get_arg_val<uint32_t>(C::RT + i)`.
+  TRISC prologue: `compute_kernel_hw_startup<SrcOrder::Reverse>(C::HW_A, C::HW_B, C::HW_OUT)` of the role's FIRST
+  call (give HW_A / HW_B / HW_OUT in the first compute call's consts). Compute config: fp32_dest_acc_en, HiFi4 default
+  (stages template their own fidelity), UnpackToDestFp32 on every CB declared with fp32_dest=True.
+- Python side of a stage: `class X(Stage)`: `setup(b)` (at add: roles, CBs, semaphores, tensors, sem targets),
+  `finalize(b)` (after every setup: sizes that depend on other stages), `calls(b)` -> [Call(role, risc, fn, consts,
+  rt=lambda chip, core: [...], ct=[...])], `tensors()` (kept alive and passed to generic_op).
+- CBs: `b.cb(key, cores, dtype, pages, tile_rows=.., fp32_dest=.., page_bytes=..)` -> index. SAME KEY = SAME CB (size =
+  max request): that is how stages share an index by lifetime (each user leaves it empty, or as documented: e.g. the
+  "x_land" CB is pushed/popped by whole capacity so its pointers return to the base). Different keys never share an
+  index on overlapping cores. `b.cb_tensor(key, cores, ...)` + `b.bind_cb(key, tensor)`: a CB backed by an L1 sharded
+  tensor (address known on the host: remote writers use it).
+- L1 budget (1.46 MB per core): the L1 tensor allocator is LOCKSTEP over all cores (a sharded tensor on one core takes
+  its address range on every core), and each core's static CB region must end below the lowest L1 tensor address. So:
+  per-core scratch = a program CB (`b.cb`, only that core pays), not `b.l1_sharded([core], ...)`; L1 tensors only for
+  what remote writers address (landings). Reader cores at B = 32: x_land up to 512 KB (K = 8192) + ring 400 KB + stage
+  CBs. A DRAM-sourced broadcast stages through a 2 x 32 KB CB on the producer.
+- Semaphores: `b.sem(key, cores)` -> id (same rule as CBs; 16 per core). Semaphores are re-initialised to 0 at every
+  launch and only grow inside one: a waiter waits for a CUMULATIVE target, `b.sem_add(key, core, n)` returns it (count
+  every increment the core will receive, in program order). Hand-off = data write, `noc_async_write_barrier()`, then
+  `noc_semaphore_inc` (qmk::sem_inc); consumer `qmk::sem_wait_ge(id, target)`. Never reset a semaphore mid-program.
+- Weight stream (reader BRISC): stage functions call `qmk::stream_chunk<CB, TB, CAP, MAXTX>(dram, addr, tiles, vc)`;
+  one ring CB per weight format (key ("ring", dtype), ~400 KB split over the formats in use); a chunk never crosses the
+  ring end (both sides skip, qmk::ring_take; the consumer waits skip + n, pops the skip pages first, then indexes the chunk from 0: tile indices past the CB end do not wrap); the last chunk of a stage stays in flight into the next stage. RULE: a
+  BRISC stage that waits for anything activation-dependent must call `qmk::stream_flush()` first (otherwise the
+  previous stage's last chunk is never pushed and the compute that would produce the awaited data deadlocks).
+- x broadcast (Bcast / XFeed, kernels/stages/bcast.hpp): x [TR, K] bf16 lands in the "x_land" buffer (L1 tensor, same
+  address on every rectangle core, width = the largest K of the program); the producer multicasts it to the rectangles,
+  then multicasts the value EPOCH into semaphore "x_epoch". Consumers wait `x_epoch >= EPOCH`. The first reader stage
+  of an epoch pushes the whole "x_land" CB, the last pops it. A producer must not overwrite x_land while an earlier
+  epoch is still being read: by data dependence (the next x is computed from this epoch's outputs, which every reader
+  helped produce) or by an explicit credit. Producers live outside the rectangles.
+- Matvec outputs (OutL1): tiles [n0, n1) of y written to `addr + (n - n0) * tile_bytes` on each destination core, then
+  EVERY reader increments the destination's semaphore once per stage (target: `out.targets[core]`, cumulative).
+- Top-k contract (router -> experts): uint32 [512] "topk" landing on every rectangle core: ids [B][8] at word 0,
+  routing weights (fp32 bits, normalised) [B][8] at word 256, then semaphore "topk_epoch" = epoch (TopkFeed is the test
+  stand-in; a router stage writes the same layout and multicasts it like Bcast).
+- Probe: `MkBuilder(probe=True)`: `qmk::mark(i)` stores the wall clock in a 128-word per-core L1 array (BRISC 0-31,
+  NCRISC 32-63, TRISC pack 64-95; word 127 = NoC id); `prog.marks()` -> {chip: {core: words}}. Every stage function
+  marks its stage index at its end.
+
+## GDN stage (tt/mk/gdn_stage.py, kernels/stages/gdn*.hpp; owner: GDN stage)
+- Builder stage `GdnMk(gdn, cores, rec_t=, s_t=, in_buf=, in_core=, in_key=, in_target=, out_buf=, out_core=,
+  out_key=, split=None)` (headers stages/gdn.hpp + stages/gdn_mk.hpp; role "gdn"). Input = the in_proj Matvec's
+  OutL1 into an L1 buffer on ONE core (`in_core`, tiles [0, 97) of [TR, 32] bf16, column order q 512 | k 512 | v 1024
+  | z 1024 | a 8 | b 8 per chip, as in Sharding above); GDN readers poll that core's `in_key` semaphore over the NoC
+  until `in_target` (OutL1.targets[in_core]); state and conv reads are issued BEFORE the wait (they overlap in_proj).
+  Output = o rows [TR, 1024] bf16 into `out_buf` on `out_core` (face-row writes, rows >= B untouched), then every
+  GDN core adds 1 to `out_key` there: the out_proj XFeed waits `in_target=gdn.out_target`.
+- REQUEST to the builder: the GDN compute needs DST full sync (8 fp32 tiles). GdnMk adds its role to
+  `b.state["dst_full_sync"]`; `_kernels` should pass `dst_full_sync_en=role in self.state.get("dst_full_sync", ())`
+  to the role's ComputeConfigDescriptor. Until then tests/test_mk_gdn_builder.py uses a subclass doing exactly that.
+  GDN should be the only compute stage on its role (full sync would serialize other stages' math/pack).
+- Persistent state per chip (gdn.make_state): conv records [B*8, 1152] fp32 RM DRAM (compact plane layout, q/k
+  duplicated per v-head pair, 4.6 KB/item), state [B, 8, 128, 128] fp32 TILE DRAM (16 pages/item), both updated in
+  place; head constants [8, 2304] fp32 (taps, -exp(A_log), dt_bias, norm w, reader scatter table).
+- Work split: item (b, head); SPLIT 1/2 cores per item (value-column blocks, o planes exchanged for the gated norm);
+  default SPLIT 2 for B <= 2. Cores: the worker columns (3-6, 10) minus producers = 48 on the test layout.
+- Measured in a builder program (in_proj -> GDN -> out_proj, 1x4 mesh, probe marks, µs after the in_proj end):
+  B=1 16 cores 19.6, B=2 32 cores 24.0, B=4 32 cores 28.2, B=32 48 cores 136.9 (DRAM floors 2.2 / 4.4 / 8.8 / 70.1).
+  Standalone (all 110 cores): B=1 11-20, B=4 22, B=32 101 (104 cores). B >= 8 is compute-bound on 48 cores
+  (~18k cycles per item per core): more cores (e.g. the reader rectangles once the weight stream is idle, L1 budget
+  ~200 KB per GDN core) is the main lever; at B=1 the critical path is input arrival (~2.6k cycles) -> reader scatter
+  (~6k) -> prologue + pass 1 (~5-7k) -> pass 2 (~3-4k) -> norm (~2.5k).
