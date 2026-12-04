@@ -67,7 +67,7 @@ match byte for byte; otherwise the accuracy check is named.
 | 0 | production baseline | - | - | 170.6 ms | - |
 | 1 | fused mHC mix + collapse kernels (generic_op) | `V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1` | `jw_mhc_mix.py`, `jw_mhc_bf.py`, `jw_mhc_wsum.py`, `block.py` | 159.9 ms | PCC-checked (`test_jw_mhc_*`) |
 | 2 | GPTQ-rounded bfp4 routed experts (encoder) | `V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=<store>` | `moe.py`, `jw_gptq_store.py`, `tools/jw_prefill_opt/jw_gptq_run.py` | 149.5 ms | MMLU 90.13 = bfp8's 90.13 |
-| 3 | tuned attention matmul program configs | `JW_MM_TUNED=1` (bench monkey-patch, table in `test_jw_pf_bench.py`) | `test_jw_attn_mm_tune.py` | 144.0 ms | default fidelity (HiFi2) |
+| 3 | tuned attention matmul program configs (on your serving runtime: 32K prompt 2.68 -> 2.64 s mean, -1.6%) | `JW_MM_TUNED=1` | `jw_mm_tuned.py` (installed by `prefill.py`), sweep in `test_jw_attn_mm_tune.py` | 144.0 ms | default fidelity (HiFi2) |
 | 4 | native sliding-window SDPA | `V41_SWA_NATIVE=1` | `heavily_compressed_attention.py` | 142.6 ms | PCC-checked |
 | 5 | ND-sharded routed-expert weights (the interleaved bfp4 stream was request-issue-bound) | `V41_EXPERT_ND_SHARDED=1` | `moe.py`, `tt_routed_expert.py` | 139.2 ms | bit-identical |
 | 6 | bf16 mHC stack + async routed reduce-scatter | `V41_MHC_BF16_STACK=1 V41_MOE_RS_ASYNC=1` | `block.py`, `tt_reduce.py` | 137.6 ms | bit-identical |
@@ -139,7 +139,7 @@ PREFILL_FABRIC_MODE=2d_torus_xy V41_MOE_ROW_RING=1 V41_MOE_COL_RING=1
 # device kernels
 V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1 V41_MHC_BF16_STACK=1 V41_MHC_TAIL_CHAIN=1 V41_SWA_NATIVE=1
 V41_EXPERT_ND_SHARDED=1 V41_MOE_RS_ASYNC=1 V41_PARTIAL_ROPE=1 V41_HYBRID_T=128 JW_BC_CORES=auto V41_COMPRESS_FAST=1
-JW_MM_TUNED=1   # bench-only monkey-patch today; port the table into the runner to use it in serving
+JW_MM_TUNED=1   # tuned attention matmul configs (tt/v41/jw_mm_tuned.py, installed when prefill.py is imported)
 # GPTQ-bfp4 encoder experts (the ttnn weight cache is built from the store on first launch)
 V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=<GPTQ store dir> V41_WEIGHT_CACHE=<writable cache dir>
 # every attention layer traced, including a sparse chunk 0
@@ -239,12 +239,20 @@ off.
 
 ## 9. Open leads
 
-- The routed TP reduce-scatter takes 433 us per layer vs 162 us for the shared expert's same-shape one. The inputs are
-  identical, so the gap looks like arrival-time skew between chips (uniform synthetic routing brings it to 163 us).
-- Routed FFN at small M: at 4K chunks an expert has about 64 tokens (2 M-tiles), so only 2 of 8 rows per column compute
-  while one sender per column streams all the weights. A split-K path is estimated at -6 to -7 ms per encoder chunk.
-- MoE dispatch + combine + reduce-scatter are about 2.7 ms of 5.3 ms per layer at 8K chunks; that needs new kernels.
-- `JW_MM_TUNED` is a monkey-patch in the bench; the runner needs the table ported to use it in serving.
+- Where a 4K chunk's time goes now (device profile, all 40 layers, recommended config, mean over 32 chips): MoE 117 of
+  228 ms; inside the MoE, dispatch 23.1 ms, combine 22.0, routed reduce-scatter 13.6, small-expert FFN
+  (moe_fused_swiglu) 27.6, large-expert FFN 7.3, shared expert 12.3 (overlapped with dispatch), routing 16.6. On your
+  serving runtime a 4K chunk takes ~0.29 s of wall time against ~0.12 s of chip-0 kernel time for its ~20 layers: most
+  of the gap is chips waiting on each other at the cross-chip collectives.
+- The one lever left with real upside: overlap MoE communication with expert compute (e.g. two token halves, the second
+  half's dispatch under the first half's FFN, on separate sub-devices as the shared-expert overlap does). Estimated
+  0-6% per chunk (only the ~18 ms of FFN per chunk can hide communication), possibly negative from doubled per-op
+  overheads at 256 tokens per chip per half.
+- Measured and dropped on your serving runtime (tt-galaxy-42, Dec 4): load-balance / reduce-scatter-skew fixes (ceiling
+  from perfectly even routing: 116.9 -> 113.3 ms encoder device time per 4K chunk, <= 3%); split-K for the large-expert
+  FFN (its kernel is 6% of MoE device time once V41_HYBRID_T=128 routes small experts to moe_fused_swiglu);
+  V41_PREFILL_SUPER_ISLANDS=1 / 2 (2.62-2.68 s vs 2.58-2.67 s: the per-chunk gaps are chips waiting on each other, not
+  host replay); V41_HYBRID_T=64 / 256 (no change vs 128).
 
 ## 10. Reproduce
 
