@@ -301,6 +301,81 @@ radix_pick(volatile tt_l1_ptr uint32_t* fine, volatile tt_l1_ptr uint32_t* coars
     return f;
 }
 
+// one 64-B row piece of input tile j (user row u, column half) -> local tile row r
+QSA_HOT void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint32_t r) {
+    for (uint32_t h = 0; h < 2; ++h) {
+        rd(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
+    }
+}
+// cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
+QSA_HOT void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
+    for (uint32_t r = r0; r < r1; ++r) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            rd(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
+            rd(x.rope.get_noc_addr(q, 128 + 64 * h), st + row_off32(r, h), 64);
+        }
+    }
+}
+// prologue part 2 inputs of user u (the owner, or the helper core: then also CB_ROPE); on the NCRISC, or (sparse
+// steps without helpers) on the owner's BRISC after the score is issued: off the prologue's critical path; the page of
+// the new token (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked /
+// unused rows never reach an output row)
+QSA_HOT void in2(const Ctx& x, uint32_t u, bool rope, uint32_t mask) {
+    const uint32_t pos = x.pl->u[u].n - 1;
+    const bool qk = mask & 1, vg = mask & 2;
+    if (qk) {
+        ocb_reserve_back(CB_XQK, 8);
+        ocb_reserve_back(CB_WQK, 8);
+        ocb_reserve_back(CB_M4, 1);
+    }
+    if (vg) {
+        ocb_reserve_back(CB_XG, 8);
+        ocb_reserve_back(CB_XV, 8);
+    }
+    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
+    uint32_t ro = 0;
+    if (rope && qk) {
+        ocb_reserve_back(CB_ROPE, 4);
+        ro = get_write_ptr(CB_ROPE);
+        x.zero_fill(ro, 4 * T32);
+        noc_async_read_barrier();
+        rope_rows(x, pos, ro, ro + T32, 0, 5);
+    }
+    for (uint32_t d = 0; d < 8; ++d) {
+        for (uint32_t h = 0; h < 4; ++h) {
+            if (qk) {
+                xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
+            }
+            if (vg) {
+                xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
+            }
+        }
+        if (qk) {
+            xrow(x, X_K + d, u, xqk + d * T32, 4);
+            rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+        }
+        if (vg) {
+            xrow(x, X_V + d, u, xv + d * T32, 0);
+        }
+    }
+    if (qk) {
+        rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    }
+    noc_async_read_barrier();
+    if (qk) {
+        ocb_push_back(CB_XQK, 8);
+        ocb_push_back(CB_WQK, 8);
+        ocb_push_back(CB_M4, 1);
+        if (rope) {
+            ocb_push_back(CB_ROPE, 4);
+        }
+    }
+    if (vg) {
+        ocb_push_back(CB_XG, 8);
+        ocb_push_back(CB_XV, 8);
+    }
+}
+
 #if defined(COMPILE_FOR_BRISC)
 // ------------------------------------------------------------------------------------------------------------- BRISC
 __attribute__((noinline)) void push_cmd(uint32_t op, uint32_t a0, uint32_t a1 = 0, uint32_t a2 = 0) {
@@ -711,6 +786,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
             br_score(x);
             if (p2 && !p.hlp) {
                 push_cmd(OP_PREST, m2);
+                in2(x, p.p2_user(x.a.me, m2), false, m2);
             }
             ts_mark(4);
             if (own && p.u[x.a.me].sparse) {
@@ -758,85 +834,11 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
 
 #if defined(COMPILE_FOR_NCRISC)
 // ------------------------------------------------------------------------------------------------------------ NCRISC
-// one 64-B row piece of input tile j (user row u, column half) -> local tile row r
-QSA_HOT void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint32_t r) {
-    for (uint32_t h = 0; h < 2; ++h) {
-        rd(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
-    }
-}
-// cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
-QSA_HOT void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
-    for (uint32_t r = r0; r < r1; ++r) {
-        for (uint32_t h = 0; h < 2; ++h) {
-            rd(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
-            rd(x.rope.get_noc_addr(q, 128 + 64 * h), st + row_off32(r, h), 64);
-        }
-    }
-}
 __attribute__((noinline)) void copy_words(uint32_t dst, uint32_t src, uint32_t n) {
     volatile tt_l1_ptr uint32_t* d = w32(dst);
     volatile tt_l1_ptr uint32_t* s = w32(src);
     for (uint32_t i = 0; i < n; ++i) {
         d[i] = s[i];
-    }
-}
-
-// prologue part 2 inputs of user u (the owner, or the helper core: then also CB_ROPE); the page of the new token
-// (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked / unused rows never
-// reach an output row)
-QSA_HOT void nc_in2(Ctx& x, uint32_t u, bool rope, uint32_t mask) {
-    const uint32_t pos = x.pl->u[u].n - 1;
-    const bool qk = mask & 1, vg = mask & 2;
-    if (qk) {
-        ocb_reserve_back(CB_XQK, 8);
-        ocb_reserve_back(CB_WQK, 8);
-        ocb_reserve_back(CB_M4, 1);
-    }
-    if (vg) {
-        ocb_reserve_back(CB_XG, 8);
-        ocb_reserve_back(CB_XV, 8);
-    }
-    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
-    uint32_t ro = 0;
-    if (rope && qk) {
-        ocb_reserve_back(CB_ROPE, 4);
-        ro = get_write_ptr(CB_ROPE);
-        x.zero_fill(ro, 4 * T32);
-        noc_async_read_barrier();
-        rope_rows(x, pos, ro, ro + T32, 0, 5);
-    }
-    for (uint32_t d = 0; d < 8; ++d) {
-        for (uint32_t h = 0; h < 4; ++h) {
-            if (qk) {
-                xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
-            }
-            if (vg) {
-                xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
-            }
-        }
-        if (qk) {
-            xrow(x, X_K + d, u, xqk + d * T32, 4);
-            rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
-        }
-        if (vg) {
-            xrow(x, X_V + d, u, xv + d * T32, 0);
-        }
-    }
-    if (qk) {
-        rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
-    }
-    x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the inputs)
-    if (qk) {
-        ocb_push_back(CB_XQK, 8);
-        ocb_push_back(CB_WQK, 8);
-        ocb_push_back(CB_M4, 1);
-        if (rope) {
-            ocb_push_back(CB_ROPE, 4);
-        }
-    }
-    if (vg) {
-        ocb_push_back(CB_XG, 8);
-        ocb_push_back(CB_XV, 8);
     }
 }
 
@@ -906,8 +908,11 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
         ocb_push_back(CB_WKC, 4);
     }
     ts_mark(8);
+    if (!x.pl->hlp && !x.pl->any_sparse) {  // (sparse: the BRISC reads them after the score is issued)
+        in2(x, u, false, 3);
+    }
     if (!x.pl->hlp) {
-        nc_in2(x, u, false, 3);
+        x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);
     }
     // tail slot write (raw fp32 key)
     wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
@@ -1367,7 +1372,8 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             }
         }
         if (p2 && p.hlp) {
-            nc_in2(x, u2, true, m2);
+            in2(x, u2, true, m2);
+            x.R_own = x.bt_entry(u2, (x.pl->u[u2].n - 1) / BLOCK_TOK, SCR_BTW_NC);
         }
         if (!p.any_sparse) {
             if (p2) {
