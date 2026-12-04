@@ -2,22 +2,21 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// GDN decode stage (tt/mk/gdn_stage.py; layouts in gdn_common.hpp, math in gdn_sfpu.hpp). One core runs the items
-// (user b, local v-head `head`) for b = b0, b0 + bstep, ... (nb items), one item at a time:
-//   BRISC  gdn_reader<C>: head constants once; per item: the 16 state tiles, the conv record, the in_proj row pieces
-//          (q, k of k-head head / 2; v, z, a, b of the head) scattered into the compact VEC tile; writes the new conv
-//          record (old slots 1, 2 + current input) back to DRAM from L1.
-//   TRISC  gdn_compute<C>: prologue (conv, silu, g, beta) + recurrence + gated norm in DST (fp32), per item:
-//          W1 prologue / prep / pass 1 / mid; W2..W5 pass 2 per key tile -> CB_ST (4 tiles each); W6 norm -> CB_ON.
-//   NCRISC gdn_writer<C>: state tiles back in place; the item's bf16 output row (128 values) into row b of the head's
-//          4 column tiles of the [B, 1024] output (face-row writes: L1 output recommended); hand-off signal at the end.
-// Config C (builder-emitted struct of static constexpr members):
-//   CB_VEC (fp32, 2 pages), CB_CONV (fp32, 4), CB_HC (fp32, 2), CB_S (fp32, 32), CB_VEC2 (fp32, 1), CB_DELTA (fp32, 1),
-//   CB_ST (fp32, 4..16), CB_ON (bf16, 4..8), CB_SCR (any, >= 2176 B; reader scratch, never pushed)
-//   IN_FP32 (in_proj row fp32, else bf16), IN_DRAM, OUT_DRAM (interleaved tensors), SCALE_BITS (1/sqrt(128)),
-//   EPS_BITS (norm eps), INV_V_BITS (1/128), WAIT_SEM (int, < 0: none; reader waits for >= wait_count before the
-//   first in_proj read, then resets), SIGNAL_SEM (int, < 0: none; writer increments it on each consumer at the end).
-// Every fp32 CB the compute unpacks must be UnpackToDestFp32.
+// GDN decode stage (tt/mk/gdn_stage.py; layouts in gdn_common.hpp, math in gdn_sfpu.hpp).
+// Item = (user b, local v-head `head`). SPLIT cores share an item (value-column blocks: core `blk` owns value tiles
+// blk * NV .. + NV - 1, NV = 4 / SPLIT); a core runs items b = b0, b0 + bstep, ... (nb of them), one at a time:
+//   BRISC  gdn_reader<C>: head constants + scatter table once; per item: its state tiles (trid 1), the conv record and
+//          the in_proj row pieces (trid 2: q, k of k-head head / 2; v, z, a, b of the head), scattered into the compact
+//          VEC tile while the state lands; the new conv record (old slots 1, 2 + current input) composed in CB_RECW by
+//          local DMA.
+//   TRISC  gdn_compute<C>: W1 prologue (conv, silu, g, beta) / prep / pass 1 / mid; W2..W5 pass 2 per key tile ->
+//          CB_ST; W6 gated norm -> CB_ON (SPLIT > 1: over the four o planes of the item's cores, from CB_PIN).
+//   NCRISC gdn_writer<C>: SPLIT > 1: this core's o planes to its peers (CB_PIN slots + semaphore XSEM, cumulative);
+//          block 0 writes the new conv record (after the exchange: every peer has read the old one); the state tiles
+//          in place; the bf16 output row (NV x 32 values) into row b of the [TR, 1024] output tiles (face-row writes);
+//          SIGNAL_SEM += 1 on each consumer at the end.
+// Config C: static constexpr members (see gdn_standalone_cfg.hpp for the list); every fp32 CB the compute unpacks
+// (VEC, CONV, HC, S, VEC2, DELTA, PIN) must be UnpackToDestFp32; DST full sync (8 fp32 tiles).
 #pragma once
 
 #include <cstdint>
@@ -29,8 +28,7 @@
 #ifndef GDN_ABL
 #define GDN_ABL 0
 #endif
-// GDN_TS (timeline probe): wall-clock stamps into CB_TS (words: reader 0.., compute pack thread 32.., writer 64..);
-// the standalone writer dumps the page to a DRAM row per core
+// GDN_TS (timeline probe): wall-clock stamps into CB_TS (words: reader 0.., compute pack thread 32.., writer 64..)
 #if defined(GDN_TS)
 #define GDN_CLK() (*reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L))
 #define GDN_STAMP_DM(i) (reinterpret_cast<volatile uint32_t*>(get_write_ptr(C::CB_TS)))[(i)] = GDN_CLK()
@@ -52,12 +50,26 @@
 #endif
 
 struct GdnRt {
-    uint32_t head, b0, bstep, nb;
+    uint32_t head, blk, b0, bstep, nb;
     uint32_t in_addr, conv_addr, hc_addr, s_addr, out_addr;
-    uint32_t wait_count;  // WAIT_SEM: producer increments expected
-    uint32_t n_cons;      // SIGNAL_SEM: consumers
-    uint32_t cons_arg0;   // runtime-arg index of the consumers' NoC (x, y) pairs
+    uint32_t wait_target;  // WAIT_SEM: cumulative count to wait for before the first in_proj read
+    uint32_t n_cons;       // SIGNAL_SEM: consumers ...
+    uint32_t cons_arg0;    // ... their NoC (x, y) pairs from this runtime-arg index
+    uint32_t peers_arg0;   // SPLIT > 1: NoC (x, y) of the item's other cores (block order, self skipped)
+    uint32_t xbase;        // SPLIT > 1: items exchanged by this core earlier in this launch (cumulative XSEM, PIN slot)
+    uint32_t in_x, in_y;   // IN_MODE 1: NoC of the core holding the in_proj tiles (and the WAIT_SEM it waits on)
+    uint32_t out_x, out_y;  // OUT_MODE 1: NoC of the core holding the output tiles
 };
+
+namespace gdn {
+// a semaphore id, or none (-1 in a hand-written config, 0xFFFFFFFF from the builder)
+constexpr bool sem_on(int64_t s) { return s >= 0 && s != 0xFFFFFFFFll; }
+// byte offset of row b, column half hf (0: columns 0..15, 1: 16..31) in a [TR, 32] tile of E-byte elements
+constexpr uint32_t row_off(uint32_t tr, uint32_t e, uint32_t b, uint32_t hf) {
+    const uint32_t fr = tr < 16 ? tr : 16;
+    return ((b / fr) * 2 + hf) * fr * 16 * e + (b % fr) * 16 * e;
+}
+}  // namespace gdn
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 #include "api/dataflow/dataflow_api.h"
@@ -67,77 +79,101 @@ struct GdnRt {
 template <class C>
 FORCE_INLINE void gdn_reader(const GdnRt& a) {
     using namespace gdn;
+    constexpr uint32_t NV = 4 / C::SPLIT;
     if (a.nb == 0) {
         return;
     }
     constexpr uint32_t E = C::IN_FP32 ? 4 : 2;
-    const auto in_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<C::IN_DRAM>(), a.in_addr, 1024 * E);
+    constexpr uint32_t IN_TILE = C::IN_TR * 32 * E;
+    // IN_MODE 0: interleaved tensor (L1 / DRAM); 1: tiles at in_addr + t * IN_TILE on core (in_x, in_y) (matvec OutL1)
+    const auto in_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<C::IN_DRAM != 0>(), a.in_addr, IN_TILE);
+    auto in_noc = [&](uint32_t page, uint32_t off) -> uint64_t {
+        if constexpr (C::IN_MODE == 1) {
+            return get_noc_addr(a.in_x, a.in_y, a.in_addr + page * IN_TILE + off);
+        } else {
+            return in_acc.get_noc_addr(page, off);
+        }
+    };
     const auto cv_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.conv_addr, REC_BYTES);
     const auto hc_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.hc_addr, HC_PAGE);
     const auto s_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.s_addr, TILE32);
     const uint32_t h = a.head;
 
-    // zero both VEC pages once: the planes nobody writes stay finite
-    {
-        cb_reserve_back(C::CB_VEC, 2);
-        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_VEC));
-        for (uint32_t i = 0; i < 2 * TILE32 / 4; i++) {
-            z[i] = 0;
-        }
-    }
+    // trid 2 (covered by the first item's input barrier): head constants, scatter table (host-built,
+    // gdn_layout.scatter_table: two 16-bit VEC word offsets per entry, in CB_SCR past the 33 input chunks)
     cb_reserve_back(C::CB_HC, 2);
-    noc_async_read_set_trid(2);  // covered by the first item's input barrier
+    noc_async_read_set_trid(2);
     noc_async_read(hc_acc.get_noc_addr(h), get_write_ptr(C::CB_HC), 2 * TILE32);
     const uint32_t scr = get_write_ptr(C::CB_SCR);
-    // scatter table (host-built, gdn_layout.scatter_table) -> CB_SCR past the 33 input chunks: value v = 128 s + r of
-    // segment s (q, k: key layout; v, z: u-layout) -> its VEC word; two 16-bit offsets per entry (values 2k, 2k + 1)
     noc_async_read(hc_acc.get_noc_addr(h, 2 * TILE32), scr + SCR_TAB, TAB_BYTES);
     const uint32_t* tab = reinterpret_cast<const uint32_t*>(scr + SCR_TAB);
     // input segments (128 columns each): q, k of k-head h / 2; v, z of head h
     const uint32_t seg_col[4] = {COL_Q + D * (h / 2), COL_K + D * (h / 2), COL_V + D * h, COL_Z + D * h};
     bool pushed_hc = false;
     [[maybe_unused]] bool waited = false;
+    const uint64_t self_noc = get_noc_addr(0) & ~static_cast<uint64_t>(0xFFFFFFFFu);  // this core, address 0
 
     GDN_STAMP_DM(0);
     for (uint32_t j = 0; j < a.nb; j++) {
         const uint32_t b = a.b0 + j * a.bstep;
         const uint32_t item = b * NH + h;
-        // trid 1: the state (bulk of the bytes, lands while the inputs are scattered)
-        cb_reserve_back(C::CB_S, ST_TILES);
+        // trid 1: this core's state tiles (the bulk of the bytes; lands while the inputs are scattered)
+        cb_reserve_back(C::CB_S, 4 * NV);
         const uint32_t s_l1 = get_write_ptr(C::CB_S);
         noc_async_read_set_trid(1);
-        for (uint32_t t = 0; t < ((GDN_ABL & 8) ? 0 : ST_TILES); t++) {
-            noc_async_read(s_acc.get_noc_addr(item * ST_TILES + t), s_l1 + t * TILE32, TILE32);
+        for (uint32_t mi = 0; mi < ((GDN_ABL & 8) ? 0 : 4); mi++) {
+            for (uint32_t nl = 0; nl < NV; nl++) {
+                noc_async_read(
+                    s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
+                    s_l1 + (mi * NV + nl) * TILE32,
+                    TILE32);  // fmt: skip
+            }
         }
         // trid 2: conv record, in_proj row pieces
         noc_async_read_set_trid(2);
         cb_reserve_back(C::CB_CONV, 2);
         const uint32_t cv = get_write_ptr(C::CB_CONV);
         noc_async_read(cv_acc.get_noc_addr(item), cv, REC_BYTES);
-        if constexpr (C::WAIT_SEM >= 0) {
+        if constexpr (sem_on(C::WAIT_SEM)) {
             if (!waited) {
-                volatile tt_l1_ptr uint32_t* sem =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(C::WAIT_SEM));
-                noc_semaphore_wait_min(sem, a.wait_count);
-                noc_semaphore_set(sem, 0);
+                if constexpr (C::IN_MODE == 1) {  // the holder's semaphore (OutL1 signals the holder), polled (trid 3)
+                    const uint64_t ra = get_noc_addr(a.in_x, a.in_y, get_semaphore(C::WAIT_SEM));
+                    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + 33 * 64);
+                    noc_async_read_set_trid(3);
+                    while (true) {
+                        noc_async_read(ra, scr + 33 * 64, 4);
+                        noc_async_read_barrier_with_trid(3);
+                        invalidate_l1_cache();
+                        if (*p >= a.wait_target) {
+                            break;
+                        }
+                        for (volatile uint32_t d = 0; d < 32; d++) {
+                        }
+                    }
+                    noc_async_read_set_trid(2);
+                } else {
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(C::WAIT_SEM)),
+                        a.wait_target);  // fmt: skip
+                }
                 waited = true;
             }
         }
         // in_proj row b: per segment 4 tiles x 2 face rows (64-B aligned chunks; chunk v / 16 holds values v), then
-        // a | b (tile 96, face row 0) as chunk 32
-        const uint32_t fr = (b / 16) * 2;       // face of the row's left half
-        const uint32_t ro = (b % 16) * 16 * E;  // byte offset of the row in its face
-        const uint32_t sub = ro & 63;           // the row inside its 64-B chunk
+        // a | b (tile 96, columns 0..15) as chunk 32
+        const uint32_t sub = row_off(C::IN_TR, E, b, 0) & 63;  // the row inside its 64-B chunk (same for all chunks)
         for (uint32_t sg = 0; sg < 4; sg++) {
             for (uint32_t t = 0; t < 4; t++) {
                 const uint32_t page = seg_col[sg] / 32 + t;
                 for (uint32_t hf = 0; hf < 2; hf++) {
-                    const uint32_t off = (fr + hf) * 256 * E + ro;
-                    noc_async_read(in_acc.get_noc_addr(page, off & ~63u), scr + ((sg * 4 + t) * 2 + hf) * 64, 64);
+                    noc_async_read(
+                        in_noc(page, row_off(C::IN_TR, E, b, hf) & ~63u),
+                        scr + ((sg * 4 + t) * 2 + hf) * 64,
+                        64);  // fmt: skip
                 }
             }
         }
-        noc_async_read(in_acc.get_noc_addr(COL_A / 32, (fr * 256 * E + ro) & ~63u), scr + 32 * 64, 64);
+        noc_async_read(in_noc(COL_A / 32, row_off(C::IN_TR, E, b, 0) & ~63u), scr + 32 * 64, 64);
         noc_async_read_barrier_with_trid(2);
         noc_async_read_set_trid(0);
         GDN_STAMP_DM(1 + 3 * (j & 7));
@@ -185,20 +221,27 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
             }
         }
         asm volatile("" ::: "memory");
-        // new conv record = old slots 1, 2 (CONV planes 12..35) + current input (VEC q, k planes 0..7; v 12..15)
-        noc_async_write(cv + 12 * 128, cv_acc.get_noc_addr(item, 0), 24 * 128);
-        noc_async_write(vec_l1, cv_acc.get_noc_addr(item, 24 * 128), 8 * 128);
-        noc_async_write(vec_l1 + VV * 128, cv_acc.get_noc_addr(item, 32 * 128), 4 * 128);
+        if (a.blk == 0) {
+            // new conv record = old slots 1, 2 (CONV planes 12..35) + current input (VEC q, k planes 0..7; v 12..15),
+            // composed in CB_RECW by local DMA; the writer stores it (after the peers have read the old one)
+            cb_reserve_back(C::CB_RECW, 2);
+            const uint32_t rw = get_write_ptr(C::CB_RECW);
+            noc_async_write(cv + 12 * 128, self_noc | rw, 24 * 128);
+            noc_async_write(vec_l1, self_noc | (rw + 24 * 128), 8 * 128);
+            noc_async_write(vec_l1 + VV * 128, self_noc | (rw + 32 * 128), 4 * 128);
+        }
         cb_push_back(C::CB_VEC, 1);
         cb_push_back(C::CB_CONV, 2);
         GDN_STAMP_DM(2 + 3 * (j & 7));
+        if (a.blk == 0) {
+            noc_async_write_barrier();
+            cb_push_back(C::CB_RECW, 2);
+        }
         noc_async_read_barrier_with_trid(1);
         GDN_STAMP_DM(3 + 3 * (j & 7));
-        cb_push_back(C::CB_S, ST_TILES);
-        noc_async_writes_flushed();
+        cb_push_back(C::CB_S, 4 * NV);
     }
     noc_async_read_barrier();
-    noc_async_write_barrier();
 }
 #endif  // COMPILE_FOR_BRISC
 
@@ -206,44 +249,93 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
 template <class C>
 FORCE_INLINE void gdn_writer(const GdnRt& a) {
     using namespace gdn;
+    constexpr uint32_t NV = 4 / C::SPLIT;
+    constexpr uint32_t OUT_TILE = C::OUT_TR * 32 * 2;
     if (a.nb != 0) {
         const auto s_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.s_addr, TILE32);
-        const auto o_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<C::OUT_DRAM>(), a.out_addr, TILE16);
+        // OUT_MODE 0: interleaved tensor; 1: tiles at out_addr + t * OUT_TILE on core (out_x, out_y) (an XFeed buffer)
+        const auto o_acc =
+            TensorAccessor(tensor_accessor::make_interleaved_dspec<C::OUT_DRAM != 0>(), a.out_addr, OUT_TILE);
+        auto out_noc = [&](uint32_t page, uint32_t off) -> uint64_t {
+            if constexpr (C::OUT_MODE == 1) {
+                return get_noc_addr(a.out_x, a.out_y, a.out_addr + page * OUT_TILE + off);
+            } else {
+                return o_acc.get_noc_addr(page, off);
+            }
+        };
+        const auto cv_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.conv_addr, REC_BYTES);
         GDN_STAMP_DM(64);
         for (uint32_t j = 0; j < a.nb; j++) {
             const uint32_t b = a.b0 + j * a.bstep;
             const uint32_t item = b * NH + a.head;
+            if constexpr (C::SPLIT > 1) {
+                // o exchange: this core's o tile (planes 0..1 = its first 256 B) -> CB_PIN page
+                // (g % 2) (SPLIT - 1) + (this block's rank among the peer's peers) of every peer; XSEM += 1 there
+                constexpr uint32_t NP = C::SPLIT - 1;
+                const uint32_t g = a.xbase + j;
+                const uint32_t pin_base = get_local_cb_interface(C::CB_PIN).fifo_limit -
+                                          get_local_cb_interface(C::CB_PIN).fifo_size;  // fmt: skip
+                const uint32_t sem = get_semaphore(C::XSEM);
+                cb_wait_front(C::CB_PSUM, 1);
+                const uint32_t ps = get_read_ptr(C::CB_PSUM);
+                for (uint32_t i = 0; i < NP; i++) {
+                    const uint32_t pb = i < a.blk ? i : i + 1;
+                    const uint32_t slot = a.blk < pb ? a.blk : a.blk - 1;
+                    const uint32_t px = get_arg_val<uint32_t>(a.peers_arg0 + 2 * i);
+                    const uint32_t py = get_arg_val<uint32_t>(a.peers_arg0 + 2 * i + 1);
+                    noc_async_write(ps, get_noc_addr(px, py, pin_base + ((g % 2) * NP + slot) * TILE32), 256);
+                }
+                noc_async_write_barrier();
+                for (uint32_t i = 0; i < NP; i++) {
+                    const uint32_t px = get_arg_val<uint32_t>(a.peers_arg0 + 2 * i);
+                    const uint32_t py = get_arg_val<uint32_t>(a.peers_arg0 + 2 * i + 1);
+                    noc_semaphore_inc(get_noc_addr(px, py, sem), 1);
+                }
+                cb_pop_front(C::CB_PSUM, 1);
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), NP * (g + 1));
+                cb_reserve_back(C::CB_PIN, NP);
+                cb_push_back(C::CB_PIN, NP);
+            }
+            if (a.blk == 0) {
+                cb_wait_front(C::CB_RECW, 2);
+                noc_async_write(get_read_ptr(C::CB_RECW), cv_acc.get_noc_addr(item), REC_BYTES);
+                noc_async_writes_flushed();
+                cb_pop_front(C::CB_RECW, 2);
+            }
             for (uint32_t mi = 0; mi < 4; mi++) {
-                cb_wait_front(C::CB_ST, 4);
+                cb_wait_front(C::CB_ST, NV);
                 const uint32_t rp = get_read_ptr(C::CB_ST);
-                for (uint32_t ni = 0; ni < ((GDN_ABL & 8) ? 0 : 4); ni++) {
-                    noc_async_write(rp + ni * TILE32, s_acc.get_noc_addr(item * ST_TILES + mi * 4 + ni), TILE32);
+                for (uint32_t nl = 0; nl < ((GDN_ABL & 8) ? 0 : NV); nl++) {
+                    noc_async_write(
+                        rp + nl * TILE32,
+                        s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
+                        TILE32);  // fmt: skip
                 }
                 noc_async_writes_flushed();
-                cb_pop_front(C::CB_ST, 4);
+                cb_pop_front(C::CB_ST, NV);
             }
-            cb_wait_front(C::CB_ON, 4);
+            cb_wait_front(C::CB_ON, NV);
             const uint32_t rp = get_read_ptr(C::CB_ON);
-            for (uint32_t t = 0; t < 4; t++) {
+            for (uint32_t nl = 0; nl < NV; nl++) {
                 for (uint32_t f = 0; f < 2; f++) {
                     noc_async_write(
-                        rp + t * TILE16 + f * 512,
-                        o_acc.get_noc_addr(a.head * 4 + t, ((b / 16) * 2 + f) * 512 + (b % 16) * 32),
+                        rp + nl * TILE16 + f * 512,
+                        out_noc(a.head * 4 + a.blk * NV + nl, row_off(C::OUT_TR, 2, b, f)),
                         32);  // fmt: skip
                 }
             }
             noc_async_writes_flushed();
-            cb_pop_front(C::CB_ON, 4);
+            cb_pop_front(C::CB_ON, NV);
             GDN_STAMP_DM(65 + (j & 31));
         }
         noc_async_write_barrier();
         GDN_STAMP_DM(127);
     }
-    if constexpr (C::SIGNAL_SEM >= 0) {
+    if constexpr (sem_on(C::SIGNAL_SEM)) {
         const uint32_t sem = get_semaphore(C::SIGNAL_SEM);
         for (uint32_t i = 0; i < a.n_cons; i++) {
-            const uint32_t x = get_arg_val<uint32_t>(a.cons_arg0 + 2 * i),
-                           y = get_arg_val<uint32_t>(a.cons_arg0 + 2 * i + 1);
+            const uint32_t x = get_arg_val<uint32_t>(a.cons_arg0 + 2 * i);
+            const uint32_t y = get_arg_val<uint32_t>(a.cons_arg0 + 2 * i + 1);
             noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
         }
     }
@@ -261,7 +353,7 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
 
 namespace gdn_detail {
 template <int A, int B>
-ALWI void bcast(uint32_t mi) {
+ALWI void bcast2(uint32_t mi) {
     switch (mi) {
         case 0:
             GDN_M(
@@ -298,25 +390,36 @@ ALWI void bcast1(uint32_t mi) {
             break;
     }
 }
-}  // namespace gdn_detail
 
-// nb items; the caller ran compute_kernel_hw_startup (any fp32 CBs) before the first stage
-template <class C>
-FORCE_INLINE void gdn_compute(uint32_t nb) {
+// the DST slot of value block k's o tile in the norm window (SPLIT > 1)
+template <int SPLIT>
+constexpr uint32_t oslot(uint32_t k) {
+    return SPLIT == 2 ? 2 + k : (k < 3 ? 1 + k : 6);
+}
+
+template <class C, int NV, int BLK>
+FORCE_INLINE void compute_blk(uint32_t nb) {
     namespace v = ckernel::sfpu::gdnv;
     using namespace ckernel;
-    if (nb == 0) {
-        return;
-    }
+    constexpr int SPLIT = 4 / NV;
+    constexpr int PT = v::PT;
+    // the head's four o planes in global value-tile order
+    constexpr int P0 = SPLIT == 1 ? v::OD : (SPLIT == 2 ? 2 * PT : 1 * PT);
+    constexpr int P1 = SPLIT == 1 ? v::OD + 1 : (SPLIT == 2 ? 2 * PT + 1 : 2 * PT);
+    constexpr int P2 = SPLIT == 1 ? v::OD + 2 : (SPLIT == 2 ? 3 * PT : 3 * PT);
+    constexpr int P3 = SPLIT == 1 ? v::OD + 3 : (SPLIT == 2 ? 3 * PT + 1 : 6 * PT);
     cb_wait_front(C::CB_HC, 2);
     GDN_STAMP_PK(32);
     for (uint32_t it = 0; it < nb; it++) {
         // ---- W1: prologue, prep, pass 1, mid
         cb_wait_front(C::CB_VEC, 1);
         cb_wait_front(C::CB_CONV, 2);
-        cb_wait_front(C::CB_S, gdn::ST_TILES);
+        cb_wait_front(C::CB_S, 4 * NV);
         cb_reserve_back(C::CB_VEC2, 1);
         cb_reserve_back(C::CB_DELTA, 1);
+        if constexpr (SPLIT > 1) {
+            cb_reserve_back(C::CB_PSUM, 1);
+        }
         tile_regs_acquire();
         copy_init(C::CB_CONV);
         copy_tile(C::CB_CONV, 0, 0);
@@ -333,29 +436,34 @@ FORCE_INLINE void gdn_compute(uint32_t nb) {
             (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_prep, (C::SCALE_BITS), 0, VectorMode::RC_custom))));
         for (uint32_t mi = 0; mi < 4; mi++) {
             copy_init(C::CB_S);
-            for (uint32_t ni = 0; ni < 4; ni++) {
-                copy_tile(C::CB_S, mi * 4 + ni, ni);
+            for (uint32_t nl = 0; nl < NV; nl++) {
+                copy_tile(C::CB_S, mi * NV + nl, nl);
             }
             MATH((SFPU_UNARY_INIT(unused)));
-            gdn_detail::bcast<v::VK, v::VQ>(mi);
+            bcast2<v::VK, v::VQ>(mi);
             if (mi == 0) {
                 GDN_P(MATH(
-                    (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass1, (true), 0, VectorMode::RC_custom))));
+                    (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass1, (true, NV), 0, VectorMode::RC_custom))));
             } else {
-                GDN_P(MATH(
-                    (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass1, (false), 0, VectorMode::RC_custom))));
+                GDN_P(MATH((
+                    SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass1, (false, NV), 0, VectorMode::RC_custom))));
             }
         }
-        GDN_M(
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_mid, 0, VectorMode::RC_custom))));
+        GDN_M(MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_mid, (NV, BLK), 0, VectorMode::RC_custom))));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(4, C::CB_VEC2);
         pack_tile(7, C::CB_DELTA);
+        if constexpr (SPLIT > 1) {
+            pack_tile(7, C::CB_PSUM);
+        }
         tile_regs_release();
         GDN_STAMP_PK(33 + 3 * (it & 7));
         cb_push_back(C::CB_VEC2, 1);
         cb_push_back(C::CB_DELTA, 1);
+        if constexpr (SPLIT > 1) {
+            cb_push_back(C::CB_PSUM, 1);
+        }
         cb_pop_front(C::CB_VEC, 1);
         cb_pop_front(C::CB_CONV, 2);
 
@@ -363,11 +471,11 @@ FORCE_INLINE void gdn_compute(uint32_t nb) {
         cb_wait_front(C::CB_VEC2, 1);
         cb_wait_front(C::CB_DELTA, 1);
         for (uint32_t mi = 0; mi < 4; mi++) {
-            cb_reserve_back(C::CB_ST, 4);
+            cb_reserve_back(C::CB_ST, NV);
             tile_regs_acquire();
             copy_init(C::CB_S);
-            for (uint32_t ni = 0; ni < 4; ni++) {
-                copy_tile(C::CB_S, mi * 4 + ni, ni);
+            for (uint32_t nl = 0; nl < NV; nl++) {
+                copy_tile(C::CB_S, mi * NV + nl, nl);
             }
             copy_init(C::CB_VEC2);
             copy_tile(C::CB_VEC2, 0, 4);
@@ -376,45 +484,90 @@ FORCE_INLINE void gdn_compute(uint32_t nb) {
             MATH((SFPU_UNARY_INIT(unused)));
             GDN_M(MATH((
                 SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_masks, 0, VectorMode::RC_custom))));
-            gdn_detail::bcast1<v::VKN>(mi);
-            GDN_P(MATH((
-                SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass2, 0, VectorMode::RC_custom))));
+            bcast1<v::VKN>(mi);
+            GDN_P(MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass2, (NV), 0, VectorMode::RC_custom))));
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t ni = 0; ni < 4; ni++) {
-                pack_tile(ni, C::CB_ST);
+            for (uint32_t nl = 0; nl < NV; nl++) {
+                pack_tile(nl, C::CB_ST);
             }
             tile_regs_release();
-            cb_push_back(C::CB_ST, 4);
+            cb_push_back(C::CB_ST, NV);
         }
-        cb_pop_front(C::CB_S, gdn::ST_TILES);
+        cb_pop_front(C::CB_S, 4 * NV);
         GDN_STAMP_PK(34 + 3 * (it & 7));
 
         // ---- W6: gated norm -> CB_ON (bf16)
-        cb_reserve_back(C::CB_ON, 4);
+        if constexpr (SPLIT > 1) {
+            cb_wait_front(C::CB_PIN, SPLIT - 1);  // the peers' o tiles (planes 0..1 valid)
+        }
+        cb_reserve_back(C::CB_ON, NV);
         tile_regs_acquire();
         copy_init(C::CB_DELTA);
         copy_tile(C::CB_DELTA, 0, 7);
+        if constexpr (SPLIT > 1) {
+            copy_tile(C::CB_DELTA, 0, oslot<SPLIT>(BLK));
+        }
         copy_init(C::CB_VEC2);
         copy_tile(C::CB_VEC2, 0, 4);
         copy_init(C::CB_HC);
         copy_tile(C::CB_HC, 0, 5);
+        if constexpr (SPLIT > 1) {
+            copy_init(C::CB_PIN);
+            for (uint32_t s = 0; s < SPLIT - 1; s++) {
+                copy_tile(C::CB_PIN, s, oslot<SPLIT>(s < BLK ? s : s + 1));
+            }
+        }
         MATH((SFPU_UNARY_INIT(unused)));
         GDN_M(MATH((SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, gdn_norm, (C::EPS_BITS, C::INV_V_BITS), 0, VectorMode::RC_custom))));
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            gdn_norm,
+            (C::EPS_BITS, C::INV_V_BITS, NV, BLK, P0, P1, P2, P3),
+            0,
+            VectorMode::RC_custom))));  // fmt: skip
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(C::CB_ON);
-        for (uint32_t ni = 0; ni < 4; ni++) {
-            pack_tile(ni, C::CB_ON);
+        for (uint32_t nl = 0; nl < NV; nl++) {
+            pack_tile(nl, C::CB_ON);
         }
         pack_reconfig_data_format(C::CB_ST);
         tile_regs_release();
         GDN_STAMP_PK(35 + 3 * (it & 7));
-        cb_push_back(C::CB_ON, 4);
+        cb_push_back(C::CB_ON, NV);
         cb_pop_front(C::CB_VEC2, 1);
         cb_pop_front(C::CB_DELTA, 1);
+        if constexpr (SPLIT > 1) {
+            cb_pop_front(C::CB_PIN, SPLIT - 1);
+        }
     }
     cb_pop_front(C::CB_HC, 2);
+}
+}  // namespace gdn_detail
+
+// nb items of value block blk; the caller ran compute_kernel_hw_startup (any fp32 CBs) before the first stage
+template <class C>
+FORCE_INLINE void gdn_compute(uint32_t nb, uint32_t blk) {
+    if (nb == 0) {
+        return;
+    }
+    if constexpr (C::SPLIT == 1) {
+        gdn_detail::compute_blk<C, 4, 0>(nb);
+    } else if constexpr (C::SPLIT == 2) {
+        if (blk == 0) {
+            gdn_detail::compute_blk<C, 2, 0>(nb);
+        } else {
+            gdn_detail::compute_blk<C, 2, 1>(nb);
+        }
+    } else {
+        static_assert(C::SPLIT == 4, "GDN SPLIT: 1, 2 or 4 cores per item");
+        switch (blk) {
+            case 0: gdn_detail::compute_blk<C, 1, 0>(nb); break;
+            case 1: gdn_detail::compute_blk<C, 1, 1>(nb); break;
+            case 2: gdn_detail::compute_blk<C, 1, 2>(nb); break;
+            default: gdn_detail::compute_blk<C, 1, 3>(nb); break;
+        }
+    }
 }
 #endif  // COMPILE_FOR_TRISC

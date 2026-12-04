@@ -19,8 +19,8 @@
 //        plane 12 s + 4 g + m  (q / k key layout, v u-layout)
 //   HC head constants (slots 2..3 = planes 64..127, 8192 B, per local head): norm weight 64..67 (u), -exp(A_log) 68,
 //        dt_bias 69 (every lane), conv tap j (0 = oldest .. 3 = current), group g, m: plane 72 + 12 j + 4 g + m
-// The new conv record = (old slots 1, 2, current input): written by the reader straight from L1 (CONV planes
-// 12..35, then VEC planes 0..7 and 12..15).
+// The new conv record = (old slots 1, 2, current input): composed by the reader in CB_RECW from L1 (CONV planes
+// 12..35, then VEC planes 0..7 and 12..15), stored by block 0's writer.
 #pragma once
 
 #include <cstdint>

@@ -19,6 +19,7 @@ def main():
     p.add_argument("--reps", type=int, default=50)
     p.add_argument("--max-cores", type=int, nargs="+", default=[None])
     p.add_argument("--timeline", action="store_true")
+    p.add_argument("--split", type=int, nargs="+", default=[None])
     a = p.parse_args()
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnStage, floor_us
@@ -38,21 +39,24 @@ def main():
                                  memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
             fl = floor_us(B)
             if a.timeline:
-                for mc in a.max_cores:
-                    st(xt, rec_t, s_t, out, B=B, max_cores=mc)  # compile / warm
-                    asg, t = st.timeline(xt, rec_t, s_t, out, B=B, max_cores=mc)
-                    print(f"TIMELINE B={B} cores={len(asg)} (cycles from first reader start)")
+                for mc, spl in [(m, q) for m in a.max_cores for q in a.split]:
+                    st(xt, rec_t, s_t, out, B=B, max_cores=mc, split=spl)  # compile / warm
+                    asg, t = st.timeline(xt, rec_t, s_t, out, B=B, max_cores=mc, split=spl)
+                    print(
+                        f"TIMELINE B={B} cores={len(asg)} split={st.split(B, mc, spl)} (cycles from first reader start)"
+                    )
                     for i in range(min(len(asg), 16)):
-                        nb = asg[i][4]
+                        nb = asg[i][5]
                         r = [int(t[i, 0])] + [int(t[i, 1 + 3 * j + k]) for j in range(nb) for k in range(3)]
                         c = [int(t[i, 32])] + [int(t[i, 33 + 3 * j + k]) for j in range(nb) for k in range(3)]
                         w = [int(t[i, 64])] + [int(t[i, 65 + j]) for j in range(nb)] + [int(t[i, 127])]
                         print(f"  core {i:3d} nb={nb} R(start,[in,scat,st]*) {r}  C(start,[W1,W25,W6]*) {c}  W {w}")
                     print(f"  max writer end {int(t[:, 127].max())} cycles; median {int(t[:, 127].median())}")
-            for mc in a.max_cores:
+            for mc, spl in [(m, q) for m in a.max_cores for q in a.split]:
                 for abl in a.abl:
-                    us = st.time_us(xt, rec_t, s_t, out, B=B, reps=a.reps, max_cores=mc, abl=abl)
-                    print(f"TIME B={B} cores={st.n_cores(B, mc)} abl={abl}: {us:.2f} us/step; DRAM floor "
+                    us = st.time_us(xt, rec_t, s_t, out, B=B, reps=a.reps, max_cores=mc, abl=abl, split=spl)
+                    print(f"TIME B={B} cores={st.n_cores(B, mc, spl)} split={st.split(B, mc, spl)} abl={abl}: "
+                          f"{us:.2f} us/step; DRAM floor "
                           f"{fl['dram_us']:.2f} us -> {fl['dram_us'] / us:.2f}")  # fmt: skip
             for t in (xt, rec_t, s_t, out):
                 ttnn.deallocate(t)

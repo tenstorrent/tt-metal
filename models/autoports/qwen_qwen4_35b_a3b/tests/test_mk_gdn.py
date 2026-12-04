@@ -4,7 +4,7 @@
 
 Run only through the board lock:
   tools/devjob.sh gdn_test 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_gdn.py [--B 1 4 32]
-      [--steps 16] [--chip 1] [--layer 0] [--time] [--max-cores N] [--fp32-in]
+      [--steps 16] [--chip 1] [--layer 0] [--time] [--max-cores N] [--fp32-in] [--split 1|2|4]
 Per B: 16 consecutive steps with the state and conv ring carried on device and in the oracle independently; per step
 the output's max abs error, PCC and least-squares gain vs the oracle; at the end the state and the conv state. With
 --time: per-step µs (stage looped in one program) vs the stage's DRAM floor.
@@ -61,7 +61,7 @@ def run(args):
                 x = make_inputs(B, gen)
                 xt = ttnn.from_torch(x.reshape(1, 1, B, R.WIDTH), dtype=ttnn.float32 if args.fp32_in else ttnn.bfloat16,
                                      layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
-                stage(xt, rec_t, s_t, out, B=B, max_cores=args.max_cores)
+                stage(xt, rec_t, s_t, out, B=B, max_cores=args.max_cores, split=args.split)
                 o_dev = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(B, -1)
                 o_ref, conv_r, S_r, ex = R.gdn_decode_ref(x, conv_r, S_r, **params)
                 err, pcc, gain, mx = metrics(o_dev, o_ref)
@@ -81,13 +81,13 @@ def run(args):
             print(f"B={B} worst over steps: out max|err| {worst['err']:.4g} pcc {worst['pcc']:.6f} "
                   f"|gain-1| {worst['gain_dev']:.2e}")  # fmt: skip
             good = worst["pcc"] > 0.9995 and worst["gain_dev"] < 2e-3 and spcc > 0.99999 and ce == 0.0
-            print(f"B={B}: {'PASS' if good else 'FAIL'}")
+            print(f"B={B} split {stage.split(B, args.max_cores, args.split)}: {'PASS' if good else 'FAIL'}")
             ok &= good
             if args.time:
                 us = stage.time_us(xt_keep(ttnn, mesh, B, args), rec_t, s_t, out, B=B, reps=args.reps,
-                                   max_cores=args.max_cores)  # fmt: skip
+                                   max_cores=args.max_cores, split=args.split)  # fmt: skip
                 fl = floor_us(B)
-                n = stage.n_cores(B, args.max_cores)
+                n = stage.n_cores(B, args.max_cores, args.split)
                 print(f"TIME B={B}: {us:.2f} us/step on {n} cores; DRAM floor {fl['dram_us']:.2f} us "
                       f"({fl['bytes'] / 1e6:.2f} MB r+w) -> {fl['dram_us'] / us:.2f} of floor")  # fmt: skip
             ttnn.deallocate(rec_t)
@@ -114,6 +114,7 @@ def main():
     p.add_argument("--reps", type=int, default=50)
     p.add_argument("--max-cores", type=int, default=None)
     p.add_argument("--fp32-in", action="store_true")
+    p.add_argument("--split", type=int, default=None, help="cores per item (1, 2, 4); default by B")
     args = p.parse_args()
     ok = run(args)
     print("ALL PASS" if ok else "SOME FAIL")
@@ -122,7 +123,17 @@ def main():
 
 def test_mk_gdn():
     class A:
-        B, steps, chip, layer, time, reps, max_cores, fp32_in = [1, 4, 32], 16, 1, 0, False, 50, None, False
+        B, steps, chip, layer, time, reps, max_cores, fp32_in, split = (
+            [1, 4, 32],
+            16,
+            1,
+            0,
+            False,
+            50,
+            None,
+            False,
+            None,
+        )
 
     assert run(A)
 

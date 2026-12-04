@@ -1,0 +1,174 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""GDN stage inside one fused builder program (tt/mk/builder.py) on the 1x4 mesh:
+  x [B, 2048] -> in_proj Matvec (2048 x 3088, bf8, OutL1 -> L1 buffer on the producer core) -> GdnMk (polls the
+  OutL1 semaphore; o rows -> out buffer on the producer, semaphore) -> XFeed of that buffer -> out_proj Matvec
+  (1024 x 2048) -> DRAM.
+Checks per chip and step (state carried on device and in the oracle): GDN output vs tt/mk/gdn_ref.py fed with the
+device's own in_proj output (so the GDN check is exact up to the stage's precision), the out_proj result vs its
+reference from the device GDN output; at the end the state. Real layer-0 GDN constants, random projections.
+  tools/devjob.sh gdn_mk 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_gdn_builder.py [--B 1 4 32]
+      [--steps 3] [--time]
+"""
+
+import argparse
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn import metrics
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, x_tensor
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import builder as BLD
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage, floor_us
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
+
+
+class FullSyncBuilder(MkBuilder):
+    """MkBuilder + DST full sync on the roles in state["dst_full_sync"] (until builder.py honours it itself)."""
+
+    def _kernels(self, role, risc, cl, chip, probe_t):
+        if risc != "tr" or role not in self.state.get("dst_full_sync", ()):
+            return super()._kernels(role, risc, cl, chip, probe_t)
+        orig = ttnn.ComputeConfigDescriptor
+
+        def ccd(*a, **kw):
+            kw["dst_full_sync_en"] = True
+            return orig(*a, **kw)
+
+        BLD.ttnn.ComputeConfigDescriptor = ccd
+        try:
+            return super()._kernels(role, risc, cl, chip, probe_t)
+        finally:
+            BLD.ttnn.ComputeConfigDescriptor = orig
+
+
+def build(mesh, B, params, layer_seed=0, probe=False):
+    torch.manual_seed(layer_seed)
+    b = FullSyncBuilder(mesh, batch=B, probe=probe)
+    tr = b.tr
+    x = torch.randn(B, 2048).bfloat16().float()
+    w_in = [torch.randn(2048, R.WIDTH) / 2048**0.5 * 1.5 for _ in range(b.chips)]
+    w_out = [torch.randn(1024, 2048) / 1024**0.5 for _ in range(b.chips)]
+    nt_in = -(-R.WIDTH // TILE)
+    in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], "bf16", tile_rows=tr)
+    out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
+    xf = b.add(XFeed("x", PRODUCER, 2048, x_dram=x_tensor(mesh, x, tr)))
+    o_in = OutL1([PRODUCER], in_buf, "gdn_in")
+    mv_in = b.add(Matvec("in_proj", w_in, xf, out=o_in))
+    gdn = GdnStage(mesh, params)
+    gen = torch.Generator().manual_seed(1000 + B)
+    conv = torch.randn(b.chips, B, R.CONV_CH, 3, generator=gen).bfloat16().float() * 2.0
+    S = torch.randn(b.chips, B, R.NV, 128, 128, generator=gen) * 0.02
+    rec_t, s_t = gdn.make_state(conv, S)
+    used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs}
+    gx, gy = b.grid
+    workers = [(x_, y_) for y_ in range(gy) for x_ in range(gx) if (x_, y_) not in used]
+    st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
+                     in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out"))  # fmt: skip
+    xf2 = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=st.out_target))
+    mv_out = b.add(Matvec("out_proj", w_out, xf2))
+    prog = b.build()
+    return prog, dict(x=x, mv_in=mv_in, mv_out=mv_out, st=st, gdn=gdn, in_buf=in_buf, out_buf=out_buf, rec_t=rec_t,
+                      s_t=s_t, conv=conv, S=S, nt_in=nt_in)  # fmt: skip
+
+
+def shard(t, chip, rows, cols):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[chip]).float().reshape(-1, t.shape[-1])[:rows, :cols]
+
+
+def spans(prog, T, B, aiclk_mhz=1350.0):
+    """stage ends from the probe marks (NCRISC words 32 + stage index; µs from the in_proj end, chip 0)"""
+    m = prog.marks()[0]
+    b = prog.b
+    st, mv_in, mv_out = T["st"], T["mv_in"], T["mv_out"]
+    rd = b.readers.cores
+    in_end = max(int(m[c][32 + mv_in.index]) for c in rd)
+    g_end = [int(m[c][32 + st.index]) for c in st.cores]
+    out_end = max(int(m[c][32 + mv_out.index]) for c in rd)
+    us = lambda t: (t - in_end) / aiclk_mhz  # noqa: E731
+    print(f"SPAN B={B}: from in_proj end: GDN writers done {us(min(g_end)):.1f}..{us(max(g_end)):.1f} us, out_proj "
+          f"done {us(out_end):.1f} us (GDN floor {floor_us(B)['dram_us']:.2f} us DRAM)", flush=True)  # fmt: skip
+
+
+def run(args):
+    ck = Checkpoint()
+    layer = {n: ck.text(f"layers.{args.layer}.linear_attn.{n}")
+             for n in ("conv1d.weight", "A_log", "dt_bias", "norm.weight")}  # fmt: skip
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    ok = True
+    try:
+        params = [R.chip_slice(layer, c) for c in range(4)]
+        for B in args.B:
+            prog, T = build(mesh, B, params, probe=args.time)
+            st = T["st"]
+            print(f"B={B}: GDN on {st.n} cores, split {st.sp}, tile rows {prog.b.tr}", flush=True)
+            conv_r = [T["conv"][c].clone() for c in range(4)]
+            S_r = [T["S"][c].clone() for c in range(4)]
+            worst = dict(err=0.0, pcc=1.0, gain=0.0, opcc=1.0)
+            for t in range(args.steps):
+                prog.run()
+                for c in range(4):
+                    xin = shard(T["in_buf"], c, B, R.WIDTH)
+                    o_dev = shard(T["out_buf"], c, B, 1024)
+                    o_ref, conv_r[c], S_r[c], _ = R.gdn_decode_ref(xin, conv_r[c], S_r[c], **params[c])
+                    err, pcc, gain, _ = metrics(o_dev, o_ref)
+                    y = T["mv_out"].result(c, B)
+                    _, opcc, _, _ = metrics(y, T["mv_out"].reference(o_dev, c))
+                    _, ipcc, _, _ = metrics(xin, T["mv_in"].reference(T["x"], c)[:, : R.WIDTH])
+                    worst["err"] = max(worst["err"], err)
+                    worst["pcc"] = min(worst["pcc"], pcc)
+                    worst["gain"] = max(worst["gain"], abs(gain - 1))
+                    worst["opcc"] = min(worst["opcc"], opcc, ipcc)
+                    if c in (0, 3):
+                        print(f"B={B} step {t} chip {c}: gdn out max|err| {err:.4g} pcc {pcc:.6f} gain {gain:.5f}; "
+                              f"in_proj pcc {ipcc:.6f} out_proj pcc {opcc:.6f}", flush=True)  # fmt: skip
+            se = 0.0
+            spcc = 1.0
+            ce = 0.0
+            for c in range(4):
+                conv_d, S_d = T["gdn"].read_state(T["rec_t"], T["s_t"], B, dev=c)
+                e, p, _, _ = metrics(S_d, S_r[c])
+                se, spcc = max(se, e), min(spcc, p)
+                ce = max(ce, (conv_d - conv_r[c]).abs().max().item())
+            good = worst["pcc"] > 0.9995 and worst["gain"] < 2e-3 and worst["opcc"] > 0.999 and spcc > 0.99999 \
+                and ce == 0.0  # fmt: skip
+            print(f"B={B}: worst gdn max|err| {worst['err']:.4g} pcc {worst['pcc']:.6f} |gain-1| {worst['gain']:.2e}; "
+                  f"matvec pcc {worst['opcc']:.6f}; state max|err| {se:.3g} pcc {spcc:.8f}; conv max|err| {ce:.3g} "
+                  f"-> {'PASS' if good else 'FAIL'}", flush=True)  # fmt: skip
+            ok &= good
+            if args.time:
+                for _ in range(3):
+                    prog.run()
+                ttnn.synchronize_device(mesh)
+                n = 20
+                t0 = time.perf_counter()
+                for _ in range(n):
+                    prog.run()
+                ttnn.synchronize_device(mesh)
+                spans(prog, T, B)
+                print(f"TIME B={B}: whole program (in_proj + GDN + out_proj) {(time.perf_counter() - t0) / n * 1e6:.1f} "
+                      f"us/launch (host loop, includes dispatch)", flush=True)  # fmt: skip
+    finally:
+        ttnn.close_mesh_device(mesh)
+    return ok
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--B", type=int, nargs="+", default=[1, 4, 32])
+    p.add_argument("--steps", type=int, default=3)
+    p.add_argument("--layer", type=int, default=0)
+    p.add_argument("--time", action="store_true")
+    args = p.parse_args()
+    ok = run(args)
+    print("ALL PASS" if ok else "SOME FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

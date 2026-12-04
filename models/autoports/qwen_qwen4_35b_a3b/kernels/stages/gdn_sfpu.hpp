@@ -222,11 +222,12 @@ inline void gdn_bcast1() {
     }
 }
 
-template <bool FIRST>
+// NV: value tiles on this core (SPLIT = 4 / NV cores per item); state tiles of key tile mi in slots 0..NV-1
+template <bool FIRST, int NV>
 inline void gdn_pass1() {
     using namespace gdnv;
 #pragma GCC unroll 4
-    for (int ni = 0; ni < 4; ni++) {
+    for (int ni = 0; ni < NV; ni++) {
 #pragma GCC unroll 4
         for (int cg = 0; cg < 4; cg++) {
             sfpi::vFloat au = 0.0f, aw = 0.0f;
@@ -247,14 +248,16 @@ inline void gdn_pass1() {
     }
 }
 
+// BLK: this core's value block (global value tile = BLK * NV + ni); VEC holds every value (global planes)
+template <int NV, int BLK>
 inline void gdn_mid() {
     using namespace gdnv;
 #pragma GCC unroll 4
-    for (int ni = 0; ni < 4; ni++) {
+    for (int ni = 0; ni < NV; ni++) {
         gdn_subrow_sum(ACC + 4 * ni, OD + OD_U);
         gdn_subrow_sum(ACC + 16 + 4 * ni, OD + OD_W);
         {
-            const sfpi::vFloat v = sfpi::dst_reg[VEC + VV + ni], u = sfpi::dst_reg[OD + OD_U];
+            const sfpi::vFloat v = sfpi::dst_reg[VEC + VV + BLK * NV + ni], u = sfpi::dst_reg[OD + OD_U];
             const sfpi::vFloat w = sfpi::dst_reg[OD + OD_W];
             const sfpi::vFloat dl = (v - u) * sfpi::dst_reg[VEC + VBETA];
             sfpi::dst_reg[OD + OD_O + ni] = w + sfpi::dst_reg[VEC + VQK] * dl;
@@ -269,11 +272,12 @@ inline void gdn_mid() {
     }
 }
 
+template <int NV>
 inline void gdn_pass2() {
     using namespace gdnv;
     const sfpi::vFloat d = sfpi::dst_reg[VEC + VG];  // exp(g), every lane
 #pragma GCC unroll 4
-    for (int ni = 0; ni < 4; ni++) {
+    for (int ni = 0; ni < NV; ni++) {
 #pragma GCC unroll 4
         for (int cg = 0; cg < 4; cg++) {
             const sfpi::vFloat dl = sfpi::dst_reg[OD + OD_D + 4 * ni + cg];
@@ -288,16 +292,17 @@ inline void gdn_pass2() {
     }
 }
 
-// gated norm: o (OD 0..3), norm weight (ACC 0..3 = head constants tile 0 loaded in slot 5), z (VEC 16..19) -> row 0 of
-// slots 0..3
-template <uint32_t EPS_BITS, uint32_t INV_V_BITS>
+// gated norm: the head's four o planes P0..P3 (global value-tile order; SPLIT 1: OD 0..3), this core's o (OD 0..NV-1),
+// norm weight (ACC planes = head constants tile 0), z (VEC 16..19) -> row 0 of slots 0..NV-1. Every core of an item
+// sums the same four planes in the same order: 1 / rms is bitwise the same on all of them.
+template <uint32_t EPS_BITS, uint32_t INV_V_BITS, int NV, int BLK, int P0, int P1, int P2, int P3>
 inline void gdn_norm() {
     using namespace gdnv;
     {
         sfpi::vFloat ss = 0.0f;
 #pragma GCC unroll 4
         for (int m = 0; m < 4; m++) {
-            const sfpi::vFloat o = sfpi::dst_reg[OD + OD_O + m];
+            const sfpi::vFloat o = sfpi::dst_reg[m == 0 ? P0 : (m == 1 ? P1 : (m == 2 ? P2 : P3))];
             ss = ss + o * o;
         }
         gdn_total(OD + OD_U, ss);
@@ -305,11 +310,11 @@ inline void gdn_norm() {
     sfpi::dst_reg[OD + OD_U] = gdn_rsqrt(
         sfpi::vFloat(sfpi::dst_reg[OD + OD_U]) * Converter::as_float(INV_V_BITS) + Converter::as_float(EPS_BITS));
 #pragma GCC unroll 4
-    for (int ni = 0; ni < 4; ni++) {
+    for (int ni = 0; ni < NV; ni++) {
         {
             sfpi::vFloat on = sfpi::vFloat(sfpi::dst_reg[OD + OD_O + ni]) * sfpi::dst_reg[OD + OD_U];
-            on = on * sfpi::dst_reg[ACC + ni];
-            on = on * gdn_sigmoid(sfpi::dst_reg[VEC + VGO + ni]);
+            on = on * sfpi::dst_reg[ACC + BLK * NV + ni];
+            on = on * gdn_sigmoid(sfpi::dst_reg[VEC + VGO + BLK * NV + ni]);
             sfpi::dst_reg[OD + OD_DL] = on;
         }
         gdn_spread4(OD + OD_DL, ni * PT + row0(0), ni * PT + row0(1), ni * PT + row0(2), ni * PT + row0(3));
