@@ -1155,6 +1155,12 @@ def test_moe_r2_step_time(mesh_device):
                                             for a, b in zip(o1, o2)]  # fmt: skip
             res[f"pcc_{name}_vs_r2"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["r2"])
                                         for a, b in zip(o1, o2)]  # fmt: skip
+        first = ab.split(",")[0]  # a70: every config vs the list's first (the baseline)
+        if name != first and first in outs and not name.startswith("lp"):
+            res[f"maxdiff_{name}_vs_{first}"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs[first])
+                                                 for a, b in zip(o1, o2)]  # fmt: skip
+            res[f"pcc_{name}_vs_{first}"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs[first])
+                                             for a, b in zip(o1, o2)]  # fmt: skip
         if name != "off" and "off" in outs and not name.startswith("lp"):
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
                                          for a, b in zip(o1, o2)]  # fmt: skip
