@@ -25,7 +25,25 @@ Obligation o488: milestone `fix-landed` due 23:45 PST 12-03 (receipt after the l
     from Mystic with serving's call (`out/fin/{renders,switches}.jsonl`, `run.last.log`, marker `done`).
     Job exit 0 only when both passed; 6 = the tree's test or the driver failed; 7 = the clock or a signal.
 
-## Next step
+## Final state at 22:45 PST 12-03: landed, nothing left to do
+- Landed: origin/ltx-rt = d929be7e91de8c63211a30febe69b09f0a4504ab since 22:01 PST 12-03 (`ttp push` by `land1290.sh`
+  after job 583's gate was met at 21:59 PST; `tt-project/t1290/landed.sha`). Landed note, o488 receipts `repro-blx04`
+  and `fix-landed`, and note 9003f22dacc959cc to sulphur (delivered and read) are filed.
+- Job 583 (`fin`, on a tree copy of d929be7e91de), read by the worker of run 4704, not only by its exit code:
+  the tree's device test passed (`out/fin/repotest.last.log`: 1 passed); with serving's `hotswap.h3_dit_swap`
+  Mystic -> ErosMax -> Mystic both switches left the old transformer in no residency entry
+  (`out/fin/switches.jsonl`); clips after a switch are bit-identical to a fresh load's, both ways
+  (`tt-project/t1290/rows-fin.txt`: PSNR inf, PCC 1.0, max diff 0; the two models differ, 28.07 dB); the
+  start-picture, first+last and text calls after a switch rendered. Contact sheets of six clips in `out/look/`.
+- Device jobs used: 4 of 4 (570, 575, 576, 583), about 13.3 of 40 box-minutes.
+- Push check: `tt-project/harness/checks/h3-host-tests.sh` now runs the fix's test file (harness repo commit
+  14299315, with the stand-in plugin `fasth3_h3_device_stubs.py`): 668 passed, 2 skipped on this head (666 and 1
+  before). Until then no push check collected the two host tests (`ttp checks` of run 4697: added tests skipped).
+- Data kept under /home/smarton/fasth3/data/t1290 (3.1 G): `out/` (records, .yuv clips and sheets, kept as the
+  evidence of the head run), `frames`, `dit_cache`, `cases.json`, the read-only ltx-server-9c22d25fa copy and
+  `tree-d929be7e91de`. Removed: `jit`, `tmp` and the trees of 68ead95632ea and e807d9636dd3.
+
+## Next step (history: how the landing was run)
 The landing is model-free: `tt-project/t1290/land1290.sh` (detached as `land1290`, log and rc in the run folder of
 run 4697, `tt-project/state/runs/4697/land1290.{log,rc}`) waits for chain1290-fin, reads the gate from job 583's
 records (`land1290.sh gate` prints the verdict) and, only when it is met and origin/ltx-rt is still 68ead95632ea,
