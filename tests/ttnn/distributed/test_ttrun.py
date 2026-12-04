@@ -706,7 +706,9 @@ class TestRankCpuBinding:
         keys = set()
         for cpus in ({0, 1, 2, 3}, {0, 1}):
             with patch.object(ttrun_module.os, "sched_getaffinity", return_value=cpus):
-                keys.add(ttrun_module.compute_phase1_cache_fingerprint_full(mgd, ["h"], None, mgd_is_mapping_yaml=False))
+                keys.add(
+                    ttrun_module.compute_phase1_cache_fingerprint_full(mgd, ["h"], None, mgd_is_mapping_yaml=False)
+                )
         assert len(keys) == 2
 
     @pytest.mark.parametrize(
