@@ -66,6 +66,13 @@ REUSE_DEST_FORMATS = input_output_formats(
     ],
 ) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 
+#: Input formats whose one-step LoFi gate has a measurement behind it. The
+#: measurement is from the emulator, not a card, and one representable step is
+#: the width at which the two are most likely to disagree, on a tie or a flush.
+#: Treat a LoFi failure here as a question for silicon before it is a bug, and
+#: widen this set only once the same sweep has run on hardware.
+ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
+
 # 32x32 is the pre-existing shape and the no-regression guard.
 BASELINE_TILE_DIMENSIONS = (32, 32)
 TILE_DIMENSIONS = [
@@ -154,7 +161,6 @@ def test_eltwise_binary_reuse_dest_quasar(
     *,
     is_perf=False,
     perf_report=None,
-    gate_lofi_on_ulp=True,
 ):
 
     use_mx = formats.input_format.is_mx_format() or formats.output_format.is_mx_format()
@@ -313,12 +319,14 @@ def test_eltwise_binary_reuse_dest_quasar(
     # LoFi runs bit exact on this sweep, so one representable step is the gate
     # it deserves. The 5% tolerance it replaces is loose enough that a device
     # zeroing every datum below 0.05 still passes. HiFi keeps the tolerance,
-    # because its fidelity phases accumulate and drift tens of steps.
-    #
-    # Measured on the emulator over the Float16 and Float16_b sweep only, which
-    # is why the Float32 entry point below opts out until the same measurement
-    # covers it.
-    max_ulp = 1 if gate_lofi_on_ulp and math_fidelity == MathFidelity.LoFi else None
+    # because its fidelity phases accumulate and drift tens of steps. Which
+    # inputs have the measurement behind them is ULP_GATED_INPUT_FORMATS.
+    max_ulp = (
+        1
+        if math_fidelity == MathFidelity.LoFi
+        and formats.input_format in ULP_GATED_INPUT_FORMATS
+        else None
+    )
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), describe_mismatch(
@@ -389,5 +397,4 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
         output_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
-        gate_lofi_on_ulp=False,
     )
