@@ -123,6 +123,12 @@ uint32_t sparse_step_group(const OpDims& d) {
 // (65 chunks of one tile; S32 225 -> 236 us).
 constexpr uint32_t kFp32StepTiles = 2 * kWidestQkSubblockTiles;
 
+// The BF16-state recipes normalize straight into the row-major output CB (pack untilize from DEST, no tile pass) when
+// a pass computes no padding rows (the writer takes exactly the pass's rows).
+bool sparse_untilizes(const recipes::PrecisionPolicy& policy, uint32_t q_tiles, uint32_t pass_rows) {
+    return !policy.fp32_destination && q_tiles == pass_rows;
+}
+
 // The layout of one plan: the recipe compute CBs (recipe_compute_program) resized for the sparse kernel, the sparse
 // dataflow CBs (sparse_sdpa_common.hpp recipe_cb), and the recipe compute kernel (named arguments, defines, config).
 struct SparseLayout {
@@ -173,7 +179,10 @@ SparseLayout sparse_make_layout(
         } else if (format.buffer_index == recipe_ring_cb::out) {
             format.data_format = tt::DataFormat::Float16_b;
             format.page_size = tt::tile_size(tt::DataFormat::Float16_b);
-            c.total_size = q_tiles * d.vDHt * format.page_size;
+            // The BF16-state normalization packs row-major rows into cb::out_rm itself (sparse_untilizes): the tile CB
+            // only names the format.
+            c.total_size =
+                (sparse_untilizes(policy, layout.q_tiles, pass_rows) ? 1 : q_tiles * d.vDHt) * format.page_size;
         }
     }
     TT_FATAL(
@@ -200,6 +209,9 @@ SparseLayout sparse_make_layout(
     }
     if (!fused) {
         recipes::recipe_drop_fused(cbs, layout.compute.named_compile_time_args, q_tiles);
+    }
+    if (sparse_untilizes(policy, q_tiles, pass_rows)) {
+        recipes::set_named_arg(layout.compute.named_compile_time_args, "recipe_untilize_out_cb", sparse_cb::out_rm);
     }
     const auto add_cb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
         cbs.push_back(CBDescriptor{

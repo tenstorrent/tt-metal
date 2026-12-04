@@ -629,9 +629,14 @@ SPARSE_COLD void normalize_fp32(RecipeAccumulatorState& state) {
     restore_state();
 }
 
+static_assert(recipe::untilize_out_cb == 0 || recipe::untilize_out_cb == cb::out_rm, "the host's row-major output CB");
 // The pass's normalized rows (CB out, q_tiles rows; the fused dequant's 2^-OFFSET is already in them) to the writer:
-// the real rows untilize into cb::out_rm and the padding rows are dropped.
+// the real rows untilize into cb::out_rm and the padding rows are dropped. With recipe::untilize_out_cb the
+// normalization packed the rows into cb::out_rm itself (a pass without padding rows).
 SPARSE_COLD void emit_output(uint32_t rows) {
+    if constexpr (recipe::untilize_out_cb != 0) {
+        return;
+    }
     CircularBuffer(out).wait_front(q_tiles * vd_tiles);
     sparse_recipe::emit_rows<q_tiles, vd_tiles, cb::out_rm>(rows);
 }

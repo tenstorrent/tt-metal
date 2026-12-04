@@ -16,6 +16,7 @@
 #include "api/compute/experimental/sdpa_sub_custom.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/bcast.h"
+#include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
 
