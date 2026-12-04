@@ -160,6 +160,19 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   ks = 8 (K split over 8 banks) block 4: B = 1 36 us, B = 32 245 us (kept as an option).
   Fidelity at B = 1: LoFi 21.9 / HiFi2 22.2 / HiFi4 22.7 us (D only).
 
+- Program launch cost (tests/time_mk_boundary.py: N = 20 back-to-back generic_ops of one program per trace,
+  replayed; no-op kernels): the dispatch cost grows with the number of (kernel x core range) entries, not with CBs or
+  text. 1 core: 1.4 us; 64 contiguous worker cores, 3 RISCs: 2.7 us; + the readers (scattered rows, NOC 0 / 1 kernel
+  groups): 11.4 us; the same worker cores split into 4 roles of interleaved cores: 23 us (4 contiguous roles: 6.4,
+  16 contiguous: 10.3). Roughly 2 us + 0.075 us per kernel x core range. Runtime args: +64 words / core +2.7 us. CB
+  count 1 -> 32: none. Text +8 KB / RISC: +0.2 us. This launch work OVERLAPS the previous program's execution: a 20 us
+  program costs 21.8 us per launch back to back (40 us: 44 us with 9 KB text per RISC), i.e. the boundary is ~2-4 us
+  once the previous program runs longer than its successor's dispatch. Kernel config window 69 / 96 / 141 KB: no
+  change. A GDN layer program: 30 kernels, 108 kernel x core ranges, 55 CBs over 532 core ranges, 38 semaphores, 67
+  cores (MkBuilder.dispatch_stats; QMK_DISPATCH_STATS=1 prints it at build).
+- Kernel config window (text + runtime args + CB / semaphore config per core, per program): tt/mk/mesh.py opens the
+  mesh with a 96 KB window (QMK_KERNEL_CONFIG_KB; tt-metal default ~69 KB), costing 27 KB of L1 on every core.
+
 ## GDN stage (tt/mk/gdn_stage.py, kernels/stages/gdn*.hpp; owner: GDN stage)
 - Builder stage `GdnMk(gdn, cores, rec_t=, s_t=, in_buf=, in_core=, in_key=, in_target=, out_buf=, out_core=,
   out_key=, split=None)` (headers stages/gdn.hpp + stages/gdn_mk.hpp; role "gdn"). Input = the in_proj Matvec's
