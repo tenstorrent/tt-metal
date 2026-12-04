@@ -416,6 +416,16 @@ TABLE = {
         "(the serial gathers on the full grid) keeps noc1. Bit-identical (data moves on another route). Read per call "
         "(tt/ccl.hbag; a held model takes the run's value through hooks.batch_call_apply)",
     ),
+    "SINGLE_IDS_READBACK": Setting(
+        "once",
+        ("once", "per_row"),
+        "PF.3 (OWNER 2026-12-03, PK.1 fix 7): how the single serving entry (tt/runners/adapter._host_ids) reads the "
+        "chunk's ids back from the engine's input before the engram job. once = mesh column 0's SP rows enqueued back "
+        "to back with ONE wait (the last read blocks; the queue completes them in order), as packed_device."
+        "ids_from_input under PACKED_HOST_FAST=on; per_row = one blocking to_torch per SP row (PK.1: 2.0-3.7 ms before "
+        "the engram job starts). The same ids either way (host-only). Read per call (a held model takes the run's "
+        "value through hooks.batch_call_apply)",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),

@@ -1,0 +1,60 @@
+{
+ "used": [
+  {
+   "id": "DS41-314",
+   "how": "SINGLE_IDS_READBACK refreshed in hooks.batch_call_apply's snapshot; the PF.3 probe sets only settings.snap[key] (its first version called settings.refresh(), fixed before the measure)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-481",
+   "how": "timed the change through the serving entry (PK.1 single_slot = runtime._run over a slot), not the private-state single ladder, which has no _host_ids readback",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "PK.1 section 6's 2.0-3.7 ms readback estimate includes the first read's wait for the device backlog, which one wait still pays: the removable part is only the 7 later round trips (~1 ms)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host-only readback change; no padding or inflated work"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "single serving path only; the packed path (ids_from_input) is untouched, and the orchestrator's A/B runs the packed ladder cases"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "results/PF.3_report.md: steady and resumed at 51,200 and 1,024,000 for both sides (PK.1 probe single_slot)"
+  }
+ ],
+ "cited_only": [
+  "DS41-486"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PF.3",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T00:28:46",
+  "head": "56c59440535",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PF.3.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pf3_ids_readback.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

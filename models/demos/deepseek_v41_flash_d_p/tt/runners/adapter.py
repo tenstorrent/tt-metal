@@ -242,13 +242,21 @@ class DS41PrefillRuntime:
 
     def _host_ids(self, inp, start: int, end: int):
         """Engine input -> the chunk's ids in natural order [chunk] int64 (PAD_ID past ``end``): one read of mesh
-        column 0's rows, un-shuffled with the load-time server order."""
+        column 0's rows, un-shuffled with the load-time server order. SINGLE_IDS_READBACK=once (PF.3): the SP rows'
+        reads enqueued back to back, ONE wait (the last read blocks; the queue completes them in order), as
+        packed_device.ids_from_input; per_row: one blocking to_torch a row. The same ids either way."""
         import torch
+
+        from ..settings import settings
 
         ttnn = self._ttnn
         g = self.geo
         dev = ttnn.get_device_tensors(inp)
-        rows = [ttnn.to_torch(dev[r * g.tp]).reshape(-1).to(torch.int64) & 0xFFFFFFFF for r in range(g.sp)]
+        if settings.get("SINGLE_IDS_READBACK") == "once":
+            hs = [ttnn.from_device(dev[r * g.tp], blocking=r == g.sp - 1) for r in range(g.sp)]
+            rows = [ttnn.to_torch(h).reshape(-1).to(torch.int64) & 0xFFFFFFFF for h in hs]
+        else:
+            rows = [ttnn.to_torch(dev[r * g.tp]).reshape(-1).to(torch.int64) & 0xFFFFFFFF for r in range(g.sp)]
         srv = torch.stack(rows)  # [SP, W] the server's order
         nat = torch.empty(g.chunk, dtype=torch.int64)
         nat[g.server_rows(start).reshape(-1)] = srv.reshape(-1)

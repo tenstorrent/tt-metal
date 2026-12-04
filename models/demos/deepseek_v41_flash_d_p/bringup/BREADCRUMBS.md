@@ -2674,3 +2674,29 @@
 - Gotchas: tests/packed/packed_common.switch is a generator context manager (enter it once: build one per run);
   PK1_SIDES keys are setting names without the DS41_ prefix (the probe adds it); a probe hook that clones / reads back
   inside a gather-hide region (1M) is refused (sub-device manager loaded): skip those calls.
+
+## PF.3 (perf, PK.1 fix 7): the single serving entry reads the chunk's ids back once
+
+- Expected (written before the code change): host -1.5..-3 ms exposed a single chunk (PK.1 section 6: the 8 blocking
+  `to_torch` per SP row of `adapter._host_ids` cost 2.0-3.7 ms before the engram job starts; enqueued back to back
+  with one wait, as `packed_device.ids_from_input` under PACKED_HOST_FAST=on, they cost one round trip + 8 small
+  copies). Device 0 (no op added or removed; the same reads). Packed path unchanged (it never calls `_host_ids`).
+- The engine's prev window (`prev_token_ids`, serving_contract.md: PREFILL_TOKEN_WINDOW=3) is the 3 ids BEFORE the
+  chunk, not the chunk's ids: the engram hash still needs the chunk's own ids, so the readback stays; only its form
+  changes.
+- Change: `tt/runners/adapter.py::_host_ids` under SINGLE_IDS_READBACK=once (default) enqueues column 0's SP row reads
+  back to back (`ttnn.from_device(..., blocking=r == sp - 1)`), one wait; per_row = the old blocking to_torch loop.
+  Setting in tt/settings.py; call-time (hooks.batch_call_settings + the batch_call_apply snapshot refresh, DS41-314).
+- Iteration on a piece: the readback alone on the held model's runtime (tests/perf/test_pf3_ids_readback.py, no
+  forward, no KV: seconds after the load). The PK.1 probe ran only single_slot for the walls.
+- Measured: readback alone 1.70 -> 0.62 ms (51,200) / 1.53 -> 0.58 ms (1,024,000), ids identical. Serving-entry
+  device times unchanged; walls within noise (results/PF.3_report.md). The saving is ~1 ms, not the brief's 1.5-3 ms:
+  the first read still waits for the device's backlog. Only the 7 later round trips go.
+- Per-chunk values touched (rule 20): none reaches the device differently. start / end feed only the host un-shuffle
+  (server_rows(start), PAD tail), as before. No program, allocation or op changed.
+- Gotcha (DS41-314): a probe that flips a call-time switch on the held model sets settings.snap[key] only. My first
+  probe run called settings.refresh(); that was harmless only because the model had loaded in that same request's
+  environment. The probe was fixed before the measure.
+- `measure --task PF.3 --part test`: test_no_rebuild rc 0, test_skip_positions rc 0, no failed check.
+- Re-run: see results/PF.3_report.md "Re-run".
+- `measure --task PF.3` (final, after the last code edit): test_no_rebuild rc 0, test_skip_positions rc 0, no failed check.

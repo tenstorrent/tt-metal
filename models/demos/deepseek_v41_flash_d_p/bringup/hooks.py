@@ -1141,7 +1141,8 @@ def batch_call_settings(env=None) -> tuple:
     # FFN_FEED_PORTS (PM.1: tt/ffn_feed.ports_beyond, read per mhc_post call, refreshed like POS_DYNAMIC);
     # HBAG_SEND_NOC (NB.1: tt/ccl.hbag, read per gather-sub-device call, refreshed like POS_DYNAMIC);
     # SDPA_HIST_READ (PF.2: tt/history_gather.stride, the gathered history's owner stride, read per gather / table
-    # call, refreshed like POS_DYNAMIC; every buffer is allocated with room for either stride)
+    # call, refreshed like POS_DYNAMIC; every buffer is allocated with room for either stride); SINGLE_IDS_READBACK
+    # (PF.3: adapter._host_ids, read per chunk, refreshed like POS_DYNAMIC)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1163,6 +1164,7 @@ def batch_call_settings(env=None) -> tuple:
         "FFN_FEED_PORTS",
         "HBAG_SEND_NOC",
         "SDPA_HIST_READ",
+        "SINGLE_IDS_READBACK",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1181,6 +1183,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["FFN_FEED_PORTS"] = _settings._read("FFN_FEED_PORTS")  # PM.1: likewise
         _settings.snap["HBAG_SEND_NOC"] = _settings._read("HBAG_SEND_NOC")  # NB.1: likewise
         _settings.snap["SDPA_HIST_READ"] = _settings._read("SDPA_HIST_READ")  # PF.2: likewise
+        _settings.snap["SINGLE_IDS_READBACK"] = _settings._read("SINGLE_IDS_READBACK")  # PF.3: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")
