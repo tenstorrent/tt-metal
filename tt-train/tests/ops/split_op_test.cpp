@@ -160,7 +160,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 // When only a subset of output chunks reaches the loss, unused chunks contribute zeros to the input gradient.
 TEST_F(SplitOpTest, PartialOutputBackwardZeroFillsUnusedChunks) {
-    for (const std::size_t active : {std::size_t{0}, std::size_t{2}}) {
+    for (const std::size_t active : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
         auto x = make_input({1, 1, 32, 96}, /*seed=*/7U, /*requires_grad=*/true);
         auto outs = split(x, {32, 32, 32}, /*dim=*/3);
 
@@ -208,6 +208,40 @@ TEST_F(SplitOpTest, SplitBackwardPreservesL1MemoryConfig) {
     EXPECT_EQ(x->get_grad().memory_config(), ttnn::L1_MEMORY_CONFIG);
     const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 3U);
     expect_equal(core::to_xtensor(x->get_grad()), want, "L1 split grad");
+}
+
+// Mixed non-sharded chunk memory configs (e.g. L1 + DRAM) normalize to the first active chunk's config before concat.
+TEST_F(SplitOpTest, SplitBackwardWithMixedL1AndDramChunkGrads) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/15U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+
+    const auto up0_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/16U);
+    const auto up1_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/18U);
+    const auto ref0 = core::to_xtensor(up0_dram);
+    const auto ref1 = core::to_xtensor(up1_dram);
+
+    outs[0]->set_grad(ttnn::to_memory_config(up0_dram, ttnn::L1_MEMORY_CONFIG));
+    outs[1]->set_grad(up1_dram);
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().memory_config(), ttnn::L1_MEMORY_CONFIG);
+    const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 3U);
+    expect_equal(core::to_xtensor(x->get_grad()), want, "mixed L1/DRAM split grad");
+}
+
+// Splitting the same input twice must accumulate both split backward gradients into x->get_grad().
+TEST_F(SplitOpTest, SplitAccumulatesGradAcrossMultipleSplits) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/61U, /*requires_grad=*/true);
+    auto s0 = split(x, {32, 32}, /*dim=*/3);
+    auto s1 = split(x, {32, 32}, /*dim=*/3);
+    auto loss = mean(add(add(s0[0], s0[1]), add(s1[0], s1[1])));
+    loss->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    const float inv_n = 1.0F / static_cast<float>(32U * 32U);
+    const xt::xarray<float> want = xt::ones<float>({1U, 1U, 32U, 64U}) * (2.0F * inv_n);
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(x->get_grad()), want, 1e-2, 1e-2));
 }
 
 // A height-sharded upstream gradient is sized for one chunk, so split backward must fall back to DRAM interleaved.

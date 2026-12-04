@@ -124,7 +124,7 @@ std::vector<autograd::TensorPtr> split(
         for (size_t i = 0; i < outs.size(); ++i) {
             if (outs[i]->is_grad_initialized()) {
                 const auto& g = outs[i]->get_grad();
-                parts.push_back(g.memory_config().is_sharded() ? ttnn::to_memory_config(g, memory_config) : g);
+                parts.push_back(g.memory_config() != memory_config ? ttnn::to_memory_config(g, memory_config) : g);
             } else {
                 ttsl::SmallVector<uint32_t> dims(shape.cbegin(), shape.cend());
                 dims[d] = chunk_extents[i];
