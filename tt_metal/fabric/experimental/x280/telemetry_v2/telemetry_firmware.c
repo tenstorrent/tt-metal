@@ -12,7 +12,7 @@
 #include "noc.h"
 #include "rt/x280_idle.h"
 
-#include "arc_info.h"
+#include "common/arc_info.h"
 #include "common/telemetry_table_v2.h"
 #include "telemetry_helpers.h"
 

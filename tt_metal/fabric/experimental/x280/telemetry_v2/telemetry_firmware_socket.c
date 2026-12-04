@@ -5,7 +5,7 @@
 #include "noc.h"
 #include "rt/x280_idle.h"
 
-#include "arc_info.h"
+#include "common/arc_info.h"
 #include "common/heart_beat.h"
 #include "common/telemetry_protocol.h"
 #include "telemetry_helpers.h"
@@ -50,7 +50,7 @@ const uint32_t kPageSizeBytes = 64;
 
 static volatile Heartbeat* g_heartbeat = (volatile Heartbeat*)X280_STANDALONE_HEARTBEAT_ADDR;
 const uint64_t g_ticks_per_ms = X280_MTIME_HZ / 1000;
-const uint64_t g_ticks_per_2s = g_ticks_per_ms * 2000;
+const uint64_t g_ticks_per_5s = g_ticks_per_ms * 5000;
 uint64_t g_next_heartbeat = 1867;
 
 
@@ -308,42 +308,6 @@ bool write_protocol_message_to_socket(
     return true;
 }
 
-// bool write_static_string_message_to_socket(
-//     MetricsStaticStrings* static_strs,
-//     uint32_t size,
-//     const x280_noc_coord_t* coords,
-//     uint64_t fifo_addr,
-//     uint64_t bytes_sent_addr
-// ) {
-//     MetricsMessageHeader header;
-
-//     header.message_type = 1;
-//     header.protocol_version = PROTOCOL_VERSION;
-
-//     // uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
-//     // header.message_pages = (size + padding) / kPageSizeBytes;
-//     header.message_pages = calculate_pages(size);
-
-//     write_data_to_socket(
-//         (const uint8_t*) &header,
-//         sizeof(MetricsMessageHeader),
-//         coords,
-//         fifo_addr,
-//         bytes_sent_addr);
-
-    
-//     // Write the static strings to the socket.
-//     write_data_to_socket(
-//         (const uint8_t*) static_strs,
-//         size,
-//         coords,
-//         fifo_addr,
-//         bytes_sent_addr);
-
-//     return true;
-// }
-
-
 uint32_t build_bonjour_message(Bonjour* hello) {
     hello->page_size = kPageSizeBytes;
     hello->fifo_size = g_socket_config->fifo_size;
@@ -351,42 +315,8 @@ uint32_t build_bonjour_message(Bonjour* hello) {
     return sizeof(Bonjour);
 }
 
-// bool write_bonjour_message_to_socket(
-//     const Bonjour* hello,
-//     uint32_t size,
-//     const x280_noc_coord_t* coords,
-//     uint64_t fifo_addr,
-//     uint64_t bytes_sent_addr 
-// ) {
-//     MetricsMessageHeader header;
-
-//     header.message_type = 0;
-//     header.protocol_version = PROTOCOL_VERSION;
-
-//     // uint32_t padding = (kPageSizeBytes - size % kPageSizeBytes) % kPageSizeBytes;
-//     // header.message_pages = (size + padding) / kPageSizeBytes;
-//     header.message_pages = calculate_pages(size);
-
-//     write_data_to_socket(
-//         (const uint8_t*) &header,
-//         sizeof(MetricsMessageHeader),
-//         coords,
-//         fifo_addr,
-//         bytes_sent_addr);
-
-    
-//     // Write the static strings to the socket.
-//     write_data_to_socket(
-//         (const uint8_t*) hello,
-//         size,
-//         coords,
-//         fifo_addr,
-//         bytes_sent_addr);
-
-//     return true;
-// }
-
 uint32_t build_initial_metrics_message(MetricsInitial* initial) {
+    clear_memory(initial, sizeof(MetricsInitial));
     // Make a message to fire out the arc data.
     for(int i = 0; i < g_arc_info.length && i < ARRAY_SIZE(initial->metrics); ++i) {
         uint32_t curr_word = g_arc_info.data[i];
@@ -402,84 +332,48 @@ uint32_t build_initial_metrics_message(MetricsInitial* initial) {
             initial->metrics[i].metric_value = get_arc_value(value_offset);
             g_arc_values[i] = initial->metrics[i].metric_value;
         }
+
+        if (i % 5 == 0) {
+            heart_beat();
+        }
     }
     initial->num_metrics = g_arc_info.length;
     initial->table_version = g_arc_info.version;
 
-    return (initial->num_metrics * sizeof(Metric)) + sizeof(uint32_t);
+    return (initial->num_metrics * sizeof(Metric)) + sizeof(uint32_t) + sizeof(uint32_t);
 }
-
-// bool write_initial_metrics_message_to_socket(
-//     const MetricsInitial* initial,
-//     uint32_t size,
-//     const x280_noc_coord_t* coords,
-//     uint64_t fifo_addr,
-//     uint64_t bytes_sent_addr 
-// ) {
-//     return true;
-// } 
 
 uint32_t build_updated_metrics_message(MetricsUpdated* updated) {
     clear_memory(updated, sizeof(MetricsUpdated));
 
-    return 2;
+    int updated_metrics_idx = 0;
+    for(int i = 0; i < g_arc_info.length && i < ARRAY_SIZE(initial->metrics); ++i) {
+        uint32_t curr_word = g_arc_info.data[i];
+        uint16_t tag_index = curr_word & 0xFFFF;
+        uint16_t value_offset = curr_word >> 16;
+        if (tag_index < NUMBER_OF_TAGS) {
+            // Check if the value has changed.
+            uint32_t value = get_arc_value(value_offset);
+            if (value != g_arc_values[i]) {
+                updated->metrics[updated_metrics_idx].subsystem = 1;
+                updated->metrics[updated_metrics_idx].metric_tag = tag_index;
+                updated->metrics[updated_metrics_idx].metric_value = get_arc_value(value_offset);
+                g_arc_values[i] = updated->metrics[updated_metrics_idx].metric_value;
+                ++updated_metrics;
+            }
+        }
+
+        if (i % 5 == 0) {
+            heart_beat();
+        }
+
+    } // for()
+
+    updated->num_metrics = updated_metrics_idx;
+    updated->table_version = g_arc_info.version;
+
+    return (updated->num_metrics * sizeof(Metric)) + sizeof(uint32_t) + sizeof(uint32_t);
 }
-
-// bool write_updated_metrics_message_to_socket(
-//     const MetricsUpdated* updated,
-//     uint32_t size,
-//     const x280_noc_coord_t* coords,
-//     uint64_t fifo_addr,
-//     uint64_t bytes_sent_addr 
-// ) {
-//     return true;
-// } 
-
-
-
-// size_t init_arc_data_in_table(size_t start_index) {
-//     size_t curr_idx = start_index;
-//     size_t str_idx = start_index;
-//     size_t num_idx = 0;
-//     for (int i = 0; i < g_arc_info.length && curr_idx < 128; ++i) {
-//         uint32_t curr_word = g_arc_info.data[i];
-//         uint16_t tag_index = curr_word & 0xFFFF;
-//         uint16_t value_offset = curr_word >> 16;
-
-//         if (tag_index >= NUMBER_OF_TAGS) {
-//             copy_memory(g_table->labels[curr_idx].metric_name, TT_ARC_TAG_NAME_STR, str_len(TT_ARC_TAG_NAME_STR));
-//             copy_memory(
-//                 g_table->str_values[str_idx].str_value, TT_ARC_UNKNOWN_TAG_STR, str_len(TT_ARC_UNKNOWN_TAG_STR));
-//             g_table->labels[curr_idx].metric_type = 1;
-//             g_table->labels[curr_idx].value_index = str_idx;
-//             g_table->labels[curr_idx].arc_index = 999;
-//             ++curr_idx;
-//             ++str_idx;
-//         } else {
-//             copy_memory(
-//                 g_table->labels[curr_idx].metric_name, g_arc_tag_names[tag_index], str_len(g_arc_tag_names[tag_index]));
-//             g_table->labels[curr_idx].arc_index = value_offset;
-//             if (value_offset >= g_arc_info.length) {
-//                 copy_memory(
-//                     g_table->str_values[str_idx].str_value,
-//                     TT_ARC_INVALID_VALUE_STR,
-//                     str_len(TT_ARC_INVALID_VALUE_STR));
-//                 g_table->labels[curr_idx].metric_type = 1;
-//                 g_table->labels[curr_idx].value_index = str_idx;
-//                 g_table->labels[curr_idx].arc_index = 999;
-//                 ++str_idx;
-//             } else {
-//                 g_table->num_values[num_idx].num_value = get_arc_value(value_offset);
-//                 g_table->labels[curr_idx].metric_type = 0;
-//                 g_table->labels[curr_idx].value_index = num_idx;
-//                 ++num_idx;
-//             }
-//             ++curr_idx;
-//         }
-//     }
-
-//     return curr_idx;
-// }
 
 int main(uint64_t hartid) {
     if (hartid == 0) {
@@ -522,14 +416,6 @@ int main(uint64_t hartid) {
         // Send the hello message.
         Bonjour hello;
         uint32_t bytes = build_bonjour_message(&hello);
-        // write_bonjour_message_to_socket(
-        //     &hello,
-        //     bytes,
-        //     &coords,
-        //     fifo_addr,
-        //     bytes_sent_addr            
-        // );
-
         write_protocol_message_to_socket(
             (const uint8_t*) &hello,
             bytes,
@@ -542,13 +428,6 @@ int main(uint64_t hartid) {
         // Send the first static strings table.
         MetricsStaticStrings static_strs;
         bytes = build_static_strings(&static_strs);
-        // write_static_string_message_to_socket(
-        //     &static_strs,
-        //     bytes,
-        //     &coords,
-        //     fifo_addr,
-        //     bytes_sent_addr
-        // );
         write_protocol_message_to_socket(
             (const uint8_t*) &static_strs,
             bytes,
@@ -566,13 +445,6 @@ int main(uint64_t hartid) {
 
         MetricsInitial initial;
         bytes = build_initial_metrics_message(&initial);
-        // write_initial_metrics_message_to_socket(
-        //     &initial,
-        //     bytes,
-        //     &coords,
-        //     fifo_addr,
-        //     bytes_sent_addr
-        // );
         write_protocol_message_to_socket(
             (const uint8_t*) &initial,
             bytes,
@@ -582,13 +454,22 @@ int main(uint64_t hartid) {
             bytes_sent_addr            
         );
 
-        uint64_t next_work = x280_mtime() + g_ticks_per_2s;
+        uint64_t next_work = x280_mtime() + g_ticks_per_5s;
         for(;;) {
 
             if (x280_mtime() >= next_work) {
-                next_work += g_ticks_per_2s;
+                next_work += g_ticks_per_5s;
 
-
+                MetricsUpdated updated;
+                bytes = build_updated_metrics_message(&updated);
+                write_protocol_message_to_socket(
+                    (const uint8_t*) &updated,
+                    bytes,
+                    3,
+                    &coords,
+                    fifo_addr,
+                    bytes_sent_addr            
+                );                
 
             }
 

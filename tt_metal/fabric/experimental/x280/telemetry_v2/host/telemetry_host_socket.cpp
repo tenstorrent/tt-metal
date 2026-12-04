@@ -15,6 +15,7 @@
 #include "x280_metal_transport.hpp"
 #include "x280_address_map.h"
 
+#include "common/arc_info.h"
 #include "common/heart_beat.h"
 #include "common/telemetry_protocol.h"
 
@@ -86,7 +87,6 @@ bool process_static_str_message(
         return false;
     }
     
-
     std::vector<uint8_t> static_str_pages(kPageSize * header.message_pages);
     socket.read(static_str_pages.data(), header.message_pages);
     for(int i = 0; i < header.message_pages; ++i) {
@@ -107,15 +107,43 @@ bool process_static_str_message(
 }
 
 bool process_metrics_initial_message(
-    const MetricsMessageHeader& ,
-    D2HSocket& 
+    const MetricsMessageHeader& header,
+    D2HSocket& socket
 ) {
+    std::cout << "Message Type: " << header.message_type << "\n";
+    std::cout << "Message Pages: " << header.message_pages << "\n";
+
+    
+    if (header.message_pages == 0) {
+        std::cout << "Empty message body\n";
+        return false;
+    }
+
+    std::vector<uint8_t> pages(kPageSize * header.message_pages);
+    socket.read(pages.data(), header.message_pages);
+    for(int i = 0; i < header.message_pages; ++i) {
+        std::cout << "Page: " << i << "\n";
+        dump_page(pages);
+    }
+
+    MetricsInitial initial;
+    std::memset(&initial, 0, sizeof(MetricsInitial));
+    std::memcpy(&initial, pages.data(), kPageSize * header.message_pages);
+
+
+    for(int i = 0; i < initial.num_metrics; ++i) {
+        std::cout << "metric source: "      << initial.metrics[i].subsystem                     << "\n";
+        std::cout << "metric tag:    "      << initial.metrics[i].metric_tag                    << "\n";
+        std::cout << "metric value:  "      << initial.metrics[i].metric_value                  << "\n";
+        std::cout << "metric tag name: "    << g_arc_tag_names[initial.metrics[i].metric_tag]   << "\n";
+    }
+
     return true;
 }
 
 bool process_metrics_updated_message(
-    const MetricsMessageHeader& ,
-    D2HSocket& 
+    const MetricsMessageHeader& header,
+    D2HSocket& socket
 ) {
     return true;
 }
@@ -167,13 +195,6 @@ int main() {
     std::vector<uint8_t> header_page(kPageSize);
     socket.read(header_page.data(), 1);
     dump_page(header_page);
-
-    // std::vector<uint8_t> static_str_pages(kPageSize * header->message_pages);
-    // socket.read(static_str_pages.data(), header->message_pages);
-    // for(int i = 0; i < header.message_pages; ++i) {
-    //     std::cout << "Page: " << i << "\n";
-    //     dump_page(static_str_pages);
-    // }
 
     MetricsMessageHeader header;
     std::memcpy(&header, header_page.data(), sizeof(MetricsMessageHeader));
