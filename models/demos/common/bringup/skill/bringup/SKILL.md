@@ -428,6 +428,19 @@ an op request's approval and the op-gen launch (section 5), and evidence that th
 needing a shared file, a wider allowed path, a framework fix, a rerun, a retry after a stop) you decide, do, log in
 supervision.md, and report in one line.
 
+Weigh the cost before starting a pick (owner, 2026-12-04, DeepSeek-V4.1: "I can't waste hours for 0.2 ms" after a
+region-switch pick took ~1.5 agent-hours for -0.18 ms median wall; "1-2 ms is cool"). A pick costs ~1.5-3 agent-hours
+plus its A/B. Starting one whose expected saving is under ~1 ms a chunk on a case the owner measures needs the owner's
+explicit permission; put the idea in the report and ask. Deciding a finished pick: accept a solid gain of ~0.5 ms a
+chunk or more yourself (device profile, accuracy and every gate held); a smaller one that removes work by construction
+with identical bytes may also be accepted.
+
+Before parking a fix "for the owner", look for the variant inside the rules and queue that (owner, 2026-12-04,
+DeepSeek-V4.1: the MoE fold and the snapshot fan-out were parked as "touches the MoE" / "changes the tt-d-gen contract";
+the owner asked twice "why do you need my decision". A fan-out once a chunk kept the contract; the owner allows a change
+that works). A named owner rule or an external boundary parks only the variant that breaks it; when the owner says "change
+it if it works", queue it as a perf pick and decide it on its gate.
+
 Never wait on a trivial decision (owner, 2026-11-27, DeepSeek-V4.1: a 10-minute check and an already-agreed probe sat
 for hours waiting on "should I run this?"). A run of minutes, a check, a probe, a measurement, the next step of a plan
 the owner already agreed: queue it and run it; say so in one line. If you did ask and the owner has not answered by
