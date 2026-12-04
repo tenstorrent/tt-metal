@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include "sanitizer/api.h"
 #include "internal/circular_buffer_interface.h"
 #include "ckernel.h"
@@ -197,8 +196,8 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
     std::uint32_t new_output_id = get_output_id(new_output);
 
     if ((pack_dst_format[old_output_id] != pack_dst_format[new_output_id]) &&
-        (pack_dst_format[old_output_id] != (std::uint32_t)DataFormat::Invalid) &&
-        (pack_dst_format[new_output_id] != (std::uint32_t)DataFormat::Invalid)) {
+        (pack_dst_format[old_output_id] != (uint)DataFormat::Invalid) &&
+        (pack_dst_format[new_output_id] != (uint)DataFormat::Invalid)) {
         llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
     }
 }
