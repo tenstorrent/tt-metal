@@ -73,7 +73,8 @@ namespace {
 
 const std::map<std::string, uint32_t>& kact() {
     static const std::map<std::string, uint32_t> m{{"GELU", 1}, {"GELU_TANH", 2}, {"TANH", 3}, {"SILU", 4},
-                                                   {"RELU6", 5}, {"SIGMOID", 6}, {"HARDSIGMOID", 7}, {"HARDTANH", 8}};
+                                                   {"RELU6", 5}, {"SIGMOID", 6}, {"HARDSIGMOID", 7}, {"HARDTANH", 8},
+                                                   {"SELU", 9},  {"SOFTPLUS", 10}};  // (NAT round 3: the last two)
     return m;
 }
 
@@ -116,7 +117,9 @@ std::optional<ActKey> act_key(const std::optional<std::string>& activation) {
         {"gelu_approx", {"GELU", {1.0f}}}, {"gelu_tanh", {"GELU_TANH", {}}}, {"silu", {"SILU", {}}},
         {"tanh", {"TANH", {}}},          {"sigmoid", {"SIGMOID", {0.0f, 0.0f}}},
         {"sigmoid_approx", {"SIGMOID", {0.0f, 1.0f}}}, {"hardsigmoid", {"HARDSIGMOID", {}}},
-        {"hardtanh", {"HARDTANH", {-1.0f, 1.0f}}},     {"swiglu", {"SWIGLU", {}}}};
+        {"hardtanh", {"HARDTANH", {-1.0f, 1.0f}}},     {"swiglu", {"SWIGLU", {}}},
+        {"selu", {"SELU", {1.0507009873554805f, 1.6732632423543772f}}},  // NAT round 3: (scale, alpha)
+        {"softplus", {"SOFTPLUS", {1.0f, 20.0f}}}};                         // (beta, threshold)
     auto it = strings.find(s);
     if (it == strings.end()) {
         throw std::invalid_argument("automatmul: activation " + *activation + " not supported");
@@ -140,6 +143,12 @@ std::optional<ActKey> act_key(const std::optional<std::string>& activation) {
     } else if (op == "HARDTANH") {
         p0 = pv(0) ? f32_bits(*pv(0)) : 0xBF800000u;
         p1 = pv(1) ? f32_bits(*pv(1)) : 0x3F800000u;
+    } else if (op == "SELU") {  // NAT round 3: (scale, alpha)
+        p0 = f32_bits(pv(0).value_or(1.0507009873554805f));
+        p1 = f32_bits(pv(1).value_or(1.6732632423543772f));
+    } else if (op == "SOFTPLUS") {  // (beta, threshold); the kernel's 1 / beta: act_defines
+        p0 = f32_bits(pv(0).value_or(1.0f));
+        p1 = f32_bits(pv(1).value_or(20.0f));
     }
     return ActKey{op, p0, p1, 0};
 }
@@ -200,7 +209,13 @@ Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
         out.emplace_back("AMM_SFPU_ACT", std::to_string(kact().at(key->op)));
         out.emplace_back("AMM_ACT_P0", std::to_string(key->p0) + "u");
         out.emplace_back("AMM_ACT_P1", std::to_string(key->p1) + "u");
-        out.emplace_back("AMM_ACT_P2", "0u");
+        uint32_t p2 = 0;
+        if (key->op == "SOFTPLUS") {  // tt-metal's PARAM2: 1 / beta (beta in p0)
+            float beta;
+            std::memcpy(&beta, &key->p0, 4);
+            p2 = f32_bits(1.0f / beta);
+        }
+        out.emplace_back("AMM_ACT_P2", std::to_string(p2) + "u");
     }
     out.insert(out.end(), impl.begin(), impl.end());
     return out;

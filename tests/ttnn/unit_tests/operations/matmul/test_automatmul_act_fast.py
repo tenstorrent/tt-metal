@@ -345,6 +345,17 @@ def test_act_fast_cycles(device):
             print(f"ACTCYC {act} fast{f} rows32 over_pack {c:.2f}")
 
 
+def test_act_selu_softplus_cycles(device):
+    """NAT round 3: pack-thread cycles per tile of tt-metal's SELU / SOFTPLUS forms (whole tile and faces 0-1), the
+    measurement _hw.ACT_AB's entries for them come from; prints ACTCYC lines"""
+    base = per_tile(device, [])
+    for act in ("selu", "softplus"):
+        full = per_tile(device, probe_defs(act, 0, 0)) - base
+        half = per_tile(device, probe_defs(act, 0, 16)) - base
+        print(f"ACTCYC {act} fast0 rows32 sfpu {full:.2f} rows16 sfpu {half:.2f}")
+        assert 1 < full < 20000, (act, full)
+
+
 @pytest.mark.parametrize("M", [1, 32, 512])
 @pytest.mark.parametrize("wdt, fid", [("bf4", "LoFi"), ("bf8", "HiFi2")])
 def test_swiglu_matches_unfused(device, M, wdt, fid):

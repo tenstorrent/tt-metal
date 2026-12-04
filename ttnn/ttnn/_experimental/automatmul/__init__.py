@@ -97,9 +97,11 @@ ACT_STRINGS = {
     "sigmoid_approx": ("SIGMOID", (0.0, 1.0)),
     "hardsigmoid": ("HARDSIGMOID", ()),
     "hardtanh": ("HARDTANH", (-1.0, 1.0)),
+    "selu": ("SELU", (1.0507009873554805, 1.6732632423543772)),  # NAT round 3: (scale, alpha), tt-metal's defaults
+    "softplus": ("SOFTPLUS", (1.0, 20.0)),  # NAT round 3: (beta, threshold)
     "swiglu": ("SWIGLU", ()),  # binary epilogue on a paired weight: silu(gate) * up, half the columns
 }
-_KACT = ("GELU", "GELU_TANH", "TANH", "SILU", "RELU6", "SIGMOID", "HARDSIGMOID", "HARDTANH")
+_KACT = ("GELU", "GELU_TANH", "TANH", "SILU", "RELU6", "SIGMOID", "HARDSIGMOID", "HARDTANH", "SELU", "SOFTPLUS")
 
 
 def _f32_bits(x):
@@ -141,6 +143,12 @@ def _act_arg(activation):
     elif op == "HARDTANH":
         p0 = _f32_bits(p[0]) if p[0] is not None else 0xBF800000
         p1 = _f32_bits(p[1]) if p[1] is not None else 0x3F800000
+    elif op == "SELU":  # NAT round 3: (scale, alpha)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0507009873554805)
+        p1 = _f32_bits(p[1] if p[1] is not None else 1.6732632423543772)
+    elif op == "SOFTPLUS":  # NAT round 3: (beta, threshold); the kernel's 1 / beta is derived from beta
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0)
+        p1 = _f32_bits(p[1] if p[1] is not None else 20.0)
     else:  # SILU
         p0, p1 = 0, 0
     return f"KEY:{op}:{p0}:{p1}:0"

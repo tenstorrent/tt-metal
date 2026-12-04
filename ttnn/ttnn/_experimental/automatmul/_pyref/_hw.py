@@ -57,7 +57,8 @@ STRIPS_PER_BANK = 4
 # KernelActivation of tt-metal's matmul kernels (ttnn/operations/matmul/shared_with_host/activation_type.hpp); the
 # compute kernels apply it with bmm_fused_activation.hpp (SFPU run by the pack thread on the final Dst tiles, as
 # tt-metal's bmm kernels do), relu with the packer's ReLU (free).
-KACT = {"GELU": 1, "GELU_TANH": 2, "TANH": 3, "SILU": 4, "RELU6": 5, "SIGMOID": 6, "HARDSIGMOID": 7, "HARDTANH": 8}
+KACT = {"GELU": 1, "GELU_TANH": 2, "TANH": 3, "SILU": 4, "RELU6": 5, "SIGMOID": 6, "HARDSIGMOID": 7, "HARDTANH": 8,
+        "SELU": 9, "SOFTPLUS": 10}
 # the strings of ttnn's string_to_unary_with_param (unary_op_utils.cpp) that a matmul can fuse: (op, params)
 ACT_STRINGS = {
     "relu": ("RELU", ()),
@@ -71,6 +72,8 @@ ACT_STRINGS = {
     "sigmoid_approx": ("SIGMOID", (0.0, 1.0)),
     "hardsigmoid": ("HARDSIGMOID", ()),
     "hardtanh": ("HARDTANH", (-1.0, 1.0)),
+    "selu": ("SELU", (1.0507009873554805, 1.6732632423543772)),  # NAT round 3: (scale, alpha), tt-metal's defaults
+    "softplus": ("SOFTPLUS", (1.0, 20.0)),  # NAT round 3: (beta, threshold)
     # binary epilogue on a paired weight (prepare_weight(..., swiglu=True)): out = silu(gate) * up, half the columns
     "swiglu": ("SWIGLU", ()),
 }
@@ -118,6 +121,12 @@ def act_key(activation):
     elif op == "HARDTANH":
         p0 = _f32_bits(p[0]) if p[0] is not None else 0xBF800000
         p1 = _f32_bits(p[1]) if p[1] is not None else 0x3F800000
+    elif op == "SELU":  # NAT round 3: (scale, alpha)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0507009873554805)
+        p1 = _f32_bits(p[1] if p[1] is not None else 1.6732632423543772)
+    elif op == "SOFTPLUS":  # NAT round 3: (beta, threshold)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0)
+        p1 = _f32_bits(p[1] if p[1] is not None else 20.0)
     else:  # SILU
         p0, p1 = 0, 0
     return (op, p0, p1, 0)
@@ -208,7 +217,7 @@ def act_defines(key, half=False):
     if key[0] == "SWIGLU":
         return [("AMM_SWIGLU", "1")] + impl
     return [("AMM_SFPU_ACT", str(KACT[key[0]])), ("AMM_ACT_P0", f"{key[1]}u"), ("AMM_ACT_P1", f"{key[2]}u"),
-            ("AMM_ACT_P2", "0u")] + impl
+            ("AMM_ACT_P2", f"{_softplus_p2(key)}u")] + impl
 
 
 # Pack-thread cycles per output tile of the epilogue (fp32 Dst), as a + b * r: r = SFPU rows covered per tile (one
@@ -220,6 +229,16 @@ def act_defines(key, half=False):
 # worth nothing (measured: an activate / pack interleave changed no timing). tt-metal's fp32-accurate code: ~52-88
 # cycles per row; the bf16-grade forms (amm_act.h AMM_ACT_FAST): 29-35 (gelu: tt-llk's piecewise form, 75); the
 # *_APPROX LUT variants (2026-11-17 probe, whole tile / faces 0-1 only): ~4-7.
+def _softplus_p2(key):
+    """tt-metal's SOFTPLUS PARAM2: 1 / beta (beta's f32 bits in p0); 0 for every other op (NAT round 3)"""
+    import struct
+
+    if key[0] != "SOFTPLUS":
+        return 0
+    beta = struct.unpack("<f", struct.pack("<I", key[1]))[0]
+    return _f32_bits(1.0 / beta)
+
+
 def _ab(full, half):
     return (2 * half - full, (full - half) / 16)
 

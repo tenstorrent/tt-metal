@@ -608,6 +608,21 @@ def test_io_weight_tiles(device, N, trb, M):
         check(f"weight_tiles:N{N}:trb{int(trb)}:M{M}:{plan}", w, y, ref, shape=[1, 1, M, N])
 
 
+@pytest.mark.parametrize("M", [32, 512])
+@pytest.mark.parametrize("act_name", ["selu", "softplus"])
+def test_io_act_selu_softplus(device, act_name, M):
+    """NAT round 3: fused selu / softplus (tt-metal's own SFPU forms through ActivationApplyHelper), as
+    ttnn.linear(activation=...) and as program_config.fused_activation"""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0))
+    f = {"selu": torch.nn.functional.selu, "softplus": torch.nn.functional.softplus}[act_name]
+    y = amm.linear(a, w, activation=act_name)
+    assert w.last_info["io"] == [], w.last_info
+    check(f"act:{act_name}:M{M}", w, y, f(a_q @ w_t), shape=[1, 1, M, N0])
+    y2 = amm.linear(a, w, activation=ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, act_name.upper())))
+    check(f"act:{act_name}:unary:M{M}", w, y2, f(a_q @ w_t), shape=[1, 1, M, N0])
+
+
 @pytest.mark.parametrize("dt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
 @pytest.mark.parametrize("th", [16, 8])
 def test_io_bfp_tiny_tiles_refused(device, dt, th):
