@@ -39,9 +39,18 @@ struct Pool {
     static constexpr uint32_t PT = CV + NR;              // packed partials (message): HV
     static constexpr uint32_t INB = PT + C::HV;          // inbox: HV NI
     static constexpr uint32_t GN = INB + C::HV * C::NI;  // gn: 2 (double-buffered)
-    static constexpr uint32_t W = GN + 2;                // weights: 6 NWP (read from DRAM by the BRISC first)
-    static constexpr uint32_t N = W + 6 * C::NWP;
+    static constexpr uint32_t W = GN + 2;                // WT_DRAM: weights, 6 NWP (read from DRAM by the BRISC)
+    static constexpr uint32_t N = W + (C::WT_DRAM ? 6 * C::NWP : 0);
 };
+// the glue weights' CB and first page: WT_DRAM = pool pages W.. (from DRAM), else the tensor-backed CB_W
+template <class C>
+constexpr uint32_t wcb() {
+    return C::WT_DRAM ? C::CB_P : C::CB_W;
+}
+template <class C>
+constexpr uint32_t woff() {
+    return C::WT_DRAM ? Pool<C>::W : 0;
+}
 }  // namespace plg
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
@@ -82,16 +91,18 @@ FORCE_INLINE void ple2_br() {
     const auto ring = TensorAccessor(rargs, get_arg_val<uint32_t>(C::RT + 1), ROW);
     constexpr auto sargs = TensorAccessorArgs<rargs.next_compile_time_args_offset()>();
     const auto state = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 7), 64);
-    constexpr auto wargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
-    const auto wts = TensorAccessor(wargs, get_arg_val<uint32_t>(C::RT + 8), P32);
     const uint32_t kland = get_arg_val<uint32_t>(C::RT + 2), vland = get_arg_val<uint32_t>(C::RT + 3);
     volatile tt_l1_ptr uint32_t* step =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(C::RT + 4));
     const uint32_t c = step[0] % 9;
     const uint32_t pool = cb_base(C::CB_P);
     // the glue weights -> pool pages W.. (first: the TRISC's o1 needs them; same barrier as the state rows below)
-    for (uint32_t j = 0; j < 6 * C::NWP; j++) {
-        noc_async_read_page(s * 6 * C::NWP + j, wts, pool + (PP::W + j) * P32);
+    if constexpr (C::WT_DRAM) {
+        constexpr auto wargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
+        const auto wts = TensorAccessor(wargs, get_arg_val<uint32_t>(C::RT + 8), P32);
+        for (uint32_t j = 0; j < 6 * C::NWP; j++) {
+            noc_async_read_page(s * 6 * C::NWP + j, wts, pool + (PP::W + j) * P32);
+        }
     }
     // active rows: bit u (rows >= B count as active); the state rows land in the second gn page (unused until o2)
     uint32_t act = 0xFFFFFFFFu;
@@ -101,8 +112,10 @@ FORCE_INLINE void ple2_br() {
             noc_async_read_page(u, state, sbuf + u * 64);
         }
         noc_async_read_barrier();
-        cb_reserve_back(C::T_W, 1);
-        cb_push_back(C::T_W, 1);
+        if constexpr (C::WT_DRAM) {
+            cb_reserve_back(C::T_W, 1);
+            cb_push_back(C::T_W, 1);
+        }
         invalidate_l1_cache();
         for (uint32_t u = 0; u < C::B; u++) {
             if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbuf + u * 64)[1] == 0xFFFFFFFFu) {
@@ -507,9 +520,9 @@ ALWI void o1_pages(uint32_t v) {
         copy_first(C::CB_P, h, 0);
         copy_more(C::CB_P, h + 1, 1);
         copy_more(C::CB_P, h + 2, 2);
-        copy_more(C::CB_P, PP::W + 2 * C::NWP + WP, 3);
-        copy_more(C::CB_P, PP::W + 3 * C::NWP + WP, 4);
-        copy_more(C::CB_P, PP::W + 4 * C::NWP + WP, 5);
+        copy_more(wcb<C>(), woff<C>() + 2 * C::NWP + WP, 3);
+        copy_more(wcb<C>(), woff<C>() + 3 * C::NWP + WP, 4);
+        copy_more(wcb<C>(), woff<C>() + 4 * C::NWP + WP, 5);
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_o1, (C::RB, C::T, Q));
         tile_regs_commit();
@@ -528,7 +541,7 @@ ALWI void part_pages(uint32_t v) {
         tile_regs_acquire();
         copy_first(C::CB_R, v * C::NQ + Q, 0);
         copy_more(C::CB_P, PP::K + v * C::NQ + Q, 1);
-        copy_more(C::CB_P, PP::W + WP, 2);
+        copy_more(wcb<C>(), woff<C>() + WP, 2);
         copy_more(C::CB_P, PP::V + v, 3);
         copy_more(C::CB_MM, 0, 4);
         if constexpr (Q > 0) {
@@ -614,8 +627,8 @@ ALWI void o2_pages(uint32_t v) {
         copy_more(C::CB_P, PP::V + v, 1);
         copy_more(C::CB_S, 0, 2);
         copy_more(C::CB_P, PP::CV + pg, 3);
-        copy_more(C::CB_P, PP::W + C::NWP + WP, 4);
-        copy_more(C::CB_P, PP::W + 5 * C::NWP + WP, 5);
+        copy_more(wcb<C>(), woff<C>() + C::NWP + WP, 4);
+        copy_more(wcb<C>(), woff<C>() + 5 * C::NWP + WP, 5);
         sigmoid_tile_init();
         PLG_SFPU(plg_o2, (C::RB, C::T, Q, C::SIGF));
         tile_regs_commit();
@@ -644,16 +657,25 @@ FORCE_INLINE void ple2_tr() {
     // pool (addressed by page: its pointers stay at its base)
     cb_reserve_back(C::CB_R, NR);
     cb_push_back(C::CB_R, NR);
+    if constexpr (!C::WT_DRAM) {
+        cb_reserve_back(C::CB_W, 6 * C::NWP);
+        cb_push_back(C::CB_W, 6 * C::NWP);
+    }
     cb_reserve_back(C::CB_MM, 1);
     cb_push_back(C::CB_MM, 1);
     cb_reserve_back(C::CB_P, C::PCAP);
     cb_push_back(C::CB_P, C::PCAP);
     cb_wait_front(C::CB_R, NR);
+    if constexpr (!C::WT_DRAM) {
+        cb_wait_front(C::CB_W, 6 * C::NWP);
+    }
     cb_wait_front(C::CB_MM, 1);
     cb_wait_front(C::CB_P, C::PCAP);
     // cv0 from the taps (before the projections land); the weights are in the pool once T_W arrives
-    cb_wait_front(C::T_W, 1);
-    cb_pop_front(C::T_W, 1);
+    if constexpr (C::WT_DRAM) {
+        cb_wait_front(C::T_W, 1);
+        cb_pop_front(C::T_W, 1);
+    }
     for (uint32_t v = 0; v < C::HV; v++) {
         o1_pages<C, 0>(v);
     }

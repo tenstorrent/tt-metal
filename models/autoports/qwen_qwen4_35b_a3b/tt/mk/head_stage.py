@@ -25,6 +25,7 @@ mass > u * kept mass.
 
 from __future__ import annotations
 
+import os
 import struct
 
 import torch
@@ -191,7 +192,7 @@ class _TopkMerge(Stage):
             return [mrank[core], ib, cb, px, py]
 
         tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, NTILE=VCHIP // TILE, M=hd.m, LTB=b.tr * TILE * 4, IN_SEM=hd.in_sem,
-                  SCR=hd.scr, NR=hd.nr, CB_TL=hd.cb_tl)  # fmt: skip
+                  SCR=hd.scr, NR=hd.nr, CB_TL=hd.cb_tl, TL_CB=int(hd.tl_cb))  # fmt: skip
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
         ks = ("br", "nc") + (("tr",) if hd.nr == 5 else ())
@@ -302,8 +303,10 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     assert hd.nr in (2, 5)
     # TRISC heaps / lists / ready words: a static CB (program-local L1), not a lockstep L1 tensor (-24.6 KB of the
     # decode stack's global L1 floor)
-    hd.tl = None
-    hd.cb_tl = b.cb(("hd", "tl"), hd.tk, "u32", 1, page_bytes=TL_BYTES) if hd.nr == 5 else 0
+    # QMK_HEAD_TL_CB=1 (off by default until validated on device); else an L1 tensor (the runtime arg tl)
+    hd.tl_cb = hd.nr == 5 and os.environ.get("QMK_HEAD_TL_CB", "0") == "1"
+    hd.tl = b.l1_sharded(hd.tk, [1, TL_BYTES // 4], "u32") if hd.nr == 5 and not hd.tl_cb else None
+    hd.cb_tl = b.cb(("hd", "tl"), hd.tk, "u32", 1, page_bytes=TL_BYTES) if hd.tl_cb else 0
     hd.l_out = OutL1(list(hd.tk), hd.lbuf, "hd_l")
     ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
     hd.lm = b.add(HeadMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,

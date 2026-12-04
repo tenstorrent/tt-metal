@@ -407,15 +407,16 @@ FORCE_INLINE void hd_topk() {
     // The math thread (TRISC 1) has no CB interface: TRISC 0 posts the base in the mailbox word flags + TL_MAIL (an
     // unused word of slot 0's 16 B flag); the math thread waits for it only if it has users (the BRISC clears it at
     // the end, after the ready words of every RISC with users).
-    uint32_t tl = 0;
+    // TL_CB 0 (default until validated on device): tl = the runtime arg RT + 4 (an L1 tensor)
+    uint32_t tl = C::TL_CB ? 0 : get_arg_val<uint32_t>(C::RT + 4);
 #if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 1
-    if constexpr (NU > 0) {
+    if constexpr (C::TL_CB && NU > 0) {
         volatile uint32_t* mail = reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL);
         while ((tl = *mail) == 0) {
         }
     }
 #else
-    if constexpr (NR == 5) {
+    if constexpr (C::TL_CB && NR == 5) {
         tl = (get_local_cb_interface(C::CB_TL).fifo_limit - get_local_cb_interface(C::CB_TL).fifo_size)
              << cb_addr_shift;
 #if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 0
@@ -495,7 +496,9 @@ FORCE_INLINE void hd_topk() {
         for (uint32_t s = 0; s < nslots; ++s) {
             *reinterpret_cast<volatile uint32_t*>(flags + s * 16) = 0;
         }
-        *reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL) = 0;
+        if constexpr (C::TL_CB) {
+            *reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL) = 0;
+        }
     }
     hd::stamp(100 + 4 * R, t_first);
     hd::stamp(101 + 4 * R, c_scan);

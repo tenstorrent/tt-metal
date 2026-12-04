@@ -166,7 +166,7 @@ class _Glue2(Stage):
         cb = pl.cbs
         groups = b._alias_groups()
         pcap = b._alias_size(groups[("glue_scratch",)]) // 4096  # the pool's capacity: the shared region
-        c = dict(CB_R=cb["R"], T_W=cb["T_W"], CB_MM=cb["MM"], CB_P=cb["P"], PCAP=pcap, CB_PA=cb["PA"], CB_TT=cb["TT"],
+        c = dict(CB_R=cb["R"], T_W=cb["T_W"], CB_W=cb.get("W", 0), WT_DRAM=int(pl.wt_dram), CB_MM=cb["MM"], CB_P=cb["P"], PCAP=pcap, CB_PA=cb["PA"], CB_TT=cb["TT"],
                  CB_S=cb["S"], CB_GD=cb.get("GD", 0), GD_ON=int(pl.gdbg is not None), T_H=cb["T_H"], T_K=cb["T_K"], T_V=cb["T_V"], T_PT=cb["T_PT"],
                  T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
@@ -408,8 +408,10 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     for i, wv in enumerate(ws):
         f = _flat(wv.reshape(1, -1).expand(RW, -1), NG, T)
         st[:, i, : f.shape[1]] = f
-    # DRAM fp32 tiles, interleaved: core s's 6 NWP pages = tiles s 6 NWP .. (the BRISC reads them into the pool)
-    pl.wt = ttnn.from_torch(_stream_to_mat(st.reshape(NG, -1).contiguous()), dtype=ttnn.float32,
+    # QMK_PLE_WT_DRAM=1 (off by default until validated on device): DRAM fp32 tiles, interleaved: core s's 6 NWP
+    # pages = tiles s 6 NWP .. (the BRISC reads them into the pool; no lockstep L1 tensor); else an L1 tensor
+    pl.wt_dram = os.environ.get("QMK_PLE_WT_DRAM", "0") == "1"
+    pl.wt = _sharded_tiles(b.mesh, cores, st.reshape(NG, -1)) if not pl.wt_dram else ttnn.from_torch(_stream_to_mat(st.reshape(NG, -1).contiguous()), dtype=ttnn.float32,
                             layout=ttnn.TILE_LAYOUT, device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
     KC = max(1, RB // 4)
@@ -435,14 +437,14 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     # region with the GR's gather buffer G (gr_stage: alias b.state["gr_g_alias"]): G is written only on the GR
     # leader, by the n gathers that follow the norm partial all-gather, i.e. after every core's PLE (the BRISC incs
     # DONE after its last pool read; the norm waits for DONE)
-    pl.pool_pages = 6 + NR + HV + NR + HV + HV * pl.ni + 2 + 6 * pl.nwp  # + the glue weights (from DRAM)
+    pl.pool_pages = 6 + NR + HV + NR + HV + HV * pl.ni + 2 + (6 * pl.nwp if pl.wt_dram else 0)  # + the weights
     b.state["gr_g_alias"] = ("glue_scratch",)
     pl.cbs = dict(P=cb("P", pl.pool_pages, ("glue_scratch",)))
     sm = ("ple", "small")  # PA / TT / S live one after the other (one page)
     pl.cbs.update(PA=cb("PA", 1, sm), TT=cb("TT", 1, sm), S=cb("S", 1, sm))
     pl.cbs.update(T_H=token("T_H", 2), T_K=token("T_K", 1), T_V=token("T_V", 1), T_PT=token("T_PT", HV),
                   T_INB=token("T_INB", HV), T_GN=token("T_GN", 2), T_W=token("T_W", 1))  # fmt: skip
-    for key, t in (("R", stream.r), ("MM", stream.mm), ("GD", pl.gdbg)):
+    for key, t in (("R", stream.r), ("MM", stream.mm), ("W", None if pl.wt_dram else pl.wt), ("GD", pl.gdbg)):
         if t is None:
             continue
         pl.cbs[key] = b.cb_tensor(("ple", key), cores, "fp32", tile_rows=32, fp32_dest=True)
