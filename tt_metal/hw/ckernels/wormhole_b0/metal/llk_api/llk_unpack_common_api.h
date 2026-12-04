@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include "sanitizer/api.h"
 #include "internal/circular_buffer_interface.h"
 #include "ckernel.h"
@@ -42,8 +41,8 @@ template <bool is_fp32_dest_acc_en>
 inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std::uint32_t unpB_operand) {
     // In0 -> unpA
     // In1 -> unpB
-    const std::uint32_t unpA_operand_id = get_operand_id(unpA_operand);
-    const std::uint32_t unpB_operand_id = get_operand_id(unpB_operand);
+    const uint32_t unpA_operand_id = get_operand_id(unpA_operand);
+    const uint32_t unpB_operand_id = get_operand_id(unpB_operand);
 
     // unpA -> srcA
     // unpB -> srcB
@@ -56,8 +55,8 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
 
     // Currently, there is a constraint that tile size is equal to the fifo page size
     // TODO NC: tile size should be computed in the LLK instead, as the part of #34495
-    const std::uint32_t unpA_tile_size = get_local_cb_interface(unpA_operand_id).fifo_page_size;
-    const std::uint32_t unpB_tile_size = get_local_cb_interface(unpB_operand_id).fifo_page_size;
+    const uint32_t unpA_tile_size = get_local_cb_interface(unpA_operand_id).fifo_page_size;
+    const uint32_t unpB_tile_size = get_local_cb_interface(unpB_operand_id).fifo_page_size;
 
     SAN_HOOK(configure(
         StateVal<Operand<Exu::Unpack>::DestWidth32>(is_fp32_dest_acc_en),
