@@ -347,8 +347,13 @@ class XL1:
     build) when x is complete; core must be the QSA stage's core 0. For out: every owner slot u < B increments
     `sem_key` on `core` once per step (QsaMk.out_target: the consumer's cumulative target)."""
 
-    def __init__(self, core, buf, tr: int, sem_key=None, target=None):
+    def __init__(self, core, buf, tr: int, sem_key=None, target=None, ncores: int = 1):
         self.core, self.buf, self.tr, self.sem_key, self.target = tuple(core), buf, tr, sem_key, target
+        # x only: ncores > 1 splits the 100 x tiles over the QSA stage's cores 0..ncores-1 (100 / ncores each, at the
+        # same address: an L1 tensor sharded over those cores, shard [tr, 3200 / ncores]); 1/ncores of the lockstep L1.
+        # The producer signals `sem_key` on core 0 (= self.core) after all its writes (matvec OutL1 dests).
+        assert 100 % ncores == 0, ncores
+        self.ncores = ncores
 
     def addr(self):
         return int(self.buf.buffer_address()) if hasattr(self.buf, "buffer_address") else int(self.buf)
@@ -448,6 +453,9 @@ def _make_qsa_mk():
             if isinstance(self.x, XL1):
                 tgt = self.x.target() if callable(self.x.target) else int(self.x.target or 0)
                 xa, xs, xtr = self.x.addr(), nocw(self.x.core), self.x.tr
+                if self.x.ncores > 1:
+                    assert self.x.ncores <= len(self.cores)
+                    xtr |= (100 // self.x.ncores) << 16
                 xw = (b.sem(self.x.sem_key, [self.x.core]), tgt) if self.x.sem_key is not None else (0, 0)
             else:
                 xa, xs, xtr, xw = addr("x"), 0, 32, (0, 0)

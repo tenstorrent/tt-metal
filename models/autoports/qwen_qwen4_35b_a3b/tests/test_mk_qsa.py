@@ -175,13 +175,16 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     w_out = [torch.randn(1024, 2048, generator=gen) / 1024**0.5 for _ in range(nd)]
     x0 = torch.zeros(B, 2048)
     xt = x_tensor(mesh, x0, tr)
-    xbuf = b.l1_sharded([cores[0]], [tr, R.XW], "fp32", tile_rows=tr)
+    K = args.x_split  # x tiles split over QSA cores 0..K-1 (XL1 ncores): 1/K of the lockstep x L1
+    tpc = R.XW // 32 // K
+    xbuf = b.l1_sharded(cores[:K], [tr, R.XW // K], "fp32", tile_rows=tr)
     obuf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     xf = b.add(XFeed("x", PRODUCER, 2048, x_dram=xt))
-    o_in = OutL1([cores[0]], xbuf, "qsa_x")
+    dests = [(k * tpc, (k + 1) * tpc, False) for k in range(K)] if K > 1 else None
+    o_in = OutL1(cores[:K], xbuf, "qsa_x", dests=dests)
     mv_in = b.add(Matvec("qkv_proj", w_in, xf, wdtype="bf8", out_dtype="fp32", out=o_in))
     stg = b.add(QsaMk("qsa", w, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
-                      x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
+                      x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]], ncores=K),
                       out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=t, kc_pages=args.kc_pages))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=stg.out_target))
     mv_out = b.add(Matvec("out_proj", w_out, xo))
@@ -200,7 +203,8 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(h, xt)
         prog.run()
-        xq = mv_in.result(0, B)[:, : R.XW]
+        xs = ttnn.to_torch(ttnn.get_device_tensors(xbuf)[0]).float().reshape(K, tr, R.XW // K)  # shard k: cols k
+        xq = xs.permute(1, 0, 2).reshape(tr, R.XW)[:B]
         _, ipcc, _, _ = metrics(xq, mv_in.reference(xin, 0)[:, : R.XW])
         o = ttnn.to_torch(ttnn.get_device_tensors(obuf)[0]).float().reshape(tr, 1024)[:B]
         _, opcc, _, _ = metrics(mv_out.result(0, B), mv_out.reference(o.bfloat16().float(), 0))
