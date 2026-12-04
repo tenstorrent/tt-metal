@@ -113,6 +113,31 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
 - Probe: `MkBuilder(probe=True)`: `qmk::mark(i)` stores the wall clock in a 128-word per-core L1 array (BRISC 0-31,
   NCRISC 32-63, TRISC pack 64-95; word 127 = NoC id); `prog.marks()` -> {chip: {core: words}}. Every stage function
   marks its stage index at its end.
+  Words 96 / 97 = BRISC / NCRISC kernel start (the device-span reference).
+- Broadcast RISCs (Bcast.risc, default "split"): NCRISC / NOC 1 multicasts the rectangles west of the producer, BRISC /
+  NOC 0 those east of it, in parallel, each with its own epoch word. A NOC-0-only feed shares links with the readers'
+  DRAM traffic (8192-wide x: 23 us vs 15 us on NOC 1 vs ~11 us split, B = 1).
+- An x epoch's users must be CONSECUTIVE reader stages (checked at build): the first pushes the whole x_land CB, the
+  last pops it.
+- Every DM kernel ends with a write + atomic barrier (no semaphore increment of a launch may land in the next one).
+- Shared working tree: other agents' pre-commit hooks stash unstaged files; a device job that runs during that window
+  runs HEAD code. Commit before long device jobs.
+
+## Builder measurements (QB2, AICLK 1350, device wall clock; tests/probes/dram_probe.py, tests/test_mk_*.py speed)
+- DRAM read per chip, 8 banks, 16 KB transactions, 2 in flight per reader: NOC 0 "row" placement (reader (b, j) at
+  the first column east of bank b's DRAM column + j) 490-500 GB/s best case for 1-4 readers per bank (medians 470-498
+  with a warm-up; host timing is noisy, use device marks). All-NOC 1: ~335 GB/s; NOC 0/1 mixes worse; "col"
+  placement 275-440. Contiguous vs chunk-interleaved per-reader layout: same.
+- Matvec chain (12 bf8 matvecs of one layer's dense shapes, 27.6 MB/chip, floor 54.0 us), x from producer L1, B = 1:
+  device span (reader start -> last output) rpb 2: 68.9 us (78% of 512 GB/s), rpb 3: 68.2 us (79%), rpb 4: 62.4 us
+  (86-87%). Trace replay of the program: 90-95 us (~28 us launch overhead of a 1-program step on top of the span).
+  After the first stage the stages run at their floors (2048x3088 11.5 us / 13.2 floor, 256x8192 4.5 / 4.4,
+  2048x2048 8.0 / 8.7 at rpb 3); small stages cost ~1 us over floor (2048x256: 2.0-2.3 us / 1.1). The loss is the
+  first 8192-wide x broadcast (256 KB at TR 16: ~11 us) while the ring (400 KB) fills and stalls.
+- Experts stage (bf8, rpb 3): B = 1, 8 experts (6.7 MB/chip, floor 13.1 us): device 41 us (rpb 4: 37 us); weights all
+  streamed by 17.7 us, the rest is the per-expert exchange tail. B = 32, 73 experts (61 MB, floor 119 us): ~490 us;
+  the stream is gated by the per-expert chain (GU -> 4 owners pull 8 partials each, SFPU reduce + silu*up -> 8
+  readers pull the act tiles -> D), not by DRAM. Open: batch several experts per exchange, more owners, deeper lag.
 
 ## GDN stage (tt/mk/gdn_stage.py, kernels/stages/gdn*.hpp; owner: GDN stage)
 - Builder stage `GdnMk(gdn, cores, rec_t=, s_t=, in_buf=, in_core=, in_key=, in_target=, out_buf=, out_core=,
@@ -136,6 +161,23 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   (~18k cycles per item per core): more cores (e.g. the reader rectangles once the weight stream is idle, L1 budget
   ~200 KB per GDN core) is the main lever; at B=1 the critical path is input arrival (~2.6k cycles) -> reader scatter
   (~6k) -> prologue + pass 1 (~5-7k) -> pass 2 (~3-4k) -> norm (~2.5k).
+
+## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp; owner: GDN/GR stages)
+- r [B, 8192] fp32 is replicated per chip and lives in L1 on NG = 16 glue cores (role "gr", `GrStream`): core s
+  owns column tiles s*4 .. s*4+3 of each of the 4 branches, as [32, 32] fp32 tiles (rows >= B zero). The glue works
+  on full [32, 32] tiles (an [TR, 32] activation tile is byte-identical to the first TR rows of one).
+- `rd = add_gr_read(b, name, stream, GrWeights, producer)` adds: norm glue -> XFeed(n, K 8192) -> Matvec W_down|W_inj
+  (8192 x 260, fp32 out, OutL1 to every glue core) -> mid glue (c; h = silu(d/4) on core 0) -> XFeed(h, K 256) ->
+  Matvec W_up (256 x 8192, columns permuted core-major; per-destination OutL1 ranges, core s gets its 16 tiles) ->
+  x glue -> XFeed(x, K 2048) = `rd.xfeed`. `add_gr_write(b, rd, ar_out=ar.out)` (all-reduce result packed on the
+  glue cores) or `y=` a DRAM stub: r_b += c_b * y in place (fp32 SFPU).
+- Norm / c / write: all glue math is fp32 in DST with SFPU row ops (kernels/stages/gr_sfpu.hpp: 8-lane row sums by
+  subvec_shflror1, packed 4-value row tiles, column broadcast with lane-mask tiles); no FPU (matmul row sums lost fp32
+  precision and broadcast garbage). Per-core sums of r^2 per branch, all-gathered over the 16 cores (semaphore "gr_p",
+  every core sums the 16 partials in the same order, so all cores and chips agree bitwise), rsqrt, products.
+  GR weights replicated, bf16 + HiFi4 by default (`wdtype="bf8"` selectable).
+- L1: the n broadcast needs x_land [TR, 8192] bf16 (256 KB at TR 16, 512 KB at TR 32) on every rectangle core plus
+  the n buffer on the producer; at TR 32 this does not fit next to the 400 KB weight ring yet (open).
 
 ## Fabric all-reduce stage (tt/mk/far_stage.py; kernels stages/fabric_ar.hpp + far_mk.hpp + far_mv.hpp)
 - Mesh: open with `tt/mk/mesh.py open_mesh()` (default "torus": FABRIC_2D_TORUS_X + tools/qb2_1x4_ring_mgd.textproto,

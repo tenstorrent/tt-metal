@@ -174,10 +174,16 @@ def speed(mesh, B=1, rpb=3, layout="contig", reps=3):
     feeds, mvs = [], []
     # x from the producer's L1 (as in the fused layer, where the previous stage writes it there), one epoch per matvec
     # (an epoch's users must be consecutive stages); contents are irrelevant for timing
+    # (at TR 32 an L1 x buffer [32, 8192] next to the 512 KB x landing does not fit: the L1 allocator is lockstep, so
+    # x comes from DRAM through the producer's staging CB there)
     kmax = max(K for K, _ in layer)
-    xbuf = b.l1_sharded([PRODUCER], [b.tr, kmax], "bf16", tile_rows=b.tr)
+    xbuf = b.l1_sharded([PRODUCER], [b.tr, kmax], "bf16", tile_rows=b.tr) if b.tr < 32 else None
+    xd = {}
     for i, (K, N) in enumerate(layer):
-        feeds.append(b.add(XFeed(f"x{i}", PRODUCER, K, buf=xbuf)))
+        if xbuf is None and K not in xd:
+            xd[K] = x_tensor(mesh, torch.randn(B, K), b.tr)
+        feeds.append(b.add(XFeed(f"x{i}", PRODUCER, K, buf=xbuf) if xbuf is not None else
+                           XFeed(f"x{i}", PRODUCER, K, x_dram=xd[K])))  # fmt: skip
     # all x epochs first (the producer multicasts them back to back; for timing only: later epochs overwrite x_land)
     for i, (K, N) in enumerate(layer):
         w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
