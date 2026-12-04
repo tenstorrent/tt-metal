@@ -4888,7 +4888,9 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
 - QB2 (TTOP qb2-120-p04t03, 2026-12-04): test_automatmul_io 453 passed (incl. every dtype pair native in 32x32 tiles:
   PCC >= 0.984 bf4, the bf16 cells 0.99996; 32 new sharded prefill cells, M = 512 / 1024, all 2D with no conversion);
   test_automatmul_l1s 81 passed / 2 skipped. BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0): io 453, l1s 81 / 2.
-  Full suite, ccl and Galaxy suite: NAT_HANDOVER.md.
+  Final (binaries 4a28a418c4c): QB2 single-die suite 1423 passed (1 failed: a 1D bias test case below 1D's M range,
+  fixed in the test), ccl one process 49 / 49 and per case 49 / 49; Galaxy chip suite 1424 passed, glxmesh one process
+  142 / 142; after the in-place fused bias (8a333705693) io 472 / 472 on both (NAT_HANDOVER §3).
 - Device-free parity (TTOP sandbox, sources 7384e842ffa + the bias commits): programs 1340 identical / 0 failing (94 not
   ported), call path 1434 same on the QB2 grid and on the Galaxy grid, cost model 25663 calls / 0 failing.
 
