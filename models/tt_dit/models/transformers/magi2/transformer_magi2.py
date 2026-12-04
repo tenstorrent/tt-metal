@@ -76,7 +76,12 @@ FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 # (shared host a42k1, 928 / 1888 rows: 58 cores 0.105 / 0.195 ms, 40: 0.100 / 0.180, 29: 0.098 / 0.178; the two ops
 # 0.143 / 0.225)
 PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "29"))
-FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless# Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
+FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
+# a55: host work at the CFG step's ends, where the device idles. MAGI2_PAIR_IO_IN: "buf" = both sequences' input rows
+# written into one host buffer in device order and uploaded once (host tilize as before); "rm" = the same buffer
+# uploaded row-major and tilized on device; unset = per-sequence _noisy_rows + two uploads + device concat.
+# MAGI2_PAIR_IO_OUT=1: the output untilized on device before the host read. Same values either way.
+PAIR_IO = {"in": os.environ.get("MAGI2_PAIR_IO_IN", ""), "out": os.environ.get("MAGI2_PAIR_IO_OUT", "0") == "1"}# Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
 # 128,256, op default pack (0 = default), full width). Lossless: online-softmax order only. Pass A/B name for the same
 # config: sdpa_q<q>k<k>[p<pack>][w<width>].
 # Default "auto" (a34, job 252346: q chunk and grid width from the local rows, k 512; CFG step -0.8 % test size,
@@ -2768,8 +2773,33 @@ class PreviewSequencePair:
     def rows(self, xs: list[torch.Tensor]) -> ttnn.Tensor:
         return ttnn.concat([s.rows(x) for s, x in zip(self.seqs, xs)], dim=2)
 
+    def host_rows(self, video_tokens: torch.Tensor, audio_tokens: torch.Tensor, channels: int) -> torch.Tensor:
+        """a55: the pair's noisy input rows in device order, [1, 1, sp * (r0 + r1), channels] fp32 (what rows() of
+        both sequences' _noisy_rows uploads), written into one zeroed host buffer without per-sequence copies."""
+        sp, (r0, r1) = self.layout.sp, self.local
+        buf = torch.zeros(sp, r0 + r1, channels)
+        for s, r, off in zip(self.seqs, self.local, (0, r0)):
+            for src, lo in ((video_tokens, 0), (audio_tokens, s.n_video)):
+                n, cols = src.shape
+                for d in range(sp):  # sequence rows [d * r, (d + 1) * r) live on SP device d
+                    a, b = max(lo, d * r), min(lo + n, (d + 1) * r)
+                    if a < b:
+                        buf[d, off + a - d * r : off + b - d * r, :cols] = src[a - lo : b - lo]
+        return buf.view(1, 1, sp * (r0 + r1), channels)
+
+    def rows_io(self, video_tokens: torch.Tensor, audio_tokens: torch.Tensor, channels: int) -> ttnn.Tensor:
+        """a55 (PAIR_IO): host_rows uploaded row-major (no host tilize) and tilized on device; the same values."""
+        rm = tensor.from_torch(self.host_rows(video_tokens, audio_tokens, channels), device=self.layout.mesh_device,
+                               dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_axes=[None, None, self.layout.sp_axis, None])
+        x = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(rm)
+        return x
+
     def to_host(self, x: ttnn.Tensor) -> list[torch.Tensor]:
         sp, (r0, r1) = self.layout.sp, self.local
+        if PAIR_IO["out"]:  # a55: untilized on device, the host reads row-major
+            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         t = self.layout.rows_to_torch(x).float().view(sp, r0 + r1, -1)
         return [t[:, :r0].reshape(sp * r0, -1)[: self.seqs[0].n], t[:, r0:].reshape(sp * r1, -1)[: self.seqs[1].n]]
 
@@ -2948,7 +2978,13 @@ class Magi2PreviewTransformer(Module):
                     audio_tokens: torch.Tensor, t: float) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
         """Both CFG sequences of `pair` in one pass (same noisy tokens, text_rows = both sequences' prepare_text rows
         concatenated per device: `pair_text_rows`) -> [(video, audio) of the first, (video, audio) of the second]."""
-        x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens) for s in pair.seqs])
+        c = self.pre_adapter.channels[0]
+        if PAIR_IO["in"] == "rm":
+            x = pair.rows_io(video_tokens, audio_tokens, c)
+        elif PAIR_IO["in"] == "buf":
+            x = pair.seqs[0].layout.rows(pair.host_rows(video_tokens, audio_tokens, c))
+        else:
+            x = pair.rows([self._noisy_rows(s, video_tokens, audio_tokens) for s in pair.seqs])
         outs = self._run(pair, x, text_rows, t, pair.segments)
         return [self._split(s, o) for s, o in zip(pair.seqs, outs)]
 
