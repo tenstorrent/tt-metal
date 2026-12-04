@@ -51,10 +51,9 @@ struct MinimalMatmulStridedReduceScatterAsyncAdapterOperation {
 
 }  // namespace detail
 
-// The descriptor workload plus, per cached program, the slots of the resolved buffer bindings and of the caller-owned
-// progress and credit counters: a cache hit rewrites a slot only when its address changes, instead of re-applying
-// every binding and walking every reader and matmul core of every program. All of these values are the same on every
-// chip, so one patch serves a merged range.
+// The descriptor workload plus, per cached program, the slots of the caller-owned progress and credit counters: a cache
+// hit rewrites a counter slot only when its address changes, instead of walking every reader and matmul core of every
+// program. The common runtime args and these values are the same on every chip, so one patch serves a merged range.
 struct MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory {
     using descriptor_adapter_t = ttnn::device_operation::MeshDeviceOperationAdapter<
         detail::MinimalMatmulStridedReduceScatterAsyncAdapterOperation>::
@@ -69,7 +68,6 @@ struct MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory {
     struct shared_variables_t {
         typename descriptor_adapter_t::shared_variables_t descriptor;
         CounterSlots counters;
-        ttnn::device_operation::ChangedBindingSlots bindings;
     };
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
 
