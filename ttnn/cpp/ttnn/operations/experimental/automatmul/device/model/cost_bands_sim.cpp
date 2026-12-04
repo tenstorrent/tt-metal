@@ -166,6 +166,7 @@ struct Sim {
     std::array<double, 8> ch_b{}, bank_eff{};
     std::map<uint32_t, double> ub;
     std::map<uint32_t, int> nrd_bank;
+    std::map<uint32_t, double> pcs_bank;  // ISR: the request each reader of a bank has queued at its door
     std::vector<RState> rstate;  // one per class (representatives)
     std::map<Core, Core> rep_of;
     std::map<Core, int> mult;
@@ -858,6 +859,7 @@ std::tuple<double, double, Detail> Sim::run() {
     const auto phases = port_phases(die, pl, ch_b, bank_eff, stretch, caps);  // BANK_PORT_RR
     for (const auto& r : pl.readers) {
         nrd_bank[r.bank] += 1;
+        pcs_bank[r.bank] += std::min(r.piece, double(r.blk));
     }
     std::vector<RState> all;
     for (int i = 0; i < int(pl.readers.size()); ++i) {
