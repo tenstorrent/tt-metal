@@ -332,7 +332,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     return good and ok
 
 
-def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False):
+def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8)):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import floor_us
 
     gen = torch.Generator().manual_seed(7)
@@ -345,7 +345,7 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False):
     perm = torch.randperm(num_blocks, generator=gen)
     for u in range(B):
         bt[u, :nb_u] = perm[u * nb_u : (u + 1) * nb_u].int()
-    st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
+    st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=grid, B=32)
     nd = st.ndev
     kc = torch.randn(num_blocks * 32, 128, generator=gen).bfloat16().float()  # random compressed keys (scores)
     t = st.alloc(w, kc=[kc] * nd, bt=[bt] * nd, debug_sel=False, debug_ts=phases)
@@ -448,6 +448,9 @@ def main():
     ap.add_argument("--time-ctx", type=int, nargs="+", default=[4096, 32768, 1 << 20])
     ap.add_argument("--time-B", type=int, nargs="+", default=[1, 32])
     ap.add_argument("--loops", type=int, default=21)
+    ap.add_argument(
+        "--time-grid", type=int, nargs=2, default=[8, 8], help="timing: QSA core grid (e.g. 8 3 ~ the layer's 23)"
+    )
     ap.add_argument("--phases", action="store_true", help="--time with the debug timestamps (+ per-phase report)")
     ap.add_argument("--sel-tol", type=float, default=2e-3)
     ap.add_argument("--builder", action="store_true", help="run the stage inside an MkBuilder program")
@@ -495,7 +498,7 @@ def main():
                     if B * ctx * 1024 > 8 << 30:
                         print(f"TIME B={B} ctx={ctx}: skipped (KV {B * ctx * 1024 / 2**30:.0f} GiB per chip)")
                         continue
-                    time_case(ttnn, mesh, QsaStage, B, ctx, args.loops, args.phases)
+                    time_case(ttnn, mesh, QsaStage, B, ctx, args.loops, args.phases, tuple(args.time_grid))
     finally:
         if args.layer_cfg or args.mesh4:
             from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh
