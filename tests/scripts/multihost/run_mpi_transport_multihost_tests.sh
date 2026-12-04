@@ -56,7 +56,7 @@ mkdir -p generated/mpi_transport
 RANKFILE="generated/mpi_transport/rankfile_$$"
 r=0; for h in $(cut -d' ' -f1-2 <<<"$HOST_LIST"); do echo "rank $r=$h slot=0"; r=$((r + 1)); done >"$RANKFILE"
 WORK=$(mktemp -d)
-trap 'rm -rf "$RANKFILE" "$WORK"' EXIT
+trap 'rm -rf "$RANKFILE" "$WORK"; rmdir generated/mpi_transport 2>/dev/null' EXIT
 BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
 TTRUN_MPI_ARGS="--rankfile $RANKFILE --oversubscribe --tag-output"  # the rankfile sets the binding
 # tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
@@ -80,16 +80,22 @@ roce_unavailable() {
 }
 
 ######################################
-# run_case <name> <command...>: prints the command, runs it under a 2-minute cap, and passes when it exits 0 (the
-# tests' exit code is the job's: every rank agrees on every test).
+# run_case <name> [--reject <pattern>] <command...>: prints the command, runs it under a 2-minute cap, and passes when
+# it exits 0 (the tests' exit code is the job's: every rank agrees on every test) and its output has no <pattern>.
 ######################################
 FAILS=0
 run_case() {
-  local name="$1"; shift
+  local name="$1" reject=""; shift
+  [ "$1" = --reject ] && { reject="$2"; shift 2; }
   echo "+ [$name] $(printf '%q ' "$@")"
   [ "$DRY_RUN" -eq 1 ] && return 0
-  if timeout 120 "$@" >"$WORK/$name.log" 2>&1; then echo "  PASS  $name"
-  else echo "::error::  FAIL  $name (exit $?)"; tail -40 "$WORK/$name.log" | sed 's/^/    /'; FAILS=$((FAILS + 1)); fi
+  timeout 120 "$@" >"$WORK/$name.log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && { [ -z "$reject" ] || ! grep -q "$reject" "$WORK/$name.log"; }; then echo "  PASS  $name"
+  else
+    echo "::error::  FAIL  $name (exit $rc${reject:+; or its output has: $reject})"
+    tail -40 "$WORK/$name.log" | sed 's/^/    /'; FAILS=$((FAILS + 1))
+  fi
 }
 
 echo "=== hosts: $HOSTS  mpirun: $MPIRUN  tt-run: ${TTRUN[*]}"
@@ -113,7 +119,8 @@ else
   run_case raw_mpi_roce env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH \
     --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$TESTS/mpi_transport_raw_tests"
 
-  run_case tt_metal_roce "${TTRUN[@]}" --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
+  # a job tt-run ran again over TCP passed without RoCE: that is a failure here
+  run_case tt_metal_roce --reject "runs over TCP instead" "${TTRUN[@]}" --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
     "$TESTS/mpi_transport_distributed_context_tests"
 fi
 

@@ -1225,7 +1225,8 @@ def run_launcher(
     elapsed, origin = time.monotonic() - job.t0, ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
     roce = [r for r in job.reports if r.category is Category.ROCE]
-    if roce and not job.forwarded and isinstance(TRANSPORT, RoceTransport):  # run_flow backs out to TCP
+    # run_flow backs out to TCP; never after a stop at tt-run or at its --job-timeout, which keep their code
+    if roce and not job.forwarded and job.stop_reason != "timeout" and isinstance(TRANSPORT, RoceTransport):
         raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
     if job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
         rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
