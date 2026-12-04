@@ -44,8 +44,9 @@ def test_prefill_throughput(mesh_device, device_params):
         start_time = time.perf_counter()
         for start, end in prefill.chunks(isl):
             chunk_start = time.perf_counter()
+            prefill.write_metadata(start, end)
             x = model.embed(prefill.shard_tokens(ids, start))
-            out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end)
+            out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata)
             out.deallocate(True)
             enqueue_ms.append((time.perf_counter() - chunk_start) * 1000)
             if sync_each_chunk:

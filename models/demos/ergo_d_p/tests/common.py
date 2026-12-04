@@ -19,7 +19,9 @@ from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
+from models.demos.ergo_d_p.tt.model import allocate_chunk_metadata
 from models.demos.ergo_d_p.tt.rope import build_indexed_rope
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import allocate_kv_cache
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
@@ -76,10 +78,11 @@ def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> t
 
 
 class Prefill:
-    """Mesh-wide prefill state: CCL manager, indexed RoPE and a KV cache with ``cache_layers`` layers."""
+    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache."""
 
-    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE):
+    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE, num_users=1):
         self.mesh_device = mesh_device
+        self.config = config
         self.rows, self.cols = tuple(mesh_device.shape)
         self.chunk_size = chunk_size
         self.n_chunks = -(-n_tokens // chunk_size)
@@ -94,12 +97,27 @@ class Prefill:
             chunk_size=chunk_size,
         )
         self.kv = allocate_kv_cache(
-            mesh_device, num_layers=cache_layers, max_seq_len=self.max_seq_len, head_dim=config.head_dim
+            mesh_device,
+            num_layers=cache_layers,
+            max_seq_len=self.max_seq_len,
+            num_users=num_users,
+            head_dim=config.head_dim,
         )
+        self.metadata = allocate_chunk_metadata(mesh_device)
 
     def chunks(self, n_tokens):
         """``(start, end)`` of each chunk's real tokens."""
         return [(a, min(a + self.chunk_size, n_tokens)) for a in range(0, n_tokens, self.chunk_size)]
+
+    def write_metadata(self, start: int, end: int, slot: int = 0) -> None:
+        """Point the chunk metadata at real tokens ``[start, end)`` of KV slot ``slot``."""
+        write_chunk_metadata(
+            self.metadata,
+            (slot, start, end),
+            hf_config=self.config,
+            mesh_device=self.mesh_device,
+            chunk_size_global=self.chunk_size,
+        )
 
     def shard_rows(self, x: torch.Tensor, start: int) -> ttnn.Tensor:
         """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, on every column."""

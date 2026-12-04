@@ -75,8 +75,9 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     )
     outputs = []
     for start, end in prefill.chunks(n):
+        prefill.write_metadata(start, end)
         x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start)
-        out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end)
+        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata)
         outputs.append(prefill.gather_rows(out))
         out.deallocate(True)
     import torch
@@ -167,20 +168,21 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
         layer = model.layers[0]
         attn_out, ffn_out, ids_hf_input, ids_dev_input = [], [], [], []
         for start, end in prefill.chunks(n):
+            prefill.write_metadata(start, end)
             x = prefill.shard_rows(ref[names[0]], start)
             h = layer._norm(x, layer.attention_norm)
-            a = layer.attention(h, prefill.rope, model.transformation_mat, prefill.kv, 0, 0, start)
+            a = layer.attention(h, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0)
             y = layer._gate(a, layer.post_attention_norm, layer.attention_residual, x)
             attn_out.append(prefill.gather_rows(y))
             if not config.is_dense(layer_idx):
-                _, ids = layer.ffn.route(layer._norm(y, layer.ffn_norm), start, end - start)
+                _, ids = layer.ffn.route(layer._norm(y, layer.ffn_norm), prefill.metadata)
                 ids_dev_input.append(prefill.gather_rows(ids))
             r = prefill.shard_rows(ref[names[1]], start)
             h = layer._norm(r, layer.ffn_norm)
             if not config.is_dense(layer_idx):
-                _, ids = layer.ffn.route(h, start, end - start)
+                _, ids = layer.ffn.route(h, prefill.metadata)
                 ids_hf_input.append(prefill.gather_rows(ids))
-            f = layer.ffn(h) if config.is_dense(layer_idx) else layer.ffn(h, start, end - start)
+            f = layer.ffn(h) if config.is_dense(layer_idx) else layer.ffn(h, prefill.metadata)
             z = layer._gate(f, layer.post_ffn_norm, layer.ffn_residual, r)
             ffn_out.append(prefill.gather_rows(z))
         for half, out, ref_name in (("attention", attn_out, names[1]), ("ffn", ffn_out, names[2])):

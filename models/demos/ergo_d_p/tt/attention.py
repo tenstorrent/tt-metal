@@ -8,14 +8,16 @@ SP=4 on the rows. The fused ``wqkv`` is regrouped per chip so a column slice hol
 k head, then its v head. Sliding layers (window 512) apply interleaved RoPE after the norms; global layers
 use no position embedding and full causal attention. K (after norm and RoPE) and V go into the block-cyclic
 SP cache, and every chunk attends through the cache-backed ring SDPA, which carries the sliding halo across
-chips and chunks.
+chips and chunks. The chunk's cache slot and start position are device scalars (``ChunkMetadata``) that RoPE,
+the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot.
 """
 
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
 from models.demos.gpt_oss_d_p.tt.attention.dense_sp import dense_sp_attention
-from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache, write_kv_chunk
+from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache
 from models.demos.gpt_oss_d_p.tt.attention.operations import apply_rope, concat_heads, split_qkv_heads_prefill
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
@@ -110,10 +112,13 @@ class ErgoAttention:
             packer_l1_acc=True,
         )
 
-    def __call__(self, x, rope_mats, transformation_mat, kv_cache: GptOssKVCache, slot, cache_layer, cached_len):
+    def __call__(
+        self, x, rope_mats, transformation_mat, kv_cache: GptOssKVCache, metadata: ChunkMetadata, cache_layer: int
+    ) -> ttnn.Tensor:
         """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
+        axis = self.mesh_config.sp_axis
         xqkv = ttnn.linear(x, self.wqkv, dtype=ttnn.bfloat16, compute_kernel_config=self.qkv_compute)
         q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1)
         xqkv.deallocate(True)
@@ -127,26 +132,34 @@ class ErgoAttention:
         k.deallocate(True)
         q, k = q_normed, k_normed
         if not self.is_global:
-            axis = self.mesh_config.sp_axis
-            q_rot = apply_rope(q, rope_mats, transformation_mat, kv_actual_global=cached_len, cluster_axis=axis)
-            k_rot = apply_rope(k, rope_mats, transformation_mat, kv_actual_global=cached_len, cluster_axis=axis)
+            start = metadata.actual_start
+            q_rot = apply_rope(q, rope_mats, transformation_mat, kv_actual_global=start, cluster_axis=axis)
+            k_rot = apply_rope(k, rope_mats, transformation_mat, kv_actual_global=start, cluster_axis=axis)
             q.deallocate(True)
             k.deallocate(True)
             q, k = q_rot, k_rot
 
-        write_kv_chunk(
-            kv_cache, k, v, slot_idx=slot, layer_idx=cache_layer, kv_actual=cached_len, sp_axis=self.mesh_config.sp_axis
-        )
-        k.deallocate(True)
-        v.deallocate(True)
-        cache_k, cache_v, batch_idx, capacity, bounded = kv_cache.layer_view(slot, cache_layer)
+        for cache, chunk in ((kv_cache.k, k), (kv_cache.v, v)):
+            cache_chunk = ttnn.typecast(chunk, cache.dtype)
+            chunk.deallocate(True)
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                cache,
+                cache_chunk,
+                slot_idx=metadata.slot_id,
+                kv_actual_global=metadata.actual_start,
+                layer_idx=cache_layer,
+                num_layers=kv_cache.num_layers,
+                cluster_axis=axis,
+            )
+            cache_chunk.deallocate(True)
+        capacity = kv_cache.max_seq_len
         assert capacity > seq_local * sp, "the cache-backed ring SDPA needs a cache longer than one chunk"
         out = dense_sp_attention(
             q,
-            cache_k,
-            cache_v,
-            kv_actual=cached_len,
-            logical_n=cached_len + seq_local * sp,
+            kv_cache.k,
+            kv_cache.v,
+            kv_actual=metadata.actual_start,
+            logical_n=capacity,
             n_kv=self.config.num_key_value_heads,
             cache_global=capacity,
             head_dim=self.config.head_dim,
@@ -155,10 +168,11 @@ class ErgoAttention:
             program_config=self.sdpa_program,
             compute_kernel_config=self.sdpa_compute,
             scale=self.config.head_dim**-0.5,
-            cluster_axis=self.mesh_config.sp_axis,
+            cluster_axis=axis,
             sliding_window_size=self.sliding_window,
-            circular_kv_cache=bounded,
-            slot_idx=batch_idx,
+            slot_idx=metadata.slot_id,
+            layer_idx=cache_layer,
+            num_layers=kv_cache.num_layers,
         )
         q.deallocate(True)
         heads = concat_heads(out)
