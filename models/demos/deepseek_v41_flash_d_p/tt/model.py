@@ -99,7 +99,7 @@ from .engram import TtEngramRows
 from .engram_add import build_engram_add
 from .engram_kv import build_engram_kv
 from .experts import build_experts, pinned_upload, set_load_order
-from .indexer import TtCandidateIndexer, TtReindexer, build_indexer, topk_local
+from .indexer import TtCandidateIndexer, TtReindexer, build_indexer, share_kbuf, share_kbuf_on, topk_local
 from .kv import TtWindowKv, attn_in_weights, rope_freqs
 from .layout import (
     HC,
@@ -651,6 +651,11 @@ class TtDS41Block:
             self.indexer.local = topk_local()  # INDEXER_TOPK_LOCAL=on (P.8): no TP gather of the top-k
             if tail_of is not None:  # (P.31: the served index keys are in the main chunk's block-cyclic layout)
                 self.indexer.key_rows = tail_of.chunk // tail_of.sp
+            size_of = getattr(model, "size_of", None)
+            if size_of is not None and share_kbuf_on():
+                # (PONE_P_SHARE_KBUF, tail 12-04: the main model's capacity-sized gathered-key buffers, scratch of the score op; at 1M
+                #  110 MiB a bank the 1024 lane no longer allocates again)
+                share_kbuf(self.indexer, size_of.blocks[i].indexer)
         w = attention_weights(ck, i)
         if r:
             self.attention = TtSparseAttention(mesh, cfg, w, rope, model.tables, model.sparse_tables())

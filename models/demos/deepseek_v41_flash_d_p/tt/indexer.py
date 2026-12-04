@@ -208,6 +208,29 @@ def _zone_cs(mesh, glue: bool):
     return chunk_scalars.instance(mesh) if glue and zone_ix_trace_on() else None
 
 
+def share_kbuf_on() -> bool:
+    """PONE_P_SHARE_KBUF=1 (tail 12-04, the B=16 DRAM blocker g4i2; default off): a sibling chunk size's indexer (pone M1, PONE_P_SIZES)
+    uses the main model's ring gathered-key buffers instead of its own. ``_kbuf`` is capacity T -> [1, 1, T, hd] bfp8, replicated, T the
+    slot's whole compressed capacity (1M / ratio), so it does not shrink with the chunk: at 1M the 8 indexers hold 110 MiB a bank, which
+    the 1024 lane allocated a second time (g4i2 [M]: the lane 188.4 MiB a bank). Safe to share: ring_indexer_score_dsa's ``k`` is the
+    all-gather's scratch output (each call gathers the remote SP shards of every slab up to kv_len; its reader takes the local shard
+    from k_local), nothing in it outlives the op, Indexer.scores is its only reader, and P runs one chunk at a time on CQ0: a trace of
+    either size bakes the same address and finds nothing of the other size's there that it reads."""
+    return os.environ.get("PONE_P_SHARE_KBUF", "0") == "1"
+
+
+def share_kbuf(ix, main) -> None:
+    """PONE_P_SHARE_KBUF=1: the sibling-size indexer ``ix`` takes ``main``'s (the main model's indexer of the same layer) capacity ->
+    gathered-key buffer dict by reference; whichever size sets a capacity up first allocates it (``setup``), the other reuses it. Refuses
+    indexers whose buffers would differ (kind, key width / dtype, ratio, SP, mesh)."""
+    assert main is not None, "PONE_P_SHARE_KBUF: the main model has no indexer at this layer"
+    mine = (type(ix).__name__, ix.hd, str(ix.k_dtype), ix.ratio, ix.sp, id(ix.mesh))
+    theirs = (type(main).__name__, main.hd, str(main.k_dtype), main.ratio, main.sp, id(main.mesh))
+    assert mine == theirs, f"PONE_P_SHARE_KBUF: the indexers' key buffers differ: {mine} vs the main model's {theirs}"
+    ix._kbuf = main._kbuf
+    ix.kbuf_shared = True
+
+
 class TtIndexer:
     """indexer step of one index-source layer that owns its index keys (enc_source). ``setup(cache)`` once per
     served index-key cache capacity (load time), then ``__call__(x, qr, start, cache)`` per chunk: attn_norm
@@ -337,6 +360,12 @@ class TtIndexer:
     def setup(self, cache) -> None:
         """The ring's gathered-key buffer for this cache's capacity (allocated once per capacity)."""
         t = self._capacity(cache)
+        if t in self._kbuf and getattr(self, "kbuf_shared", False):  # (PONE_P_SHARE_KBUF: the other size's buffer)
+            kb = self._kbuf[t]
+            assert tuple(kb.shape)[-2:] == (t, self.hd) and kb.dtype == self.k_dtype, (
+                f"PONE_P_SHARE_KBUF: the shared key buffer of capacity {t} is {tuple(kb.shape)} {kb.dtype}, "
+                f"this indexer needs [.., {t}, {self.hd}] {self.k_dtype}"
+            )
         if t not in self._kbuf:
             self._kbuf[t] = from_torch(
                 torch.zeros(1, 1, t, self.hd),
