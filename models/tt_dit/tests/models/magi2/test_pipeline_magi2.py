@@ -1082,6 +1082,27 @@ def test_moe_r2_step_time(mesh_device):
     if os.path.exists(ab_file):
         ab = open(ab_file).read().strip()
     res["ab"] = ab
+
+    def _mr_apply(name):
+        """a70 s23: "r2mring[c<k>][p<k>][f<k>][b<k>][s<k>][g<k>]" = the MoE as one token-and-accumulator ring program
+        (moe_ring): combine columns, accumulator parts per direction, per-hop deals without a search, sender bank KB,
+        split senders, expert deal groups (hop mask, 170 = 0xAA). Sets moe_ring.MR; True if the name is one."""
+        import re
+
+        from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
+
+        _mm = re.search(r"mring((?:[cpfbsg]\d+)*)$", name)
+        mrmod.MR["on"] = _mm is not None
+        if _mm:
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsg])(\d+)", _mm.group(1)))
+            mrmod.MR["split"] = _opts.get("s", 0)
+            mrmod.MR["hopg"] = _opts.get("g", 0xFE)
+            mrmod.MR["ccols"] = _opts.get("c", 2)
+            mrmod.MR["parts"] = _opts.get("p", 2)
+            mrmod.MR["fast"] = _opts.get("f", 0)
+            mrmod.MR["bank"] = _opts.get("b", 32) * 1024
+        return _mm is not None
+
     for name in ab.split(","):
         if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
             for m in model.moes():
@@ -1133,17 +1154,7 @@ def test_moe_r2_step_time(mesh_device):
             rsmod.RS["workers"] = int(mrs.group(5)) if mrs.group(5) else 1
         # a70 s23: "r2mring[c<k>][p<k>][f<k>][b<k>]" = the MoE as one token-and-accumulator ring program (moe_ring):
         # combine columns, accumulator parts per direction, per-hop deals without a search, sender bank KB
-        from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
-
-        _mm = re.search(r"mring((?:[cpfbs]\d+)*)$", name)
-        mrmod.MR["on"] = _mm is not None
-        if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbs])(\d+)", _mm.group(1)))
-            mrmod.MR["split"] = _opts.get("s", 0)  # s1: split senders
-            mrmod.MR["ccols"] = _opts.get("c", 2)
-            mrmod.MR["parts"] = _opts.get("p", 2)
-            mrmod.MR["fast"] = _opts.get("f", 0)
-            mrmod.MR["bank"] = _opts.get("b", 32) * 1024
+        if _mr_apply(name):
             rsmod.RS["on"] = False
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
@@ -1154,10 +1165,11 @@ def test_moe_r2_step_time(mesh_device):
     # a70 s23: the moe_ring hop timeline: one more step of the last mring config with the gate's event stamps (per MoE
     # call and device: X hop k arrived, hop k's y written, accumulator parts arrived, end; us at 1.35 GHz from the
     # gate's start), medians / max over devices and MoE layers
-    mr_names = [nm for nm in ab.split(",") if "mring" in nm]
-    if mr_names and mr_names[-1] in outs:
+    mr_names = [nm for nm in dict.fromkeys(ab.split(",")) if "mring" in nm and nm in outs]
+    for mr_name in mr_names:
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrst
 
+        _mr_apply(mr_name)
         mrst.MR["on"], mrst.MR["stamp"], mrst.MR["stamps"] = True, 1, []
         try:
             step()
@@ -1176,10 +1188,11 @@ def test_moe_r2_step_time(mesh_device):
                 tl[k_ + "_median_us"] = [round(float(st[:, i].median()), 1) for i in idx]
                 tl[k_ + "_max_us"] = [round(float(st[:, i].max()), 1) for i in idx]
             tl["calls_x_devices"] = int(st.shape[0])
-            res["mring_timeline"] = tl
-            logger.info(f"R2 AB mring timeline {json.dumps(tl)}")
+            tl["end_mean_us"] = round(float(st[:, 127].mean()), 1)
+            res[f"mring_timeline_{mr_name}"] = tl
+            logger.info(f"R2 AB mring timeline {mr_name} {json.dumps(tl)}")
         except Exception as e:  # noqa: BLE001 - diagnostics only
-            res["mring_timeline_error"] = f"{type(e).__name__}: {e}"
+            res[f"mring_timeline_error_{mr_name}"] = f"{type(e).__name__}: {e}"
             logger.warning(f"mring timeline failed: {res['mring_timeline_error']}")
         mrst.MR["stamp"], mrst.MR["stamps"], mrst.MR["on"] = 0, [], False
     # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer

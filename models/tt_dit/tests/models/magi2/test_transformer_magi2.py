@@ -390,9 +390,11 @@ def test_moe_r2(mesh_device):
         moe_ring.MR["parts"] = max(1, min(parts_mr0, ts_mr // 2))
         outs_mr = []
         split_mr0 = moe_ring.MR["split"]
-        for rep in range(5):  # (rep 3, 4: split senders, a70 s23)
+        hopg_mr0 = moe_ring.MR["hopg"]
+        for rep in range(6):  # (rep 3, 4: split senders; 5: deal groups 0xAA; a70 s23)
             moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
             moe_ring.MR["split"] = int(rep >= 3)
+            moe_ring.MR["hopg"] = 0xAA if rep == 5 else 0xFE
             calls = moe_ring.MR["calls"]
             out_mr = tok.to_host(moe(tok.to_device(x), tok.masks))
             moe_ring.MR["on"] = False
@@ -408,6 +410,7 @@ def test_moe_r2(mesh_device):
         logger.info(f"a70 moe_ring calls bitwise equal: {[torch.equal(o, outs_mr[0]) for o in outs_mr[1:]]}")
         assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
         moe_ring.MR["parts"], moe_ring.MR["fast"], moe_ring.MR["split"] = parts_mr0, fast_mr0, split_mr0
+        moe_ring.MR["hopg"] = hopg_mr0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine

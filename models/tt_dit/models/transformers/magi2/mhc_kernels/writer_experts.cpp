@@ -82,7 +82,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info_l1);
     uint32_t gmask[S], glast[S];
 #if EX_MRING
-    ring_seg::mring_groups<S>(get_common_arg_val<uint32_t>(5), gmask, glast);
+    ring_seg::mring_groups<S>(get_common_arg_val<uint32_t>(5), EX_HOPG, gmask, glast);
     // per-hop counters (a word per hop in the gate's persistent L1, common arg 8): a core may finish hop k + 1
     // before another finishes hop k, so one running count would not say that hop k's y is complete
     const uint32_t gx_ = get_common_arg_val<uint32_t>(6), gy_ = get_common_arg_val<uint32_t>(7);
@@ -235,7 +235,9 @@ void kernel_main() {
 #if EX_RING
 #if EX_MRING
     noc.async_write_barrier();  // this hop's y rows landed (each tile-row's writes were already barriered)
-    noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * hop), 1);
+    for (uint32_t h = hop == 0 ? 0 : glast[hop - 1] + 1; h <= glast[hop]; ++h) {  // the deal's hops
+        noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * h), 1);
+    }
     noc_async_atomic_barrier();
 #endif
     }  // hop

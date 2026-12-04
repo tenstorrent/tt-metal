@@ -52,7 +52,10 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "stamp": 0, "stamps": [],
       # split senders (a70 s23): batch choice + DRAM reads on the sender core's reader RISC, fabric writes on the writer
       # RISC, MR["slots"] batch slots between them; the gate on its own core below the senders
-      "split": int(os.environ.get("MAGI2_MRING_SPLIT", "0")), "slots": int(os.environ.get("MAGI2_MRING_SLOTS", "4"))}  # fmt: skip
+      "split": int(os.environ.get("MAGI2_MRING_SPLIT", "0")), "slots": int(os.environ.get("MAGI2_MRING_SLOTS", "4")),
+      # expert deal groups: bit k = hop k starts a new deal (one weight read per expert and deal); 0xFE: a deal per
+      # hop; 0xAA: {0}, {1, 2}, {3, 4}, {5, 6}, {7}
+      "hopg": int(os.environ.get("MAGI2_MRING_HOPG", str(0xFE)), 0)}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -165,7 +168,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     c = expert_kernel.cfg()
     from .layers_magi2 import linear_fidelity
 
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["hopg"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -226,6 +229,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     rc = MR["parts"]
 
     # ---- expert cores (ring_x.py's program with EX_MRING)
+    hopg = MR["hopg"] & ((1 << s_ring) - 1) & ~1
+    nplan = 1 + bin(hopg).count("1")
     plan_cap = groups + 64
     plan_bytes = (4 * (1 + 4 * plan_cap + 2) + 63) // 64 * 64
     info_bytes = info.shape[-1] * 4
@@ -242,7 +247,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
         ("EX_YBASE_CB", str(CB_YBASE)),
         ("EX_FASTPLAN", str(MR["fast"])), ("EX_LATE", "0"), ("EX_RING", str(s_ring)), ("EX_PR", str(pr)),
         ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)), ("EX_READY_SEM", str(SEM_X)), ("EX_RSCR", str(CB_RSCR)),
-        ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(0xFE)), ("EX_NPLAN", str(s_ring)),
+        ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)),
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
     ]  # fmt: skip
 

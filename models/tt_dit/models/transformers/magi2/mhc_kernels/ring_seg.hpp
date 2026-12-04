@@ -40,13 +40,19 @@ inline uint32_t groups(uint32_t r, uint32_t hopg, uint32_t* gmask, uint32_t* gla
 // a70 s23 MoE ring (moe_ring.py): segments are half shards (segment 2 s: shard s's forward half, 2 s + 1 its
 // backward half; so has 2 S + 1 boundaries). Hop k of ring position r: the forward half of shard r - k (it travels
 // +1 per hop) and the backward half of shard r + k (-1 per hop). Use Cursor<2 S> / count<2 S> with these masks.
+// hopg: bit k (k >= 1) = hop k starts a new deal (0xFE: a deal per hop); a deal takes its hops' segments at once (one
+// weight read per expert and deal) and waits for the arrival of its last hop (glast)
 template <uint32_t S>
-inline uint32_t mring_groups(uint32_t r, uint32_t* gmask, uint32_t* glast) {
+inline uint32_t mring_groups(uint32_t r, uint32_t hopg, uint32_t* gmask, uint32_t* glast) {
+    uint32_t ng = 0;
     for (uint32_t k = 0; k < S; ++k) {
-        gmask[k] = (1u << (2 * ((r + S - k) % S))) | (1u << (2 * ((r + k) % S) + 1));
-        glast[k] = k;
+        if (k == 0 || ((hopg >> k) & 1)) {
+            gmask[ng++] = 0;
+        }
+        gmask[ng - 1] |= (1u << (2 * ((r + S - k) % S))) | (1u << (2 * ((r + k) % S) + 1));
+        glast[ng - 1] = k;
     }
-    return S;
+    return ng;
 }
 
 // rows of mask's shards

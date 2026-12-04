@@ -253,7 +253,7 @@ void kernel_main() {
 #endif
         uint32_t gmask[S], glast[S];
 #if EX_MRING
-        const uint32_t ngroups = ring_seg::mring_groups<S>(r, gmask, glast);
+        const uint32_t ngroups = ring_seg::mring_groups<S>(r, EX_HOPG, gmask, glast);
 #else
         const uint32_t ngroups = ring_seg::groups<S>(r, EX_HOPG, gmask, glast);
 #endif
