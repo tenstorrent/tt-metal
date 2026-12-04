@@ -1087,7 +1087,33 @@ QSA_HOT void nc_score(Ctx& x) {
             const bool fin = wait_msg(x, s.u, r - 1, b, krem) != 0;
             uint32_t nt = 0, nc = 0;
             const uint32_t n = r == 1 ? s.nkeys : s.ncand;
-            for (uint32_t j = 0; j < n; ++j) {
+            if (r == 1) {  // every key: a tight pass (most keys are below the digit; locals, no Seg / generic shifts)
+                const uint32_t klo = b << 21, khi = (b + 1) << 21;  // digit = bits 30..21: compare the masked key
+                const uint32_t* kp = keys + s.koff;
+                uint16_t* sp = seli + s.koff;
+                uint16_t* cp = cand + s.koff;
+                uint32_t ns = s.nsel;
+                for (uint32_t j = 0; j < n; ++j) {
+                    const uint32_t kk = kp[j] & 0x7FFFFFFFu;
+                    if (kk < klo) {
+                        continue;
+                    }
+                    if (kk >= khi) {
+                        sp[ns++] = j;
+                    } else {
+                        cp[nc++] = j;
+                        if (!fin) {
+                            const uint32_t d2 = (kk >> 11) & 1023;
+                            if (h[d2]++ == 0) {
+                                tl[nt++] = d2;
+                            }
+                            hc[d2 >> 5]++;
+                        }
+                    }
+                }
+                s.nsel = ns;
+            }
+            for (uint32_t j = 0; r != 1 && j < n; ++j) {
                 const uint32_t idx = r == 1 ? j : cand[s.koff + j];
                 const uint32_t k = keys[s.koff + idx];
                 const uint32_t d = (k >> sh0) & m0;
