@@ -211,6 +211,11 @@ def _switches(model):
                                   all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
     sw["xrmag4"] = (lambda on: tm.XRMAG4.update(on=on), lambda: dict(tm.XRMAG4))
     sw["nomask"] = (lambda on: tm.NOMASK.update(on=on), lambda: dict(tm.NOMASK))
+    from models.tt_dit.models.transformers.magi2 import expert_kernel as xk
+
+    # a54: expert kernel SwiGLU / matmul overlap (MAGI2_EXPK_OVL bits; on = 3)
+    sw["expkovl"] = (lambda on: xk.CFG.update(ovl=3 if on else 0), lambda: xk.cfg()["ovl"])
+    sw["expkovl1"] = (lambda on: xk.CFG.update(ovl=1 if on else 0), lambda: xk.cfg()["ovl"])
     group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
     sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw

@@ -65,7 +65,22 @@ FORCE_INLINE void swiglu_act_init() {
 }
 
 FORCE_INLINE void swiglu_act(uint32_t gate, uint32_t up, uint32_t out) {
-#if EX_ACTFN
+#if EX_ACTFN && (EX_OVL & 1) && defined(TRISC_PACK) && !EX_ACTMATH
+    // a54 OVL bit 1: the LLK's SFPU start (_llk_math_eltwise_sfpu_start_) holds the SFPU until the FPU is idle
+    // (STALLWAIT STALL_SFPU on MATH); issued from the pack thread while the math thread streams the next acquire's
+    // matmul into the other dest half, the SwiGLU then waits for that matmul to end. The section's data are complete
+    // once math posted MATH_PACK (its post waits for the FPU), so wait on that semaphore instead. Same instructions
+    // on the same values (bit-identical).
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+    TTI_SEMWAIT(p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        ckernel::sfpu::calculate_swiglu_oai_lean<8, EX_ACTFN>(gate, up, out);
+        ckernel::math::inc_dst_addr<8>();
+        ckernel::math::inc_dst_addr<8>();
+    }
+    ckernel::math::clear_dst_reg_addr();
+#elif EX_ACTFN
     SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_swiglu_oai_lean, (8, EX_ACTFN), gate, up, out,
                      ckernel::VectorMode::RC);
 #else
@@ -114,6 +129,26 @@ FORCE_INLINE uint32_t share(uint32_t v) {
     MATH(v = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
     PACK(v = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
     return v;
+}
+
+// tile_regs_commit for the matmul acquires. a54 OVL bit 2: the LLK's commit waits for the SFPU to be idle twice (the
+// MATH_PACK post on MATH | WAIT_SFPU, the dest flip's SETC16 on MATH | SFPU1), i.e. for the pack thread's SwiGLU on
+// the other dest half: the math thread then stalls at every gate / up commit until that SwiGLU ends. The math thread
+// issues no SFPU work here (EX_ACTMATH 0) and the dest offset written is the math thread's own (thread config, the
+// pack thread sets its own before its SFPU work), so wait for the FPU only. Same operations (bit-identical).
+FORCE_INLINE void mm_commit() {
+#if (EX_OVL & 2) && !EX_ACTMATH
+    MATH(({
+        ckernel::t6_semaphore_post<p_stall::MATH>(semaphore::MATH_PACK);
+        math_sync_tile_dst_index = 0;
+        ckernel::update_dest_offset_id();
+        const uint32_t base = ckernel::get_dest_buffer_base();
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base);
+    }));
+#else
+    tile_regs_commit();
+#endif
 }
 
 }  // namespace
@@ -178,7 +213,7 @@ void kernel_main() {
                     for (uint32_t s = 0; s < NB / 2; ++s) {
                         tile_regs_acquire();
                         EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
-                        tile_regs_commit();
+                        mm_commit();
                         tile_regs_wait();
 #if EX_ACT
                         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
@@ -206,7 +241,7 @@ void kernel_main() {
                     tile_regs_acquire();
                     EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                     EX_MM(cb_h, cb_dn, H_MAX + m * NB, DN_TILES + c, 0, 0, DN_CT, 1, NB, NB, DT);
-                    tile_regs_commit();
+                    mm_commit();
                     tile_regs_wait();
                     for (uint32_t i = 0; i < DN_CT; ++i) {
                         pack_tile<true>(i, cb_part, m * DT + c + i);
@@ -246,7 +281,7 @@ void kernel_main() {
         auto gu_acq = [&](uint32_t m, uint32_t s) {
             tile_regs_acquire();
             EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
-            tile_regs_commit();
+            mm_commit();
             tile_regs_wait();
 #if EX_ACT
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
@@ -261,7 +296,7 @@ void kernel_main() {
         auto dn_acq = [&](uint32_t m, uint32_t c) {
             tile_regs_acquire();
             EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
-            tile_regs_commit();
+            mm_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < DN_CT; ++i) {
                 pack_tile<true>(i, cb_part, m * DT + c + i);
@@ -326,7 +361,7 @@ void kernel_main() {
                 MATH((swiglu_act(0, 1, 0)));
                 MATH((swiglu_act(2, 3, 2)));
 #endif
-                tile_regs_commit();
+                mm_commit();
                 tile_regs_wait();
 #if EX_ACT && !EX_ACTMATH
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
@@ -348,7 +383,7 @@ void kernel_main() {
             for (uint32_t c = 0; c < DT; c += DN_CT) {
                 tile_regs_acquire();
                 EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
-                tile_regs_commit();
+                mm_commit();
                 tile_regs_wait();
                 for (uint32_t i = 0; i < DN_CT; ++i) {
                     pack_tile<true>(i, cb_part, m * DT + c + i);
@@ -404,7 +439,7 @@ void kernel_main() {
                     MATH((swiglu_act(0, 1, 0)));
                     MATH((swiglu_act(2, 3, 2)));
 #endif
-                    tile_regs_commit();
+                    mm_commit();
                     tile_regs_wait();
 #if EX_ACT && !EX_ACTMATH  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
@@ -430,7 +465,7 @@ void kernel_main() {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
                     tile_regs_acquire();
                     EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
-                    tile_regs_commit();
+                    mm_commit();
                     tile_regs_wait();
                     for (uint32_t i = 0; i < DN_CT; ++i) {
                         pack_tile<true>(i, cb_part, m * DT + c + i);

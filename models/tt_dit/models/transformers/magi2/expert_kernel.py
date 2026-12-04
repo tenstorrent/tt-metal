@@ -45,6 +45,10 @@ CFG = {
     "scatter": int(os.environ.get("MAGI2_EXPK_SCATTER", "0")),
     "dnw": int(os.environ.get("MAGI2_EXPK_DNW", "0")),  # 1: the writer reads the down weights (both NoCs read)
     "actmath": int(os.environ.get("MAGI2_EXPK_ACTMATH", "0")),  # 1: SwiGLU on the math thread (not the pack thread)
+    # a54 OVL (bit-identical): the pack thread's SwiGLU on one dest half overlaps the math thread's next matmul on the
+    # other: bit 1 the SwiGLU waits for its section (MATH_PACK) instead of an idle FPU; bit 2 the matmul commits wait
+    # for the FPU only, not for the pack thread's SFPU work. 3 = both
+    "ovl": int(os.environ.get("MAGI2_EXPK_OVL", "0")),
     # k > 0: the deal picks weight cost 0 or wcost per call by k * (most row tiles on a core) + units (experts_plan)
     "wauto": int(os.environ.get("MAGI2_EXPK_WAUTO", "0")),
     "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound
@@ -159,7 +163,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     # Weight dtype and fidelity are appended only when not the lossless ones.
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
-           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
+           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], c["ovl"], _layouts(io))  # fmt: skip
     key += lp + (("duo",) if c["duo"] else ())
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
@@ -444,7 +448,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_XN", str(x_rm.shape[0])), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
-        ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),
+        ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))), ("EX_OVL", str(c["ovl"])),
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     if c["duo"]:
