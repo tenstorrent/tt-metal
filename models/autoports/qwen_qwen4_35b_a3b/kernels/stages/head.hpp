@@ -33,45 +33,18 @@ FORCE_INLINE uint32_t key_of(uint32_t bits) { return (bits & 0x80000000u) ? ~bit
 FORCE_INLINE uint32_t bits_of(uint32_t key) { return (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key; }
 FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { return k > k2 || (k == k2 && i < i2); }
 
-// a top-KC set (unsorted), local arrays (the hot loop must not touch L1 through volatile pointers)
+// top-KC selection: candidates above the current threshold are appended to a 2 KC buffer; a full buffer is sorted
+// (key desc, id asc) and cut to KC, raising the threshold to the KC-th. finish(): sorted, n = min(n, KC). Inputs that
+// arrive sorted can stop at the first push() that returns false.
 struct TopK {
-    uint32_t key[KC];
-    uint32_t id[KC];
-    uint32_t n, minv, mini, minid;
+    uint32_t key[2 * KC];
+    uint32_t id[2 * KC];
+    uint32_t n, tk, ti;  // threshold (key, id); tk = 0 and ti = ~0: none yet
     FORCE_INLINE void init() {
         n = 0;
-        minv = 0;
-        mini = 0;
-        minid = 0;
+        tk = 0;
+        ti = 0xFFFFFFFFu;
     }
-    FORCE_INLINE void refresh() {
-        uint32_t m = 0;
-        for (uint32_t j = 1; j < KC; ++j) {
-            if (better(key[m], id[m], key[j], id[j])) {
-                m = j;
-            }
-        }
-        mini = m;
-        minv = key[m];
-        minid = id[m];
-    }
-    FORCE_INLINE void push(uint32_t k, uint32_t i) {
-        if (n < KC) {
-            key[n] = k;
-            id[n] = i;
-            if (++n == KC) {
-                refresh();
-            }
-            return;
-        }
-        if (!better(k, i, minv, minid)) {
-            return;
-        }
-        key[mini] = k;
-        id[mini] = i;
-        refresh();
-    }
-    // descending (key desc, id asc) in place
     FORCE_INLINE void sort() {
         for (uint32_t a = 1; a < n; ++a) {
             const uint32_t k = key[a], i = id[a];
@@ -85,7 +58,27 @@ struct TopK {
             id[j] = i;
         }
     }
-    FORCE_INLINE void store(uint32_t addr) const {
+    FORCE_INLINE bool push(uint32_t k, uint32_t i) {
+        if (!better(k, i, tk, ti)) {
+            return false;
+        }
+        key[n] = k;
+        id[n] = i;
+        if (++n == 2 * KC) {
+            sort();
+            n = KC;
+            tk = key[KC - 1];
+            ti = id[KC - 1];
+        }
+        return true;
+    }
+    FORCE_INLINE void finish() {
+        sort();
+        if (n > KC) {
+            n = KC;
+        }
+    }
+    FORCE_INLINE void store(uint32_t addr) const {  // KC keys then KC ids (n == KC)
         volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(addr);
         for (uint32_t j = 0; j < KC; ++j) {
             p[j] = key[j];
@@ -177,12 +170,13 @@ FORCE_INLINE void hd_topk() {
                 const uint32_t b0 = base + f * 16;
                 for (uint32_t c = 0; c < 16; ++c) {
                     const uint32_t k = hd::key_of(p[c]);
-                    if (k >= t.minv) {
+                    if (k >= t.tk) {
                         t.push(k, b0 + c);
                     }
                 }
             }
         }
+        t.finish();
         noc_async_writes_flushed();  // the previous user's list left the scratch
         t.store(scr);
         const uint32_t m = u % C::M, slot = ((u / C::M) * C::NT + rank) * 2 + R;
@@ -212,22 +206,21 @@ FORCE_INLINE void hd_merge() {
     constexpr uint32_t XTB = C::TR * 32 * 2;  // [TR, 32] bf16 tile bytes
     qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
     invalidate_l1_cache();
-    const uint32_t scr = get_write_ptr(C::SCR);
-    const uint32_t enc = scr + 2 * hd::KC * 4;  // 192 bf16 (12 runs of 16)
+    const uint32_t enc = get_write_ptr(C::SCR) + 4 * 2 * hd::KC * 4;  // 192 bf16 (12 runs of 16), after the top-k lists
     hd::TopK t;
     for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();
         t.init();
         const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox) + j * SLOTS * SLOT_W;
-        for (uint32_t s = 0; s < SLOTS; ++s) {
+        for (uint32_t s = 0; s < SLOTS; ++s) {  // each slot list is sorted: stop at the first one below the threshold
             for (uint32_t i = 0; i < hd::KC; ++i) {
-                const uint32_t k = in[s * SLOT_W + i];
-                if (k >= t.minv) {
-                    t.push(k, in[s * SLOT_W + hd::KC + i]);
+                if (!t.push(in[s * SLOT_W + i], in[s * SLOT_W + hd::KC + i])) {
+                    break;
                 }
             }
         }
+        t.finish();
         volatile uint16_t* e = reinterpret_cast<volatile uint16_t*>(enc);
         for (uint32_t i = 0; i < hd::KC; ++i) {
             const uint32_t k = t.key[i], id = t.id[i];
@@ -272,7 +265,7 @@ FORCE_INLINE void hd_sample() {
     const auto emb = TensorAccessor(eargs, get_arg_val<uint32_t>(C::RT + 3), C::EMB_PB);
     const uint32_t nu = (C::B - m + C::M - 1) / C::M;
     // scratch: state row (64 B), emb row (4 KB), fp32 staging (8 KB)
-    const uint32_t st_a = (get_write_ptr(C::SCR) + 63) & ~63u;
+    const uint32_t st_a = (get_write_ptr(C::SCR) + 2048 + 63) & ~63u;  // after the top-k lists and the merge's
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(st_a);
     const uint32_t erow = st_a + 64;
     const uint32_t stage = erow + C::EMB_PB;
@@ -301,10 +294,12 @@ FORCE_INLINE void hd_sample() {
                     }
                     v[q] = hd::bf16_to_byte(*reinterpret_cast<const uint16_t*>(abuf + off));
                 }
-                t.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24), c * C::VCHIP + (v[4] | (v[5] << 8)));
+                if (!t.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24), c * C::VCHIP + (v[4] | (v[5] << 8)))) {
+                    break;  // the chip's list is sorted
+                }
             }
         }
-        t.sort();
+        t.finish();
         // ---- state
         noc_async_read_barrier();
         invalidate_l1_cache();
