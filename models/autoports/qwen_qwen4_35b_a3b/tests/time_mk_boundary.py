@@ -10,7 +10,6 @@ import sys
 import time
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import open_mesh
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, MkBuilder, Stage
 
 
@@ -18,7 +17,7 @@ class Noop(Stage):
     headers = ("stages/noop.hpp",)
 
     def __init__(self, name, *, all_cores=True, riscs=("br", "nc", "tr"), pad=0, nrt=0, ncb=1, kernels=1, nroles=1,
-                 ncores=None, readers=True, contig=False):  # fmt: skip
+                 ncores=None, readers=True, contig=False, spin_us=0):  # fmt: skip
         self.name, self.all, self.riscs, self.pad, self.nrt, self.ncb, self.k = (
             name,
             all_cores,
@@ -29,6 +28,7 @@ class Noop(Stage):
             kernels,
         )
         self.nroles, self.ncores, self.use_readers, self.contig = nroles, ncores, readers, contig
+        self.spin = int(spin_us * 1350)
 
     def setup(self, b):
         gx, gy = b.grid
@@ -67,6 +67,7 @@ class Noop(Stage):
                             "noop",
                             dict(
                                 PAD=self.pad,
+                                SPIN=self.spin,
                                 NRT=self.nrt if risc != "tr" else 0,
                                 HW_A=self.cbs[0],
                                 HW_B=self.cbs[0],
@@ -94,6 +95,11 @@ VARIANTS = {
     "all_3risc_roles4": dict(nroles=4),
     "all_3risc_roles16": dict(nroles=16),
     "all_3risc_k4": dict(kernels=4),
+    "all_3risc_pad1500": dict(pad=1500),
+    "all_spin20": dict(spin_us=20),
+    "all_pad1500_spin20": dict(pad=1500, spin_us=20),
+    "roles4i_spin20": dict(nroles=4, spin_us=20),
+    "roles4i_pad1500_spin20": dict(nroles=4, pad=1500, spin_us=20),
     "all_3risc_rt64_roles16": dict(nrt=64, nroles=16),
     "readers_only": dict(all_cores=False, ncores=0),
     "wk_all_noreaders": dict(readers=False),
@@ -125,7 +131,11 @@ def time_variant(mesh, kw, n=20, iters=20):
 
 
 def main(names):
-    mesh = open_mesh(trace_region_size=64 << 20)
+    import os
+
+    wl1 = int(os.environ.get("QMK_WORKER_L1", "0"))  # 0: default (kernel config window ~69 KB)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64 << 20, worker_l1_size=wl1)
+    print(f"BOUNDARY worker_l1_size {wl1}: L1 allocator base {MkBuilder(mesh)._l1_base()}", flush=True)
     try:
         for nm in names or list(VARIANTS):
             try:

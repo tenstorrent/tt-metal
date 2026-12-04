@@ -10,6 +10,11 @@
 
 template <class C>
 FORCE_INLINE void noop() {
+    if constexpr (C::SPIN > 0) {  // busy for SPIN wall-clock cycles (a program with a duration)
+        const uint64_t t0 = get_timestamp();
+        while (get_timestamp() - t0 < C::SPIN) {
+        }
+    }
 #pragma GCC unroll 65534
     for (uint32_t i = 0; i < C::PAD; ++i) {
         asm volatile("nop");
