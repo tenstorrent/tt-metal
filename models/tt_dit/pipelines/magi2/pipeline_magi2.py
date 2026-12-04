@@ -455,6 +455,10 @@ class Magi2Pipeline:
         h, w = z.shape[3] * 8 * p, z.shape[4] * 8 * p
         video = torch.empty(total, h, w, self.vae.out_channels, dtype=torch.uint8)
         post_wait, off, futures = 0.0, 0, []
+        # MAGI2_VAE_POST_SPLIT: each chunk's uint8 conversion split into that many frame groups on a second pool
+        # (the host side can bound the pipelined decode once the device is fast)
+        split = int(os.environ.get("MAGI2_VAE_POST_SPLIT", "8"))  # 3.6 -> 3.1 s wall, identical (254363, functional)
+        frame_pool = ThreadPoolExecutor(max_workers=max(1, split)) if split > 1 else None
         with ThreadPoolExecutor(max_workers=2) as pool:
             trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "1") == "1"  # download only the kept frames
             # MAGI2_VAE_PIPELINE=1: non-blocking reads; chunk i's download finishes on a host thread while chunk
@@ -463,7 +467,16 @@ class Magi2Pipeline:
             finishes = []
 
             def post(finish, out):
-                frames_uint8(finish(), out, p)
+                y = finish()
+                if frame_pool is None:
+                    frames_uint8(y, out, p)
+                    return
+                n = y.shape[1]
+                bounds = [round(i * n / split) for i in range(split + 1)]
+                parts = [frame_pool.submit(frames_uint8, y[:, a:b], out[a:b], p)
+                         for a, b in zip(bounds, bounds[1:]) if b > a]  # fmt: skip
+                for f in parts:
+                    f.result()
 
             for zc, is_first, lo, hi in calls:
                 if pipelined:
@@ -479,9 +492,15 @@ class Magi2Pipeline:
                 futures.append(pool.submit(frames_uint8, y, video[off : off + hi - lo], p))
                 off += hi - lo
             t1 = time.time()
+            self.timings["vae_dispatch_s"] = t1 - t0
+            if os.environ.get("MAGI2_VAE_SYNC_TIME") == "1":  # when the device finishes (vs the host post)
+                ttnn.synchronize_device(self.mesh_device)
+                self.timings["vae_device_done_s"] = time.time() - t0
             for f in futures:
                 f.result()
             post_wait = time.time() - t1
+        if frame_pool is not None:
+            frame_pool.shutdown()
         if pad:
             video = video[: -pad * 4]
         self.timings["vae_post_s"] = post_wait
