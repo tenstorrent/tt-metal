@@ -293,18 +293,25 @@ def key_blocks(slab, tab, store, users, geom, direction, cpu=8):
     )
 
 
-def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=ROW_B, ppu=HALO_PAGES_RM):
-    """save (store record <- halos) / restore (halos <- store record) of every lane's slot (paged_kernels/halo_rows.cpp)"""
+def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=ROW_B, ppu=HALO_PAGES_RM, addrs=None):
+    """save (store record <- halos) / restore (halos <- store record) of every lane's slot (paged_kernels/halo_rows.cpp). ``addrs``
+    (PONE_APC_CONTIG_ROWS, ``HaloRecords.run_contig``): the base address the kernel uses for each layer's halo instead of
+    ``halos[l].buffer_address()`` (layer l's rows inside ONE interleaved tensor); a tensor listed several times is passed once
+    """
     ttnn = _ttnn()
     NL = len(halos)
     d = {"save": 0, "restore": 1}[direction]
     assert NL and int(store.shape[0]) % NL == 0 and ppu % ncores == 0
+    assert addrs is None or len(addrs) == NL, (NL, addrs)
     K = int(store.shape[0]) // NL
     PPC = ppu // ncores
     ct = [NL, int(lanes), ppu, PPC, d, int(page_b), 0, K] + _acc(tab) + _acc(store) + _acc(halos[0])
     core_args = [(ttnn.CoreCoord(c, 0), [c]) for c in range(ncores)]
-    common = [tab.buffer_address(), store.buffer_address()] + [h.buffer_address() for h in halos]
-    tensors = [tab] + list(halos) + [store] if d == 0 else [tab, store] + list(halos)
+    common = [tab.buffer_address(), store.buffer_address()] + (
+        [int(a) for a in addrs] if addrs is not None else [h.buffer_address() for h in halos]
+    )
+    hs = list({id(h): h for h in halos}.values())  # (the per-layer path: every tensor distinct, the list as before)
+    tensors = [tab] + hs + [store] if d == 0 else [tab, store] + hs
     _launch("halo_rows.cpp", core_args, ct, common, tensors, 128 + PPC * int(page_b), 0xA2)
 
 
@@ -449,6 +456,23 @@ class HaloRecords:
         hl = [halos[L] for L in self.layers[part]]
         halo_rows(self.tabs[(direction, int(lanes))], self.store[part], hl, int(lanes), direction)
 
+    def run_contig(self, part, entries, t, offs):
+        """restore (lanes 1) of the part's layers into ONE interleaved [1, 1, nl x 128, 512] tensor ``t``: layer j's 128 rows at rows
+        j x 128 (store_api.ContiguousRows). The same kernel and program (the same compile-time args) as ``run``; layer j's base address
+        is t's + ``offs[j]`` (``contig_offsets``: with B DRAM banks dividing 128, page j x 128 + p of t is page p of a tensor based there)
+        """
+        self._set("restore", 1, entries)
+        n = len(self.layers[part])
+        a = int(t.buffer_address())
+        halo_rows(
+            self.tabs[("restore", 1)],
+            self.store[part],
+            [t] * n,
+            1,
+            "restore",
+            addrs=[a + int(offs[j]) for j in range(n)],
+        )
+
     def warm(self, halos_by_lanes):
         """compile every (part, direction, lanes) program with all-SKIP tables; ``halos_by_lanes`` {lanes: {layer: tensor}}"""
         for p in self.store:
@@ -561,6 +585,55 @@ def branch_record_on():
     """PONE_APC_BRANCH_RECORD=1 (default off): a request whose lookup found resident blocks past its deepest record (depth > the planned hit)
     leaves a record at that depth (the branch point) as it passes it: a tap there if it is inside a chunk"""
     return os.environ.get("PONE_APC_BRANCH_RECORD", "0") == "1"
+
+
+def _takes_kw(fn, names):
+    """does ``fn`` accept every keyword in ``names`` (named parameters or **kwargs)?"""
+    import inspect
+
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True  # (no signature to read: the call itself decides)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values()):
+        return True
+    return all(n in ps for n in names)
+
+
+def contig_rows_on():
+    """PONE_APC_CONTIG_ROWS=1 (default off; store a60da985d5a ContiguousRows, device-checked 12-04): with PONE_APC_RING_PUT=0 (the rows
+    path) a hit's restored halo records of a part go to ONE [1, 1, nl x 128, 512] tensor (nl = the store's load batch) and reach
+    ``carry_restored`` as a store_api.ContiguousRows: one batched load a part instead of one a layer (~19-20 ms -> ~1-2 ms a part [E]).
+    Needs PONE_STORE_LOAD_BATCH=1 + the store's attach_load_batch (the store raises otherwise)."""
+    return os.environ.get("PONE_APC_CONTIG_ROWS", "0") == "1"
+
+
+def contig_offsets(nl, banks, page_b=ROW_B, rows=WINDOW):
+    """byte offsets of layer j's halo (``rows`` pages from page j x rows) inside one DRAM-interleaved tensor of ``page_b``-byte pages:
+    page i lives on bank i % banks at base + (i // banks) x page_b, so page j x rows + p == page p of a tensor based at
+    base + (j x rows / banks) x page_b, exactly when banks divides rows"""
+    banks = int(banks)
+    if banks <= 0 or rows % banks:
+        raise ValueError(
+            f"PONE_APC_CONTIG_ROWS: {banks} DRAM banks do not divide {rows} rows (the halo kernel's per-layer base)"
+        )
+    return [(j * rows // banks) * int(page_b) for j in range(int(nl))]
+
+
+def contiguous_rows(tensor, layers):
+    """store_api.ContiguousRows(tensor, layers) (the store's class: load_window_carry tests isinstance)"""
+    try:
+        from models.demos.deepseek_v41_flash_d_p.tt.store_api import ContiguousRows
+    except ImportError as e:  # (apc's branch alone: the store's a60da985d5a is composed by wire)
+        raise RuntimeError("PONE_APC_CONTIG_ROWS=1 needs store_api.ContiguousRows (store a60da985d5a)") from e
+    return ContiguousRows(tensor, list(layers))
+
+
+def view_prefix_on():
+    """the store's PONE_STORE_VIEW_PREFIX=1 (default off; store 60ac9510753): a bind at h keeps the read views' prefix of the same request's
+    pool rows. The APC then tracks block sources (``BlockIndex.track_src`` -> ``HitPlan.src_rid``) and ``ApcBackend.begin`` passes
+    ``keys`` / ``src`` to ``inner.begin`` (one switch for the composition)"""
+    return os.environ.get("PONE_STORE_VIEW_PREFIX", "0") == "1"
 
 
 def diag_on():
@@ -854,6 +927,7 @@ class PoneApc(APM.PagedApc):
         )
         self.idx.diag = diag_on() or branch_record_on()
         self.idx.touch_path = os.environ.get("PONE_APC_TOUCH_PATH", "0") == "1"
+        self.idx.track_src = view_prefix_on()
         self.branch_hint, self.branch = (
             {},
             {},
@@ -864,6 +938,8 @@ class PoneApc(APM.PagedApc):
         self.d2d = None
         self.xr = None  # PoneXrow (build, with DSV41_APC_PAGED_XROW=1)
         self.stage = {}  # layer -> the carry restore's staging (build)
+        # PONE_APC_CONTIG_ROWS (build): the one staging tensor [1, 1, cnl x 128, 512], layer j of a part at rows j x 128 (byte offsets coff)
+        self.cstage, self.cnl, self.coff = None, None, None
         self.host_fallback = False
         self._auto_n = itertools.count()
         self.stats = dict(
@@ -900,10 +976,12 @@ class PoneApc(APM.PagedApc):
         return {L: int(ix.ratio) for L, ix in ow.items()}, {L: ix.k_cache for L, ix in ow.items()}
 
     # ---- stores (before the first trace capture)
-    def build(self, carry_like=None, halo_dst=None, xrow_lat=None):
+    def build(self, carry_like=None, halo_dst=None, xrow_lat=None, contig_nl=None):
         """allocate the stores + compile their programs; idempotent. ``carry_like``: a [1, 1, 128, 512] bf16 ROW_MAJOR tensor of P's carry
         format (the save programs' warm-up; None: a zeros tensor made and freed here); ``halo_dst``: {layer: [U, 1, 128, 512]} the
-        store's per-user halos (ST-3; the restore programs' warm-up, None: not warmed: TODO(store))."""
+        store's per-user halos (ST-3; the restore programs' warm-up, None: not warmed: TODO(store)). ``contig_nl`` (PONE_APC_CONTIG_ROWS):
+        the store's load batch (store.load_nl, the warmed gather shape); None: PONE_WIRE_LOAD_NL, else the parts' layer count.
+        """
         if self.ks is not None:
             return
         ttnn = _ttnn()
@@ -956,6 +1034,8 @@ class PoneApc(APM.PagedApc):
                 )
                 for L in allL
             }
+            if contig_rows_on() and allL:
+                self._build_contig(contig_nl, allL)
             if xrow_on():
                 self.xr = PoneXrow(m, self.ks, self.hs, lat=xrow_lat)
                 self.xr.warm()
@@ -971,6 +1051,32 @@ class PoneApc(APM.PagedApc):
                 f"{p} {self.hs.K[p]} x {len(self.hs.layers[p])} layers = {v / 2**20:.0f} MiB" for p, v in hb.items()
             )
             + f" per chip), programs warmed in {time.perf_counter() - t0:.1f} s"
+        )
+
+    def _build_contig(self, contig_nl, allL):
+        """PONE_APC_CONTIG_ROWS: the one staging tensor (persistent, before rel7's captures) + its warm restore of every part (all SKIP)"""
+        ttnn = _ttnn()
+        m = self.model
+        nl = contig_nl if contig_nl is not None else os.environ.get("PONE_WIRE_LOAD_NL") or len(allL)
+        nl = int(nl)
+        big = max(len(v) for v in self.hs.layers.values())
+        if nl < big:
+            raise ValueError(f"PONE_APC_CONTIG_ROWS: the load batch nl={nl} holds fewer layers than a part ({big})")
+        banks = ttnn.get_memory_view(m.md, ttnn.BufferType.DRAM).num_banks
+        self.coff = contig_offsets(nl, banks)
+        contiguous_rows(None, [])  # (the store's class is importable: fail at build, not at the first hit)
+        self.cnl = nl
+        self.cstage = ttnn.zeros(
+            [1, 1, nl * WINDOW, HALO_W],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=m.md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for p in self.hs.store:
+            self.hs.run_contig(p, {}, self.cstage, self.coff)
+        self.log(
+            f"pone APC: contiguous carry staging [1, 1, {nl} x 128, 512] ({nl * WINDOW * ROW_B / 2**20:.1f} MiB a chip, {banks} DRAM banks)"
         )
 
     def store_mib_per_bank(self):
@@ -1122,15 +1228,26 @@ class PoneApc(APM.PagedApc):
             if part not in self.hs.store or slot is None or int(slot) < 0:
                 continue
             if put_carry is not None or rows_only:
+                contig = (
+                    rows_only and self.cstage is not None
+                )  # (PONE_APC_CONTIG_ROWS: the rows path only; a ring write needs per-layer rows)
                 t_h = time.perf_counter()
-                self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
+                if contig:
+                    self.hs.run_contig(part, {b // U: int(slot)}, self.cstage, self.coff)
+                else:
+                    self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
                 self.t_halo += time.perf_counter() - t_h
                 if put_carry is not None and not rows_only:
                     for L in self.hs.layers[part]:
                         put_carry(L, self.stage[L], h)
                 else:
                     self.stats["ring_puts_skipped"] = self.stats.get("ring_puts_skipped", 0) + len(self.hs.layers[part])
-                rows = {L: self.stage[L] for L in self.hs.layers[part]}
+                if contig:
+                    # (rewritten by the next part / hit: CQ order, as the per-layer stage; the store's batched load reads it first)
+                    rows = contiguous_rows(self.cstage, self.hs.layers[part])
+                    self.stats["contig_restores"] = self.stats.get("contig_restores", 0) + 1
+                else:
+                    rows = {L: self.stage[L] for L in self.hs.layers[part]}
             elif halo_dst is not None:
                 t_h = time.perf_counter()
                 self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
@@ -1375,6 +1492,12 @@ class PoneApc(APM.PagedApc):
             # includes the store's bind and the driver's wait; busy-row / halo loss as rel7's line)
             f"; restore wall {1e3 * self.stats.get('restore_wall_s', 0.0):.1f} ms; busy-row loss {s['busy_loss']} ({s['busy_loss_tokens']} tok), "
             f"halo loss {s['halo_loss']} ({s['halo_loss_tokens']} tok)"
+            # (PONE_STORE_VIEW_PREFIX: hits bound with a view source / without one (cross-row, dup block below the tip, re-bound id))
+            + (
+                f"; view src {self.stats.get('view_src', 0)} none {self.stats.get('view_src_none', 0)}"
+                if self.idx.track_src
+                else ""
+            )
         )
 
 
@@ -1426,17 +1549,29 @@ class ApcBackend:
         self.diag = diag_on()
         self.split = {}
         self.parked = {}  # user -> the position its request parked at through a record (park / unpark)
+        # PONE_STORE_VIEW_PREFIX=1 (default off): begin passes keys= (the request's key tokens) and src= (whose pool rows [0, h) are) to
+        # inner.begin -> store.bind; vkeys: user -> the keys its request was bound with (``view_keys``: wire's unpark passes the same)
+        self.vp, self.vkeys = view_prefix_on(), {}
+        if self.vp and not _takes_kw(inner.begin, ("keys", "src")):
+            raise RuntimeError(
+                "pone APC: PONE_STORE_VIEW_PREFIX=1 but inner.begin takes no keys= / src= (compose wire's VIEW_PREFIX bind)"
+            )
         if hasattr(inner, "set_apc"):
             inner.set_apc(
                 self
             )  # (wire's rr scheduling parks / unparks through park() / unpark() when its switch halos cannot)
 
     # PBackend
-    def begin(self, user, rid, start, total, nocommit):
+    def begin(self, user, rid, start, total, nocommit, keys=None, **kw):
         """the bind, in the resume contract's order (state/pone_apc_resume_contract.md): (1) APC bind (pages); (2) a hit's key blocks -> k_cache /
         k_head; (3) the store's bind at h (page table; its views rebuilt from the pool and k_cache); (4) the hit's carry -> the user's rings
         (``inner.put_carry``) or per-user halos (``inner.halo_dst``); (5) at the first chunk, with the tokens: P's slot id history [0, h)
-        (``inner.seed_history``) and rel7's Engram history. -> h"""
+        (``inner.seed_history``) and rel7's Engram history. -> h
+        ``kw`` goes to ``inner.begin`` as it is. VIEW_PREFIX (wire 04:1xZ: PPrefill passes ``keys`` = the request's token ids, int64
+        [total], only under PONE_STORE_VIEW_PREFIX=1): ``inner.begin(..., keys=keys, src=)``, src = rid from 0, a hit's
+        ``HitPlan.src_rid`` (None when not provable: a full rebuild). With the flag on and no ``keys``: the key tokens from ``tokens=`` in
+        ``kw`` or the hook's key-token cache of ``rid`` (None when neither has them: the store tracks nothing). Keys shorter than h -> None.
+        """
         u = int(user)
         tp = time.perf_counter()
         h, plan = self.apc.begin(user, rid, start, total, nocommit)
@@ -1450,7 +1585,11 @@ class ApcBackend:
             dk = time.perf_counter() - tk
             if sp is not None:
                 sp["keys"] = 1e3 * dk
-        self.inner.begin(user, rid, h, total, nocommit)
+        if self.vp or keys is not None:
+            kw = dict(
+                kw, keys=self._view_keys(u, rid, total, h, kw.get("tokens"), keys), src=self._view_src(rid, h, plan)
+            )
+        self.inner.begin(user, rid, h, total, nocommit, **kw)
         if plan is not None:
             put = getattr(self.inner, "put_carry", None)
             dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
@@ -1480,6 +1619,45 @@ class ApcBackend:
         if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
             self.lag[u] = (h, int(start))
         return h
+
+    def _view_src(self, rid, h, plan):
+        """(PONE_STORE_VIEW_PREFIX) the request whose pool rows the binding's [0, h) bytes are: its own rid from 0; a hit's src_rid"""
+        if int(h) <= 0:
+            return rid
+        src = getattr(plan, "src_rid", None)
+        k = "view_src" if src is not None else "view_src_none"
+        self.apc.stats[k] = self.apc.stats.get(k, 0) + 1
+        return src
+
+    def _view_keys(self, u, rid, total, h, tokens, keys=None):
+        """(PONE_STORE_VIEW_PREFIX) the keys the store compares with its views' contents: the caller's ``keys`` (wire: token ids; safe, the
+        store keeps m <= h and a valid src makes [0, min(h, end)) exact whatever the keys), else the key tokens from ``tokens`` (cached
+        for commit, which reuses them for the same tokens object) or the plugin hook's key-token cache of (rid, total); None when none of
+        them has them or they are shorter than h (the store then tracks nothing: full rebuilds, exact)"""
+        k = keys
+        if k is not None:
+            pass
+        elif tokens is not None:
+            t = tokens if isinstance(tokens, torch.Tensor) else torch.as_tensor(np.asarray(tokens))
+            k = self.apc._key_array(u, t.reshape(-1))
+            self.apc.ktok[u] = (tokens, k)
+        elif rid is not None:
+            cache = getattr(self.apc.hook, "__dict__", {}).get("_kt_cache") or {}
+            for key in reversed(list(cache.keys())):
+                if key[0] == rid and int(key[1]) == int(total) and cache[key] is not None:
+                    k = cache[key]
+                    break
+        if k is not None and int(np.shape(k)[0]) < int(h):
+            k = None
+        if k is None:
+            self.vkeys.pop(u, None)
+        else:
+            self.vkeys[u] = k
+        return k
+
+    def view_keys(self, user):
+        """the keys ``user``'s request was bound with (PONE_STORE_VIEW_PREFIX; None: none): wire's unpark passes the same keys"""
+        return self.vkeys.get(int(user))
 
     def _restore(self, user, tokens):
         got = self.pending_restore.pop(int(user), None)
@@ -1654,7 +1832,15 @@ class ApcBackend:
         """PONE_APC_RING_PUT=0 (default 1: the ring write stays): skip the resume-time ring write when the inner loads P's carry from the
         restored rows (``carry_restored(rows=)``) and has a ring write to skip; without the hook the rows would reach nobody -> ring write
         """
-        return os.environ.get("PONE_APC_RING_PUT", "1") == "0" and put is not None and done is not None
+        on = os.environ.get("PONE_APC_RING_PUT", "1") == "0" and put is not None and done is not None
+        if on and self.apc.cstage is not None:
+            # (PONE_APC_CONTIG_ROWS: the staging must have the store's warmed batch shape, else its load asserts after the restore)
+            nl = getattr(getattr(self.inner, "store", None), "load_nl", None)
+            if nl is not None and int(nl) != int(self.apc.cnl):
+                raise RuntimeError(
+                    f"pone APC: PONE_APC_CONTIG_ROWS staging has {self.apc.cnl} layers, the store's load batch {nl} (build(contig_nl=))"
+                )
+        return on
 
     def _log_split(self, u, end):
         sp = self.split.pop(int(u), None)
@@ -1693,4 +1879,5 @@ class ApcBackend:
         self.lag.pop(u, None)
         self.pending_restore.pop(u, None)
         self.pos.pop(u, None)
+        self.vkeys.pop(u, None)
         self.inner.drop(u)

@@ -208,9 +208,13 @@ class FakeLat:
 def _emu_halo_rows(fk):
     """paged_kernels/halo_rows.cpp in torch (ROW_MAJOR pages = rows)"""
 
-    def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=1024, ppu=128):
+    def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=1024, ppu=128, addrs=None):
+        """``addrs`` (contiguous staging): layer l's base address; the DRAM-interleaved page model (page i on bank i % banks at
+        base + (i // banks) x page_b) turns base offset o into page offset (o / page_b) x banks of the tensor (``fk.banks``, default 8)
+        """
         NL = len(halos)
         K = store.shape[0] // NL
+        banks = getattr(fk, "banks", 8)
         for k in store.d:
             T = tab.d[k].long()
             S = store.d[k].reshape(K, NL, 128, -1)
@@ -220,12 +224,20 @@ def _emu_halo_rows(fk):
                     continue
                 for l, h in enumerate(halos):
                     assert h.is_allocated(), "halo rows freed before the save"
-                    H = h.d[k].reshape(lanes, 128, -1)
+                    if addrs is None:
+                        H = h.d[k].reshape(lanes, 128, -1)
+                    else:
+                        assert lanes == 1, "the contiguous staging is P's carry rows (lanes 1)"
+                        off = int(addrs[l]) - h.buffer_address()
+                        assert off >= 0 and off % page_b == 0, off
+                        pb = off // page_b * banks
+                        H = h.d[k].reshape(-1, h.d[k].shape[-1])[pb : pb + 128].reshape(1, 128, -1)
+                        assert H.shape[1] == 128, "a layer's rows past the staging tensor"
                     if direction == "save":
                         S[slot, l] = H[u]
                     else:
                         H[u] = S[slot, l]
-        fk.calls.append(("halo_rows", direction, lanes))
+        fk.calls.append(("halo_rows", direction, lanes) + (("contig",) if addrs is not None else ()))
 
     return halo_rows
 
@@ -1905,3 +1917,399 @@ def test_seed_history_sets_the_slot_history_and_image_sentinels():
     assert torch.equal(st.history[:1000], toks[:1000]) and bool((st.history[1000:1050] == -5).all())
     assert torch.equal(st.history[1050:2040], toks[1050:2040]) and bool((st.history[2040:2048] == -5).all())
     assert bool((st.history[2048:] == 0).all()) and st.engram_where == "host"
+
+
+# ==================================================================================================== PONE_STORE_VIEW_PREFIX: HitPlan.src_rid + keys
+class FakeVP(FakeP):
+    """the store side of PONE_STORE_VIEW_PREFIX (store 60ac9510753, p_views.ViewContent): ONE set of read views, its content = (keys, end, rid,
+    snap). snap = what the views hold per 128-token page position: the WRITE STAMP of the pool page it was built from (every chunk write of a
+    page gets a new stamp, so page reuse or another computation of the same tokens never compares equal). A bind at h keeps m = LCP(keys)
+    floored to 512 when src == content.rid (else 0) and rebuilds [m, h) from the user's page table; ``mismatch`` lists binds whose KEPT prefix
+    differs from the pool rows the binding resumes from (not bit-exact). ``force_src``: a mutation overriding a hit's src.
+    """
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.writer, self.stamp, self.view = {}, 0, None
+        self.binds, self.ms, self.mismatch, self.force_src = [], [], [], None
+
+    def _pool_snap(self, user, a, b):
+        row, pages = user // U, self.m.pool.allocs[user // U].pages[user]
+        return [self.writer.get((row, pages[j])) for j in range(a // 128, b // 128)]
+
+    def begin(self, user, rid, start, total, nocommit, keys=None, src=None, tokens=None):
+        super().begin(user, rid, start, total, nocommit)
+        self.binds.append(dict(user=user, rid=rid, start=start, keys=keys, src=src, tokens=tokens))
+        if self.force_src is not None and start > 0:
+            src = self.force_src
+        if keys is None:
+            self.view = None
+            return
+        keys = torch.as_tensor(np.asarray(keys), dtype=torch.int64).reshape(-1)
+        c, m = self.view, 0
+        if start > 0 and c is not None and src is not None and src == c["rid"]:
+            n = min(start, c["end"], int(c["keys"].shape[0]), int(keys.shape[0]))
+            d = torch.nonzero(c["keys"][:n] != keys[:n])
+            m = (int(d[0, 0]) if d.numel() else n) // 512 * 512
+        kept = c["snap"][: m // 128] if m else []
+        if kept != self._pool_snap(user, 0, m):
+            self.mismatch.append((rid, m))
+        self.ms.append((rid, start, m))
+        self.view = dict(keys=keys, end=start, rid=rid, user=user, snap=kept + self._pool_snap(user, m, start))
+
+    def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+        out = super().chunk(user, tokens, lo, hi, size, final, vis, want_logits)
+        row, pages = user // U, self.m.pool.allocs[user // U].pages[user]
+        for j in range(lo // 128, -(-hi // 128)):
+            self.stamp += 1
+            self.writer[(row, pages[j])] = self.stamp
+        v = self.view
+        if v is not None and v["user"] == user:
+            v["snap"] = v["snap"][: lo // 128] + self._pool_snap(user, lo, -(-hi // 128) * 128)
+            v["end"] = int(hi)
+        return out
+
+
+def _mk_vp(fk, monkeypatch, on=True):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1" if on else "0")
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeVP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(halo_dst=p.halos, xrow_lat=FakeLat(m))
+    return m, pa, p, be
+
+
+def _vp_request(be, m, user, rid, toks, start, tokens=True, keys=None):
+    """PPrefill with a VIEW_PREFIX bind: begin(..., tokens=) (or wire's keys= token ids) then the chunks and first"""
+    total = len(toks)
+    kw = dict(tokens=toks) if tokens else {}
+    if keys is not None:
+        kw["keys"] = keys
+    h = be.begin(user, rid, start, total, False, **kw)
+    for lo, hi, size in _plan_chunks(h, total):
+        be.chunk(user, toks, lo, hi, size, hi == total, None, False)
+    be.first([user], False)
+    return h
+
+
+def _vp_hit(pa, rid, toks):
+    h, _ = pa.hook.plan_hit(rid, toks, len(toks))
+    return h, (pa.idx.reservation(rid).user if h else 0)
+
+
+def test_view_src_multi_turn_keeps_every_view_row(fk, monkeypatch):
+    """turn 1 cold, turn 2 hits its tip (src = turn 1), turn 3 hits turn 2's tip (src = turn 2, whose blocks start at its own resume
+    point): each resume keeps the whole hit (m == h, nothing rebuilt), the kept rows are the pool rows (stamps equal)"""
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    assert pa.idx.track_src
+    t1 = _toks(170, 9000)
+    _vp_request(be, m, 0, "a", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(171, 600)])
+    h2, u2 = _vp_hit(pa, "a2", t2)
+    assert h2 == 8704
+    _vp_request(be, m, u2, "a2", t2, h2)
+    assert p.binds[-1]["src"] == "a" and p.ms[-1] == ("a2", 8704, 8704)
+    _abort(be, m, u2)
+    t3 = np.concatenate([t2, _toks(172, 600)])
+    h3, u3 = _vp_hit(pa, "a3", t3)
+    assert h3 == 9216, h3
+    _vp_request(be, m, u3, "a3", t3, h3)
+    assert p.binds[-1]["src"] == "a2" and p.ms[-1] == ("a3", 9216, 9216)
+    assert p.mismatch == [] and pa.stats["view_src"] == 2 and pa.stats.get("view_src_none", 0) == 0
+    assert "view src 2 none 0" in pa.line()
+    _abort(be, m, u3)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_view_src_none_after_a_dup_block(fk, monkeypatch, force):
+    """B resumes at A's mid-path record (5120, src = A: exact), recomputes A's block 5632 (a dup: the index keeps A's pages, B's rows went to
+    its private pages) and publishes its own blocks above it: C hitting B's tip gets src None (full rebuild, exact). The mutation
+    (force_src = B) keeps B's views over the dup block: the kept rows are not the pool rows C resumes from"""
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    ta = _toks(173, 9000)  # (records 5120 + tip 8704)
+    _vp_request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    tb = np.concatenate([ta[:6000], _toks(174, 3000)])
+    hb, ub = _vp_hit(pa, "b", tb)
+    assert hb == 5120
+    _vp_request(be, m, ub, "b", tb, hb)
+    assert p.binds[-1]["src"] == "a" and p.ms[-1] == ("b", 5120, 5120) and p.mismatch == []
+    _abort(be, m, ub)
+    tc = np.concatenate([tb, _toks(175, 600)])
+    hc, uc = _vp_hit(pa, "c", tc)
+    assert hc == 8704
+    p.force_src = "b" if force else None
+    _vp_request(be, m, uc, "c", tc, hc)
+    assert p.binds[-1]["src"] is None and pa.stats["view_src_none"] == 1
+    if force:
+        assert p.mismatch and p.mismatch[0][0] == "c", p.mismatch  # (the hazard the guard closes is real)
+    else:
+        assert p.ms[-1] == ("c", 8704, 0) and p.mismatch == []
+    _abort(be, m, uc)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_view_src_none_after_the_id_rebinds(fk, monkeypatch, force):
+    """request "a" runs, then binds again from 0 under the same id (a preempt-recompute: every block a dup, its rows in private pages, the
+    views tagged "a" again): a hit on the first binding's blocks gets src None. The mutation (src "a") keeps binding 2's rows
+    """
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    ta = _toks(176, 9000)
+    _vp_request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    _vp_request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([ta, _toks(177, 600)])
+    h2, u2 = _vp_hit(pa, "a2", t2)
+    assert h2 == 8704
+    p.force_src = "a" if force else None
+    _vp_request(be, m, u2, "a2", t2, h2)
+    assert p.binds[-1]["src"] is None
+    assert bool(p.mismatch) == force, p.mismatch
+    _abort(be, m, u2)
+    _all_refs_zero(pa)
+
+
+def test_view_src_cross_row_then_local(fk, monkeypatch):
+    """a cross-row hit binds with src None (its pages are fresh copies); the receiving row's next turn hits the copied + computed blocks
+    locally with src = the cross-row request, keeping the whole hit"""
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    t1 = _toks(178, 6000)
+    _vp_request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    _occupy_row(be, m, 0, _toks(179, 3000))
+    t2 = np.concatenate([t1, _toks(180, 1500)])
+    hx, ux = _vp_hit(pa, "x", t2)
+    assert hx == 5632 and pa.idx.reservation("x").xrow_src == 0 and ux // U == 1
+    _vp_request(be, m, ux, "x", t2, hx)
+    assert p.binds[-1]["src"] is None and pa.stats["xrow"] == 1 and pa.stats["view_src_none"] == 1
+    for u in (ux, 0, 1):
+        _abort(be, m, u)
+    t3 = np.concatenate([t2, _toks(181, 600)])
+    hy, uy = _vp_hit(pa, "y", t3)
+    assert hy == 7168 and pa.idx.reservation("y").xrow_src == -1 and uy // U == 1, hy
+    _vp_request(be, m, uy, "y", t3, hy)
+    assert p.binds[-1]["src"] == "x" and p.ms[-1] == ("y", 7168, 7168) and p.mismatch == []
+    _abort(be, m, uy)
+    _all_refs_zero(pa)
+
+
+def test_view_keys_from_the_hook_cache_and_kw_forwarding(fk, monkeypatch):
+    """begin forwards its keyword args (tokens=) to inner.begin; without tokens the keys come from the hook's key-token cache of the planned
+    request; a cold bind's src is its own rid; ``view_keys`` returns what the request was bound with"""
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    t1 = _toks(182, 9000)
+    _vp_request(be, m, 0, "a", t1, 0)
+    assert p.binds[-1]["src"] == "a" and p.binds[-1]["tokens"] is t1 and np.array_equal(p.binds[-1]["keys"], t1)
+    assert np.array_equal(be.view_keys(0), t1)
+    _abort(be, m, 0)
+    assert be.view_keys(0) is None
+    t2 = np.concatenate([t1, _toks(183, 600)])
+    h2, u2 = _vp_hit(pa, "a2", t2)
+    _vp_request(be, m, u2, "a2", t2, h2, tokens=False)
+    assert p.binds[-1]["tokens"] is None and np.array_equal(p.binds[-1]["keys"], t2) and p.binds[-1]["src"] == "a"
+    assert p.ms[-1] == ("a2", 8704, 8704) and p.mismatch == []
+    _abort(be, m, u2)
+    # wire 04:1xZ: PPrefill probes begin for ``keys`` and passes the token ids; they go to inner.begin as they are, with src
+    import inspect
+
+    assert "keys" in inspect.signature(be.begin).parameters
+    t3 = np.concatenate([t2, _toks(186, 600)])
+    h3, u3 = _vp_hit(pa, "a3", t3)
+    ids = torch.as_tensor(t3)
+    _vp_request(be, m, u3, "a3", t3, h3, tokens=False, keys=ids)
+    assert p.binds[-1]["keys"] is ids and p.binds[-1]["src"] == "a2" and p.ms[-1] == ("a3", h3, h3) and p.mismatch == []
+    _abort(be, m, u3)
+    _all_refs_zero(pa)
+
+
+def test_view_prefix_off_is_unchanged(fk, monkeypatch, expect_error):
+    """flag off (default): no source tracking, src_rid None, inner.begin gets neither keys nor src; flag on with an inner whose begin takes
+    no keys / src: refused at construction"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m, pa, p, be = _mk_vp(fk, monkeypatch, on=False)
+    assert not pa.idx.track_src
+    t1 = _toks(184, 9000)
+    _vp_request(be, m, 0, "a", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(185, 600)])
+    h2, u2 = _vp_hit(pa, "a2", t2)
+    plan = pa.idx.reservation("a2")
+    _vp_request(be, m, u2, "a2", t2, h2)
+    assert plan.src_rid is None and all(b["keys"] is None and b["src"] is None for b in p.binds)
+    assert "view src" not in pa.line() and "view_src" not in pa.stats
+    _abort(be, m, u2)
+    _all_refs_zero(pa)
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    m2 = FakeModel(fk)
+    pa2 = PA.PoneApc(m2, log=m2.log)
+    with expect_error(RuntimeError, "takes no keys"):
+        PA.ApcBackend(FakeP(fk, m2, pa2.parts), pa2)
+
+
+# ==================================================================================================== PONE_APC_CONTIG_ROWS: one staging tensor
+class _ContiguousRows:
+    """store_api.ContiguousRows (store a60da985d5a) as the store defines it"""
+
+    def __init__(self, tensor, layers):
+        self.tensor, self.layers = tensor, [int(L) for L in layers]
+
+    def __contains__(self, layer):
+        return int(layer) in self.layers
+
+
+class FakeContigP(FakeTailP):
+    """+ the store's batched exact load (p_views.RingCarryLoader.load_rows_all): a ContiguousRows of [1, 1, nl x 128, 512] (nl = the
+    store's load batch), layer rows.layers[j] at rows j x 128 of the user's mesh row; read inside the hook (the load enqueues there)
+    """
+
+    def __init__(self, *a, nl=8, **k):
+        super().__init__(*a, **k)
+        from types import SimpleNamespace
+
+        self.store = SimpleNamespace(load_nl=nl)
+
+    def carry_restored(self, user, part, h, layers, rows=None):
+        if not isinstance(rows, _ContiguousRows):
+            return super().carry_restored(user, part, h, layers, rows)
+        self.calls.append(("carry_restored", user, part, int(h), tuple(layers), "contig"))
+        t = rows.tensor
+        nl = self.store.load_nl
+        assert t.is_allocated() and tuple(t.shape) == (1, 1, nl * 128, 512), t.shape
+        assert all(int(L) in rows for L in layers), (layers, rows.layers)
+        R = t.d[(user // U, 2)].reshape(nl * 128, -1)
+        self.restored_rows[part] = {
+            int(L): R[rows.layers.index(int(L)) * 128 : (rows.layers.index(int(L)) + 1) * 128].clone() for L in layers
+        }
+
+
+def _mk_contig(fk, monkeypatch, banks=8, nl=8, ring_put="0", contig="1", store_nl=None):
+    """part A 0-3 + part B 4-5 (zone 2560, tip rule), RING_PUT / CONTIG_ROWS as given, the store's ContiguousRows and a DRAM bank count"""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    for k, v in (
+        ("PONE_APC_PART_B", "4-5"),
+        ("PONE_APC_ZONE", "2560"),
+        ("DSV41_APC_PAGED_HALO_B", "8"),
+        ("PONE_APC_B_RULE", "tip"),
+        ("PONE_APC_RING_PUT", ring_put),
+        ("PONE_APC_CONTIG_ROWS", contig),
+    ):
+        monkeypatch.setenv(k, v)
+    mod = types.ModuleType("models.demos.deepseek_v41_flash_d_p.tt.store_api")
+    mod.ContiguousRows = _ContiguousRows
+    monkeypatch.setitem(sys.modules, "models.demos.deepseek_v41_flash_d_p.tt.store_api", mod)
+    fk.BufferType = SimpleNamespace(DRAM="dram", L1="l1")
+    fk.get_memory_view = lambda md, bt: SimpleNamespace(num_banks=banks)
+    fk.banks = banks
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeContigP(fk, m, pa.parts, nl=nl if store_nl is None else store_nl)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m), contig_nl=nl)
+    return m, pa, p, be
+
+
+def _contig_hit(fk, pa, p, be, m, ext=1500):
+    t1 = _toks(190, 9000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(191, ext)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    fk.calls.clear()
+    return t2, hit, user
+
+
+@pytest.mark.parametrize("ext,want_b", [(1500, True), (6000, False)])
+def test_contig_rows_restore_equals_per_layer(fk, monkeypatch, ext, want_b):
+    """PONE_APC_CONTIG_ROWS=1 + RING_PUT=0: each part's records are restored by ONE kernel call into the one staging tensor and reach
+    carry_restored as a ContiguousRows; the store's batched load reads, for every layer, exactly the rows the per-layer stage holds
+    (== P's carry at h); no ring write"""
+    m, pa, p, be = _mk_contig(fk, monkeypatch)
+    assert (
+        pa.cstage is not None
+        and tuple(pa.cstage.shape) == (1, 1, 8 * 128, 512)
+        and pa.coff[:3] == [0, 16 * 1024, 32 * 1024]
+    )
+    t2, hit, user = _contig_hit(fk, pa, p, be, m, ext)
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    parts = ["A", "B"] if want_b else ["A"]
+    done = [c for c in p.calls if c[0] == "carry_restored"]
+    assert [c[2] for c in done] == parts and all(c[-1] == "contig" for c in done), done
+    assert [c for c in fk.calls if c[0] == "halo_rows"] == [("halo_rows", "restore", 1, "contig")] * len(parts)
+    assert not [c for c in p.calls if c[0] == "put_carry"] and pa.stats["contig_restores"] == len(parts)
+    for L in pa.parts["A"]:
+        assert torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)), L
+    if want_b:
+        # (the same bytes as the per-layer stage: restore part B's record there too and compare)
+        assert set(p.restored_rows["B"]) == set(pa.parts["B"])
+        rec = pa.idx.record_at("r", hit)
+        assert rec is not None and rec[1] >= 0
+        pa.hs.run("B", "restore", 1, {user // U: int(rec[1])}, pa.stage)
+        for L in pa.parts["B"]:
+            assert torch.equal(p.restored_rows["B"][L], pa.stage[L].d[(user // U, 2)].reshape(128, -1)), L
+    lo, hi, size = _plan_chunks(hit, len(t2))[0]
+    be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    be.first([user], False)
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+def test_contig_rows_wrong_bank_model_is_caught(fk, monkeypatch, expect_error):
+    """the emulator's DRAM page model with 4 banks under offsets computed for 8 (the mutation): the rows land at the wrong place and the
+    store's load reads another layer's rows; a bank count that does not divide 128 is refused at build"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m, pa, p, be = _mk_contig(fk, monkeypatch)
+    fk.banks = 4
+    t2, hit, user = _contig_hit(fk, pa, p, be, m, 6000)
+    be.begin(user, "r", hit, len(t2), False)
+    assert not all(torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)) for L in pa.parts["A"])
+    _abort(be, m, user)
+    with expect_error(ValueError, "do not divide"):
+        PA.contig_offsets(8, 7)
+    assert PA.contig_offsets(3, 1) == [0, 128 * 1024, 256 * 1024]
+
+
+def test_contig_rows_off_or_ring_put_keeps_per_layer(fk, monkeypatch):
+    """CONTIG_ROWS=0: no staging tensor, per-layer rows (dict); CONTIG_ROWS=1 with the ring write on (RING_PUT=1): the per-layer stage
+    (put_carry needs a tensor a layer), the hook gets the dict"""
+    for contig, ring_put in (("0", "0"), ("1", "1")):
+        m, pa, p, be = _mk_contig(fk, monkeypatch, ring_put=ring_put, contig=contig)
+        assert (pa.cstage is None) == (contig == "0")
+        t2, hit, user = _contig_hit(fk, pa, p, be, m, 6000)
+        be.begin(user, "r", hit, len(t2), False)
+        done = [c for c in p.calls if c[0] == "carry_restored"]
+        assert done and all(c[-1] != "contig" for c in done) and not pa.stats.get("contig_restores")
+        assert [c for c in fk.calls if c[0] == "halo_rows"] == [("halo_rows", "restore", 1)]
+        assert bool([c for c in p.calls if c[0] == "put_carry"]) == (ring_put == "1")
+        for L in pa.parts["A"]:
+            assert torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)), L
+        _abort(be, m, user)
+        _all_refs_zero(pa)
+
+
+def test_contig_rows_batch_mismatch_and_build(fk, monkeypatch, expect_error):
+    """the staging's nl must be the store's load batch (else refused before the restore); build warms the contiguous restore of every
+    part; nl smaller than a part is refused"""
+    m, pa, p, be = _mk_contig(fk, monkeypatch, nl=8, store_nl=6)
+    t2, hit, user = _contig_hit(fk, pa, p, be, m, 6000)
+    with expect_error(RuntimeError, "load batch 6"):
+        be.begin(user, "r", hit, len(t2), False)
+    fk.calls.clear()
+    with expect_error(ValueError, "fewer layers"):
+        _mk_contig(fk, monkeypatch, nl=3)

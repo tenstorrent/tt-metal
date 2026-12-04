@@ -106,6 +106,10 @@ class HitPlan:
     xrow_src: int = (
         -1
     )  # cross-row hit (DSV41_APC_PAGED_XROW): the mesh row that HOLDS the blocks (block_ids / key_slots / halo_* name slots of THAT row, page_ids are fresh private pages of ``row``)
+    # pone (``BlockIndex.track_src``, PONE_STORE_VIEW_PREFIX; None when off = rel7 unchanged): set at ``bind`` of a local hit to the request id whose
+    # page table holds this hit's [0, hit_tokens) pages (the request that committed the deepest block, every block above its own resume point
+    # its own, and that request's binding still the latest of its id); None when not provable (cross-row copy, a dup block in between, a re-bound id)
+    src_rid: object = None
 
     @property
     def src_row(
@@ -148,11 +152,13 @@ class _Block:
         "state",
         "infl",
         "tipb",
+        "src",
     )
 
     def __init__(self, bid, row, idx, key, parent, pages, key_slot):
         self.id, self.row, self.idx, self.key, self.parent = bid, row, idx, key, parent
         self.pages, self.key_slot = pages, key_slot
+        self.src = None  # (track_src: (req id, binding gen) when the block and all its ancestors are pages of that binding's page table)
         self.halo_a = self.halo_b = -1
         self.b_zone = (
             1 << 60
@@ -189,6 +195,9 @@ class _Req:
         self.chain = None
         self.prompt_len = 0
         self.xsrc = None  # cross-row hit: the donor blocks (also in ``held`` until ``xrow_finish``)
+        # (track_src) gen: this binding's number (0 = untracked); cdep: its leading blocks whose index pages ARE its page table's; tip: the planned
+        # hit's deepest block
+        self.gen, self.cdep, self.tip = 0, 0, None
 
 
 def _locked(fn):
@@ -275,6 +284,11 @@ class BlockIndex:
         # touch_path (pone, PONE_APC_TOUCH_PATH; default off = rel7 unchanged): a hit refreshes the halo records of EVERY block of its path, not only
         # the tip's (a shared prefix's records are passed by every hit through them; keeps them ahead of the LRU)
         self.touch_path = False
+        # track_src (pone, PONE_STORE_VIEW_PREFIX; default off = rel7 unchanged): ``bind`` of a local hit sets ``HitPlan.src_rid``, the request id whose
+        # page table holds the hit's [0, h) pages, so the store keeps a read view of that request instead of rebuilding it (``_src_of``)
+        self.track_src = False
+        self._gen = 0
+        self._rid_gen = OrderedDict()  # req id -> gen of its latest binding (bounded; a forgotten id gives no src)
         # DSV41_APC_PAGED_HALO_TIP=1 (default off): the halo records of a prompt's TIP block (the boundary the next turn of the conversation resumes at) are evicted last as long as no deeper block extends
         # the chain (a leaf): a short session's records can no longer push out the tip record of a finished giant (T24, .40 B=16 log: 30 halo losses = 5.6 M tokens at 80 / 32 slots)
         self.halo_tip = bool(halo_tip)
@@ -691,6 +705,7 @@ class BlockIndex:
         tip = path[-1]
         tip.halo_pins += 1
         req.halo_pins.append(tip)
+        req.tip = tip
         req.plan = HitPlan(
             hit_tokens=hit,
             row=ri,
@@ -861,6 +876,14 @@ class BlockIndex:
                 if prompt_len is not None:
                     req.prompt_len = int(prompt_len)
                 self.counters["binds"] += 1
+                if self.track_src:
+                    local = plan.xrow_src < 0
+                    plan.src_rid = (
+                        self._src_of(req.tip) if local else None
+                    )  # (before this binding's gen: a re-bind of the same id resumes from its previous binding's pages)
+                    # (a local hit's page table starts with its path's pages)
+                    req.cdep = len(plan.block_ids) if local else 0
+                    self._new_gen(req)
                 return plan
             self._drop(req_id)
             self._mark_lost(req_id)
@@ -890,7 +913,30 @@ class BlockIndex:
         self._busy[user] = req_id
         self.counters["binds"] += 1
         self.counters["misses_bound"] += 1
+        if self.track_src:
+            self._new_gen(req)
         return req.plan
+
+    def _new_gen(self, req):
+        """(track_src, lock held) number a new binding of ``req.id``: blocks stamped by an older binding of the same id give no src"""
+        self._gen += 1
+        req.gen = self._gen
+        self._rid_gen[req.id] = req.gen
+        self._rid_gen.move_to_end(req.id)
+        while len(self._rid_gen) > 65536:
+            self._rid_gen.popitem(last=False)
+
+    def _src_of(self, tip):
+        """(track_src, lock held) the request id whose page table holds the pages of ``tip``'s chain [0, tip end), or None. A block is stamped
+        (id, gen) at its publish only when every block below it is a page of that binding's page table (its resume path, then its own
+        publishes with no dup in between: a dup's index pages are another computation's). The ancestors cannot change while the block
+        lives (leaf-first eviction; a reset kills the block). The id must still name that binding (no re-bind since): the store's views
+        are tagged by id."""
+        s = None if tip is None else tip.src
+        if s is None or tip.state != "live":
+            return None
+        rid, gen = s
+        return rid if self._rid_gen.get(rid) == gen else None
 
     @_locked
     def restored(self, req_id):
@@ -1153,6 +1199,9 @@ class BlockIndex:
         for p in blk.pages:
             req.priv.discard(p)
         req.held.append(blk)  # (its ref was taken at begin_chunk)
+        if self.track_src and req.gen and req.cdep == cp.block_idx - 1:
+            blk.src = (req.id, req.gen)  # (its pages are req's page table slice: begin_chunk took them from req.pages)
+            req.cdep = cp.block_idx
         self.counters["commits"] += 1
         if cp.tip:
             blk.tipb = True
