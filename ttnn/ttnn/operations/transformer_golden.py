@@ -1858,6 +1858,12 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
     vt = value_dim // 32
     grid_cores = grid_x * grid_y
     heads = batch_size * num_value_heads
+    max32 = 2**32 - 1
+    if heads > max32 // 4 or grid_cores > max32:
+        raise ValueError(
+            f"B * HV * 4 and the grid's cores must fit 32 bits, got B {batch_size} HV {num_value_heads} "
+            f"grid {grid_x}x{grid_y}"
+        )
     if num_slices is not None:
         if num_slices not in (1, 2, 4):
             raise ValueError(f"num_slices must be 1, 2 or 4, got {num_slices}")

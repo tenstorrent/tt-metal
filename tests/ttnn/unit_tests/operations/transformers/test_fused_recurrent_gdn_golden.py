@@ -283,26 +283,33 @@ def test_geometry_default_num_slices(shape, num_slices):
 
 
 RULES = [
-    ("num_slices", dict(program_config=Config(num_slices=3)), r"num_slices must be 1, 2 or 4"),
-    ("num_slices divides", dict(value_dim=96, program_config=Config(num_slices=2)), r"must divide V / 32"),
-    ("units_per_core", dict(program_config=Config(units_per_core=0)), r"units_per_core must be at least 1"),
+    ("num_slices", dict(num_slices=3), r"num_slices must be 1, 2 or 4"),
+    ("num_slices divides", dict(value_dim=96, num_slices=2), r"must divide V / 32"),
+    ("units_per_core", dict(units_per_core=0), r"units_per_core must be at least 1"),
     (
         "too many cores",
-        dict(batch_size=32, program_config=Config(units_per_core=3)),
+        dict(batch_size=32, units_per_core=3),
         r"puts 384 units on 128 cores, and the grid has 110",
     ),
     ("value_dim", dict(value_dim=100), r"V must be a non-zero multiple of 32"),
     ("batch", dict(batch_size=0), r"must be at least 1"),
     ("units past 32 bits", dict(batch_size=65536, num_value_heads=65536), r"must fit 32 bits"),
-    ("grid past 32 bits", dict(grid_size=ttnn.CoreCoord(65536, 65536)), r"must fit 32 bits"),
-    ("grid coordinate past 32 bits", dict(grid_size=ttnn.CoreCoord(2**32 + 1, 1)), r"must fit 32 bits"),
+    ("grid past 32 bits", dict(grid_size=(65536, 65536)), r"must fit 32 bits"),
+    ("grid coordinate past 32 bits", dict(grid_size=(2**32 + 1, 1)), r"must fit 32 bits"),
 ]
 
 
 @pytest.mark.parametrize("case", RULES, ids=[c[0] for c in RULES])
 def test_geometry_rules(case, expect_error):
-    """Each rule of the program config fails on its own message."""
+    """Each rule of the geometry fails on its own message, in the helper and in the mirror."""
     _, kwargs, message = case
-    args = dict(batch_size=1, num_value_heads=12, value_dim=128, grid_size=ttnn.CoreCoord(11, 10))
+    args = dict(
+        batch_size=1, num_value_heads=12, value_dim=128, grid_size=(11, 10), num_slices=None, units_per_core=None
+    )
+    args.update(kwargs)
+    with expect_error(ValueError, message):
+        mirror(**args)
+    config = Config(num_slices=args.pop("num_slices"), units_per_core=args.pop("units_per_core"))
+    args["grid_size"] = ttnn.CoreCoord(*args["grid_size"])
     with expect_error(RuntimeError, message):
-        helper(**{**args, **kwargs})
+        helper(**args, program_config=config)
