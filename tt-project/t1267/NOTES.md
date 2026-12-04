@@ -50,3 +50,11 @@ forwards' seconds in cpu448/progress.jsonl and cpu1344/progress.jsonl plus the 7
 If the chain ended 3, 4, 6 or 75: the finished forwards are on disk; relaunch the same line once there is room
 (`ttp detach chain1267 --cores 4 --mem-gb 200 --resumable -- tt-project/t1267/chain1267.sh`) and point wake1267.sh at
 the new rc; after the cap (exit 3) report what is done instead and name the rest as a follow-up.
+
+## State at 20:52 PST 12-03 (run 4696, a wake before the chain's end; nothing redone)
+- chain1267 (runs/4645) still runs: all 4 forwards of 1344x768 x 39 frames ended (16:44, 17:59, 19:10, 20:21 PST;
+  4095 + 4470 + 4267 + 4240 = 17072 s, cost only), final-latents.pt saved 20:21 PST; the CPU video decode is under way
+  (448x256's took 12.3 min; this one has 2.9 times the latent positions), then the record, then `read all`.
+  Likely end 21:20-21:45 PST. wake1267.sh still probes runs/4645/chain1267.rc. tp-commit --check listed none of ours.
+- The model-card and sources lines are already in table-notes.txt (lines 10-27), so TABLE.txt carries them.
+- The final wake's steps are unchanged (see "Left for the final wake" above). Budget left at 20:52 PST: about $17.
