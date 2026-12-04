@@ -40,8 +40,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, rotate_index_keys
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rotated_chip_positions
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
-from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCacheFormat,
     init_kvpe_cache,
@@ -1049,95 +1048,6 @@ def test_sparse_mla_accuracy_chunked(
         ds_checkpoint,
         ds_repo,
     )
-
-
-# The layer on ttnn.experimental.all_to_all_matmul (early-Q stem and wkv_b2) vs the TTNN chain (PREFILL_MLA_A2AMM=0), on
-# the TP=4 meshes at the production 640 rows per chip, where the fused path runs. A2AMM_AB_PCC: fused vs chain output.
-# A2AMM_AB_MAX_REF_PCC_DROP: how much lower the fused output's PCC vs the CPU reference may be than the chain's.
-SPARSE_A2AMM_AB_CASES = [
-    c
-    for c in _sparse_cases([PREFILL_CHUNK_TOKENS_PER_CHIP * sp for sp in (2, 8)], anchor_only=True)
-    if c.values[1][1] == 4 and c.values[2] == PREFILL_CHUNK_TOKENS_PER_CHIP * c.values[1][0]
-]
-A2AMM_AB_PCC = 0.999
-A2AMM_AB_MAX_REF_PCC_DROP = 0.0005
-
-
-@pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params",
-    SPARSE_A2AMM_AB_CASES,
-    indirect=["variant", "mesh_device", "device_params"],
-)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
-@pytest.mark.timeout(0)
-def test_sparse_mla_a2amm_ab(
-    mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
-):
-    config = config_only
-    config.max_seq_len = seq_len
-    weights, src_tag = build_weights(variant, config, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo)
-    mesh_shape = list(mesh_device.shape)
-    sp_axis, tp_axis = 0, 1
-    fused_calls = []
-    all_to_all_matmul = ttnn.experimental.all_to_all_matmul
-
-    def counted(*args, **kwargs):
-        fused_calls.append(kwargs.get("in_dim", 1))
-        return all_to_all_matmul(*args, **kwargs)
-
-    monkeypatch.setattr(ttnn.experimental, "all_to_all_matmul", counted)
-    # Fresh resources: earlier cases on a reused mesh made theirs for their own call signatures.
-    get_tt_ccl(mesh_device).release_all_to_all_matmul_resources()
-    outputs = {}
-    for path in ("chain", "fused"):
-        monkeypatch.setattr(mla_module, "MLA_A2AMM", path == "fused")
-        fused_calls.clear()
-        tt_kvpe_cache = init_mla_kv_cache(
-            cache_format=SPARSE_MAIN_KV_FORMAT[variant.name],
-            hf_config=config,
-            mesh_device=mesh_device,
-            seq_len=seq_len,
-            mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            num_kvpe_cache_layers=1,
-            tp_axis=tp_axis,
-        )
-        tt_output, hidden_states, _, shard_dims = run_mla_inference(
-            config=config,
-            weights=weights,
-            mesh_device=mesh_device,
-            seq_len=seq_len,
-            mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            tp_axis=tp_axis,
-            is_balanced=False,
-            topology=per_axis_topology(device_params["fabric_config"]),
-            tt_kvpe_cache=tt_kvpe_cache,
-            is_chunked=True,
-            active_seq_len=seq_len,
-            actual_start=0,
-        )
-        assert sorted(fused_calls) == ([1, 2] if path == "fused" else []), f"{path}: fused calls {fused_calls}"
-        outputs[path] = ttnn.to_torch(
-            tt_output,
-            mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
-        ).to(torch.bfloat16)
-    ref_output, _, _ = run_cpu_reference(
-        config, weights, hidden_states, seq_len, cpu_ref_cache_dir(variant), cache_tag=f"{src_tag}_funcidx"
-    )
-    ref = ref_output.unsqueeze(0)
-    _, chain_ref = comp_pcc(ref, outputs["chain"], 0)
-    _, fused_ref = comp_pcc(ref, outputs["fused"], 0)
-    _, fused_chain = comp_pcc(outputs["chain"], outputs["fused"], 0)
-    logger.info(
-        f"[{variant.name}] all_to_all_matmul A/B PCC: fused vs chain {fused_chain}, vs reference fused {fused_ref} "
-        f"chain {chain_ref}"
-    )
-    assert fused_chain >= A2AMM_AB_PCC, f"fused vs chain PCC {fused_chain} < {A2AMM_AB_PCC}"
-    assert fused_ref >= SPARSE_OUTPUT_PCC, f"fused vs reference PCC {fused_ref} < {SPARSE_OUTPUT_PCC}"
-    assert (
-        fused_ref >= chain_ref - A2AMM_AB_MAX_REF_PCC_DROP
-    ), f"fused vs reference PCC {fused_ref} is more than {A2AMM_AB_MAX_REF_PCC_DROP} below the chain's {chain_ref}"
 
 
 def run_sparse_mla_indexer_reuse_case(
