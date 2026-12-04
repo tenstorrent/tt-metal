@@ -757,12 +757,10 @@ class Prefill:
         sub = {} if rr is not None else None
         if L in QSA_LAYERS:
             if self.qsa_ext is not None:
-                Sp, Sq = xa.shape[-2], (S + 31) // 32 * 32  # the QSA stage takes S rounded to 32 rows
-                xq = ttnn.slice(xa, [0, 0, 0, 0], [1, 1, Sq, H]) if Sq < Sp else xa
-                yp = self.qsa_ext(L, xq, slot=slot, pos0=pos0, S=S)
-                if Sq < Sp:
-                    ttnn.deallocate(xq)
-                    yp = ttnn.pad(yp, [(0, 0), (0, 0), (0, Sp - Sq), (0, 0)], 0.0)
+                Sp = xa.shape[-2]  # the QSA stage takes the padded rows (S valid; shapes follow Sp)
+                yp = self.qsa_ext(L, xa, slot=slot, pos0=pos0, S=S)
+                if yp.shape[-2] < Sp:
+                    yp = ttnn.pad(yp, [(0, 0), (0, 0), (0, Sp - yp.shape[-2]), (0, 0)], 0.0)
             else:
                 yp = self.qsa_t(L, xa, S=S, pos0=pos0, carry=carry, rec=sub)
         else:
@@ -901,6 +899,8 @@ class Prefill:
             self.timing.setdefault("chunks", []).append((S, time.time() - t0))
             for t in r:
                 ttnn.deallocate(t)
+            if self.qsa_ext is not None and hasattr(self.qsa_ext, "release"):
+                self.qsa_ext.release()  # the QSA chunk plan (rope / page-copy tables) is per chunk
             carry.pos += S
             p += S
         carry.last_logits = lg
