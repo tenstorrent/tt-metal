@@ -266,7 +266,8 @@ class Matmul2DBlocks(NamedTuple):
 
 # Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
 # production shape at the time: one ring chip's share of a 67,584-row padded length, 16,896 rows (a
-# quarter of that for the projector; `RING_MAX_PATCHES` is now 73,728, 18,432 rows a chip), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# quarter of that for the projector; `RING_MAX_PATCHES` is now 73,728, 18,432 rows a chip), with each
+# layer's kernel config and with its input and output in DRAM or L1 as in the
 # model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
 # L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
 # those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination

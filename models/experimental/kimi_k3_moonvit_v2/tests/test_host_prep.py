@@ -225,6 +225,21 @@ def test_host_fill_matches_prepare_host_inputs_for_video(config, fill_weight, t,
     assert torch.equal(cos, expected["cos"][:n]) and torch.equal(sin, expected["sin"][:n])
 
 
+@pytest.mark.parametrize("t,h,w", FILL_VIDEO_GRIDS, ids=[f"{t}x{h}x{w}" for t, h, w in FILL_VIDEO_GRIDS])
+def test_normalized_patches_into_for_video(config, t, h, w):
+    """A chunk's uint8 frames [t, H, W, 3] normalized straight into the rows: prepare_host_inputs' patches of the same
+    frames, bit for bit, in bf16 and float32."""
+    frames = np.random.default_rng(t * 1000 + h).integers(0, 256, (t, h * 14, w * 14, 3), dtype=np.uint8)
+    pixel_values, grid_thws = image_prep.pixels_to_patches(frames, config)
+    weight = torch.zeros(64, 64, config.hidden_size)
+    expected = host_prep.prepare_host_inputs(config, weight, pixel_values, grid_thws)["patches"]
+    n = t * h * w
+    for dtype in (torch.bfloat16, torch.float32):
+        rows = torch.zeros(n, config.padded_patch_dim, dtype=dtype)
+        host_fill.normalized_patches_into(rows, frames, config)
+        assert torch.equal(rows, expected[:n].to(dtype)), dtype
+
+
 def test_pos_embed_table_falls_back_for_other_weights(config):
     """A weight the batched interpolation cannot take (non-contiguous here) goes through pos_embeds itself."""
     weight = torch.randn(config.hidden_size, 64, 64).permute(1, 2, 0)

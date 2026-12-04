@@ -46,7 +46,6 @@ class TT_Patch_Merger(Module):
         merged = ttnn.reshape(x, (*batch, rows // group, frames * width))
         if frames == 1:
             return merged
-
         # Frame f's merged tokens are columns [f*width, (f+1)*width): whole tiles. Each is cast to fp32 before the
         # add, so the sum is an fp32 add of fp32 values.
         total = None

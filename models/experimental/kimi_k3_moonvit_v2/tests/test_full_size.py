@@ -25,8 +25,9 @@ it) are checked on their own; a wrong chip cannot hide behind three right ones.
 
 The other `_trace` variants are the traced perf tests: they capture the same forward in a trace, check its
 first replay (it must equal the untraced run exactly and pass the same checks), then time back-to-back
-replays on the saved input. The layer one runs TRACE_LAYER only, twice per replay, so that back-to-back
-replays alternate CCL slots (`layer_forward(twice=True)`).
+replays on the saved input. The encoder and model ones, and `test_full_size_model_trace_perf`, trace the model as
+the service does (`ModelTraces`: the encoder trace, then the merge-and-project trace of one frame). The layer one runs
+TRACE_LAYER only, twice per replay, so that back-to-back replays alternate CCL slots (`layer_forward(twice=True)`).
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoi
 from models.experimental.kimi_k3_moonvit_v2.tests import goldens
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     LOUDBOX_SHAPE,
+    ModelTraces,
     REAL,
     RING_SIZE,
     SYNTHETIC,
@@ -65,6 +67,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.patch_embed import TT_Patch_Embed
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
+from models.experimental.kimi_k3_moonvit_v2.tt.trace import ENCODER_INPUTS
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Encoder, TT_MoonViT_Vision_Model
 
@@ -88,7 +91,7 @@ MODEL_RELATIVE_RMSE = 0.17
 # 14 kW pool, `bh_sc1_high_power`.
 PERF_SIZE = SIZES["144x496"]
 GALAXY_SHAPE = (8, RING_SIZE)
-MODEL_TRACE_LIMIT_MS = {LOUDBOX_SHAPE: (2800, 3150), GALAXY_SHAPE: (3600, 4050)}
+MODEL_TRACE_LIMIT_MS = {LOUDBOX_SHAPE: (2900, 3250), GALAXY_SHAPE: (3700, 4150)}
 
 
 @pytest.fixture(params=list(SIZES.values()), ids=list(SIZES))
@@ -302,25 +305,23 @@ def test_full_size_encoder(mesh_device, sp_axis, num_links, config, reference, s
 @RING_TRACE
 @REAL
 def test_full_size_encoder_trace(mesh_device, sp_axis, num_links, config, reference, saved, size):
-    """`test_full_size_encoder` traced: patch embed and the encoder in one trace, checked on the encoder
-    output only (`test_full_size_encoder` checks the patch embed)."""
-    patch_embed, encoder, inputs, parallel = encoder_inputs(mesh_device, sp_axis, num_links, config, reference, size)
-
-    def forward():
-        x = patch_embed(inputs["patches"], inputs["pos_emb"])
-        out = encoder(x, inputs["rope"], inputs["logical_n"])
-        ttnn.deallocate(x)
-        return out
-
-    out = forward()
+    """`test_full_size_encoder` traced as the service traces it: the encoder trace of `ModelTraces` (patch embed
+    through the final norm), checked on its output only (`test_full_size_encoder` checks the patch embed), and timed
+    on its own."""
+    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, size)
+    inputs = tt.prepare_inputs(pixels, grid_thws)
+    out = tt.encode(**{k: inputs[k] for k in ENCODER_INPUTS})
     untraced = to_host(out, mesh_device, sp_axis, config, size)
     ttnn.deallocate(out)
 
-    with Trace(mesh_device, forward) as trace:
-        out = to_host(trace.replay(), mesh_device, sp_axis, config, size)
+    with ModelTraces(tt, inputs) as traces:
+        traces.replay()
+        out = to_host(traces.encoder.output, mesh_device, sp_axis, config, size)
         assert_same_as_untraced(untraced, out, "encoder")
-        check_encoder(saved, out, config, parallel, size, "traced ")
-        trace.time_replays(f"full-size {size[0]}x{size[1]} patch embed + {config.num_hidden_layers}-layer encoder")
+        check_encoder(saved, out, config, tt.parallel, size, "traced ")
+        traces.time_encoder_replays(
+            f"full-size {size[0]}x{size[1]} patch embed + {config.num_hidden_layers}-layer encoder (encoder trace)"
+        )
 
 
 def model_inputs(mesh_device, sp_axis, num_links, config, reference, size):
@@ -359,33 +360,31 @@ def test_full_size_model(mesh_device, sp_axis, num_links, config, reference, sav
 @RING_TRACE
 @REAL
 def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, reference, saved, size):
-    """`test_full_size_model` traced: the device forward (patch embed through projector) in one trace.
-    Host prep, the input writes and the gather stay outside it. Logs the traced device time, then one
-    host-in, host-out run that rewrites the inputs, replays and gathers (`run` with the trace)."""
+    """`test_full_size_model` traced as the service traces it (`ModelTraces`: the encoder trace, then the
+    merge-and-project trace of one frame). Host prep, the input writes and the gather stay outside them. Logs the
+    traced device time, then one host-in, host-out run that rewrites the inputs, replays and gathers (`run` with the
+    traces)."""
     tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, size)
     merged_n = size[0] * size[1] // config.merge_area
     inputs = tt.prepare_inputs(pixels, grid_thws)
 
-    def forward():
-        return tt(**inputs)
-
-    out = forward()
+    out = tt(**inputs)
     untraced = tt.gather_output(out, logical_n=merged_n)
     ttnn.deallocate(out)
 
-    with Trace(mesh_device, forward) as trace:
-        out = tt.gather_output(trace.replay(), logical_n=merged_n)
+    with ModelTraces(tt, inputs) as traces:
+        out = tt.gather_output(traces.replay(), logical_n=merged_n)
         assert_same_as_untraced(untraced, out, "model")
         check_model(saved, out, config, tt.parallel, size, "traced ")
-        trace.time_replays(
+        traces.time_replays(
             f"full-size {size[0]}x{size[1]} model ({config.num_hidden_layers} layers, merger, projector)"
         )
 
-        # Host in, host out. The inputs are rewritten in place, so the trace reads the new values.
+        # Host in, host out. The inputs are rewritten in place, so the traces read the new values.
         start = time.perf_counter()
         prepared = tt.prepare_inputs(pixels, grid_thws)
         written = time.perf_counter()
-        replayed = trace.replay()
+        replayed = traces.replay(prepared["frames"])
         ran = time.perf_counter()
         out = tt.gather_output(replayed, logical_n=merged_n)
         done = time.perf_counter()
@@ -403,7 +402,8 @@ def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, referenc
 @REAL
 def test_full_size_model_trace_perf(mesh_device, sp_axis, num_links, config, reference):
     """`test_full_size_model_trace` on PERF_SIZE, for time only: no saved outputs,
-    no output checks. Asserts the time per replay is within the system mesh's MODEL_TRACE_LIMIT_MS."""
+    no output checks. Asserts the time per replay (the encoder trace, then the merge-and-project trace of one frame, as
+    the service replays them) is within the system mesh's MODEL_TRACE_LIMIT_MS."""
     system_shape = tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape())
     if system_shape not in MODEL_TRACE_LIMIT_MS:
         pytest.skip(f"no time limit for system mesh {system_shape}")
@@ -411,14 +411,9 @@ def test_full_size_model_trace_perf(mesh_device, sp_axis, num_links, config, ref
     tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, PERF_SIZE)
     inputs = tt.prepare_inputs(pixels, grid_thws)
 
-    def forward():
-        return tt(**inputs)
-
-    # Untraced first: compiles the programs and allocates the ring attention buffers (`Trace`).
-    ttnn.deallocate(forward())
-
-    with Trace(mesh_device, forward) as trace:
-        milliseconds = trace.time_replays(
+    # ModelTraces runs the model untraced first: compiles the programs and allocates the ring attention buffers.
+    with ModelTraces(tt, inputs) as traces:
+        milliseconds = traces.time_replays(
             f"full-size {PERF_SIZE[0]}x{PERF_SIZE[1]} model ({config.num_hidden_layers} layers, merger, " "projector)"
         )
     assert (

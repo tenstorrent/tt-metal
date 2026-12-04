@@ -181,11 +181,26 @@ def test_rejects_non_rgb(config, expect_error, monkeypatch, mode):
         (np.zeros((28, 28, 4), np.uint8), "uint8"),
         (np.zeros((28, 42, 3), np.uint8), "W of 28"),  # whole patches, not whole merge windows
         (np.zeros((14, 28, 3), np.uint8), "H a multiple of 28"),
+        (np.zeros((2, 28, 42, 3), np.uint8), "W of 28"),
+        (np.zeros((2, 1, 28, 28, 3), np.uint8), "uint8"),
+        (np.zeros((5, 28, 28, 3), np.uint8), "t=5 frames"),
     ],
 )
 def test_pixels_to_patches_rejects(config, expect_error, pixels, message):
     with expect_error(ValueError, message):
         image_prep.pixels_to_patches(pixels, config)
+
+
+@pytest.mark.parametrize("t", [1, 2, 3, 4])
+def test_pixels_to_patches_of_a_chunk_is_its_frames(config, t):
+    """A video chunk [t, H, W, 3] gives each frame's patches, frame after frame, and grid [[t, h, w]]."""
+    frames = np.random.default_rng(t).integers(0, 256, (t, 56, 84, 3), dtype=np.uint8)
+    pixel_values, grid_thws = image_prep.pixels_to_patches(frames, config)
+    assert torch.equal(grid_thws, torch.tensor([[t, 4, 6]]))
+    each = [image_prep.pixels_to_patches(frame, config)[0] for frame in frames]
+    assert torch.equal(pixel_values, torch.cat(each))
+    assert image_prep.check_pixels(frames, config) == (t, 4, 6)
+    assert image_prep.check_pixels(frames[0], config) == (1, 4, 6)
 
 
 SIZES = ((1, 1), (35, 35), (100, 57), (1920, 1080), (8000, 300), (300, 8000), (4662, 4662))

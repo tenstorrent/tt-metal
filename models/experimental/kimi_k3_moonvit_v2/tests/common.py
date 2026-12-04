@@ -44,6 +44,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces as _ModelTraces
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace as _Trace
 
 # Weights. A test that builds `reference` carries one or both of these marks,
@@ -469,24 +470,46 @@ class MeshRows:
         return out if out.ndim == 2 else out.transpose(0, 1)
 
 
+def time_executions(
+    mesh_device, execute, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP
+) -> float:
+    """Milliseconds per `execute()` (which enqueues trace replays without waiting) on the current inputs: `warmup`
+    untimed, then `iterations` back to back with one wait for the device at the end, so that wait is spread over all
+    of them (as the CCL perf tests time their traces). Nothing is written or read in between. Logged and returned;
+    `test_full_size_model_trace_perf` asserts on the returned time."""
+    for _ in range(warmup):
+        execute()
+    ttnn.synchronize_device(mesh_device)
+    start_ns = time.perf_counter_ns()
+    for _ in range(iterations):
+        execute()
+    ttnn.synchronize_device(mesh_device)
+    milliseconds = (time.perf_counter_ns() - start_ns) / iterations / 1e6
+    logger.info(f"{label}: {milliseconds:.3f} ms per traced replay ({iterations} replays)")
+    return milliseconds
+
+
 class Trace(_Trace):
-    """`tt/trace.py`'s `Trace`, plus timing."""
+    """`tt/trace.py`'s `Trace`, plus timing. For a part of the model (a layer); the model is traced with
+    `ModelTraces`, as production traces it."""
 
     def time_replays(self, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP) -> float:
-        """Milliseconds per replay on the current inputs: `warmup` untimed replays, then `iterations` back to
-        back with one wait for the device at the end, so that wait is spread over all of them (as the
-        CCL perf tests time their traces). Nothing is written or read in between. Logged and returned;
-        `test_full_size_model_trace_perf` asserts on the returned time."""
-        for _ in range(warmup):
-            self._execute()
-        ttnn.synchronize_device(self.mesh_device)
-        start_ns = time.perf_counter_ns()
-        for _ in range(iterations):
-            self._execute()
-        ttnn.synchronize_device(self.mesh_device)
-        milliseconds = (time.perf_counter_ns() - start_ns) / iterations / 1e6
-        logger.info(f"{label}: {milliseconds:.3f} ms per traced replay ({iterations} replays)")
-        return milliseconds
+        """Milliseconds per replay (`time_executions`)."""
+        return time_executions(self.mesh_device, self._execute, label, iterations, warmup)
+
+
+class ModelTraces(_ModelTraces):
+    """`tt/trace.py`'s `ModelTraces` (the model as the service traces it), plus timing."""
+
+    def time_replays(
+        self, label: str, frames: int = 1, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP
+    ) -> float:
+        """Milliseconds per `replay(frames)`, the encoder trace then the merge-and-project trace (`time_executions`)."""
+        return time_executions(self.mesh_device, lambda: self._execute(frames), label, iterations, warmup)
+
+    def time_encoder_replays(self, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP) -> float:
+        """Milliseconds per replay of the encoder trace alone (`time_executions`)."""
+        return time_executions(self.mesh_device, self.encoder._execute, label, iterations, warmup)
 
 
 def check_ring_layer(

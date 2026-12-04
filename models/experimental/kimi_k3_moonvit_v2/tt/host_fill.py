@@ -82,30 +82,35 @@ def _as_numpy_bits(x: torch.Tensor) -> np.ndarray:
 
 
 def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonViTConfig) -> None:
-    """uint8 pixels [h*p, w*p, 3] (`image_prep.resize_image`) -> dst[:, :patch_dim] (dst [h*w, >= patch_dim] of a
-    2- or 4-byte float dtype): the patches of `image_prep.pixels_to_patches`, flattened as `host_prep.patch_rows`,
-    in window order and cast to dst's dtype, bit for bit."""
+    """uint8 pixels [h*p, w*p, 3] (`image_prep.resize_image`), or a video chunk of t such frames [t, h*p, w*p, 3] ->
+    dst[:, :patch_dim] (dst [t*h*w, >= patch_dim] of a 2- or 4-byte float dtype): the patches of
+    `image_prep.pixels_to_patches`, flattened as `host_prep.patch_rows`, in window order (each window's patches frame
+    by frame) and cast to dst's dtype, bit for bit."""
     p = config.patch_size
     kh, kw = config.merge_kernel_size
-    h, w = pixels.shape[0] // p, pixels.shape[1] // p
+    frames = pixels if pixels.ndim == 4 else pixels[None]
+    t, h, w = frames.shape[0], frames.shape[1] // p, frames.shape[2] // p
     table = _normalized_table(dst.dtype)
     out = _as_numpy_bits(dst)[:, : config.patch_dim]
-    rows_per_window_row = (w // kw) * kh * kw
+    rows_per_window_row = (w // kw) * t * kh * kw
 
     def work(i0: int, i1: int) -> None:
-        # One window row per np.take: it copies its uint8 indices to intp first, and a copy of one window row is small
-        # enough for the allocator to reuse freed memory. A copy of the whole share would be new memory on every call,
-        # and on a host with fragmented memory numpy's huge-page request for it can stall for hundreds of ms.
+        # One window row of one frame per np.take: it copies its uint8 indices to intp first, and a copy of one window
+        # row is small enough for the allocator to reuse freed memory. A copy of the whole share would be new memory on
+        # every call, and on a host with fragmented memory numpy's huge-page request for it can stall for hundreds of
+        # ms.
         for i in range(i0, i1):
-            # (kh, py, window col, kw, px, c) -> (window col, kh, kw, c, py, px)
-            src = pixels[i * kh * p : (i + 1) * kh * p].reshape(1, kh, p, w // kw, kw, p, 3)
-            dst_rows = out[i * rows_per_window_row : (i + 1) * rows_per_window_row]
-            np.take(
-                table,
-                src.transpose(0, 3, 1, 4, 6, 2, 5),
-                out=dst_rows.reshape(1, w // kw, kh, kw, 3, p, p),
-                mode="clip",  # uint8 indices are always in range; "raise" would buffer the output
-            )
+            # (window col, frame, kh, kw, c, py, px): the window order of this window row's rows
+            dst_rows = out[i * rows_per_window_row : (i + 1) * rows_per_window_row].reshape(w // kw, t, kh, kw, 3, p, p)
+            for f in range(t):
+                # (kh, py, window col, kw, px, c) -> (window col, kh, kw, c, py, px)
+                src = frames[f, i * kh * p : (i + 1) * kh * p].reshape(1, kh, p, w // kw, kw, p, 3)
+                np.take(
+                    table,
+                    src.transpose(0, 3, 1, 4, 6, 2, 5),
+                    out=dst_rows[None, :, f],
+                    mode="clip",  # uint8 indices are always in range; "raise" would buffer the output
+                )
 
     _run_split(h // kh, rows_per_window_row * config.patch_dim, work)
 
