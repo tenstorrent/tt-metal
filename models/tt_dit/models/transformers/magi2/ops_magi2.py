@@ -580,10 +580,10 @@ GATHER_BUFFERS = {"own": os.environ.get("MAGI2_GATHER_OWN", "1") == "1"}
 _GATHER_POOL: dict = {}
 
 
-def _gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+def _gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int, tag: str = "") -> tuple[ttnn.Tensor, ttnn.Tensor]:
     shape = list(k.shape)
     shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
-    key = (id(ccl_manager.mesh_device), tuple(shape), k.dtype)
+    key = (id(ccl_manager.mesh_device), tuple(shape), k.dtype, tag)
     hit = _GATHER_POOL.get(key)
     if hit is None:
         ttnn.synchronize_device(ccl_manager.mesh_device)
@@ -646,6 +646,24 @@ def refiner_window_attention(
         block_size=routing.get("_block", SPARSE_BLOCK),
         block_counts=routing["block_counts"],
     )
+    if text is None and "text_mask" in routing:  # a53 "text2": the text queries in a second call (share off: balancing on)
+        share = os.environ.get("TT_SPARSE_RING_GQA_SHARE", "0")
+        os.environ["TT_SPARSE_RING_GQA_SHARE"] = "0"
+        bk2, bv2 = _gather_buffers(ccl_manager, k, sp_axis, tag="text")
+        ob = ttnn.transformer.sparse_ring_sdpa(
+            q, k, v, routing["text_mask"], persistent_output_buffer_k=bk2, persistent_output_buffer_v=bv2,
+            logical_n=logical_n, program_config=program_config, compute_kernel_config=compute_kernel_config, dim=2,
+            multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+            num_links=ccl_manager.num_links, cluster_axis=sp_axis, mesh_device=mesh_device,
+            topology=ccl_manager.topology, subdevice_id=ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=ccl_core_grid_offset, use_column_major_ccl=True,
+            block_size=routing.get("_block", SPARSE_BLOCK), block_counts=routing["block_counts"],
+        )  # fmt: skip
+        os.environ["TT_SPARSE_RING_GQA_SHARE"] = share
+        both = ttnn.add(out, ob)  # disjoint rows, zeros elsewhere: exact
+        ttnn.deallocate(out)
+        ttnn.deallocate(ob)
+        out = both
     if text is None:
         return out
     res = text_attention(q, out, buf_k, buf_v, text, compute_kernel_config)

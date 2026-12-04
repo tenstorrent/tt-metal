@@ -123,6 +123,9 @@ RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 # SDPA over the K / V the op gathered (ops_magi2.text_attention); with it "share" (one K/V stream per kv head) no
 # longer piles the 40x-work text blocks onto one core. Fixed when a RefinerSequence is made.
 RF["textout"] = os.environ.get("MAGI2_RF_TEXTOUT", "0") == "1"
+# a53 "text2": the text queries in a second sparse_ring_sdpa call (its own mask, share off so the op balances their
+# 40x-work blocks over cores and devices); the video call may then share K/V (MAGI2_RF_SHARE)
+RF["text2"] = os.environ.get("MAGI2_RF_TEXT2", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -422,7 +425,7 @@ class RefinerSequence:
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=RF["spread"],
                                         spread_parts=layout.tp if RF.get("mmsplit") else 1,
-                                        tail_queries=not RF.get("textout"))  # fmt: skip
+                                        tail_queries=not (RF.get("textout") or RF.get("text2")))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
@@ -443,7 +446,7 @@ class RefinerSequence:
         # a45: routings for other head counts per call, uploaded on first use (refiner_routing)
         self.routing["_by_heads"] = {HEADS_PER_CALL: dict(self.routing)}
         self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
-        if not self.rows.tail_queries:  # a53 textout: the text queries' tensors (8 local q heads, one call)
+        if RF.get("textout") and not self.rows.tail_queries:  # a53 textout: the text queries' tensors (8 local q heads, one call)
             self.routing["_text"] = self.rows.upload_text(layout.mesh_device, Q_HEADS // layout.tp, layout.sp_axis,
                                                           HEAD_DIM)  # fmt: skip
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
