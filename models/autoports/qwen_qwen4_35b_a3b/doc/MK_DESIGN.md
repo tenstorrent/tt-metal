@@ -138,22 +138,21 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   the first column east of bank b's DRAM column + j) 490-500 GB/s best case for 1-4 readers per bank (medians 470-498
   with a warm-up; host timing is noisy, use device marks). All-NOC 1: ~335 GB/s; NOC 0/1 mixes worse; "col"
   placement 275-440. Contiguous vs chunk-interleaved per-reader layout: same.
-- Matvec chain (12 bf8 matvecs of one layer's dense shapes, 27.6 MB/chip, floor 54.0 us), x from producer L1, B = 1:
-  device span (reader start -> last output) rpb 2: 68.9 us (78% of 512 GB/s), rpb 3: 68.2 us (79%), rpb 4: 62.4 us
-  (86-87%). Trace replay of the program: 90-95 us (~28 us launch overhead of a 1-program step on top of the span).
-  After the first stage the stages run at their floors (2048x3088 11.5 us / 13.2 floor, 256x8192 4.5 / 4.4,
-  2048x2048 8.0 / 8.7 at rpb 3); small stages cost ~1 us over floor (2048x256: 2.0-2.3 us / 1.1). The loss is the
-  first 8192-wide x broadcast (256 KB at TR 16: ~11 us) while the ring (400 KB) fills and stalls.
-  B = 32 (x DRAM-staged through the producer: an L1 x buffer does not fit next to the 512 KB landing): 130-146 us,
-  bound by the 12 x broadcasts (2048-wide 128 KB, 8192-wide 512 KB at TR 32; feeds end at 128-144 us), not by the
-  matvecs (big stages at floor once x is there). In the fused layer x arrives from the previous stage in L1, but the
-  broadcast is on the critical path: x bytes at TR 32 are the next lever (multicast only the K range each reader
-  needs, or send B rows and expand locally).
-- Experts stage (bf8, rpb 3): B = 1, 8 experts (6.7 MB/chip, floor 13.1 us): device 41 us (rpb 4: 37 us); weights all
-  streamed by 17.7 us, the rest is the per-expert exchange tail (rpb 2 / 3 / 4: 46 / 41 / 37 us). B = 32, 73 experts
-  (61 MB, floor 119 us) rpb 2 / 3 / 4: 491 / ~440 / 274 us; 96 experts (80 MB, floor 157 us): 639 / 436 / 338 us;
-  the stream is gated by the per-expert chain (GU -> 4 owners pull 8 partials each, SFPU reduce + silu*up -> 8
-  readers pull the act tiles -> D), not by DRAM. Open: batch several experts per exchange, more owners, deeper lag.
+- Matvec chain (12 bf8 matvecs of one layer's dense shapes, 27.6 MB/chip, floor 54.0 us), x from producer L1, B = 1,
+  tiny tiles (TR 1), split-RISC broadcast, HiFi4: device span rpb 4 59.8 us (90% of 512 GB/s, 1.11x floor; HiFi2 was
+  58.5, rpb 3 61.4); trace replay 87 us. The 8192-wide x broadcast at TR 1 (16 KB) ends at 1.3 us (was ~11 us at
+  TR 16). Earlier TR 16: 62.4 us.
+  B = 32 (x DRAM-staged through the producer: an L1 x buffer does not fit next to the 512 KB landing): 146 us, bound
+  by the 12 x broadcasts (2048-wide 128 KB, 8192-wide 512 KB at TR 32), not by the matvecs. OPEN: multicast only the K
+  range each reader needs / x from the producing stage's L1.
+- Experts stage (bf8, rpb 4, HiFi4, tiny tiles): defaults ks = 2 (pair split: bank b holds gate / up column pair
+  b % 4 over K half b / 4), block = 4 (one exchange round per 4 experts), 8 owners (expert parity picks bank j or
+  j + 4 for RED), SFPU on rows 0-15 when PTR 16, reduce-scatter of the group partials.
+  B = 1, 8 experts (6.7 MB/chip, floor 13.1 us): 22.2-22.7 us (1.7x; was 37 us). Weights all streamed by 16.2 us;
+  the tail is GU push (~13.5) -> RED (fp32 SFPU, ~0.8 us / expert) -> act (16.4) -> D (HiFi4 3 us, LoFi 1.5 us) ->
+  group sum -> out. B = 32, 73 experts (61 MB, floor 119 us): 165 us (1.39x; was 274 us), block 2: 179 us.
+  ks = 8 (K split over 8 banks) block 4: B = 1 36 us, B = 32 245 us (kept as an option).
+  Fidelity at B = 1: LoFi 21.9 / HiFi2 22.2 / HiFi4 22.7 us (D only).
 
 ## GDN stage (tt/mk/gdn_stage.py, kernels/stages/gdn*.hpp; owner: GDN stage)
 - Builder stage `GdnMk(gdn, cores, rec_t=, s_t=, in_buf=, in_core=, in_key=, in_target=, out_buf=, out_core=,
