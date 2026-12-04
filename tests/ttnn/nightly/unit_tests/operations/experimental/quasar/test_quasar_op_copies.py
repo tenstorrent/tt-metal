@@ -178,3 +178,17 @@ def test_quasar_adaptive_pool2d(device, pool_type, batch_size, channels, in_h, i
     actual = ttnn.to_torch(tt_output).float().reshape(1, 1, -1, channels)
 
     assert_with_pcc(expected, actual, 0.999)
+
+
+# Bilinear mode builds a halo from the scale factors before the device operation validates them.
+@pytest.mark.parametrize(
+    "scale_factor, message",
+    [(0, "scale_factor_h must be positive"), ([0.5, 1.0], "bilinear mode requires integer scale factors")],
+    ids=["zero", "fractional"],
+)
+def test_quasar_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_factor, message):
+    tt_input = ttnn.from_torch(
+        torch.randn(1, 4, 4, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.quasar.upsample(tt_input, scale_factor, mode="bilinear")
