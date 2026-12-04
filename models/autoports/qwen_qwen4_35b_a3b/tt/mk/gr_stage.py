@@ -400,8 +400,15 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
 
     rd.feeds = {}
     # landing buffers of the matvec outputs ([TRB, 32] fp32 tiles)
-    rd.dland = b.l1_sharded(cores, [tr, rd.dg * 9 * 32], "fp32", tile_rows=tr)
-    rd.uland = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
+    # one pair per program, shared by its GR reads (they run in sequence: a read's W_down lands after the previous
+    # read's gr_mid / gr_x consumed theirs, its n feed waits for the previous write)
+    lands = b.state.setdefault("gr_lands", {})
+    dkey, ukey = ("d", tuple(cores), rd.dg, tr), ("u", tuple(cores), lay.NT, tr)
+    if dkey not in lands:
+        lands[dkey] = b.l1_sharded(cores, [tr, rd.dg * 9 * 32], "fp32", tile_rows=tr)
+    if ukey not in lands:
+        lands[ukey] = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
+    rd.dland, rd.uland = lands[dkey], lands[ukey]
     b.add(_Glue(rd, "norm"))
     rd.feeds["n"] = feed("n", HC * H // rd.dg, NG * rd.nrn)
     # n feed rounds: GFREE (every glue core, from the leader's NCRISC) and LDONE (leader, from its BRISC) per round but
