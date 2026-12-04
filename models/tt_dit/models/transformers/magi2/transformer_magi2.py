@@ -686,6 +686,9 @@ class PreviewAttention(Module):
         segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
         outs = []
         ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager  # ring_ccl: another link count (A/B)
+        kv8 = getattr(self, "sdpa_kv8", False) and k.dtype == ttnn.bfloat16  # a71 LP: K / V moved and read in bf8
+        if kv8:
+            k, v = ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b)
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
             program_config, offset = self._sdpa_config(b - a, hl)
@@ -695,6 +698,9 @@ class PreviewAttention(Module):
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
             ))  # fmt: skip
+        if kv8:
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
     def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool, *,
@@ -803,6 +809,11 @@ class PreviewAttention(Module):
         for (q, k, v), (a, b, n_tokens) in zip(segs, self._segments(r, logical_n)):
             program_config, offset = self._sdpa_config(b - a, self.local_heads)
             program_config, sink = self._sdpa_fixed(program_config)
+            if getattr(self, "sdpa_kv8", False) and k.dtype == ttnn.bfloat16:  # a71 LP: K / V in bf8
+                k8, v8 = ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+                k, v = k8, v8
             outs.append(ring_attention_with_sink(
                 q, k, v, sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
@@ -3641,7 +3652,8 @@ class Magi2PreviewTransformer(Module):
                     expk_bf4=get("EXPK_BF4", "0") == "1",
                     expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
                     sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
-                    bf4_linears=[s for s in get("BF4", "").split("/") if s])  # fmt: skip  a64: bfloat4_b weights
+                    bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
+                    sdpa_kv8=get("SDPA_KV8", "0") == "1")  # fmt: skip  a71: preview ring SDPA K / V in bfloat8_b
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
@@ -3649,7 +3661,7 @@ class Magi2PreviewTransformer(Module):
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
                           expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
-                          bf4_linears=()) -> None:  # fmt: skip
+                          bf4_linears=(), sdpa_kv8: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3678,6 +3690,8 @@ class Magi2PreviewTransformer(Module):
         `sdpa_approx` (a64): the ring SDPA with math_approx_mode (approximate exp; MAGI2_LP_SDPA_APPROX=1);
         `bf4_linears` (a64): linears whose attribute name contains one of these strings with bfloat4_b weights
         (MAGI2_LP_BF4="down_proj/fc2", "/"-separated; irreversible within a process, as bf8).
+        `sdpa_kv8` (a71): the preview ring SDPA's K / V typecast to bfloat8_b before the ring (half the K / V bytes
+        gathered and read; MAGI2_LP_SDPA_KV8=1).
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -3735,6 +3749,7 @@ class Magi2PreviewTransformer(Module):
             elif isinstance(mod, PreviewAttention):
                 mod.lp_fused = fused_qk
                 mod.sdpa_compute = sdpa_cfg
+                mod.sdpa_kv8 = sdpa_kv8
             elif isinstance(mod, (PreviewMLP, MultiHeadMoELayer)):
                 mod.swiglu_kw = swiglu_kw
                 if isinstance(mod, MultiHeadMoELayer):
@@ -3745,7 +3760,7 @@ class Magi2PreviewTransformer(Module):
                               "sdpa_fidelity": str(sdpa_fidelity),
                               "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
-                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act,
+                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act, "sdpa_kv8": sdpa_kv8,
                               "sdpa_approx": sdpa_approx, "bf4_linears": list(bf4_linears)}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
