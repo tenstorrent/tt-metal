@@ -117,6 +117,8 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     io.in_tile_h = a.tensor_spec().tile().get_height();
     io.in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     io.out_l1 = output.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+    io.in_sharded = a.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
+    io.out_sharded = output.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
     const auto addr = io_addresses(tensor_args, output);
     io.a_addr = addr[0];
     io.w_addr = addr[1];

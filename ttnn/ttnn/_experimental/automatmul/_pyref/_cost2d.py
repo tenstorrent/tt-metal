@@ -874,10 +874,25 @@ def in0_bank_balance(Mt, Kt, ibw, nb):
 
 
 def _io(io):
-    """'dram' | 'l1' | (in_l1, out_l1) -> (input in DRAM, output in DRAM)."""
+    """'dram' | 'l1' | (in_l1, out_l1) | (in_l1, out_l1, (in_mh, in_kw)) -> (input in DRAM, output in DRAM)."""
     if isinstance(io, str):
         return (io == "dram", io == "dram")
     return (not io[0], not io[1])
+
+
+def in0_shard_cap(r0, io, pcm, ibw, nby, f):
+    """NAT: an in0 sender's page rate from an L1-sharded input read in place (io's third item: the shard's tile rows /
+    columns): the senders whose pcm rows share one shard (ceil(in_mh / pcm), at most nby) read the same K block from its
+    core at the same time, so their responses share that core's NoC port at LINK_B_CLK bytes per cycle; a K block
+    spanning ceil(ibw / in_kw) shard columns spreads over that many cores. r0: the interleaved-L1 rate (GB/s)."""
+    if isinstance(io, str) or len(io) < 3 or not io[2] or not io[0]:
+        return r0
+    mh, kw = io[2]
+    if not mh:
+        return r0
+    share = min(max(-(-mh // pcm), 1), max(1, nby))
+    spans = max(1, -(-ibw // kw) if kw else 1)
+    return min(r0, C["LINK_B_CLK"] * f * min(spans, share) / share)
 
 
 def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0):
@@ -947,7 +962,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
             r0 = min(atb * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
         L0 = C["L_PAGE_DRAM"]
     else:
-        r0 = atb * f / C["C_PG_L1"]
+        r0 = atb * f / C["C_PG_L1"]  # one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
+        r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f)
         L0 = C["L_PAGE_L1"]
     rd0 = B0 / (r0 * 1e3)
     tpg0 = atb / (r0 * 1e3)  # us per page of one sender's read stream
@@ -1539,7 +1555,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
             else:
                 r0 = min(atb * f / c_pg_dram(nby), agg / nrho)
         else:
-            r0 = atb * f / C["C_PG_L1"]
+            r0 = in0_shard_cap(atb * f / C["C_PG_L1"], io, pcm, ibw, nby, f)
         rd0 = B0 / (r0 * 1e3)
         mc0 = mcast_us(B0, nbx - 1, max(1, nbx - 1) if tr else (max(nbx - 1, C["H_EAST"]) if cfg.get("in0_pos") == "east"
                                                                else C["H_WRONG"]), f)

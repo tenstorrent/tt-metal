@@ -159,6 +159,7 @@ RowsProgram build_rows_program(
     const uint32_t th = 32;
     const auto shp = shape(w, epi, io.M, io.cb_room);
     TT_FATAL(shp.has_value(), "automatmul ROWS: no shape for M={}", io.M);
+    TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul ROWS: interleaved io only (its readers / writers walk banks)");
     const auto& sh = *shp;
     const uint32_t Kt = w.Kt, Nt = w.Nt, kb = sh.kb, NB = sh.NB, Da = sh.Da, mr = sh.mr, KCB = sh.KCB;
     const uint32_t gx = w.gx, gy = w.gy;

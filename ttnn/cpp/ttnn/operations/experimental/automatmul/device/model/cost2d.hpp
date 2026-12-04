@@ -50,6 +50,10 @@ struct Terms {
 
 struct Io {
     bool din = true, dout = true;  // input / output in DRAM (_cost2d._io)
+    // NAT: an L1-sharded input read in place (the tt in0 sender's TensorAccessor): its shard's tile rows / columns
+    // (0: interleaved). The in0 senders whose rows lie in one shard read its pages from that one core: their responses
+    // share its NoC port (LINK_B_CLK per cycle), split over the shard columns a K block spans (in0_shard_cap).
+    uint32_t in_mh = 0, in_kw = 0;
 };
 
 // candidate filters and output pricing (_mm2d._cand_kw + AutoMatmulWeight.epi_kw)
@@ -62,6 +66,7 @@ struct CandKw {
     uint32_t nob = 1, nob_min = 1, nobw = 1;
     uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)
     bool amm_only = false;  // candidates' in0s=("amm",) (_ccl.plan_2d: the fused programs extend automatmul's sender)
+    bool tt_only = false;   // in0s=("tt",) (NAT: an L1-sharded input is read through the tt sender's TensorAccessor)
 };
 
 std::vector<Cfg> candidates(

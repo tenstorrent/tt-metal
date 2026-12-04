@@ -818,6 +818,22 @@ class AutoMatmulWeight:
         self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt, len(r[1]), 0)
         return self._plans[key]
 
+    def plan2d_sharded(self, M, out_l1, in_mh, in_kw):
+        """NAT: the 2D plan reading an L1-sharded input in place (shard [in_mh, in_kw] tiles; the tt in0 sender, its
+        TensorAccessor addressing the shards; the senders sharing a shard share its core's NoC port:
+        _cost2d.in0_shard_cap) and writing the output in place (sharded or interleaved, the writers' TensorAccessor).
+        None where no 2D configuration fits."""
+        io = (True, bool(out_l1), (in_mh, in_kw))
+        key = ("2Dsh", M, io, self.cb_room, self.epi)
+        if key not in self._plans:
+            Mt = math.ceil(M / 32)
+            r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
+                        budget=self.cb_budget2d(), io=io, bound=None, act_cyc=act_cycles(self.act), in0s=("tt",),
+                        **self.epi_kw())
+            self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt,
+                                                           len(r[1]), 0)
+        return self._plans[key]
+
     def epi_kw(self):
         """The 2D / 1D candidate filters and output pricing of this call's epilogue (_cost2d / _mode1d candidates):
         pair (SwiGLU: every core's columns and subblocks hold whole gate / up pairs), oscale (output bytes per
@@ -1363,7 +1379,12 @@ class AutoMatmulWeight:
         """Program descriptors for (M, plan, I/O placement), built once; later calls only patch tensor addresses."""
         var = plan.terms.get("variant") if plan.mode == "BANDS" else (
             {k: v for k, v in plan.terms["cfg"].items() if k != "terms"} if plan.mode == "1D" else None)
+        from ._l1s import _sig  # NAT: a sharded input / output (the native 2D plan) has its own accessor args
+        if plan.mode == "2D":
+            var = tuple((c.get("in0"), c.get("ibw"), c.get("Mt"), c.get("mt0"), c.get("nt0")) for c in plan.terms["chunks"])
+            var = {"chunks": var}
         key = (M, plan.mode, plan.s, plan.cs, plan.ks, plan.tile_h, a.memory_config().buffer_type, out.memory_config().buffer_type,
+               _sig(a.memory_config()), _sig(out.memory_config()),
                self.cb_room, tuple(sorted(var.items())) if var else None, self.epi,
                act_corner(), _debug.key(),
                *(os.environ.get(v, "") for v in ("AMM_IN0_PFCAP", "AMM_BANDS_L1")))  # kernel switches (A/B in one process)

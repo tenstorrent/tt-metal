@@ -383,7 +383,20 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
                          "output and ttnn.to_memory_config")
     io = (amc.buffer_type == ttnn.BufferType.L1, mc.buffer_type == ttnn.BufferType.L1)
     p = None
-    if plan != "2D":
+    native = False
+
+    def native2d():
+        """NAT: the 2D plan on the tensors as they are: an L1-sharded input through the tt in0 sender's TensorAccessor
+        (w.plan2d_sharded prices its shard-source sharing), a sharded output through the writers'; 32-row tiles."""
+        if th != 32:
+            return None
+        return w.plan2d_sharded(M, io[1], ig["mh"], ig["kw"]) if ig is not None else w.plan2d(M, io=io)
+
+    if plan == "2D":
+        pn = native2d()
+        if pn is not None:
+            p, native = pn, True
+    else:
         # Two ways to run: GATHER (BANDS reading the shards, no conversion) or the interleaved planner's choice (2D at
         # large M or narrow N) on a converted input, with the output converted back. Each is estimated by its own model;
         # the second pays the conversions on top (conversion_us). The cheaper runs.
@@ -398,15 +411,25 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
             except ValueError:
                 p = None
         if plan is None and not ov and M > 32:
-            pi, _ = w.plan(M, th=th, io=io)
-            if pi.mode != "BANDS":
+            # NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
+            pn = native2d()
+            if pn is not None:
+                if p is None or pn.t_us < p.t_us:
+                    p, native = pn, True
+            elif (pi := w.plan(M, th=th, io=io)[0]).mode != "BANDS":
                 # (bytes per element of the activation / output dtype: a tile's bytes / 1024)
                 t_conv = conversion_us(M * w.K * (dt_tile_bytes(w.idt, 32) / 1024) if ig is not None else 0,
                                        M * w.out_N() * (dt_tile_bytes(w.odt, 32) / 1024) if is_sharded(mc) else 0)
                 if p is None or pi.t_us + t_conv < p.t_us:
                     p = pi
+    w.last_route = "native2d" if native else ("gather" if p is not None and p.mode == "BANDS" else "convert")
+    if native:
+        if output_tensor is None:
+            omc_ = default_out_mc(a, w, mc, th, M) if is_sharded(mc) else mc
+            output_tensor = ttnn.allocate_tensor_on_device(output_spec(a, w, th, omc_), w.device)
+        return w.run(a, M, p, output_tensor)
     if p is None or p.mode != "BANDS":
-        # prefill-sized M: convert to interleaved L1, run the interleaved path (2D), convert the output
+        # no native plan fits: convert to interleaved L1, run the interleaved path (2D), convert the output
         from . import matmul as _mm
 
         ai = a

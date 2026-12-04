@@ -158,6 +158,25 @@ def test_io_placement(device, ik, ok, M):
     check(f"placement:{ik}->{ok}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
 
 
+@pytest.mark.parametrize("M", [512, 1024])
+@pytest.mark.parametrize("ok", ["dram_i", "l1_ws", "l1_bs", "l1_bs_cm"])
+@pytest.mark.parametrize("ik", ["l1_ws", "l1_hs", "l1_bs", "l1_bs_cm"])
+def test_io_sharded_native_prefill(device, ik, ok, M):
+    """NAT (2026-12-04): an L1-sharded input above M = 256 (and a sharded output) runs the 2D program on the tensors as
+    they are (the tt in0 sender's / the writers' TensorAccessor address the shards): no conversion, no conversion
+    route (IO's planner converted to interleaved L1 there)."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0), mc=in_mc(ik, M, K0))
+    omc = out_mc(ok, M, N0)
+    y = amm.matmul(a, w, memory_config=omc)
+    assert y.memory_config().memory_layout == omc.memory_layout
+    if omc.shard_spec is not None:
+        assert y.memory_config().shard_spec == omc.shard_spec
+    assert w.last_info["io"] == [], w.last_info["io"]  # nothing converted, no "route:" copies
+    assert w.last_info["mode"] == "2D", w.last_info
+    check(f"sharded_native:{ik}->{ok}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
+
+
 # ---------------------------------------------------------------------------------------------- dtypes
 @pytest.mark.parametrize("M", [32, 256], ids=["decode", "prefill"])
 @pytest.mark.parametrize("idt", ["bf16", "bf8", "bf4", "fp32"])
@@ -408,7 +427,8 @@ def test_io_output_tensor(device, kind):
     y = amm.linear(a, w, optional_output_tensor=out)
     assert y is out
     copied = any("preallocated" in s for s in w.last_info["io"])
-    assert copied == (kind in ("bf8", "dram_ws", "row_major")), w.last_info["io"]
+    # (NAT: a bf8 output_tensor is written in place: the kernels pack bf8)
+    assert copied == (kind in ("dram_ws", "row_major")), w.last_info["io"]
     check(f"output_tensor:{kind}", w, out, a_q @ w_t, out_dt={ttnn.bfloat8_b: "bf8", ttnn.float32: "fp32"}.get(dt, "bf16"))
 
 

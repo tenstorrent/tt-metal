@@ -240,6 +240,7 @@ Mode1DProgram build_1d_program(
     const uint32_t Mt = cfg.Mt, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
+    TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
     const uint32_t otb = hw::out_tile_bytes(32, epi.odt);
     const bool pair = hw::is_pair(epi.act);

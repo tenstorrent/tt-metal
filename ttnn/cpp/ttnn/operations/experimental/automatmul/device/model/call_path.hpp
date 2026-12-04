@@ -45,7 +45,10 @@ struct L1sChoice {
     uint32_t P = 1, cs = 1, ks = 1;
     BandsVariant variant;
     std::optional<uint32_t> s_force;   // plan="gather:S=n": activation senders per band
-    std::optional<PlanC> interleaved;  // fallback: the interleaved plan
+    std::optional<PlanC> interleaved;  // the 2D plan (native2d) or the conversion route's interleaved plan
+    // NAT: interleaved is a 2D plan run on the sharded tensors as they are (the tt in0 sender's / the writers'
+    // TensorAccessor address the shards): no conversion. false: the conversion route (no native 2D plan fits)
+    bool native2d = false;
 };
 // force: the call's plan when it is not a "gather" plan (nullopt: priced); ov: a gather plan's overrides
 // ("gather:P=..,cs=..,ks=..,S=.."; empty for a plain "gather" or none); gather_asked: a "gather" plan was given.
@@ -53,7 +56,7 @@ struct L1sChoice {
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force = std::nullopt,
-    const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false);
+    const std::map<std::string, uint32_t>& ov = {}, bool gather_asked = false, uint32_t in_mh = 0, uint32_t in_kw = 0);
 double conversion_us(double in_bytes, double out_bytes);
 
 // _mlp.mlp_price: (fused us or nullopt, split us, the fused plan's choice)

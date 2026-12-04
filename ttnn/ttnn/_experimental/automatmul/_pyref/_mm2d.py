@@ -108,14 +108,17 @@ def choose_2d(Mt, Kt, Nt, fidelity, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, io
 
 
 def plan_2d(Mt, Kt, Nt, fidelity, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, io="dram", bound=None, act_cyc=0.0,
-            **epi_kw):
+            in0s=None, **epi_kw):
     """plan2d's M / N chunking priced by the model: the fewest M chunks that fit L1, times 1-4 N chunks (each re-reads
     the activation; the model prices that as a program of its own); the cheapest total. -> (t_us, [cfg]) or None.
     epi_kw: the epilogue's candidate filter and output pricing (AutoMatmulWeight.epi_kw: pair, oscale, ocb)."""
     from . import _cost2d
 
+    ckw = _cand_kw()
+    if in0s is not None:  # NAT: an L1-sharded input is read through the tt sender's TensorAccessor only
+        ckw["in0s"] = in0s
     r = _cost2d.plan(Kt * 32, Nt * 32, Mt * 32, _TB_NAME[w_tb], fidelity, io, grid, budget, w_tb, bound=bound,
-                     act_cyc=act_cyc, **_cand_kw(), **epi_kw)
+                     act_cyc=act_cyc, **ckw, **epi_kw)
     if r is None:
         return None
     t, cfgs = r

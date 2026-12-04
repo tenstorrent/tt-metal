@@ -86,6 +86,9 @@ Mm2dProgram build_mm2d_program(
         "automatmul 2D: inconsistent blocking (Kt={}, ibw={}, pcm={}, sh={}, pcn={}, sw={}, rem={})", Kt, ibw, pcm, sh,
         pcn, sw, rem);
     const uint32_t nsw = cdiv(pcn, sw);
+    // NAT: a sharded input is read only through the tt in0 sender's TensorAccessor (automatmul's sender walks the
+    // interleaved banks); a sharded output only through the writers' TensorAccessor (all 2D writers)
+    TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
     const bool pair = hw::is_pair(epi.act);
     TT_FATAL(!pair || (pcn % 2 == 0 && sw % 2 == 0 && nt0 % 2 == 0 && Nt % 2 == 0 && NF % 2 == 0), "automatmul 2D: "
              "SwiGLU needs even blocks");

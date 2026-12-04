@@ -100,11 +100,25 @@ double conversion_us(double in_bytes, double out_bytes) {
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force,
-    const std::map<std::string, uint32_t>& ov, bool gather_asked) {
+    const std::map<std::string, uint32_t>& ov, bool gather_asked, uint32_t in_mh, uint32_t in_kw) {
     L1sChoice out;
     Planner pl(w, epi, cb_room);
     std::optional<PlanC> p;
-    if (!force_2d) {
+    // NAT: the 2D plan on the tensors as they are (an L1-sharded input through the tt in0 sender, a sharded output
+    // through the writers' TensorAccessor); 32-row tiles only (2D's)
+    auto native2d = [&]() -> std::optional<PlanC> {
+        if (th != 32) {
+            return std::nullopt;
+        }
+        return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
+    };
+    if (force_2d) {
+        if (auto pn = native2d()) {
+            out.interleaved = pn;
+            out.native2d = true;
+            return out;
+        }
+    } else {
         Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
         if (force.has_value()) {
             f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
@@ -122,8 +136,14 @@ L1sChoice l1s_choice(
             }
         }
         if (!force.has_value() && ov.empty() && M > 32) {
-            auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first;
-            if (pi.mode != "BANDS") {
+            // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
+            if (auto pn = native2d()) {
+                if (!p || pn->t_us < p->t_us) {
+                    out.interleaved = pn;
+                    out.native2d = true;
+                    return out;
+                }
+            } else if (auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first; pi.mode != "BANDS") {
                 const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
                 // (bytes per element of the activation / output dtype: a tile's bytes / 1024)
                 const double ib = double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0, ob = double(hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;

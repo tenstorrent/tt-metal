@@ -102,6 +102,7 @@ BandsProgram build_bands_program(
     const uint32_t M = io.M, P = cfg.P, cs = cfg.cs, ks = cfg.ks;
     const auto shp = shape5(w, epi, M, P, cfg.tile_h, cs, ks, cfg.l1b_kb, io.cb_room);
     TT_FATAL(shp.has_value(), "automatmul BANDS: P{}c{}k{} does not fit at M={}", P, cs, ks, M);
+    TT_FATAL(gather || (!io.in_sharded && !io.out_sharded), "automatmul BANDS: sharded io needs the gather program");
     const auto& sh = *shp;
     // The planner never offers a P whose last band has no rows (_bands.plan); the builder still builds one with 0
     // rows there (as Python does), but a P whose bands would start past Mt makes the Python builder write a negative

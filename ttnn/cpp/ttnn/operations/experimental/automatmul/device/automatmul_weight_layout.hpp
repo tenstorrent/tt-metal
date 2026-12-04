@@ -89,6 +89,7 @@ struct CallIo {
     uint32_t M = 0;
     uint32_t in_tile_h = 32;  // the input tensor's tile height
     bool in_l1 = false, out_l1 = false;
+    bool in_sharded = false, out_sharded = false;  // NAT: L1-sharded tensors addressed through their TensorAccessor
     uint32_t a_addr = 0, w_addr = 0, out_addr = 0;
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)

@@ -55,6 +55,31 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
     const auto key = std::make_tuple(M, in_l1, out_l1);
     auto it = plans2d_.find(key);
     if (it == plans2d_.end()) {
+        const auto p = plan2d_kw(M, in_l1, out_l1, bound, false, 0, 0);
+        if (!p && bound) {
+            return std::nullopt;  // nothing under the bound (not cached)
+        }
+        it = plans2d_.emplace(key, p).first;
+    }
+    const auto& p = it->second;
+    if (!p || !bound || p->t_us < *bound) {
+        return p;
+    }
+    return std::nullopt;
+}
+
+std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw) {
+    const auto key = std::make_tuple(M, out_l1, in_mh, in_kw);
+    auto it = plans2d_sh_.find(key);
+    if (it == plans2d_sh_.end()) {
+        it = plans2d_sh_.emplace(key, plan2d_kw(M, true, out_l1, std::nullopt, true, in_mh, in_kw)).first;
+    }
+    return it->second;
+}
+
+std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
+                                        uint32_t in_mh, uint32_t in_kw) {
+    {
         const uint32_t Mt = (M + 31) / 32;
         cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
         kw.tr = true;
@@ -67,13 +92,11 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
             kw.ocb = uint32_t(2048 * osc);
         }
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
+        kw.tt_only = tt_only;
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
-        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1},
+        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
                                     {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
-        if (!r && bound) {
-            return std::nullopt;  // nothing under the bound (not cached)
-        }
         std::optional<PlanC> p;
         if (r) {
             PlanC q;
@@ -86,13 +109,8 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
             q.chunks = r->second;
             p = q;
         }
-        it = plans2d_.emplace(key, p).first;
-    }
-    const auto& p = it->second;
-    if (!p || !bound || p->t_us < *bound) {
         return p;
     }
-    return std::nullopt;
 }
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {

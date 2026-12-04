@@ -171,13 +171,47 @@ Entry plan_entry(
     e.cb_room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
     if (in_sh || out_sh || ov) {  // sharded input or output, or the activation-relay program forced (_l1s.matmul)
         e.l1s = true;
+        uint32_t in_mh = 0, in_kw = 0;  // the input's shard in tiles (NAT: the native 2D plan's source pricing)
+        if (in_sh) {
+            if (const auto g = prim::l1s::shard_geom(a.memory_config(), (M + th - 1) / th, w.Kt, th)) {
+                in_mh = g->mh;
+                in_kw = g->kw;
+            }
+        }
         e.l1s_choice = cost::l1s_choice(w, epi, e.cb_room, M, th, in_l1, out_l1, in_sh, out_sh,
                                         !ov && force && *force == "2D", ov ? std::nullopt : force,
-                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value());
+                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw);
     } else {
         e.call = cost::plan_call(w, epi, e.cb_room, M, th, force_of(force), in_l1, out_l1);
     }
     return e;
+}
+
+std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
+    std::vector<prim::Automatmul2DChunk> chunks;
+    for (const auto& ch : p.chunks) {
+        const auto& c = ch.cfg;
+        prim::Automatmul2DChunk k;
+        k.Mt = ch.Mt;
+        k.Nt = ch.Nt;
+        k.mt0 = ch.mt0;
+        k.nt0 = ch.nt0;
+        k.ibw = c.ibw;
+        k.sub_h = c.sh;
+        k.sub_w = c.sw;
+        k.rem = c.rem;
+        k.pcm = c.pcm;
+        k.pcn = c.pcn;
+        k.l1acc = c.l1acc;
+        k.read_ahead = c.read_ahead;
+        k.cb_budget = c.budget;
+        k.in0_amm = c.in0_amm;
+        k.tr = c.tr;
+        k.nob = c.nob;
+        k.nobw = c.nobw;
+        chunks.push_back(k);
+    }
+    return chunks;
 }
 
 Tensor launch(
@@ -194,6 +228,31 @@ Tensor launch(
             g.s_force = c.s_force;
             return automatmul_gather(a, w, layout, g, activation, odt, omc, e.cb_room, kernel_dir, output,
                                      arg_tables);
+        }
+        if (c.native2d && c.interleaved) {
+            // NAT: the 2D program on the tensors as they are: the sharded input read through the tt in0 sender's
+            // TensorAccessor, the output (sharded or interleaved) written through the writers'
+            std::optional<Tensor> out = output;
+            if (!out) {
+                const uint32_t th_ = 32;
+                const uint32_t Mt = (a.logical_shape()[-2] + th_ - 1) / th_;
+                const bool pair = prim::hw::is_pair(prim::hw::act_key(activation));
+                const uint32_t out_Nt = pair ? layout->Nt / 2 : layout->Nt;
+                const auto mc = sharded(omc) ? prim::l1s::default_out_mc(a.memory_config(), omc, layout->Kt, out_Nt, Mt,
+                                                                         th_, layout->gx, layout->gy)
+                                             : omc;
+                ttnn::Shape shape = a.logical_shape();
+                shape[shape.rank() - 1] = pair ? layout->n_half : layout->N;
+                out = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(data_type_of(odt),
+                                                                               tt::tt_metal::PageConfig(
+                                                                                   tt::tt_metal::Layout::TILE,
+                                                                                   tt::tt_metal::Tile({th_, 32})),
+                                                                               mc)),
+                    a.device());
+            }
+            return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
+                                 out, arg_tables);
         }
         // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
         Tensor ai = a;
@@ -252,30 +311,7 @@ Tensor launch(
                                 bt, e.cb_room, kernel_dir, output, arg_tables);
     }
     if (p.mode == "2D") {
-        std::vector<prim::Automatmul2DChunk> chunks;
-        for (const auto& ch : p.chunks) {
-            const auto& c = ch.cfg;
-            prim::Automatmul2DChunk k;
-            k.Mt = ch.Mt;
-            k.Nt = ch.Nt;
-            k.mt0 = ch.mt0;
-            k.nt0 = ch.nt0;
-            k.ibw = c.ibw;
-            k.sub_h = c.sh;
-            k.sub_w = c.sw;
-            k.rem = c.rem;
-            k.pcm = c.pcm;
-            k.pcn = c.pcn;
-            k.l1acc = c.l1acc;
-            k.read_ahead = c.read_ahead;
-            k.cb_budget = c.budget;
-            k.in0_amm = c.in0_amm;
-            k.tr = c.tr;
-            k.nob = c.nob;
-            k.nobw = c.nobw;
-            chunks.push_back(k);
-        }
-        return automatmul_2d(a, w, layout, chunks, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
+        return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -559,8 +595,12 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         bands(bands_cfg(c.P, c.cs, c.ks, L->th, c.variant));
         return ci;
     }
-    if (e.l1s) {  // the converted fallback whose inner call did not record (never: it records itself)
+    if (e.l1s) {  // the native 2D plan (NAT), or the converted fallback (whose inner call records itself)
         ci.mode = e.l1s_choice.interleaved ? e.l1s_choice.interleaved->mode : "2D";
+        if (e.l1s_choice.native2d && e.l1s_choice.interleaved) {
+            ci.t_us = e.l1s_choice.interleaved->t_us;
+            ci.chunks = uint32_t(e.l1s_choice.interleaved->chunks.size());
+        }
         return ci;
     }
     const auto& p = e.call.plan;

@@ -385,6 +385,21 @@ double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS o
 
 using namespace internal;
 
+namespace {
+// NAT: an in0 sender's page rate from an L1-sharded input (Io in_mh / in_kw): the senders whose pcm rows share one
+// shard (ceil(in_mh / pcm), at most nby) read the same K block from its core at the same time, so their responses
+// share that core's NoC port at LINK_B_CLK bytes per cycle; a K block spanning ceil(ibw / in_kw) shard columns spreads
+// over that many cores. r0: the interleaved-L1 rate (GB/s); returns it capped.
+double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t nby, double f) {
+    if (!io.in_mh || io.din) {
+        return r0;
+    }
+    const int64_t share = std::clamp<int64_t>(cdiv(int64_t(io.in_mh), pcm), 1, std::max<int64_t>(1, nby));
+    const int64_t spans = std::max<int64_t>(1, io.in_kw ? cdiv(ibw, int64_t(io.in_kw)) : 1);
+    return std::min(r0, C::LINK_B_CLK * f * double(std::min(spans, share)) / double(share));
+}
+}  // namespace
+
 double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
 }
@@ -427,6 +442,7 @@ std::pair<double, Terms> simulate(
         L0 = C::L_PAGE_DRAM;
     } else {
         r0 = atb * f / C::C_PG_L1;  // one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
+        r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f);
         L0 = C::L_PAGE_L1;
     }
     const double tpg0 = atb / (r0 * 1e3);
@@ -904,7 +920,7 @@ std::pair<double, double> lower_bound(
             agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
             r0 = std::min({C::LINK_B_CLK * f, agg, atb * f / iss0pg});
         } else {
-            r0 = atb * f / C::C_PG_L1;
+            r0 = in0_shard_cap(atb * f / C::C_PG_L1, io, pcm, ibw, nby, f);
         }
         const double rd0 = B0 / (r0 * 1e3);
         const double mc0 = mcast_us(B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
@@ -969,8 +985,11 @@ std::vector<Cfg> candidates_one(
     const bool pair = kw.pair;
     auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
     std::vector<bool> in0s{false, true};  // ("tt", "amm")
+    if (kw.tt_only) {
+        in0s = {false};
+    }
     if (nob * nobw > 1 || kw.amm_only) {
-        in0s = {true};
+        in0s = kw.tt_only ? std::vector<bool>{} : std::vector<bool>{true};
     }
     for (int64_t gy = 1; gy <= int64_t(grid.second); ++gy) {
         const int64_t pcm = cdiv(Mt, gy * nob);
