@@ -703,6 +703,9 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
             rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
         }
         for (uint32_t kk = k0; kk < k1; ++kk) {
+#if defined(QSA_DBG_NOGATHER)
+            continue;  // timing experiment only: the chunks are pushed with whatever L1 holds
+#endif
             noc_async_read_set_trid(1 + kk - k0);
             const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * CHMAX * T16);
             uint32_t v = 32;

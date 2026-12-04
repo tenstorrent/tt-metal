@@ -255,6 +255,10 @@ class QsaStage:
             ("QSA_W2", str(W2)),
             ("QSA_KEEPQ", str(KEEPQ)),
         ]
+        if (
+            os.environ.get("QSA_DBG_NOGATHER") == "1"
+        ):  # timing experiment: attention without its KV reads (wrong output)
+            defines.append(("QSA_DBG_NOGATHER", "1"))
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":
@@ -280,8 +284,12 @@ class QsaStage:
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rta, defines=defines, config=cfg)  # fmt: skip
         dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)  # noqa: E731
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                          fp32_dest_acc_en=True)  # fmt: skip
+        fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3}
+        cc = ttnn.ComputeConfigDescriptor(
+            math_fidelity=fid.get(os.environ.get("QSA_FID", ""), ttnn.MathFidelity.HiFi4),
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )  # fmt: skip (QSA_FID: experiment)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for k in UNPACK_TO_DEST:
             modes[CB[k]] = ttnn.UnpackToDestMode.UnpackToDestFp32
