@@ -401,14 +401,19 @@ class AutoMatmulWeight:
         self.bank_bytes_max = Wb * self.Kt * self.tb
 
     def _wrap_dram_sharded(self, device, t, fidelity):
-        """Use an existing ttnn DRAM-sharded weight [1, 1, K, N'] (N' = 8 * Wb * 32) as is: no conversion, no copy."""
+        """Use an existing ttnn DRAM-sharded weight [1, 1, K, N] (8 shards of [K, Wb * 32], 8 Wb * 32 >= N) as is: no
+        conversion, no copy. An uneven last shard (N not a multiple of the shard width, e.g. N 3584 in shards of 480) is
+        the same bank layout: tt-metal keeps every shard [Kt, Wb] tiles row-major and leaves the columns past N as
+        holes (buffer.cpp generate_buffer_page_mapping: core page x * Wb + y, PADDING where the tensor ends), so tile
+        (k, c) of bank b sits at bank page k * Wb + c - b * Wb for every bank. The strips past N are not computed and
+        the output writers stop at Nt (as for a weight padded to 8 equal shards)."""
         mc = t.memory_config()
         if mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED or mc.buffer_type != ttnn.BufferType.DRAM:
             raise ValueError("a device weight must be WIDTH_SHARDED in DRAM (tt-metal's DRAM-sharded weight)")
         K, Np = t.padded_shape[-2], t.padded_shape[-1]
         shard_w = mc.shard_spec.shape[1]
-        if shard_w * NUM_BANKS != Np or shard_w % 32 or mc.shard_spec.shape[0] != K:
-            raise ValueError(f"expected 8 shards of [K, Wb*32] over N = {Np}, got shard {mc.shard_spec.shape}")
+        if shard_w * NUM_BANKS < Np or shard_w % 32 or mc.shard_spec.shape[0] != K:
+            raise ValueError(f"expected 8 shards of [K, Wb*32] covering N = {Np}, got shard {mc.shard_spec.shape}")
         if t.dtype not in TB or t.layout != ttnn.TILE_LAYOUT or list(t.tile.tile_shape) != [32, 32]:
             raise ValueError("weight must be bfloat16 / bfloat8_b / bfloat4_b in TILE layout with 32x32 tiles")
         if any(d != 1 for d in list(t.padded_shape)[:-2]):  # FIX-6 (2026-11-27): as _wrap_interleaved
