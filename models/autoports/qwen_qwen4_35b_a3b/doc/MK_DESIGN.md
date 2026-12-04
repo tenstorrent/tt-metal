@@ -341,3 +341,136 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   ~60 µs at B=1 4K; the 25 µs target needs a different decomposition (one user's groups across all cores with
   no per-user owner chain: one score+select pass, one attention pass, one combine).
 - Hours: estimate 2.5 h; actual ~2.4 h (14:42Z - ~17:05Z) for p1-p12 plus the timing/test fixes.
+
+## Decode head (tt/mk/head_stage.py, kernels/stages/head.hpp; owner: head/PLE agent)
+- ONE program per chip: final mixer (`add_gr_read(GrWeights(inject=None))`, GR v2) -> x [B, 2048] -> LM head
+  (`SplitOutMatvec`, chip c = vocab rows [62080 c, 62080 (c + 1)), 1940 column tiles, no padding, bf8 HiFi2, fp32
+  out) whose output tiles go straight to the L1 of the top-k cores (contiguous tile ranges) -> `hd_topk` -> `hd_merge`
+  -> candidate x [TR, 512] on the producer -> XFeed -> `FarMatvec` placement + `FabricAllReduceStage` (candidate
+  all-gather) -> `hd_sample` (token, state row) -> `hd_embed` (next input into r).
+- Top-k cores = the "hd" cores + the GR glue cores (`topk_on_glue=True`: they are idle once the mixer's x is out;
+  roles cannot overlap, so the top-k calls are added to the "gr" role too). hd_topk (BRISC + NCRISC, half of the
+  core's tiles each): per user the top-32 by an order-preserving u32 key of the fp32 bits (ties -> lower vocab id),
+  rows of 16 loaded back to back + one row-max compare against the threshold (in a register), candidates above it
+  appended to a 128-entry buffer cut back to 32 by quickselect (host-checked in 3000 random trials incl. ties) ->
+  sorted list -> the user's merge core inbox (merge core u % M, M = min(B, #hd cores, 16)).
+  hd_merge (BRISC): top-32 of the 2 NT sorted lists (early exit per list) -> 6 bf16 integers 0..255 per candidate
+  (key bytes 0-3, local id bytes 0-1) into row u of the candidate buffer.
+- Candidate exchange: chip c's candidates go to columns 512 c .. of its partial (placement W_c[j, 512 c + j] = 1,
+  bf8, HiFi4); the fabric all-reduce sums one value and three zeros: exact and bitwise identical on every chip, so
+  every chip samples the same token with no further exchange. Reuses the far stage unchanged.
+- Sampler (`hd_sample`, NCRISC of the merge cores; per user, reads only the user's own state row: batch-invariant,
+  deterministic): k = min(top_k, 32) (0 -> 32; `max_device_top_k` = 32); temperature <= 0 -> greedy (argmax, ties
+  -> lower id); else Q31 fixed-point weights 2^((l_i - l_0) / T log2 e) (257-entry compile-time table + linear
+  interpolation), top-p keeps the prefix whose preceding mass < top_p (vLLM / HF rule), draw = 24-bit fmix32 hash of
+  (64-bit seed, position): counter-based, no RNG state, seeds above 2^24 fine; unseeded requests need a per-request
+  seed from the host (the plugin's own seed), never a fixed one.
+- Decode state contract (DRAM [32, 16] u32, row u = user u, replicated, `DecodeState`): 0 TOK (the next step's input
+  token), 1 POS (its position), 2-3 CTX0 / CTX1 (the 2 tokens before TOK, EOS-initialised: the PLE n-gram context),
+  4-5 seed lo / hi, 6 temperature (fp32 bits), 7 top_k, 8 top_p (fp32 bits), 9 last sampled token, 10 tokens kept
+  after top-p, 11 the draw. The head writes (ctx <- (CTX1, TOK), TOK <- token, POS + 1, 9-11); attention reads POS,
+  PLE reads TOK / CTX; the host reads word 9 (or 0) per step and writes rows only at admission.
+- Next-step input (`hd_embed`, BRISC + NCRISC of the NG r cores, users by parity): the sampler writes the token to
+  every r core's slot (16 B) + 1 on its HD_EMB semaphore; each r core reads ITS 32 T columns of the embedding row
+  (embed_tokens bf16 row-major DRAM, 1 GB/chip replicated, page = row) and writes them as fp32 into its part of r
+  (4 branches, GrStream flat layout). The stream object must be the one layer 0's program reads.
+- L1: logits landing [TR, wmax x 32] fp32 on the top-k cores (lockstep: ~84 KB at TR 16 with 47 top-k cores), inbox
+  [ceil(B / M) x NT x 2 x 64] u32 on the hd cores, candidate x [TR, 512] bf16 on the producer, packed exchange
+  result (64 x V), token slots 512 B and the 16 KB scratch CB.
+- B: 1..16 (GR v2 glue rows <= 16: B = 32 is blocked by the mixer's GR read, not by the head stages, which take
+  B <= 32).
+- Test: tests/test_mk_head.py (goldens decode_P200_T8: final.pt + layer_39 stream_out, user u = step u % 8):
+  logits vs golden (pcc, max err, top-1, top-32 overlap), candidates == own top-32 and equal on all chips, T = 0
+  token == argmax == golden argmax, state row, r == embedding; T = 1 repeat determinism; batch invariance over B;
+  stat check (--stat N: N launches x B users) for (T 1, top_k 20, top_p 0.95) and (T 2, top_k 20, top_p 1)
+  vs the float64 rule (chi-square, Wilson-Hilferty p, total variation); per-stage ends; top-k profile words.
+- Results (QB2, bf8 LM head, bf16 mixer): logits pcc 0.999964-0.999975 vs fp32 golden (max |err| <= 0.086), top-1 =
+  golden on all 8 steps, top-32 overlap 32/32 (31/32 at one step); candidates exact; tokens = argmax = golden
+  [2, 641, 18, 1904, 1120, 318, 248044, 262]; determinism and batch invariance (B 1 / 8 / 16) hold; B = 16 x 100
+  launches: (T 1, k 20, p 0.95) 1600 samples over the 3 kept tokens, chi2 1.3 (df 2) p 0.52, TV 0.014; (T 2, k 20,
+  p 1) 20 tokens, chi2 20.8 (df 19) p 0.35, TV 0.036.
+- Speed (µs, stage ends from the chip's first kernel start, max over chips; commit 20c2b995302; B = 32 blocked):
+
+  | stage end | B=1 | B=8 | B=16 |
+  |---|---|---|---|
+  | gr_x_mix (mixer x out) | 33.5 | 42.7 | 49.2 |
+  | lm_head | 296.3 | 305.1 | 312.3 |
+  | hd_topk (scan + merge) | 343.2 | 507.6 | 713.6 |
+  | hd_ar (exchange) | 365.1 | 522.3 | 738.4 |
+  | hd_sample | 386.5 | 549.3 | 792.8 |
+  | hd_embed (program end) | 387.6 | 554.5 | 810.6 |
+  | host loop per launch (no trace) | 474 | 648 | 903 |
+
+  Floors: LM head 135.1 MB bf8 at 512 GB/s = 264 µs (measured ~262: at floor); mixer GR read 8.4 MB bf16 = 16.4 µs;
+  exchange (one [B, 2048] all-reduce + a 1 MB matvec) ~5 µs. So the head floor is ~285 µs at every B <= 16.
+- Where the rest goes: the DM RISCs' L1 loads cost ~20-30 cycles each and do not overlap (16 loads issued back to
+  back gave no gain), so the scalar top-k scan costs ~30 cycles per logit: 62080 B logits per chip over 2 x 47
+  RISCs. Measured scan (max RISC): B 1 / 8 / 16 = 19 / 156 / 312 µs. hd_merge at B = 1 reads 94 lists (~23 µs).
+  To reach the floor at B >= 8 the scan has to leave the DM RISCs: a compute stage on the top-k cores (reduce-max
+  per 16 or 32 columns of each logits tile with the FPU / SFPU, in the shadow of the LM head's DRAM stream) gives the
+  DM a 16-32x shorter list to scan, then the exact top-32 only over the surviving groups (a group whose max is below
+  the threshold cannot hold a candidate). Estimate ~4 agent-hours; B = 16 saves ~400 µs per step.
+- Estimated 2.5 agent-hours for the head (of the 5 for head + PLE); actual ~0.8 (incl. the sampler, the stat test and three rounds of top-k speed work).
+
+## PLE stage (layer 1 only; tt/mk/ple_stage.py, kernels/stages/ple.hpp, tools/ple_table_convert.py; owner: head/PLE agent)
+- Table: 16 heads x ~1e7 rows (primes 10000019 .. 10000339, total 160003086) x 128, sharded BY HEAD: chip c holds
+  heads 4c .. 4c + 3 as 4 row-major bf16 DRAM tensors [10000339, 128] (page = row; 10.24 GB per chip), uploaded from
+  the converter's cache (`PleTable(mesh)`, ~1 s per slot file when page-cached).
+- DRAM budget (tests/probes/dram_free.py): 4,272,341,376 B allocatable per bank x 8 = 34.18 GB per chip (8 x 2.56 GB
+  tensors allocate; a round trip past 2 GB per bank is correct). Planned use: weights ~10.8 GB (bf8 experts) + PLE
+  bf16 10.24 + KV for 1M tokens ~10.9 + GDN states ~0.5 = ~32.4 GB: bf16 PLE fits with ~1.7 GB slack, so the bf8
+  table (5.1 GB less) and its CPU precision study were not needed. If the KV pool needs the room: bf8 table first.
+- Converter (tools/ple_table_convert.py, ref_env, no ttnn): checkpoint -> /home/ubuntu/bringup/ple_cache/slot{j}.bin
+  (.npy uint16 [4 chips, 10000339, 128]: slot j of chip c = head 4c + j, zero padded) + meta.json; 72 s, 41.0 GB
+  (10.24 GB per slot file). Disk: 1.4 TB free.
+- Per step (one program; B users; "pl" cores = 4 lookup cores, NW = 32 glue workers):
+  `ple_ids` (BRISC + NCRISC of the pl cores): state row (TOK, CTX0, CTX1) -> n-gram rows of this chip's 4 heads
+  (reference rule: sh0 = TOK, sh1 = CTX1, sh2 = CTX1 == EOS ? EOS : CTX0; mixed = XOR_j sh_j mul_j, products < 2^63
+  so no wrap; row = mixed % size_h; checked against the golden rows) -> 4 table rows (256 B DRAM pages) -> row u of
+  the local x [TR, 512] on the producer -> all-gather over the 4 chips (FarMatvec placement + all-reduce, exact, as
+  the head's exchange) -> `ple_unpack` (packed result -> x tiles, one NoC copy per (tile, face)) -> XFeed ->
+  key_proj [2048 -> 8192] and value_proj [2048 -> 2048] (`SplitOutMatvec`, bf8, replicated on every chip, outputs
+  straight into the glue workers' L1: worker w gets key column tiles [8w, 8w + 8) and the matching value tiles) ->
+  `ple_glue` -> r += out (in place, GrStream flat layout).
+  Why all-gather + replicated projections and not a K-split: see ple_stage.py (one all-reduce instead of five; the
+  projection outputs are complete and identical on every chip, so the glue runs replicated and r stays replicated).
+- `ple_glue` (BRISC + NCRISC of the NW workers; integer fixed point, the DM RISCs have no FPU): per user partial
+  sums in int64 (A = sum k^2, D = sum k r (1 + wk)(1 + wq), Q = sum r^2, V = sum v^2) -> the (user, branch)
+  aggregator (worker b WPB + u % WPB, BRISC; branch-0 workers also send V to the other branches' aggregators) ->
+  gate = D rsqrt(A/H + eps) rsqrt(Q/H + eps) / sqrt(H) -> signed sqrt -> s = sigmoid(gate), a = s rsqrt(s^2 V/H + eps)
+  (soft-float, a handful of values) -> (s Q31, a Q20) to the branch's workers -> per channel: gvn = v (1 + wc) a;
+  conv = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] + w3 gvn (dilation 3, kernel 4); out = v s + silu(conv) (sigmoid table
+  2049 x Q31 on [-16, 16], linear interpolation); r += out (F24 when |r| < 64, else 2^40, rounded to fp32); h[t] =
+  gvn into the ring. Formats: F24 = int32 x 2^24; wkq Q28, conv taps Q32 (host asserts |w| < 1/2, |wkq| < 8).
+- Conv state contract: DRAM int32 F24 [32 users x 9, 8192] (`pl.ring`, replicated): row u 9 + (pos % 9) holds
+  h[pos] (the gated, normed value of position pos; pos = the state row's POS = position of the token being decoded);
+  taps read slots (pos + 0, + 3, + 6) % 9 = h[pos - 9], h[pos - 6], h[pos - 3] before writing slot pos % 9.
+  `set_ring(pl, [ring_rows(conv_state, pos)] * B)` loads the prefill cache (reference conv_state [8192, 9]).
+- Integration: PLE runs inside layer 1's program before the attention GR read; that read's norm must wait for the
+  glue's r update. Needed from the builder / GR owner: an `add_gr_read(..., wait=(sem_key, target))` hook (the GR
+  norm's first wait). Until then PLE is its own program (one extra launch at layer 1).
+- B: 1..16 (r is the GrStream layout: GR v2 takes B <= 16); every PLE kernel takes B <= 32.
+- Test: tests/test_mk_ple.py (golden decode_P200_T8 layer_01: 8 decode steps, ring from cache_after_prefill carried
+  on device): rows exact and emb exact on all chips; out = r_after - r_in vs golden ple.out (pcc, gain), gate, value,
+  key (vs emb @ key_proj^T); equal on all chips and users.
+- Results: rows / emb exact on all chips; out pcc >= 0.999963, |gain - 1| <= 5.5e-4, gate max |err| <= 9.0e-4, value
+  pcc >= 0.999954, key pcc >= 0.99999 (bf8 projections); equal on all chips and users; B = 1 and 8 identical.
+- Speed (µs, stage ends from the chip's first kernel start, max over chips; commit 62ad9afca21; own program):
+
+  | stage end | B=1 | B=8 | B=16 |
+  |---|---|---|---|
+  | ple_ids (rows + table reads) | 3.5 | 5.3 | 9.4 |
+  | pl_ar (embedding all-gather) | 24.8 | 33.4 | 24.1 |
+  | ple_unpack | 26.1 | 34.7 | 23.8 |
+  | pl_key | 56.7 | 65.4 | 54.4 |
+  | pl_val | 64.0 | 72.8 | 61.8 |
+  | ple_glue (program end) | 108.7 | 375.1 | 668.6 |
+
+  Floor: projection weights 22.3 MB bf8 = 43.5 µs (+ 16 table rows of 256 B and one [B, 2048] all-reduce ~3 µs):
+  ~47 µs. Projections end at 65 / 71 µs (B 1 / 8). The glue is DM-bound (worker 0 profile, B = 1: phase 1 14 µs,
+  aggregate 7.5, phase 3 22; ~6 L1 loads per channel at ~25 cycles each): +45 µs at B = 1, +300 µs at B = 8, ~+1.2
+  ms projected at B = 32 (worker 0, B = 16: phase 1 215 µs, phase 3 342). NW is capped at 32 by the free cores (the matvec reader rectangles hold the rest).
+  Next: the glue on the compute engine of the glue workers (key / value tiles are already in their L1 in tile
+  layout: sum-of-squares / dot as tile reductions, the conv and silu as SFPU ops on [TR, 32] tiles, the DM only
+  moves r and the ring): estimate ~5 agent-hours, glue to ~10 µs at any B.
+- Estimated 2.5 agent-hours for PLE; actual ~0.9 (incl. the DRAM probe, the converter run and the fixed-point glue rewrite).
