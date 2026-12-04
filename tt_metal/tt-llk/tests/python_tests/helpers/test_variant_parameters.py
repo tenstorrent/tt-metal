@@ -1169,6 +1169,13 @@ class TILIZE(TemplateParameter):
         return f"constexpr bool tilize_en = {str(self.tilize.value).lower()};"
 
 
+class PACK_RMW_DEST(TemplateParameter):
+    """Opt-in byte-wise destination write of the default packs (Blackhole), on when LLK_PACK_RMW=1."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define PACK_RMW_DEST" if os.environ.get("LLK_PACK_RMW") == "1" else ""
+
+
 @dataclass
 class ENABLE_2X_FORMAT(TemplateParameter):
     enable_2x_format: bool = False
@@ -2765,3 +2772,13 @@ class GATED_REDUCE_SCALARS(RuntimeParameter):
             "\n".join(f"std::uint32_t {name.upper()};" for name in vars(self)),
             "IIII",
         )
+
+
+@dataclass
+class PACK_SRC_FROM_OUTPUT(TemplateParameter):
+    """The packer input of a block float input from a 16-bit DEST follows the output format family, as in production (data_format.cpp)."""
+
+    pack_src_from_output = True
+
+    def convert_to_cpp(self) -> str:
+        return ""
