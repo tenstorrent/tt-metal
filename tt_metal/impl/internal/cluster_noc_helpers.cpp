@@ -108,13 +108,13 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id) {
     return out;
 }
 
-DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t bank_id) {
+DramBankDmabuf::DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id) {
     const auto chip_id = static_cast<ChipId>(device_id);
     auto& metal_context = MetalContext::instance();
     auto& device_manager = metal_context.device_manager();
     TT_FATAL(
         device_manager && device_manager->get_active_device(chip_id),
-        "Device {} is not opened; open via ttnn.open_mesh_device before calling export_dram_bank_dmabuf",
+        "Device {} is not opened; open via ttnn.open_mesh_device before creating a DramBankDmabuf",
         device_id);
 
     const auto& cluster = metal_context.get_cluster();
@@ -140,23 +140,27 @@ DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t ba
     void* reserved_address = mmap(nullptr, bank_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (reserved_address == MAP_FAILED) {
         const int mmap_errno = errno;
-        close(dmabuf_fd);
+        ::close(dmabuf_fd);
         TT_THROW(
             "Could not reserve {} bytes of address space for DRAM bank {}: {}",
             bank_size,
             bank_id,
             strerror(mmap_errno));
     }
-    return {.fd = dmabuf_fd, .address = reinterpret_cast<std::uint64_t>(reserved_address), .size = bank_size};
+    fd_ = dmabuf_fd;
+    address_ = reinterpret_cast<std::uint64_t>(reserved_address);
+    size_ = bank_size;
 }
 
-void release_dram_bank_address_range(std::uint64_t address, std::uint64_t size) {
-    TT_FATAL(
-        munmap(reinterpret_cast<void*>(address), size) == 0,
-        "Could not release DRAM bank address range at {:#x} ({} bytes): {}",
-        address,
-        size,
-        strerror(errno));
+DramBankDmabuf::~DramBankDmabuf() { close(); }
+
+void DramBankDmabuf::close() {
+    if (fd_ == -1) {
+        return;
+    }
+    ::close(fd_);
+    munmap(reinterpret_cast<void*>(address_), size_);
+    fd_ = -1;
 }
 
 }  // namespace tt::tt_metal::internal

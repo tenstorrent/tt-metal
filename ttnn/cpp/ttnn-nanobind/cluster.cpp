@@ -264,50 +264,58 @@ void py_cluster_module_types(nb::module_& mod) {
 void py_cluster_module(nb::module_& mod) { bind_ttnn_cluster(mod); }
 
 void py_experimental_cluster_module(nb::module_& mod) {
-    mod.def(
-        "export_dram_bank_dmabuf",
-        [](uint32_t device_id, uint32_t bank_id) -> nb::dict {
-            const auto bank = tt::tt_metal::internal::export_dram_bank_dmabuf(device_id, bank_id);
-            nb::dict result;
-            result["fd"] = bank.fd;
-            result["address"] = bank.address;
-            result["size"] = bank.size;
-            return result;
-        },
-        nb::arg("device_id"),
-        nb::arg("bank_id"),
+    using tt::tt_metal::internal::DramBankDmabuf;
+
+    nb::class_<DramBankDmabuf>(
+        mod,
+        "DramBankDmabuf",
         R"doc(
-            Export a DRAM bank as a dma-buf that an RDMA NIC can register.
+            A DRAM bank exported as a dma-buf that an RDMA NIC can register.
 
-            Args:
-                device_id (int): Logical ID of an open device.
-                bank_id (int): DRAM view ID from ``ttnn.cluster.get_dram_bank_table``.
-                    Offset zero in the dma-buf is the start of this view.
+            Construction exports the bank and reserves an address range of ``size`` bytes at
+            ``address``. Destruction closes the dma-buf descriptor ``fd`` and releases the
+            address range. While open, the export holds a TLB window and prevents device reset.
 
-            Returns:
-                dict: ``fd`` is the caller-owned dma-buf descriptor. ``address`` is the
-                base address for transfer registration and ``size`` is the bank size in bytes.
-                CPU reads and writes to this address range fault.
+            Python destroys the object when it is garbage collected. To release at a known
+            point, use a ``with`` statement or call ``close`` after the NIC has deregistered
+            the export.
+        )doc")
+        .def(
+            nb::init<std::uint32_t, std::uint32_t>(),
+            nb::arg("device_id"),
+            nb::arg("bank_id"),
+            R"doc(
+                Export DRAM bank ``bank_id`` of device ``device_id``.
 
-            Close ``fd`` with ``os.close`` and release the address range with
-            ``release_dram_bank_address_range(address, size)``. Each open dma-buf holds
-            a TLB window and prevents device reset.
+                Args:
+                    device_id (int): Logical ID of an open device.
+                    bank_id (int): DRAM view ID from ``ttnn.cluster.get_dram_bank_table``.
+                        Offset zero in the dma-buf is the start of this view.
 
-            Requires an active RDMA port and a driver and kernel with dma-buf export support.
-        )doc");
-
-    mod.def(
-        "release_dram_bank_address_range",
-        &tt::tt_metal::internal::release_dram_bank_address_range,
-        nb::arg("address"),
-        nb::arg("size"),
-        R"doc(
-            Release the virtual address range reserved by ``export_dram_bank_dmabuf``.
-
-            Args:
-                address (int): ``address`` from ``export_dram_bank_dmabuf``.
-                size (int): ``size`` from ``export_dram_bank_dmabuf``.
-        )doc");
+                Raises:
+                    RuntimeError: The device is not open, the bank does not exist, or the
+                        driver cannot export the bank. The driver requires an active RDMA
+                        port, a driver and kernel with dma-buf export support, and a free
+                        TLB window.
+            )doc")
+        .def_prop_ro("fd", &DramBankDmabuf::fd, "dma-buf descriptor, or -1 after ``close``.")
+        .def_prop_ro(
+            "address",
+            &DramBankDmabuf::address,
+            "Base address for transfer registration. CPU reads and writes to the range fault.")
+        .def_prop_ro("size", &DramBankDmabuf::size, "Bank size in bytes.")
+        .def(
+            "close",
+            &DramBankDmabuf::close,
+            "Close the descriptor and release the address range. Later calls do nothing.")
+        .def(
+            "__enter__", [](DramBankDmabuf& self) -> DramBankDmabuf& { return self; }, nb::rv_policy::reference)
+        .def(
+            "__exit__",
+            [](DramBankDmabuf& self, nb::handle, nb::handle, nb::handle) { self.close(); },
+            nb::arg().none(),
+            nb::arg().none(),
+            nb::arg().none());
 }
 
 }  // namespace ttnn::cluster

@@ -101,26 +101,43 @@ struct DramBankInfo {
  */
 std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id);
 
-struct DramBankDmabuf {
-    int fd;                 // Caller-owned dma-buf descriptor.
-    std::uint64_t address;  // Process-local base address for transfer registration.
-    std::uint64_t size;     // Bank size in bytes.
-};
-
 /**
- * @brief Export a DRAM bank of an opened device for peer DMA.
+ * @brief A DRAM bank exported as a dma-buf for peer DMA, with a reserved virtual address range.
  *
- * The bank ID identifies a DRAM view, as in get_dram_bank_table. Byte i of the
- * dma-buf corresponds to address i in Cluster::read_dram_vec and write_dram_vec.
- * Each open export holds a TLB window and prevents device reset.
+ * Construction exports the bank and reserves the address range. Destruction
+ * closes the dma-buf descriptor and releases the address range. While open,
+ * the export holds a TLB window and prevents device reset.
  *
- * Transfer libraries use address + offset to identify a byte in the bank.
- * CPU access to this reserved range faults. After use, close fd and call
- * release_dram_bank_address_range(address, size) with the values from this export.
+ * Byte i of the dma-buf corresponds to address i in Cluster::read_dram_vec and
+ * write_dram_vec. Transfer libraries use address() + offset to identify a byte
+ * in the bank.
  */
-DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t bank_id);
+class DramBankDmabuf {
+public:
+    /**
+     * Export DRAM bank bank_id of device device_id. The bank ID identifies a DRAM view, as in get_dram_bank_table.
+     * Throws if the device is not open, the bank does not exist, or the driver cannot export the bank.
+     */
+    DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id);
+    ~DramBankDmabuf();
+    // Not copyable: two objects must never own and release the same descriptor.
+    DramBankDmabuf(const DramBankDmabuf&) = delete;
+    DramBankDmabuf& operator=(const DramBankDmabuf&) = delete;
 
-/// Release the virtual address range reserved by export_dram_bank_dmabuf.
-void release_dram_bank_address_range(std::uint64_t address, std::uint64_t size);
+    /// dma-buf descriptor, or -1 after close().
+    int fd() const { return fd_; }
+    /// Process-local base address for transfer registration. CPU access to the range faults.
+    std::uint64_t address() const { return address_; }
+    /// Bank size in bytes.
+    std::uint64_t size() const { return size_; }
+
+    /// Close the descriptor and release the address range. Later calls do nothing.
+    void close();
+
+private:
+    int fd_;
+    std::uint64_t address_;
+    std::uint64_t size_;
+};
 
 }  // namespace tt::tt_metal::internal

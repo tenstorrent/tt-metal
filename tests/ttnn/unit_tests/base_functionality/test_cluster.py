@@ -49,23 +49,17 @@ def _has_no_access(address, size):
     return False
 
 
-def _release_bank(bank):
-    os.close(bank["fd"])
-    ttnn.experimental.release_dram_bank_address_range(bank["address"], bank["size"])
-
-
 @pytest.fixture
 def dmabuf_device_id(device):
     if device.arch() != ttnn.device.Arch.BLACKHOLE:
         pytest.skip("Whole-bank dma-buf tests require Blackhole")
     device_id = device.get_device_ids()[0]
     try:
-        bank = ttnn.experimental.export_dram_bank_dmabuf(device_id, 0)
+        ttnn.experimental.DramBankDmabuf(device_id, 0).close()
     except RuntimeError as error:
         if "dma-buf requires KMD" in str(error) or "dma-buf requires an active RDMA NIC" in str(error):
             pytest.skip(str(error))
         raise
-    _release_bank(bank)
     return device_id
 
 
@@ -73,39 +67,36 @@ def test_export_dram_bank_dmabuf(dmabuf_device_id):
     banks = ttnn.cluster.get_dram_bank_table(dmabuf_device_id)
     assert banks
     for entry in banks:
-        bank = ttnn.experimental.export_dram_bank_dmabuf(dmabuf_device_id, entry["bank_id"])
-        fd = bank["fd"]
-        try:
+        with ttnn.experimental.DramBankDmabuf(dmabuf_device_id, entry["bank_id"]) as bank:
+            fd, address, size = bank.fd, bank.address, bank.size
             assert os.readlink(f"/proc/self/fd/{fd}").startswith("/dmabuf:")
-            assert os.lseek(fd, 0, os.SEEK_END) == bank["size"] == entry["bank_size"]
-            assert _has_no_access(bank["address"], bank["size"])
-        finally:
-            _release_bank(bank)
-        assert not _has_no_access(bank["address"], bank["size"])
+            assert os.lseek(fd, 0, os.SEEK_END) == size == entry["bank_size"]
+            assert _has_no_access(address, size)
+        assert bank.fd == -1
+        assert not os.path.exists(f"/proc/self/fd/{fd}")
+        assert not _has_no_access(address, size)
+        bank.close()  # A second close does nothing.
 
 
 def test_blackhole_dmabuf_window_exhaustion(dmabuf_device_id, expect_error):
     def export_bank():
-        return ttnn.experimental.export_dram_bank_dmabuf(dmabuf_device_id, 0)
+        return ttnn.experimental.DramBankDmabuf(dmabuf_device_id, 0)
 
     with ExitStack() as windows:
         # Keep seven of Blackhole's eight large windows busy throughout.
         for _ in range(7):
-            windows.callback(_release_bank, export_bank())
+            windows.enter_context(export_bank())
 
-        last_bank = export_bank()
-        try:
+        with export_bank():
             with expect_error(RuntimeError, f"byte TLB window to export as a dma-buf: {os.strerror(errno.ENOMEM)}"):
-                _release_bank(export_bank())
-        finally:
-            _release_bank(last_bank)
+                export_bank()
 
-        # Closing just the eighth fd must make its window available again.
-        _release_bank(export_bank())
+        # Closing just the eighth export must make its window available again.
+        export_bank().close()
 
 
 def test_export_dram_bank_dmabuf_rejects_unknown_bank(device, expect_error):
     device_id = device.get_device_ids()[0]
     num_banks = len(ttnn.cluster.get_dram_bank_table(device_id))
     with expect_error(RuntimeError, "does not exist"):
-        _release_bank(ttnn.experimental.export_dram_bank_dmabuf(device_id, num_banks))
+        ttnn.experimental.DramBankDmabuf(device_id, num_banks)
