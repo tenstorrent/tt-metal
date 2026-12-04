@@ -212,13 +212,15 @@ inline void plg_o1() {
 #pragma GCC unroll 32
     for (int p = 0; p < NPL; p++) {
         const int w = plg_wpl<RB, Q>(p);
-        const sfpi::vFloat a = sfpi::dst_reg[p];
-        const sfpi::vFloat b = sfpi::dst_reg[32 + p];
-        const sfpi::vFloat c = sfpi::dst_reg[64 + p];
-        const sfpi::vFloat w0 = sfpi::dst_reg[96 + w];
-        const sfpi::vFloat w1 = sfpi::dst_reg[128 + w];
-        const sfpi::vFloat w2 = sfpi::dst_reg[160 + w];
-        sfpi::dst_reg[p] = w0 * a + w1 * b + w2 * c;
+        sfpi::vFloat x = sfpi::dst_reg[p];
+        sfpi::vFloat y = sfpi::dst_reg[96 + w];
+        sfpi::vFloat acc = x * y;
+        x = sfpi::dst_reg[32 + p];
+        y = sfpi::dst_reg[128 + w];
+        acc = acc + x * y;
+        x = sfpi::dst_reg[64 + p];
+        y = sfpi::dst_reg[160 + w];
+        sfpi::dst_reg[p] = acc + x * y;
     }
 }
 
@@ -241,33 +243,40 @@ inline void plg_part() {
     for (int b = B0; b < B1; b++) {
 #pragma GCC unroll 4
         for (int k = 0; k < KC; k++) {
-            sfpi::vFloat sa = 0.0f, sd = 0.0f, sq = 0.0f, sv = 0.0f;
-#pragma GCC unroll 16
-            for (int q = k; q < TP / 2; q += KC) {
-#pragma GCC unroll 2
-                for (int e = 0; e < 2; e++) {
-                    const int g = TP * b + 2 * q + e - 32 * Q;  // plane in this page
-                    const sfpi::vFloat r = sfpi::dst_reg[g];
-                    const sfpi::vFloat kk = sfpi::dst_reg[32 + g];
-                    const sfpi::vFloat w = sfpi::dst_reg[64 + plg_wpl<RB, Q>(g)];
-                    const sfpi::vFloat vv = sfpi::dst_reg[96 + 2 * q + e];
-                    sa = sa + kk * kk;
-                    sd = sd + kk * r * w;
-                    sq = sq + r * r;
-                    sv = sv + vv * vv;
-                }
-            }
             const int v = b * KC + k;
-            const sfpi::vFloat m = sfpi::dst_reg[128 + v % 8];
-            const int o = 192 + v / 8;
-            sfpi::vFloat t = sfpi::dst_reg[o];
-            sfpi::dst_reg[o] = t + plg_rowsum8(sa) * m;
-            t = sfpi::dst_reg[o + NP];
-            sfpi::dst_reg[o + NP] = t + plg_rowsum8(sd) * m;
-            t = sfpi::dst_reg[o + 2 * NP];
-            sfpi::dst_reg[o + 2 * NP] = t + plg_rowsum8(sq) * m;
-            t = sfpi::dst_reg[o + 3 * NP];
-            sfpi::dst_reg[o + 3 * NP] = t + plg_rowsum8(sv) * m;
+            // one quantity at a time (the SFPU has 8 LREGs)
+#pragma GCC unroll 4
+            for (int qn = 0; qn < 4; qn++) {
+                sfpi::vFloat acc = 0.0f;
+#pragma GCC unroll 16
+                for (int q = k; q < TP / 2; q += KC) {
+#pragma GCC unroll 2
+                    for (int e = 0; e < 2; e++) {
+                        const int g = TP * b + 2 * q + e - 32 * Q;  // plane in this page
+                        if (qn == 0) {
+                            const sfpi::vFloat kk = sfpi::dst_reg[32 + g];
+                            acc = acc + kk * kk;
+                        } else if (qn == 1) {
+                            const sfpi::vFloat kk = sfpi::dst_reg[32 + g];
+                            const sfpi::vFloat r = sfpi::dst_reg[g];
+                            const sfpi::vFloat kr = kk * r;
+                            const sfpi::vFloat w = sfpi::dst_reg[64 + plg_wpl<RB, Q>(g)];
+                            acc = acc + kr * w;
+                        } else if (qn == 2) {
+                            const sfpi::vFloat r = sfpi::dst_reg[g];
+                            acc = acc + r * r;
+                        } else {
+                            const sfpi::vFloat vv = sfpi::dst_reg[96 + 2 * q + e];
+                            acc = acc + vv * vv;
+                        }
+                    }
+                }
+                acc = plg_rowsum8(acc);
+                const sfpi::vFloat m = sfpi::dst_reg[128 + v % 8];
+                const int o = 192 + qn * NP + v / 8;
+                const sfpi::vFloat t = sfpi::dst_reg[o];
+                sfpi::dst_reg[o] = t + acc * m;
+            }
         }
     }
 }
@@ -298,29 +307,33 @@ inline void plg_gate() {
     constexpr int KC = plg_kc<RB>(), NV = 4 * KC, NP = (NV + 7) / 8;
 #pragma GCC unroll 16
     for (int v = 0; v < NV; v++) {
-        const sfpi::vFloat m = sfpi::dst_reg[192 + v % 8];
-        const sfpi::vFloat a = sfpi::dst_reg[160 + v / 8];
-        const sfpi::vFloat d = sfpi::dst_reg[160 + NP + v / 8];
-        const sfpi::vFloat q = sfpi::dst_reg[160 + 2 * NP + v / 8];
-        const sfpi::vFloat w = sfpi::dst_reg[160 + 3 * NP + v / 8];
-        sfpi::dst_reg[128 + v] = plg_fold<RB>(plg_rowsum8(a * m));
-        sfpi::dst_reg[128 + 16 + v] = plg_fold<RB>(plg_rowsum8(d * m));
-        sfpi::dst_reg[96 + v] = plg_fold<RB>(plg_rowsum8(q * m));
-        sfpi::dst_reg[96 + 16 + v] = plg_fold<RB>(plg_rowsum8(w * m));
+        constexpr int od[4] = {128, 128 + 16, 96, 96 + 16};  // A, D, Q, V
+#pragma GCC unroll 4
+        for (int qn = 0; qn < 4; qn++) {
+            const sfpi::vFloat m = sfpi::dst_reg[192 + v % 8];
+            const sfpi::vFloat x = sfpi::dst_reg[160 + qn * NP + v / 8];
+            sfpi::dst_reg[od[qn] + v] = plg_fold<RB>(plg_rowsum8(x * m));
+        }
     }
     const float inv_h = __builtin_bit_cast(float, INV_H_BITS);
     const float eps = __builtin_bit_cast(float, EPS_BITS);
 #pragma GCC unroll 1
-    for (int v = 0; v < NV; v++) {
-        const sfpi::vFloat a = sfpi::dst_reg[128];
-        const sfpi::vFloat d = sfpi::dst_reg[128 + 16];
-        const sfpi::vFloat q = sfpi::dst_reg[96];
-        const sfpi::vFloat vv = sfpi::dst_reg[96 + 16];
-        sfpi::vFloat g = d * plg_rsqrt(a * inv_h + eps) * plg_rsqrt(q * inv_h + eps) * 0.022097086912079608f;
+    for (int v = 0; v < NV; v++) {  // intermediates through DST (8 LREGs)
+        sfpi::vFloat t = sfpi::dst_reg[128];
+        sfpi::dst_reg[128] = plg_rsqrt(t * inv_h + eps);
+        t = sfpi::dst_reg[96];
+        sfpi::dst_reg[96] = plg_rsqrt(t * inv_h + eps);
+        sfpi::vFloat g = sfpi::dst_reg[128 + 16];
+        t = sfpi::dst_reg[128];
+        g = g * t;
+        t = sfpi::dst_reg[96];
+        g = g * t * 0.022097086912079608f;
+        sfpi::dst_reg[192] = g;
         const sfpi::vFloat ag = sfpi::abs(g);
         sfpi::vFloat sq = ag * plg_rsqrt(ag);
         v_if(ag < 1e-6f) { sq = 0.001f; }
         v_endif;
+        g = sfpi::dst_reg[192];
         v_if(g < 0.0f) { sq = -sq; }
         v_endif;
         v_if(g == 0.0f) { sq = 0.0f; }
@@ -328,7 +341,11 @@ inline void plg_gate() {
         sfpi::dst_reg[192] = sq;
         const sfpi::vFloat sg = _sfpu_sigmoid_<true>(sq);
         sfpi::dst_reg[224] = sg;
-        sfpi::dst_reg[224 + 16] = sg * plg_rsqrt(sg * sg * vv * inv_h + eps);
+        t = sfpi::dst_reg[96 + 16];
+        t = sg * sg * t * inv_h + eps;
+        t = plg_rsqrt(t);
+        const sfpi::vFloat sg2 = sfpi::dst_reg[224];
+        sfpi::dst_reg[224 + 16] = sg2 * t;
         sfpi::dst_reg++;
     }
 }
@@ -344,17 +361,19 @@ inline void plg_o2() {
     for (int p = 0; p < NPL; p++) {
         const int g = 32 * Q + p, b = g / TP, gp = g - TP * b, v = b * KC + (gp / 2) % KC;
         const int w = plg_wpl<RB, Q>(p);
-        const sfpi::vFloat val = sfpi::dst_reg[32 + gp];
-        const sfpi::vFloat sg = sfpi::dst_reg[64 + v];
-        const sfpi::vFloat al = sfpi::dst_reg[64 + 16 + v];
-        const sfpi::vFloat wc = sfpi::dst_reg[128 + w];
-        const sfpi::vFloat w3 = sfpi::dst_reg[160 + w];
-        const sfpi::vFloat gn = val * wc * al;
-        const sfpi::vFloat cv0 = sfpi::dst_reg[96 + p];
-        sfpi::dst_reg[192 + p] = gn;
-        sfpi::dst_reg[224 + p] = cv0 + w3 * gn;
-        const sfpi::vFloat r = sfpi::dst_reg[p];
-        sfpi::dst_reg[p] = r + val * sg;
+        sfpi::vFloat val = sfpi::dst_reg[32 + gp];
+        sfpi::vFloat t = sfpi::dst_reg[128 + w];
+        t = val * t;
+        sfpi::vFloat u = sfpi::dst_reg[64 + 16 + v];
+        t = t * u;  // gn
+        sfpi::dst_reg[192 + p] = t;
+        u = sfpi::dst_reg[160 + w];
+        t = u * t;
+        u = sfpi::dst_reg[96 + p];
+        sfpi::dst_reg[224 + p] = u + t;  // cv
+        t = sfpi::dst_reg[64 + v];
+        u = sfpi::dst_reg[p];
+        sfpi::dst_reg[p] = u + val * t;
     }
 #pragma GCC unroll 1
     for (int p = 0; p < NPL; p++) {
