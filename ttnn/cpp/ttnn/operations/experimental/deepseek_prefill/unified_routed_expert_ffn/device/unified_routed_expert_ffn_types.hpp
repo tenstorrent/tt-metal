@@ -59,7 +59,14 @@ enum class RoutedExpertActivation : uint8_t {
     ClampedSiluGlu = 3,
     // ReLU-GLU: relu(gate) * up; gate == up weights gives ReLU^2  (Amazon Ergo)
     ReluGlu = 4,
+    // Ungated ReLU^2: relu(up)^2, no gate projection  (Amazon Ergo)
+    ReluSquared = 5,
 };
+
+// An ungated activation reads no gate weights: its gate_projs list is empty.
+inline constexpr bool is_gated(RoutedExpertActivation activation) {
+    return activation != RoutedExpertActivation::ReluSquared;
+}
 
 // Attributes (the constants known at host time).
 struct UnifiedRoutedExpertFfnParams {
@@ -165,7 +172,8 @@ struct UnifiedRoutedExpertFfnParams {
 //
 // gate_projs/up_projs/down_projs are per-local-expert weight lists (one entry
 // per expert, all identical shape): (K=emb, N=hidden), (K=emb, N=hidden), and
-// (K=hidden, N=emb). Each expert has its own DRAM buffer; the program factory
+// (K=hidden, N=emb). gate_projs is empty for an ungated activation (is_gated).
+// Each expert has its own DRAM buffer; the program factory
 // passes every buffer's base address as a runtime-arg array and the kernels
 // build a fresh accessor per expert from one shared layout descriptor.
 //

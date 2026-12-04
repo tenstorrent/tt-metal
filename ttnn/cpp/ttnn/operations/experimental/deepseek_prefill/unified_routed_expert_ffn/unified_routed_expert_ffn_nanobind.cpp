@@ -25,7 +25,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         .value("SwiGluOai", RoutedExpertActivation::SwiGluOai)
         .value("SituGlu", RoutedExpertActivation::SituGlu)
         .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu)
-        .value("ReluGlu", RoutedExpertActivation::ReluGlu);
+        .value("ReluGlu", RoutedExpertActivation::ReluGlu)
+        .value("ReluSquared", RoutedExpertActivation::ReluSquared);
 
     // The worker rectangle this op fixes regardless of device grid. Exported so a hybrid forward can
     // pass moe_fused_swiglu the same grid -- that op defaults to the whole device instead -- without
@@ -53,7 +54,7 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             expert_region_offsets (ttnn.Tensor): UINT32 1D, per-expert start.
             expert_token_counts (ttnn.Tensor): UINT32 1D, per-expert counts.
             global_expert_idx_table (ttnn.Tensor): UINT32 1D, local->global id map.
-            gate_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
+            gate_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert; empty for ReluSquared.
             up_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
             down_projs (list[ttnn.Tensor]): one (hidden, emb) per local expert.
             max_dispatched_tokens_per_expert (int): rows extract gives back.
@@ -63,8 +64,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             activation (ttnn.RoutedExpertActivation, optional):
                 Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 / gpt-oss),
                 SituGlu (tanh-capped, Kimi K3; Blackhole only), or ClampedSiluGlu
-                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only), or ReluGlu
-                (relu(gate) * up; ReLU^2 with gate == up, Amazon Ergo).
+                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only), ReluGlu
+                (relu(gate) * up), or ReluSquared (ungated relu(x @ up)^2, Amazon Ergo; no gate_projs).
 
             l1_end (int, optional): L1 address the op's circular buffers must end below; 0 (default)
                 uses the whole L1. Pass the lowest address of buffers kept resident in L1

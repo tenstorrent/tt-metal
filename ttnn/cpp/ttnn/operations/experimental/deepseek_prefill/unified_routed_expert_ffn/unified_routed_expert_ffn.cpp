@@ -32,13 +32,13 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t zero_output_row) {
     // Single fused device op across ALL local experts. This builds ONE program
     // whose reader/compute/writer kernels iterate over every local expert.
+    // Device validation checks gate_projs per activation.
     TT_FATAL(
-        gate_projs.size() == up_projs.size() && gate_projs.size() == down_projs.size(),
-        "gate/up/down projection lists must have the same length (got {}, {}, {})",
-        gate_projs.size(),
+        up_projs.size() == down_projs.size(),
+        "up/down projection lists must have the same length (got {}, {})",
         up_projs.size(),
         down_projs.size());
-    const uint32_t experts_per_chip = static_cast<uint32_t>(gate_projs.size());
+    const uint32_t experts_per_chip = static_cast<uint32_t>(up_projs.size());
     TT_FATAL(experts_per_chip > 0, "Need at least one expert per chip");
 
     // Optional per-expert biases (gpt-oss): all three lists together or none,

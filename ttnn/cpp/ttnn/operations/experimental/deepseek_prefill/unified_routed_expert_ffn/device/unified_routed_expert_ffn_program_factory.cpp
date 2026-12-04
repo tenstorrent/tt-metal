@@ -174,15 +174,17 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // built once against expert 0's weights; the kernels loop over experts and
     // vary only the per-expert base address.
     const uint32_t experts_per_chip = op.experts_per_chip;
+    // Ungated: no gate weights, so no gate CBs, reads or matmul.
+    const bool gated = is_gated(op.activation);
     const auto& x_shape = t.x.padded_shape();
-    const auto& gate_shape = t.gate_projs[0].padded_shape();
+    const auto& up_shape = t.up_projs[0].padded_shape();
     const auto& down_shape = t.down_projs[0].padded_shape();
 
     // This expert's M (not x's allocated M): x may be a shared buffer wider
     // than one expert's region. K still comes from x's last dim (emb).
     const uint32_t M_tiles_full = op.m_tiles;
     const uint32_t K_gate_tiles = x_shape[-1] / TILE;          // = N_gate K = emb / TILE
-    const uint32_t N_gate_tiles_full = gate_shape[-1] / TILE;  // = hidden / TILE
+    const uint32_t N_gate_tiles_full = up_shape[-1] / TILE;    // = hidden / TILE
     const uint32_t K_down_tiles = down_shape[-2] / TILE;       // = hidden / TILE
     const uint32_t N_down_tiles_full = down_shape[-1] / TILE;  // = emb / TILE
 
@@ -291,15 +293,17 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // shard would still read correctly through the run loop but would split or straddle the slice,
     // losing the point, so it fails host-side instead. gate and up are pinned equal: the reader
     // and the writer read them through a single shared compile-time width.
-    const uint32_t gate_shard_w = nd_shard_n_tiles(t.gate_projs[0]);
     const uint32_t up_shard_w = nd_shard_n_tiles(t.up_projs[0]);
     const uint32_t d_shard_w = nd_shard_n_tiles(t.down_projs[0]);
-    TT_FATAL(
-        gate_shard_w == up_shard_w,
-        "gate_proj and up_proj must share a weight layout: ND shard widths {} and {} tiles",
-        gate_shard_w,
-        up_shard_w);
-    const uint32_t gu_shard_w = gate_shard_w;
+    if (gated) {
+        const uint32_t gate_shard_w = nd_shard_n_tiles(t.gate_projs[0]);
+        TT_FATAL(
+            gate_shard_w == up_shard_w,
+            "gate_proj and up_proj must share a weight layout: ND shard widths {} and {} tiles",
+            gate_shard_w,
+            up_shard_w);
+    }
+    const uint32_t gu_shard_w = up_shard_w;
     for (const auto& [name, shard_w, per_core_n] : std::initializer_list<std::tuple<const char*, uint32_t, uint32_t>>{
              {"gate_proj/up_proj", gu_shard_w, per_core_N_gu}, {"down_proj", d_shard_w, per_core_N_d}}) {
         TT_FATAL(
@@ -408,7 +412,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
 
     // -------------------------- data formats / tile sizes -----------------
     const tt::DataFormat x_df = tt::tt_metal::datatype_to_dataformat_converter(t.x.dtype());
-    const tt::DataFormat gate_df = tt::tt_metal::datatype_to_dataformat_converter(t.gate_projs[0].dtype());
+    const tt::DataFormat gate_df =
+        gated ? tt::tt_metal::datatype_to_dataformat_converter(t.gate_projs[0].dtype()) : tt::DataFormat::Invalid;
     const tt::DataFormat up_df = tt::tt_metal::datatype_to_dataformat_converter(t.up_projs[0].dtype());
     const tt::DataFormat down_df = tt::tt_metal::datatype_to_dataformat_converter(t.down_projs[0].dtype());
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(tensor_return_value.dtype());
@@ -429,7 +434,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // else it matches x's dtype (bf8_b on the TILE path).
     const tt::DataFormat in0_x_df = op.x_is_row_major ? tt::DataFormat::Bfp8_b : x_df;
     const uint32_t in0_x_tile_size = tt::tile_size(in0_x_df);
-    const uint32_t gate_tile_size = tt::tile_size(gate_df);
+    const uint32_t gate_tile_size = gated ? tt::tile_size(gate_df) : 0;
     const uint32_t up_tile_size = tt::tile_size(up_df);
     const uint32_t down_tile_size = tt::tile_size(down_df);
     const uint32_t out_tile_size = tt::tile_size(out_df);
@@ -458,12 +463,14 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             total += static_cast<uint64_t>(M * w_gu) * partials_gu_tile_size;  // cb_x_rm (bf16 staging)
             total += static_cast<uint64_t>(M * w_gu) * in0_x_tile_size;        // cb_x_tilized (bf8_b)
         }
-        total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * gate_tile_size;          // cb_in1_gate
+        if (gated) {
+            total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * gate_tile_size;  // cb_in1_gate
+            total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;     // cb_gate_intermed
+            total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;  // cb_mm_partials_gu
+        }
         total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * up_tile_size;            // cb_in1_up
         total += static_cast<uint64_t>(in0_block_w_d * per_core_N_d * 2) * down_tile_size;  // cb_in1_down
-        total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;             // cb_gate_intermed
         total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;             // cb_activated
-        total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_gu
         total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_up
         total += static_cast<uint64_t>(M * per_core_N_d) * partials_d_tile_size;            // cb_mm_partials_d
         total += static_cast<uint64_t>(cb_out_tiles) * out_tile_size;                       // cb_out
@@ -545,7 +552,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // doubling only when each extra K-block buys enough avoided weight traffic:
     //
     //     weight tiles per extra gate/up K-block
-    //         = (2*K_gate*N_gate + K_down*N_down) / (K_gate/w_wide - K_gate/w_narrow)
+    //         = (gu_streams*K_gate*N_gate + K_down*N_down) / (K_gate/w_wide - K_gate/w_narrow)
     //
     // Measured on a BH p150b at ISL 5120, tiles per extra block: kimi_k3 4608,
     // kimi_k26 / dsv4_flash / glm_53 3072, gptoss_120b 2700, minimax_m3 1536,
@@ -557,7 +564,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const auto [wide_M, wide_w] = fit_config(per_core_M * 2);
     if (wide_M == per_core_M * 2 && wide_w < fit_w) {
         const uint32_t extra_blocks = K_gate_tiles / wide_w - K_gate_tiles / fit_w;
-        const uint32_t weight_tiles = 2 * K_gate_tiles * N_gate_tiles_full + K_down_tiles * N_down_tiles_full;
+        const uint32_t gu_streams = gated ? 2 : 1;
+        const uint32_t weight_tiles = gu_streams * K_gate_tiles * N_gate_tiles_full + K_down_tiles * N_down_tiles_full;
         if (extra_blocks > 0 && weight_tiles / extra_blocks >= kWidenMMinTilesPerBlock) {
             fit_M = wide_M;
             fit_w = wide_w;
@@ -613,14 +621,14 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // kernels build a per-expert accessor from that descriptor + the per-expert
     // base address (passed as a runtime-arg).
     const auto* x_buffer = &t.x.mesh_buffer();
-    const auto* gate_buffer = &t.gate_projs[0].mesh_buffer();
+    const auto* gate_buffer = gated ? &t.gate_projs[0].mesh_buffer() : nullptr;
     const auto* up_buffer = &t.up_projs[0].mesh_buffer();
     const auto* down_buffer = &t.down_projs[0].mesh_buffer();
     const auto* counts_buffer = &t.counts.mesh_buffer();
     const auto* idx_buffer = &t.global_expert_idx_table.mesh_buffer();
     auto* out_buffer = tensor_return_value.buffer();
     TT_FATAL(x_buffer != nullptr, "x buffer must be allocated on device");
-    TT_FATAL(gate_buffer != nullptr, "gate weight buffer must be allocated on device");
+    TT_FATAL(!gated || gate_buffer != nullptr, "gate weight buffer must be allocated on device");
     TT_FATAL(up_buffer != nullptr, "up weight buffer must be allocated on device");
     TT_FATAL(down_buffer != nullptr, "down weight buffer must be allocated on device");
     TT_FATAL(counts_buffer != nullptr, "counts buffer must be allocated on device");
@@ -779,11 +787,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             tt::tile_size(tt::DataFormat::Float16_b));
         make_cb(CB_X_TILIZED, in0_x_df, /*tiles=*/gu_in0_block_num_tiles, in0_x_tile_size);
     }
-    make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
+    if (gated) {
+        make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
+    }
     make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
     make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
     // Intermediate L1 buffers hold one full per-core block each.
-    make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
+    if (gated) {
+        make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
+    }
     // cb_up_intermed removed — multiply reads cb_partials_up directly.
     make_cb(CB_ACTIVATED, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
     // Partials CBs: sized to the full per-core output block. Within ONE
@@ -791,11 +803,13 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // in1_num_subblocks) subblocks to partials before any pops happen
     // (the pops happen on the NEXT K-block iteration's reload). So the CB
     // must hold all those subblocks = the full block.
-    make_cb(
-        CB_PARTIALS_GU,
-        partials_gu_df,
-        /*tiles=*/gu_out_block_num_tiles,
-        partials_gu_tile_size);
+    if (gated) {
+        make_cb(
+            CB_PARTIALS_GU,
+            partials_gu_df,
+            /*tiles=*/gu_out_block_num_tiles,
+            partials_gu_tile_size);
+    }
     // Second gate/up matmul accumulator (cb_partials_up), used by the fused
     // gate+up phase to share x reads across both matmuls.
     make_cb(CB_PARTIALS_UP, partials_gu_df, /*tiles=*/gu_out_block_num_tiles, partials_gu_tile_size);
@@ -843,8 +857,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         check_ring("cb_x_tilized", gu_in0_block_num_tiles, in0_block_w_gu);
     }
     // gate/up intermediates and their accumulators move one gate/up subblock at a time.
-    check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
-    check_ring("cb_partials_gu", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    if (gated) {
+        check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+        check_ring("cb_partials_gu", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    }
     check_ring("cb_partials_up", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
     // The reader drains cb_activated one down K-block at a time; in0_block_w_d ==
     // per_core_N_gu makes that granule the whole block, which this pins.
@@ -855,7 +871,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     check_ring("cb_mm_partials_d", d_out_block_num_tiles, d_row_granule);
     check_ring("cb_out", cb_out_tiles, d_row_granule);
     check_ring("cb_in0_down_full", d_in0_block_num_tiles * 2, d_in0_block_num_tiles);
-    check_ring("cb_in1_gate", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
+    if (gated) {
+        check_ring("cb_in1_gate", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
+    }
     check_ring("cb_in1_up", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
     check_ring("cb_in1_down", d_in1_block_num_tiles * 2, d_in1_block_num_tiles);
 
@@ -999,7 +1017,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         op.x_indexed ? static_cast<uint32_t>(t.x_row_index->logical_shape()[-1]) : 0,  // 39
     };
     tt::tt_metal::TensorAccessorArgs(x_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_ct_args);
+    if (gated) {
+        tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_ct_args);
+    }
     tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(reader_ct_args);
     tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(reader_ct_args);
     tt::tt_metal::TensorAccessorArgs(counts_buffer).append_to(reader_ct_args);
@@ -1024,6 +1044,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         tt::tt_metal::TensorAccessorArgs(t.up_biases[0].buffer()).append_to(reader_ct_args);
         tt::tt_metal::TensorAccessorArgs(t.down_biases[0].buffer()).append_to(reader_ct_args);
         reader_defines.emplace_back("FUSE_BIAS", "1");
+    }
+    if (!gated) {
+        reader_defines.emplace_back("UNGATED", "1");
     }
     // x_row_index accessor: last in the reader's accessor stream (after the optional bias block).
     if (op.x_indexed) {
@@ -1115,6 +1138,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
+    if (!gated) {
+        writer_kernel_desc.defines.emplace_back("UNGATED", "1");
+    }
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
 
     // Compute kernel compile-time args: positional + named CB ids.
@@ -1222,6 +1248,11 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         compute_defines.emplace_back("CLAMPED_SILU_GLU", "1");
     } else if (op.activation == RoutedExpertActivation::ReluGlu) {
         compute_defines.emplace_back("RELU_GLU", "1");
+    } else if (op.activation == RoutedExpertActivation::ReluSquared) {
+        compute_defines.emplace_back("RELU_SQUARED", "1");
+    }
+    if (!gated) {
+        compute_defines.emplace_back("UNGATED", "1");
     }
     if (fuse_bias) {
         // FUSE_BIAS: add gate/up bias (broadcast across rows) before the fused binary

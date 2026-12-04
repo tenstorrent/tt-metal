@@ -102,35 +102,41 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
 
     // Per-local-expert weight lists: one entry per expert, all identical shape.
     // The kernels loop over experts and index a per-expert address array, so the
-    // three lists must be non-empty, equal-length, and match experts_per_chip.
+    // up/down lists must be non-empty, equal-length, and match experts_per_chip.
+    // An ungated activation takes no gate list; a gated one takes one per expert.
+    const bool gated = is_gated(op.activation);
     TT_FATAL(
-        !t.gate_projs.empty() && t.gate_projs.size() == t.up_projs.size() && t.gate_projs.size() == t.down_projs.size(),
-        "gate/up/down projection lists must be non-empty and equal length (got {}, {}, {})",
-        t.gate_projs.size(),
+        !t.up_projs.empty() && t.up_projs.size() == t.down_projs.size(),
+        "up/down projection lists must be non-empty and equal length (got {}, {})",
         t.up_projs.size(),
         t.down_projs.size());
     TT_FATAL(
-        t.gate_projs.size() == op.experts_per_chip,
+        t.up_projs.size() == op.experts_per_chip,
         "weight-list length ({}) must equal experts_per_chip ({})",
-        t.gate_projs.size(),
+        t.up_projs.size(),
         op.experts_per_chip);
+    TT_FATAL(
+        t.gate_projs.size() == (gated ? t.up_projs.size() : 0),
+        "gate_projs is empty for an ungated activation, else one per expert: expected {}, got {}",
+        gated ? t.up_projs.size() : 0,
+        t.gate_projs.size());
 
     const auto& x_shape = t.x.padded_shape();
-    const auto& gate_shape = t.gate_projs[0].padded_shape();
     const auto& up_shape = t.up_projs[0].padded_shape();
     const auto& down_shape = t.down_projs[0].padded_shape();
 
-    TT_FATAL(
-        x_shape[-1] == gate_shape[-2] && x_shape[-1] == up_shape[-2],
-        "x's last dim {} must match gate/up's K dim ({}, {})",
-        x_shape[-1],
-        gate_shape[-2],
-        up_shape[-2]);
-    TT_FATAL(
-        gate_shape[-1] == up_shape[-1] && gate_shape[-1] == down_shape[-2],
-        "gate/up N ({}) must equal down K ({})",
-        gate_shape[-1],
-        down_shape[-2]);
+    TT_FATAL(x_shape[-1] == up_shape[-2], "x's last dim {} must match up's K dim ({})", x_shape[-1], up_shape[-2]);
+    TT_FATAL(up_shape[-1] == down_shape[-2], "up N ({}) must equal down K ({})", up_shape[-1], down_shape[-2]);
+    if (gated) {
+        const auto& gate_shape = t.gate_projs[0].padded_shape();
+        TT_FATAL(
+            gate_shape[-2] == up_shape[-2] && gate_shape[-1] == up_shape[-1],
+            "gate shape ({}, {}) must match up shape ({}, {})",
+            gate_shape[-2],
+            gate_shape[-1],
+            up_shape[-2],
+            up_shape[-1]);
+    }
     TT_FATAL(down_shape[-1] == x_shape[-1], "down N ({}) must equal x K ({})", down_shape[-1], x_shape[-1]);
 
     constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
@@ -154,12 +160,11 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     // contract AND must be identical in shape/dtype to expert 0 (the program is
     // built once for all experts, and the kernels reuse one accessor layout
     // descriptor per role with only the base address varying per expert).
-    for (uint32_t e = 0; e < op.experts_per_chip; ++e) {
-        for (const auto& [name, w, ref] :
-             std::initializer_list<std::tuple<const char*, const ttnn::Tensor&, const ttnn::Tensor&>>{
-                 {"gate_proj", t.gate_projs[e], t.gate_projs[0]},
-                 {"up_proj", t.up_projs[e], t.up_projs[0]},
-                 {"down_proj", t.down_projs[e], t.down_projs[0]}}) {
+    for (const auto& [name, list] : std::initializer_list<std::pair<const char*, const std::vector<ttnn::Tensor>&>>{
+             {"gate_proj", t.gate_projs}, {"up_proj", t.up_projs}, {"down_proj", t.down_projs}}) {
+        for (uint32_t e = 0; e < list.size(); ++e) {
+            const ttnn::Tensor& w = list[e];
+            const ttnn::Tensor& ref = list[0];
             TT_FATAL(w.storage_type() == ttnn::StorageType::DEVICE, "{}[{}] must be on device", name, e);
             TT_FATAL(w.layout() == tt::tt_metal::Layout::TILE, "{}[{}] must be TILE layout", name, e);
             TT_FATAL(
@@ -398,7 +403,7 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         for (uint32_t e = 0; e < op.experts_per_chip; ++e) {
             for (const auto& [name, b, expected_n] :
                  std::initializer_list<std::tuple<const char*, const ttnn::Tensor&, uint32_t>>{
-                     {"gate_bias", t.gate_biases[e], static_cast<uint32_t>(gate_shape[-1])},
+                     {"gate_bias", t.gate_biases[e], static_cast<uint32_t>(up_shape[-1])},
                      {"up_bias", t.up_biases[e], static_cast<uint32_t>(up_shape[-1])},
                      {"down_bias", t.down_biases[e], static_cast<uint32_t>(down_shape[-1])}}) {
                 TT_FATAL(b.storage_type() == ttnn::StorageType::DEVICE, "{}[{}] must be on device", name, e);

@@ -41,12 +41,14 @@ namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_exper
 //   global_expert_idx_table: UINT32 local-slot -> global-expert-id map.
 //   gate_projs/up_projs/down_projs: one (emb, hidden)/(emb, hidden)/(hidden,
 //     emb) weight tensor per local expert (all identical shape/dtype).
+//     gate_projs is empty for the ungated ReluSquared.
 //   max_dispatched_tokens_per_expert: per-expert M the program is sized for.
 //
 // Keyword args:
 //   compute_kernel_config: optional matmul math fidelity / accumulator config.
 //   activation: Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 /
-//     gpt-oss), SituGlu (Kimi K3) or ClampedSiluGlu (DeepSeek V4).
+//     gpt-oss), SituGlu (Kimi K3), ClampedSiluGlu (DeepSeek V4), ReluGlu or
+//     ReluSquared (ungated relu(x @ up)^2, Amazon Ergo).
 //   gate_biases/up_biases/down_biases: optional per-local-expert biases
 //     (gpt-oss), all three lists together or none, one entry per local expert.
 //
