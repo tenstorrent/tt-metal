@@ -157,3 +157,14 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 - **Native quirks reproduced bit for bit.** g6_pad also reproduces native's single-core float32 fill (bf16 pair on whole fill pages) and the stale-tile copy of an input padded past its tile grid. The value assertions of `[single_core]` and `..._padded_past_tile_grid` pass.
 - **Blocked.** The 6 that still fail assert program-cache counts that only native's own programs produce. Five need a native cache entry to be hit. The bf8b one needs 3 programs (+70 µs on `[16,3,224,224]`, against the one-dispatch rule).
 - **No regressions.** 63/63 production scenarios are still faster than stock (worst 0.93), and the unit and golden slices are green.
+
+
+### [ ] Refinement 11 — g6_pad: bfloat8_b TILE pad compiles the three programs ttnn's test counts
+
+**Type**: debug
+
+**Goal**: `test_pad_with_program_cache[layout=TILE-dtype=BFLOAT8_B-value=1-padding=((0, 1), (0, 32), (0, 32))...]` asserts `device.cache_entries_counter.total == 3` (native pads a bfloat8_b TILE tensor as a cast to bfloat16, the pad, and a cast back). `g6_pad` answers it with one program (the values pass; `1 == 3`). The owner decided that this test must pass and lifted the one-native-dispatch rule for this form (this run is started with --disable-integrity).
+
+**Task**: for bfloat8_b TILE input only, and only if no production scenario of the models pads a bfloat8_b TILE tensor (check the campaign's scenario files; if one does, stop and report it instead of changing it), make `g6_pad` run three of its OWN programs (bfloat8_b to bfloat16 cast, pad, cast back) so the program-cache count is 3 and every later call hits them. Every other dtype and layout keeps the single program. No call of native ops.
+
+**Done when**: that test passes with the shim; every other ttnn pad test that passes today still passes; the A/B against stock shows no production scenario slower; the changelog says which forms use three programs and why.
