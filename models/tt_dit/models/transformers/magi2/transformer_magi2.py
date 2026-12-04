@@ -1545,7 +1545,10 @@ class CoreMultiHeadMoE(Module):
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         scores = sb = None
         rfpu.maybe_compare(self, x_heads)
-        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul and not rfpu.FPU["on"]:
+        if rfpu.FPU["on"] and rfpu.FPU["kernel"] and rfpu.FPU["epi"] and not self.router_matmul:
+            # a60: logits on the matrix unit, sigmoid and the bias add in the kernel's epilogue
+            scores, sb = rfpu.router_logits_fk(x_heads, self.gate.data, bias)
+        if scores is None and a36k.A36["rte"] and self.router_kernel and not self.router_matmul and not rfpu.FPU["on"]:
             # a36: sigmoid and the bias add in the router kernel's epilogue (router2 / router4), checked bitwise
             mode = 4 if a36k.A36["router4"] and self._router4_balanced(x_heads) else True if a36k.A36["router2"] else None
             if mode is not None:

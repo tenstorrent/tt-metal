@@ -1338,20 +1338,47 @@ def test_router_fpu(mesh_device):
         res[f"pair00_wx{wx}_wg{wg}_g{group}"] = dict(max_rel=er.max().item(), mean_rel=er.mean().item())
         logger.info(f"ROUTER FPU pair (0,0) wx={wx} wg={wg} group={group}: {res[f'pair00_wx{wx}_wg{wg}_g{group}']}")
 
-    variants = [(7, 5, 26, 8), (7, 5, 22, 8), (7, 5, 30, 8), (7, 5, 26, 16), (7, 5, 26, 256), (5, 7, 26, 8)]
-    for wx, wg, depth, group in variants:
-        name = f"fpu_wx{wx}_wg{wg}_d{depth}_g{group}"
+    # (wx, wg, depth, group, fused kernel, expert tiles per unit)
+    variants = [(7, 5, 26, 8, True, 4), (7, 5, 26, 8, False, 4), (7, 5, 26, 8, True, 8), (7, 5, 26, 8, True, 2),
+                (7, 5, 30, 8, True, 4), (7, 5, 22, 8, True, 4), (7, 5, 26, 32, True, 4)]  # fmt: skip
+    for wx, wg, depth, group, kern_on, eg in variants:
+        name = f"fpu_wx{wx}_wg{wg}_d{depth}_g{group}{'_k' + str(eg) if kern_on else '_ops'}"
+        rf.FPU["eg"] = eg
+
+        def run():
+            return rf.router_logits_fpu(x_dev, moe.gate.data, wx, wg, depth, group, kernel=kern_on)
+
         try:
-            got = back(rf.router_logits_fpu(x_dev, moe.gate.data, wx, wg, depth, group))
+            got = back(run())
         except Exception as err:  # noqa: BLE001 - log and go on
             logger.info(f"ROUTER FPU {name}: failed {err}")
             continue
         st, idx = _router_stats(got, ref, scale, bias, ref_idx)
         st["pairs"] = len(rf.pairs(wx, wg, depth))
         st["top6_vs_kernel_changed"] = 1.0 - _agreement(idx, kidx)
-        st["ms"] = timed(lambda: rf.router_logits_fpu(x_dev, moe.gate.data, wx, wg, depth, group))
+        st["ms"] = timed(run)
         res[name] = st
         logger.info(f"ROUTER FPU {name}: {st}")
+    rf.FPU["eg"] = 4
+    # the epilogue (sigmoid, + bias) against ttnn.sigmoid / ttnn.add of the kernel's own logits; route() times
+    try:
+        bias_dev = ttnn.reshape(moe.expert_bias.data, [1, h // layout.tp, 1, e])
+        lg = rf.router_logits_fk(x_dev, moe.gate.data)
+        sc, sb = rf.router_logits_fk(x_dev, moe.gate.data, bias_dev)
+        sc_ref = ttnn.sigmoid(lg)
+        sb_ref = ttnn.add(sc_ref, bias_dev)
+        res["epi"] = dict(scores_max_diff=(back(sc) - back(sc_ref)).abs().max().item(),
+                          sb_max_diff=(back(sb) - back(sb_ref)).abs().max().item(),
+                          ms_epi=timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, bias_dev)))  # fmt: skip
+        res["route_ms_kernel"] = timed(lambda: moe.route(x_dev))
+        rf.FPU["on"] = True
+        res["route_ms_fpu"] = timed(lambda: moe.route(x_dev))
+        moe.route(x_dev)
+        res["route_fpu_top6_changed_vs_fp64"] = 1.0 - _agreement(_device_topk(moe, rows), ref_idx)
+    except Exception as err:  # noqa: BLE001 - log and go on
+        logger.info(f"ROUTER FPU epilogue / route: failed {err}")
+    finally:
+        rf.FPU["on"] = False
     logger.info(f"ROUTER FPU results: {res}")
 
 

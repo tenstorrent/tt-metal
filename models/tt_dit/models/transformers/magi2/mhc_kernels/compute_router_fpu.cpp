@@ -1,0 +1,169 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// a60 router logits on the matrix unit (router_fpu.router_logits_fk; the method in router_fpu.py's docstring).
+// Per unit (head, expert group, row tile):
+//   1. split: per k tile c, x (bf16 -> fp32 dest slot 0) and the row's K_0 = 1.5 * 2^23 * G_0 (fp32, COLUMN broadcast,
+//      slot 1); SFPU: piece_i = (r + K_i) - K_i, r -= piece_i, K_{i+1} = K_i * 2^-WX (slots 2 + i), packed as bf16
+//      (exact: <= WX significant bits) to CB_XP page i * DT + c.
+//   2. LoFi matmul (fp32 dest) over the piece pairs (RF_PAIRS, smallest first) and k tiles: dest slots 0..EG-1 +=
+//      x piece i (k tile c) @ gate piece j (k tile c, the group's EG expert tiles). Every lane of 8 products is exact
+//      (block fixed point), only the fp32 dest adds round.
+//   3. RF_EPI: sigmoid (ttnn.sigmoid's precise mode) -> CB_OUT, + expert bias (ROW broadcast, fp32 SFPU add) ->
+//      CB_OUT2; else the logits -> CB_OUT.
+
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/dataflow/circular_buffer.h"
+#include "dest_zero.hpp"
+
+#ifdef TRISC_MATH
+#include "sfpi.h"
+namespace ckernel::sfpu {
+// dest slot 0 = x (fp32), slot 1 = K_0 per row (every column), slots 2.. = the pieces; 32 planes per tile
+template <int NX, int WX>
+inline void rfpu_split_t() {
+    const sfpi::vFloat step = 1.0f / float(1 << WX);
+#pragma GCC unroll 32
+    for (int p = 0; p < 32; ++p) {
+        sfpi::vFloat r = sfpi::dst_reg[p];
+        sfpi::vFloat k = sfpi::dst_reg[32 + p];
+#pragma GCC unroll 8
+        for (int i = 0; i < NX; ++i) {
+            const sfpi::vFloat t = r + k;
+            const sfpi::vFloat q = t - k;
+            sfpi::dst_reg[(2 + i) * 32 + p] = q;
+            if (i + 1 < NX) {
+                r = r - q;
+                k = k * step;
+            }
+        }
+    }
+}
+inline void rfpu_split() { rfpu_split_t<RF_NX, RF_WX>(); }
+}  // namespace ckernel::sfpu
+#endif
+
+namespace {
+constexpr uint32_t CB_X = 0, CB_K = 1, CB_G = 2, CB_XP = 3, CB_BIAS = 4, CB_OUT = 16, CB_OUT2 = 17;
+constexpr uint32_t DT = RF_DT, EG = RF_EG, NG = RF_NG, NX = RF_NX, RT = RF_RT;
+constexpr uint32_t NGT = NG * DT * EG;
+constexpr uint32_t PAIRS[] = {RF_PAIRS};  // (i << 8) | j, in accumulation order
+constexpr uint32_t NP = sizeof(PAIRS) / sizeof(PAIRS[0]);
+}  // namespace
+
+void kernel_main() {
+    compute_kernel_hw_startup<SrcOrder::Reverse>(CB_XP, CB_G, CB_OUT);
+    dest_zero_all();
+    const uint32_t core_i = get_absolute_logical_x() * RF_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = RF_TOTAL / RF_NCORES, REM = RF_TOTAL % RF_NCORES;
+    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+
+    CircularBuffer cbx(CB_X), cbk(CB_K), cbg(CB_G), cbxp(CB_XP), cbo(CB_OUT);
+#if RF_EPI
+    CircularBuffer cbb(CB_BIAS), cbo2(CB_OUT2);
+#endif
+    uint32_t gcur = 0xFFFFFFFFu;
+    for (uint32_t u = start; u < start + count; ++u) {
+        const uint32_t key = u / RT;
+        if (key != gcur) {
+            if (gcur != 0xFFFFFFFFu) {
+                cbg.pop_front(NGT);
+#if RF_EPI
+                cbb.pop_front(EG);
+#endif
+            }
+            cbg.wait_front(NGT);
+#if RF_EPI
+            cbb.wait_front(EG);
+#endif
+            gcur = key;
+        }
+        // 1. split
+        cbx.wait_front(DT);
+        cbk.wait_front(1);
+        cbxp.reserve_back(NX * DT);
+        pack_reconfig_data_format(CB_XP);
+        for (uint32_t c = 0; c < DT; ++c) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(CB_X);
+            copy_init(CB_X);
+            copy_tile(CB_X, c, 0);
+            reconfig_data_format_srca(CB_K);
+            unary_bcast_init<BroadcastType::COL>(CB_K);
+            unary_bcast<BroadcastType::COL>(CB_K, 0, 1);
+            unary_bcast_uninit<BroadcastType::COL>(CB_K);
+            MATH((SFPU_UNARY_INIT(unused)));
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, rfpu_split, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < NX; ++i) {
+                pack_tile<true>(2 + i, CB_XP, i * DT + c);
+            }
+            tile_regs_release();
+        }
+        cbxp.push_back(NX * DT);
+        cbx.pop_front(DT);
+        cbk.pop_front(1);
+        // 2. matmul over the pairs
+        cbxp.wait_front(NX * DT);
+        reconfig_data_format(CB_G, CB_XP);
+        matmul_block_init(CB_XP, CB_G, 0, EG, 1, DT);
+        tile_regs_acquire();
+        for (uint32_t p = 0; p < NP; ++p) {
+            const uint32_t i = PAIRS[p] >> 8, j = PAIRS[p] & 0xFF;
+            for (uint32_t c = 0; c < DT; ++c) {
+                matmul_block(CB_XP, CB_G, i * DT + c, (j * DT + c) * EG, 0, 0, EG, 1, DT);
+            }
+        }
+#if RF_EPI
+        sigmoid_tile_init<false>();
+        for (uint32_t e = 0; e < EG; ++e) {
+            sigmoid_tile<VectorMode::RC, false>(e);
+        }
+        reconfig_data_format_srca(CB_BIAS);
+        unary_bcast_init<BroadcastType::ROW>(CB_BIAS);
+        for (uint32_t e = 0; e < EG; ++e) {
+            unary_bcast<BroadcastType::ROW>(CB_BIAS, e, EG + e);
+        }
+        unary_bcast_uninit<BroadcastType::ROW>(CB_BIAS);
+        add_binary_tile_init();
+        for (uint32_t e = 0; e < EG; ++e) {
+            add_binary_tile(e, EG + e, EG + e);
+        }
+#endif
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(CB_OUT);
+        cbo.reserve_back(EG);
+        for (uint32_t e = 0; e < EG; ++e) {
+            pack_tile(e, CB_OUT);
+        }
+        cbo.push_back(EG);
+#if RF_EPI
+        cbo2.reserve_back(EG);
+        for (uint32_t e = 0; e < EG; ++e) {
+            pack_tile(EG + e, CB_OUT2);
+        }
+        cbo2.push_back(EG);
+#endif
+        tile_regs_release();
+        cbxp.pop_front(NX * DT);
+    }
+    if (gcur != 0xFFFFFFFFu) {
+        cbg.pop_front(NGT);
+#if RF_EPI
+        cbb.pop_front(EG);
+#endif
+    }
+}

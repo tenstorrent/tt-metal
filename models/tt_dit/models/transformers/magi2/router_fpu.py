@@ -68,7 +68,7 @@ def gate_cat(gate: ttnn.Tensor, wx: int, wg: int, depth: int, group: int) -> ttn
     if hit is not None and hit[0] is gate:
         return hit[1]
     mesh = gate.device()
-    prs = pairs(wx, wg, depth)
+    prs = order(pairs(wx, wg, depth), wx, wg)
     n = max(j for _, j in prs) + 1
     parts = []
     for t in ttnn.get_device_tensors(gate):
@@ -167,13 +167,155 @@ def _lofi(device):
     return _CFG[key]
 
 
+FPU["kernel"] = os.environ.get("MAGI2_ROUTER_FPU_KERNEL", "1") == "1"  # the fused generic_op (else ttnn ops)
+FPU["eg"] = int(os.environ.get("MAGI2_ROUTER_FPU_EG", "4"))  # expert tiles per unit (gate pieces resident per core)
+FPU["epi"] = os.environ.get("MAGI2_ROUTER_FPU_EPI", "1") == "1"  # sigmoid + bias in the kernel (route())
+
+
+def order(prs: list[tuple[int, int]], wx: int, wg: int) -> list[tuple[int, int]]:
+    """Accumulation order: smallest pairs first (their sums round at their own magnitude)."""
+    return sorted(prs, key=lambda p: (-(wx * p[0] + wg * p[1]), p))
+
+
+_GK: dict = {}
+
+
+def gate_kernel_tensor(gate: ttnn.Tensor, wg: int, ng: int, group: int) -> ttnn.Tensor:
+    """The gate's ng pieces for the kernel: [H * ng * d, E] bf16 per device (row (h * ng + j) * d + k)."""
+    key = (id(gate), wg, ng, group)
+    hit = _GK.get(key)
+    if hit is not None and hit[0] is gate:
+        return hit[1]
+    mesh = gate.device()
+    parts = []
+    for t in ttnn.get_device_tensors(gate):
+        g = ttnn.to_torch(t).float()
+        g = g.reshape(-1, g.shape[-2], g.shape[-1])
+        pc = split_gate_host(g, wg, ng, group)
+        st = torch.stack(pc, 1)  # [H, ng, d, E]
+        assert torch.equal(st.bfloat16().double(), st), "gate piece not exact in bf16"
+        parts.append(st.reshape(-1, g.shape[-1]).bfloat16())
+    gk = ttnn.from_torch(torch.cat(parts, 0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    _GK[key] = (gate, gk)
+    return gk
+
+
+def row_k(x_heads: ttnn.Tensor, wx: int) -> ttnn.Tensor:
+    """K_0 per row: 1.5 * 2^23 * G_0, G_0 = P * 2^(2 - wx), P = 2^floor(log2 max |x_row|): [1, H, R, 1] fp32."""
+    m = ttnn.typecast(ttnn.max(ttnn.abs(x_heads), dim=-1, keepdim=True), ttnn.float32)
+    p = ttnn.bitcast(ttnn.bitwise_and(ttnn.bitcast(m, ttnn.int32), 0x7F800000), ttnn.float32)
+    return ttnn.multiply(p, 1.5 * 2.0 ** (25 - wx))
+
+
+_KPROG: dict = {}
+X_CB, K_CB, G_CB, XP_CB, B_CB, O_CB, O2_CB = 0, 1, 2, 3, 4, 16, 17
+
+
+def router_logits_fk(x_heads: ttnn.Tensor, gate: ttnn.Tensor, bias: ttnn.Tensor | None = None,
+                     wx: int | None = None, wg: int | None = None, depth: int | None = None,
+                     group: int | None = None, eg: int | None = None):  # fmt: skip
+    """The fused kernel (mhc_kernels/*_router_fpu.cpp): x_heads [1, H, R, d] bf16, gate [H, d, E] fp32 -> logits
+    [1, H, R, E] fp32; with bias [1, H, 1, E] fp32 (TILE): (sigmoid(logits), sigmoid(logits) + bias)."""
+    from .mhc_mix import KERNEL_DIR, TILE, _plan
+
+    wx, wg = wx or FPU["wx"], wg or FPU["wg"]
+    depth, group, eg = depth or FPU["depth"], group or FPU["group"], eg or FPU["eg"]
+    assert wx + wg <= 12 and wx <= 7 and wg <= 5, (wx, wg)
+    prs = order(pairs(wx, wg, depth), wx, wg)
+    nx, ng = max(i for i, _ in prs) + 1, max(j for _, j in prs) + 1
+    _, h, r, d = x_heads.shape
+    e = gate.shape[-1]
+    rp = x_heads.padded_shape[2]
+    dt, et, rt = d // TILE, e // TILE, rp // TILE
+    assert et % eg == 0 and (bias is None or eg <= 4), (et, eg)
+    neg = et // eg
+    gk = gate_kernel_tensor(gate, wg, ng, group)
+    kt = row_k(x_heads, wx)
+    device = x_heads.device()
+    mk = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,  # noqa: E731
+                                                ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    out = mk()
+    out2 = mk() if bias is not None else None
+    io = [x_heads, kt, gk] + ([bias] if bias is not None else []) + [out] + ([out2] if bias is not None else [])
+    key = (id(device), h, rp, d, e, wx, wg, depth, group, eg, bias is not None)
+    hit = _KPROG.get(key)
+    if hit is None:
+        total = h * neg * rt
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(total, grid)
+        ncores = min(total, grid.x * grid.y)
+        epi = bias is not None
+        reader_ct = [X_CB, K_CB, G_CB] + ttnn.TensorAccessorArgs(x_heads).get_compile_time_args()
+        k_cta = len(reader_ct)
+        reader_ct += ttnn.TensorAccessorArgs(kt).get_compile_time_args()
+        g_cta = len(reader_ct)
+        reader_ct += ttnn.TensorAccessorArgs(gk).get_compile_time_args()
+        b_cta = len(reader_ct)
+        if epi:
+            reader_ct += ttnn.TensorAccessorArgs(bias).get_compile_time_args()
+        writer_ct = [O_CB] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        o2_cta = len(writer_ct)
+        if epi:
+            writer_ct += ttnn.TensorAccessorArgs(out2).get_compile_time_args()
+        wd = [("RF_TOTAL", str(total)), ("RF_NCORES", str(ncores)), ("RF_GRID_Y", str(grid.y)), ("RF_DT", str(dt)),
+              ("RF_ET", str(et)), ("RF_RT", str(rt)), ("RF_EG", str(eg)), ("RF_NEG", str(neg)), ("RF_NG", str(ng)),
+              ("RF_NX", str(nx)), ("RF_WX", str(wx)), ("RF_EPI", "1" if epi else "0"),
+              ("RF_PAIRS", ",".join(str((i << 8) | j) for i, j in prs)), ("RF_K_CTA", str(k_cta)),
+              ("RF_G_CTA", str(g_cta)), ("RF_B_CTA", str(b_cta)), ("RF_O2_CTA", str(o2_cta))]  # fmt: skip
+
+        def cb(index, tiles, dtype, page):
+            return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)])  # fmt: skip
+
+        f32, b16 = TILE * TILE * 4, TILE * TILE * 2
+        cbs = [cb(X_CB, 2 * dt, ttnn.bfloat16, b16), cb(K_CB, 2, ttnn.float32, f32),
+               cb(G_CB, ng * dt * eg, ttnn.bfloat16, b16), cb(XP_CB, nx * dt, ttnn.bfloat16, b16),
+               cb(O_CB, 2 * eg, ttnn.float32, f32)]  # fmt: skip
+        if epi:
+            cbs += [cb(B_CB, eg, ttnn.float32, f32), cb(O2_CB, 2 * eg, ttnn.float32, f32)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[K_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if epi:
+            modes[B_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        import zlib
+
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_router_fpu.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * (4 if epi else 3), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_router_fpu.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * (2 if epi else 1), config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_router_fpu.cpp"), core_ranges=cores,
+                                  compile_time_args=[], runtime_args=ttnn.RuntimeArgs(), config=cfg, defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(("magi2_router_fpu",) + key[1:]).encode()) | (0x6D686360 << 32)
+        hit = _KPROG[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [x_heads.buffer_address(), kt.buffer_address(), gk.buffer_address()] + (
+        [bias.buffer_address()] if bias is not None else [])
+    kernels[1].common_runtime_args = [out.buffer_address()] + ([out2.buffer_address()] if bias is not None else [])
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op(io, program)
+    return (out, out2) if bias is not None else out
+
+
 def router_logits_fpu(x_heads: ttnn.Tensor, gate: ttnn.Tensor, wx: int | None = None, wg: int | None = None,
-                      depth: int | None = None, group: int | None = None) -> ttnn.Tensor:  # fmt: skip
+                      depth: int | None = None, group: int | None = None, kernel: bool | None = None) -> ttnn.Tensor:  # fmt: skip
     """x_heads [1, H, R, d] bf16, gate [H, d, E] fp32 -> logits [1, H, R, E] fp32 (see the module docstring)."""
+    if FPU["kernel"] if kernel is None else kernel:
+        return router_logits_fk(x_heads, gate, None, wx, wg, depth, group)
     wx, wg = wx or FPU["wx"], wg or FPU["wg"]
     depth, group = depth or FPU["depth"], group or FPU["group"]
     assert wx + wg <= 12 and max(wx, wg) <= 7, (wx, wg)  # (wx, wg) = (7, 5) if in0 is SrcB as documented
-    prs = pairs(wx, wg, depth)
+    prs = order(pairs(wx, wg, depth), wx, wg)
     gc = gate_cat(gate, wx, wg, depth, group)
     xp = split_x(x_heads, wx, max(i for i, _ in prs) + 1)
     xs = ttnn.concat([xp[i] for i, _ in prs], dim=-1)
