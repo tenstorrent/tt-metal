@@ -224,4 +224,5 @@ if [ $FAIL_COUNT -eq 0 ]; then
     echo "🎉 All tests passed!"
 else
     echo "⚠️  Some tests failed. Review output above."
+    exit 1
 fi
