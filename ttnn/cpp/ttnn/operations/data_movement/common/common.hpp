@@ -607,6 +607,9 @@ Tensor launch_with_aligned_shard_rows(
 
 bool codegen_supported_on_arch(const ttnn::Tensor& input);
 
+// Rejects an empty sub_core_grids before any host work: the work splits divide by its core count.
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids);
+
 // Rejects a TILE tensor whose tile is not 32x32: the kernels behind op_name address 32x32 tiles only.
 void validate_default_tile(
     const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label = "the input");

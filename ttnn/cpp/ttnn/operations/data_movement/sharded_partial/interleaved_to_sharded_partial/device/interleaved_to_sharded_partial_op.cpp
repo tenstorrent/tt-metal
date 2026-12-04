@@ -39,6 +39,18 @@ void InterleavedToShardedPartialDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         (input_tensor.physical_volume() / input_tensor.padded_shape()[-1]) % num_slices == 0,
         "Total height of a tensor must be divisible by num_slices!");
+    // Slices start at multiples of their row count, so a slice of partial tile rows would start mid-tile and
+    // copy the wrong rows.
+    {
+        const uint32_t total_rows = input_tensor.physical_volume() / input_tensor.padded_shape()[-1];
+        TT_FATAL(
+            (total_rows / num_slices) % tt::constants::TILE_HEIGHT == 0,
+            "Each slice must have a multiple of {} rows, but {} rows in {} slices give {} rows per slice",
+            tt::constants::TILE_HEIGHT,
+            total_rows,
+            num_slices,
+            total_rows / num_slices);
+    }
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to shard need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
@@ -99,9 +111,9 @@ ttsl::hash::hash_t InterleavedToShardedPartialDeviceOperation::compute_program_h
     // stays keyed.
     // padded_shape and the input's memory config both reach the compiled program and neither is
     // refreshed on a hit: the factory bakes shape-derived reader/writer args at first miss while
-    // override_runtime_arguments patches only the address and starting offset, and the input buffer
-    // type selects the TensorAccessorArgs compile-time words, the scratch CB's existence and the input
-    // CB page size. The non-partial sibling already keys both. The input is keyed as Metal 2.0 matches it
+    // override_runtime_arguments refreshes only the tensor bindings and the starting offset, and the
+    // input buffer type selects the input tensor binding, whether the scratchpad exists and the input
+    // DFB page size. The non-partial sibling already keys both. The input is keyed as Metal 2.0 matches it
     // under match_padded_shape_only + relax_tensor_layout_alignment, which covers both: its padded shape
     // and the rest of its TensorLayout (dtype, page config, memory config) (#59915). Its logical shape and
     // Alignment are left out: the factory works only from the padded shape.

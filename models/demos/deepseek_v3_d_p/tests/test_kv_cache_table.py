@@ -426,12 +426,12 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
     from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
-    from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical
     from models.demos.deepseek_v3_d_p.tests.kda.utils import (
         kda_state_patterns,
         native_state_from_global,
         write_slab_layer,
     )
+    from models.demos.deepseek_v3_d_p.tests.measure import accuracy
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
         assemble_convolution,
         assemble_recurrent,
@@ -587,7 +587,9 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
                 )
                 for segment in range(kda_segments_per_layer(geometry, kind))
             }
-            assert_bit_identical(pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}")
+            accuracy.assert_equal(
+                pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}", bitwise=True
+            )
         logger.info(f"[{model}] config {config_id:02d} ({kind}) readback verified over layers {list(kda.layer_ids)}")
 
 

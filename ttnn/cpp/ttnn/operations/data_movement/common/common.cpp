@@ -1361,6 +1361,12 @@ const BlockBufferSet& buffer_set_for_core(const BlockPlan& plan, const tt::tt_me
     return in_cliffrow ? plan.cliffrow : plan.full;
 }
 
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        !sub_core_grids.has_value() || sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
+}
+
 void validate_default_tile(const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label) {
     if (tensor.layout() != tt::tt_metal::Layout::TILE) {
         return;
