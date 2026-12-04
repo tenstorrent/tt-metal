@@ -6,11 +6,11 @@
 
 test_run_fused_recurrent_gdn (the target) runs each served decode shape between Tracy signposts: one warm-up call,
 then CALLS calls. test_device_perf_fused_recurrent_gdn (the gate, collected by the device-perf marker) runs the target
-under the device profiler and checks, per shape, the recurrence program's device kernel time (median of launches 2..CALLS),
-the device kernel time of the whole call (every device op the wrapper issues, same median) and the device-op count per
+under the device profiler and checks, per shape, the recurrence program's device kernel time (mean of launches 2..CALLS),
+the device kernel time of the whole call (every device op the wrapper issues, same mean) and the device-op count per
 call against the values stored in EXPECTED. Both bounds are enforced: a faster result also fails until the stored
 values are updated, so a PR that moves the numbers states them. The gate writes one row per shape for the device-perf
-report, in that report's columns.
+report, in that report's columns. The report's check reads the same mean against the same bounds.
 
 test_traced_replay_time (not collected by the marker) reports the host-side cost of a traced replay of the call; it is
 logged, not gated."""
@@ -35,7 +35,7 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
 OP = ttnn.transformer.fused_recurrent_gated_delta_rule
 OP_NAME = "FusedRecurrentGatedDeltaRuleDeviceOperation"  # the recurrence program's OP CODE in the ops report
 K = V = 128
-CALLS = 6  # calls between the signposts; launch 1 is dropped, the median of 2..CALLS is the measurement
+CALLS = 6  # calls between the signposts; launch 1 is dropped, the mean of 2..CALLS is the measurement
 MARGIN = 0.05  # applied to both bounds of the two time gates
 TARGET = "tests/ttnn/perf_tests/operations/transformers/test_fused_recurrent_gdn_device_perf.py::test_run_fused_recurrent_gdn"
 REPORT_COLS = ("DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL")  # the durations the device-perf report takes
@@ -74,18 +74,18 @@ class Expected:
     ops_per_call: int
 
 
-# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03, with the op as
-# on main (one program per call). On a P100 b8_hv12_t1 takes 41.88, which is outside the margin.
+# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03 (run 47123043379),
+# with the op as on main (one program per call). On a P100 b8_hv12_t1 takes 41.88, which is outside the margin.
 EXPECTED_BLACKHOLE = {
     "b1_hv12_t1": Expected(program_us=18.18, chain_us=18.18, ops_per_call=1),
-    "b1_hv12_t1_bf16_norm": Expected(program_us=21.18, chain_us=21.18, ops_per_call=1),
-    "b8_hv12_t1": Expected(program_us=38.96, chain_us=38.96, ops_per_call=1),
-    "b1_hv6_t1": Expected(program_us=15.00, chain_us=15.00, ops_per_call=1),
-    "b1_hv32_t1": Expected(program_us=23.67, chain_us=23.67, ops_per_call=1),
-    "b1_hv24_t1": Expected(program_us=22.42, chain_us=22.42, ops_per_call=1),
-    "b1_hv12_t4": Expected(program_us=44.64, chain_us=44.64, ops_per_call=1),
-    "b1_hv12_t8": Expected(program_us=79.02, chain_us=79.02, ops_per_call=1),
-    "b1_hv12_t12": Expected(program_us=113.35, chain_us=113.35, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=21.51, chain_us=21.51, ops_per_call=1),
+    "b8_hv12_t1": Expected(program_us=38.90, chain_us=38.90, ops_per_call=1),
+    "b1_hv6_t1": Expected(program_us=14.95, chain_us=14.95, ops_per_call=1),
+    "b1_hv32_t1": Expected(program_us=23.98, chain_us=23.98, ops_per_call=1),
+    "b1_hv24_t1": Expected(program_us=22.71, chain_us=22.71, ops_per_call=1),
+    "b1_hv12_t4": Expected(program_us=44.76, chain_us=44.76, ops_per_call=1),
+    "b1_hv12_t8": Expected(program_us=79.01, chain_us=79.01, ops_per_call=1),
+    "b1_hv12_t12": Expected(program_us=113.44, chain_us=113.44, ops_per_call=1),
 }
 
 
@@ -177,8 +177,12 @@ def _median(values):
     return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
+def _mean(values):
+    return sum(values) / len(values)
+
+
 def _summarize(ops):
-    """From one row's region: program_us, chain_us (medians over calls 2..CALLS) and ops_per_call, and the recurrence
+    """From one row's region: program_us, chain_us (means over calls 2..CALLS) and ops_per_call, and the recurrence
     program's durations in calls 2..CALLS."""
     assert len(ops) % CALLS == 0, f"{len(ops)} device ops between the signposts is not a multiple of {CALLS} calls"
     per_call = len(ops) // CALLS
@@ -190,8 +194,8 @@ def _summarize(ops):
         program.append(rec[0])
         chain.append(sum(d["DEVICE KERNEL"] for _, d in call))
     measured = {
-        "program_us": _median([d["DEVICE KERNEL"] for d in program[1:]]) / 1000.0,
-        "chain_us": _median(chain[1:]) / 1000.0,
+        "program_us": _mean([d["DEVICE KERNEL"] for d in program[1:]]) / 1000.0,
+        "chain_us": _mean(chain[1:]) / 1000.0,
         "ops_per_call": float(per_call),
     }
     return measured, program[1:]
@@ -203,7 +207,7 @@ def _report_row(calls, batch):
     row = {}
     for col in REPORT_COLS:
         ns = [d[col] for d in calls]
-        avg = sum(ns) / len(ns)
+        avg = _mean(ns)
         row[f"AVG {col} SAMPLES/S"] = get_samples_per_s(avg, batch)
         row[f"MIN {col} SAMPLES/S"] = get_samples_per_s(max(ns), batch)
         row[f"MAX {col} SAMPLES/S"] = get_samples_per_s(min(ns), batch)
