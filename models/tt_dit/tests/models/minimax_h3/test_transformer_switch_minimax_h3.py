@@ -13,8 +13,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
-import torch
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
@@ -144,14 +144,14 @@ def test_transformer_file_switch_renders_each_way(mesh_device, monkeypatch):
         cache.load_model(new, **pipeline._transformer_spec())
         pipeline._transformer = new
 
-    def render() -> torch.Tensor:
+    def render() -> np.ndarray:
         output = pipeline(PROMPT, num_frames=get_num_frames(5), height=768, width=1344, num_inference_steps=7, seed=44)
-        return output.video.clone()
+        return np.array(output.video)  # the default output: planar yuv420 frames, uint8
 
     first = render()
     switch(mystic)
     other = render()
     switch(erosmax)
     back = render()
-    assert not torch.equal(first, other), "the clip after the switch is the first model's clip"
-    assert torch.equal(first, back), "the clip after the switch back is not the first model's clip"
+    assert not np.array_equal(first, other), "the clip after the switch is the first model's clip"
+    assert np.array_equal(first, back), "the clip after the switch back is not the first model's clip"
