@@ -1371,3 +1371,144 @@ def test_reshape_uint8_interleaved_to_sharded(device, pad_value):
         in_padding = torch.ones(padded.shape[-2:], dtype=torch.bool)
         in_padding[:h, :w] = False
         assert (padded[:, in_padding] == pad_value).all(), f"expected tile padding to equal {pad_value}"
+
+
+_HOST_RESHAPE_OPS = {"ttnn": ttnn.reshape, "quasar": ttnn.experimental.quasar.reshape}
+
+
+def _host_tile_input(shape, dtype):
+    """A host TILE tensor. Block floats get values with one exponent, so values that move to another block come back
+    exactly."""
+    torch.manual_seed(0)
+    if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        magnitude = 1 + torch.rand(shape)
+        torch_input = torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
+    elif dtype == ttnn.uint32:
+        torch_input = torch.randint(0, 2**31 - 1, shape, dtype=torch.int32)
+    elif dtype == ttnn.int32:
+        torch_input = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    else:
+        torch_input = torch.randn(shape, dtype=torch.float32)
+    return ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize(
+    "dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32], ids=str
+)
+@pytest.mark.parametrize(
+    "input_shape, output_shape",
+    [
+        ((1, 1, 32, 64), (1, 1, 64, 32)),  # last dim changes
+        ((1, 1, 30, 64), (1, 1, 60, 32)),  # last dim changes, padded height
+        ((2, 3, 32, 32), (1, 12, 16, 32)),  # same last dim, second-last dim changes off the tile height
+        ((1, 1, 32, 64), (64, 32)),  # rank changes too
+        ((2, 1, 32, 64), (1, 2, 32, 64)),  # same last two dims: still a view
+        ((1, 1, 64, 64), (1, 2, 32, 64)),  # second-last dims on the tile height: still a view
+    ],
+)
+def test_reshape_host_tile(op_name, dtype, input_shape, output_shape):
+    """A host TILE tensor holds its data in tile order, so a reshape that moves values between tiles must re-tile it,
+    as the device path does, instead of relabelling the buffer."""
+    input_tensor = _host_tile_input(input_shape, dtype)
+    output = _HOST_RESHAPE_OPS[op_name](input_tensor, output_shape)
+
+    assert output.storage_type() == ttnn.StorageType.HOST
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.dtype == dtype
+    assert list(output.shape) == list(output_shape)
+    assert_exact(ttnn.to_torch(input_tensor).reshape(output_shape), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+def test_reshape_host_tile_keeps_tile_shape(op_name):
+    """The re-tiled host tensor keeps the input's tile shape."""
+    torch_input = torch.randn((1, 1, 32, 64), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile([16, 32]))
+    output = _HOST_RESHAPE_OPS[op_name](input_tensor, (1, 1, 64, 32))
+
+    assert output.tile.tile_shape == [16, 32]
+    assert_exact(torch_input.reshape(1, 1, 64, 32), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+def test_reshape_host_tile_explicit_padded_shape_is_a_view(op_name):
+    """A reshape that passes its own padded shape relabels the logical shape inside the existing padding, as conv
+    weight preparation does, so the host tile buffer is kept as is."""
+    torch_input = torch.randn((1, 1, 64, 64), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    output = _HOST_RESHAPE_OPS[op_name](input_tensor, ttnn.Shape([1, 1, 60, 50]), ttnn.Shape([1, 1, 64, 64]))
+
+    assert list(output.shape) == [1, 1, 60, 50]
+    assert list(output.padded_shape) == [1, 1, 64, 64]
+    assert_exact(torch_input[:, :, :60, :50], ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+def test_reshape_host_tile_after_explicit_padded_shape(op_name):
+    """A plain reshape of a host tensor that carries a caller-chosen padded shape re-tiles it: its buffer holds more
+    tiles than the new shape's standard spec describes."""
+    reshape = _HOST_RESHAPE_OPS[op_name]
+    torch.manual_seed(0)
+    torch_input = torch.randn((2, 64, 64), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    relabelled = reshape(input_tensor, ttnn.Shape([2, 32, 64]), ttnn.Shape([2, 64, 64]))
+    output = reshape(relabelled, (1, 64, 64))
+
+    assert list(output.padded_shape) == [1, 64, 64]
+    assert_exact(torch_input[:, :32, :].reshape(1, 64, 64), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize(
+    "dtype, pad_value",
+    [(ttnn.bfloat16, 7.0), (ttnn.float32, 7.0), (ttnn.uint32, 5), (ttnn.int32, -3.0)],
+    ids=["bfloat16", "float32", "uint32", "int32"],
+)
+def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
+    """A host reshape that moves values between tiles fills the new tile padding with pad_value, as the device path
+    does."""
+    input_tensor = _host_tile_input((1, 1, 32, 64), dtype)
+    output = _HOST_RESHAPE_OPS[op_name](input_tensor, (1, 1, 16, 128), pad_value=pad_value)
+
+    assert list(output.padded_shape) == [1, 1, 32, 128]
+    assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 16, 128), ttnn.to_torch(output))
+    assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
+
+
+def _sharded_memory_config(memory_layout, grid_size):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size[0] - 1, grid_size[1] - 1))})
+    if memory_layout is None:
+        return ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 32, 32]), grid))
+    shard_spec = ttnn.ShardSpec(grid, [32, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
+
+
+# (memory layout or None for ND, input shape, core grid, new shape): each new shape moves values between tiles.
+_SHARDED_READBACKS = {
+    "height": (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 32), (2, 1), (32, 64)),
+    "width": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 64), (2, 1), (64, 32)),
+    "block": (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (64, 64), (2, 2), (32, 128)),
+    "nd": (None, (2, 32, 64), (2, 2), (2, 64, 32)),
+}
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize("readback", list(_SHARDED_READBACKS))
+def test_reshape_host_tile_sharded_readback(device, op_name, readback):
+    """A host tensor read back from a sharded device tensor keeps its shard spec, sized for its own shape. A host
+    reshape that re-tiles it lays the result out for the new shape, so the result goes back to the device as is."""
+    memory_layout, shape, grid_size, new_shape = _SHARDED_READBACKS[readback]
+    memory_config = _sharded_memory_config(memory_layout, grid_size)
+    torch_input = torch.randn(shape, dtype=torch.bfloat16)
+    host_input = ttnn.from_device(
+        ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    )
+    assert host_input.memory_config().is_sharded()
+
+    output = _HOST_RESHAPE_OPS[op_name](host_input, new_shape)
+
+    assert list(output.shape) == list(new_shape)
+    assert output.memory_config().is_sharded()
+    assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(output))
+    assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(ttnn.to_device(output, device)))
