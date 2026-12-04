@@ -328,6 +328,7 @@ class Qwen4Generator:
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)
         self.alloc_base = _alloc_bytes(self.mesh)  # after the bucket warm-up + capture: the steady level
+        self.pc_base = self.mesh.num_program_cache_entries()
         self._reset_slot_rows_after_warmup()
         logger.info(f"Qwen4 decode trace captured (B={self.B}) in {time.time() - t0:.1f}s")
 
@@ -453,7 +454,12 @@ class Qwen4Generator:
         now = _alloc_bytes(self.mesh)
         base = getattr(self, "alloc_base", None)
         if base is not None and any(n > b for n, b in zip(now, base)):
-            raise RuntimeError(f"device memory grew across a prefill (DRAM, L1, L1_SMALL bytes): {base} -> {now}")
+            pc = self.mesh.num_program_cache_entries()
+            raise RuntimeError(
+                f"device memory grew across a prefill (DRAM, L1, L1_SMALL bytes): {base} -> {now}; "
+                f"program cache entries {getattr(self, 'pc_base', None)} -> {pc}"
+            )
+        self.timing["pc_new"] = self.mesh.num_program_cache_entries() - getattr(self, "pc_base", 0)
         if os.environ.get("QWEN4_RECAPTURE_AFTER_PREFILL", "1") == "1":
             t0 = time.time()
             self.ds.capture()
