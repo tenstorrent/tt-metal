@@ -49,4 +49,14 @@ struct SparseMatmulInputs {
     std::vector<std::optional<Tensor>> optional_output_tensors;
 };
 
+// The `indices` operand in indexed/gather mode, else nullptr.
+inline const Tensor* sparse_matmul_indices(
+    const SparseMatmulParams& attributes, const SparseMatmulInputs& tensor_args) {
+    const auto& optional_inputs = tensor_args.optional_input_tensors;
+    if (!attributes.use_indices || optional_inputs.empty() || !optional_inputs[0].has_value()) {
+        return nullptr;
+    }
+    return &optional_inputs[0].value();
+}
+
 }  // namespace ttnn::prim
