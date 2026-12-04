@@ -383,17 +383,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   -> candidate x [TR, 512] on the producer -> XFeed -> `FarMatvec` placement + `FabricAllReduceStage` (candidate
   all-gather) -> `hd_sample` (token, state row) -> `hd_embed` (next input into r).
 - Top-k cores = the "hd" cores + the GR glue cores (`topk_on_glue=True`: they are idle once the mixer's x is out;
-  roles cannot overlap, so the top-k calls are added to the "gr" role too). hd_topk (BRISC + NCRISC, half of the
-  core's tiles each): per user the top-32 by an order-preserving u32 key of the fp32 bits (ties -> lower vocab id),
-  rows of 16 loaded back to back + one row-max compare against the threshold (in a register), candidates above it
-  appended to a 128-entry buffer cut back to 32 by quickselect (host-checked in 3000 random trials incl. ties) ->
-  sorted list -> the user's merge core inbox (merge core u % M, M = min(B, #hd cores, 16)).
-  hd_merge (BRISC): top-32 of the 2 NT sorted lists (early exit per list) -> 6 bf16 integers 0..255 per candidate
-  (key bytes 0-3, local id bytes 0-1) into row u of the candidate buffer.
+  roles cannot overlap, so the top-k calls are added to the "gr" role too). STREAMING: the LM head's output mover is
+  `hd_mv_io` (head_mv.hpp, a fork of mv_io for `HeadMatvec`): tile n goes to top-k core n % NT at slot n / NT, then
+  (after a write barrier) a ready flag 0x00010001 to the core's flag word slot n / NT (one halfword per RISC).
+  hd_topk (BRISC + NCRISC, users split by parity) polls its flags (a 64-bit pending mask, <= 64 slots) and scans each
+  tile as it lands, while the LM head is still streaming: per user a 32-entry heap (key = order-preserving u32 of the
+  fp32 bits, ties -> lower vocab id; local id u16) in local memory, rows of 16 loaded back to back + one row-max
+  compare against the heap root (the worst kept) rejects most rows; at the end an in-place heapsort and one write of
+  the user's sorted list to its merge core's inbox (slot (u / M) NT + rank; one barrier, then the semaphores).
+  hd_merge (BRISC of the merge cores: hd cores + glue cores, M = min(B, #, 16), user u on merge core u % M): a
+  tournament heap over the NT sorted lists -> top-32 -> 6 bf16 integers 0..255 per candidate (key bytes 0-3, local id
+  bytes 0-1) into row u of the candidate buffer.
 - Candidate exchange: chip c's candidates go to columns 512 c .. of its partial (placement W_c[j, 512 c + j] = 1,
   bf8, HiFi4); the fabric all-reduce sums one value and three zeros: exact and bitwise identical on every chip, so
   every chip samples the same token with no further exchange. Reuses the far stage unchanged.
-- Sampler (`hd_sample`, NCRISC of the merge cores; per user, reads only the user's own state row: batch-invariant,
+- Sampler (`hd_sample`, NCRISC of the merge cores; per user, reads its state row first, then decodes only the kk + 3
+  candidates it needs from the 4 chips' sorted lists (4-way merge); reads only the user's own state row: batch-invariant,
   deterministic): k = min(top_k, 32) (0 -> 32; `max_device_top_k` = 32); temperature <= 0 -> greedy (argmax, ties
   -> lower id); else Q31 fixed-point weights 2^((l_i - l_0) / T log2 e) (257-entry compile-time table + linear
   interpolation), top-p keeps the prefix whose preceding mass < top_p (vLLM / HF rule), draw = 24-bit fmix32 hash of
@@ -423,28 +428,42 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   [2, 641, 18, 1904, 1120, 318, 248044, 262]; determinism and batch invariance (B 1 / 8 / 16) hold; B = 16 x 100
   launches: (T 1, k 20, p 0.95) 1600 samples over the 3 kept tokens, chi2 1.3 (df 2) p 0.52, TV 0.014; (T 2, k 20,
   p 1) 20 tokens, chi2 20.8 (df 19) p 0.35, TV 0.036.
-- Speed (µs, stage ends from the chip's first kernel start, max over chips; commit 20c2b995302; B = 32 blocked):
+- Speed (µs, stage ends from the chip's first kernel start, max over chips; B = 32 blocked). Before (commit
+  20c2b995302: scan after the LM head, quickselect, 2 NT-list merge) and now (9df06bfc747: streaming scan, heaps,
+  tournament merge on the glue cores, K-way sampler):
 
-  | stage end | B=1 | B=8 | B=16 |
-  |---|---|---|---|
-  | gr_x_mix (mixer x out) | 33.5 | 42.7 | 49.2 |
-  | lm_head | 296.3 | 305.1 | 312.3 |
-  | hd_topk (scan + merge) | 343.2 | 507.6 | 713.6 |
-  | hd_ar (exchange) | 365.1 | 522.3 | 738.4 |
-  | hd_sample | 386.5 | 549.3 | 792.8 |
-  | hd_embed (program end) | 387.6 | 554.5 | 810.6 |
-  | host loop per launch (no trace) | 474 | 648 | 903 |
+  | stage end | B=1 before | B=1 | B=8 before | B=8 | B=16 before | B=16 |
+  |---|---|---|---|---|---|---|
+  | gr_x_mix (mixer x out) | 33.5 | 34.4 | 42.7 | 41.2 | 49.2 | 46.9 |
+  | lm_head | 296.3 | 295.2 | 305.1 | 303.0 | 312.3 | 308.7 |
+  | hd_topk (scan + send + merge) | 343.2 | 308.5 | 507.6 | 328.7 | 713.6 | 349.6 |
+  | hd_ar (exchange, incl. inter-chip launch skew) | 365.1 | 327.7 | 522.3 | 349.4 | 738.4 | 402.7 |
+  | hd_sample | 386.5 | 328.6 | 549.3 | 350.5 | 792.8 | 404.9 |
+  | hd_embed (program end) | 387.6 | 329.7 | 554.5 | 355.6 | 810.6 | 411.2 |
 
   Floors: LM head 135.1 MB bf8 at 512 GB/s = 264 µs (measured ~262: at floor); mixer GR read 8.4 MB bf16 = 16.4 µs;
-  exchange (one [B, 2048] all-reduce + a 1 MB matvec) ~5 µs. So the head floor is ~285 µs at every B <= 16.
-- Where the rest goes: the DM RISCs' L1 loads cost ~20-30 cycles each and do not overlap (16 loads issued back to
-  back gave no gain), so the scalar top-k scan costs ~30 cycles per logit: 62080 B logits per chip over 2 x 47
-  RISCs. Measured scan (max RISC): B 1 / 8 / 16 = 19 / 156 / 312 µs. hd_merge at B = 1 reads 94 lists (~23 µs).
-  To reach the floor at B >= 8 the scan has to leave the DM RISCs: a compute stage on the top-k cores (reduce-max
-  per 16 or 32 columns of each logits tile with the FPU / SFPU, in the shadow of the LM head's DRAM stream) gives the
-  DM a 16-32x shorter list to scan, then the exact top-32 only over the surviving groups (a group whose max is below
-  the threshold cannot hold a candidate). Estimate ~4 agent-hours; B = 16 saves ~400 µs per step.
-- Estimated 2.5 agent-hours for the head (of the 5 for head + PLE); actual ~0.8 (incl. the sampler, the stat test and three rounds of top-k speed work).
+  exchange (one [B, 2048] all-reduce + a 1 MB matvec) ~5 µs. So the head floor is ~285 µs at every B <= 16; target
+  1.1 x = 313 µs. Now 330 / 356 / 411 = 1.16 / 1.25 / 1.44 x.
+- Per idea, expected vs measured (µs, program end B 1 / 8 / 16; before: 388 / 555 / 811):
+  1. streaming scan (tiles scanned as they land, flags; 5b3c1a6c1b0): expected ~305 / 315 / 325 (scan hidden under
+     the LM head: per RISC 1940 / 94 tiles x B / 2 rows x ~30 cycles spread over ~260 µs of streaming); measured
+     360 / 391 / 489: the scan kept up (scan end 294 / 303 / 311) but the quickselect + list sends (B 16: ~3.5 µs per
+     user per RISC, serial), the 2-list merge and the sampler's 128-candidate decode (21 µs) stayed.
+  2. heaps (no buffer / quickselect), one barrier for all list sends, sampler decodes only kk + 3 candidates (4-way
+     merge of the chips' sorted lists) (8ca0b7ecf09; follow-ups of 1, estimated together with it): measured 340 / 371 / 443 (sample 21
+     -> 1 µs).
+  3. in-place heapsort, tournament merge over the NT lists (cbd86e6b487): measured 330 / 356 / 420.
+  4. merge on the hd + glue cores, M = min(B, 16) (one user per merge core at B <= 16; 9df06bfc747): measured 330 /
+     356 / 411.
+- What is left (B 16, after lm_head 308.7): scan tail + sends ~27 µs (heapsort + 64 stores per user, serial per RISC),
+  merge ~10, exchange 4 + inter-chip launch skew (hd_ar measured 11 - 49 µs end-to-end for an intrinsic ~3 µs all-reduce:
+  the chips' programs start up to ~45 µs apart in this standalone test; inside a decode stack the chips are already
+  synchronised by the previous layer's all-reduces), sample + embed ~8.
+  B = 32: the DM scan cannot keep up (2 x the rows over the same ~260 µs: ~2x short). Plan: a compute stage on the
+  top-k cores (TRISC: per landed tile, per row the max of its 32 columns -> one word per (tile, row) next to the
+  tile; the DM reads one word per row and loads the row only when the max beats the heap root), expected scan cost
+  per rejected row ~25 cycles instead of ~60, scan end ~ LM head end + 10 µs at B 32.
+- Estimated 2.5 agent-hours for the head (of the 5 for head + PLE); actual ~0.8 (incl. the sampler, the stat test and three rounds of top-k speed work). Streaming top-k round: estimated ~2 h, actual ~2 h.
 
 ## PLE stage (layer 1 only; tt/mk/ple_stage.py, kernels/stages/ple.hpp, tools/ple_table_convert.py; owner: head/PLE agent)
 - Table: 16 heads x ~1e7 rows (primes 10000019 .. 10000339, total 160003086) x 128, sharded BY HEAD: chip c holds
