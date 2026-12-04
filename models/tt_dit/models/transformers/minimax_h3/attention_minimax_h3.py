@@ -676,6 +676,12 @@ class MiniMaxH3Attention(Module):
         q_BHNE = self.norm_q(q_1BNF, **norm_kwargs)
         k_BHNE = self.norm_k(k_1BNF, **norm_kwargs)
         v_BHNE = create_heads(v_1BNF)
+        vsa = self.vsa_prepass is not None
+        if vsa:
+            # VSA keeps more [rows, H * D] activations alive than dense (coarse branch, gate, gated sum); release each
+            # one at its last use so the top rungs fit a Wormhole 4x8's DRAM.
+            for t in (q_1BNF, k_1BNF, v_1BNF):
+                ttnn.deallocate(t)
 
         block_input_1BND = spatial_1BND
         coarse_1BND = None
@@ -687,6 +693,8 @@ class MiniMaxH3Attention(Module):
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])
+            for t in (q_BHNE, k_BHNE, v_BHNE):
+                ttnn.deallocate(t)
         elif exp_program_config is not None:
             spatial_BHNE, _prompt, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                 q_BHNE,
@@ -758,6 +766,8 @@ class MiniMaxH3Attention(Module):
             )
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE, runtime_rows=self.dynamic_length)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)
+        if vsa:
+            ttnn.deallocate(spatial_BHNE)
         if coarse_1BND is not None:
             # Gate and coarse output are both [1, 1, rows, H * D], so the gated add needs no head split.
             gate_1BND = self.to_gate_compress(
@@ -768,9 +778,11 @@ class MiniMaxH3Attention(Module):
                 persistent_buffer_rows=self.ag_row_capacity,
                 **self._agmm_kwargs(None, self.hidden_size, self.inner_dim // tp_factor, block_input_1BND),
             )
-            spatial_1BND = ttnn.addcmul(spatial_1BND, gate_1BND, coarse_1BND)
+            gated_1BND = ttnn.addcmul(spatial_1BND, gate_1BND, coarse_1BND)
+            ttnn.deallocate(spatial_1BND)
             ttnn.deallocate(gate_1BND)
             ttnn.deallocate(coarse_1BND)
+            spatial_1BND = gated_1BND
 
         # Each device holds canonical heads [d * n_local, (d+1) * n_local), so gathering on TP
         # rebuilds the full inner_dim in canonical order for to_out -- fused into the matmul when

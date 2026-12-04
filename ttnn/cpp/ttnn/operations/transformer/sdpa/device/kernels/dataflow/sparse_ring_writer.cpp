@@ -164,6 +164,88 @@ void kernel_main() {
         ckernel::ReduceDim::REDUCE_ROW,
         dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
 
+    // Group delivery's multicast (writer_mcast, see the reader): on a group's producer this kernel sends each piece the
+    // reader has posted to the group's other members, on this kernel's NoC. Args after the balance words: role,
+    // producer x, y, receivers, rectangles, then per rectangle (x_start, y_start, x_end, y_end, cores).
+    constexpr bool writer_mcast = get_named_compile_time_arg_val("writer_mcast") == 1;
+    const uint32_t g_base = balance_base + (balance_remote ? 3u : 0u);
+    const bool mcast_producer = writer_mcast && get_arg_val<uint32_t>(g_base) == 1;
+    uint32_t g_done = 0;  // pieces sent
+    // Send the next posted piece, if any; true if one was sent.
+    const auto serve_piece = [&]() -> bool {
+        if constexpr (writer_mcast) {
+            constexpr uint32_t DHt = get_compile_time_arg_val(2);
+            constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
+            constexpr uint32_t kv_cb_pages = get_named_compile_time_arg_val("kv_cb_pages");
+            constexpr uint32_t cb_k_in = get_named_compile_time_arg_val("cb_k_in");
+            constexpr uint32_t cb_v_in = get_named_compile_time_arg_val("cb_v_in");
+            constexpr uint32_t k_piece_bytes = Sk_chunk_t * DHt * get_tile_size(cb_k_in);
+            constexpr uint32_t v_piece_bytes = Sk_chunk_t * vDHt * get_tile_size(cb_v_in);
+            const uint32_t posted = Semaphore<>(get_named_compile_time_arg_val("group_posted_sem")).value();
+            if (g_done >= (posted & 0x7fffffffu)) {
+                return false;
+            }
+            // This kernel never touches the K/V CBs: their write pointers are still the buffers' bases.
+            const uint32_t slot = g_done % kv_cb_pages;
+            const uint32_t k_addr = CircularBuffer(cb_k_in).get_write_ptr() + slot * k_piece_bytes;
+            const uint32_t v_addr = CircularBuffer(cb_v_in).get_write_ptr() + slot * v_piece_bytes;
+            ++g_done;
+            const uint32_t n_recv = get_arg_val<uint32_t>(g_base + 3);
+            const uint32_t n_rects = get_arg_val<uint32_t>(g_base + 4);
+            Semaphore<>(get_named_compile_time_arg_val("head_sender_sem")).wait_min(n_recv * g_done);
+            Semaphore<> count_src(get_named_compile_time_arg_val("head_valid_sem"));
+            count_src.set(g_done);
+            const bool rev = noc.get_noc_id() == 1;
+            for (uint32_t r = 0; r < n_rects; ++r) {
+                const uint32_t a = g_base + 5 + 5 * r;
+                const uint32_t x0 = get_arg_val<uint32_t>(a + (rev ? 2 : 0));
+                const uint32_t y0 = get_arg_val<uint32_t>(a + (rev ? 3 : 1));
+                const uint32_t x1 = get_arg_val<uint32_t>(a + (rev ? 0 : 2));
+                const uint32_t y1 = get_arg_val<uint32_t>(a + (rev ? 1 : 3));
+                const uint32_t n_dests = get_arg_val<uint32_t>(a + 4);
+                // K and V linked, then the count: back to back, no flush in between.
+                noc.async_write_multicast(
+                    CoreLocalMem<uint32_t>(k_addr),
+                    MulticastEndpoint{},
+                    k_piece_bytes,
+                    n_dests,
+                    {},
+                    {.noc_x_start = x0, .noc_y_start = y0, .noc_x_end = x1, .noc_y_end = y1, .addr = k_addr},
+                    /*linked=*/true);
+                noc.async_write_multicast(
+                    CoreLocalMem<uint32_t>(v_addr),
+                    MulticastEndpoint{},
+                    v_piece_bytes,
+                    n_dests,
+                    {},
+                    {.noc_x_start = x0, .noc_y_start = y0, .noc_x_end = x1, .noc_y_end = y1, .addr = v_addr},
+                    /*linked=*/true);
+                count_src.relay_multicast(
+                    noc,
+                    Semaphore<>(get_named_compile_time_arg_val("head_receiver_sem")),
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    n_dests,
+                    /*linked=*/false);
+            }
+            noc.async_writes_flushed();
+            Semaphore<>(get_named_compile_time_arg_val("group_done_sem")).set(g_done);
+            return true;
+        }
+        return false;
+    };
+    // Before blocking on n output tiles, send pieces until they are there.
+    const auto serve_until_out = [&](uint32_t n) {
+        if (mcast_producer) {
+            CircularBuffer cb(cb_out);
+            while (!cb.pages_available_at_front(n)) {
+                serve_piece();
+            }
+        }
+    };
+
     // The core's unit table in cb_balance; the reader, not this kernel, pushes it to compute.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     if constexpr (balance) {
@@ -194,10 +276,16 @@ void kernel_main() {
             }
             [[maybe_unused]] uint32_t n_exported = 0;
             for (uint32_t pos = pass_q_start; pos < pass_q_end; ++pos) {
-                const uint32_t q_flat = balance ? sparse_balance::unit_of(unit_table[1 + pos]) : pos;
+                // The reader's unit_at: the balance table, else the static permutation within each head.
+                constexpr uint32_t q_perm_stride = get_named_compile_time_arg_val("q_perm_stride");
+                const uint32_t q_flat = balance              ? sparse_balance::unit_of(unit_table[1 + pos])
+                                        : q_perm_stride == 1 ? pos
+                                                             : pos - pos % num_q_chunks +
+                                                                   (pos % num_q_chunks * q_perm_stride) % num_q_chunks;
                 const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
                 const auto decoded_q = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                serve_until_out(Sq_chunk_t * vDHt);
                 write_block_row_grouped_trid<output_has_no_padding>(
                     noc,
                     exported ? export_generator : out_generator,
@@ -218,6 +306,15 @@ void kernel_main() {
                             n_exported);
                     noc.async_atomic_barrier();
                 }
+            }
+        }
+    }
+    if (mcast_producer) {
+        // Every piece the reader posts after the last output: send until its final count (flag bit 31) is reached.
+        while (true) {
+            const uint32_t posted = Semaphore<>(get_named_compile_time_arg_val("group_posted_sem")).value();
+            if (!serve_piece() && (posted & 0x80000000u) != 0 && g_done >= (posted & 0x7fffffffu)) {
+                break;
             }
         }
     }
