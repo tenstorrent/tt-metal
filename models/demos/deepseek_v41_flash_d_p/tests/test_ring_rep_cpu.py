@@ -12,7 +12,7 @@ lane cases: capture ('ring', (0, 2560, 96, 2636, None)) != three 32-row pieces):
 2. write(): the ring pieces planned once, copied by page copies of P's words (_ring_rep_ind) or, without words, by the same pieces
    direct; rep_write records which. Flag off: put as before.
 3. book_own_write: write()'s branch (the capture's calls exactly, incl. the pin as _pin_put makes it) when the cache writes through
-   write(); a direct write or a host-float mask adds a call no capture records (the book refused: its rows were baked). Flag off or an
+   write(); a direct ring write, a host-float mask or a direct pin write adds a call no capture records (the book refused: baked). Flag off or an
    own-rows cache: the per-chip branch as before.
 4. runners/adapter._HostBook end to end: a partial chunk's capture through write() with the words is replayable (ok), and the replay's
    bookkeeping at another end equals a fresh write() at that end; with direct rows it is refused.
@@ -48,7 +48,7 @@ def _cache(pin=None):
     c.geo, c.max_seq, c.mesh = _Geo(), 1 << 20, object()
     c.ring, c.pin, c.pin_at = _ring(), pin, None
     c._tail = c._tail_blocks = None
-    c.rep_write = c.rep_mask = None
+    c.rep_write = c.rep_mask = c.rep_pin = None
     c.history, c.rtail_end, c.snap_cap = False, None, None
     c._before_ring_write = lambda start: None
     return c
@@ -165,8 +165,12 @@ def test_book_pin_as_pin_put(monkeypatch, ind):
     c._pin_put = pin_put
     c.write(None, 3072, 3990)
     c.rep_mask = "ind"
+    assert c.rep_pin == "direct"  # (the pin's rows written by _pin_put's host-offset slices: baked)
     calls = _book_calls(c, 3072, 3990)
-    assert calls[1:] == calls_seen and calls_seen  # (the pin's call exactly as _pin_put made it)
+    assert calls[1:-1] == calls_seen and calls_seen  # (the pin's call exactly as _pin_put made it)
+    assert calls[-1][0] == "rep_direct"  # (a direct pin write: the book refused)
+    c.rep_pin = "ind"  # (PONE_P_TRACE_PIN's indirect pin copies: replayable)
+    assert _book_calls(c, 3072, 3990)[1:] == calls_seen
 
 
 class _St:
