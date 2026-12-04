@@ -5,9 +5,11 @@
 
 The prompt is a prefix of one real document (``ERGO_TTFT_DOC``, chat-encoded ids), prefilled in the production
 chunk size with no LM head: the time runs from token ids on host to the last chunk's K/V written (device
-synchronized). The model is built once and every input length reuses it. Each length gets one warm-up prefill,
-``REPS`` timed prefills (median reported) and one prefill synchronized after every chunk, which gives the
-per-chunk wall time and the host enqueue time of each chunk.
+synchronized). The model is built once and one chunk's embed + forward is captured as a trace after an eager
+warm-up chunk compiles every program; every chunk of every length, the partial last one included, replays that
+trace after its token ids and its chunk metadata (slot, start, end) are copied into the buffers the trace reads.
+Each length gets one warm-up prefill, ``REPS`` timed prefills (median reported) and one prefill synchronized after
+every chunk, which gives the per-chunk wall time and the host time to stage and enqueue each chunk.
 """
 
 import json
@@ -20,7 +22,16 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.ergo_d_p.tests.common import CACHE_ROOT, DEVICE_PARAMS, MESH_SHAPE, MODEL_DIR, TTFT_DOC, Prefill
+from models.demos.ergo_d_p.tests.common import (
+    CACHE_ROOT,
+    MESH_SHAPE,
+    MODEL_DIR,
+    TRACE_DEVICE_PARAMS,
+    TTFT_DOC,
+    Prefill,
+    capture_chunk_trace,
+    trace_region_mb,
+)
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.model import ErgoModel
@@ -30,7 +41,7 @@ REPS = 2
 
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
-@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.timeout(5400)
 def test_prefill_throughput(mesh_device, device_params):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
@@ -39,15 +50,21 @@ def test_prefill_throughput(mesh_device, device_params):
     prefill = Prefill(mesh_device, config, max(ISLS), cache_layers=config.num_hidden_layers)
     model = ErgoModel(mesh_device, config, ErgoCheckpoint(MODEL_DIR), prefill.ccl, prefill.chunk_size, CACHE_ROOT)
 
+    prefill.write_metadata(0, prefill.chunk_size)
+    x = model.embed(prefill.shard_tokens(ids, 0))
+    model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata).deallocate(True)
+    # Kept alive: every replay writes it.
+    trace_id, trace_output = capture_chunk_trace(model, prefill)
+    trace_mb = trace_region_mb(mesh_device)
+
     def run(isl, sync_each_chunk):
         chunk_ms, enqueue_ms = [], []
         start_time = time.perf_counter()
         for start, end in prefill.chunks(isl):
             chunk_start = time.perf_counter()
+            prefill.shard_tokens(ids, start)
             prefill.write_metadata(start, end)
-            x = model.embed(prefill.shard_tokens(ids, start))
-            out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata)
-            out.deallocate(True)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
             enqueue_ms.append((time.perf_counter() - chunk_start) * 1000)
             if sync_each_chunk:
                 ttnn.synchronize_device(mesh_device)
@@ -55,23 +72,27 @@ def test_prefill_throughput(mesh_device, device_params):
         ttnn.synchronize_device(mesh_device)
         return (time.perf_counter() - start_time) * 1000, chunk_ms, enqueue_ms
 
-    for isl in ISLS:
-        assert ids.numel() >= isl, f"document has only {ids.numel()} tokens"
-        run(isl, sync_each_chunk=True)
-        reps = [run(isl, sync_each_chunk=False)[0] for _ in range(REPS)]
-        _, chunk_ms, enqueue_ms = run(isl, sync_each_chunk=True)
-        median = statistics.median(reps)
-        row = {
-            "isl": isl,
-            "chunk": prefill.chunk_size,
-            "e2e_ms": round(median, 1),
-            "tok_s": round(isl / median * 1000, 1),
-            "reps_ms": [round(t, 1) for t in reps],
-            "chunk_ms": [round(t, 1) for t in chunk_ms],
-            "enqueue_ms": [round(t, 1) for t in enqueue_ms],
-            "document": doc.get("name"),
-        }
-        logger.info(f"[ergo-pf] throughput {json.dumps(row)}")
-        if "ERGO_RESULTS_DIR" in os.environ:
-            with open(os.path.join(os.environ["ERGO_RESULTS_DIR"], "throughput.jsonl"), "a") as fh:
-                fh.write(json.dumps(row) + "\n")
+    try:
+        for isl in ISLS:
+            assert ids.numel() >= isl, f"document has only {ids.numel()} tokens"
+            run(isl, sync_each_chunk=True)
+            reps = [run(isl, sync_each_chunk=False)[0] for _ in range(REPS)]
+            _, chunk_ms, enqueue_ms = run(isl, sync_each_chunk=True)
+            median = statistics.median(reps)
+            row = {
+                "isl": isl,
+                "chunk": prefill.chunk_size,
+                "e2e_ms": round(median, 1),
+                "tok_s": round(isl / median * 1000, 1),
+                "reps_ms": [round(t, 1) for t in reps],
+                "chunk_ms": [round(t, 1) for t in chunk_ms],
+                "enqueue_ms": [round(t, 1) for t in enqueue_ms],
+                "trace_mb": round(trace_mb, 1),
+                "document": doc.get("name"),
+            }
+            logger.info(f"[ergo-pf] throughput {json.dumps(row)}")
+            if "ERGO_RESULTS_DIR" in os.environ:
+                with open(os.path.join(os.environ["ERGO_RESULTS_DIR"], "throughput.jsonl"), "a") as fh:
+                    fh.write(json.dumps(row) + "\n")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
