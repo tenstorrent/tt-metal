@@ -17,7 +17,8 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, MkBuilder, S
 class Noop(Stage):
     headers = ("stages/noop.hpp",)
 
-    def __init__(self, name, *, all_cores=True, riscs=("br", "nc", "tr"), pad=0, nrt=0, ncb=1, kernels=1):
+    def __init__(self, name, *, all_cores=True, riscs=("br", "nc", "tr"), pad=0, nrt=0, ncb=1, kernels=1, nroles=1,
+                 ncores=None, readers=True):  # fmt: skip
         self.name, self.all, self.riscs, self.pad, self.nrt, self.ncb, self.k = (
             name,
             all_cores,
@@ -27,6 +28,7 @@ class Noop(Stage):
             ncb,
             kernels,
         )
+        self.nroles, self.ncores, self.use_readers = nroles, ncores, readers
 
     def setup(self, b):
         gx, gy = b.grid

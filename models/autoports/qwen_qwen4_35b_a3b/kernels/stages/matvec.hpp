@@ -51,7 +51,9 @@ FORCE_INLINE void mv_stream() {
 // interleaved tensor, page = tile; 1: L1 destinations), NDEST, DEST_SEM, RT, (OUT_MODE 0) CT = TensorAccessorArgs
 // offset.
 // runtime args at RT: u0, u1, contributor (owner noc x, owner noc y, slot) or (0, 0, 0), owner (inbox target,
-// partials) or (0, 0), then OUT_MODE 0: out address; 1: per destination (noc x, noc y, l1 address, n0, n1)
+// partials) or (0, 0), then OUT_MODE 0: out address; 1: per destination (noc x, noc y, l1 address, n0, n1); 3
+// (compact): the l1 address, then per destination ONE word noc x << 27 | noc y << 22 | absolute << 21 | n0 << 10 | n1:
+// tiles [n0, n1) (n1 < 1024) to address + (n - n0) tb, or + n tb if absolute (OutL1.dests)
 template <class C>
 FORCE_INLINE void mv_io() {
     const uint32_t u0 = get_arg_val<uint32_t>(C::RT + 0);
@@ -97,6 +99,24 @@ FORCE_INLINE void mv_io() {
                 for (uint32_t c = 0; c < C::NC; ++c) {
                     noc_async_write_page(n_first + c, out, src + c * C::OUT_TB);
                 }
+            } else if constexpr (C::OUT_MODE == 3) {  // compact: one word per destination
+                const uint32_t a = get_arg_val<uint32_t>(D0);
+                for (uint32_t d = 0; d < C::NDEST; ++d) {
+                    const uint32_t w = get_arg_val<uint32_t>(D0 + 1 + d);
+                    const uint32_t n0 = (w >> 10) & 1023, n1 = w & 1023;
+                    if (n_first + C::NC <= n0 || n_first >= n1) {
+                        continue;
+                    }
+                    const uint32_t x = w >> 27, y = (w >> 22) & 31;
+                    const uint32_t base = ((w >> 21) & 1) ? 0 : n0;  // absolute: tile n at a + n tb
+                    for (uint32_t c = 0; c < C::NC; ++c) {
+                        const uint32_t n = n_first + c;
+                        if (n >= n0 && n < n1) {
+                            noc_async_write(
+                                src + c * C::OUT_TB, get_noc_addr(x, y, a + (n - base) * C::OUT_TB), C::OUT_TB);
+                        }
+                    }
+                }
             } else {
                 for (uint32_t d = 0; d < C::NDEST; ++d) {
                     const uint32_t x = get_arg_val<uint32_t>(D0 + 5 * d), y = get_arg_val<uint32_t>(D0 + 5 * d + 1);
@@ -121,6 +141,12 @@ FORCE_INLINE void mv_io() {
     if constexpr (C::OUT_MODE == 1) {  // every reader signals every destination once per stage
         for (uint32_t d = 0; d < C::NDEST; ++d) {
             qmk::sem_inc(get_arg_val<uint32_t>(D0 + 5 * d), get_arg_val<uint32_t>(D0 + 5 * d + 1), C::DEST_SEM);
+        }
+    }
+    if constexpr (C::OUT_MODE == 3) {
+        for (uint32_t d = 0; d < C::NDEST; ++d) {
+            const uint32_t w = get_arg_val<uint32_t>(D0 + 1 + d);
+            qmk::sem_inc(w >> 27, (w >> 22) & 31, C::DEST_SEM);
         }
     }
     qmk::mark(C::MARK);

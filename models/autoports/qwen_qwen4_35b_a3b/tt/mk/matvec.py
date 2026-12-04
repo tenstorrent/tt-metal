@@ -55,6 +55,9 @@ class OutL1:
     n0: int = 0
     n1: int | None = None
     targets: dict = field(default_factory=dict)
+    # optional per destination (n0, n1, absolute): tiles [n0, n1) to addr + (n - n0) tb, or addr + n tb if absolute
+    # (compact runtime args only: OUT_MODE 3)
+    dests: list | None = None
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -182,6 +185,8 @@ def _alloc_x_landing(b: MkBuilder):
 class Matvec(Stage):
     """y[B, N] = x[B, K] @ W[K, N] (per chip). w: [K, N] torch (same on every chip) or a list of one per chip.
     xfeed: the XFeed whose epoch is x. out: OutDram / OutL1 (default: a new OutDram tensor)."""
+
+    compact_out = True  # OutL1 runtime args: one word per destination (mode 3); False: 5 words (mode 1, legacy)
 
     headers = ("stages/matvec.hpp",)
 
@@ -365,11 +370,21 @@ class Matvec(Stage):
             ct = list(ttnn.TensorAccessorArgs(out.tensor).get_compile_time_args())
             dargs = [out.tensor.buffer_address()]
         else:
-            mode, ndest, dsem, ct = 1, len(out.cores), self.dest_sem, []
+            ndest, dsem, ct = len(out.cores), self.dest_sem, []
             addr = out.addr.buffer_address() if hasattr(out.addr, "buffer_address") else int(out.addr)
-            dargs = []
-            for c in out.cores:
-                dargs += [*b.noc_xy(c), addr, out.n0, out.n1]
+            # compact (mode 3, one word per destination) unless a subclass patches the 5-word legacy args (mode 1)
+            if self.compact_out and type(self).calls is Matvec.calls:
+                mode, dargs = 3, [addr]
+                dests = out.dests or [(out.n0, out.n1, False)] * len(out.cores)
+                for c, (n0, n1, ab) in zip(out.cores, dests):
+                    x, y = b.noc_xy(c)
+                    assert x < 32 and y < 32 and 0 <= n0 <= n1 < 1024, (x, y, n0, n1)
+                    dargs.append((x << 27) | (y << 22) | (int(ab) << 21) | (n0 << 10) | n1)
+            else:
+                assert out.dests is None, "OutL1.dests needs the compact mode"
+                mode, dargs = 1, []
+                for c in out.cores:
+                    dargs += [*b.noc_xy(c), addr, out.n0, out.n1]
 
         def rt_io(chip, core):
             r = rank[core]
