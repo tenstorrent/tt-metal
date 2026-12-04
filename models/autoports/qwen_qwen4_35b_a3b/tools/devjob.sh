@@ -11,7 +11,18 @@ LOG=$LOGDIR/$(date -u +%Y%m%dT%H%M%S)_$NAME.log
 HANG_S=${HANG_S:-600}
 exec 9>$LOCK
 echo "[devjob] waiting for board lock ($NAME)" >&2
-flock 9
+# PRIO=1 (critical-path jobs, assigned by the coordinator): registered in $PD; a non-priority job that gets the lock
+# while a live priority job waits hands the lock back and retries.
+PD=/home/ubuntu/bringup/devjob.prio.d; mkdir -p $PD
+[ "${PRIO:-0}" = 1 ] && echo $$ > $PD/$$
+while true; do
+  flock 9
+  [ "${PRIO:-0}" = 1 ] && break
+  live=0; for f in $PD/*; do [ -e "$f" ] || continue; kill -0 "$(basename $f)" 2>/dev/null && live=1 || rm -f "$f"; done
+  [ $live = 0 ] && break
+  flock -u 9; sleep 3
+done
+rm -f $PD/$$
 LOCKED=$(date -u +%T)
 # pre-commit stashes unstaged edits of the whole shared tree while its hooks run: wait until no commit is in progress
 # (git holds .git/index.lock while the hooks run), at most 60 s, so the job does not import or JIT-compile a
