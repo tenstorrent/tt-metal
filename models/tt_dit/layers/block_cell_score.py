@@ -24,6 +24,17 @@ sums to the number of real cells of its query block.
 The kernels (``kernels/block_cell_score``) keep each core's reduced-Q tile rows resident and stream the head's reduced
 K once; the cores of a head split its Q tile rows. ``update`` writes the request's real cell counts into a buffer whose
 shape depends only on the constructor arguments, in place when traced, so one capture replays for every request.
+
+Exact matmuls. A matmul on the matrix engine rounds every product to 10 fractional bits of the largest exponent among
+the 8 products it shares a lane with. For the cell scores the error grows with ``|q| |k|`` and ``exp`` turns it into
+a relative error of the weights (``subblock``: 2.7e-3 of a row's largest weight at token norms of 21, 1e-2 to 1.5e-2
+at 31; ``dba``, 13696 rows: 2.7e-3 at 31); for the sums of cells into blocks it grows with the spread of the summed
+exponentials. With ``exact_matmuls`` every matmul has one product per lane: a Q tile is multiplied as 8 planes, a
+selector as its ``block_cells`` parts, and the results add up in fp32, so the scores are fp32 sums of exact products
+and the weights carry only the 11-bit read of the summed terms (about 1e-3). The price is 8 times the score matmuls
+and, where 8 planes of a core's Q rows do not fit L1 with its sums, several passes over K. It is the default for
+``subblock`` at HiFi4. ``dba`` keeps the plain matmuls unless asked: its Q rows are 8 times larger, so the exact
+program is many times slower than the plain one.
 """
 
 from __future__ import annotations
@@ -51,6 +62,8 @@ SENTINEL = -(2.0**126)
 META_WORDS = 16
 META_SHARDS = 8
 MAX_ROWS = 4
+# Inner positions the matrix engine sums in one lane: the planes of a Q tile with exact matmuls.
+LANE = 8
 N_FIXED_CONSTS = 2
 L1_CB_BUDGET = 1_300_000
 # exp(GROWTH_LIMIT) bounds every exponential of a row against its reference; past it the reference is raised.
@@ -75,7 +88,8 @@ def score_scale(mode: str, head_dim: int) -> float:
 class BlockCellScore:
     """Block weights for one shape (mode, local heads, head dim, local rows, SP factor). ``math_fidelity`` is the
     score matmul's; the selector matmuls that sum cells into blocks run at HiFi4. ``growth_limit`` (nats) is how far a
-    scaled score may pass its row's reference before the reference is raised."""
+    scaled score may pass its row's reference before the reference is raised. ``exact_matmuls``: one product per
+    lane in every matmul (HiFi4 only); ``None`` picks it for ``subblock`` at HiFi4."""
 
     def __init__(
         self,
@@ -88,6 +102,7 @@ class BlockCellScore:
         mode: str,
         math_fidelity=ttnn.MathFidelity.HiFi4,
         growth_limit: float = GROWTH_LIMIT,
+        exact_matmuls: bool | None = None,
     ) -> None:
         assert mode in BLOCK_CELLS, mode
         assert rows % CELL == 0 and head_dim % TILE == 0, (rows, head_dim)
@@ -100,6 +115,11 @@ class BlockCellScore:
         self.mode = mode
         self.math_fidelity = math_fidelity
         self.growth_limit = growth_limit
+        if exact_matmuls is None:
+            exact_matmuls = mode == SUBBLOCK and math_fidelity == ttnn.MathFidelity.HiFi4
+        assert not exact_matmuls or math_fidelity == ttnn.MathFidelity.HiFi4, "an exact product needs all four phases"
+        self.exact_matmuls = exact_matmuls
+        self.q_planes = LANE if exact_matmuls else 1
         self.block_cells = BLOCK_CELLS[mode]
         self.cell_dim = head_dim if mode == SUBBLOCK else head_dim * (CELL // 2)
         self.cells = rows // CELL
@@ -110,7 +130,10 @@ class BlockCellScore:
         self.softmax = mode == DBA
         # K column tiles per step: one DBA column tile is as many tiles as a whole SubBlock group.
         self.step_tiles = 1 if mode == DBA else self.block_cells
-        self.n_consts = N_FIXED_CONSTS + self.block_cells + int(self.softmax)
+        # Parts of a selector and of the all-ones tile: one product per lane in their matmuls.
+        self.selector_parts = self.block_cells if exact_matmuls else 1
+        self.ones_parts = LANE if exact_matmuls else 1
+        self.n_consts = N_FIXED_CONSTS + self.block_cells * self.selector_parts + int(self.softmax) * self.ones_parts
         # The cores of a head split its Q tile rows; a core holds at most resident_rows of them.
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid_x = grid.x
@@ -118,19 +141,27 @@ class BlockCellScore:
         assert self.cores_per_head >= 1, (grid.x, grid.y, num_heads)
         self.resident_rows = -(-(self.cells_pad // TILE) // self.cores_per_head)
         assert self.resident_rows <= MAX_ROWS, (self.cells_pad, self.cores_per_head)
-        if self.cb_bytes(self.resident_rows) > L1_CB_BUDGET:
-            raise ValueError(f"block_cell_score circular buffers need {self.cb_bytes(self.resident_rows)} B of L1")
+        # A core whose rows do not fit L1 together runs them in equal passes of at most pass_rows, each with its own
+        # K stream.
+        fits = [rows for rows in range(1, self.resident_rows + 1) if self.cb_bytes(rows) <= L1_CB_BUDGET]
+        if not fits:
+            raise ValueError(f"block_cell_score circular buffers need {self.cb_bytes(1)} B of L1 per Q tile row")
+        self.pass_rows = fits[-1]
 
-        g = self.block_cells
+        g, parts = self.block_cells, self.selector_parts
         consts = torch.zeros(self.n_consts, TILE, TILE)
         consts[1] = SENTINEL
         cell = torch.arange(TILE)
         # Selector i sums the g cells of a block into column i * 32 / g + block: tile i of a group on the key side,
-        # selector 0 on the (transposed) query side. The softmax's row sums come from an all-ones tile.
+        # selector 0 on the (transposed) query side. Its part a holds the cell a of every block (all cells when it is
+        # the only part). The softmax's row sums come from an all-ones tile, whose part j holds the rows j modulo 8.
         for i in range(g):
-            consts[N_FIXED_CONSTS + i, cell, i * (TILE // g) + cell // g] = 1.0
+            for a in range(parts):
+                pick = cell[cell % parts == a]
+                consts[N_FIXED_CONSTS + i * parts + a, pick, i * (TILE // g) + pick // g] = 1.0
         if self.softmax:
-            consts[N_FIXED_CONSTS + g] = 1.0
+            for j in range(self.ones_parts):
+                consts[N_FIXED_CONSTS + g * parts + j, cell[cell % self.ones_parts == j]] = 1.0
         self.consts = from_torch(
             consts.reshape(1, 1, self.n_consts * TILE, TILE), device=mesh_device, dtype=ttnn.bfloat16
         )
@@ -166,16 +197,21 @@ class BlockCellScore:
     # ------------------------------------------------------------------ program
 
     def cb_bytes(self, resident_rows: int) -> int:
-        """Circular-buffer bytes of a core that holds ``resident_rows`` Q tile rows."""
+        """Circular-buffer bytes of a core that holds ``resident_rows`` Q tile rows in one pass."""
         return sum(pages * page for _, pages, page, _ in self._cb_sizes(resident_rows))
 
+    def passes(self, rows: int) -> int:
+        """Passes of a core over its ``rows`` Q tile rows: the fewest equal shares of at most ``pass_rows`` (the
+        kernels' ``pass_count``)."""
+        return next(p for p in range(1, rows + 1) if rows % p == 0 and rows // p <= self.pass_rows)
+
     def _cb_sizes(self, nq: int) -> list[tuple[int, int, int, object]]:
-        """(index, pages, page bytes, dtype) of every circular buffer of a core with ``nq`` resident Q tile rows."""
+        """(index, pages, page bytes, dtype) of every circular buffer of a core with ``nq`` Q tile rows per pass."""
         ks, ct = self.step_tiles, self.cell_dim // TILE
         nbgt = self.sp_factor * self.nb_pad // TILE
         bf16, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
         sizes = [
-            (CB_Q, nq * ct, TILE_BYTES_BF16, bf16),
+            (CB_Q, nq * ct * self.q_planes, TILE_BYTES_BF16, bf16),
             (CB_K, 2 * ks * ct, TILE_BYTES_BF16, bf16),
             (CB_CONST, self.n_consts, TILE_BYTES_BF16, bf16),
             (CB_BIAS, 2, TILE_BYTES_FP32, f32),
@@ -216,7 +252,7 @@ class BlockCellScore:
         cbs = []
         for nq, ranges in by_rows.items():
             group = ttnn.CoreRangeSet(ranges)
-            for idx, pages, page, dtype in self._cb_sizes(nq):
+            for idx, pages, page, dtype in self._cb_sizes(nq // self.passes(nq)):
                 fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page)
                 cbs.append(ttnn.CBDescriptor(total_size=pages * page, core_ranges=group, format_descriptors=[fmt]))
 
@@ -231,6 +267,8 @@ class BlockCellScore:
             ("step_tiles", self.step_tiles),
             ("softmax", int(self.softmax)),
             ("score_fidelity", int(self.math_fidelity.value)),
+            ("exact_matmuls", int(self.exact_matmuls)),
+            ("pass_rows", self.pass_rows),
             ("scale_bits", _f32_bits(self.scale)),
             ("grow_bits", _f32_bits(self.growth_limit / self.scale)),
         ]
