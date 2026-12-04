@@ -135,7 +135,7 @@ def test_audio_decode_time(mesh_device):
     # MAGI2_AUDIO_AB=1: first the whole-mesh time-chunked decoder (MAGI2_AUDIO_CHUNKED=1; it must come first: the
     # one-chip decoder's submesh takes the command queues), then the one-chip default; waveforms compared.
     # MAGI2_AUDIO_HALOS="16,10": the chunked decoder at each halo (latent frames of context per side).
-    halos = [h for h in os.environ.get("MAGI2_AUDIO_HALOS", os.environ.get("MAGI2_AUDIO_HALO", "16")).replace(".", ",").split(",") if h]
+    halos = [h for h in os.environ.get("MAGI2_AUDIO_HALOS", os.environ.get("MAGI2_AUDIO_HALO", "10")).replace(".", ",").split(",") if h]
     chunked = [f"chunked{h}" for h in halos]
     modes = chunked + ["one_chip"] if os.environ.get("MAGI2_AUDIO_AB") == "1" else (
         chunked if os.environ.get("MAGI2_AUDIO_CHUNKED", "1") == "1" else ["one_chip"])
