@@ -39,9 +39,9 @@
       "sc1": {
         "probe": "@1020k",
         "14kw": {
-          "throughput_tok_s": 12098,
-          "ttft_s": 69.04,
-          "chunk_time_ms": 416
+          "throughput_tok_s": 12435,
+          "ttft_s": 66.33,
+          "chunk_time_ms": 405
         }
       },
       "sc4_4x4": {

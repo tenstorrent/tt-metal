@@ -85,16 +85,16 @@ CASES = [
 # Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
 # the placement's own change (the same for the flat expert kernels' re-centre).
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (2.23, 2.09),
+    "kimi_k3-8x4-5120": (2.11, 2.03),
     # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
     # gather, port polls once a packet group, mixed gate / up passes: -167 / -396 us)
     "kimi_k3_1-xy4-sp1-2560": (3.08, 3.02),
     "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.74, 3.64),
     "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.38, 5.20),
-    "glm53-8x4-5120": (1.31, 1.22),
-    "glm53-xy4-sp1-2560": (1.47, 1.35),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.84, 1.75),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.78, 2.70),
+    "glm53-8x4-5120": (1.26, 1.20),
+    "glm53-xy4-sp1-2560": (1.36, 1.28),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.77, 1.67),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.78, 2.63),
 }
 
 

@@ -446,6 +446,7 @@
 - name: "ttnn quasar pdl ops"
   cmd: >-
     TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/panoptic_deeplab_ops/
+    && TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/panoptic_deeplab_ops/
   skus:
     sim_quasar:
       timeout: 10

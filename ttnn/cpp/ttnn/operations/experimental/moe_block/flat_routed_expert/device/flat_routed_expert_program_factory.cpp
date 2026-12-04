@@ -25,6 +25,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "ttnn/tensor/tensor_utils.hpp"
 #include <unordered_map>
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
@@ -130,7 +131,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
-    const FlatRoutedExpertInputs& t) {
+    const FlatRoutedExpertInputs& t,
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table) {
     using namespace tt::tt_metal;
     auto* device = &mesh_device;
     FlatProgramHandles sv;
@@ -404,15 +406,15 @@ FlatProgramHandles add_flat_routed_expert_program(
     };
     // Every data-movement kernel's positional compile-time args are the op's DRAM tensors' accessor args (a
     // TensorAccessorArgs chain is offset-based; every other compile-time arg is named), in flat_accessors.hpp's order:
-    // x, y, counts, regions, expert ids, token index, the combine's y-row tables (the last two interleaved DRAM
-    // placeholders when this program has none).
+    // x, y, counts, regions, expert ids, token index, the combine's y-row table. A program without a token index or
+    // table gets a placeholder, built from no buffer, in its place.
     std::vector<uint32_t> acc_ct;
     for (const Tensor* tensor : {&t.x, &t.output, &t.counts, &t.regions, &t.global_expert_ids}) {
         TensorAccessorArgs(*tensor->buffer()).append_to(acc_ct);
     }
-    (t.token_index ? TensorAccessorArgs(*t.token_index->buffer()) : TensorAccessorArgs::create_dram_interleaved())
-        .append_to(acc_ct);
-    TensorAccessorArgs::create_dram_interleaved().append_to(acc_ct);
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(t.token_index)).append_to(acc_ct);
+    TT_FATAL(!cfg.y_l1 || y_table.has_value(), "flat_routed_expert: y_l1 needs the combine's row table");
+    TensorAccessorArgs(y_table).append_to(acc_ct);
     auto dm = [&](const std::string& name,
                   const std::vector<CoreCoord>& cores,
                   DataMovementProcessor proc,

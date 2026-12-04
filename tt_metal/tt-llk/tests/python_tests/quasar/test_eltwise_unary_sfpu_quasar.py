@@ -1387,9 +1387,10 @@ def assert_inverse_trig_result(
 # Int8 is swept with Int8 circular buffers, not the UInt8-declared ones WH/BH needs:
 # Quasar's Int8 is a native dest format whose datums are sign-magnitude, which is
 # exactly what the kernel's SM8 load and store decode. Sign-magnitude has no -128, so
-# the stimuli stay inside [-127, 127] (see _prepare_typecast_input).
+# the stimuli stay inside [-127, 127] (see _prepare_typecast_input). In a 32-bit Dest the datum
+# is a whole word packed as Int32 instead (see _resolve_quasar_typecast_variant).
 #
-# The functor `calculate_typecast<IN_FMT, OUT_FMT>` needs the format pair at
+# The functor `calculate_typecast<IN_FMT, OUT_FMT, EN_32BIT_DEST>` needs the format pair at
 # COMPILE time, but the unified dispatcher only carries `SfpuType` at compile time
 # and formats at runtime. We bridge that with the `TYPECAST_FORMATS` template param,
 # which bakes the pair as `constexpr DataFormat TYPECAST_IN_FORMAT / TYPECAST_OUT_FORMAT`
@@ -1599,8 +1600,8 @@ class OpConfig:
     uniform_spec: bool = False
 
 
-# Dest Half + FP32 dest holds 4 tiles of 32x32. BH unary perf uses [128, 64]
-# (8 tiles), which overflows that dest cap, so Quasar keeps [64, 64] (4 tiles).
+# Dest Half + FP32 dest holds 4 tiles of 32x32, so the Quasar unary perf size is
+# [64, 64] (4 tiles); the WH/BH unary and typecast perf tests sweep it as well.
 TENSOR_DIMS = ([32, 32], [64, 64])
 PERF_INPUT_DIMENSIONS_UNARY = [[64, 64]]
 DEST_SYNC_MODES = (DestSync.Half, DestSync.Full)

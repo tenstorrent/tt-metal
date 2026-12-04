@@ -478,10 +478,10 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     ComputeHardwareConfig compute_hw_config =
         ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config.value());
     // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
-    // partials under fp32 accumulation. UnpackToSrc, as in the 1D/2D factories: on Quasar UnpackToDest deadlocks
-    // (#62102). The reload between K blocks rounds the partials through SrcA (TF32).
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without loss; going through SrcA
+    // would round them to TF32. The compute kernel wraps the reload in tile_regs_borrow/return (#62102).
     if (fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32) {
-        compute_hw_config.unpack_modes.emplace(RO_INTERM0_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(RO_INTERM0_DFB, UnpackMode::UnpackToDest);
     }
 
     // ---- Compute kernel(s) — one KernelSpec per core group, preserving the per-group block-count CTA ----

@@ -94,7 +94,7 @@ on:
       sdpa_perf:
         type: boolean
         default: false
-        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV push perf"
+        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
       moe_gate:
         type: boolean
         default: false
@@ -322,10 +322,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - model: glm53
-            title: "(GLM-5.3-744B) disaggregated prefill SC4 vs SC1 scaling"
-          - model: glm53_mtp_kv_share
-            title: "(GLM-5.3-744B) MTP KV share prefill SC4 vs SC1 scaling"
+          # No GLM-5.3 entry: its SC4 [RING,RING] MTP leg has no SC1 twin.
           # sc4 alone: K3.1's sc1 leg runs 24 of 93 layers, so there is no sc1 baseline to scale from. Its SC4 leg
           # runs the [RING,RING] carve (sc4_rr).
           - model: kimi_k3_1
