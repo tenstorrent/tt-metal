@@ -397,7 +397,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Perf packs into the result buffer at its real address (it holds min(output tiles, PERF_RING_TILES) tiles),
             // advancing block to block like the dense output of a real matmul and wrapping at the end.
             const std::uint32_t res_base   = perf_ring ? L1_ADDRESS(buffer_Res[0]) : 0;
-            const std::uint32_t ring_tiles = std::min<std::uint32_t>(NUM_BLOCKS * NUM_TILES_IN_BLOCK, PERF_RING_TILES);
+            const std::uint32_t ring_tiles = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
             // One block at dest index 0 is every perf_matmul point: literal tile indices.
             if (perf_ring && DST_INDEX == 0 && NUM_BLOCKS == 1)
             {

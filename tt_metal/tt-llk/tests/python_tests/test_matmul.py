@@ -210,7 +210,7 @@ def _run_matmul_test(
                     formats.output_format,
                     tile_count_A=ring_tiles,
                     tile_count_B=ring_tiles,
-                    tile_count_res=min(matmul_dims.output_tile_cnt, PERF_RING_TILES),
+                    tile_count_res=matmul_dims.output_tile_cnt,
                 ),
                 loop_factor,
             ),
