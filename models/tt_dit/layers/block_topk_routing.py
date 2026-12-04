@@ -27,6 +27,15 @@ pad block.
 
 ``update`` writes a request's geometry and ``k`` into buffers whose shapes depend only on the constructor
 arguments, in place when traced, so one capture replays for every request; the sort always runs ``k_max`` wide.
+
+The pool phase has three reduce modes, chosen at construction. ``mean64`` is the one above. ``mean16`` and ``fold16``
+reduce Q and K (not V) per 16-row cell, 32 cells per output tile row, for scoring at 16-row granularity: ``mean16`` the
+mean of the cell's real rows (``C = D`` columns), ``fold16`` the dual-band fold of arXiv 2612.01823, ``C = 8 D`` columns
+with column ``i D + d`` holding ``q[i] + q[i + 8]`` or ``k[14 - 2 i] + k[15 - 2 i]`` of the cell, summed over its real
+rows. The real rows of a cell come from the same per-block counts (cell ``j`` of a block with ``count`` real rows has
+``clamp(count - 16 j, 0, 16)``). In these modes the object stops after the reduce and its transport, as one
+``ttnn.generic_op`` program without senders (``kernels/block_topk_routing/block_reduce_*.cpp``) and an all-gather of
+the reduced K: see ``reduce``.
 """
 
 from __future__ import annotations
@@ -46,6 +55,10 @@ from ..utils.tracing import StateTensor
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "block_topk_routing")
 TILE = 32
 BLOCK = 64
+CELL = 16
+FOLD_PLANES = 8
+# The kernels' named compile-time arg "reduce" (block_pool_units.hpp).
+REDUCE_MODES = {"mean64": 0, "mean16": 1, "fold16": 2}
 TILE_BYTES_BF16 = 2048
 TILE_BYTES_FP32 = 4096
 # Powers of two, so they are exact in bf16, tf32 and fp32 and swamp any score they are added to.
@@ -136,7 +149,7 @@ def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: 
 
 
 class BlockTopKRouting:
-    """Block top-k routing for one shape (local heads, head dim, local rows, SP factor, ``k_max``)."""
+    """Block top-k routing for one shape (local heads, head dim, local rows, SP factor, ``k_max``) and reduce mode."""
 
     def __init__(
         self,
@@ -149,8 +162,10 @@ class BlockTopKRouting:
         rows: int,
         k_max: int,
         math_fidelity=ttnn.MathFidelity.HiFi4,
+        reduce: str = "mean64",
     ) -> None:
         assert rows % TILE == 0 and head_dim % TILE == 0, (rows, head_dim)
+        assert reduce in REDUCE_MODES, reduce
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.sp_axis = sp_axis
@@ -160,6 +175,10 @@ class BlockTopKRouting:
         self.rows = rows
         self.nb_pad = _round_up(-(-rows // BLOCK), TILE)
         self.n_blocks_pad = self.sp_factor * self.nb_pad
+        self.reduce_mode = reduce
+        # The reduced tensors: cells_pad rows (nb_pad in mean64) of reduced_dim columns per shard.
+        self.cells_pad = self.nb_pad if reduce == "mean64" else _round_up(rows // CELL, TILE)
+        self.reduced_dim = head_dim * (FOLD_PLANES if reduce == "fold16" else 1)
         self.k_max = k_max
         self.kt = -(-k_max // TILE)
         assert self.kt * TILE <= self.n_blocks_pad, (k_max, self.n_blocks_pad)
@@ -207,6 +226,17 @@ class BlockTopKRouting:
 
         self._q_bar: ttnn.Tensor | None = None
         self._route_progs: dict[bool, tuple] = {}
+        self._reduce_prog: tuple | None = None
+        self._reduced: list[ttnn.Tensor] | None = None
+        # The reduced K is gathered on semaphores of its own, two sets taken in turn (as the Sol pre-pass does): the
+        # CCL manager's all-gather sets are shared with the ring attention op's fused K/V gather.
+        self._ag_sems = None
+        self._ag_idx = 0
+        if reduce != "mean64":
+            self._ag_sems = [
+                [ttnn.create_global_semaphore(mesh_device, ccl_manager.ccl_cores, 0) for _ in range(2)]
+                for _ in range(2)
+            ]
 
     # ------------------------------------------------------------------ per-request constants
 
@@ -259,13 +289,14 @@ class BlockTopKRouting:
 
     @staticmethod
     def _kernel(
-        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None
+        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None, named=()
     ) -> ttnn.KernelDescriptor:
         return ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, name),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=list(ct_args),
+            named_compile_time_args=list(named),
             runtime_args=[] if runtime_args is None else runtime_args,
             common_runtime_args=list(common),
             config=config,
@@ -363,6 +394,27 @@ class BlockTopKRouting:
         ttnn.deallocate(mask)
         return q_bar, kv_g
 
+    def _pool_cores(self, n_other: int) -> tuple[ttnn.CoreRangeSet, list[int]]:
+        """Every core but the last ``n_other`` of the top row (the senders, or the queue of a program without them),
+        and the same cores as two rectangles, each noc corners and core count: rows 0..ny-2, and the top row left of
+        the others."""
+        nx, ny, _ = self._cores()
+        rects = []
+        for (x0, y0), (x1, y1), count in (
+            ((0, 0), (nx - 1, ny - 2), nx * (ny - 1)),
+            ((0, ny - 1), (nx - n_other - 1, ny - 1), nx - n_other),
+        ):
+            a = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x0, y0))
+            b = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
+            rects += [a.x, a.y, b.x, b.y, count]
+        cores = ttnn.CoreRangeSet(
+            [
+                ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 2)),
+                ttnn.CoreRange(ttnn.CoreCoord(0, ny - 1), ttnn.CoreCoord(nx - n_other - 1, ny - 1)),
+            ]
+        )
+        return cores, rects
+
     def _sender_cores(self) -> list[ttnn.CoreCoord]:
         """The last ``2 * num_links`` cores of the grid: per link a forward and a backward sender."""
         nx, ny, _ = self._cores()
@@ -389,12 +441,7 @@ class BlockTopKRouting:
         assert NBGT % MC == 0 and DT <= 4, (NBGT, DT)
         nx, ny, grid = self._cores()
         senders = self._sender_cores()
-        cores = ttnn.CoreRangeSet(
-            [
-                ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 2)),
-                ttnn.CoreRange(ttnn.CoreCoord(0, ny - 1), ttnn.CoreCoord(senders[0].x - 1, ny - 1)),
-            ]
-        )
+        cores, pool_rects = self._pool_cores(len(senders))
         send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
         ncores = nx * ny - len(senders)
         units = H * NBPT
@@ -488,16 +535,7 @@ class BlockTopKRouting:
         slots = [self.arrived.buffer_address() + 4 * s for s in range(self.sp_factor)]
         send_ct = [H, RT, NBPT, NBGT, DT, ncores, L] + self._accessor_args(kv_g)
         queue_core = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[0])])
-        # The pool cores as two rectangles, each noc corners and core count: rows 0..ny-2, and the top row left of
-        # the senders.
-        pool_rects = []
-        for (x0, y0), (x1, y1), count in (
-            ((0, 0), (nx - 1, ny - 2), nx * (ny - 1)),
-            ((0, ny - 1), (senders[0].x - 1, ny - 1), senders[0].x),
-        ):
-            a = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x0, y0))
-            b = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
-            pool_rects += [a.x, a.y, b.x, b.y, count]
+        named = [("reduce", REDUCE_MODES["mean64"])]
 
         progs, tails = [], []
         for r in range(self.sp_factor):
@@ -522,6 +560,7 @@ class BlockTopKRouting:
                         reader_ct,
                         [0] * (len(ins) + len(reader_tail) + 4 + len(pool_reader_tail)),
                         ttnn.ReaderConfigDescriptor(),
+                        named=named,
                     ),
                     self._kernel(
                         "block_topk_route_writer.cpp",
@@ -529,8 +568,9 @@ class BlockTopKRouting:
                         writer_ct,
                         [0] * (len(outs) + len(writer_tail) + 2 + len(pool_tail)),
                         ttnn.WriterConfigDescriptor(),
+                        named=named,
                     ),
-                    self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config),
+                    self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config, named=named),
                     self._kernel(
                         "block_pool_send.cpp",
                         send_cores,
@@ -545,6 +585,7 @@ class BlockTopKRouting:
                         [H, RT, NBPT, ncores],
                         [],
                         ttnn.ReaderConfigDescriptor(),
+                        named=named + [("own_page", 0)],
                     ),
                 ]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
@@ -604,13 +645,138 @@ class BlockTopKRouting:
         ttnn.generic_op([*pool_ins, *ins, kth_index, mask] + ([coarse_out] if coarse else []), mesh)
         return mask, coarse_out
 
+    # ------------------------------------------------------------------ reduce alone
+
+    def _reduce_program(
+        self, x: ttnn.Tensor, q_out: ttnn.Tensor, k_out: ttnn.Tensor
+    ) -> tuple[ttnn.MeshProgramDescriptor, list[int]]:
+        """The pool phase alone in this instance's reduce mode, one program for the whole mesh, and the reader's
+        common args after its addresses. The pool kernels run on every core but the last, which runs the unit queue;
+        both outputs are local: ``q_out [1, H, cells_pad, C]`` and ``k_out [1, KV * H, cells_pad, C]`` (K heads, then
+        in mean64 the V heads)."""
+        H, D = self.num_heads, self.head_dim
+        fold, kv = self.reduce_mode == "fold16", 2 if self.reduce_mode == "mean64" else 1
+        RT, DT, NCT = self.rows // TILE, D // TILE, self.cells_pad // TILE
+        nx, ny, _ = self._cores()
+        assert DT <= 4 and nx > 1 and ny > 1, (DT, nx, ny)
+        last = ttnn.CoreCoord(nx - 1, ny - 1)
+        cores, pool_rects = self._pool_cores(1)
+        queue_core = ttnn.CoreRangeSet([ttnn.CoreRange(last, last)])
+        ncores = nx * ny - 1
+        units, kv_units = (kv + 1) * H * NCT, kv * H * NCT
+        pool_ct = [H, RT, DT, NCT, nx, ny, units, ncores, NCT]
+        named = [("reduce", REDUCE_MODES[self.reduce_mode])]
+        # The pool phase's buffers: three batches of data (a batch is 4 tile rows, in fold16 a whole group: the CELL
+        # tile rows of an output tile row) and, in the mean modes, of pooling tiles; the zero tile; the table of
+        # pooling or fold tiles; the output.
+        batch_rows = CELL if fold else 4
+        table = FOLD_PLANES * CELL if fold else TILE if kv == 2 else CELL
+        sizes = [(3, 3 * batch_rows * DT), (5, 1), (27, table), (30, 2 * DT)] + ([] if fold else [(4, 3 * batch_rows)])
+        units_bytes = (units + 1) * 16
+        # The queue's page (block_pool_units.hpp SenderPage, its completion flags unused here).
+        page_bytes = (_round_up(kv_units, 4) + 4 + _round_up(ncores, 4) + 4 * ncores) * 4
+        total = sum(n for _, n in sizes) * TILE_BYTES_BF16 + self.nb_pad * 4 + units_bytes
+        if total > L1_CB_BUDGET:
+            raise ValueError(f"block_reduce circular buffers need {total} B of L1 (> {L1_CB_BUDGET})")
+        cbs = [self._cb(i, n, cores, TILE_BYTES_BF16, ttnn.bfloat16) for i, n in sizes]
+        cbs.append(self._cb(23, 1, cores, self.nb_pad * 4, ttnn.uint32))
+        cbs.append(self._cb(31, units + 1, cores, 16, ttnn.uint32))
+        cbs.append(self._cb(3, 1, queue_core, page_bytes, ttnn.uint32))
+        # 2..5 as in the routing program (block_pool_units.hpp); no sender ever increments 2.
+        semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2, 6)]
+        kernels = [
+            self._kernel(
+                "block_reduce_reader.cpp",
+                cores,
+                pool_ct + self._accessor_args(x, x, x, self.pool_counts.value),
+                [0] * 6,
+                ttnn.ReaderConfigDescriptor(),
+                named=named,
+            ),
+            self._kernel(
+                "block_reduce_writer.cpp",
+                cores,
+                pool_ct + self._accessor_args(q_out, k_out),
+                [0] * 4,
+                ttnn.WriterConfigDescriptor(),
+                named=named,
+            ),
+            self._kernel(
+                "block_reduce_compute.cpp", cores, pool_ct, [], self._compute_config(full_sync=True), named=named
+            ),
+            self._kernel(
+                "block_pool_queue.cpp",
+                queue_core,
+                [H, RT, NCT, ncores],
+                pool_rects,
+                ttnn.ReaderConfigDescriptor(),
+                named=named + [("own_page", 1)],
+            ),
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+        rows, cols = tuple(self.mesh_device.shape)
+        whole = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(rows - 1, cols - 1))
+        queue_noc = self.mesh_device.worker_core_from_logical_core(last)
+        return self._mesh_program([(whole, prog)]), [queue_noc.x, queue_noc.y]
+
+    def _run_reduce(
+        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor | None, q_out: ttnn.Tensor, k_out: ttnn.Tensor
+    ) -> None:
+        """Reduce the local shards into ``q_out`` and ``k_out`` (``v`` only in mean64, into the V heads of
+        ``k_out``)."""
+        if self._reduce_prog is None:
+            self._reduce_prog = self._reduce_program(q, q_out, k_out)
+        mesh, reader_tail = self._reduce_prog
+        counts = self.pool_counts.value
+        ins = [q, k] + ([] if v is None else [v])
+        addresses = [t.buffer_address() for t in (q, k, k if v is None else v, counts)]
+        for _, prog in mesh:
+            prog.kernels[0].common_runtime_args = [*addresses, *reader_tail]
+            prog.kernels[1].common_runtime_args = [q_out.buffer_address(), k_out.buffer_address(), 0, 0]
+        ttnn.generic_op([*ins, counts, q_out, k_out], mesh)
+
+    def _gather(self, reduced_k: ttnn.Tensor) -> ttnn.Tensor:
+        """All-gather the local reduced K along the ring into the CCL manager's ping-pong buffer for its shape."""
+        ccl = self.ccl_manager
+        semaphores = self._ag_sems[self._ag_idx]
+        self._ag_idx ^= 1
+        return ttnn.experimental.all_gather_async(
+            reduced_k,
+            persistent_output_buffer=ccl.get_ag_ping_pong_buffer(tuple(reduced_k.shape), 2, self.sp_axis),
+            dim=2,
+            multi_device_global_semaphore=semaphores,
+            num_links=ccl.num_links,
+            topology=ccl.topology,
+            cluster_axis=self.sp_axis,
+            barrier_semaphore=None,
+            num_workers_per_link=1,
+        )
+
+    def reduce(self, q: ttnn.Tensor, k: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """mean16 and fold16: ``reduced_q [1, H, cells_pad, C]`` of this device's shard, row = local cell, and
+        ``reduced_k [1, H, S * cells_pad, C]`` of every shard, shard ``s`` at rows ``[s * cells_pad, (s + 1) *
+        cells_pad)``; rows of cells without a real row are zero. Every device's copy of a shard is the bf16 tiles its
+        source device reduced.
+
+        ``reduced_q`` is this instance's persistent tensor and ``reduced_k`` the CCL manager's ping-pong buffer for
+        its shape, so consecutive calls alternate between two buffers: a peer's gather for the next call never lands
+        in the buffer this device still reads. Neither is the caller's to deallocate."""
+        assert self.reduce_mode != "mean64", "mean64 pools inside the routing program"
+        H, C = self.num_heads, self.reduced_dim
+        assert tuple(q.shape) == (1, H, self.rows, self.head_dim), (q.shape, self.rows)
+        if self._reduced is None:
+            self._reduced = [self._alloc([1, H, self.cells_pad, C]) for _ in range(2)]
+        reduced_q, reduced_k = self._reduced
+        self._run_reduce(q, k, None, reduced_q, reduced_k)
+        return reduced_q, self._gather(reduced_k)
+
     # ------------------------------------------------------------------ forward
 
     def __call__(
         self,
         q: ttnn.Tensor,
         k: ttnn.Tensor,
-        v: ttnn.Tensor,
+        v: ttnn.Tensor | None = None,
         *,
         coarse: bool = True,
     ) -> dict:
@@ -621,7 +787,13 @@ class BlockTopKRouting:
         The gathered ``kv_g`` is the CCL manager's ping-pong buffer, fetched per call: consecutive calls alternate
         between its two buffers, so a peer's push for the next call never lands in a buffer this device still reads
         (to push call i + 2 into call i's buffer, a peer must have finished call i + 1, which waited for this device's
-        shard i + 1, sent only after its call i)."""
+        shard i + 1, sent only after its call i).
+
+        In mean16 and fold16 (``v`` and ``coarse`` unused) the call ends after the reduce and its transport:
+        ``reduced_q`` and ``reduced_k`` of ``reduce``, and ``block_counts``."""
+        if self.reduce_mode != "mean64":
+            reduced_q, reduced_k = self.reduce(q, k)
+            return {"reduced_q": reduced_q, "reduced_k": reduced_k, "block_counts": self.block_counts.value}
         H, D = self.num_heads, self.head_dim
         if self._q_bar is None:
             self._q_bar = self._alloc([1, H, self.nb_pad, D])
