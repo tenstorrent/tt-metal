@@ -46,8 +46,8 @@ constexpr uint32_t INV_BITS = get_compile_time_arg_val(8);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(9);
 constexpr uint32_t XB = get_compile_time_arg_val(10);
 constexpr uint32_t N = 4;
-constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
-constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
+constexpr uint32_t PMN_F32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t PMN_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1, D_T = 2;
 
@@ -101,8 +101,8 @@ void kernel_main() {
                 MATH((SFPU_UNARY_INIT(unused)));
                 MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_pre_v3_mix, 0,
                                                        VectorMode::RC_custom)));
-                typecast_tile_init<F32, BF16>();
-                typecast_tile<F32, BF16>(D_ACC);
+                typecast_tile_init<PMN_F32, PMN_BF16>();
+                typecast_tile<PMN_F32, PMN_BF16>(D_ACC);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(D_ACC, CB_XL, c0 + b);
@@ -191,8 +191,8 @@ void kernel_main() {
             }
             mul_binary_tile_init();
             mul_binary_tile(D_ACC, D_X, D_ACC);
-            typecast_tile_init<F32, BF16>();
-            typecast_tile<F32, BF16>(D_ACC);
+            typecast_tile_init<PMN_F32, PMN_BF16>();
+            typecast_tile<PMN_F32, PMN_BF16>(D_ACC);
             tile_regs_commit();
             cbw.pop_front(1);
             tile_regs_wait();

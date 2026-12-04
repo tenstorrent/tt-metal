@@ -114,8 +114,10 @@ def test_full_size_a69_ab(mesh_device):
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
 
+    disabled = [False]  # the model turned pmn off (setup / compile failure): do not retry it every step
+
     def step(on):
-        failed = any(n == "a69pmn" and not same for (n, _), same in a36k.CHECKED.items())
+        failed = disabled[0] or any(n == "a69pmn" and not same for (n, _), same in a36k.CHECKED.items())
         a69k.A69["pmn"] = on and not failed
         t0 = time.time()
         out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
@@ -125,6 +127,7 @@ def test_full_size_a69_ab(mesh_device):
     res = {"off": [], "on": [], "local_rows": list(pair.local)}
     outs = {False: step(False)[1], True: step(True)[1]}  # warm-up (compile, first-call self-checks) of both
     res["engaged"] = bool(a69k.A69["pmn"])
+    disabled[0] = not res["engaged"]
     res["self_checks"] = {str(k): v for k, v in a36k.CHECKED.items() if k[0] in ("a69pmn", "hsk", "presk")}
     for _ in range(reps):
         for on in (False, True):
@@ -142,4 +145,5 @@ def test_full_size_a69_ab(mesh_device):
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "a69_ab.json"), "w") as f:
         json.dump(res, f, indent=1)
+    assert res["engaged"], "a69 pmn did not engage"
     assert all(c["bit_identical"] for c in cmp), cmp

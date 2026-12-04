@@ -2891,16 +2891,31 @@ class PreviewLayer(Module):
             x = self._pre(s, h, where)
             return nrm.fused(x, lmasks if mm > 1 else None, dtype=ttnn.bfloat16)
 
-        got = a36k.checked("a69pmn", (tuple(s.padded_shape), mm),
-                           lambda: a69k.pre_mix_norm(s, hp, wb, masks, 1.0 / (s.shape[-1] // MHC_STREAMS), nrm.eps),
-                           ref)  # fmt: skip
+        sk, sk_res = None, []
+        hr_hit = getattr(self, "_coef_hr", None)
+        if (a69k.A69["sk"] > 0 and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where and a36k.A36["hsk"]
+                and a36k.A36["coefres"] and not (LAYERFUSE["on"] and LAYERFUSE["hres"])):  # fmt: skip
+            res_ = self.affine[where]["res"]
+            sk = dict(h=hr_hit[2], mx=ttnn.max(hr_hit[2], dim=-1, keepdim=True), col_sum=res_.col_sum,
+                      row_sum=res_.row_sum, iters=res_.num_iters, eps=res_.eps, nn=MHC_STREAMS * MHC_STREAMS,
+                      cores=a69k.A69["sk"], half=bool(a36k.A36["skq"]))  # fmt: skip
+
+        def fast():
+            got = a69k.pre_mix_norm(s, hp, wb, masks, 1.0 / (s.shape[-1] // MHC_STREAMS), nrm.eps, sk=sk)
+            if sk is None:
+                return got
+            sk_res.append(got[1])
+            return got[0]
+
+        got = a36k.checked("a69pmn", (tuple(s.padded_shape), mm, sk is not None), fast, ref)  # fmt: skip
         if got is None:
             a69k.A69["pmn"] = False
             return None
         if not a36k.A36.get("a69pmn", True):  # mismatch: ref's output (made by _pre, which set the caches)
             a69k.A69["pmn"] = False
             return got
-        self._presk = None  # the Sinkhorn by its own op in _post
+        # the Sinkhorn from this op (checked in _post as presk's), else by its own op in _post
+        self._presk = (h, where, sk_res[-1]) if sk_res else None
         self._hp_cache = (where, h, hp)
         return got
 
