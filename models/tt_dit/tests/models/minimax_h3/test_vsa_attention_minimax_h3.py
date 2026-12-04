@@ -51,11 +51,11 @@ from ....models.transformers.minimax_h3.attention_minimax_h3 import (
 from ....models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass, compute_topk
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
+from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
 )
-from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry, vsa_min_padded_len
 from ....utils.tensor import bf16_tensor_2dshard, from_torch
 from .common import (
