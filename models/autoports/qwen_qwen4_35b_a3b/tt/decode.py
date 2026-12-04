@@ -283,10 +283,26 @@ class DecodeStack:
         for t in new.values():
             acknowledge_corruptible(t)
         _swap_refs(self, new)
+        self._rebind_cbs()
         self._parked = None
         ttnn.synchronize_device(self.mesh)
         self.restore_s = _t.time() - t0
         return self.restore_s
+
+    def _rebind_cbs(self):
+        """the CBs bound to sharded tensors (ttnn.cb_descriptor_from_sharded_tensor) hold the tensor's buffer: after a
+        park the descriptors point at the freed buffers; rebuild every program's CB descriptors from its builder (whose
+        cb_reqs now hold the restored tensors, same addresses) into a fresh MeshProgramDescriptor"""
+        for p in self.programs:
+            b = p.b
+            mpd = ttnn.MeshProgramDescriptor()
+            for chip in range(b.chips):
+                m = ttnn.MeshCoordinate(chip // int(b.mesh.shape[1]), chip % int(b.mesh.shape[1]))
+                rng = ttnn.MeshCoordinateRange(m, m)
+                pd = p.mpd[rng]
+                pd.cbs = b._cb_descriptors()
+                mpd[rng] = pd
+            p.mpd = mpd
 
     def run(self):
         """every layer program once (host dispatch, no sync)"""
