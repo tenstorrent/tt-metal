@@ -98,7 +98,7 @@ class Experts(Stage):
         ptr, M = b.ptr, self.M
         self.cb_hp = b.cb("xp_hp", c, "fp32", self.dh * M * self.np, tile_rows=ptr)
         # owners pull the partials of IG experts with one read barrier (ks 2: the whole block)
-        self.ig = self.M if ks == 2 else 1
+        self.ig = self.M if self.ks == 2 else 1
         self.cb_in = b.cb("xp_in", c, "fp32", 2 * self.ns * max(2, self.ig), tile_rows=ptr, fp32_dest=True)
         self.cb_wt = b.cb("xp_wt", c, "fp32", max(2, self.ig), tile_rows=ptr, fp32_dest=True)
         self.cb_ao = b.cb("xp_ao", c, "bf16", self.da * M, tile_rows=tr)

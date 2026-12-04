@@ -80,7 +80,7 @@ FORCE_INLINE void xp_stream() {
 // (act tile bytes), OUT_TB, CB_TAB, CB_META, CB_WL, CB_HP, CB_IN, CB_WT, CB_AO, CB_ACT, CB_Y, CB_YG, CB_OUT, S_TOPK,
 // TOPK_EPOCH, S_HPR, S_HPD, S_ACR, S_ACD, S_YG, S_YO, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT
 // (TensorAccessorArgs: table, then out (mode 0)). runtime args at RT: group, bank, topk landing address, table address,
-// group members' noc (x, y) x 8 (bank order), group-0 reader of this bank (x, y), then the out args (as matvec).
+// group members' noc (x, y) x 8 (bank order), this bank's reader of group 0..3 (x, y) x 4, then the out args.
 namespace qmkx {
 FORCE_INLINE uint32_t fp32_offset(uint32_t r, uint32_t c, uint32_t tr) {
     // word offset of element (r, c) in a [tr, 32] fp32 tile (faces of fr = min(tr, 16) rows x 16 columns, row-major)
