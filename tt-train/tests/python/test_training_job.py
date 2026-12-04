@@ -152,16 +152,17 @@ def test_an_unknown_data_provider_is_refused_before_a_device_opens(hf_dir, expec
 
 
 @pytest.mark.requires_device
-def test_a_lora_job_validates_and_saves_peft_adapters_with_their_losses(hf_dir, tmp_path):
+@pytest.mark.parametrize("steps", [4, 5], ids=["last_step_on_the_interval", "last_step_off_it"])
+def test_a_lora_job_validates_and_saves_peft_adapters_with_their_losses(hf_dir, tmp_path, steps):
     record = Record()
-    _run(TrainingJob([record], dataset=_provider()), _config(hf_dir, tmp_path, eval_interval=2))
+    _run(TrainingJob([record], dataset=_provider()), _config(hf_dir, tmp_path, eval_interval=2, max_steps=steps))
 
     evals = {event[1]: event[2] for event in record.events if event[0] == "eval"}
-    assert sorted(evals) == [0, 2, 4], "before the first step, every 2 steps, and the last step once"
-    assert [e[1] for e in record.events if e[0] == "eval"] == [0, 2, 4], "the last step is validated once"
+    last = [steps] if steps % 2 else []
+    assert [e[1] for e in record.events if e[0] == "eval"] == [0, 2, 4, *last], "the first step, every 2, the last once"
     saves = [(event[1], event[2]) for event in record.events if event[0] == "save"]
-    assert [step for step, _ in saves] == [2, 4]
-    assert ("end",) in record.events
+    assert [step for step, _ in saves] == [2, 4, *last]
+    assert record.events[-2][:2] == ("save", steps) and record.events[-1] == ("end",)
     for step, path in saves:
         files = sorted(p.name for p in (tmp_path / f"ckpt-step-{step}").iterdir())
         assert files == ["adapter_config.json", "adapter_model.safetensors", "trainer_state.json"]
