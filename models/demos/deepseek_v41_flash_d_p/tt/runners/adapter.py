@@ -348,6 +348,40 @@ def _ring_reads(st, start: int) -> tuple:
     return tuple(out)
 
 
+def _pin_writes(st, start: int, run_end: int, chunk: int) -> bool:
+    """pone perf-trace (audit_trace.md §15.8): the chunk [start, run_end) writes a window cache's snapshot pin (WINDOW_KV_KEEP=snapshot128:
+    positions [pin_at - 128, pin_at), pin_at = max_seq - chunk; TtWindowCache._pin_put, as write / write_own call it). The pin's copies
+    take host offsets (WindowRing.put's slices) and its host bookkeeping follows them: a trace replayed at another start / end would
+    write the capture's rows while the host book (a partial chunk's book_own_write) records this chunk's. Such a chunk is not traced.
+    """
+    s, b = int(start), -(-int(run_end) // 32) * 32
+    for c in (getattr(st, "window", None) or {}).values():
+        pin_at = getattr(c, "pin_at", None)
+        if getattr(c, "pin", None) is None or pin_at is None:
+            continue
+        if max(s, int(pin_at) - _WINDOW, 0) < min(s + int(chunk), int(pin_at), b):
+            return True
+    return False
+
+
+def _snap_outside(start: int, run_end: int, chunk: int) -> bool:
+    """pone perf-trace (audit_trace.md §15.8): a PARTIAL chunk whose served snapshot [cap - 128, cap) (cap = attention.snapshot_cap(run_end))
+    starts before the chunk. The snapshot send's indirect codes (chunk_scalars.snap_codes) model only a snapshot of the chunk's own
+    rows: outside it the words are zeros and the call site goes direct (host-baked blocks). Either way a zone_p trace replayed across
+    that boundary writes the capture's snapshot rows while book_snapshot records this end's cap. Full chunks always hold theirs.
+    """
+    s, e = int(start), int(run_end)
+    if e >= s + int(chunk):
+        return False
+    from ..settings import settings
+
+    kv = int(settings.get("KV_BLOCK_SIZE"))
+    return e // kv * kv - _SNAP < s
+
+
+_WINDOW = _SNAP = 128  # attention.WINDOW / attention.SNAP (no ttnn import here)
+
+
 def _ring_carry_blocked() -> bool:
     """pone perf-trace §14.2: since F-S10 (59f320e77d7) an eager carry read takes the fixed path (_ring_carry_fixed) and a
     capture the page-copy / slice path, whose programs no eager chunk builds: a capture of a chunk that reads its carry from
@@ -572,6 +606,8 @@ class DS41PrefillRuntime:
             store_plan=store_api.chunk_plan(start),
             win_sig=_win_sig(st, start),
             ring_carry=_ring_carry_blocked() and bool(_ring_reads(st, start)),
+            pin_write=_pin_writes(st, start, run_end, self.config.chunk_size),
+            snap_outside=_snap_outside(start, run_end, self.config.chunk_size),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1

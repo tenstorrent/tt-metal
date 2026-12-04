@@ -119,6 +119,8 @@ def chunk_key(
     store_plan=(),
     win_sig=(),
     ring_carry=False,
+    pin_write=False,
+    snap_outside=False,
 ):
     """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
     every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
@@ -129,6 +131,9 @@ def chunk_key(
     resumed chunk need not match a normal continued one); None = not traceable.
     ``ring_carry`` (runners/adapter._ring_reads + _ring_carry_blocked, §14.2): a window layer reads its carry from the ring and
     the capture path's programs are not built (F-S10's eager fixed read): not traceable.
+    ``pin_write`` (runners/adapter._pin_writes, §15.8): the chunk writes a window cache's snapshot pin (near max_seq - chunk), whose copies
+    take host offsets: not traceable (full or partial). ``snap_outside`` (runners/adapter._snap_outside, §15.8): a partial chunk whose
+    served snapshot starts before it (the snapshot send's codes are host-baked there): not traceable.
     """
     for bad, why in (
         (acks, "acks (per-layer sink / d2h)"),
@@ -147,6 +152,8 @@ def chunk_key(
         (store_plan is None, "store writes not trace-ready (host-baked plan, e.g. PONE_STORE_KEY_IDS=static)"),
         (win_sig is None, "window cache state unknown"),
         (ring_carry, "window carry read from the ring (F-S10: the capture path's programs are not built)"),
+        (pin_write, "writes the snapshot pin (host-baked copies near max_seq - chunk)"),
+        (snap_outside, "partial chunk whose snapshot starts before it (host-baked snapshot codes)"),
     ):
         if bad:
             return None, why
