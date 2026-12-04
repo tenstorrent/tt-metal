@@ -4,6 +4,8 @@
 
 #include "grouped_dynamic_conv_device_operation.hpp"
 
+#include <algorithm>
+
 #include "grouped_dynamic_conv_layout.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
@@ -32,6 +34,9 @@ void GroupedDynamicConvDeviceOperation::validate_on_program_cache_miss(
     check(t.dynamic_kernel, "dynamic_kernel");
     check(t.base_kernel, "base_kernel");
     check(t.constants, "constants");
+    check_same_device(t.dynamic_kernel, t.input, "GroupedDynamicConv", "dynamic_kernel", "input");
+    check_same_device(t.base_kernel, t.input, "GroupedDynamicConv", "base_kernel", "input");
+    check_same_device(t.constants, t.input, "GroupedDynamicConv", "constants", "input");
     const auto x = t.input.logical_shape();
     const auto d = t.dynamic_kernel.logical_shape();
     const auto b = t.base_kernel.logical_shape();
@@ -73,8 +78,26 @@ void GroupedDynamicConvDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(gradient == t.grad_output.has_value(), "grad_output is given exactly for the gradient modes");
     if (gradient) {
         check(t.grad_output.value(), "grad_output");
+        check_same_device(t.grad_output.value(), t.input, "GroupedDynamicConv", "grad_output", "input");
         TT_FATAL(t.grad_output->logical_shape() == x, "grad_output must match input's shape {}", x);
     }
+    // Check that the mode's circular buffers fit within worker L1 (with headroom for firmware/stack).
+    const uint32_t products =
+        args.mode == GroupedDynamicConvMode::GradDynamic ? kernel_size * args.group_size : kernel_size;
+    const uint32_t out_tiles = args.mode == GroupedDynamicConvMode::GradDynamic ? 2U * kernel_size : 2U;
+    const uint32_t bf16_tiles =
+        layout.count() + 6U + 4U * kernel_size + std::max(kernel_size - 1U, 1U) + products + out_tiles;
+    const uint64_t cb_bytes = static_cast<uint64_t>(bf16_tiles) * tt::tile_size(tt::DataFormat::Float16_b) +
+                              tt::tile_size(tt::DataFormat::Float32);
+    const uint64_t max_l1_bytes =
+        t.input.device()->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;
+    TT_FATAL(
+        cb_bytes <= max_l1_bytes,
+        "GroupedDynamicConv: circular buffers ({} bytes) exceed available worker L1 ({} bytes) for K={}, group_size={}",
+        cb_bytes,
+        max_l1_bytes,
+        kernel_size,
+        args.group_size);
 }
 
 spec_return_value_t GroupedDynamicConvDeviceOperation::compute_output_specs(

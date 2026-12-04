@@ -45,9 +45,10 @@ struct Problem {
 };
 
 Problem random_problem(const Case& c, uint32_t seed) {
+    const size_t padded_groups = ((c.groups() + 31U) / 32U) * 32U;
     return {
         random_tensor({c.batch, 1, c.seq, c.channels}, seed),
-        random_tensor({c.batch, 1, c.seq, c.kernel_size * c.groups()}, seed + 1),
+        random_tensor({c.batch, 1, c.seq, c.kernel_size * padded_groups}, seed + 1),
         random_tensor({1, 1, c.kernel_size, c.channels}, seed + 2),
         random_tensor({c.batch, 1, c.seq, c.channels}, seed + 3),
     };
@@ -59,7 +60,8 @@ struct Reference {
 
 // z-lab `_grouped_dynamic_convolve` and its gradients over flattened rows; row t's block starts at t - t % block.
 Reference reference(const Case& c, const Problem& p) {
-    const size_t N = c.rows(), C = c.channels, K = c.kernel_size, G = c.groups(), L = c.block, gs = c.group;
+    const size_t N = c.rows(), C = c.channels, K = c.kernel_size, G = ((c.groups() + 31U) / 32U) * 32U, L = c.block,
+                 gs = c.group;
     const float* x = p.x.data();
     const float* dynamic_kernel = p.dynamic_kernel.data();
     const float* base_kernel = p.base_kernel.data();
@@ -176,6 +178,34 @@ TEST_F(GroupedDynamicCausalConvTest, RejectsBadShapes) {
     EXPECT_THROW(
         ttml::ops::grouped_dynamic_causal_conv(x, make({1, 1, 64, 96}), make({1, 1, 3, 512}), 2, 16),
         std::invalid_argument);
+}
+
+// Same padded_groups (32) and channels (512), different group sizes (64 vs 128) must not share the expansion constant.
+TEST_F(GroupedDynamicCausalConvTest, GroupExpansionCacheKeyIncludesGroupSize) {
+    run({1, 32, 512, 2, 8, 64});
+    run({1, 32, 512, 2, 8, 128});
+}
+
+// L1 interleaved TILE inputs fall back cleanly to the composite path instead of failing fused DRAM validation.
+TEST_F(GroupedDynamicCausalConvTest, L1InputsFallbackToComposite) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto to_l1 = [&](const xt::xarray<float>& arr) {
+        auto t = ttml::core::from_xtensor(arr, device);
+        return ttml::autograd::create_tensor(ttnn::to_memory_config(t, ttnn::L1_MEMORY_CONFIG), /*requires_grad=*/true);
+    };
+    const xt::xarray<float> x_data = xt::ones<float>({1U, 1U, 32U, 512U});
+    const xt::xarray<float> d_data = xt::ones<float>({1U, 1U, 32U, 64U});
+    const xt::xarray<float> b_data = xt::ones<float>({1U, 1U, 2U, 512U});
+    auto x = to_l1(x_data);
+    auto d = to_l1(d_data);
+    auto b = to_l1(b_data);
+    auto out = ttml::ops::grouped_dynamic_causal_conv(x, d, b, 8U, 16U);
+    out->set_grad(ttml::core::from_xtensor(xt::xarray<float>(xt::ones<float>({1U, 1U, 32U, 512U})), device));
+    out->backward();
+    EXPECT_TRUE(x->is_grad_initialized());
+    EXPECT_TRUE(d->is_grad_initialized());
+    EXPECT_TRUE(b->is_grad_initialized());
+    ttml::autograd::ctx().reset_graph();
 }
 
 }  // namespace

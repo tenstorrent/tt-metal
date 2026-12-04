@@ -6,12 +6,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/core/to_layout/to_layout_op.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/pad/pad.hpp>
@@ -237,7 +240,7 @@ ttnn::Tensor shifted_back(const ttnn::Tensor& t, uint32_t offset, const Geometry
 // value over its channels, and p @ expand^T sums each group's channels. Uploaded once per device and shape: at
 // C = 6144 building and writing it on every forward cost more than the conv itself.
 ttnn::Tensor group_expansion(const Geometry& g) {
-    const auto key = fmt::format("grouped_dynamic_causal_conv/expand/{}x{}", g.padded_groups, g.channels);
+    const auto key = fmt::format("grouped_dynamic_causal_conv/expand/{}x{}_g{}", g.padded_groups, g.channels, g.group);
     return autograd::ctx().get_device_constant(key, [&] {
         // Rows past g.groups (tile padding of the group axis) stay zero: their kernel values reach no channel.
         xt::xarray<float> expand =
@@ -271,14 +274,35 @@ ttnn::Tensor kernel_at(
 }
 
 // The fused device op (metal/ops/grouped_dynamic_conv) covers blocks inside one tile and groups dividing a tile, in
-// bf16; TTML_GROUPED_CONV_COMPOSITE=1 keeps the composite of ttnn ops below (for comparisons).
-bool use_fused(const Geometry& g, const ttnn::Tensor& input) {
+// bf16 interleaved DRAM, when all circular buffers (including GradDynamic's K * group product CB) fit in worker L1;
+// TTML_GROUPED_CONV_COMPOSITE=1 keeps the composite of ttnn ops below (for comparisons).
+bool is_fused_dram_bf16(const ttnn::Tensor& t) {
+    return t.dtype() == ttnn::DataType::BFLOAT16 && t.layout() == ttnn::Layout::TILE &&
+           t.memory_config().buffer_type() == ttnn::BufferType::DRAM &&
+           t.memory_config().memory_layout() == ttnn::TensorMemoryLayout::INTERLEAVED;
+}
+
+bool use_fused(
+    const Geometry& g, const ttnn::Tensor& input, const ttnn::Tensor& dynamic_kernel, const ttnn::Tensor& base_kernel) {
     static const bool composite = [] {
         const char* v = std::getenv("TTML_GROUPED_CONV_COMPOSITE");
         return v != nullptr && std::string_view(v) == "1";
     }();
-    return !composite && shifts_within_tiles(g) && g.seq % TILE_HEIGHT == 0U && TILE_WIDTH % g.group == 0U &&
-           input.dtype() == ttnn::DataType::BFLOAT16;
+    if (composite || !shifts_within_tiles(g) || g.seq % TILE_HEIGHT != 0U || TILE_WIDTH % g.group != 0U) {
+        return false;
+    }
+    if (!is_fused_dram_bf16(input) || !is_fused_dram_bf16(dynamic_kernel) || !is_fused_dram_bf16(base_kernel)) {
+        return false;
+    }
+    // Worst-case CB footprint is GradDynamic: check against worker L1 before dispatching fused.
+    const uint32_t const_tiles = 2U * (g.kernel_size - 1U) + g.group + 2U * g.kernel_size;
+    const uint32_t bf16_tiles =
+        const_tiles + 6U + 6U * g.kernel_size + std::max(g.kernel_size - 1U, 1U) + g.kernel_size * g.group;
+    const uint64_t cb_bytes = static_cast<uint64_t>(bf16_tiles) * tt::tile_size(tt::DataFormat::Float16_b) +
+                              tt::tile_size(tt::DataFormat::Float32);
+    const uint64_t max_l1_bytes =
+        input.device()->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;
+    return cb_bytes <= max_l1_bytes;
 }
 
 autograd::TensorPtr fused_conv(
@@ -290,7 +314,18 @@ autograd::TensorPtr fused_conv(
     auto result = autograd::create_tensor(metal::grouped_dynamic_conv_fw(
         input->get_value(), dynamic_kernel->get_value(), base_kernel->get_value(), constants, g.block, g.group));
     autograd::GradFunction grad = [input, dynamic_kernel, base_kernel, result, g, constants]() {
-        const auto& gout = result->get_grad();
+        ttnn::Tensor gout = result->get_grad();
+        if (!is_fused_dram_bf16(gout)) {
+            if (gout.layout() != ttnn::Layout::TILE) {
+                gout = ttnn::to_layout(gout, ttnn::Layout::TILE);
+            }
+            if (gout.memory_config() != ttnn::DRAM_MEMORY_CONFIG) {
+                gout = ttnn::to_memory_config(gout, ttnn::DRAM_MEMORY_CONFIG);
+            }
+            if (gout.dtype() != ttnn::DataType::BFLOAT16) {
+                gout = ttnn::typecast(gout, ttnn::DataType::BFLOAT16);
+            }
+        }
         const auto& x = input->get_value();
         const auto& d = dynamic_kernel->get_value();
         const auto& b = base_kernel->get_value();
@@ -319,7 +354,7 @@ autograd::TensorPtr grouped_dynamic_causal_conv(
     uint32_t group_size) {
     const Geometry g =
         validate(input->get_value(), dynamic_kernel->get_value(), base_kernel->get_value(), block_size, group_size);
-    if (use_fused(g, input->get_value())) {
+    if (use_fused(g, input->get_value(), dynamic_kernel->get_value(), base_kernel->get_value())) {
         return fused_conv(input, dynamic_kernel, base_kernel, g);
     }
     const auto expand = group_expansion(g);
