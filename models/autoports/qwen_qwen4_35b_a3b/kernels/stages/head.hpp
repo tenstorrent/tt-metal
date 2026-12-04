@@ -610,7 +610,7 @@ FORCE_INLINE void hd_sample() {
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
     invalidate_l1_cache();
     hd::TopK t;
-    for (uint32_t j = R; j < nu; j += 2) {
+    for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();  // the previous user's state row and staging left the scratch
         noc_async_read_page(u, st, st_a);
