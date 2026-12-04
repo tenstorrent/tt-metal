@@ -96,6 +96,139 @@ class GdnLayerState:
         return GdnLayerState(gdn, rec_t, s_t)
 
 
+class ArenaView:
+    """a pooled L1 scratch tensor carved out of an L1Arena at a byte offset: the stages see a sharded L1 tensor
+    (buffer_address, dtype, shape, memory_config; a CB bound to it is placed with cb_descriptor_from_sharded_tensor's
+    address_offset into the arena), the program's io holds the arena tensor itself (MkBuilder.build wrapped in
+    use_l1_pool)"""
+
+    def __init__(self, arena, off: int, cores, shard_shape, dtype: str, tile_rows, layout):
+        from .builder import DTYPES
+
+        self.arena, self.off, self.cores = arena, off, [tuple(c) for c in cores]
+        self.shard_shape, self.qdtype, self.tile_rows = [int(v) for v in shard_shape], dtype, tile_rows
+        self.layout = layout or (ttnn.ROW_MAJOR_LAYOUT if dtype == "u32" else ttnn.TILE_LAYOUT)
+        self.dtype = DTYPES[dtype]
+        self.shape = self.padded_shape = ttnn.Shape([len(self.cores) * self.shard_shape[0], self.shard_shape[1]])
+
+    def buffer_address(self) -> int:
+        return self.arena.address() + self.off
+
+    def memory_config(self):
+        from .builder import crs
+
+        spec = ttnn.ShardSpec(crs(self.cores), list(self.shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+    def is_sharded(self) -> bool:
+        return True
+
+    def page_bytes(self) -> int:
+        from .builder import tile_bytes
+
+        if self.layout == ttnn.TILE_LAYOUT:
+            return tile_bytes(self.qdtype, self.tile_rows or TILE)
+        return -(-self.shard_shape[1] * 4 // 16) * 16  # u32 rows
+
+    def __getattr__(self, name):
+        raise AttributeError(f"ArenaView (an L1 arena slice, QMK_ARENA) has no {name!r}: not a full ttnn tensor")
+
+
+class L1Arena:
+    """one lockstep L1 tensor (u32, one [1, W] shard on every worker core) that every program's large per-step scratch
+    shares by byte offset: program p's n-th scratch tensor > 4 KB per shard sits at the sum of its earlier ones' sizes,
+    so the arena is max over programs of their scratch bytes (the signature-keyed shared pool keeps one tensor per
+    distinct shape / core set: the sum over shapes). Programs of a stack run one after another, and per-step scratch
+    holds nothing across programs. Pass 1 of build_programs measures (views address a placeholder, never run);
+    allocate() (between the passes) makes the real tensor; pass 2 places the same offsets in it."""
+
+    ALIGN = 64
+
+    def __init__(self, mesh):
+        self.mesh, self.size, self.t, self._ph = mesh, 0, None, None
+
+    def _grid(self):
+        g = self.mesh.compute_with_storage_grid_size()
+        return [(x, y) for y in range(g.y) for x in range(g.x)]
+
+    def _tensor(self, words: int):
+        from .builder import crs
+
+        cores = self._grid()
+        spec = ttnn.ShardSpec(crs(cores), [1, words], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+        h = ttnn.from_torch(torch.zeros([len(cores), words], dtype=torch.int32), dtype=ttnn.uint32,
+                            layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        return ttnn.to_device(h, self.mesh, memory_config=mc)
+
+    def base(self):
+        """the tensor programs hold (pass 1: a placeholder)"""
+        if self.t is not None:
+            return self.t
+        if self._ph is None:
+            self._ph = self._tensor(16)
+        return self._ph
+
+    def address(self) -> int:
+        return int(self.base().buffer_address())
+
+    def view(self, cursor: int, cores, shard_shape, dtype, tile_rows, layout):
+        nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
+        for v in shard_shape:
+            nbytes *= int(v)
+        if dtype in ("bf8", "bf4"):  # block-float tiles carry exponents: the tile size
+            from .builder import tile_bytes
+
+            nbytes = (
+                tile_bytes(dtype, tile_rows or TILE)
+                * (int(shard_shape[0]) // (tile_rows or TILE))
+                * (int(shard_shape[1]) // TILE)
+            )
+        end = cursor + -(-nbytes // self.ALIGN) * self.ALIGN
+        if self.t is not None and end > self.size:
+            raise ValueError(f"L1 arena: a pass-2 program needs {end} B, the arena is {self.size} B (pass 1 differs)")
+        self.size = max(self.size, end)
+        return ArenaView(self, cursor, cores, shard_shape, dtype, tile_rows, layout), end
+
+    def allocate(self):
+        """between the passes: the real arena (lowest lockstep L1 tensor: allocated after pass 1's pools)"""
+        if self._ph is not None:
+            ttnn.deallocate(self._ph)
+            self._ph = None
+        if self.size and self.t is None:
+            self.t = self._tensor(self.size // 4)
+
+
+_ORIG_CBD = ttnn.cb_descriptor_from_sharded_tensor
+
+
+def _cb_descriptor_from_sharded_tensor(cb_index, tensor, *args, **kw):
+    """ttnn.cb_descriptor_from_sharded_tensor, also for an ArenaView (its slice of the arena: offset, size, cores,
+    format)"""
+    if not isinstance(tensor, ArenaView):
+        return _ORIG_CBD(cb_index, tensor, *args, **kw)
+    from .builder import crs
+
+    a = tensor.arena
+    nbytes = tensor.page_bytes() * (
+        (tensor.shard_shape[0] // (tensor.tile_rows or TILE)) * (tensor.shard_shape[1] // TILE)
+        if tensor.layout == ttnn.TILE_LAYOUT
+        else tensor.shard_shape[0]
+    )
+    if a.t is not None:  # pass 2: the slice
+        d = _ORIG_CBD(cb_index, a.t, address_offset=tensor.off, total_size=nbytes, core_ranges=crs(tensor.cores))
+    else:  # pass 1 (never run): the placeholder, whole
+        d = _ORIG_CBD(cb_index, a.base(), core_ranges=crs(tensor.cores))
+    fmt = ttnn.CBFormatDescriptor(buffer_index=cb_index, data_format=tensor.dtype, page_size=tensor.page_bytes())
+    if tensor.layout == ttnn.TILE_LAYOUT and (tensor.tile_rows or TILE) != TILE:
+        fmt.tile = ttnn.TileDescriptor(ttnn.Tile([tensor.tile_rows, TILE]))
+    d.format_descriptors = [fmt]
+    return d
+
+
+ttnn.cb_descriptor_from_sharded_tensor = _cb_descriptor_from_sharded_tensor
+
+
 def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
     """layer programs run back to back, so their L1 scratch tensors (lockstep allocations: each would take its bytes on
     every core) can be shared: the n-th b.l1_sharded of this builder reuses pool[(n, signature)] when a program of the
@@ -117,13 +250,36 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
     # state that persists across steps) go there, keyed by signature + occurrence in this program, so programs of
     # different kinds share them too (they run one after another)
     shared = pool.get("__shared__")
+    # pool["__arena__"] (optional, L1Arena): those tensors > 4 KB are slices of one arena instead, at byte offsets
+    arena = pool.get("__arena__")
     occ: dict = {}
+    cursor = [0]
+    if arena is not None:
+        orig_build = b.build
+
+        def build():
+            prog = orig_build()
+            io, seen = [], set()
+            for t in prog.io:
+                t = t.arena.base() if isinstance(t, ArenaView) else t
+                if id(t) not in seen:
+                    seen.add(id(t))
+                    io.append(t)
+            prog.io = io
+            return prog
+
+        b.build = build
 
     def l1_sharded(cores, shard_shape, dtype, tile_rows=None, layout=None):
         sig = (tuple(tuple(int(v) for v in c) for c in cores), tuple(shard_shape), dtype, tile_rows, str(layout))
         nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
         for v in shard_shape:
             nbytes *= int(v)
+        if arena is not None and nbytes > 4096:
+            t, cursor[0] = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
+            n[0] += 1
+            b.extra_tensors.append(t)
+            return t
         if shared is not None and nbytes > 4096:
             occ[sig] = occ.get(sig, -1) + 1
             dpool, key = shared, (occ[sig],) + sig
@@ -152,7 +308,7 @@ def l1_tensors(h: LayerHandle) -> list:
     return out
 
 
-def build_programs(fns: list) -> list:
+def build_programs(fns: list, between=None) -> list:
     """Build programs that will all stay alive (a decode stack, or layer 1's PLE + layer programs). The builder fits
     each program's static CBs below ITS OWN lowest L1 tensor, but L1 tensors allocated later (by later programs) sit
     lower (lockstep allocator, top down) and would clash. So: pass 1 builds every program once and drops it (this
@@ -163,6 +319,8 @@ def build_programs(fns: list) -> list:
     for f in fns:
         f(lambda: [])
     gc.collect()
+    if between is not None:  # e.g. L1Arena.allocate
+        between()
     seen, out = [], []
     for f in fns:
         h = f(lambda: list(seen))

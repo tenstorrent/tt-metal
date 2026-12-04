@@ -32,6 +32,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     PRODUCER,
     GdnLayerState,
+    L1Arena,
     build_gdn_layer,
     build_head_program,
     build_ple_program,
@@ -105,7 +106,16 @@ class DecodeStack:
         if not isinstance(self.pools, _NoPool) and not os.environ.get("QMK_KIND_POOLS"):
             for pool in self.pools.values():  # large scratch shared by every program kind (use_l1_pool)
                 pool["__shared__"] = self.shared_pool
-        hs = build_programs(fns)
+        # QMK_ARENA=1: that scratch as byte slices of one L1 arena (layer.L1Arena: max over programs, not the sum over
+        # distinct shapes)
+        self.arena = None
+        if not isinstance(self.pools, _NoPool) and os.environ.get("QMK_ARENA", "0") == "1":
+            self.arena = L1Arena(mesh)
+            for pool in self.pools.values():
+                pool["__arena__"] = self.arena
+        hs = build_programs(fns, between=self.arena.allocate if self.arena is not None else None)
+        if self.arena is not None and verbose:
+            print(f"[arena] {self.arena.size} B per core at {self.arena.address()}", flush=True)
         self.keys = keys  # (kind, L) per program, in run order
         if os.environ.get("QMK_CB_MAP"):  # per program: the core with the highest static CB end and its largest CBs
             seen = set()
@@ -152,7 +162,9 @@ class DecodeStack:
         """the pooled L1 tensors of every program kind"""
         if isinstance(self.pools, _NoPool):
             return []
-        out = [t for pool in self.pools.values() for k, t in pool.items() if k != "__shared__"]
+        out = [t for pool in self.pools.values() for k, t in pool.items() if k not in ("__shared__", "__arena__")]
+        if self.arena is not None:
+            out.append(self.arena.base())
         return out + list(self.shared_pool.values())
 
     def _build(self, L, l1_extra, ple=False):
