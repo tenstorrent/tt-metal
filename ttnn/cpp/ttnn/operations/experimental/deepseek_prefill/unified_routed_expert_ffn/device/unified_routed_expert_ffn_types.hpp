@@ -126,6 +126,10 @@ struct UnifiedRoutedExpertFfnParams {
     // reference expert). Default (LoFi, bf16 DEST, bf8 x / intermediates) is unchanged. Part of the cache key.
     bool precise = false;
 
+    // Precise mode at HiFi2 instead of HiFi4 (compute_kernel_config math_fidelity=HiFi2; fp32 DEST / partials and bf16
+    // x / intermediates as precise). Part of the cache key.
+    bool precise_hifi2 = false;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -138,7 +142,8 @@ struct UnifiedRoutedExpertFfnParams {
         "x_indexed",
         "output_row_major",
         "zero_output_row",
-        "precise");
+        "precise",
+        "precise_hifi2");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -152,7 +157,8 @@ struct UnifiedRoutedExpertFfnParams {
             x_indexed,
             output_row_major,
             zero_output_row,
-            precise);
+            precise,
+            precise_hifi2);
     }
 };
 

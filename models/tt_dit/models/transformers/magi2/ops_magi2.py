@@ -227,7 +227,11 @@ class MultiHeadMoEDense:
         assert self.num_experts % self.ec == 0 and self.ec % TILE == 0
         h, e, d, inter, ec = self.num_heads, self.num_experts, self.d, self.inter, self.ec
         self.router_compute = _hifi4(device)
-        self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
+        # stage 1b: HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %); a74: the lossless linear fidelity
+        # (HiFi2 default since session 22, MAGI2_HIFI4=1 HiFi4), as the model's routed experts
+        from .layers_magi2 import linear_compute
+
+        self.expert_compute = linear_compute(device)
 
         # Router logits as an fp32 multiply-accumulate on the vector unit, one head-dim column at a time. ttnn.matmul
         # rounds its fp32 result to ~2^-12 relative even for exact bf16 operands (mean logit error 2.5e-4, measured
