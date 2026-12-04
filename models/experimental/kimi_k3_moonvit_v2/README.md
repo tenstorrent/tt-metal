@@ -6,7 +6,7 @@ model's width (7168). One still image per call; no packing, no video.
 
 Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`);
 on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge
-window's four patches consecutive), padded to 67,584 rows and split along the ring, so the merger is a
+window's four patches consecutive), padded to 73,728 rows and split along the ring, so the merger is a
 reshape on each chip. Attention is ring attention with the padding masked; everything else is
 sequence parallel. Weights are bf16 and replicated. Activations are bf16, except the encoder's residual
 stream, which is fp32 (`tt/vision_block.py`). Activations are in DRAM, except in the encoder blocks: the
@@ -66,8 +66,11 @@ out = tt_model.run(pixel_values, grid_thws)  # (h*w, 3, 14, 14), [[1, h, w]] -> 
 Images must be RGB; other modes raise `ValueError`. Any image size is accepted. HF's resize keeps
 the image's whole patches to `in_patch_limit` (65,536), but it rounds them down and pads to 28 px
 afterwards, so the padded grid can be larger: at most 67,320 patches (510x132, from a 1889x7377
-image). `max_patches` is that rounded up to a multiple of 512 (4 chips x 2x2 merge x 32-row tiles):
-67,584.
+image). The padded length is sized for video too, which is not supported yet: a 4-frame chunk is one
+sequence, each frame resized to `in_patch_limit_each_frame` (16,384), and the largest chunk is
+4 x 17,856 = 71,424 patches (496x36 frames, from a 489x7081 frame). `max_patches` is that rounded up to a
+multiple of 6,144 (4 chips x the least common multiple of 128 rows, a 32-row tile after the 2x2 merge, and
+ring attention's Q and K chunks of 192 and 512 rows): 73,728.
 
 TODO (`tt/image_prep.py`):
 
@@ -139,22 +142,23 @@ elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m real -k "real_r
 model_trace_perf or small_image"` on a Galaxy, with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in the job);
 `test_vision_model_small_image` runs the full model on a 48x48-patch
 image against an fp32 CPU reference computed in the test; `test_full_size_model_trace_perf` (random or real weights) asserts the traced model's
-time on the largest processor grid is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output.
+time on 144x496 (the largest video chunk's patch count) is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output.
 CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
-Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's 16,896-row
+Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's 18,432-row
 quarter of the padded sequence (`MeshRows`).
 
 Image sizes (`tests/common.py`):
 
 | Tag | Used by | Images | Golden |
 |---|---|---|---|
-| `PADDING_LAYOUT_GRIDS` | Row-wise tests | `full` 256x264 and `max_side` 512x132 fill the padded length, `partial` 250x250 ends inside a tile, `small` 40x100 is mostly padding | The real rows of the quarter the P150 runs (the last ring chip holding real rows) |
+| `PADDING_LAYOUT_GRIDS` | Row-wise tests | `full` 256x288 and `max_side` 512x144 fill the padded length, `partial` 250x250 ends inside a tile, `small` 40x100 is mostly padding | The real rows of the quarter the P150 runs (the last ring chip holding real rows) |
 | `ATTENTION_GRIDS` | Attention, block, full model | 64x64, 40x100; all real rows on chip 0 | Every row; kept small because the golden builds L x L scores |
 | `REAL_ROWS_FROM_EACH_CHIP_ASSERTED_GRIDS` | `*_real_rows_from_each_chip` attention and block tests | `full`, `max_side`, `partial` | fp32 on `SAMPLED_ROWS_PER_CHIP` rows of each chip, checked chip by chip |
 | `SIMULATOR_GRID` | `_small` tests | 6x20 in a config padded to 512 rows (128 per chip) | Every row |
 
 Full size (`test_full_size.py`, LoudBox, checkpoint only): two images, each with real rows on every
-chip: 256x256 (65,536 of the 67,584 rows) and 510x132 (67,320 rows, the largest grid the processor makes).
+chip: 256x256 (65,536 of the 73,728 rows), 510x132 (67,320 rows, the largest grid the processor makes) and
+144x496 (71,424 rows, the patch count of the largest video chunk, as one image).
 Each layer, the full encoder and the full model are compared against reference outputs saved once
 by `tests/goldens.py`. They are fp32 because the bf16 reference rounds more than the device in
 deeper layers. The tests skip until the outputs exist:
@@ -164,6 +168,7 @@ export KIMI_K3_HF_MODEL=/path/to/Kimi-K3
 export MOONVIT_GOLDEN_DIR=/path/to/goldens
 python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid 256x256   # resumable
 python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid 510x132
+python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid 144x496
 pytest models/experimental/kimi_k3_moonvit_v2/tests/test_full_size.py
 ```
 

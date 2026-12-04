@@ -19,7 +19,15 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import IN_PATCH_LIMIT, MAX_PROCESSOR_PATCHES, RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+    IN_PATCH_LIMIT,
+    IN_PATCH_LIMIT_EACH_FRAME,
+    MAX_CHUNK_PATCHES,
+    MAX_FRAME_PATCHES,
+    MAX_PROCESSOR_PATCHES,
+    RING_ROW_MULTIPLE,
+    TEMPORAL_MERGE_KERNEL_SIZE,
+)
 
 PREPROCESSOR_CONFIG = Path(__file__).parents[1] / "reference" / "preprocessor_config.json"
 
@@ -79,28 +87,52 @@ KNOWN_GRIDS = {
     (35, 35): (4, 4),
 }
 EDGE_SIDES = (1, 27, 28, 29, 7168, 7169)
+# (width, height) -> padded grid (h, w) of one video frame, resized to `in_patch_limit_each_frame`
+KNOWN_FRAME_GRIDS = {
+    (489, 7081): (496, 36),  # the largest frame grid, 17,856 patches
+    (3840, 2160): (98, 172),
+    (1920, 1080): (78, 138),
+}
 
 
-def test_resize_plan_matches_hf(config, media_proc_cfg):
+def frame_config(config):
+    """`config` with the per-frame limit in place of the image limit: the resize HF's video path does per frame."""
+    return dataclasses.replace(config, in_patch_limit=IN_PATCH_LIMIT_EACH_FRAME)
+
+
+def frame_cfg(media_proc_cfg: dict) -> dict:
+    return {**media_proc_cfg, "in_patch_limit": media_proc_cfg["in_patch_limit_each_frame"]}
+
+
+@pytest.mark.parametrize("limit", ["image", "frame"])
+def test_resize_plan_matches_hf(config, media_proc_cfg, limit):
+    if limit == "frame":
+        config, media_proc_cfg, known = frame_config(config), frame_cfg(media_proc_cfg), KNOWN_FRAME_GRIDS
+    else:
+        known = KNOWN_GRIDS
     rng = np.random.default_rng(0)
     sizes = [tuple(map(int, s)) for s in rng.integers(1, 20001, size=(20000, 2))]
-    sizes += list(KNOWN_GRIDS) + [(a, b) for a in EDGE_SIDES for b in EDGE_SIDES]
+    sizes += list(known) + [(a, b) for a in EDGE_SIDES for b in EDGE_SIDES]
     for width, height in sizes:
         assert image_prep.resize_plan(width, height, config) == hf_plan(width, height, media_proc_cfg), (width, height)
-    for (width, height), grid in KNOWN_GRIDS.items():
+    for (width, height), grid in known.items():
         plan = image_prep.resize_plan(width, height, config)
         assert (plan.grid_h, plan.grid_w) == grid, (width, height)
 
 
 def test_max_patches_holds_the_largest_grid(config):
-    """The default `max_patches` holds the largest grid HF makes for any image size, with the least
-    padding `resolve_parallel` allows."""
+    """The default `max_patches` holds the largest grid HF makes for any image size and the largest video
+    chunk (`temporal_merge_kernel_size` frames of the largest frame grid), with the least padding
+    `resolve_parallel` and ring attention allow (`RING_ROW_MULTIPLE`)."""
     plan = image_prep.resize_plan(1889, 7377, config)
     assert plan.grid_h * plan.grid_w == MAX_PROCESSOR_PATCHES
     assert all(h * w <= MAX_PROCESSOR_PATCHES for h, w in KNOWN_GRIDS.values())
-    row_multiple = RING_SIZE * config.merge_area * 32
-    assert config.max_patches % row_multiple == 0
-    assert 0 <= config.max_patches - MAX_PROCESSOR_PATCHES < row_multiple
+    frame = image_prep.resize_plan(489, 7081, frame_config(config))
+    assert frame.grid_h * frame.grid_w == MAX_FRAME_PATCHES
+    assert all(h * w <= MAX_FRAME_PATCHES for h, w in KNOWN_FRAME_GRIDS.values())
+    assert MAX_CHUNK_PATCHES > MAX_PROCESSOR_PATCHES
+    assert config.max_patches % RING_ROW_MULTIPLE == 0
+    assert 0 <= config.max_patches - MAX_CHUNK_PATCHES < RING_ROW_MULTIPLE
 
 
 @pytest.mark.parametrize("size, grid", [((6000, 4000), "210x316"), ((3590, 3590), "258x258")], ids=["area", "padding"])
@@ -226,6 +258,8 @@ def test_padding_is_black(config):
 
 def test_preprocessor_defaults(config, media_proc_cfg):
     assert config.in_patch_limit == media_proc_cfg["in_patch_limit"]
+    assert IN_PATCH_LIMIT_EACH_FRAME == media_proc_cfg["in_patch_limit_each_frame"]
+    assert TEMPORAL_MERGE_KERNEL_SIZE == media_proc_cfg["temporal_merge_kernel_size"]
     assert config.patch_size == media_proc_cfg["patch_size"]
     assert config.max_side_patches == media_proc_cfg["patch_limit_on_one_side"]
     m = media_proc_cfg["merge_kernel_size"]

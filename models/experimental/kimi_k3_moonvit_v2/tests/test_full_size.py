@@ -6,9 +6,10 @@
 encoder and the full model against reference outputs saved by `goldens.py`, real weights. Also
 `test_full_size_model_trace_perf`, random or real weights, which asserts the traced model's time and checks no output.
 
-Two image sizes (`SIZES`), each with its own saved outputs:
-  256x256: 65,536 of the 67,584 padded rows real
+Three image sizes (`SIZES`), each with its own saved outputs:
+  256x256: 65,536 of the 73,728 padded rows real
   510x132: 67,320 real rows, the largest grid the processor makes (`MAX_PROCESSOR_PATCHES`)
+  144x496: 71,424 real rows, the patch count of the largest video chunk (`MAX_CHUNK_PATCHES`), as one image
 
 The reference outputs are fp32 (`goldens.py`): the bf16 reference's own
 rounding is larger than the device's error in deeper layers. The CPU reference is slow at this
@@ -17,7 +18,8 @@ length, so it is not recomputed here: generate it once per size with
 The tests that check outputs skip when `$MOONVIT_GOLDEN_DIR` is unset, or the saved outputs or the
 checkpoint are missing; `test_full_size_model_trace_perf` needs no saved outputs.
 
-Every chip holds real rows (16,896 on chips 0-2; on chip 3, 14,848 at 256x256 and 16,632 at 510x132),
+Every chip holds real rows (18,432 on chips 0-2; on chip 3, 10,240 at 256x256, 12,024 at 510x132 and
+16,128 at 144x496),
 so besides the PCC over the whole image each chip's real rows (in window order, as the device splits
 it) are checked on their own; a wrong chip cannot hide behind three right ones.
 
@@ -67,7 +69,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Blo
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Encoder, TT_MoonViT_Vision_Model
 
 # Image sizes in patches, each against its own saved outputs (`goldens.case_dir`).
-SIZES = {"256x256": (256, 256), "510x132": (510, 132)}
+SIZES = {"256x256": (256, 256), "510x132": (510, 132), "144x496": (144, 496)}
 SEED = 0
 TRACE_LAYER = 0
 # Against the fp32 outputs, over every row and over each chip's quarter. Relative RMSE is RMS error over
@@ -77,15 +79,16 @@ LAYER_RELATIVE_RMSE = 0.03
 ENCODER_PCC = 0.99
 ENCODER_RELATIVE_RMSE = 0.15
 MODEL_RELATIVE_RMSE = 0.17
-# `test_full_size_model_trace_perf`: the largest grid the processor makes, and the (lower, upper) limits on
+# `test_full_size_model_trace_perf`: the largest sequence the model is sized for (`MAX_CHUNK_PATCHES`), and the
+# (lower, upper) limits on
 # one traced replay of the model there per system mesh, with headroom around the current time so run-to-run
 # noise does not fail it. Falling below the lower limit means the model got faster (or skipped work): check
 # it and tighten both limits.
 # CI runs this test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the
 # 14 kW pool, `bh_sc1_high_power`.
-PERF_SIZE = SIZES["510x132"]
+PERF_SIZE = SIZES["144x496"]
 GALAXY_SHAPE = (8, RING_SIZE)
-MODEL_TRACE_LIMIT_MS = {LOUDBOX_SHAPE: (2450, 2750), GALAXY_SHAPE: (3150, 3550)}
+MODEL_TRACE_LIMIT_MS = {LOUDBOX_SHAPE: (2800, 3150), GALAXY_SHAPE: (3600, 4050)}
 
 
 @pytest.fixture(params=list(SIZES.values()), ids=list(SIZES))

@@ -14,6 +14,7 @@ prep and the CPU tests can use it.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -31,15 +32,29 @@ IN_PATCH_LIMIT = 65536
 # `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
 # patches before the resize, which rounds them down, and pads to 28 px after it.
 MAX_PROCESSOR_PATCHES = 67320
+# Video, not supported yet but sized for: the processor resizes each frame to `in_patch_limit_each_frame`
+# and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
+# sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
+# up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
+# larger than the largest image.
+IN_PATCH_LIMIT_EACH_FRAME = 16384
+TEMPORAL_MERGE_KERNEL_SIZE = 4
+MAX_FRAME_PATCHES = 17856
+MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
 # The layout the model targets: the padded sequence, RING_MAX_PATCHES rows, split over a ring of
-# RING_SIZE chips. The padded length is MAX_PROCESSOR_PATCHES rounded up to what `resolve_parallel`
-# accepts (a multiple of RING_SIZE * merge area * 32), so every image the processor makes fits. One
+# RING_SIZE chips. The padded length is the larger of MAX_PROCESSOR_PATCHES and MAX_CHUNK_PATCHES
+# rounded up to RING_ROW_MULTIPLE, so every image the processor makes, and every video chunk, fits. One
 # device without the split runs at most one ring chip's share of it, ONE_DEVICE_MAX_PATCHES rows.
 RING_SIZE = 4
 # Default `MoonViTConfig.merge_kernel_size`, defined here so the row multiple can use it.
 MERGE_KERNEL_SIZE = (2, 2)
-_ROW_MULTIPLE = RING_SIZE * MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32
-RING_MAX_PATCHES = -(-MAX_PROCESSOR_PATCHES // _ROW_MULTIPLE) * _ROW_MULTIPLE  # 67,584
+# Ring attention's Q and K chunk sizes, in rows (`vision_attention.py`).
+Q_CHUNK_SIZE = 192
+K_CHUNK_SIZE = 512
+# Each chip's share of the padded length is a whole number of 32-row tiles after the 2x2 merge (what
+# `resolve_parallel` checks) and of both attention chunks.
+RING_ROW_MULTIPLE = RING_SIZE * math.lcm(MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32, Q_CHUNK_SIZE, K_CHUNK_SIZE)
+RING_MAX_PATCHES = -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // RING_ROW_MULTIPLE) * RING_ROW_MULTIPLE  # 73,728
 ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
 
 
@@ -64,7 +79,8 @@ class MoonViTConfig:
     max_side_patches: int = 512
     in_patch_limit: int = IN_PATCH_LIMIT
     # Device row count: every image is padded to `max_patches` rows, and ring attention masks the
-    # padding. The default holds every grid the processor makes; a grid over it is rejected.
+    # padding. The default holds every grid the processor makes, and the largest video chunk
+    # (`MAX_CHUNK_PATCHES`); a grid over it is rejected.
     max_patches: int = RING_MAX_PATCHES
     # Patch merger (`sd2_tpool`): each 2x2 window of patches becomes one token.
     merge_kernel_size: tuple[int, int] = MERGE_KERNEL_SIZE
@@ -237,8 +253,8 @@ class Matmul2DBlocks(NamedTuple):
 
 
 # Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
-# production shape: one ring chip's share of `RING_MAX_PATCHES` rows (a quarter of that for the
-# projector), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# production shape at the time: one ring chip's share of a 67,584-row padded length, 16,896 rows (a
+# quarter of that for the projector; `RING_MAX_PATCHES` is now 73,728, 18,432 rows a chip), with each layer's kernel config and with its input and output in DRAM or L1 as in the
 # model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
 # L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
 # those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
