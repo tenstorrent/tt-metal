@@ -106,27 +106,29 @@ void kernel_main() {
     for (uint32_t half = 0; half < 2; ++half) {  // 0: own group (moved away), 1: previous group (moved here)
         const uint32_t budget = x[half == 0 ? own : prev];
         uint32_t used = 0;
-        uint8_t done[IX_HL * 32];
+        // the group's experts by decreasing count, ties by index (stable insertion sort), then first fit
+        uint32_t ord[IX_HL * 32], cv[IX_HL * 32];
+        uint32_t m = 0;
         for (uint32_t i = 0; i < IX_HL * 32; ++i) {
-            done[i] = 0;
-            moved[(i / 32) * r2::SLOTS + half * 32 + i % 32] = 0;
+            const uint32_t g = (i >> 5) * r2::SLOTS + half * 32 + (i & 31);
+            moved[g] = 0;
+            const uint32_t c = tot[g];
+            if (c == 0 || budget == 0) {
+                continue;
+            }
+            uint32_t p = m++;
+            while (p > 0 && cv[p - 1] < c) {
+                ord[p] = ord[p - 1];
+                cv[p] = cv[p - 1];
+                --p;
+            }
+            ord[p] = g;
+            cv[p] = c;
         }
-        for (uint32_t it = 0; it < IX_HL * 32 && used < budget; ++it) {
-            uint32_t best = 0xFFFFFFFFu, bc = 0;
-            for (uint32_t i = 0; i < IX_HL * 32; ++i) {
-                const uint32_t c = tot[(i / 32) * r2::SLOTS + half * 32 + i % 32];
-                if (!done[i] && c > 0 && (best == 0xFFFFFFFFu || c > bc)) {
-                    best = i;
-                    bc = c;
-                }
-            }
-            if (best == 0xFFFFFFFFu) {
-                break;
-            }
-            done[best] = 1;
-            if (used + bc <= budget) {
-                used += bc;
-                moved[(best / 32) * r2::SLOTS + half * 32 + best % 32] = 1;
+        for (uint32_t q = 0; q < m && used < budget; ++q) {
+            if (used + cv[q] <= budget) {
+                used += cv[q];
+                moved[ord[q]] = 1;
             }
         }
     }
