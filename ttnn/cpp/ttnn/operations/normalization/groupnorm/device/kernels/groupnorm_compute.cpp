@@ -1598,16 +1598,21 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
     if constexpr (EXACT_MOMENTS) {
         // cb_group_shift and cb_gathered_partials are both Float32: one srcA format and one copy init serve every copy,
         // and the SFPU constants of the sqrt survive the copies, so all three inits run once per call. A Float32 k
-        // (SFPU_SHIFT) is unpacked straight to DEST (UnpackToDestFp32), with its own copy init: srcA would truncate
-        // it to tf32, a 2^-11 * |k| error in mean that the folded normalize (centred_gate) passes on.
+        // (SFPU_SHIFT) is unpacked straight to DEST (UnpackToDestFp32), with its own format and copy init: srcA would
+        // truncate it to tf32, a 2^-11 * |k| error in mean that the folded normalize (centred_gate) passes on.
         reconfig_data_format_srca(cb_gathered_partials);
         copy_init(cb_gathered_partials);
         rsqrt_tile_init();
         for (uint32_t i = 0; i < n_img; ++i) {
             tile_regs_acquire();
             if constexpr (SFPU_SHIFT) {
+                // An UnpackToDestFp32 CB unpacks with output format Float32, a srcA one with Tf32, and the copy
+                // init / copy_tile LLK asserts check the field, so k gets its own srcA format around its copy. The
+                // copied bits do not depend on it: an unpack to DEST reads Tf32 as FP32.
+                reconfig_data_format_srca(cb_gathered_partials, cb_group_shift);
                 copy_init(cb_group_shift);
                 copy_tile(cb_group_shift, 0, 2);
+                reconfig_data_format_srca(cb_group_shift, cb_gathered_partials);
                 copy_init(cb_gathered_partials);
             } else {
                 copy_tile(cb_group_shift, 0, 2);
