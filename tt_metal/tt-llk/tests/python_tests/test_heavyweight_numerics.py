@@ -16,6 +16,7 @@ from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
     DEST_MANTISSA_BITS,
     L1_MANTISSA_BITS,
+    L1_MIN_NORMAL_EXP,
     mantissa_ties,
     pack_early_round,
     round_to_block_lattice,
@@ -145,20 +146,37 @@ def test_an_unmodelled_block_width_names_the_ones_that_exist():
 def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
     l1_format, distribution
 ):
-    """Two properties, neither of which needs a table of expected values.
+    """Truncation moves toward zero and lands on the format's grid.
 
-    Truncation never grows a magnitude, and what comes out is already on the
-    format's lattice, so casting it to the format and back changes nothing.
-    A rule that rounded, or that kept a bit too many, breaks one or the other.
+    The grid is read off the bits rather than by truncating twice, which a rule
+    keeping one bit too many would also survive. Only the spacing is checked.
+    Range is not: the function quantizes, and the codec that runs after it is
+    what saturates, so an out-of-range input comes back out of range here.
     """
+    keep = L1_MANTISSA_BITS[l1_format]
     values = _distribution(distribution)
     out = truncate_to_l1_lattice(values, l1_format)
     assert out is not None
     assert torch.all(out.abs() <= values.abs()), "truncation grew a magnitude"
     assert torch.all(torch.sign(out) == torch.sign(values) * (out != 0))
-    assert torch.equal(truncate_to_l1_lattice(out, l1_format), out), (
-        "a second truncation moved the value, so the first did not land on the "
-        f"{l1_format.name} lattice"
+
+    dropped = (1 << (23 - keep)) - 1
+    on_grid = (out.to(torch.float32).view(torch.int32) & dropped) == 0
+    min_exp = L1_MIN_NORMAL_EXP.get(l1_format)
+    if min_exp is not None:
+        # Subnormals step by a fixed amount, so they sit on multiples of the
+        # step rather than on a mantissa width.
+        step = 2.0 ** (min_exp - keep)
+        subnormal = out.abs() < 2.0**min_exp
+        quotient = out[subnormal].abs() / step
+        assert torch.equal(quotient, torch.round(quotient)), (
+            f"a subnormal is not a whole number of {step} steps, so it holds "
+            f"more precision than {l1_format.name} has there"
+        )
+        on_grid |= subnormal
+    assert torch.all(on_grid), (
+        f"{int((~on_grid).sum())} datums keep more than {l1_format.name}'s "
+        f"{keep} mantissa bits"
     )
 
 
@@ -287,14 +305,36 @@ def test_dest_storage_is_torch_s_cast_plus_the_flush(dest_format, distribution):
 )
 def test_ties_away_differs_from_ieee_only_on_an_exact_tie(dest_format):
     """The two modes have to agree everywhere else, or `ties_away` is narrowing
-    values it was never meant to touch."""
+    values it was never meant to touch.
+
+    The ties are built rather than drawn. An exact tie is one float32 mantissa
+    in 2**(23 - keep), so a random sample of any size this test could afford
+    contains none and the tie half of the claim would never run.
+    """
     keep = DEST_MANTISSA_BITS[dest_format]
-    values = _distribution("normal")
+    drawn = _distribution("normal")
+    # Halfway between two kept values, above an even kept bit so the two modes
+    # disagree, which is the only place they are allowed to.
+    half = 1 << (23 - keep - 1)
+    stride = 1 << (23 - keep)
+    raw = drawn[: TILE // 4].to(torch.float32).view(torch.int32)
+    built = ((raw & ~(stride - 1)) | half).view(torch.float32)
+    values = torch.cat([drawn, built])
+
     ties = mantissa_ties(values, keep)
+    assert int(ties.sum()), "no tie in the sample, so the tie assertion is vacuous"
+    assert int((~ties).sum()), "no off-tie datum to compare the modes on"
+
     even = to_dest_storage(values, dest_format, ties_away=False).to(torch.float32)
     away = to_dest_storage(values, dest_format, ties_away=True).to(torch.float32)
-    assert torch.equal(even[~ties], away[~ties]), "the modes diverged off a tie"
-    assert torch.all(away[ties].abs() >= even[ties].abs()), "a tie rounded toward zero"
+    differ = even != away
+    assert torch.all(differ <= ties), "the modes diverged off a tie"
+    # Equality everywhere would satisfy a >= comparison, so the mode being
+    # inert has to fail here rather than pass quietly.
+    assert int(differ.sum()), "ties_away moved nothing, so the mode does nothing"
+    assert torch.all(
+        away[differ].abs() > even[differ].abs()
+    ), "a tie rounded toward zero"
 
 
 def test_mantissa_ties_flags_exactly_the_datums_the_mode_can_move():
