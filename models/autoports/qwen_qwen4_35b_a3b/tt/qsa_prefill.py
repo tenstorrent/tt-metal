@@ -69,7 +69,7 @@ def rup(a, b):
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True,
-                 mask_tiles: bool = True, prologue_kernel: bool = True):  # fmt: skip
+                 mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16"):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
@@ -83,6 +83,7 @@ class QsaPrefill:
         self.gx, self.gy = int(g.x), int(g.y)
         self.cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.gx)]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        self.wdt = {"bf16": BF16, "bf8": ttnn.bfloat8_b}[wdtype]  # projection / o_proj weights
         self.w = {}
         for L in layers:
             hw = host_w[L] if host_w is not None else host_weights(L, cache_dir=cache_dir)
@@ -121,8 +122,8 @@ class QsaPrefill:
     def _upload_weights(self, hw):
         n = lambda v: self._rep((1.0 + v.float()).reshape(1, 1, 1, -1), FP32)  # noqa: E731
         return dict(
-            proj=self._shard(hw["proj"], BF16),
-            o=self._shard(hw["o"], BF16),
+            proj=self._shard(hw["proj"], self.wdt),
+            o=self._shard(hw["o"], self.wdt),
             qn=n(hw["q_norm"]),
             kn=n(hw["k_norm"]),
             iqn=n(hw["iq_norm"]),

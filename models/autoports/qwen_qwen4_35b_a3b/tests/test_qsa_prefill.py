@@ -134,7 +134,7 @@ def run_golden(ttnn, mesh, args):
     hw = host_weights(L)
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
-    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True)
+    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype)
     gd = torch.load(f"{GOLD}/layer_{L:02d}.pt", map_location="cpu", mmap=True)
     S = 4096
     x = gd["attn_gr.x"].float()
@@ -149,6 +149,8 @@ def run_golden(ttnn, mesh, args):
     gy = gd["qsa.y"].float()
     ok = True
     p_y = pcc(ysum, gy)
+    gain = (ysum.double().flatten() @ gy.double().flatten() / (gy.double().flatten() @ gy.double().flatten())).item()
+    print(f"weights {args.wdtype}: y least-squares gain {gain:.5f}")
     att_c = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1) for c in range(4)]
     att_all = torch.cat([a.permute(1, 0, 2).reshape(S, 1024) for a in att_c], 1)
     p_a = pcc(att_all, gd["qsa.attn_out"].float())
@@ -345,6 +347,7 @@ def main():
     ap.add_argument("--golden", action="store_true")
     ap.add_argument("--chunked", action="store_true")
     ap.add_argument("--time", type=int, nargs="*", default=[])
+    ap.add_argument("--wdtype", default="bf16", help="projection / o_proj weights: bf16 | bf8 (golden case)")
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     ap.add_argument(
         "--rand-mask-tiles",
