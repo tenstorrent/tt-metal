@@ -708,7 +708,8 @@ class Hy4Chain:
 
     def head(self, x4, skip_logits=False):
         """x4 [1,4,n,D] -> (final normed hidden [1,1,n,D] bf16, logits [1,1,n,V/8 per column] bf16).
-        skip_logits=True (prefill chunks that only need the hidden state for the MTP prompt KV): the lm_head matmul is not run, logits is None."""
+        skip_logits=True (prefill chunks that only need the hidden state for the MTP prompt KV): the lm_head matmul is not run, logits is None.
+        """
         m = ttnn.matmul(x4, self.hh_w, compute_kernel_config=self.ckc_head, dtype=ttnn.float32)  # [1,4,n,4]
         ss = ttnn.sum(ttnn.sum(ttnn.multiply(x4, x4), dim=3, keepdim=True), dim=1, keepdim=True)
         r = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / (NSTREAM * HID)), self.cfg.rms_norm_eps))
