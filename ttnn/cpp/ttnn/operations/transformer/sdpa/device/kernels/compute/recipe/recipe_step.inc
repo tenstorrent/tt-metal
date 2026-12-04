@@ -920,6 +920,7 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
         static_assert(
             qkt_subblock_h == 2 && qktv_subblock_h == 2,
             "Early guard pairs query tile rows (odd chunks end with one row)");
+        static_assert(qkt_subblock_h * qkt_subblock_w <= dst_size, "QK subblocks must fit the DEST");
     }
     // FP32 recipes: UNPACK's early identity scan of each row's maxima.
     uint32_t sdpa_early_identity = !is_first_iter;
@@ -1365,9 +1366,12 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
                         pack_reconfig_data_format(cb_qkt_im);
                         tile_regs_release();
                     }
+                    // O = O * c + PV holds O tiles, as many PV tiles and the correction: two head-dim tiles per pass
+                    // on the 16-bit DEST, one on a 32-bit DEST (a namespace-scope constant: the lambda captures nothing
+                    // new).
                     for (uint32_t r = 0; r < rows; ++r) {
-                        for (uint32_t j = 0; j < vDHt; j += 2) {
-                            const bool pair = j + 1 < vDHt;
+                        for (uint32_t j = 0; j < vDHt; j += compute_kernel_lib::DEST_AUTO_LIMIT >= 5 ? 2 : 1) {
+                            const bool pair = compute_kernel_lib::DEST_AUTO_LIMIT >= 5 && j + 1 < vDHt;
                             tile_regs_acquire();
                             reconfig_data_format_srca(out_cb);
                             copy_init(out_cb);
