@@ -78,7 +78,7 @@ ttnn::Tensor sparse_sdpa(
         block_cyclic = ttnn::prim::BlockCyclicLayout{stripes, stripe_chunk};
     }
 
-    // fp8 q/kv tilizes through the 32-bit dest, so FP8 inputs default to an FP32-state recipe.
+    // fp8 q/kv tilizes through the 32-bit dest: FP8 inputs take the fp8 default (a recipe on a 32-bit DEST).
     const bool any_fp8 = (kv.dtype() == ttnn::DataType::FP8_E4M3) || (q.dtype() == ttnn::DataType::FP8_E4M3);
     const SDPAPrecision resolved_precision =
         precision.value_or(any_fp8 ? kSparseFp8Precision : SDPAPrecision::STANDARD);

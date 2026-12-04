@@ -135,7 +135,7 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
 
     // dtypes. q and kv may each be bf16 or fp8_e4m3 — fp8 halves that input's K/Q-gather bytes; the reader
     // gathers it row-major and compute tilizes fp8 -> bfp8_b (near-lossless, also halves the L1).
-    // fp8 inputs require an FP32-state recipe (the unpack-to-dest path); enforced below.
+    // fp8 inputs run on a 32-bit DEST (the unpack-to-dest path) and accept every precision but FAST; enforced below.
     const bool kv_is_fp8 = (kv.dtype() == DataType::FP8_E4M3);
     const bool q_is_fp8 = (q.dtype() == DataType::FP8_E4M3);
     TT_FATAL(q.dtype() == DataType::BFLOAT16 || q_is_fp8, "q must be bf16 or fp8_e4m3");
@@ -255,12 +255,12 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     TT_FATAL((TOPK * idx.element_size()) % dram_align == 0, "indices row bytes must be {}B aligned", dram_align);
     TT_FATAL((attrs.v_dim * sizeof(uint16_t)) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
 
-    // fp8 q/kv tilizes through a 32-bit dest (fp8 unpacks to fp32 in DEST, packs to bf16/bfp8), so it needs an
-    // FP32-DEST recipe. The API defaults FP8 inputs to one (sparse_sdpa.cpp).
+    // fp8 q/kv tilizes through a 32-bit dest (fp8 unpacks to fp32 in DEST, packs to bf16/bfp8), so the recipe runs on
+    // one (sparse_policy). FAST is not offered: its LoFi QK on the BF16 RoPE tiles of a real GLM-5.3 cache gave 17.8%
+    // rel-L2 (STANDARD 3.6%, BALANCED 0.37%) for no time saved over STANDARD.
     TT_FATAL(
-        !(kv_is_fp8 || q_is_fp8) || attrs.precision == transformer::SDPAPrecision::BALANCED ||
-            attrs.precision == transformer::SDPAPrecision::ACCURATE,
-        "sparse_sdpa: fp8 q/kv requires precision BALANCED or ACCURATE (32-bit dest for the fp8 tilize)");
+        !(kv_is_fp8 || q_is_fp8) || attrs.precision != transformer::SDPAPrecision::FAST,
+        "sparse_sdpa: fp8 q/kv requires precision STANDARD, BALANCED or ACCURATE (FAST is not offered for fp8)");
     // The recipe exps fold the scale into FP32 coefficients and the key masks add -2^100 before it
     // (resolve_recipe_policy's bounds).
     TT_FATAL(

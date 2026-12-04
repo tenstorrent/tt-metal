@@ -34,8 +34,9 @@ uint32_t recipe_dense_k_tiles(const std::optional<SDPAProgramConfig>& program_co
 // chunk as is, ending with a single-row group, which lets the chooser balance Q chunks over the grid (Wan2.2
 // 720p ring: Q288, 330 chunks on 110 cores). STANDARD's unfused kernel (one-tile-wide QK subblocks, attn_mask)
 // does not fit the kernel config buffer with that second group path, so there an odd chunk is padded with one
-// zero row (read as zeros, output dropped). Key-range calls (`keyed`) pad FAST's odd chunk too: its single-row
-// group mishandles a row whose keys are all masked in the Q chunk's first K chunk.
+// zero row (read as zeros, output dropped); on a 32-bit DEST (sparse fp8) it runs the single-row group. Key-range calls
+// (`keyed`) pad FAST's odd chunk too: its single-row group mishandles a row whose keys are all masked in the Q chunk's
+// first K chunk.
 uint32_t recipe_compute_q_tiles(
     const PrecisionPolicy& policy, uint32_t q_tiles, uint32_t k_tiles, bool masked = false, bool keyed = false);
 

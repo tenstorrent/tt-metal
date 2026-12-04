@@ -18,13 +18,16 @@ enum class SparseKVFormat : uint8_t {
     SCALED_FP8,
 };
 
-// The sparse family's default recipe for fp8 inputs (sparse_sdpa: an fp8 q or kv; sparse_sdpa_msa: an fp8 q), which
-// tilize through the FP32 dest and so need FP32 state (BALANCED or ACCURATE). Relative L2 error against an FP64
-// reference (BH; sparse_sdpa, 32 / 64 / 96 heads, top-2048 of 8192 keys, FP8_E4M3 and SCALED_FP8 KV, q std 1 and 4):
-// the previous default (FP32 dest, HiFi2, approximate exp) 0.015-0.025, BALANCED 0.0020-0.0089, ACCURATE 0.0010-0.0086.
-// BALANCED is 3-7x below the previous default; ACCURATE halves the scaled-FP8 error at most and took 4-19% longer
-// (GLM-5.3 / Kimi K3.1 / DeepSeek per-chip shapes).
-inline constexpr SDPAPrecision kSparseFp8Precision = SDPAPrecision::BALANCED;
+// The sparse family's default recipe for fp8 inputs (sparse_sdpa: an fp8 q or kv; sparse_sdpa_msa: an fp8 q). fp8
+// rows tilize through the DEST, so every fp8 recipe runs on a 32-bit DEST; STANDARD keeps its BF16 scores and P and
+// FP32 O / l, and accumulates in FP32 DEST. Relative L2 error against an FP64 reference (BH, 80 cores, S160, top-2048,
+// k_chunk 128): synthetic GLM-5.3 / Kimi K3.1 (scaled FP8) / Kimi FP8_E4M3: STANDARD 1.49 / 1.49 / 1.52%, BALANCED
+// 0.30 / 0.30 / 0.46%, the previous main kernel (#67681: HiFi2, approximate exp, BF16 state) 1.80 / 1.80 / 1.79%; real
+// layer inputs (GLM-5.3 layer 10, Kimi K3.1 layer 11 traces): STANDARD 3.63 / 0.81 / 1.99%, BALANCED 0.37 / 0.15 /
+// 1.86%, main 4.01 / 1.22 / 2.14%. STANDARD is at or below main's error in every case and 7-45% faster than BALANCED
+// (GLM-5.3 661 -> 611 us, Kimi K3.1 932 -> 641 us, Kimi FP8 624 -> 537 us synthetic; main 597 / 614 / 539 us);
+// precision=BALANCED or ACCURATE buys 3-10x less error.
+inline constexpr SDPAPrecision kSparseFp8Precision = SDPAPrecision::STANDARD;
 
 // A paged latent cache read in place (paged_kv): kv is [max_blocks, 1, 32, K_DIM] BF16 TILE, one 32-token block per
 // page row; token id's block is slot_block0 + id / 32 (an identity page table from the user's first block), and ids at
@@ -72,9 +75,9 @@ struct SparsePagedKV {
 // DeepSeek-V4 stores sinks in the already-scaled logit domain: pass model_sink / scale (scale != 0),
 // reshaped to [1,1,1,H], so the denominator receives exp(model_sink), not exp(scale * model_sink).
 //
-// precision: the numerics recipe (sdpa_config.hpp). Default: STANDARD for BF16 q and kv; with an fp8 q or kv (FP8_E4M3
-// or SCALED_FP8), which tilizes through the FP32 dest, the FP32-state default kSparseFp8Precision (sparse_sdpa.cpp),
-// and only BALANCED or ACCURATE are accepted. compute_kernel_config is accepted and ignored (one deprecation warning).
+// precision: the numerics recipe (sdpa_config.hpp). Default: STANDARD for BF16 q and kv, and kSparseFp8Precision
+// (STANDARD) with an fp8 q or kv (FP8_E4M3 or SCALED_FP8), which runs the recipe on a 32-bit DEST; fp8 accepts
+// STANDARD, BALANCED and ACCURATE (not FAST). compute_kernel_config is accepted and ignored (one deprecation warning).
 //
 // Producer preconditions (NOT validated per-element): sentinels are a contiguous tail, every row has >= 1
 // valid key, and all non-sentinel indices are < T.
