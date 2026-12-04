@@ -47,7 +47,7 @@ struct UnpackFp8RowsDeviceOperation {
 void check_support(const UnpackFp8RowsInputs& t);
 
 // One structural program key, recorded once per program built (on a cache miss), for the package's _PREPARED view:
-// ("unpack", mesh_id, rows_shape, out_shape, rows_mc, out_mc, ncores, (grid_x, grid_y), common_values).
+// ("unpack", mesh_id, rows_shape, out_shape, rows_mc, out_mc, ncores, (grid_x, grid_y), targets, common_values).
 struct UnpackFp8RowsPreparedKey {
     int mesh_id = 0;
     std::vector<uint32_t> rows_shape;
@@ -58,6 +58,7 @@ struct UnpackFp8RowsPreparedKey {
     uint32_t grid_x = 0;
     uint32_t grid_y = 0;
     bool common_values = false;
+    bool targets = false;  // option targets (GP.2)
 
     bool operator==(const UnpackFp8RowsPreparedKey&) const = default;
 };

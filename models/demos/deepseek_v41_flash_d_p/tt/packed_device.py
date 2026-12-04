@@ -308,6 +308,23 @@ class PackedChunk:
         each into its own lane's buffers."""
         m = self.model
         hide = self.oc.hide if self.oc is not None else None
+        # GP.2 (PACKED_GLUE_BATCH=multi): every segment's decodes of a step list in ONE unpack_fp8_rows_targets, run
+        # as the list's first step; the other steps are no-ops, so a region spreads its gathers over the same step
+        # count as the per-segment steps (gather_hide.Split.region places gather j by j n / k)
+        batch = index_keys.glue_batch() and len(self.segs) > 1
+
+        def batched(steps: list) -> list:
+            if not batch:
+                return steps
+
+            def first(prev):
+                with index_keys.batched():
+                    for st in steps:
+                        prev = st(prev)
+                return prev
+
+            return [first] + [lambda prev: prev] * (len(steps) - 1)
+
         if hide is not None and hide.dec_layer is not None and hide.keys_early():
             # GZ.1 (GATHER_ENGINE_KEYS_EARLY): source by source, each source's key piece ready once its decodes run
             srcs = sorted(m.index_sources())
@@ -318,7 +335,9 @@ class PackedChunk:
                     m.prefetch_index_keys(only=i, keep=i != srcs[-1])
                 self.leave(r)
 
-            hide.decodes_src([(i, [lambda prev, r=r, i=i: step_src(prev, r, i) for r in self.segs]) for i in srcs])
+            hide.decodes_src(
+                [(i, batched([lambda prev, r=r, i=i: step_src(prev, r, i) for r in self.segs])) for i in srcs]
+            )
             return
         if hide is not None and hide.dec_layer is not None:  # PB.3H: the decodes beside prefetch gathers
 
@@ -328,15 +347,16 @@ class PackedChunk:
                     m.prefetch_index_keys()
                 self.leave(r)
 
-            hide.decodes([lambda prev, r=r: step(prev, r) for r in self.segs])
+            hide.decodes(batched([lambda prev, r=r: step(prev, r) for r in self.segs]))
             return
-        for r in self.segs:
-            self.enter(r)
-            if m._pf_start is not None:
-                m.prefetch_history()
-            if m._kpf_start is not None:
-                m.prefetch_index_keys()
-            self.leave(r)
+        with index_keys.batched(batch):
+            for r in self.segs:
+                self.enter(r)
+                if m._pf_start is not None:
+                    m.prefetch_history()
+                if m._kpf_start is not None:
+                    m.prefetch_index_keys()
+                self.leave(r)
 
     # ------------------------------------------------------------------ attention per segment
     def _seg_steps(self, block, r: SegRun, x: ttnn.Tensor, names=ATTN_STEPS):

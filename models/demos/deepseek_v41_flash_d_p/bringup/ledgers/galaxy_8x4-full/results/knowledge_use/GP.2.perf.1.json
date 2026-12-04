@@ -1,0 +1,97 @@
+{
+ "used": [
+  {
+   "id": "DS41-487",
+   "how": "unpack_fp8_rows_targets keys only the option's presence (32 common-arg slots, zeros past n), never the target count, so decodes in and out of gather-hide regions build no program on fresh layouts",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "the fast tier's first try in a fresh process failed only its 330 s wall (354.8 s, compile 95.5 s, isolation all 0): re-ran the unit on the held model",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-474",
+   "how": "tests/test_gp2_glue_batch.py loads the fork tests by path, never by importing ttnn.bringup.ds41.<op>.tests",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-353",
+   "how": "new per-chunk logic as module functions (index_keys.batched / glue_batch), no new method on a load-time object",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-452",
+   "how": "identified the 8x1k extra unpack_fp8_rows calls (6 a segment) as history decodes: batched their launches, the per-history work is unchanged",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the cast core limit (compressor._check_cast_cores) only matters inside a gather-hide region: the stock per_token_cast_to_fp8 already loops several 32-row blocks a core (split_work_to_cores); outside a region the per-group encodes were pure launch overhead (now DS41-493)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated: the targets op decodes exactly each segment's rows (one band list), the one-cast encode encodes exactly n x cr rows (the stock cast loops blocks per core); bytes equal to the per-segment calls (tests/test_gp2_glue_batch.py)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "results/GP.2_report.md tables carry 4x2k, 4x1792s and 8x1k (plus 2x4k / 1x8k); the gate walls ran LADDER_CASES 4x2k, 4x1792s, 8x1k"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every report table has steady and resumed rows per case and history; stateless untouched"
+  }
+ ],
+ "cited_only": [
+  "DS41-493"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GP.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T09:47:45",
+  "head": "fe2470f7091",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GP.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GP.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_gp2_glue_batch.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/index_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/README.md",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/kernels/unpack_fp8_rows_args.hpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/kernels/unpack_fp8_rows_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/kernels/unpack_fp8_rows_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/unpack_fp8_rows_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/unpack_fp8_rows_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/unpack_fp8_rows_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/device/unpack_fp8_rows_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/tests/unit/test_unpack_fp8_rows_targets.py",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/unpack_fp8_rows.cpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/unpack_fp8_rows.hpp",
+   "ttnn/ttnn/bringup/ds41/unpack_fp8_rows/unpack_fp8_rows_nanobind.cpp"
+  ]
+ }
+}

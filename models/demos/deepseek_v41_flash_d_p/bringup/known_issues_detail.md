@@ -1808,3 +1808,18 @@ bytes it sent beside = all - drain x alone rate.
 NoC: the engine's kernels run on RISCV_0 (NOC 0) for its DRAM reads, NoC writes and fabric connection; the stand-ins'
 readers on their defaults (RISCV_0 / NOC 0 for DRAM reads, writers RISCV_1 / NOC 1). In the model the decodes' region
 is not slowed (1M: 3.71 ms off, 3.72 on), so the DRAM pass is a worse case than the real decodes.
+
+## DS41-493: GP.1's plan v2: stamped exposure down, walls not
+
+- Change (tt/gather_hide.py, PACKED_GATHER_PLAN=v2): PB.3H's short plan breaks ties toward the latest phase and away
+  from the key pieces' phases; GH.1's joint plan (262k) places from the deadline backwards against a 1.0 ms
+  attention cover. Same sends of the same rows (gate GP.1 PASS, determinism 0, 0 builds after warm-up).
+- Stamps (6 runs a side, worst chip, median; tests/perf/test_pk2_send_exposure.py): every exposed region send is gone
+  (hist:8 0.34-0.48 -> 0 at 131k; hist:2 / keys / hist:14 0.6-1.3 -> 0-0.2 at 262k).
+- Interleaved walls (10 rounds a side, one chunk a side a round, alternating order): 51,200 -0.9..+0.5, 131,072
+  -0.4..+0.7 (8x1k resumed +3.5), 262,144 +0.0..+1.4 ms (v2 - v1). rt device (1 run a side): flat within noise.
+- Regions: 131k 8 -> 9 (hist:8 gets attn 7 of its own), 262k 9-10 -> 13 (attn 5-7 and 11-13 instead of attn 2-4).
+- Likely: an attention phase inside a region runs every op on the compute sub-device (11 x 10, DS41-382) and the
+  non-matmul ones there cost more than on 12 x 10 (DS41-180), so each new region slows its phase by about what the
+  overrun cost; the early layers' remaining exposure overlaps the host's enqueue (PK.2: host-bound there).
+- To verify: the same attention phase's device time in a region with no gather vs outside (stamps around it).

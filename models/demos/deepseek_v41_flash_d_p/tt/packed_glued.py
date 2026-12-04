@@ -50,7 +50,7 @@ import torch
 import ttnn
 from models.demos.common.bringup.testing import profiler
 
-from . import ccl
+from . import ccl, index_keys
 from .attention import SENTINEL, WINDOW, _upload
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
@@ -803,17 +803,25 @@ class GluedCall(OneCall):
 
     def _glued_write(self, i: int, rms: list, plain: list, geo) -> bool:
         """OneCall._lanes_write with each segment's offset index row (one row gather a cache kind)."""
+        from . import cores
         from .compressor import TtServedRows, cast_core_limit
+        from .settings import settings
 
         caches = [r.state.compress[i] for r, _ in plain]
         kinds = [[c.ckv for c in caches], [c.index_k for c in caches]]
+        # GP.2 (PACKED_GLUE_BATCH=multi): outside a gather-hide region, every segment's rows in ONE encode (the stock
+        # cast splits its 32-row blocks over the whole grid, several a core past the core count; a non-matmul op, rule
+        # 18); in a region the groups stay within the region's compute cores, as before
+        one = index_keys.glue_batch() and not cores.in_region() and settings.get("PACKED_SEG_WRITES") == "multi"
         groups = []
         for cs in kinds:
             blocks = -(-(geo.w // cs[0].ratio) // 32)
-            groups.append(cast_core_limit(self.model.mesh) // blocks)  # (P1.6d: a non-matmul op's limit)
+            groups.append(
+                None if one else cast_core_limit(self.model.mesh) // blocks
+            )  # (P1.6d: a non-matmul op's limit)
             if not all(c.table is None and cs[0].lanes_ok(c) for c in cs):
                 return False
-            if cs[0].fp8 and groups[-1] < 1:
+            if cs[0].fp8 and groups[-1] is not None and groups[-1] < 1:
                 return False
         key = ("gsrv_all", id(geo), tuple(j for _, j in plain))
         idx_all = self.memo.get(key)
@@ -825,7 +833,7 @@ class GluedCall(OneCall):
             idx_all = self.memo[key] = ttnn.concat(parts, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
         for rm, cs, grp in zip(rms, kinds, groups):
             items = [(c, max(int(r.start), int(r.seg.gws)), r.run_end) for c, (r, _) in zip(cs, plain)]
-            TtServedRows.write_lanes(items, rm, idx_all, grp)
+            TtServedRows.write_lanes(items, rm, idx_all, grp, loop_blocks=grp is None)
         return True
 
     def _drop(self, key) -> None:
@@ -879,19 +887,21 @@ class GluedCall(OneCall):
         # (a short candidate pool, fewer blocks than its k: today's padded path, a call per pool length)
         keys = [(v if cand and v < ix.ctopk else None) for v in nbv]
         k_locals = []
-        for r, cache in zip(segs, caches):
-            ix.share(r.state.memo, block.kv_src)
-            shared = ix._memo is not None
-            kkey = (r.start, id(cache), cache.version)
-            k_local = ix._memo[0].get(("keys", ix._memo[1]), kkey) if shared else None
-            if isinstance(k_local, Kept):
-                k_local = k_local.t
-            assert getattr(cache, "k_served", False), "PACKED_ATTN_ONECALL=on: INDEX_K_SOURCE=served (kept keys)"
-            if k_local is None:
-                k_local = ix._keys(cache, r.start)
-                if shared:
-                    ix._memo[0].put(("keys", ix._memo[1]), kkey, Kept(k_local))
-            k_locals.append(k_local)
+        # GP.2 (PACKED_GLUE_BATCH=multi): the segments' tail decodes in one unpack_fp8_rows_targets (at the block's end)
+        with index_keys.batched(index_keys.glue_batch() and len(segs) > 1):
+            for r, cache in zip(segs, caches):
+                ix.share(r.state.memo, block.kv_src)
+                shared = ix._memo is not None
+                kkey = (r.start, id(cache), cache.version)
+                k_local = ix._memo[0].get(("keys", ix._memo[1]), kkey) if shared else None
+                if isinstance(k_local, Kept):
+                    k_local = k_local.t
+                assert getattr(cache, "k_served", False), "PACKED_ATTN_ONECALL=on: INDEX_K_SOURCE=served (kept keys)"
+                if k_local is None:
+                    k_local = ix._keys(cache, r.start)
+                    if shared:
+                        ix._memo[0].put(("keys", ix._memo[1]), kkey, Kept(k_local))
+                k_locals.append(k_local)
         bias_full = None
         if reidx:
             cands = self.memo.get(("cands", cfg.cand_source))
@@ -1078,19 +1088,21 @@ class GluedCall(OneCall):
         lens = [min(cp, -(-((r.start + ix.chunk) // ix.ratio) // 32) * 32) for r, cp in zip(segs, caps)]
         nbv = [v // ix.block for v in lens] if cand else [0] * len(segs)
         k_locals = []
-        for r, cache in zip(segs, caches):
-            ix.share(r.state.memo, block.kv_src)
-            shared = ix._memo is not None
-            kkey = (r.start, id(cache), cache.version)
-            k_local = ix._memo[0].get(("keys", ix._memo[1]), kkey) if shared else None
-            if isinstance(k_local, Kept):
-                k_local = k_local.t
-            assert getattr(cache, "k_served", False), "PACKED_ATTN_ONECALL=on: INDEX_K_SOURCE=served (kept keys)"
-            if k_local is None:
-                k_local = ix._keys(cache, r.start)
-                if shared:
-                    ix._memo[0].put(("keys", ix._memo[1]), kkey, Kept(k_local))
-            k_locals.append(k_local)
+        # GP.2 (PACKED_GLUE_BATCH=multi): the segments' tail decodes in one unpack_fp8_rows_targets (at the block's end)
+        with index_keys.batched(index_keys.glue_batch() and len(segs) > 1):
+            for r, cache in zip(segs, caches):
+                ix.share(r.state.memo, block.kv_src)
+                shared = ix._memo is not None
+                kkey = (r.start, id(cache), cache.version)
+                k_local = ix._memo[0].get(("keys", ix._memo[1]), kkey) if shared else None
+                if isinstance(k_local, Kept):
+                    k_local = k_local.t
+                assert getattr(cache, "k_served", False), "PACKED_ATTN_ONECALL=on: INDEX_K_SOURCE=served (kept keys)"
+                if k_local is None:
+                    k_local = ix._keys(cache, r.start)
+                    if shared:
+                        ix._memo[0].put(("keys", ix._memo[1]), kkey, Kept(k_local))
+                k_locals.append(k_local)
         bias_full = None
         if reidx:
             cands = self.memo.get(("cands", cfg.cand_source))

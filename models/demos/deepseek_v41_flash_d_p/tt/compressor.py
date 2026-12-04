@@ -300,30 +300,34 @@ def cast_core_limit(mesh) -> int:
     return g.x * g.y
 
 
-def _check_cast_cores(mesh, n: int) -> None:
+def _check_cast_cores(mesh, n: int, loop_blocks: bool = False) -> None:
+    """``loop_blocks`` (GP.2, outside a gather-hide region only): more 32-row blocks than cores is fine, the stock
+    cast's split_work_to_cores gives a core several blocks on the whole grid (a non-matmul op, agent rule 18)."""
+    if loop_blocks and not cores.in_region():
+        return
     blocks = -(-n // 32)
     limit = cast_core_limit(mesh)
     assert blocks <= limit, f"per_token_cast_to_fp8 would run {blocks} cores (> {limit})"
 
 
-def fp8_rows(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
+def fp8_rows(mesh, rows_rm: ttnn.Tensor, loop_blocks: bool = False) -> ttnn.Tensor:
     """[1, 1, n, 128] bf16 ROW_MAJOR keys (device; not consumed) -> [1, 1, n, 192] uint8 ROW_MAJOR Blaze rows: tiled
     (capped), the stock per_token_cast_to_fp8 (round_scale_to_power_of_two=False: scale = clamp(amax, 1e-4, 3e38) x
     fp32(1 / 448), values times the TF32 reciprocal, e4m3 truncated toward zero) and ttnn.bringup.ds41.pack_fp8_rows
     ([e4m3 | fp32 scale | zeros]; all-zero pad rows stay zero). The cast's TILE path runs one core per 32 x 128 block
     and takes no grid: n / 32 blocks must stay within MAX_WORKER_CORES (agent rule 18; 8x4: 10 / 20 rows of tiles)."""
     tile = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rows_rm))
-    out = fp8_rows_tile(mesh, tile)
+    out = fp8_rows_tile(mesh, tile, loop_blocks)
     if tile is not rows_rm:
         dealloc(tile)
     return out
 
 
-def fp8_rows_tile(mesh, tile: ttnn.Tensor) -> ttnn.Tensor:
+def fp8_rows_tile(mesh, tile: ttnn.Tensor, loop_blocks: bool = False) -> ttnn.Tensor:
     """``fp8_rows`` of keys already tiled: [1, 1, n, 128] bf16 TILE (device; not consumed) -> [1, 1, n, 192] uint8
     ROW_MAJOR Blaze rows (INDEX_K_COPY=bfp8: the chunk's bf16 keys, or under INDEX_K_SERVED_FROM=bfp8 the bfp8 keys
     typecast to bf16, exact; the cast takes bf16 / fp32 only)."""
-    _check_cast_cores(mesh, tile.shape[-2])
+    _check_cast_cores(mesh, tile.shape[-2], loop_blocks)
     e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
         tile, memory_config=DRAM, round_scale_to_power_of_two=False
     )
@@ -836,7 +840,9 @@ class TtServedRows:
         )
 
     @staticmethod
-    def write_lanes(items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None = None) -> None:
+    def write_lanes(
+        items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None = None, loop_blocks: bool = False
+    ) -> None:
         """PACKED_HOST_FAST=on (PB.3K): ``write(rows_rm, start, end, idx=lane index row)`` for several caches at once
         (a packed chunk's segments: each its own slot's cache of one layer, ``items`` [(cache, start, end)], every
         pair ``lanes_ok``). ONE row gather through ``idx_all`` ([1, 1, 1, n W] per chip: the caches' lane index rows
@@ -853,7 +859,7 @@ class TtServedRows:
         from .glued_derive import cwrite_fast
 
         if cr % 32 == 0 and settings.get("PACKED_SEG_WRITES") == "multi":  # PF.4: one call a target role
-            return TtServedRows._write_lanes_multi(items, rows_rm, idx_all, group)
+            return TtServedRows._write_lanes_multi(items, rows_rm, idx_all, group, loop_blocks)
         if cwrite_fast() and c0.ratio != 1 and cr % 32 == 0:
             return TtServedRows._write_lanes_window(items, rows_rm, idx_all, group)
         rows = ttnn.bringup.ds41.embedding(
@@ -958,7 +964,9 @@ class TtServedRows:
             dealloc(t8)
 
     @staticmethod
-    def _write_lanes_multi(items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None) -> None:
+    def _write_lanes_multi(
+        items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None, loop_blocks: bool = False
+    ) -> None:
         """PF.4 (PACKED_SEG_WRITES=multi): ``_write_lanes_window`` (any ratio, cr % 32 == 0) with every segment's
         write of one target role in ONE fork call: the rows of every cache gathered once ([1, 1, n W / r, width]) and
         encoded once a group (as ``_write_lanes_window``), then per (served tensor, layer row, input) one
@@ -987,7 +995,7 @@ class TtServedRows:
             for j0 in range(0, n, gs):
                 m = min(gs, n - j0)
                 if m == n:
-                    rows8 = fp8_rows(c0.mesh, flat)
+                    rows8 = fp8_rows(c0.mesh, flat, loop_blocks)  # (GP.2: blocks past the cores)
                 else:
                     src = ttnn.slice(
                         flat,

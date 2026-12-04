@@ -727,3 +727,71 @@
   orchestrator sets the value for both A/B sides. Accepting the change = flipping the Setting's default to fused.
 - Gate: `DS41_MOE_SHARED_OWNER_MOVE=fused gate MX.1 --check` PASS (219 metrics ok; err_layer / err_final / top5 within
   their noise floors, no_rebuild 1, 0 builds after warm-up, determinism 0) on the final code.
+
+## GP.2 (perf, OWNER-delegated, PK.2 fix 6): the glued path's per-segment calls PF.4 left, batched (PACKED_GLUE_BATCH)
+
+- Census (no new device run: PK.2's recorded rt-profiled calls, /scratch/$USER/pk2/exposure.json and PF.4's
+  /scratch/$USER/pf4/pk1_ab.json, steady and resumed 51,200; per-op launches 1x8k / 2x4k / 4x2k / 4x1792s / 8x1k):
+  - unpack_fp8_rows 6 / 12 / 24 / 30 / 48: 3 index-key history prefetches (layer 1's engram wait) + 3 tail decodes
+    (the indexer layers 2 / 8 / 14) a segment. Host 26-85 us a call (8x1k: 2.6 ms), device 1.14 vs 0.14 ms.
+  - compressor encode groups (slice + to_layout + per_token_cast_to_fp8 + pack_fp8_rows + one more
+    update_padded_kv_cache_targets each): 2x4k 0, 4x2k 1, 8x1k 4 extra groups. Cause: _glued_write caps a group at
+    cast_core_limit // blocks (120 // 16 = 7 segments at layers 2 / 8 / 14, 120 // 32 = 3 at layer 20); the stock cast
+    already loops several 32-row blocks a core (split_work_to_cores), so the cap only matters inside a gather-hide
+    region (its sub-device); these writes run outside one.
+  - Not per segment: the row masks (multiply, +27 a glued chunk, ONE a layer on that layer's rows: nothing to batch
+    across layers), chunk_program (+12 a glued chunk, constant 2..8 segments), the id tables (one derive a chunk).
+- Expected saving per chunk (perf_guide s3, launches are the hard number):
+  - launches: 8x1k -42 (decodes) -20 (encode groups) = ~-60; 4x2k -18 -5 = ~-23; 4x1792s ~-29; 2x4k -6.
+  - host: 8x1k -2.5..-4 ms, 4x2k -1..-1.5 ms; device: 8x1k -0.3..-0.7 ms (24 decodes in one program over the grid
+    instead of 8-24 small programs; the bytes the same), 4x2k -0.1..-0.3.
+  - wall: 8x1k -1..-3 ms (host-bound spans), 4x2k ~0..-1 (device-bound).
+- Needs the full model only for the A/B and the gate units; the op's byte equality runs on the held mesh (0 loads).
+- What changed (switch PACKED_GLUE_BATCH, multi default / per_segment = the old path; read per call: hooks
+  batch_call_settings + batch_call_apply's snapshot refresh, as PF.4):
+  - Fork option targets on ttnn.bringup.ds41.unpack_fp8_rows (`unpack_fp8_rows_targets`, native C++): n decodes (rows
+    tensor of one spec, batch, range, bfp8 out buffer, out row) in ONE program on the whole grid with common values;
+    the targets' bands one list over the grid (reader / writer define UNPACK_TARGETS, 32 common-arg slots, zeros past
+    n). Key: grid, rows spec, the option's presence (not n, not the out shapes: interleaved outs, DS41-487).
+  - tt/index_keys.batched(): `_decode` calls inside the block are collected and enqueued as one targets call a
+    served-rows spec at the block's end (holds records set at once, nothing reads a buffer before). Used by
+    packed_device.prefetch (the history prefetches: the region's step list keeps its length, the first step does
+    every segment's decodes, the rest are no-ops, so Split.region places its gathers as before; GZ.1's per-source
+    groups the same per source) and packed_glued._index / _index_dynamic (the tail decodes of every segment).
+  - packed_glued._glued_write: outside a gather-hide region the served fp8 encode of every segment is ONE stock
+    per_token_cast_to_fp8 (+ one to_layout, one pack_fp8_rows, one update_padded_kv_cache_targets a role) instead
+    of groups of cast_core_limit // blocks segments (compressor.fp8_rows(loop_blocks=True) skips the block <= cores
+    assert outside a region; inside one the groups stay).
+  - Not changed, why: the row masks (one multiply a layer on that layer's rows, +27 a glued chunk whatever the
+    segment count: no per-segment call to batch, and no chunk-level batching across layers); chunk_program /
+    the id tables (+12 a glued chunk, constant 2..8 segments); layer_send (PK.1 fix 3, its own pick); the MoE.
+- Per-chunk values this touches (rule 20) and how they reach the device: each segment's served rows address, slot
+  batch x rows + row_lo, band count, lane buffer address and out tile row: common runtime args of
+  unpack_fp8_rows_targets (were the same values as common args of one unpack_fp8_rows a segment). The encode's row
+  count is n x W / r (the segment count, a bounded set warmed by runtime.compile's glued kinds, as the per-count
+  encode groups were); no value enters a program key. No host table: the ranges come from each segment's start
+  (index_keys._span), as before.
+- Core map (rule 18): no matmul. unpack_fp8_rows_targets: every core of dm_grid() (12 x 10 outside a region, the
+  region's 11 x 10 compute sub-device inside), reader / compute / writer per core. The one encode: the stock cast's
+  split_work_to_cores over the whole 12 x 10 grid (several blocks on some cores) outside a region only.
+- Byte checks (held mesh, 0 loads): tests/test_gp2_glue_batch.py 11 passed: unpack_fp8_rows_targets == single calls
+  on every chip (two grids, three value sets / counts, an empty range, two targets into one buffer), no program
+  built after the first a grid, deterministic; the one-cast encode == the grouped encodes at 8 x 512, 8 x 1024,
+  4 x 2048 rows; the fork's own regression (test_unpack_fp8_rows.py, option off) unchanged.
+- Accuracy (change on, gate --check --unit / orchestrator measure --part test): determinism PASS, chunk8192_reference
+  PASS, deep sweep PASS (484 segments vs alone: outputs / served / acks / bystanders 0, max |diff| 0.0), no_rebuild
+  PASS (0 builds after warm-up in every layout, on vs off max |diff| 0.0), walls 4x2k / 4x1792s / 8x1k rc 0. Fast
+  tier: first try in a fresh process FAIL on its 330 s wall only (354.8 s, compile 95.5 s; isolation all 0), PASS on
+  the held model at 133.1 s (DS41-488's case).
+- Re-run: op checks `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd
+  "scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_gp2_glue_batch.py"`;
+  the A/B: results/GP.2_report.md "Re-run".
+- Measured (one load, tests/perf/test_pk1_single_vs_packed.py, PK1_SIDES=per:PACKED_GLUE_BATCH=per_segment, 51,200 /
+  262,144 / 1,024,000, steady + resumed; results/GP.2_report.md): launches 8x1k -69..-74, 4x1792s -30..-34, 4x2k
+  -23..-26, 2x4k -6..-9 a chunk (8x1k decodes 48 -> 4, encode calls 18 -> 8); the changed calls' host -3.6..-6.0 ms
+  (8x1k), median -1.6 / -1.1 (4x1792s / 4x2k); their device -0.75..-2.3 ms (8x1k); walls 8x1k median -1.1 ms
+  (5 of 6 cells -1.0..-1.3), 4x2k ~0 (device-bound). The low end of the estimate: part of the removed host time was on
+  spans where the device was busy.
+- Gotcha: `orchestrator measure --part <stem>` only knows the A/B's runs (no_rebuild, walls); the accuracy units
+  (determinism, chunk8192_reference, fast tier, deep sweep) go through `gate GP.2 --check --unit GP.2#<stem>`.
+- Default: PACKED_GLUE_BATCH=multi (the brief: the change is the default; the orchestrator sets both sides).

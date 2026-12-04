@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -25,7 +26,15 @@ struct UnpackFp8RowsParams {
     uint32_t grid_y = 1;         // the cores are y * grid_x + x < ncores
     uint32_t ncores = 1;         // whole_grid ? grid_x * grid_y : max(1, min(grid_x * grid_y, nbands))
     bool common_values = false;  // the per-call values as common args (define UNPACK_COMMON_VALUES)
+    // Bring-up option targets (deepseek_v41_flash_d_p GP.2): 0 < n <= MAX_TARGETS decodes in ONE program, flattened
+    // TARGET_FIELDS a target (rows address, src_page0, bands, out address, out_page0); nbands is their band sum.
+    // Only its presence is in the key (MAX_TARGETS common-arg slots, zeros past n: the count is a runtime value).
+    // Needs common_values and the whole grid.
+    std::vector<uint32_t> targets;
 };
+
+constexpr uint32_t MAX_TARGETS = 32;   // (a packed chunk's segments x index sources: at most one a chip of the 8x4)
+constexpr uint32_t TARGET_FIELDS = 5;  // rows addr, src_page0, bands, out addr, out_page0
 
 struct UnpackFp8RowsInputs {
     const Tensor& rows;  // [B, .., R, 192] uint8 ROW_MAJOR, DRAM (interleaved or ND-sharded)

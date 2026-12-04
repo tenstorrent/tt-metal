@@ -89,8 +89,14 @@ The inverse reader, onto the device's own 8-bit format:
   0.41 ms for 65536 rows a chip (device <= ~0.4 ms: ~19 bands a core). pack_fp8_rows 640 rows: 0.070 ms host.
 - Limits: whole tile rows (32) only; width 128 and one fp32 scale a row; zero scale or zero values decode to 0; a
   16-value group whose max is below 2^-120 comes out 0 (the round's limit).
+- Option targets (GP.2): `ttnn.bringup.ds41.unpack_fp8_rows_targets(rows, outs, row_los, row_his, batches,
+  out_row0s, max_grid=None)`: n decodes (each its own rows tensor of one spec, batch, range, bfloat8_b out buffer and
+  out row) in ONE program on the whole grid (common values), their bands split over the grid as one list. The count,
+  every address and range are runtime values (32 common-arg slots a kernel): one program a (grid, rows spec) for
+  every count and out size. Two targets may write one out at disjoint rows (overlap refused). Bytes equal to the n
+  single calls (tests/unit/test_unpack_fp8_rows_targets.py).
 - Used by: deepseek_v41_flash_d_p `tt/index_keys.py` (INDEX_K_SOURCE=served, P.76; whole_grid under POS_DYNAMIC=on,
-  MB.2).
+  MB.2; unpack_fp8_rows_targets under PACKED_GLUE_BATCH=multi, GP.2: a glued chunk's prefetches / tail decodes).
 
 ## History
 CHANGELOG.md

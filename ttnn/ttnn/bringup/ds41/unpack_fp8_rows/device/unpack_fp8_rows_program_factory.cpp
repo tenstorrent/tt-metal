@@ -123,13 +123,28 @@ ProgramDescriptor UnpackFp8RowsProgramFactory::create_descriptor(
     cfg.unpack_to_dest_mode[args::cb::S] = UnpackToDestMode::UnpackToDestFp32;  // the scales exact in DEST
     compute.config = cfg;
 
+    // Option targets (GP.2): MAX_TARGETS slots whatever n (the count is no program key, rule 20).
+    const uint32_t targets = attrs.targets.empty() ? 0u : MAX_TARGETS;
+    TT_FATAL(targets == 0 || attrs.common_values, "unpack_fp8_rows: option targets needs common_values");
+    if (targets > 0) {
+        reader.defines.emplace_back("UNPACK_TARGETS", "1");
+        writer.defines.emplace_back("UNPACK_TARGETS", "1");
+    }
     if (attrs.common_values) {
         // reader_common: ROWS_ADDR, SRC_PAGE0, NBANDS; writer_common: OUT_ADDR, OUT_PAGE0, NBANDS.
         reader.emplace_common_runtime_args({tensors.rows.buffer(), attrs.src_page0, attrs.nbands});
         writer.emplace_common_runtime_args({output.buffer(), attrs.out_page0, attrs.nbands});
+        const uint32_t n = static_cast<uint32_t>(attrs.targets.size() / TARGET_FIELDS);
+        for (uint32_t t = 0; t < targets; ++t) {
+            const uint32_t zero[TARGET_FIELDS] = {0, 0, 0, 0, 0};
+            const uint32_t* v = t < n ? &attrs.targets[TARGET_FIELDS * t] : zero;
+            // smuggled-rta-ok: target t's rows / out addresses, re-applied by override_runtime_arguments
+            reader.common_runtime_args.insert(reader.common_runtime_args.end(), {v[0], v[1], v[2]});
+            writer.common_runtime_args.insert(writer.common_runtime_args.end(), {v[3], v[4], v[2]});
+        }
         TT_FATAL(
-            reader.common_runtime_args.size() == args::reader_common::COUNT &&
-                writer.common_runtime_args.size() == args::writer_common::COUNT,
+            reader.common_runtime_args.size() == args::reader_common::COUNT + args::target_common::COUNT * targets &&
+                writer.common_runtime_args.size() == args::writer_common::COUNT + args::target_common::COUNT * targets,
             "unpack_fp8_rows: common runtime argument layout is out of sync with unpack_fp8_rows_args.hpp");
         compute.common_runtime_args.assign(args::compute_common::COUNT, 0u);
         compute.common_runtime_args[args::compute_common::NBANDS] = attrs.nbands;
@@ -177,6 +192,31 @@ void UnpackFp8RowsProgramFactory::override_runtime_arguments(
     auto& writer_common = GetCommonRuntimeArgs(program, args::kernel_index::WRITER);
     const uint32_t rows_addr = tensors.rows.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
+    if (!attrs.targets.empty()) {
+        // Option targets (GP.2): every value rewritten on every hit (zeros in the slots past n; the key holds neither).
+        auto& compute_common = GetCommonRuntimeArgs(program, args::kernel_index::COMPUTE);
+        reader_common[args::reader_common::ROWS_ADDR] = rows_addr;
+        writer_common[args::writer_common::OUT_ADDR] = out_addr;
+        reader_common[args::reader_common::SRC_PAGE0] = attrs.src_page0;
+        reader_common[args::reader_common::NBANDS] = attrs.nbands;
+        writer_common[args::writer_common::OUT_PAGE0] = attrs.out_page0;
+        writer_common[args::writer_common::NBANDS] = attrs.nbands;
+        compute_common[args::compute_common::NBANDS] = attrs.nbands;
+        const uint32_t n = static_cast<uint32_t>(attrs.targets.size() / TARGET_FIELDS);
+        for (uint32_t t = 0; t < MAX_TARGETS; ++t) {
+            const uint32_t zero[TARGET_FIELDS] = {0, 0, 0, 0, 0};
+            const uint32_t* v = t < n ? &attrs.targets[TARGET_FIELDS * t] : zero;
+            const uint32_t r = args::reader_common::COUNT + args::target_common::COUNT * t;
+            const uint32_t w = args::writer_common::COUNT + args::target_common::COUNT * t;
+            reader_common[r + args::target_common::ADDR] = v[0];
+            reader_common[r + args::target_common::PAGE0] = v[1];
+            reader_common[r + args::target_common::NBANDS] = v[2];
+            writer_common[w + args::target_common::ADDR] = v[3];
+            writer_common[w + args::target_common::PAGE0] = v[4];
+            writer_common[w + args::target_common::NBANDS] = v[2];
+        }
+        return;
+    }
     if (attrs.common_values) {
         auto& compute_common = GetCommonRuntimeArgs(program, args::kernel_index::COMPUTE);
         // The program's common args are the record of what the last completed hit wrote (nothing else writes

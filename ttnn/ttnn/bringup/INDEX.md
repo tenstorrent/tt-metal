@@ -65,7 +65,7 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
   Consider instead of: ttnn.reshape + ttnn.slice + ttnn.maximum + ttnn.subtract + ttnn.exp + ttnn.add + ttnn.divide + ttnn.multiply chains. -> ds41/pair_pool/README.md
 - `ttnn.bringup.ds41.pack_fp8_rows` (ds41/pack_fp8_rows): per_token_cast_to_fp8's e4m3 rows + fp32 scales -> Blaze decode's 192-byte indexer key rows (all-zero pad rows stay zero). Moved from the native ttnn.pack_fp8_rows by DS.3.
   Consider instead of: ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache; host-side packing. -> ds41/pack_fp8_rows/README.md
-- `ttnn.bringup.ds41.unpack_fp8_rows` (ds41/unpack_fp8_rows): Blaze's 192-byte rows [.., R, 192] (rows [lo, hi) of a batch) -> e4m3 x scale rounded to nearest even onto bfloat8_b tiles, in place at a tile row. Moved from the native ttnn.unpack_fp8_rows by DS.3.
+- `ttnn.bringup.ds41.unpack_fp8_rows` (ds41/unpack_fp8_rows): Blaze's 192-byte rows [.., R, 192] (rows [lo, hi) of a batch) -> e4m3 x scale rounded to nearest even onto bfloat8_b tiles, in place at a tile row; option targets (`unpack_fp8_rows_targets`, GP.2: n decodes in one program). Moved from the native ttnn.unpack_fp8_rows by DS.3.
   Consider instead of: ttnn.experimental.deepseek_prefill.per_token_cast_back + slices / bitcasts + tilize + bfp_round. -> ds41/unpack_fp8_rows/README.md
 - `ttnn.bringup.ds41.block_gather` (ds41/block_gather): each row's chosen blocks of B adjacent scores (one 64-byte DRAM read a block) for an exact block pre-selected top-k. Moved from the native ttnn.block_gather by DS.3.
   Consider instead of: ttnn.gather on long ROW_MAJOR rows (whole row in L1 a core). -> ds41/block_gather/README.md

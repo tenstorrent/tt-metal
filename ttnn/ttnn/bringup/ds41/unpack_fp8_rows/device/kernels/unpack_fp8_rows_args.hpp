@@ -67,4 +67,12 @@ namespace compute_common {
 enum : uint32_t { NBANDS, COUNT };  // none without UNPACK_COMMON_VALUES
 }  // namespace compute_common
 
+// Option targets (GP.2, define UNPACK_TARGETS, with UNPACK_COMMON_VALUES): after the reader's and the writer's COUNT
+// common args, per target t at COUNT + target_common::COUNT t (MAX_TARGETS slots, zeros past n): reader (rows addr,
+// src_page0, bands), writer (out addr, out_page0, bands). NBANDS is their sum; global band b belongs to the target
+// whose running band range holds it (the count itself is never read: no program per count).
+namespace target_common {
+enum : uint32_t { ADDR, PAGE0, NBANDS, COUNT };
+}  // namespace target_common
+
 }  // namespace unpack_fp8_rows

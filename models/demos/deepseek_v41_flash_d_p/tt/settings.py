@@ -437,6 +437,18 @@ TABLE = {
         "segment, ~25-50 us of host each). The same bytes either way. Read per call (a held model takes the run's "
         "value through hooks.batch_call_apply)",
     ),
+    "PACKED_GLUE_BATCH": Setting(
+        "multi",
+        ("multi", "per_segment"),
+        "GP.2 (OWNER-delegated, PK.2 fix 6): a glued packed chunk's per-segment calls PF.4 left. multi = every "
+        "segment's index-key decodes of one prefetch or indexer layer in ONE ttnn.bringup.ds41.unpack_fp8_rows_targets "
+        "(tt/index_keys.batched: each segment's rows, batch and lane buffer as runtime args), and the compressor's "
+        "served fp8 encode of every segment in one stock cast outside a gather-hide region (tt/packed_glued._glued_write: "
+        "the stock per_token_cast_to_fp8 loops several 32-row blocks a core on the whole grid; inside a region the "
+        "groups stay at the region's cores); per_segment = one decode a segment and source, encode groups of "
+        "cast_core_limit // blocks segments (PK.2: 6 decodes a segment, 1-4 extra encode groups at 4-8 segments). The "
+        "same bytes either way. Read per call (a held model takes the run's value through hooks.batch_call_apply)",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),

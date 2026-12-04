@@ -58,6 +58,7 @@ void record_prepared(const UnpackFp8RowsParams& attrs, const UnpackFp8RowsInputs
         .grid_x = attrs.grid_x,
         .grid_y = attrs.grid_y,
         .common_values = attrs.common_values,
+        .targets = !attrs.targets.empty(),
     };
     auto& registry = prepared_registry();
     const std::lock_guard lock(registry.mutex);
@@ -114,6 +115,11 @@ void UnpackFp8RowsDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(attrs.nbands > 0, "unpack_fp8_rows: nbands must be > 0");
     // unpack_program's assert.
     TT_FATAL(
+        attrs.targets.empty() || (attrs.common_values && attrs.ncores == attrs.grid_x * attrs.grid_y &&
+                                  attrs.targets.size() <= TARGET_FIELDS * MAX_TARGETS),
+        "unpack_fp8_rows: option targets needs common_values, the whole grid and at most {} targets",
+        MAX_TARGETS);
+    TT_FATAL(
         attrs.ncores >= 1 && attrs.ncores <= attrs.grid_x * attrs.grid_y,
         "unpack_fp8_rows: ({}, {}, {})",
         attrs.ncores,
@@ -130,13 +136,29 @@ ttsl::hash::hash_t UnpackFp8RowsDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     // src_page0, out_page0 and nbands are left out: override_runtime_arguments re-applies them on every hit, in the
     // per-core or common slots common_values (hashed here) selects.
+    if (!attrs.targets.empty()) {
+        // Option targets (GP.2): the outs are DRAM interleaved bfloat8_b TILE (check_support), so their accessor is
+        // the same for any shape: the first target's out shape stays out of the key (it varies with which target
+        // comes first); the rows spec (shared by every target) stays in.
+        return tt::tt_metal::operation::hash_operation<UnpackFp8RowsDeviceOperation>(
+            attrs.grid_x,
+            attrs.grid_y,
+            attrs.ncores,
+            attrs.common_values,
+            tensor_args.rows.tensor_spec(),
+            tensor_args.out.dtype(),
+            tensor_args.out.layout(),
+            tensor_args.out.memory_config(),
+            true);
+    }
     return tt::tt_metal::operation::hash_operation<UnpackFp8RowsDeviceOperation>(
         attrs.grid_x,
         attrs.grid_y,
         attrs.ncores,
         attrs.common_values,
         tensor_args.rows.tensor_spec(),
-        tensor_args.out.tensor_spec());
+        tensor_args.out.tensor_spec(),
+        false);  // (option targets off; on: above)
 }
 
 UnpackFp8RowsDeviceOperation::spec_return_value_t UnpackFp8RowsDeviceOperation::compute_output_specs(

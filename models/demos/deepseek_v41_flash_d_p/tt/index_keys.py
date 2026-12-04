@@ -28,6 +28,7 @@ cache, start and version within a chunk) reads the buffer as it is.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 
 import ttnn
@@ -110,7 +111,65 @@ DECODE_GRID = (4, 2)
 DECODE_WIDE_ROWS = 16384
 
 
+# GP.2 (PACKED_GLUE_BATCH=multi): while a ``batched()`` block is open, the decodes are collected here and enqueued as
+# ONE ttnn.bringup.ds41.unpack_fp8_rows_targets at its end (the buffers' records are set at once, as today: nothing
+# reads a buffer before the block ends)
+_PENDING: list | None = None
+
+
+def glue_batch() -> bool:
+    """GP.2: PACKED_GLUE_BATCH=multi (read per call)."""
+    return settings.get("PACKED_GLUE_BATCH") == "multi"
+
+
+@contextlib.contextmanager
+def batched(on: bool = True):
+    """GP.2 (PACKED_GLUE_BATCH=multi): every ``_decode`` inside the block (a packed chunk's segments' history prefetches
+    or tail decodes, each into its own lane's buffer) as one multi-target call at the block's end. The same bytes as
+    the per-segment calls (a row decodes on its own). Nested or off: the decodes run as they come."""
+    global _PENDING
+    if not on or _PENDING is not None:
+        yield
+        return
+    _PENDING = []
+    try:
+        yield
+        pend = _PENDING
+    finally:
+        _PENDING = None
+    _flush(pend)
+
+
+def _flush(pend: list) -> None:
+    """The collected decodes [(cache, buf, lo, hi)]: one unpack_fp8_rows_targets a served-rows spec (whole grid,
+    common values; the count and every range runtime values, rule 20); a lone decode as ``_decode``."""
+    groups: dict = {}
+    for item in pend:
+        t = item[0].served.tensor
+        groups.setdefault((tuple(t.shape), t.dtype, str(t.memory_config())), []).append(item)
+    for items in groups.values():
+        if len(items) == 1:
+            _decode(*items[0])
+            continue
+        ttnn.bringup.ds41.unpack_fp8_rows_targets(
+            [c.served.tensor for c, _, _, _ in items],
+            [b.tensor for _, b, _, _ in items],
+            [lo for _, _, lo, _ in items],
+            [hi for _, _, _, hi in items],
+            [c.served.batch for c, _, _, _ in items],
+            [lo for _, _, lo, _ in items],
+            max_grid=dm_grid(),
+        )
+
+
 def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
+    if _PENDING is not None and hi > lo:  # GP.2: collected for the block's one call
+        if any(b is buf for _, b, _, _ in _PENDING):  # (a buffer twice: the earlier decodes first, in order)
+            pend = list(_PENDING)
+            _PENDING.clear()
+            _flush(pend)
+        _PENDING.append((cache, buf, lo, hi))
+        return
     s = cache.served
     from .page_copy import dyn
 

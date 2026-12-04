@@ -1,0 +1,102 @@
+{
+ "used": [
+  {
+   "id": "DS41-490",
+   "how": "the target: _balance's string tie-break (hist:8 in attn 1) and place_joint's earliest-first fill against COVER_ATTN_MS 1.6 at 262k; GP.1 v2 changes exactly these (tie toward the latest phase away from key phases, deadline-backwards, COVER_ATTN_SHORT_MS 1.0 below 393,216)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-489",
+   "how": "judged the change by gather_hide stamps (exposure by named send) and interleaved walls, not by the rt chunk_program time",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-337",
+   "how": "kept the short-history cover below the measured compute (1.0 ms vs 1.1-1.7): an overrun on the gather column costs more than the same rows serially; v2b (1.2 ms) re-exposed 0.2-0.5 ms and was dropped",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-433",
+   "how": "kept GH.1 (b)'s joint plan (keys and history in one budget) and changed only its region order and cover",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-439",
+   "how": "counted the regions a plan uses (each a switch + host work): chose attention / tails phases first, then top-k / decodes (13 regions vs 15 at 262k 4x2k, same exposure)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-331",
+   "how": "used device-clock stamps (the probe), not the rt profiler, for the region exposure of sends beside compute",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "explains (DS41-493) why v2's extra attention-phase regions likely cost compute: inside a region every op takes the 11 x 10 compute sub-device",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-180",
+   "how": "the non-matmul ops' cost on the capped grid: the likely price of each new region in the wall (DS41-493)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "sequential A/B sides in one load drift (host enqueue +6 ms over four sides at 8x1k 262k): wall A/Bs of a sub-ms change need interleaved sides (now in the PK.2 probe, PK2_ABWALLS)",
+  "what an attention phase costs as a gather-hide region vs outside one (no send): needed to weigh a new region against the exposure it hides (now DS41-493, open)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "plan-only change in tt/gather_hide.py / tt/owned_keys.py: the same owned_range / Keys._send programs move the same rows; no padding, no kernel or fork change"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "results/GP.1_report.md tables carry 2x4k, 4x2k, 4x1792s and 8x1k at 51,200 / 131,072 / 262,144; the gate's ladder ran 4x2k, 4x1792s, 8x1k (rc 0)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every report cell measured steady and resumed (write_start = start + 128); stateless untouched"
+  }
+ ],
+ "cited_only": [
+  "DS41-493"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T08:19:43",
+  "head": "0d8a97a3655",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GP.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/gp1_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pk2_send_exposure.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

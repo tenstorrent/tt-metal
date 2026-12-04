@@ -9,7 +9,9 @@
 //   cb_s: one FLOAT32 tile, every element of row i = the row's scale (the SFPU multiply's per-row operand)
 // compile-time: cb_e, cb_s, cb_stage, GX, rows accessor. common: rows address. per core (value slots, the same on
 // every core): src_page0 (the first row's page: batch x rows + row_lo), nbands (UNPACK_COMMON_VALUES: common args 1,
-// 2). Core i = y GX + x takes bands [i per + min(i, extra), + per + (i < extra)) of nbands = per x cores + extra.
+// 2). Option targets (define UNPACK_TARGETS, GP.2): the bands of every target as one list, each target's rows
+// address, first page and band count in common slots after these. Core i = y GX + x takes bands [i per + min(i, extra),
+// + per + (i < extra)) of nbands = per x cores + extra.
 
 #include <cstdint>
 
@@ -25,7 +27,9 @@ void kernel_main() {
     constexpr uint32_t GX = get_compile_time_arg_val(reader_ct::GX);
     constexpr uint32_t NCORES = get_compile_time_arg_val(reader_ct::NCORES);
     constexpr auto r_args = TensorAccessorArgs<reader_ct::COUNT>();
+#ifndef UNPACK_TARGETS
     const auto rows = TensorAccessor(r_args, get_common_arg_val<uint32_t>(reader_common::ROWS_ADDR), ROW_BYTES);
+#endif
 #ifdef UNPACK_COMMON_VALUES  // (option common_values: the per-run values as common args, no per-core args)
     const uint32_t src_page0 = get_common_arg_val<uint32_t>(reader_common::SRC_PAGE0);
     const uint32_t nbands = get_common_arg_val<uint32_t>(reader_common::NBANDS);
@@ -44,8 +48,26 @@ void kernel_main() {
     using ptr_t = volatile tt_l1_ptr uint32_t*;
     cb_reserve_back(cb_stage, 1);  // private scratch (never pushed): 32 rows + 64 B for the alignment
     const uint32_t base = (get_write_ptr(cb_stage) + 63u) & ~63u;
+#ifdef UNPACK_TARGETS
+    // Option targets (GP.2): band b of the concatenated targets; target t's values at COUNT + 3 t.
+    (void)src_page0;
+    auto target_arg = [](uint32_t t, uint32_t field) {
+        return get_common_arg_val<uint32_t>(reader_common::COUNT + target_common::COUNT * t + field);
+    };
+    uint32_t t = 0, t_first = 0;
+    uint32_t t_bands = target_arg(0, target_common::NBANDS);
+#endif
     for (uint32_t b = first; b < first + count; ++b) {
+#ifdef UNPACK_TARGETS
+        while (b >= t_first + t_bands) {
+            t_first += t_bands;
+            t_bands = target_arg(++t, target_common::NBANDS);
+        }
+        const auto rows = TensorAccessor(r_args, target_arg(t, target_common::ADDR), ROW_BYTES);
+        const uint32_t page = target_arg(t, target_common::PAGE0) + (b - t_first) * 32;
+#else
         const uint32_t page = src_page0 + b * 32;
+#endif
         for (uint32_t i = 0; i < 32; ++i) {
             noc_async_read(rows.get_noc_addr(page + i), base + i * ROW_BYTES, ROW_BYTES);
         }
