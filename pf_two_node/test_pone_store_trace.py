@@ -149,7 +149,30 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         for i, c in st.window.items():
             r = getattr(c, "ring", None)
             if r is not None and getattr(r, "t", None) is not None:
-                out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+                if (
+                    os.environ.get("ST_RING_ALL", "0") == "1"
+                ):  # (trace B debug: every chip's local ring, [chips, .., 192, 512])
+                    out[f"ring{i}"] = torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(r.t)])
+                else:
+                    out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+            if (
+                os.environ.get("ST_HOST_STATE", "0") == "1"
+            ):  # (trace B debug: the window cache's host bookkeeping, as ints)
+
+                def _iv(v):
+                    return -1 if v is None else int(v)
+
+                vals = []
+                if r is not None:
+                    vals += [_iv(x) for x in getattr(r, "pos", [])] + [_iv(x) for x in getattr(r, "vend", [])]
+                    vals += [_iv(x) for x in getattr(r, "own", [])] + [_iv(getattr(r, "end", None))]
+                    vals += [int(bool(getattr(r, "history", False)))]
+                for nm in ("snap_cap", "rtail_end", "cut"):
+                    vals.append(_iv(getattr(c, nm, None)))
+                for nm in ("snap_missing", "missing", "_tail_blocks", "_tail"):
+                    v = getattr(c, nm, None)
+                    vals += [-1, -1] if v is None else [_iv(v[0]), _iv(v[1]) if not hasattr(v[1], "shape") else -2]
+                out[f"host{i}"] = torch.tensor(vals, dtype=torch.int64)
         return out
 
     chunk_keys = []  # (the trace key each chunk got: start -> its window carry pattern / class)
@@ -201,6 +224,21 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
             out["n_bits_differ"] = {
                 k: int((bits(a[k]) != bits(b[k])).sum()) for k in bad[:20] if k in b and a[k].shape == b[k].shape
             }
+            # (trace B debug: which rows of a P window ring differ (a ring row = a ring slot p % 192), and how many)
+            rows = {}
+            for k in bad[:6]:
+                if k in b and a[k].shape == b[k].shape and a[k].dim() >= 2 and "ring" in k:
+                    r_ = (bits(a[k]) != bits(b[k])).reshape(-1, a[k].shape[-1]).any(-1).nonzero().reshape(-1).tolist()
+                    rows[k] = dict(n=len(r_), of=int(a[k].numel() // a[k].shape[-1]), first=r_[:16], last=r_[-4:])
+                    if (
+                        a[k].dim() >= 3 and os.environ.get("ST_RING_ALL", "0") == "1"
+                    ):  # (per chip: which chips' rings differ)
+                        pc = (
+                            (bits(a[k]) != bits(b[k])).reshape(a[k].shape[0], -1).any(-1).nonzero().reshape(-1).tolist()
+                        )
+                        rows[k]["chips"] = pc
+            if rows:
+                out["ring_rows_differ"] = rows
         if (
             "store_rings" in bad and a["store_rings"].shape == b["store_rings"].shape
         ):  # (which column / ring slot / row)
