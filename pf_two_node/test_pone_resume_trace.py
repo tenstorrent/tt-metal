@@ -291,6 +291,12 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     try:
         e2s = {}
         for j, mode in enumerate(MODES):  # (every eager pass before the traces are enabled)
+            if (
+                SHIFT
+            ):  # (§15.6: the shifted geometry's eager reference FIRST: its rows [n, n + RS_SHIFT) of the views and key slabs
+                # (whole buffers in snap) then sit under E1 / E2 / T1 / T2 alike; run after E2 they were in T1 / T2's snapshots only, tbc4)
+                assert len(MODES) == 1, "RS_SHIFT: one mode a run (another mode's E3 would rewrite those rows)"
+                e3s[mode], e3_ms, _, e3_req = run(f"E3-{mode}", 8504 + 20 * j, mode, SHIFT)
             e1, _, _, _ = run(f"E1-{mode}", 8500 + 20 * j, mode)
             e2s[mode], eb, _, er = run(f"E2-{mode}", 8502 + 20 * j, mode)
             plan = plans[mode]
@@ -311,10 +317,8 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 eager_deterministic=diff(e1, e2s[mode]),
             )
             del e1
-            if SHIFT:  # (§15.6: the shifted geometry's eager reference)
-                e3s[mode], rec["modes"][mode]["eager_shift_b_ms"], _, rec["modes"][mode]["eager_shift_b_req_ms"] = run(
-                    f"E3-{mode}", 8504 + 20 * j, mode, SHIFT
-                )
+            if SHIFT:
+                rec["modes"][mode].update(eager_shift_b_ms=e3_ms, eager_shift_b_req_ms=e3_req)
         if MODES == ["plain"]:
             rec["eager_b_ms"], rec["eager_deterministic"] = (
                 rec["modes"]["plain"]["eager_b_ms"],
