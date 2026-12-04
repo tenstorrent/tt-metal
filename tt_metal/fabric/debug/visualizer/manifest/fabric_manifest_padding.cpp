@@ -82,10 +82,33 @@ std::vector<FieldIndex> list_fed_indices(ArgIndex index, FieldsOwner owner) {
     return fed;
 }
 
-// Claims `arg`, fed for parts of `owner`'s kind, at every index the builder feeds it at that isn't one of the router's
-// own parts.
+// Calls visit(arg, owner) for every indexed argument the manifest reads: each source table entry's, and each one
+// describe_router reads itself.
+template <typename Visit>
+void for_each_indexed_arg(Visit&& visit) {
+    for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
+        for (const MemberSource& source : SourceTable<Fields>::sources) {
+            std::visit([&](const auto& arg) { visit(arg, SourceTable<Fields>::owner); }, source.source);
+        }
+    });
+    for (const DescribeRouterIndexedArg& indexed : k_describe_router_indexed_args) {
+        visit(indexed.arg, indexed.owner);
+    }
+}
+
+// Adds `arg`'s names at the router's own parts of `owner`'s kind to `own_names`.
 template <typename Arg>
-void claim_padding_arg(RouterArgs& args, const Arg& arg, FieldsOwner owner, const RouterFieldIndices& indices) {
+void add_own_names(
+    const Arg& arg, FieldsOwner owner, const RouterFieldIndices& indices, std::set<std::string>& own_names) {
+    for (const FieldIndex& own : get_own_indices(indices, owner)) {
+        own_names.insert(format_arg_name(arg, own));
+    }
+}
+
+// Claims `arg`, fed for parts of `owner`'s kind, at every index the builder feeds it at whose name isn't in
+// `own_names`.
+template <typename Arg>
+void claim_padding_arg(RouterArgs& args, const Arg& arg, FieldsOwner owner, const std::set<std::string>& own_names) {
     // parse_runtime_args labels an edge's runtime values only for the edges the downstream mask sets, and marks the
     // teardown slots no edge takes as padding itself. An edge value nothing reads is a mask bit with no edge, so it
     // must fail.
@@ -93,10 +116,6 @@ void claim_padding_arg(RouterArgs& args, const Arg& arg, FieldsOwner owner, cons
         if (arg.index == ArgIndex::VC_AND_EDGE) {
             return;
         }
-    }
-    std::set<std::string> own_names;
-    for (const FieldIndex& own : get_own_indices(indices, owner)) {
-        own_names.insert(format_arg_name(arg, own));
     }
     for (const FieldIndex& fed : list_fed_indices(arg.index, owner)) {
         const std::string name = format_arg_name(arg, fed);
@@ -114,16 +133,11 @@ void claim_padding_arg(RouterArgs& args, const Arg& arg, FieldsOwner owner, cons
 }  // namespace
 
 void claim_router_padding(RouterArgs& args, const RouterFieldIndices& indices) {
-    for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
-        for (const MemberSource& source : SourceTable<Fields>::sources) {
-            std::visit(
-                [&](const auto& arg) { claim_padding_arg(args, arg, SourceTable<Fields>::owner, indices); },
-                source.source);
-        }
-    });
-    for (const DescribeRouterIndexedArg& indexed : k_describe_router_indexed_args) {
-        claim_padding_arg(args, indexed.arg, indexed.owner, indices);
-    }
+    // One argument can be read for parts of more than one kind, such as DISABLE_RX_CH{}_FORWARDING, which the receiver
+    // table reads per receiver's VC and describe_router per router VC. A name any of them owns isn't padding.
+    std::set<std::string> own_names;
+    for_each_indexed_arg([&](const auto& arg, FieldsOwner owner) { add_own_names(arg, owner, indices, own_names); });
+    for_each_indexed_arg([&](const auto& arg, FieldsOwner owner) { claim_padding_arg(args, arg, owner, own_names); });
 }
 
 }  // namespace tt::tt_fabric::manifest
