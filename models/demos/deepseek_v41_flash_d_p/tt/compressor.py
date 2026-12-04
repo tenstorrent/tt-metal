@@ -220,8 +220,12 @@ class SharedCompressRope(CompressRope):
             rm = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, m, self.width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
             )
-            # (dst page b <- src page q r m + r g0 + b r: mesh row q's compressed rows g0 + q m + b, b < m)
-            page_copy(t, rm, r * int(g0), 0, 1, nb=m, ss=r, ds=1, sp_stride=r * m)
+            # (dst page b <- src page q r m + r g0 + b r: mesh row q's compressed rows g0 + q m + b, b < m). The start r g0 is the
+            # chunk's token start S: under the chunk scalars (PONE_P_TRACE) an Ind of the table's start, so a captured chunk replays at
+            # ITS start (a direct int is a prepared program's runtime value: frozen at capture; c9 12-04 traced != eager)
+            s0 = r * int(g0)
+            s0v = chunk_scalars.start_ind(self.mesh, s0, 0, 1, s0)
+            page_copy(t, rm, s0 if s0v is None else s0v, 0, 1, nb=m, ss=r, ds=1, sp_stride=r * m)
             tl = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
             if tl is not rm:
                 dealloc(rm)

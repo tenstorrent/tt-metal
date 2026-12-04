@@ -185,3 +185,86 @@ def test_shared_compress_rope_rows_map_to_positions(P, monkeypatch, r, g0):
     if r > 1:
         with pytest.raises(AssertionError, match="rope table holds"):
             P.C.SharedCompressRope(mesh, short, max_seq, r)
+
+
+@pytest.mark.parametrize("r", [1, 2])
+@pytest.mark.parametrize("starts", [(0, 5120), (5120, 10240), (10240, 5120)])
+def test_shared_compress_rope_rows_replay_start(P, monkeypatch, r, starts):
+    """c9 12-04 (traced != eager): under the chunk scalars (PONE_P_TRACE=1) SharedCompressRope.rows hands page_copy its start r g0 as an
+    Ind of the chunk-scalar table (the chunk's token start), not a direct int: a captured call (its arguments frozen) replayed at another
+    chunk start reads THAT start's rows (a different row offset); the eager value equals the direct one. Off: a direct int as before.
+    """
+    monkeypatch.setenv("DS41_ROPE_IMPL", "on")
+    monkeypatch.setenv("DS41_POS_DYNAMIC", "on")
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    P.C.settings.refresh()
+    tt = P.C.ttnn
+    from models.demos.deepseek_v41_flash_d_p.tt import chunk_scalars as CS
+    from models.demos.deepseek_v41_flash_d_p.tt import indirect as IND
+    from models.demos.deepseek_v41_flash_d_p.tt import page_copy as PC
+
+    sp, max_seq, n, chunk = 4, 16384 * r, 1280, 5120
+    npos = max_seq + 64
+    host = {
+        k: (torch.arange(npos * 64, dtype=torch.float32).reshape(npos, 64) + (0.5 if k == "sin" else 0.0))
+        for k in ("cos", "sin")
+    }
+    ext = {
+        k: types.SimpleNamespace(dtype=tt.bfloat16, layout=tt.ROW_MAJOR_LAYOUT, shape=(npos, 64), host=v)
+        for k, v in host.items()
+    }
+
+    class Out:
+        def __init__(self, shape):
+            self.shape = list(shape)
+            self.d = {q: torch.zeros(int(shape[-2]), int(shape[-1])) for q in range(sp)}
+
+    monkeypatch.setattr(tt, "allocate_tensor_on_device", lambda shape, dt, lay, mesh, mc: Out(shape))
+    monkeypatch.setattr(tt, "to_layout", lambda t, *a, **k: t)
+    monkeypatch.setattr(tt, "Shape", lambda s: list(s))
+    mesh = types.SimpleNamespace(shape=(sp, 8))
+    cs = CS.instance(mesh)
+    calls = []
+
+    def run(call):  # (a page copy as the device runs it: an Ind evaluated against the table's current words)
+        src, dst, s0, d0, n_, nb, ss, ds, sp_stride = call
+        v = s0.value(cs.words) if isinstance(s0, IND.Ind) else int(s0)
+        for q in range(sp):
+            for b in range(nb):
+                for i in range(n_):
+                    dst.d[q][d0 + b * ds + i] = src.host[q * sp_stride + v + b * ss + i]
+        return v
+
+    def page_copy(src, dst, s0, d0, n_, nb=1, ss=0, ds=0, sp_stride=0):
+        calls.append((src, dst, s0, d0, n_, nb, ss, ds, sp_stride))
+        run(calls[-1])
+
+    monkeypatch.setattr(PC, "page_copy", page_copy)
+    monkeypatch.setattr(P.C, "rot_mats", lambda mesh: (None, None))
+    cr = P.C.SharedCompressRope(mesh, ext, max_seq, r)
+    m = n // sp
+    s_cap, s_rep = starts
+    cs.begin_chunk(s_cap, chunk)  # (the capture's chunk)
+    c, s = cr._rows(s_cap // r, n)
+    (cc, cs_) = calls[0], calls[1]
+    for k, call in (("cos", cc), ("sin", cs_)):
+        assert isinstance(call[2], IND.Ind) or s_cap == 0, (
+            k,
+            call[2],
+        )  # (start 0 = position 0: a direct 0 is right everywhere)
+    for q in range(sp):
+        pos = r * (s_cap // r + q * m + torch.arange(m))
+        assert torch.equal(c.d[q], host["cos"][pos]) and torch.equal(s.d[q], host["sin"][pos]), (q, r, starts)
+    if s_cap == 0:
+        return
+    # (a replay: the captured calls' arguments as they are, the table rewritten for the replay's chunk)
+    cs.begin_chunk(s_rep, chunk)
+    for call in (cc, cs_):
+        assert run(call) == s_rep != s_cap, (call[2], s_rep)
+    for q in range(sp):
+        pos = r * (s_rep // r + q * m + torch.arange(m))
+        assert torch.equal(cc[1].d[q], host["cos"][pos]) and torch.equal(cs_[1].d[q], host["sin"][pos]), (q, r, starts)
+    monkeypatch.setenv("PONE_P_TRACE", "0")  # (off: the direct int, as before)
+    calls.clear()
+    cr._rows(s_cap // r, n)
+    assert all(isinstance(call[2], int) and call[2] == s_cap for call in calls), [c_[2] for c_ in calls]
