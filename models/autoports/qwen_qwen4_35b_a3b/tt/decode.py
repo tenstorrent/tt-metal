@@ -107,6 +107,20 @@ class DecodeStack:
                 pool["__shared__"] = self.shared_pool
         hs = build_programs(fns)
         self.keys = keys  # (kind, L) per program, in run order
+        if os.environ.get("QMK_CB_MAP"):  # per program: the core with the highest static CB end and its largest CBs
+            seen = set()
+            for (kind, L), h in zip(keys, hs):
+                b = getattr(h, "b", None) or h.prog.b
+                cores = set().union(*(set(r["cores"]) for r in b.cb_reqs.values()))
+                c = max(cores, key=b.cb_bytes)
+                sig = (kind, b.cb_bytes(c))
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                top = sorted(((b._cb_page(r) * r["pages"], k) for k, r in b.cb_reqs.items()
+                              if r["tensor"] is None and tuple(c) in r["cores"]), reverse=True)[:8]  # fmt: skip
+                print(f"[cbmap] {kind}{'' if L is None else L} core {c}: end {b._l1_base() + b.cb_bytes(c)} "
+                      f"(base {b._l1_base()}); " + ", ".join(f"{k} {n}" for n, k in top), flush=True)  # fmt: skip
         if os.environ.get("QMK_L1_MAP"):
             for (kind, L), h in zip(keys, hs):
                 for t in h.prog.io:
