@@ -54,7 +54,9 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill_weights import (  # noqa
 )
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc  # noqa: E402
+
+KDIR = os.path.join(ksrc.MODEL_DIR, "kernels", "prefill")
 QSA_LAYERS = tuple(range(3, 40, 4))
 BLOCK_TOK = 128
 FP32, BF16 = ttnn.float32, ttnn.bfloat16
@@ -163,7 +165,7 @@ class QsaPrefill:
         cb = ttnn.CBDescriptor(total_size=2 * scr_bytes, core_ranges=self.crs, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=2 * scr_bytes)])  # fmt: skip
         kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
         return ttnn.ProgramDescriptor(
@@ -227,7 +229,7 @@ class QsaPrefill:
                 ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.uint32, page_size=rup(nbt * 4, 64))]),
         ]  # fmt: skip
         kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
@@ -282,7 +284,7 @@ class QsaPrefill:
         cbs = [cbd(0, FP32, 4096, 16), cbd(1, FP32, 4096, 20), cbd(2, FP32, 4096, 4), cbd(3, FP32, 4096, 8),
                cbd(4, FP32, 4096, 1), cbd(5, BF16, 2048, 16), cbd(6, FP32, 4096, 8)]  # fmt: skip
         kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
