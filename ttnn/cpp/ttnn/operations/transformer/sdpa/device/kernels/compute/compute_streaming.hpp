@@ -1032,9 +1032,9 @@ static void sdpa_inner_loop_step(
     constexpr uint32_t row_tiles = qkt_subblock_h * KT_stride;  // Use KT_stride for cb_qkt_im row width
     static_assert(!(use_padded_mask && ring_mode), "use_padded_mask and ring_mode are mutually exclusive");
 
-    // P@V interleave (ring joint, SDPA_RING_PV_INTERLEAVE): row group r's P@V and SALAD run in Phase 1, right after
-    // row group r + 1's Q@K^T and max reduce, so the FPU-bound P@V overlaps the pack thread's softmax work of the
-    // next rows instead of running as a separate phase. Same operations per row; only which row group's P@V is
+    // P@V interleave (ring joint, SDPA_RING_PV_INTERLEAVE): row group r's P@V and SALAD run in Phase 1, after the
+    // first column block of row group r + 2's Q@K^T, so the FPU-bound P@V overlaps the pack thread's softmax work of
+    // the next rows instead of running as a separate phase (the last two row groups drain after the loop). Same operations per row; only which row group's P@V is
     // split over column blocks (L1-accumulated) changes: the last instead of the first (accumulation order).
     // Rows' sum / output pushes wait until the K step ends; the last K step of the last ring iteration (row
     // normalization) keeps the two-phase path.
@@ -1224,6 +1224,15 @@ static void sdpa_inner_loop_step(
                 }
                 kt_index_offset += actual_sbw;
             }
+            if constexpr (il_ct) {
+                // Row group q_subblock - 2's P@V (its exp finished in the previous row's column loop) runs on the
+                // FPU while the pack thread still packs this column block's Q@K^T and the previous row's exp.
+                if (interleave_pv && q_subblock >= 2 && kt_subblock == 0) {
+                    MaybeDeviceZoneScopedN(profiling_enabled, "a59-ilpv");
+                    il_pv_row(q_subblock - 2);
+                    configure_row_pack_width(cb_qkt_im, actual_sbw);
+                }
+            }
         }
         // Restore float16b for mask/reduce after Q@KT.
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
@@ -1327,12 +1336,6 @@ static void sdpa_inner_loop_step(
             }
         }
 
-        if constexpr (il_ct) {
-            if (interleave_pv && q_subblock > 0) {
-                MaybeDeviceZoneScopedN(profiling_enabled, "a59-ilpv");
-                il_pv_row(q_subblock - 1);
-            }
-        }
 
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
@@ -1363,6 +1366,9 @@ static void sdpa_inner_loop_step(
         if (interleave_pv) {
             MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2il");
             const uint32_t r = q_num_subblocks - 1;
+            if (q_num_subblocks >= 2) {
+                il_pv_row(q_num_subblocks - 2);
+            }
             if (!il_v_ready) {
                 CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
                 CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
