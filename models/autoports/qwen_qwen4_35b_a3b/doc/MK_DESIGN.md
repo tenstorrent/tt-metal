@@ -224,6 +224,17 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   (3) B >= 8: fold VEC2 and DELTA into one tile (one unpack less per key tile) and unpack the 4 state tiles of a key
   tile with one copy_init; expected -10 % per item; the state-twice unpack stays (DST holds 8 fp32 tiles, an item 16).
   (4) B 8 balance: 64 items on 48 cores; an item per core needs 64 cores (the rectangles are busy with weights).
+- GDN speed, qmk agent (expected vs measured):
+  - SPLIT 4 at B 1 (GR agent's job): expected -2.5 us; measured standalone 12.0 -> 11.1 us (-0.9 looped, -1.8 on the
+    critical path). Default SPLIT 4 at B 1 when 32 cores fit (9bdf48f6f04).
+  - TR 1 input fixes: bf16 [1, 32] tiles (32-B face rows) read face 0 twice (pcc 0.23) -> landing offset per half
+    (f37c0c19428); GdnMk fp32 in_buf without in_perm was read as bf16 (NaN) -> format from in_buf.dtype (76f19b7a1a5).
+    test_mk_gdn_builder --tiny --inmode bf16 / fp32 / perm PASS at B 1 TR 1.
+  - Core budget (the layer's GDN gets ~24 cores outside the reader rectangles: B 8 = 3 items per core; in-layer L0
+    B 8 GDN 55.8 us after the in_proj end). test_mk_gdn_builder B 8, GDN end after the in_proj end: 24 cores 53.7,
+    48 cores 46.4 (expected ~38), 64 cores (48 + rectangle idle cores, MkBuilder.rect_idle_cores) 37.0 (expected
+    ~22), 64 + in_perm 32.9 us. Per-core ends spread 22 -> 37 us at one item per core: state DMA (4.2 MB read, 4.2 MB
+    written) shares DRAM with the in_proj / out_proj weight streams. Layer change sent to integration.
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
