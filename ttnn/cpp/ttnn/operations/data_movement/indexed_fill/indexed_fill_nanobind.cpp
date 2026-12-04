@@ -23,7 +23,7 @@ void bind_indexed_fill(nb::module_& mod) {
 
             Args:
                 batch_id (ttnn.Tensor): the indices, as a ROW_MAJOR UINT32 or INT32 tensor on device, interleaved in DRAM or L1. The indices run along its last dimension, and every other dimension must have size 1.
-                input_tensor_a (ttnn.Tensor): the tensor to fill, on device. Must have rank 4. A host tensor crashes the process instead of raising an error (https://github.com/tenstorrent/tt-metal/issues/67721).
+                input_tensor_a (ttnn.Tensor): the tensor to fill. Must have rank 4 and be on device; a host tensor raises an error.
                 input_tensor_b (ttnn.Tensor): the replacement slices, on device, with the same rank, dtype and layout as ``input_tensor_a``. Its size along ``dim`` must equal the number of indices, and every other dimension must match ``input_tensor_a``. Dims 0 and 1 of a TILE input, and dims 0, 1 and 2 of a ROW_MAJOR input, are filled without a permute, and then every dimension other than ``dim`` must also match in the padded shape.
 
             Keyword Args:
