@@ -48,6 +48,13 @@ void kernel_main() {
 
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
+#if MHC_ROT
+    // a42 "postrot": the unit's columns in an order rotated per core ((cl + q / 2) % CC), so the cores that run in
+    // step (same rows) hit different DRAM banks (pages of one column differ by multiples of CT); data order only
+#define MHC_ROTC(cl) (((cl) + (q >> 1)) % CC)
+#else
+#define MHC_ROTC(cl) (cl)
+#endif
 
     const uint32_t x_page = get_local_cb_interface(cb_x).fifo_page_size;
     const uint32_t y_page = get_local_cb_interface(cb_y).fifo_page_size;
@@ -136,17 +143,26 @@ void kernel_main() {
         return;
     }
 #endif
-    cbphi.reserve_back(N * CC * WT);
-    for (uint32_t o = 0; o < N; ++o) {
-        for (uint32_t cl = 0; cl < CC; ++cl) {
-            for (uint32_t w = 0; w < WT; ++w) {
-                noc.async_read(s_phi, cbphi, phi_page, {.page_id = (o * CT + q * CC + cl) * WT + w},
-                               {.offset_bytes = ((o * CC + cl) * WT + w) * phi_page});
+    auto read_phi = [&]() {
+        cbphi.reserve_back(N * CC * WT);
+        for (uint32_t o = 0; o < N; ++o) {
+            for (uint32_t cl = 0; cl < CC; ++cl) {
+                for (uint32_t w = 0; w < WT; ++w) {
+                    noc.async_read(s_phi, cbphi, phi_page, {.page_id = (o * CT + q * CC + cl) * WT + w},
+                                   {.offset_bytes = ((o * CC + cl) * WT + w) * phi_page});
+                }
             }
         }
-    }
-    noc.async_read_barrier();
-    cbphi.push_back(N * CC * WT);
+        noc.async_read_barrier();
+        cbphi.push_back(N * CC * WT);
+    };
+#if MHC_PHILATE
+    // a42 "postpl": phi read after the first unit's stream tiles (the compute kernel needs it only at the first
+    // unit's statistics), so its 64 KB+ per core do not delay the first mix
+    bool phi_done = false;
+#else
+    read_phi();
+#endif
 
     cbraw.reserve_back(2);  // private scratch, never pushed
     const uint32_t raw_base = get_write_ptr(cb_raw);
@@ -234,7 +250,7 @@ void kernel_main() {
         cbx.reserve_back(CC * N);
         cby.reserve_back(CC);
         for (uint32_t cl = 0; cl < CC; ++cl) {
-            const uint32_t c = q * CC + cl;
+            const uint32_t c = q * CC + MHC_ROTC(cl);
             for (uint32_t i = 0; i < N; ++i) {
                 noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c},
                                {.offset_bytes = (cl * N + i) * x_page});
@@ -247,7 +263,7 @@ void kernel_main() {
         if (false)
 #endif
         for (uint32_t cl = 0; cl < CC; ++cl) {
-            const uint32_t c = q * CC + cl;
+            const uint32_t c = q * CC + MHC_ROTC(cl);
             cbx.reserve_back(N);
             for (uint32_t i = 0; i < N; ++i) {
                 noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c}, {.offset_bytes = i * x_page});
@@ -258,5 +274,16 @@ void kernel_main() {
             cbx.push_back(N);
             cby.push_back(1);
         }
+#if MHC_PHILATE
+        if (!phi_done) {
+            read_phi();
+            phi_done = true;
+        }
+#endif
     }
+#if MHC_PHILATE
+    if (!phi_done) {  // (no units on this core: the compute kernel still waits for phi once)
+        read_phi();
+    }
+#endif
 }
