@@ -295,6 +295,90 @@ def test_full_ab(mesh_device):
     logger.info(f"FULL AB SUMMARY {json.dumps(summary, default=str)}")
 
 
+def _arm_apply(arm, tm, lm, a36k, rk, defaults):
+    """a50: one A/B arm's settings from its tokens (pad4, rows, rep, sk<N>, r2, gc4); the rest at the defaults."""
+    toks = set(arm.split("+"))
+    tm.ROWSPLIT["on"] = "rows" in toks
+    tm.COLSPLIT.clear()
+    tm.COLSPLIT.update(defaults["colsplit"])
+    if "rep" in toks:
+        tm.COLSPLIT.update(on=False, min_rows=0)
+    tm.PRESK_CORES = next((int(t[2:]) for t in toks if t.startswith("sk") and t[2:].isdigit()), defaults["sk"])
+    a36k.A36["router4"] = defaults["router4"] and "r2" not in toks
+    rk.SFPI["gc4"] = "gc4" in toks
+    return "pad4" in toks
+
+
+@MESH
+@pytest.mark.timeout(int(os.environ.get("MAGI2_RS_TIMEOUT", "3600")))
+def test_rowsplit_ab(mesh_device):
+    """a50: same-job A/B of arms (MAGI2_RS_AB = arm,arm,...; an arm = tokens joined by '+': pad4 = sequences padded to
+    whole tiles per TP device, rows = row-split residual, rep = replicated residual (no column split), sk<N> = presk
+    Sinkhorn cores, r2 = router2 (+ gres) instead of router4, gc4 = router 4-step SFPI pass) at full size, one CFG
+    step, untraced, alternated MAGI2_AB_REPS times after a warm-up of each; outputs (logical tokens) vs the first arm
+    and vs MAGI2_RS_REF (PCC, max diff). Writes rowsplit_ab.json."""
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+
+    arms = [a for a in os.environ.get("MAGI2_RS_AB", "").split(",") if a]
+    if not arms:
+        pytest.skip("set MAGI2_RS_AB")
+    ref_arm = os.environ.get("MAGI2_RS_REF", "")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model = pipe.transformer
+    model.speculate, model.trace = False, False
+    defaults = {"colsplit": dict(tm.COLSPLIT), "sk": tm.PRESK_CORES, "router4": a36k.A36["router4"]}
+    inputs = {}
+    for pad in (False, True):
+        lm.ROW_PAD["tp"] = model.layout.tp if pad else 1
+        inputs[pad] = _full_inputs(pipe, model, seconds)
+        logger.info(f"rowsplit ab: pad {pad}: rows per device {inputs[pad][0].local}")
+    lm.ROW_PAD["tp"] = 1
+
+    def step(pad):
+        pair, pair_rows, tv, ta = inputs[pad]
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+    res = {a: {"s": []} for a in arms}
+    outs = {}
+    for a in arms:  # warm-up (compile, plans) and outputs
+        try:
+            pad = _arm_apply(a, tm, lm, a36k, rk, defaults)
+            res[a]["first_s"] = round(step(pad)[0], 3)
+            outs[a] = [tuple(t.clone() for t in o) for o in step(pad)[1]]
+            res[a]["rowsplit_on_after"] = tm.ROWSPLIT["on"]
+        except Exception as e:  # noqa: BLE001 - recorded
+            res[a]["error"] = f"{type(e).__name__}: {e}"
+            logger.warning(f"rowsplit ab arm {a} failed: {res[a]['error']}")
+    ok = [a for a in arms if a in outs]
+    for _ in range(reps):
+        for a in ok:
+            pad = _arm_apply(a, tm, lm, a36k, rk, defaults)
+            res[a]["s"].append(round(step(pad)[0], 4))
+    for a in ok:
+        res[a]["median_s"] = sorted(res[a]["s"])[len(res[a]["s"]) // 2] if res[a]["s"] else None
+        for tag, b in (("vs_first", ok[0]), ("vs_ref", ref_arm)):
+            if b in outs and b != a:
+                res[a][f"pcc_{tag}"] = [round(_pcc(x, y), 7) for o1, o2 in zip(outs[a], outs[b]) for x, y in zip(o1, o2)]
+                res[a][f"maxdiff_{tag}"] = [float((x - y).abs().max()) for o1, o2 in zip(outs[a], outs[b])
+                                            for x, y in zip(o1, o2)]  # fmt: skip
+        logger.info(f"ROWSPLIT AB {a}: {json.dumps(res[a], default=str)}")
+    _arm_apply(arms[0], tm, lm, a36k, rk, defaults)
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "rowsplit_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+    logger.info(f"ROWSPLIT AB SUMMARY {json.dumps(res, default=str)}")
+
+
 @MESH
 @pytest.mark.timeout(1500)
 def test_sdpa_op_sweep_full(mesh_device):

@@ -324,6 +324,9 @@ class MeshLayout:
     # column-split residual (PreviewLayer, MAGI2_COLSPLIT): while set, `all_reduce` / `matmul_all_reduce` stop after
     # the reduce-scatter (device t keeps output columns t * C / tp ...: its own columns), no all-gather
     rs_only: bool = False
+    # a50 row-split residual (PreviewLayer._forward_rowsplit): with rs_only, the reduce-scatter along the rows (dim 2:
+    # device t keeps rows t * R / tp ... of the sum, all columns) instead of the columns
+    rs_rows: bool = False
 
     @property
     def sp(self) -> int:
@@ -339,6 +342,8 @@ class MeshLayout:
         if self.tp == 1:
             return x
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
+        if self.rs_only and self.rs_rows:
+            return reduce_scatter(self.ccl_manager, x, dim=2, mesh_axis=self.tp_axis)
         x = reduce_scatter(self.ccl_manager, x, dim=3, mesh_axis=self.tp_axis)
         if self.rs_only:
             return x
@@ -385,6 +390,15 @@ class MeshLayout:
             ttnn.deallocate(p)
         return out
 
+    def rows_local(self, s: ttnn.Tensor) -> ttnn.Tensor:
+        """a50: [1, 1, R, C] (the same on every TP device) -> [1, 1, R / tp, C]: device t keeps rows t * R / tp ...
+        (a local slice, no fabric)."""
+        return ttnn.mesh_partition(s, 2, cluster_axis=self.tp_axis)
+
+    def rows_full(self, s: ttnn.Tensor) -> ttnn.Tensor:
+        """Inverse of `rows_local`: the rows all-gathered over TP in device order."""
+        return all_gather(self.ccl_manager, s, dim=2, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
+
     def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
         """all_reduce(lin(x, masks)) (a row-parallel linear summed over TP, bf16); with MMRS the matmul and the
         reduce-scatter as one fused op (tt_dit's minimal_matmul_strided_reduce_scatter_async), then the all-gather."""
@@ -402,6 +416,8 @@ class MeshLayout:
         from ....utils.matmul import get_fused_mmrs_config
 
         ccl = self.ccl_manager
+        if self.rs_only and self.rs_rows:  # a50: the matmul, then the reduce-scatter along the rows
+            return self.all_reduce(matmul(x, w, dtype=ttnn.bfloat16, compute=compute))
         m, k, n = x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1]
         grid = self.mesh_device.compute_with_storage_grid_size()
         params = get_fused_mmrs_config(m, k, n, grid, ccl.num_links)
@@ -1104,8 +1120,14 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
     return -neg_qt * TILE, width
 
 
+# a50 (row-split residual, transformer_magi2.ROWSPLIT): sequences padded so each SP device's rows split into whole
+# tiles over the TP devices too (pad rows are padding as before). 1 = the old padding (multiple of 32 * sp).
+ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI2_ROWSPLIT", "0") == "1" else "1"))}
+
+
 def padded_len(n: int, sp: int) -> int:
-    return math.ceil(n / (TILE * sp)) * TILE * sp
+    q = TILE * sp * max(1, ROW_PAD["tp"])
+    return math.ceil(n / q) * q
 
 
 def _minimal_matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype) -> ttnn.Tensor | None:
