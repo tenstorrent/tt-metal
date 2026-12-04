@@ -743,6 +743,9 @@ TEST_F(AnyDispatchMeshDeviceSingleCardFixture, BufRwEveryRawFamilyIndependentlyO
         if (family.needs_multicast_peer && !has_peer_column) {
             continue;  // 1-column grid: nothing else exercises these 4, but don't fail the whole test over it
         }
+        if (family.name == "FAMILY_INLINE_DW_WRITE_SET_STATE" && dev->arch() == tt::ARCH::BLACKHOLE) {
+            continue;  // On Blackhole this API can only write to stream registers; this kernel targets L1
+        }
 
         KernelSpec k{
             .unique_id = KernelSpecName{"raw"},
