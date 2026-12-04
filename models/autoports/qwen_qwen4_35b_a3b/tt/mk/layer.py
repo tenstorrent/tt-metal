@@ -285,7 +285,7 @@ def build_pos_program(mesh, B: int, decode_t, pos_t, *, probe=False, tiny: bool 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
                     n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None,
-                    ple: dict | None = None, l1_extra=None) -> LayerHandle:  # fmt: skip
+                    ple: dict | None = None, l1_extra=None, pos_t=None) -> LayerHandle:  # fmt: skip
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
     the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256). ple (layer 1): dict(table=
     PleTable, state=DecodeState, w=PleWeights[, nw=32, ncores=4]): the PLE stage first (r += PLE out), the attention
@@ -309,15 +309,18 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
     h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
                            fidelity=PROJ_FID))  # fmt: skip
-    # GDN also takes the reader rectangles' idle cores (no role yet: B 8 GDN 53.7 -> 37.0 us, one item per core)
-    # the MoE router's cores are reserved first (GDN would take every free core at B >= 8)
-    rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
-    avail = free_cores(b, [PRODUCER] + lanes + rcores) + b.rect_idle_cores([PRODUCER] + lanes + rcores)
+    # GDN also takes the reader rectangles' idle cores (no role yet: B 8 GDN 53.7 -> 37.0 us, one item per core).
+    # pos_t (int32 [1, 32], DeviceState.shared_pos): slots at -1 keep their GDN state (idle slots)
+    avail = free_cores(b, [PRODUCER] + lanes) + b.rect_idle_cores([PRODUCER] + lanes)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
                         in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
-                        in_perm=True))  # fmt: skip
+                        in_perm=True, pos_t=pos_t))  # fmt: skip
+    # the MoE router runs on GDN cores after GDN (guest roles: its calls go into GDN's kernels behind a run flag)
+    rcores = [c for c in h.gdn.cores if c != PRODUCER][:n_router]
+    for c in rcores:
+        b.guest_of[f"prod_{c[0]}_{c[1]}"] = h.gdn.role_name
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
     h.in_buf, h.out_buf = in_buf, out_buf
     _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router,

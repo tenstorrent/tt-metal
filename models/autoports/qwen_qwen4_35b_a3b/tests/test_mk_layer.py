@@ -224,9 +224,15 @@ def run(args):
                                 print(f"PLE table upload {sum(table.upload_s):.0f} s", flush=True)
                             ple = dict(table=table, state=HS.DecodeState(mesh), w=PS.PleWeights(ck))
                         pools = ({}, {})
+                        gpos = None
+                        if args.idle:  # GDN reads the slot positions: idle slots (-1) keep their state
+                            gpos = ttnn.from_torch(torch.full((1, 32), -1, dtype=torch.int32), dtype=ttnn.int32,
+                                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                                   memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                                   mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
                         mk = lambda ex: build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype,  # noqa: E731
                                                         xp_wdtype=args.xp_wdtype, moe_ids=ids, tiny=args.tiny,
-                                                        l1_pool=pools[1], l1_extra=ex)  # fmt: skip
+                                                        l1_pool=pools[1], l1_extra=ex, pos_t=gpos)  # fmt: skip
                         if ple is None:
                             h = mk(None)
                         else:  # two programs alive together: build_programs fits both below each other's L1
@@ -267,6 +273,12 @@ def run(args):
                         if args.idle:
                             xin[1:] = float("nan")
                         stream.set(xin)
+                        if not qsa and gpos is not None:
+                            pv = torch.full((1, 32), -1, dtype=torch.int32)
+                            pv[0, 0] = P + t
+                            ttnn.copy_host_to_device_tensor(
+                                ttnn.from_torch(pv, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), gpos)  # fmt: skip
                         if h.ple is not None:
                             p_ = P + t
                             ple["state"].set(HS.DecodeState.rows([tok_ids[p_]] * B, [p_] * B,

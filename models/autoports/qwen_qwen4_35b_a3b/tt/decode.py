@@ -49,8 +49,11 @@ def glue_cores(mesh, B: int, tiny: bool = False):
 
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
-                 moe_ids=None, verbose=True, head: bool = False):  # fmt: skip
+                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool = False):  # fmt: skip
         self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
+        # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
+        # DeviceState pos (state.shared_pos) and the PosSync program
+        self.gdn_pos = gdn_pos
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.pools = {"gdn": {}, "qsa": {}}
         self.layers, self.handles, self.weights = list(layers), {}, {}
@@ -116,7 +119,8 @@ class DecodeStack:
             else:
                 gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
                 h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=self.moe_ids,
-                                    l1_pool=self.pools["gdn"], l1_extra=l1_extra)  # fmt: skip
+                                    l1_pool=self.pools["gdn"], l1_extra=l1_extra,
+                                    pos_t=state.shared_pos if self.gdn_pos else None)  # fmt: skip
         h.weights = lw  # keeps the layer's device weights alive with the program
         self.load_s += t1 - t0
         self.build_s += time.time() - t1
