@@ -1,554 +1,482 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
-//
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "groupnorm_device_operation.hpp"
-#include <tt-metalium/data_formats/tile_constants.hpp>
 
-#include "ttnn/tensor/tensor_ops.hpp"
-#include "ttnn/device_operation.hpp"
-#include "ttnn/operations/core/program_cache_l1.hpp"
-#include "ttnn/operations/normalization/groupnorm/groupnorm_grid_utils.hpp"
-#include "ttnn/operations/normalization/groupnorm/device/groupnorm_program_utils.hpp"
-#include "ttnn/operations/normalization/shard_spec_validation.hpp"
-#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
+
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+
+#include "ttnn/tensor/tensor_utils.hpp"
+
+namespace ttnn::operations::normalization::group_norm {
 
 using namespace tt::tt_metal;
 
-namespace ttnn::prim {
+namespace {
+
+constexpr std::string_view kOp = "group_norm";
+
+void refuse_axis(std::string_view axis, std::string_view value, std::string_view allowed) {
+    throw UnsupportedAxisValue(fmt::format("{}: {}={} not in SUPPORTED [{}]", kOp, axis, value, allowed));
+}
+
+bool is_sharded_layout(TensorMemoryLayout layout) {
+    return layout == TensorMemoryLayout::BLOCK_SHARDED || layout == TensorMemoryLayout::HEIGHT_SHARDED;
+}
+
+// Whether a sharded output with config `out` occupies exactly the L1 the input's shards do, so the kernels write it as
+// they write the input's own: same buffer type, layout and shard shape, and shard k on the input's k-th core. Another
+// orientation passes only where it leaves that core order unchanged (a one-row or one-column grid). Block sharding maps
+// a shard's (row, column) onto the grid by orientation rather than through one core list, so it needs the same one.
+bool same_shard_placement(const MemoryConfig& in, const MemoryConfig& out) {
+    if (in.buffer_type() != out.buffer_type() || in.memory_layout() != out.memory_layout() ||
+        !in.shard_spec().has_value() || !out.shard_spec().has_value()) {
+        return false;
+    }
+    const ShardSpec& a = *in.shard_spec();
+    const ShardSpec& b = *out.shard_spec();
+    if (a.shape != b.shape) {
+        return false;
+    }
+    if (in.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED && a.orientation != b.orientation) {
+        return false;
+    }
+    return corerange_to_cores(a.grid, std::nullopt, a.orientation == ShardOrientation::ROW_MAJOR) ==
+           corerange_to_cores(b.grid, std::nullopt, b.orientation == ShardOrientation::ROW_MAJOR);
+}
+
+// An interleaved input's output config: L1 interleaved when the caller asked for it, else DRAM interleaved.
+const MemoryConfig& interleaved_output_config(bool out_l1) {
+    return out_l1 ? ttnn::L1_MEMORY_CONFIG : ttnn::DRAM_MEMORY_CONFIG;
+}
+
+// The shard fit of the shard grid's bounding box for the spec's own shard shape: "none", "even", "ragged",
+// "illegal" (a block-shard row or column of the grid left without data) or "sparse" (a height-shard core without
+// rows).
+std::string_view shard_fit(
+    uint32_t rows,
+    uint32_t C,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    uint32_t sh,
+    uint32_t sw,
+    bool height,
+    bool col_major) {
+    if (height) {
+        const uint64_t n = uint64_t{grid_x} * grid_y;
+        if ((n - 1) * sh >= rows) {
+            return "sparse";
+        }
+        return sh * n == rows ? "even" : "ragged";
+    }
+    uint32_t gx = grid_x;
+    uint32_t gy = grid_y;
+    if (col_major) {
+        std::swap(gx, gy);
+    }
+    if (uint64_t{gy - 1} * sh >= rows || uint64_t{gx - 1} * sw >= C) {
+        return "illegal";
+    }
+    return (uint64_t{sh} * gy == rows && uint64_t{sw} * gx == C) ? "even" : "ragged";
+}
+
+void validate_output(const GroupNormParams& attrs, const GroupNormInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const Tensor& out = *t.output;
+    const TensorSpec expected = GroupNormDeviceOperation::compute_output_specs(attrs, t);
+    TT_FATAL(
+        out.logical_shape() == expected.logical_shape(),
+        "{}: output_tensor shape {} does not match {}",
+        kOp,
+        out.logical_shape(),
+        expected.logical_shape());
+    TT_FATAL(
+        out.dtype() == expected.data_type(),
+        "{}: output_tensor dtype {} does not match {}",
+        kOp,
+        out.dtype(),
+        expected.data_type());
+    TT_FATAL(
+        out.layout() == expected.layout(),
+        "{}: output_tensor layout {} does not match {}",
+        kOp,
+        out.layout(),
+        expected.layout());
+    TT_FATAL(
+        out.memory_config() == expected.memory_config(),
+        "{}: output_tensor memory config does not match the op's output memory config",
+        kOp);
+    TT_FATAL(
+        out.tensor_spec() == expected, "{}: output_tensor spec {} does not match {}", kOp, out.tensor_spec(), expected);
+}
+
+// Whether two buffers share memory: the same buffer type and overlapping per-bank address ranges (a view wraps the
+// same address in a Buffer of its own, so Buffer pointers are not compared).
+bool shares_memory(const Buffer& a, const Buffer& b) {
+    if (a.buffer_type() != b.buffer_type()) {
+        return false;
+    }
+    const uint64_t a_begin = a.address();  // smuggled-rta-ok: alias check, never an argument
+    const uint64_t b_begin = b.address();  // smuggled-rta-ok: alias check, never an argument
+    return a_begin < b_begin + b.aligned_size_per_bank() && b_begin < a_begin + a.aligned_size_per_bank();
+}
+
+// In place through output_tensor is refused: members read the pilot from other cores' shards and interleaved pass 2
+// re-reads its input, so a shared buffer could be overwritten before it is read (inplace=True is the safe route).
+// gamma and beta are read by every core while others write their output, so sharing memory with them is refused too.
+void validate_no_alias(const GroupNormInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const Buffer& out = *t.output->buffer();
+    TT_FATAL(
+        !shares_memory(out, *t.input.buffer()),
+        "{}: output_tensor must not share the input's memory (use inplace=True on a sharded input)",
+        kOp);
+    TT_FATAL(
+        !t.gamma.has_value() || !shares_memory(out, *t.gamma->buffer()),
+        "{}: output_tensor must not share gamma's memory",
+        kOp);
+    TT_FATAL(
+        !t.beta.has_value() || !shares_memory(out, *t.beta->buffer()),
+        "{}: output_tensor must not share beta's memory",
+        kOp);
+}
+
+}  // namespace
+
+bool rm_shard_sticks_padded(const Tensor& input) {
+    if (input.layout() != Layout::ROW_MAJOR || !input.is_sharded() || !input.memory_config().shard_spec().has_value()) {
+        return false;
+    }
+    const uint32_t stick_bytes = input.memory_config().shard_spec()->shape[1] * input.element_size();
+    return stick_bytes % input.buffer()->alignment() != 0;
+}
+
+GroupNormParams check_support(
+    const Tensor& input,
+    int64_t num_groups,
+    const std::optional<Tensor>& gamma,
+    const std::optional<Tensor>& beta,
+    double eps,
+    bool in_place,
+    const std::optional<MemoryConfig>& memory_config,
+    bool allow_padded_sticks) {
+    // (1) Structural ValueErrors.
+    const auto& shape = input.logical_shape();
+    if (shape.rank() != 4) {
+        throw std::invalid_argument(
+            fmt::format("{}: input rank must be 4 (N, 1, HW, C), got rank {}", kOp, shape.rank()));
+    }
+    if (shape[1] != 1) {
+        throw std::invalid_argument(fmt::format("{}: input shape[1] must be 1, got shape {}", kOp, shape));
+    }
+    const uint32_t N = shape[0];
+    const uint32_t HW = shape[2];
+    const uint32_t C = shape[3];
+    if (num_groups < 1 || C % static_cast<uint64_t>(num_groups) != 0) {
+        throw std::invalid_argument(fmt::format("{}: num_groups={} must be >= 1 and divide C={}", kOp, num_groups, C));
+    }
+    for (const auto& [name, t] :
+         {std::pair<std::string_view, const std::optional<Tensor>*>{"gamma", &gamma},
+          std::pair<std::string_view, const std::optional<Tensor>*>{"beta", &beta}}) {
+        if (t->has_value()) {
+            const auto& s = (*t)->logical_shape();
+            if (s.rank() != 4 || s[0] != 1 || s[1] != 1 || s[2] != 1 || s[3] != C) {
+                throw std::invalid_argument(
+                    fmt::format("{}: {} must have shape (1, 1, 1, {}), got {}", kOp, name, C, s));
+            }
+        }
+    }
+    const MemoryConfig& in_mc = input.memory_config();
+    const bool sharded = input.is_sharded();
+    const bool placed = sharded && in_mc.shard_spec().has_value();
+    if (in_place && !placed) {
+        throw std::invalid_argument(fmt::format("{}: inplace=True requires a sharded (L1) input", kOp));
+    }
+    // In place, the output is the input whatever memory_config says (native ignored it there too).
+    const bool requested_out_mc = sharded && !in_place && memory_config.has_value() && *memory_config != in_mc;
+    if (requested_out_mc && !same_shard_placement(in_mc, *memory_config)) {
+        throw std::invalid_argument(fmt::format(
+            "{}: with inplace=False, memory_config must be None, the sharded input's own memory config, or one that "
+            "places every shard on the same core (same buffer type, memory layout, shard shape and core order); "
+            "convert the result with ttnn.to_memory_config instead",
+            kOp));
+    }
+
+    // (2) Axes.
+    const auto* ref = gamma.has_value() ? &*gamma : (beta.has_value() ? &*beta : nullptr);
+    if (gamma.has_value() && beta.has_value() &&
+        (gamma->dtype() != beta->dtype() || gamma->layout() != beta->layout())) {
+        throw UnsupportedAxisValue(fmt::format(
+            "{}: gamma and beta must share dtype and layout (gamma {}/{}, beta {}/{})",
+            kOp,
+            gamma->dtype(),
+            gamma->layout(),
+            beta->dtype(),
+            beta->layout()));
+    }
+    const DataType dtype = input.dtype();
+    const bool is_tile = input.layout() == Layout::TILE;
+    const char* alignment = (HW % tt::constants::TILE_HEIGHT == 0 && C % tt::constants::TILE_WIDTH == 0)
+                                ? "tile_aligned"
+                                : (C % tt::constants::TILE_WIDTH != 0 ? "c_non_aligned" : "hw_non_aligned");
+    const TensorMemoryLayout mem_layout = in_mc.memory_layout();
+
+    // (3) SUPPORTED, in a fixed axis order.
+    if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && dtype != DataType::BFLOAT8_B) {
+        refuse_axis("dtype", fmt::format("{}", dtype), "BFLOAT16, FLOAT32, BFLOAT8_B");
+    }
+    if (!is_tile && input.layout() != Layout::ROW_MAJOR) {
+        refuse_axis("layout", fmt::format("{}", input.layout()), "TILE, ROW_MAJOR");
+    }
+    if (ref != nullptr) {
+        const DataType adt = ref->dtype();
+        if (adt != DataType::BFLOAT16 && adt != DataType::FLOAT32 && adt != DataType::BFLOAT8_B) {
+            refuse_axis("affine_dtype", fmt::format("{}", adt), "BFLOAT16, FLOAT32, BFLOAT8_B, none");
+        }
+        if (ref->layout() != Layout::TILE && ref->layout() != Layout::ROW_MAJOR) {
+            refuse_axis("affine_layout", fmt::format("{}", ref->layout()), "ROW_MAJOR, TILE, none");
+        }
+    }
+    if (mem_layout != TensorMemoryLayout::INTERLEAVED && !is_sharded_layout(mem_layout)) {
+        refuse_axis("memory_layout", fmt::format("{}", mem_layout), "INTERLEAVED, BLOCK_SHARDED, HEIGHT_SHARDED");
+    }
+    if (placed) {
+        const auto& spec = *in_mc.shard_spec();
+        const auto bbox = spec.grid.bounding_box();
+        // A TILE image keeps its pad rows in the shard: ceil(HW / 32) * 32 rows each.
+        const uint32_t shard_rows_per_image = is_tile ? tt::round_up(HW, tt::constants::TILE_HEIGHT) : HW;
+        const std::string_view fit = shard_fit(
+            N * shard_rows_per_image,
+            C,
+            bbox.end_coord.x - bbox.start_coord.x + 1,
+            bbox.end_coord.y - bbox.start_coord.y + 1,
+            spec.shape[0],
+            spec.shape[1],
+            mem_layout == TensorMemoryLayout::HEIGHT_SHARDED,
+            spec.orientation == ShardOrientation::COL_MAJOR);
+        if (fit != "even" && fit != "ragged") {
+            refuse_axis("shard_fit", fmt::format("'{}'", fit), "none, even, ragged");
+        }
+    }
+    // out_mem: on an interleaved input, an interleaved DRAM / L1 config (the entry reshards the result for a sharded
+    // one); anything else is no cell.
+    bool out_l1 = false;
+    if (!sharded && memory_config.has_value()) {
+        const bool interleaved = memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED;
+        out_l1 = interleaved && memory_config->buffer_type() == BufferType::L1;
+        if (!out_l1 && !(interleaved && memory_config->buffer_type() == BufferType::DRAM)) {
+            refuse_axis(
+                "out_mem",
+                fmt::format("{} {}", memory_config->buffer_type(), memory_config->memory_layout()),
+                "default, DRAM_INTERLEAVED, L1_INTERLEAVED (ttnn.group_norm also takes a sharded config)");
+        }
+    }
+    // The output's config, referenced rather than copied and reassigned: for a sharded input the requested one (placed
+    // as the input, checked above) or the input's own, else DRAM or L1 interleaved. The attributes below take their one
+    // copy of it.
+    const MemoryConfig& out_mc =
+        sharded ? (requested_out_mc ? *memory_config : in_mc) : interleaved_output_config(out_l1);
+
+    // (4) EXCLUSIONS (the sharded cells), in list order.
+    if (is_sharded_layout(mem_layout)) {
+        const bool block = mem_layout == TensorMemoryLayout::BLOCK_SHARDED;
+        const auto aff_dtype = ref != nullptr ? std::optional<DataType>(ref->dtype()) : std::nullopt;
+        const bool aff_tile = ref != nullptr && ref->layout() == Layout::TILE;
+        // The message is formatted only when a cell refuses: a call that passes formats nothing.
+        auto excluded = [&](std::string_view cell) {
+            throw ExcludedCell(
+                fmt::format("{}: unsupported combination: {{'memory_layout': {}, {}}}", kOp, mem_layout, cell));
+        };
+        if (block) {
+            if (aff_tile) {
+                excluded("'affine_layout': TILE");
+            }
+            if (dtype == DataType::BFLOAT8_B) {
+                excluded("'dtype': BFLOAT8_B");
+            }
+            if (aff_dtype == DataType::BFLOAT8_B) {
+                excluded("'affine_dtype': BFLOAT8_B");
+            }
+        } else {
+            if (dtype == DataType::BFLOAT8_B) {
+                excluded("'dtype': BFLOAT8_B");
+            }
+            if (aff_dtype == DataType::BFLOAT8_B) {
+                excluded("'affine_dtype': BFLOAT8_B");
+            }
+            if (aff_tile) {
+                excluded("'affine_layout': TILE");
+            }
+        }
+        // TILE shards exclude an image's pad rows in compute (GN_PAD_HR); ROW_MAJOR shards are not verified there.
+        if (std::string_view(alignment) == "hw_non_aligned" && !is_tile) {
+            excluded("'alignment': 'hw_non_aligned', 'layout': ROW_MAJOR");
+        }
+        // C % 32 != 0 runs on ROW_MAJOR shards: compute tilizes lcm(sw, 32) / sw consecutive sticks as one tile row.
+        // TILE shards and HW % 32 != 0 images stay refused.
+        if (std::string_view(alignment) == "c_non_aligned" &&
+            (is_tile || HW % tt::constants::TILE_HEIGHT != 0 || !placed)) {
+            excluded("'alignment': 'c_non_aligned'");
+        }
+        if (!allow_padded_sticks && rm_shard_sticks_padded(input)) {
+            throw ExcludedCell(fmt::format(
+                "{}: unsupported combination: {{'memory_layout': {}, 'layout': ROW_MAJOR}}: a shard stick of {} "
+                "channels is {} B, not a multiple of the {} B L1 alignment, so the shard's sticks are padded and not "
+                "contiguous",
+                kOp,
+                mem_layout,
+                in_mc.shard_spec()->shape[1],
+                in_mc.shard_spec()->shape[1] * input.element_size(),
+                input.buffer()->alignment()));
+        }
+    }
+
+    return GroupNormParams{
+        .num_groups = static_cast<uint32_t>(num_groups),
+        .eps = eps,
+        .in_place = in_place,
+        .output_memory_config = out_mc,
+        .out_l1 = out_l1,
+    };
+}
 
 GroupNormDeviceOperation::program_factory_t GroupNormDeviceOperation::select_program_factory(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input = tensor_args.input;
-
-    if (input.is_sharded()) {
-        return GroupNormDeviceOperation::GroupNormShardedProgramFactory{};
-    }
-
-    // For non-sharded: determine if we need mcast or no-mcast based on batch vs virtual rows
-    const auto& program_config = std::get<GroupNormMultiCoreProgramConfig>(args.program_config);
-    CoreCoord grid_size = program_config.compute_with_storage_grid_size;
-    uint32_t batch = input.padded_shape()[0];
-    uint32_t W = input.padded_shape()[3];
-    uint32_t num_virtual_cols =
-        ttnn::operations::normalization::compute_num_virtual_cols(grid_size.x, args.num_groups, W);
-    TT_FATAL(
-        num_virtual_cols > 0,
-        "group_norm: No valid num_virtual_cols for grid_x={}, num_groups={}, W={}. "
-        "Channels must be aligned to tile width and divisible by num_groups.",
-        grid_size.x,
-        args.num_groups,
-        W);
-
-    uint32_t num_actual_rows = grid_size.y;
-    uint32_t num_virtual_rows = (grid_size.x / num_virtual_cols) * num_actual_rows;
-
-    if (batch >= num_virtual_rows) {
-        return GroupNormDeviceOperation::GroupNormNoMcastProgramFactory{};
-    }
-    return GroupNormDeviceOperation::GroupNormMcastProgramFactory{};
-}
-
-GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input = tensor_args.input;
-    if (input.is_sharded() || !args.use_welford) {
-        return {};
-    }
-
-    const auto& config = std::get<GroupNormMultiCoreProgramConfig>(args.program_config);
-    const auto& shape = input.padded_shape();
-    const std::uint32_t tile_height = input.tensor_spec().tile().get_height();
-    const std::uint32_t tile_width = input.tensor_spec().tile().get_width();
-    const std::uint32_t num_batches = shape[0];
-    const std::uint32_t height = shape[1] * shape[2] * num_batches;
-    const std::uint32_t width = shape[3];
-    const std::uint32_t num_groups = args.num_groups;
-    const auto grid = config.compute_with_storage_grid_size;
-    if (tile_height == 0 || tile_width == 0 || height == 0 || width == 0 || num_groups == 0 || grid.x == 0 ||
-        grid.y == 0 || height % tile_height != 0 || width % tile_width != 0 || width % num_groups != 0) {
-        return {};
-    }
-    const auto geometry =
-        derive_groupnorm_interleaved_geometry(height, width, num_batches, num_groups, grid, tile_height, tile_width);
-    if (!geometry.valid) {
-        return {};
-    }
-
-    std::uint32_t num_out_blocks = config.num_out_blocks;
-    if (num_out_blocks == static_cast<std::uint32_t>(-1)) {
-        num_out_blocks = groupnorm_heuristic_num_out_blocks(
-            shape[1] * shape[2] * shape[3], geometry.num_virtual_cols * geometry.num_virtual_rows);
-    }
-    if (num_out_blocks == 0 || num_out_blocks > geometry.block_height_tiles_group_1 ||
-        (geometry.block_height_tiles_group_2 > 0 && num_out_blocks > geometry.block_height_tiles_group_2)) {
-        return {};
-    }
-
-    const auto input_format = datatype_to_dataformat_converter(input.dtype());
-    const auto output_format = datatype_to_dataformat_converter(config.out_data_format);
-    const auto intermediate_format = datatype_to_dataformat_converter(config.im_data_format);
-    auto gamma_beta_format = tt::DataFormat::Float16_b;
-    if (tensor_args.gamma.has_value()) {
-        gamma_beta_format = datatype_to_dataformat_converter(tensor_args.gamma->dtype());
-    }
-    if (tensor_args.beta.has_value()) {
-        gamma_beta_format = datatype_to_dataformat_converter(tensor_args.beta->dtype());
-    }
-    const auto mask_format = tensor_args.input_mask.has_value()
-                                 ? datatype_to_dataformat_converter(tensor_args.input_mask->dtype())
-                                 : tt::DataFormat::Float16_b;
-    const std::uint32_t input_tile_size = tt::tile_size(input_format);
-    const std::uint32_t output_tile_size = tt::tile_size(output_format);
-    const std::uint32_t intermediate_tile_size = tt::tile_size(intermediate_format);
-    const std::uint32_t gamma_beta_tile_size = tt::tile_size(gamma_beta_format);
-    const std::uint32_t mask_tile_size = tt::tile_size(mask_format);
-    const std::uint32_t epsilon_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
-    const bool reader_repack_output = geometry.per_core_width % tile_width != 0;
-    const bool untilize_output = config.output_layout == Layout::ROW_MAJOR;
-    const std::uint32_t input_mask_size = geometry.block_width_tiles * geometry.groups_per_core * mask_tile_size;
-    const std::uint32_t repack_size = geometry.per_core_width_tiles * input_tile_size * 2;
-    const std::uint32_t gamma_size = geometry.per_core_width_tiles * gamma_beta_tile_size;
-    const std::uint32_t beta_size = geometry.per_core_width_tiles * gamma_beta_tile_size;
-    const std::uint32_t partial_stats_size = 2 * intermediate_tile_size;
-    const std::uint32_t global_stats_size = partial_stats_size * geometry.groups_per_core;
-    const std::uint32_t normalisation_stats_size = intermediate_tile_size * geometry.groups_per_core;
-
-    const auto fits_group = [&](std::uint32_t block_height) {
-        if (block_height == 0) {
-            return false;
-        }
-        const std::uint32_t block_tiles = block_height / num_out_blocks * geometry.block_width_tiles;
-        const std::uint32_t input_staging_size = block_tiles * input_tile_size;
-        const GroupNormInterleavedCbFootprint footprint{
-            .output = block_tiles * output_tile_size,
-            .input_staging = input_staging_size,
-            .untilize_output = untilize_output ? input_staging_size : 0,
-            .epsilon = epsilon_tile_size,
-            .gamma = tensor_args.gamma.has_value() ? gamma_size : 0,
-            .beta = tensor_args.beta.has_value() ? beta_size : 0,
-            .input_mask = input_mask_size,
-            .repack = reader_repack_output ? repack_size : 0,
-            .x = intermediate_tile_size,
-            .xmm = 2 * intermediate_tile_size,
-            .xmm3 = block_tiles * intermediate_tile_size,
-            .partial_stats = partial_stats_size,
-            .global_stats = global_stats_size,
-            .normalisation_stats = normalisation_stats_size,
-        };
-        const std::uint64_t replay_size =
-            static_cast<std::uint64_t>(block_height) * geometry.per_core_width_tiles * input_tile_size;
-        return footprint.total_with_input(replay_size) <
-               ttnn::operations::core::usable_program_l1_capacity(input.device());
-    };
-
-    return {
-        .replay_group_1 = fits_group(geometry.block_height_tiles_group_1),
-        .replay_group_2 = fits_group(geometry.block_height_tiles_group_2),
-    };
-}
-
-ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    if (tensor_args.input.is_sharded()) {
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<GroupNormDeviceOperation>, operation_attributes, tensor_args);
-    }
-    const auto plan = select_interleaved_plan(operation_attributes, tensor_args);
-    return ttsl::hash::hash_objects_with_default_seed(
-        ttsl::hash::type_hash<GroupNormDeviceOperation>,
-        operation_attributes,
-        tensor_args,
-        plan.replay_group_1,
-        plan.replay_group_2);
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
+    return GroupNormMeshWorkloadFactory{};
 }
 
 void GroupNormDeviceOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& a = tensor_args.input;
-    const auto& gamma = tensor_args.gamma;
-    const auto& beta = tensor_args.beta;
-    const auto& input_mask = tensor_args.input_mask;
-    const auto& negative_mask = tensor_args.negative_mask;
-    const uint32_t tile_height = a.tensor_spec().tile().get_height();
-    const uint32_t tile_width = a.tensor_spec().tile().get_width();
-
-    TT_FATAL(
-        a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32,
-        "Input tensor must be BFLOAT16 or FLOAT32, got: {}",
-        a.dtype());
-    TT_FATAL(a.storage_type() == StorageType::DEVICE, "Operands to groupnorm need to be on device!");
-    TT_FATAL(a.is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
-    TT_FATAL(
-        !(args.use_welford && a.device()->arch() == tt::ARCH::QUASAR),
-        "group_norm with use_welford=True is not supported on Quasar; the two-pass SFPU implementation currently "
-        "supports Wormhole and Blackhole only.");
-    if (a.layout() == Layout::TILE) {
-        TT_FATAL(
-            tile_height == tt::constants::TILE_HEIGHT && tile_width == tt::constants::TILE_WIDTH,
-            "GroupNorm TILE input requires tile shape {}x{}, got: {}x{}",
-            tt::constants::TILE_HEIGHT,
-            tt::constants::TILE_WIDTH,
-            tile_height,
-            tile_width);
-    }
-    TT_FATAL(args.num_groups > 0, "num_groups must be greater than 0, got {}", args.num_groups);
-    TT_FATAL(a.padded_shape()[3] % args.num_groups == 0, "channel must be divisible by num_groups!");
-    TT_FATAL(a.padded_shape()[1] == 1, "input tensor shape[1] must be 1!");
-    TT_FATAL(
-        (a.padded_shape()[1] * a.padded_shape()[2]) % tile_height == 0,
-        "H*W ({}*{}) must be a multiple of the tile height ({})",
-        a.padded_shape()[1],
-        a.padded_shape()[2],
-        tile_height);
-
-    // ROW_MAJOR (interleaved) input/output is only supported on the tile-reduction group_norm path.
-    if (args.use_welford && !a.is_sharded()) {
-        const Layout output_layout =
-            std::visit([](const auto& config) -> Layout { return config.output_layout; }, args.program_config);
-        TT_FATAL(
-            a.layout() == Layout::TILE && output_layout == Layout::TILE,
-            "group_norm: ROW_MAJOR interleaved input/output is not supported on the SFPU two-pass path yet. "
-            "Use TILE layout for both input and output, or use the tile-reduction path "
-            "(use_welford=false).");
-    }
-
-    if (a.is_sharded()) {
-        const auto& shard_spec = a.shard_spec().value();
-        const auto bbox = shard_spec.grid.bounding_box();
-        const auto bbox_grid = ttnn::operations::normalization::core_grid_from_shard_bounding_box(bbox);
-        const uint32_t bbox_num_cores = bbox_grid.x * bbox_grid.y;
-        TT_FATAL(
-            shard_spec.grid.num_cores() == bbox_num_cores,
-            "Sharded groupnorm does not support non-rectangular core grids. "
-            "The shard spec grid has {} cores but its bounding box spans {} cores ({} x {}).",
-            shard_spec.grid.num_cores(),
-            bbox_num_cores,
-            bbox_grid.x,
-            bbox_grid.y);
-
-        const auto program_grid =
-            std::visit([](const auto& config) { return config.compute_with_storage_grid_size; }, args.program_config);
-        ttnn::operations::normalization::detail::validate_sharded_input(
-            a, program_grid, /*require_shard_width_tile_aligned=*/false);
-    }
-    // Row-major gamma/beta: each channel shard (the whole C if interleaved) reads its width rounded up to tile rows.
-    const uint32_t num_channels = a.padded_shape()[3];
-    const uint32_t channels_per_core = a.is_sharded() ? a.shard_spec().value().shape[1] : num_channels;
-    const uint32_t gamma_beta_num_rows =
-        (num_channels / channels_per_core) * ((channels_per_core + tile_width - 1) / tile_width);
-    if (gamma.has_value()) {
-        if (gamma.value().layout() == Layout::TILE) {
-            TT_FATAL(
-                a.padded_shape()[3] == gamma.value().padded_shape()[3],
-                "{} != {}",
-                a.padded_shape()[3],
-                gamma.value().padded_shape()[3]);
-            TT_FATAL(a.device() == gamma.value().device(), "Input and gamma tensors must be on same device");
-            TT_FATAL(gamma.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
-            TT_FATAL(
-                gamma.value().padded_shape()[2] == tile_height,
-                "Gamma tensor height must equal tile height ({}), got: {}",
-                tile_height,
-                gamma.value().padded_shape()[2]);
-        } else {
-            TT_FATAL(
-                gamma.value().layout() == Layout::ROW_MAJOR,
-                "Gamma tensor must have ROW_MAJOR layout, got: {}",
-                gamma.value().layout());
-            TT_FATAL(
-                (gamma.value().padded_shape()[3] == tile_width),
-                "Gamma tensor inner dimension must equal tile width ({}), got: {}",
-                tile_width,
-                gamma.value().padded_shape()[3]);
-            TT_FATAL(
-                gamma.value().physical_volume() / tile_width == gamma_beta_num_rows,
-                "Gamma tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
-                gamma.value().physical_volume() / tile_width,
-                num_channels,
-                gamma_beta_num_rows,
-                tile_width);
-            TT_FATAL(a.device() == gamma.value().device(), "Input and gamma tensors must be on same device");
-            TT_FATAL(gamma.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
-            TT_FATAL(
-                gamma.value().dtype() == DataType::BFLOAT16 || gamma.value().dtype() == DataType::FLOAT32,
-                "Gamma tensor must be BFLOAT16 or FLOAT32, got: {}",
-                gamma.value().dtype());
-        }
-        if (beta.has_value()) {
-            TT_FATAL(
-                gamma.value().layout() == beta.value().layout(),
-                "Gamma and beta must have the same layout, got gamma: {} vs beta: {}",
-                gamma.value().layout(),
-                beta.value().layout());
-            TT_FATAL(
-                gamma.value().dtype() == beta.value().dtype(),
-                "Gamma and beta must have the same dtype (the program factories use a single gamma/beta "
-                "CB format for both), got gamma: {} vs beta: {}",
-                gamma.value().dtype(),
-                beta.value().dtype());
-        }
-    }
-
-    if (beta.has_value()) {
-        if (beta.value().layout() == Layout::TILE) {
-            TT_FATAL(
-                a.padded_shape()[3] == beta.value().padded_shape()[3],
-                "Input and beta inner dimensions must match, got input: {} vs beta: {}",
-                a.padded_shape()[3],
-                beta.value().padded_shape()[3]);
-            TT_FATAL(a.device() == beta.value().device(), "Input and beta tensors must be on same device");
-            TT_FATAL(beta.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
-            TT_FATAL(
-                beta.value().padded_shape()[2] == tile_height,
-                "Beta tensor height must equal tile height ({}), got: {}",
-                tile_height,
-                beta.value().padded_shape()[2]);
-        } else {
-            TT_FATAL(
-                beta.value().layout() == Layout::ROW_MAJOR,
-                "Beta tensor must have ROW_MAJOR layout, got: {}",
-                beta.value().layout());
-            TT_FATAL(
-                beta.value().padded_shape()[3] == tile_width,
-                "Beta tensor inner dimension must equal tile width ({}), got: {}",
-                tile_width,
-                beta.value().padded_shape()[3]);
-            TT_FATAL(
-                beta.value().physical_volume() / tile_width == gamma_beta_num_rows,
-                "Beta tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
-                beta.value().physical_volume() / tile_width,
-                num_channels,
-                gamma_beta_num_rows,
-                tile_width);
-            TT_FATAL(a.device() == beta.value().device(), "Input and beta tensors must be on same device");
-            TT_FATAL(beta.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
-            TT_FATAL(
-                beta.value().dtype() == DataType::BFLOAT16 || beta.value().dtype() == DataType::FLOAT32,
-                "Beta tensor must be BFLOAT16 or FLOAT32, got: {}",
-                beta.value().dtype());
-        }
-    }
-
-    if (input_mask.has_value()) {
-        TT_FATAL(
-            input_mask.value().layout() == Layout::TILE,
-            "Input mask must have TILE layout, got: {}",
-            input_mask.value().layout());
-        TT_FATAL(
-            input_mask.value().storage_type() == StorageType::DEVICE,
-            "Input mask must be on device, got storage type: {}",
-            input_mask.value().storage_type());
-        TT_FATAL(input_mask.value().is_allocated(), "Input mask must be allocated in buffers on device!");
-        TT_FATAL(a.device() == input_mask.value().device(), "Input and input mask tensors must be on same device");
-        // For non-tile-aligned H*W on the tile-reduction path the mask carries a second, row-masked copy
-        // of every group; that is the only reason dim1 may be 2 * num_groups.
-        const bool row_mask_doubled = !args.use_welford && (a.logical_shape()[2] != a.padded_shape()[2]);
-        const uint32_t expected_mask_groups = args.num_groups * (row_mask_doubled ? 2 : 1);
-        TT_FATAL(
-            input_mask.value().padded_shape()[1] == expected_mask_groups,
-            "Input mask dim1 must be {} ({}num_groups={}), got: {}",
-            expected_mask_groups,
-            row_mask_doubled ? "2 x " : "",
-            args.num_groups,
-            input_mask.value().padded_shape()[1]);
-        TT_FATAL(
-            input_mask.value().padded_shape()[2] == tile_height,
-            "Input mask height must equal tile height ({}), got: {}",
-            tile_height,
-            input_mask.value().padded_shape()[2]);
-        TT_FATAL(
-            input_mask.value().padded_shape()[3] % tile_width == 0,
-            "Input mask inner dimension must be divisible by tile width ({}), got: {}",
-            tile_width,
-            input_mask.value().padded_shape()[3]);
-    }
-
-    // Negative mask tensor is used to reduce the number of CB's used in the sharded version of the kernel by
-    // overlapping the CB's used for tilized input and output. (The kernel is in fact row major variant, but is
-    // internally tilizing RM into tilized inputs) Valid only if sharded program is used, and input and output tensors
-    // are in row major layout.
-    if (negative_mask.has_value()) {
-        TT_FATAL(
-            negative_mask.value().layout() == Layout::TILE,
-            "Negative mask must have TILE layout, got: {}",
-            negative_mask.value().layout());
-        TT_FATAL(
-            negative_mask.value().storage_type() == StorageType::DEVICE,
-            "Negative mask must be on device, got storage type: {}",
-            negative_mask.value().storage_type());
-        TT_FATAL(negative_mask.value().is_allocated(), "Negative mask must be allocated in buffers on device!");
-        TT_FATAL(
-            a.device() == negative_mask.value().device(), "Input and negative mask tensors must be on same device");
-        TT_FATAL(
-            negative_mask.value().padded_shape()[1] == args.num_groups,
-            "Negative mask padded shape[1] must be equal to num_groups, but is {} and num_groups is {}",
-            negative_mask.value().padded_shape()[1],
-            args.num_groups);
-        TT_FATAL(
-            negative_mask.value().padded_shape()[2] == tile_height,
-            "Negative mask padded shape[2] must equal tile height, but is {} and tile_height is {}",
-            negative_mask.value().padded_shape()[2],
-            tile_height);
-        TT_FATAL(
-            negative_mask.value().padded_shape()[3] % tile_width == 0,
-            "Negative mask padded shape[3] must be divisible by tile_width, but is {} and tile_width is {}",
-            negative_mask.value().padded_shape()[3],
-            tile_width);
-        TT_FATAL(a.is_sharded(), "Negative mask support is only available for sharded input tensors.");
-        // The Welford compute kernels have no negative-mask path.
-        TT_FATAL(!args.use_welford, "Negative mask is not supported with use_welford=True.");
-        TT_FATAL(
-            a.layout() == Layout::ROW_MAJOR,
-            "If using negative mask, input tensor must be in ROW_MAJOR layout, but layout is {}",
-            a.layout());
-        Layout output_layout =
-            std::visit([](const auto& config) -> Layout { return config.output_layout; }, args.program_config);
-        TT_FATAL(
-            output_layout == Layout::ROW_MAJOR,
-            "If using negative mask, output tensor must be in ROW_MAJOR layout, but layout is {}",
-            output_layout);
-    }
-
-    // synthesize_negative_mask makes the sharded writer kernel build the per-group
-    // selector directly in L1 instead of reading a tensor.
-    // This attribute is determined by ttnn::group_norm itself (see needs_negative_mask_overlap)
-    if (args.synthesize_negative_mask) {
-        TT_FATAL(
-            a.is_sharded(),
-            "group_norm: synthesize_negative_mask is only supported for sharded inputs (the interleaved factories "
-            "have no negative-mask code path).");
-        // The Welford kernels have no negative-mask path at all.
-        TT_FATAL(!args.use_welford, "group_norm: synthesize_negative_mask is not supported with use_welford=True.");
-        // Mirrors the layout requirements enforced above for a caller-supplied negative_mask tensor.
-        TT_FATAL(
-            a.layout() == Layout::ROW_MAJOR,
-            "group_norm: synthesize_negative_mask requires a ROW_MAJOR input tensor, but layout is {}",
-            a.layout());
-        Layout output_layout =
-            std::visit([](const auto& config) -> Layout { return config.output_layout; }, args.program_config);
-        TT_FATAL(
-            output_layout == Layout::ROW_MAJOR,
-            "group_norm: synthesize_negative_mask requires a ROW_MAJOR output layout, but layout is {}",
-            output_layout);
-    }
-
-    // For non-sharded DRAM tensors, validate that the grid produces uniform
-    // multicast groups.  Non-uniform groups cause a deadlock because the sender
-    // kernel waits for an exact semaphore count equal to (group_size - 1).
-    if (!a.is_sharded()) {
-        if (const auto* mc_config = std::get_if<GroupNormMultiCoreProgramConfig>(&args.program_config)) {
-            CoreCoord grid_size = mc_config->compute_with_storage_grid_size;
-            uint32_t W = a.padded_shape()[3];
-            uint32_t num_batches = a.padded_shape()[0];
-            uint32_t nvc = ttnn::operations::normalization::compute_num_virtual_cols(grid_size.x, args.num_groups, W);
-            if (nvc > 0) {
-                uint32_t num_virtual_rows = (grid_size.x / nvc) * grid_size.y;
-                TT_FATAL(
-                    num_virtual_rows < num_batches || num_virtual_rows % num_batches == 0,
-                    "group_norm: The core grid (x={}, y={}) produces num_virtual_rows={} which is not "
-                    "divisible by num_batches={}. This creates non-uniform multicast groups and will "
-                    "deadlock. Use determine_expected_group_norm_dram_grid_size() with num_batches to select a valid "
-                    "grid.",
-                    grid_size.x,
-                    grid_size.y,
-                    num_virtual_rows,
-                    num_batches);
-            }
-        }
-    }
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // The entry checked the support contract and the key solved the plan (PlanNotImplemented there).
+    TT_FATAL(!attrs.in_place || t.input.is_sharded(), "{}: inplace=True requires a sharded (L1) input", kOp);
+    validate_output(attrs, t);
+    validate_no_alias(t);
 }
 
-tt::tt_metal::TensorSpec GroupNormDeviceOperation::compute_output_specs(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input_tensor = tensor_args.input;
-
-    return std::visit(
-        [&](const auto& program_config) -> spec_return_value_t {
-            using ProgramConfigType = std::decay_t<decltype(program_config)>;
-            if (program_config.inplace) {
-                if constexpr (std::is_same_v<ProgramConfigType, GroupNormShardedMultiCoreProgramConfig>) {
-                    return input_tensor.tensor_spec();
-                } else {
-                    TT_THROW("inplace groupnorm not supported for unsharded tensors");
-                }
-            }
-
-            auto mem_config = args.output_mem_config;
-            return tt::tt_metal::TensorSpec(
-                input_tensor.logical_shape(),
-                tt::tt_metal::experimental::tensor_layout_from_padded_shape(
-                    program_config.out_data_format,
-                    PageConfig(program_config.output_layout),
-                    mem_config,
-                    input_tensor.logical_shape(),
-                    input_tensor.padded_shape()));
-        },
-        args.program_config);
+void GroupNormDeviceOperation::validate_on_program_cache_hit(
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
+    validate_no_alias(t);
 }
 
-Tensor GroupNormDeviceOperation::create_output_tensors(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input_tensor = tensor_args.input;
-
-    return std::visit(
-        [&](const auto& program_config) -> tensor_return_value_t {
-            using ProgramConfigType = std::decay_t<decltype(program_config)>;
-            if (program_config.inplace) {
-                if constexpr (std::is_same_v<ProgramConfigType, GroupNormShardedMultiCoreProgramConfig>) {
-                    return input_tensor;
-                } else {
-                    TT_THROW("inplace groupnorm not supported for unsharded tensors");
-                }
-            }
-            return create_device_tensor(compute_output_specs(args, tensor_args), input_tensor.device());
-        },
-        args.program_config);
+ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // The plan is solved against the free L1 the entry measured; the key holds the plan, never the budget (l1_budget,
+    // footprint and K_max are left out: they change no program). eps is left out too: override_runtime_arguments
+    // re-applies it (compute EPS_BITS).
+    const planner::Plan p = planner::solve_plan(plan_inputs(attrs, t));
+    auto hash = tt::tt_metal::operation::hash_operation<GroupNormDeviceOperation>(
+        attrs.num_groups,
+        attrs.in_place,
+        attrs.output_memory_config,
+        attrs.out_l1,
+        t.input.tensor_spec(),
+        t.gamma.has_value(),
+        t.beta.has_value());
+    if (t.gamma.has_value()) {
+        hash = ttsl::hash::hash_objects(hash, t.gamma->tensor_spec());
+    }
+    if (t.beta.has_value()) {
+        hash = ttsl::hash::hash_objects(hash, t.beta->tensor_spec());
+    }
+    hash = ttsl::hash::hash_objects(
+        hash, p.N, p.HW, p.C, p.G, p.Ht, p.Wt, p.Cg, p.span_tiles, p.gps, p.S, p.gx, p.W, p.G_core, p.U, p.P, p.cpi);
+    hash = ttsl::hash::hash_objects(
+        hash,
+        p.h,
+        p.T,
+        p.R,
+        p.rows_core_max,
+        p.B_max,
+        p.K_alloc,
+        p.stream,
+        p.is_rm,
+        p.has_gamma,
+        p.has_beta,
+        p.gamma_one,
+        p.grid_x,
+        p.grid_y,
+        p.out_writer_chunks,
+        p.out_l1,
+        p.sharded,
+        p.in_place);
+    hash = ttsl::hash::hash_objects(
+        hash,
+        p.map_period,
+        p.vc_last,
+        p.NU,
+        p.NSEG,
+        p.ops_path,
+        p.stage_pages,
+        p.col_mask,
+        p.mcast_row_major,
+        p.ring_pages,
+        p.pilot_cols,
+        p.gather_rows,
+        p.exact_moments,
+        p.sfpu_shift,
+        p.in_depth,
+        p.map_aliased);
+    return hash;
 }
+
+GroupNormDeviceOperation::spec_return_value_t GroupNormDeviceOperation::compute_output_specs(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    if (attrs.in_place) {
+        return t.input.tensor_spec();
+    }
+    // The output: the input's shape and dtype, the input's layout when sharded, else TILE.
+    const Layout layout = t.input.is_sharded() ? t.input.layout() : Layout::TILE;
+    return TensorSpec(
+        t.input.logical_shape(), TensorLayout(t.input.dtype(), PageConfig(layout), attrs.output_memory_config));
+}
+
+GroupNormDeviceOperation::tensor_return_value_t GroupNormDeviceOperation::create_output_tensors(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    if (attrs.in_place) {
+        return t.input;
+    }
+    if (t.output.has_value()) {
+        return *t.output;
+    }
+    return create_device_tensor(compute_output_specs(attrs, t), t.input.device());
+}
+
+}  // namespace ttnn::operations::normalization::group_norm
+
+namespace ttnn::prim {
 
 Tensor group_norm(
     const Tensor& input,
-    float eps,
-    uint32_t num_groups,
-    const MemoryConfig& output_mem_config,
-    const GroupNormProgramConfig& program_config,
-    const DeviceComputeKernelConfig& compute_kernel_config,
-    bool use_welford,
-    std::optional<Tensor> gamma,
-    std::optional<Tensor> beta,
-    std::optional<Tensor> input_mask,
-    std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask) {
-    if (negative_mask.has_value()) {
-        TT_FATAL(
-            negative_mask.value().storage_type() == StorageType::DEVICE,
-            "Negative mask must be on device, got storage type: {}",
-            negative_mask.value().storage_type());
-        TT_FATAL(negative_mask.value().is_allocated(), "Negative mask must be allocated in buffers on device!");
-        TT_FATAL(
-            input.device() == negative_mask.value().device(), "Input and negative mask tensors must be on same device");
+    const std::optional<Tensor>& gamma,
+    const std::optional<Tensor>& beta,
+    const std::optional<Tensor>& output,
+    const ttnn::operations::normalization::group_norm::GroupNormParams& params) {
+    using OperationType = ttnn::operations::normalization::group_norm::GroupNormDeviceOperation;
+    // The plan is solved before the output is allocated, so the L1 budget never counts the output's own
+    // buffer (the planner takes the output's bytes off the budget itself). The entry measured params.l1_budget before
+    // this point; the output is allocated here, from compute_output_specs, so it needs no check. A given output is
+    // checked here, before the key solves the plan, so a plan that cannot fit beside it never refuses first.
+    std::optional<Tensor> out = output;
+    if (out.has_value()) {
+        ttnn::operations::normalization::group_norm::validate_output(
+            params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = output});
+    } else if (!params.in_place) {
+        out = OperationType::create_output_tensors(
+            params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = output});
     }
-    TT_FATAL(
-        !(synthesize_negative_mask && negative_mask.has_value()),
-        "synthesize_negative_mask=True is mutually exclusive with a caller-supplied negative_mask tensor.");
-    using OperationType = GroupNormDeviceOperation;
-    auto operation_attributes = OperationType::operation_attributes_t{
-        .eps = eps,
-        .num_groups = num_groups,
-        .output_mem_config = output_mem_config,
-        .program_config = program_config,
-        .compute_kernel_config = compute_kernel_config,
-        .use_welford = use_welford,
-        .synthesize_negative_mask = synthesize_negative_mask,
-    };
-    auto tensor_args = OperationType::tensor_args_t{
-        .input = input,
-        .gamma = std::move(gamma),
-        .beta = std::move(beta),
-        .input_mask = std::move(input_mask),
-        .negative_mask = std::move(negative_mask)};
-
-    return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
+    return ttnn::device_operation::launch<OperationType>(
+        params, OperationType::tensor_args_t{.input = input, .gamma = gamma, .beta = beta, .output = out});
 }
 
 }  // namespace ttnn::prim

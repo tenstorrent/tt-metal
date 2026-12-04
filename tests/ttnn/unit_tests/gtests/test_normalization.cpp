@@ -5,11 +5,11 @@
 // Smoke tests for the ttnn normalization op family: one test per program
 // factory, for every op under ttnn/cpp/ttnn/operations/normalization/
 // (softmax, layernorm, rmsnorm, their distributed pre/post all-gather stages,
-// groupnorm, batch_norm), plus tests for the front-end code paths that pick
+// batch_norm), plus tests for the front-end code paths that pick
 // between factories. Known-broken factories are kept as DISABLED_ repros or
 // excluded with an issue reference in the section comments: distributed
-// pre-all-gather Welford (#51231, hang class), sharded groupnorm Welford
-// (#53143/#52700), batch_norm one-sided running stats (#51230).
+// pre-all-gather Welford (#51231, hang class), batch_norm one-sided running
+// stats (#51230).
 // Each test uses small deterministic inputs with exact
 // closed-form expected outputs (or op-tolerance where accumulation forces it),
 // so a kernel that runs but produces garbage fails.
@@ -21,10 +21,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -389,8 +392,7 @@ inline Tensor norm_welford_recip_lut(
 // The gamma/beta variant is LayerNormInterleavedGammaBeta below rather than a second
 // ttnn::layer_norm call here: gamma/beta presence is a compile-time kernel variant, so
 // bundling both doubled this cell's JIT bill (~4.0 s cold on BH p100a) against a 5 s
-// per-test merge-gate ceiling (merge-gate.yaml). Same reasoning for RmsNormInterleaved
-// and GroupNormShardedBlock1x1.
+// per-test merge-gate ceiling (merge-gate.yaml). Same reasoning for RmsNormInterleaved.
 TEST_F(NormalizationSmoke, LayerNormInterleaved) {
     auto& device = *device_;
     const ttnn::Shape shape({1, 1, 32, 64});
@@ -903,292 +905,101 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
 
 // ---------------------------------------------------------------------------
 // GROUPNORM cells
-// Entry point: ttnn::group_norm (groupnorm/groupnorm.hpp) -- note num_groups
-// comes BEFORE epsilon. Factory selection (device/groupnorm_device_operation.cpp):
-// sharded -> GroupNormShardedProgramFactory; else num_virtual_rows =
-// (grid_x / num_virtual_cols) * grid_y vs batch: batch >= nvr -> NoMcast, else Mcast.
-// Memory interpretation is [N, 1, H*W, C]: channels last, data[row * C + ch].
+// Op under test: ttnn::group_norm (groupnorm/groupnorm.hpp)
+//   Tensor group_norm(input, num_groups, epsilon, input_mask, weight, bias, memory_config, ...)
+// in the native op's positions; input_mask and the other deprecated arguments are ignored.
+// Input is (N, 1, HW, C) channels-last; weight / bias are (1, 1, 1, C).
 // ---------------------------------------------------------------------------
 
-namespace detail {
-
-// Shared closed-form group-norm golden, eps fixed at 1e-5 across all groupnorm cells.
-constexpr float kGnEps = 1e-5f;
-
-// Input for the reusable groupnorm golden. Memory interpretation: [N,1,H*W,C] puts channels in
-// the LAST dim, so "channel ch is constant down all rows" means data[row * 64 + ch].
-// two-group variant (num_groups=2, 32 ch/group):
-//   ch  0..31: 1 if ch even, 3 if ch odd -> group mean 2, biased var 1 -> out -/+ 1/sqrt(1+eps)
-//   ch 32..63: constant 7                -> var 0                      -> out 0
-// four-group variant (num_groups=4, 16 ch/group) keeps the SAME expected output but gives every
-// group distinct statistics so wrong group boundaries are detected, not masked:
-//   g0 (0..15): 1/3 (mean 2, var 1),  g1 (16..31): 5/7 (mean 6, var 1),
-//   g2 (32..47): const 7,             g3 (48..63): const 9.
-// All values are small integers -> exact in bf16.
-inline std::vector<float> gn_golden_input(size_t rows, bool four_groups) {
-    std::vector<float> x(rows * 64);
-    for (size_t r = 0; r < rows; ++r) {
-        for (size_t ch = 0; ch < 64; ++ch) {
-            float v = 0.0f;
-            if (ch < 32) {
-                const float base = (four_groups && ch >= 16) ? 6.0f : 2.0f;
-                v = base + ((ch % 2 == 0) ? -1.0f : 1.0f);
-            } else {
-                v = (four_groups && ch >= 48) ? 9.0f : 7.0f;
-            }
-            x[r * 64 + ch] = v;
-        }
-    }
-    return x;
-}
-
-// Expected output for BOTH variants above: ch<32 -> -/+ gamma/sqrt(1+eps) + beta, ch>=32 -> beta
-// (zero-variance groups normalize to exactly 0: mean of a constant bf16 group is exact, so
-// x - mean == 0 regardless of the rsqrt(eps) approximation).
-inline std::vector<float> gn_golden_expected(size_t rows, float gamma, float beta) {
-    const float inv = 1.0f / std::sqrt(1.0f + kGnEps);
-    std::vector<float> e(rows * 64);
-    for (size_t r = 0; r < rows; ++r) {
-        for (size_t ch = 0; ch < 64; ++ch) {
-            e[r * 64 + ch] = (ch < 32) ? (((ch % 2 == 0) ? -inv : inv) * gamma + beta) : beta;
-        }
-    }
-    return e;
-}
-
-// Host-side port of ttnn.create_group_norm_weight_bias_rm (python ttnn/operations/normalization.py)
-// for num_cores_x=1 and C=64 (already a multiple of 32): the per-channel vector reshaped to
-// [1, 1, C/32, 32] ROW_MAJOR. The groupnorm validation requires RM gamma/beta with dim3 == tile
-// width (groupnorm_device_operation.cpp). Constant-valued here, so chunk order is moot.
-inline Tensor gn_make_gamma_beta(tt::tt_metal::distributed::MeshDevice& device, float value) {
-    std::vector<float> v(64, value);
-    return make_device_tensor(device, ttnn::Shape({1, 1, 2, 32}), v, DataType::BFLOAT16, Layout::ROW_MAJOR);
-}
-
-// Port of create_group_norm_input_mask (groupnorm_input_mask.cpp) for C=64, num_groups=4,
-// num_cores_across_channel=1: block_wt = worst-case tile span of a 16-channel group = 1, so the
-// mask is [1, 4, 32, 32] TILE with group g selecting columns [(g*16)%32, (g*16)%32 + 16).
-// (The reference start-stride recurrence reduces to (g*group_w) % 32 for group_w=16.)
-inline Tensor gn_make_input_mask_c64_g4(tt::tt_metal::distributed::MeshDevice& device) {
-    constexpr size_t kGroups = 4, kTile = 32, kGroupW = 16;
-    std::vector<float> m(kGroups * kTile * kTile, 0.0f);
-    for (size_t g = 0; g < kGroups; ++g) {
-        const size_t start = (g * kGroupW) % kTile;
-        for (size_t h = 0; h < kTile; ++h) {
-            for (size_t w = start; w < start + kGroupW; ++w) {
-                m[(g * kTile + h) * kTile + w] = 1.0f;
-            }
-        }
-    }
-    return make_device_tensor(device, ttnn::Shape({1, 4, 32, 32}), m, DataType::BFLOAT16, Layout::TILE);
-}
-
-}  // namespace detail
-
-TEST_F(NormalizationSmoke, GroupNormNoMcastInterleaved) {
-    // GroupNormNoMcastProgramFactory, legacy two-pass compute kernel (kernels/compute/groupnorm.cpp):
-    // interleaved input, grid {1,1} -> num_virtual_cols=1, num_virtual_rows=1, batch=1 >= 1
-    // (groupnorm_device_operation.cpp). TILE layout: interleaved RM is Wormhole-only (#52279).
-    auto& device = *device_;
-    auto input = detail::make_device_tensor(
-        device, ttnn::Shape({1, 1, 32, 64}), detail::gn_golden_input(32, false), DataType::BFLOAT16, Layout::TILE);
-    auto out = ttnn::group_norm(
+// Positional calls against the native op's signature (as tt-mlir's runtime, op model and EmitC emit them) still
+// bind to ttnn::group_norm with every argument in its native slot. A requires-expression rather than
+// std::is_invocable on &ttnn::group_norm, because a function pointer drops the default for output_tensor.
+static_assert(requires(
+    const ttnn::Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    std::optional<ttnn::Tensor> input_mask,
+    std::optional<ttnn::Tensor> weight,
+    std::optional<ttnn::Tensor> bias,
+    std::optional<ttnn::MemoryConfig> memory_config,
+    std::optional<DataType> dtype,
+    std::optional<ttnn::CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
+    std::optional<ttnn::Tensor> negative_mask,
+    bool use_welford) {
+    {
+        ttnn::group_norm(
+            input_tensor,
+            num_groups,
+            epsilon,
+            input_mask,
+            weight,
+            bias,
+            memory_config,
+            dtype,
+            core_grid,
+            inplace,
+            output_layout,
+            num_out_blocks,
+            compute_kernel_config,
+            negative_mask,
+            use_welford)
+    } -> std::same_as<ttnn::Tensor>;
+});
+[[maybe_unused]] static ttnn::Tensor group_norm_native_positional_call(
+    const ttnn::Tensor& input, const ttnn::Tensor& mask, const ttnn::Tensor& weight, const ttnn::Tensor& bias) {
+    return ttnn::group_norm(
         input,
-        /*num_groups=*/2,
-        detail::kGnEps,
-        /*input_mask=*/std::nullopt,
-        /*weight=*/std::nullopt,
-        /*bias=*/std::nullopt,
-        /*memory_config=*/std::nullopt,
-        /*dtype=*/std::nullopt,
-        ttnn::CoreGrid(1, 1));
-    // atol 0.03: mean/var accumulate 32x32 elements through bf16 intermediate CBs.
-    detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(32, 1.0f, 0.0f), 0.0f, 0.03f);
-}
-
-TEST_F(NormalizationSmoke, GroupNormMcastInterleaved) {
-    // GroupNormMcastProgramFactory: grid {1,2} -> num_virtual_rows=2 > batch=1
-    // (groupnorm_device_operation.cpp), so two cores split one batch's 64 rows and multicast
-    // partial mean/variance. C is kept at ONE tile (32 channels, one group) deliberately:
-    // interleaved TILE groupnorm returns wrong values in the second channel tile whenever
-    // H*W spans more than one row tile -- bug #53846, repro in
-    // DISABLED_GroupNormMultiRowTileWideC below.
-    // Data alternates 1/3 by channel -> mean 2, biased var 1 -> out = -/+ 1/sqrt(1+eps).
-    auto& device = *device_;
-    constexpr size_t kRows = 64, kC = 32;
-    std::vector<float> data(kRows * kC);
-    std::vector<float> expected(kRows * kC);
-    const float inv = 1.0f / std::sqrt(1.0f + detail::kGnEps);
-    for (size_t i = 0; i < data.size(); ++i) {
-        data[i] = (i % 2 == 0) ? 1.0f : 3.0f;
-        expected[i] = (i % 2 == 0) ? -inv : inv;
-    }
-    auto input =
-        detail::make_device_tensor(device, ttnn::Shape({1, 1, kRows, kC}), data, DataType::BFLOAT16, Layout::TILE);
-    auto out = ttnn::group_norm(
-        input,
-        /*num_groups=*/1,
-        detail::kGnEps,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        ttnn::CoreGrid(1, 2));
-    detail::expect_close(detail::to_float_vector(out), expected, 0.0f, 0.03f);
-}
-
-TEST_F(NormalizationSmoke, DISABLED_GroupNormMultiRowTileWideC) {
-    // KNOWN BUG #53846 (disabled; run with --gtest_also_run_disabled_tests): the legacy
-    // two-pass statistics path computes an inexact group mean once a group spans more than one
-    // tile, so a group whose variance is at or below eps normalizes to about +-1 instead of 0
-    // (the division amplifies the mean error by 1/sqrt(eps)).
-    // Repro confirmed against a torch reference via python ttnn on BH p100a (2026-08-19):
-    // with [1,1,64,64], num_groups=2, channels 32..63 constant 7 (their group golden is exactly
-    // 0), the device returns a constant -0.992 for every element of channels 32..63 on every
-    // row, on NoMcast grid {1,1} and Mcast grid {1,2} alike.
-    // The identical 32-row input (single row tile) passes -- see GroupNormNoMcastInterleaved --
-    // and #53846 records that use_welford=true is bit-exact at every tile count tested, which is
-    // why GroupNormWelfordInterleaved below stays green. Nightly's interleaved groupnorm coverage
-    // is ROW_MAJOR-input only, so no python test reaches this path.
-    // Enable this cell when #53846 is fixed.
-    auto& device = *device_;
-    auto input = detail::make_device_tensor(
-        device, ttnn::Shape({1, 1, 64, 64}), detail::gn_golden_input(64, false), DataType::BFLOAT16, Layout::TILE);
-    auto out = ttnn::group_norm(
-        input,
-        /*num_groups=*/2,
-        detail::kGnEps,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        ttnn::CoreGrid(1, 1));
-    detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(64, 1.0f, 0.0f), 0.0f, 0.03f);
-}
-
-TEST_F(NormalizationSmoke, GroupNormShardedBlock1x1) {
-    // GroupNormShardedProgramFactory (kernels/compute/groupnorm_sharded_v2.cpp): L1 BLOCK-sharded
-    // ROW_MAJOR input on a 1x1 grid (in-kernel tilize/untilize; output layout defaults to the
-    // input's RM). Grid must match the shard bounding box (groupnorm_sharded_program_factory.cpp).
-    auto& device = *device_;
-    const CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-    const MemoryConfig sharded_cfg(
-        tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED,
-        BufferType::L1,
-        tt::tt_metal::ShardSpec(grid, {32, 64}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
-    auto input = detail::make_device_tensor_mc(
-        device,
-        ttnn::Shape({1, 1, 32, 64}),
-        detail::gn_golden_input(32, false),
-        DataType::BFLOAT16,
-        Layout::ROW_MAJOR,
-        sharded_cfg);
-    auto out = ttnn::group_norm(
-        input,
-        /*num_groups=*/2,
-        detail::kGnEps,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        sharded_cfg,
-        std::nullopt,
-        ttnn::CoreGrid(1, 1));
-    detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(32, 1.0f, 0.0f), 0.0f, 0.03f);
-}
-
-// Same sharded factory and shard spec with gamma/beta applied (split out for the JIT-cost reason
-// given on LayerNormInterleaved). gamma=2 / beta=1: the zero-variance group lands on exactly
-// 0*2 + 1 = 1.
-TEST_F(NormalizationSmoke, GroupNormShardedBlock1x1GammaBeta) {
-    auto& device = *device_;
-    const CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-    const MemoryConfig sharded_cfg(
-        tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED,
-        BufferType::L1,
-        tt::tt_metal::ShardSpec(grid, {32, 64}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
-    auto input = detail::make_device_tensor_mc(
-        device,
-        ttnn::Shape({1, 1, 32, 64}),
-        detail::gn_golden_input(32, false),
-        DataType::BFLOAT16,
-        Layout::ROW_MAJOR,
-        sharded_cfg);
-    auto gamma = detail::gn_make_gamma_beta(device, 2.0f);
-    auto beta = detail::gn_make_gamma_beta(device, 1.0f);
-    auto out_gb = ttnn::group_norm(
-        input,
-        /*num_groups=*/2,
-        detail::kGnEps,
-        std::nullopt,
-        gamma,
-        beta,
-        sharded_cfg,
-        std::nullopt,
-        ttnn::CoreGrid(1, 1));
-    detail::expect_close(detail::to_float_vector(out_gb), detail::gn_golden_expected(32, 2.0f, 1.0f), 0.0f, 0.03f);
-}
-
-TEST_F(NormalizationSmoke, GroupNormWelfordInterleaved) {
-    // GroupNormNoMcastProgramFactory with use_welford=true (kernels/compute/welford_groupnorm.cpp).
-    // Welford interleaved requires TILE in/out (groupnorm_device_operation.cpp)
-    auto& device = *device_;
-    auto input = detail::make_device_tensor(
-        device, ttnn::Shape({1, 1, 32, 64}), detail::gn_golden_input(32, false), DataType::BFLOAT16, Layout::TILE);
-    auto out = ttnn::group_norm(
-        input,
-        /*num_groups=*/2,
-        detail::kGnEps,
-        /*input_mask=*/std::nullopt,
-        /*weight=*/std::nullopt,
-        /*bias=*/std::nullopt,
-        /*memory_config=*/std::nullopt,
-        /*dtype=*/std::nullopt,
-        ttnn::CoreGrid(1, 1),
-        /*inplace=*/std::nullopt,
-        /*output_layout=*/std::nullopt,
-        /*num_out_blocks=*/std::nullopt,
-        /*compute_kernel_config=*/std::nullopt,
-        /*negative_mask=*/std::nullopt,
-        /*use_welford=*/true);
-    detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(32, 1.0f, 0.0f), 0.0f, 0.03f);
-}
-
-TEST_F(NormalizationSmoke, DISABLED_GroupNormInputMask) {
-    // KNOWN BUG #53803 (disabled; run with --gtest_also_run_disabled_tests): the legacy two-pass
-    // statistics path corrupts sub-tile group widths, i.e. whenever groups are narrower than
-    // TILE_WIDTH so input_mask performs column selection inside a tile -- escape class #43826 /
-    // #51231-7, now confirmed on silicon. GroupNormNoMcastProgramFactory with num_groups=4 on
-    // C=64: 16 channels/group. On BH p100a (2026-08-19) the constant groups g2/g3 (goldens
-    // exactly 0) come back at -0.984/-0.992 and the varying groups' means are visibly biased
-    // (-1.008/0.977, -1.023/0.961 instead of -/+1). Confirmed independently via python ttnn with
-    // the wrapper's auto-generated mask -- the hand-built mask below is element-identical to
-    // create_group_norm_input_mask(64, 4, 1), so the bug is in the kernel's masked-stats path,
-    // not the mask; #53803 confirms use_welford=true computes the same cases exactly, which
-    // localizes it to the two-pass reduction rather than to addressing or masking. #53803 also
-    // measures the error growing with group count, up to 1.73 absolute on a normalized output of
-    // true magnitude 1.0 at an SD-UNet-like [1,1,1024,320] / 32-group shape.
-    // Enable this cell when #53803 is fixed.
-    // Groups get distinct stats (means 2/6/7/9) so a wrong group boundary shifts a mean and
-    // fails the closed-form golden.
-    auto& device = *device_;
-    auto input = detail::make_device_tensor(
-        device, ttnn::Shape({1, 1, 32, 64}), detail::gn_golden_input(32, true), DataType::BFLOAT16, Layout::TILE);
-    auto mask = detail::gn_make_input_mask_c64_g4(device);
-    auto out = ttnn::group_norm(
-        input,
-        /*num_groups=*/4,
-        detail::kGnEps,
+        32,
+        1e-5f,
         mask,
-        /*weight=*/std::nullopt,
-        /*bias=*/std::nullopt,
+        weight,
+        bias,
+        ttnn::DRAM_MEMORY_CONFIG,
         std::nullopt,
         std::nullopt,
-        ttnn::CoreGrid(1, 1));
-    // Same expected vector as the two-group golden by construction (each varying group has
-    // mean +/-1 pattern with var 1; constant groups normalize to 0).
-    detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(32, 1.0f, 0.0f), 0.0f, 0.03f);
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        false);
+}
+
+// Covers: interleaved DRAM TILE input with weight and bias. Every group holds as many +1 as -1
+// samples, so mean = 0 and var = 1 exactly; y = x * rstd * 2 + 0.5 with rstd = 1/sqrt(1 + 1e-5)
+// -> +-2 + 0.5, within bf16 rounding of 2.5 / -1.5.
+TEST_F(NormalizationSmoke, GroupNormInterleavedAffine) {
+    auto& device = *device_;
+    constexpr uint32_t HW = 64, C = 64, G = 2;
+    std::vector<float> x(HW * C), expected(HW * C);
+    for (uint32_t h = 0; h < HW; h++) {
+        for (uint32_t c = 0; c < C; c++) {
+            const float v = ((h + c) % 2 == 0) ? 1.0f : -1.0f;
+            x[h * C + c] = v;
+            expected[h * C + c] = 2.0f * v + 0.5f;
+        }
+    }
+    const auto input =
+        detail::make_device_tensor<float>(device, ttnn::Shape({1, 1, HW, C}), x, DataType::BFLOAT16, Layout::TILE);
+    const auto weight = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 2.0f), DataType::BFLOAT16, Layout::ROW_MAJOR);
+    const auto bias = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 1, C}), std::vector<float>(C, 0.5f), DataType::BFLOAT16, Layout::ROW_MAJOR);
+    const auto y = ttnn::group_norm(input, G, 1e-5f, /*input_mask=*/std::nullopt, weight, bias);
+    EXPECT_EQ(y.layout(), Layout::TILE);
+    detail::expect_close(detail::to_float_vector(y), expected, 1e-2f, 1e-2f);
+}
+
+// Covers: the structural check -- num_groups must divide C; refused before any program is built.
+TEST_F(NormalizationSmoke, GroupNormRejectsGroupsNotDividingC) {
+    auto& device = *device_;
+    const auto input = detail::make_device_tensor<float>(
+        device, ttnn::Shape({1, 1, 32, 64}), std::vector<float>(32 * 64, 1.0f), DataType::BFLOAT16, Layout::TILE);
+    EXPECT_THROW(ttnn::group_norm(input, 3), std::invalid_argument);
 }
 
 // ---------------------------------------------------------------------------

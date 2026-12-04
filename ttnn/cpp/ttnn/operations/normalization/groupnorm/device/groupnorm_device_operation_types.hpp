@@ -1,65 +1,57 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
-//
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <variant>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
 
-#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/types.hpp"
 
-namespace ttnn::prim {
+namespace ttnn::operations::normalization::group_norm {
 
-// Program config types
-struct GroupNormMultiCoreProgramConfig {
-    tt::tt_metal::CoreCoord compute_with_storage_grid_size;
-    tt::tt_metal::DataType im_data_format{tt::tt_metal::DataType::INVALID};
-    tt::tt_metal::DataType out_data_format{tt::tt_metal::DataType::INVALID};
-    bool inplace{};
-    tt::tt_metal::Layout output_layout{tt::tt_metal::Layout::INVALID};
-    // Number of chunks to split the per-core output height (block_h) into.
-    // Smaller chunks reduce per-iteration SRAM use at the cost of perf.
-    // Sentinel value -1 means "auto": the program factory picks a value
-    // using its built-in heuristic (see groupnorm_{mcast,no_mcast}_program_factory.cpp).
-    // Any non-negative value is taken as an explicit chunk count and must
-    // satisfy 1 <= num_out_blocks <= block_h after grid sizing.
-    int num_out_blocks{};
-};
-
-struct GroupNormShardedMultiCoreProgramConfig {
-    tt::tt_metal::CoreCoord compute_with_storage_grid_size;
-    tt::tt_metal::DataType im_data_format{tt::tt_metal::DataType::INVALID};
-    tt::tt_metal::DataType out_data_format{tt::tt_metal::DataType::INVALID};
-    bool inplace{};
-    tt::tt_metal::Layout output_layout{tt::tt_metal::Layout::INVALID};
-};
-
-using GroupNormProgramConfig = std::variant<GroupNormMultiCoreProgramConfig, GroupNormShardedMultiCoreProgramConfig>;
-
-// Device operation types
 struct GroupNormParams {
-    float eps = 0.0f;
-    uint32_t num_groups = 0;
-    tt::tt_metal::MemoryConfig output_mem_config;
-    GroupNormProgramConfig program_config;
-    DeviceComputeKernelConfig compute_kernel_config;
-    bool use_welford = false;
-    // When true (and negative_mask is not passed), the writer kernel synthesizes
-    // the per-group inverted {1.0, 0.0} negative-mask directly in L1 — same as
-    // the positive-mask synthesis path. Sharded only; the interleaved factories
-    // don't emit negative-mask code paths. Mutually exclusive with a caller-
-    // supplied negative_mask tensor.
-    bool synthesize_negative_mask = false;
+    uint32_t num_groups = 1;
+    // Left out of the program key: it reaches compute as the per-core EPS_BITS slot (fp32 bits of the double), which
+    // override_runtime_arguments rewrites.
+    double eps = 1e-5;
+    bool in_place = false;
+    // The resolved output memory config: the input's own when sharded, else DRAM or L1 interleaved.
+    tt::tt_metal::MemoryConfig output_memory_config;
+    // Interleaved input with an L1 interleaved output (out_mem = L1_INTERLEAVED).
+    bool out_l1 = false;
+    // planner::l1_cb_budget(), measured by the entry before the prim allocates the output
+    // (l1_budget_before_output). A plan input, never hashed: the key holds the plan.
+    uint64_t l1_budget = 0;
 };
 
 struct GroupNormInputs {
-    Tensor input;
-    std::optional<Tensor> gamma;
-    std::optional<Tensor> beta;
-    std::optional<Tensor> input_mask;
-    std::optional<Tensor> negative_mask;
+    const Tensor& input;
+    const std::optional<Tensor>& gamma;
+    const std::optional<Tensor>& beta;
+    // Preallocated output; in place is inplace=True, never an aliasing output_tensor.
+    const std::optional<Tensor>& output;
 };
 
-}  // namespace ttnn::prim
+// Refusals of the support contract; the binding raises each as the builtin NotImplementedError.
+// Structural errors (rank, shape[1], num_groups, gamma / beta shape, in_place on interleaved, memory_config on a
+// sharded input out of place) are std::invalid_argument (ValueError).
+struct SupportRefusal : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+struct UnsupportedAxisValue : SupportRefusal {
+    using SupportRefusal::SupportRefusal;
+};
+// Reachable: e.g. BLOCK_SHARDED with a bfloat8_b input passes SUPPORTED and hits EXCLUSIONS.
+struct ExcludedCell : SupportRefusal {
+    using SupportRefusal::SupportRefusal;
+};
+// The planner's NotImplementedError ("no feasible column-slice count", "sparse grid", static CBs over L1, ...):
+// raised in Python as the builtin NotImplementedError.
+struct PlanNotImplemented : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+}  // namespace ttnn::operations::normalization::group_norm
