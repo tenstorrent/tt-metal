@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-vllm-shim"
+version = "0.1.0"
+description = "Registers the qwen4_moe HF config type for vLLM processes (transformers 5.16.x does not know it)"
+requires-python = ">=3.11"
+
+[project.entry-points."vllm.general_plugins"]
+qwen4_hf_config = "qwen4_vllm_shim:register"
+
+[tool.setuptools]
+packages = ["qwen4_vllm_shim"]

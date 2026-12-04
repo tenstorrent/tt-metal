@@ -1,0 +1,129 @@
+#!/bin/bash
+# serve_run.sh: ONE script that starts the vLLM TT server, waits healthy, runs requests, stops the server.
+# It opens the boards, so run it ONLY under the device-job runner:
+#   tools/devjob.sh serve_standin 1800 tools/serve_run.sh --profile standin [--tests] [--bench]
+#   tools/devjob.sh serve_qwen4   3600 tools/serve_run.sh --profile qwen4   [--tests]
+#
+# Profiles (env overrides win over profile defaults):
+#   standin : IFM/K2-Horizon-7B through its in-tree QB2 adapter (stand-in for plugin/infra checks).
+#   qwen4   : Qwen/Qwen4-35B-A3B through tt/generator_vllm.py (skeleton now, real model later).
+# Options: --tests  run the plugin tests/tt smoke suite against the live server
+#          --keep   leave the server running after the probe (YOU must stop it; never leave it idle)
+#          --probe-only  skip the plugin suite (default)
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+MODEL_DIR=$(cd "$HERE/.." && pwd)                    # .../models/autoports/qwen_qwen4_35b_a3b
+BRINGUP=${BRINGUP:-/home/ubuntu/bringup}
+TT_METAL_HOME=${TT_METAL_HOME:-$BRINGUP/tt-metal}
+VENV=${VENV:-$BRINGUP/vllm_env}
+PLUGIN=${PLUGIN:-$BRINGUP/plugin}
+PROFILE=standin; RUN_TESTS=0; KEEP=0
+while [ $# -gt 0 ]; do case $1 in
+  --profile) PROFILE=$2; shift 2;;
+  --tests) RUN_TESTS=1; shift;;
+  --keep) KEEP=1; shift;;
+  --probe-only) RUN_TESTS=0; shift;;
+  *) echo "unknown arg $1"; exit 2;; esac; done
+
+export HF_HOME=${HF_HOME:-$BRINGUP/hf}
+export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+export TT_METAL_HOME PYTHONPATH="$TT_METAL_HOME:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools"
+export MESH_DEVICE=${MESH_DEVICE:-P300x2}
+export TT_METAL_TRACE_ALLOC_TRACKING=1            # before ttnn is imported (ttnn-traps)
+export VLLM_SERVER_DEV_MODE=${VLLM_SERVER_DEV_MODE:-1}   # POST /reset_prefix_cache
+export VLLM_ENABLE_V1_MULTIPROCESSING=${VLLM_ENABLE_V1_MULTIPROCESSING:-1}
+PORT=${PORT:-8000}
+# plugin tests that need the server's max_num_batched_tokens (chunked prefill budget; vllm serve default 2048)
+PYTEST_ARGS=${PYTEST_ARGS:---tt-chunked-prefill-budget ${MAX_BATCHED:-2048}}
+RUNID=$(date -u +%Y%m%dT%H%M%S)_$PROFILE
+OUT=${OUT:-$BRINGUP/serve_logs/$RUNID}; mkdir -p "$OUT"
+SERVER_LOG=$OUT/server.log; REPLY_LOG=$OUT/reply_log.jsonl   # reply log: see tools/serve_probe.py / SERVING.md
+export TT_SERVE_REPLY_LOG=$REPLY_LOG
+
+case $PROFILE in
+standin)
+  MODEL=${MODEL:-$HF_HOME/hub/models--IFM--K2-Horizon-7B/snapshots/036114ce8d46c32b24c15423211069abb9c5d25e}
+  SERVED=${SERVED:-IFM/K2-Horizon-7B}
+  export EXTRA_MODELS_DIR=${EXTRA_MODELS_DIR:-$TT_METAL_HOME/models/demos}
+  ARCH_OVERRIDE='{"architectures":["TTK2HorizonForCausalLM"]}'
+  MAXLEN=${MAXLEN:-16384}; MAXSEQS=${MAXSEQS:-8}; BLOCK=${BLOCK:-32}
+  PREFIX_FLAG=--no-enable-prefix-caching          # K2 adapter declares supports_prefix_caching False
+  TTCFG='{"tt":{"sample_on_device_mode":"all","trace_region_size":200000000,"fabric_config":"FABRIC_1D_RING"}}'
+  PARSERS=""
+  TRUST=--trust-remote-code
+  ;;
+qwen4)
+  MODEL=${MODEL:-$HF_HOME/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920}
+  SERVED=${SERVED:-Qwen/Qwen4-35B-A3B}
+  export TT_MODEL_CLASS_OVERRIDES=${TT_MODEL_CLASS_OVERRIDES:-Qwen4TTForCausalLM=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4TTForCausalLM}
+  ARCH_OVERRIDE='{"architectures":["Qwen4TTForCausalLM"]}'
+  MAXLEN=${MAXLEN:-32768}; MAXSEQS=${MAXSEQS:-16}; BLOCK=${BLOCK:-32}
+  PREFIX_FLAG=${PREFIX_FLAG:---enable-prefix-caching}   # skeleton declares False -> plugin disables it (logged)
+  TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_region_size":200000000,"fabric_config":"FABRIC_1D_RING"}}'}
+  # The checkpoint's own tokenizer (tiktoken, trust_remote_code) carries no jinja chat_template: without --chat-template every
+  # /v1/chat/completions request is a 400 ("default chat template is no longer allowed"). The jinja in tokenizer-compat/
+  # renders text identical to encoding_qwen4.py; the custom tokenizer then encodes it to the same ids (except user text that
+  # contains a literal "<think>", see doc/SERVING.md).
+  PARSERS=${PARSERS_OVERRIDE-"--chat-template $MODEL/tokenizer-compat/chat_template.jinja --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"}
+  TRUST=--trust-remote-code                       # tokenization_qwen4.py (tiktoken) needs it
+  export QWEN4_STEP_LOG=${QWEN4_STEP_LOG:-$OUT/steps.jsonl}   # adapter: one line per prefill/decode step
+  ;;
+*) echo "unknown profile $PROFILE"; exit 2;;
+esac
+
+source "$VENV/bin/activate"
+# Only on the qwen4 profile: the Qwen4 HF config type is unknown to transformers 5.16.x (vllm.general_plugins shim).
+SERVER_ARGS=(
+  --model "$MODEL" --served-model-name "$SERVED" $TRUST
+  --hf-overrides "$ARCH_OVERRIDE"
+  --port "$PORT" --max-model-len "$MAXLEN" --max-num-seqs "$MAXSEQS" --block-size "$BLOCK"
+  --async-scheduling $PREFIX_FLAG
+  --override-generation-config '{"top_k": 20}'      # <=32: keeps default-sampling requests on the device sampler
+  --enable-prompt-tokens-details
+  --enable-log-requests --enable-log-outputs
+  --additional-config "$TTCFG"
+  $PARSERS ${EXTRA_SERVER_ARGS:-}
+)
+echo "[serve_run] profile=$PROFILE out=$OUT"
+echo "[serve_run] vllm serve ${SERVER_ARGS[*]}" | tee "$OUT/cmd.txt"
+T0=$(date +%s)
+setsid vllm serve "${SERVER_ARGS[@]}" > "$SERVER_LOG" 2>&1 &
+SPID=$!
+stop_server() {
+  # stop only the process group this script started
+  if kill -0 $SPID 2>/dev/null; then
+    kill -INT -- -$SPID 2>/dev/null
+    for i in $(seq 1 60); do kill -0 $SPID 2>/dev/null || break; sleep 1; done
+    kill -KILL -- -$SPID 2>/dev/null
+  fi
+  wait $SPID 2>/dev/null
+  sleep 3
+  if lsof -t /dev/tenstorrent/* 2>/dev/null | grep -q .; then echo "[serve_run] WARNING: boards still held:"; lsof /dev/tenstorrent/* 2>/dev/null | grep -v WARNING | head; else echo "[serve_run] boards free"; fi
+}
+[ $KEEP = 1 ] || trap stop_server EXIT
+
+echo "[serve_run] waiting healthy (log $SERVER_LOG)"
+HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-1500}
+ok=0
+for i in $(seq 1 $HEALTH_TIMEOUT); do
+  if ! kill -0 $SPID 2>/dev/null; then echo "[serve_run] server died"; tail -40 "$SERVER_LOG"; exit 1; fi
+  if curl -sf "http://localhost:$PORT/health" >/dev/null 2>&1; then ok=1; break; fi
+  sleep 1
+done
+[ $ok = 1 ] || { echo "[serve_run] not healthy after ${HEALTH_TIMEOUT}s"; tail -40 "$SERVER_LOG"; exit 1; }
+echo "[serve_run] healthy after $(( $(date +%s) - T0 ))s"
+grep -E "Applied TT_MODEL_CLASS_OVERRIDES|prefix caching|Prefix caching|async|supports_" "$SERVER_LOG" | head -12
+
+RC=0
+python "$HERE/serve_probe.py" --url "http://localhost:$PORT" --model "$SERVED" --reply-log "$REPLY_LOG" \
+   ${PROBE_ARGS:-} 2>&1 | tee "$OUT/probe.log"
+[ ${PIPESTATUS[0]} = 0 ] || RC=1
+if [ $RUN_TESTS = 1 ]; then
+  ( cd "$PLUGIN" && python -m pytest tests/tt -q -rsfE -p no:cacheprovider \
+      --tt-server-url "http://localhost:$PORT" --tt-model-name "$SERVED" --tt-max-num-seqs "$MAXSEQS" \
+      ${PYTEST_ARGS:-} 2>&1 | tee "$OUT/pytest.log" )
+  [ ${PIPESTATUS[0]} = 0 ] || RC=1
+fi
+echo "[serve_run] steps run in $(( $(date +%s) - T0 ))s total, rc=$RC"
+if [ $KEEP = 1 ]; then echo "[serve_run] --keep: server pid $SPID left running (stop it yourself)"; fi
+exit $RC
