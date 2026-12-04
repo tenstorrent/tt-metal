@@ -149,7 +149,6 @@ def main():
                     gr_fid=a.gr_fid,
                     router_fp32_x=a.router_fp32,
                     xp=a.xp,
-                    xp_xrm=a.xrm,
                     inject_kernel=a.inject_kernel,
                 ),
             )
