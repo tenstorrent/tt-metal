@@ -8,12 +8,9 @@
 #include "ttnn/operations/moreh/moreh_adam/moreh_adam_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_adamw/moreh_adamw_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_arange/moreh_arange_nanobind.hpp"
-#include "ttnn/operations/moreh/moreh_bmm/moreh_bmm_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_bmm_backward/moreh_bmm_backward_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_cumsum/moreh_cumsum_nanobind.hpp"
-#include "ttnn/operations/moreh/moreh_dot/moreh_dot_nanobind.hpp"
-#include "ttnn/operations/moreh/moreh_dot_backward/moreh_dot_backward_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_fold/fold_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_getitem/moreh_getitem_nanobind.hpp"
 #include "ttnn/operations/moreh/moreh_group_norm/moreh_group_norm_nanobind.hpp"
@@ -44,11 +41,7 @@ void bind_moreh_operations(nb::module_& mod) {
     moreh_adamw::bind_moreh_adamw_operation(mod);
     moreh_arange::bind_moreh_arange_operation(mod);
     moreh_bmm_backward::bind_moreh_bmm_backward_operation(mod);
-    moreh_bmm::bind_moreh_bmm_operation(mod);
     moreh_cumsum::bind_moreh_cumsum_backward_operation(mod);
-    moreh_cumsum::bind_moreh_cumsum_operation(mod);
-    moreh_dot_backward::bind_moreh_dot_backward_operation(mod);
-    moreh_dot::bind_moreh_dot_operation(mod);
     moreh_fold::bind_moreh_fold_operation(mod);
     moreh_getitem::bind_moreh_getitem_operation(mod);
     moreh_group_norm_backward::bind_moreh_group_norm_backward_operation(mod);

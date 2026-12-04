@@ -7,8 +7,8 @@
 #include "tt_cluster.hpp"
 #include "llrt/rtoptions.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
@@ -40,7 +40,8 @@
 #include <tt-umd/firmware/firmware_utils.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd/system_memory/system_memory_allocator.hpp>
+#include <tt-umd/tt_device/protocol/pcie_interface.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/cluster_types.hpp>
@@ -50,31 +51,6 @@ static constexpr uint32_t HOST_MEM_CHANNELS = 4;
 static constexpr uint32_t HOST_MEM_CHANNELS_MASK = HOST_MEM_CHANNELS - 1;
 
 namespace {
-
-inline std::string get_soc_description_file(
-    const tt::ARCH& arch, tt::TargetDevice target_device, const tt::llrt::RunTimeOptions& rtoptions) {
-    if (target_device == tt::TargetDevice::Simulator) {
-        // A wh/bh ttsim image may ship no SoC descriptor; it then models the full silicon grid below.
-        std::string sim_soc_desc = tt::tt_metal::find_simulator_soc_descriptor_path(rtoptions.get_simulator_path());
-        if (!sim_soc_desc.empty()) {
-            return sim_soc_desc;
-        }
-    }
-    std::string path = rtoptions.get_root_dir();
-    if (path.back() != '/') {
-        path.push_back('/');
-    }
-    path += "tt_metal/soc_descriptors/";
-    const char* file = nullptr;
-    switch (arch) {
-        case tt::ARCH::WORMHOLE_B0: file = "wormhole_b0_80_arch.yaml"; break;
-        case tt::ARCH::BLACKHOLE: file = "blackhole_140_arch.yaml"; break;
-        case tt::ARCH::QUASAR: file = "quasar_32_arch.yaml"; break;
-        default: throw std::runtime_error("Unsupported device arch");
-    }
-    path += file;
-    return path;
-}
 
 std::unique_ptr<tt::umd::ClusterDescriptor> get_mock_cluster_desc(const tt::llrt::RunTimeOptions& rtoptions) {
     TT_FATAL(rtoptions.get_mock_enabled(), "Mock cluster descriptor not enabled");
@@ -370,14 +346,11 @@ void Cluster::initialize_device_drivers() {
         const auto& mmio_ids = this->driver_->get_target_mmio_device_ids();
         if (!mmio_ids.empty()) {
             ChipId mmio_id = *mmio_ids.begin();
-            auto* pci = this->driver_->get_chip(mmio_id)->get_tt_device()->get_pci_device();
-            if (pci) {
-                this->iommu_enabled_ = pci->is_iommu_enabled();
-            }
-            // Ask through the same handle map_sysmem_buffer() goes through, rather than re-deriving the
-            // IOMMU and KMD version gate here.
-            if (auto* sysmem_manager = this->driver_->get_chip(mmio_id)->get_sysmem_manager()) {
-                this->read_only_page_pinning_supported_ = sysmem_manager->is_read_only_page_pinning_supported();
+            // Ask through the same allocator map_sysmem_buffer() goes through, rather than re-deriving the
+            // IOMMU and KMD version gates here.
+            if (auto* allocator = this->driver_->get_chip(mmio_id)->get_system_memory_allocator()) {
+                this->iommu_enabled_ = allocator->is_user_buffer_mapping_supported();
+                this->read_only_page_pinning_supported_ = allocator->is_read_only_page_pinning_supported();
             }
         }
     }
@@ -654,6 +627,10 @@ const metal_SocDescriptor& Cluster::get_soc_desc(ChipId chip) const {
     return this->sdesc_per_chip_.at(chip);
 }
 
+void Cluster::restrict_metal_dram_cores(ChipId chip, const std::vector<tt::tt_metal::CoreCoord>& translated_cores) {
+    this->sdesc_per_chip_.at(chip).restrict_metal_dram_cores(translated_cores);
+}
+
 void Cluster::generate_virtual_to_umd_coord_mapping() {
     TT_ASSERT(this->hal_ != nullptr, "Hal is not set. Need to call set_hal() first.");
     for (auto chip_id : this->driver_->get_target_device_ids()) {
@@ -832,8 +809,7 @@ std::unordered_map<int, int> Cluster::get_worker_logical_to_virtual_y(ChipId chi
 int Cluster::get_device_aiclk(const ChipId& chip_id) const {
     // Functional ttsim (.so) clock queries are unreliable; RTL sim uses a directory path and
     // metal/umd unit tests expect a non-zero AICLK (see test_dram_kernels, watcher tests).
-    if (this->target_type_ == TargetDevice::Simulator && rtoptions_.get_simulator_enabled() &&
-        rtoptions_.get_simulator_path().extension() == ".so") {
+    if (this->target_type_ == TargetDevice::Simulator && rtoptions_.is_ttsim_simulator()) {
         return 0;
     }
     return this->driver_->get_chip(chip_id)->get_clock();
@@ -863,11 +839,11 @@ std::optional<int> Cluster::get_physical_slot(ChipId chip) const {
         log_warning(tt::LogDevice, "get_physical_slot is not supported for non-silicon devices");
         return std::nullopt;
     }
-    umd::PCIDevice* pci_device = this->driver_->get_tt_device(chip)->get_pci_device();
-    if (pci_device == nullptr) {
+    auto* pcie_interface = this->driver_->get_tt_device(chip)->get_pcie_interface();
+    if (pcie_interface == nullptr) {
         return std::nullopt;
     }
-    return pci_device->get_device_info().physical_slot;
+    return pcie_interface->get_physical_slot();
 }
 
 void Cluster::deassert_risc_reset_at_core(
@@ -889,7 +865,8 @@ void Cluster::write_dram_vec(
     ChipId device_id,
     int dram_view,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -900,7 +877,8 @@ void Cluster::write_dram_vec(
     tt::tt_metal::CoreCoord dram_core_coord = desc_to_use.get_preferred_worker_core_for_dram_view(dram_view, tt_metal::NOC::NOC_0);
     tt_cxy_pair dram_core = tt_cxy_pair(device_id, dram_core_coord.x, dram_core_coord.y);
     size_t offset = desc_to_use.get_address_offset(dram_view);
-    write_core(mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering);
+    write_core(
+        mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering, pinned_src);
 }
 
 void Cluster::read_dram_vec(void* mem_ptr, uint32_t sz_in_bytes, ChipId device_id, int dram_view, uint64_t addr) const {
@@ -950,7 +928,8 @@ void Cluster::write_core(
     uint32_t sz_in_bytes,
     tt_cxy_pair core,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -976,7 +955,31 @@ void Cluster::write_core(
         core_coord.core_type == CoreType::DRAM ? tt::umd::IoOrdering::Relaxed : tt::umd::IoOrdering::Strict);
 
     if (this->use_dma_write(chip_id, sz_in_bytes, addr, resolved_ordering)) {
-        this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        const auto* src = static_cast<const uint8_t*>(mem_ptr);
+        const auto* pinned_base = pinned_src != nullptr ? static_cast<const uint8_t*>(pinned_src->get_va()) : nullptr;
+        const bool in_pinned = pinned_base != nullptr && src >= pinned_base &&
+                               src + sz_in_bytes <= pinned_base + pinned_src->get_size();
+        const uint64_t src_iova = in_pinned ? pinned_src->get_iova(static_cast<size_t>(src - pinned_base)) : 0;
+        // The KMD maps UMD's host memory channels to the NOC from address 0 up. A zero-copy DMA whose source IOVA is
+        // below the end of those windows reads the channel instead of the caller's pages, so it takes the bounce
+        // buffer.
+        uint64_t host_channel_windows_end = 0;
+        if (in_pinned) {
+            for (uint32_t channel = 0; channel < this->get_num_host_channels(chip_id); channel++) {
+                host_channel_windows_end += this->get_host_channel_size(chip_id, channel);
+            }
+        }
+        if (in_pinned && src_iova >= host_channel_windows_end) {
+            // The DMA engine reads the caller's pinned pages directly; the call returns once the transfer is done.
+            this->driver_->get_chip(chip_id)->get_tt_device()->dma_write_zero_copy(
+                src_iova,
+                addr,
+                sz_in_bytes,
+                tt_xy_pair{core_coord.x, core_coord.y},
+                tt::umd::get_selected_noc_id());
+        } else {
+            this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        }
     } else {
         this->driver_->write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr, resolved_ordering);
     }
@@ -1175,11 +1178,11 @@ void Cluster::advance_device_execution(ChipId device_id) const { this->driver_->
 
 std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
     ChipId device_id, size_t sysmem_buffer_size, bool map_to_noc) const {
-    tt::umd::SysmemManager* sysmem_manager = this->driver_->get_chip(device_id)->get_sysmem_manager();
-    if (!sysmem_manager) {
-        TT_THROW("Failed to get SysmemManager for device {}", device_id);
+    tt::umd::SystemMemoryAllocator* allocator = this->driver_->get_chip(device_id)->get_system_memory_allocator();
+    if (!allocator) {
+        TT_THROW("Failed to get SystemMemoryAllocator for device {}", device_id);
     }
-    return sysmem_manager->allocate_sysmem_buffer(sysmem_buffer_size, map_to_noc);
+    return allocator->allocate_buffer(sysmem_buffer_size, map_to_noc);
 }
 
 std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
@@ -1188,11 +1191,11 @@ std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
     size_t sysmem_buffer_size,
     bool map_to_noc,
     tt::umd::DeviceBufferAccess device_access) const {
-    tt::umd::SysmemManager* sysmem_manager = this->driver_->get_chip(device_id)->get_sysmem_manager();
-    if (!sysmem_manager) {
-        TT_THROW("Failed to get SysmemManager for device {}", device_id);
+    tt::umd::SystemMemoryAllocator* allocator = this->driver_->get_chip(device_id)->get_system_memory_allocator();
+    if (!allocator) {
+        TT_THROW("Failed to get SystemMemoryAllocator for device {}", device_id);
     }
-    return sysmem_manager->map_sysmem_buffer(buffer, sysmem_buffer_size, map_to_noc, device_access);
+    return allocator->map_user_buffer(buffer, sysmem_buffer_size, map_to_noc, device_access);
 }
 
 std::optional<tt::umd::SemVer> Cluster::get_ethernet_firmware_version() const {

@@ -118,6 +118,8 @@ OutputWriterArgs read_output_writer_args(const volatile tt_l1_ptr uint32_t* args
     if (result.planner_region_base) {  // (no instance here: no planner args follow)
         result.planner = routing_planner::read_planner_args(
             args + routing_at + 3 + 2 * routing_exchange_router_cores, moe_block_args::common_pointer(2));
+        // (my NCRISC takes part of step 6 if the host says: it polls this word)
+        routing_planner::set_step6_helper_word(result.planner, result.done_words + router_done_words::kStep6Helper);
     }
     if constexpr (padded_chunk) {
         result.padding = read_router_padding_args(moe_block_args::common_pointer(2));

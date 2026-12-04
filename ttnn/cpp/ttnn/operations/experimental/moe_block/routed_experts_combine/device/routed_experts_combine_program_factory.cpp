@@ -15,10 +15,12 @@
 #include <tuple>
 #include <unordered_map>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/optional_reference.hpp>
 
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
@@ -254,7 +256,9 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
                 mesh_device,
                 p.flat_config,
                 *flat_routed_expert::flat_routed_expert_plan(mesh_device, p.flat_config),
-                t.flat);
+                t.flat,
+                p.flat_config.y_l1 ? ttsl::optional_reference<const tt::tt_metal::MeshTensor>(t.table.mesh_tensor())
+                                   : std::nullopt);
             TT_FATAL(
                 build.flat.y_writers.size() == p.flat.writers.size(),
                 "routed_experts_combine: {} y writers in the program, {} planned",
