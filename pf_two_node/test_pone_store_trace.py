@@ -149,7 +149,12 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         for i, c in st.window.items():
             r = getattr(c, "ring", None)
             if r is not None and getattr(r, "t", None) is not None:
-                out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+                if (
+                    os.environ.get("ST_RING_ALL", "0") == "1"
+                ):  # (trace B debug: every chip's local ring, [chips, .., 192, 512])
+                    out[f"ring{i}"] = torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(r.t)])
+                else:
+                    out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
         return out
 
     chunk_keys = []  # (the trace key each chunk got: start -> its window carry pattern / class)
@@ -207,6 +212,13 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                 if k in b and a[k].shape == b[k].shape and a[k].dim() >= 2 and "ring" in k:
                     r_ = (bits(a[k]) != bits(b[k])).reshape(-1, a[k].shape[-1]).any(-1).nonzero().reshape(-1).tolist()
                     rows[k] = dict(n=len(r_), of=int(a[k].numel() // a[k].shape[-1]), first=r_[:16], last=r_[-4:])
+                    if (
+                        a[k].dim() >= 3 and os.environ.get("ST_RING_ALL", "0") == "1"
+                    ):  # (per chip: which chips' rings differ)
+                        pc = (
+                            (bits(a[k]) != bits(b[k])).reshape(a[k].shape[0], -1).any(-1).nonzero().reshape(-1).tolist()
+                        )
+                        rows[k]["chips"] = pc
             if rows:
                 out["ring_rows_differ"] = rows
         if (
