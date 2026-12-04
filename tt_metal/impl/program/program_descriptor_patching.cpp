@@ -267,8 +267,8 @@ void apply_resolved_bindings(
         (*current_data)[b.arg_idx] = current_buffers[b.tensor_buffer_idx]->address();
     }
     for (const auto& cb : bindings.cbs) {
-        UpdateDynamicCircularBufferAddress(
-            program, cb.cb_id, *current_buffers[cb.tensor_buffer_idx], cb.address_offset);
+        program.impl().get_circular_buffer(cb.cb_id)->rebind_global_buffer_on_cache_hit(
+            *current_buffers[cb.tensor_buffer_idx], cb.address_offset);
     }
 }
 

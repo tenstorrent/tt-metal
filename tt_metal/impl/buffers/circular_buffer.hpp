@@ -30,6 +30,9 @@ public:
     void set_total_size(uint32_t total_size);
     void set_page_size(uint8_t buffer_index, uint32_t page_size);
     void set_global_buffer(const Buffer& buffer, uint32_t total_size, uint32_t address_offset);
+    // Binds `buffer` on a program-cache hit. A lockstep L1 buffer at the CB's address, with the sizes of the buffer the
+    // CB is bound to, leaves the CB as it is: no validation and no rewrite of its dispatch config.
+    void rebind_global_buffer_on_cache_hit(const Buffer& buffer, uint32_t address_offset);
 
     const std::unordered_set<uint8_t>& buffer_indices() const { return config_.buffer_indices(); }
     const std::unordered_set<uint8_t>& local_buffer_indices() const { return config_.local_buffer_indices(); }
