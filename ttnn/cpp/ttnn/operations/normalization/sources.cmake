@@ -8,7 +8,7 @@ set(TTNN_OP_NORMALIZATION_SRCS
     batch_norm/device/running_statistics_device_operation.cpp
     batch_norm/device/running_statistics_program_factory.cpp
     batch_norm/device/batch_norm_utils.cpp
-    groupnorm/device/groupnorm_v2_device_operation.cpp
+    groupnorm/device/groupnorm_device_operation.cpp
     groupnorm/device/groupnorm_planner.cpp
     groupnorm/device/groupnorm_program_factory.cpp
     groupnorm/device/groupnorm_program_utils.cpp

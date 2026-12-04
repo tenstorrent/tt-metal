@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "groupnorm_v2_device_operation.hpp"
+#include "groupnorm_device_operation.hpp"
 
 #include <stdexcept>
 #include <string>

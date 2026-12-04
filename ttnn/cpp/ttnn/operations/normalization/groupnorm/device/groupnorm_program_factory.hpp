@@ -15,7 +15,7 @@
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include "groupnorm_v2_device_operation_types.hpp"
+#include "groupnorm_device_operation_types.hpp"
 #include "groupnorm_planner.hpp"
 
 namespace ttnn::operations::normalization::group_norm {
