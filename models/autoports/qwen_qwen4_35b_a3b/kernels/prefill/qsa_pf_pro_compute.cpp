@@ -91,6 +91,17 @@ void kernel_main() {
                 tile_regs_release();
                 cb_push_back(CB_T2, 1);
                 cb_wait_front(CB_T2, 1);
+                if (a.rk_addr != 0 && u == 4) {  // debug: the k unit's 1 / rms tile -> CB_O32 (free during unit 4)
+                    cb_reserve_back(CB_O32, 1);
+                    tile_regs_acquire();
+                    load(CB_T2, 0, 0);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(CB_O32);
+                    pack_tile(0, CB_O32);
+                    tile_regs_release();
+                    cb_push_back(CB_O32, 1);
+                }
                 // normalized tiles -> CB_T (fp32)
                 cb_reserve_back(CB_T, nt);
                 for (uint32_t d = 0; d < nt; ++d) {

@@ -66,8 +66,21 @@ def dev_selection(ttnn, qp, S):
     return rows[:S]
 
 
+def xw_rk(ttnn, qp, n):
+    """per chip: the device's raw projections [n, 3200] fp32, plus (prologue kernel, debug) the k unit's 1 / rms per row
+    as column 3200"""
+    xs = [t.float().reshape(-1, 3200)[:n] for t in chips(ttnn, qp.dbg["xw"])]
+    if "rk" in qp.dbg:
+        xs = [torch.cat([x, r.float().reshape(-1, 32)[:n, :1]], 1) for x, r in zip(xs, chips(ttnn, qp.dbg["rk"]))]
+    return xs
+
+
 def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
-    """device caches of `slot` (tokens 0 .. pos_end-1) vs prefill_user on the device's raw projections"""
+    """device caches of `slot` (tokens 0 .. pos_end-1) vs prefill_user on the device's raw projections.
+    When the device's k 1 / rms is known (raw_xw column 3200), the oracle k rows take it in place of torch's RMSNorm
+    reduction (the fp32 sum of squares is order-dependent: the device's order differs from torch's CPU order), so the
+    reference reproduces the device's arithmetic and the 1-ulp check stays exact; that 1 / rms is checked separately
+    against a float64 reference (<= 8 fp32 ulp: summation order + the SFPU rsqrt)."""
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K, C_V
 
     bt = qp.state.bt[slot].long()
@@ -78,6 +91,18 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
     for c in range(len(kvd)):
         xr = raw_xw[c]
         uc = R.prefill_user(xr[:, C_K:C_V], xr[:, C_V:C_IQ], xr[:, C_IK:C_END], w)
+        if xr.shape[1] > C_END:
+            rk = xr[:pos_end, C_END]
+            kx = xr[:pos_end, C_K:C_V]
+            r64 = torch.rsqrt(kx.double().pow(2).mean(-1) + R.EPS)
+            rrel = (rk.double() / r64 - 1).abs().max().item()
+            r_ok = rrel <= 8 * 2.0**-23
+            ok &= r_ok
+            cs, sn = R.rope_cos_sin(torch.arange(pos_end))
+            k_dev_order = R.rope((kx * rk[:, None]) * (1.0 + w.k_norm.float()), cs, sn)
+            uc.kv[:pos_end, :256] = R.rnd(k_dev_order, torch.bfloat16)
+            print(f"  [{label}] chip {c}: device k 1 / rms vs float64 max rel {rrel:.3g} (<= 8 fp32 ulp {r_ok}); "
+                  f"oracle k rows use it")  # fmt: skip
         t = torch.arange(pos_end)
         page = bt[t // 128] * 32 + (t % 128) // 4
         dkv = kvd[c].float().reshape(-1, 4, 512)[page, t % 4]
@@ -269,7 +294,7 @@ def run_golden(ttnn, mesh, args):
         f"selection: {n_sp} sparse rows; device == exact top-512 of its own scores: {n_exact_self}/{n_sp}; "
         f"== golden: {n_eq_gold}/{n_sp}; rows with an unexplained flip: {bad} (worst flip at {worst:.2f} x tol)"
     )
-    raw_xw = [t.float().reshape(S, -1) for t in chips(ttnn, qp.dbg["xw"])]
+    raw_xw = xw_rk(ttnn, qp, S)
     ok &= check_caches(ttnn, qp, st.qsa[L], 0, raw_xw, S, w, "one-shot")
     # golden cache values (fp32 reference from fp32 x): pcc only (bf16 x)
     kvd0 = chips(ttnn, st.qsa[L]["kv"])[0].float().reshape(-1, 4, 512)
@@ -294,7 +319,7 @@ def run_golden(ttnn, mesh, args):
             rc = dev_selection(ttnn, qp, n)
             ok &= check_q_mask(ttnn, qp, w, rc, p0, n, f"chunk at {p0}")
             sels += rc
-            xws.append([t.float().reshape(Sp, -1)[:n] for t in chips(ttnn, qp.dbg["xw"])])
+            xws.append(xw_rk(ttnn, qp, n))
             p0 += n
         yc = torch.cat(outs)
         dsel = sum(1 for a, b in zip(sels, rows) if a[0] != b[0] or a[2] != b[2])
@@ -356,8 +381,8 @@ def run_rand(ttnn, mesh, args):
                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
         qp.dbg.clear()
         qp(3, xd, slot=0, pos0=p0, S=n)
-        for c, t in enumerate(chips(ttnn, qp.dbg["xw"])):
-            raw[c].append(t.float().reshape(Sp, -1)[:n])
+        for c, t in enumerate(xw_rk(ttnn, qp, n)):
+            raw[c].append(t)
         rows = sorted(set([0, n - 1, n // 2] + torch.randint(0, n, (13,), generator=g).tolist()))
         dsel = dev_selection(ttnn, qp, n)
         att = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1) for c in range(4)]

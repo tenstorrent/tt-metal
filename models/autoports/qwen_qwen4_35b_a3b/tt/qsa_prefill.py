@@ -272,9 +272,13 @@ class QsaPrefill:
         q16 = ttnn.empty([1, 4, Sp, 256], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         kv = ttnn.empty([1, 1, Sp, 512], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         iq = ttnn.empty([1, 4, Sp, 128], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        rk = None
+        if self.debug:  # the k unit's 1 / rms per row (column 0): lets the test reproduce the device's arithmetic
+            rk = ttnn.empty([1, 1, Sp, 32], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            self.dbg["rk"] = rk
         NC = len(self.cores)
         base = [NC, Sp // 32, xw.buffer_address(), rope.buffer_address(), wt.buffer_address(), q16.buffer_address(),
-                kv.buffer_address(), iq.buffer_address(), Sp // 32]  # fmt: skip
+                kv.buffer_address(), iq.buffer_address(), Sp // 32, rk.buffer_address() if rk is not None else 0]  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base
@@ -308,7 +312,7 @@ class QsaPrefill:
             semaphores=[],
             cbs=cbs,
         )
-        ttnn.generic_op([xw, rope, wt, q16, kv, iq], prog)
+        ttnn.generic_op([xw, rope, wt, q16, kv, iq] + ([rk] if rk is not None else []), prog)
         return q16, kv, iq
 
     # -------------------------------------------------------------------------------------------- plan

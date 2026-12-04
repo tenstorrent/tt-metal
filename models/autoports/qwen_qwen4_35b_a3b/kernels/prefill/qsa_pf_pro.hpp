@@ -9,7 +9,8 @@
 // fp32 SFPU math in DST (as the decode prologue, kernels/stages/qsa_compute.hpp rmsnorm / rope_tile).
 // Units per tile-row (in order): 0-3 q heads (8 tiles), 4 k (8), 5 v (8), 6-9 q_idx heads (4).
 // Runtime args (all RISCs): me, NC, ntr (tile-rows), xw_addr, rope_addr (cos | sin [Sp, 64] fp32 TILE: 2 tiles per
-// tile-row), w_addr (norm weight tiles [32, 640] fp32: q 0-7, k 8-15, q_idx 16-19), q_addr, kv_addr, iq_addr, Spt.
+// tile-row), w_addr (norm weight tiles [32, 640] fp32: q 0-7, k 8-15, q_idx 16-19), q_addr, kv_addr, iq_addr, Spt,
+// rk_addr (0 = off; debug: the k unit's 1 / rms tile per tile-row, [Sp, 32] fp32 TILE, column 0).
 #pragma once
 #include <cstdint>
 
@@ -18,7 +19,7 @@ constexpr uint32_t CB_X = 0, CB_W = 1, CB_R = 2, CB_T = 3, CB_T2 = 4, CB_O16 = 5
 constexpr uint32_t NUNIT = 10;
 
 struct Args {
-    uint32_t me, NC, ntr, xw_addr, rope_addr, w_addr, q_addr, kv_addr, iq_addr, Spt;
+    uint32_t me, NC, ntr, xw_addr, rope_addr, w_addr, q_addr, kv_addr, iq_addr, Spt, rk_addr;
 };
 #define QPRO_ARGS(a)                        \
     a.me = get_arg_val<uint32_t>(0);        \
@@ -30,7 +31,8 @@ struct Args {
     a.q_addr = get_arg_val<uint32_t>(6);    \
     a.kv_addr = get_arg_val<uint32_t>(7);   \
     a.iq_addr = get_arg_val<uint32_t>(8);   \
-    a.Spt = get_arg_val<uint32_t>(9);
+    a.Spt = get_arg_val<uint32_t>(9);       \
+    a.rk_addr = get_arg_val<uint32_t>(10);
 
 // unit u: first xw tile column, tiles, weight tile offset (or NO_W: no norm), output kind
 constexpr uint32_t NO_W = 0xFF;
