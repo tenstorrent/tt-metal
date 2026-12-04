@@ -30,6 +30,13 @@
 #define TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV)                                                                                  \
     ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(MOD) << TT_IP_FLAGS_MOD_SHIFT) | (unsigned(SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | \
      (unsigned(PUSHCC) << TT_IP_FLAGS_PUSHCC_SHIFT) | (unsigned(POPCC) << TT_IP_FLAGS_POPCC_SHIFT) | (unsigned(LV) << TT_IP_FLAGS_LV_SHIFT))
+#define TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC) \
+    ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(ANY_SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | (1u << TT_IP_FLAGS_UNKNOWN_MOD_SHIFT))
+#define TT_IP_FLAGS_MAYBE(OP, MOD, SETCC, PUSHCC, POPCC, LV, ANY_SETCC)                         \
+    ({                                                                                          \
+        unsigned tt_ip_flags_ = TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV);                 \
+        __builtin_constant_p(tt_ip_flags_) ? tt_ip_flags_ : TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC); \
+    })
 
 // True if bit MOD is set in SYNDROME, i.e. if the MOD value is one of those selected by SYNDROME.
 #define TT_IP_IF(MOD, SYNDROME) bool((1u << unsigned(MOD)) & (SYNDROME))
@@ -802,12 +809,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     TT_OP(0x70, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((sfpu_addr_mode) << 13) + ((dest_reg_addr) << 0)))
 #define TT_SFPLOAD_VALID(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     (ckernel::is_valid(lreg_ind, 4) && ckernel::is_valid(instr_mod0, 4) && ckernel::is_valid(sfpu_addr_mode, 3) && ckernel::is_valid(dest_reg_addr, 13))
-#define TT_IP_SFPLOAD(IP, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)                \
-    TT_IP_INSN(                                                                               \
-        IP,                                                                                   \
-        TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),                   \
-        TT_IP_FLAGS(0x70, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0xc000)), \
-        0 /*DST_MASK*/,                                                                       \
+#define TT_IP_SFPLOAD(IP, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)                                           \
+    TT_IP_INSN(                                                                                                          \
+        IP,                                                                                                              \
+        TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),                                              \
+        TT_IP_FLAGS_MAYBE(0x70, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0xc000), false /*ANY_SETCC*/), \
+        0 /*DST_MASK*/,                                                                                                  \
         0 /*SRC_MASK*/)
 #define TT_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     TT_IP_SFPLOAD(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)
@@ -1073,12 +1080,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     TT_OP(0x72, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((sfpu_addr_mode) << 13) + ((dest_reg_addr) << 0)))
 #define TT_SFPSTORE_VALID(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     (ckernel::is_valid(lreg_ind, 4) && ckernel::is_valid(instr_mod0, 4) && ckernel::is_valid(sfpu_addr_mode, 3) && ckernel::is_valid(dest_reg_addr, 13))
-#define TT_IP_SFPSTORE(IP, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
-    TT_IP_INSN(                                                                 \
-        IP,                                                                     \
-        TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),    \
-        TT_IP_FLAGS(0x72, (instr_mod0), false, false, false, false),            \
-        0 /*DST_MASK*/,                                                         \
+#define TT_IP_SFPSTORE(IP, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)                 \
+    TT_IP_INSN(                                                                                 \
+        IP,                                                                                     \
+        TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),                    \
+        TT_IP_FLAGS_MAYBE(0x72, (instr_mod0), false, false, false, false, false /*ANY_SETCC*/), \
+        0 /*DST_MASK*/,                                                                         \
         0 /*SRC_MASK*/)
 #define TT_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     TT_IP_SFPSTORE(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)
