@@ -217,9 +217,10 @@ def test_eltwise_binary_reuse_dest_quasar(
     src_A_t = src_A_tilized.flatten()
     src_B_t = src_B_tilized.flatten()
 
-    # No MX pre-quantization: one packer for both, so pre-quantizing rounds twice.
-    # What the StimuliConfig below writes to L1: the tensors, unless the golden
-    # has already packed them.
+    # Left unquantized: the golden packs these to L1 below and the StimuliConfig
+    # writes those exact bytes back, so quantizing here would only round twice.
+    # The tensors survive to L1 only on a run that computes no golden, and
+    # nothing compares those.
     stimuli_A, stimuli_B = src_A_t, src_B_t
 
     golden_dest = []
