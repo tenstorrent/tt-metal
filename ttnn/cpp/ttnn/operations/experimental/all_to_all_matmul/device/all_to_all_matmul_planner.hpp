@@ -41,6 +41,7 @@ constexpr uint32_t kTailMsplitPieces = 3;
 constexpr uint32_t kTailMsplitPrefetch = 2;
 constexpr uint32_t kASlotBudgetBytes = 384 * 1024;  // L1 for one compute core's landed head slots
 constexpr uint32_t kMaxHeadsPerCore = 8;            // arrival counters per compute core
+constexpr uint32_t kMaxMatmulCores = 110;  // matmul di/dt cap per chip: head cores + idle cores taken as helpers
 constexpr uint32_t kMaxPacketHeaders = 12;          // packet header pool per data-movement RISC
 constexpr uint32_t kRopeStageTiles = 16;            // q-stem: compute cores' local rope copy, tiles per chunk
 constexpr uint32_t kRopeScatterChunks = 4;  // q-stem: tiles per rope packet (fabric NOC_SCATTER_WRITE_MAX_CHUNKS)

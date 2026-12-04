@@ -500,9 +500,12 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
             }
         }
         std::sort(est.begin(), est.end(), std::greater<>());
+        // Idle cores taken as helpers add matmul cores: at most kMaxMatmulCores in all (the converse's cap). Head cores
+        // whose heads are all local (below) already run matmul and stay eligible.
+        const size_t idle_cap = kMaxMatmulCores > assign.size() ? kMaxMatmulCores - assign.size() : 0;
         std::vector<CoreCoord> helpers;
         for (const auto& xy : compute_cells) {
-            if (!heads_of.contains(xy)) {
+            if (helpers.size() < idle_cap && !heads_of.contains(xy)) {
                 helpers.push_back(xy);
             }
         }
