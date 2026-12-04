@@ -652,8 +652,8 @@ class MkBuilder:
                                               fp32_dest_acc_en=True,
                                               dst_full_sync_en=role in self.state.get("dst_full_sync", ()))  # fmt: skip
             modes = [ttnn.UnpackToDestMode.Default] * MAX_CB
-            for r in self.cb_reqs.values():
-                if r["fp32_dest"]:
+            for r in self.cb_reqs.values():  # this role's CBs only: indices are per core, other roles reuse them
+                if r["fp32_dest"] and set(r["cores"]) & set(cores):
                     modes[r["idx"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
             cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             groups = [(cores, cc)]
