@@ -457,7 +457,7 @@ class Magi2Pipeline:
         post_wait, off, futures = 0.0, 0, []
         # MAGI2_VAE_POST_SPLIT: each chunk's uint8 conversion split into that many frame groups on a second pool
         # (the host side can bound the pipelined decode once the device is fast)
-        split = int(os.environ.get("MAGI2_VAE_POST_SPLIT", "1"))
+        split = int(os.environ.get("MAGI2_VAE_POST_SPLIT", "8"))  # 3.6 -> 3.1 s wall, identical (254363, functional)
         frame_pool = ThreadPoolExecutor(max_workers=max(1, split)) if split > 1 else None
         with ThreadPoolExecutor(max_workers=2) as pool:
             trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "1") == "1"  # download only the kept frames
