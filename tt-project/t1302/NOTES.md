@@ -27,14 +27,24 @@ Times PST, 2026-12-04.
   /home/smarton/fasth3/data/t1302/out/v1tm025/ (<name>.yuv, .aud.npy, .json, renders.jsonl, done|stopped).
 - m10.done holds the chain's rc: 0 = plan kept. Exit 7 of a job = part kept, the chain submits one more (cap 2 jobs).
 
+- Job 615 began 02:31:25 PST (job 614 ended early).
+- post1302 started 02:31 (ttp detach post1302, rc file post1302.rc in run 4727's folder; ledger #7264 for the result
+  files): waits for m10.done = 0, then measure1302.py stage-m10.json -> /home/smarton/fasth3/data/t1302/out/
+  m10-rows.json, m10-block.txt (exports to two-pass-shapes/clips as mystic-10s-1344x768-{one,two}-pass-f8-s44.mp4 and
+  the pair mp4, crops mystic-10s-1344x768-s44-{open,end,bottom,head}.png), first.py -> m10-first.txt, VBench (4 dims
+  of RULE-MYSTIC10.txt) -> m10-vb-one.log, m10-vb-two.log (`VB {json}` lines). Exit 5 = chain failed (diagnose: last 20
+  log lines and first error line of the job), 7 = measure failed (m10-measure.err).
+
 ## Next steps
-1. When m10.done exists: read tt-project/t1302/m10.results (tail) and the job's broker log
-   (/var/log/tt-device-broker/*_<id>.log): both arms rendered without error, the three two-pass lines.
+1. When post1302.rc exists: tail tt-project/t1302/m10.results and grep the job's broker log
+   (/var/log/tt-device-broker/*_615.log): both arms rendered without error (T1253 end: ... errors 0), the three
+   two-pass lines (in m10-block.txt's log line), seconds per clip of the two timed renders.
 2. Step 4: fetch origin/ltx-rt; if the tip is still 915bba64fe7a push the head, else
-   git switch -c <branch>-land origin/ltx-rt + cherry-pick f08d45a1ebf1; ttp push --detach;
-   ttp note "landed: <sha> ..."; tt-project/harness/bin/ttp task FastH3 superseded 1253 68ead95632ea.
-3. Step 5: rows with tt-project/t1302/post1302.sh (copy of t1253's post scripts), VBench supporting row through
-   fasth3-score --list (detached), append the Mystic 10 s row to TABLE-SHAPES.txt (existing rows untouched), clips to
-   clips/ as mystic-10s-1344x768-..., note to sulphur (commit + row, under 4,000 chars, [Authored by AI]).
+   git switch -c <branch>-land origin/ltx-rt + cherry-pick f08d45a1ebf1 (re-run checks and ponytail on a new head);
+   ttp push --detach; ttp note "landed: <sha> ..."; tt-project/harness/bin/ttp task FastH3 superseded 1253 68ead95632ea.
+3. Step 5: read m10-block.txt, m10-first.txt, the VB lines, look at the crops (Read the png files); verdict by
+   RULE-SHAPES.txt (ii) a-e and (iv) and RULE-MYSTIC10.txt; append the Mystic 10 s rows at the end of TABLE-SHAPES.txt
+   (existing rows untouched); a miss: labelled side-by-side pair about 1280 px wide as a proposal in the hand-off, no
+   edit to a shape list; one note to sulphur (commit + row, under 4,000 chars, [Authored by AI]).
 4. Hand-off: SC-P, SC-C, SC-T, SC-D, SC-M, SC-N, SC-X, SC-H lines; cells: cleanup, host-tests, device-job,
-   mystic-10s-row, landed, note-sulphur; message = the deliverable for the user's chat.
+   mystic-10s-row, landed, note-sulphur; message = the deliverable for the user's chat. tp-commit --check clean.
