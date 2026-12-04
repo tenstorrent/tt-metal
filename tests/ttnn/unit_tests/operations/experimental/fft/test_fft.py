@@ -90,6 +90,68 @@ def test_cache_hit_complex_fft_uses_fresh_args(device, dtype, tol):
     assert rel < tol, f"cache-hit output wrong: rel {rel:.2e} (tol {tol:.0e})"
 
 
+def test_fft_perf_n2048_r4_vs_r2(device):
+    """Phase 2f-A decision test: does the r4+r2-cleanup path at N=2048
+    actually beat the shipped r2 SPL path?
+
+    If YES → commit to the big rfft-r4 kernel refactor (notes/14 Phase 2f-B+),
+    projected ~1.4× end-to-end cryo-EM win.
+    If NO (r4 slower or parity due to 50% SFPU util at NUM_TILES=2) → pivot;
+    the rfft-r4 refactor's upper bound is tiny, not worth the kernel work.
+
+    N=2048, B=16 fp32 complex FFT through the SPL dispatcher.  Runs the
+    same workload twice — first with the default (r2 SPL), then with
+    TT_FFT_R4_N2048=1 (r4 SPL + HAS_R2_CLEANUP) — and prints the ratio.
+    Correctness also asserted at both configurations."""
+    import os
+    import time
+
+    B, N = 16, 2048
+    n_iter = 50
+    tol = 1e-3
+    torch.manual_seed(0)
+    torch_in = torch.randn(B, N, dtype=torch.float32)
+    ref = torch.fft.fft(torch_in, dim=-1)
+
+    def run_and_time(label):
+        tt_in = _from_torch(torch_in, device, ttnn.float32)
+        for _ in range(3):
+            ttnn.experimental.fft(tt_in)
+        ttnn.synchronize_device(device)
+        t0 = time.perf_counter()
+        for _ in range(n_iter):
+            r, i = ttnn.experimental.fft(tt_in)
+        ttnn.synchronize_device(device)
+        ms = (time.perf_counter() - t0) / n_iter * 1e3
+        got = torch.complex(ttnn.to_torch(r).to(torch.float32), ttnn.to_torch(i).to(torch.float32))
+        rel = _rel_err(got, ref)
+        assert rel < tol, f"{label} rel err {rel:.2e} > {tol:.0e}"
+        return ms, rel
+
+    # Clearing device.program_cache is what forces select_program_factory
+    # to re-run (and thus re-read TT_FFT_R4_N2048).  clear_fft_device_caches
+    # also exists in some builds but is optional — skip it.
+    # ── r2 SPL (default) ──
+    os.environ.pop("TT_FFT_R4_N2048", None)
+    device.clear_program_cache()
+    r2_ms, r2_err = run_and_time("r2")
+
+    # ── r4 SPL + HAS_R2_CLEANUP (Phase 2f-A) ──
+    os.environ["TT_FFT_R4_N2048"] = "1"
+    device.clear_program_cache()
+    r4_ms, r4_err = run_and_time("r4")
+    os.environ.pop("TT_FFT_R4_N2048", None)
+
+    npts = B * N
+    print(f"\n1D complex FFT perf  B={B}  N={N}  ({n_iter} iters)")
+    print(f"  r2 SPL (shipped)                    {r2_ms:9.3f} ms  {r2_ms*1e6/npts:6.2f} ns/pt  rel_err {r2_err:.2e}")
+    print(f"  r4 SPL + HAS_R2_CLEANUP (2f-A)      {r4_ms:9.3f} ms  {r4_ms*1e6/npts:6.2f} ns/pt  rel_err {r4_err:.2e}")
+    if r4_ms < r2_ms:
+        print(f"  → r4 FASTER by {r2_ms/r4_ms:.2f}x  →  commit to rfft-r4 refactor (notes/14)")
+    else:
+        print(f"  → r4 SLOWER by {r4_ms/r2_ms:.2f}x  →  pivot; rfft-r4 refactor not worth it")
+
+
 @pytest.mark.parametrize("N, tol", [(2048, 1e-3), (4096, 1e-3)])
 def test_fft_matches_torch_single_pass_large(device, N, tol):
     """Pow-2 B >= 16 with pow-2 N in (1024, 8192] routes through the
