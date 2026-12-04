@@ -26,6 +26,9 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     _ckpt,
     _pcc,
 )
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (  # noqa: F401 - collected here too (final numbers)
+    test_full_size_step_time,
+)
 
 
 def _full_inputs(pipe, model, seconds):
@@ -200,10 +203,16 @@ def _switches(model):
             a.sdpa_compute = sdpa_cfgs[on]
 
     sw["sdpalofi"] = (_sdpa_lofi, lambda: str(attns[0].sdpa_compute))
-    group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
-    sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
+    # LP: the exact pre-norms (norm_apply) instead of the fused LP norm, which lets the column-split residual engage
+    sw["lpexactnorm"] = (lambda on: model.set_low_precision(**model.low_precision_env("FUSED_NORM=0" if on else "")),
+                         lambda: [str(model.low_precision.get("fused_norm")) if model.low_precision else None,
+                                  all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
+    sw["xrmag4"] = (lambda on: tm.XRMAG4.update(on=on), lambda: dict(tm.XRMAG4))
+    sw["nomask"] = (lambda on: tm.NOMASK.update(on=on), lambda: dict(tm.NOMASK))
+    group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
+    sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
 
 
@@ -276,7 +285,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi",))  # back to the default (a46's items: on; LP candidates: off)
+            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask"))  # back to the default
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
@@ -284,3 +293,158 @@ def test_full_ab(mesh_device):
     with open(os.path.join(out_dir, "full_ab.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     logger.info(f"FULL AB SUMMARY {json.dumps(summary, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(1500)
+def test_sdpa_op_sweep_full(mesh_device):
+    """Ring SDPA op alone at the full-size shape (one CFG sequence: 57,612 tokens, 24 heads x 128, SP 8 x TP 4, random
+    bf16 q / k / v, the checkpoint's sinks, HiFi2), no model weights: ms per call for the auto config and each config
+    in a46_sdpa_sweep.txt / MAGI2_SDPA_SWEEP ("q<rows>k<rows>[w<width>]"), outputs vs auto (PCC on sampled rows).
+    MAGI2_SDPA_B2=1: also the auto config on both sequences batched (B=2, same length) for the shared-pass question."""
+    import re
+
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as ops
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_auto_chunks, sdpa_setup
+    from models.tt_dit.parallel.manager import CCLManager
+    from models.tt_dit.tests.models.magi2.test_ops_magi2 import CHECKPOINT_SINKS, NUM_LINKS, SP_AXIS, TP_AXIS
+    from models.tt_dit.utils import tensor
+
+    spec = os.environ.get("MAGI2_SDPA_SWEEP", "")
+    f = os.path.join(os.path.dirname(__file__), "a46_sdpa_sweep.txt")
+    if not spec and os.path.exists(f):
+        with open(f) as fh:
+            spec = fh.read().strip()
+    names = [n for n in spec.replace("+", ",").split(",") if n]
+    tokens, heads, d = int(os.environ.get("MAGI2_SDPA_TOKENS", "57612")), 24, 128
+    sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
+    padded = -(-tokens // (32 * sp)) * 32 * sp
+    scale = d**-0.5
+    gen = torch.Generator().manual_seed(7)
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    mk = lambda b: [tensor.from_torch(torch.randn(b, heads, padded, d, generator=gen).bfloat16(), device=mesh_device,  # noqa: E731
+                                      mesh_axes=axes) for _ in range(3)]  # fmt: skip
+    q, k, v = mk(1)
+    sink = ops.sink_tensor(CHECKPOINT_SINKS, scale, mesh_device, TP_AXIS)
+    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+    g = mesh_device.compute_with_storage_grid_size()
+    reps = int(os.environ.get("MAGI2_SDPA_REPS", "5"))
+    compute = ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                     math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
+    rows = torch.randperm(tokens, generator=gen)[:1024].sort().values
+
+    def timed(pc, off, qq=q, kk=k, vv=v):
+        call = lambda: ops.ring_attention_with_sink(qq, kk, vv, sink, ccl_manager=ccl, sp_axis=SP_AXIS,  # noqa: E731
+                                                    logical_n=tokens, scale=scale, program_config=pc,
+                                                    compute_kernel_config=compute, ccl_core_grid_offset=off)  # fmt: skip
+        y = call()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(reps):
+            ttnn.deallocate(y)
+            y = call()
+        ttnn.synchronize_device(mesh_device)
+        ms = (time.time() - t0) / reps * 1000
+        return ms, y
+
+    qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, 512)
+    pc, _, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=512, reserve="row", worker=(wa, g.y - 1) if wa else None)
+    ms, y = timed(pc, off)
+    ref = tensor.to_torch(y, mesh_axes=axes).float()[:, :, rows]
+    res = {"grid": [g.x, g.y], "tokens": tokens, f"auto_q{qa}k512w{wa or 0}": round(ms, 3)}
+    logger.info(f"SDPA OP auto q{qa} k512 w{wa}: {ms:.3f} ms")
+    for name in names:
+        m = re.fullmatch(r"q(\d+)k(\d+)(?:w(\d+))?", name)
+        if not m:
+            continue
+        try:
+            pc, _, off = sdpa_setup(mesh_device, q_chunk=int(m[1]), k_chunk=int(m[2]), reserve="row",
+                                    worker=(int(m[3]), g.y - 1) if m[3] else None)  # fmt: skip
+            ms, y = timed(pc, off)
+            out = tensor.to_torch(y, mesh_axes=axes).float()[:, :, rows]
+            res[name] = [round(ms, 3), round(_pcc(out, ref), 6)]
+        except Exception as e:  # noqa: BLE001 - recorded
+            res[name] = f"err {type(e).__name__}: {str(e)[:160]}"
+        logger.info(f"SDPA OP {name}: {res[name]}")
+    if os.environ.get("MAGI2_SDPA_B2", "1") == "1":
+        try:
+            q2, k2, v2 = mk(2)
+            pc, _, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=512, reserve="row",
+                                    worker=(wa, g.y - 1) if wa else None)  # fmt: skip
+            res["auto_batch2"] = round(timed(pc, off, q2, k2, v2)[0], 3)
+        except Exception as e:  # noqa: BLE001
+            res["auto_batch2"] = f"err {type(e).__name__}: {str(e)[:160]}"
+    logger.info(f"SDPA OP SUMMARY {json.dumps(res, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_sdpa_sweep_full(mesh_device):
+    """Ring SDPA config sweep at full size, whole CFG step (both sequences, untraced): the auto config, then each
+    config in MAGI2_SDPA_SWEEP or a46_sdpa_sweep.txt ("q<rows>k<rows>[w<width>]", "+"-separated) fixed for every
+    layer: 1 warm-up + MAGI2_AB_REPS timed steps each, outputs vs auto (PCC), auto again at the end."""
+    import re
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+
+    spec = os.environ.get("MAGI2_SDPA_SWEEP", "")
+    f = os.path.join(os.path.dirname(__file__), "a46_sdpa_sweep.txt")
+    if not spec and os.path.exists(f):
+        with open(f) as fh:
+            spec = fh.read().strip()
+    names = [n for n in spec.replace("+", ",").split(",") if n]
+    if not names or os.environ.get("MAGI2_SDPA_MODEL_SWEEP", "0") != "1":
+        pytest.skip("set MAGI2_SDPA_MODEL_SWEEP=1 and MAGI2_SDPA_SWEEP")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model = pipe.transformer
+    model.speculate, model.trace = False, False
+    pair, pair_rows, tv, ta = _full_inputs(pipe, model, seconds)
+    attns = [layer.attention for layer in model.block.layers]
+    dev = model.layout.mesh_device
+    g = dev.compute_with_storage_grid_size()
+    reps = int(os.environ.get("MAGI2_AB_REPS", "2"))
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    def auto():
+        for a in attns:
+            a.sdpa_auto, a._sdpa_configs = True, {}
+
+    def run():
+        step()
+        times = [round(step()[0], 4) for _ in range(reps)]
+        out = [tuple(t.clone() for t in o) for o in step()[1]]
+        return times, out
+
+    auto()
+    res = {}
+    t_auto, ref = run()
+    res["auto"] = {"s": t_auto, "grid": [g.x, g.y],
+                   "configs": {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.compute_with_storage_grid_size)]
+                               for r, (pc, _) in attns[0]._sdpa_configs.items()}}  # fmt: skip
+    logger.info(f"SDPA SWEEP auto {res['auto']}")
+    for name in names:
+        m = re.fullmatch(r"q(\d+)k(\d+)(?:w(\d+))?", name)
+        if not m:
+            res[name] = "bad name"
+            continue
+        q, k, w = int(m[1]), int(m[2]), m[3]
+        try:
+            pc, _, off = sdpa_setup(dev, q_chunk=q, k_chunk=k, reserve="row", worker=(int(w), g.y - 1) if w else None)
+            for a in attns:
+                a.sdpa_auto, a.program_config, a.ccl_offset = False, pc, off
+            t, out = run()
+            res[name] = {"s": t, "pcc_vs_auto": [round(_pcc(x, y), 6) for o1, o2 in zip(out, ref)
+                                                 for x, y in zip(o1, o2)]}  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - recorded
+            res[name] = f"err {type(e).__name__}: {str(e)[:160]}"
+        logger.info(f"SDPA SWEEP {name} {res[name]}")
+    auto()
+    res["auto_end"] = run()[0]
+    logger.info(f"SDPA SWEEP SUMMARY {json.dumps(res, default=str)}")
