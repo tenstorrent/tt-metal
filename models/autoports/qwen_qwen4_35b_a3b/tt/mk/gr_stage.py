@@ -420,7 +420,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # contiguous); the others: the last tile (inj; unused without inj); tile n always lands at dland + n tb
     od.dests = [(s, nd, True) for s in range(8)] + [(nd - 1, nd, True)] * (NG - 8)
     if rd.xl:  # group g's partial of tile n at dland tile g nd + n
-        od.dests = [[(g * nd + a, g * nd + nd, True) for g in range(rd.dg)] for a, _, _ in od.dests]
+        od.dests = [(a, z, True, rd.dg) for a, z, _ in od.dests]  # grouped: tiles [g nd + a, g nd + z) of every g
     rd.d_nt = nd
     kw = dict(kgroups=rd.dg, x_local=True) if rd.xl else {}
     rd.mv_down = b.add(Matvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32", out=od,
