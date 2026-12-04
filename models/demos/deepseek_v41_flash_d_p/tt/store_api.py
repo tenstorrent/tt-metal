@@ -498,6 +498,56 @@ def key_block_on() -> bool:
     return settings.get("INDEX_K_SOURCE") == "store"
 
 
+def p_slabs_off() -> bool:
+    """pone Z1 (PONE_P_SLABS_OFF=1, default off; wire composes it in Phase B): P keeps NO slot slab of its compressed KV / index keys (the
+    engine's 1_compress_kv_* / 2,4_index_k_* served rows, the P.76 decoded-key buffer, the P.74 / P.75 history-gather buffers) when it reads
+    its history from the store's view (HISTORY_SRC=view) and its index keys from the store (INDEX_K_SOURCE=store) of a paged store: no
+    reader of them is left on that path (G0 test_p_slabs_off_cpu); P's compressor then only publishes its rows to the store. Read per call:
+    the caches built (or released, release_p_slabs) under it stay slab-less."""
+    import os
+
+    if os.environ.get("PONE_P_SLABS_OFF", "0") != "1":
+        return False
+    # (STATIC_TABLES=on reads its attention tables, no view: excluded)
+    return mode() == "paged" and view_on() and key_block_on() and settings.get("STATIC_TABLES") == "off"
+
+
+def release_p_slabs(states, kv=None, log=None) -> dict:
+    """pone Z1 for a P built on its slabs and switched to the store's views afterwards (wire's Phase B: P compiles on its slabs, then
+    HISTORY_SRC=view / INDEX_K_SOURCE=store): every compressed cache of ``states`` (P's slot states; the decoder tail's shared caches
+    belong to their slot state) releases its slabs (TtServedRows.release_slab: own tensors, history-gather and decoded-key buffers),
+    then the engine's served tensors of those configs in ``kv`` (DS41KvCaches: by_config) are freed; 0_window_kv (the served snapshot,
+    the final carry's source) stays. Call it after the switch, before rel7's first capture; it requires p_slabs_off(). -> counts.
+    """
+    import ttnn
+
+    assert (
+        p_slabs_off()
+    ), "release_p_slabs: PONE_P_SLABS_OFF=1 with HISTORY_SRC=view, INDEX_K_SOURCE=store, STORE=paged first"
+    caches = 0
+    for st in states:
+        shared = getattr(st, "shared_compress", ()) or ()
+        for i, c in st.compress.items():
+            if i in shared:
+                continue
+            for cache in (c.ckv, c.index_k):
+                if not getattr(cache, "off", False):
+                    cache.release_slab()
+                    caches += 1
+    tensors = 0
+    by = getattr(kv, "by_config", None) or {}
+    for name, t in list(by.items()):
+        if (
+            name[:2] in ("1_", "2_", "3_", "4_") and t is not None and t.is_allocated()
+        ):  # (compress_kv / index_k configs)
+            ttnn.deallocate(t)
+            tensors += 1
+    out = dict(caches=caches, engine_tensors=tensors)
+    if log is not None:
+        log(f"pone Z1: P's slot slabs released {out}")
+    return out
+
+
 def key_block_view(role: tuple):
     """The installed store's block-cyclic key cache of index source ``role`` = ("keys", layer) (tt/compressor.TtServedRows.
     store_role): [1, 1, crows, 128] bfloat8_b TILE a chip, P's served-key layout, rel7's key values (persistent: never freed).
@@ -513,13 +563,27 @@ def key_block_view(role: tuple):
 
 
 # ---- ST-3: the window carry at a resume point h, from the store's rings (device)
+class ContiguousRows:
+    """An APC hit's restored bf16 halo records of several layers in ONE tensor (coordinator 12-04, apc's carry_restored): ``tensor``
+    [1, 1, nl x 128, 512] bf16 ROW_MAJOR, layer ``layers[j]`` at rows j x 128 (positions [h - 128, h)), valid on the user's mesh row;
+    nl = the store's load batch (store.load_nl, the warmed shape). load_window_carry loads them with one mesh gather + one copy
+    (PONE_STORE_LOAD_BATCH=1 + attach_load_batch; required)."""
+
+    def __init__(self, tensor, layers):
+        self.tensor, self.layers = tensor, [int(L) for L in layers]
+
+    def __contains__(self, layer):
+        return int(layer) in self.layers
+
+
 def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
     layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
     with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
     ``windows``: {layer: TtWindowCache} (P's slot state's window caches).
       ``rows`` given (an APC resume): {layer: [1, 1, 128, 512] bf16 tensor} (the APC's restored bf16 halo records, valid on the user's mesh
-          row), the EXACT carry; EVERY listed layer must be in it (coordinator 12-03: a missing layer raises, never a fallback).
+          row), the EXACT carry; EVERY listed layer must be in it (coordinator 12-03: a missing layer raises, never a fallback). Or a
+          ContiguousRows (all layers in one tensor): one batched load (needs PONE_STORE_LOAD_BATCH=1 + attach_load_batch).
       ``rows`` None (a request suspended mid-prompt resuming): the store's switch halo of the layer when it holds [h - 128, h) under the
           bound request's tag (exact bf16), else the fp8 rings; a halo held at h under ANOTHER tag raises (another request's rows).
     -> layers loaded."""
@@ -535,7 +599,9 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     # (PONE_STORE_LOAD_BATCH=1 + store.attach_load_batch: P's bookkeeping a layer as before, the device writes deferred and issued as
     # one batched load of the ring layers + one of the switch layers (load_ring_device's write is its only device op))
     batch = load_batch_on() and getattr(store, "load_nl", None) is not None
-    ring_pairs, sw_pairs = [], []
+    if isinstance(rows, ContiguousRows) and not batch:
+        raise ValueError("load_window_carry: ContiguousRows need PONE_STORE_LOAD_BATCH=1 and store.attach_load_batch")
+    ring_pairs, sw_pairs, row_pairs = [], [], []
     n = 0
     sh = getattr(store, "switch_halos", None)
     b = store.binding
@@ -543,7 +609,11 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     tag = getattr(b, "tag", None)
     for L in layers:
         wc = windows[int(L)]
-        if rows is not None:  # (an APC hit: the restored bf16 halo records, exact)
+        if isinstance(
+            rows, ContiguousRows
+        ):  # (an APC hit, every layer's records in one tensor: one batched load below)
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): row_pairs.append((L, ring_t)))
+        elif rows is not None:  # (an APC hit: the restored bf16 halo records, exact)
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
         elif sh is not None and user is not None and sh.holds(user, int(L), int(h), tag):
             # (a suspended request resuming: its own bf16 switch halo, exact)
@@ -562,6 +632,8 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
             else:
                 wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1
+    if row_pairs:
+        ld.load_rows_all(rows, row_pairs, int(h))
     if ring_pairs:
         ld.load_all(ring_pairs, int(h))
     if sw_pairs:

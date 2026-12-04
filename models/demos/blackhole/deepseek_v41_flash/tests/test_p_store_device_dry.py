@@ -98,6 +98,8 @@ class DryTTNN(C.FakeTTNN):
     def begin_trace_capture(self, md, cq_id=0):
         tid = len(self._marks) + 1
         self._marks[tid] = None
+        self._starts = getattr(self, "_starts", {})
+        self._starts[tid] = C._Buf.n
         return tid
 
     def end_trace_capture(self, md, tid, cq_id=0):
@@ -105,8 +107,14 @@ class DryTTNN(C.FakeTTNN):
         self._marks[tid] = C._Buf.n
 
     def unsafe(self, tid):
+        """buffers made after the capture and alive at a replay, when the capture FREED a buffer it made (an intermediate whose address a
+        later buffer may take); a capture that keeps every buffer it made (store's rebuild traces, lever 1) leaves nothing to overwrite
+        """
         mark = self._marks[tid]
         assert mark is not None, f"trace {tid} still capturing"
+        start = getattr(self, "_starts", {}).get(tid, 0)
+        if all(uid in self.live for uid in range(start + 1, mark + 1)):
+            return {}
         return {uid: f"{t.dtype} {list(t.shape)}" for uid, t in self.live.items() if uid > mark and t.buf.alive}
 
     def release_trace(self, md, tid):
@@ -384,10 +392,22 @@ class DryWin:
 
 
 def _compress_caches(L):
-    """P's TtCompressCaches as _slab_bytes reads them: ckv.to_host(n) bf16 rows, index_k (fp8 served rows)."""
+    """P's TtCompressCaches as _slab_bytes reads them: ckv.to_host(n) bf16 rows, index_k (fp8 served rows). Under pone Z1
+    (store_api.p_slabs_off() at the state's build) slab-less as P's: ``off`` and every slab read raises."""
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
     r = _SRC[L]
-    ckv = types.SimpleNamespace(to_host=lambda n: torch.zeros(-(-int(n) // r), 512, dtype=torch.bfloat16))
+    if store_api.p_slabs_off():
+
+        def gone(n):
+            raise AssertionError("pone Z1 (PONE_P_SLABS_OFF): P's slab is not kept")
+
+        ckv = types.SimpleNamespace(off=True, to_host=gone)
+        ik = types.SimpleNamespace(off=True, fp8=True, served_bytes=gone, to_host=gone)
+        return types.SimpleNamespace(ckv=ckv, index_k=ik, ratio=r)
+    ckv = types.SimpleNamespace(off=False, to_host=lambda n: torch.zeros(-(-int(n) // r), 512, dtype=torch.bfloat16))
     ik = types.SimpleNamespace(
+        off=False,
         fp8=True,
         served_bytes=lambda n: torch.zeros(-(-int(n) // r), 192, dtype=torch.uint8),
         to_host=lambda n: torch.zeros(-(-int(n) // r), 128),
@@ -649,6 +669,11 @@ def _run_arm(dk, monkeypatch, tmp_path, env, mode, tag):
     for k, v in dict(env, PSTORE_MODE=mode, PSTORE_OUT=str(tmp_path)).items():
         monkeypatch.setenv(k, str(v))
     mod = _load(monkeypatch, tag)
+    # (PSTORE_CROPE: the Z5 row check runs P's real CompressRope / SharedCompressRope on device tables; its body is G0's
+    # test_p_crope_rel7_cpu (values) + test_shared_compress_rope_rows_map_to_positions (the page copy); here only its call and gate)
+    monkeypatch.setattr(
+        mod, "_crope_rows_equal", lambda *a, **k: {"1": dict(equal=True, starts=[0]), "2": dict(equal=True, starts=[0])}
+    )
     models = []
 
     def build(*a, **k):
@@ -695,6 +720,22 @@ ARMS = [
     ),
     # (PONE_STORE_REBUILD_BATCH: the packed KV rebuild at bind + its timings; PSTORE_TRACED_LAT: one chunk traced slab vs paged)
     pytest.param(dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1"), id="view-kblock-rebuild-rbatch"),
+    # (lever 1, coordinator 12-04: the rebuild at bind as replays of captured pieces (+ step 0's sel tables))
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_REBUILD_SEL="1",
+            PONE_STORE_REBUILD_TRACE="1",
+        ),
+        id="view-kblock-rebuild-rbatch-trace",
+    ),
+    # (step 0, coordinator 12-04: rebuild_all's sel tables precomputed at warm_rebuild_all)
+    pytest.param(
+        dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PONE_STORE_REBUILD_SEL="1"),
+        id="view-kblock-rebuild-rbatch-sel",
+    ),
     pytest.param(dict(PSTORE_TRACED_LAT="1"), id="traced-lat"),
     pytest.param(
         dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PSTORE_TRACED_LAT="1", PONE_STORE_IDS_DATA="1"),
@@ -712,6 +753,44 @@ ARMS = [
             **_RS,
         ),
         id="all-rbatch-traced",
+    ),
+    # (pone Z1: run B's and the paged reps' P states slab-less; refs from the published rows)
+    pytest.param(dict(_VK, PONE_P_SLABS_OFF="1", PONE_STORE_IDS_DATA="1"), id="view-kblock-slabsoff"),
+    pytest.param(
+        dict(_VK, PONE_P_SLABS_OFF="1", PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", **_RS), id="all-slabsoff"
+    ),
+    # (pone Z5 on device: the compressed rope rows check (stubbed body, see _run_arm))
+    pytest.param(dict(_VK, PONE_P_SLABS_OFF="1", PSTORE_CROPE="1"), id="view-kblock-slabsoff-crope"),
+    # (g1_z15: the composition's store flags + Z1 + Z5)
+    pytest.param(
+        dict(
+            _VK,
+            PONE_P_SLABS_OFF="1",
+            PSTORE_CROPE="1",
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_CARRY_BATCH="1",
+            PONE_STORE_LOAD_BATCH="1",
+            **_RS,
+        ),
+        id="g1z15-slabsoff",
+    ),
+    # (the 1024 lane: P at chunk 1024 + a second (5120-grid) BlockKeyCache attached last, every bind size=1024; the g1z15 flags; the G1 env)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_CHUNK="1024",
+            PSTORE_NTOK="12800",  # (the G1's exact env (chain_st45b ARM1): g1_persize 01:20Z failed a KeyView build at the default
+            PSTORE_MAXSEQ="20480",  # MAXSEQ 14336 (n 6400 -> nb 8192 > the slab's 928 a column) that n 2560 never reached)
+            PSTORE_PERSIZE="1",
+            PONE_P_SLABS_OFF="1",
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_CARRY_BATCH="1",
+            PONE_STORE_LOAD_BATCH="1",
+            **_RS,
+        ),
+        id="persize1024",
     ),
     # (g1_traced2: the traced number on the composition's read path (views, block keys, ids as data, batched carries))
     pytest.param(
@@ -747,6 +826,10 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert sorted(res["probe_new_program"]) == ["first", "second"]
         # (the per-layer carry diag; CBATCH: one final_carries, no per-layer diag, the guard's "carries" check covers it)
         assert len(res["carry_diag"]) == (0 if mod.CBATCH else len(mod.LAYERS)) and res["stand_in_outputs_alive"]
+    if mod.PERSIZE:  # (the other grid's cache attached last; run B's bind(size=CHUNK) picked CHUNK's)
+        ps = res["persize"]
+        assert ps["grids"] == sorted({mod.CHUNK, mod.OTHER}) and ps["active_after_attach"] == mod.OTHER, ps
+        assert ps["active_after_run_b"] == mod.CHUNK, ps
     if mode == "mock":
         assert gate is None and "latency_ms_per_chunk_pipelined" not in res
         return
@@ -772,6 +855,17 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
             assert sorted(res["rebuild_timing_ms"]) == ["keys_batch", "keys_per_owner", "kv_batch", "kv_per_source"]
             assert res["rebuild_stats"]["rebuild_kv_pieces"] >= 1 and any(c[0] == "copy_runs" for c in dk.calls)
             assert res["rebuild_stats"]["rebuild_key_pieces"] >= 1
+        if mod.RTRACE:  # (lever 1: the captured pieces' persistent bytes; the rebuild ran as replays)
+            tm = res["rebuild_trace_mib_per_chip"]
+            assert tm["kv"] > 0 and tm["keys"] > 0 and any(c[0] == "replay" for c in dk.calls), (tm, dk.calls[-5:])
+    if mod.CROPE:
+        assert sorted(res["crope_rows_equal"]) == ["1", "2"]
+    if mod.PERSIZE:
+        assert res["persize"]["other_untouched"] is True, res["persize"]
+    if mod.SLABS_OFF:
+        assert res.get("slabs_off_caches", "").endswith(f"/{len(srcs)}") and "state_alloc_mib_per_bank" in res, res.get(
+            "slabs_off_caches"
+        )
     if mod.TRACED_LAT:
         tl = res["traced_chunk_ms"]
         assert sorted(tl) == ["paged", "slab"] and "traced_store_overhead_pct" in res, tl
@@ -782,6 +876,10 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert ("switch_back_eq_cold" in res) == bool(mod.SWITCH)
         if mod.LBATCH:
             assert sorted(res["ring_load_timing_ms"]) == ["batch", "per_layer"] and res["load_batch_mib_per_chip"] > 0
+            # (apc's carry_restored batched: one ContiguousRows load of every layer, when the batch holds them all)
+            assert ("ring_load_contiguous_rows" in res) == (
+                (mod.LOAD_NL or len(mod.LAYERS)) >= len(mod.LAYERS)
+            ), res.keys()
             nl = mod.LOAD_NL or len(mod.LAYERS)
             assert ("copy_multi", nl, 128) in dk.calls
         # (the chunk at h of each of the two states ran through every layer)
@@ -894,3 +992,42 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
     for v in views:
         v.free()
     st.free()
+
+
+# ==================================================================================================== the rebuild timing test (coordinator 12-04)
+@pytest.mark.parametrize("trace", ["0", "1"])
+def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
+    """test_p_store_rebuild_time (P not loaded) runs through on the fake device: every h, both kinds' rebuild_all (reps), the bind at h,
+    both op-timer passes (host; a sync around every op), its JSON; the wrapped ops are unwrapped afterwards"""
+    for k in list(os.environ):
+        if k.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(k)
+    env = dict(
+        PSTORE_MODE="device", PSTORE_OUT=str(tmp_path), PSTORE_RB_HS="2048,4096", PSTORE_CHUNK="1024", PSTORE_REPS="3"
+    )
+    env["PONE_STORE_REBUILD_SEL"] = "1"  # (step 0: the G1 timing runs with it)
+    env["PONE_STORE_REBUILD_TRACE"] = trace
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    mod = _load(monkeypatch, "rbtime")
+    ccl = sys.modules[_PTT + ".ccl"]
+    monkeypatch.setattr(ccl, "configure", lambda: None, raising=False)
+    monkeypatch.setattr(ccl, "setup", lambda md: None, raising=False)
+    mod.test_p_store_rebuild_time(dk.md, {}, monkeypatch)
+    assert dk.typecast.__name__ != "call" and dk.reshape.__name__ != "call"  # (the op timers' wrappers are gone)
+    with open(os.path.join(str(tmp_path), f"pstore_rbtime_{mod.R_}x{mod.C_}_1024.json")) as f:
+        res = json.load(f)
+    assert sorted(res["by_h"]) == ["2048", "4096"], res["by_h"].keys()
+    for h, r in res["by_h"].items():
+        assert r["bind_ms"]["synced"] >= r["bind_ms"]["host"] and r["bind_stats"]["rebuild_h"] == int(h), r
+        for kind in ("kv", "keys"):
+            x = r[kind]
+            assert x["pieces"] >= 1 and x["synced"] >= x["host"] >= 0 and len(x["reps"]) == 3, x
+            assert sorted(x["ops_host_ms"]) == sorted(x["ops_sync_each_ms"]), x
+            if trace == "1":  # (lever 1: a piece = its table uploads + one replay; no eager op)
+                assert x["ops_host_ms"]["execute_trace"][0] == x["pieces"] and "gather_raw" not in x["ops_host_ms"], x
+            else:
+                assert "gather_raw" in x["ops_host_ms"], x
+        if trace == "0":
+            assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r
+    assert ("trace_mib_per_chip" in res) == (trace == "1"), res.keys()

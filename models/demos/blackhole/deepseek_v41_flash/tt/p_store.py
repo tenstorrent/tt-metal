@@ -402,45 +402,68 @@ def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
 RUNS_MAX = 32  # (copy_runs: runs a dispatch, a fixed count of runtime args)
 
 
-def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=RUNS_MAX):
+def runs_table(runs, jmax=RUNS_MAX):
+    """copy_runs' device runs table (runs_t): int32 [1, HDR + 4 jmax]: word 0 = the run count, words [HDR + 4 j ..) = (k, s0, d0, n)"""
+    runs = [tuple(int(v) for v in r) for r in runs]
+    assert len(runs) <= int(jmax), (len(runs), jmax)
+    w = torch.zeros(HDR + 4 * int(jmax), dtype=torch.long)
+    w[0] = len(runs)
+    for j, r in enumerate(runs):
+        w[HDR + 4 * j : HDR + 4 * j + 4] = torch.tensor(r)
+    return w.reshape(1, -1).to(torch.int32)
+
+
+def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=RUNS_MAX, runs_t=None):
     """dsts[k][d0 + i] = src[s0 + i] for i < n, for every run (k, s0, d0, n) of ``runs`` (paged_kernels/row_copy_runs.cpp: bytes as they
     are, contiguous row runs into K destinations of one accessor geometry, the runs as runtime values: EAGER only, e.g. a bind's view
-    rebuild). ``dsts``: a fixed-length list (pad with dsts[0]: one program per K); at most ``jmax`` runs a call."""
+    rebuild). ``dsts``: a fixed-length list (pad with dsts[0]: one program per K); at most ``jmax`` runs a call.
+    ``runs_t`` (rebuild lever 1, PONE_STORE_REBUILD_TRACE=1): the runs from that DEVICE table instead (uint32 [1, HDR + 4 jmax],
+    runs_table's layout; ``runs`` ignored): the kernel's RUNS_DEV variant, capturable (a replay copies the table's current runs).
+    """
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
 
     K = len(dsts)
-    runs = [tuple(int(v) for v in r) for r in runs]
+    runs = [] if runs_t is not None else [tuple(int(v) for v in r) for r in runs]
     assert K >= 1 and len(runs) <= int(jmax), (K, len(runs), jmax)
     assert all(0 <= r[0] < K and r[3] >= 0 for r in runs), runs
+    if runs_t is not None:
+        assert int(runs_t.shape[-1]) == HDR + 4 * int(jmax), (tuple(runs_t.shape), jmax)
     acc = _acc(dsts[0])
     assert all(_acc(t) == acc for t in dsts[1:]), "copy_runs: destinations of one accessor geometry"
     n_cores = max(1, int(n_cores))
     cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-    total = int(g) * int(row_b)
+    dev = runs_t is not None
+    tab_b = -(-(HDR + 4 * int(jmax)) * 4 // 64) * 64 if dev else 0
+    total = tab_b + int(g) * int(row_b)
     cb = ttnn.CBDescriptor(
         total_size=total,
         core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
     )
-    ct = [n_cores, 0, int(row_b), int(g), K, int(jmax)] + _acc(src) + acc
+    # (RUNS_DEV after the accessors, then the runs table's accessor (src's as a stand-in when eager))
+    ct = [n_cores, 0, int(row_b), int(g), K, int(jmax)] + _acc(src) + acc + [int(dev)] + _acc(runs_t if dev else src)
     rt = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt[c.x][c.y] = [i]
-    words = [w for r in runs for w in r] + [0] * (4 * (int(jmax) - len(runs)))
+    if dev:
+        common = [src.buffer_address(), runs_t.buffer_address()] + [t.buffer_address() for t in dsts]
+    else:
+        words = [w for r in runs for w in r] + [0] * (4 * (int(jmax) - len(runs)))
+        common = [src.buffer_address(), len(runs)] + [t.buffer_address() for t in dsts] + words
     k = ttnn.KernelDescriptor(
         kernel_source=f"{KDIR}/row_copy_runs.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
         compile_time_args=ct,
         runtime_args=rt,
-        common_runtime_args=[src.buffer_address(), len(runs)] + [t.buffer_address() for t in dsts] + words,
+        common_runtime_args=common,
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
     prog.custom_program_hash = (0x9B7 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
-    io, seen = [src], set()
+    io, seen = [src] + ([runs_t] if dev else []), set()
     for t in dsts:
         if t.buffer_address() not in seen:
             seen.add(t.buffer_address())
@@ -511,8 +534,16 @@ class PagedPStore(Store):
         self._sel_cur = None
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
-        self.key_block = None  # (ST2-P3: attach_key_block)
+        # (ST2-P3: attach_key_block; several P sizes (perf-trace 22:35Z: the 1024 lane beside the 5120 one): one BlockKeyCache a
+        # chunk grid in key_blocks, key_block = the bound request's size's)
+        self.key_block, self.key_blocks = None, {}
         self.ring_loader = None  # (ST-3: attach_ring_loader)
+        # (PONE_STORE_VIEW_PREFIX: the binding's keys / src, its views' contents, the chunk whose writes are not yet committed)
+        self._vkeys, self._vsrc, self._vcont, self._vpend = None, None, [], None
+        self._rb_iter, self._rb_done = (
+            None,
+            lambda: None,
+        )  # (rebuild lever 4: a deferred rebuild's pieces, its completion)
         self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.carry_layers, self.carry_all, self._zrow = None, None, None  # (PONE_STORE_CARRY_BATCH: attach_carry_batch)
         self.load_nl = None  # (PONE_STORE_LOAD_BATCH: attach_load_batch)
@@ -621,9 +652,29 @@ class PagedPStore(Store):
             self.ttnn.deallocate(t)
 
     # ---- protocol
-    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None):
+    def bind(
+        self,
+        user,
+        row=None,
+        write_from=0,
+        total=0,
+        in_zone=False,
+        tag=None,
+        size=None,
+        keys=None,
+        src=None,
+        defer_rebuild=False,
+    ):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
-        before P writes; rel7's decode reads the same table)."""
+        before P writes; rel7's decode reads the same table). ``size``: the request's P chunk grid (5120, 1024: P_SIZES lanes); with
+        BlockKeyCaches of several grids attached it picks the request's (its appends, its rebuild at h, key_block_view): a request runs
+        one size (M1); required then. ``keys`` / ``src`` (PONE_STORE_VIEW_PREFIX, wire 12-03): the request's key tokens (int64 [total]:
+        prefix and new suffix, image spans as APC key tokens) and the request whose pool rows its [0, write_from) bytes are (an APC
+        hit: the entry's creator; an unpark / a cold request: its own rid); a resume then rebuilds each view past the prefix it keeps.
+        ``defer_rebuild`` (rebuild lever 4; needs PONE_STORE_REBUILD_TRACE=1 + REBUILD_BATCH and both views' traces): the rebuild at
+        h is only planned here; the caller enqueues it a piece at a time with rebuild_step (between D's replays), and the store's
+        first chunk() (or finish()) drains whatever is left before P reads the views.
+        """
         t0 = time.perf_counter()
         user = int(user)
         row = user // self.U if row is None else int(row)
@@ -631,6 +682,12 @@ class PagedPStore(Store):
             row == user // self.U
         ), f"ST-1 (spread mode): P writes the user's own mesh row ({user // self.U}), not {row}"
         b = super().bind(user, row, write_from, total, in_zone, tag)
+        try:
+            self._select_key_block(size)
+            self._bind_views(keys, src, tag, int(write_from))
+        except BaseException:
+            Store.finish(self)
+            raise
         if (
             int(write_from) == 0 and self.switch_halos is not None
         ):  # (a fresh request: the user's old switch halos are not its own)
@@ -648,7 +705,7 @@ class PagedPStore(Store):
         self._sig = None
         if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
             try:
-                self.rebuild_views(int(write_from))
+                self.rebuild_views(int(write_from), defer=bool(defer_rebuild))
             except BaseException:  # (dry run 9bb990f18f3: a failed rebuild left the store bound; the next bind failed)
                 self.finish()
                 raise
@@ -659,27 +716,150 @@ class PagedPStore(Store):
         self.stats["host_ms_bind_rebuild"] = 1e3 * (t3 - t2)
         return b
 
-    def rebuild_views(self, h):
+    def _bind_views(self, keys, src, tag, write_from):
+        """PONE_STORE_VIEW_PREFIX bookkeeping at bind: the binding's keys / src; a fresh request (write_from 0) owns the views' content
+        from 0. Off: nothing is tracked (every content None, so a later switch-on never trusts an untracked view)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent, view_prefix_mode
+
+        self._vpend, self._vcont = None, []
+        self._vkeys = None if keys is None else torch.as_tensor(keys, dtype=torch.int64).reshape(-1)
+        self._vsrc = src
+        mode = view_prefix_mode()
+        if self._vkeys is not None:
+            assert int(self._vkeys.shape[0]) >= write_from, (int(self._vkeys.shape[0]), write_from)
+        for v in self._prefix_views():
+            if mode is None:
+                v.content = None
+            elif write_from == 0:
+                v.content = None if self._vkeys is None else ViewContent(self._vkeys, 0, tag)
+                if v.content is not None:
+                    self._vcont.append(v.content)
+
+    def _prefix_views(self):
+        """the views a request's chunks write (the bound size's block cache only)"""
+        return [v for v in (self.kv_cache, self.key_block) if v is not None]
+
+    def _commit_views(self):
+        """the previous chunk of this binding ran (its writes were enqueued, traced or not): its contents now hold up to its end"""
+        p, self._vpend = self._vpend, None
+        if p is None:
+            return
+        lo, hi = p
+        for c in self._vcont:
+            if lo <= c.end:
+                c.end = max(c.end, min(int(hi), int(c.keys.shape[0])))
+
+    def abort(self):
+        """finish() for a request whose last chunk failed: that chunk is not committed to the views' contents; a deferred rebuild still
+        pending is dropped (its views' contents stay void)"""
+        self._vpend = None
+        self._rb_iter, self._rb_done = None, lambda: None
+        return self.finish()
+
+    def rebuild_step(self, n=1):
+        """lever 4: enqueue up to ``n`` more pieces of a deferred rebuild (bind(defer_rebuild=True)); -> True while pieces remain"""
+        it = self._rb_iter
+        if it is None:
+            return False
+        for _ in range(int(n)):
+            if next(it, None) is None:
+                self._rb_done()
+                return False
+        return True
+
+    def rebuild_pending(self):
+        return self._rb_iter is not None
+
+    def _rb_drain(self, where):
+        if self._rb_iter is not None:
+            self.stats[f"rebuild_drained_in_{where}"] = self.stats.get(f"rebuild_drained_in_{where}", 0) + 1
+            while self.rebuild_step(64):
+                pass
+
+    def rebuild_views(self, h, defer=False):
         """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
         (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
         shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
-        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_batch_on
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent, rebuild_batch_on, view_prefix_mode
 
+        mode = view_prefix_mode()
+        # (PONE_STORE_VIEW_PREFIX: each view's kept prefix (positions); its content is void until its rebuild is done)
+        m = {}
+        for v in self._prefix_views():
+            c = getattr(v, "content", None)
+            v.content = None
+            k = 0 if c is None else c.prefix(self._vkeys, h, self._vsrc, mode)
+            m[id(v)] = k // v.prefix_unit() * v.prefix_unit() if k else 0
+        if defer:
+            from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_trace_on
+
+            views = [v for v in (self.kv_cache, self.key_block) if v is not None]
+            traced = (
+                rebuild_trace_on()
+                and rebuild_batch_on()
+                and all(getattr(v, "_tr", None) or getattr(v, "_trs", None) for v in views)
+            )
+            assert (
+                traced
+            ), "bind(defer_rebuild=True): needs PONE_STORE_REBUILD_TRACE=1 + PONE_STORE_REBUILD_BATCH=1 and both views' traces"
+            assert (
+                self.key_cache is None
+            ), "bind(defer_rebuild=True): the natural-order KeyCache (a test view) is not deferred"
+            self.stats["rebuild_kv_from"] = m.get(id(self.kv_cache), 0) if self.kv_cache is not None else 0
+            self.stats["rebuild_keys_from"] = m.get(id(self.key_block), 0) if self.key_block is not None else 0
+
+            def plan():
+                for v, key in ((self.kv_cache, "rebuild_kv_pieces"), (self.key_block, "rebuild_key_pieces")):
+                    if v is None or m.get(id(v), 0) >= h:
+                        continue
+                    for _ in v.rebuild_iter(h, m.get(id(v), 0)):
+                        self.stats[key] = self.stats.get(key, 0) + 1
+                        yield True
+
+            def done():
+                self._rb_iter, self._rb_done = None, lambda: None
+                self.stats["rebuild_h"] = int(h)
+                if (
+                    mode is not None and self._vkeys is not None
+                ):  # (complete: the views hold this binding's rows of [0, h))
+                    for v in self._prefix_views():
+                        v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                        self._vcont.append(v.content)
+                self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
+
+            self._rb_iter, self._rb_done = plan(), done
+            self.stats["rebuild_deferred"] = 1
+            return
         t0 = time.perf_counter()
         if self.kv_cache is not None:
-            if rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH: every source packed into shared pieces)
-                self.stats["rebuild_kv_pieces"] = self.kv_cache.rebuild_all(h)
+            s = m.get(id(self.kv_cache), 0)
+            kw = {"start": s} if s else {}  # (a full rebuild calls the views as before)
+            self.stats["rebuild_kv_from"] = s
+            if s >= h:
+                pass
+            elif rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH: every source packed into shared pieces)
+                self.stats["rebuild_kv_pieces"] = self.kv_cache.rebuild_all(h, **kw)
             else:
                 for L in sorted(self.kv_cache.buf):
-                    self.kv_cache.rebuild(L, h)
+                    self.kv_cache.rebuild(L, h, **kw)
         t1 = time.perf_counter()
         if self.key_block is not None:
-            if rebuild_batch_on():  # (the owners of a ratio together, pieces sized to what is left)
-                self.stats["rebuild_key_pieces"] = self.key_block.rebuild_all(h)
+            s = m.get(id(self.key_block), 0)
+            kw = {"start": s} if s else {}
+            self.stats["rebuild_keys_from"] = s
+            if s >= h:
+                pass
+            elif rebuild_batch_on():  # (the owners of a ratio together, pieces sized to what is left)
+                self.stats["rebuild_key_pieces"] = self.key_block.rebuild_all(h, **kw)
             else:
                 for L in sorted(self.key_block.buf):
-                    self.key_block.rebuild(L, h)
+                    self.key_block.rebuild(L, h, **kw)
         t2 = time.perf_counter()
+        self.stats["rebuild_h"] = int(h)
+        if mode is not None and self._vkeys is not None:  # (rebuilt: the views hold this binding's pool rows of [0, h))
+            for v in self._prefix_views():
+                v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                self._vcont.append(v.content)
         if self.key_cache is not None:
             for L in sorted(self.key_cache.buf):
                 self.key_cache.load(L)
@@ -694,19 +874,27 @@ class PagedPStore(Store):
         """Can P start a request at h > 0 from this store (an APC hit)? The store's side: both read views attached with their mesh
         gathers set (rebuild at bind). P's side still needs ST-3 (the window carry at h from rel7's rings) and the tail's carried
         compressor state: until those land this answers True only under PONE_STORE_RESUME=1 (apc's G1 experiments)."""
+        # (several P sizes: every grid's cache; resume_ok is asked before the request's bind)
+        kbs = list(self.key_blocks.values()) or [self.key_block]
         ready = (
             self.kv_cache is not None
             and self.key_block is not None
             and getattr(self.kv_cache, "_bcast", None) is not None
-            and getattr(self.key_block, "_g_sp", None) is not None
+            and all(getattr(kb, "_g_sp", None) is not None for kb in kbs)
         )
         return bool(ready and os.environ.get("PONE_STORE_RESUME", "0") == "1")
 
     def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
+        self._rb_drain("chunk")  # (lever 4: P never reads a view a deferred rebuild has not finished)
         Store.chunk(self, lo, hi, chunk_size)
+        self._commit_views()  # (PONE_STORE_VIEW_PREFIX: the previous chunk ran; this one is committed at the next chunk / finish)
+        if self._vcont:
+            self._vpend = (int(lo), int(hi))
         S = int(chunk_size)
         assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
+        kb_s = int(self.key_block.S) if len(self.key_blocks) > 1 else S
+        assert S == kb_s, f"a chunk of {S} under the BlockKeyCache of grid {kb_s}: bind(size=) the request's size"
         sig = [S]
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
@@ -1083,8 +1271,25 @@ class PagedPStore(Store):
 
     def attach_key_block(self, kb):
         """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
-        layout. None: off."""
+        layout. None: off (every size). Several P sizes (P_SIZES=5120,1024 sharing this store): attach one BlockKeyCache a chunk
+        grid (kb.S); a request's bind(size=S) makes S's the active one: its writes place the request's keys there (only there: the
+        other grid's cache holds another request's keys and is rebuilt at its next resume bind), key_block_view reads it. Each
+        cache is warmed (warm, warm_rebuild, warm_rebuild_all) before rel7's capture as before."""
+        if kb is None:
+            self.key_block, self.key_blocks = None, {}
+            return
+        self.key_blocks[int(kb.S)] = kb
         self.key_block = kb
+
+    def _select_key_block(self, size):
+        """bind's choice of the active BlockKeyCache (see attach_key_block)"""
+        if len(self.key_blocks) <= 1:
+            assert size is None or not self.key_blocks or int(size) in self.key_blocks, (size, sorted(self.key_blocks))
+            return
+        grids = sorted(self.key_blocks)
+        assert size is not None, f"bind: BlockKeyCaches of grids {grids} attached: the request's size is required"
+        assert int(size) in self.key_blocks, f"bind: no BlockKeyCache of grid {size} (attached: {grids})"
+        self.key_block = self.key_blocks[int(size)]
 
     def key_block_view(self, layer):
         assert self.key_block is not None, "key_block_view: no BlockKeyCache attached (attach_key_block)"
@@ -1310,6 +1515,9 @@ class PagedPStore(Store):
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
 
     def finish(self):
+        self._rb_drain("finish")
+        self._commit_views()
+        self._vkeys, self._vsrc, self._vcont = None, None, []
         out = super().finish()
         self._pages = None
         self._sig = None

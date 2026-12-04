@@ -173,6 +173,62 @@ class CompressRope:
         return out[0], out[1]
 
 
+def crope_rel7() -> bool:
+    """pone Z5 (PONE_P_CROPE_SRC=rel7, default off; wire composes it): P's compressed-row RoPE tables are rel7's "yarn" CompactRope rows
+    at positions r j (SharedCompressRope): no table of P's own (_crope, 47.8 MiB/bank at 1M). Bit-identical to CompressRope's ROPE_IMPL=on
+    rows (G0 test_p_crope_rel7_cpu: every row of ratios 1 and 2 at 1,044,480). Needs ROPE_SRC=rel7, ROPE_IMPL=on and POS_DYNAMIC=on.
+    """
+    import os
+
+    return os.environ.get("PONE_P_CROPE_SRC", "p") == "rel7"
+
+
+class SharedCompressRope(CompressRope):
+    """pone Z5: a CompressRope whose rows are rel7's compressed-layer CompactRope table (``ext`` {"cos", "sin"}: [P, 64] bf16 ROW_MAJOR,
+    replicated, row p = position p; never freed by P) read at positions r j: compressed row j of ratio r is position r j, the same
+    rotation (the compressor's freqs are the yarn table's: compress_rope_theta, original_seq_len). ``rows(g0, n)``: each mesh row's
+    block of rows read by ONE prepared page copy a table (page = one position; block stride r; mesh row q's start + q r m), tiled.
+    """
+
+    def __init__(self, mesh, ext: dict, max_seq: int, ratio: int):
+        assert stock(), "PONE_P_CROPE_SRC=rel7 needs ROPE_IMPL=on (rel7's tables are the [P, 64] pair rows)"
+        j = -(-max_seq // (32 * ratio)) * 32
+        self.mesh, self.rows_max, self.half, self.ratio = mesh, j, 32, int(ratio)
+        self.stock, self.width = True, 64
+        c, s = ext["cos"], ext["sin"]
+        for t in (c, s):
+            assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.ROW_MAJOR_LAYOUT, (t.dtype, t.layout)
+            assert int(t.shape[-1]) == self.width, tuple(t.shape)
+            assert int(t.shape[-2]) > self.ratio * (
+                j - 1
+            ), f"rel7's rope table holds {int(t.shape[-2])} positions; compressed rows of ratio {ratio} reach {self.ratio * (j - 1)}"
+        self.cos, self.sin = c, s
+        self.trans, _ = rot_mats(mesh)
+        self.pairs = None
+        self.memo = RowsMemo(indexer_glue())
+
+    def _rows(self, g0: int, n: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        sp = self.mesh.shape[SP_AXIS]
+        assert n % (32 * sp) == 0 and g0 + n <= self.rows_max, (g0, n, sp, self.rows_max)
+        from .page_copy import on as pos_dynamic
+        from .page_copy import page_copy
+
+        assert pos_dynamic(), "PONE_P_CROPE_SRC=rel7 needs POS_DYNAMIC=on (the strided rows by one prepared page copy)"
+        m, r = n // sp, self.ratio
+        out = []
+        for t in (self.cos, self.sin):
+            rm = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, m, self.width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+            )
+            # (dst page b <- src page q r m + r g0 + b r: mesh row q's compressed rows g0 + q m + b, b < m)
+            page_copy(t, rm, r * int(g0), 0, 1, nb=m, ss=r, ds=1, sp_stride=r * m)
+            tl = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
+            if tl is not rm:
+                dealloc(rm)
+            out.append(tl)
+        return out[0], out[1]
+
+
 WINDOW = 128  # the sparse table's window region: 128 carry rows (tt/attention.WINDOW)
 
 
@@ -452,6 +508,20 @@ class AttnTable:
         self.index = {}
 
 
+class _Freed:
+    """pone Z1 (PONE_P_SLABS_OFF): stands for a slot slab P does not keep; ANY use raises (the allocation guard: a reader left on the
+    view / store path fails loudly instead of reading a stale or foreign buffer)."""
+
+    def __init__(self, what: str):
+        object.__setattr__(self, "_what", what)
+
+    def __getattr__(self, name):
+        raise AssertionError(f"pone Z1 (PONE_P_SLABS_OFF): P's {self._what} is not kept, read .{name}")
+
+    def __bool__(self):
+        raise AssertionError(f"pone Z1 (PONE_P_SLABS_OFF): P's {self._what} is not kept, tested for truth")
+
+
 class TtServedRows:
     """One served compressed-row cache of one layer and slot (``width`` values per compressed row, ``ratio`` tokens
     per row): a slab [1, 1, rows / r, width] bf16 ROW_MAJOR per chip of a served-cache tensor (tt/served.py), ND-sharded
@@ -522,6 +592,21 @@ class TtServedRows:
         self.key_layer = layer
         self.serial = index_keys.new_serial()
         self.store_role = None  # pone ST-1 (STORE=paged): ("latents" | "keys", KV source), set by TtCompressCaches
+        # pone Z1 (PONE_P_SLABS_OFF, store_api.p_slabs_off: views + store keys of a paged store): no slab, served rows, mirrors, private
+        # copy, decoded-key buffer, attention table or history buffer; ``write`` only publishes to the store
+        self.off = store_api.p_slabs_off()
+        if self.off:
+            self.slab, self.served, self.mirrors, self.k8 = (
+                _Freed("slab"),
+                (_Freed("served rows") if fp8 else None),
+                [],
+                None,
+            )
+            self.version, self.table = 0, None
+            self.history_rows = self.history_key = None
+            self._history_tails = ()
+            self.history_gathered = False
+            return
         if fp8:  # P.39: the served 192-byte rows (the engine's slab or an own tensor), the bf16 compute copy as slab
             self.served = slab if slab is not None else self._own_fp8(dedup)
             self.mirrors = [m if m is not None else self._own_fp8(dedup) for m in (mirrors or [])]
@@ -559,6 +644,34 @@ class TtServedRows:
                 s.slots for s in ([slab] if slab is not None else []) + ([self.served] if fp8 else []) + self.mirrors
             )
             self._slot = tables.scalars(1, slots)
+
+    def release_slab(self) -> None:
+        """pone Z1 (store_api.release_p_slabs, after P switched to the store's views): this cache's slabs go (its own tensors freed, the
+        engine's left to their owner, the history-gather and decoded-key buffers given back); it is then as built under
+        PONE_P_SLABS_OFF: ``write`` only publishes, any read of a slab raises. ``k_served`` stays (the indexer keeps the store's keys).
+        """
+        if self.off:
+            return
+        if self.table is not None:
+            self.table.free()
+            self.table = None
+        self.hold_history(False)
+        if self.slab is not None:
+            self.slab.free()  # (its own tensor only; the engine's: release_p_slabs)
+        if self.k8 is not None and self.k8.is_allocated():
+            dealloc(self.k8)
+        if self.k_served:
+            index_keys.release(self)
+        for m in ([self.served] if self.fp8 else []) + self.mirrors:
+            m.free()
+        self.slab, self.served, self.mirrors, self.k8 = (
+            _Freed("slab"),
+            (_Freed("served rows") if self.fp8 else None),
+            [],
+            None,
+        )
+        self.history_gathered = False
+        self.off = True
 
     def hold_history(self, on: bool, layer: int | None = None) -> None:
         """P.74 (STATIC_TABLES=off, HISTORY_GATHER=rows): hold (or let go of) the shared gather buffer of this
@@ -732,6 +845,11 @@ class TtServedRows:
         False: the attention table was written already (CKV_FORMAT=bfp4_rows: AttnTable.append_tiles)."""
         g = self.geo
         assert start % 32 == 0 and start < end <= start + g.chunk and end <= self.max_seq, (start, end, self.max_seq)
+        if self.off:  # pone Z1: no slab of P's own; the store is the only copy
+            assert self.store_role is not None, "PONE_P_SLABS_OFF: a slab-less cache must publish to the store"
+            store_api.publish(self.store_role, rows_rm, start, end)
+            self.version += 1
+            return
         k = (start % g.chunk) // 32
         idx = self.tables.srv_row(k)  # GLUE_FOLD=on (P.19): sliced once per start for the chunk's writes
         rows = ttnn.bringup.embedding(
@@ -760,6 +878,9 @@ class TtServedRows:
         then its own block (srv_row(0) picks it), so ``write`` without the gathered rows and the embedding. The
         attention table is not touched (``AttnTable.put_records``)."""
         g = self.geo
+        assert (
+            not self.off
+        ), "PONE_P_SLABS_OFF: write_local writes P's slab only (CKV_PACK_BEFORE_GATHER=off under a paged store)"
         assert start % g.chunk == 0 and start < end <= start + g.chunk and end <= self.max_seq, (start, end)
         assert rows_rm.shape[-2] == g.w // self.ratio and rows_rm.shape[-1] == self.width, rows_rm.shape
         # (pone ST-1: the store takes natural rows; this path has only the SP row's own block)
@@ -824,6 +945,8 @@ class TtServedRows:
 
     def free(self) -> None:
         """Frees the tensor only when it is the cache's own (never the engine's); the attention table always."""
+        if self.off:  # (pone Z1: nothing of its own left)
+            return
         if self.table is not None:
             self.table.free()
             self.table = None
