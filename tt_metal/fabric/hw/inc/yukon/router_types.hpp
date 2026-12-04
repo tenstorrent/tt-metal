@@ -50,8 +50,19 @@ struct WorkerRecord {
     uint8_t num_slots;
 };
 
+// Peer masks name fabric nodes (bit i = node i). This maps each node to the DMA queue that reaches it (descriptor
+// `target`) and to the address-table module used for BAR translation, and names the node this router runs on.
+constexpr uint32_t kMaxFabricNodes = 32;
+
+struct NodeRouteTable {
+    uint8_t local_node;
+    uint32_t valid_node_mask;
+    uint8_t queue_of_node[kMaxFabricNodes];
+    uint8_t module_of_node[kMaxFabricNodes];
+};
+
 struct RouterConfig {
-    uint8_t local_module;
+    NodeRouteTable routes;
     uint8_t num_workers;
     uint8_t slots_per_worker;
     uint32_t inbound_base;

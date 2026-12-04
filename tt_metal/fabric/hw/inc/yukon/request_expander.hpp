@@ -4,8 +4,8 @@
 
 #pragma once
 
-// Expands one staged YukonPacketHeader into an ordered stream of DMA descriptors: destination modules in ascending
-// bit order, each destination's chunks in order. The position lives in a small copyable ExpansionCursor so the router
+// Expands one staged YukonPacketHeader into an ordered stream of DMA descriptors: destination fabric nodes in ascending
+// bit order (the local node is skipped), each destination's chunks in order. The position lives in a small copyable ExpansionCursor so the router
 // can stop between descriptors under backpressure and resume exactly where it left off. Compiled for both the device
 // kernel and host gtests, so this header uses no std::optional, heap or device intrinsics.
 
@@ -21,7 +21,7 @@ namespace tt::tt_fabric::yukon {
 // Decodes a 64-bit arch-encoded NoC address from a header into (x, y, l1). Supplied by the caller.
 using NocAddrDecode = void (*)(uint64_t noc_addr, uint8_t& x, uint8_t& y, uint32_t& l1);
 
-// Resumable position. dest_bit == kMaxModules means exhausted. `chunk` indexes the destination's write chunks (after
+// Resumable position. dest_bit is a fabric node id; kMaxFabricNodes means exhausted. `chunk` indexes the destination's write chunks (after
 // splitting); sub_op is 1 once the fused atomic of the current destination is next, otherwise 0.
 struct ExpansionCursor {
     uint8_t dest_bit;
@@ -34,12 +34,14 @@ public:
     // Snapshots nothing but the header pointer; the header must stay staged until the stream is exhausted.
     // Validation errors found here (mask, opcode, scatter shape) are reported by the first next() call.
     void reset(
-        const volatile YukonPacketHeader* header, uint8_t local_module, uint32_t max_chunk_bytes = kMaxChunkBytes) {
+        const volatile YukonPacketHeader* header,
+        const NodeRouteTable& routes,
+        uint32_t max_chunk_bytes = kMaxChunkBytes) {
         header_ = header;
-        local_module_ = local_module;
+        routes_ = &routes;
         max_chunk_bytes_ = max_chunk_bytes;
         status_ = validate();
-        cursor_ = {static_cast<uint8_t>(kMaxModules), 0, 0};
+        cursor_ = {static_cast<uint8_t>(kMaxFabricNodes), 0, 0};
         if (status_ == RouterStatus::Ok) {
             cursor_.dest_bit = next_dest_from(0);
         }
@@ -51,14 +53,17 @@ public:
         ClusterOfNoc cluster_of_noc,
         NocAddrDecode decode,
         FWWriteDMADescriptor& out,
-        uint8_t& dest_module,
+        uint8_t& dest_queue,
         bool& last_for_dest,
         RouterStatus& err) {
         err = status_;
-        if (status_ != RouterStatus::Ok || cursor_.dest_bit >= kMaxModules) {
+        if (status_ != RouterStatus::Ok || cursor_.dest_bit >= kMaxFabricNodes) {
             return false;
         }
-        const uint8_t dest = cursor_.dest_bit;
+        const uint8_t node = cursor_.dest_bit;
+        const uint8_t dest = routes_->queue_of_node[node];
+        const uint8_t dest_module = routes_->module_of_node[node];
+        const uint8_t local_module = routes_->module_of_node[routes_->local_node];
         const NocSendType type = header_->noc_send_type;
         const uint32_t num_writes = write_chunk_count();
         const bool fused = type == NOC_FUSED_UNICAST_ATOMIC_INC;
@@ -77,19 +82,19 @@ public:
             noc_addr = header_->command_fields.unicast_seminc_fused.semaphore_noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_seminc_fused.val);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest, x, y, l1, true, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, d.dest_addr);
             last = true;
         } else if (type == NOC_UNICAST_ATOMIC_INC) {
             noc_addr = header_->command_fields.unicast_seminc.noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_seminc.val);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest, x, y, l1, true, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, d.dest_addr);
             last = true;
         } else if (type == NOC_UNICAST_INLINE_WRITE) {
             noc_addr = header_->command_fields.unicast_inline_write.noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_inline_write.value);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest, x, y, l1, false, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, false, d.dest_addr);
             last = true;
         } else {
             // Payload write chunk: locate chunk `cursor_.chunk` within the segment list.
@@ -114,11 +119,11 @@ public:
             d.transfer_size = chunk_bytes;
             noc_addr = segment_noc_address(seg_index);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest, x, y, l1 + seg_pos, false, d.dest_addr) &&
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1 + seg_pos, false, d.dest_addr) &&
                  translate(
                      table,
                      cluster_of_noc,
-                     local_module_,
+                     local_module,
                      header_->src_noc_x,
                      header_->src_noc_y,
                      header_->src_l1_address + src_offset,
@@ -132,22 +137,38 @@ public:
             return false;
         }
 
-        dest_module = dest;
+        dest_queue = dest;
         last_for_dest = last;
         out = d;
         advance(num_writes, fused);
         return true;
     }
 
+    // Remote destinations only: the local node's bit is skipped.
+    // Bitmask of DMA queues the remote destinations use (the router's per-worker ordering hazard set).
+    uint8_t queue_mask() const {
+        uint8_t q = 0;
+        if (status_ != RouterStatus::Ok) {
+            return q;
+        }
+        for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {
+            q = static_cast<uint8_t>(q | (1u << routes_->queue_of_node[__builtin_ctz(m)]));
+        }
+        return q;
+    }
+
     uint8_t num_destinations() const {
         uint8_t n = 0;
-        for (uint32_t m = header_->peer_mask; m != 0; m &= m - 1) {
+        for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {
             n++;
         }
         return n;
     }
 
 private:
+    // Node bits to send to: the peer mask without the local node.
+    uint32_t remote_mask() const { return header_->peer_mask & ~(1u << routes_->local_node); }
+
     // Atomic and inline ops carry a 32-bit value in the low half of src_addr and transfer 4 bytes.
     static void fill_data_in_desc(FWWriteDMADescriptor& d, uint32_t value) {
         d.end_data_in_desc = 1;
@@ -205,8 +226,18 @@ private:
     }
 
     RouterStatus validate() const {
-        const uint32_t mask = header_->peer_mask;
-        if (mask == 0 || (mask >> kMaxModules) != 0 || ((mask >> local_module_) & 1u)) {
+        if (routes_->local_node >= kMaxFabricNodes) {
+            return RouterStatus::BadPeerMask;
+        }
+        // An empty or self-only mask is a valid no-op: the worker API performs the local copy (include_self).
+        for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {
+            const uint32_t n = static_cast<uint32_t>(__builtin_ctz(m));
+            if (!((routes_->valid_node_mask >> n) & 1u) || routes_->queue_of_node[n] >= kNumDmaQueues ||
+                routes_->module_of_node[n] >= kMaxModules) {
+                return RouterStatus::BadPeerMask;
+            }
+        }
+        if (routes_->module_of_node[routes_->local_node] >= kMaxModules) {
             return RouterStatus::BadPeerMask;
         }
         switch (header_->noc_send_type) {
@@ -232,14 +263,14 @@ private:
         }
     }
 
-    // First set peer-mask bit at or above `from`, or kMaxModules if none.
+    // First remote peer-mask bit at or above `from`, or kMaxFabricNodes if none.
     uint8_t next_dest_from(uint32_t from) const {
-        for (uint32_t b = from; b < kMaxModules; b++) {
-            if ((header_->peer_mask >> b) & 1u) {
+        for (uint32_t b = from; b < kMaxFabricNodes; b++) {
+            if ((remote_mask() >> b) & 1u) {
                 return static_cast<uint8_t>(b);
             }
         }
-        return static_cast<uint8_t>(kMaxModules);
+        return static_cast<uint8_t>(kMaxFabricNodes);
     }
 
     void advance(uint32_t num_writes, bool fused) {
@@ -253,10 +284,10 @@ private:
     }
 
     const volatile YukonPacketHeader* header_ = nullptr;
-    uint8_t local_module_ = 0;
+    const NodeRouteTable* routes_ = nullptr;
     uint32_t max_chunk_bytes_ = kMaxChunkBytes;
     RouterStatus status_ = RouterStatus::Ok;
-    ExpansionCursor cursor_{static_cast<uint8_t>(kMaxModules), 0, 0};
+    ExpansionCursor cursor_{static_cast<uint8_t>(kMaxFabricNodes), 0, 0};
 };
 
 }  // namespace tt::tt_fabric::yukon

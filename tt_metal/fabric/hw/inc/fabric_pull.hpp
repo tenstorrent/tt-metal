@@ -247,6 +247,10 @@ private:
         if constexpr (tt::tt_fabric::is_forwarding_topology(topology)) {
             return route.num_routes;
         } else {
+            // The router skips the local node's bit and never decrements for it, so the mask must name only remote
+            // nodes or this count over-states and the worker waits forever. The worker has no cheap handle on its
+            // own fabric node id, so this cannot be ASSERTed here: callers set include_self for the local copy
+            // (a local NoC write) and keep their own node out of peer_mask.
             return peers_count(route.routes[0].peer_mask);
         }
     }

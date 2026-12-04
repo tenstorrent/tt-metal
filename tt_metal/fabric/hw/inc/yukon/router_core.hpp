@@ -8,7 +8,7 @@
 // copies new request headers from the inbound slots into staging (freeing each slot at once), then expands staged
 // requests into DMA descriptors and submits them to the destination module's queue under backpressure.
 //
-// Routing and backpressure: descriptors for destination module m go to DMA queue m. A descriptor is submitted only if
+// Routing and backpressure: descriptors for fabric node n go to DMA queue routes.queue_of_node[n]. A descriptor is submitted only if
 // the in-flight tracker has room on that queue (its own depth, plus the shared common pool when enabled) and the
 // backend accepts it. Otherwise the request is parked for this step and the router moves on to other staged requests
 // (a reorder event). A refused descriptor is kept in the staging entry and retried first next time.
@@ -167,10 +167,10 @@ private:
             e.header_storage[b] = from[b];
         }
         const YukonPacketHeader& h = e.header();
-        e.expander.reset(&h, config_.local_module, max_chunk_bytes_);
+        e.expander.reset(&h, config_.routes, max_chunk_bytes_);
         e.worker = worker;
         e.seq = next_seq_++;
-        e.unsent_mask = static_cast<uint8_t>(h.peer_mask);
+        e.unsent_mask = e.expander.queue_mask();
         e.counted = consumes_txn_id(h.noc_send_type);
         e.has_pending = false;
         in_use_[slot] = true;

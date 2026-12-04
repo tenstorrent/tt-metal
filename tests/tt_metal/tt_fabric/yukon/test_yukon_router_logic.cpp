@@ -243,6 +243,19 @@ constexpr uint32_t kSrcL1 = 0x1000;
 constexpr uint8_t kDstX = 5, kDstY = 3;
 constexpr uint32_t kDstL1 = 0x8000;
 
+// Node i -> queue i, module i, all of the 8 modules valid; the local node is kLocal.
+yukon::NodeRouteTable IdentityRoutes() {
+    yukon::NodeRouteTable r{};
+    r.local_node = kLocal;
+    r.valid_node_mask = 0xFF;
+    for (uint32_t i = 0; i < yukon::kMaxFabricNodes; i++) {
+        r.queue_of_node[i] = static_cast<uint8_t>(i);
+        r.module_of_node[i] = static_cast<uint8_t>(i);
+    }
+    return r;
+}
+const yukon::NodeRouteTable kRoutes = IdentityRoutes();
+
 yukon::AddressTable MakeFullTable() {
     auto t = MakeTable();
     t.valid_module_mask = 0xFF;
@@ -297,7 +310,7 @@ TEST(Expander, DescriptorStaticFields) {
     ZeroedHeader s;
     MakeWrite(s.get(), 8000, 0b0110);  // two destinations, multiple chunks each
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
     ASSERT_GT(r.out.size(), 2u);
@@ -312,7 +325,7 @@ TEST(Expander, UnicastOneChunk) {
     ZeroedHeader s;
     MakeWrite(s.get(), 4096, 0b10);
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     EXPECT_EQ(ex.num_destinations(), 1u);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
@@ -344,7 +357,7 @@ TEST(Expander, SplitBoundaries) {
         s.get().noc_send_type = c.type;
         s.get().command_fields.unicast_seminc.val = 1;
         yukon::RequestExpander ex;
-        ex.reset(&s.get(), kLocal);
+        ex.reset(&s.get(), kRoutes);
         auto r = Drain(ex, t);
         ASSERT_EQ(r.err, yukon::RouterStatus::Ok) << c.size;
         ASSERT_EQ(r.out.size(), c.chunks) << c.size;
@@ -376,7 +389,7 @@ TEST(Expander, AtomicAndInlineCarryDataInDescriptor) {
         s.get().command_fields.unicast_seminc.noc_address = EncodeNoc(kDstX, kDstY, kDstL1);
         s.get().command_fields.unicast_seminc.val = 0xCAFE;
         yukon::RequestExpander ex;
-        ex.reset(&s.get(), kLocal);
+        ex.reset(&s.get(), kRoutes);
         auto r = Drain(ex, t);
         ASSERT_EQ(r.out.size(), 1u);
         EXPECT_EQ(r.out[0].desc.end_data_in_desc, 1u);
@@ -392,7 +405,7 @@ TEST(Expander, AtomicAndInlineCarryDataInDescriptor) {
         s.get().command_fields.unicast_inline_write.noc_address = EncodeNoc(kDstX, kDstY, kDstL1);
         s.get().command_fields.unicast_inline_write.value = 0xBEEF;
         yukon::RequestExpander ex;
-        ex.reset(&s.get(), kLocal);
+        ex.reset(&s.get(), kRoutes);
         auto r = Drain(ex, t);
         ASSERT_EQ(r.out.size(), 1u);
         EXPECT_EQ(r.out[0].desc.end_data_in_desc, 1u);
@@ -406,7 +419,7 @@ TEST(Expander, MulticastOrder) {
     ZeroedHeader s;
     MakeWrite(s.get(), 8704, 0b1011'0000);
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     EXPECT_EQ(ex.num_destinations(), 3u);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
@@ -429,7 +442,7 @@ TEST(Expander, FusedWriteThenAtomic) {
     f.semaphore_noc_address = EncodeNoc(7, 4, 0x40);
     f.val = 9;
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
     ASSERT_EQ(r.out.size(), 6u);  // per dest: 2 write chunks + 1 atomic
@@ -463,7 +476,7 @@ TEST(Expander, ScatterContiguousSource) {
     sc.chunk_size[0] = 100;
     sc.chunk_size[1] = 200;  // last chunk implicit: 400
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
     ASSERT_EQ(r.out.size(), 3u);
@@ -489,7 +502,7 @@ TEST(Expander, ScatterChunkLargerThanMaxIsSplit) {
     sc.noc_address[1] = EncodeNoc(6, 3, 0x200);
     sc.chunk_size[0] = 4400;  // splits into 4352 + 48; second chunk 600
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
     ASSERT_EQ(r.out.size(), 3u);
@@ -508,22 +521,77 @@ TEST(Expander, ScatterFiveChunksRejected) {
     FillCommon(s.get(), NOC_UNICAST_SCATTER_WRITE, 500, 0b10);
     s.get().command_fields.unicast_scatter_write.chunk_count = 5;
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     EXPECT_TRUE(r.out.empty());
     EXPECT_EQ(r.err, yukon::RouterStatus::ScatterTooManyChunks);
 }
 
-TEST(Expander, SelfBitAndEmptyMaskRejected) {
+TEST(Expander, NodeTableMapsQueueAndModule) {
     const auto t = MakeFullTable();
-    for (uint32_t mask : {0b0110u, 0u, 0x100u}) {
+    auto routes = IdentityRoutes();
+    routes.valid_node_mask |= 1u << 5;
+    routes.queue_of_node[5] = 2;
+    routes.module_of_node[5] = 3;
+    ZeroedHeader s;
+    MakeWrite(s.get(), 64, 1u << 5);
+    yukon::RequestExpander ex;
+    ex.reset(&s.get(), routes);
+    auto r = Drain(ex, t);
+    ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
+    ASSERT_EQ(r.out.size(), 1u);
+    EXPECT_EQ(r.out[0].desc.target, 2u);
+    EXPECT_EQ(r.out[0].dest, 2u);
+    EXPECT_EQ(r.out[0].desc.dest_addr, Xlate(t, 3, kDstX, kDstY, kDstL1, false));
+}
+
+TEST(Expander, SelfBitSkipped) {
+    const auto t = MakeFullTable();
+    ZeroedHeader s;
+    MakeWrite(s.get(), 64, (1u << kLocal) | (1u << 4));
+    yukon::RequestExpander ex;
+    ex.reset(&s.get(), kRoutes);
+    EXPECT_EQ(ex.num_destinations(), 1u);
+    auto r = Drain(ex, t);
+    EXPECT_EQ(r.err, yukon::RouterStatus::Ok);
+    ASSERT_EQ(r.out.size(), 1u);
+    EXPECT_EQ(r.out[0].dest, 4u);
+    EXPECT_TRUE(r.out[0].last);
+}
+
+TEST(Expander, SelfOnlyIsNoop) {
+    const auto t = MakeFullTable();
+    for (uint32_t mask : {1u << kLocal, 0u}) {
         ZeroedHeader s;
         MakeWrite(s.get(), 64, mask);
         yukon::RequestExpander ex;
-        ex.reset(&s.get(), 1);
+        ex.reset(&s.get(), kRoutes);
         auto r = Drain(ex, t);
         EXPECT_TRUE(r.out.empty()) << mask;
-        EXPECT_EQ(r.err, yukon::RouterStatus::BadPeerMask) << mask;
+        EXPECT_EQ(r.err, yukon::RouterStatus::Ok) << mask;
+    }
+}
+
+TEST(Expander, InvalidNodeRejected) {
+    const auto t = MakeFullTable();
+    // Node 8 is outside valid_node_mask; node 3 is valid but its queue is out of range.
+    auto bad_queue = IdentityRoutes();
+    bad_queue.queue_of_node[3] = static_cast<uint8_t>(yukon::kNumDmaQueues);
+    auto bad_module = IdentityRoutes();
+    bad_module.module_of_node[3] = static_cast<uint8_t>(yukon::kMaxModules);
+    struct Case {
+        const yukon::NodeRouteTable* routes;
+        uint32_t mask;
+    };
+    const auto identity = IdentityRoutes();
+    for (const Case& c : {Case{&identity, 1u << 8}, Case{&bad_queue, 1u << 3}, Case{&bad_module, 1u << 3}}) {
+        ZeroedHeader s;
+        MakeWrite(s.get(), 64, c.mask);
+        yukon::RequestExpander ex;
+        ex.reset(&s.get(), *c.routes);
+        auto r = Drain(ex, t);
+        EXPECT_TRUE(r.out.empty()) << c.mask;
+        EXPECT_EQ(r.err, yukon::RouterStatus::BadPeerMask) << c.mask;
     }
 }
 
@@ -533,7 +601,7 @@ TEST(Expander, UnsupportedOpcodeRejected) {
     MakeWrite(s.get(), 64, 0b10);
     s.get().noc_send_type = NOC_MULTICAST_WRITE;
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     EXPECT_EQ(r.err, yukon::RouterStatus::BadOpcode);
 }
@@ -544,7 +612,7 @@ TEST(Expander, InvalidDestModuleRejected) {
     ZeroedHeader s;
     MakeWrite(s.get(), 64, 0b10);
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     auto r = Drain(ex, t);
     EXPECT_TRUE(r.out.empty());
     EXPECT_EQ(r.err, yukon::RouterStatus::BadPeerMask);
@@ -555,12 +623,12 @@ TEST(Expander, ResumeAfterStop) {
     ZeroedHeader s;
     MakeWrite(s.get(), 8704, 0b1011'0000);
     yukon::RequestExpander full;
-    full.reset(&s.get(), kLocal);
+    full.reset(&s.get(), kRoutes);
     auto expected = Drain(full, t);
     ASSERT_EQ(expected.out.size(), 6u);
 
     yukon::RequestExpander ex;
-    ex.reset(&s.get(), kLocal);
+    ex.reset(&s.get(), kRoutes);
     yukon::FWWriteDMADescriptor d{};
     uint8_t dest = 0;
     bool last = false;
@@ -817,7 +885,7 @@ struct FakeStatus {
 
 yukon::RouterConfig MakeConfig(bool common_queue = false) {
     yukon::RouterConfig c{};
-    c.local_module = kLocal;
+    c.routes = IdentityRoutes();
     c.num_workers = 4;
     c.slots_per_worker = 4;
     c.common_queue_enabled = common_queue;
@@ -1015,9 +1083,22 @@ TEST(RouterCore, SwqErrorFailStops) {
     EXPECT_TRUE(f.credits.decrements.empty());
 }
 
+TEST(RouterCore, SelfOnlyRequestCompletesWithoutCredit) {
+    RouterFixture<> f;
+    f.write(2, 1u << kLocal, 0x100, 4);
+    EXPECT_TRUE(f.steps(3));
+    EXPECT_TRUE(f.backend.log.empty());
+    EXPECT_TRUE(f.credits.decrements.empty());
+    EXPECT_EQ(f.status.fails, 0u);
+    // The staging slot was released: a following request still goes through.
+    f.write(2, 1u << 3, 0x200, 5);
+    EXPECT_TRUE(f.steps(2));
+    EXPECT_EQ(f.backend.log.size(), 1u);
+}
+
 TEST(RouterCore, BadPeerMaskFailStops) {
     RouterFixture<> f;
-    f.write(2, (1u << kLocal) | (1u << 2), 0x100, 4);
+    f.write(2, (1u << 8) | (1u << 2), 0x100, 4);  // node 8 is not in the route table
     EXPECT_FALSE(f.core.step());
     EXPECT_EQ(f.status.fails, 1u);
     EXPECT_EQ(f.status.status, yukon::RouterStatus::BadPeerMask);
