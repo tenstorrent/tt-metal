@@ -80,14 +80,16 @@ def topk_profile(prog):
     return out
 
 
-def build(mesh, B, ck, emb_t, lm, mixer, wdtype, ring=None):
+def build(mesh, B, ck, emb_t, lm, mixer, wdtype, ring=None, nr=5):
     b = MkBuilder(mesh, batch=B, probe=True)
     lanes = [tuple(l) for l in DEFAULT_LANES]
     workers = worker_cores(b, [PRODUCER] + lanes)
     ng = Layout(B).NG
     stream = GrStream(mesh, B, workers[:ng])
     state = HS.DecodeState(mesh)
-    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[ng:], state, emb_t, wdtype=wdtype, ring_tiles=ring)
+    hd = HS.add_head(
+        b, stream, mixer, lm, PRODUCER, workers[ng:], state, emb_t, wdtype=wdtype, ring_tiles=ring, topk_riscs=nr
+    )
     t = time.time()
     prog = b.build()
     print(f"B={B}: {len(workers) - ng} hd cores, {ng} glue cores, M={hd.m}, build {time.time() - t:.1f}s, ring {getattr(b, 'ring_fit', None)}",
@@ -213,6 +215,7 @@ def main():
     p.add_argument("--wdtype", default="bf8")
     p.add_argument("--reps", type=int, default=5)
     p.add_argument("--ring", type=int, nargs="+", default=[0], help="LM-head weight ring tiles (0: builder default)")
+    p.add_argument("--nr", type=int, nargs="+", default=[5], help="top-k scanning RISCs (2 or 5)")
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/final.pt")
@@ -230,10 +233,10 @@ def main():
     seed_tok = {}
     try:
         emb_t = HS.embedding_tensor(mesh, embed)
-        for B, ring in [(B, rg) for B in args.B for rg in args.ring]:
-            print(f"--- B={B} ring={ring}", flush=True)
+        for B, ring, nr in [(B, rg, n) for B in args.B for rg in args.ring for n in args.nr]:
+            print(f"--- B={B} ring={ring} nr={nr}", flush=True)
             try:
-                prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype, ring or None)
+                prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype, ring or None, nr)
             except Exception as e:  # noqa: BLE001
                 print(f"B={B} BUILD FAILED: {e}", flush=True)
                 ok = False

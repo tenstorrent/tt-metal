@@ -24,7 +24,7 @@
 
 #include <cstdint>
 
-#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC)
 namespace hd {
 
 constexpr uint32_t KC = 32;  // candidates per list
@@ -49,7 +49,11 @@ FORCE_INLINE void stamp(uint32_t w, uint32_t v) {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[w] = v;
 #endif
 }
+#if defined(COMPILE_FOR_TRISC)
+FORCE_INLINE uint32_t now() { return 0; }
+#else
 FORCE_INLINE uint32_t now() { return static_cast<uint32_t>(get_timestamp()); }
+#endif
 
 struct TopK {
     static constexpr uint32_t CAP = 4 * KC;
@@ -199,9 +203,9 @@ FORCE_INLINE uint32_t b_of(float f) { return __builtin_bit_cast(uint32_t, f); }
 // ---------------------------------------------------------------------------------------------------------------------
 // streaming top-k. Tile n of the chip's logits (n < NTILE) lands on top-k core n % NT at slot n / NT ([TR, 32] fp32,
 // LTB bytes, written by hd_mv_io on the LM-head readers) with its flag word (16 B stride) set to 0x00010001. RISC R
-// owns users u = R, R + 2, ..: per user a 32-entry heap in local memory (key = order-preserving u32 of the fp32 bits,
+// owns users u = R, R + NR, ..: per user a 32-entry heap in local memory (key = order-preserving u32 of the fp32 bits,
 // id = chip-local vocab id, root = the worst of the kept, (key desc, id asc) order) fed while the LM head streams;
-// a slot is scanned as soon as its flag is up, then its halfword R is cleared (ready for the next launch). At the end
+// a slot is scanned as soon as its flag is up (BRISC clears the flags once every scanning RISC is done). At the end
 // the sorted 32 per user -> the user's merge core inbox slot (u / M) NT + rank, + 1 on its HD_IN semaphore.
 namespace hd {
 constexpr uint32_t MAXU = 16;  // users per RISC (B <= 32)
@@ -258,49 +262,82 @@ struct Heap {
 };
 }  // namespace hd
 
-// C: B, TR, NT (top-k cores), NTILE (chip logit tiles), M (merge cores), LTB (logit tile bytes), IN_SEM, SCR, RT.
-// runtime args at RT: rank, lbuf, flags, inbox, then M x (noc x, y)
-template <class C>
-FORCE_INLINE void hd_topk() {
-#if defined(COMPILE_FOR_BRISC)
-    constexpr uint32_t R = 0;
-#else
-    constexpr uint32_t R = 1;
-#endif
-    constexpr uint32_t NU = (C::B + 1 - R) / 2;  // users of this RISC
-    static_assert(NU <= hd::MAXU, "hd_topk: B <= 32");
-    const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
-    const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 1);
-    const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
-    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 3);
+// C: B, TR, NT (top-k cores), NTILE (chip logit tiles), M (merge cores), LTB (logit tile bytes), IN_SEM, SCR, NR
+// (scanning RISCs: 2 = BRISC + NCRISC, 5 = + the three TRISC threads), RT.
+// runtime args at RT: rank, lbuf, flags, inbox, tl (TRISC heaps / lists / ready words, L1), then M x (noc x, y).
+// RISC R (0 BRISC, 1 NCRISC, 2 + k TRISC thread k) owns users u = R, R + NR, ..; a TRISC has no NoC: it heapsorts
+// its lists into tl and sets its ready word, BRISC sends them. The flags are cleared by BRISC once every scanning
+// RISC is done (ready words; NCRISC's too), then the ready words are reset (all for the next launch).
+namespace hd {
+constexpr uint32_t TL_HEAP = 256;                    // one heap / one list (KC keys + KC ids, u32) per 256 B
+constexpr uint32_t TL_MAXU = 8;                      // users per TRISC thread
+constexpr uint32_t TL_RISC = 2 * TL_MAXU * TL_HEAP;  // per TRISC thread: TL_MAXU heaps, then TL_MAXU lists
+constexpr uint32_t TL_READY = 3 * TL_RISC;           // ready word of RISC R at TL_READY + 4 R (R = 1..4)
+constexpr uint32_t TL_BYTES = TL_READY + 64;
+FORCE_INLINE void fence() { asm volatile("fence" ::: "memory"); }
+
+// heapsort in place (best first), then KC keys + KC ids (u32, missing: key 0 / id 0xFFFF) at out
+FORCE_INLINE void sort_store(Heap& hp, uint32_t out) {
+    const uint32_t n = hp.n;
+    for (uint32_t e = n; e > 1; --e) {
+        const uint32_t k = hp.key[e - 1], i = hp.id[e - 1];
+        hp.key[e - 1] = hp.key[0];
+        hp.id[e - 1] = hp.id[0];
+        uint32_t c = 0;
+        const uint32_t m2 = e - 1;
+        while (true) {
+            uint32_t l = 2 * c + 1;
+            if (l >= m2) {
+                break;
+            }
+            if (l + 1 < m2 && Heap::worse(hp.key[l + 1], hp.id[l + 1], hp.key[l], hp.id[l])) {
+                ++l;
+            }
+            if (!Heap::worse(hp.key[l], hp.id[l], k, i)) {
+                break;
+            }
+            hp.key[c] = hp.key[l];
+            hp.id[c] = hp.id[l];
+            c = l;
+        }
+        hp.key[c] = k;
+        hp.id[c] = static_cast<uint16_t>(i);
+    }
+    volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(out);
+    for (uint32_t a = 0; a < KC; ++a) {
+        o[a] = a < n ? hp.key[a] : 0u;
+        o[KC + a] = a < n ? hp.id[a] : 0xFFFFu;
+    }
+}
+
+// the streaming scan of RISC R (NU users) into heaps h[0..NU); returns the summed scan cycles (DM) / 0 (TRISC)
+template <class C, uint32_t R, uint32_t NU>
+FORCE_INLINE uint32_t scan(Heap* h, uint32_t rank, uint32_t lbuf, uint32_t flags, uint32_t& t_first) {
     const uint32_t nslots = (C::NTILE - rank + C::NT - 1) / C::NT;
-    const uint32_t scr = get_write_ptr(C::SCR) + R * hd::SCR_RISC;  // NU lists of 256 B
-    hd::Heap h[NU > 0 ? NU : 1];
     for (uint32_t j = 0; j < NU; ++j) {
         h[j].n = 0;
     }
     uint64_t pend = nslots >= 64 ? ~0ull : ((1ull << nslots) - 1);
-    uint32_t c_scan = 0, t_first = 0;
+    uint32_t c_scan = 0;
     while (pend) {
-        invalidate_l1_cache();
+        fence();
         for (uint32_t s = 0; s < nslots; ++s) {
             if (!((pend >> s) & 1)) {
                 continue;
             }
-            volatile uint16_t* f = reinterpret_cast<volatile uint16_t*>(flags + s * 16) + R;
-            if (*f == 0) {
+            if (*reinterpret_cast<volatile uint32_t*>(flags + s * 16) == 0) {
                 continue;
             }
-            const uint32_t t0 = hd::now();
+            const uint32_t t0 = now();
             if (!t_first) {
                 t_first = t0;
             }
             pend &= ~(1ull << s);
             const uint32_t base = (s * C::NT + rank) * 32;
             for (uint32_t j = 0; j < NU; ++j) {
-                const uint32_t u = 2 * j + R;
+                const uint32_t u = C::NR * j + R;
                 const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
-                hd::Heap& hp = h[j];
+                Heap& hp = h[j];
                 uint32_t tk = hp.thr();
                 for (uint32_t fc = 0; fc < 2; ++fc) {
                     const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + s * C::LTB + (row + fc * 256) * 4);
@@ -312,7 +349,7 @@ FORCE_INLINE void hd_topk() {
                     uint32_t mx = 0;
 #pragma GCC unroll 16
                     for (uint32_t c = 0; c < 16; ++c) {
-                        v[c] = hd::key_of(v[c]);
+                        v[c] = key_of(v[c]);
                         mx = v[c] > mx ? v[c] : mx;
                     }
                     if (__builtin_expect(mx >= tk, 0)) {
@@ -325,63 +362,109 @@ FORCE_INLINE void hd_topk() {
                     }
                 }
             }
-            *f = 0;  // this RISC is done with the slot
-            c_scan += hd::now() - t0;
+            c_scan += now() - t0;
         }
+    }
+    return c_scan;
+}
+}  // namespace hd
+
+template <class C>
+FORCE_INLINE void hd_topk() {
+#if defined(COMPILE_FOR_BRISC)
+    constexpr uint32_t R = 0;
+#elif defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t R = 1;
+#else
+    constexpr uint32_t R = 2 + COMPILE_FOR_TRISC;
+#endif
+    static_assert(C::NR == 2 || C::NR == 5, "hd_topk: NR 2 or 5");
+    constexpr uint32_t NR = C::NR;
+    constexpr uint32_t NU = R < NR ? (C::B + NR - 1 - R) / NR : 0;  // users of this RISC
+    static_assert(NU <= hd::MAXU, "hd_topk: B <= 32");
+    [[maybe_unused]] const uint32_t rank = get_arg_val<uint32_t>(C::RT + 0);
+    [[maybe_unused]] const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 1);
+    [[maybe_unused]] const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
+    [[maybe_unused]] const uint32_t tl = get_arg_val<uint32_t>(C::RT + 4);
+    [[maybe_unused]] volatile uint32_t* ready = reinterpret_cast<volatile uint32_t*>(tl + hd::TL_READY);
+    [[maybe_unused]] uint32_t t_first = 0;
+#if defined(COMPILE_FOR_TRISC)
+    if constexpr (NU > 0) {
+        static_assert(NU <= hd::TL_MAXU, "hd_topk: TRISC users");
+        const uint32_t base = tl + (R - 2) * hd::TL_RISC;
+        hd::Heap* h = reinterpret_cast<hd::Heap*>(base);
+        hd::scan<C, R, NU>(h, rank, lbuf, flags, t_first);
+        for (uint32_t j = 0; j < NU; ++j) {
+            hd::sort_store(h[j], base + (hd::TL_MAXU + j) * hd::TL_HEAP);
+        }
+        hd::fence();
+        ready[R] = 1;
+    }
+#else
+    const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 3);
+    constexpr uint32_t MXY = C::RT + 5;
+    hd::Heap h[NU > 0 ? NU : 1];
+    uint32_t c_scan = 0;
+    if constexpr (NU > 0) {
+        c_scan = hd::scan<C, R, NU>(h, rank, lbuf, flags, t_first);
     }
     const uint32_t t_end = hd::now();
-    // sorted lists -> merge inboxes
-    for (uint32_t j = 0; j < NU; ++j) {
-        const uint32_t u = 2 * j + R;
-        hd::Heap& hp = h[j];
-        const uint32_t n = hp.n;
-        // heapsort in place: the root (worst kept) to the end, n times -> best first
-        for (uint32_t e = n; e > 1; --e) {
-            const uint32_t k = hp.key[e - 1], i = hp.id[e - 1];
-            hp.key[e - 1] = hp.key[0];
-            hp.id[e - 1] = hp.id[0];
-            uint32_t c = 0;
-            const uint32_t m2 = e - 1;
-            while (true) {
-                uint32_t l = 2 * c + 1;
-                if (l >= m2) {
-                    break;
-                }
-                if (l + 1 < m2 && hd::Heap::worse(hp.key[l + 1], hp.id[l + 1], hp.key[l], hp.id[l])) {
-                    ++l;
-                }
-                if (!hd::Heap::worse(hp.key[l], hp.id[l], k, i)) {
-                    break;
-                }
-                hp.key[c] = hp.key[l];
-                hp.id[c] = hp.id[l];
-                c = l;
-            }
-            hp.key[c] = k;
-            hp.id[c] = static_cast<uint16_t>(i);
-        }
-        const uint32_t* k = hp.key;
-        const uint16_t* id = hp.id;
-        const uint32_t lsrc = scr + j * 2 * hd::KC * 4;
-        volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(lsrc);
-        for (uint32_t a = 0; a < hd::KC; ++a) {
-            o[a] = a < n ? k[a] : 0u;
-            o[hd::KC + a] = a < n ? id[a] : 0xFFFFu;
-        }
+    const uint32_t scr = get_write_ptr(C::SCR) + R * hd::SCR_RISC;  // NU lists of 256 B
+    auto send = [&](uint32_t u, uint32_t src) {
         const uint32_t m = u % C::M, slot = (u / C::M) * C::NT + rank;
-        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 4 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 5 + 2 * m);
-        noc_async_write(lsrc, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
+        const uint32_t mx = get_arg_val<uint32_t>(MXY + 2 * m), my = get_arg_val<uint32_t>(MXY + 1 + 2 * m);
+        noc_async_write(src, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
+    };
+    for (uint32_t j = 0; j < NU; ++j) {
+        hd::sort_store(h[j], scr + j * 2 * hd::KC * 4);
+        send(NR * j + R, scr + j * 2 * hd::KC * 4);
+    }
+    if constexpr (R == 0 && NR == 5) {  // the TRISC threads' lists
+        for (uint32_t r = 2; r < 5; ++r) {
+            const uint32_t nu = (C::B + NR - 1 - r) / NR;
+            if (nu == 0) {
+                continue;
+            }
+            do {
+                invalidate_l1_cache();
+            } while (ready[r] == 0);
+            for (uint32_t j = 0; j < nu; ++j) {
+                send(NR * j + r, tl + (r - 2) * hd::TL_RISC + (hd::TL_MAXU + j) * hd::TL_HEAP);
+            }
+        }
     }
     noc_async_write_barrier();  // all lists landed: now the semaphores
-    for (uint32_t j = 0; j < NU; ++j) {
-        const uint32_t m = (2 * j + R) % C::M;
-        qmk::sem_inc(get_arg_val<uint32_t>(C::RT + 4 + 2 * m), get_arg_val<uint32_t>(C::RT + 5 + 2 * m), C::IN_SEM);
+    for (uint32_t u = 0; u < C::B; ++u) {
+        const uint32_t ru = u % NR;
+        if (ru == R || (R == 0 && ru >= 2)) {
+            const uint32_t m = u % C::M;
+            qmk::sem_inc(get_arg_val<uint32_t>(MXY + 2 * m), get_arg_val<uint32_t>(MXY + 1 + 2 * m), C::IN_SEM);
+        }
+    }
+    if constexpr (R == 1) {
+        ready[1] = 1;  // NCRISC's flag reads are over
+    }
+    if constexpr (R == 0) {  // every scanning RISC is done: clear the flags and the ready words for the next launch
+        for (uint32_t r = 1; r < NR; ++r) {
+            if ((C::B + NR - 1 - r) / NR == 0) {
+                continue;
+            }
+            do {
+                invalidate_l1_cache();
+            } while (ready[r] == 0);
+            ready[r] = 0;
+        }
+        const uint32_t nslots = (C::NTILE - rank + C::NT - 1) / C::NT;
+        for (uint32_t s = 0; s < nslots; ++s) {
+            *reinterpret_cast<volatile uint32_t*>(flags + s * 16) = 0;
+        }
     }
     hd::stamp(100 + 4 * R, t_first);
     hd::stamp(101 + 4 * R, c_scan);
     hd::stamp(102 + 4 * R, hd::now() - t_end);
     hd::stamp(103 + 4 * R, t_end);
     noc_async_write_barrier();
+#endif
     qmk::mark(C::MARK);
 }
 
@@ -633,7 +716,9 @@ FORCE_INLINE void hd_sample() {
 }
 #endif
 
-// C: B, T (column tiles per branch per r core), RB (r rows), EMB_PB (embedding page bytes, 4096), EMB_SEM, SCR, CT
+#if !defined(COMPILE_FOR_TRISC)
+// C: B, T (column tiles per branch per r core), RB (r rows per half), NQ (pages per half; user u in half u / RB at
+// u / RB * NQ * 4096), EMB_PB (embedding page bytes, 4096), EMB_SEM, SCR, CT
 // (embedding accessor), RT. runtime args at RT: s (r core index), token slots address, embedding address, r address.
 // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64 B;
 // branch column (s T + t) 32 + 16 h + i
@@ -668,7 +753,8 @@ FORCE_INLINE void hd_embed() {
                     v[2 * i + 1] = w & 0xFFFF0000u;
                 }
                 for (uint32_t b = 0; b < 4; ++b) {
-                    uint32_t* d = reinterpret_cast<uint32_t*>(raddr + (((b * C::T + t) * 2 + h) * C::RB + u) * 64);
+                    uint32_t* d = reinterpret_cast<uint32_t*>(
+                        raddr + (u / C::RB) * C::NQ * 4096 + (((b * C::T + t) * 2 + h) * C::RB + u % C::RB) * 64);
 #pragma GCC unroll 16
                     for (uint32_t i = 0; i < 16; ++i) {
                         d[i] = v[i];
@@ -679,4 +765,5 @@ FORCE_INLINE void hd_embed() {
     }
     qmk::mark(C::MARK);
 }
+#endif  // !COMPILE_FOR_TRISC
 #endif

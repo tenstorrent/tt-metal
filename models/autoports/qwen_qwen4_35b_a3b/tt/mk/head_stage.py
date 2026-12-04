@@ -42,6 +42,7 @@ EOS = 248044
 STATE_WORDS = 16
 S_TOK, S_POS, S_CTX0, S_CTX1, S_SEED_LO, S_SEED_HI, S_TEMP, S_TOPK, S_TOPP, S_LAST, S_NKEEP, S_RNG = range(12)
 SCR_BYTES = 16384
+TL_BYTES = 3 * 2 * 8 * 256 + 64  # head.hpp TL_BYTES: TRISC top-k heaps / lists / ready words
 
 
 def f32_bits(x: float) -> int:
@@ -181,17 +182,20 @@ class _TopkMerge(Stage):
 
         fl = hd.flags.buffer_address()
 
+        tl = hd.tl.buffer_address() if hd.tl is not None else 0
+
         def rt_t(chip, core):
-            return [rank[core], lb, fl, ib] + mxy
+            return [rank[core], lb, fl, ib, tl] + mxy
 
         def rt_m(chip, core):
             return [mrank[core], ib, cb, px, py]
 
         tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, NTILE=VCHIP // TILE, M=hd.m, LTB=b.tr * TILE * 4, IN_SEM=hd.in_sem,
-                  SCR=hd.scr)  # fmt: skip
+                  SCR=hd.scr, NR=hd.nr)  # fmt: skip
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
-        cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ("br", "nc")]
+        ks = ("br", "nc") + (("tr",) if hd.nr == 5 else ())
+        cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ks]
         return cl + [Call(r, "br", "hd_merge", mc, rt=rt_m) for r in hd.mroles]
 
 
@@ -242,7 +246,7 @@ class _Embed(Stage):
             return [rank[core]] + args
 
         ct = list(ttnn.TensorAccessorArgs(hd.emb).get_compile_time_args())
-        c = dict(B=b.batch, T=lay.T, RB=lay.RB, EMB_PB=H * 2, EMB_SEM=hd.emb_sem, SCR=hd.scr)
+        c = dict(B=b.batch, T=lay.T, RB=lay.RB, NQ=lay.NQ, EMB_PB=H * 2, EMB_SEM=hd.emb_sem, SCR=hd.scr)
         return [Call("gr", k, "hd_embed", c, rt=rt, ct=ct) for k in ("br", "nc")]
 
 
@@ -262,13 +266,14 @@ def placement_weights() -> list:
 
 def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores, state: DecodeState, emb,
              *, wdtype: str = "bf8", m: int | None = None, gr_wdtype: str = "bf16",
-             topk_on_glue: bool = True, ring_tiles: int | None = None) -> Head:  # fmt: skip
+             topk_on_glue: bool = True, ring_tiles: int | None = None, topk_riscs: int = 5) -> Head:  # fmt: skip
     """mixer -> LM head -> top-k -> exchange -> sample -> next input. cores: the "hd" cores (disjoint from the stream's
     glue cores, the producer and the all-reduce lanes); lm_head: HF [VOCAB, 2048]. topk_on_glue: the LM head output
     and the local top-k also go to the stream's glue cores ("gr" role, idle once the mixer's x is out): the top-k scan
     is bound by the DM RISCs' L1 loads, so it scales with the core count. ring_tiles: request a deeper LM-head weight
     ring (the builder's ("ring", wdtype) CB, shrunk to fit L1 at build): the readers prefetch LM-head weights while the
-    mixer runs"""
+    mixer runs. topk_riscs: 2 (BRISC + NCRISC scan) or 5 (+ the three TRISC threads of the top-k cores, idle otherwise:
+    users split 5 ways)"""
     hd = Head()
     hd.stream, hd.producer, hd.state, hd.emb = stream, tuple(producer), state, emb
     hd.cores = [tuple(c) for c in cores]
@@ -291,6 +296,9 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     b.role("hd", hd.cores)
     hd.lbuf = b.l1_sharded(hd.tk, [tr, hd.nslots * TILE], "fp32", tile_rows=tr)
     hd.flags = b.l1_sharded(hd.tk, [1, hd.nslots * 4], "u32")
+    hd.nr = topk_riscs
+    assert hd.nr in (2, 5)
+    hd.tl = b.l1_sharded(hd.tk, [1, TL_BYTES // 4], "u32") if hd.nr == 5 else None
     hd.l_out = OutL1(list(hd.tk), hd.lbuf, "hd_l")
     ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
     hd.lm = b.add(HeadMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
