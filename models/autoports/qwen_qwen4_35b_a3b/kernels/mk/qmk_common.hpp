@@ -61,7 +61,7 @@ FORCE_INLINE void sem_inc(uint32_t x, uint32_t y, uint32_t sem_id, uint32_t n = 
 
 // probe marks: QMK_PROBE_ADDR is a per-core L1 array of 128 uint32 (the builder's probe tensor, same address on every
 // core); BRISC words 0-31, NCRISC 32-63, TRISC (pack thread) 64-95: word = low 32 bits of the wall clock at mark i;
-// word 127 = this core's NoC (x << 16 | y)
+// word 96 / 97 = BRISC / NCRISC kernel start; word 127 = this core's NoC (x << 16 | y)
 #if defined(QMK_PROBE_ADDR)
 FORCE_INLINE void mark(uint32_t i) {
 #if defined(COMPILE_FOR_BRISC)
@@ -72,8 +72,14 @@ FORCE_INLINE void mark(uint32_t i) {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[32 * R + (i & 31)] =
         static_cast<uint32_t>(get_timestamp());
 }
-FORCE_INLINE void probe_id() {
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[127] = (my_x[0] << 16) | my_y[0];
+FORCE_INLINE void probe_id() {  // + the kernel start time: word 96 (BRISC) / 97 (NCRISC)
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR);
+    p[127] = (my_x[0] << 16) | my_y[0];
+#if defined(COMPILE_FOR_BRISC)
+    p[96] = static_cast<uint32_t>(get_timestamp());
+#else
+    p[97] = static_cast<uint32_t>(get_timestamp());
+#endif
 }
 #else
 FORCE_INLINE void mark(uint32_t) {}

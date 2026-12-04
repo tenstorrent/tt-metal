@@ -11,6 +11,7 @@ the weight streamer never waits for activations.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import torch
@@ -66,6 +67,10 @@ class Bcast(Stage):
 
     headers = ("stages/bcast.hpp",)
     kind = "bcast"
+    # producer RISC(s): "split" (default) = NCRISC / NOC 1 multicasts the rectangles west of the producer, BRISC / NOC 0
+    # those east of it, in parallel (each NoC's direct direction; the readers' DRAM traffic is on NOC 0, eastward from
+    # the DRAM columns); "nc" / "br" = one RISC for all rectangles
+    risc = os.environ.get("QMK_FEED_RISC", "split")
 
     def __init__(self, name, core, *, pages: int, page_bytes: int, src=None, buf=None, in_key=None, in_target=None):
         self.name, self.core = name, tuple(core)
@@ -88,35 +93,49 @@ class Bcast(Stage):
         self.epoch = st["epoch"]
         st["users"][self.epoch] = []
         self.sem_id = b.sem(f"{self.kind}_epoch", b.rect_cores)
-        self.val_sem = b.sem(("bval", self.core), [self.core])
+        self.val_sem = {r: b.sem(("bval", self.core, r), [self.core]) for r in ("br", "nc")}  # epoch word per RISC
         self.declare(b, st)
-        self.stage_cb, self.sp = 0, 1
+        # rectangles per producer RISC
+        px = b.noc_xy(self.core)[0]
+        groups = {"nc": [], "br": []}
+        for r in b.readers.rects:
+            x0, x1 = b.noc_xy((r[0], r[1]))[0], b.noc_xy((r[2], r[3]))[0]
+            risc = self.risc if self.risc != "split" else ("br" if x0 > px else "nc")
+            groups[risc].append(r)
+        self.groups = {k: v for k, v in groups.items() if v}
+        self.stage_cb, self.sp = {}, 1
         if self.src is not None and self.buf is None:
-            # staging for a DRAM source: a program CB on the producer only (an L1 tensor would take its size on every
-            # core: the L1 allocator is lockstep over all banks)
+            # staging for a DRAM source: a program CB per producer RISC on the producer only (an L1 tensor would take
+            # its size on every core: the L1 allocator is lockstep over all banks)
             self.sp = max(1, min(self.pages, 32768 // self.page_bytes))  # pages per slot (2 slots, <= 64 KB)
-            self.stage_cb = b.cb(("bstage", self.kind, self.core), [self.core], "u32", 2 * self.sp,
-                                 page_bytes=self.page_bytes)  # fmt: skip
+            for risc in self.groups:
+                self.stage_cb[risc] = b.cb(("bstage", self.kind, self.core, risc), [self.core], "u32", 2 * self.sp,
+                                           page_bytes=self.page_bytes)  # fmt: skip
 
     def tensors(self):
         return [t for t in (self.src, self.buf) if t is not None]
 
     def calls(self, b: MkBuilder):
-        rects = []
-        for x0, y0, x1, y1 in b.readers.rects:
-            a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
-            rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
         land = b.state[self.kind]["land"].buffer_address()
         from_dram = self.src is not None
         in_sem = b.sem(self.in_key, [self.core]) if self.in_key is not None else 0
         tgt = self.in_target() if callable(self.in_target) else (self.in_target or 0)
-        consts = dict(FROM_DRAM=int(from_dram), IN_SEM=in_sem, IN_TARGET=tgt, XTB=self.page_bytes, KT=self.pages,
-                      VAL_SEM=self.val_sem, X_SEM=self.sem_id, EPOCH=self.epoch, NRECT=len(b.readers.rects),
-                      STAGE_CB=self.stage_cb, SP=self.sp)  # fmt: skip
         buf = 0 if from_dram else self.buf.buffer_address()
         xd = self.src.buffer_address() if from_dram else 0
         ct = list(ttnn.TensorAccessorArgs(self.src).get_compile_time_args()) if from_dram else []
-        return [Call(self.role, "br", "xfeed", consts, rt=lambda chip, core: [land, buf, xd] + rects, ct=ct)]
+        out = []
+        for risc, rs in self.groups.items():
+            rects = []
+            for x0, y0, x1, y1 in rs:
+                a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
+                rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
+            consts = dict(FROM_DRAM=int(from_dram), IN_SEM=in_sem, IN_TARGET=tgt, XTB=self.page_bytes, KT=self.pages,
+                          VAL_SEM=self.val_sem[risc], X_SEM=self.sem_id, EPOCH=self.epoch, NRECT=len(rs),
+                          STAGE_CB=self.stage_cb.get(risc, 0), SP=self.sp)  # fmt: skip
+            out.append(
+                Call(self.role, risc, "xfeed", consts, rt=lambda chip, core, r=rects: [land, buf, xd] + r, ct=ct)
+            )
+        return out
 
 
 class XFeed(Bcast):
@@ -145,6 +164,11 @@ def _hook(b: MkBuilder, fn):
 
 def _alloc_x_landing(b: MkBuilder):
     st = b.state["x"]
+    # an epoch's users must be consecutive reader stages (the first pushes the whole x_land CB, the last pops it)
+    spans = sorted((min(u.index for u in us), max(u.index for u in us), e) for e, us in st["users"].items() if us)
+    for (a0, a1, e0), (b0, b1, e1) in zip(spans, spans[1:]):
+        if b0 < a1:
+            raise ValueError(f"x epochs {e0} and {e1} interleave: the users of one x epoch must be consecutive")
     t = b.l1_sharded(b.rect_cores, [b.tr, st["width"]], "bf16", tile_rows=b.tr)
     st["land"] = t
     st["kmax"] = st["width"]

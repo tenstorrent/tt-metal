@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 
@@ -15,7 +16,14 @@ import pytest
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, check, host_time, open_mesh, x_tensor
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import (
+    PRODUCER,
+    check,
+    host_time,
+    open_mesh,
+    trace_time,
+    x_tensor,
+)
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import TOPK, Experts, H, TopkFeed
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
@@ -68,6 +76,7 @@ def speed(mesh, B, skew, rpb=3):
     b, x, ids, wts, xp, n = build(mesh, B, skew=skew, rpb=rpb, probe=True)
     prog = b.build()
     us = sorted(host_time(prog, mesh) for _ in range(5))[2]
+    tus = min(trace_time(prog, mesh) for _ in range(3))
     byt = xp.dram_bytes(n)
     marks = prog.marks()
     rd = b.readers
@@ -76,25 +85,27 @@ def speed(mesh, B, skew, rpb=3):
         rows = marks[chip]
         st = [int(rows[c][0 + xp.index]) for c in rd.cores]  # BRISC (stream) end per reader
         io = [int(rows[c][32 + xp.index]) for c in rd.cores]  # NCRISC end
+        t0 = min(int(rows[c][97]) for c in rd.cores)  # reader kernel start
         feed = int(rows[TOPK_PRODUCER][b.stages[1].index])  # topk broadcast end on the producer
         lines.append(
-            f"chip{chip}: topk->end {(max(io) - feed) / AICLK_MHZ:.1f} us, stream end {(max(st) - feed) / AICLK_MHZ:.1f}"
-            f" (min {(min(st) - feed) / AICLK_MHZ:.1f}) us"
+            f"chip{chip}: start->end {(max(io) - t0) / AICLK_MHZ:.1f} us (topk at {(feed - t0) / AICLK_MHZ:.1f},"
+            f" stream end {(max(st) - t0) / AICLK_MHZ:.1f}, min {(min(st) - t0) / AICLK_MHZ:.1f})"
         )
     print(
-        f"XSPEED B={B} rpb={rpb} union={n}: {byt / 1e6:.2f} MB/chip, floor {byt / 512e3:.1f} us; host {us:.1f} us/program;"
+        f"XSPEED B={B} rpb={rpb} union={n}: {byt / 1e6:.2f} MB/chip, floor {byt / 512e3:.1f} us; host {us:.1f} us/program, trace {tus:.1f} us/replay;"
         f" {' | '.join(lines)}",
         flush=True,
     )
 
 
 if __name__ == "__main__":
-    m = open_mesh()
+    m = open_mesh(trace_region_size=1 << 20)
     try:
         if sys.argv[1:2] == ["speed"]:
             for B, skew in ((1, 1.0), (32, 2.0), (32, 1.0)):
                 for rpb in (2, 3, 4):
                     speed(m, B, skew, rpb=rpb)
+                    gc.collect()
         else:
             B = int(sys.argv[1])
             b, x, ids, wts, xp, n = build(m, B, skew=2.0 if B > 1 else 1.0)

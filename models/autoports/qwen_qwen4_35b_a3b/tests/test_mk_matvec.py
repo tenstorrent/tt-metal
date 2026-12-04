@@ -26,8 +26,27 @@ PRODUCER = (4, 4)
 AICLK_MHZ = float(os.environ.get("QMK_AICLK_MHZ", "1350"))
 
 
-def open_mesh():
-    return ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+def open_mesh(trace_region_size: int = 0):
+    return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region_size)
+
+
+def trace_time(prog, mesh, iters=50):
+    """µs per replay of a trace holding one program launch (the served path: no host dispatch)"""
+    prog.run()
+    ttnn.synchronize_device(mesh)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        prog.run()
+    finally:
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh)
+    us = (time.perf_counter() - t0) / iters * 1e6
+    ttnn.release_trace(mesh, tid)
+    return us
 
 
 @pytest.fixture(scope="module")
@@ -152,21 +171,25 @@ def speed(mesh, B=1, rpb=3, layout="contig", reps=3):
              (2048, 256), (2048, 256), (2048, 640), (1024, 2048), (2048, 256)]  # fmt: skip
     torch.manual_seed(0)
     b = MkBuilder(mesh, batch=B, rpb=rpb, probe=True)
-    xs = {}
-    mvs = []
+    feeds, mvs = [], []
+    # x from the producer's L1 (as in the fused layer, where the previous stage writes it there), one epoch per matvec
+    # (an epoch's users must be consecutive stages); contents are irrelevant for timing
+    kmax = max(K for K, _ in layer)
+    xbuf = b.l1_sharded([PRODUCER], [b.tr, kmax], "bf16", tile_rows=b.tr)
     for i, (K, N) in enumerate(layer):
-        if K not in xs:
-            xs[K] = b.add(XFeed(f"x{K}", PRODUCER, K, x_dram=x_tensor(mesh, torch.randn(B, K), b.tr)))
+        feeds.append(b.add(XFeed(f"x{i}", PRODUCER, K, buf=xbuf)))
     # all x epochs first (the producer multicasts them back to back; for timing only: later epochs overwrite x_land)
     for i, (K, N) in enumerate(layer):
         w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
-        mvs.append(b.add(Matvec(f"mv{i}", w, xs[K], layout=layout)))
+        mvs.append(b.add(Matvec(f"mv{i}", w, feeds[i], layout=layout)))
     prog = b.build()
     us = min(host_time(prog, mesh) for _ in range(reps))
+    print(f"HOST B={B} rpb={rpb}: {us:.1f} us/program", flush=True)
+    tus = min(trace_time(prog, mesh) for _ in range(reps)) if os.environ.get("QMK_TRACE", "1") == "1" else us
     total = sum(mv.dram_bytes for mv in mvs)
     print(
-        f"SPEED B={B} rpb={rpb} layout={layout}: {len(mvs)} matvecs {total / 1e6:.2f} MB/chip: host {us:.1f} us/program"
-        f" -> {total / us / 1e3:.1f} GB/s/chip (floor {total / 512e3:.1f} us)",
+        f"SPEED B={B} rpb={rpb} layout={layout}: {len(mvs)} matvecs {total / 1e6:.2f} MB/chip (floor {total / 512e3:.1f} us):"
+        f" host {us:.1f} us/program, trace {tus:.1f} us/replay -> {total / tus / 1e3:.1f} GB/s/chip",
         flush=True,
     )
     prog.run()
@@ -176,8 +199,7 @@ def speed(mesh, B=1, rpb=3, layout="contig", reps=3):
     for chip in (0, 3):
         rows = marks[chip]
         rc = [rows[c] for c in rd.cores]
-        feeds = [s for s in b.stages if isinstance(s, XFeed)]
-        t0 = min(int(rows[PRODUCER][f.index]) for f in feeds) - 0  # first feed end ~ start reference
+        t0 = min(int(a[97]) for a in rc)  # reader NCRISC kernel start (program start reference)
         t_prev = None
         line = []
         for mv in mvs:
@@ -189,18 +211,29 @@ def speed(mesh, B=1, rpb=3, layout="contig", reps=3):
             floor = mv.dram_bytes / 512e3
             line.append(f"{mv.K}x{mv.N}: {dt:.1f}us (floor {floor:.1f}, stream end {(br_end - t0) / AICLK_MHZ:.1f})")
             t_prev = io_end
+        end = max(int(a[32 + mvs[-1].index]) for a in rc)
+        dev = (end - t0) / AICLK_MHZ
+        print(
+            f"DEVICE chip{chip}: start -> last output {dev:.1f} us = {total / dev / 1e3:.1f} GB/s/chip"
+            f" ({total / 512e3 / dev * 100:.0f}% of 512)",
+            flush=True,
+        )
         print(f"STAGES chip{chip}: " + " | ".join(line), flush=True)
+        fw = {"br": 0, "nc": 32}
+        fe = [(max(int(rows[PRODUCER][fw[r] + f.index]) for r in f.groups) - t0) / AICLK_MHZ for f in feeds]
+        print(f"FEEDS chip{chip} (end, us from start): " + " ".join(f"{v:.1f}" for v in fe), flush=True)
     return us
 
 
 if __name__ == "__main__":
-    m = open_mesh()
+    m = open_mesh(trace_region_size=1 << 20)
     try:
         if sys.argv[1:2] == ["speed"]:
-            for B in (1, 32):
-                for rpb in (2, 3, 4):
-                    for layout in ("contig", "ilv"):
+            for B in [int(v) for v in os.environ.get("QMK_BS", "1,32").split(",")]:
+                for rpb in [int(v) for v in os.environ.get("QMK_RPBS", "2,3,4").split(",")]:
+                    for layout in os.environ.get("QMK_LAYOUTS", "contig").split(","):
                         speed(m, B=B, rpb=rpb, layout=layout)
+                        gc.collect()  # free the program's L1 tensors before the next build
         else:
             b, x, mv = build_single(m, int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
             prog = b.build()

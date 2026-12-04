@@ -493,6 +493,9 @@ class MkBuilder:
         if risc == "br" and any(c.fn in STREAMERS for c in cl):
             pro.append("    qmk::stream_init();")
             epi.append("    qmk::stream_end(get_noc_addr_from_bank_id<true>(0, 0));")
+        if risc in ("br", "nc"):
+            # nothing of this launch may land after it ends (the next launch re-initialises the semaphores)
+            epi += ["    noc_async_write_barrier();", "    noc_async_atomic_barrier();"]
         if risc == "tr":
             first = cl[0].consts
             a, b_, o = first.get("HW_A", 0), first.get("HW_B", 0), first.get("HW_OUT", 0)
