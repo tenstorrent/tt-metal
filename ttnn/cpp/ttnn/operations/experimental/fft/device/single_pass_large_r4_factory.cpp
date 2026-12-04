@@ -15,9 +15,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
 #include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/tensor/mesh_tensor.hpp>
 
 #include "spl_r4_program_spec.hpp"
 #include "stockham_host.hpp"
@@ -77,10 +80,42 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
     const uint32_t num_tiles = N / spec::kTileElems;  // 4 for N=4096
     const uint32_t log2_N = log2u_r4(N);
 
-    // ── Build r4 twiddle tensors via cached plan ───────────────────────
+    // ── Build r4 twiddle tensors (op-owned, one per r+i per component) ──
+    // Pure math from fft_stockham::radix4_twiddles produces the 6 vectors
+    // in TILE-REPLICATED layout.  We build fresh ttnn::Tensors here and
+    // release their MeshTensors into op_owned_tensors so the program-cache
+    // adapter can resolve the r4 TensorArguments without plumbing them
+    // through FFTTensorArgs (MeshTensor is move-only; the shared cache in
+    // get_cached_radix4_plan is bypassed on purpose — the factory is only
+    // called on a program-cache miss, so this allocation is amortised).
     auto* device = in_r.device();
     auto md = device->get_mesh_device();
-    auto r4_plan = fft_stockham::get_cached_radix4_plan(md, N);
+    auto r4_data = fft_stockham::radix4_twiddles(N);
+
+    const ttnn::Shape tw_shape{
+        ttnn::SmallVector<uint32_t>{r4_data.num_r4_stages * r4_data.tiles_per_stage, spec::kTileElems}};
+    const TensorSpec tw_spec(
+        tw_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+
+    auto to_owned = [&](std::vector<float>&& v) -> tt::tt_metal::MeshTensor {
+        ttnn::Tensor t = ttnn::Tensor::from_vector(std::move(v), tw_spec, md.get());
+        return t.device_storage().release_mesh_tensor();
+    };
+
+    std::vector<tt::tt_metal::MeshTensor> op_owned_tensors;
+    op_owned_tensors.reserve(6);
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_half_r)));
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_half_i)));
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_quarter_r)));
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_quarter_i)));
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_q_nj_r)));
+    op_owned_tensors.push_back(to_owned(std::move(r4_data.w_q_nj_i)));
+    const tt::tt_metal::MeshTensor& wh_r_mt = op_owned_tensors[0];
+    const tt::tt_metal::MeshTensor& wh_i_mt = op_owned_tensors[1];
+    const tt::tt_metal::MeshTensor& wq_r_mt = op_owned_tensors[2];
+    const tt::tt_metal::MeshTensor& wq_i_mt = op_owned_tensors[3];
+    const tt::tt_metal::MeshTensor& wn_r_mt = op_owned_tensors[4];
+    const tt::tt_metal::MeshTensor& wn_i_mt = op_owned_tensors[5];
 
     // ── Grid / work distribution (matches r2 factory) ──────────────────
     const auto grid = md->compute_with_storage_grid_size();
@@ -161,12 +196,12 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
              {.unique_id = spec::IN_I, .spec = in_i.tensor_spec()},
              {.unique_id = spec::OUT_R, .spec = out_r.tensor_spec()},
              {.unique_id = spec::OUT_I, .spec = out_i.tensor_spec()},
-             {.unique_id = spec::W_HALF_R_T,    .spec = r4_plan->w_half_r.tensor_spec()},
-             {.unique_id = spec::W_HALF_I_T,    .spec = r4_plan->w_half_i.tensor_spec()},
-             {.unique_id = spec::W_QUARTER_R_T, .spec = r4_plan->w_quarter_r.tensor_spec()},
-             {.unique_id = spec::W_QUARTER_I_T, .spec = r4_plan->w_quarter_i.tensor_spec()},
-             {.unique_id = spec::W_Q_NJ_R_T,    .spec = r4_plan->w_q_nj_r.tensor_spec()},
-             {.unique_id = spec::W_Q_NJ_I_T,    .spec = r4_plan->w_q_nj_i.tensor_spec()}},
+             {.unique_id = spec::W_HALF_R_T,    .spec = tw_spec},
+             {.unique_id = spec::W_HALF_I_T,    .spec = tw_spec},
+             {.unique_id = spec::W_QUARTER_R_T, .spec = tw_spec},
+             {.unique_id = spec::W_QUARTER_I_T, .spec = tw_spec},
+             {.unique_id = spec::W_Q_NJ_R_T,    .spec = tw_spec},
+             {.unique_id = spec::W_Q_NJ_I_T,    .spec = tw_spec}},
         .work_units = {
             {.name = "main",
              .kernels = {spec::READER, spec::WRITER, spec::COMPUTE},
@@ -180,15 +215,18 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
         {spec::IN_I, in_i.mesh_tensor()},
         {spec::OUT_R, out_r.mesh_tensor()},
         {spec::OUT_I, out_i.mesh_tensor()},
-        {spec::W_HALF_R_T,    r4_plan->w_half_r.mesh_tensor()},
-        {spec::W_HALF_I_T,    r4_plan->w_half_i.mesh_tensor()},
-        {spec::W_QUARTER_R_T, r4_plan->w_quarter_r.mesh_tensor()},
-        {spec::W_QUARTER_I_T, r4_plan->w_quarter_i.mesh_tensor()},
-        {spec::W_Q_NJ_R_T,    r4_plan->w_q_nj_r.mesh_tensor()},
-        {spec::W_Q_NJ_I_T,    r4_plan->w_q_nj_i.mesh_tensor()}};
+        {spec::W_HALF_R_T,    wh_r_mt},
+        {spec::W_HALF_I_T,    wh_i_mt},
+        {spec::W_QUARTER_R_T, wq_r_mt},
+        {spec::W_QUARTER_I_T, wq_i_mt},
+        {spec::W_Q_NJ_R_T,    wn_r_mt},
+        {spec::W_Q_NJ_I_T,    wn_i_mt}};
 
     (void)operation_attributes;  // precision + inverse come in a later phase
-    return {.spec = std::move(prog_spec), .run_params = std::move(run_args)};
+    return {
+        .spec = std::move(prog_spec),
+        .run_params = std::move(run_args),
+        .op_owned_tensors = std::move(op_owned_tensors)};
 }
 
 }  // namespace ttnn::experimental::prim
