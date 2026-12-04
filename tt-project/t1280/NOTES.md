@@ -163,17 +163,40 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
 - Scoring: `vb-s-ex4` (20 clips; exabox job 254515) and the pair's `vb8p3` (exabox job 254521 for 10 clips) both
   waited in Slurm's queue at 18:23 PST.
 
+## ex2 result (read 18:45-18:55 PST 12-03): MISS by RULE-EULER.txt section 4
+
+- blx04 job 557 (chain `s-ex2`, seeds 44 and 42) ended clean at 18:40 PST, Runtime 216.8 s. Jobs ended: 4 of 5
+  (542: 243.0 s, 543: 209.2 s, 553: 324.2 s, 557: 216.8 s) = 993.2 s = 16.6 of 50 box-minutes. No further job.
+- `TABLE-EULER.txt` line 167: `VERDICT scene ex2: MISS (E2 broken on s42-c1; E5 fails).` 4 of 4 pairs read, noise
+  equal on all, 0 program cache misses on kept clips. Rows: `euler/rows/rows-s-ex2.txt`.
+- E1/E2 (pulse base | arm; sink base | arm, px): s44-c1 +5.1 | +3.0, 11 | 14; s44-c2 -0.9 | -1.4, 2 | 0; s42-c1
+  +0.3 | +2.3, 5 | 11 (E2 broken); s42-c2 -2.2 | -1.4, 0 | 0. On both c1 clips the camera moves in and the head
+  track hits its 24 px search limit sideways in both arms: the c1 sinks read the camera move and head turn too.
+- E5 fails at frame 120: mean |luma| base | arm 6.0 | 8.9 (s44-c1 +5.5 | +15.5); at f0, f8, f24 the arm is closer
+  (6.9 | 5.3, 7.6 | 6.7, 5.9 | 2.3). At f120 of c1 the two arms' frames differ in content (camera paths differ).
+- E3, E4, E7, E8, E9 hold: head hair 1.10 1.11 1.10; hair 1.05 1.09 1.06 1.03, edge 1.04 1.05 1.02 1.00; last frame
+  30.3 | 31.6 dB; mean |join step| 6.45 | 4.79; whole clip 9.89 | 9.36 s (text encode out 9.59 | 9.16 s; host load
+  51-62 during job 557). E6 is reported only on this scene (roof 1.17 | 1.06, shore 0.47 | 0.35).
+- E10: 2 counting pairs (s44-c1, s42-c1): mean ratio_own - 1 = +0.28 against a limit of 0.50; static share 0.54 |
+  0.47 (floor 0.7 x base): inside. c2 pairs do not count (camera 0.02 px a frame).
+- E12 (`rows/look-s-ex2.json`): pass, from stills only (4 head strips, 2 join strips, 4 hair crops). No void window.
+- Both scenes MISS: no pick, no `ttp note --to sulphur`; the numbers go back as a proposal.
+- E11 at 18:50 PST: ex4 1 of 20, ex2 0 of 8, the pair 1 of 12 clips scored. Exabox jobs 254515 (ex4, 20 clips),
+  254569 (ex2, 8 clips) and 254521 (pair, 10 clips) wait in Slurm's queue; blx04's places score meanwhile (one ex4
+  clip took 1057 s, one pair clip 2461 s).
+- `vbwait1280.sh [epoch]` (new): the read-only probe of the wait; prints what is scored.
+
 ## Next step
 
-1. Wake when `state/runs/4673/post-ex2.rc` exists (`ttp detach --check`). Read `post-ex2.log` (its `WAITPOSTS`
-   lines), `s-ex2.results` and job 557's Runtime (failed: last 20 log lines and the first error line); `progress:`
-   note with jobs and box-minutes (3 ended = 12.9 min before 557).
-2. Look at `crops/ex2-s<seed>-c<k>-head.png`, `-hair.png`/`-fur.png`, `ex2-s<seed>-join.png`; write
-   `rows/look-s-ex2.json`; `ks1280.py table` and `page` (through `fasth3-cpu`).
-3. E11: when the logs under `euler/rows/vb/` end with `VB` lines, `ks1280.py table` reads them.
-4. Verdict per scene by section 4. ex4 is a MISS, so no pick whatever ex2 reads: the numbers come back as a
-   proposal in the hand-off; no `ttp note --to sulphur` pick (the pair's MISS already went out in run 4667's notify).
-5. The pair's VBench row when all 12 logs under `web-8plus3/rows/vb/` end with a `VB` line: write
-   `web-8plus3/rows/vbench.txt`, then `k8p3.py table` and `page`.
-6. Hand-off: first 12 lines PAIR-V, PAIR-K, PAIR-H (per-cell head rows), PAIR-C, PAIR-N; then V, S, F, D, T, B, W, N,
-   J, P, X. `tp-commit` NOTES.md and new files; `tp-commit --check` clean. `ttp obligation receipt o379` then.
+1. Wait on `bash tt-project/t1280/vbwait1280.sh <epoch>` (exit 0: all 40 clips scored, or the three list jobs
+   ended: rc files `state/runs/4673/vb-s-ex4.rc`, `state/runs/4673/post-ex2.rc`, `state/runs/4667/vb8p3.rc`, or
+   the 2 h progress mark of o379). Only the mark passed: `progress:` note and `ttp obligation progress o379` with
+   the probe's line, wait again with the mark moved by 110 minutes.
+2. All scored or lists ended: `fasth3-cpu python_env/bin/python -I tt-project/t1280/ks1280.py table`, then `page`
+   (E11 is read from the logs under `euler/rows/vb/`); read the E11 lines of both scenes in `TABLE-EULER.txt`.
+   E11 cannot turn a MISS into a pass: the verdicts stand.
+3. The pair's VBench row: write `web-8plus3/rows/vbench.txt` (LCM | Euler per cell and model, a miss reported) from
+   the VB lines under `web-8plus3/rows/vb/`, then `k8p3.py table` and `page` through `fasth3-cpu`.
+4. Final hand-off: `state/runs/<run>/mkresult.py` of run 4673 is the template (copy it to the new run folder):
+   first 12 lines PAIR-V, PAIR-K, PAIR-H, PAIR-C, PAIR-N; then V, S, F, D, T, B (with the VBench rows), W, N, J, P, X.
+   `tp-commit` NOTES.md; `tp-commit --check` clean; `ttp obligation receipt o379`.
