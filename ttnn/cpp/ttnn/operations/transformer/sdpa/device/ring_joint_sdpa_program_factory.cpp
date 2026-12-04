@@ -1977,8 +1977,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // build the next V while compute consumed the current one; with in-place latent V (kt_inplace_v)
     // there is no V entry, but the 3rd K^T slot still buys prefetch slack that hides the reader's
     // NoC latency tail — measured ~+3pt math util on the dv512 q32 shape vs double-buffering.
-    uint32_t k_tiles = Sk_chunk_t * DHt * (v_shares_k_buffer ? 3 : 2);
-    uint32_t v_tiles = Sk_chunk_t * vDHt * 2;  // double buffer
+    // TT_SDPA_RING_KV_BUFFERS=3 (diagnostic / tuning): K and V CBs triple-buffered (more slack between the chained
+    // readers and compute).
+    const uint32_t kv_buffers = [] {
+        const char* b = std::getenv("TT_SDPA_RING_KV_BUFFERS");
+        return (b != nullptr && b[0] == '3') ? 3u : 2u;
+    }();
+    uint32_t k_tiles = Sk_chunk_t * DHt * (v_shares_k_buffer ? 3 : kv_buffers);
+    uint32_t v_tiles = Sk_chunk_t * vDHt * kv_buffers;  // double buffer
     uint32_t mask_tiles = Sq_chunk_t * Sk_chunk_t;
     uint32_t qk_tiles = Sq_chunk_t * Sk_chunk_t;
     uint32_t out_im_tiles = Sq_chunk_t * vDHt;
@@ -2601,6 +2607,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     }
     if (const char* ra = std::getenv("TT_SDPA_RING_READER_ABLATE"); ra != nullptr && *ra != '\0') {
         defines["SDPA_RING_READER_ABLATE"] = std::to_string(std::strtoul(ra, nullptr, 0));
+    }
+    if (const char* b = std::getenv("TT_SDPA_RING_KV_BUFFERS"); b != nullptr && b[0] == '3') {
+        defines["SDPA_KV_CB_ENTRIES"] = "3";
     }
     if (ring_joint_head_mcast_env() >= 2) {
         defines["RING_JOINT_DEFER_MCAST_FLUSH"] = "1";  // the multicast K / V injector overlaps its next DRAM read

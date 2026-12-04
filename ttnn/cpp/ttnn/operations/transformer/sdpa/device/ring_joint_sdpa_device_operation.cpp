@@ -1394,7 +1394,8 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
         args.all_gather_operation_attributes,
         args.all_gather_tensor_args,
         // TT_SDPA_RING_HEAD_MCAST (program factory: segmented per-head K/V multicast).
-        std::string(std::getenv("TT_SDPA_RING_HEAD_MCAST") != nullptr ? std::getenv("TT_SDPA_RING_HEAD_MCAST") : ""));
+        std::string(std::getenv("TT_SDPA_RING_HEAD_MCAST") != nullptr ? std::getenv("TT_SDPA_RING_HEAD_MCAST") : ""),
+        std::string(std::getenv("TT_SDPA_RING_KV_BUFFERS") != nullptr ? std::getenv("TT_SDPA_RING_KV_BUFFERS") : ""));
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> RingJointSDPADeviceOperation::create_op_performance_model(

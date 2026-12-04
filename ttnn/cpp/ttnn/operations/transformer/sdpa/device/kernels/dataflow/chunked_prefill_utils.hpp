@@ -154,8 +154,14 @@ constexpr uint32_t dummy_kv_chunks_for_phase_alignment(uint32_t processed_chunks
     // Separate K and V CBs keep the legacy two-phase chain cadence. Even chunk
     // counts need one dummy K/V pair; odd counts already leave the next writer
     // on the expected phase.
+#ifdef SDPA_KV_CB_ENTRIES
+    // K / V CBs with SDPA_KV_CB_ENTRIES entries (ring joint TT_SDPA_RING_KV_BUFFERS): pad to 1 mod the entry count.
+    constexpr uint32_t separate_kv_phase_count = SDPA_KV_CB_ENTRIES;
+    return (separate_kv_phase_count + 1 - processed_chunks % separate_kv_phase_count) % separate_kv_phase_count;
+#else
     constexpr uint32_t separate_kv_phase_count = 2;
     return (processed_chunks % separate_kv_phase_count) == 0 ? 1 : 0;
+#endif
 }
 
 /**
