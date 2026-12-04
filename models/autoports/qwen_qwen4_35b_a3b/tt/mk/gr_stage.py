@@ -230,21 +230,24 @@ class _Glue(Stage):
         lay = st.lay
         lx, ly = b.noc_xy(st.cores[0])
         nocs = [v for c in st.cores for v in b.noc_xy(c)]
-        rects = []
-        for x0, y0, x1, y1 in b.readers.rects:
-            a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
-            rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
         rank = {c: i for i, c in enumerate(st.cores)}
 
         def rt(chip, core):
             s = rank[tuple(core)]
+            px = b.noc_xy(core)[0]
+            rects = []
+            for x0, y0, x1, y1 in b.readers.rects:
+                a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
+                n = (x1 - x0 + 1) * (y1 - y0 + 1)
+                rects += [a[0], a[1], c[0], c[1], n, int(a[0] <= px)]  # 1: NCRISC / NOC 1 (west), 0: BRISC (east)
             return [s, int(s == 0), lx, ly] + nocs + rects
 
         cb = rd.cbs
         land = b.state["x"]["land"].buffer_address()
         common = dict(NG=lay.NG, T=lay.T, RB=lay.RB, TRB=b.tr, B=b.batch, NQ=lay.NQ, NRECT=len(b.readers.rects),
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
-                      CB_DBG=cb.get("DBG", 0), CB_STG=cb["STG"])  # fmt: skip
+                      CB_DBG=cb.get("DBG", 0), CB_STG=cb["STG"], MBOX_SEM=rd.sems["mbox"],
+                      RDY_SEM=rd.sems["rdy"], DONE_SEM=rd.sems["done"])  # fmt: skip
         if self.kind == "norm":
             f = rd.feeds["n"]
             c = dict(common, CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_PT=cb["PT"], CB_INB=cb["INB"],
@@ -252,20 +255,24 @@ class _Glue(Stage):
                      INV_H=f32_bits(1.0 / H), EPS_BITS=f32_bits(EPS), SEM_P=rd.sem_p, TGT_P=rd.tgt_p,
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
-            return [Call("gr", "nc", "gr_norm_nc", c, rt=rt), Call("gr", "tr", "gr_norm_tr", c, rt=rt)]
+            c.update(FEED_K=f["k"], FEED_KIND=0)
+            return [Call("gr", "nc", "gr_norm_nc", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+                    Call("gr", "tr", "gr_norm_tr", c, rt=rt)]  # fmt: skip
         if self.kind == "mid":
             f = rd.feeds["h"]
             c = dict(common, CB_DIN=cb["DIN"], CB_C=cb["C"], CB_HB=cb["HB"], CB_MM=cb["MM"], ND=rd.nd, NH=rd.nh,
                      INJECT=int(rd.inject), SEM_D=rd.sem_d, TGT_D=rd.tgt_d, D_LAND=rd.dland.buffer_address(),
-                     VAL_SEM=f["val"], EPOCH=f["feed"].epoch)  # fmt: skip
-            return [Call("gr", "br", "gr_mid_br", c, rt=rt), Call("gr", "nc", "gr_mid_nc", c, rt=rt),
+                     VAL_SEM=f["val"], EPOCH=f["feed"].epoch, FEED_K=f["k"], FEED_KIND=1)  # fmt: skip
+            return [Call("gr", "br", "gr_mid_br", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+                    Call("gr", "nc", "gr_mid_nc", c, rt=rt),
                     Call("gr", "tr", "gr_mid_tr", c, rt=rt)]  # fmt: skip
         if self.kind == "x":
             f = rd.feeds["x"]
             c = dict(common, CB_UIN=cb["UIN"], CB_NF=cb["NF"], CB_XB=cb["XB"], SEM_U=rd.sem_u, TGT_U=rd.tgt_u,
                      U_LAND=rd.uland.buffer_address(), SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"],
-                     EPOCH=f["feed"].epoch)  # fmt: skip
-            return [Call("gr", "br", "gr_x_br", c, rt=rt), Call("gr", "nc", "gr_x_nc", c, rt=rt),
+                     EPOCH=f["feed"].epoch, FEED_K=f["k"], FEED_KIND=2)  # fmt: skip
+            return [Call("gr", "br", "gr_x_br", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+                    Call("gr", "nc", "gr_x_nc", c, rt=rt),
                     Call("gr", "tr", "gr_x_tr", c, rt=rt)]  # fmt: skip
         wr = self.rd.write
         if callable(wr["tgt"]):
@@ -346,13 +353,15 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     for c in cores[1:]:
         b.sem_add("gr_p", c, NG)
     leader = cores[0]
+    rd.sems = dict(mbox=b.sem(("gr_mbox",), cores), rdy=b.sem(("gr_rdy",), cores), done=b.sem(("gr_done",), cores))
 
     def feed(key, k, counted):
         fd = b.add(_GrFeed(f"{name}_{key}", k))
         sk = ("gr_f",)
         sem = b.sem(sk, cores)
         tgt = b.sem_add(sk, leader, NG) if counted else 0
-        return dict(feed=fd, sem=sem, tgt=tgt, val=b.sem(("gr_val",), [leader]))
+        kk = b.state["gr_feed_k"] = b.state.get("gr_feed_k", 0) + 1  # feed ordinal, the same on every glue core
+        return dict(feed=fd, sem=sem, tgt=tgt, val=b.sem(("gr_val",), [leader]), k=kk)
 
     rd.feeds = {}
     # landing buffers of the matvec outputs ([TRB, 32] fp32 tiles)

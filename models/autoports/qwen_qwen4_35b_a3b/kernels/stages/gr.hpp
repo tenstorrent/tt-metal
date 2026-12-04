@@ -33,7 +33,12 @@ constexpr uint32_t P32 = 4096, P16 = 2048;  // [32, 32] fp32 / bf16 pages
 
 // ------------------------------------------------------------------------------------------------- data movement
 // Shared runtime args (every gr_* call, at C::RT): 0 s, 1 has_h, 2 leader x, 3 leader y, 4 .. 4 + 2 NG: the NG glue
-// cores' NoC (x, y), then NRECT x (x0, y0, x1, y1, cores) of the reader rectangles (NoC coordinates).
+// cores' NoC (x, y), then NRECT x (x0, y0, x1, y1, cores, risc) of the reader rectangles (NoC coordinates; risc 1:
+// this core's NCRISC / NOC 1 multicasts to it (not east of the core), 0: BRISC / NOC 0 (east): each NoC's direct
+// direction, as matvec.Bcast "split" - a NOC 1 multicast to the east wraps the torus through the readers' traffic).
+// Feeds: NCRISC stages the data (CB -> landing-tile layout if TRB != RB), publishes its address in MBOX_SEM and the
+// feed ordinal FEED_K in RDY_SEM, multicasts west; BRISC (gr_feed_br) multicasts east and sets DONE_SEM = FEED_K;
+// NCRISC then signals the leader once and frees the CB.
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 namespace gr {
 FORCE_INLINE uint32_t cb_base(uint32_t cb) {
@@ -74,19 +79,38 @@ FORCE_INLINE void from_flat(uint32_t dst, uint32_t src, uint32_t n) {
         local_copy(dst + i * 32 * TRB * E + 16 * TRB * E, src + i * 32 * RB * E + 16 * RB * E, 16 * RB * E);
     }
 }
-// multicast [src, src + bytes) to the x landing buffer + off on every reader rectangle
+#if defined(COMPILE_FOR_NCRISC)
+constexpr uint32_t MY_RISC = 1;
+#else
+constexpr uint32_t MY_RISC = 0;
+#endif
+// multicast [src, src + bytes) to the x landing buffer + off on the reader rectangles of this RISC's direction
 template <class C>
 FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
     constexpr uint32_t R0 = 4 + 2 * C::NG;
     for (uint32_t r = 0; r < C::NRECT; r++) {
+        if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
+            continue;
+        }
         const uint64_t dst = qmk::mcast_addr(
-            arg<C>(R0 + 5 * r),
-            arg<C>(R0 + 5 * r + 1),
-            arg<C>(R0 + 5 * r + 2),
-            arg<C>(R0 + 5 * r + 3),
+            arg<C>(R0 + 6 * r),
+            arg<C>(R0 + 6 * r + 1),
+            arg<C>(R0 + 6 * r + 2),
+            arg<C>(R0 + 6 * r + 3),
             C::X_LAND + off);  // fmt: skip
-        noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 5 * r + 4));
+        noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 6 * r + 4));
     }
+}
+// NCRISC side of a feed: hand src to the BRISC (gr_feed_br) / wait for its east half
+template <class C>
+FORCE_INLINE void feed_publish(uint32_t src) {
+    *qmk::sem_ptr(C::MBOX_SEM) = src;
+    *qmk::sem_ptr(C::RDY_SEM) = C::FEED_K;
+}
+template <class C>
+FORCE_INLINE void feed_join() {
+    noc_async_write_barrier();
+    qmk::sem_wait_ge(C::DONE_SEM, C::FEED_K);
 }
 // x epoch semaphore := epoch on every reader rectangle core (val_sem: a local semaphore word used as the source)
 template <class C>
@@ -95,12 +119,12 @@ FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch) {
     *qmk::sem_ptr(val_sem) = epoch;
     for (uint32_t r = 0; r < C::NRECT; r++) {
         const uint64_t dst = qmk::mcast_addr(
-            arg<C>(R0 + 5 * r),
-            arg<C>(R0 + 5 * r + 1),
-            arg<C>(R0 + 5 * r + 2),
-            arg<C>(R0 + 5 * r + 3),
+            arg<C>(R0 + 6 * r),
+            arg<C>(R0 + 6 * r + 1),
+            arg<C>(R0 + 6 * r + 2),
+            arg<C>(R0 + 6 * r + 3),
             get_semaphore(C::X_SEM));  // fmt: skip
-        noc_semaphore_set_multicast(get_semaphore(val_sem), dst, arg<C>(R0 + 5 * r + 4));
+        noc_semaphore_set_multicast(get_semaphore(val_sem), dst, arg<C>(R0 + 6 * r + 4));
     }
     noc_async_write_barrier();
 }
@@ -142,10 +166,11 @@ FORCE_INLINE void gr_norm_nc() {
         noc_async_read_barrier();
         nb = stg;
     }
+    feed_publish<C>(nb);
     for (uint32_t b = 0; b < 4; b++) {
         mcast_land<C>(nb + b * C::T * TB, (b * 64 + s * C::T) * TB, C::T * TB);
     }
-    noc_async_write_barrier();
+    feed_join<C>();
     qmk::mark(27);
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_NB, C::NQ);
@@ -170,10 +195,13 @@ FORCE_INLINE void gr_mid_nc() {
             noc_async_read_barrier();
             hb = stg;
         }
+        feed_publish<C>(hb);
         mcast_land<C>(hb, 0, 8 * TB);
-        noc_async_write_barrier();
+        feed_join<C>();
         epoch_set<C>(C::VAL_SEM, C::EPOCH);
         cb_pop_front(C::CB_HB, C::NH);
+    } else {
+        feed_publish<C>(0);  // keeps the feed ordinals in step (the BRISC side only acknowledges)
     }
     qmk::mark(C::MARK);
 }
@@ -193,8 +221,9 @@ FORCE_INLINE void gr_x_nc() {
         noc_async_read_barrier();
         xb = stg;
     }
+    feed_publish<C>(xb);
     mcast_land<C>(xb, s * C::T * TB, C::T * TB);
-    noc_async_write_barrier();
+    feed_join<C>();
     qmk::mark(30);
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_XB, 1);
@@ -207,6 +236,31 @@ FORCE_INLINE void gr_x_nc() {
 #endif  // NCRISC
 
 #if defined(COMPILE_FOR_BRISC)
+// east half of a feed (see the NCRISC side). C: FEED_KIND (0: n, tiles b 64 + s T; 1: h, core 0 only, tiles 0..7;
+// 2: x, tiles s T), T, TRB, X_LAND, NRECT, NG, MBOX_SEM, RDY_SEM, DONE_SEM, FEED_K
+template <class C>
+FORCE_INLINE void gr_feed_br() {
+    using namespace gr;
+    const uint32_t s = arg<C>(0);
+    constexpr uint32_t TB = 32 * C::TRB * 2;
+    qmk::sem_wait_ge(C::RDY_SEM, C::FEED_K);
+    const uint32_t src = *qmk::sem_ptr(C::MBOX_SEM);
+    if constexpr (C::FEED_KIND == 0) {
+        for (uint32_t b = 0; b < 4; b++) {
+            mcast_land<C>(src + b * C::T * TB, (b * 64 + s * C::T) * TB, C::T * TB);
+        }
+    } else if constexpr (C::FEED_KIND == 1) {
+        if (arg<C>(1)) {
+            mcast_land<C>(src, 0, 8 * TB);
+        }
+    } else {
+        mcast_land<C>(src, s * C::T * TB, C::T * TB);
+    }
+    noc_async_write_barrier();
+    *qmk::sem_ptr(C::DONE_SEM) = C::FEED_K;
+    qmk::mark(C::MARK);
+}
+
 // d (OutL1 of W_down | W_inj: [TRB, 32] fp32 tiles at D_LAND; core 0 tiles 0..8, others tile 8 at the same offset)
 // -> CB_DIN (flat). C: CB_DIN, RB, TRB, ND, SEM_D, TGT_D, D_LAND
 template <class C>
