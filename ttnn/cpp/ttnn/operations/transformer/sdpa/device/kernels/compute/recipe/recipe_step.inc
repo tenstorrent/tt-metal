@@ -571,8 +571,9 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
         sdpa::streaming::normalize_rows<head_dim_t_, col_identity_cb>(
             cur_sum_cb, cur_out_cb, scratch_cb, normalized_out_cb, sbh, sdpa_pack, RecipeSinkHook<scale_fp32>{});
     } else if constexpr (recipe::fp32) {
-        sdpa::streaming::normalize_rows<head_dim_t_, col_identity_cb>(
-            cur_sum_cb, cur_out_cb, scratch_cb, normalized_out_cb, sbh, sdpa_pack);
+        sdpa::streaming::
+            normalize_rows<head_dim_t_, col_identity_cb, sdpa::streaming::NoDenominatorHook, recipe::output_scale>(
+                cur_sum_cb, cur_out_cb, scratch_cb, normalized_out_cb, sbh, sdpa_pack);
     } else {
         configure_single_tile_pack(scratch_cb);
         for (uint32_t s = 0; s < sbh; s++) {
@@ -633,6 +634,15 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
                     MATH((recipe_recip_first_column_wh()));
                 } else {
                     MATH((recip_tile(0 /*dst_index*/, VectorMode::C)));
+                }
+                if constexpr (recipe::output_scale != 0) {
+                    MATH((SFPU_UNARY_CALL(
+                        DST_SYNC_MODE,
+                        DST_ACCUM_MODE,
+                        calculate_sdpa_first_column_scale,
+                        (recipe::output_scale),
+                        0,
+                        VectorMode::C)));
                 }
                 tile_regs_commit();
 

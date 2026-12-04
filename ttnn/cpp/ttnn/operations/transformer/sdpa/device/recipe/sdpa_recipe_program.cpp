@@ -320,6 +320,7 @@ ProgramDescriptor recipe_compute_program(
              {"recipe_mask_row_bcast", 0},
              {"recipe_qk_short_srca_tiles", 0},
              {"recipe_pv_short_srca", 0},
+             {"recipe_output_scale", 0},
              {"recipe_kv_hold", 0},
              {"recipe_pv_scratch_cb", 0},
              {"recipe_k_primary_rows", 0},

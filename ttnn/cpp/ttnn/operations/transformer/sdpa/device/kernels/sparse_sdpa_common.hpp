@@ -27,9 +27,9 @@ constexpr uint32_t CB_DOUBLE_BUFFER_DEPTH = 2;
 // per-row scale in one FPU pass. The FPU needs both sources in one exponent family, and FP8 unpacks as FP16, so
 // the scale reaches srcB as FP16. The FPU flushes FP16 subnormals, and the smallest scale the FP8 cast makes is
 // clamp(amax, 1e-4) / 448 ~= 2^-22.1, so every scale is sent as scale * 2^FUSED_DEQUANT_EXP_OFFSET to keep it a
-// normal FP16 (>= 2^-14) and the factor is removed exactly: Q's latent columns are multiplied by 2^-OFFSET (so
-// Q.K is unchanged) and the normalized output by 2^-OFFSET (V, the latent, carries 2^OFFSET). All are power-of-two
-// rescales: bit-exact.
+// normal FP16 (>= 2^-14) and the factor is removed exactly: Q's RoPE columns are multiplied by 2^OFFSET (so every
+// score Q.K carries 2^OFFSET), the softmax scale by 2^-OFFSET, and the normalization's 1 / l by 2^-OFFSET (V, the
+// latent, carries 2^OFFSET). All are power-of-two rescales: bit-exact.
 // The FPU's FP16 has no inf/NaN (exponent 31 is an ordinary binade, max 2^17 - 2^6), so the scale range is
 // [2^(-14-OFFSET), 2^(17-OFFSET)) = [2^-23, 2^8): block amax from the 1e-4 clamp up to 448 * 2^8 = 114688.
 constexpr int32_t FUSED_DEQUANT_EXP_OFFSET = 9;

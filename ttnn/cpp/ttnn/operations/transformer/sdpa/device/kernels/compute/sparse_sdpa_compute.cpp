@@ -109,7 +109,8 @@ ALWI void tilize_slab_strided(uint32_t tiles, uint32_t first_in, uint32_t out0, 
 }
 
 // The pass's Q rows (q_tiles tile rows of the reader's row-major pages, zero rows past the token's heads) into the
-// recipe Q CB. Fused dequant: Q's latent columns times 2^-OFFSET (the K latent carries 2^OFFSET; Q.K unchanged).
+// recipe Q CB. Fused dequant: Q's RoPE columns times 2^OFFSET (the K latent carries 2^OFFSET, so every score does; the
+// host's scale and the normalization (recipe::output_scale) take 2^-OFFSET).
 // The sparse wrapper's own steps (tilizes, dequant, merge, output) build for size: the kernel config buffer holds them
 // beside the recipe step (an FP32 recipe with scaled FP8 at 96 heads was 1.5 KB over at -O2).
 #define SPARSE_COLD __attribute__((noinline, optimize("Os")))
@@ -120,7 +121,7 @@ ALWI void tilize_slab_strided(uint32_t tiles, uint32_t first_in, uint32_t out0, 
 SPARSE_STAGE void tilize_q() {
     sparse_recipe::tilize_q<q_via_k_rm ? cb::k_rm : cb::q_rm, d_tiles, q_tiles>();
     if constexpr (fused_dequant) {
-        sparse_sdpa::fused_dequant::prescale_q_latent<q, q_tiles, d_tiles, vd_tiles>();
+        sparse_sdpa::fused_dequant::prescale_q_rope<q, q_tiles, d_tiles, rope_tiles>();
         recipe_pack_to_unpack_barrier();
     }
     restore_state();
@@ -365,17 +366,6 @@ inline void calculate_sparse_merge_normalize() {
         sfpi::dst_reg++;
     }
 }
-// In-place power-of-two scale of a whole tile (the fused dequant's 2^-OFFSET on the output).
-template <uint32_t factor_bits>
-inline void calculate_sparse_output_scale() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
-    constexpr float factor = __builtin_bit_cast(float, factor_bits);
-#pragma GCC unroll 8
-    for (int i = 0; i < 32; ++i) {
-        sfpi::dst_reg[0] = sfpi::dst_reg[0] * factor;
-        sfpi::dst_reg++;
-    }
-}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -394,9 +384,11 @@ ALWI void bcast_state_tile(uint32_t cb, uint32_t index, uint32_t dest) {
     unary_bcast_uninit<BroadcastType::COL>(cb);
 }
 
-// The fused dequant's output scale (V carried 2^OFFSET), as FP32 bits.
+// The fused dequant's output scale (V carried 2^OFFSET), as FP32 bits: the host sets it as recipe::output_scale, which
+// every normalization folds into 1 / l.
 constexpr uint32_t output_scale_bits =
     fused_dequant ? static_cast<uint32_t>(127 - sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET) << 23 : 0x3f800000u;
+static_assert(recipe::output_scale == (fused_dequant ? output_scale_bits : 0u), "the host's output scale");
 
 // FP32 recipes: the TAIL's state after its last chunk (not normalized; the pushed prev banks, recipe_checkpoint's
 // layout) merged with the neighbour's HEAD state (cb::recv_*: O rows of vd tiles, maxima, l) straight into the
@@ -637,43 +629,10 @@ SPARSE_COLD void normalize_fp32(RecipeAccumulatorState& state) {
     restore_state();
 }
 
-// The pass's normalized rows (CB out, q_tiles rows) to the writer: fused dequant scales them by 2^-OFFSET in place
-// (V carried 2^OFFSET) unless the split-K merge did (`scaled`), then the real rows untilize into cb::out_rm and the
-// padding rows are dropped.
-SPARSE_COLD void emit_output(uint32_t rows, bool scaled) {
+// The pass's normalized rows (CB out, q_tiles rows; the fused dequant's 2^-OFFSET is already in them) to the writer:
+// the real rows untilize into cb::out_rm and the padding rows are dropped.
+SPARSE_COLD void emit_output(uint32_t rows) {
     CircularBuffer(out).wait_front(q_tiles * vd_tiles);
-    if (fused_dequant && !scaled) {
-        constexpr uint32_t inverse_bits = static_cast<uint32_t>(127 - sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET) << 23;
-        constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
-        reconfig_data_format_srca(out);
-        pack_reconfig_data_format(out);
-        configure_single_tile_pack(out);
-        copy_init(out);
-        for (uint32_t t0 = 0; t0 < rows * vd_tiles; t0 += batch) {
-            const uint32_t n = rows * vd_tiles - t0 < batch ? rows * vd_tiles - t0 : batch;
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < n; ++i) {
-                copy_tile(out, t0 + i, i);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < n; ++i) {
-                PACK((SFPU_UNARY_CALL(
-                    DST_SYNC_MODE,
-                    DST_ACCUM_MODE,
-                    calculate_sparse_output_scale,
-                    (inverse_bits),
-                    i,
-                    VectorMode::None)));
-            }
-            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-            for (uint32_t i = 0; i < n; ++i) {
-                pack_tile<true>(i, out, t0 + i);
-            }
-            tile_regs_release();
-        }
-        recipe_pack_to_unpack_barrier();
-    }
     sparse_recipe::emit_rows<q_tiles, vd_tiles, cb::out_rm>(rows);
 }
 }  // namespace
@@ -746,7 +705,6 @@ void kernel_main() {
                 restore_state();
                 continue;
             }
-            bool scaled = false;
             if (split_tail) {
                 CircularBuffer(cb::merge_ctrl).wait_front(1);
                 const uint32_t partial = ckernel::read_tile_value(cb::merge_ctrl, 0, 0);
@@ -755,7 +713,6 @@ void kernel_main() {
                 if constexpr (recipe::fp32) {
                     if (merge) {
                         merge_normalize_fp32(state);
-                        scaled = true;
                     } else {
                         normalize_fp32(state);
                     }
@@ -763,7 +720,7 @@ void kernel_main() {
                     merge_and_normalize_bf16(state, merge);
                 }
             }
-            emit_output(pass_rows, scaled);
+            emit_output(pass_rows);
         }
     }
 }

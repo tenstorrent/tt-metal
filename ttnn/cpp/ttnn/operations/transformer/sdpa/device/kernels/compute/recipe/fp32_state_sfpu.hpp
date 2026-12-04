@@ -62,5 +62,21 @@ inline void sdpa_state_reciprocal() {
     }
 }
 
+// sdpa_state_reciprocal times a power of two (the reciprocal's result scaled exactly).
+template <uint32_t factor_bits>
+inline void sdpa_state_reciprocal_scaled() {
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+    constexpr float factor = __builtin_bit_cast(float, factor_bits);
+    if constexpr (recipe::wormhole) {
+        sfpu_reciprocal_init<false>();
+    } else {
+        sfpi::vConstFloatPrgm0 = 2.0f;
+    }
+    for (int d = 0; d < 4; ++d) {
+        sfpi::dst_reg[0] = sfpu_reciprocal_iter<2>(sfpi::dst_reg[0]) * factor;
+        sfpi::dst_reg += 2;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif

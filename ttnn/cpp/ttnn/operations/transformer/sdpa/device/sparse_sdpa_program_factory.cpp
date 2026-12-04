@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -695,6 +696,17 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         recipes::set_named_arg(compute_args, "recipe_qk_short_srca_tiles", vDHt);
         recipes::set_named_arg(compute_args, "recipe_pv_short_srca", 1);
     }
+    // Fused dequant: K's latent and V carry 2^OFFSET, and compute scales Q's RoPE columns by 2^OFFSET, so every score
+    // carries it (main's #67681 layout): the softmax scale takes 2^-OFFSET and the normalization folds the output's
+    // 2^-OFFSET into 1 / l (recipe::output_scale). Powers of two: the output is bit-identical to unscaled scores.
+    float compute_scale = attrs.scale;
+    if (d.fused_dequant) {
+        compute_scale = std::ldexp(attrs.scale, -::sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET);
+        recipes::set_named_arg(
+            compute_args,
+            "recipe_output_scale",
+            static_cast<uint32_t>(127 - ::sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET) << 23);
+    }
     if (d.use_attention_sink) {
         recipes::set_named_arg(compute_args, "recipe_sink_cb", sparse_cb::sink);
         recipes::set_named_arg(compute_args, "recipe_sink_bf16", 1);
@@ -707,7 +719,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_args.emplace_back("gather_tiles", Skt);          // one gathered chunk
     compute_args.emplace_back("d_tiles", DHt);
     compute_args.emplace_back("vd_tiles", vDHt);
-    compute_args.emplace_back("scale", std::bit_cast<uint32_t>(attrs.scale));
+    compute_args.emplace_back("scale", std::bit_cast<uint32_t>(compute_scale));
     compute_args.emplace_back("v_in_k", layout.v_in_k ? 1u : 0u);
     compute_args.emplace_back("scaled_kv", scaled_kv);
     compute_args.emplace_back("fused_dequant", fused_dequant);
