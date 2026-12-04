@@ -41,9 +41,10 @@ struct Entry {
     cost::CallPlan call;
     cost::L1sChoice l1s_choice;
 };
-// (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, fp32 out, plan, the preallocated output's
-// shape / dtype / tile ("" when allocated by the call): FIX-5)
-using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, bool, std::string, std::string>;
+// (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
+// shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT))
+using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
+                       uint8_t>;
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -165,7 +166,7 @@ Entry plan_entry(
         const uint32_t Mt = (M + th - 1) / th;
         const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
         const uint32_t banks = dev->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
-        out_pb = (Mt * out_Nt + banks - 1) / banks * prim::hw::out_tile_bytes(th, epi.fp32_out);
+        out_pb = (Mt * out_Nt + banks - 1) / banks * prim::hw::out_tile_bytes(th, epi.odt);
     }
     e.cb_room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
     if (in_sh || out_sh || ov) {  // sharded input or output, or the activation-relay program forced (_l1s.matmul)
@@ -181,7 +182,7 @@ Entry plan_entry(
 
 Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
-    const std::optional<std::string>& activation, bool fp32_out, const tt::tt_metal::MemoryConfig& omc,
+    const std::optional<std::string>& activation, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force) {
     const auto bt = omc.buffer_type();
@@ -191,7 +192,7 @@ Tensor launch(
             prim::AutomatmulGatherProgramConfig g;
             g.bands = bands_cfg(c.P, c.cs, c.ks, th, c.variant);
             g.s_force = c.s_force;
-            return automatmul_gather(a, w, layout, g, activation, fp32_out, omc, e.cb_room, kernel_dir, output,
+            return automatmul_gather(a, w, layout, g, activation, odt, omc, e.cb_room, kernel_dir, output,
                                      arg_tables);
         }
         // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
@@ -203,7 +204,7 @@ Tensor launch(
                 ai = ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG);
             }
         }
-        Tensor yi = matmul(ai, w, layout, activation, fp32_out,
+        Tensor yi = matmul(ai, w, layout, activation, odt,
                            sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
                            force && *force == "2D" ? force : std::nullopt, kernel_dir, arg_tables);
         const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
@@ -247,7 +248,7 @@ Tensor launch(
     }
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
-        return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, fp32_out,
+        return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
                                 bt, e.cb_room, kernel_dir, output, arg_tables);
     }
     if (p.mode == "2D") {
@@ -274,7 +275,7 @@ Tensor launch(
             k.nobw = c.nobw;
             chunks.push_back(k);
         }
-        return automatmul_2d(a, w, layout, chunks, activation, fp32_out, bt, e.cb_room, kernel_dir, output, arg_tables);
+        return automatmul_2d(a, w, layout, chunks, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -300,10 +301,10 @@ Tensor launch(
                 k.phys_x = *c.geo->phys_x;
             }
         }
-        return automatmul_1d(a, w, layout, k, activation, fp32_out, bt, e.cb_room, kernel_dir, output, arg_tables);
+        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
     }
     if (p.mode == "ROWS") {
-        return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, fp32_out, bt, e.cb_room,
+        return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
                                kernel_dir, output, arg_tables);
     }
     TT_THROW("automatmul: no C++ launch for plan mode {}", p.mode);
@@ -316,7 +317,7 @@ Tensor matmul(
     const Tensor& w,
     const std::shared_ptr<const prim::WeightLayout>& layout,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    prim::Dt odt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<std::string>& force,
@@ -335,12 +336,19 @@ Tensor matmul(
     if (shape[-1] != layout->K) {
         refuse("input K = " + std::to_string(shape[-1]) + " does not match weight K = " + std::to_string(layout->K));
     }
-    if (a.dtype() != tt::tt_metal::DataType::BFLOAT16 || a.layout() != tt::tt_metal::Layout::TILE) {
-        refuse("input must be bfloat16 in TILE layout");
+    if (a.layout() != tt::tt_metal::Layout::TILE) {
+        refuse("input must be in TILE layout");
     }
+    const prim::Dt idt = dt_of(a.dtype());  // bf16 / fp32 / bf8 / bf4 (NAT: unpacked as given)
     const uint32_t M = shape[-2];
     const auto tile = a.tensor_spec().tile();
     const uint32_t th = tile.get_height();
+    if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th != 32) {
+        refuse("block-float inputs are read in 32x32 tiles only");
+    }
+    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th != 32) {
+        refuse("block-float outputs are written in 32x32 tiles only");
+    }
     if (tile.get_width() != 32) {
         refuse("input tile width " + std::to_string(tile.get_width()) + " unsupported (need [8|16|32, 32])");
     }
@@ -366,11 +374,11 @@ Tensor matmul(
             ok = os[i] == shape[i];
         }
         const auto ot = output->tensor_spec().tile();
-        const auto want_dt = fp32_out ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16;
+        const auto want_dt = data_type_of(odt);
         if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
             ot.get_height() != th || ot.get_width() != 32) {
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
-                   (fp32_out ? "float32" : "bfloat16") + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
+                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
         }
         for (size_t i = 0; i < os.rank(); ++i) {
             out_sig += std::to_string(os[i]) + ",";
@@ -378,10 +386,11 @@ Tensor matmul(
         out_sig += std::to_string(int(output->dtype())) + "," + std::to_string(ot.get_height());
     }
     cost::CostEpi epi;
-    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
-    epi.fp32_out = fp32_out;
-    const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), fp32_out,
-                  force.value_or(""), out_sig};
+    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    epi.odt = odt;
+    epi.idt = idt;
+    const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
+                  force.value_or(""), out_sig, uint8_t(idt)};
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {
@@ -409,7 +418,7 @@ Tensor matmul(
         cache.last = Last{e, M, th, epi, {}};  // (an L1S fallback's inner call records itself after this)
     }
     try {
-        return launch(*e, a, w, layout, activation, fp32_out, omc, output, kernel_dir, arg_tables, th, force);
+        return launch(*e, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force);
     } catch (const std::exception& ex) {
         if (std::string(ex.what()).find("ircular buffer") == std::string::npos) {
             throw;
@@ -425,7 +434,7 @@ Tensor matmul(
                 plan_entry(a, *layout, epi, M, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force));
             cache.last = Last{e, M, th, epi, {}};
         }
-        return launch(*e, a, w, layout, activation, fp32_out, omc, output, kernel_dir, arg_tables, th, force);
+        return launch(*e, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force);
     }
 }
 
@@ -478,9 +487,9 @@ Tensor mlp(
             return y;
         }
     }
-    Tensor h = matmul(a, w_gu, layout_gu, std::string("swiglu"), false, ttnn::L1_MEMORY_CONFIG, std::nullopt,
+    Tensor h = matmul(a, w_gu, layout_gu, std::string("swiglu"), prim::Dt::BF16, ttnn::L1_MEMORY_CONFIG, std::nullopt,
                       std::nullopt, kernel_dir, arg_tables);
-    Tensor y = matmul(h, w_dn, layout_dn, std::nullopt, false, omc, std::nullopt, std::nullopt, kernel_dir, arg_tables);
+    Tensor y = matmul(h, w_dn, layout_dn, std::nullopt, prim::Dt::BF16, omc, std::nullopt, std::nullopt, kernel_dir, arg_tables);
     h.deallocate(true);
     auto& cache = cache_of(*layout_gu);
     std::lock_guard<std::mutex> lock(cache.mu);
@@ -524,7 +533,8 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
     const Entry& e = *L->e;
     prim::Epilogue epi;
     epi.act = L->epi.act;
-    epi.fp32_out = L->epi.fp32_out;
+    epi.odt = L->epi.odt;
+    epi.idt = L->epi.idt;
     auto bands = [&](const prim::AutomatmulBandsProgramConfig& c) {
         ci.P = c.P;
         ci.cs = c.cs;
@@ -582,7 +592,7 @@ std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(
     std::optional<uint32_t> cb_room) {
     cost::CostEpi epi;
     epi.act = prim::hw::act_key(activation);  // as given (the weight's act; no implementation bits added)
-    epi.fp32_out = fp32_out;
+    epi.odt = fp32_out ? prim::Dt::FP32 : prim::Dt::BF16;
     cost::Planner pl(w, epi, cb_room);
     const auto [pick, cands] = pl.plan(M, th, force_of(force), in_l1, out_l1);
     auto info = [](const cost::PlanC& p) {

@@ -73,6 +73,8 @@ struct Cfg {
     std::optional<double> oscale;  // epilogue keys, present only when not the default
     std::optional<uint32_t> ocb;
     double osc() const { return oscale.value_or(1.0); }
+    std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
+    uint32_t atbv() const { return atb.value_or(2048); }
 };
 
 struct Terms {
@@ -96,6 +98,7 @@ struct CandKw {
     bool w_interleaved = false, pair = false;
     double oscale = 1.0;
     uint32_t ocb = 2048;
+    uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
     Geo geo;
     std::optional<Segs> segs;
 };
@@ -176,7 +179,8 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 std::array<int, 8> strip_vcs();
 uint32_t strip_vcmap();
 std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
-                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb);
+                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb,
+                                                   int64_t atb = 2048);
 
 std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb,
                             std::pair<uint32_t, uint32_t> grid, int64_t budget, const CandKw& kw);

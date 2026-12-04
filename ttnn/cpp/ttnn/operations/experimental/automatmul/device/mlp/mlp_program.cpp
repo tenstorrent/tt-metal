@@ -88,7 +88,7 @@ MlpProgram build_fused_mlp_program(
     const CallIo& io_b,
     const AutomatmulMlpProgramConfig& cfg) {
     Epilogue epi_a;
-    epi_a.act = hw::act_variant(hw::act_key(std::string("swiglu")), false);
+    epi_a.act = hw::act_variant(hw::act_key(std::string("swiglu")), Dt::BF16);
     const Epilogue epi_b;
     CallIo ia = io_a, ib = io_b;
     ia.cb_room = cfg.room_a;

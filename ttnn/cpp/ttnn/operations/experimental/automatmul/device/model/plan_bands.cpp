@@ -23,7 +23,8 @@ constexpr uint32_t L1_BUDGET5_SMALL = 900 * 1024;
 Epilogue epilogue(const CostEpi& e) {
     Epilogue x;
     x.act = e.act;
-    x.fp32_out = e.fp32_out;
+    x.odt = e.odt;
+    x.idt = e.idt;
     return x;
 }
 }  // namespace

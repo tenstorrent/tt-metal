@@ -707,7 +707,7 @@ Tensor all_gather_matmul(
         if (ent->launches.empty()) {
             prim::Epilogue e;
             e.act = ccl::ccl_epi(activation).act;
-            e.fp32_out = false;
+            e.odt = prim::Dt::BF16;
             const auto ls = per_group(mesh, ring_of(mesh, w.axis, w.force_line), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
                 return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
                                            ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
@@ -734,7 +734,7 @@ Tensor all_gather_matmul(
         ent->launches.push_back(convert(mesh, ln, {addr_of(xd), addr_of(xd), addr_of(G)}, kernel_dir));
     }
     run(ent->launches[0], xd, xd, G);
-    return matmul(G, w.W, w.layout, activation, false, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+    return matmul(G, w.W, w.layout, activation, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
 }
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
@@ -808,7 +808,7 @@ Tensor matmul_reduce_scatter(
         w.calls[key] = ent;
     }
     if (ent->program == "split") {
-        Tensor p = matmul(x, w.W, w.layout, std::nullopt, false, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+        Tensor p = matmul(x, w.W, w.layout, std::nullopt, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
         Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
         p.deallocate(true);
         return y;

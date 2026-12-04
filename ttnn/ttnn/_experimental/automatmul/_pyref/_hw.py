@@ -154,7 +154,8 @@ def act_variant(key, odt="bf16"):
         return key
     from . import _debug
 
-    fast = int(_debug.get("ACT_FAST", ACT_FAST_FORM)) if odt == "bf16" and act_fastable(key) else 0
+    # (an fp32 output keeps the exact forms; bf8 / bf4 outputs are coarser than bf16 and take the fast ones: NAT)
+    fast = int(_debug.get("ACT_FAST", ACT_FAST_FORM)) if odt != "fp32" and act_fastable(key) else 0
     if fast not in (0, 3, 4):
         raise ValueError(f"debug hook ACT_FAST={fast}: forms 0, 3 and 4 only (1 / 2 were removed, DESIGN.md 3)")
     rows = _debug.get("ACT_ROWS") != "0"
@@ -320,35 +321,42 @@ def act_tail_cycles(key, tiles, M=None, th=32):
 
 
 # ----------------------------------------------------------------------------- output epilogue (dtype, pairs)
-# Output dtype of the call (matmul(..., dtype=)): "bf16" (default) or "fp32" (the fp32 Dst result packed as is).
-ODT = {"bf16": 2, "fp32": 4}  # bytes per element
+# Output dtype of the call (matmul(..., dtype=)): "bf16" (default), "fp32" (the fp32 Dst result packed as is), or
+# "bf8" / "bf4" (packed block-float from Dst; NAT 2026-12-04). The activation's dtype (w.idt) is any of the four too:
+# the kernels unpack it as given (bf8 / bf4 in 32x32 tiles).
+ODT = {"bf16": 2, "fp32": 4, "bf8": 1.0625, "bf4": 0.5625}  # bytes per element (a 32x32 tile's bytes / 1024)
+
+
+def dt_tile_bytes(dt, th=32):
+    """Bytes of one th x 32 tile in dtype dt (bf8: th 32 mantissa bytes + one exponent byte per 16 datums; bf4: th 16
+    + th 2)."""
+    return {"bf16": th * 64, "fp32": th * 128, "bf8": th * 34, "bf4": th * 18}[dt]
 
 
 def odt_name(dtype):
-    """ttnn dtype (or None / name) of the output -> "bf16" | "fp32"."""
-    if dtype is None or dtype in ("bf16", "fp32"):
+    """ttnn dtype (or None / name) -> "bf16" | "fp32" | "bf8" | "bf4"."""
+    if dtype is None or dtype in ("bf16", "fp32", "bf8", "bf4"):
         return dtype or "bf16"
-    if dtype == ttnn.bfloat16:
-        return "bf16"
-    if dtype == ttnn.float32:
-        return "fp32"
-    raise ValueError(f"output dtype must be ttnn.bfloat16 or ttnn.float32, got {dtype}")
+    for t, n in ((ttnn.bfloat16, "bf16"), (ttnn.float32, "fp32"), (ttnn.bfloat8_b, "bf8"), (ttnn.bfloat4_b, "bf4")):
+        if dtype == t:
+            return n
+    raise ValueError(f"dtype must be ttnn.bfloat16, float32, bfloat8_b or bfloat4_b, got {dtype}")
 
 
 def odt_ttnn(odt):
-    return ttnn.float32 if odt == "fp32" else ttnn.bfloat16
+    return {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}[odt]
 
 
 def out_tile_bytes(th, odt="bf16"):
     """Bytes of one output tile (th x 32) in the output dtype."""
-    return th * 32 * ODT[odt]
+    return dt_tile_bytes(odt, th)
 
 
 def out_scale(key, odt="bf16"):
     """The one planner hook for the output side of the epilogue: output bytes per computed tile relative to a bf16
-    tile (SwiGLU writes one tile per gate / up pair: 0.5; fp32 output: 2). The cost models scale their output writes,
-    output DRAM / NoC bytes and output CBs by it."""
-    return (0.5 if is_pair(key) else 1.0) * ODT[odt] / 2
+    tile (SwiGLU writes one tile per gate / up pair: 0.5; fp32 output: 2; bf8 17 / 32, bf4 9 / 32). The cost models
+    scale their output writes, output DRAM / NoC bytes and output CBs by it."""
+    return (0.5 if is_pair(key) else 1.0) * dt_tile_bytes(odt, 32) / 2048
 
 
 def pair_widths(Nt):

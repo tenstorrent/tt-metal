@@ -41,9 +41,9 @@ std::vector<std::pair<Core, std::vector<std::pair<uint32_t, double>>>> out_banks
     const bool pair = hw::is_pair(epi.act);
     const uint32_t th = pl.th;
     const bool half32 = epi.half32 && th == 16;
-    double obytes = double(th * 64) * hw::out_scale(epi.act, epi.fp32_out) * (pair ? 2 : 1);
+    double obytes = double(th * 64) * hw::out_scale(epi.act, epi.odt) * (pair ? 2 : 1);
     if (half32) {
-        obytes = double(2 * th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+        obytes = double(2 * th * 64) * hw::out_scale(epi.act, epi.odt);
     }
     const int64_t Nt_out = pair ? w.Nt / 2 : w.Nt;
     const int64_t perm = w.out_perm;
@@ -1101,7 +1101,7 @@ std::tuple<double, double, Detail> Sim::run() {
         t = std::max(t, act_chunk(member_grp.at(m), nchunk - 1));
         out_starts.emplace_back(m, t);
     }
-    const double out_tb = double(th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_tb = double(th * 64) * hw::out_scale(epi.act, epi.odt);
     const bool half32 = epi.half32 && th == 16;
     const double zb = half32 ? std::min(1024.0, out_tb) : 0.0;
     const int wpt = half32 ? 2 : 1;
@@ -1373,7 +1373,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
             ob += g.m_valid * cols;
         }
     }
-    const double out_b = double(ob * pl.th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_b = double(ob * pl.th * 64) * hw::out_scale(epi.act, epi.odt);
     double sbe = 0;
     for (double v : bank_eff) {
         sbe += v;

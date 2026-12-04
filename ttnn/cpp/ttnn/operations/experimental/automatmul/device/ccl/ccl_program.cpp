@@ -699,8 +699,8 @@ std::vector<CclLaunch> build_fused_rs(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RsPlan& plan, const CclEnv& env, const RsIo& io) {
     const uint32_t Nbt = Nb / 32, L = env.ring.L;
     Epilogue epi;
-    epi.act = hw::act_variant(std::nullopt, false);
-    epi.fp32_out = false;
+    epi.act = hw::act_variant(std::nullopt, Dt::BF16);
+    epi.odt = Dt::BF16;
     struct Part {
         Kernels ks;
         CBs cbs;
@@ -833,8 +833,8 @@ Die2D die_2d(
     const WeightLayout& w, const CclEnv& env, uint32_t r, const RsIo& io, uint32_t Nbt, const cost2d::Chunk& c,
     std::optional<uint32_t> budget, bool rsd) {
     Epilogue epi;
-    epi.act = hw::act_variant(std::nullopt, false);
-    epi.fp32_out = false;
+    epi.act = hw::act_variant(std::nullopt, Dt::BF16);
+    epi.odt = Dt::BF16;
     Die2D out;
     const uint32_t n = env.ring.n;  // GCL: one phase per die of the ring
     for (uint32_t k = 1; k <= n; ++k) {

@@ -47,7 +47,6 @@ constexpr double MC_PKT_DEST = noc::ACK;
 constexpr double PKT_CYC = noc::SMALL_PKT;
 constexpr double LINK_B_CLK = noc::LINK_B;
 double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
-double MC_RESP_PG() { return double(noc::flits(2048)); }
 }  // namespace C
 
 constexpr bool JUMP = true;
@@ -353,9 +352,9 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
                      s.occ, per});
 }
 
-double in1_req_us(double f, double in0_gbps = 0.0) {  // IN1_CH_SHARE
+double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
     const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
-    return C::C_REQ1_ALONE / (f * 1e3) + u0 * 2048 / (C::CH_PG_GBPS * 1e3) / 2;
+    return C::C_REQ1_ALONE / (f * 1e3) + u0 * atb / (C::CH_PG_GBPS * 1e3) / 2;  // half an activation page queued
 }
 
 double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
@@ -404,7 +403,7 @@ std::pair<double, Terms> simulate(
     const bool ra = cfg.read_ahead;
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
         nslot0 = dbuf;
@@ -416,7 +415,8 @@ std::pair<double, Terms> simulate(
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     // ---- in0
     const int64_t n0 = pcm * ibw;
-    const double B0 = double(n0 * 2048);
+    const double atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
+    const double B0 = double(n0) * atb;
     int64_t n0s = 1;
     double agg = 0, r0, L0;
     if (din) {
@@ -426,14 +426,14 @@ std::pair<double, Terms> simulate(
         r0 = std::min(C::LINK_B_CLK * f, agg / conc);
         L0 = C::L_PAGE_DRAM;
     } else {
-        r0 = 2048 * f / C::C_PG_L1;
+        r0 = atb * f / C::C_PG_L1;  // one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
         L0 = C::L_PAGE_L1;
     }
-    const double tpg0 = 2048 / (r0 * 1e3);
+    const double tpg0 = atb / (r0 * 1e3);
     double tpg_first = tpg0;
     const double tpg_ = tpg0;
     if (din) {  // IN0_FIRST_ALL
-        tpg_first = 2048 / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
+        tpg_first = atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
     }
     const double B1 = double(ibw * pcn * w_tb);
     double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
@@ -465,7 +465,7 @@ std::pair<double, Terms> simulate(
         const double tb_ = (double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk;
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
-    const double req1 = in1_req_us(f, in0_gbps);
+    const double req1 = in1_req_us(f, in0_gbps, atb);
     const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr);
     const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
@@ -630,7 +630,7 @@ std::pair<double, Terms> simulate(
             }
         }
         if (pend > 0) {
-            const double p_ = C::MC_RESP_PG() / fk;
+            const double p_ = double(noc::flits(atb)) / fk;  // MC_RESP_PG: the page's flits on the row links
             double dd = d - res;
             dd = pend * tpg0 <= dd + p_ * pend ? dd + p_ * pend : dd / (1.0 - std::min(0.9, p_ / tpg0));
             d = res + dd;
@@ -767,7 +767,7 @@ std::pair<double, Terms> simulate(
     const double span = std::max({wr, C_end.back(), avail});
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
+    const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
@@ -877,13 +877,14 @@ std::pair<double, double> lower_bound(
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
     const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
-    const double B0 = double(pcm * ibw * 2048);
+    const double atb = cfg.atbv();
+    const double B0 = double(pcm * ibw) * atb;
     const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
         nslot0 = dbuf;
@@ -901,9 +902,9 @@ std::pair<double, double> lower_bound(
         double r0, agg = 0;
         if (din) {
             agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
-            r0 = std::min({C::LINK_B_CLK * f, agg, 2048 * f / iss0pg});
+            r0 = std::min({C::LINK_B_CLK * f, agg, atb * f / iss0pg});
         } else {
-            r0 = 2048 * f / C::C_PG_L1;
+            r0 = atb * f / C::C_PG_L1;
         }
         const double rd0 = B0 / (r0 * 1e3);
         const double mc0 = mcast_us(B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
@@ -912,7 +913,7 @@ std::pair<double, double> lower_bound(
         if (din) {
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
-        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f), tr);
+        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -928,7 +929,7 @@ std::pair<double, double> lower_bound(
         return {T0, 0.0};
     }
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    const double A_b = double(nobw * Mt * Kt * 2048), W_b = double(nobm * Kt * Nt * w_tb),
+    const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
@@ -1045,7 +1046,7 @@ std::vector<Cfg> candidates_one(
                                 const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                                 // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                                 const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                                if (double(pcm * ibw * 2 * 2048 + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
+                                if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
                                         double(pcm * (pcn_o - pcn) * kw.ocb) >
                                     double(budget)) {
                                     continue;
@@ -1071,6 +1072,9 @@ std::vector<Cfg> candidates_one(
                                 }
                                 if (kw.ocb != 2048) {
                                     c.ocb = kw.ocb;
+                                }
+                                if (kw.atb != 2048) {
+                                    c.atb = kw.atb;
                                 }
                                 c.rem = rw;
                                 c.tr = tr;

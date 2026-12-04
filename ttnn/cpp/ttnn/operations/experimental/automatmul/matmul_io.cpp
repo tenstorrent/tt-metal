@@ -190,7 +190,6 @@ Tensor io_impl(
     if (!is_float(out_dt)) {
         refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
     }
-    const bool core_fp32 = out_dt == DataType::FLOAT32;  // bf8 / bf4 outputs: bf16 from the kernels, then converted
 
     // ---- input: layout, tile, dtype, transpose, placement, leading dims
     Tensor a = a_in;
@@ -232,9 +231,12 @@ Tensor io_impl(
             io.push_back("in0: " + std::to_string(th) + "x" + std::to_string(tw) + " tiles -> 32x32 (to_layout x2)");
         }
     }
-    if (a.dtype() != DataType::BFLOAT16) {
+    // bf16 / fp32 / bf8 / bf4 activations are unpacked by the kernels as given (NAT, IO-3) in 32x32 tiles; the
+    // tiny-tile decode plans read bf16 only
+    if (a.dtype() != DataType::BFLOAT16 && a.tensor_spec().tile().get_height() != 32) {
         a = keep(ttnn::typecast(a, DataType::BFLOAT16));
-        io.push_back(std::string("in0: ") + dt_name(a_dt0) + " -> bfloat16 (typecast)");
+        io.push_back(std::string("in0: ") + dt_name(a_dt0) + " in " + std::to_string(a.tensor_spec().tile().get_height()) +
+                     "x32 tiles -> bfloat16 (typecast; the tiny-tile plans read bf16)");
     }
     if (transpose_a) {
         a = keep(ttnn::transpose(a, -2, -1, interleaved(a.memory_config().buffer_type())));
@@ -294,7 +296,10 @@ Tensor io_impl(
     if (want_mc.buffer_type() == BufferType::DRAM && want_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED) {
         refuse("a DRAM BLOCK_SHARDED output is not supported by ttnn (use WIDTH / HEIGHT_SHARDED or ND sharding)");
     }
-    const DataType core_dt = core_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16;
+    // the kernels pack every float dtype from the fp32 Dst (NAT, IO-1) in 32x32 tiles; block-float outputs in tiny
+    // tiles, or with a bias added after the call (rounded once, after the add), are packed bf16 and converted
+    const bool bfp_out = out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B;
+    const DataType core_dt = (bfp_out && (th != 32 || bias.has_value())) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
@@ -348,7 +353,7 @@ Tensor io_impl(
     const auto core_act = bias.has_value() ? std::nullopt : activation;  // act(x W + b): the activation after the bias
     std::optional<Tensor> yc;
     try {
-        yc = matmul(a, w, layout, core_act, core_fp32, core_mc, core_out, force, kernel_dir, arg_tables);
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;

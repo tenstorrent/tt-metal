@@ -445,7 +445,7 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
             }
         }
         const double v = s * double(ibw) * (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb)) +
-                         act_b / chb + act_b / 2048 * req_occ(2048, chb);
+                         act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
         if (!any || v > ch) {
             ch = v;
             any = true;
@@ -709,11 +709,12 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 }
 
 std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
-                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb) {
+                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb,
+                                                   int64_t atb) {
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t s0 = (in0_amm && nb >= 3) ? 3 : dbuf;
     const int64_t s1 = std::min(ns1, nb >= 3 ? int64_t(3) : dbuf);
-    if (Mt * ibw * s0 * 2048 + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget) {
+    if (Mt * ibw * s0 * atb + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget) {
         return std::nullopt;
     }
     return std::make_pair(uint32_t(s0), uint32_t(s1));
@@ -799,7 +800,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                     if (kw.ns1_only && int64_t(*kw.ns1_only) != ns1) {
                         continue;
                     }
-                    const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb);
+                    const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb, kw.atb);
                     if (!sl || (in0 && sl->first < 3)) {
                         continue;  // "amm" with 2 slots is the "tt" sender's schedule
                     }
@@ -835,6 +836,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 }
                                 if (kw.ocb != 2048) {
                                     c.ocb = kw.ocb;
+                                }
+                                if (kw.atb != 2048) {
+                                    c.atb = kw.atb;
                                 }
                                 out.push_back(std::move(c));
                             }
@@ -884,14 +888,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
 
     // ---- in0: one sender, Mt x ibw 2 KB pages per block, linked multicast into the bounding box (NoC1)
     const int64_t n0 = Mt * ibw;
-    const int64_t B0 = n0 * 2048;
+    const int64_t atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
+    const int64_t B0 = n0 * atb;
     double r0, L0;
     if (din) {
         const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
-        r0 = std::min(2048 * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
+        r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
         L0 = C::L_PAGE_DRAM;
     } else {
-        r0 = 2048 * f / in0_l1_page_cyc(cfg);
+        r0 = double(atb) * f / in0_l1_page_cyc(cfg);
         L0 = C::L_PAGE_L1;
     }
     const double rd0 = double(B0) / (r0 * 1e3);
@@ -906,13 +911,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const bool own = C::IN0_OWNSLOT;
 
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
-    const double act_b = din ? double(Mt * ibw * 2048) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
     std::optional<double> req1;
     if (NOC1D && C::IN1_CH_SHARE) {
         const double tb_ = (double(Mt * pcn * ibw) * c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw) +
                             c2::c_blk(sh * sw, 0, false)) /
                            fk;
-        req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0);
+        req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
     auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false);
     if (has_geo) {  // request head-of-line wait on the slowest reader's path
@@ -943,7 +948,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // at the sender's NIU per block
     std::vector<std::pair<double, double>> win, crw;
     const double a_cred = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT / fk;
-    const double r_land = double(n0 * noc::flits(2048)) / fk;
+    const double r_land = double(n0 * noc::flits(double(atb))) / fk;
     auto in0_read = [&](double t, double stream0_) {
         double done = std::max(t + L0, stream0_) + rd0;
         if (din && w_in0 != 0.0) {
@@ -1052,7 +1057,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
                                rl_cyc);
     busy *= power_ratio(dtype, fid, sh, sw);
-    const int64_t A_b = Mt * Kt * 2048, W_b = Kt * Nt * w_tb;
+    const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (double(W_b + (din ? A_b : 0)) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b)) + (dout ? 0.0 : O_b));
@@ -1101,13 +1106,14 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
     const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0);
-    const int64_t B0 = Mt * ibw * 2048;
+    const int64_t atb = cfg.atbv();
+    const int64_t B0 = Mt * ibw * atb;
     double r0, L0;
     if (din) {
-        r0 = std::min(2048 * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb));
+        r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb));
         L0 = C::L_PAGE_DRAM;
     } else {
-        r0 = 2048 * f / in0_l1_page_cyc(cfg);
+        r0 = double(atb) * f / in0_l1_page_cyc(cfg);
         L0 = C::L_PAGE_L1;
     }
     const double rd0 = double(B0) / (r0 * 1e3);
@@ -1271,12 +1277,13 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
     kw.w_interleaved = w_interleaved || (w.out_perm != 0 && w.num_devices == 1);
-    const double osc = hw::out_scale(epi.act, epi.fp32_out);
+    const double osc = hw::out_scale(epi.act, epi.odt);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);
         kw.oscale = osc;
         kw.ocb = uint32_t(2048 * osc);
     }
+    kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);

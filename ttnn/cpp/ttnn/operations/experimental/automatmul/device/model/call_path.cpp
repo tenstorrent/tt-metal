@@ -72,7 +72,10 @@ CallPlan plan_call(
     e.half32 = false;
     Planner pl(w, e, cb_room);
     CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
-    if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16) {
+    // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
+    // only; a block-float tile keeps its exponents apart from its mantissas)
+    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32);
+    if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
         Planner pl16(w, e16, cb_room);
@@ -122,8 +125,10 @@ L1sChoice l1s_choice(
             auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first;
             if (pi.mode != "BANDS") {
                 const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
-                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K * 2) : 0.0,
-                                                    out_sharded ? double(uint64_t(M) * out_N * (epi.fp32_out ? 4 : 2)) : 0.0);
+                // (bytes per element of the activation / output dtype: a tile's bytes / 1024)
+                const double ib = double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0, ob = double(hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;
+                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K) * ib : 0.0,
+                                                    out_sharded ? double(uint64_t(M) * out_N) * ob : 0.0);
                 if (!p || pi.t_us + t_conv < p->t_us) {
                     p = pi;
                 }
@@ -170,7 +175,7 @@ MlpChoice mlp_price(
     const WeightLayout& gu, const WeightLayout& dn, uint32_t M, uint32_t th, bool in_l1, bool out_l1,
     std::optional<uint32_t> room) {
     CostEpi ea;
-    ea.act = hw::act_variant(hw::act_key(std::string("swiglu")), false);
+    ea.act = hw::act_variant(hw::act_key(std::string("swiglu")), Dt::BF16);
     const CostEpi eb;
     MlpChoice r;
     Planner pa(gu, ea, room), pb(dn, eb, room);

@@ -18,8 +18,8 @@ import os
 
 import ttnn
 
-from ._hw import KDIR, FID, act_defines, act_half, p32_partials, bbox_cores, divisors, fast_mm_defines, is_pair, out_tile_bytes, \
-    rects_crs
+from ._hw import KDIR, FID, act_defines, act_half, p32_partials, bbox_cores, divisors, dt_tile_bytes, fast_mm_defines, \
+    is_pair, odt_ttnn, out_tile_bytes, rects_crs
 from ._bands import (BANDS_MAX_M, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
                      chunk_blocks, mc_rect_args, start_corner_order, wstream_readers)
 
@@ -60,15 +60,19 @@ def shard_geom(mc, rows_t, cols_t, th):
         if kw < cols_t:
             raise ValueError(f"height-sharded shard width {kw} tiles < tensor width {cols_t}")
     elif lay == TM.BLOCK_SHARDED:
-        if not row_major:
-            raise ValueError("block-sharded: only ROW_MAJOR shard orientation")
         nrow, ncol = -(-rows_t // mh), -(-cols_t // kw)
         g = ss.grid.bounding_box()
-        gx = g.end.x - g.start.x + 1
-        # shard (r, q) sits on grid core (x0 + q, y0 + r)
-        cores = [(g.start.x + q, g.start.y + r) for r in range(nrow) for q in range(ncol)]
-        if ncol > gx:
-            raise ValueError("block-sharded grid narrower than the shard columns")
+        gx, gy = g.end.x - g.start.x + 1, g.end.y - g.start.y + 1
+        # ROW_MAJOR: shard (r, q) sits on grid core (x0 + q, y0 + r); COL_MAJOR (tt-metal's transpose_mcast layout,
+        # NAT 2026-12-04): the shard rows run along x, shard (r, q) on (x0 + r, y0 + q)
+        if row_major:
+            cores = [(g.start.x + q, g.start.y + r) for r in range(nrow) for q in range(ncol)]
+            if ncol > gx or nrow > gy:
+                raise ValueError("block-sharded grid smaller than the shard grid")
+        else:
+            cores = [(g.start.x + r, g.start.y + q) for r in range(nrow) for q in range(ncol)]
+            if nrow > gx or ncol > gy:
+                raise ValueError("block-sharded grid smaller than the shard grid")
     else:
         raise ValueError(f"unsupported memory layout {lay}")
     nsh = nrow * ncol
@@ -196,7 +200,7 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
     wslot_def = [("AMM_WSLOT", str(wslot))] if wslot else []
     cbs = [
         ttnn.CBDescriptor(total_size=Da * kb * m_r * act_tb, core_ranges=everyone, format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)]),
+            ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=odt_ttnn(w.idt), page_size=act_tb, tile=td)]),
         ttnn.CBDescriptor(total_size=m_r * (wmax // 2 if pair else wmax) * otb, core_ranges=everyone,
                           format_descriptors=[ttnn.CBFormatDescriptor(
                               buffer_index=cb_out, data_format=w.out_dtype(), page_size=otb, tile=td)]),
@@ -396,8 +400,9 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
         if plan is None and not ov and M > 32:
             pi, _ = w.plan(M, th=th, io=io)
             if pi.mode != "BANDS":
-                t_conv = conversion_us(M * w.K * 2 if ig is not None else 0,
-                                       M * w.out_N() * (4 if w.odt == "fp32" else 2) if is_sharded(mc) else 0)
+                # (bytes per element of the activation / output dtype: a tile's bytes / 1024)
+                t_conv = conversion_us(M * w.K * (dt_tile_bytes(w.idt, 32) / 1024) if ig is not None else 0,
+                                       M * w.out_N() * (dt_tile_bytes(w.odt, 32) / 1024) if is_sharded(mc) else 0)
                 if p is None or pi.t_us + t_conv < p.t_us:
                     p = pi
     if p is None or p.mode != "BANDS":

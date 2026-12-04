@@ -5,6 +5,7 @@
 #include "automatmul.hpp"
 
 #include <atomic>
+#include <stdexcept>
 
 #include <tt_stl/assert.hpp>
 
@@ -20,6 +21,33 @@ std::atomic<uint64_t> g_generation{1};
 
 uint64_t generation() { return g_generation.load(std::memory_order_relaxed); }
 void bump_generation() { g_generation.fetch_add(1, std::memory_order_relaxed); }
+
+ttnn::experimental::prim::automatmul::Dt dt_of(tt::tt_metal::DataType d) {
+    using ttnn::experimental::prim::automatmul::Dt;
+    switch (d) {
+        case tt::tt_metal::DataType::BFLOAT16: return Dt::BF16;
+        case tt::tt_metal::DataType::FLOAT32: return Dt::FP32;
+        case tt::tt_metal::DataType::BFLOAT8_B: return Dt::BF8;
+        case tt::tt_metal::DataType::BFLOAT4_B: return Dt::BF4;
+        default: break;
+    }
+    throw std::invalid_argument("automatmul: dtype must be bfloat16, float32, bfloat8_b or bfloat4_b");
+}
+
+ttnn::experimental::prim::automatmul::Dt odt_of(const std::optional<tt::tt_metal::DataType>& d) {
+    return d.has_value() ? dt_of(*d) : ttnn::experimental::prim::automatmul::Dt::BF16;
+}
+
+tt::tt_metal::DataType data_type_of(ttnn::experimental::prim::automatmul::Dt d) {
+    using ttnn::experimental::prim::automatmul::Dt;
+    switch (d) {
+        case Dt::BF16: return tt::tt_metal::DataType::BFLOAT16;
+        case Dt::FP32: return tt::tt_metal::DataType::FLOAT32;
+        case Dt::BF8: return tt::tt_metal::DataType::BFLOAT8_B;
+        case Dt::BF4: return tt::tt_metal::DataType::BFLOAT4_B;
+    }
+    return tt::tt_metal::DataType::BFLOAT16;
+}
 
 CallKey make_key(
     const Tensor& a,
@@ -68,7 +96,7 @@ tt::tt_metal::TensorSpec bands_output_spec(
     return TensorSpec(
         shape,
         TensorLayout(
-            epi.fp32_out ? DataType::FLOAT32 : DataType::BFLOAT16,
+            data_type_of(epi.odt),
             PageConfig(Layout::TILE, Tile({th, 32})),
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
@@ -79,7 +107,7 @@ Tensor automatmul_bands(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulBandsProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -90,8 +118,9 @@ Tensor automatmul_bands(
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
-    L.epi.fp32_out = fp32_out;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.epi.odt = odt;
+    L.epi.idt = dt_of(a.dtype());
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -107,7 +136,7 @@ Tensor automatmul_2d(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const std::vector<ttnn::experimental::prim::automatmul::Automatmul2DChunk>& chunks,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -118,8 +147,9 @@ Tensor automatmul_2d(
     prim::NativeLaunch L;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
-    L.epi.fp32_out = fp32_out;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.epi.odt = odt;
+    L.epi.idt = dt_of(a.dtype());
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -179,7 +209,7 @@ Tensor automatmul_1d(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::Automatmul1DProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -190,8 +220,9 @@ Tensor automatmul_1d(
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
-    L.epi.fp32_out = fp32_out;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.epi.odt = odt;
+    L.epi.idt = dt_of(a.dtype());
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -207,7 +238,7 @@ Tensor automatmul_rows(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulRowsProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -218,8 +249,9 @@ Tensor automatmul_rows(
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
-    L.epi.fp32_out = fp32_out;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.epi.odt = odt;
+    L.epi.idt = dt_of(a.dtype());
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -235,7 +267,7 @@ Tensor automatmul_gather(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulGatherProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     const tt::tt_metal::MemoryConfig& out_mc,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -246,8 +278,9 @@ Tensor automatmul_gather(
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
-    L.epi.fp32_out = fp32_out;
-    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
+    L.epi.odt = odt;
+    L.epi.idt = dt_of(a.dtype());
+    L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;

@@ -60,12 +60,13 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
         kw.tr = true;
         kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696)
         kw.nobw = 1;
-        const double osc = hw::out_scale(epi_.act, epi_.fp32_out);  // AutoMatmulWeight.epi_kw
+        const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
         if (hw::is_pair(epi_.act) || osc != 1.0) {
             kw.pair = hw::is_pair(epi_.act);
             kw.oscale = osc;
             kw.ocb = uint32_t(2048 * osc);
         }
+        kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1},
@@ -130,7 +131,8 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
 std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     Epilogue e;
     e.act = epi_.act;
-    e.fp32_out = epi_.fp32_out;
+    e.odt = epi_.odt;
+    e.idt = epi_.idt;
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -230,7 +232,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::vector<Job> jobs;
     Epilogue e;
     e.act = epi_.act;
-    e.fp32_out = epi_.fp32_out;
+    e.odt = epi_.odt;
+    e.idt = epi_.idt;
     if (!fnone || M <= BANDS_MAX_M) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {

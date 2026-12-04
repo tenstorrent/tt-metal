@@ -147,7 +147,7 @@ BandsProgram build_bands_program(
     const std::vector<uint32_t> widths(wset.begin(), wset.end());
     TT_FATAL(widths.size() <= 2, "automatmul BANDS: {} strip widths", widths.size());
     const bool pair = hw::is_pair(epi.act);
-    const uint32_t otb = hw::out_tile_bytes(th, epi.fp32_out);
+    const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
     const auto wr = width_rings(widths, D, NB, kb, sh.spill, sh.KCB, Da);
     TT_FATAL(wr.has_value(), "automatmul BANDS: no common weight ring (D={}, NB={})", D, NB);
     const auto& Dw = wr->first;
@@ -161,11 +161,11 @@ BandsProgram build_bands_program(
     if (wslot) {
         wslot_def.emplace_back("AMM_WSLOT", std::to_string(wslot));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
 
     BandsProgram out;
     auto& pd = out.program;
-    pd.cbs.push_back(cb(Da * kb * m_r * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
+    pd.cbs.push_back(cb(Da * kb * m_r * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
     pd.cbs.push_back(cb(m_r * (pair ? wmax / 2 : wmax) * otb, everyone, cb_out, out_fmt, otb, th));
     pd.cbs.push_back(cb((sh.spill ? m_r * wmax : 1) * th * 32 * 4, everyone, cb_part, tt::DataFormat::Float32,
                         th * 32 * 4, th));
@@ -433,7 +433,7 @@ BandsProgram build_bands_program(
     cc.math_approx_mode = false;
     cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);  // p32_partials
     cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
-    if (epi.fp32_out) {
+    if (epi.fp32_out()) {
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }
     auto subs = [&](uint32_t ww) -> std::pair<uint32_t, uint32_t> {

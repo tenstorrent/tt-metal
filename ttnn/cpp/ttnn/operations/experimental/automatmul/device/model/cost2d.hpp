@@ -38,6 +38,8 @@ struct Cfg {
     uint32_t Nt_full = 0, nt0 = 0;
     double osc() const { return oscale.value_or(1.0); }
     uint32_t ocbv() const { return ocb.value_or(2048); }
+    std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
+    uint32_t atbv() const { return atb.value_or(2048); }
 };
 
 struct Terms {
@@ -55,6 +57,7 @@ struct CandKw {
     bool pair = false;
     double oscale = 1.0;
     uint32_t ocb = 2048;
+    uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
     bool rem = true, tr = false, tr_only = false;
     uint32_t nob = 1, nob_min = 1, nobw = 1;
     uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)

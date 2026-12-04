@@ -102,13 +102,13 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
              "accumulation", nob, nobw);
-    const uint32_t in0_tb = 2048, out_tb = hw::out_tile_bytes(32, epi.fp32_out), int_tb = 4096;
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), int_tb = 4096;
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    if (nslot0 > dbuf && (pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
+    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
         nslot0 = dbuf;
@@ -491,8 +491,8 @@ Mm2dProgram build_mm2d_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, tt::DataFormat::Float16_b, in0_tb));
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
+    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));

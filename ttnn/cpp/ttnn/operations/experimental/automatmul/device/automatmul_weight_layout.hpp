@@ -73,9 +73,15 @@ struct ActKey {
     bool operator==(const ActKey&) const = default;
 };
 
+// A call's activation / output dtype (NAT, 2026-12-04: bf8 / bf4 / fp32 activations are unpacked and bf8 / bf4
+// outputs packed by the kernels; DESIGN.md §2.24).
+enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
+
 struct Epilogue {
     std::optional<ActKey> act;
-    bool fp32_out = false;
+    Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
+    Dt idt = Dt::BF16;  // the activation's dtype (unpacked to SrcB as it is)
+    bool fp32_out() const { return odt == Dt::FP32; }
 };
 
 // The io of one call as the factory sees it.

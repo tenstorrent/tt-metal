@@ -42,7 +42,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     const Geometry die = geometry(w);
     Epilogue e;
     e.act = epi.act;
-    e.fp32_out = epi.fp32_out;
+    e.odt = epi.odt;
+    e.idt = epi.idt;
     const auto sh = rows::shape(w, e, M, cb_room);
     if (!sh) {
         return std::nullopt;
@@ -80,7 +81,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         }
     }
     const int64_t Kt = w.Kt, Nt = w.Nt, kb = sh->kb, NB = sh->NB;
-    const int64_t page = 2048;
+    const int64_t page = hw::dt_tile_bytes(epi.idt, 32);  // activation bytes per page (NAT: the input's dtype)
     std::map<RLink, double> load;
     std::map<Core, std::set<RLink>> routes;
     std::vector<XY> srcs;
@@ -250,7 +251,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                              std::max(t_b, w_first) + us(cyc));
             }
             ends.emplace_back(cc, std::max(t, us(cyc)));
-            tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.fp32_out);
+            tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.odt);
         }
         double t_first = ends[0].second;
         for (const auto& [cc, t] : ends) {

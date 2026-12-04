@@ -54,8 +54,10 @@ Geometry geometry(const WeightLayout& w);
 // The call's epilogue as the cost model reads it from the weight (w.act, w.odt, w.half32).
 struct CostEpi {
     std::optional<ActKey> act;  // act_variant applied
-    bool fp32_out = false;
+    Dt odt = Dt::BF16;  // output dtype (bytes: hw::out_scale / out_tile_bytes)
+    Dt idt = Dt::BF16;  // activation dtype (bytes: hw::in_scale / dt_tile_bytes)
     bool half32 = false;
+    bool fp32_out() const { return odt == Dt::FP32; }
 };
 
 struct Reader {

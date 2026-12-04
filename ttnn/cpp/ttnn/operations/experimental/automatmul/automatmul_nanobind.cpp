@@ -341,7 +341,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_bands(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -401,7 +401,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_2d(
-                a, w, layout, chunks, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, chunks, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -444,7 +444,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_rows(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -484,7 +484,7 @@ void bind_automatmul(nb::module_& mod) {
            const std::optional<Tensor>& output_tensor,
            bool arg_tables) {
             return amm::automatmul_gather(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32,
+                a, w, layout, config, activation, amm::odt_of(dtype),
                 memory_config, cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -548,7 +548,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_1d(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("config"), nb::arg("activation") = nb::none(),
@@ -710,8 +710,9 @@ void bind_automatmul(nb::module_& mod) {
             std::visit([&](const auto& c) { L.config = c; }, config);
             L.weight = layout;
             L.weight_hash = layout->content_hash();
-            L.epi.fp32_out = dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32;
-            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.fp32_out);
+            L.epi.odt = amm::odt_of(dtype);
+            L.epi.idt = amm::dt_of(a.dtype());
+            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.odt);
             L.cb_room = cb_room;
             L.kernel_dir = kernel_dir;
             return prim::native_descriptor(L, prim::AutomatmulInputs{a, w, output}, output).program;

@@ -241,7 +241,7 @@ Mode1DProgram build_1d_program(
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
-    const uint32_t otb = hw::out_tile_bytes(32, epi.fp32_out);
+    const uint32_t otb = hw::out_tile_bytes(32, epi.odt);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
     TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
@@ -480,8 +480,9 @@ Mode1DProgram build_1d_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb(Mt * ibw * nslot0 * 2048, box, 0, tt::DataFormat::Float16_b, 2048));
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
+    pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
     pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));

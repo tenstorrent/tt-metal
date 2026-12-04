@@ -34,6 +34,7 @@ from ._hw import (
     act_cycles,
     act_defines,
     act_half,
+    dt_tile_bytes,
     p32_partials,
     is_pair,
     odt_ttnn,
@@ -252,8 +253,10 @@ class AutoMatmulWeight:
     # Per call (set by automatmul.matmul, like cb_room): the fused activation key (_hw.act_key) or None. Plans and
     # programs are cached per key; the cost models add its SFPU cycles per output tile.
     act = None
-    # Per call: the output dtype ("bf16" | "fp32", matmul(..., dtype=)); plans and programs are cached per (act, odt).
+    # Per call: the output dtype ("bf16" | "fp32" | "bf8" | "bf4", matmul(..., dtype=)) and the activation's dtype
+    # (idt, the input tensor's; NAT); plans and programs are cached per (act, odt, half32, idt).
     odt = "bf16"
+    idt = "bf16"
     # A paired weight (prepare_weight(..., swiglu=True)): its columns are gate / up tile pairs [g0 u0 g1 u1 ...], every
     # strip holds whole pairs (even widths), and activation="swiglu" packs silu(g) * u, N / 2 columns. n_half: the
     # logical width of gate (and up).
@@ -267,7 +270,7 @@ class AutoMatmulWeight:
     @property
     def epi(self):
         """The epilogue part of every plan / program cache key (half32: the th = 16 view's zero-row writes)."""
-        return (self.act, self.odt, self.half32)
+        return (self.act, self.odt, self.half32, self.idt)
 
     def _widths(self, Nt):
         return pair_widths(Nt) if self.pairs else strip_widths(Nt)
@@ -639,7 +642,7 @@ class AutoMatmulWeight:
         if P > Mt:
             return None
         m_r = math.ceil(Mt / P)
-        act_tb = th * 32 * 2
+        act_tb = dt_tile_bytes(self.idt, th)  # the activation's dtype (NAT)
         wmax = max(s.w for s in G)
         Kt = self.Kt // ks
         # K-block: largest divisor of Kt with a weight block <= 16 KB (one DRAM request) and an activation block <= 32 KB
@@ -820,9 +823,11 @@ class AutoMatmulWeight:
         pair (SwiGLU: every core's columns and subblocks hold whole gate / up pairs), oscale (output bytes per
         computed tile vs bf16, _hw.out_scale) and ocb (output CB bytes per computed tile)."""
         osc = out_scale(self.act, self.odt)
+        # atb: the activation's bytes per page (NAT: its dtype), passed only when not a bf16 tile
+        atb = {} if self.idt == "bf16" else dict(atb=dt_tile_bytes(self.idt, 32))
         if not is_pair(self.act) and osc == 1.0:
-            return {}
-        return dict(pair=is_pair(self.act), oscale=osc, ocb=int(2048 * osc))
+            return atb
+        return dict(pair=is_pair(self.act), oscale=osc, ocb=int(2048 * osc), **atb)
 
     def _plan_others(self, M, th, io, bound):
         """2D (bounded), 1D (bounded; M = 33-512, on by default since 2026-11-18, AMM_1D=0 leaves it out) and ROWS
@@ -1076,7 +1081,8 @@ class AutoMatmulWeight:
                 total_size=Da * kb * m_r * act_tb,
                 core_ranges=everyone,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)
+                    ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=odt_ttnn(self.idt), page_size=act_tb,
+                                            tile=td)
                 ],
             ),
             ttnn.CBDescriptor(
@@ -1400,6 +1406,7 @@ class AutoMatmulWeight:
                         act=self.act,
                         out_perm=self.out_perm,
                         odt=self.odt,
+                        idt=self.idt,
                     )
                     info = {
                         "mode": "2D",

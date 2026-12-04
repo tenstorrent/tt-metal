@@ -59,16 +59,18 @@ std::optional<bands::ShardGeom> shard_geom(const MemoryConfig& mc, uint32_t rows
         g.ncol = 1;
         TT_FATAL(g.kw >= cols_t, "automatmul: height-sharded shard width {} tiles < tensor width {}", g.kw, cols_t);
     } else if (lay == TensorMemoryLayout::BLOCK_SHARDED) {
-        TT_FATAL(row_major, "automatmul: block-sharded needs ROW_MAJOR shard orientation");
         g.nrow = cdiv(rows_t, g.mh);
         g.ncol = cdiv(cols_t, g.kw);
         const auto bb = ss.grid.bounding_box();
-        const uint32_t gx = bb.end_coord.x - bb.start_coord.x + 1;
-        TT_FATAL(g.ncol <= gx, "automatmul: block-sharded grid narrower than the shard columns");
+        const uint32_t gx = bb.end_coord.x - bb.start_coord.x + 1, gy = bb.end_coord.y - bb.start_coord.y + 1;
+        // ROW_MAJOR: shard (r, q) on grid core (x0 + q, y0 + r); COL_MAJOR (tt-metal's transpose_mcast layout, NAT
+        // 2026-12-04): the shard rows run along x, shard (r, q) on (x0 + r, y0 + q)
+        TT_FATAL(row_major ? (g.ncol <= gx && g.nrow <= gy) : (g.nrow <= gx && g.ncol <= gy),
+                 "automatmul: block-sharded grid smaller than the shard grid");
         cores.clear();
         for (uint32_t r = 0; r < g.nrow; ++r) {
             for (uint32_t q = 0; q < g.ncol; ++q) {
-                cores.emplace_back(bb.start_coord.x + q, bb.start_coord.y + r);
+                cores.emplace_back(bb.start_coord.x + (row_major ? q : r), bb.start_coord.y + (row_major ? r : q));
             }
         }
     } else {

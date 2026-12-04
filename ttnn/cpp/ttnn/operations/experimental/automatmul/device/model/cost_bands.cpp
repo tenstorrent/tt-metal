@@ -196,7 +196,8 @@ std::string fid_name(Fidelity f) {
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a) {
     Epilogue e;
     e.act = epi.act;
-    e.fp32_out = epi.fp32_out;
+    e.odt = epi.odt;
+    e.idt = epi.idt;
     const auto sh_ = bands::shape5(w, e, a.M, a.P, a.th, a.cs, a.ks, a.l1b_kb, a.cb_room);
     if (!sh_) {
         return std::nullopt;

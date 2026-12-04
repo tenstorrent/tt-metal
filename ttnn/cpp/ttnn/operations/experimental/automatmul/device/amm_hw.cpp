@@ -18,6 +18,11 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#if __has_include(<tt-metalium/data_formats/data_format.hpp>)  // tt-metal main
+#include <tt-metalium/data_formats/data_format.hpp>
+#else
+#include <tt-metalium/tt_backend_api_types.hpp>
+#endif
 
 namespace ttnn::experimental::prim::automatmul::hw {
 
@@ -144,13 +149,15 @@ bool act_fastable(const ActKey& k) {
            (k.op == "SIGMOID" && k.p0 == 0 && k.p1 == 0);
 }
 
-std::optional<ActKey> act_variant(const std::optional<ActKey>& key, bool fp32_out) {
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt) {
     if (!key.has_value() || key->op == "RELU") {
         return key;
     }
     // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
     static_assert(ACT_FAST_FORM == 4);
-    const uint32_t fast = (!fp32_out && act_fastable(*key)) ? debug::act_fast_form() : 0;
+    // (the fast forms leave Dst in bf16 precision: an fp32 output keeps the exact form; bf8 / bf4 outputs are coarser
+    // than bf16, so they take the fast forms as bf16 does)
+    const uint32_t fast = (odt != Dt::FP32 && act_fastable(*key)) ? debug::act_fast_form() : 0;
     const bool rows = debug::act_rows();
     ActKey k = *key;
     k.p2 = (fast & 3) | ((fast & 4) ? 8 : 0) | (rows ? 4 : 0);
@@ -201,11 +208,43 @@ Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
 
 Defines fast_mm_defines(uint32_t th) { return th == 32 ? Defines{{"AMM_FAST_MM", "1"}} : Defines{}; }
 
-double out_scale(const std::optional<ActKey>& key, bool fp32_out) {
-    return (is_pair(key) ? 0.5 : 1.0) * (fp32_out ? 4.0 : 2.0) / 2.0;
+uint32_t dt_tile_bytes(Dt d, uint32_t th) {
+    switch (d) {
+        case Dt::BF16: return th * 64;
+        case Dt::FP32: return th * 128;
+        case Dt::BF8: return th * 34;  // th x 32 bytes of mantissas + one shared exponent byte per 16 datums
+        case Dt::BF4: return th * 18;  // th x 16 bytes of mantissas + one exponent byte per 16 datums
+    }
+    return th * 64;
 }
 
-uint32_t out_tile_bytes(uint32_t th, bool fp32_out) { return th * 32 * (fp32_out ? 4 : 2); }
+const char* dt_name(Dt d) {
+    switch (d) {
+        case Dt::BF16: return "bf16";
+        case Dt::FP32: return "fp32";
+        case Dt::BF8: return "bf8";
+        case Dt::BF4: return "bf4";
+    }
+    return "bf16";
+}
+
+double out_scale(const std::optional<ActKey>& key, Dt odt) {
+    return (is_pair(key) ? 0.5 : 1.0) * double(dt_tile_bytes(odt, 32)) / 2048.0;
+}
+
+tt::DataFormat dt_format(Dt d) {
+    switch (d) {
+        case Dt::BF16: return tt::DataFormat::Float16_b;
+        case Dt::FP32: return tt::DataFormat::Float32;
+        case Dt::BF8: return tt::DataFormat::Bfp8_b;
+        case Dt::BF4: return tt::DataFormat::Bfp4_b;
+    }
+    return tt::DataFormat::Float16_b;
+}
+
+double in_scale(Dt idt) { return double(dt_tile_bytes(idt, 32)) / 2048.0; }
+
+uint32_t out_tile_bytes(uint32_t th, Dt odt) { return dt_tile_bytes(odt, th); }
 
 std::vector<Core> bbox_cores(const std::vector<Core>& cores) {
     TT_FATAL(!cores.empty(), "automatmul: bbox of no cores");

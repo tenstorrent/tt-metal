@@ -12,7 +12,7 @@ in1 receiver-writer (kernels/mm2d_in1_receiver_writer.cpp: permuted output colum
 import math, os
 import ttnn
 from . import _debug
-from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords
+from ._hw import KDIR, FID, act_defines, dt_tile_bytes, is_pair, odt_ttnn, out_tile_bytes, probe_coords
 
 # tt-metal's matmul kernels that automatmul builds are its own copies: kernels/tt_mm2d_*.cpp (DESIGN.md, "Kernels:
 # automatmul carries its own copies")
@@ -166,6 +166,7 @@ def program_2d(
     act=None,
     out_perm=0,
     odt="bf16",
+    idt="bf16",
     out_nt0=None,
     out_Nt_full=None,
     w_runs=None,
@@ -217,7 +218,7 @@ def program_2d(
     assert (nby <= gx and nbx <= gy) if tr else (nbx <= gx and nby <= gy), (nbx, nby, grid, tr)
     num_blocks = Kt // ibw
     l1acc_en = bool(l1acc) and num_blocks > 2
-    in0_tb, out_tb, int_tb = 2048, out_tile_bytes(32, odt), 4096
+    in0_tb, out_tb, int_tb = dt_tile_bytes(idt, 32), out_tile_bytes(32, odt), 4096  # (idt: the activation's dtype)
     in1_tb = w_tb or TILE_BYTES[w_dtype]
     assert in1_tb % 64 == 0, "tile size not DRAM aligned: the aligned-stride CB logic is not ported"
     dbuf = 2 if num_blocks > 1 else 1
@@ -227,7 +228,7 @@ def program_2d(
     assert nobt == 1 or (in0_kind == "amm" and num_blocks >= 3 and (nby >= 2 or nob == 1) and l1acc_en
                          and in1 == "strips"), (nob, nobw, in0_kind, num_blocks, nby)
     nslot0 = in1_slots(num_blocks) if in0_kind == "amm" else dbuf
-    if nslot0 > dbuf and (pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb // q + 4096)
+    if nslot0 > dbuf and (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb // q + 4096)
                           + pcm * (nsw * sw - pcn) * (out_tb // q) > cb_budget):  # + the output CB's padded slots (VOC)
         nslot0 = dbuf
     co = probe_coords(device)
@@ -661,7 +662,7 @@ def program_2d(
         ttnn.CBDescriptor(
             total_size=pcm * ibw * nslot0 * in0_tb,
             core_ranges=all_cores,
-            format_descriptors=[fmt(0, ttnn.bfloat16, in0_tb)],
+            format_descriptors=[fmt(0, odt_ttnn(idt), in0_tb)],
         ),
         ttnn.CBDescriptor(
             total_size=pcn * ibw * nslot1 * in1_tb,

@@ -23,7 +23,7 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
 double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers);
 double mcast_us(double nbytes, int64_t dests, double hops, double f, double extra);
 double flag_us(double hops, double f);
-double in1_req_us(double f, double in0_gbps);
+double in1_req_us(double f, double in0_gbps, double atb = 2048);  // atb: activation bytes per page
 double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb);
 // [(c0, width, bank)] in column order
 std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full);

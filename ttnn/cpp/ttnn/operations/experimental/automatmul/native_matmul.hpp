@@ -31,7 +31,7 @@ Tensor matmul(
     const Tensor& w,
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,  // the output dtype the kernels pack (the input's: a.dtype())
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<std::string>& force,

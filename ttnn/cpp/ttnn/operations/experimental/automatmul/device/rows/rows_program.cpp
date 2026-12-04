@@ -112,7 +112,7 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
     const uint32_t U = Mt * (32 / th);
     const uint32_t q = U / C, r = U % C;
     const uint32_t mr = q + (r ? 1 : 0);
-    const uint32_t act_tb = th * 64;
+    const uint32_t act_tb = hw::dt_tile_bytes(epi.idt, th);  // the activation's dtype (NAT)
     uint32_t kb = 0;
     for (auto d : hw::divisors(Kt)) {
         if (d * Nt * w.tb <= 98304 && d * mr * act_tb <= 32768) {
@@ -125,7 +125,7 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
     const uint32_t NB = Kt / kb;
     const bool spill = mr * Nt > 8;
     const uint32_t w_b = Kt * Nt * w.tb;
-    const uint32_t out_b = static_cast<uint32_t>(mr * Nt * act_tb * hw::out_scale(epi.act, epi.fp32_out));
+    const uint32_t out_b = static_cast<uint32_t>(mr * Nt * th * 64 * hw::out_scale(epi.act, epi.odt));
     const uint32_t part_b = (spill ? mr * Nt : 1) * th * 128;
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
@@ -169,7 +169,7 @@ RowsProgram build_rows_program(
         }
     }
     const CoreRangeSet everyone = hw::rects_crs(cores);
-    const uint32_t act_tb = th * 64;
+    const uint32_t act_tb = hw::dt_tile_bytes(epi.idt, th);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t out_Nt = pair ? Nt / 2 : Nt;
     // extra rows to the cores that read the activation fastest (the two east-most NoC columns, then bottom rows)
@@ -203,10 +203,10 @@ RowsProgram build_rows_program(
     }
     RowsProgram out;
     auto& pd = out.program;
-    const uint32_t otb = hw::out_tile_bytes(th, epi.fp32_out);
-    pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
+    const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
+    pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
     pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out,
-                        epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, otb, th));
+                        hw::dt_format(epi.odt), otb, th));
     pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * th * 128, everyone, cb_part, tt::DataFormat::Float32, th * 128, th));
     pd.cbs.push_back(cb(Kt * Nt * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     auto xy = [&](const Core& c) {
@@ -344,7 +344,7 @@ RowsProgram build_rows_program(
     cc.math_approx_mode = false;
     cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
     cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
-    if (epi.fp32_out) {
+    if (epi.fp32_out()) {
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }
     for (const auto& [n, cs] : groups) {

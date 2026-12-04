@@ -130,8 +130,9 @@ IN_KINDS = ["dram_i", "l1_i", "l1_ws", "l1_ws_odd", "l1_ws_cm", "l1_ws_nonrect",
 OUT_KINDS = ["dram_i", "l1_i", "l1_ws", "l1_ws_nospec", "l1_ws_odd", "l1_hs", "l1_bs", "l1_bs_cm", "dram_ws",
              "dram_hs"]
 # converted placements (the rest are native): what matmul_io must record
-IN_CONV = {"l1_bs_cm", "dram_ws", "dram_hs"}
-OUT_CONV = {"l1_bs_cm", "dram_ws", "dram_hs"}
+# (NAT 2026-12-04: L1 block-sharded COL_MAJOR is native: the shard rows run along x, as tt-metal's transpose_mcast)
+IN_CONV = {"dram_ws", "dram_hs"}
+OUT_CONV = {"dram_ws", "dram_hs"}
 
 
 @pytest.mark.parametrize("M", [32, 256], ids=["decode", "prefill"])
@@ -163,8 +164,9 @@ def test_io_placement(device, ik, ok, M):
 @pytest.mark.parametrize("odt", [None, "bf16", "fp32", "bf8", "bf4"])
 @pytest.mark.parametrize("io", ["dram", "l1ws"])
 def test_io_dtypes(device, idt, odt, M, io):
-    """input dtype x output dtype: bf16 in / bf16 or fp32 out native; other inputs typecast to bf16 first; bf8 / bf4
-    outputs converted from bf16; dtype=None takes the input's dtype (ttnn.matmul's rule)."""
+    """input dtype x output dtype: every pair native (NAT, 2026-12-04: the kernels unpack bf16 / fp32 / bf8 / bf4
+    activations and pack bf16 / fp32 / bf8 / bf4 outputs, 32x32 tiles); dtype=None takes the input's dtype (ttnn.matmul's
+    rule)."""
     w_t, w = weight(device, K0, N0)
     imc = ttnn.DRAM_MEMORY_CONFIG if io == "dram" else in_mc("l1_ws", M, K0)
     omc = ttnn.DRAM_MEMORY_CONFIG if io == "dram" else out_mc("l1_ws", M, N0)
@@ -172,9 +174,8 @@ def test_io_dtypes(device, idt, odt, M, io):
     y = amm.matmul(a, w, dtype=None if odt is None else DT[odt], memory_config=omc)
     want = idt if odt is None else odt
     assert y.dtype == DT[want], (y.dtype, want)
-    io_l = w.last_info["io"]
-    assert any("typecast" in s for s in io_l if s.startswith("in0:")) == (idt != "bf16"), io_l
-    assert any(s.startswith("out:") for s in io_l) == (want in ("bf8", "bf4")), io_l
+    io_l = [s for s in w.last_info["io"] if not s.startswith("route:")]
+    assert io_l == [], io_l  # nothing converted (NAT)
     check(f"dtype:{idt}->{odt}:{io}:M{M}", w, y, a_q @ w_t, out_dt=want)
 
 
