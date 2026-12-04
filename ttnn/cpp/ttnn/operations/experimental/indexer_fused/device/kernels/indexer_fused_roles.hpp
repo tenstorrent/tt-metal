@@ -185,6 +185,36 @@ inline uint32_t update_rows(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
     return s == boundary ? slab * S + kv % S : slab * S;
 }
 
+// Row blocks: a call runs its rows in row_blocks passes. Pass b of an A cell with `rows` rows covers its local rows
+// [b * Rp, b * Rp + block_rows(rows, Rp, b)), Rp = rows_per_block(R, row_blocks); pass b of a Q core covers the TP
+// rank's rows [b * Rb / row_blocks, (b + 1) * Rb / row_blocks).
+constexpr uint32_t rows_per_block(uint32_t R, uint32_t row_blocks) { return (R + row_blocks - 1) / row_blocks; }
+
+inline uint32_t block_rows(uint32_t rows, uint32_t Rp, uint32_t b) {
+    const uint32_t lo = b * Rp;
+    return lo >= rows ? 0 : (rows - lo < Rp ? rows - lo : Rp);
+}
+
+// A port descriptor's byte count that ends a row block (bytes == 0 ends the call).
+constexpr uint32_t kBlockEnd = 0xFFFFFFFFu;
+
+// Multicast rounds. "kw": per row block the nkb wk K-blocks, then the nkb weights_proj K-blocks; rope_hadamard: the
+// rotation and trans_matrix right after block 0's. "qr": per row block the nkb qr K-blocks, then its ncs cos / sin
+// chunks (rope_hadamard), with the rotation and trans_matrix right after block 0's qr K-blocks. With one row block
+// both are the single-pass order.
+constexpr uint32_t kw_block_base(uint32_t b, uint32_t nkb, bool rope) {
+    return (b * 2 * nkb) + (rope && b > 0 ? 2 : 0);
+}
+constexpr uint32_t kw_rounds(uint32_t row_blocks, uint32_t nkb, bool rope) {
+    return (row_blocks * 2 * nkb) + (rope ? 2 : 0);
+}
+constexpr uint32_t qr_block_base(uint32_t b, uint32_t nkb, uint32_t ncs, bool rope) {
+    return (b * (nkb + ncs)) + (rope && b > 0 ? 2 : 0);
+}
+constexpr uint32_t qr_cs_round(uint32_t b, uint32_t c, uint32_t nkb, uint32_t ncs, bool rope) {
+    return qr_block_base(b, nkb, ncs, rope) + nkb + (rope && b == 0 ? 2 : 0) + c;
+}
+
 // Global position of the first row of tile-row m on SP chip s.
 inline uint32_t row_position(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s, uint32_t m) {
     const uint32_t lr = update_rows(kv, S, sp, s) + 32 * m;

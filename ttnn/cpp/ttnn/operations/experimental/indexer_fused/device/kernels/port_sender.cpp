@@ -5,7 +5,9 @@
 // direction. Ready fence: one header-only inc to the neighbour's opposite port (this chip has started the call, so
 // its landing buffers are free), then wait for the neighbour's ready before the first data packet. Each entry the
 // port reader stages goes to the same A cell on the neighbour, the last packet fused with an inc of that cell's
-// arrival counter for (part, direction).
+// arrival counter for (part, direction). With row blocks the fence repeats at every block end (a kBlockEnd
+// descriptor): once every A cell of this chip has freed its landing zones (FREED_SEM), the ready inc to the neighbour,
+// then the wait for the neighbour's, before the next block's first packet.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -15,6 +17,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include <api/debug/kernel_profiler.hpp>
 #include "indexer_fused_args.hpp"
+#include "indexer_fused_roles.hpp"
 
 using namespace tt::tt_fabric;
 
@@ -46,6 +49,9 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(ct::SLOT_TILES);
     constexpr uint32_t xtile_bytes = get_compile_time_arg_val(ct::XTILE_BYTES);
     constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
+    constexpr uint32_t freed_sem = get_compile_time_arg_val(ct::FREED_SEM);
+    constexpr uint32_t active_cells = get_compile_time_arg_val(ct::ACTIVE_CELLS);
 
     const uint32_t active = get_arg_val<uint32_t>(rt::ACTIVE);
     if (!active) {
@@ -65,22 +71,25 @@ void kernel_main() {
     route_to(data_hdr, dst_chip, dst_mesh);
     conn.open();
 
-    ready_hdr->to_noc_unicast_atomic_inc(
-        NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
-    conn.wait_for_empty_write_slot();
-    conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(ready_hdr), sizeof(PACKET_HEADER_TYPE));
-
-    {
+    // Ready fence: this chip's landing zones are free (block 0: this chip runs the call), then the neighbour's.
+    auto fence = [&]() {
+        ready_hdr->to_noc_unicast_atomic_inc(
+            NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_flush_blocking_from_address(
+            reinterpret_cast<uint32_t>(ready_hdr), sizeof(PACKET_HEADER_TYPE));
         DeviceZoneScopedN("p_fence");
         volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
         noc_semaphore_wait_min(ready, 1);
         noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
         noc_async_atomic_barrier();
-    }
+    };
+    fence();
     DeviceZoneScopedN("p_send");
     // Every staged entry (up to the end of the slot ring) is sent before one flush and one pop.
     const uint32_t stage_slot_bytes = slot_tiles * xtile_bytes;
     uint32_t popped = 0;
+    [[maybe_unused]] uint32_t block = 0;
     bool done = false;
     while (!done) {
         const uint32_t room = depth - popped % depth;
@@ -99,6 +108,15 @@ void kernel_main() {
             if (bytes == 0) {
                 done = true;
                 continue;
+            }
+            if constexpr (row_blocks > 1) {
+                if (bytes == indexer_fused::kBlockEnd) {
+                    ++block;
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(freed_sem)), active_cells * block);
+                    fence();
+                    continue;
+                }
             }
             const uint32_t x = d->x, y = d->y, landing = d->landing;
             const uint64_t sem = get_noc_addr(x, y, d->sem);

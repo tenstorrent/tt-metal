@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A-cell compute (always fp32 DEST: the cross-device sums and the LayerNorm stay fp32 whatever the caller asks).
-//   kw_partial(k)   band (R x Kt_a) @ wk -> cb_k_partial (R x 4 fp32), packer L1 accumulation over K-blocks
+// A-cell compute (always fp32 DEST: the cross-device sums and the LayerNorm stay fp32 whatever the caller asks). Per
+// row block (the cell's rows in passes of Rp), in this order:
+//   kw_partial(k)   band (Rp x Kt_a) @ wk -> cb_k_partial (Rp x 4 fp32), packer L1 accumulation over K-blocks
 //   kw_send(k)      k START rows -> cb_kw_send (exchange dtype)
-//   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
+//   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (Rp x Hw fp32)
 //   kw_send(w)      w START rows
 //   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send, right after the k STARTs and
 //                   before the w partial, so the chain does not wait behind it; the partial is copied into
@@ -14,6 +15,8 @@
 //                   * gamma + beta on the FPU) -> cb_k_cache (bf8); rope_hadamard: -> cb_k_norm (fp32), RoPE at the
 //                   rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
+//   then, before the next block, cb_kw_send is padded to its end, so every block's entries start at its base (where
+//   the ports read them).
 // Every fp32 partial enters DEST through an fp32 unpack-to-dest copy; arrivals are added on the SFPU (w), by the
 // packer's fp32 L1 accumulation (k relays) or by an fp32 DEST-accumulating identity matmul (k FIN), so no cross-device
 // sum passes through a SrcA/SrcB register.
@@ -80,7 +83,9 @@ constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(ct::CB_ROT_EXT);
 constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
 constexpr uint32_t cb_k_norm = get_compile_time_arg_val(ct::CB_K_NORM);
 constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
+constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
+constexpr uint32_t Rp = rows_per_block(R, row_blocks);
 // The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
 constexpr uint32_t cb_ident = cb_reduce_scaler;
 
@@ -247,10 +252,10 @@ ALWI void key_ln_dest() {
     }
 }
 
-// Partial projection of the resident band: R x cols fp32, accumulated in place in L1 across the K-blocks.
+// Partial projection of the resident band: Rp x cols fp32, accumulated in place in L1 across the K-blocks.
 template <typename Buf>
 ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb) {
-    cb_reserve_back(out_cb, R * cols);
+    cb_reserve_back(out_cb, Rp * cols);
     ckl::matmul_block<
         false,
         true,
@@ -266,12 +271,12 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
         ckl::NoKBlockInnerDimFn,
         ckl::NoIn0Source,
         ckl::NoIn1BaseOffset,
-        true>(band, w, out, out, ckl::MatmulBlockShape::of(R, 1, 1, cols, kb_a, num_k_blocks));
+        true>(band, w, out, out, ckl::MatmulBlockShape::of(Rp, 1, 1, cols, kb_a, num_k_blocks));
     // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (indexer_fused_matmul_block.hpp) and the
     // helper has no reset; every later pack of this kernel must overwrite.
     pack_reconfig_l1_acc(0);
-    cb_push_back(out_cb, R * cols);
-    cb_wait_front(out_cb, R * cols);
+    cb_push_back(out_cb, Rp * cols);
+    cb_wait_front(out_cb, Rp * cols);
 }
 
 void kernel_main() {
@@ -296,178 +301,216 @@ void kernel_main() {
     DataflowBuffer wout(cb_weights_out);
     DataflowBuffer racc(cb_relay_acc);
 
-    bool landed[2][2] = {{false, false}, {false, false}};
-    auto front_landing = [&](uint32_t part, uint32_t dir) {
-        if (!landed[part][dir]) {
-            cb_wait_front(cb_land_k_fwd + 2 * part + dir, R * (part == PART_K ? 4 : Hw));
-            landed[part][dir] = true;
-        }
-    };
-    auto front_fin = [&](uint32_t part, const Role& r) {
-        if (r.expect_fwd) {
-            front_landing(part, FWD);
-        }
-        if (r.expect_bwd) {
-            front_landing(part, BWD);
-        }
-    };
+    bool consts_fronted = false;
+    for (uint32_t b = 0; b < row_blocks; ++b) {
+        const uint32_t rb0 = r0 + b * Rp;
+        const uint32_t rows_b = block_rows(rows, Rp, b);
+        bool landed[2][2] = {{false, false}, {false, false}};
+        auto front_landing = [&](uint32_t part, uint32_t dir) {
+            if (!landed[part][dir]) {
+                cb_wait_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? 4 : Hw));
+                landed[part][dir] = true;
+            }
+        };
+        auto front_fin = [&](uint32_t part, const Role& r) {
+            if (r.expect_fwd) {
+                front_landing(part, FWD);
+            }
+            if (r.expect_bwd) {
+                front_landing(part, BWD);
+            }
+        };
 
-    // ---- k partial, k STARTs ----
-    {
-        DeviceZoneScopedN("a_kmm");
-        kw_partial(band, wk, kpart, 4, cb_k_partial);
-    }
-    for (uint32_t i = 0; i < rows; ++i) {
-        if (role_of(geo, PART_K, r0 + i).kind == START) {
-            copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * 4, 4);
+        // ---- k partial, k STARTs ----
+        {
+            DeviceZoneScopedN("a_kmm");
+            kw_partial(band, wk, kpart, 4, cb_k_partial);
         }
-    }
-    auto k_relays = [&]() {
-        DeviceZoneScopedN("a_krel");
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            for (uint32_t i = 0; i < rows; ++i) {
-                const Role r = role_of(geo, PART_K, r0 + i);
-                if (r.kind != RELAY || r.dir != dir) {
-                    continue;
-                }
-                cb_reserve_back(cb_relay_acc, 4);
-                seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * 4, 0, 4);
-                front_landing(PART_K, dir);
-                if (dir == FWD) {
-                    acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * 4, 0, 4);
-                } else {
-                    acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * 4, 0, 4);
-                }
-                cb_push_back(cb_relay_acc, 4);
-                ckl::eltwise_chain(
-                    ckl::IterationShape::tiles(4),
-                    ckl::CopyTile<
-                        ckl::input(cb_relay_acc, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-                        Dst::D0>{racc},
-                    ckl::PackTile<entry_out<cb_kw_send>()>{send});
+        for (uint32_t i = 0; i < rows_b; ++i) {
+            if (role_of(geo, PART_K, rb0 + i).kind == START) {
+                copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * 4, 4);
             }
         }
-    };
-    k_relays();
-    // ---- w partial, w STARTs ----
-    {
-        DeviceZoneScopedN("a_wmm");
-        kw_partial(band, wp, wpart, Hw, cb_w_partial);
-    }
-    for (uint32_t i = 0; i < rows; ++i) {
-        if (role_of(geo, PART_W, r0 + i).kind == START) {
-            copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
+        {
+            DeviceZoneScopedN("a_krel");
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                for (uint32_t i = 0; i < rows_b; ++i) {
+                    const Role r = role_of(geo, PART_K, rb0 + i);
+                    if (r.kind != RELAY || r.dir != dir) {
+                        continue;
+                    }
+                    cb_reserve_back(cb_relay_acc, 4);
+                    seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * 4, 0, 4);
+                    front_landing(PART_K, dir);
+                    if (dir == FWD) {
+                        acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * 4, 0, 4);
+                    } else {
+                        acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * 4, 0, 4);
+                    }
+                    cb_push_back(cb_relay_acc, 4);
+                    ckl::eltwise_chain(
+                        ckl::IterationShape::tiles(4),
+                        ckl::CopyTile<
+                            ckl::input(cb_relay_acc, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                            Dst::D0>{racc},
+                        ckl::PackTile<entry_out<cb_kw_send>()>{send});
+                }
+            }
         }
-    }
-    DeviceZoneScopedN("a_comb");
-    // ---- k FIN rows: one DEST window per row: fp32 sum, key LayerNorm, affine -> cache (rope_hadamard: cb_k_norm)
-    // ----
-    {
-        DeviceZoneScopedN("a_kfin");
-        uint32_t n_fin = 0;
-        for (uint32_t i = 0; i < rows; ++i) {
-            n_fin += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
+        // ---- w partial, w STARTs ----
+        {
+            DeviceZoneScopedN("a_wmm");
+            kw_partial(band, wp, wpart, Hw, cb_w_partial);
         }
-        if (n_fin > 0) {
-            constexpr uint32_t cb_ln_out = rope ? cb_k_norm : cb_k_cache;
-            cb_wait_front(cb_ident, 1);
-            cb_wait_front(cb_gamma, 4);
-            cb_wait_front(cb_beta, 4);
-            for (uint32_t i = 0; i < rows; ++i) {
-                const uint32_t m = r0 + i;
-                const Role r = role_of(geo, PART_K, m);
+        for (uint32_t i = 0; i < rows_b; ++i) {
+            if (role_of(geo, PART_W, rb0 + i).kind == START) {
+                copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
+            }
+        }
+        DeviceZoneScopedN("a_comb");
+        // ---- k FIN rows: one DEST window per row: fp32 sum, key LayerNorm, affine -> cache (rope_hadamard:
+        // cb_k_norm) ----
+        {
+            DeviceZoneScopedN("a_kfin");
+            uint32_t n_fin = 0;
+            for (uint32_t i = 0; i < rows_b; ++i) {
+                n_fin += role_of(geo, PART_K, rb0 + i).kind == FIN ? 1 : 0;
+            }
+            if (n_fin > 0) {
+                constexpr uint32_t cb_ln_out = rope ? cb_k_norm : cb_k_cache;
+                if (!consts_fronted) {
+                    cb_wait_front(cb_ident, 1);
+                    cb_wait_front(cb_gamma, 4);
+                    cb_wait_front(cb_beta, 4);
+                }
+                for (uint32_t i = 0; i < rows_b; ++i) {
+                    const uint32_t m = rb0 + i;
+                    const Role r = role_of(geo, PART_K, m);
+                    if (r.kind != FIN) {
+                        continue;
+                    }
+                    const bool fwd_near = r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <=
+                                                                                fin_hops(geo, PART_K, m, BWD));
+                    tile_regs_acquire();
+                    // The fp32 partial (unpack-to-dest, exact), then each arrival added in DEST as it lands, the side
+                    // with fewer hops first.
+                    reconfig_data_format_srca(cb_k_partial);
+                    copy_init(cb_k_partial);
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        copy_tile(cb_k_partial, i * 4 + j, j);
+                    }
+                    for (uint32_t pass = 0; pass < 2; ++pass) {
+                        const bool use_fwd = pass == 0 ? fwd_near : !fwd_near && r.expect_fwd;
+                        const bool use_bwd = pass == 0 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
+                        if (use_fwd) {
+                            front_landing(PART_K, FWD);
+                            acc_arrival_dest<cb_land_k_fwd>(i);
+                        } else if (use_bwd) {
+                            front_landing(PART_K, BWD);
+                            acc_arrival_dest<cb_land_k_bwd>(i);
+                        }
+                    }
+                    {
+                        DeviceZoneScopedN("a_ln");
+                        key_ln_dest();
+                    }
+                    tile_regs_commit();
+                    cb_reserve_back(cb_ln_out, 4);
+                    tile_regs_wait();
+                    pack_reconfig_data_format(cb_ln_out);
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        pack_tile(j, cb_ln_out);
+                    }
+                    tile_regs_release();
+                    cb_push_back(cb_ln_out, 4);
+                }
+                if constexpr (rope) {
+                    DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
+                    DataflowBuffer rin(cb_rope_in);
+                    if (!consts_fronted) {
+                        build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
+                    }
+                    cb_wait_front(cb_k_norm, n_fin * 4);
+                    cb_wait_front(cb_rope_cs, n_fin * 4);
+                    rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache>(
+                        knorm, cs, rin, ext, kcache, n_fin, 1, 0, 4, 0, 2 * n_fin);
+                    cb_pop_front(cb_k_norm, n_fin * 4);
+                    cb_pop_front(cb_rope_cs, n_fin * 4);
+                    if (b + 1 < row_blocks && n_fin < Rp) {
+                        // rope_rotate_block addresses these by index: pad each to its end, so the next block's rows
+                        // start at the bases again (the reader pads cb_rope_cs).
+                        auto pad_own = [](uint32_t cb, uint32_t tiles) {
+                            cb_reserve_back(cb, tiles);
+                            cb_push_back(cb, tiles);
+                            cb_wait_front(cb, tiles);
+                            cb_pop_front(cb, tiles);
+                        };
+                        pad_own(cb_k_norm, (Rp - n_fin) * 4);
+                        pad_own(cb_rope_in, (Rp - n_fin) * rope_detail::ROPE_K);
+                        cb_wait_front(cb_rope_cs, (Rp - n_fin) * 4);
+                        cb_pop_front(cb_rope_cs, (Rp - n_fin) * 4);
+                    }
+                }
+                consts_fronted = true;
+            }
+        }
+        // ---- w relays (FWD, then BWD) ----
+        {
+            DeviceZoneScopedN("a_wrel");
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                for (uint32_t i = 0; i < rows_b; ++i) {
+                    const Role r = role_of(geo, PART_W, rb0 + i);
+                    if (r.kind != RELAY || r.dir != dir) {
+                        continue;
+                    }
+                    front_landing(PART_W, dir);
+                    if (dir == FWD) {
+                        add1_entry<cb_w_partial, cb_land_w_fwd, cb_kw_send>(wpart, lwf, send, i * Hw, Hw);
+                    } else {
+                        add1_entry<cb_w_partial, cb_land_w_bwd, cb_kw_send>(wpart, lwb, send, i * Hw, Hw);
+                    }
+                }
+            }
+        }
+        // ---- w FIN rows -> head weights ----
+        {
+            DeviceZoneScopedN("a_wfin");
+            for (uint32_t i = 0; i < rows_b; ++i) {
+                const Role r = role_of(geo, PART_W, rb0 + i);
                 if (r.kind != FIN) {
                     continue;
                 }
-                const bool fwd_near =
-                    r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <= fin_hops(geo, PART_K, m, BWD));
-                tile_regs_acquire();
-                // The fp32 partial (unpack-to-dest, exact), then each arrival added in DEST as it lands, the side
-                // with fewer hops first.
-                reconfig_data_format_srca(cb_k_partial);
-                copy_init(cb_k_partial);
-                for (uint32_t j = 0; j < 4; ++j) {
-                    copy_tile(cb_k_partial, i * 4 + j, j);
-                }
-                for (uint32_t pass = 0; pass < 2; ++pass) {
-                    const bool use_fwd = pass == 0 ? fwd_near : !fwd_near && r.expect_fwd;
-                    const bool use_bwd = pass == 0 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
-                    if (use_fwd) {
-                        front_landing(PART_K, FWD);
-                        acc_arrival_dest<cb_land_k_fwd>(i);
-                    } else if (use_bwd) {
-                        front_landing(PART_K, BWD);
-                        acc_arrival_dest<cb_land_k_bwd>(i);
-                    }
-                }
-                {
-                    DeviceZoneScopedN("a_ln");
-                    key_ln_dest();
-                }
-                tile_regs_commit();
-                cb_reserve_back(cb_ln_out, 4);
-                tile_regs_wait();
-                pack_reconfig_data_format(cb_ln_out);
-                for (uint32_t j = 0; j < 4; ++j) {
-                    pack_tile(j, cb_ln_out);
-                }
-                tile_regs_release();
-                cb_push_back(cb_ln_out, 4);
+                front_fin(PART_W, r);
+                fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(
+                    r, wpart, lwf, lwb, wout, i * Hw, Hw);
             }
-            if constexpr (rope) {
-                DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
-                DataflowBuffer rin(cb_rope_in);
-                build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
-                cb_wait_front(cb_k_norm, n_fin * 4);
-                cb_wait_front(cb_rope_cs, n_fin * 4);
-                rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache>(
-                    knorm, cs, rin, ext, kcache, n_fin, 1, 0, 4, 0, 2 * n_fin);
-                cb_pop_front(cb_k_norm, n_fin * 4);
-                cb_pop_front(cb_rope_cs, n_fin * 4);
-                cb_pop_front(cb_rot_ext, 24);
-            }
-            cb_pop_front(cb_gamma, 4);
-            cb_pop_front(cb_beta, 4);
-            cb_pop_front(cb_ident, 1);
         }
-    }
-    // ---- w relays (FWD, then BWD) ----
-    {
-        DeviceZoneScopedN("a_wrel");
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            for (uint32_t i = 0; i < rows; ++i) {
-                const Role r = role_of(geo, PART_W, r0 + i);
-                if (r.kind != RELAY || r.dir != dir) {
-                    continue;
-                }
-                front_landing(PART_W, dir);
-                if (dir == FWD) {
-                    add1_entry<cb_w_partial, cb_land_w_fwd, cb_kw_send>(wpart, lwf, send, i * Hw, Hw);
-                } else {
-                    add1_entry<cb_w_partial, cb_land_w_bwd, cb_kw_send>(wpart, lwb, send, i * Hw, Hw);
+        cb_pop_front(cb_k_partial, Rp * 4);
+        cb_pop_front(cb_w_partial, Rp * Hw);
+        for (uint32_t part = 0; part < 2; ++part) {
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                if (landed[part][dir]) {
+                    cb_pop_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? 4 : Hw));
                 }
             }
         }
-    }
-    // ---- w FIN rows -> head weights ----
-    {
-        DeviceZoneScopedN("a_wfin");
-        for (uint32_t i = 0; i < rows; ++i) {
-            const Role r = role_of(geo, PART_W, r0 + i);
-            if (r.kind != FIN) {
-                continue;
+        if (b + 1 < row_blocks) {
+            // Pad cb_kw_send to its end: the next block's entries start at its base again.
+            const uint32_t used =
+                for_each_send(geo, rb0, rows_b, Hw, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {});
+            const uint32_t pad = Rp * (4 + Hw) - used;
+            if (pad > 0) {
+                cb_reserve_back(cb_kw_send, pad);
+                cb_push_back(cb_kw_send, pad);
             }
-            front_fin(PART_W, r);
-            fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(r, wpart, lwf, lwb, wout, i * Hw, Hw);
         }
     }
-    cb_pop_front(cb_k_partial, R * 4);
-    cb_pop_front(cb_w_partial, R * Hw);
-    for (uint32_t part = 0; part < 2; ++part) {
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            if (landed[part][dir]) {
-                cb_pop_front(cb_land_k_fwd + 2 * part + dir, R * (part == PART_K ? 4 : Hw));
-            }
+    if (consts_fronted) {
+        cb_pop_front(cb_gamma, 4);
+        cb_pop_front(cb_beta, 4);
+        cb_pop_front(cb_ident, 1);
+        if constexpr (rope) {
+            cb_pop_front(cb_rot_ext, 24);
         }
     }
 }

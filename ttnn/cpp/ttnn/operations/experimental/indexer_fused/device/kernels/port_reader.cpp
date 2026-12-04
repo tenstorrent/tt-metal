@@ -6,7 +6,10 @@
 // rebuilds their chain entries in this direction from the on-device positions, polls each cell's mailbox counter
 // (incremented by the cell's writer once an entry is packed) and pulls whichever entry is posted, in that cell's send
 // order, from the cell's cb_kw_send into cb_port_stage; cb_port_desc tells the sender where it lands on the neighbour.
-// A descriptor with bytes == 0 ends the call. The mailbox is re-armed by subtracting what was served.
+// A descriptor with bytes == 0 ends the call. With row blocks the cells' entries are served block by block: a
+// descriptor with bytes == kBlockEnd ends a block (the sender then waits for the neighbour's ready for the next), and
+// every pulled entry bumps its cell's PULLED_SEM, so the cell can reuse cb_kw_send for the next block. The mailbox
+// counts posts over the whole call; it is re-armed by subtracting what was served.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -20,9 +23,9 @@ struct Desc {
     uint32_t x, y, landing, sem, bytes, pad[3];
 };
 
-// Per-call tables live in cb_port_meta (L1), not on the RISC stack.
+// Per-block tables live in cb_port_meta (L1), not on the RISC stack.
 struct Cell {
-    uint32_t x, y, count, served;
+    uint32_t x, y, count, served, base, idx, pad[2];  // count / served: this block's; base: served before it
 };
 struct Entry {
     uint32_t src_off, bytes, landing, sem;
@@ -49,8 +52,11 @@ void kernel_main() {
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(ct::META_HEAD_BYTES);
     constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
+    constexpr uint32_t pulled_sem = get_compile_time_arg_val(ct::PULLED_SEM);
     constexpr auto pos_args = TensorAccessorArgs<ct::COUNT>();
-    constexpr uint32_t max_entries = 2 * R;
+    constexpr uint32_t Rp = rows_per_block(R, row_blocks);
+    constexpr uint32_t max_entries = 2 * Rp;
 
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
     const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
@@ -84,8 +90,7 @@ void kernel_main() {
     const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0];
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 
-    // This port's cells: every L-th cell by rank in this direction (port_rank), chain-critical cells first; the cell
-    // index is parked in `count` until its entries are built.
+    // This port's cells: every L-th cell by rank in this direction (port_rank), chain-critical cells first.
     volatile tt_l1_ptr Cell* cells = reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes);
     uint32_t served_cells = 0;
     {
@@ -96,103 +101,125 @@ void kernel_main() {
                     continue;
                 }
                 if (i % L == link) {
-                    cells[served_cells++].count = c;
+                    volatile tt_l1_ptr Cell* cell = &cells[served_cells++];
+                    cell->idx = c;
+                    cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
+                    cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);
+                    cell->base = 0;
                 }
                 ++i;
             }
         }
     }
-    // This port's entries, per served cell, in the cell's send order.
     volatile tt_l1_ptr Entry* entries =
         reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
-    uint32_t total = 0;
-    for (uint32_t j = 0; j < served_cells; ++j) {
-        const uint32_t c = cells[j].count;
-        volatile tt_l1_ptr Cell* cell = &cells[j];
-        cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
-        cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);
-        cell->served = 0;
-        uint32_t count = 0;
-        const uint32_t r0 = c * R;
-        const uint32_t rows = r0 >= S_t ? 0 : (S_t - r0 < R ? S_t - r0 : R);
-        for_each_send(
-            geo, r0, rows, Hw, [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
-                if (dir != my_dir) {
-                    return;
-                }
-                volatile tt_l1_ptr Entry* e = &entries[j * max_entries + count++];
-                e->src_off = send_base + o * xtile_bytes;
-                e->bytes = n * xtile_bytes;
-                e->landing = landing_base[part][dir] + i * n * xtile_bytes;
-                e->sem = arrive_addr[part][dir];
-            });
-        cell->count = count;
-        total += count;
-    }
-
-    // Batches: every posted entry (up to the end of the slot ring) is pulled with one read barrier, then pushed.
-    // cb_port_stage and cb_port_desc are rings of `depth` slots advancing in lockstep; the last batch carries the
-    // terminal descriptor (bytes == 0).
     const uint32_t stage_slot_bytes = slot_tiles * xtile_bytes;
-    uint32_t done = 0, pushed = 0;
-    bool terminated = false;
-    while (!terminated) {
-        const uint32_t room = depth - pushed % depth;
-        cb_reserve_back(cb_port_stage, slot_tiles);
-        cb_reserve_back(cb_port_desc, 1);
-        uint32_t batch = 0;
-        while (batch == 0) {
-            invalidate_l1_cache();
-            for (uint32_t j = 0; j < served_cells && batch < room; ++j) {
-                volatile tt_l1_ptr Cell* cell = &cells[j];
-                const uint32_t k = cell->served;
-                if (k == cell->count) {
-                    continue;
+    uint32_t pushed = 0;
+    for (uint32_t b = 0; b < row_blocks; ++b) {
+        // This port's entries of block b, per served cell, in the cell's send order.
+        uint32_t total = 0;
+        for (uint32_t j = 0; j < served_cells; ++j) {
+            volatile tt_l1_ptr Cell* cell = &cells[j];
+            const uint32_t c0 = cell->idx * R;
+            const uint32_t cell_rows = c0 >= S_t ? 0 : (S_t - c0 < R ? S_t - c0 : R);
+            uint32_t count = 0;
+            for_each_send(
+                geo,
+                c0 + b * Rp,
+                block_rows(cell_rows, Rp, b),
+                Hw,
+                [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
+                    if (dir != my_dir) {
+                        return;
+                    }
+                    volatile tt_l1_ptr Entry* e = &entries[j * max_entries + count++];
+                    e->src_off = send_base + o * xtile_bytes;
+                    e->bytes = n * xtile_bytes;
+                    e->landing = landing_base[part][dir] + i * n * xtile_bytes;
+                    e->sem = arrive_addr[part][dir];
+                });
+            cell->count = count;
+            cell->served = 0;
+            total += count;
+        }
+        const bool last = b + 1 == row_blocks;
+        const uint32_t marker = last ? 0 : kBlockEnd;
+
+        // Batches: every posted entry (up to the end of the slot ring) is pulled with one read barrier, then pushed.
+        // cb_port_stage and cb_port_desc are rings of `depth` slots advancing in lockstep; the block's last batch
+        // carries its marker descriptor.
+        uint32_t done = 0;
+        bool ended = false;
+        while (!ended) {
+            const uint32_t room = depth - pushed % depth;
+            cb_reserve_back(cb_port_stage, slot_tiles);
+            cb_reserve_back(cb_port_desc, 1);
+            uint32_t batch = 0;
+            while (batch == 0) {
+                invalidate_l1_cache();
+                for (uint32_t j = 0; j < served_cells && batch < room; ++j) {
+                    volatile tt_l1_ptr Cell* cell = &cells[j];
+                    const uint32_t k = cell->served;
+                    if (k == cell->count) {
+                        continue;
+                    }
+                    volatile tt_l1_ptr uint32_t* posted =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
+                    if (*posted <= cell->base + k) {
+                        continue;
+                    }
+                    if (batch > 0 && !(cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
+                                       cb_pages_reservable_at_back(cb_port_desc, batch + 1))) {
+                        break;
+                    }
+                    cell->served = k + 1;
+                    volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
+                    noc_async_read(
+                        get_noc_addr(cell->x, cell->y, e->src_off),
+                        get_write_ptr(cb_port_stage) + batch * stage_slot_bytes,
+                        e->bytes);
+                    volatile tt_l1_ptr Desc* d =
+                        reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc));
+                    d->x = cell->x;
+                    d->y = cell->y;
+                    d->landing = e->landing;
+                    d->sem = e->sem;
+                    d->bytes = e->bytes;
+                    ++batch;
                 }
-                volatile tt_l1_ptr uint32_t* posted =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
-                if (*posted <= k) {
-                    continue;
-                }
-                if (batch > 0 && !(cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
-                                   cb_pages_reservable_at_back(cb_port_desc, batch + 1))) {
+                if (done + batch == total && batch < room &&
+                    (batch == 0 || (cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
+                                    cb_pages_reservable_at_back(cb_port_desc, batch + 1)))) {
+                    reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc))
+                        ->bytes = marker;
+                    ended = true;
+                    ++batch;
                     break;
                 }
-                cell->served = k + 1;
-                volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
-                noc_async_read(
-                    get_noc_addr(cell->x, cell->y, e->src_off),
-                    get_write_ptr(cb_port_stage) + batch * stage_slot_bytes,
-                    e->bytes);
-                volatile tt_l1_ptr Desc* d =
-                    reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc));
-                d->x = cell->x;
-                d->y = cell->y;
-                d->landing = e->landing;
-                d->sem = e->sem;
-                d->bytes = e->bytes;
-                ++batch;
             }
-            if (done + batch == total && batch < room &&
-                (batch == 0 || (cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
-                                cb_pages_reservable_at_back(cb_port_desc, batch + 1)))) {
-                reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc))->bytes =
-                    0;
-                terminated = true;
-                ++batch;
-                break;
+            DeviceZoneScopedN("p_pull");
+            noc_async_read_barrier();
+            const uint32_t pulled = ended ? batch - 1 : batch;
+            if constexpr (row_blocks > 1) {
+                // The entries just pulled free their cells' cb_kw_send pages.
+                for (uint32_t t = 0; t < pulled; ++t) {
+                    volatile tt_l1_ptr Desc* d =
+                        reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + t * sizeof(Desc));
+                    noc_semaphore_inc(get_noc_addr(d->x, d->y, get_semaphore(pulled_sem)), 1);
+                }
             }
+            cb_push_back(cb_port_stage, batch * slot_tiles);
+            cb_push_back(cb_port_desc, batch);
+            pushed += batch;
+            done += pulled;
         }
-        DeviceZoneScopedN("p_pull");
-        noc_async_read_barrier();
-        cb_push_back(cb_port_stage, batch * slot_tiles);
-        cb_push_back(cb_port_desc, batch);
-        pushed += batch;
-        done += terminated ? batch - 1 : batch;
+        for (uint32_t j = 0; j < served_cells; ++j) {
+            cells[j].base = cells[j].base + cells[j].count;
+        }
     }
 
     for (uint32_t j = 0; j < served_cells; ++j) {
-        const uint32_t n = cells[j].served;
+        const uint32_t n = cells[j].base;
         if (n > 0) {
             noc_semaphore_inc(get_noc_addr(mailbox_addr + j * mailbox_slot_bytes), 0u - n);
         }

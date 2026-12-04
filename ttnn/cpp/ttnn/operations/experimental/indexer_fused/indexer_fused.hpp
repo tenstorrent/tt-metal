@@ -33,6 +33,7 @@ IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDev
 //
 // resources: the mesh's indexer_fused_resources.
 // output_tensors: preallocated [q, weights], either may be None.
+// row_blocks: run the rows in this many passes (it must divide S / (32 * G)); the fewest that fit L1 when absent.
 // Returns (q, weights). Refusals: UnsupportedAxisValue (support contract), std::invalid_argument (ValueError).
 std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& hidden_states,
@@ -57,6 +58,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear,
     std::optional<int32_t> num_links = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt);
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
+    std::optional<int32_t> row_blocks = std::nullopt);
 
 }  // namespace ttnn::experimental

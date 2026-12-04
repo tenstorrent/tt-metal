@@ -207,7 +207,11 @@ const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFused
             tensors.wq_b,
             tensors.weights_proj,
             tensors.k_norm_weight),
-        planner::Blocking{.kb_q = attrs.kb_q, .rope_rows = attrs.rope_rows, .depth_wp = attrs.depth_wp});
+        planner::Blocking{
+            .kb_q = attrs.kb_q,
+            .rope_rows = attrs.rope_rows,
+            .depth_wp = attrs.depth_wp,
+            .row_blocks = attrs.row_blocks});
 }
 
 IndexerFusedDeviceOperation::program_factory_t IndexerFusedDeviceOperation::select_program_factory(
@@ -245,6 +249,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.kb_q,
         attrs.rope_rows,
         attrs.depth_wp,
+        attrs.row_blocks,
         attrs.arrive_k_fwd_addr,
         attrs.arrive_k_bwd_addr,
         attrs.arrive_w_fwd_addr,

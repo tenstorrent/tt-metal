@@ -88,6 +88,7 @@ enum : uint32_t {
     POS_PAGE_BYTES,
     ROPE_ROWS,  // q_out_rows
     CS_DEPTH,   // q_out_depth
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -112,6 +113,7 @@ enum : uint32_t {
     CB_TRANS,
     ROPE_ROWS,  // q_out_rows
     COL_STRIDE,
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -143,6 +145,7 @@ enum : uint32_t {
     CB_ROT_EXT,
     CB_ROPE_IN,
     ROPE_ROWS,
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -171,6 +174,7 @@ enum : uint32_t {
     CB_TRANS,
     ROPE_TILE_BYTES,
     DEPTH_WP,
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -206,6 +210,7 @@ enum : uint32_t {
     CB_ROT,
     CB_TRANS,
     ROPE_TILE_BYTES,
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -253,6 +258,7 @@ enum : uint32_t {
     CB_ROPE_IN,
     CB_K_NORM,
     CB_RELAY_ACC,
+    ROW_BLOCKS,
     COUNT
 };
 }
@@ -283,6 +289,9 @@ enum : uint32_t {
     MAILBOX_SLOT_BYTES,
     META_STRIDE,
     CB_LAND_FIRST,
+    ROW_BLOCKS,
+    PULLED_SEM,  // program semaphore on the A cells: entries the ports have pulled from cb_kw_send
+    FREED_SEM,   // program semaphore on the ports: cells that freed their landing zones for the next row block
     COUNT
 };
 }
@@ -332,6 +341,8 @@ enum : uint32_t {
     MAILBOX_SLOT_BYTES,
     META_HEAD_BYTES,
     DEPTH,
+    ROW_BLOCKS,
+    PULLED_SEM,
     COUNT
 };
 }
@@ -356,7 +367,18 @@ enum : uint32_t { DIR, LINK, ACTIVE, COUNT };
 
 // ---- port_sender.cpp ----
 namespace port_sender_ct {
-enum : uint32_t { CB_PORT_STAGE, CB_PORT_DESC, PAYLOAD, SLOT_TILES, XTILE_BYTES, DEPTH, COUNT };
+enum : uint32_t {
+    CB_PORT_STAGE,
+    CB_PORT_DESC,
+    PAYLOAD,
+    SLOT_TILES,
+    XTILE_BYTES,
+    DEPTH,
+    ROW_BLOCKS,
+    FREED_SEM,
+    ACTIVE_CELLS,  // A cells with rows: each signals FREED_SEM once per row block but the last
+    COUNT
+};
 }
 // An inactive port has only ACTIVE (= 0). An active one: the fixed slots, then the fabric connection args from
 // FABRIC (append_fabric_connection_rt_args).

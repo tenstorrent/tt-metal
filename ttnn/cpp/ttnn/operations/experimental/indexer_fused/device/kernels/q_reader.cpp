@@ -16,6 +16,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "indexer_fused_args.hpp"
 #include "indexer_fused_q.hpp"
+#include "indexer_fused_roles.hpp"
 #include <api/debug/kernel_profiler.hpp>
 
 using namespace dataflow_kernel_lib;
@@ -36,10 +37,13 @@ void kernel_main() {
     constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
     constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
     constexpr uint32_t col_stride = get_compile_time_arg_val(ct::COL_STRIDE);
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
     constexpr auto wqb_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("qr_ct_offset"), get_named_compile_time_arg_val("qr_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_q / kb_q;
+    constexpr uint32_t Rbp = Rb / row_blocks;
+    constexpr uint32_t ncs = rope ? Rbp / rope_rows : 0;
 
     const uint32_t wqb_addr = get_common_arg_val<uint32_t>(indexer_fused::q_reader_common::WQB_ADDR);
     const uint32_t n0 = get_arg_val<uint32_t>(indexer_fused::q_core_rt::N0);
@@ -48,27 +52,33 @@ void kernel_main() {
     Noc noc;
     auto pipe = mc.receiver(noc);
     DeviceZoneScopedN("q_rd");
-    for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-        cb_reserve_back(cb_wqb_block, kb_q * C);
-        indexer_fused::issue_wqb_block<kb_q, C, Nq_t, wqb_tile_bytes, col_stride>(
-            wqb, n0, kb, get_write_ptr(cb_wqb_block));
-        cb_reserve_back(cb_qr_block, Rb * kb_q);
-        pipe.receive(kb);
-        cb_push_back(cb_qr_block, Rb * kb_q);
-        noc_async_read_barrier();
-        cb_push_back(cb_wqb_block, kb_q * C);
-    }
-    if constexpr (rope) {
-        uint32_t round = num_k_blocks;
-        auto receive_const = [&](uint32_t cb, uint32_t n) {
-            cb_reserve_back(cb, n);
-            pipe.receive(round++);
-            cb_push_back(cb, n);
-        };
-        receive_const(cb_rot, 16);
-        receive_const(cb_trans, 1);
-        for (uint32_t c = 0; c < Rb / rope_rows; ++c) {
-            receive_const(cb_rope_cs, 4 * rope_rows);
+    // Per row block: qr K-blocks (multicast) with this core's wq_b columns (re-read every block), then rope_hadamard's
+    // cos / sin chunks; the rotation and trans_matrix after block 0's K-blocks.
+    for (uint32_t b = 0; b < row_blocks; ++b) {
+        const uint32_t base = indexer_fused::qr_block_base(b, num_k_blocks, ncs, rope);
+        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+            cb_reserve_back(cb_wqb_block, kb_q * C);
+            indexer_fused::issue_wqb_block<kb_q, C, Nq_t, wqb_tile_bytes, col_stride>(
+                wqb, n0, kb, get_write_ptr(cb_wqb_block));
+            cb_reserve_back(cb_qr_block, Rbp * kb_q);
+            pipe.receive(base + kb);
+            cb_push_back(cb_qr_block, Rbp * kb_q);
+            noc_async_read_barrier();
+            cb_push_back(cb_wqb_block, kb_q * C);
+        }
+        if constexpr (rope) {
+            auto receive_const = [&](uint32_t cb, uint32_t n, uint32_t round) {
+                cb_reserve_back(cb, n);
+                pipe.receive(round);
+                cb_push_back(cb, n);
+            };
+            if (b == 0) {
+                receive_const(cb_rot, 16, num_k_blocks);
+                receive_const(cb_trans, 1, num_k_blocks + 1);
+            }
+            for (uint32_t c = 0; c < ncs; ++c) {
+                receive_const(cb_rope_cs, 4 * rope_rows, indexer_fused::qr_cs_round(b, c, num_k_blocks, ncs, rope));
+            }
         }
     }
 }
