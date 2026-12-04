@@ -68,11 +68,7 @@ void kernel_main() {
     const uint32_t tok_count = get_arg_val<uint32_t>(1);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, out);
-    if constexpr (recipe::lofi) {
-        recipe_mm_init(q, k, true, 1, 1, 1);
-    } else {
-        matmul_init(q, k);
-    }
+    recipe_mm_init(q, k, true, 1, 1, 1);
     // The reduce scaler and the column identity stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     CircularBuffer(col_identity).wait_front(1);

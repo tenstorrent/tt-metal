@@ -405,11 +405,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
     uint32_t active_ring_iter_mask = get_arg_val<uint32_t>(argidx++);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, qk);
-    if constexpr (recipe::lofi) {
-        recipe_mm_init(q, k, true, 1, 1, 1);
-    } else {
-        matmul_init(q, k);
-    }
+    recipe_mm_init(q, k, true, 1, 1, 1);
     // The reduce scaler and the column identity stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     CircularBuffer(col_identity).wait_front(1);
