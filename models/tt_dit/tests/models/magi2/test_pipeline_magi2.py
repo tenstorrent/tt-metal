@@ -1624,7 +1624,8 @@ def _refiner_state():
 
     saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
-                                         "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1")}
+                                         "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1",
+                                         "TT_SPARSE_RING_DIAG", "TT_SPARSE_RING_KV_ONEBAR")}
 
     def restore():
         for d, v in saved:
@@ -1683,6 +1684,10 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["srem"] = "srem" in toks  # a66: cross-device load balancing with side queries
     rm.RF["bal"] = "bal" in toks  # a66: load balancing with the balance scratch in L1 (on at full size)
     rm.RF["sbal"] = "sbal" in toks  # a66: window rows swapped between shards for equal attention work
+    # a73: band<N> (windows in bands of N rows, column-major; sequences rebuilt by test_refiner_ab)
+    rm.RF["band"] = next((int(t[4:]) for t in toks if t.startswith("band") and t[4:].isdigit()), 0)
+    os.environ["TT_SPARSE_RING_DIAG"] = "1" if "diagnokv" in toks else "0"  # a73 diagnosis (wrong output)
+    rm.RF["kv1"] = "kv1" in toks  # a73: K and V reads of a piece under one barrier
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1805,9 +1810,10 @@ def test_refiner_ab(mesh_device):
         # a51: the block size and the text spread fix the row layout: new sequences
         want_parts = pipe.layout.tp if (rm_.RF["spread"] and rm_.RF.get("mmsplit")) else 1
         if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts,
-                getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False)) != (
+                getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False),
+                getattr(seqs[0].rows, "band", 0)) != (
                 rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side")),
-                bool(rm_.RF.get("sbal"))):  # fmt: skip
+                bool(rm_.RF.get("sbal")), rm_.RF.get("band", 0) if rm_.RF.get("band", 0) > 1 else 0):  # fmt: skip
             # a66: the old sequences' device tensors freed first (256064: DRAM out of memory with both sets alive)
             import gc
 
@@ -1923,7 +1929,8 @@ def test_refiner_attn_bench(mesh_device):
         side_on = var.get("side") == "1"
         rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
                                    spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
-                                   side=side_on, balance_shards=var.get("sbal") == "1")  # fmt: skip
+                                   side=side_on, balance_shards=var.get("sbal") == "1",
+                                   band=int(var.get("band", 0)))  # fmt: skip
         if getattr(rows, "shard_work", None):
             logger.info(f"ATTN BENCH sbal shard work (relative): {rows.shard_work}")
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
@@ -1933,6 +1940,8 @@ def test_refiner_attn_bench(mesh_device):
         os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)
         os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = var.get("srem", "0")  # a66: cross-device balancing with side
         os.environ["TT_SPARSE_RING_BALANCE_L1"] = var.get("bal", "0")  # a66: balancing on at full size
+        os.environ["TT_SPARSE_RING_DIAG"] = var.get("diag", "0")  # a73: 1 = no K/V DRAM reads (timing only)
+        os.environ["TT_SPARSE_RING_KV_ONEBAR"] = var.get("kv1", "0")  # a73: K and V reads under one barrier
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))

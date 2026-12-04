@@ -148,6 +148,25 @@ RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
 # vs CPU unchanged (255860). Off: no gain in the full model (256092, functional, alternated: CFG pass 10.19 / 10.22,
 # 10.24 / 10.24 s off vs 10.24 / 10.23, 10.23 / 10.25 s on; velocity PCC 0.999987; refined pipeline CLIP 33.12 with it).
 RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
+# a73 "band<N>": windows ordered in bands of N window rows, column-major inside a band (RefinerWindowLayout band):
+# each core's consecutive Q blocks form compact patches, so sparse_ring_sdpa streams fewer K/V pieces per pass
+# (MAGI2_RF_BAND=N; 0 = raster). Fixed when a RefinerSequence is made.
+RF["band"] = int(os.environ.get("MAGI2_RF_BAND", "0"))
+# a73 "kv1": sparse_ring_sdpa's reader issues a K/V piece's K and V reads under one barrier (TT_SPARSE_RING_KV_ONEBAR;
+# same data). MAGI2_RF_KV1=1. Off: no gain (256825 bench 49.1 -> 50.0 ms; reader-only 33.9 -> 34.4 ms).
+RF["kv1"] = os.environ.get("MAGI2_RF_KV1", "0") == "1"
+# a73 bundle (MAGI2_RF_A73, default on with MAGI2_REFINER_FAST; 0 = the previous path): the window attention at full
+# size is limited by both its K/V streaming and its compute (TT_SPARSE_RING_DIAG bench: each ~31 ms of a ~53 ms call).
+# band 2 (compact per-core Q patches: less K/V streamed), grid 11x10 (the most the CCL column leaves: more compute),
+# GQA share (K/V streamed once per kv head; with one side unit per spread position, sparse_balance::share_side_unit)
+# and sbal (window runs swapped between shards for equal work). All row reorders / the same math: velocity PCC
+# 0.999981-0.999983 vs off. Functional c01u08 (256825, 256850): CFG pass 10.14-10.18 -> 9.60-9.62 s; LP 6.10 -> 6.02 s.
+if _FAST and os.environ.get("MAGI2_RF_A73", "1") == "1":
+    RF["band"] = int(os.environ.get("MAGI2_RF_BAND", "2"))
+    RF["share"] = os.environ.get("MAGI2_RF_SHARE", "1") == "1"
+    RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "1") == "1"
+    if not _g:
+        RF["grid"] = (11, 10)
 
 
 def _set_chains() -> None:
@@ -155,6 +174,7 @@ def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = "1" if RF.get("srem") else "0"
     os.environ["TT_SPARSE_RING_BALANCE_L1"] = "1" if RF.get("bal") else "0"
     os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
+    os.environ["TT_SPARSE_RING_KV_ONEBAR"] = "1" if RF.get("kv1") else "0"
 
 
 # a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)
@@ -461,7 +481,8 @@ class RefinerSequence:
                                         spread_tail=RF["spread"],
                                         spread_parts=layout.tp if RF.get("mmsplit") else 1,
                                         side=RF.get("side", False),
-                                        balance_shards=RF.get("sbal", False))  # fmt: skip
+                                        balance_shards=RF.get("sbal", False),
+                                        band=RF.get("band", 0))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
