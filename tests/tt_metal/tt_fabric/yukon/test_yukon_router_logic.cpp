@@ -530,7 +530,7 @@ TEST(Expander, ScatterFiveChunksRejected) {
 TEST(Expander, NodeTableMapsQueueAndModule) {
     const auto t = MakeFullTable();
     auto routes = IdentityRoutes();
-    routes.valid_node_mask |= 1u << 5;
+    routes.valid_node_mask = (routes.valid_node_mask & ~(1u << 2)) | (1u << 5);  // node 5 takes queue 2 from node 2
     routes.queue_of_node[5] = 2;
     routes.module_of_node[5] = 3;
     ZeroedHeader s;
@@ -557,6 +557,27 @@ TEST(Expander, SelfBitSkipped) {
     ASSERT_EQ(r.out.size(), 1u);
     EXPECT_EQ(r.out[0].dest, 4u);
     EXPECT_TRUE(r.out[0].last);
+}
+
+TEST(Expander, SharedQueueRejected) {
+    const auto t = MakeFullTable();
+    auto routes = IdentityRoutes();
+    routes.queue_of_node[4] = 2;  // nodes 2 and 4 both on queue 2: one queue per destination device is required
+    ZeroedHeader s;
+    MakeWrite(s.get(), 64, 1u << 4);
+    yukon::RequestExpander ex;
+    ex.reset(&s.get(), routes);
+    auto r = Drain(ex, t);
+    EXPECT_TRUE(r.out.empty());
+    EXPECT_EQ(r.err, yukon::RouterStatus::BadPeerMask);
+    EXPECT_EQ(ex.queue_mask(), 0u);
+    EXPECT_EQ(ex.num_destinations(), 0u);
+}
+
+TEST(RouteTypes, RemoteNodeMaskStripsLocal) {
+    EXPECT_EQ(yukon::remote_node_mask(0b10110u, 1), 0b10100u);
+    EXPECT_EQ(yukon::remote_node_mask(0b10110u, 0), 0b10110u);
+    EXPECT_EQ(yukon::remote_node_mask(1u << 31, 31), 0u);
 }
 
 TEST(Expander, SelfOnlyIsNoop) {

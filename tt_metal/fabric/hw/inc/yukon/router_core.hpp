@@ -6,17 +6,17 @@
 
 // Device-agnostic core of the Yukon router main loop. Each step() polls DMA completions and returns worker credits,
 // copies new request headers from the inbound slots into staging (freeing each slot at once), then expands staged
-// requests into DMA descriptors and submits them to the destination module's queue under backpressure.
+// requests into DMA descriptors and submits them to the destination node's queue under backpressure.
 //
-// Routing and backpressure: descriptors for fabric node n go to DMA queue routes.queue_of_node[n]. A descriptor is submitted only if
-// the in-flight tracker has room on that queue (its own depth, plus the shared common pool when enabled) and the
-// backend accepts it. Otherwise the request is parked for this step and the router moves on to other staged requests
+// Routing and backpressure: descriptors for fabric node n go to DMA queue
+// routes.queue_of_node[n]. A descriptor is submitted only if the in-flight tracker has room on that queue (its own
+// depth, plus the shared common pool when enabled) and the backend accepts it. Otherwise the request is parked for this step and the router moves on to other staged requests
 // (a reorder event). A refused descriptor is kept in the staging entry and retried first next time.
 //
 // Ordering: a staged request advances only if no earlier staged request from the same worker still has unsent
-// descriptors for any destination module it targets. Each destination queue is FIFO, so this keeps every worker's
-// requests to a given module in issue order (and an atomic behind earlier writes) while letting requests to other
-// modules, or from other workers, overtake a parked one.
+// descriptors for any destination queue it targets (one queue per destination node). Each queue is FIFO, so this
+// keeps every worker's requests to a given node in issue order (and an atomic behind earlier writes) while letting
+// requests to other nodes, or from other workers, overtake a parked one.
 //
 // Fail-stop: on any error the router reports once through Status, then never reads inbound slots or submits again,
 // and step() returns false.
@@ -92,7 +92,7 @@ private:
         RequestExpander expander;
         uint8_t worker;
         uint32_t seq;         // arrival order
-        uint8_t unsent_mask;  // destination modules still owed at least one descriptor
+        uint8_t unsent_mask;  // DMA queues still owed at least one descriptor
         bool counted;         // op consumes a transaction id (owes a credit per destination)
         // A descriptor produced by the expander but refused by tracker or backend, retried before calling next().
         bool has_pending;

@@ -5,9 +5,9 @@
 #pragma once
 
 // Expands one staged YukonPacketHeader into an ordered stream of DMA descriptors: destination fabric nodes in ascending
-// bit order (the local node is skipped), each destination's chunks in order. The position lives in a small copyable ExpansionCursor so the router
-// can stop between descriptors under backpressure and resume exactly where it left off. Compiled for both the device
-// kernel and host gtests, so this header uses no std::optional, heap or device intrinsics.
+// bit order (the local node is skipped), each destination's chunks in order. The position lives in a small copyable
+// ExpansionCursor so the router can stop between descriptors under backpressure and resume exactly where it left
+// off. Compiled for both the device kernel and host gtests, so this header uses no std::optional, heap or device intrinsics.
 
 #include <array>
 #include <cstdint>
@@ -21,8 +21,8 @@ namespace tt::tt_fabric::yukon {
 // Decodes a 64-bit arch-encoded NoC address from a header into (x, y, l1). Supplied by the caller.
 using NocAddrDecode = void (*)(uint64_t noc_addr, uint8_t& x, uint8_t& y, uint32_t& l1);
 
-// Resumable position. dest_bit is a fabric node id; kMaxFabricNodes means exhausted. `chunk` indexes the destination's write chunks (after
-// splitting); sub_op is 1 once the fused atomic of the current destination is next, otherwise 0.
+// Resumable position. dest_bit is a fabric node id; kMaxFabricNodes means exhausted. `chunk` indexes the
+// destination's write chunks (after splitting); sub_op is 1 once the fused atomic of the current destination is next, otherwise 0.
 struct ExpansionCursor {
     uint8_t dest_bit;
     uint8_t chunk;
@@ -144,8 +144,8 @@ public:
         return true;
     }
 
-    // Remote destinations only: the local node's bit is skipped.
-    // Bitmask of DMA queues the remote destinations use (the router's per-worker ordering hazard set).
+    // Bitmask of DMA queues the remote destinations use (the router's per-worker ordering hazard set). Each valid
+    // node has its own queue, so a queue bit is owed until that node's last descriptor is submitted.
     uint8_t queue_mask() const {
         uint8_t q = 0;
         if (status_ != RouterStatus::Ok) {
@@ -157,8 +157,12 @@ public:
         return q;
     }
 
+    // Remote destinations only: the local node's bit is skipped.
     uint8_t num_destinations() const {
         uint8_t n = 0;
+        if (status_ != RouterStatus::Ok) {
+            return n;
+        }
         for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {
             n++;
         }
@@ -167,7 +171,7 @@ public:
 
 private:
     // Node bits to send to: the peer mask without the local node.
-    uint32_t remote_mask() const { return header_->peer_mask & ~(1u << routes_->local_node); }
+    uint32_t remote_mask() const { return remote_node_mask(header_->peer_mask, routes_->local_node); }
 
     // Atomic and inline ops carry a 32-bit value in the low half of src_addr and transfer 4 bytes.
     static void fill_data_in_desc(FWWriteDMADescriptor& d, uint32_t value) {
@@ -228,6 +232,18 @@ private:
     RouterStatus validate() const {
         if (routes_->local_node >= kMaxFabricNodes) {
             return RouterStatus::BadPeerMask;
+        }
+        // One DMA queue per destination device: valid nodes must not share a queue, or per-queue ordering bookkeeping
+        // (unsent_mask) would clear a queue while another node's descriptors on it are still owed.
+        uint32_t queues_seen = 0;
+        for (uint32_t m = routes_->valid_node_mask; m != 0; m &= m - 1) {
+            const uint32_t q = routes_->queue_of_node[__builtin_ctz(m)];
+            if (q < kNumDmaQueues) {
+                if ((queues_seen >> q) & 1u) {
+                    return RouterStatus::BadPeerMask;
+                }
+                queues_seen |= 1u << q;
+            }
         }
         // An empty or self-only mask is a valid no-op: the worker API performs the local copy (include_self).
         for (uint32_t m = remote_mask(); m != 0; m &= m - 1) {

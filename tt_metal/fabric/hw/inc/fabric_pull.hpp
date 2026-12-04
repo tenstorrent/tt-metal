@@ -18,6 +18,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
 
 namespace fabric_api = tt::tt_fabric::linear::experimental;
 
@@ -64,6 +65,9 @@ struct PeerRoute {
     // Bit i selects fabric node i, not target queue i -- the DE translates. No
     // range or direction: nothing forwards, so every peer is one hop.
     uint32_t peer_mask;
+    // This worker's own fabric node id (host-supplied). The router skips the
+    // local bit, so it is stripped from the published mask and from the count.
+    uint8_t self_node;
 };
 
 // How many peers a mask names. This is the source-read count where nothing
@@ -247,11 +251,8 @@ private:
         if constexpr (tt::tt_fabric::is_forwarding_topology(topology)) {
             return route.num_routes;
         } else {
-            // The router skips the local node's bit and never decrements for it, so the mask must name only remote
-            // nodes or this count over-states and the worker waits forever. The worker has no cheap handle on its
-            // own fabric node id, so this cannot be ASSERTed here: callers set include_self for the local copy
-            // (a local NoC write) and keep their own node out of peer_mask.
-            return peers_count(route.routes[0].peer_mask);
+            // The router never decrements for the local node, so it is excluded here or the worker would wait forever.
+            return peers_count(tt::tt_fabric::yukon::remote_node_mask(route.routes[0].peer_mask, route.routes[0].self_node));
         }
     }
 
@@ -279,7 +280,7 @@ private:
             // Nothing forwards, so there are no hops to encode and the routing
             // dword is free to carry the mask itself. The DE turns each set bit
             // into one SWQ on that peer's target queue.
-            packet_header->to_chip_peer_multicast(route.peer_mask);
+            packet_header->to_chip_peer_multicast(tt::tt_fabric::yukon::remote_node_mask(route.peer_mask, route.self_node));
         }
     }
 

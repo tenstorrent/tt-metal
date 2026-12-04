@@ -61,6 +61,10 @@ struct NodeRouteTable {
     uint8_t module_of_node[kMaxFabricNodes];
 };
 
+// The peers the router sends to: the mask without the local node's bit. The local copy is the worker's include_self
+// NoC write, never a router descriptor. Shared by the router (what it expands) and the worker (what it counts).
+constexpr uint32_t remote_node_mask(uint32_t peer_mask, uint8_t local_node) { return peer_mask & ~(1u << local_node); }
+
 struct RouterConfig {
     NodeRouteTable routes;
     uint8_t num_workers;
