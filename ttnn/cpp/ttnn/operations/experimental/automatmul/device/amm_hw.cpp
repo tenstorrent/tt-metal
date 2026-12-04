@@ -360,7 +360,10 @@ const std::map<std::string, std::pair<double, double>>& act_ab() {
         {"RELU6", {0.0, 218.0 / 32}}, {"HARDSIGMOID", {0.0, 274.0 / 32}}, {"HARDTANH", {0.0, 210.0 / 32}},
         {"SWIGLU", {7.0, 28.06}},
         {"SILU_BF3", {32.6, 20.86}}, {"SIGMOID_BF3", {30.1, 19.82}}, {"GELU_TANH_BF3", {33.9, 24.17}},
-        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}}};
+        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}},
+        // NAT round 3 [M] QB2 qb2-120-p04t03 (test_act_selu_softplus_cycles, act_probe): tt-metal's forms, whole tile
+        // whatever the rows (rows 16 = rows 32): selu 1398.98, softplus 875.81 cycles per tile
+        {"SELU", ab(1398.98, 1398.98)}, {"SOFTPLUS", ab(875.81, 875.81)}};
     return m;
 }
 constexpr std::pair<double, double> ACT_AB_DEFAULT{0.0, 2000.0 / 32};

@@ -255,7 +255,10 @@ ACT_AB = {"RELU": (0.0, 0.0), "SILU": (14.0, 53.12), "GELU": (20.6, 87.87), "GEL
           # tile, erf gelu 30.19 (pipelined; 38.74 one row at a time). = compiled instructions per row + 1 per SFPSWAP
           # + ~0.8 (silu 19 + 2, gelu_tanh 22 + 2, SwiGLU 21 + 2 per pair row, gelu 28 + 2)
           "SILU_BF3": (32.6, 20.86), "SIGMOID_BF3": (30.1, 19.82), "GELU_TANH_BF3": (33.9, 24.17),
-          "SWIGLU_BF3": (16.3, 11.43), "GELU_BF3": (40.0, 30.19)}
+          "SWIGLU_BF3": (16.3, 11.43), "GELU_BF3": (40.0, 30.19),
+          # NAT round 3 [M] QB2 qb2-120-p04t03 (test_act_selu_softplus_cycles): tt-metal's forms, whole tile whatever
+          # the rows: selu 1398.98, softplus 875.81 cycles per tile
+          "SELU": _ab(1398.98, 1398.98), "SOFTPLUS": _ab(875.81, 875.81)}
 ACT_AB_DEFAULT = (0.0, 2000.0 / 32)  # an op without a measurement (none today)
 # Form 4 (the default): form H's instructions with SFPLOADMACRO co-issue (amm_act.h amm_lm_*; qwen38-mm-bw/fp_model/act/
 # HANDOVER.md "A3"), for the ops with a macro schedule (the others run form H: act_name maps them to _BF3), whole tiles

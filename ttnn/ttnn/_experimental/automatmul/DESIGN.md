@@ -5334,8 +5334,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   16x32: runs at PCC 0.985). automatmul converted them with ttnn::typecast to bf16, which returned wrong data (PCC
   0.02 / NaN on a BH Galaxy chip): refused since round 3 (ValueError). Native needs the tiny-tile BANDS plans to read
   544 / 272 B block-float pages (not 64 B aligned: the readers' bank strides assume aligned tiles).
-- **NAT-6: fused selu / softplus: native (round 3);** their cycles priced at ACT_AB_DEFAULT until
-  test_automatmul_act_fast::test_act_selu_softplus_cycles' measurement goes into ACT_AB (C++ and _pyref).
+- **NAT-6: fused selu / softplus: native (round 3);** priced from their measured pack-thread cycles (act_probe,
+  test_act_selu_softplus_cycles, QB2: tt-metal's forms run the whole tile whatever the rows: selu 1399, softplus 876
+  cycles per tile) in ACT_AB (C++ and _pyref).
   fp8_e4m3 / mx formats: not tt-native on BH (no tiled tensor of them: round 3 evidence above).
 - **NAT-7: untilize_out and the prefetcher.** tt-metal's untilize_out returns wrong data on BH (PCC 0.07, round 3),
   so automatmul's conversion (to_layout after the call) is the only correct path. global_cb: tt-metal refuses a
