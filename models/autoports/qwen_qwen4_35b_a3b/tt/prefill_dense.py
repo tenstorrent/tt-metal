@@ -138,3 +138,43 @@ class DenseFromDecode:
                 self.g.run(tab, n, pb, [(bank, 1, E * 96), (self.scr["sh_gu"], 0, 1), (self.scr["sh_dn"], 0, 1)])
                 w["sh_gu"], w["sh_dn"] = self.scr["sh_gu"], self.scr["sh_dn"]
         return tmp
+
+
+class HeadFromDecode:
+    """the LM head read from the decode copy (mk/head_stage.py HeadMatvec h.hd.lm, per chip [2048, VCHIP]): the
+    last-token logits are computed in `parts` column slices, each gathered into a transient [2048, VCHIP / parts]
+    scratch (freed after its matmul), so the prefill holds no second copy of the 0.135 GB/chip weight
+
+      Prefill(..., dense_src={39: dict(lm_head=h.hd.lm), ...})
+    """
+
+    def __init__(self, mesh, mv, parts=4):
+        self.mesh, self.mv = mesh, mv
+        self.g = Gather(mesh)
+        ts = np.asarray(mv.tile_src, dtype=np.int64)
+        nt = mv.nt
+        bounds = np.linspace(0, nt, parts + 1).astype(int)
+        self.parts = []
+        for n0, n1 in zip(bounds[:-1], bounds[1:]):
+            w = n1 - n0
+            flat = np.nonzero(ts >= 0)[0]
+            k, n = flat // nt, flat % nt
+            sel = (n >= n0) & (n < n1)
+            a, b = word(0, ts[flat[sel]]), word(1, k[sel] * w + (n[sel] - n0))
+            self.parts.append((upload_table(mesh, a, b), len(a), int(n0), int(w)))
+
+    def logits(self, xr, cfg):
+        """xr [1, 1, 32, 2048] bf16 (replicated) -> per chip fp32 [1, 1, 32, VCHIP] (column slices concatenated)"""
+        mv = self.mv
+        outs = []
+        for tab, n, n0, w in self.parts:
+            scr = ttnn.empty([1, 1, mv.kt * 32, w * 32], DT[mv.wdtype], ttnn.TILE_LAYOUT, self.mesh,
+                             ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            self.g.run(tab, n, PB[mv.wdtype], [(mv.wt, 1, mv.shard_tiles), (scr, 0, 1)])
+            outs.append(ttnn.matmul(xr, scr, dtype=ttnn.float32, compute_kernel_config=cfg,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG))  # fmt: skip
+            ttnn.deallocate(scr)
+        out = ttnn.concat(outs, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in outs:
+            ttnn.deallocate(t)
+        return out

@@ -245,7 +245,14 @@ class Prefill:
             self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
             self.comb = PfCombine(mesh)
             self.combr = PfCombineRM(mesh)
-        self.head = PW.load(mesh, "head", root) if head else None
+        # LM head from the decode copy (dense_src[39]["lm_head"] = the head stage's HeadMatvec): no prefill copy
+        lm_src = (dense_src or {}).get(NLAYERS - 1, {}).get("lm_head") if head else None
+        self.lm_dec = None
+        if lm_src is not None:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_dense import HeadFromDecode
+
+            self.lm_dec = HeadFromDecode(mesh, lm_src)
+        self.head = PW.load(mesh, "head", root, skip=("lm_head",) if lm_src is not None else ()) if head else None
         self.load_s = time.time() - t0
         self.qsa_ext = qsa
         qls = [L for L in self.layers if L in QSA_LAYERS]
@@ -835,8 +842,11 @@ class Prefill:
         xa = self.gather(ttnn.typecast(x, ttnn.bfloat16))  # [1,1,128,2048]
         row = cl * 32 + (j - t0)
         xr = ttnn.slice(xa, [0, 0, (row // 32) * 32, 0], [1, 1, (row // 32) * 32 + 32, H])
-        lg = ttnn.matmul(xr, self.head["lm_head"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.dense_fid],
-                         memory_config=DRAM)  # fmt: skip
+        if self.lm_dec is not None:
+            lg = self.lm_dec.logits(xr, cfg[self.o.dense_fid])
+        else:
+            lg = ttnn.matmul(xr, self.head["lm_head"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.dense_fid],
+                             memory_config=DRAM)  # fmt: skip
         out = torch.cat([t.float().reshape(32, -1)[row % 32] for t in chips(lg)])
         return out
 
