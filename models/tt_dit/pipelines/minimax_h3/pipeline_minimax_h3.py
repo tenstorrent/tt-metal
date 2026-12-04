@@ -153,7 +153,7 @@ from .policy import (
 from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
 from .scheduler import MiniMaxH3Scheduler
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
-from .weights_minimax_h3 import resolve_cube_config, resolve_weights_dir
+from .weights_minimax_h3 import resolve_weights_dir
 
 # ImageNet statistics; the video VAE emits normalized RGB and the pipeline reverts it. Imported from
 # `conditioning` rather than restated: the keyframe path normalizes *into* the VAE with these and the
@@ -717,9 +717,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         evicts the video VAE."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
-        # whole packed sequence in VSA tile order. t2va / fl2va layouts only. Without one,
-        # MINIMAX_H3_CUBE_TOPK_RATIOS selects cube sparse attention on the same path.
-        self.vsa_config = vsa_config if vsa_config is not None else resolve_cube_config()
+        # whole packed sequence in VSA tile order. t2va / fl2va layouts only. `MiniMaxH3VSAConfig(topk_ratios=...)`
+        # runs cube sparse attention on the same path.
+        self.vsa_config = vsa_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)

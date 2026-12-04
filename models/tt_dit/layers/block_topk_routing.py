@@ -267,14 +267,13 @@ class BlockTopKRouting:
 
     @staticmethod
     def _kernel(
-        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None, defines=None
+        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None
     ) -> ttnn.KernelDescriptor:
         return ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, name),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=list(ct_args),
-            defines=[] if defines is None else defines,
             runtime_args=[] if runtime_args is None else runtime_args,
             common_runtime_args=list(common),
             config=config,
@@ -458,7 +457,7 @@ class BlockTopKRouting:
         if total(PC) > L1_CB_BUDGET:
             raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
         sizes += chunk_sizes(PC)
-        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores]
+        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores, int(self.force_diagonal)]
         reader_ct = ct + self._accessor_args(*ins) + pool_ct + self._accessor_args(x, x, x, self.pool_counts.value)
         writer_ct = ct + self._accessor_args(*outs) + pool_ct + self._accessor_args(q_bar, kv_g)
         cbs = [self._cb(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]
@@ -538,7 +537,6 @@ class BlockTopKRouting:
                         writer_ct,
                         [0] * (len(outs) + len(writer_tail) + 2 + len(pool_tail)),
                         ttnn.WriterConfigDescriptor(),
-                        defines=[("FORCE_DIAGONAL", "1")] if self.force_diagonal else None,
                     ),
                     self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config),
                     self._kernel(
