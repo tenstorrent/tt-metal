@@ -33,8 +33,8 @@ import ttnn
 
 from .builder import TILE, Call, Stage
 from .far_stage import ArOut, FabricAllReduceStage, FarMatvec
-from .gr_stage import GrWeights, _SplitOutMatvec, add_gr_read
-from .matvec import OutL1, XFeed
+from .gr_stage import GrWeights, add_gr_read
+from .matvec import Matvec, OutL1, XFeed
 
 VOCAB, VCHIP, NCHIP, H = 248320, 62080, 4, 2048
 KC = 32
@@ -106,6 +106,32 @@ def embedding_tensor(mesh, embed: torch.Tensor):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+class SplitOutMatvec(Matvec):
+    """a Matvec whose OutL1 destinations each take their own tile range (kernels/stages/matvec.hpp mv_io: per
+    destination (noc x, noc y, addr, n0, n1)): destination d gets tiles [ranges[d][0], ranges[d][1]) at its addr"""
+
+    def __init__(self, *a, ranges=None, **kw):
+        super().__init__(*a, **kw)
+        self.dest_ranges = ranges
+
+    def calls(self, b):
+        cl = super().calls(b)
+        nd = len(self.out.cores)
+        for c in cl:
+            if c.risc == "nc":
+                inner = c.rt
+
+                def rt(chip, core, inner=inner):
+                    v = list(inner(chip, core))
+                    base = len(v) - 5 * nd
+                    for d, (n0, n1) in enumerate(self.dest_ranges):
+                        v[base + 5 * d + 3], v[base + 5 * d + 4] = n0, n1
+                    return v
+
+                c.rt = rt
+        return cl
+
+
 class _TopkMerge(Stage):
     headers = ("stages/head.hpp",)
 
@@ -157,7 +183,8 @@ class _Sample(Stage):
             ttnn.TensorAccessorArgs(emb).get_compile_time_args()
         )
         c = dict(B=b.batch, BROWS=hd.ar.geom.brows, M=hd.m, VCHIP=VCHIP, RES_SEM=hd.res_sem,
-                 RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=len(hd.stream.cores), T=4,
+                 RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=hd.stream.lay.NG, T=hd.stream.lay.T,
+                 RB=hd.stream.lay.RB,
                  EMB_PB=H * 2)  # fmt: skip
         return [Call("hd", "nc", "hd_sample", c, rt=rt, ct=ct)]
 
@@ -187,7 +214,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.m = m or min(b.batch, hd.nt, 16)
     hd.merge = hd.cores[: hd.m]
     tr = b.tr
-    hd.rd = add_gr_read(b, "mix", stream, mixer, producer, wdtype=gr_wdtype)
+    hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
     # LM head: chip c's vocab slice, output tiles split over the hd cores
     nt_v = VCHIP // TILE
     hd.ranges = [(r * nt_v // hd.nt, (r + 1) * nt_v // hd.nt) for r in range(hd.nt)]
@@ -196,7 +223,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.lbuf = b.l1_sharded(hd.cores, [tr, wmax * TILE], "fp32", tile_rows=tr)
     hd.l_out = OutL1(list(hd.cores), hd.lbuf, "hd_l")
     ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
-    hd.lm = b.add(_SplitOutMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
+    hd.lm = b.add(SplitOutMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
                                   ranges=hd.ranges))  # fmt: skip
     del ws
     hd.l_sem = b.sem("hd_l", hd.cores)

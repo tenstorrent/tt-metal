@@ -24,7 +24,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gr import worker_cores
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, GrWeights
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, GrWeights, Layout
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
 GOLD = "/home/ubuntu/bringup/ref/goldens/decode_P200_T8"
@@ -60,12 +60,13 @@ def build(mesh, B, ck, emb_t, lm, mixer, wdtype):
     b = MkBuilder(mesh, batch=B, probe=True)
     lanes = [tuple(l) for l in DEFAULT_LANES]
     workers = worker_cores(b, [PRODUCER] + lanes)
-    stream = GrStream(mesh, B, workers[:16])
+    ng = Layout(B).NG
+    stream = GrStream(mesh, B, workers[:ng])
     state = HS.DecodeState(mesh)
-    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[16:], state, emb_t, wdtype=wdtype)
+    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[ng:], state, emb_t, wdtype=wdtype)
     t = time.time()
     prog = b.build()
-    print(f"B={B}: {len(workers) - 16} hd cores, M={hd.m}, build {time.time() - t:.1f}s, ring {getattr(b, 'ring_fit', None)}",
+    print(f"B={B}: {len(workers) - ng} hd cores, {ng} glue cores, M={hd.m}, build {time.time() - t:.1f}s, ring {getattr(b, 'ring_fit', None)}",
           flush=True)  # fmt: skip
     return prog, hd, stream, state
 

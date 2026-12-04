@@ -220,7 +220,8 @@ FORCE_INLINE void hd_merge() {
 }
 #endif
 
-// C: B, BROWS (all-reduce packed rows: B <= 16 ? B : 32), M, VCHIP, RES_SEM, RES_TARGET, SCR, NG (16 r cores), T (4),
+// C: B, BROWS (all-reduce packed rows: B <= 16 ? B : 32), M, VCHIP, RES_SEM, RES_TARGET, SCR, NG (r cores), T (column
+// tiles per branch per r core), RB (r rows),
 // EMB_PB (embedding page bytes, 4096), CT (state accessor, then embedding accessor), RT.
 // runtime args at RT: m, abuf (packed all-reduce result), state address, embedding address, r address, then NG x
 // (noc x, y) of the r cores
@@ -374,16 +375,15 @@ FORCE_INLINE void hd_sample() {
         for (uint32_t i = 0; i < 2048; ++i) {
             sg[i] = static_cast<uint32_t>(er[i]) << 16;  // column i = (s T + t) 32 + 16 f + e: staging order
         }
-        const uint32_t frow = (u & 15) * 64;
+        // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64 B
         for (uint32_t s = 0; s < C::NG; ++s) {
             const uint32_t x = get_arg_val<uint32_t>(C::RT + 5 + 2 * s), y = get_arg_val<uint32_t>(C::RT + 6 + 2 * s);
             for (uint32_t b = 0; b < 4; ++b) {
                 for (uint32_t t2 = 0; t2 < C::T; ++t2) {
                     const uint32_t src = stage + ((s * C::T + t2) * 32) * 4;
-                    const uint32_t tile = raddr + (b * C::T + t2) * 4096;
-                    for (uint32_t f = 0; f < 2; ++f) {
-                        const uint32_t face = (u >> 4) * 2 + f;
-                        noc_async_write(src + f * 64, get_noc_addr(x, y, tile + face * 1024 + frow), 64);
+                    for (uint32_t h = 0; h < 2; ++h) {
+                        const uint32_t dst = raddr + (((b * C::T + t2) * 2 + h) * C::RB + u) * 64;
+                        noc_async_write(src + h * 64, get_noc_addr(x, y, dst), 64);
                     }
                 }
             }
