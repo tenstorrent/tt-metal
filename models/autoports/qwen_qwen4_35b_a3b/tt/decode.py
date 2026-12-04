@@ -103,6 +103,19 @@ class DecodeStack:
         fns = [lambda ex, f=f: f(lambda: ex() + self._pool_tensors()) for f in fns]
         hs = build_programs(fns)
         self.keys = keys  # (kind, L) per program, in run order
+        if os.environ.get("QMK_L1_MAP"):
+            for (kind, L), h in zip(keys, hs):
+                for t in h.prog.io:
+                    try:
+                        mc = t.memory_config()
+                        if mc.buffer_type != ttnn.BufferType.L1:
+                            continue
+                        sh = mc.shard_spec
+                        print(f"[l1map] {kind}{'' if L is None else L} addr {int(t.buffer_address())} "
+                              f"shard {list(sh.shape) if sh else None} {t.dtype} cores {sh.grid if sh else None}",
+                              flush=True)  # fmt: skip
+                    except Exception:  # noqa: BLE001  (not a device tensor)
+                        pass
         for (kind, L), h in zip(keys, hs):
             self.programs.append(h.prog)
             if kind == "pos":
