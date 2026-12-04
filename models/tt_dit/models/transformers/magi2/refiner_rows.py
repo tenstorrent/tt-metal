@@ -45,7 +45,8 @@ def rs_axes(layout) -> list:
 
 # "rm": host <-> device transfers of the row-split inputs / outputs in row-major layout, tilized / untilized on device
 # (the host tilize of [P, C] over 32 devices is slow); data movement only
-IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1"}
+IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1",
+      "vio": os.environ.get("MAGI2_RF_VIO", "0") == "1"}  # a51: RowSeq.upload_video / download_video  # fmt: skip
 
 
 def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
@@ -96,6 +97,51 @@ class RowSeq:
         out = torch.zeros(seq.n, flat.shape[-1])
         out[seq.row_token] = flat[seq.real_rows]
         return out
+
+    # a51 "vio": the video tokens' host <-> device path with one precomputed gather each way (raster video token <->
+    # position in the [tp, sp * rq] host order of the row-split tensor): the same values as upload / download plus
+    # the video_order reorders, without the intermediate [n, C] / [P, C] copies and the host permute.
+    def _vio_maps(self):
+        if getattr(self, "_vio", None) is None:
+            seq = self.seq
+            lay = seq.layout
+            sp, tp, p = lay.sp, lay.tp, seq.rows.padded_len
+            rq = p // (sp * tp)
+            row = torch.arange(p)
+            s, rem = row // (tp * rq), row % (tp * rq)
+            t, q = rem // rq, rem % rq
+            host_pos = t * (sp * rq) + s * rq + q  # row r -> its index in the [tp, sp * rq] host order
+            is_vid = seq.row_token < seq.n_video
+            rows_v = seq.real_rows[is_vid]  # device rows holding video tokens
+            tok_v = seq.row_token[is_vid]  # their refiner token index
+            raster = seq.video_order[tok_v]  # their raster video index
+            pos = host_pos[rows_v]
+            dl = torch.empty(seq.n_video, dtype=torch.int64)
+            dl[raster] = pos
+            self._vio = (pos, raster, dl, p)
+        return self._vio
+
+    def upload_video(self, video_tokens: torch.Tensor, channels: int) -> ttnn.Tensor:
+        """video_tokens [n_video, c <= channels] raster order -> row-split fp32 device rows [.., channels]."""
+        pos, raster, _, p = self._vio_maps()
+        lay = self.seq.layout
+        host = torch.zeros(p, channels, dtype=torch.float32)
+        host[pos, : video_tokens.shape[-1]] = video_tokens.float()[raster]
+        x = host.view(lay.tp, 1, p // lay.tp, channels)
+        if IO["rm"]:
+            t = tensor.from_torch(x, device=lay.mesh_device, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                  mesh_axes=rs_axes(lay))  # fmt: skip
+            return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+        return tensor.from_torch(x, device=lay.mesh_device, dtype=ttnn.float32, mesh_axes=rs_axes(lay))
+
+    def download_video(self, t: ttnn.Tensor, c: int) -> torch.Tensor:
+        """row-split device rows -> [n_video, c] fp32 in raster order."""
+        _, _, dl, p = self._vio_maps()
+        lay = self.seq.layout
+        if IO["rm"] and t.layout == ttnn.TILE_LAYOUT:
+            t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+        y = tensor.to_torch(t, mesh_axes=rs_axes(lay))  # [tp, 1, sp * rq, C]
+        return y.reshape(p, y.shape[-1])[dl, :c].float()
 
 
 def all_to_all(layout, x: ttnn.Tensor, *, in_dim: int, out_dim: int) -> ttnn.Tensor:
@@ -315,9 +361,12 @@ def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.T
 
     mark("start")
     nv = seq.n_video
-    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
-    x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
-    xd = rseq.upload(x)
+    if IO["vio"]:
+        xd = rseq.upload_video(video_tokens, model.pre_adapter.channels[0])
+    else:
+        x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+        x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
+        xd = rseq.upload(x)
     mark("upload")
     v = model.pre_adapter.video_embedder(xd, dtype=ttnn.float32)
     h = to_bf16(ttnn.add(ttnn.multiply(v, rseq.masks[0]), rseq.text[key]))
@@ -327,10 +376,14 @@ def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.T
     mark("layers")
     y = model.post_adapter(h, rseq.masks)
     mark("post_adapter")
-    out = rseq.download(y)
-    mark("download")
-    video = torch.empty(nv, 48)
-    video[seq.video_order] = out[:nv, :48]
+    if IO["vio"]:
+        video = rseq.download_video(y, 48)
+        mark("download")
+    else:
+        out = rseq.download(y)
+        mark("download")
+        video = torch.empty(nv, 48)
+        video[seq.video_order] = out[:nv, :48]
     mark("host_reorder")
     if timing:
         from loguru import logger

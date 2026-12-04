@@ -1389,6 +1389,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
 
     rr.IO["rm"] = "tileio" not in toks
+    rr.IO["vio"] = "vio" in toks  # a51
     rr.set_mm_big("mmbig" in toks)  # a51
     if "timing" in toks:
         os.environ["MAGI2_RF_TIMING"] = "1"
