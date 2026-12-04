@@ -31,6 +31,7 @@ inline bool reduce_src_2x(const std::uint32_t data_src, const std::uint32_t scal
 #include "ckernel_buf_desc.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_reduce.h"
+#include "llk_unpack_unary_operand.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -103,6 +104,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(formats.unpack_A_src, formats.unpack_A_dst);
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(formats.unpack_A_src, formats.unpack_A_dst);
     }
+#ifdef REDUCE_THEN_DATACOPY
+    // Non-reduce op right after: no unpacker format configure, so a leaked MxFp4_2x_B shows in the copy.
+    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*transpose*/, is_fp32_dest_acc_en>(ckernel::trisc::BFD_ID_UNP0, tensor_shape_A, 1);
+    for (std::uint32_t i = 0; i < TILE_CNT; i++)
+    {
+        _llk_unpack_unary_operand_<p_unpacr::UNP_A>(i, tensor_shape_A);
+    }
+#endif
 }
 
 #endif
@@ -111,6 +120,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_math_common.h"
 #include "llk_math_reduce.h"
+#include "llk_math_eltwise_unary_datacopy.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -187,6 +197,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+#ifdef REDUCE_THEN_DATACOPY
+    {
+        const DataFormat copy_format = static_cast<DataFormat>(formats.math);
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(copy_format, copy_format);
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(copy_format, copy_format);
+        _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape_A.total_num_faces() * tensor_shape_A.face_r_dim, 1);
+        for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+        {
+            _llk_math_eltwise_unary_datacopy_(0);
+            _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+        }
+    }
+#endif
 }
 
 #endif
@@ -259,5 +282,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_reduce_mask_clear_();
         PROFILER_SYNC();
     }
+#ifdef REDUCE_THEN_DATACOPY
+    for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+    {
+        _llk_pack_(0, tile, tensor_shape_A);
+        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+    }
+#endif
 }
 #endif
