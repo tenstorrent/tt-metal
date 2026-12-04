@@ -18,7 +18,7 @@ class Noop(Stage):
     headers = ("stages/noop.hpp",)
 
     def __init__(self, name, *, all_cores=True, riscs=("br", "nc", "tr"), pad=0, nrt=0, ncb=1, kernels=1, nroles=1,
-                 ncores=None, readers=True):  # fmt: skip
+                 ncores=None, readers=True, contig=False):  # fmt: skip
         self.name, self.all, self.riscs, self.pad, self.nrt, self.ncb, self.k = (
             name,
             all_cores,
@@ -28,7 +28,7 @@ class Noop(Stage):
             ncb,
             kernels,
         )
-        self.nroles, self.ncores, self.use_readers = nroles, ncores, readers
+        self.nroles, self.ncores, self.use_readers, self.contig = nroles, ncores, readers, contig
 
     def setup(self, b):
         gx, gy = b.grid
@@ -37,8 +37,13 @@ class Noop(Stage):
         if self.ncores is not None:
             rest = rest[: self.ncores]
         if self.all:
-            for r in range(self.nroles):  # distinct kernels per role
-                b.role(f"wk{r}", rest[r :: self.nroles])
+            for r in range(self.nroles):  # distinct kernels per role: interleaved cores, or contiguous chunks
+                cs = (
+                    rest[r :: self.nroles]
+                    if not self.contig
+                    else rest[r * len(rest) // self.nroles : (r + 1) * len(rest) // self.nroles]
+                )
+                b.role(f"wk{r}", cs)
                 self.roles.append(f"wk{r}")
         else:
             self.roles = ["wk"]
@@ -90,6 +95,12 @@ VARIANTS = {
     "all_3risc_roles16": dict(nroles=16),
     "all_3risc_k4": dict(kernels=4),
     "all_3risc_rt64_roles16": dict(nrt=64, nroles=16),
+    "readers_only": dict(all_cores=False, ncores=0),
+    "wk_all_noreaders": dict(readers=False),
+    "wk_roles4_contig": dict(readers=False, nroles=4, contig=True),
+    "wk_roles4_inter": dict(readers=False, nroles=4),
+    "wk_roles16_contig": dict(readers=False, nroles=16, contig=True),
+    "wk_roles2_inter": dict(readers=False, nroles=2),
 }
 
 
