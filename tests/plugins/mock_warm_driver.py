@@ -26,6 +26,7 @@ Options:
   --mock-warm-dir=<dir>          the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
   --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); its batched build then runs to its end,
                                  unless the tests do not stop within STOP_GRACE_S
+  --mock-warm-job-timeout=<min>  the CI job's own timeout: without --mock-warm-timeout the limit is a third of it
 Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
 """
 
@@ -48,6 +49,8 @@ WARM_ARGS = [
     *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
 ]
 OPEN_FILES = 65536
+# The warm's limit when neither --mock-warm-timeout nor --mock-warm-job-timeout is given.
+DEFAULT_LIMIT_S = 1200
 # After the warm's limit: how long its tests may take to stop (the plugin then starts the batched build, which is let
 # run to its end: the real run would build those kernels itself). A warm whose tests do not stop is killed.
 STOP_GRACE_S = 120
@@ -67,7 +70,12 @@ def pytest_addoption(parser):
     group = parser.getgroup("mock warm", "kernel cache warm on a mock before the real run")
     group.addoption("--mock-warm-descriptor", help="descriptor to warm on (its .snapshot.yaml beside it), no capture")
     group.addoption("--mock-warm-dir", help="the warm directory (default generated/mock_warm/<time>_<pid>)")
-    group.addoption("--mock-warm-timeout", type=float, default=1200.0, help="limit of the warm's tests, s")
+    group.addoption("--mock-warm-timeout", type=float, help="limit of the warm's tests, s (default 1200 s)")
+    group.addoption(
+        "--mock-warm-job-timeout",
+        type=float,
+        help="the CI job's own timeout, min: the warm's limit is then a third of it (--mock-warm-timeout wins)",
+    )
     # Passed by the driver to its warm process, which runs only these tests.
     group.addoption("--mock-warm-node-ids", help="(set by the driver) file of the node ids the warm process runs")
 
@@ -114,6 +122,16 @@ def _capture(config, warm_dir):
     return str(descriptor)
 
 
+def _warm_limit(config):
+    """The warm's limit in seconds: --mock-warm-timeout; else a third of --mock-warm-job-timeout, so the real run keeps
+    two thirds of the job (a plain run of an L2 job takes a median 47% of its timeout, at most 91%); else 1200 s."""
+    if config.getoption("mock_warm_timeout") is not None:
+        return config.getoption("mock_warm_timeout")
+    if config.getoption("mock_warm_job_timeout") is not None:
+        return config.getoption("mock_warm_job_timeout") * 60 / 3
+    return DEFAULT_LIMIT_S
+
+
 def _build_started(process, marker, seconds):
     """Whether, within `seconds`, the warm process starts its batched build (the plugin touches `marker`) or ends."""
     deadline = time.time() + seconds
@@ -143,7 +161,7 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
     files = sorted({line.split("::", 1)[0] for line in ids_file.read_text().splitlines()})
     command = [sys.executable, "-m", "pytest", *files, *WARM_ARGS, f"--junitxml={warm_dir / 'junit.xml'}"]
     command += [f"--mock-warm-node-ids={ids_file}", f"--mock-warm-report={warm_dir / 'mock_warm.json'}"]
-    limit = config.getoption("mock_warm_timeout")
+    limit = _warm_limit(config)
     _say(config, f"warm on the mock: {' '.join(command)}; log {warm_dir / 'warm.log'}; limit {limit:.0f} s")
     t0 = time.time()
     with open(warm_dir / "warm.log", "w") as log:

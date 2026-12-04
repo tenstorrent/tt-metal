@@ -120,7 +120,8 @@ jobs:
         GTEST_OUTPUT: xml:/work/generated/test_reports/
         # A leg that sets mock_warm: true warms the kernel cache on a mock of this board before its tests run
         # (tests/plugins/mock_warm_driver.py).
-        PYTEST_ADDOPTS: ${{ matrix.test-group.mock_warm == true && '-p tests.plugins.mock_warm_driver' || '' }}
+        # The warm's limit is a third of the leg's timeout (--mock-warm-job-timeout).
+        PYTEST_ADDOPTS: ${{ matrix.test-group.mock_warm == true && format('-p tests.plugins.mock_warm_driver --mock-warm-job-timeout={0}', matrix.test-group.timeout) || '' }}
       volumes:
         # The image owns /work, so no bind mount: one would mask the payload. A
         # single-path entry is an anonymous volume on an unused path.

@@ -387,7 +387,7 @@ jobs:
             # A leg that sets mock_warm: true warms the kernel cache on a mock of this board before its tests run
             # (tests/plugins/mock_warm_driver.py).
             if [ "${{ matrix.test-group.mock_warm == true }}" = "true" ]; then
-              export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p tests.plugins.mock_warm_driver"
+              export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p tests.plugins.mock_warm_driver --mock-warm-job-timeout=${{ inputs.timeout-minutes-override > 0 && inputs.timeout-minutes-override || matrix.test-group.timeout }}"
             fi
             # Whether THIS matrix leg should be profiled: experiment on + this is the chosen HW group.
             # (Never true on sim legs — this step's `if` already excludes sim_* SKUs.)
