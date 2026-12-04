@@ -323,7 +323,9 @@ def _sparse_ab(model, orig_fwd, args, kwargs, step: int) -> dict:
     lay = model.layout
     mesh_device = lay.mesh_device
     attns = [layer.attention for layer in model.block.layers]
-    helpers = {tag: SparsePreviewAttention(spec, mesh_device, lay.sp_axis, lay.tp_axis) for tag, spec in specs}
+    # spec "densekv8": the dense ring with q / k / v in bf8 (MAGI2_LP_SDPA_KV=bf8); anything else a sparse helper
+    helpers = {tag: (None if spec == "densekv8" else SparsePreviewAttention(spec, mesh_device, lay.sp_axis, lay.tp_axis))
+               for tag, spec in specs}  # fmt: skip
     res = {"step": step, "specs": dict(specs)}
 
     def run(args, kwargs):
@@ -347,15 +349,17 @@ def _sparse_ab(model, orig_fwd, args, kwargs, step: int) -> dict:
             try:
                 for a in attns:
                     a.lp_sparse = helper
+                    if helper is None:
+                        a.lp_kv_dtype = ttnn.bfloat8_b
                 t, out = run(args, kwargs)
-                res[tag] = {"s": round(t, 4), "density_last": helper.density(),
+                res[tag] = {"s": round(t, 4), "density_last": helper.density() if helper else None,
                             "pcc_vs_lp_dense": [round(_pcc(a, b), 6) for a, b in zip(out, ref_lp)],
                             "pcc_vs_lossless": [round(_pcc(a, b), 6) for a, b in zip(out, ref_ll)]}  # fmt: skip
             except Exception as e:  # noqa: BLE001 - recorded
                 res[tag] = f"err {type(e).__name__}: {str(e)[:300]}"
             finally:
                 for a in attns:
-                    a.lp_sparse = None
+                    a.lp_sparse, a.lp_kv_dtype = None, None
             logger.info(f"SPARSE AB {tag}: {json.dumps(res[tag], default=str)}")
         t_lp2, _ = run(args, kwargs)
         res["lp_dense_end_s"] = round(t_lp2, 4)

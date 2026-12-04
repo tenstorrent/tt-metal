@@ -219,6 +219,7 @@ class SparsePreviewAttention:
         self.mesh_device, self.sp_axis, self.tp_axis = mesh_device, sp_axis, tp_axis
         self.sp = tuple(mesh_device.shape)[sp_axis]
         self.reuse = int(kv.get("reuse", "1"))  # a mask made at one call serves this many calls of the same key
+        self.kv8 = kv.get("kv", "bf16") == "bf8"  # K / V (and the pooled ones) in bfloat8_b, q bf16
         self._geo: dict = {}
         self._masks: dict = {}  # key -> [mask, keep, calls since made]
         self.last_density = None
@@ -271,6 +272,8 @@ class SparsePreviewAttention:
         if r64 != rows:
             pad = [(0, 0), (0, 0), (0, r64 - rows), (0, 0)]
             q, k, v = (ttnn.pad(t, pad, 0.0) for t in (q, k, v))
+        if self.kv8 and k.dtype != ttnn.bfloat8_b:
+            k, v = ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b)
         hifi = _hifi4(self.mesh_device)
         mm = lambda a, b, dt=ttnn.bfloat16: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=hifi)  # noqa: E731
         cached = self._masks.get((key, rows)) if key is not None and self.reuse > 1 else None
