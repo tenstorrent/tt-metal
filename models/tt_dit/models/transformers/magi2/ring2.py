@@ -224,7 +224,9 @@ def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | No
     """pack_routing's one-column result [1, hl, R, 2k] bf16 TILE as one generic_op (mhc_kernels/reader_r2_pack.cpp)."""
     _, hl, r, k = indices.shape
     e = weights.shape[-1]
-    assert indices.dtype == ttnn.uint16 and indices.layout == ttnn.TILE_LAYOUT and weights.dtype == ttnn.float32
+    idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
+    assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
+        weights.dtype == ttnn.float32 and weights.layout == ttnn.TILE_LAYOUT, (indices.dtype, indices.layout, weights.dtype, weights.layout)
     assert r % TILE == 0 and e % TILE == 0 and 2 * k <= 16, (r, e, k)
     rm = PACK["round"] if round_mode is None else round_mode
     device = indices.device()
@@ -232,18 +234,19 @@ def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | No
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [indices, weights, out]
     total, et = hl * r // TILE, e // TILE
-    key = ("r2pack", id(device), total, et, k, rm, repr([str(x.memory_config()) for x in io]))
+    key = ("r2pack", id(device), total, et, k, rm, idx32, repr([str(x.memory_config()) for x in io]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         _, cores = _plan(total, grid)
-        defines = _work_defines(total, grid) + [("R2_K", str(k)), ("R2_ROUND", str(rm)), ("EX_FENCE", "1")]
+        defines = _work_defines(total, grid) + [("R2_K", str(k)), ("R2_ROUND", str(rm)), ("EX_FENCE", "1"),
+                                                ("R2_IDX32", "1" if idx32 else "0")]
         acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
         kern = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_r2_pack.cpp"), core_ranges=cores,
             compile_time_args=[0, et] + acc(indices) + acc(weights) + acc(out), runtime_args=ttnn.RuntimeArgs(),
             common_runtime_args=[0] * 3, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
-        cbs = [_cb(cores, 0, 2 * (BF16_TILE + et * F32_TILE) + 2 * BF16_TILE)]
+        cbs = [_cb(cores, 0, 2 * (F32_TILE + et * F32_TILE) + 2 * BF16_TILE)]
         hit = _PROGRAMS[key] = (kern, cbs, zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686334 << 32))
     kern, cbs, phash = hit
     kern.common_runtime_args = [indices.buffer_address(), weights.buffer_address(), out.buffer_address()]
@@ -255,7 +258,8 @@ def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | No
 def pack_routing(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
     """indices [1, hl, R, k] uint16 TILE (ttnn.topk), weights [1, hl, R, E] fp32 (dense routing weights) -> [1, 2 hl,
     R, k] bf16 TILE: the ids (exact integers) and bf16 of their weights (the values the dense path all-to-alls)."""
-    if PACK.get("check"):  # tests: the kernel (both roundings) vs the ttnn ops, bitwise on every device
+    if PACK.get("check"):  # tests: the kernel (both roundings) vs the ttnn ops, bitwise on device 0
+        PACK["check_dtypes"] = (str(indices.dtype), str(indices.layout), str(weights.dtype), str(weights.layout))
         ref = ttnn.to_torch(ttnn.get_device_tensors(pack_routing_ops(indices, weights))[0]).view(torch.int16)
         for rm in (1, 0):
             got = ttnn.to_torch(ttnn.get_device_tensors(pack_kernel(indices, weights, rm))[0]).view(torch.int16)

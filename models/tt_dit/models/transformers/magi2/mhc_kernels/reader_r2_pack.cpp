@@ -30,7 +30,12 @@ void kernel_main() {
     constexpr auto w_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr uint32_t TB = 32 * 32 * 2, F32T = 32 * 32 * 4;
-    const auto idx_acc = TensorAccessor(idx_args, idx_addr, TB);
+#if R2_IDX32
+    constexpr uint32_t IB = 32 * 32 * 4;  // uint32 index tile
+#else
+    constexpr uint32_t IB = TB;
+#endif
+    const auto idx_acc = TensorAccessor(idx_args, idx_addr, IB);
     const auto w_acc = TensorAccessor(w_args, w_addr, F32T);
     const auto out_acc = TensorAccessor(out_args, out_addr, TB);
 
@@ -38,13 +43,13 @@ void kernel_main() {
     CircularBuffer cb(cb_buf);
     cb.reserve_back(1);
     const uint32_t buf = cb.get_write_ptr();  // 2 x (idx tile | ET weight tiles) | 2 out tiles
-    constexpr uint32_t SLOT = TB + ET * F32T;
+    constexpr uint32_t SLOT = IB + ET * F32T;
     const uint32_t out_l1 = buf + 2 * SLOT;
     const auto issue = [&](uint32_t tt, uint32_t b) {
         const uint32_t s = buf + b * SLOT;
-        noc.async_read(idx_acc, CoreLocalMem<uint32_t>(s), TB, {.page_id = tt}, {});
+        noc.async_read(idx_acc, CoreLocalMem<uint32_t>(s), IB, {.page_id = tt}, {});
         for (uint32_t e = 0; e < ET; ++e) {
-            noc.async_read(w_acc, CoreLocalMem<uint32_t>(s + TB + e * F32T), F32T, {.page_id = tt * ET + e}, {});
+            noc.async_read(w_acc, CoreLocalMem<uint32_t>(s + IB + e * F32T), F32T, {.page_id = tt * ET + e}, {});
         }
     };
     if (count > 0) {
@@ -59,8 +64,12 @@ void kernel_main() {
             issue(tt + 1, b ^ 1);
         }
         const uint32_t s = buf + b * SLOT;
+#if R2_IDX32
+        const uint32_t* ids = reinterpret_cast<const uint32_t*>(s);
+#else
         const uint16_t* ids = reinterpret_cast<const uint16_t*>(s);
-        const uint32_t* w = reinterpret_cast<const uint32_t*>(s + TB);
+#endif
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(s + IB);
         volatile tt_l1_ptr uint32_t* o32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1 + b * TB);
         for (uint32_t q = 0; q < TB / 4; ++q) {
             o32[q] = 0;
