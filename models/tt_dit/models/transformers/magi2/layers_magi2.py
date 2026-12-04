@@ -841,9 +841,14 @@ class MagiLinear(Module):
         y = matmul(x, self._w0(), compute=self.compute, dtype=dtype)
         n0 = tail[0][1] - tail[0][0]
         d1 = tail[1][0] if len(tail) > 1 else 0
+        xc = None
         if A52["remap"]:
-            n_out = sum(b - a for a, b in tail)
-            xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, tail[0][0], d1, n_out))
+            try:
+                xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, tail[0][0], d1, sum(b - a for a, b in tail)))
+            except Exception as e:  # noqa: BLE001 - any rejection: the slices + concat from then on
+                A52["remap"] = False
+                logger.warning(f"a52 row-remapped mask_kcat failed, using slices: {type(e).__name__}: {e}")
+        if xc is not None:
             yt = matmul(xc, self._kcat_weight(), compute=self.compute, dtype=dtype)
             ttnn.deallocate(xc)
             patch_rows(y, yt, n0, tail[0][0], d1)
