@@ -671,7 +671,7 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
         const uint32_t nch = k1 - k0;
         const uint32_t pos = up.n - 1;
         // the user's last chunk is masked when it holds fewer than 32 valid rows
-        const uint32_t vlast = up.sparse ? ((up.n % 4) ? up.n % 4 : 32) : (up.n - 32 * (up.nch - 1));
+        const uint32_t vlast = up.sparse() ? ((up.n % 4) ? up.n % 4 : 32) : (up.n - 32 * (up.nch - 1));
         const bool masked = (k1 == up.nch) && vlast < 32;
         // QSA_KEEPQ: consecutive partials of one user on this core share one Q in CB_QA (read once, popped by the
         // TRISC after the user's last partial here), so the next partial's gathers start while this one computes
@@ -685,7 +685,7 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
             br_read_q(x, p.qcore(u));
         }
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
-        const uint32_t nsel = (up.sparse && ks1 > k0 && !p.w4()) ? ks1 - k0 : 0;  // W4: already in SCR_SELL
+        const uint32_t nsel = (up.sparse() && ks1 > k0 && !p.w4()) ? ks1 - k0 : 0;  // W4: already in SCR_SELL
         if (nsel > 0) {
             rd(x.core(u, x.scr + SCR_SEL + 32 * k0), x.scr + SCR_SELL, 32 * nsel);
         }
@@ -711,14 +711,14 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
                 noc_async_read_set_trid(1 + kk - k0);
                 const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * QSA_KVR * T16);
                 uint32_t v = 32;
-                if (up.sparse && kk < 64) {
+                if (up.sparse() && kk < 64) {
                     volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
                     for (uint32_t j = 0; j < 8; ++j) {
                         rd(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
                     }
                 } else {
                     // dense chunk kk (tokens 32 kk ..) or the sparse tail chunk (tokens 4 cg .. pos)
-                    const uint32_t g0 = up.sparse ? up.cg : 8 * kk;
+                    const uint32_t g0 = up.sparse() ? up.cg : 8 * kk;
                     const uint32_t t0 = 4 * g0;
                     v = up.n - t0 < 32 ? up.n - t0 : 32;
                     for (uint32_t j = 0; j < 8; ++j) {
@@ -768,7 +768,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         ts_mark(0);
         x.load_plan(SCR_POS_BR, SCR_PLAN_BR);
         const Plan& p = *x.pl;
-        const bool own = x.a.me < p.B && p.u[x.a.me].active;
+        const bool own = x.a.me < p.B && p.u[x.a.me].active();
         uint32_t m2;
         const bool p2 = p.p2_user(x.a.me, m2) < p.B;  // this core runs (parts m2 of) a user's prologue part 2
         if (own) {
@@ -796,7 +796,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
                 in2(x, p.p2_user(x.a.me, m2), false, m2);
             }
             ts_mark(4);
-            if (own && p.u[x.a.me].sparse) {
+            if (own && p.u[x.a.me].sparse()) {
                 br_coordinate(x, x.a.me);
             }
             ts_mark(5);
@@ -1348,7 +1348,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         ts_mark(0);
         x.load_plan(SCR_POS_NC, SCR_PLAN_NC);
         const Plan& p = *x.pl;
-        const bool own = x.a.me < p.B && p.u[x.a.me].active;
+        const bool own = x.a.me < p.B && p.u[x.a.me].active();
         uint32_t m2;
         const uint32_t u2 = p.p2_user(x.a.me, m2);  // the user whose prologue part 2 (parts m2) runs here (or B)
         const bool p2 = u2 < p.B;

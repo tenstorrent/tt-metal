@@ -104,9 +104,9 @@ constexpr float NEG_BIG = -1.0e30f;
 constexpr uint32_t SCR_TS_OFF = 27648;  // scratch: debug timestamps (BRISC words 0-31, NCRISC 32-47, TRISC 48-63)
 
 struct UserPlan {
-    uint32_t n, cg;
-    uint16_t ntr, nch, tr0, ch0, pp0, np;  // np partials, the first one at index pp0 of the flattened list
-    uint16_t active, sparse;
+    uint32_t n, cg, ntr, nch, tr0, ch0, pp0, np;  // np partials, the first one at index pp0 of the flattened list
+    bool active() const { return n != 0; }        // (pos < 0: inactive slot, n = 0)
+    bool sparse() const { return ntr != 0; }      // (cg > TOPK_G)
 };
 
 struct Plan {
@@ -127,17 +127,15 @@ struct Plan {
         for (uint32_t i = 0; i < B; ++i) {
             UserPlan& p = u[i];
             const int32_t ps = pos[i];
-            p.active = ps >= 0;
-            p.n = p.active ? static_cast<uint32_t>(ps) + 1 : 0;
+            p.n = ps >= 0 ? static_cast<uint32_t>(ps) + 1 : 0;
             p.cg = p.n / GROUP;
-            p.sparse = p.cg > TOPK_G;
-            p.ntr = p.sparse ? (p.cg + 31) / 32 : 0;
-            p.nch = !p.active ? 0 : (p.sparse ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
+            p.ntr = p.cg > TOPK_G ? (p.cg + 31) / 32 : 0;
+            p.nch = !p.active() ? 0 : (p.sparse() ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
             p.tr0 = TR;
             TR += p.ntr;
             CH += p.nch;
-            any_sparse |= p.sparse;
-            Bh = p.active ? i + 1 : Bh;
+            any_sparse |= p.sparse();
+            Bh = p.active() ? i + 1 : Bh;
         }
         hlp = (8 * Bh <= NC && NC >= 2 * Bh + B) ? 2 : ((4 * Bh <= NC && NC >= Bh + B) ? 1 : 0);
         const uint32_t NS = NC - hlp * Bh;
@@ -194,7 +192,7 @@ struct Plan {
             v = NC - 1 - Bh - c;
             mask = 2;
         }
-        return (v < B && u[v].active) ? v : B;
+        return (v < B && u[v].active()) ? v : B;
     }
     // score range of core c: [tr_lo(c), tr_lo(c + 1))
     uint32_t tr_lo(uint32_t c) const {
