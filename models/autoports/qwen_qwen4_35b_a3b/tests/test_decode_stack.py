@@ -96,6 +96,36 @@ def park_test(args, mesh, st, ds, gdir, B):
     return same, times
 
 
+def gaps(args, mesh, st, ds, B):
+    """device timeline of one traced step (probes on; QMK_NO_POOL so every program has its own probe array): per
+    program the first kernel start, the last mark, and the gap to the next program's first kernel start (chip 0)"""
+    ds.run()
+    ttnn.synchronize_device(mesh)
+    ds.capture()
+    for _ in range(3):
+        ds.replay(blocking=True)
+    rows = []
+    for (kind, L), prog in zip(ds.keys, ds.programs):
+        m = prog.marks()[0]
+        st0 = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
+        ends = [int(v[o + k]) for v in m.values() for o in (0, 32) for k in range(32) if int(v[o + k]) > 0]
+        rows.append((f"{kind}{'' if L is None else L}", min(st0), max(ends)))
+    W, f = 1 << 32, 1350.0  # 32-bit wall clock at AICLK MHz
+    base = rows[0][1]
+    tot_gap = 0.0
+    for i, (n, s0, e) in enumerate(rows):
+        dur = ((e - s0) % W) / f
+        gap = ((rows[i + 1][1] - e) % W) / f if i + 1 < len(rows) else 0.0
+        tot_gap += gap
+        print(
+            f"  {n:8s} start {((s0 - base) % W) / f:8.1f} us  dur {dur:6.1f} us  gap to next {gap:5.1f} us", flush=True
+        )
+    span = ((rows[-1][2] - base) % W) / f
+    print(f"gaps: {len(rows)} programs, device span {span:.0f} us, sum of gaps {tot_gap:.0f} us "
+          f"({tot_gap / max(1, len(rows) - 1):.1f} us per program boundary)", flush=True)  # fmt: skip
+    ds.release()
+
+
 def per_layer(args, mesh, st, ds, gdir, layers, P, ids, B):
     """diagnostic: every step runs the programs one at a time (host dispatch) and reads the stream after each layer:
     chained (the stack's own stream) vs the layer's golden stream_out; --forced: each layer's input is the golden
@@ -138,12 +168,16 @@ def run(args):
         st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir)
         st.load_prefilled(gdir, range(B))
         res["state_s"] = time.time() - t0
-        ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False, head=args.head)
+        ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=args.gaps,
+                         head=args.head)  # fmt: skip
         res["weights_s"], res["build_s"] = ds.load_s, ds.build_s
         if args.park:
             same, tm = park_test(args, mesh, st, ds, gdir, B)
             res.update(park_same=same, **tm)
             ok = same
+            raise _Done
+        if args.gaps:
+            gaps(args, mesh, st, ds, B)
             raise _Done
         if args.per_layer:
             per_layer(args, mesh, st, ds, gdir, layers, P, ids, B)
@@ -253,6 +287,7 @@ def main():
     p.add_argument("--min-pcc", type=float, default=0.999)
     p.add_argument("--cache", default=None)
     p.add_argument("--json", default=None)
+    p.add_argument("--gaps", action="store_true", help="device timeline per program (run with QMK_NO_POOL=1)")
     p.add_argument("--time-pos", type=int, default=None, help="timing with the decode rows at this position")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
