@@ -157,7 +157,7 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import PRODUCER, free_cores
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import XL1, QsaMk
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import XL1, QsaMk, mc_rects
 
     b = MkBuilder(mesh, batch=B, tiny=args.builder_tiny)
     tr = b.tr
@@ -183,7 +183,8 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     mv_out = b.add(Matvec("out_proj", w_out, xo))
     prog = b.build()
     print(
-        f"layer-cfg: QSA on {len(cores)} cores (first {cores[:3]}), TR {tr}, mc {stg.st.last_mc if hasattr(stg.st, 'last_mc') else '-'}"
+        f"layer-cfg: QSA on {len(cores)} cores (first {cores[:3]}), TR {tr}, "
+        f"mc {mc_rects([tuple(b.noc_xy(c)) for c in cores])}"
     )
     state = dict(ok=True)
 
