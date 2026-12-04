@@ -347,7 +347,12 @@ def main():
     ap.add_argument("--golden", action="store_true")
     ap.add_argument("--chunked", action="store_true")
     ap.add_argument("--time", type=int, nargs="*", default=[])
-    ap.add_argument("--wdtype", default="bf16", help="projection / o_proj weights: bf16 | bf8 (golden case)")
+    ap.add_argument(
+        "--wdtypes",
+        nargs="*",
+        default=["bf16"],
+        help="golden case per weight dtype (bf16 | bf8); " "--chunked runs with the first",
+    )
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     ap.add_argument(
         "--rand-mask-tiles",
@@ -377,7 +382,10 @@ def main():
         if args.time:
             part(run_time)
         if args.golden or args.chunked:
-            ok &= part(run_golden)
+            chunked = args.chunked
+            for i, wd in enumerate(args.wdtypes):
+                args.wdtype, args.chunked = wd, chunked and i == 0
+                ok &= part(run_golden)
     finally:
         close_mesh(mesh)
     print("PASS" if ok else "FAIL")
