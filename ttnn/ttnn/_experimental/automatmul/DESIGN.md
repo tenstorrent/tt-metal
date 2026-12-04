@@ -4784,6 +4784,14 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   swap variant (weights on NoC1) of kv512_bf4 k2 the pick (8.14 priced) where it measures 10.89 vs 9.05 unswapped.
 - **Decision: a first response waits behind the other readers' own pieces.** `l_first` priced the door wait as (k - 1)
   16 KB packets; a row-strided reader's queued request is its strip row. Now the sum of the other readers' pieces.
+- **Result (CMP protocol, ABBA, P / 10-call, stamped AICLK; amm = this tree, tt = main 21a3626 + #67360 re-timing
+  CMP's winners; `qwen38-mm-bw/fp_model/ISR_HANDOVER.md` §3).** QB2 (p04t01 die 0) L1-sharded decode, in place / tt best
+  same I/O: geomean 0.918 P / 0.908 10-call (CMP: 1.011 / 1.000), 16 / 2 / 2 (P); losses g31_qkv_sl 1.145 and l8_lmh 1.034
+  (ISR-1). L1-interleaved decode 0.813, prefill 0.854, no loss. Galaxy (d05u08 chip 0): Llama-70B decode 5 / 5 (l70_qkv
+  1.078 -> 0.810), qwen36 TP8 3 / 3, glx_l8_qkv 1.516 -> 0.970; losses g31_qkv_sl 1.056, l8_lmh 1.030 (ISR-1) and two
+  column-split picks the QB2 dies run fast and this die slow: q27_gateup c2 65.1 vs c1 58.3 (QB2 54.5 vs 60.5), l8_down
+  c2 43.6 vs c1 33.8 (QB2 34.5 vs 33.6). Profile (`fp_model/isr/out/prof_gx.jsonl.z`): bank 0's six row-11 readers end
+  11-12 us after every other bank's: ISR-1 again, made worse by the split's deeper door-4 backlog (§4 ISR-1).
 - **Rejected (measured, not landed): the request VC map and a shallower ring for the in-place stream.** g31_qkv_sl
   P1c1k1 loses to tt (29.40 vs 27.86 us): bank 0's readers (door (0,11)) end 3-4 us after the other banks' (profile
   `fp_model/isr/out/prof_p.jsonl.z`); their row-11 requests pass door 4's router on the same VC (bank & 3 = 0), the
@@ -5585,6 +5593,25 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the exabox `bh_110a_sc16` Galaxies are is not known (their single-galaxy QSFP ports may go to other galaxies): there
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
+
+- **ISR-1: bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1), now the in-place stream's largest loss.** With
+  the issue loop fixed (§2.24) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
+  other banks (its readers' requests pass door 4's router on VC 0). Measured fixes (kernel A/B, p03t08): VC (bank & 3) ^
+  (bank >> 2) 29.40 -> 27.30 us, bank 4 alone on VC 1 27.29, 2-4 blocks in flight 27.18-27.32; each costs 0.5-6 % on
+  other cases (g31_qkv_full, l8_gateup, l8_o, q27_lmh, q27_gateup). The same coupling is CMP's loss D on the heads
+  (l8_lmh; BSM: VC map -4.7 % on the head), and on the Galaxy die d05u08 it turns two column-split picks into losses
+  (q27_gateup c2 65.1 us vs c1 58.3 vs tt 57.6; l8_down c2 43.6 vs c1 33.8 vs tt 33.7: bank 0's row-11 readers end 11-12
+  us late) that the QB2 dies run fast (q27_gateup c2 54.5 vs c1 60.5). The loss is die-dependent: g31_qkv_sl P1c1k1 with the new kernel 29.4 us on p03t08 and on Galaxy
+  d05u08 chip 0, 31.9 on p04t01 (old kernel 31.8-31.9 on p03t08 / p04t03). Price `req_hol` with the request tree's shares, then choose the VC map / depth per plan.
+- **ISR-2: the door's per-response floor (T_RESP_MIN 32).** Measured only at 1.35 GHz; whether it is AICLK cycles (an
+  NIU) or DRAM-side ns decides its Galaxy (0.8 GHz) value. It over-prices 12 readers of 576 B (q27_qkvg c3 25.8 vs 32
+  cycles). Probe: 1 bank, 4 / 6 / 8 / 12 endpoint-row and off-row readers, 576-2304 B, at 2 clocks.
+- **ISR-3: short-K tail (CMP loss C).** l8_o P1c1k1 11.83 measured vs 10.60 priced, c2 11.28 vs 10.41: the model
+  under-prices both, c1 by 1.2 us (q27_o c1 12.38 vs 10.79). Profile (`fp_model/isr/out/prof_p*`): the c1 output
+  writes end 1.6 us after the weight stream (c2 1.0). The price now picks c2 for l8_o / ttt8_wo (wins); the c1 tail term
+  is open.
+- **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
+  unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
 ## 5. Contradictions between sources (latest state)
 
