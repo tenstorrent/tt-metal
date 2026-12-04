@@ -123,6 +123,17 @@ TEST_F(LinearOpTest, LinearBackwardSkipsUnneededGradients) {
     const auto upstream = ttml::core::from_xtensor(
         ttml::test_utils::make_uniform_xarray<float>(Shape4{2U, 1U, 64U, 96U}, -1.0F, 1.0F, 4U), device);
 
+    // Warm backward programs so one-time kernel-binary DRAM allocations do not inflate the reference measurement.
+    {
+        auto x_warm = ttml::autograd::create_tensor(x_val, /*requires_grad=*/true);
+        auto w_warm = ttml::autograd::create_tensor(w_val, /*requires_grad=*/true);
+        auto b_warm = ttml::autograd::create_tensor(b_val, /*requires_grad=*/true);
+        auto out_warm = ttml::ops::linear_op(x_warm, w_warm, b_warm);
+        out_warm->set_grad(upstream);
+        out_warm->backward();
+        ttml::autograd::ctx().reset_graph();
+    }
+
     // Reference: all three operands require gradients; also capture DRAM allocations to verify skipped paths allocate
     // less.
     auto x_ref = ttml::autograd::create_tensor(x_val, /*requires_grad=*/true);

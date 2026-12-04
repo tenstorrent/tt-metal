@@ -310,6 +310,8 @@ TEST_F(MatmulsTest, MatMulOpSkipsUnneededGradients) {
         return allocs;
     };
 
+    // Warm backward programs so one-time kernel-binary allocations do not skew full_allocs.
+    (void)measure_allocs(true, true);
     const int64_t full_allocs = measure_allocs(true, true);
     ASSERT_GT(full_allocs, 0);
     EXPECT_LT(measure_allocs(true, false), full_allocs);
