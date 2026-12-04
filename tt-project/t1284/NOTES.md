@@ -1,4 +1,11 @@
-# Task 1284: land the 8-bit chunk-join fade fix (pick A of message id 2966)
+# Task 1284: the 8-bit chunk-join fade fix, prepared for ltx-rt (option A of ask 2970; NOT pushed)
+
+CORRECTION 12-03 17:32 (message ids 2971 and 2976; coordinator update turn 4665.1): the 'A' of message id 2966 was
+the chat agent's pick, not the user's own words. The user has not answered ask 2970. This task does steps 1-4 and
+pushes NOTHING: no ttp push, no 'landed:' note, no note to sulphur, no superseded 1278, no notify. The commit
+stays on the local branch. Hand-off: JOIN-V 'not pushed: waits for the user's own answer', result.json no_push set.
+Post a `ttp note` line starting 'join:' with the JOIN-S and JOIN-D numbers and the page path the minute they exist.
+Obligations o413 and o379: `ttp obligation progress` at least every 2 h (done 17:38); receipt only when it lands.
 
 The one notes file of this task. Read it alone after a compact. Times PST.
 
@@ -35,8 +42,12 @@ The one notes file of this task. Read it alone after a compact. Times PST.
     not equal: CPU decode again from this clip's rows, a copy of t1254/vae17.py stage L, over 2 h, detached).
     Then: harness/bin/fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I -B t1284/join1284.py
     device /home/smarton/fasth3/data/t1284/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv   (lines B1, B2 -> rows-device.*)
-- Step 4 (look, page), step 5 (verdict, push): not started. On pass: -land branch from origin/ltx-rt with the
-  one code commit, ttp push --detach, ttp landed --task, note 'landed:', note --to sulphur, superseded 1278.
+- RULE-JOIN.txt addendum 17:36 (before the device clip was opened; no line changed): the 0.07 line is option A's,
+  not yet accepted by the user; nothing is pushed. New sha256 b221b0865a17f43de9f454e9b1061079c7d019e52bf87086ccab1edd339718d0.
+  The text as written at 17:20 is kept at /home/smarton/fasth3/data/t1284/RULE-JOIN.as-written-1720.txt.
+- Step 3: pair gate passed 17:30:47, blx04 job 551 submitted 17:31:50 (clip.1), behind jobs 549 and 550.
+- Step 4 (look, page): tooling t1284/look1284.py (python_env python, -I), run after join1284.py device.
+- Step 5 (new): no push. Hand off numbers and page.
 
 ## Facts for the later steps
 - Saved decodes: /home/smarton/fasth3/data/t1254/L/dec (4 CPU decodes of job 366's latents, authors' code, about
