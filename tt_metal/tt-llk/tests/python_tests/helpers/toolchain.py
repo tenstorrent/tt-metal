@@ -25,9 +25,8 @@ SFPI_STRICT_ENV = "LLK_SFPI_STRICT"
 # Where the SFPI deb and rpm packages install; tt-metal's JIT falls back to it as well (jit_build/build.cpp).
 SYSTEM_SFPI_ROOT = Path("/opt/tenstorrent/sfpi")
 
-# The first release that knows every flag the harness passes: the newest is Quasar's
-# -mcpu=tt-qsr32-vector-tensix (TestConfig.QUASAR_VECTOR_MCPU), which 8.1.0 rejects as an unknown CPU.
-# What an LLK tree's own sources need is its pin, often newer.
+# The first release that knows every flag the harness passes: 8.1.0 rejects Quasar's
+# -mcpu=tt-qsr32-vector-tensix (TestConfig.QUASAR_VECTOR_MCPU).
 MIN_SFPI_VERSION = (8, 2, 0)
 
 _COMPILER = Path("compiler") / "bin" / "riscv-tt-elf-g++"
