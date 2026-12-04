@@ -7,7 +7,8 @@ The window is every instruction of run_kernel reachable from the start of the TI
 functions those instructions call. The zone is found by its id in the inline lui of its START/END entry word
 (profiler.h zone_scoped). Branch targets inside the window are written as
 positions in the window and jumps out of it as "out", so moving code leaves the fingerprint unchanged and a change
-to an executed instruction changes it.
+to an executed instruction changes it. Zone ids are a hash of the source line, so they are left out too: a test
+edit that only shifts a line does not change it.
 """
 
 import hashlib
@@ -64,10 +65,10 @@ def _zone_lui(mnemonic, operands):
     return {0xA: "start", 0xB: "end"}.get(imm >> 16), imm & 0xFFFF
 
 
-def _starts(insns, k):
+def _starts(insns, k, ids=None):
     _, mnemonic, operands = insns[k]
     lui = _zone_lui(mnemonic, operands)
-    return lui is not None and lui[0] == "start"
+    return lui is not None and lui[0] == "start" and (ids is None or lui[1] in ids)
 
 
 def _ends(insns, k, ids):
@@ -86,7 +87,8 @@ def _region(insns, start, ids):
     while todo:
         k = todo.pop()
         while k < len(insns) and k not in seen:
-            if k != start and _starts(insns, k):
+            # The compiler can load the same zone's start word again inside the zone; only another zone ends it.
+            if k != start and _starts(insns, k) and not _starts(insns, k, ids):
                 break
             seen.add(k)
             order.append(k)
@@ -129,6 +131,8 @@ def _window(insns, elf_bytes):
         region = _region(insns, k, ids)
         if any(_ends(insns, x, ids) for x in region):
             found.append(region)
+    # A start inside another start's window is that zone's word loaded again, not a zone of its own.
+    found = [r for r in found if not any(r[0] in o and o[0] != r[0] for o in found)]
     return min(found, key=len) if found else None
 
 
@@ -149,6 +153,9 @@ def _normalise(mnemonic, operands, function, positions):
             return f"#{positions[addr]}" if addr in positions else "#out"
         return f"{symbol}+{m.group(3) or '0'}"
 
+    lui = _zone_lui(mnemonic, operands)
+    if lui and lui[0]:
+        operands = f"{operands.split(',')[0]},zone-{lui[0]}"
     return f"{mnemonic} {_TARGET.sub(repl, operands)}"
 
 
