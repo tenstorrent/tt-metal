@@ -882,6 +882,28 @@ def test_halo_rows_refuses_a_position_without_carry(env, monkeypatch, expect_err
     assert be.halo_rows(3, 1536, [0, 1]) == {0: "sel0", 1: "tap1"}
 
 
+def test_a_chunk_with_an_armed_tap_runs_eager(env, monkeypatch):
+    """coordinator 12-04 ~06:00Z (TRACE_B + the APC tip record): a replayed trace writes the capture's pin rows, so a chunk with an armed
+    halo tap (a window pin pointed at the tap position) runs eager (P's trace set off for that chunk, restored after, tap_eager_chunks);
+    without a tap the same chunk keeps the trace set"""
+    ft, m, p, st, tl, be = mk()
+    n = 3 * CH + 1000
+    t = toks(41, n)
+    be.begin(1, "a", 0, n, False)
+    rt = p.runtime
+    rt.ptraces = pt = object()
+    seen = []
+    orig = rt.prefill_chunk
+    rt.prefill_chunk = lambda *a, **k: (seen.append(rt.ptraces), orig(*a, **k))[1]
+    be.chunk(1, t, 0, CH, CH, False, None, False)
+    w0 = next(iter(be._windows_of(1).values()))
+    w0._tap_pin_at = 7  # (armed by halo_tap.arm)
+    be.chunk(1, t, CH, 2 * CH, CH, False, None, False)
+    del w0._tap_pin_at
+    be.chunk(1, t, 2 * CH, 3 * CH, CH, False, None, False)
+    assert seen == [pt, None, pt] and rt.ptraces is pt and be.stats["tap_eager_chunks"] == 1
+
+
 def test_switch_halos_dropped_at_release_and_after_warm(env):
     """store 17:25Z (latent wrong output): a user's switch halos never outlive its request: _release (finish, abort) and the warm drop them,
     through SwitchHalos.drop when the store has it, else its host bookkeeping held[(user, layer)]"""

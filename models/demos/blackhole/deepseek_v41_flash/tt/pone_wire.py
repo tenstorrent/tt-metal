@@ -832,11 +832,18 @@ class PoneBackend:
             self.stats["snap_skipped_chunks"] = self.stats.get("snap_skipped_chunks", 0) + 1
         # (a resumed request's chunk at h and the one after it run EAGER, PONE_WIRE_RESUME_EAGER_CHUNKS (default 2): each layer's window
         # carry class at a resume (masked carry / rtail_end) is a host choice a capture would bake in; until perf-trace keys it)
-        pt_off = r.eager_left > 0 and getattr(rt, "ptraces", None) is not None
+        # (an armed APC tap (halo_tap.arm: the window pins pointed at the tap position on the host) is filled only by an EAGER chunk: a
+        # replayed trace writes the capture's pin rows, so the tip record would be refused (apc f2a0cae13a6 / coordinator 12-04 ~06:00Z);
+        # until the pin position is device data in the trace, a chunk with an armed tap runs eager)
+        tap_armed = getattr(rt, "ptraces", None) is not None and any(
+            hasattr(w, "_tap_pin_at") for w in self._windows_of(u).values()
+        )
+        pt_off = (r.eager_left > 0 or tap_armed) and getattr(rt, "ptraces", None) is not None
         pt_saved = rt.ptraces if pt_off else None
         if pt_off:
             rt.ptraces = None
-            self.stats["resume_eager_chunks"] = self.stats.get("resume_eager_chunks", 0) + 1
+            k_ = "resume_eager_chunks" if r.eager_left > 0 else "tap_eager_chunks"
+            self.stats[k_] = self.stats.get(k_, 0) + 1
         why0 = sum(getattr(rt, "ptrace_why", {}).values()) if self.split_on else 0
         t_pre = time.perf_counter()
         try:
