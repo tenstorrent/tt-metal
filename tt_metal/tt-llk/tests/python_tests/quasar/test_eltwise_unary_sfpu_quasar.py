@@ -779,8 +779,14 @@ def prepare_comp_inputs(
         signs = torch.where(src_B_float < src_B_float.median(), -1, 1)
         values = (src_A.to(torch.int64) % big) * signs
 
+        seeds = [0, 1, -1, big, -big, 2]
+        if input_format == DataFormat.Int32:
+            # Two's complement end to end: both ends of the range, where a compare that subtracts
+            # its operands would overflow.
+            info = torch.iinfo(torch.int32)
+            seeds += [info.min, info.min + 1, info.max]
         flat = values.flatten()
-        for i, seed in enumerate([0, 1, -1, big, -big, 2]):
+        for i, seed in enumerate(seeds):
             if i < flat.numel():
                 flat[i] = seed
         return flat.reshape(values.shape).to(input_torch_format)
