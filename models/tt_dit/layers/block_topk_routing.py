@@ -35,7 +35,14 @@ with column ``i D + d`` holding ``q[i] + q[i + 8]`` or ``k[14 - 2 i] + k[15 - 2 
 rows. The real rows of a cell come from the same per-block counts (cell ``j`` of a block with ``count`` real rows has
 ``clamp(count - 16 j, 0, 16)``). In these modes the object stops after the reduce and its transport, as one
 ``ttnn.generic_op`` program without senders (``kernels/block_topk_routing/block_reduce_*.cpp``) and an all-gather of
-the reduced K: see ``reduce``.
+the reduced K behind a start barrier: see ``reduce``.
+
+Accuracy of the reduced values, stored as bf16 (the pack rounds halfway cases away from zero), for inputs that are
+zero or at least 2^-115 in size (below that the matrix engine drops low bits, and it flushes results under 2^-126).
+``fold16``: within one bf16 step of the float32 sum. ``mean16``: the engine adds the 16 weighted rows of a cell as two
+groups of 8 and rounds every term to 10 bits below the largest of its group, so a cell is within one bf16 step of the
+sum of its real rows times bf16(1 / n), or within 2^-6 of its largest term; random inputs stay within 3e-3 of that
+term, and a cell built for it reaches 1.3 * 2^-7 (``test_block_reduce_modes.py``, ``test_mean16_bound``).
 """
 
 from __future__ import annotations
@@ -232,16 +239,26 @@ class BlockTopKRouting:
         # CCL manager's all-gather sets are shared with the ring attention op's fused K/V gather.
         self._ag_sems = None
         self._ag_idx = 0
+        # The start barrier of that gather (``_gather``): an all-gather of one tile per device, with semaphores, input
+        # and output of its own.
+        self._barrier: tuple | None = None
         if reduce != "mean64":
             self._ag_sems = [
                 [ttnn.create_global_semaphore(mesh_device, ccl_manager.ccl_cores, 0) for _ in range(2)]
                 for _ in range(2)
             ]
+            self._barrier = (
+                [ttnn.create_global_semaphore(mesh_device, ccl_manager.ccl_cores, 0) for _ in range(2)],
+                from_torch(torch.zeros(1, 1, TILE, TILE), device=mesh_device, dtype=ttnn.bfloat16),
+                self._alloc([1, 1, self.sp_factor * TILE, TILE]),
+            )
             # The reduced tensors and the gathered pair exist from here on, before any trace can be captured: a
             # replay writes to its capture-time addresses. Two fetches leave the pair's turn where it was.
             self._reduced = [self._alloc([1, num_heads, self.cells_pad, self.reduced_dim]) for _ in range(2)]
             for _ in range(2):
                 ccl_manager.get_ag_ping_pong_buffer(tuple(self._reduced[1].shape), 2, sp_axis)
+            # Every device has zeroed its semaphores before any device sends an increment to a peer.
+            ttnn.synchronize_device(mesh_device)
 
     # ------------------------------------------------------------------ per-request constants
 
@@ -741,8 +758,31 @@ class BlockTopKRouting:
         ttnn.generic_op([*ins, counts, q_out, k_out], mesh)
 
     def _gather(self, reduced_k: ttnn.Tensor) -> ttnn.Tensor:
-        """All-gather the local reduced K along the ring into the CCL manager's ping-pong buffer for its shape."""
+        """All-gather the local reduced K along the ring into the CCL manager's ping-pong buffer for its shape, behind
+        a start barrier.
+
+        With a persistent output the all-gather has no start handshake: a device sends its shard at once, and the
+        fabric writes it straight into its neighbours' output buffers, whatever they are running. The devices run a
+        captured trace independently, and replays of a capture with one call (or any odd number of them) gather into
+        the same buffer back to back, so a device that is ahead would write its shard of the next replay into a buffer
+        a neighbour still reads. The barrier closes this: an all-gather of one tile per device ends on a device only
+        once every device of the ring has sent its tile, that is, has reached this call and finished all it had to
+        run before it, the readers of the previously gathered K included. Only then does any device send a shard of
+        the reduced K. The barrier itself cannot be overtaken: a device reaches its next barrier only after this
+        call's gather, which needs every device's shard, sent after that device's barrier."""
         ccl = self.ccl_manager
+        barrier_semaphores, barrier_in, barrier_out = self._barrier
+        ttnn.experimental.all_gather_async(
+            barrier_in,
+            persistent_output_buffer=barrier_out,
+            dim=2,
+            multi_device_global_semaphore=barrier_semaphores,
+            num_links=1,
+            topology=ccl.topology,
+            cluster_axis=self.sp_axis,
+            barrier_semaphore=None,
+            num_workers_per_link=1,
+        )
         semaphores = self._ag_sems[self._ag_idx]
         self._ag_idx ^= 1
         return ttnn.experimental.all_gather_async(
@@ -763,8 +803,11 @@ class BlockTopKRouting:
         source device reduced.
 
         ``reduced_q`` is this instance's persistent tensor and ``reduced_k`` the CCL manager's ping-pong buffer for
-        its shape, so consecutive calls alternate between two buffers: a peer's gather for the next call never lands
-        in the buffer this device still reads. Neither is the caller's to deallocate."""
+        its shape, so consecutive calls alternate between two buffers and a call's ``reduced_k`` stays valid through
+        the next call. Replays of a captured trace reuse the buffers of its calls (the same one every replay when the
+        capture holds one call): the start barrier of ``_gather`` keeps a peer's shard of a later call out of a buffer
+        until every device has reached that call, so whatever a device runs between two calls reads one call's
+        ``reduced_k``. Neither tensor is the caller's to deallocate."""
         assert self.reduce_mode != "mean64", "mean64 pools inside the routing program"
         assert tuple(q.shape) == (1, self.num_heads, self.rows, self.head_dim), (q.shape, self.rows)
         reduced_q, reduced_k = self._reduced

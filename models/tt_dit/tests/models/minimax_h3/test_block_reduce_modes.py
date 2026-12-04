@@ -16,10 +16,20 @@ reference of block scoring (models/tt_dit/layers/block_scoring_reference.py), on
   program, and writing the full request back restores the first result;
 * an all-gather over the same links completes afterwards.
 
+`test_one_call_capture`: replays of a capture of ONE call, never synchronized, each with another K. Every replay
+gathers into the same buffer, so the check is that no device receives a peer's shard of the next replay while it still
+reads the gathered K of the current one (the start barrier of `BlockTopKRouting._gather`).
+
+`test_mean16_bound`: mean16 on cells built against the matrix engine's rounding (`_built_cells`, `WORST_CELL`): every
+element stays within MEAN_BOUND, the limit for any input.
+
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_reduce_modes.py -k "4x8 and quick" -s --tb=short
+(the other two by name: -k test_one_call_capture, -k test_mean16_bound).
 """
 
 from __future__ import annotations
+
+import math
 
 import pytest
 import torch
@@ -55,9 +65,25 @@ HEAD_DIM = 128
 # Rows the shorter request ends before the last shard: a ragged last cell of 16 - 83 % 16 = 13 real rows.
 SHORT_BY = 83
 QUICK_ROWS = (512, 1184)
-# mean16: the largest error allowed beyond one bf16 step, as a fraction of the cell's largest term (`_check`): 16 terms,
-# each kept to about 11 bits below the largest.
+# mean16: the largest error allowed beyond one bf16 step, as a fraction of the cell's largest term (`_check`), on the
+# random inputs of `test_reduce` (measured there: up to 3e-3). It is not a limit for every input: see MEAN_BOUND.
 MEAN_TOLERANCE = 2.0**-7
+# mean16: the same error on any input (finite, in the normal range). The matrix engine adds the 16 weighted rows of a
+# cell as two groups of 8 and rounds every term to 10 bits below the largest of its group, half a unit (2^-11 of
+# that term) at most each: 14 small terms, and a few percent more from the low mantissa bits, are under 15 * 2^-11 of
+# the cell's largest term. Packing to bf16 adds less than that again whenever the result is more than one step off,
+# so the total is under 30 * 2^-11 < 2^-6. `WORST_CELL` reaches 1.3 * 2^-7.
+MEAN_BOUND = 2.0**-6
+# A full cell (bf16 bits of its 16 rows) whose mean16 result is two bf16 steps and 1.3 * 2^-7 of the largest term from
+# the mean: 1 and 1, -1 lead the two groups of 8, and every other row moves the same way when it is rounded 10 bits
+# below them (2^-11 counts as 2^-10, -1.9375 * 2^-12 is dropped).
+WORST_CELL = (0x3F80, 0x3A00, 0x3A00, 0x3A00, 0x3A00, 0xB9F8, 0xB9F8, 0xB9F8) + (0x3F80, 0xBF80) + (0xB9F8,) * 6
+# test_one_call_capture: replays per pass, and the stage between the two reads of a call's gathered K: STAGE_RUNS reduce
+# programs of STAGE_ROWS rows, with real rows on the odd ring positions only (about 2.5 ms there, 1.5 ms on the even
+# ones, which therefore reach the next replay first).
+REPLAYS = 200
+STAGE_ROWS = 2560
+STAGE_RUNS = 50
 ROWS = [
     pytest.param(512, id="quick-512"),
     pytest.param(1184, id="quick-1184"),
@@ -92,7 +118,9 @@ def _request(counts: torch.Tensor) -> RoutingRequest:
 class _Case:
     """One shape on the mesh: per-device Q and K (all different) on host and device, readback and the reference."""
 
-    def __init__(self, mesh_device, sp_axis: int, tp_axis: int, rows: int, mode: str, *, seed: int) -> None:
+    def __init__(
+        self, mesh_device, sp_axis: int, tp_axis: int, rows: int, mode: str, *, seed: int, data: tuple | None = None
+    ) -> None:
         self.mesh_device, self.sp_axis, self.tp_axis = mesh_device, sp_axis, tp_axis
         self.shape = tuple(mesh_device.shape)
         self.sp, self.tp = self.shape[sp_axis], self.shape[tp_axis]
@@ -101,12 +129,21 @@ class _Case:
         self.cells = rows // CELL
         self.cells_pad = _round_up(self.cells, 32)
         torch.manual_seed(seed)
-        # [S, TP * HEADS, rows, D]: dim 0 is sharded along the ring, dim 1 across it, HEADS heads per device.
-        self.q, self.k = (torch.randn(self.sp, self.tp * HEADS, rows, HEAD_DIM).bfloat16() for _ in range(2))
-        self.device = [
-            from_torch(x.float(), device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=[sp_axis, tp_axis, None, None])
-            for x in (self.q, self.k)
-        ]
+        # [S, TP * HEADS, rows, D]: dim 0 is sharded along the ring, dim 1 across it, HEADS heads per device. Random
+        # unless ``data`` gives Q and K.
+        if data is None:
+            data = tuple(torch.randn(self.sp, self.tp * HEADS, rows, HEAD_DIM).bfloat16() for _ in range(2))
+        self.q, self.k = data
+        self.device = [self.upload(x) for x in (self.q, self.k)]
+
+    def upload(self, x: torch.Tensor) -> ttnn.Tensor:
+        """A host tensor [S, TP * HEADS, rows, D] on the mesh, every device its own slice."""
+        return from_torch(
+            x.float(),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            mesh_axes=[self.sp_axis, self.tp_axis, None, None],
+        )
 
     def counts(self, logical_rows: int) -> torch.Tensor:
         """Per-block real rows [S, nb_pad] of a sequence of ``logical_rows`` rows laid out shard after shard."""
@@ -176,7 +213,9 @@ class _Case:
         return torch.nn.functional.pad(x, (0, 0, 0, self.cells_pad - self.cells))
 
 
-def _check(case: _Case, name: str, device: torch.Tensor, ref: dict, label: str) -> None:
+def _check(
+    case: _Case, name: str, device: torch.Tensor, ref: dict, label: str, tolerance: float = MEAN_TOLERANCE
+) -> None:
     """Device bits [S, TP * H, cells_pad, C] against the reference of tensor ``name``.
 
     Cells without a real row are zero in both modes. The device packs its fp32 accumulator to bf16 with ties away from
@@ -188,10 +227,11 @@ def _check(case: _Case, name: str, device: torch.Tensor, ref: dict, label: str) 
     fractions equal to the reference and to the float32 reference rounded with ties away from zero.
 
     mean16: the matrix engine sums the 16 terms of a cell keeping about 11 bits below the largest one, so a mean much
-    smaller than its terms is off by more than one bf16 step (measured: up to 3e-3 of the largest term). Every element
-    is within one bf16 step of the model (the sum of the real rows times bf16(1 / n), which on full cells is the
-    reference) or within MEAN_TOLERANCE of the cell's largest term; on ragged cells bf16(1 / n) is not 1 / n, and the
-    distance to the true mean is logged."""
+    smaller than its terms is off by more than one bf16 step (measured: up to 3e-3 of the largest term on random
+    inputs). Every element is within one bf16 step of the model (the sum of the real rows times bf16(1 / n), which on
+    full cells is the reference) or within ``tolerance`` of the cell's largest term: MEAN_TOLERANCE on random inputs,
+    MEAN_BOUND on any input (`test_mean16_bound`). On ragged cells bf16(1 / n) is not 1 / n, and the distance to the
+    true mean is logged."""
     n = ref["n"][:, None, :, None].expand_as(device)
     assert not (device[n == 0] & 0x7FFF).any(), f"{label} {name}: a cell without a real row is not zero"
     real = n > 0
@@ -208,7 +248,7 @@ def _check(case: _Case, name: str, device: torch.Tensor, ref: dict, label: str) 
         model, scale = ref[f"{name}_model"], ref[f"{name}_scale"]
         near = (_ordinal(device) - _ordinal(_bits(model.bfloat16()))).abs() <= 1
         error = (device.contiguous().view(torch.bfloat16).float() - model).abs()
-        ok = near | (error <= MEAN_TOLERANCE * scale)
+        ok = near | (error <= tolerance * scale)
         worst = float((error / scale.clamp(min=1e-30))[real & ~near].max()) if bool((real & ~near).any()) else 0.0
         line += f"; beyond one step of the model {int((~near).sum())}, at most {worst:.2e} of the largest term"
         ragged = real & (n < CELL)
@@ -321,3 +361,215 @@ def test_reduce(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rows, 
     for i in some:
         got = _bits(ttnn.to_torch(ttnn.get_device_tensors(gathered)[i])[0])
         assert torch.equal(got, expected), "the all-gather after the replays differs"
+
+
+def _ring_position(case: _Case, device: int) -> tuple[int, int]:
+    """(position across the ring, ring position) of a device in row-major mesh order."""
+    coord = divmod(device, case.shape[1])
+    return coord[case.tp_axis], coord[case.sp_axis]
+
+
+@RING_4X8
+@pytest.mark.parametrize(
+    ("mode", "rows"), [pytest.param("mean16", 4736, id="mean16-4736"), pytest.param("fold16", 512, id="fold16-512")]
+)
+def test_one_call_capture(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rows, reset_seeds):
+    """Replays of a capture of ONE call, with another K per replay and no synchronization between them.
+
+    Every replay gathers into the same ping-pong buffer and the devices run their replays independently, so a device
+    that is ahead must not send its shard of replay n + 1 into a neighbour's buffer while that neighbour still reads
+    the gathered K of replay n. Captured: the call, a copy of its gathered K, a stage that takes about 1 ms longer on
+    the odd ring positions than on the even ones, a second copy, and flag += |first copy - second copy|. After REPLAYS
+    replays that alternate between two K, the flag is zero on every device and the second copy is the gathered K of
+    the last K. A pass that synchronizes after every replay comes first (it checks the test itself), then two that
+    never do."""
+    case = _Case(mesh_device, sp_axis, tp_axis, rows, mode, seed=0)
+    sp = case.sp
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+
+    def make(rows: int, mode: str) -> BlockTopKRouting:
+        return BlockTopKRouting(
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            sp_axis=sp_axis,
+            num_heads=HEADS,
+            head_dim=HEAD_DIM,
+            rows=rows,
+            k_max=1,
+            reduce=mode,
+        )
+
+    routing = make(rows, mode)
+    routing.update(_request(case.counts(sp * rows)), traced=False)
+    q, k_a = case.device
+    k_b = case.upload(torch.randn(case.k.shape, generator=torch.Generator().manual_seed(1)).bfloat16())
+    k_in = case.upload(case.k)
+
+    def eager(k: ttnn.Tensor, label: str) -> tuple[dict, torch.Tensor]:
+        """One eager call on ``k``: its output and every device's gathered K, each shard that of its source device."""
+        ttnn.copy(k, k_in)
+        out = routing(q, k_in)
+        ttnn.synchronize_device(mesh_device)
+        local, gathered = (case.read(t) for t in (routing._reduced[1], out["reduced_k"]))
+        _check_gathered(case, case.grid(gathered), case.grid(local), label)
+        return out, gathered
+
+    out_a, want_a = eager(k_a, "eager, first K")
+    out_b, want_b = eager(k_b, "eager, second K")
+
+    shape = list(out_a["reduced_k"].shape)
+    first, second, flag, difference, magnitude = (routing._alloc(shape) for _ in range(5))
+    zero = from_torch(torch.zeros(shape), device=mesh_device, dtype=ttnn.bfloat16)
+
+    def accumulate() -> None:
+        ttnn.subtract(first, second, output_tensor=difference)
+        ttnn.abs(difference, output_tensor=magnitude)
+        ttnn.add(flag, magnitude, output_tensor=flag)
+
+    def flagged() -> dict:
+        """(position across the ring, ring position) of every device with a non-zero flag: its shard slots."""
+        ttnn.synchronize_device(mesh_device)
+        hit = (case.read(flag) & 0x7FFF) != 0
+        slots = hit.reshape(hit.shape[0], HEADS, sp, -1).any(3).any(1)
+        return {_ring_position(case, d): s.nonzero().flatten().tolist() for d, s in enumerate(slots) if s.any()}
+
+    # The detector itself: the two eager results (one in each ping-pong buffer) differ in every slot of every device.
+    ttnn.copy(zero, flag)
+    ttnn.copy(out_a["reduced_k"], first)
+    ttnn.copy(out_b["reduced_k"], second)
+    accumulate()
+    lit = flagged()
+    assert len(lit) == len(want_a) and all(len(slots) == sp for slots in lit.values()), f"the flag misses slots: {lit}"
+
+    stage = make(STAGE_ROWS, "mean16")
+    stage_counts = torch.zeros(sp, stage.nb_pad, dtype=torch.int32)
+    stage_counts[1::2, : STAGE_ROWS // BLOCK] = BLOCK
+    stage.update(_request(stage_counts), traced=False)
+    stage_in = from_torch(torch.zeros(1, HEADS, STAGE_ROWS, HEAD_DIM), device=mesh_device, dtype=ttnn.bfloat16)
+    stage_out = [stage._alloc([1, HEADS, stage.cells_pad, HEAD_DIM]) for _ in range(2)]
+
+    def call() -> None:
+        out = routing(q, k_in)
+        ttnn.copy(out["reduced_k"], first)
+        for _ in range(STAGE_RUNS):
+            stage._run_reduce(stage_in, stage_in, None, *stage_out)
+        ttnn.copy(out["reduced_k"], second)
+        accumulate()
+
+    call()  # every program once before the capture
+    ttnn.synchronize_device(mesh_device)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    call()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+
+    for label, synchronized in (
+        ("synchronized after every replay", True),
+        ("never synchronized, first pass", False),
+        ("never synchronized, second pass", False),
+    ):
+        ttnn.copy(zero, flag)
+        for n in range(REPLAYS):
+            ttnn.copy(k_b if n % 2 else k_a, k_in)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            if synchronized:
+                ttnn.synchronize_device(mesh_device)
+        mixed = flagged()
+        assert not mixed, (
+            f"{label}: the gathered K changed between the two reads of a replay on {len(mixed)} devices; "
+            f"(position across the ring, ring position): shard slots = {mixed}"
+        )
+        last = want_b if (REPLAYS - 1) % 2 else want_a
+        assert torch.equal(case.read(second), last), f"{label}: the gathered K of the last replay is not that of its K"
+        logger.info(
+            f"{label} [{mode}, rows {rows}]: {REPLAYS} replays of the one-call capture, the gathered K of a replay "
+            f"never changed between its two reads on any of the {len(want_a)} devices"
+        )
+    ttnn.release_trace(mesh_device, trace_id)
+
+
+def _built_cells(shape: tuple[int, ...], seed: int) -> torch.Tensor:
+    """Cells built against the matrix engine's rounding, one per element of ``shape``: bf16 [*shape, CELL].
+
+    A cell has 1 to 4 large rows, (1 + m / 128) * 2^e with any sign and mantissa (m = 0 for half of them), and small
+    rows around half a unit of the grid the engine rounds to, 10 bits below a large row: 2^-11 of it (counted as a
+    whole unit), 1.9375 / 2 or 127 / 128 of that (dropped), 129 / 128, 1.5 or 2 times that, or any mantissa in that
+    binade or the one below. In three cells of four the signs make every rounding error point the same way (rows of
+    at least half a unit take the cell's sign, smaller ones the other), as in `WORST_CELL`; one small row in 16 is
+    zero; e is -16 to 16. Every partial sum of a cell is exact in float32."""
+    g = torch.Generator().manual_seed(seed)
+    n = math.prod(shape)
+
+    def draw(high: int, columns: int = CELL) -> torch.Tensor:
+        return torch.randint(0, high, (n, columns), generator=g)
+
+    def sign(columns: int = CELL) -> torch.Tensor:
+        return (2 * draw(2, columns) - 1).float()
+
+    large = torch.rand(n, CELL, generator=g).argsort(1) <= draw(4, 1)
+    big = sign() * (1 + draw(2) * draw(128) / 128)
+    half = 2.0**-11
+    kind = draw(8)
+    fixed = torch.tensor([1.0, 1.9375 / 2, 127 / 128, 129 / 128, 1.5, 2.0])[kind.clamp(max=5)]
+    magnitude = torch.where(kind < 6, fixed, (1 + draw(128) / 128) / (1 + (kind == 7))) * half
+    one_way = torch.where(magnitude >= half, 1.0, -1.0) * sign(1)
+    small = torch.where(draw(4, 1) > 0, one_way, sign()) * magnitude * (draw(16) > 0)
+    cells = torch.where(large, big, small) * 2.0 ** (draw(33, 1) - 16)
+    return cells.reshape(*shape, CELL).bfloat16()
+
+
+@RING_4X8
+def test_mean16_bound(mesh_device, sp_axis, tp_axis, num_links, topology, reset_seeds):
+    """mean16 on inputs built against the matrix engine's rounding: every element is within one bf16 step of the
+    model or within MEAN_BOUND of the cell's largest term.
+
+    Rows 512, Q and K alike: heads 0 and 1 of every device hold `WORST_CELL` and 2^5 times it in every cell and
+    column, the other heads `_built_cells`, one cell per element of the reduced tensors. Checked on the full request
+    and, written in place, on random per-block counts (ragged cells, whose weights bf16(1 / n) use every mantissa
+    bit)."""
+    rows = 512
+    cells = rows // CELL
+    sp, tp = (tuple(mesh_device.shape)[axis] for axis in (sp_axis, tp_axis))
+    worst = torch.tensor(WORST_CELL, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()
+
+    def data(seed: int) -> torch.Tensor:
+        x = _built_cells((sp, tp * HEADS, cells, HEAD_DIM), seed).float()
+        x[:, 0::HEADS] = worst
+        x[:, 1::HEADS] = worst * 32
+        return x.permute(0, 1, 2, 4, 3).reshape(sp, tp * HEADS, rows, HEAD_DIM).bfloat16()
+
+    case = _Case(mesh_device, sp_axis, tp_axis, rows, "mean16", seed=0, data=(data(0), data(1)))
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    routing = BlockTopKRouting(
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+        num_heads=HEADS,
+        head_dim=HEAD_DIM,
+        rows=rows,
+        k_max=1,
+        reduce="mean16",
+    )
+    full = case.counts(sp * rows)
+    for label, counts in (("built cells", full), ("built cells, random block counts", case.random_counts(seed=1))):
+        routing.update(_request(counts), traced=counts is not full)
+        out = routing(*case.device)
+        ttnn.synchronize_device(mesh_device)
+        ref = case.reference(counts)
+        q_red, k_red, gathered = (
+            case.grid(case.read(t)) for t in (out["reduced_q"], routing._reduced[1], out["reduced_k"])
+        )
+        if counts is full:
+            for name, bits in (("q", q_red), ("k", k_red)):
+                for head, factor in ((0, 1), (1, 32)):
+                    got = bits[:, head::HEADS, :cells].contiguous()
+                    mean = float(worst.double().mean()) * factor
+                    error = float((got.view(torch.bfloat16).double() - mean).abs().max())
+                    logger.info(
+                        f"WORST_CELL x {factor}, reduced {name}: device values "
+                        f"{sorted(f'0x{b & 0xFFFF:04x}' for b in got.unique().tolist())}, mean {mean:.7f} = "
+                        f"0x{int(_bits(torch.tensor([mean]).bfloat16())[0]) & 0xFFFF:04x}; error at most "
+                        f"{error / (factor / CELL * MEAN_TOLERANCE):.3f} x 2^-7 of the largest term"
+                    )
+        _check(case, "q", q_red, ref, label, MEAN_BOUND)
+        _check(case, "k", k_red, ref, label, MEAN_BOUND)
+        _check_gathered(case, gathered, k_red, label)
