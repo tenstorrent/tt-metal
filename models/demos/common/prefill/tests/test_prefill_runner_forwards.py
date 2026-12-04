@@ -148,25 +148,29 @@ def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_for
     return runtime, forwards, raws, record, acks
 
 
-@pytest.mark.parametrize("forward_chunks", [1, F])
-def test_first_rank_decodes_media_refs_and_acks_only_the_chunks(monkeypatch, forward_chunks):
-    """The request loop decodes each forward's refs from its H2D metadata bytes and passes them to prefill_forward, or
-    to prefill_chunk at one chunk per forward. The D2H ack holds only the forward's chunk records, in one record built
-    on the first forward and refilled after."""
+def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
+    """At one chunk per forward the request loop decodes each forward's refs from its H2D metadata bytes and passes
+    them to prefill_chunk with the chunk's 12 B D2H ack record, built on the first forward and refilled after."""
+    runtime, forwards, _, record, acks = _run_media_loop(
+        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object()
+    )
+    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
+    assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
+    assert all(len(words) == 3 for words in acks)
+
+
+@pytest.mark.parametrize(
+    "forward_chunks, d2h_service",
+    [(F, None), (F, object()), (1, None)],
+    ids=["packed_host_acks", "packed_d2h_acks", "one_chunk_host_acks"],
+)
+def test_first_rank_with_media_passes_the_received_metadata(monkeypatch, forward_chunks, d2h_service):
+    """Unless one chunk per forward is acked over D2H, the runtime gets each forward's refs with the metadata it
+    received, and no ack record is built: a packed forward builds its per-chunk acks itself."""
     sources = FORWARDS[:2] if forward_chunks > 1 else [FORWARDS[0][:1], FORWARDS[1]]
-    runtime, forwards, _, record, acks = _run_media_loop(monkeypatch, forward_chunks, sources, d2h_service=object())
+    runtime, _, raws, _, acks = _run_media_loop(monkeypatch, forward_chunks, sources, d2h_service=d2h_service)
     entry = "prefill_forward" if forward_chunks > 1 else "prefill_chunk"
-    assert runtime.calls == [(entry, MEDIA_REFS[0], record), (entry, MEDIA_REFS[1], record)]
-    # One chunk per forward acks a single 12 B chunk record.
-    assert acks == [forward_metadata_words(chunks, forward_chunks) for chunks in forwards]
-    assert forward_chunks > 1 or all(len(words) == 3 for words in acks)
-
-
-def test_host_callback_acks_still_pass_media_refs(monkeypatch):
-    """Without a D2H ack service the runtime still gets each forward's refs, with the metadata it received; no ack
-    record is built."""
-    runtime, _, raws, _, acks = _run_media_loop(monkeypatch, F, FORWARDS[:2])
-    assert runtime.calls == [("prefill_forward", MEDIA_REFS[k], raws[k]) for k in range(2)]
+    assert runtime.calls == [(entry, MEDIA_REFS[k], raws[k]) for k in range(2)]
     assert acks == []
 
 
