@@ -42,6 +42,8 @@ def media_rows_of(reader, hidden: int, refs) -> Callable:
     bufs = reader.fetch_batch([FetchRequest(key) for key in keys])
     values = {}
     for key, buf in zip(keys, bufs, strict=True):
+        if isinstance(buf, BaseException):
+            raise buf
         kind = Header.read(buf).kind
         if kind != "image":
             raise ValueError(f"media key {key.hex()} holds {kind!r}; Kimi prefill splices image rows only")

@@ -202,15 +202,17 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         finally:
             model = getattr(self, "model", None)
             traced = getattr(model, "traced_media", None)
-            if traced is not None:
-                model.traced_media = None
-                traced.release()
-            reader, self.media_embedding_reader = self.media_embedding_reader, None
-            if reader is not None:
-                try:
-                    reader.close()
-                except Exception:
-                    logger.exception("[kimi_k3] closing the media embedding reader")
+            try:
+                if traced is not None:
+                    model.traced_media = None
+                    traced.release()
+            finally:
+                reader, self.media_embedding_reader = self.media_embedding_reader, None
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        logger.exception("[kimi_k3] closing the media embedding reader")
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
         """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has

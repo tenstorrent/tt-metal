@@ -217,6 +217,10 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     # Every ref is checked against its value up front, not only the refs plan_media_splice asks for.
     with expect_error(ValueError, "stored value has 4 tokens"):
         media_rows_of(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
+    # A reader that returns a key's error in its slot, instead of raising it, has that error raised.
+    failing = SimpleNamespace(fetch_batch=lambda reqs: [StoreUnavailable("evicted")])
+    with expect_error(StoreUnavailable, "evicted"):
+        media_rows_of(failing, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
 
 
 def test_chip_major_rows_must_be_the_placeholder_where_a_ref_covers_them(expect_error):
@@ -412,6 +416,22 @@ def test_release_trace_logs_a_failed_reader_close(monkeypatch):
     runtime.release_trace()
     reader.close.assert_called_once()
     assert runtime.media_embedding_reader is None
+
+
+def test_release_trace_closes_the_reader_when_the_traced_release_fails(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    monkeypatch.setattr(TtPrefillRuntime, "release_trace", lambda self: None)
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = Mock()
+    runtime.model.traced_media.release.side_effect = RuntimeError("device")
+    runtime.media_embedding_reader = reader = Mock()
+    with expect_error(RuntimeError, "device"):
+        runtime.release_trace()
+    reader.close.assert_called_once()
+    assert runtime.media_embedding_reader is None
+    assert runtime.model.traced_media is None
 
 
 def _media_run_params():
