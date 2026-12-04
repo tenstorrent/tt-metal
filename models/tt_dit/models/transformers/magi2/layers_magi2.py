@@ -1239,6 +1239,17 @@ def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, k_ch
     return (q1, None, True) if c1 < c0 else (q0, w0, False)
 
 
+def sdpa_single_chunk(rows: int, heads: int, cores: int, busiest_tiles: int, max_q_tiles: int = 12) -> int | None:
+    """Q chunk tiles that give every core at most one Q chunk (K / V then stream once per ring step instead of once
+    per Q chunk, and Q and the running state stay in L1), if one of at least 8 and at most max_q_tiles tiles keeps the
+    busiest core's Q tiles <= busiest_tiles; else None. a59: q384 / k384 on 116 cores at full size, 7.0 vs 7.2 ms."""
+    t = math.ceil(rows / TILE)
+    for qt in range(8, max_q_tiles + 1):
+        if heads * math.ceil(t / qt) <= cores and qt <= busiest_tiles:
+            return qt
+    return None
+
+
 # a50 (row-split residual, transformer_magi2.ROWSPLIT): sequences padded so each SP device's rows split into whole
 # tiles over the TP devices too (pad rows are padding as before). 1 = the old padding (multiple of 32 * sp).
 ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI2_ROWSPLIT", "1") == "1" else "1")),

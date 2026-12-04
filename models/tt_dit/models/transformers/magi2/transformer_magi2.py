@@ -47,6 +47,7 @@ from .layers_magi2 import (
     rope_head_perm,
     sdpa_auto_chunks,
     sdpa_auto_chunks_extra,
+    sdpa_single_chunk,
     sdpa_setup,
     select_rows,
     split_heads,
@@ -87,6 +88,8 @@ SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
 # a59: with auto, the ring SDPA also runs on the reserved CCL row's cores the all-gather leaves free (116 instead of 108
 # workers on the 12 x 10 grid: q chunk 192, 2 per core, busiest core 12 Q tiles instead of 14).
 SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "0") == "1"
+# a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (q384 at full size; 0 keeps q192 / k512)
+SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "384"))
 # a59: ring SDPA kernel runs each Q row group's P@V inside the Q@K^T phase (SDPAProgramConfig.interleave_pv;
 # bit-identical; needs even Q chunks, e.g. q192 with MAGI2_SDPA_EXTRA)
 SDPA_INTERLEAVE = os.environ.get("MAGI2_SDPA_IL", "0") == "1"
@@ -540,7 +543,14 @@ class PreviewAttention(Module):
             ccl_cores = 2 * ccl.num_links
             extra = max(g.x - ccl_cores, 0) if self.sdpa_extra else 0
             q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, heads, g.x, g.y - 1, self.sdpa_auto_k, extra)
-            pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=self.sdpa_auto_k, reserve="row",
+            k_chunk = self.sdpa_auto_k
+            if use_extra and SDPA_EXTRA_SINGLE_K:  # one Q chunk per core where it does not add busiest-core work
+                cores = g.x * (g.y - 1) + extra
+                per_core = math.ceil(heads * math.ceil(rows / 32 / (q_chunk // 32)) / cores)
+                qt = sdpa_single_chunk(rows, heads, cores, per_core * (q_chunk // 32))
+                if qt:
+                    q_chunk, k_chunk = qt * 32, SDPA_EXTRA_SINGLE_K
+            pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
                                        worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores, interleave_pv=self.sdpa_interleave)  # fmt: skip
             self._sdpa_configs[rows] = (pc, offset)
