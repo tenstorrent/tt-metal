@@ -155,11 +155,39 @@ def session(monkeypatch, tmp_path) -> Path:
 
 
 def test_the_include_flag_follows_the_toolchain(session, monkeypatch):
-    """Relative for the in-tree toolchain: the flag is hashed into every variant id and must not move."""
+    """Relative for the in-tree toolchain, which is also how every variant id spells it."""
     assert TestConfig.sfpi_include_flag() == "-Isfpi/include"
 
     monkeypatch.setattr(TestConfig, "SFPI_ROOT", session / "elsewhere")
     assert TestConfig.sfpi_include_flag() == f"-I{session}/elsewhere/include"
+
+
+def test_the_variant_id_does_not_follow_the_toolchain(session, monkeypatch):
+    """A consumer with another toolchain root, or none, must find the ELFs a producer built."""
+
+    def variant_id() -> str:
+        monkeypatch.setattr(
+            TestConfig, "INCLUDES", [TestConfig.sfpi_include_flag(), "-I../common"]
+        )
+        configuration = TestConfig(
+            "sources/eltwise_unary_datacopy_test.cpp", skip_build_header=True
+        )
+        configuration.generate_variant_hash()
+        return configuration.variant_id
+
+    in_tree = variant_id()
+    monkeypatch.setattr(TestConfig, "SFPI_ROOT", session / "elsewhere")
+    assert variant_id() == in_tree
+
+
+def test_a_hash_only_session_keeps_the_stamp_of_the_producer(session, monkeypatch):
+    """--check-variant-collapse keeps the ELFs it inspects, so it must not restamp them."""
+    stamp = session / "artefacts/sfpi.version"
+    stamp.write_text("the producer's\n")
+    monkeypatch.setattr(TestConfig, "HASH_ONLY", True)
+
+    TestConfig.check_toolchain()
+    assert stamp.read_text() == "the producer's\n"
 
 
 def test_a_session_without_a_toolchain_fails_only_where_it_compiles(
