@@ -108,7 +108,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
     ttnn::bind_function<"all_to_all_matmul", "ttnn.experimental.">(
         mod,
         R"doc(
-        Fused all-to-all and per-head matmul over a ring, in either direction (``in_dim``, ``out_dim``):
+        Fused all-to-all and per-head matmul over a ring or a line, in either direction (``in_dim``, ``out_dim``):
         (1, 2) head-sharded -> sequence-sharded, then the matmul (the default; below), or (2, 1) the matmul first,
         then sequence-sharded -> head-sharded (the converse; see ``in_dim``).
 
@@ -138,19 +138,20 @@ void bind_all_to_all_matmul(nb::module_& mod) {
             qk_rope_head_dim (int, optional): q-stem mode (the MLA early-Q stem in one call). The input is then the
                 unsplit q_b_proj output (1, 1, S, Hl*(K+R)) per device, R = qk_rope_head_dim, K = weight.shape[2]:
                 head j's columns [j*(K+R), j*(K+R)+K) go through the exchange + matmul, its R rope columns through
-                the same exchange only. DRAM or L1 interleaved input; Ring, S/G a multiple of 32.
+                the same exchange only. DRAM or L1 interleaved input; Ring or Linear, S/G a multiple of 32.
             rope_memory_config (ttnn.MemoryConfig, optional): q-stem mode: rope_seq placement (interleaved).
                 Defaults to DRAM.
             in_dim (int): 1 (default) or 2. With ``out_dim``: (1, 2) is the op above; (2, 1) the converse, for the
                 chip at ring position r with attn_j the input of ring chip j:
                 ``out_r[0, h, T*j + t, :] = attn_j[0, H/G*r + h, t, :] @ weight[0, H/G*r + h, :, :]``.
                 Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR, DRAM or L1 interleaved;
-                weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring topology,
-                num_links 2, output L1 interleaved, compute_kernel_config defaults to HiFi2 without fp32 DEST
-                accumulation (fp32_dest_acc_en=True is refused), no q-stem. Returns
-                (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1. H a multiple of G; T, L and V multiples of 32,
-                V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x
-                (1, 64, 512, 256)); a 4-chip ring.
+                weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring or Linear
+                topology, num_links 2, output L1 interleaved by default or DRAM interleaved (``memory_config``),
+                compute_kernel_config defaults to HiFi2 without fp32 DEST accumulation (fp32_dest_acc_en=True is
+                refused), no q-stem. Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, in ``memory_config``
+                (L1 by default). H a multiple of G; T, L and V multiples of 32, V <= 256 (e.g. Kimi K3.1
+                (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)); 4 chips
+                along ``cluster_axis``.
             out_dim (int): 2 (default) or 1; see ``in_dim``.
             row_blocks (int): q-stem mode: each device's S/G rows go through the exchange + matmul as this many
                 blocks inside the one call, so a block's matmul overlaps the next block's exchange. S/G a multiple
