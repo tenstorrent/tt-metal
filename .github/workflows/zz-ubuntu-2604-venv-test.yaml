@@ -39,11 +39,16 @@ jobs:
       - name: install_dependencies.sh
         run: sudo ./install_dependencies.sh
 
-      - name: build_metal.sh
-        run: ./build_metal.sh
-
+      # Run 47333942659 used the INSTALLING.md order (build, then venv) and the
+      # bindings were built for the system Python 3.14. This run builds with the
+      # 3.12 venv active, so build_metal.sh picks the venv's python3.
       - name: create_venv.sh
         run: ./create_venv.sh
+
+      - name: build_metal.sh with the venv active
+        run: |
+          source python_env/bin/activate
+          ./build_metal.sh
 
       - name: Check venv Python and import ttnn
         run: |
