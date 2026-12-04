@@ -22,6 +22,8 @@
 // ~nothing). Only DM kernel sources include this header (stages/qsa.hpp); stages included after it in the same
 // generated kernel source are size-optimized as well.
 #pragma GCC optimize("Os")
+// the per-step hot paths stay at O2 (Os costs several µs per step in the input reads and the top-k loops)
+#define QSA_HOT __attribute__((noinline, optimize("O2")))
 
 namespace qsa {
 
@@ -339,7 +341,7 @@ FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
 
 // score phase, before barrier 1: the page-table entries of this core's compressed-key tile rows, and the first tile
 // rows themselves (as many as CB_KC holds; not the row a completing group is being written into: it stops there)
-FORCE_INLINE void br_prefetch(Ctx& x) {
+__attribute__((noinline)) void br_prefetch(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
     volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
@@ -387,7 +389,7 @@ FORCE_INLINE void br_prefetch(Ctx& x) {
 }
 
 // score phase: this core's compressed-key tile rows, one segment (OP_SCORE) per user
-FORCE_INLINE void br_score(Ctx& x) {
+__attribute__((noinline)) void br_score(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
     volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
@@ -458,7 +460,7 @@ __attribute__((noinline)) void red_pull(const Ctx& x, uint32_t off, uint32_t n) 
     }
 }
 
-FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
+__attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     uint32_t first, nc;
     p.contributors(u, first, nc);
@@ -532,7 +534,7 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
 }
 
 // attention gathers of this core's chunks; one OP_ATT per partial
-FORCE_INLINE void br_attend(Ctx& x) {
+__attribute__((noinline)) void br_attend(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.ch_lo(x.a.me), hi = p.ch_lo(x.a.me + 1);
     uint32_t k = lo;
@@ -696,13 +698,13 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
 #if defined(COMPILE_FOR_NCRISC)
 // ------------------------------------------------------------------------------------------------------------ NCRISC
 // one 64-B row piece of input tile j (user row u, column half) -> local tile row r
-__attribute__((noinline)) void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint32_t r) {
+QSA_HOT void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint32_t r) {
     for (uint32_t h = 0; h < 2; ++h) {
         rd(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
     }
 }
 // cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
-__attribute__((noinline)) void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
+QSA_HOT void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
     for (uint32_t r = r0; r < r1; ++r) {
         for (uint32_t h = 0; h < 2; ++h) {
             rd(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
@@ -721,7 +723,7 @@ __attribute__((noinline)) void copy_words(uint32_t dst, uint32_t src, uint32_t n
 // prologue part 2 inputs of user u (the owner, or the helper core: then also CB_ROPE); the page of the new token
 // (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked / unused rows never
 // reach an output row)
-__attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope, uint32_t mask) {
+QSA_HOT void nc_in2(Ctx& x, uint32_t u, bool rope, uint32_t mask) {
     const uint32_t pos = x.pl->u[u].n - 1;
     const bool qk = mask & 1, vg = mask & 2;
     if (qk) {
@@ -780,7 +782,7 @@ __attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope, uint32_t ma
 // owner prologue part 1: the inputs (indexer q and the compression inputs first: part 1 of the TRISC prologue starts
 // on them; then the part-2 inputs), the tail slot, on a group completion the compressed-key row; returns when q_idx
 // (CB_QI) is packed (the score cores read it after barrier 1)
-FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
+QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
     const UserPlan& up = x.pl->u[u];
     const uint32_t pos = up.n - 1;
     const bool comp = pos % 4 == 3;
@@ -886,7 +888,7 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
 
 // owner prologue part 2: the k | v cache row; returns when q and the gates are packed (read by the attention cores /
 // the combine)
-FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
+__attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
     const uint32_t pos = x.pl->u[u].n - 1;
     ts_mark(10);
     // cache row halves: k = row 4 of QK16 (part 2a), v = row 0 of V16 (part 2b) (bf16; 32-B local NoC copies)
@@ -930,8 +932,7 @@ struct Seg {
 
 // send the touched bins of the local histogram (fine digits tl[0, nt); coarse = digit / 32) to the owner's at
 // (fine_w, coarse_w) with NoC atomic increments, clearing them (the histogram is all zero between rounds)
-__attribute__((noinline)) void send_hist(
-    const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
+QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
     const uint32_t dst = x.pl->red() ? 1 + x.a.me % NRED : owner;  // reducer mode (Plan::red)
     uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
     uint32_t* hc = h + 2048;
@@ -962,7 +963,7 @@ __attribute__((noinline)) uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r
     return m[2];
 }
 
-FORCE_INLINE void nc_score(Ctx& x) {
+QSA_HOT void nc_score(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
     Seg* seg = reinterpret_cast<Seg*>(x.scr + SCR_SEGS);
@@ -1090,7 +1091,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
 }
 
 // send this core's partials to the owners' stacks
-FORCE_INLINE void nc_attend(Ctx& x) {
+__attribute__((noinline)) void nc_attend(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.ch_lo(x.a.me), hi = p.ch_lo(x.a.me + 1);
     uint32_t k = lo;
@@ -1140,7 +1141,7 @@ FORCE_INLINE void nc_attend(Ctx& x) {
 }
 
 // owner: the per-head max over the partials -> CB_MB; hand the stacks to the TRISC; write the output row
-FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
+__attribute__((noinline)) void nc_combine(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     const uint32_t P = p.nparts(u);
     if (p.hlp) {  // the gates from the helper core
