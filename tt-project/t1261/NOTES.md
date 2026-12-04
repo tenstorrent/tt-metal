@@ -46,7 +46,7 @@ State, run 4633 (14:35 PST 2026-12-03):
   the fur crops, write TABLE-REFINE.txt, delete the base folder and the leaf by literal path (verdict not clean),
   hand off with the R:, L:, F:, J:, P:, X: lines.
 
-FINAL STATE, run 4659 (16:55 PST 2026-12-03): the task is answered; nothing is left to run.
+FINAL STATE, run 4659 (16:45 PST 2026-12-03): the task is answered; nothing is left to run.
 - Jobs: blx04 job 526 (leaf build, ended clean 15:33 PST, nothing rendered) and job 535 (arm b then arm a in one
   model load, ended clean 16:35 PST, 2 clips kept). Jobs 493 and 513 never ran (no try). 2 jobs of the 3 allowed.
   after1261.sh ran the export and measure1261.py (rc 0).
