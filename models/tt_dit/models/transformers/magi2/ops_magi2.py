@@ -252,11 +252,12 @@ class SparsePreviewAttention:
                                    mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims)),
             # proxy bias: 0 for real K blocks, -inf-ish for empty / padding blocks (all devices alike)
             "kbias": _replicated(torch.where(counts.view(1, 1, 1, -1) > 0, 0.0, -1.0e9).float(), dev, ttnn.float32),
-            # own block: local Q block b of device s <-> global column s * nb_pad + b
-            "diag": ttnn.from_torch(
-                torch.stack([torch.nn.functional.pad(torch.eye(nb_pad), (s * nb_pad, (sp - 1 - s) * nb_pad))
-                             for s in range(sp)]).view(sp, 1, nb_pad, sp * nb_pad).expand(-1, heads, -1, -1).contiguous(),
-                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            # kbias plus +1e9 on the own block (local Q block b of device s <-> global column s * nb_pad + b)
+            "bias": ttnn.from_torch(
+                (torch.stack([torch.nn.functional.pad(torch.eye(nb_pad), (s * nb_pad, (sp - 1 - s) * nb_pad))
+                              for s in range(sp)]).view(sp, 1, nb_pad, sp * nb_pad) * 1.0e9
+                 + torch.where(counts.view(1, 1, 1, -1) > 0, 0.0, -1.0e9)).expand(-1, heads, -1, -1).contiguous(),
+                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims)),
         }  # fmt: skip
         self._geo[key] = geo
@@ -284,10 +285,11 @@ class SparsePreviewAttention:
         else:
             pq, pk = mm(geo["avg"], q), mm(geo["avg"], k, k.dtype)  # [1, H, nb_pad, D]; pooled K / V in K's dtype
             pk_all = gather(pk)  # [1, H, sp * nb_pad, D]
+            # unscaled scores; bias: -1e9 on empty / padding blocks, +1e9 on the own block (always kept, not the max
+            # of real rows: the max is taken before the bias)
             s = ttnn.matmul(pq, pk_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=hifi)
-            s = ttnn.add(ttnn.multiply(s, scale), geo["kbias"])
-            keep = ttnn.ge(s, ttnn.subtract(ttnn.max(s, dim=-1, keepdim=True), self.tau))
-            keep = ttnn.maximum(ttnn.typecast(keep, ttnn.bfloat16), geo["diag"])
+            thr = ttnn.subtract(ttnn.max(ttnn.add(s, geo["kbias"]), dim=-1, keepdim=True), self.tau / scale)
+            keep = ttnn.ge(ttnn.add(s, geo["bias"]), thr)
             mask = ttnn.to_layout(ttnn.typecast(keep, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
             if key is not None and self.reuse > 1:
                 self._masks[(key, rows)] = [mask, keep, 1]
