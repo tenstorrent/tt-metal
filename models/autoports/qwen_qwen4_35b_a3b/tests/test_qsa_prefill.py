@@ -126,6 +126,54 @@ def oracle_rows(raw_xw_c, w, rows, pos_base=0):
     return torch.stack(out), sels, scs
 
 
+def check_q_mask(ttnn, qp, w, rows, pos0, S, label):
+    """q16 (all chips) vs the oracle norm / RoPE on the device's raw projections (within 1 bf16 ulp + 1e-6 abs);
+    the additive mask (chip 0) vs the device's selection inside the SDPA block map's visible blocks (exact)"""
+    raw = [t.float().reshape(-1, 3200) for t in chips(ttnn, qp.dbg["xw"])]
+    pos = pos0 + torch.arange(S)
+    c, s_ = R.rope_cos_sin(pos)
+    q_ok, q_worst = True, 0.0
+    for ci, q16 in enumerate(chips(ttnn, qp.dbg["q16"])):
+        o = R.rope(R.rms(raw[ci][:S, :1024].reshape(S, 4, 256), w.q_norm), c[:, None], s_[:, None]).permute(1, 0, 2)
+        d = q16.float().reshape(4, -1, 256)[:, :S]
+        err = (d - o).abs()
+        q_ok &= bool((err <= ulp_bf16(o) + 1e-6).all())
+        q_worst = max(q_worst, (err / (ulp_bf16(o) + 1e-6)).max().item())
+    NEG = -1e29
+    m_bad, m_rows, c0 = 0, 0, 0
+    for m in qp.dbg["mask"]:
+        md = chips(ttnn, m)[0].float().reshape(-1, m.shape[-1])
+        n, Tp = md.shape
+        qc = 128 if n % 128 == 0 else 32
+        for i in range(n):
+            if c0 + i >= S:
+                break
+            ib = i // qc
+            pm = pos0 + c0 + min((ib + 1) * qc, S - c0) - 1
+            vis = min((pm // 128 + 1) * 128, Tp)
+            sp, cg, sel, _ = rows[c0 + i]
+            p = pos0 + c0 + i
+            exp = torch.full((vis,), NEG)
+            exp[: p + 1] = 0.0
+            if sp:
+                allowed = torch.zeros(vis, dtype=torch.bool)
+                allowed[4 * cg : p + 1] = True
+                for g in sel:
+                    allowed[4 * g : 4 * g + 4] = True
+                exp = torch.where(allowed, 0.0, NEG)
+            got = torch.where(md[i, :vis] < -1e20, NEG, md[i, :vis])
+            m_rows += 1
+            if not torch.equal(got, exp):
+                m_bad += 1
+                if m_bad <= 3:
+                    j = torch.nonzero(got != exp).flatten()
+                    print(f"  [{label}] mask row {c0 + i} (p {p}, cg {cg}, sparse {sp}): {len(j)} cols differ, first "
+                          f"{j[:6].tolist()} got {md[i, j[:6]].tolist()}")  # fmt: skip
+        c0 += n
+    print(f"  [{label}] q16 within 1 ulp {q_ok} (worst {q_worst:.2f} ulp); mask rows {m_rows}, wrong {m_bad}")
+    return q_ok and m_bad == 0
+
+
 def run_golden(ttnn, mesh, args):
     from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, host_weights
@@ -157,8 +205,9 @@ def run_golden(ttnn, mesh, args):
     print(f"y pcc {p_y:.6f} max|err| {(ysum - gy).abs().max().item():.4g} (|y| max {gy.abs().max().item():.3g}); "
           f"attn_out pcc {p_a:.6f}")  # fmt: skip
     ok &= p_y > 0.995 and p_a > 0.995
-    # selection
     rows = dev_selection(ttnn, qp, S)
+    ok &= check_q_mask(ttnn, qp, w, rows, 0, S, "one-shot")
+    # selection
     gsel = gd["qsa.selected"]
     iq_g = gd["qsa.idx_q"].float()  # [S, 4, 128]
     kc_g = gd["qsa.idx_ckeys_new"].float()  # [1024, 128]
@@ -358,6 +407,7 @@ def main():
         help="golden case per weight dtype (bf16 | bf8); " "--chunked runs with the first",
     )
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
+    ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument(
         "--rand-mask-tiles",
         type=int,

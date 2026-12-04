@@ -469,6 +469,8 @@ class QsaPrefill:
             self._copy(st["kc"], kcd, P["kc_g"], 2048, 2048, 2048)
             kcT = ttnn.transpose(kcd, 2, 3)  # [1, 1, 128, Gp]
         self._mark("gathers (K/V, kc)")
+        if dbg is not None:
+            dbg["q16"] = q16
         # ---- attention per query chunk
         gate = ttnn.sigmoid(self._heads(xw, C_G, 4, 256, Sp))
         outs = []
@@ -498,6 +500,7 @@ class QsaPrefill:
                 self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
                 mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
             if dbg is not None:
+                dbg.setdefault("mask", []).append(mask)
                 dbg.setdefault("sel", []).append(seld)
                 dbg.setdefault("scores", []).append(scores)
             self._mark("select + mask")
