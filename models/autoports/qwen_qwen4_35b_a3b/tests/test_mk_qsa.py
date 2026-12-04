@@ -165,6 +165,10 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     b.role("gr", free_cores(b, [PRODUCER] + lanes)[: Layout(B).NG])  # the GR glue cores of the layer
     avail = free_cores(b, [PRODUCER] + lanes)
     cores = avail[: min(64, len(avail) - 8)]
+    if args.lcfg_cores:  # bisect: the first N non-rectangle cores, row-major (as --builder), producer / lanes excluded
+        gx, gy = b.grid
+        used = set(b.rect_cores) | {PRODUCER} | set(lanes)
+        cores = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in used][: args.lcfg_cores]
     gen = torch.Generator().manual_seed(77 + B)
     nd = st.ndev
     w_in = [torch.randn(2048, R.XW, generator=gen) / 2048**0.5 for _ in range(nd)]
@@ -439,11 +443,13 @@ def main():
         action="store_true",
         help="the stage wired as in layer.py build_qsa_layer (1x4 mesh, qkv matvec -> x, out -> o feed)",
     )
+    ap.add_argument("--lcfg-cores", type=int, default=0, help="--layer-cfg: QSA on the first N row-major cores instead")
+    ap.add_argument("--mesh4", action="store_true", help="open the 1x4 mesh as the layer does (fabric, 96 KB window)")
     args = ap.parse_args()
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import QsaStage
 
-    if args.layer_cfg:
+    if args.layer_cfg or args.mesh4:
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import open_mesh
 
         mesh = open_mesh("torus")
@@ -466,7 +472,7 @@ def main():
                         continue
                     time_case(ttnn, mesh, QsaStage, B, ctx, args.loops, args.phases)
     finally:
-        if args.layer_cfg:
+        if args.layer_cfg or args.mesh4:
             from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh
 
             close_mesh(mesh)
