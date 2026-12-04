@@ -259,7 +259,6 @@ ctx.close_device()
 ```
 
 **Next Steps:**
-- See [llm_inference.ipynb](../sources/examples/llm_inference/llm_inference.ipynb) for a complete Jupyter notebook example
 - Try training your own model (see examples below)
 - Explore distributed training with multiple devices
 
@@ -704,38 +703,46 @@ class GPTMLP(AbstractModuleBase):
 
 #### C++ module
 C++ modules are fairly similar to Python modules, with one small difference: they require manual `register_module`, `register_tensor`, and `create_name` calls.
-[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [gpt_block.hpp](/tt-train/sources/ttml/modules/gpt_block.hpp), [gpt_block.cpp](/tt-train/sources/ttml/modules/gpt_block.cpp)
+[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [multi_layer_perceptron.hpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.hpp), [multi_layer_perceptron.cpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.cpp)
 
 ```cpp
-// gpt_block.hpp
-class GPTMLP : public modules::ModuleBase {
-    std::shared_ptr<LinearLayer> fc1;
-    std::shared_ptr<LinearLayer> fc2;
-    std::shared_ptr<DropoutLayer> dropout;
+// multi_layer_perceptron.hpp
+class MultiLayerPerceptron : public ModuleBase {
+private:
+    std::vector<std::shared_ptr<LinearLayer>> m_layers;
 
 public:
-    GPTMLP(uint32_t embedding_size, float dropout_prob);
+    explicit MultiLayerPerceptron(const MultiLayerPerceptronParameters& params);
 
-    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& input) override;
+    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& tensor) override;
 };
 
-// gpt_block.cpp
-GPTMLP::GPTMLP(uint32_t embedding_size, float dropout_prob) {
-    fc1 = std::make_shared<LinearLayer>(embedding_size, embedding_size * 4);
-    fc2 = std::make_shared<LinearLayer>(embedding_size * 4, embedding_size);
-    dropout = std::make_shared<DropoutLayer>(dropout_prob);
+// multi_layer_perceptron.cpp
+MultiLayerPerceptron::MultiLayerPerceptron(const MultiLayerPerceptronParameters& params) {
+    m_layers.reserve(params.hidden_features.size() + 1UL);
+    uint32_t current_input_features = params.input_features;
+    for (auto hidden_features : params.hidden_features) {
+        add_linear_layer(m_layers, current_input_features, hidden_features);
+        current_input_features = hidden_features;
+    }
+    add_linear_layer(m_layers, current_input_features, params.output_features);
 
-    create_name("gpt_mlp");
-    register_module(fc1, "fc1");
-    register_module(fc2, "fc2");
-    register_module(dropout, "dropout");
+    create_name("mlp");
+
+    for (size_t idx = 0; idx < m_layers.size(); ++idx) {
+        register_module(m_layers[idx], "layer_" + std::to_string(idx));
+    }
 }
 
-autograd::TensorPtr GPTMLP::operator()(const autograd::TensorPtr& input) {
-    auto x = (*fc1)(input);
-    x = ops::gelu(x);
-    x = (*fc2)(x);
-    x = (*dropout)(x);
+autograd::TensorPtr MultiLayerPerceptron::operator()(const autograd::TensorPtr& tensor) {
+    auto x = tensor;
+    for (size_t index = 0; index < m_layers.size(); ++index) {
+        x = (*m_layers[index])(x);
+        if (index + 1 != m_layers.size()) {
+            x = ops::relu(x);
+        }
+    }
+
     return x;
 }
 ```
@@ -1121,7 +1128,6 @@ tt-train/
 │   │   │   ├── attention.hpp
 │   │   │   └── distributed/     # TP modules
 │   │   ├── models/              # Full model implementations
-│   │   │   ├── gpt2.hpp
 │   │   │   └── llama.hpp
 │   │   ├── optimizers/          # AdamW, SGD
 │   │   ├── schedulers/          # LR schedulers
