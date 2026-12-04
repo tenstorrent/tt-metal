@@ -423,3 +423,39 @@ def test_host_book_partial_refuses_a_recompute_mismatch():
     w._after_ring_write(13640)
     book.stop()
     assert not book.ok and "plan calls" in book.why
+
+
+def test_ring_carry_ids_prewritten_before_a_traced_chunk(monkeypatch):
+    """§15.4 (trace B step 3, PONE_P_TRACE_RING_CARRY=1): a ring-carry chunk's carry ids go to F-S10's table(s) before its capture /
+    replay (one write per table); layers sharing a table with other ids refuse (the eager path rewrites the table between them)
+    """
+    import torch
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    class Tb:
+        def __init__(self):
+            self.wrote = []
+
+        def write_carry_ids(self, ids):
+            self.wrote.append(tuple(ids.tolist()))
+
+    t1, t2 = Tb(), Tb()
+
+    def cache(tb, ids):
+        return types.SimpleNamespace(tables=tb, carry_ids_at=lambda s, v=ids: torch.tensor(v))
+
+    st = types.SimpleNamespace(window={0: cache(t1, [1, 2]), 1: cache(t1, [1, 2]), 2: cache(t2, [7, 8])})
+    assert AD._prewrite_carry_ids(st, 15360, (0, 1, 2)) is None
+    assert t1.wrote == [(1, 2)] and t2.wrote == [(7, 8)]
+    st.window[1] = cache(t1, [1, 3])
+    assert "differ" in AD._prewrite_carry_ids(st, 15360, (0, 1))
+    for k in ("PONE_P_TRACE_RING_CARRY", "DS41_RING_CARRY_FIXED"):
+        monkeypatch.delenv(k, raising=False)
+    assert not AD._ring_carry_traced() and AD._ring_carry_blocked()
+    monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")
+    assert AD._ring_carry_traced() and not AD._ring_carry_blocked()
+    monkeypatch.setenv(
+        "DS41_RING_CARRY_FIXED", "0"
+    )  # (no fixed read: the capture path is the eager one, nothing to pre-write)
+    assert not AD._ring_carry_traced() and not AD._ring_carry_blocked()

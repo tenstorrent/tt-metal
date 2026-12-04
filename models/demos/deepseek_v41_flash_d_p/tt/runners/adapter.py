@@ -352,10 +352,36 @@ def _ring_carry_blocked() -> bool:
     """pone perf-trace §14.2: since F-S10 (59f320e77d7) an eager carry read takes the fixed path (_ring_carry_fixed) and a
     capture the page-copy / slice path, whose programs no eager chunk builds: a capture of a chunk that reads its carry from
     the ring stops with 'Cannot load new binaries during trace capture' [M .46 ra_dev 12-04 00:32Z]. Such a chunk is not
-    captured (eager) while DS41_RING_CARRY_FIXED=1 (default); PONE_P_TRACE_RING_CARRY=1: TEST ONLY, captured anyway."""
-    if os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1":
+    captured (eager) while DS41_RING_CARRY_FIXED=1 (default), unless PONE_P_TRACE_RING_CARRY=1 (trace B step 3, §15.4: the capture
+    takes the fixed read too, its carry ids written before each capture / replay: _ring_carry_traced)."""
+    if _ring_carry_traced():
         return False
     return os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"  # (= attention.ring_carry_fixed_on)
+
+
+def _ring_carry_traced() -> bool:
+    """trace B step 3: PONE_P_TRACE_RING_CARRY=1 with F-S10's fixed read on (= attention.ring_carry_trace_on and ring_carry_fixed_on)"""
+    return os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1" and os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"
+
+
+def _prewrite_carry_ids(st, start: int, reads) -> str | None:
+    """trace B step 3 (PONE_P_TRACE_RING_CARRY=1): before a traced chunk that reads its window carry from the ring (``reads``: the
+    layers, _ring_reads), F-S10's carry id table(s) <- the ids of this start (TtWindowCache.carry_ids_at), so the captured fixed read
+    needs no h2d inside the trace and a replay reads this chunk's rows. -> None, or why not (layers sharing a table with other ids:
+    the eager path rewrites the table between them, a trace cannot)."""
+    import torch
+
+    by_tables = {}
+    for i in reads:
+        c = st.window[i]
+        ids = c.carry_ids_at(int(start))
+        hit = by_tables.get(id(c.tables))
+        if hit is not None and not torch.equal(hit[1], ids):
+            return f"carry ids differ across layers sharing a table (layer {i})"
+        by_tables[id(c.tables)] = (c.tables, ids)
+    for tb, ids in by_tables.values():
+        tb.write_carry_ids(ids)
+    return None
 
 
 def _bsel_at(model, st, start: int) -> bool:
@@ -565,6 +591,14 @@ class DS41PrefillRuntime:
         if book is not None and book.slot_state is not st:  # (a capture bakes its slot's slab / window buffers: §11)
             self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
+        if (
+            _ring_carry_traced()
+        ):  # (trace B step 3: a ring-carry chunk's carry ids, written before its capture / replay)
+            reads = _ring_reads(st, start)
+            why = _prewrite_carry_ids(st, start, reads) if reads else None
+            if why is not None:
+                self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
+                return False
         host = ttnn.from_torch(
             ids.reshape(-1).long().clamp(0, model.vocab - 1).to(torch.int32).reshape(model.sp, model.chunk // model.sp),
             dtype=ttnn.uint32,

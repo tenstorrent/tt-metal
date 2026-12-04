@@ -408,6 +408,20 @@ class WindowTables:
             out[cls] = _upload(self.mesh, ids.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, 1))
         return out
 
+    def write_carry_ids(self, ids: torch.Tensor) -> bool:
+        """F-S10's persistent carry id table <- ``ids`` (int64 [WINDOW], ring_carry_ids) when it holds others (h2d); -> whether it wrote.
+        Never inside a P trace capture (the host half of a traced chunk writes them before it: trace B step 3)."""
+        key = tuple(int(v) for v in ids)
+        if key == self.carry_ids_cur:
+            return False
+        host = from_torch(
+            ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )  # fmt: skip
+        ttnn.copy_host_to_device_tensor(host, self.carry_ids)
+        self.carry_ids_cur = key
+        return True
+
     def mask_chip(self, t: ttnn.Tensor, valid: int) -> ttnn.Tensor:
         """WINDOW_KV_FORMAT=bfp8_tiles: t [1, 1, q_rows, w] bf16 TILE, the chip's own rows: rows at or past chunk
         offset ``valid`` zeroed (exact). Returns ``t`` when every row is valid."""
@@ -548,6 +562,14 @@ def _capturing() -> bool:
     from .p_trace_set import capturing
 
     return capturing()
+
+
+def ring_carry_trace_on() -> bool:
+    """pone perf-trace trace B step 3 (audit_trace.md §15.4; PONE_P_TRACE_RING_CARRY=1, default off until its device check): a P trace
+    capture of a chunk that reads its window carry from the ring takes F-S10's fixed-shape read too (its programs exist: every eager
+    carry read builds them); its only per-chunk value, the carry ids, is device data the host half writes before each capture / replay
+    (runners/adapter: TtWindowCache.carry_ids_at + WindowTables.write_carry_ids)"""
+    return os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1"
 
 
 def ring_carry_fixed_on() -> bool:
@@ -1186,6 +1208,12 @@ class TtWindowCache:
         self._after_ring_write(end)
         return calls
 
+    def carry_ids_at(self, start: int) -> torch.Tensor:
+        """trace B step 3: the carry ids F-S10's fixed read takes for a chunk at ``start`` (ring_carry_ids of the ring the carry comes
+        from, lo 0): what the host half writes before a traced ring-carry chunk"""
+        g = self.geo
+        return ring_carry_ids(self._carry_ring(start), start, 0, int(g.tp) * int(g.sp))
+
     def book_snapshot(self, end: int) -> None:
         """write_snapshot's host state (snap_missing, snap_cap) after a chunk ending at ``end`` (src = this cache), no device work"""
         cap = snapshot_cap(end)
@@ -1285,7 +1313,7 @@ class TtWindowCache:
                 f"{[p for p in ring.pos if p is not None]}, last write ending at {ring.end}); begin_chunk truncates the "
                 "window at such a start under DECODER_SKIP=exact / replay128 and refuses it under off"
             )
-        if ring_carry_fixed_on() and not _capturing():
+        if ring_carry_fixed_on() and (not _capturing() or ring_carry_trace_on()):
             # (pone F-S10: every carry read outside a P trace capture takes the fixed-shape path: the direct read AND the gather-run
             #  path behind the page copies (sched g4b_b8_44f: its owner-run slices / concat at an eager resume chunk's write_own and at
             #  APC's halo taps). A capture keeps the path below: its offsets are baked into the trace per key.)
@@ -1371,14 +1399,9 @@ class TtWindowCache:
         g, tb = self.geo, self.tables
         chips = int(g.tp) * int(g.sp)
         ids = torch.zeros(WINDOW, dtype=torch.long) if warm else ring_carry_ids(ring, start, lo, chips)
-        key = tuple(int(v) for v in ids)
-        if key != tb.carry_ids_cur:
-            host = from_torch(
-                ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )  # fmt: skip
-            ttnn.copy_host_to_device_tensor(host, tb.carry_ids)
-            tb.carry_ids_cur = key
+        tb.write_carry_ids(
+            ids
+        )  # (h2d only when they change; a traced chunk's were written before its capture / replay)
         tl = ttnn.to_layout(ring.t, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(ring.t))
         gat = self._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
         rm = to_rm(gat, memory_config=DRAM)

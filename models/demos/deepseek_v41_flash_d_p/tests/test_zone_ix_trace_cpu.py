@@ -77,3 +77,46 @@ def test_short_check_never_inside_a_capture(monkeypatch):
     assert checked == []
     c._candidates_glue(1024, 40960)
     assert checked == [128]
+
+
+def test_ring_carry_capture_takes_the_fixed_read_with_the_flag(monkeypatch):
+    """§15.4: PONE_P_TRACE_RING_CARRY=1: a capture's carry read is F-S10's fixed one (built by every eager read); off: the old path"""
+    import types
+
+    A = pytest.importorskip("models.demos.deepseek_v41_flash_d_p.tt.attention")
+
+    class Old(Exception):
+        pass
+
+    def old(*a, **k):
+        raise Old()
+
+    monkeypatch.setattr(A, "_ring_carry_ind", old)
+    wc = object.__new__(A.TtWindowCache)
+    ring = types.SimpleNamespace(holds=lambda a, b: True, writer=None)
+    wc.geo, wc.keep, wc.mesh, wc.WIDTH = types.SimpleNamespace(tp=8, sp=4), "ring", None, 512
+    wc._carry_ring = lambda start: ring
+    monkeypatch.setattr(A.TtWindowCache, "_ring_carry_fixed", lambda self, r, start, lo, warm=False: ("FIXED", start))
+    monkeypatch.setattr(A, "_capturing", lambda: True)
+    monkeypatch.delenv("DS41_RING_CARRY_FIXED", raising=False)
+    monkeypatch.delenv("PONE_P_TRACE_RING_CARRY", raising=False)
+    with pytest.raises(Old):  # allow-pytest.raises: flag off, the captured path is the old one
+        wc._ring_carry(15360)
+    monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")
+    assert wc._ring_carry(15360) == ("FIXED", 15360)
+
+
+def test_write_carry_ids_only_on_change(monkeypatch):
+    import torch
+
+    A = pytest.importorskip("models.demos.deepseek_v41_flash_d_p.tt.attention")
+    wrote = []
+    monkeypatch.setattr(A, "from_torch", lambda t, **k: ("host", tuple(t.reshape(-1).tolist())))
+    monkeypatch.setattr(A.ttnn, "copy_host_to_device_tensor", lambda h, d: wrote.append(h))
+    monkeypatch.setattr(A.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    tb = object.__new__(A.WindowTables)
+    tb.mesh, tb.carry_ids, tb.carry_ids_cur = "mesh", "dev", None
+    ids = torch.arange(A.WINDOW)
+    assert tb.write_carry_ids(ids) and len(wrote) == 1
+    assert not tb.write_carry_ids(ids.clone()) and len(wrote) == 1
+    assert tb.write_carry_ids(ids + 1) and len(wrote) == 2
