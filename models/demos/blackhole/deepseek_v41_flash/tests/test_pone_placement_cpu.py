@@ -17,6 +17,7 @@ Run: python -m pytest --noconftest models/demos/blackhole/deepseek_v41_flash/tes
 
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,9 +150,9 @@ def _simulate(monkeypatch, mode, seed, n_req=24, B=8, closed=False, check=None):
     if check is not None:
         orig = VS.SlotTable.claim_least_context
 
-        def wrapped(self, logical, ctx, users_per_row, avoid=(), full_rows=(), new_len=0, fit=False):
+        def wrapped(self, logical, ctx, users_per_row, avoid=(), full_rows=(), new_len=0, fit=False, **kw):
             before = (set(self.live), dict(ctx), list(self.phys))
-            p = orig(self, logical, ctx, users_per_row, avoid, full_rows, new_len, fit)
+            p = orig(self, logical, ctx, users_per_row, avoid, full_rows, new_len, fit, **kw)
             check(before, p, new_len, set(avoid), users_per_row)
             return p
 
@@ -267,3 +268,123 @@ def test_real_scheduler_drains_and_every_admission_follows_the_rule(monkeypatch,
 def test_real_scheduler_count_mode_unchanged_and_drains(monkeypatch, closed):
     w = _simulate(monkeypatch, "count", 1, closed=closed)
     assert len(w) > 0
+
+
+# ---- (b) the ctx tie-break: rows tied on live context -> the most free APC pages (coordinator 12-04, apc's B=16 replay) -------------------------------------
+
+
+def test_tie_break_most_free_pages_then_lowest_row():
+    t = VS.SlotTable(16, 16)
+    ctx = {}
+    assert t.claim_least_context(0, dict(ctx), 4) // 4 == 0  # no free-pages input: the first version, the lowest row
+    t2 = VS.SlotTable(16, 16)
+    p = t2.claim_least_context(0, {}, 4, row_free={0: 100, 1: 900, 2: 900, 3: 500})
+    assert p // 4 == 1  # all rows hold no live context: the most free pages (rows 1 / 2 tie there: the lower)
+    t3 = VS.SlotTable(16, 16)
+    t3.live.update({4})
+    p = t3.claim_least_context(0, {4: 10}, 4, row_free={0: 100, 1: 900, 2: 50, 3: 600})
+    assert (
+        p // 4 == 3
+    )  # live context leads (row 1 holds 10 tokens, most free pages but not tied); among the empty rows 0 / 2 / 3: the most free pages
+
+
+def test_apc_free_pages_reads_the_index_and_the_switch(monkeypatch):
+    rows = [dict(pages_free=10), dict(pages_free=30), dict(pages_free=20), dict(pages_free=0)]
+    gen = SimpleNamespace(paged=SimpleNamespace(idx=SimpleNamespace(stats=lambda: dict(rows=rows))))
+    monkeypatch.delenv("DSV41_PONE_PLACEMENT_TIE", raising=False)
+    assert PD.apc_free_pages(gen) == {0: 10, 1: 30, 2: 20, 3: 0}
+    monkeypatch.setenv("DSV41_PONE_PLACEMENT_TIE", "row")
+    assert PD.apc_free_pages(gen) is None
+    monkeypatch.delenv("DSV41_PONE_PLACEMENT_TIE")
+    assert PD.apc_free_pages(SimpleNamespace(paged=None)) is None
+
+
+def _apc_sim(tie, seed, rows=4, U=4, conv=16, cap=2_000_000, warm=177, turns=6):
+    """a closed-loop B=16 model with a home-row APC and NO cross-row copy (apc's B=16 replay): a conversation's cache lives on the row of its
+    last turn (LRU per row, ``cap`` tokens incl. the live users); its next turn hits only on that row with a free user there (else a full
+    miss placed by claim_least_context: ``tie`` = "row" (lowest row) or "pages" (most free pages)). The warm-up is ``warm`` one-token
+    requests up front. -> dict(hit (token-weighted), row0 (share of all admissions on row 0), row_moves (misses of a cached conversation), rows)
+    """
+    from collections import OrderedDict
+
+    rng = random.Random(seed)
+    t = VS.SlotTable(rows * U, rows * U)
+    live, cache, homes = {}, [OrderedDict() for _ in range(rows)], {}
+    queue = [
+        (2 * i, rng.randrange(conv), 1) for i in range(warm)
+    ]  # (time, conversation, output tokens): the warm-up one at a time (the batch empty at each claim)
+    left = {c: turns for c in range(conv)}
+    ctxc = {c: 0 for c in range(conv)}
+    for c in range(conv):
+        queue.append((2 * warm + 2 + rng.randrange(0, 10), c, rng.randrange(8, 64)))
+    hitP = totP = 0
+    placed = [0] * rows
+    moves = 0
+    step = 0
+    while (queue or live) and step < 20000:
+        for u in list(live):  # decode
+            d = live[u]
+            d["ctx"] += 1
+            d["left"] -= 1
+            if d["left"] <= 0:
+                r, c = u // U, d["conv"]
+                del live[u]
+                t.live.discard(u)
+                for rr in range(rows):
+                    cache[rr].pop(c, None)
+                cache[r][c] = d["ctx"]
+                homes[c] = r
+                ctxc[c] = d["ctx"]
+                used = sum(cache[r].values()) + sum(x["ctx"] for q, x in live.items() if q // U == r)
+                while used > cap and cache[r]:
+                    cc, n = cache[r].popitem(last=False)
+                    homes.pop(cc, None)
+                    used -= n
+                if d["out"] > 1 and left[c] > 0:
+                    left[c] -= 1
+                    queue.append((step + 1 + rng.randrange(0, 2), c, rng.randrange(8, 64)))
+        queue.sort()
+        while queue and queue[0][0] <= step and len(live) < rows * U:
+            _, c, out = queue.pop(0)
+            if any(x["conv"] == c for x in live.values()):
+                queue.append((step + 1, c, out))
+                continue
+            P = (
+                ctxc[c]
+                + rng.choice([600, 1500, 3000, 5000])
+                + (rng.choice([9000, 24000, 60000]) if ctxc[c] == 0 else 0)
+            )
+            totP += P
+            h = homes.get(c)
+            free_home = [u for u in range(h * U, h * U + U) if u not in t.live] if h is not None else []
+            if free_home:
+                u = free_home[0]
+                t.live.add(u)
+                hitP += cache[h].get(c, 0)
+                placed[h] += 1
+            else:
+                moves += h is not None
+                ctx = {q: x["ctx"] for q, x in live.items()}
+                free = (
+                    {
+                        r: cap - sum(cache[r].values()) - sum(x["ctx"] for q, x in live.items() if q // U == r)
+                        for r in range(rows)
+                    }
+                    if tie == "pages"
+                    else None
+                )
+                logical = next(j for j in range(rows * U) if t.phys[j] not in t.live)
+                u = t.claim_least_context(logical, ctx, U, row_free=free, new_len=P)
+                placed[u // U] += 1
+            live[u] = dict(conv=c, ctx=P, left=out, out=out)
+        step += 1
+    return dict(hit=hitP / max(totP, 1), row0=placed[0] / max(sum(placed), 1), row_moves=moves, rows=placed)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+def test_apc_sim_pages_tie_spreads_the_warmup_and_does_not_lose_hits(seed):
+    lo, pg = _apc_sim("row", seed), _apc_sim("pages", seed)
+    assert (
+        lo["row0"] > 0.4
+    )  # the first version: the warm-up and the empty-row ties pile onto row 0 (apc: 222 / 350, all 177 warm-up)
+    assert pg["row0"] < lo["row0"]

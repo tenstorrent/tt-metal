@@ -924,6 +924,20 @@ def live_context(gen):
     return out
 
 
+def apc_free_pages(gen):
+    """{mesh row: free APC pages} of the paged prefix cache's block index (the ctx / fit tie-break), or None (no paged cache, or
+    DSV41_PONE_PLACEMENT_TIE=row: the lowest row, the first version)"""
+    if os.environ.get("DSV41_PONE_PLACEMENT_TIE", "pages").strip().lower() == "row":
+        return None
+    idx = getattr(getattr(gen, "paged", None), "idx", None)
+    if idx is None or not hasattr(idx, "stats"):
+        return None
+    try:
+        return {r: int(row["pages_free"]) for r, row in enumerate(idx.stats()["rows"])}
+    except Exception:  # noqa: BLE001 (a tie-break input never fails a placement)
+        return None
+
+
 def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
     """a free user for a new request: the rel7 adapter's choice (lowest in-row index when decode / slot buckets are on, else balanced over the rows when the rows have few prefill slots, else
     the slot's own user), minus the users reserved for APC hits; DSV41_PONE_PLACEMENT=ctx: the least-context row (``placement``)
@@ -935,9 +949,10 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
             if q in gen.slots.live:
                 rows[q // U] = rows.get(q // U, 0) + int(n)
         mode = placement()
-        p = gen.slots.claim_least_context(slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit")
+        free = apc_free_pages(gen)
+        p = gen.slots.claim_least_context(slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free)
         gen_log(
-            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}"
+            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}"
         )
         return p
     load = {}
