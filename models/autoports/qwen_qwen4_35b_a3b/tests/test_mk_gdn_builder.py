@@ -23,11 +23,12 @@ from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn import metrics
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, x_tensor
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import in_proj_perm
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage, floor_us
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
-def build(mesh, B, params, layer_seed=0, probe=False, tiny=False):
+def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16"):
     torch.manual_seed(layer_seed)
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     tr = b.tr
@@ -35,11 +36,15 @@ def build(mesh, B, params, layer_seed=0, probe=False, tiny=False):
     w_in = [torch.randn(2048, R.WIDTH) / 2048**0.5 * 1.5 for _ in range(b.chips)]
     w_out = [torch.randn(1024, 2048) / 1024**0.5 for _ in range(b.chips)]
     nt_in = -(-R.WIDTH // TILE)
-    in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], "bf16", tile_rows=tr)
+    # inmode: bf16 / fp32 in_proj output tiles, or perm (fp32, columns permuted by gdn_layout.in_proj_perm)
+    in_dt = "bf16" if inmode == "bf16" else "fp32"
+    perm = in_proj_perm() if inmode == "perm" else None
+    in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     xf = b.add(XFeed("x", PRODUCER, 2048, x_dram=x_tensor(mesh, x, tr)))
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
-    mv_in = b.add(Matvec("in_proj", w_in, xf, out=o_in))
+    w_mv = [w[:, perm] for w in w_in] if perm is not None else w_in
+    mv_in = b.add(Matvec("in_proj", w_mv, xf, out=o_in, out_dtype=in_dt))
     gdn = GdnStage(mesh, params)
     gen = torch.Generator().manual_seed(1000 + B)
     conv = torch.randn(b.chips, B, R.CONV_CH, 3, generator=gen).bfloat16().float() * 2.0
@@ -49,12 +54,13 @@ def build(mesh, B, params, layer_seed=0, probe=False, tiny=False):
     gx, gy = b.grid
     workers = [(x_, y_) for y_ in range(gy) for x_ in range(gx) if (x_, y_) not in used]
     st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
-                     in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out"))  # fmt: skip
+                     in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
+                     in_perm=perm is not None))  # fmt: skip
     xf2 = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=st.out_target))
     mv_out = b.add(Matvec("out_proj", w_out, xf2))
     prog = b.build()
     return prog, dict(x=x, mv_in=mv_in, mv_out=mv_out, st=st, gdn=gdn, in_buf=in_buf, out_buf=out_buf, rec_t=rec_t,
-                      s_t=s_t, conv=conv, S=S, nt_in=nt_in)  # fmt: skip
+                      s_t=s_t, conv=conv, S=S, nt_in=nt_in, perm=perm)  # fmt: skip
 
 
 def shard(t, chip, rows, cols):
@@ -84,7 +90,8 @@ def run(args):
     try:
         params = [R.chip_slice(layer, c) for c in range(4)]
         for B in args.B:
-            prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny)
+            prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny, inmode=args.inmode)
+            inv = torch.argsort(T["perm"]) if T["perm"] is not None else None
             st = T["st"]
             print(f"B={B}: GDN on {st.n} cores, split {st.sp}, tile rows {prog.b.tr}", flush=True)
             conv_r = [T["conv"][c].clone() for c in range(4)]
@@ -93,13 +100,14 @@ def run(args):
             for t in range(args.steps):
                 prog.run()
                 for c in range(4):
-                    xin = shard(T["in_buf"], c, B, R.WIDTH)
+                    raw = shard(T["in_buf"], c, B, R.WIDTH)
+                    xin = raw[:, inv] if inv is not None else raw
                     o_dev = shard(T["out_buf"], c, B, 1024)
                     o_ref, conv_r[c], S_r[c], _ = R.gdn_decode_ref(xin, conv_r[c], S_r[c], **params[c])
                     err, pcc, gain, _ = metrics(o_dev, o_ref)
                     y = T["mv_out"].result(c, B)
                     _, opcc, _, _ = metrics(y, T["mv_out"].reference(o_dev, c))
-                    _, ipcc, _, _ = metrics(xin, T["mv_in"].reference(T["x"], c)[:, : R.WIDTH])
+                    _, ipcc, _, _ = metrics(raw, T["mv_in"].reference(T["x"], c)[:, : R.WIDTH])
                     worst["err"] = max(worst["err"], err)
                     worst["pcc"] = min(worst["pcc"], pcc)
                     worst["gain"] = max(worst["gain"], abs(gain - 1))
@@ -145,6 +153,7 @@ def main():
     p.add_argument("--layer", type=int, default=0)
     p.add_argument("--time", action="store_true")
     p.add_argument("--tiny", action="store_true", help="tiny tiles (B 1: [1, 32] bf16 in_proj rows)")
+    p.add_argument("--inmode", default="bf16", choices=["bf16", "fp32", "perm"], help="in_proj output format")
     args = p.parse_args()
     ok = run(args)
     print("ALL PASS" if ok else "SOME FAIL")

@@ -294,6 +294,12 @@ class GdnMk(Stage):
         self.out_buf, self.out_core, self.out_key = out_buf, tuple(out_core), out_key
         self.split_req, self.role_name = split, role
         self.in_perm = in_perm
+        # the input format follows in_buf (bf16 or fp32 tiles); in_perm needs fp32
+        self.in_fp32 = in_buf.dtype == ttnn.float32
+        if in_perm and not self.in_fp32:
+            raise ValueError("GdnMk: in_perm needs an fp32 in_buf (Matvec out_dtype fp32)")
+        if not self.in_fp32 and in_buf.dtype != ttnn.bfloat16:
+            raise ValueError(f"GdnMk: in_buf dtype {in_buf.dtype}: bf16 or fp32")
 
     def setup(self, b):
         B = b.batch
@@ -344,7 +350,7 @@ class GdnMk(Stage):
         cb = self.cb
         consts = dict(CB_VEC=cb["VEC"], CB_CONV=cb["CONV"], CB_HC=cb["HC"], CB_S=cb["S"], CB_VEC2=cb["VEC2"],
                       CB_DELTA=cb["DELTA"], CB_ST=cb["ST"], CB_ON=cb["ON"], CB_SCR=cb["SCR"], CB_RECW=cb["RECW"],
-                      CB_PSUM=cb["PSUM"], CB_PIN=cb["PIN"], XSEM=self.xsem, IN_FP32=int(self.in_perm), IN_PERM=int(self.in_perm),
+                      CB_PSUM=cb["PSUM"], CB_PIN=cb["PIN"], XSEM=self.xsem, IN_FP32=int(self.in_fp32), IN_PERM=int(self.in_perm),
                       IN_DRAM=0, OUT_DRAM=0,
                       IN_MODE=1, OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
