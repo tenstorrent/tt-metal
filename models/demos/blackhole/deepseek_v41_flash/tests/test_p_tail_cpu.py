@@ -777,6 +777,7 @@ def test_ptail_trace_mode_off_grid_zone_chunks_run_the_same_ops(monkeypatch):
     tail.scatter = scatter
     tail.page_copy = fake_page_copy(tt)
     tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    tail.warm()  # (the boot order: the sink's programs and its persistent finish outputs before any finish / capture)
     hook_sigs, fin_sigs = set(), set()
     for n, start in ((3136, 0), (2600, 1536), (4700, 4608), (5000, 2560), (3500, 512)):
         plan = PT.zone_plan(n, 1024, R=3072, start=start, carry_from=start or None)
@@ -798,7 +799,7 @@ def test_ptail_trace_mode_off_grid_zone_chunks_run_the_same_ops(monkeypatch):
         s0 = len(tt.sig)
         tok_t, logits = tail.finish_device(out)
         fin_sigs.add(tuple(tt.sig[s0:]))
-        tail.finish_host(tok_t, logits)
+        tail.finish_host(tok_t, logits, own=False)  # (PTail's persistent outputs)
         tt.deallocate(out.streams)
         tt.deallocate(out.pre)
     assert len(hook_sigs) == 1, f"{len(hook_sigs)} different zone-chunk tail op sequences"
@@ -903,6 +904,7 @@ def test_ptail_trace_mode_finish_device_is_request_independent(monkeypatch):
     tail.scatter = scatter
     tail.page_copy = fake_page_copy(tt)
     tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    tail.warm()  # (the boot order: the persistent finish outputs exist before any finish / capture)
     writes = []
     real_w = tt.copy_host_to_device_tensor
     tt.copy_host_to_device_tensor = lambda h, d: (writes.append(1), real_w(h, d))[1]
@@ -918,16 +920,174 @@ def test_ptail_trace_mode_finish_device_is_request_independent(monkeypatch):
                 tt.deallocate(p)
         lo = plan[-1][0]
         out = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
-        w0, s0 = len(writes), len(tt.sig)
+        w0, s0, live0 = len(writes), len(tt.sig), set(tt.live)
         tok_t, logits = tail.finish_device(out)
         assert len(writes) == w0, "a host write inside finish_device"
+        assert (tok_t, logits) == tail._outs, "finish_device's outputs are not PTail's persistent buffers"
+        assert set(tt.live) == live0, "finish_device left a buffer allocated (a capture would keep it: trackgate)"
         sigs.append(tuple(tt.sig[s0:]))
-        tok, row = tail.finish_host(tok_t, logits)
+        tok, row = tail.finish_host(tok_t, logits, own=False)
         toks.append(tok)
         assert m.tap_n[user] == n and tail.req is None
         tt.deallocate(out.streams)
         tt.deallocate(out.pre)
     assert all(x == sigs[0] for x in sigs), "finish_device's ops differ between requests"
+
+
+def _fin_tail(tt, m, D):
+    def scatter(stash, src, ids, base_offset=0):
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.scatter = scatter
+    tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    return tail
+
+
+def _fin_out(tt, D, seed):
+    g = torch.Generator().manual_seed(seed)
+    return _H(
+        _own(tt, _bf(torch.randn(1024, 4 * D, generator=g)), 1024, "bf16"),
+        _own(tt, torch.randn(1024, 24, generator=g), 1024, "f32"),
+    )
+
+
+def test_ptail_trace_mode_finish_outputs_are_persistent(monkeypatch):
+    """trackgate (coordinator 12-04): a +fin trace kept its token and logits, DRAM buffers allocated inside its capture (after rel7's first
+    capture) and alive at rel7's replays. Now the warm (before rel7's first capture) makes PTail's two persistent output buffers once (and
+    their copy programs) and checks the copies bitwise; finish_device copies into them and frees its own: inside a capture nothing stays
+    allocated, the outputs are the same two buffers for every request, and their values are the fresh computation's"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+    tail = _fin_tail(tt, m, D)
+    assert tail._outs is None
+    s0 = len(tt.sig)
+    tail.warm()
+    assert tail._outs is not None and all(t.is_allocated() for t in tail._outs)
+    warm_copies = [
+        x
+        for x in tt.sig[s0:]
+        if x[0] == "copy" and x[2] in ("u32", "f32") and x[1] in (tail._outs[0].shape, tail._outs[1].shape)
+    ]
+    assert len(warm_copies) >= 2, "the warm did not build the output copies' programs"
+    outs = tail._outs
+    vals = []
+    for user, n, seed in ((5, 1717, 1), (2, 700, 2)):
+        tail.bind(user, n)
+        out = _fin_out(tt, D, seed)
+        live0 = set(tt.live)
+        monkeypatch.setattr(PTS, "CAPTURING", [True])  # (as inside PTraceSet.capture)
+        try:
+            tok_t, logits = tail.finish_device(out)
+        finally:
+            monkeypatch.setattr(PTS, "CAPTURING", [False])
+        assert (tok_t, logits) == outs and tail._outs is outs, "a new output pair"
+        assert set(tt.live) == live0, "finish_device left a buffer allocated: a capture would keep it"
+        vals.append((tok_t.d[(0, 0)].clone(), logits.d[(0, 0)].clone()))
+        tail.finish_host(tok_t, logits, own=False)
+        assert all(t.is_allocated() for t in outs), "the host half freed PTail's outputs"
+        tt.deallocate(out.streams)
+        tt.deallocate(out.pre)
+    assert not torch.equal(vals[0][1], vals[1][1]), "the second finish did not write the shared buffers"
+
+
+def test_ptail_trace_mode_finish_outputs_match_the_fresh_ones(monkeypatch):
+    """the persistent outputs hold exactly the fresh token / logits: the same request through a tail whose copies are skipped (its outputs
+    left as the head made them) gives the same values"""
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+    a = _fin_tail(tt, m, D)
+    a.warm()
+    a.bind(5, 1717)
+    out = _fin_out(tt, D, 7)
+    tok_a, lg_a = a.finish_device(out)
+    got = (tok_a.d[(0, 0)].clone(), lg_a.d[(0, 0)].clone())
+    a.finish_host(tok_a, lg_a, own=False)
+    b = _fin_tail(tt, m, D)
+    b._persist_outs = lambda tok_t, logits: (tok_t, logits)  # (the old path: the head's own tensors)
+    b.bind(5, 1717)
+    tok_b, lg_b = b.finish_device(out)
+    assert torch.equal(got[0], tok_b.d[(0, 0)]) and torch.equal(got[1], lg_b.d[(0, 0)])
+
+
+def test_ptail_trace_mode_finish_outputs_refused_inside_a_capture(monkeypatch):
+    """no warm before the capture (a boot order error): the first finish would make the persistent outputs inside the capture: refused"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+    tail = _fin_tail(tt, m, D)
+    tail.bind(5, 1717)
+    monkeypatch.setattr(PTS, "CAPTURING", [True])
+    with pytest.raises(RuntimeError, match="before any capture"):  # allow-pytest.raises: --noconftest G0
+        tail.finish_device(_fin_out(tt, D, 3))
+    assert tail._outs is None
+
+
+def test_ptail_trace_mode_finish_outputs_checked_once(monkeypatch):
+    """the first allocation checks the copies bitwise (a device read, at the boot warm): a copy that does not reproduce its source is refused"""
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+    tail = _fin_tail(tt, m, D)
+    real = tt.copy
+
+    def bad_copy(src, dst):
+        real(src, dst)
+        if dst.dtype == "f32" and dst.shape[-1] == 97:  # (the logits' copy)
+            for k in dst.d:
+                dst.d[k].add_(1.0)
+
+    tt.copy = bad_copy
+    with pytest.raises(RuntimeError, match="differ from their sources"):  # allow-pytest.raises: --noconftest G0
+        tail.warm()
+
+
+def test_ptail_trace_mode_deferred_read_survives_the_next_finish(monkeypatch):
+    """DSV41_PONE_DEFER_READ=1 with the shared output buffers: request A's PendingFirst reads (enqueued right behind A's finish; the fake's
+    from_device copies at the call, as the command queue orders the read before B's finish) still give A's token after B's finish wrote
+    the same buffers"""
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1")
+    tt = FakeTT()
+    tt.from_device = lambda t, blocking=True: tt._new({k: v.clone() for k, v in t.d.items()}, t.dtype, t.layout)
+    tt.record_event = lambda md, cq: "ev"
+    tt.event_synchronize = lambda ev: None
+    D = 1024
+    m = _tap_model(tt, D)
+    tail = _fin_tail(tt, m, D)
+    tail.warm()
+    res, want = [], []
+    for user, n, seed in ((5, 1717, 11), (2, 700, 12)):
+        tail.bind(user, n, want_logits=True)
+        out = _fin_out(tt, D, seed)
+        tok_t, logits = tail.finish_device(out)
+        want.append((int(tok_t.d[(0, 0)].reshape(-1)[0]), logits.d[(0, 0)].reshape(-1).clone()))
+        res.append(tail.finish_host(tok_t, logits, own=False))
+        tt.deallocate(out.streams)
+        tt.deallocate(out.pre)
+    for r, (tok, lg) in zip(res, want):
+        t, row = r.result()
+        assert t == tok and torch.equal(row, lg)
+    assert all(t.is_allocated() for t in tail._outs)
+
+
+def _outs_uids(tail) -> set:
+    """the buffer ids of PTail's persistent finish outputs (trace mode, made by the warm / the first eager finish)"""
+    return {t.buf.uid for t in (tail._outs or ())}
 
 
 def _tap_model(tt, D=1024, U=2):
@@ -1033,7 +1193,8 @@ def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False
     assert not split or sum(1 for *_, last in plan if last is None) == 1
     if warm_first:  # (every size's programs before the request, as before rel7's first capture)
         tail.warm(pre_w=24)
-        assert set(tt.live) == persistent, "warm left temporaries"
+        assert (tail._outs is not None) == trace  # (trace mode: the persistent finish outputs, made by the warm)
+        assert set(tt.live) == persistent | _outs_uids(tail), "warm left temporaries"
         assert (tail.chunk, tail.req) == (tail.main, None)
         assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf) and m.tap_n == {}
     tail.bind(user, n, want_logits=defer, chunk=chunk if sizes else None)
@@ -1061,7 +1222,8 @@ def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False
     assert out.streams.is_allocated() and out.pre.is_allocated()  # (the caller's: never freed by the sink)
     tt.deallocate(out.streams)
     tt.deallocate(out.pre)
-    assert set(tt.live) == persistent, f"temporaries left: {len(set(tt.live) - persistent)}"
+    assert (tail._outs is not None) == trace
+    assert set(tt.live) == persistent | _outs_uids(tail), f"temporaries left: {len(set(tt.live) - persistent)}"
     # ---- taps: the user's mesh row, all columns; nothing else written
     r, ud = user // U, user % U
     assert m.tap_n == {user: n}
@@ -1376,7 +1538,8 @@ def test_warm_writes_nothing():
     tail.scatter = scatter
     persistent = set(tt.live)
     tail.warm()
-    assert set(tt.live) == persistent  # (no temporary left)
+    # (no temporary left; trace mode: + the persistent finish outputs)
+    assert set(tt.live) == persistent | _outs_uids(tail)
     assert m.tap_n == {}
     for k, v in m.sink.taps.stash.d.items():
         assert torch.equal(v, FakeTT._round(stash0.chunk(ROWS, 0)[k[0]].clone(), "bf16")), k

@@ -677,6 +677,9 @@ class PTail:
             )
         self._pcis = {}  # (trace mode) source / destination geometry -> PageCopy with self.ttab
         self.page_copy_ind = None  # (the CPU test's fake of the indirect page copy)
+        # (trace mode, trackgate 12-04: the finish's first token and logits in PTail's own buffers, made by the boot warm's eager finish before
+        #  rel7's first capture; a +fin trace copies into them, so it keeps nothing allocated inside its capture: _ptail_persist_outs)
+        self._outs = None
         self.req = None
         self.stats = {}
         # (pone wire, DSV41_PONE_DEFER_READ=1, composed under DSV41_PONE: ``finish`` enqueues the first token / logits reads non-blocking right behind
@@ -1077,7 +1080,12 @@ class PTail:
         p4 = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
         logits = self.m.head.forward(s4, p4)
         tok = self.m.head.sample_global(logits, self.m.mc, self.m.ccl)
-        self._free(st, pr, st32, s4, p4, logits, tok)
+        # (trackgate 12-04: trace mode's persistent finish outputs made here, before rel7's first capture, with their copy programs)
+        if self.trace:
+            self._persist_outs(tok, logits)  # (frees tok / logits)
+            self._free(st, pr, st32, s4, p4)
+        else:
+            self._free(st, pr, st32, s4, p4, logits, tok)
         if self.cs_buf:
             p = dev([1, 1, cs_rows or self.chunk // self.rows, self.cs_w], tt.float32, "p")
             row = self._row(p, 0, 0, own=False, ind=ind)
@@ -1111,7 +1119,7 @@ class PTail:
         if self.trace:  # (part 4: the device half, capturable as its own trace, then the host half)
             self.finish_check(last_start)
             tok_t, logits = self.finish_device(last_out)
-            return self.finish_host(tok_t, logits)
+            return self.finish_host(tok_t, logits, own=False)  # (PTail's persistent outputs: never freed)
         tt, m = self.tt, self.m
         n, user = r["n"], r["user"]
         mrow = user // self.U
@@ -1243,6 +1251,7 @@ def _ptail_finish_device(self, last_out):
     tok_t = m.head.sample_global(logits, m.mc, m.ccl)
     self._probe("sample", logits)
     self._free(st, st32, streams, pr, pre, keep=(last_out.streams, last_out.pre, logits, tok_t))
+    tok_t, logits = self._persist_outs(tok_t, logits)
     if self.cs_buf:
         mk = self.cs_mask
         neg = tt.neg(mk)
@@ -1286,9 +1295,55 @@ def _ptail_finish_host(self, tok_t, logits, own: bool = True):
     return res
 
 
+def _ptail_persist_outs(self, tok_t, logits):
+    """trace mode (trackgate, coordinator 12-04): the finish's first token and logits -> PTail's persistent buffers (copied on the device),
+    the fresh ones freed: a +fin trace then keeps nothing allocated inside its capture (its outputs were trace-owned DRAM buffers allocated
+    after rel7's first capture and alive at rel7's replays). The buffers (the token's and the logits' shape / dtype / layout / memory config,
+    the same at every chunk size) are made by the first finish, which must run eager before any capture (the boot warm's dry request,
+    before rel7's first capture); that first call also checks the copies bitwise against their sources once (a device read). One pair
+    serves every request and every +fin trace: a finish's reads (PendingFirst's non-blocking reads, or the blocking path) are enqueued
+    right behind it, before the next finish can write them. -> (token, logits): PTail's buffers (the caller never frees them).
+    """
+    tt = self.tt
+    first = self._outs is None
+    if first:
+        from models.demos.deepseek_v41_flash_d_p.tt.p_trace_set import capturing
+
+        if capturing():
+            raise RuntimeError(
+                "PTail: the finish's output buffers are made by an eager finish before any capture (the boot warm's dry request); "
+                "a capture would keep them inside its trace"
+            )
+        self._outs = tuple(
+            tt.allocate_tensor_on_device(tt.Shape(list(t.shape)), t.dtype, t.layout, self.md, t.memory_config())
+            for t in (tok_t, logits)
+        )
+    tok_o, lg_o = self._outs
+    tt.copy(tok_t, tok_o)
+    tt.copy(logits, lg_o)
+    if first:
+        bad = [name for name, a, b in (("token", tok_t, tok_o), ("logits", logits, lg_o)) if not _same_bits(tt, a, b)]
+        if bad:
+            raise RuntimeError(f"PTail: the persistent finish output copies differ from their sources: {bad}")
+    self._free(tok_t, logits, keep=(tok_o, lg_o))
+    return tok_o, lg_o
+
+
+def _same_bits(tt, a, b) -> bool:
+    """every chip's copy of ``a`` equals ``b``'s, bit for bit (one-time check of _ptail_persist_outs)"""
+    for x, y in zip(tt.get_device_tensors(a), tt.get_device_tensors(b)):
+        hx, hy = tt.to_torch(x), tt.to_torch(y)
+        if hx.dtype.is_floating_point:
+            hx, hy = hx.float().contiguous().view(torch.int32), hy.float().contiguous().view(torch.int32)
+        if hx.shape != hy.shape or not torch.equal(hx, hy):
+            return False
+    return True
+
+
 PTail.finish_check = _ptail_finish_check
 PTail.finish_device = _ptail_finish_device
 PTail.finish_host = _ptail_finish_host
+PTail._persist_outs = _ptail_persist_outs
 
 
 class PendingFirst:
