@@ -209,7 +209,7 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
-    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None, dense_src=None):  # fmt: skip
+    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None, dense_src=None, buckets=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
         (reference) or None (loaded on first use). ple_dev: device n-gram table (served: the decode stage's
         tt/mk/ple_stage.PleTable, one copy; tests: CompactPleTable) -> the lookup runs on device. xp_banks: {L: the decode
@@ -256,6 +256,10 @@ class Prefill:
         self.head = PW.load(mesh, "head", root, skip=("lm_head",) if lm_src is not None else ()) if head else None
         self.load_s = time.time() - t0
         self.qsa_ext = qsa
+        # chunk length buckets: a chunk of S tokens runs at Sp = the smallest bucket >= S (every program shape is one
+        # of the buckets; warm() compiles them all before a decode trace capture); None: Sp = S rounded to ROWQ
+        self.buckets = tuple(sorted(buckets)) if buckets else None
+        assert not self.buckets or all(b % ROWQ == 0 for b in self.buckets), self.buckets
         qls = [L for L in self.layers if L in QSA_LAYERS]
         self.qsa_t = TorchQsa(mesh, qls) if (qsa is None and qls) else None
         self.consts = fused_const_tiles(mesh)
@@ -855,6 +859,25 @@ class Prefill:
         out = torch.cat([t.float().reshape(32, -1)[row % 32] for t in chips(lg)])
         return out
 
+    def padded(self, S):
+        if self.buckets and S <= self.buckets[-1]:
+            return next(b for b in self.buckets if b >= S)
+        return (S + ROWQ - 1) // ROWQ * ROWQ
+
+    def warm(self, slot=0):
+        """compile every bucket's programs (and their CCL semaphores) outside a trace: one prompt per bucket of
+        bucket - 1 tokens (a partial chunk), then a continuation chunk at a nonzero position; the decode state of
+        `slot` is overwritten (QSA pages of positions < max bucket)"""
+        assert self.buckets, "warm() needs buckets"
+        g = torch.Generator().manual_seed(0)
+        for b in self.buckets:
+            ids = torch.randint(0, 1000, (b - 1,), generator=g)
+            carry, _ = self.run(ids, chunk=self.buckets[-1], slot=slot)
+            carry.release()
+        carry, _ = self.run(torch.randint(0, 1000, (self.buckets[0] + 3,), generator=g), chunk=self.buckets[0],
+                            slot=slot)  # fmt: skip
+        carry.release()
+
     # ---- a prompt (chunk loop)
     def run(self, ids, *, carry: Carry | None = None, chunk=8192, slot=0, rec=None, stream=None, logits=True):
         """ids [N] (tokens at positions carry.pos ..). stream: optional host stream_in [N, 8192] (tests: skip the
@@ -866,7 +889,7 @@ class Prefill:
         lg = None
         while p < N:
             S = min(chunk, N - p)
-            Sp = (S + ROWQ - 1) // ROWQ * ROWQ
+            Sp = self.padded(S)
             cid = ids[p : p + S]
             t0 = time.time()
             r = self.stream_in(stream[p : p + S], Sp) if stream is not None else self.embed(cid, Sp)
