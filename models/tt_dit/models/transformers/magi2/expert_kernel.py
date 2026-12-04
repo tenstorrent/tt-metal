@@ -142,14 +142,16 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     from base[g] (dense) instead of fixed regions g * n; `counts` is then info itself.
     a67 `xpack`: x_rm holds `xpack` rows per row-major page ([rows / xpack, xpack * d], as the row-major all-gather
     with 4 rows per 2 KB page leaves it): the reader reads row id from page id / xpack (the same bytes)."""
-    d = x_rm.shape[-1] // xpack
+    # (a67 rm4: x is the rm4 tiles' gather [1, hl, 8 n, 32] TILE, 4 rows of 256 per 2 KB page)
+    rm4 = x_rm.layout == ttnn.TILE_LAYOUT and xpack == 4
+    d = 256 if rm4 else x_rm.shape[-1] // xpack
     inter = dn.shape[0] // groups
     c = cfg() if act is None else {**cfg(), "act": act}
     if info is not None:
         c = {**c, "stamp": 0, "duo": 0}
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
-    assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
+    assert x_rm.dtype == ttnn.bfloat16 and (x_rm.layout == ttnn.ROW_MAJOR_LAYOUT or rm4), (x_rm.dtype, x_rm.layout)
     assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0
     assert il != 3 or (c["wbuf"] == 2 and (inter // (TILE * nb)) % 2 == 0), "il 3 (PAIR): wbuf 2, even block count"
@@ -451,7 +453,8 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(c["noact"])),
-        ("EX_XN", str(x_rm.shape[0] * xpack)), ("EX_XPACK", str(xpack)), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
+        ("EX_XN", str(x_rm.shape[0] * xpack if x_rm.layout != ttnn.TILE_LAYOUT else
+                      x_rm.shape[1] * x_rm.shape[2] * x_rm.shape[3] // d)), ("EX_XPACK", str(xpack)), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
         ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),

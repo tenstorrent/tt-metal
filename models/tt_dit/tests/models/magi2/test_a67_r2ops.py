@@ -148,3 +148,77 @@ def test_a67_r2ops(mesh_device):
         json.dump(out, f, indent=1, default=str)
     logger.info(f"A67 R2OPS {json.dumps(out, default=str)}")
     assert all(same) and all(out["combine_bit_identical"])
+
+
+@MESH
+@pytest.mark.timeout(600)
+def test_a67_rm4(mesh_device):
+    """a67 rm4: the local rows written row-major into tile pages (ring2.rm4_tiles) and gathered as tiles == the
+    gathered tiles untilized (bytes, 4 rows per 2 KB page); timings of rm4 + gather vs gather + untilize."""
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2 import ring2
+    from models.tt_dit.parallel.manager import CCLManager
+
+    ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
+    reps = int(os.environ.get("MAGI2_A67_REPS", "20"))
+    sp = tuple(mesh_device.shape)[1]
+    gen = torch.Generator().manual_seed(3)
+    xt = torch.randn(1, HL, N, D, generator=gen).bfloat16()
+    x = ttnn.from_torch(xt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape),
+                                                           dims=(None, 2)))  # fmt: skip
+    out = {}
+
+    def timed(fn):
+        y = fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(reps):
+            ttnn.deallocate(y)
+            y = fn()
+        ttnn.synchronize_device(mesh_device)
+        return round((time.time() - t0) / reps * 1000, 4), y
+
+    def tip():
+        g = lm.all_gather(ccl, x, dim=2, mesh_axis=1, use_hyperparams=True)
+        u = ttnn.to_layout(ttnn.reshape(g, [HL * N, D]), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(g)
+        return u
+
+    def rm4():
+        r = ring2.rm4_tiles(x)
+        g = lm.all_gather(ccl, r, dim=2, mesh_axis=1, use_hyperparams=True)
+        ttnn.deallocate(r)
+        return g
+
+    out["rm4_only"], y = timed(lambda: ring2.rm4_tiles(x))
+    ttnn.deallocate(y)
+    r = ring2.rm4_tiles(x)
+    out["ag_of_rm4_only"], y = timed(lambda: lm.all_gather(ccl, r, dim=2, mesh_axis=1, use_hyperparams=True))
+    ttnn.deallocate(y)
+    ttnn.deallocate(r)
+    for _ in range(2):
+        ms, a = timed(tip)
+        out.setdefault("tip_ag_untilize", []).append(ms)
+        ttnn.deallocate(a)
+        ms, b = timed(rm4)
+        out.setdefault("rm4_ag", []).append(ms)
+        ttnn.deallocate(b)
+    a, b = tip(), rm4()
+    same = []
+    for i in (0, 13, 31):
+        ra = ttnn.to_torch(ttnn.get_device_tensors(a)[i]).view(torch.int16).flatten()
+        rb = ttnn.to_torch(ttnn.get_device_tensors(b)[i])  # [1, HL, 8 N, 32] tiles: pages = row-major rows
+        rb = rb.reshape(1, HL, 8 * N // 32, 32, 32)  # (to_torch untilizes: rebuild the page bytes from the tiles)
+        # tile -> face-ordered bytes: faces (r // 16, c // 16), rows of 16
+        f = rb.reshape(1, HL, -1, 2, 16, 2, 16).permute(0, 1, 2, 3, 5, 4, 6).reshape(-1)
+        same.append(bool(torch.equal(ra, f.view(torch.int16))))
+    out["rm4_bytes_equal"] = same
+    out["sp"] = sp
+    logger.info(f"A67 RM4 {json.dumps(out)}")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "a67_rm4.json"), "w") as fh:
+        json.dump(out, fh, indent=1)
+    assert all(same)

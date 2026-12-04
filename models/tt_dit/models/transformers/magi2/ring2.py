@@ -216,6 +216,40 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
     return ttnn.generic_op(io, program)
 
 
+def rm4_tiles(x: ttnn.Tensor) -> ttnn.Tensor:
+    """a67: x [1, hl, R, 256] bf16 TILE -> [1, hl, 8 R, 32] bf16 TILE whose 2 KB pages hold x's rows row-major, 4 per
+    page (page t * 8 + p = rows 4 p .. 4 p + 3 of tile-row t): a tile all-gather of it along dim 2 moves whole pages in
+    device order, so the gathered pages are the gathered rows row-major, 4 per page (mhc_kernels/reader_a67_rm4.cpp).
+    Data movement only."""
+    from .mhc_mix import _plan, _work_defines
+
+    _, hl, r, d = x.shape
+    assert d == 256 and r % TILE == 0 and x.layout == ttnn.TILE_LAYOUT and x.dtype == ttnn.bfloat16, (x.shape, x.layout)
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, 8 * r, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [x, out]
+    total, dt = hl * r // TILE, d // TILE
+    key = ("rm4", id(device), total, dt, repr([str(t.memory_config()) for t in io]))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(total, grid)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
+        kern = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "reader_a67_rm4.cpp"), core_ranges=cores,
+            compile_time_args=[0, dt] + acc(x) + acc(out), runtime_args=ttnn.RuntimeArgs(),
+            common_runtime_args=[0] * 2, config=ttnn.ReaderConfigDescriptor(),
+            defines=_work_defines(total, grid) + [("EX_FENCE", "1")])  # fmt: skip
+        cbs = [_cb(cores, 0, 3 * dt * BF16_TILE)]
+        hit = _PROGRAMS[key] = (kern, cbs, zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686335 << 32))
+    kern, cbs, phash = hit
+    kern.common_runtime_args = [x.buffer_address(), out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
 def y_rows(hl: int, n: int, top_k: int) -> int:
     """Rows of the dense y: at most every (head, row) pair of the device's two groups (top_k per row and head)."""
     return hl * n * top_k + 64

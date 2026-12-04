@@ -1077,7 +1077,12 @@ def test_moe_r2_step_time(mesh_device):
         return time.time() - t0, out
 
     res, outs = {"tokens": [s.n for s in seqs]}, {}
-    for name in os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb").split(","):
+    ab = os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb")
+    ab_file = os.path.join(os.path.dirname(__file__), "a67_ab.txt")  # a67: a queued job's list, set at sync time
+    if os.path.exists(ab_file):
+        ab = open(ab_file).read().strip()
+    res["ab"] = ab
+    for name in ab.split(","):
         if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
             for m in model.moes():
                 m._drop_fused()

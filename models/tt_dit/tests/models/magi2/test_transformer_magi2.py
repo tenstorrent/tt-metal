@@ -383,7 +383,7 @@ def test_moe_r2(mesh_device):
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine
         # loops (ring2.FAST): each bit-identical to ring2
         fast0 = ring2.FAST["on"]
-        for xrm, fast in ((0, not fast0), (1, fast0), (4, fast0), (4, not fast0)):
+        for xrm, fast in ((0, not fast0), (1, fast0), (4, fast0), (8, fast0), (8, not fast0)):
             tm.R2X["xrm"], ring2.FAST["on"] = xrm, fast
             out_x = tok.to_host(moe(tok.to_device(x), tok.masks))
             logger.info(f"ring2 xrm={xrm} fast={fast} (local rows {tok.n // layout.sp}): max |a67 - r2| "
