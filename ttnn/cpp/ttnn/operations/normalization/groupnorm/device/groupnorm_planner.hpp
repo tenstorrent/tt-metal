@@ -10,7 +10,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
-#include "groupnorm_v2_device_operation_types.hpp"
+#include "groupnorm_device_operation_types.hpp"
 #include "kernels/groupnorm_args.hpp"
 
 // The blocking plan, in integers. solve_plan is the cheap scalar solve the program key holds; distribute_work
