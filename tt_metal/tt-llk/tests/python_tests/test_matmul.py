@@ -37,6 +37,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_FULL_TILES,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -136,6 +137,7 @@ def _matmul_test_config_kwargs(
     matmul_dims,
     variant_stimuli,
     loop_factor,
+    full_tiles=False,
 ):
     return {
         "test_name": "sources/matmul_test.cpp",
@@ -145,6 +147,7 @@ def _matmul_test_config_kwargs(
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
             MATMUL_ROW_MOP(),
+            *([MATMUL_FULL_TILES()] if full_tiles else []),
         ],
         "runtimes": [
             DEST_INDEX(),
@@ -228,6 +231,7 @@ def _run_matmul_test(
                     tile_count_res=matmul_dims.output_tile_cnt,
                 ),
                 loop_factor,
+                full_tiles=True,
             ),
         )
         configuration.run(perf_report)

@@ -15,6 +15,15 @@
 #include "perf.h"
 #include "profiler.h"
 
+// perf_matmul passes MATMUL_FULL_TILES (test_matmul.py): every operand is a full 4-face tile, so INIT takes literal tile
+// arguments, as the former perf_matmul kernel did. Runtime ones cost 35-50 cycles of INIT (about +15%) there; the other
+// tests keep the runtime-argument INIT.
+#ifdef MATMUL_FULL_TILES
+constexpr bool MATMUL_FULL_TILES_V = true;
+#else
+constexpr bool MATMUL_FULL_TILES_V = false;
+#endif
+
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
@@ -96,28 +105,46 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            formats.unpack_A_dst,
-            formats.unpack_B_dst,
-            in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
-            in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
-            num_faces_B, // in1
-            num_faces_A, // in0
-            TILE_SIZE_UNPACK_B,
-            TILE_SIZE_UNPACK_A);
-        _llk_unpack_AB_matmul_init_<>(
-            UNPACK_TRANSPOSE_FACES,
-            CT_DIM,
-            RT_DIM,
-            KT_DIM,
-            in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
-            in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
-            num_faces_B,     // in1
-            num_faces_A,     // in0
-            PARTIAL_FACE_B,  // in1
-            PARTIAL_FACE_A); // in0
+        if constexpr (MATMUL_FULL_TILES_V)
+        {
+            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                formats.unpack_A_src,
+                formats.unpack_B_src,
+                formats.unpack_A_dst,
+                formats.unpack_B_dst,
+                FACE_R_DIM,
+                FACE_R_DIM,
+                4, // in1
+                4, // in0
+                TILE_SIZE_UNPACK_B,
+                TILE_SIZE_UNPACK_A);
+            _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, 4, 4, false, false);
+        }
+        else
+        {
+            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                formats.unpack_A_src,
+                formats.unpack_B_src,
+                formats.unpack_A_dst,
+                formats.unpack_B_dst,
+                in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
+                in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
+                num_faces_B, // in1
+                num_faces_A, // in0
+                TILE_SIZE_UNPACK_B,
+                TILE_SIZE_UNPACK_A);
+            _llk_unpack_AB_matmul_init_<>(
+                UNPACK_TRANSPOSE_FACES,
+                CT_DIM,
+                RT_DIM,
+                KT_DIM,
+                in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
+                in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
+                num_faces_B,     // in1
+                num_faces_A,     // in0
+                PARTIAL_FACE_B,  // in1
+                PARTIAL_FACE_A); // in0
+        }
         PROFILER_SYNC();
     }
     {
@@ -267,8 +294,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(
-            in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, PARTIAL_FACE_MATH, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        if constexpr (MATMUL_FULL_TILES_V)
+        {
+            _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(
+                TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        }
+        else
+        {
+            _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(
+                in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, PARTIAL_FACE_MATH, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        }
         PROFILER_SYNC();
     }
     {
@@ -379,16 +414,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src,
-            formats.pack_dst,
-            TILE_SIZE_PACK,
-            in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
-            TILE_C_DIM,
-            num_faces,
-            PARTIAL_FACE_PACK);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_dst, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces);
+        if constexpr (MATMUL_FULL_TILES_V)
+        {
+            _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
+                formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, FACE_R_DIM, TILE_C_DIM, 4, false);
+            _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, 4);
+        }
+        else
+        {
+            _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
+                formats.pack_src,
+                formats.pack_dst,
+                TILE_SIZE_PACK,
+                in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
+                TILE_C_DIM,
+                num_faces,
+                PARTIAL_FACE_PACK);
+            _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
+                formats.pack_dst, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces);
+        }
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
