@@ -21,7 +21,6 @@
 #include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/operations/matmul/device/utilities/activation_conflict.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
-#include "ttnn/operations/experimental/quasar/matmul/device/sparse/sparse_matmul_device_operation.hpp"
 
 namespace ttnn::operations::experimental::quasar::matmul {
 
@@ -630,44 +629,6 @@ Tensor addmm(
     }
 
     return out_tensor;
-}
-
-Tensor sparse_matmul(
-    const Tensor& input_tensor_a,
-    const Tensor& input_tensor_b,
-    const Tensor& sparsity,
-    const MatmulProgramConfig& program_config,
-    const std::optional<uint32_t> nnz,
-    bool is_input_a_sparse,
-    bool is_input_b_sparse,
-    const std::optional<const MemoryConfig>& memory_config,
-    const std::optional<const DataType> dtype,
-    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<const CoreGrid> core_grid,
-    const std::optional<const tt::tt_metal::Tile>& output_tile,
-    const std::optional<Tensor>& optional_output_tensor,
-    const std::optional<const GlobalCircularBuffer>& global_cb,
-    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
-    std::optional<CoreCoord> user_core_coord =
-        core_grid.has_value() ? std::make_optional(CoreCoord(core_grid->x, core_grid->y)) : std::nullopt;
-
-    return ttnn::prim::qsr::sparse_matmul(
-               input_tensor_a,
-               input_tensor_b,
-               sparsity,
-               optional_output_tensor,
-               nnz,
-               is_input_a_sparse,
-               is_input_b_sparse,
-               memory_config,
-               dtype,
-               program_config,
-               compute_kernel_config,
-               user_core_coord,
-               output_tile,
-               global_cb,
-               sub_device_id)
-        .at(0);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::matmul
