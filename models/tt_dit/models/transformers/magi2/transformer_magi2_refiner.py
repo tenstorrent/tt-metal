@@ -122,8 +122,10 @@ RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 # a63 "side": the text (tail) Q blocks as sparse_ring_sdpa side queries: every device computes them over its own
 # shard's keys (one partial per device, merged with the stored max / sum: lossless up to accumulation order) instead
 # of the text shard's device computing them over every key (~40x a window block each, on one device). Fixed when a
-# RefinerSequence is made.
-RF["side"] = os.environ.get("MAGI2_RF_SIDE", "0") == "1"
+# RefinerSequence is made. Default on with MAGI2_REFINER_FAST (255386, 160 W, alternated A/B: CFG pass 8.23 -> 7.51 s
+# lossless, 5.90 -> 5.23 s LP; velocity PCC vs off 0.999994; layer vs CPU unchanged; refined pipeline CLIP 33.09 vs
+# 33.20 on the same inputs, 255497).
+RF["side"] = os.environ.get("MAGI2_RF_SIDE", _d) == "1"
 
 
 def _set_chains() -> None:
