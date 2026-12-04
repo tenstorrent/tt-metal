@@ -350,6 +350,15 @@ class Matvec(Stage):
             else:
                 pos = ((t // self.ch) * rd.rpb + j) * self.ch + t % self.ch
             idx[bank, pos] = flat
+        # tile map for other readers of the weights (prefill gathers from this copy): tile (k, n) of the padded
+        # [kt * 32, nt * 32] weight (kgroups: of the virtual [K / G, G * NT * 32] one) is tile pos of bank `bank`'s
+        # shard: bank-local DRAM address wt.buffer_address() + pos * tb; tile_src = bank * shard_tiles + pos, -1 if unused
+        self.shard_tiles = shard_tiles
+        self.tile_src = torch.full((kt * nt,), -1, dtype=torch.long)
+        used = idx != zero
+        self.tile_src[idx[used]] = (torch.arange(NBANKS)[:, None] * shard_tiles + torch.arange(shard_tiles)[None, :])[
+            used
+        ]
         self.wq = []
         shards = []
         for w in ws:
