@@ -39,21 +39,21 @@ def pcc(a, b):
 
 
 def stage_times(prog):
-    """per stage: end (max over chips / cores of its marks) in µs from the earliest kernel start (words 96 / 97)"""
+    """per stage: end (max over cores of its marks) in µs from the earliest kernel start (words 96 / 97) of the same
+    chip (chip clocks are not synchronised), max over chips"""
     ms = prog.marks()
-    t0 = None
+    best = {}
     for m in ms.values():
-        for v in m.values():
-            for w in (96, 97):
-                if int(v[w]) > 0:
-                    t0 = int(v[w]) if t0 is None else min(t0, int(v[w]))
-    out = []
-    for s in prog.b.stages:
-        ends = [int(v[o + s.index]) for m in ms.values() for v in m.values() for o in (0, 32, 64)
-                if int(v[o + s.index]) > 0]  # fmt: skip
-        if ends:
-            out.append((s.name, ((max(ends) - t0) & 0xFFFFFFFF) / AICLK))
-    return out
+        starts = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
+        if not starts:
+            continue
+        t0 = min(starts)
+        for s in prog.b.stages:
+            ends = [int(v[o + s.index]) for v in m.values() for o in (0, 32, 64) if int(v[o + s.index]) > 0]
+            if ends:
+                t = ((max(ends) - t0) & 0xFFFFFFFF) / AICLK
+                best[s.name] = max(best.get(s.name, 0.0), t)
+    return [(s.name, best[s.name]) for s in prog.b.stages if s.name in best]
 
 
 def build(mesh, B, ck, emb_t, lm, mixer, wdtype):

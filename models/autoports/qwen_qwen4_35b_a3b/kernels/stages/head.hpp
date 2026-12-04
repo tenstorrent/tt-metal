@@ -33,14 +33,12 @@ FORCE_INLINE uint32_t key_of(uint32_t bits) { return (bits & 0x80000000u) ? ~bit
 FORCE_INLINE uint32_t bits_of(uint32_t key) { return (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key; }
 FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { return k > k2 || (k == k2 && i < i2); }
 
-// a top-KC set (unsorted) in L1 scratch: key[KC] then id[KC]
+// a top-KC set (unsorted), local arrays (the hot loop must not touch L1 through volatile pointers)
 struct TopK {
-    volatile uint32_t* key;
-    volatile uint32_t* id;
+    uint32_t key[KC];
+    uint32_t id[KC];
     uint32_t n, minv, mini, minid;
-    FORCE_INLINE void init(uint32_t scratch) {
-        key = reinterpret_cast<volatile uint32_t*>(scratch);
-        id = key + KC;
+    FORCE_INLINE void init() {
         n = 0;
         minv = 0;
         mini = 0;
@@ -73,7 +71,40 @@ struct TopK {
         id[mini] = i;
         refresh();
     }
+    // descending (key desc, id asc) in place
+    FORCE_INLINE void sort() {
+        for (uint32_t a = 1; a < n; ++a) {
+            const uint32_t k = key[a], i = id[a];
+            uint32_t j = a;
+            while (j > 0 && better(k, i, key[j - 1], id[j - 1])) {
+                key[j] = key[j - 1];
+                id[j] = id[j - 1];
+                --j;
+            }
+            key[j] = k;
+            id[j] = i;
+        }
+    }
+    FORCE_INLINE void store(uint32_t addr) const {
+        volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(addr);
+        for (uint32_t j = 0; j < KC; ++j) {
+            p[j] = key[j];
+            p[KC + j] = id[j];
+        }
+    }
 };
+
+// 2^-(k/256) in Q31, k = 0..256 (compile time)
+struct Exp2Tab {
+    uint32_t v[257];
+    constexpr Exp2Tab() : v() {
+        v[0] = 0x80000000u;
+        for (uint32_t k = 1; k <= 256; ++k) {
+            v[k] = static_cast<uint32_t>((static_cast<uint64_t>(v[k - 1]) * 2141676973ull) >> 31);
+        }
+    }
+};
+constexpr Exp2Tab EXP2TAB{};
 
 // bf16 bits <-> small integers 0..255 (exact)
 FORCE_INLINE uint32_t byte_to_bf16(uint32_t v) {
@@ -137,8 +168,7 @@ FORCE_INLINE void hd_topk() {
     invalidate_l1_cache();
     hd::TopK t;
     for (uint32_t u = 0; u < C::B; ++u) {
-        noc_async_writes_flushed();  // the previous user's list left the scratch
-        t.init(scr);
+        t.init();
         const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
         for (uint32_t i = t0; i < t1; ++i) {
             const uint32_t base = (n0 + i) * 32;
@@ -153,6 +183,8 @@ FORCE_INLINE void hd_topk() {
                 }
             }
         }
+        noc_async_writes_flushed();  // the previous user's list left the scratch
+        t.store(scr);
         const uint32_t m = u % C::M, slot = ((u / C::M) * C::NT + rank) * 2 + R;
         const uint32_t mx = get_arg_val<uint32_t>(C::RT + 5 + 2 * m), my = get_arg_val<uint32_t>(C::RT + 6 + 2 * m);
         noc_async_write(scr, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
@@ -186,8 +218,8 @@ FORCE_INLINE void hd_merge() {
     for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();
-        t.init(scr);
-        const volatile uint32_t* in = reinterpret_cast<const volatile uint32_t*>(inbox) + j * SLOTS * SLOT_W;
+        t.init();
+        const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox) + j * SLOTS * SLOT_W;
         for (uint32_t s = 0; s < SLOTS; ++s) {
             for (uint32_t i = 0; i < hd::KC; ++i) {
                 const uint32_t k = in[s * SLOT_W + i];
@@ -239,31 +271,22 @@ FORCE_INLINE void hd_sample() {
     constexpr auto eargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
     const auto emb = TensorAccessor(eargs, get_arg_val<uint32_t>(C::RT + 3), C::EMB_PB);
     const uint32_t nu = (C::B - m + C::M - 1) / C::M;
-    constexpr uint32_t NCAND = 4 * hd::KC;
-    // scratch: cand keys [128], ids [128], order [32], probs u32 [32], exp table [257], state row [16], emb row (4 KB),
-    // fp32 staging (8 KB)
-    const uint32_t scr = get_write_ptr(C::SCR);
-    volatile uint32_t* ckey = reinterpret_cast<volatile uint32_t*>(scr);
-    volatile uint32_t* cid = ckey + NCAND;
-    volatile uint32_t* ord = cid + NCAND;
-    volatile uint32_t* prob = ord + hd::KC;
-    volatile uint32_t* tab = prob + hd::KC;
-    const uint32_t st_l1 = scr + (2 * NCAND + 2 * hd::KC + 260) * 4;  // 64-byte aligned below
-    const uint32_t st_a = (st_l1 + 63) & ~63u;
+    // scratch: state row (64 B), emb row (4 KB), fp32 staging (8 KB)
+    const uint32_t st_a = (get_write_ptr(C::SCR) + 63) & ~63u;
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(st_a);
     const uint32_t erow = st_a + 64;
     const uint32_t stage = erow + C::EMB_PB;
-    // 2^-(k/256) in Q31, k = 0..256
-    tab[0] = 0x80000000u;
-    for (uint32_t k = 1; k <= 256; ++k) {
-        tab[k] = static_cast<uint32_t>((static_cast<uint64_t>(tab[k - 1]) * 2141676973ull) >> 31);
-    }
+    const uint32_t* tab = hd::EXP2TAB.v;
+    uint32_t prob[hd::KC];
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
     invalidate_l1_cache();
+    hd::TopK t;
     for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();  // the previous user's state row and staging left the scratch
-        // ---- the 4 x 32 candidates of user u
+        noc_async_read_page(u, st, st_a);
+        // ---- the 4 x 32 candidates of user u -> top 32, sorted (key desc, id asc)
+        t.init();
         for (uint32_t c = 0; c < 4; ++c) {
             for (uint32_t i = 0; i < hd::KC; ++i) {
                 uint32_t v[6];
@@ -276,14 +299,13 @@ FORCE_INLINE void hd_sample() {
                     } else {
                         off = n * 2048 + ((u >> 4) * 2 + f) * 512 + (u & 15) * 32 + (col & 15) * 2;
                     }
-                    v[q] = hd::bf16_to_byte(*reinterpret_cast<volatile uint16_t*>(abuf + off));
+                    v[q] = hd::bf16_to_byte(*reinterpret_cast<const uint16_t*>(abuf + off));
                 }
-                ckey[c * hd::KC + i] = v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24);
-                cid[c * hd::KC + i] = c * C::VCHIP + (v[4] | (v[5] << 8));
+                t.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24), c * C::VCHIP + (v[4] | (v[5] << 8)));
             }
         }
+        t.sort();
         // ---- state
-        noc_async_read_page(u, st, st_a);
         noc_async_read_barrier();
         invalidate_l1_cache();
         const uint32_t temp = srow[hd::S_TEMP];
@@ -295,26 +317,14 @@ FORCE_INLINE void hd_sample() {
         if (greedy) {
             kk = 1;
         }
-        // ---- top kk sorted (key desc, id asc): selection over the 128 candidates (selected ones get key 0)
-        for (uint32_t r = 0; r < kk; ++r) {
-            uint32_t bi = 0;
-            for (uint32_t i = 1; i < NCAND; ++i) {
-                if (hd::better(ckey[i], cid[i], ckey[bi], cid[bi])) {
-                    bi = i;
-                }
-            }
-            ord[r] = bi;
-            prob[r] = ckey[bi];  // keep the key here for now
-            ckey[bi] = 0;
-        }
-        uint32_t tok = cid[ord[0]], nkeep = 1, draw = 0;
+        uint32_t tok = t.id[0], nkeep = 1, draw = 0;
         if (!greedy) {
             // p_i = 2^-((l0 - l_i) / T * log2 e) in Q31, fixed point
-            const float l0 = hd::f_of(hd::bits_of(prob[0]));
+            const float l0 = hd::f_of(hd::bits_of(t.key[0]));
             const float sc = 1.4426950408889634f / hd::f_of(temp);
             uint64_t tot = 0;
             for (uint32_t r = 0; r < kk; ++r) {
-                const float d = (l0 - hd::f_of(hd::bits_of(prob[r]))) * sc;
+                const float d = (l0 - hd::f_of(hd::bits_of(t.key[r]))) * sc;
                 uint32_t p = 0;
                 if (d < 40.0f) {
                     const uint32_t q = static_cast<uint32_t>(d * 65536.0f);
@@ -355,7 +365,7 @@ FORCE_INLINE void hd_sample() {
                     break;
                 }
             }
-            tok = cid[ord[pick]];
+            tok = t.id[pick];
         }
         // ---- state update: ctx <- (ctx1, tok_in), tok_in <- tok, pos + 1
         srow[hd::S_CTX0] = srow[hd::S_CTX1];
@@ -375,15 +385,20 @@ FORCE_INLINE void hd_sample() {
         for (uint32_t i = 0; i < 2048; ++i) {
             sg[i] = static_cast<uint32_t>(er[i]) << 16;  // column i = (s T + t) 32 + 16 f + e: staging order
         }
-        // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64 B
+        // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64
+        // B. RB = 1: the T column tiles of a branch are one contiguous 128 T-byte run (natural column order)
         for (uint32_t s = 0; s < C::NG; ++s) {
             const uint32_t x = get_arg_val<uint32_t>(C::RT + 5 + 2 * s), y = get_arg_val<uint32_t>(C::RT + 6 + 2 * s);
             for (uint32_t b = 0; b < 4; ++b) {
-                for (uint32_t t2 = 0; t2 < C::T; ++t2) {
-                    const uint32_t src = stage + ((s * C::T + t2) * 32) * 4;
-                    for (uint32_t h = 0; h < 2; ++h) {
-                        const uint32_t dst = raddr + (((b * C::T + t2) * 2 + h) * C::RB + u) * 64;
-                        noc_async_write(src + h * 64, get_noc_addr(x, y, dst), 64);
+                if constexpr (C::RB == 1) {
+                    noc_async_write(stage + s * C::T * 128, get_noc_addr(x, y, raddr + b * C::T * 128), C::T * 128);
+                } else {
+                    for (uint32_t t2 = 0; t2 < C::T; ++t2) {
+                        const uint32_t src = stage + ((s * C::T + t2) * 32) * 4;
+                        for (uint32_t h = 0; h < 2; ++h) {
+                            const uint32_t dst = raddr + (((b * C::T + t2) * 2 + h) * C::RB + u) * 64;
+                            noc_async_write(src + h * 64, get_noc_addr(x, y, dst), 64);
+                        }
                     }
                 }
             }
