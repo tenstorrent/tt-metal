@@ -26,7 +26,8 @@ NO_IMAGES = torch.zeros(0, 2048)
 
 
 def _inputs(prompt: int = PROMPT, rope_delta: int = ROPE_DELTA) -> ModelInputs:
-    positions = torch.arange(prompt) + rope_delta
+    # The first tokens share position 0, as an image's tokens share positions; that makes rope_deltas negative.
+    positions = (torch.arange(prompt) + rope_delta).clamp(min=0)
     return ModelInputs(
         input_ids=torch.full((1, prompt), 7, dtype=torch.int64),
         attention_mask=torch.ones(1, prompt, dtype=torch.int64),
@@ -197,6 +198,19 @@ def test_inconsistent_rope_deltas_raise(cfg, expect_error):
     _assert_no_device_work(lm)
 
 
+@pytest.mark.parametrize("rope_delta", [-20, 5])
+def test_rope_lookup_outside_the_table_raises(cfg, rope_delta, expect_error):
+    """Positions that continue as S - 1 + rope_deltas, yet start below 0, which rotates the decode at a negative row,
+    or have rope_deltas > 0, which the processor never makes and which a long enough CoT would take past the cache."""
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.position_ids = (torch.arange(PROMPT) + rope_delta).expand(3, 1, PROMPT).clone()
+    inputs.rope_deltas = torch.tensor([[rope_delta]])
+    with expect_error(ValueError, "must start at 0 or later and rope_deltas must be <= 0"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
 @pytest.mark.parametrize("shape", [(4,), (1, 4), (2, 2, 4)])
 def test_forced_cot_of_wrong_shape_raises(cfg, shape, expect_error):
     lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
@@ -236,12 +250,23 @@ def test_position_ids_of_wrong_shape_raise(cfg, shape, expect_error):
     _assert_no_device_work(lm)
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_prompt_not_single_raises(cfg, batched, expect_error):
+@pytest.mark.parametrize("prompt", ["1-D", "batched", "empty"])
+def test_prompt_not_single_raises(cfg, prompt, expect_error):
     lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
     inputs = _inputs()
-    inputs.input_ids = inputs.input_ids.expand(2, -1) if batched else inputs.input_ids[0]
+    ids = inputs.input_ids
+    inputs.input_ids = {"1-D": ids[0], "batched": ids.expand(2, -1), "empty": ids[:, :0]}[prompt]
     with expect_error(ValueError, "generation takes a single unpadded prompt"):
+        generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
+    _assert_no_device_work(lm)
+
+
+def test_rope_deltas_of_wrong_shape_raise(cfg, expect_error):
+    """Only the prompt's single delta is checked against the table; a second row would rotate unchecked."""
+    lm = FakeLM(cfg.text.vocab, [[TEXT[0]]])
+    inputs = _inputs()
+    inputs.rope_deltas = torch.tensor([[ROPE_DELTA], [7]])
+    with expect_error(ValueError, r"rope_deltas must be \[1, 1\]"):
         generate_cot(lm, inputs, NO_IMAGES, tokens=cfg.tokens, cache=FakeCache())
     _assert_no_device_work(lm)
 
