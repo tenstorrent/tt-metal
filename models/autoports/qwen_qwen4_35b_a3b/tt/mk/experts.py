@@ -82,6 +82,8 @@ class Experts(Stage):
         if self.xfeed.k != H:
             raise ValueError("experts: x width must be 2048")
         tr = b.tr
+        if rd.rpb > 4:
+            raise ValueError("experts: rpb <= 4 (the final group sum holds the groups' partials in 4 DST tiles)")
         self.tb = tile_bytes(self.wdtype)
         b.state["x"]["users"][self.xfeed.epoch].append(self)
         b.state["topk"]["users"][self.topk.epoch].append(self)
@@ -106,6 +108,7 @@ class Experts(Stage):
         self.s_hpr, self.s_hpd = b.sem("xp_hpr", c), b.sem("xp_hpd", c)
         self.s_acr, self.s_acd = b.sem("xp_acr", c), b.sem("xp_acd", c)
         self.s_yg = b.sem("xp_yg", c)
+        self.s_yo = b.sem("xp_yo", c)
         if isinstance(self.out, OutL1):
             o = self.out
             o.n1 = o.n1 if o.n1 is not None else H // TILE
@@ -220,7 +223,10 @@ class Experts(Stage):
             mem = []
             for bb in range(NBANKS):
                 mem += list(b.noc_xy(member[(bb, g)]))
-            return [g, bank, topk_land, self.table.buffer_address(), *mem, *b.noc_xy(member[(bank, 0)]), *dargs]
+            gm = []  # the bank's reader of every group (padded to 4)
+            for gg in range(4):
+                gm += list(b.noc_xy(member[(bank, min(gg, rd.rpb - 1))]))
+            return [g, bank, topk_land, self.table.buffer_address(), *mem, *gm, *dargs]
 
         io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, PTR=b.ptr,
                   M=self.M, KS=self.ks, NP=self.np, NS=self.ns,
@@ -228,7 +234,7 @@ class Experts(Stage):
                   CB_HP=self.cb_hp, CB_IN=self.cb_in, CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act,
                   CB_Y=self.cb_y, CB_YG=self.cb_yg, CB_OUT=self.cb_out, S_TOPK=self.s_topk,
                   TOPK_EPOCH=self.topk.epoch, S_HPR=self.s_hpr, S_HPD=self.s_hpd, S_ACR=self.s_acr,
-                  S_ACD=self.s_acd, S_YG=self.s_yg, OUT_MODE=mode, NDEST=ndest, DEST_SEM=dsem,
+                  S_ACD=self.s_acd, S_YG=self.s_yg, S_YO=self.s_yo, OUT_MODE=mode, NDEST=ndest, DEST_SEM=dsem,
                   X_WAIT=int(self.x_wait), X_SEM=b.sem("x_epoch", b.rect_cores), X_EPOCH=self.xfeed.epoch,
                   CB_X=self.cb_x, XCAP=xcap)  # fmt: skip
         st = dict(CB_W=self.cb_w, TB=self.tb, CAP=cap, MAXTX=b.max_tx, CB_WL=self.cb_wl, L2=self.l2, M=self.M)
@@ -236,7 +242,7 @@ class Experts(Stage):
                   FID=int(FID[self.fid].value), CB_META=self.cb_meta, CB_HP=self.cb_hp, CB_IN=self.cb_in,
                   CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act, CB_Y=self.cb_y, CB_YG=self.cb_yg,
                   CB_OUT=self.cb_out, L1=self.l1, L2=self.l2, RPB=rd.rpb, M=self.M, KS=self.ks, NP=self.np,
-                  NS=self.ns, HW_A=self.cb_x, HW_B=self.cb_w,
+                  NS=self.ns, PTR=b.ptr, HW_A=self.cb_x, HW_B=self.cb_w,
                   HW_OUT=self.cb_hp)  # fmt: skip
         return [
             Call(

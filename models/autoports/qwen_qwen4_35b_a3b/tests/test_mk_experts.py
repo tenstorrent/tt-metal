@@ -88,6 +88,12 @@ def speed(mesh, B, skew, rpb=3, **kw):
         io = [int(rows[c][32 + xp.index]) for c in rd.cores]  # NCRISC end
         t0 = min(int(rows[c][97]) for c in rd.cores)  # reader kernel start
         feed = int(rows[TOPK_PRODUCER][b.stages[1].index])  # topk broadcast end on the producer
+        ph = {}
+        for nm, w in (("gu", 64 + 20), ("red", 64 + 21), ("d", 64 + 22), ("hpr", 32 + 24), ("acr", 32 + 25),
+                      ("yg", 32 + 26), ("out", 32 + 27)):  # fmt: skip
+            v = [int(rows[c][w]) - t0 for c in rd.cores if int(rows[c][w]) > t0 and int(rows[c][w]) - t0 < 1 << 28]
+            ph[nm] = f"{max(v) / AICLK_MHZ:.1f}" if v else "-"
+        lines.append(f"phases(max) {ph}")
         lines.append(
             f"chip{chip}: start->end {(max(io) - t0) / AICLK_MHZ:.1f} us (topk at {(feed - t0) / AICLK_MHZ:.1f},"
             f" stream end {(max(st) - t0) / AICLK_MHZ:.1f}, min {(min(st) - t0) / AICLK_MHZ:.1f})"
@@ -104,11 +110,13 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["speed"]:
             variants = [tuple(int(v) for v in x.split(":")) for x in os.environ.get("QMK_XV", "2:4,8:4,8:1").split(",")]
-            for B, skew in ((1, 1.0), (32, 2.0), (32, 1.0)):
+            cases = {"1": (1, 1.0), "32": (32, 2.0), "32u": (32, 1.0)}
+            for B, skew in [cases[c] for c in os.environ.get("QMK_XB", "1,32,32u").split(",")]:
                 for rpb in [int(v) for v in os.environ.get("QMK_RPBS", "3,4").split(",")]:
                     for ks, block in variants:
-                        speed(m, B, skew, rpb=rpb, ks=ks, block=block)
-                        gc.collect()
+                        for fid in os.environ.get("QMK_XFID", "hifi4").split(","):
+                            speed(m, B, skew, rpb=rpb, ks=ks, block=block, fidelity=fid)
+                            gc.collect()
         else:
             B = int(sys.argv[1])
             ks, block = (int(v) for v in os.environ.get("QMK_XV", "2:4").split(":"))

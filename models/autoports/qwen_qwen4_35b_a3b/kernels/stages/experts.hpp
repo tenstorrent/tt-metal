@@ -19,7 +19,8 @@
 //      group's experts in L1 (packer accumulation).
 // Exchanges are per BLOCK of M experts (one semaphore round per block for the partials and one for the act tiles).
 // Software pipeline per block s: GU(s); RED(s - L1) (owners); D(s - L2). At the end, groups 1.. send their 8
-// accumulated tiles to group 0 of the same bank, which adds them and writes y[:, 256 b : 256 b + 256].
+// accumulated partials reduce-scatter over the bank's groups (tile c summed by group c % groups), the sums are gathered
+// on group 0, which writes y[:, 256 b : 256 b + 256].
 // fp32 tiles unpacked to DST (partials, accumulators) are [PTR >= 16, 32]; the activations are [TR, 32] (tiny ok).
 #pragma once
 
@@ -77,10 +78,9 @@ FORCE_INLINE void xp_stream() {
 // C: BATCH, TOPK, RPB, L1, L2, M, KS, NP (partials per expert per reader), NS (partial sources per owner), DH (hp
 // block slots), DA (act block slots), PTR, PTB (fp32 [PTR, 32] tile bytes), ATB (act tile bytes), OUT_TB, CB_TAB,
 // CB_META, CB_WL, CB_HP, CB_IN, CB_WT, CB_AO, CB_ACT, CB_Y, CB_YG, CB_OUT, S_TOPK, TOPK_EPOCH, S_HPR, S_HPD, S_ACR,
-// S_ACD, S_YG, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT (TensorAccessorArgs: table, then out
-// (mode 0)).
-// runtime args at RT: group, bank, topk landing address, table address, group members' noc (x, y) x 8 (bank order),
-// group-0 reader of this bank (x, y), then the out args (as matvec).
+// S_ACD, S_YG, S_YO, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT (TensorAccessorArgs: table, then
+// out (mode 0)). runtime args at RT: group, bank, topk landing address, table address, group members' noc (x, y) x 8
+// (bank order), group-0 reader of this bank (x, y), then the out args (as matvec).
 namespace qmkx {
 FORCE_INLINE uint32_t fp32_offset(uint32_t r, uint32_t c, uint32_t tr) {
     // word offset of element (r, c) in a [tr, 32] fp32 tile (faces of fr = min(tr, 16) rows x 16 columns, row-major)
@@ -97,8 +97,9 @@ FORCE_INLINE void xp_io() {
     const uint32_t topk = get_arg_val<uint32_t>(C::RT + 2);
     const uint32_t tab_addr = get_arg_val<uint32_t>(C::RT + 3);
     constexpr uint32_t MEM = C::RT + 4;  // 8 x (x, y)
-    const uint32_t g0x = get_arg_val<uint32_t>(C::RT + 20), g0y = get_arg_val<uint32_t>(C::RT + 21);
-    constexpr uint32_t D0 = C::RT + 22;
+    auto gx = [&](uint32_t g) { return get_arg_val<uint32_t>(C::RT + 20 + 2 * g); };  // this bank's reader of group g
+    auto gy = [&](uint32_t g) { return get_arg_val<uint32_t>(C::RT + 21 + 2 * g); };
+    constexpr uint32_t D0 = C::RT + 28;
     const bool owner = bank < 4;
     auto mx = [&](uint32_t i) { return get_arg_val<uint32_t>(MEM + 2 * i); };
     auto my = [&](uint32_t i) { return get_arg_val<uint32_t>(MEM + 2 * i + 1); };
@@ -188,6 +189,7 @@ FORCE_INLINE void xp_io() {
             const uint32_t i = s - C::L1;
             const uint32_t mb = bsize(i);
             qmk::sem_wait_ge(C::S_HPR, C::NS * (i + 1));
+            qmk::mark(24);  // owner: the block's partials ready
             const uint32_t blk = hp_base + (i % C::DH) * C::M * C::NP * C::PTB;
             for (uint32_t el = 0; el < mb; ++el) {
                 // routing weight column (fp32 [PTR, 32], column 0 of both column faces) of the expert
@@ -242,6 +244,7 @@ FORCE_INLINE void xp_io() {
             const uint32_t i = s - C::L2;
             const uint32_t mb = bsize(i);
             qmk::sem_wait_ge(C::S_ACR, 4 * (i + 1));
+            qmk::mark(25);  // the block's act tiles ready
             cb_reserve_back(C::CB_ACT, 4 * mb);
             const uint32_t dst = get_write_ptr(C::CB_ACT);
             const uint32_t src = ao_base + (i % C::DA) * C::M * C::ATB;
@@ -265,22 +268,49 @@ FORCE_INLINE void xp_io() {
         qmk::sem_wait_ge(C::S_HPD, (C::KS == 8 ? 4 : 1) * nb);
         cb_pop_front(C::CB_HP, hp_front);
     }
-    // group reduction -> output (groups >= `groups` got no expert: nothing to send)
-    if (grp >= groups) {
-    } else if (grp > 0) {
-        cb_wait_front(C::CB_Y, 8);
-        const uint32_t yg = get_local_cb_interface(C::CB_YG).fifo_limit - get_local_cb_interface(C::CB_YG).fifo_size;
-        noc_async_write(get_read_ptr(C::CB_Y), get_noc_addr(g0x, g0y, yg + (grp - 1) * 8 * C::PTB), 8 * C::PTB);
-        noc_async_write_barrier();
-        qmk::sem_inc(g0x, g0y, C::S_YG);
-        cb_pop_front(C::CB_Y, 8);
-    } else {
+    // group reduction (reduce-scatter): output tile c belongs to group c % groups; every group sends its partials of
+    // the other groups' tiles (YG slot k * 8 + c, k = the sender's rank among the others), sums its own tiles and
+    // groups > 0 write them (packed) into group 0's CB_OUT, which writes the output. groups >= `groups`: no expert.
+    if (grp < groups) {
         if (groups > 1) {
+            cb_wait_front(C::CB_Y, 8);
+            const uint32_t yg =
+                get_local_cb_interface(C::CB_YG).fifo_limit - get_local_cb_interface(C::CB_YG).fifo_size;
+            const uint32_t ysrc = get_read_ptr(C::CB_Y);
+            for (uint32_t c = 0; c < 8; ++c) {
+                const uint32_t d = c % groups;
+                if (d != grp) {
+                    const uint32_t k = grp < d ? grp : grp - 1;
+                    noc_async_write(ysrc + c * C::PTB, get_noc_addr(gx(d), gy(d), yg + (k * 8 + c) * C::PTB), C::PTB);
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t d = 0; d < groups; ++d) {
+                if (d != grp) {
+                    qmk::sem_inc(gx(d), gy(d), C::S_YG);
+                }
+            }
             qmk::sem_wait_ge(C::S_YG, groups - 1);
             cb_reserve_back(C::CB_YG, 8 * (groups - 1));
             cb_push_back(C::CB_YG, 8 * (groups - 1));
         }
+        qmk::mark(26);  // the other groups' partials arrived
+    }
+    if (grp >= groups) {
+    } else if (grp > 0) {
         cb_wait_front(C::CB_OUT, 8);
+        const uint32_t ob = get_local_cb_interface(C::CB_OUT).fifo_limit - get_local_cb_interface(C::CB_OUT).fifo_size;
+        const uint32_t src = get_read_ptr(C::CB_OUT);
+        for (uint32_t c = grp; c < 8; c += groups) {
+            noc_async_write(src + c * C::OUT_TB, get_noc_addr(gx(0), gy(0), ob + c * C::OUT_TB), C::OUT_TB);
+        }
+        noc_async_write_barrier();
+        qmk::sem_inc(gx(0), gy(0), C::S_YO);
+        cb_pop_front(C::CB_OUT, 8);
+    } else {
+        cb_wait_front(C::CB_OUT, 8);
+        qmk::sem_wait_ge(C::S_YO, groups - 1);  // + the other groups' summed tiles
+        qmk::mark(27);                          // output tiles packed
         const uint32_t src = get_read_ptr(C::CB_OUT);
         if constexpr (C::OUT_MODE == 0) {
             constexpr auto targs = TensorAccessorArgs<C::CT>();
@@ -360,28 +390,48 @@ FORCE_INLINE void gu(uint32_t bank) {
 
 template <class C>
 FORCE_INLINE void red() {
+    // SFPU work on the top 16 rows only when the fp32 tiles are [16, 32] (TR <= 16: rows >= 16 are junk)
+    constexpr VectorMode VM = C::PTR == 16 ? VectorMode::R : VectorMode::RC;
     cb_wait_front(C::CB_IN, 2 * C::NS);
     cb_wait_front(C::CB_WT, 1);
     reconfig_full_operand_srca(C::CB_IN);
     tile_regs_acquire();
-    for (uint32_t h = 0; h < 2; ++h) {  // gate sum -> dst 0, up sum -> dst 1 (exact fp32)
+    if constexpr (C::NS == 2) {  // gate 0 / 1 -> dst 0 / 1, up 0 / 1 -> dst 2 / 3: one init per op
         copy_init(C::CB_IN);
-        copy_tile(C::CB_IN, C::NS * h, h);
-        for (uint32_t r = 1; r < C::NS; ++r) {
-            copy_init(C::CB_IN);
-            copy_tile(C::CB_IN, C::NS * h + r, 2);
-            add_binary_tile_init();
-            add_binary_tile(h, 2, h);
+        for (uint32_t t = 0; t < 4; ++t) {
+            copy_tile(C::CB_IN, t, t);
         }
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0, VM);
+        add_binary_tile(2, 3, 2, VM);
+        silu_tile_init();
+        silu_tile(0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0, VM);
+        copy_init(C::CB_WT);
+        copy_tile(C::CB_WT, 0, 1);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 1, VM);
+    } else {
+        for (uint32_t h = 0; h < 2; ++h) {  // gate sum -> dst 0, up sum -> dst 1 (exact fp32)
+            copy_init(C::CB_IN);
+            copy_tile(C::CB_IN, C::NS * h, h);
+            for (uint32_t r = 1; r < C::NS; ++r) {
+                copy_init(C::CB_IN);
+                copy_tile(C::CB_IN, C::NS * h + r, 2);
+                add_binary_tile_init();
+                add_binary_tile(h, 2, h, VM);
+            }
+        }
+        silu_tile_init();
+        silu_tile(0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0, VM);
+        copy_init(C::CB_WT);
+        copy_tile(C::CB_WT, 0, 2);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 2, VM);
     }
-    silu_tile_init();
-    silu_tile(0);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    copy_init(C::CB_WT);
-    copy_tile(C::CB_WT, 0, 2);
-    sfpu_mul_bcast_col_init();
-    sfpu_mul_bcast_col(0, 2);
     tile_regs_commit();
     cb_reserve_back(C::CB_AO, 1);
     tile_regs_wait();
@@ -443,11 +493,13 @@ FORCE_INLINE void xp_compute() {
             for (uint32_t el = 0; el < bsize(s); ++el) {
                 qmkx::gu<C>(bank);
             }
+            qmk::mark(20);  // phase marks (probe): last GU block done
         }
         if (owner && s >= C::L1 && s - C::L1 < nb) {
             for (uint32_t el = 0; el < bsize(s - C::L1); ++el) {
                 qmkx::red<C>();
             }
+            qmk::mark(21);  // last RED block done
         }
         if (s >= C::L2) {
             const uint32_t i = s - C::L2;
@@ -461,12 +513,13 @@ FORCE_INLINE void xp_compute() {
                 qmkx::down<C>(4 * el, e == 0, e == m - 1);
             }
             cb_pop_front(C::CB_ACT, 4 * mb);
+            qmk::mark(22);  // last D block done
         }
     }
     if (C::X_POP) {
         cb_pop_front(C::CB_X, C::XCAP);
     }
-    if (grp == 0 && m > 0) {  // + the other groups' partials -> the output tiles
+    if (m > 0) {  // this group's output tiles (c % groups == grp): Y + the other groups' partials (YG k * 8 + c)
         const uint32_t ng = groups - 1;
         cb_wait_front(C::CB_Y, 8);
         if (ng > 0) {
@@ -475,19 +528,24 @@ FORCE_INLINE void xp_compute() {
         reconfig_full_operand_srca(C::CB_Y);
         pack_reconfig_data_format<true>(C::CB_OUT);
         cb_reserve_back(C::CB_OUT, 8);
-        for (uint32_t c = 0; c < 8; ++c) {
+        constexpr VectorMode VM = C::PTR == 16 ? VectorMode::R : VectorMode::RC;
+        for (uint32_t c = grp; c < 8; c += groups) {  // ng <= 3: Y in dst 0, the partials in dst 1..ng
             tile_regs_acquire();
             copy_init(C::CB_Y);
             copy_tile(C::CB_Y, c, 0);
-            for (uint32_t g = 0; g < ng; ++g) {
+            if (ng > 0) {
                 copy_init(C::CB_YG);
-                copy_tile(C::CB_YG, 8 * g + c, 1);
+                for (uint32_t k = 0; k < ng; ++k) {
+                    copy_tile(C::CB_YG, 8 * k + c, 1 + k);
+                }
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                for (uint32_t k = 0; k < ng; ++k) {
+                    add_binary_tile(0, 1 + k, 0, VM);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, C::CB_OUT);
+            pack_tile<true>(0, C::CB_OUT, c);
             tile_regs_release();
         }
         cb_push_back(C::CB_OUT, 8);
