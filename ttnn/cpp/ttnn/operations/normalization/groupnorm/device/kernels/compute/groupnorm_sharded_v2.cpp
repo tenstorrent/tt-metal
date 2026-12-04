@@ -894,12 +894,12 @@ void kernel_main() {
     if constexpr (has_row_mask) {
         dfb_rowvalid.pop_front(1);
     }
-    if constexpr (is_mcast_sender and num_cores_per_mcast_group > 1) {
-        // The global-reduce scaler is waited by the two global reductions on the mcast sender only;
-        // pop it under the same guard that gated those reductions. The wait is inside
-        // compute_kernel_lib::reduce, as for the local scaler above.
-        dfb_scaler_global.pop_front(1);
-    }
+    // The writer pushes one global-reduce scaler tile on every core, but only the global reductions
+    // on an mcast sender with more than one core wait on it. Wait and pop it on every core so the
+    // buffer is left balanced; otherwise the writer's exit drain on Quasar waits forever for the
+    // unread tile.
+    dfb_scaler_global.wait_front(1);
+    dfb_scaler_global.pop_front(1);
     dfb_eps.pop_front(1);
 #ifdef FUSE_BETA
     dfb_beta.pop_front(per_core_N);
