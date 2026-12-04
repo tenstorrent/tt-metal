@@ -734,8 +734,9 @@ ttnn::Tensor reshape_dispatch(
 
     // Views and the tiled reshape kernels address the input's tiles on the default tile grid of its logical
     // shape. Whole padding tiles past it (e.g. from tilize_with_val_padding) shift every later tile off that
-    // grid, so such an input is first rebuilt on it. A caller asking for a non-default output padding manages
-    // the padding itself, so its request is left as it was.
+    // grid, so such an input is first rebuilt on it. The rebuild costs an untilize and a tilize (plus a typecast
+    // for bfloat4_b) where a view would have read the wrong tiles. A caller asking for a non-default output
+    // padding manages the padding itself, so its request is left as it was.
     if (layout == ttnn::TILE_LAYOUT && !tensor.is_sharded() && !same_logical_and_padded) {
         // The padded shape a tensor of this layout gets by default. TensorLayout lays out ranks 0 and 1 as one
         // 2D tile row, which compute_padded_shape does not model.
