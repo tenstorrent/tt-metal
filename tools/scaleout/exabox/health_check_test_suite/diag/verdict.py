@@ -384,16 +384,8 @@ ROWS: dict[str, Row] = {
         "SEL thermal trip",
         (SEL_THERMAL,),
         "",
-        "check the fans and airflow of the part the SEL names (PCIe retimer, PSU, inlet air)",
+        "check the fans and airflow of the part the SEL names (power brick, PCIe retimer, PSU, inlet air)",
         why="a part hit its thermal trip during the run",
-    ),
-    "F33b": Row(
-        "power brick overheated",
-        (SEL_THERMAL,),
-        "",
-        "check the overheated power brick's heatsink and thermal contact, then replace that brick; not a tray reseat",
-        lambda c: "power brick" in (c.get("details") or ""),
-        "a power brick hit its thermal trip during the run",
     ),
     "F34": Row(
         "whole box stalled under load",
@@ -597,9 +589,8 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         cause = c.get("cause") or (row.cause if row else "")
         do = dos[key]
         by_cause[cause] += c["status"] == FAIL
-        overheat = c["name"] == SEL_THERMAL and "power brick" in c["details"]
         if c["status"] == FAIL:  # a WARN's advice is a Note on its fault, never on the repair line
-            repairs.setdefault((not overheat, do), []).append(i)
+            repairs.setdefault(do, []).append(i)
         tray = min(_trays(c), default=0)
         if key not in kept:
             hidden[tray] += 1
@@ -650,8 +641,6 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         final = f"PASS: no fault found during this run ({len(faults)} warning(s) above)"
     else:
         final = "PASS"
-    # A brick overheat first, then the other FAIL repairs; faults with the same repair share one entry.
-    todo = [
-        f"Fault {', '.join(map(str, ids))}: {do}" for (_, do), ids in sorted(repairs.items(), key=lambda kv: kv[0][0])
-    ]
+    # FAIL repairs only; faults with the same repair share one entry.
+    todo = [f"Fault {', '.join(map(str, ids))}: {do}" for do, ids in repairs.items()]
     return lines + [f"Final verdict: {final}", f"Repair recommendation: {'; '.join(todo) or 'none'}"]

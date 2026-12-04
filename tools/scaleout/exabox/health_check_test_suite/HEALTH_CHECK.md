@@ -873,7 +873,7 @@ FAIL, INCOMPLETE (an unread HSC or an unfinished phase is never a PASS), KNOWN-D
 
 A lost chip or tray gets its cause from its tray's HSC reads, else PCIE/LINK (a whole tray) or CHIP/BOARD (some chips). Repeated drops
 of the same chips say `dropped N times`, a loss beside a tray's HSC trip takes that feed's repair, and the final line counts the FAILs per cause.
-A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a power brick's trip is F33b, a FAIL listed first on the repair line). A bus-bar hang with no chip named (the whole box stalled together) is F34.
+A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a WARN for every part, a power brick included). A bus-bar hang with no chip named (the whole box stalled together) is F34.
 
 Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19) and F23 (GDDR address alias; graded as F21).
 
