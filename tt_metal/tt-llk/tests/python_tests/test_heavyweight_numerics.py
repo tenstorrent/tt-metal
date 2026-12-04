@@ -17,9 +17,14 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
     DEST_MANTISSA_BITS,
     L1_MANTISSA_BITS,
     mantissa_ties,
+    pack_early_round,
     round_to_block_lattice,
     to_dest_storage,
     truncate_to_l1_lattice,
+)
+from helpers.golden_generator.heavyweight.data_transfer_blocks.units.fidelity import (
+    min_normal_exponent,
+    pre_carry_dead_lanes,
 )
 from helpers.golden_generator.heavyweight.operations.pipelines.matmul import (
     K_FACE_DIM,
@@ -165,6 +170,91 @@ def test_an_mx_or_block_format_has_no_l1_lattice_here():
 
 
 # ---------------------------------------------------------------------------
+# The packer's early round, against torch's cast and its three documented
+# departures from it
+
+
+#: The distributions that put datums inside a 16-bit normal range. ``subnormal``
+#: and ``near_fp32_max`` sit wholly outside it, where a cast is not an authority
+#: on this function, and are covered by the three departure tests below.
+IN_RANGE_DISTRIBUTIONS = ["normal", "wide_exponent", "with_zeros", "exact_powers"]
+
+
+@pytest.mark.parametrize(
+    "keep_bits, dtype",
+    [(10, torch.float16), (7, torch.bfloat16)],
+    ids=["10bit", "7bit"],
+)
+@pytest.mark.parametrize("distribution", IN_RANGE_DISTRIBUTIONS)
+def test_the_early_round_is_torch_s_cast_away_from_its_three_departures(
+    keep_bits, dtype, distribution
+):
+    """Off a tie, a denormal and a non-finite, it is plain round-to-nearest.
+
+    Those three are where the packer is documented to differ, so everywhere
+    else torch's own cast is the authority and any extra narrowing shows up.
+
+    Only inside `dtype`'s normal range, because the model keeps fp32's exponent
+    and trims the mantissa, where the cast switches to its own denormal grid
+    below the boundary and to infinity above it. Outside that window the two
+    are answering different questions, not disagreeing.
+    """
+    values = _distribution(distribution)
+    reference = values.to(dtype).to(torch.float32)
+    ordinary = (
+        torch.isfinite(values)
+        & ~mantissa_ties(values, keep_bits)
+        & (values.abs() >= torch.finfo(dtype).smallest_normal)
+        & (values.abs() <= torch.finfo(dtype).max)
+    )
+    assert int(ordinary.sum()), "the mask left nothing to compare"
+    model = pack_early_round(values, keep_bits)
+    assert torch.equal(model[ordinary], reference[ordinary])
+
+
+def test_an_exact_tie_rounds_away_from_zero_where_torch_rounds_to_even():
+    """The first documented departure. 1 + 2**-8 is an exact tie at 7 bits with
+    an even kept bit, so the two modes land on different values."""
+    values = torch.tensor([1 + 2**-8, -(1 + 2**-8)])
+    assert torch.equal(
+        pack_early_round(values, 7), torch.tensor([1 + 2**-7, -(1 + 2**-7)])
+    )
+    assert torch.equal(
+        values.to(torch.bfloat16).to(torch.float32), torch.tensor([1.0, -1.0])
+    )
+
+
+def test_a_denormal_that_rounds_up_lands_on_the_smallest_normal():
+    """The second departure. The flush happens after the round, so rounding up
+    across the boundary is kept rather than zeroed."""
+    smallest = torch.finfo(torch.float32).smallest_normal
+    keep_bits = 7
+    half = 1 << (23 - keep_bits - 1)
+    bits = int(torch.tensor(smallest).view(torch.int32)) - half
+    values = torch.tensor([bits], dtype=torch.int32).view(torch.float32)
+    assert float(values[0]) < smallest, "the fixture is not below the boundary"
+    assert float(pack_early_round(values, keep_bits)[0]) == smallest
+    # and one that cannot reach the boundary is still flushed
+    lower = torch.tensor([smallest / 4])
+    assert float(pack_early_round(lower, keep_bits)[0]) == 0.0
+
+
+def test_a_nan_comes_out_as_an_infinity_of_the_same_sign():
+    """The third departure. Nothing checks the mantissa before comparing
+    against the exponent-all-ones pattern, so a NaN reads as an infinity."""
+    values = torch.tensor([float("nan"), -float("nan"), float("inf"), -float("inf")])
+    out = pack_early_round(values, 7)
+    assert torch.equal(torch.isinf(out), torch.ones(4, dtype=torch.bool))
+    assert torch.equal(torch.signbit(out), torch.signbit(values))
+
+
+def test_minus_zero_comes_out_as_plus_zero():
+    """Stated in the docstring, and a sign that survived would reach L1."""
+    out = pack_early_round(torch.tensor([-0.0, 0.0]), 7)
+    assert not bool(torch.signbit(out).any())
+
+
+# ---------------------------------------------------------------------------
 # Dest storage, against torch's own cast
 
 
@@ -227,6 +317,69 @@ def test_mantissa_ties_flags_exactly_the_datums_the_mode_can_move():
     for values in off:
         assert not mantissa_ties(values, keep).any()
     assert not mantissa_ties(torch.tensor([float("inf"), float("nan")]), keep).any()
+
+
+# ---------------------------------------------------------------------------
+# The FPU's pre-carry flush
+
+
+def test_the_flush_reads_the_stored_exponents_not_the_product_s():
+    """The rule is one binade pessimistic, and that is the whole point of it.
+
+    The FPU adds the two stored exponents and compares before the mantissa
+    product can carry, so a pair whose exact product is a normal still
+    flushes. Reading the product's own exponent would quietly make the model
+    more accurate than the hardware.
+    """
+    floor_exp = min_normal_exponent(DataFormat.Float16_b)
+    # stored exponents -63 and -64 sum to -127, one below the floor, while
+    # 1.9 * 1.9 carries the product back up to 2**-126
+    a = torch.tensor([1.9 * 2.0**-63])
+    b = torch.tensor([1.9 * 2.0**-64])
+    product = a * b
+    assert float(product[0]) >= torch.finfo(torch.float32).smallest_normal
+    assert int(torch.frexp(product)[1]) - 1 >= floor_exp, "the product is not normal"
+    assert bool(
+        pre_carry_dead_lanes(a, b, floor_exp)[0]
+    ), "the product's exponent was read"
+
+
+def test_the_flush_never_misses_a_product_that_really_is_denormal():
+    """Pessimistic means a superset. A lane the exact product leaves denormal
+    has to be flushed, or the model keeps a value the hardware zeroed."""
+    floor_exp = min_normal_exponent(DataFormat.Float16_b)
+    # scaled so the stored-exponent sum straddles the floor, giving lanes of
+    # both kinds rather than flushing everything
+    g = torch.Generator().manual_seed(7)
+    a = torch.randn(4096, generator=g) * 2.0**-55
+    b = torch.randn(4096, generator=g) * 2.0**-70
+    flushed = pre_carry_dead_lanes(a, b, floor_exp)
+    exact = a.double() * b.double()
+    really_denormal = (exact != 0) & (exact.abs() < 2.0 ** float(floor_exp))
+    assert torch.all(flushed[really_denormal]), "a genuinely denormal product survived"
+    assert bool(
+        (flushed & ~really_denormal).any()
+    ), "the rule was not pessimistic at all"
+
+
+def test_a_non_finite_operand_is_never_flushed():
+    """``frexp`` reports exponent 0 for an infinity, which reads as a magnitude
+    near 2**-1, so without the guard ``inf * tiny`` would flush to zero."""
+    floor_exp = min_normal_exponent(DataFormat.Float16_b)
+    tiny = torch.full((4,), 2.0**-120)
+    # the control lane is finite and genuinely below the floor, so the test
+    # cannot pass by flushing nothing at all
+    bad = torch.tensor([float("inf"), -float("inf"), float("nan"), 2.0**-10])
+    flushed = pre_carry_dead_lanes(bad, tiny, floor_exp)
+    assert not bool(flushed[:3].any()), "a non-finite operand was flushed"
+    assert bool(flushed[3]), "the finite control lane should flush"
+
+
+def test_an_integer_dest_has_no_flush_floor():
+    """``min_normal_exponent`` returns None for an integer Dest, which is what
+    stops the caller applying a float rule to it."""
+    assert min_normal_exponent(DataFormat.Int32) is None
+    assert min_normal_exponent(DataFormat.Float16_b) is not None
 
 
 # ---------------------------------------------------------------------------
