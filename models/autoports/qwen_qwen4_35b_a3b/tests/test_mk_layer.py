@@ -141,12 +141,12 @@ def run(args):
                     if qsa:
                         qst, qt, geo, npos = qsa_tensors(mesh, lw, cache, B, args.steps)
                         h = build_qsa_layer(mesh, lw, B, stream, qt, **geo, wdtype=args.wdtype,
-                                            xp_wdtype=args.xp_wdtype, moe_ids=ids)  # fmt: skip
+                                            xp_wdtype=args.xp_wdtype, moe_ids=ids, tiny=args.tiny)  # fmt: skip
                         st = None
                     else:
                         st = GdnLayerState.from_cache(mesh, lw.params, cache, B)
                         h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
-                                            moe_ids=ids)  # fmt: skip
+                                            moe_ids=ids, tiny=args.tiny)  # fmt: skip
                     worst = {}
 
                     def acc(k, mtr):
@@ -219,6 +219,7 @@ def main():
     p.add_argument("--wdtype", default="bf8", help="projection weights (GR weights stay bf16)")
     p.add_argument("--xp-wdtype", default="bf8")
     p.add_argument("--json", default=None)
+    p.add_argument("--tiny", action="store_true", help="tiny activation tiles (TR = batch rounded up to 2^k)")
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
