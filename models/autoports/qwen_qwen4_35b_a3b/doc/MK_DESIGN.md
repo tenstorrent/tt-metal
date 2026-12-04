@@ -170,6 +170,12 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   once the previous program runs longer than its successor's dispatch. Kernel config window 69 / 96 / 141 KB: no
   change. A GDN layer program: 30 kernels, 108 kernel x core ranges, 55 CBs over 532 core ranges, 38 semaphores, 67
   cores (MkBuilder.dispatch_stats; QMK_DISPATCH_STATS=1 prints it at build).
+  Real layers (tests/time_mk_layer_launch.py: one layer program N times in a trace, B = 1 tiny): back to back
+  (N = 8) a program costs its in-program time + 6-7 us (L0 GDN 129.2 -> 135.4 us, L3 QSA 112.9 -> 120.1 us). A
+  1-program trace costs +53 us: single-program trace timings overstate the boundary (matvec chain: N = 1 84.8 us,
+  N = 10 62.0 us per program for a 58.9 us program). builder.crs merges row runs into 2D rectangles: kernel ranges
+  108 -> 66 / 63, CB ranges 510 -> 335 (L0) / 740 -> 369 (L3); exposed boundary 8.1 -> 6.1 us (L0), 7.9 -> 7.3 us
+  (L3). The rest is ~2 us base + the 8 reader row runs x 3 RISCs (+ NOC groups) + per-core runtime args.
 - Kernel config window (text + runtime args + CB / semaphore config per core, per program): tt/mk/mesh.py opens the
   mesh with a 96 KB window (QMK_KERNEL_CONFIG_KB; tt-metal default ~69 KB), costing 27 KB of L1 on every core.
 
