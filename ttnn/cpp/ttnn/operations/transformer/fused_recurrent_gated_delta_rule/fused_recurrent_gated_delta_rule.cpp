@@ -317,10 +317,23 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const uint32_t HV = d.HV;
     const float scale = scale_opt.has_value() ? *scale_opt : (1.0f / std::sqrt(static_cast<float>(K)));
     (void)Bs;
+    // o in q's or k's buffer: a slice could read rows another slice of the head has overwritten, so heads stay whole.
+    auto config = program_config;
+    if (output_tensor.has_value() &&
+        (output_tensor->buffer() == q_in.buffer() || output_tensor->buffer() == k_in.buffer())) {
+        const uint32_t asked_num_slices = config ? config->num_slices.value_or(1u) : 1u;
+        TT_FATAL(
+            asked_num_slices == 1,
+            "{}: output_tensor shares q's or k's buffer, so a head runs whole: program_config.num_slices must be 1, "
+            "got {}",
+            kOp,
+            asked_num_slices);
+        config = config.value_or(FusedRecurrentGdnProgramConfig{});
+        config->num_slices = 1;
+    }
     // The geometry: the program config's rules, then what this build serves.
     const auto grid = dev->compute_with_storage_grid_size();
-    const FusedRecurrentGdnGeometry geo =
-        resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, program_config);
+    const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, config);
     const uint32_t asked_units_per_core = program_config ? program_config->units_per_core.value_or(1u) : 1u;
     TT_FATAL(
         asked_units_per_core == 1,

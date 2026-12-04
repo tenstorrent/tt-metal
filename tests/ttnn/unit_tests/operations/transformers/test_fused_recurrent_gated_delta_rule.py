@@ -7,7 +7,7 @@
   compatibility digests;
 - the contract: every validation rule fails on its own message, an unknown keyword is a TypeError, the program config,
   the in-op norm against host-normalised inputs, bf16 inputs, the in-place final state with leading rows, the
-  preallocated output, and the program cache;
+  preallocated output (also in q's or k's buffer), and the program cache;
 - the geometry: a head split into V-slices gives the bits of the whole head.
 
 The ttnn sanity job ("ttnn misc ops group" in tests/pipeline_reorg/ttnn_sanity_tests.yaml) runs this directory on every
@@ -410,6 +410,27 @@ def test_output_tensor_is_written_in_place(device):
     o, _ = _op(device, x, output_tensor=out)
     assert o.buffer_address() == out.buffer_address(), "output_tensor was not returned"
     assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(o_plain))
+
+
+@pytest.mark.parametrize("shared", ["q", pytest.param("k", marks=hw_only)])
+def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
+    """output_tensor may be q or k itself (H = HV, K = V). The op then runs whole heads, also after a call of the same
+    shapes with its own output put the split program in the cache. o has the bits of that call. A split asked for in
+    the program config is rejected."""
+    x = _inputs(seed=17, h=2, hv=2)
+    zeros = torch.zeros(B, T, 2, V)
+    o_split, _ = _op(device, x, output_tensor=_dev(device, zeros))
+    n = device.num_program_cache_entries()
+    buf = _dev(device, x[shared])
+    o, _ = _op(device, x, dev_repl={shared: buf}, output_tensor=buf)
+    assert o.buffer_address() == buf.buffer_address(), "output_tensor was not returned"
+    assert torch.equal(ttnn.to_torch(buf), ttnn.to_torch(o_split))
+    assert device.num_program_cache_entries() == n + 1, "the call ran the split program"
+    _op(device, x, output_tensor=_dev(device, zeros), program_config=Config(num_slices=1))
+    assert device.num_program_cache_entries() == n + 1, "the call did not run the whole-head program"
+    buf = _dev(device, x[shared])
+    with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
+        _op(device, x, dev_repl={shared: buf}, output_tensor=buf, program_config=Config(num_slices=4))
 
 
 @hw_only

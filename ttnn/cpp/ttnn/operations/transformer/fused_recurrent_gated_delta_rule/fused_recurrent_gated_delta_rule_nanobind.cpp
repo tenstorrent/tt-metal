@@ -149,7 +149,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
             use_qk_l2norm_in_kernel (bool): normalise q and k over K inside the op (ε inside the root), before the
                 scale.
             output_tensor (ttnn.Tensor, optional): preallocated o, [B, T, HV, V] in the input dtype, TILE; o is
-                written into it and it is returned.
+                written into it and it is returned. It may be q or k itself (H = HV, K = V): the op then runs whole
+                heads, and program_config.num_slices must be 1 or left out.
             initial_state_block_idx (ttnn.Tensor, optional): ring mode, the deferred per-head initial-state select of
                 the Qwen3.6 verify path. Head h starts from ring block idx[h] of the [T*BH, K, V] initial_state
                 instead of block h and writes its per-token states back in place; the returned state is that same
