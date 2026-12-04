@@ -254,3 +254,13 @@ CB sync: `cb_gathered_rows` reader pushes Σ units·`block_width_tiles` = comput
 ### Structural impossibilities
 
 None beyond `feature_spec.py`'s `INVALID = []`.
+
+## Refinement 6 addendum: TILE weight table = two programs
+
+A TILE table is untilized first by this op's own untilize program (`kernels/g6_embedding_untilize_*.cpp`:
+reader reads `chunk_width_tiles`-wide tile-row chunks, compute `compute_kernel_lib::untilize`, writer scatters
+the valid rows to a ROW_MAJOR `[V, D]` table on the table's placement), then gathered by the unchanged
+ROW_MAJOR-table program. The untilize's compiled form depends only on D, placement and grid; V and each core's
+unit range are runtime args, so every row count hits the same two program-cache entries. No production
+scenario passes a TILE table (feature_spec: "the table is always ROW_MAJOR"). The fused one-program staged path
+stays behind `TILE_TABLE_UNTILIZE_FIRST = False`.

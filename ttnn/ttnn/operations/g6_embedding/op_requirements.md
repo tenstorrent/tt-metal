@@ -120,7 +120,7 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 **Outcome**: blocked by the one-dispatch rule, listed for the owner. `test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim={96,32}]`: the flatness check (`assert_program_cache_flat`) passes with the shim; the failing assertion is `assert device.num_program_cache_entries() == (2 if weights_layout == ttnn.TILE_LAYOUT else 1)` (got 1). One dispatch per call adds at most one entry, and every later call must hit, so 2 needs a second dispatch per call (an untilize). Cost: stock's untilize costs 43.3 µs (D=96) / 19.1 µs (D=32) of device time per call at the warm point, plus one extra host dispatch. g6's one program is 56.3 µs vs stock's 56.0 µs total (D=96, tie) and 21.3 µs vs 30.5 µs (D=32, 30 % faster). No op change.
 
 
-### [ ] Refinement 6 — g6_embedding: a TILE weight table compiles two programs (2 ttnn tests)
+### [x] Refinement 6 — g6_embedding: a TILE weight table compiles two programs (2 ttnn tests)
 
 **Type**: debug
 
@@ -129,3 +129,12 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 **Task**: for a TILE weight table only, and only if no production scenario of the models uses a TILE table (check the campaign's scenario files; if one does, stop and report it), run two of the op's OWN programs: an untilize of the table, then the gather. The cache must hold exactly those two entries and every later call (including new table row counts) must hit them. Row-major tables keep the single fused program. No call of native ops.
 
 **Done when**: those 2 tests pass with the shim; every other embedding test that passes today still passes; no production scenario gets slower; the changelog states the cost of the two-program form on the D=32 and D=96 cases.
+
+**Outcome**: done. No production scenario passes a TILE table (feature_spec: "the table is always ROW_MAJOR"), so the change does not touch the production path. A TILE table now runs two of g6's own programs: an untilize program (new `kernels/g6_embedding_untilize_*.cpp`, `compute_kernel_lib::untilize`, full grid, V and unit ranges as runtime args) and then the unchanged ROW_MAJOR-table gather. Both programs hit for every table row count, so the cache holds exactly 2 entries. Both tests pass with the shim. ttnn's `test_embedding.py` through the shim: 336 passed, 2 skipped, 0 failed. Unit `test_g6_embedding_ttnn_calls.py`: 39/39.
+
+Cost, device ns, untilize + gather. On the H3 form (V = 37888, idx [1, 4096], runtime_rows):
+- D=96: 41.5 + 8.9 = 50.4 µs. The old fused form took 56.3 µs and stock takes 56.1 µs, so this is faster than both.
+- D=32: 21.4 + 7.4 = 28.8 µs. Stock takes 30.2 µs, but the old fused form took 21.3 µs, so this form is +7.5 µs (+35 %) slower than before.
+- Also, on the 1x4096 D=96 V=1184 case: 2.6 + 7.3 = 9.9 µs, against 53.4 µs fused and 14.3 µs stock.
+
+The untilize is bound by small RM row writes: 64 B / 192 B pages, one write per row. The block-size sweep (2/4/8/32 tiles) moved it 5–8 %. Next to try: a single program that keeps both cache entries cheap is impossible under this test, so the next lever would be wider writes, for example a row-pair page layout. That is not worth doing for a non-production form.

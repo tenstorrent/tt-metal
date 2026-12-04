@@ -222,15 +222,14 @@ def test_runtime_rows_one_program_for_every_length(device):
 
 
 @pytest.mark.parametrize("D", [96, 32])
-def test_runtime_rows_tile_table_is_one_program(device, D):
-    """Refinement 5: the call form of ttnn's test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-*].
-    g6 untilizes the TILE table inside its one gather program, so every table row count hits ONE program.
-    ttnn's test asserts 2 entries (stock's untilize + embedding); one dispatch per call cannot make 2 (see
-    changelog, Refinement 5)."""
+def test_runtime_rows_tile_table_is_two_programs(device, D):
+    """Refinement 6: the call form of ttnn's test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-*].
+    A TILE table runs two of g6's own programs (untilize of the table, then the gather of the ROW_MAJOR table),
+    as stock does; every later table row count (a partial last tile-row included) hits both."""
     torch.manual_seed(0)
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    for rows in [r * 32 * 8 for r in (148, 74, 287, 427, 470)]:
+    for rows in [r * 32 * 8 for r in (148, 74, 287, 427, 470)] + [1000 * 8 + 7]:
         torch_weight = torch.rand(rows, D, dtype=torch.bfloat16) * 2 - 1
         torch_index = torch.randint(0, rows, (1, 4096))
         index = ttnn.from_torch(torch_index, dtype=ttnn.uint32, layout=RM, device=device)
@@ -238,4 +237,4 @@ def test_runtime_rows_tile_table_is_one_program(device, D):
         out = g6_embedding(index, weight, layout=TILE, runtime_rows=True)
         expected = torch.nn.functional.embedding(torch_index, torch_weight)
         assert torch.equal(ttnn.to_torch(out).reshape(expected.shape), expected)
-        assert device.num_program_cache_entries() == 1
+        assert device.num_program_cache_entries() == 2

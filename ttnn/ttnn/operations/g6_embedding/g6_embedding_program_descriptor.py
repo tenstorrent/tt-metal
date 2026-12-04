@@ -210,3 +210,84 @@ def patch_buffer_addresses(entry, input_tensor, weight, output_tensor):
         reader_args[READER_RT_INDEX_ADDR] = idx_addr
         reader_args[READER_RT_WEIGHT_ADDR] = w_addr
         writer_rt[x][y][WRITER_RT_OUT_ADDR] = out_addr
+
+
+# ---------------------------------------------------------------------------
+# Refinement 6: the TILE-table untilize program (the first of the two programs of a TILE-table call)
+# ---------------------------------------------------------------------------
+CB_TABLE_TILES = 0  # table tiles read from the TILE table, UInt16 (bf16 bits)
+CB_TABLE_ROWS = 1  # untilized row-major chunks, UInt16 (bf16 bits)
+UNTILIZE_KERNEL_READER, UNTILIZE_KERNEL_WRITER, UNTILIZE_KERNEL_COMPUTE = 0, 1, 2
+
+
+def create_untilize_descriptor(table, rows, uplan):
+    """Everything compiled in depends only on D, the placements and the grid; the table's row count and each
+    core's unit range are runtime args (set by set_untilize_runtime_args), so every row count hits one program."""
+    w = uplan["chunk_width_tiles"]
+    depth_tiles = uplan["cb_depth"] * uplan["block_units"] * w
+    all_cores = uplan["all_cores"]
+    cbs = [
+        _cb(CB_TABLE_TILES, ttnn.uint16, uplan["tile_bytes"], depth_tiles, all_cores),
+        _cb(CB_TABLE_ROWS, ttnn.uint16, uplan["tile_bytes"], depth_tiles, all_cores),
+    ]
+    reader_ct = [CB_TABLE_TILES, w, uplan["width_chunks"], uplan["block_units"], uplan["tile_bytes"]]
+    reader_ct.extend(ttnn.TensorAccessorArgs(table).get_compile_time_args())
+    writer_ct = [
+        CB_TABLE_ROWS,
+        w,
+        uplan["width_chunks"],
+        uplan["block_units"],
+        rows.buffer_aligned_page_size(),
+        uplan["D"] * 2,
+    ]
+    writer_ct.extend(ttnn.TensorAccessorArgs(rows).get_compile_time_args())
+    compute_ct = [CB_TABLE_TILES, CB_TABLE_ROWS, w]
+
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for x, y in uplan["cores"]:
+        reader_rt[x][y] = [0, 0, 0]
+        writer_rt[x][y] = [0, 0, 0, 0]
+        compute_rt[x][y] = [0]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_embedding_untilize_reader.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=reader_ct,
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_embedding_untilize_writer.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=writer_ct,
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_embedding_untilize_compute.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=compute_ct,
+            runtime_args=compute_rt,
+            config=ttnn.ComputeConfigDescriptor(),
+        ),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def set_untilize_runtime_args(descriptor, table, rows, uplan, table_rows):
+    """Per call: buffer addresses, the table's row count and each core's contiguous unit range."""
+    num_units = -(-table_rows // 32) * uplan["width_chunks"]
+    cores = uplan["cores"]
+    base, extra = divmod(num_units, len(cores))
+    t_addr, r_addr = table.buffer_address(), rows.buffer_address()
+    reader_rt = descriptor.kernels[UNTILIZE_KERNEL_READER].runtime_args
+    writer_rt = descriptor.kernels[UNTILIZE_KERNEL_WRITER].runtime_args
+    compute_rt = descriptor.kernels[UNTILIZE_KERNEL_COMPUTE].runtime_args
+    begin = 0
+    for i, (x, y) in enumerate(cores):
+        n = base + (1 if i < extra else 0)
+        r, wr, c = reader_rt[x][y], writer_rt[x][y], compute_rt[x][y]
+        r[0], r[1], r[2] = t_addr, begin, n
+        wr[0], wr[1], wr[2], wr[3] = r_addr, begin, n, table_rows
+        c[0] = n
+        begin += n

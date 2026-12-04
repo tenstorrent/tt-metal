@@ -19,7 +19,12 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_embedding_program_descriptor import create_program_descriptor, patch_buffer_addresses
+from .g6_embedding_program_descriptor import (
+    create_program_descriptor,
+    create_untilize_descriptor,
+    patch_buffer_addresses,
+    set_untilize_runtime_args,
+)
 
 TILE = 32
 
@@ -68,6 +73,13 @@ SINGLE_NOC_MIN_CHUNK_BYTES = 1280
 TAIL_SPLIT = 2
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
+# Refinement 6: a TILE table is untilized by this op's own program first, then gathered as a ROW_MAJOR table
+# (two programs, as ttnn's embedding; every later call, any row count, hits both). False = the fused one-program
+# form (the gather's staged 64 B face-row path), which this op ran before.
+TILE_TABLE_UNTILIZE_FIRST = True
+UNTILIZE_MAX_CHUNK_TILES = 32  # widest tile-row chunk one untilize unit holds (largest divisor of Wt up to this)
+UNTILIZE_BLOCK_TILES = 2  # tiles per untilize block: block_units = max(1, this // chunk width), per read barrier / write flush; swept 2/4/8/32 on the H3 D=32/96 cases, 2 best (~5-8 %)
+UNTILIZE_CB_DEPTH = 2  # untilize blocks resident in each of its two CBs
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
 INDEX_SLOT_BYTES = TILE * 4  # 32 uint32 indices (one tile-row of tokens)
 
@@ -598,6 +610,69 @@ def _program_descriptor(input_tensor, weight, output_tensor, plan):
 
 
 # ---------------------------------------------------------------------------
+# Refinement 6: the TILE-table untilize program (program 1 of 2 for a TILE table)
+# ---------------------------------------------------------------------------
+_untilize_cache = OrderedDict()
+
+
+def untilize_plan(D, grid_x, grid_y):
+    """Pure host plan of the table untilize: unit = (tile-row, chunk of chunk_width_tiles tiles). Depends only on
+    D and the grid (never on the table's row count), so the program is shared by every row count."""
+    wt = -(-D // TILE)
+    w = max(d for d in range(1, min(wt, UNTILIZE_MAX_CHUNK_TILES) + 1) if wt % d == 0)
+    block_units = max(1, UNTILIZE_BLOCK_TILES // w)
+    cores = (
+        [(x, y) for y in range(grid_y) for x in range(grid_x)]
+        if SPLIT_ROW_WISE
+        else [(x, y) for x in range(grid_x) for y in range(grid_y)]
+    )
+    return dict(
+        D=D,
+        chunk_width_tiles=w,
+        width_chunks=wt // w,
+        block_units=block_units,
+        cb_depth=UNTILIZE_CB_DEPTH,
+        tile_bytes=TILE_BYTES,
+        cores=tuple(cores),
+        all_cores=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))]),
+        l1_footprint=2 * UNTILIZE_CB_DEPTH * block_units * w * TILE_BYTES,
+    )
+
+
+def _untilize_table(weight):
+    """Program 1 of a TILE-table call: weight [.., V, D] TILE -> a ROW_MAJOR [V, D] table on the same placement."""
+    device = weight.device()
+    V, D = int(weight.shape[-2]), int(weight.shape[-1])
+    rows = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([V, D]), weight.dtype, ttnn.ROW_MAJOR_LAYOUT, device, weight.memory_config()
+    )
+    grid = device.compute_with_storage_grid_size()
+    key = (
+        D,
+        weight.dtype,
+        str(weight.memory_config()),
+        grid.x,
+        grid.y,
+        UNTILIZE_MAX_CHUNK_TILES,
+        UNTILIZE_BLOCK_TILES,
+        UNTILIZE_CB_DEPTH,
+        SPLIT_ROW_WISE,
+    )
+    entry = _untilize_cache.get(key)
+    if entry is None:
+        uplan = untilize_plan(D, grid.x, grid.y)
+        entry = (create_untilize_descriptor(weight, rows, uplan), uplan)
+        _untilize_cache[key] = entry
+        if len(_untilize_cache) > _DESCRIPTOR_CACHE_SIZE:
+            _untilize_cache.popitem(last=False)
+    else:
+        _untilize_cache.move_to_end(key)
+    descriptor, uplan = entry
+    set_untilize_runtime_args(descriptor, weight, rows, uplan, V)
+    return ttnn.generic_op([weight, rows], descriptor)
+
+
+# ---------------------------------------------------------------------------
 # Public entry point (ttnn.embedding's call signature)
 # ---------------------------------------------------------------------------
 
@@ -620,7 +695,9 @@ def g6_embedding(
     queue_id: int = 0,
     pad_token=None,
 ) -> ttnn.Tensor:
-    """out[i..., :] = weight[idx[i...], :], one device program per call, with ttnn.embedding's signature and result.
+    """out[i..., :] = weight[idx[i...], :], with ttnn.embedding's signature and result. One device program per call
+    for a ROW_MAJOR table; a TILE table runs two of this op's own programs, as ttnn does (Refinement 6): an untilize
+    of the table, then the gather of the ROW_MAJOR table (TILE_TABLE_UNTILIZE_FIRST; False = the fused form).
 
     PADDED and BINARY give the same values as GENERIC in the forward pass (the pad row is a table row like any
     other); BINARY still requires a two-row table, as ttnn does. `queue_id` names the command queue; this op
@@ -642,6 +719,9 @@ def g6_embedding(
     else:
         out_dtype = weight.dtype
     validate(input_tensor, weight, layout=layout, memory_config=memory_config, runtime_rows=runtime_rows)
+
+    if weight.layout == ttnn.TILE_LAYOUT and TILE_TABLE_UNTILIZE_FIRST:
+        weight = _untilize_table(weight)  # program 1 of 2; the gather below reads the ROW_MAJOR table
 
     device = input_tensor.device()
     D = int(weight.shape[-1])

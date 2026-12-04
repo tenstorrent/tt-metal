@@ -466,3 +466,25 @@ tile writes; their justification is in the reader and writer kernel heads and in
 - Tests added: `test_g6_embedding_ttnn_calls.py::test_runtime_rows_tile_table_is_one_program[96,32]` (one program
   for every table row count, bit-exact). Cases `h3_tile_table_d96` / `h3_tile_table_d32` in
   `test_g6_embedding_new_paths_device_time.py` give the cost numbers above.
+
+## Refinement 6 — g6_embedding: a TILE weight table compiles two programs (2 ttnn tests)
+- Date: 2026-12-04
+- What was done: I checked the scenarios first. No production scenario uses a TILE table: the golden `feature_spec.py` says "the table is always ROW_MAJOR", and every INPUT is an RM table. A TILE weight table now runs two of this op's own programs, as stock does:
+  1. A new untilize program (`kernels/g6_embedding_untilize_{reader,compute,writer}.cpp`). Reader: chunk-wide tile reads, one barrier per block. Compute: `compute_kernel_lib::untilize`, with UInt16 CBs so the result is bit-exact. Writer: valid rows scattered to an RM `[V, D]` table on the table's placement, one flush per block.
+  2. The unchanged ROW_MAJOR-table gather.
+
+  The untilize's compiled form depends only on D, the placement and the grid. V and each core's unit range are runtime args, written into a cached descriptor on every call. So every table row count, a partial last tile-row included, hits the same two program-cache entries. New knobs: `TILE_TABLE_UNTILIZE_FIRST` (True; False gives the old fused staged form), `UNTILIZE_MAX_CHUNK_TILES` = 32, `UNTILIZE_BLOCK_TILES` = 2 (swept 2/4/8/32; 2 is best by 5–8 %), `UNTILIZE_CB_DEPTH` = 2.
+  - Reused: the RM-table gather program and its descriptor cache, `_cb`, the SPLIT_ROW_WISE core order, and the untilize helper.
+  - Added: the untilize program, `untilize_plan`, `_untilize_table`, `create_untilize_descriptor` and `set_untilize_runtime_args`.
+- Cost of the two-program form (device ns, untilize + gather; H3 form: V = 37888, index [1, 4096], runtime_rows=True):
+
+  | D | g6 two programs | g6 fused (before) | stock untilize + embedding |
+  |---|---|---|---|
+  | 96 | 41542 + 8887 = 50429 | 56267 | 43730 + 12687 = 56417 |
+  | 32 | 21371 + 7400 = 28771 | 21280 | 19397 + 11308 = 30705 |
+
+  At D=96 the two-program form is faster than both. At D=32 it is +7.5 µs (+35 %) slower than the fused form but still faster than stock. On the 1x4096 D=96 V=1184 case it takes 2.6 + 7.3 = 9.9 µs, against 53.4 µs fused and 14.3 µs stock. The untilize is bound by small RM row writes (64 B / 192 B pages, one write per row).
+- Accuracy achieved: bit-exact (torch.equal) on every TILE-table call form tested.
+- Golden test progress: a `-k "p1 or flux or 1x1"` slice gave 18/18. The golden suite has no TILE-table cells, and the RM path is unchanged.
+- Issues encountered: none. The 2-entry assertion needed V-independent compiled args. Tensor shapes are not part of generic_op's program hash, so runtime args were enough.
+- Tests added: `test_g6_embedding_ttnn_calls.py::test_runtime_rows_tile_table_is_two_programs[96,32]`. It replaces `..._is_one_program`, asserts 2 entries, and adds a row count with a partial last tile-row (8007). ttnn's `test_embedding.py` through the shim: 336 passed, 2 skipped, 0 failed (721 calls answered, 5 raised as ttnn expects).
