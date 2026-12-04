@@ -20,8 +20,7 @@ CHECKPOINT_DIR = "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
 # Long contexts need the LONG_CONTEXT switches; the longest prompt run so far is 522240 (655360 ran out of DRAM).
 MAX_CACHE_TOKENS = 1044480
 LONG_CONTEXT = (
-    "MISTRAL_LARGE_4_SEQ_BUFFERS=shared, MISTRAL_LARGE_4_SSMAX_TABLE=shared_log, "
-    "PREFILL_TRACE_REGION_SIZE=134217728 and ML4_FABRIC_PAYLOAD=4352"
+    "MISTRAL_LARGE_4_SEQ_BUFFERS=shared, MISTRAL_LARGE_4_SSMAX_TABLE=shared_log and PREFILL_TRACE_REGION_SIZE=134217728"
 )
 
 
