@@ -132,15 +132,17 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
 
 def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, gu: ttnn.Tensor,
                    dn: ttnn.Tensor, n: int, groups: int, fidelity=None, act=None, info: ttnn.Tensor | None = None,
-                   y_rows: int | None = None) -> ttnn.Tensor:  # fmt: skip
+                   y_rows: int | None = None, xpack: int = 1) -> ttnn.Tensor:  # fmt: skip
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
     row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
     [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
     HiFi4, lossless; lower only in the low-precision configuration). `act`: the SwiGLU activation variant (CFG
     "act"; None = the configured one; 2 = approximate exp, low-precision configuration only).
     a58 ring2: `info` (ring2_index's info: counts first, then skips, y bases) -> y [y_rows, d] with expert g's rows
-    from base[g] (dense) instead of fixed regions g * n; `counts` is then info itself."""
-    d = x_rm.shape[-1]
+    from base[g] (dense) instead of fixed regions g * n; `counts` is then info itself.
+    a67 `xpack`: x_rm holds `xpack` rows per row-major page ([rows / xpack, xpack * d], as the row-major all-gather
+    with 4 rows per 2 KB page leaves it): the reader reads row id from page id / xpack (the same bytes)."""
+    d = x_rm.shape[-1] // xpack
     inter = dn.shape[0] // groups
     c = cfg() if act is None else {**cfg(), "act": act}
     if info is not None:
@@ -168,8 +170,9 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
     key += lp + (("duo",) if c["duo"] else ()) + (("ybase", y.shape[0]) if info is not None else ())
+    key += (("xpack", xpack),) if xpack != 1 else ()
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
-                                                              il, c, fidelity, info=info)  # fmt: skip
+                                                              il, c, fidelity, info=info, xpack=xpack)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
                                       dn.buffer_address()] + ([info.buffer_address()] if info is not None else [])  # fmt: skip
@@ -432,7 +435,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     return ttnn.generic_op(io, program)
 
 
-def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fidelity, info=None):
+def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fidelity, info=None, xpack=1):
     x_rm, x_row_index, counts, gu, dn = io[:5]
     y = io[-1]
     stamp = io[5] if len(io) == 7 and info is None else None
@@ -448,7 +451,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(c["noact"])),
-        ("EX_XN", str(x_rm.shape[0])), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
+        ("EX_XN", str(x_rm.shape[0] * xpack)), ("EX_XPACK", str(xpack)), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
         ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),

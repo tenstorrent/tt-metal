@@ -1083,7 +1083,12 @@ def test_moe_r2_step_time(mesh_device):
                 m._drop_fused()
             tmod.R2["on"] = name != "off"
             model.prepare_expert_weights()
-        tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2"
+        # a67: "r2x<k>" = r2 with MAGI2_R2_XRM k (x untilized before the all-gather); "r2" itself keeps the env's
+        tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2" or name.startswith("r2x")
+        if name.startswith("r2x"):
+            tmod.R2X["xrm"] = int(name[3:])
+        elif name == "r2":
+            tmod.R2X["xrm"] = int(os.environ.get("MAGI2_R2_XRM", "0"))
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
@@ -1127,6 +1132,9 @@ def test_moe_r2_step_time(mesh_device):
         res["pcc_lp_r2_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["off"])
                                    for a, b in zip(o1, o2)]  # fmt: skip
     for name in outs:
+        if name.startswith("r2x") and "r2" in outs:  # a67: expected bit-identical to r2
+            res[f"maxdiff_{name}_vs_r2"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["r2"])
+                                            for a, b in zip(o1, o2)]  # fmt: skip
         if name != "off" and "off" in outs and not name.startswith("lp"):
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
                                          for a, b in zip(o1, o2)]  # fmt: skip

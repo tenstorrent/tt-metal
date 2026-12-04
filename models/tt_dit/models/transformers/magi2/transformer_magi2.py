@@ -130,6 +130,10 @@ NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 # the same experts compute the same rows. MAGI2_MOE_R2=1; MAGI2_MOE_R2_BALANCE=0 keeps every pair on its owner (the
 # compact routing alone). "on" / "balance" are read at each call (A/B). Default on: 160 W A/B 255385 lossless 1.995 -> 1.80 s,
 # LP 1.884 -> 1.724 s per preview CFG step; MAGI2_MOE_R2=0 for the previous path.
+# a67: ring2's x rows untilized before the SP all-gather (this device's rows only, 1 / 8 of the untilize of the
+# gathered rows) and gathered row-major: "xrm" 1 = one row per 512 B page, 4 = four rows per 2 KB page (the expert
+# kernel's reader reads row id from page id / 4); 0 = the gathered tiles untilized (as before). Bit-identical rows.
+R2X = {"xrm": int(os.environ.get("MAGI2_R2_XRM", "0"))}
 R2 = {"on": os.environ.get("MAGI2_MOE_R2", "1") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
       "calls": 0, "lp": os.environ.get("MAGI2_MOE_R2_LP", "1") == "1"}  # lp: also in the low-precision configuration
 
@@ -946,20 +950,33 @@ class CoreMultiHeadMoE(Module):
         R2["calls"] += 1
         if self._r2_dev is None:
             self._r2_dev = ring2.device_info(lay)
-        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        xrm, r_loc = R2X["xrm"], x_heads.shape[2]
+        if xrm and r_loc % 32 == 0:
+            xr = ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT)
+            if xrm == 4:
+                xr = ttnn.reshape(xr, [1, hl, r_loc // 4, 4 * d])
+            x_all = lm.all_gather(lay.ccl_manager, xr, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+            ttnn.deallocate(xr)
+        else:
+            xrm = 0
+            x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis,
+                                  use_hyperparams=CCL_HYPER["on"])  # fmt: skip
         packed = ring2.pack_routing(self.last_indices, weights)
         r2_all = lm.all_gather(lay.ccl_manager, packed, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         ttnn.deallocate(packed)
         if sec:
             sec.mark("all_gather")
-        n = x_all.shape[2]
+        n = x_all.shape[2] * (4 if xrm == 4 else 1)
         xri, info, tables = ring2.ring2_index(r2_all, self._r2_dev, self.top_k, lay.sp, balance=R2["balance"])
-        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(x_all)
+        if xrm == 4:  # [1, hl, n / 4, 4 d] -> [hl n / 4, 4 d]: the same pages
+            x_rm = ttnn.reshape(x_all, [hl * n // 4, 4 * d])
+        else:
+            x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(x_all)
         gu, dn = self._r2_weights()
         y = expert_kernel.routed_experts(x_rm, xri, info, gu, dn, n, hl * ring2.SLOTS, info=info,
                                          y_rows=ring2.y_rows(hl, n, self.top_k), fidelity=self.lp_expk_fidelity,
-                                         act=self.lp_expk_act)  # fmt: skip
+                                         act=self.lp_expk_act, xpack=4 if xrm == 4 else 1)  # fmt: skip
         if sec:
             sec.mark("fused_experts")
         for t in (xri, x_rm):

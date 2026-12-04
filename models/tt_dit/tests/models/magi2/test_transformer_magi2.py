@@ -380,8 +380,15 @@ def test_moe_r2(mesh_device):
             check(f"moe_r2{'_bal' if bal else ''}", out_r2, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             if not bal:  # the same pairs on the same devices: only a token's fp32 pair order in the combine changes
                 assert pcc > 0.99999, pcc
+        # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page): bit-identical to ring2
+        for xrm in (1, 4):
+            tm.R2X["xrm"] = xrm
+            out_x = tok.to_host(moe(tok.to_device(x), tok.masks))
+            logger.info(f"ring2 xrm={xrm} (local rows {tok.n // layout.sp}): max |xrm - r2| {float((out_x - out_r2).abs().max())}")
+            assert torch.equal(out_x, out_r2), f"xrm {xrm} not bit-identical"
     finally:
         tm.R2["on"] = False
+        tm.R2X["xrm"] = int(os.environ.get("MAGI2_R2_XRM", "0"))
 
 
 def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch.Generator) -> torch.Tensor:
