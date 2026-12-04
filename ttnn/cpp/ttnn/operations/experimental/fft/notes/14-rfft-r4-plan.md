@@ -1,0 +1,192 @@
+# Phase 2f — r4 for the rfft row pass (plan)
+
+Status: **PLAN** — not yet implemented.
+
+## Context
+
+Profiling `rfft2d_proto` at cryo-EM 4096² (notes/13 follow-up data):
+
+| Step          | ms   | % of total |
+|---------------|------|------------|
+| row_rfft      | 48.6 | 55.7%  ← **TARGET** |
+| col_fft       | 30.8 | 35.3%  (already r4) |
+| corner-turn   | 7.4  | 8.5% |
+| other         | 0.4  | 0.5% |
+| **TOTAL**     | 87.3 | 100% |
+
+The rfft row pass is the single biggest contributor to cryo-EM time
+and is the only remaining stage still on radix-2.  Mentor's item 4
+(fused 2D op / drop corner-turn) ceiling is 1.09×; this is 1.25×.
+
+## Problem scope
+
+The rfft op dispatches through `single_pass_large_rfft_factory`, which
+has its own compute kernel `spl_rfft_compute.cpp`.  That kernel has
+two phases:
+
+- **PASS A**: butterfly loop at `N_inner = N_logical/2 = 2048`, 
+             `NUM_TILES_inner = 2`.  Copied verbatim from spl_compute.cpp
+             (radix-2 Stockham).  **This is what we want to r4-ify.**
+- **PASS B**: SFPU unscramble suffix (Phase 2c kernel, specific to rfft).
+             Stays untouched.
+
+Two complications the complex-FFT r4 didn't have:
+
+1. **Odd LOG2_N**: log2(2048) = 11 is odd.  Need one r2 cleanup stage
+   after the 5 r4 stages.  The HAS_R2_CLEANUP branch currently
+   static_asserts OUT in `spl_r4_compute.cpp`.
+2. **NUM_TILES=2 not 4**: the 4-tile batched scatter from the complex-FFT
+   r4 doesn't apply. 2-tile batched gives 50% SFPU util per call but
+   still halves the reader DMA stage count.
+
+## Projected gain
+
+Per-row DMA call count (hand-counted from reader loop structure):
+
+| Reader         | Stages | Per-stage DMA ops  | Total (approx) |
+|----------------|--------|--------------------|----------------|
+| r2 at N=2048, NUM_TILES=2 (current) | 11 | ~400 scatter+gather + 2 scalar | ~4500 |
+| r4 at N=2048, NUM_TILES=2 (new)     | 5 + 1 r2 cleanup | ~270 | ~1700 |
+
+~2.6× reduction in DMA call count → row_rfft projected: **48.6 → ~22 ms (2.2×)**
+This is MORE optimistic than I initially said; the exact number depends
+on whether the compute-side overhead becomes visible at this stage.
+
+End-to-end projection:
+
+| | Current | After Phase 2f | Speedup |
+|---|---|---|---|
+| row_rfft | 48.6 ms | ~22–33 ms | 1.5–2.2× |
+| rfft2d_proto total | 86.3 ms | **~60–71 ms** | **1.2–1.4× end-to-end** |
+| ns/pt | 5.14 | **~3.6–4.2** | — |
+
+## Six-phase implementation plan
+
+Each phase is independently compilable + testable.
+
+### Phase 2f-A — HAS_R2_CLEANUP in `spl_r4_compute.cpp`
+
+- Remove the `static_assert(!HAS_R2_CLEANUP)` 
+- Add one extra butterfly iteration at the end (r2 cross-tile butterfly
+  across the first/last tiles, stride N/2)
+- Add the matching reader support in `spl_r4_reader.cpp` (full-tile r2
+  butterfly scatter on the cleanup stage)
+- **TEST**: existing N=4096 test should still pass (LOG2_N even, cleanup
+  branch skipped).  N=8192 complex FFT can now be tested too if we
+  temporarily relax the N static_assert.  Correctness only; we'd gate
+  the dispatch to not actually ship this until benchmarked.
+
+**Est**: 3–4 hrs.
+**Deliverable**: r4 kernels work at odd LOG2_N too.
+
+### Phase 2f-B — Generalize `spl_r4_reader.cpp` for NUM_TILES=2
+
+- Remove `static_assert(NUM_TILES == 4u)`
+- The 4-tile batched scatter loop uses `t * 256 * 4` offsets — for
+  NUM_TILES=2 this fills only the first 512 elements of each X CB,
+  leaving 512 of garbage.  Compute processes all 1024 lanes; reader
+  only gathers back valid 512.  Simplest adaptation.
+- **TEST**: at N=4096, NUM_TILES=4 unchanged → existing tests pass.
+  N=2048, NUM_TILES=2 case can be tested via a temporary dispatch gate
+  that routes N=2048 complex FFT through r4 (not shipping, just
+  validation).
+
+**Est**: 3–4 hrs.
+**Deliverable**: r4 works at NUM_TILES=2 with 50% SFPU util per call.
+
+### Phase 2f-C — `spl_rfft_r4_compute.cpp`: PASS A (r4) + PASS B (existing unscramble)
+
+- Copy `spl_rfft_compute.cpp` to `spl_rfft_r4_compute.cpp`
+- Replace PASS A (r2 butterfly loop) with r4 butterfly loop from
+  `spl_r4_compute.cpp`
+- Keep PASS B (SFPU unscramble) identical — reuses dfb::z_k_r etc.
+- The CB layout changes significantly (r4 uses X0..X3, W_HALF/W_Q/W_NJ
+  vs r2's EVEN/ODD/TWIDDLE) — need a merged program spec that supports
+  both PASS A's r4 CBs and PASS B's unscramble CBs.
+
+**Est**: 4–6 hrs.
+**Risk**: CB budget (r4 complex used 31/32; adding PASS B's CBs may
+overflow).  Mitigation: reuse PASS A's X0/X1 CBs for PASS B scratch
+after butterfly loop completes.
+
+**Deliverable**: compute kernel that does the rfft work using r4 butterflies.
+
+### Phase 2f-D — `spl_rfft_r4_reader.cpp` or shared r4 reader
+
+Two options:
+
+(a) **New dedicated reader** copied from `spl_reader_rfft.cpp` with the
+    butterfly-loop portion swapped for r4's scatter/gather pattern.
+    Keeps the staging→pack→bit-reversal preamble unchanged.
+(b) **Extend `spl_r4_reader.cpp`** to support a "pack real row from
+    staging" preamble gated on a CTA flag.
+
+Lean (a) — less coupling.
+
+**Est**: 4–5 hrs.
+**Deliverable**: reader that scatters r4-style but loads a real row.
+
+### Phase 2f-E — `single_pass_large_rfft_r4_factory.cpp` + dispatch gate
+
+- Copy `single_pass_large_rfft_factory.cpp`, rename
+- Twiddle generation: reuse `radix4_twiddles(N_inner)` from
+  stockham_host.hpp (same mechanism the complex-FFT r4 factory uses)
+- Add gate in `rfft_device_operation.cpp` (or wherever rfft dispatches):
+  `if (N_logical == 4096) → SinglePassLargeRfftR4Factory{}`
+- Env var escape: `TT_FFT_USE_RFFT_R2=1` to force the old path for A/B
+- Use `op_owned_tensors` mechanism (same as complex-FFT r4 factory) to
+  park the r4 twiddles
+
+**Est**: 3 hrs.
+**Deliverable**: `ttnn.experimental.rfft` at N=4096 uses r4 internally.
+
+### Phase 2f-F — WH build + correctness + perf
+
+- Build: 1 incremental cycle.  Remember `./build_metal.sh` not just
+  `cmake --build --target ttnn` (we got burned by this in Phase 2e; see
+  notes/12).
+- Correctness: `test_rfft_matches_torch` at N=4096.  Expect rel_err
+  within 2× of current (SFPU unscramble unchanged, butterfly accumulation
+  order changes slightly but still fp32-accurate).
+- Perf: `test_rfft2d_perf_cryoem`.  Target: 60–71 ms total,
+  row_rfft 22–33 ms.  Also re-run the profiling test to verify
+  the per-step breakdown.
+
+**Est**: 2–4 hrs including debug loop.
+
+## Total scope
+
+~19–26 hrs = **~2.5–3.5 days** of focused work.
+
+## Risks + mitigations
+
+| Risk | Mitigation |
+|---|---|
+| CB budget overflow (PASS A r4 + PASS B unscramble together) | Reuse PASS A's X0..X3 CBs as scratch for PASS B after butterfly loop |
+| r2 cleanup correctness tricky | First validate on N=8192 complex FFT where we can diff against existing r2; only then layer on top of rfft |
+| 50% SFPU util might not translate to full 2× reader DMA win | Profile the first working version — if row_rfft doesn't drop at least 1.3×, re-evaluate before completing Phase 2f-E |
+| 2-tile batched r4 scatter has off-by-one in the empty-half slots | Keep X CBs size at 1024 (standard tile) but only gather first 512; add assertion |
+
+## Testability checkpoints
+
+- After **2f-A**: `test_fft_matches_torch -k 4096` (regression gate, no behavior change)
+- After **2f-B**: temporary test routing N=2048 complex FFT through r4
+                 (toss-away validation, not shipped)
+- After **2f-C**: compile-only; r4-rfft compute kernel exists
+- After **2f-D**: compile-only; r4-rfft reader exists
+- After **2f-E**: `test_rfft_matches_torch -k 4096` + `test_rfft2d_perf_cryoem`
+                 (real deliverable gate)
+- After **2f-F**: perf number logged, commit sequence pushed, mentor update drafted
+
+## Branch + commit strategy
+
+Branch: continue on `pkorhale/fft-correctness-fixes` (no need to fork).
+Commits:
+- One per sub-phase (A, B, C, D, E) — so if F uncovers a bug in C we
+  can bisect
+- Final F commit: "Phase 2f LANDED — rfft r4 + measured numbers"
+
+Design docs:
+- Append measured numbers section to this file (notes/14) after F
+- Add notes/15-phase2f-landed.md as the shipped summary (same template
+  as notes/12)
