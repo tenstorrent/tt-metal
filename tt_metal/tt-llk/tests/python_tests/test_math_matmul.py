@@ -24,9 +24,10 @@ from helpers.llk_params import (
     Transpose,
     format_dict,
 )
-from helpers.logger import logger
 from helpers.matmul_sweep import (
     MATMUL_CONFIG_AXES,
+    MOP_ZMASK_KT_DIMS,
+    MOP_ZMASK_RT_CT,
     ODD_REUSE_KT_DIMS,
     ODD_REUSE_RT_CT,
     MatmulConfig,
@@ -38,7 +39,6 @@ from helpers.matmul_sweep import (
     sweep_tiny_tiles_matmul,
 )
 from helpers.param_config import (
-    DEST_SYNC_TILE_LIMITS,
     flat_axes,
     input_output_formats,
     parametrize,
@@ -167,8 +167,11 @@ ODD_REUSE_FIDELITY_THROTTLE = (
     (MathFidelity.HiFi4, TINY_TILE_HIGH_THROTTLE),
 )
 
+# The unpack MOP zmask does not depend on fidelity or throttle, so one unthrottled LoFi run covers it.
+MOP_ZMASK_FIDELITY_THROTTLE = ((MathFidelity.LoFi, 0),)
 
-def odd_reuse_matmul_configs():
+
+def full_dest_matmul_configs(rt_ct_dims, kt_dims):
     fmt = next(
         f
         for f in MATMUL_FORMATS
@@ -191,8 +194,8 @@ def odd_reuse_matmul_configs():
             dest_sync=DestSync.Full,
             dest_acc=DestAccumulation.No,
         )
-        for rt_dim, ct_dim in ODD_REUSE_RT_CT
-        for kt_dim in ODD_REUSE_KT_DIMS
+        for rt_dim, ct_dim in rt_ct_dims
+        for kt_dim in kt_dims
     ]
 
 
@@ -227,7 +230,15 @@ ALL_TEST_PARAMS = list(
             TINY_TILES_THROTTLE_COMBINATIONS,
         ),
         # Odd t_dim on the full-dest blocks the sweep cannot reach.
-        _rows(ODD_REUSE_FIDELITY_THROTTLE, odd_reuse_matmul_configs()),
+        _rows(
+            ODD_REUSE_FIDELITY_THROTTLE,
+            full_dest_matmul_configs(ODD_REUSE_RT_CT, ODD_REUSE_KT_DIMS),
+        ),
+        # Full-tile unpack MOP of 16 iterations on both reuse branches, under both unpack contexts.
+        _rows(
+            MOP_ZMASK_FIDELITY_THROTTLE,
+            full_dest_matmul_configs(MOP_ZMASK_RT_CT, MOP_ZMASK_KT_DIMS),
+        ),
         # Blackhole row MOP at throttle 0 over the full sweep, bit-exact vs the per-tile MOP.
         _rows(_all_fidelities([0]), MATMUL_COMBINATIONS, row_mop=True),
     )
@@ -372,30 +383,9 @@ def run_math_matmul(
     # Matmul sweep shapes deliberately fit one destination section. Repeat the
     # complete matmul block four times so the same test also validates section
     # hand-off without changing the operation's RT/CT/KT contract.
-    #
-    # SyncFull + 16-bit dest (dest_acc=No) holds 16 tiles. Pack CLR_ALL after a
-    # tiny-tile section whose dest window straddles the half-sync boundary
-    # leaves packer dest addressing stuck at that tile on the next section
-    # (1x32 through 16x32). Skip the 4-block handoff for those windows;
-    # restore num_blocks=4 after #53500. Windows that stay in one half,
-    # SyncHalf, dest_acc=Yes, and full 32x32 tiles still cover the handoff.
     num_tiles_in_block = matmul_config.tile_dimensions.tile_cnt
     dst_index = matmul_config.dst_index
-    half_dest_tiles = DEST_SYNC_TILE_LIMITS[DestSync.Half]
-    dest_straddles_half = (
-        matmul_config.dest_sync == DestSync.Full
-        and matmul_config.dest_acc == DestAccumulation.No
-        and matmul_config.tile_dimensions.in0_tile_r_dim < TILE_DIM
-        and dst_index < half_dest_tiles < dst_index + num_tiles_in_block
-    )
-    if dest_straddles_half:
-        logger.warning(
-            "Skipping 4-block dest section handoff for tiny-tile matmul "
-            "(dst_index={}, num_tiles_in_block={}); restore num_blocks=4 after #53500",
-            dst_index,
-            num_tiles_in_block,
-        )
-    num_blocks = 1 if dest_straddles_half else 4
+    num_blocks = 4
 
     def make_config(mop_per_row):
         return TestConfig(
