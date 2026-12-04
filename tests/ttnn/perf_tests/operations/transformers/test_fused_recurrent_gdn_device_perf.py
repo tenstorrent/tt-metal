@@ -11,6 +11,8 @@ and the device-op count per call against the values stored in EXPECTED. Both bou
 fails until the stored values are updated, so a PR that moves the numbers states them. The gate writes one row per shape
 for the device-perf report, in that report's columns. The report's check reads the same mean against the same bounds.
 
+The stored times are the P150b's. On another board the gate logs its times, checks only the device-op count, and skips.
+
 test_traced_replay_time (not collected by the marker) reports the host-side cost of a traced replay of the call; it is
 logged, not gated."""
 
@@ -30,6 +32,7 @@ from tt_py_test_utils_common.perf.device_perf_utils import check_device_perf, pr
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import get_board_type
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import SHAPES, make_inputs
 
 OP = ttnn.transformer.fused_recurrent_gated_delta_rule
@@ -81,7 +84,8 @@ class Expected:
 
 
 # Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-04 (run 47314993444),
-# with the geometry the op picks (V-slices, one unit per core). On a P100 several rows are outside the margin.
+# with the geometry the op picks (V-slices, one unit per core). On a P100 several rows are outside the margin, so the
+# times are checked on a P150 only.
 EXPECTED_BLACKHOLE = {
     "b1_hv12_t1": Expected(program_us=13.67, ops_per_call=1),
     "b1_hv12_t1_bf16_norm": Expected(program_us=14.45, ops_per_call=1),
@@ -235,12 +239,22 @@ def _report_row(calls, batch):
     return row
 
 
+def _board():
+    """The board type from tt-smi, which does not open the device; None when tt-smi cannot tell."""
+    try:
+        return get_board_type()
+    except Exception:
+        return None
+
+
 @pytest.mark.models_device_performance_bare_metal
 def test_device_perf_fused_recurrent_gdn():
     """Runs the target under the device profiler and gates every row against EXPECTED."""
     if not is_blackhole():
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     expected_rows = EXPECTED_BLACKHOLE
+    board = _board()
+    check_times = board is None or board.lower().startswith("p150")  # an unknown board is checked
     subdir = "fused_recurrent_gdn_perf"
     clear_profiler_runtime_artifacts()
     run_device_profiler(f"pytest {TARGET}", subdir, device_analysis_types=["device_kernel_duration"])
@@ -258,14 +272,16 @@ def test_device_perf_fused_recurrent_gdn():
             f"{name}: program {measured['program_us']:.2f} us (expected {expected.program_us}), "
             f"{int(measured['ops_per_call'])} device ops per call (expected {expected.ops_per_call})"
         )
-        bounds = check_device_perf(measured, MARGIN, {"program_us": expected.program_us}, assert_on_fail=False)
-        lo, hi = bounds["Lower Threshold program_us"], bounds["Upper Threshold program_us"]
-        if not lo <= measured["program_us"] <= hi:
-            failures.append(f"{name}: program_us {measured['program_us']:.2f} outside [{lo:.2f}, {hi:.2f}]")
         if int(measured["ops_per_call"]) != expected.ops_per_call:
             failures.append(
                 f"{name}: {int(measured['ops_per_call'])} device ops per call, expected {expected.ops_per_call}"
             )
+        if not check_times:
+            continue
+        bounds = check_device_perf(measured, MARGIN, {"program_us": expected.program_us}, assert_on_fail=False)
+        lo, hi = bounds["Lower Threshold program_us"], bounds["Upper Threshold program_us"]
+        if not lo <= measured["program_us"] <= hi:
+            failures.append(f"{name}: program_us {measured['program_us']:.2f} outside [{lo:.2f}, {hi:.2f}]")
         # The report's check takes samples per second: the program gate's bounds, inverted.
         batch = ROWS[name].B
         expected_sps = get_samples_per_s(expected.program_us * 1000.0, batch)
@@ -279,6 +295,8 @@ def test_device_perf_fused_recurrent_gdn():
             "device time outside the stored bounds (update EXPECTED when the change is intended):\n"
             + "\n".join(failures)
         )
+    if not check_times:
+        pytest.skip(f"the stored times are the P150b's: on this board ({board}) the times are logged, not checked")
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 2000000}], indirect=True)
