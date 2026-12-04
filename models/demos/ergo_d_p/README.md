@@ -30,6 +30,11 @@ Precision: bfloat4_b routed experts, bfloat8_b attention weights, bf16 shared ex
 bf16 residual stream, bfloat8_b KV cache. A prompt is prefilled in chunks of at least 512 tokens (the sliding
 ring SDPA needs 128 rows per chip).
 
+The forward reads each chunk's KV slot and real-token range from persistent device scalars (`ChunkMetadata`):
+RoPE, the KV write, the ring SDPA and the MoE padding config all take them on device. One chunk's forward can
+therefore be captured once as a metal trace and replayed for every chunk, after copying the chunk's token ids and
+metadata into the buffers it reads; the throughput test runs that way.
+
 `tt/kv_export.py` reads a layer's K/V back in token order and lays it out as Ergo decode stores it.
 
 ## Weights
@@ -51,4 +56,6 @@ pytest models/demos/ergo_d_p/tests/test_ergo_modules.py   # module PCC
 pytest models/demos/ergo_d_p/tests/test_ergo_layers.py    # per-layer output and K/V PCC, teacher-forced
 pytest models/demos/ergo_d_p/tests/test_ergo_model.py     # full-model top-1/top-5, weight cache
 pytest models/demos/ergo_d_p/tests/test_ergo_ttft.py      # time to first token (measured, not gated)
+pytest models/demos/ergo_d_p/tests/test_ergo_traced_vs_eager.py  # traced chunk replay == eager, bit for bit
+pytest models/demos/ergo_d_p/tests/test_ergo_throughput.py       # traced prefill throughput (measured)
 ```
