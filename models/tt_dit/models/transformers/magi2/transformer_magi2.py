@@ -290,6 +290,16 @@ COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1",
             # size its collectives cost more (a27 / a31). MAGI2_COLSPLIT_ROWS=0: off.
             "min_rows": int(os.environ.get("MAGI2_COLSPLIT_ROWS", "4096"))}  # fmt: skip
 COLSPLIT_DEFAULTS = dict(COLSPLIT)
+# a50: row-split mHC residual (PreviewBlock, PreviewLayer._forward_rowsplit): each TP device keeps all 4 streams of a
+# quarter of its SP shard's rows (rows t * R / 4 ...). The mHC statistics, coefficients, Sinkhorn, both mixes and the
+# sublayer pre-norm run on the device's own rows with the replicated path's kernels (full rows: the same fp32 orders,
+# nothing copied over TP, no statistics collectives); the normalised bf16 sublayer input is all-gathered over TP
+# along the rows for the column-parallel linears and the row-parallel output reduce-scattered along the rows
+# (MeshLayout.rs_rows). Needs each SP shard's rows in whole tiles per TP device (layers_magi2.ROW_PAD, on with
+# MAGI2_ROWSPLIT=1). Takes precedence over COLSPLIT where it applies.
+ROWSPLIT = {"on": os.environ.get("MAGI2_ROWSPLIT", "0") == "1",
+            # only from this many rows per device (the 1 s test size keeps the replicated residual, as COLSPLIT)
+            "min_rows": int(os.environ.get("MAGI2_ROWSPLIT_ROWS", "4096"))}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -2371,7 +2381,8 @@ class PreviewLayer(Module):
                                                   direct=COLSPLIT["direct"], pair=pair, defer=defer,
                                                   deep=deep, v3ss=bool(a36k.A36["postv3ss"]),
                                                   rbatch=bool(a36k.A36["postrb"]) and not a36k.A36["postrm"],
-                                                  rmajor=bool(a36k.A36["postrm"]))  # fmt: skip
+                                                  rmajor=bool(a36k.A36["postrm"]),
+                                                  rot=bool(a36k.A36["postrot"]))  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
@@ -2490,11 +2501,45 @@ class PreviewLayer(Module):
             self._mark("mhc_post")
         return s
 
+    def _forward_rowsplit(self, s: ttnn.Tensor, rope, masks, lmasks, logical_n) -> ttnn.Tensor:
+        """`forward` on the row-split residual (a50, ROWSPLIT): s [1, 1, R / tp, 12288] bf16 = this TP device's rows
+        of all 4 streams; lmasks = the modality masks of those rows. The mHC chain and the pre-norm as the replicated
+        path on the local rows; the normalised input all-gathered along the rows; the output reduce-scattered along
+        the rows (layout.rs_rows)."""
+        lay = self.layout
+        for where, phi, sub in (("attn", self.mhc_phi_fused_attn, self.attention),
+                                ("mlp", self.mhc_phi_fused_mlp, self.mlp)):  # fmt: skip
+            h = self._h(s, phi, lmasks)
+            self._mark("mhc_h")
+            x = self._pre(s, h, where)
+            self._mark("mhc_pre")
+            nrm = sub.pre_norm
+            xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
+            x_full = lay.rows_full(xn)
+            ttnn.deallocate(xn)
+            lay.rs_only, lay.rs_rows = True, True
+            try:
+                if sub is self.attention:
+                    out = sub(x_full, rope, masks, logical_n, normed=True)
+                else:
+                    out = sub(x_full, masks, normed=True)
+            finally:
+                lay.rs_only, lay.rs_rows = False, False
+            assert out.shape[-1] == HIDDEN and out.shape[-2] == s.shape[-2], f"output not row-scattered: {out.shape}"
+            self._mark("attention" if where == "attn" else "mlp")
+            s = self._post(s, h, out, where)
+            self._mark("mhc_post")
+        return s
+
     def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int, *,
-                local: bool = False) -> ttnn.Tensor:  # fmt: skip
+                local: bool = False, lmasks=None) -> ttnn.Tensor:  # fmt: skip
         """s [1, 1, R, 12288] bf16 -> same. `local`: s is column-split over TP ([1, 1, R, 4 * 768], see
-        `_forward_colsplit`)."""
+        `_forward_colsplit`). `lmasks` (a50): s is row-split over TP ([1, 1, R / tp, 12288], `_forward_rowsplit`)."""
         assert self.affine, "load_torch_state_dict first"
+        if lmasks is not None:
+            if self.sections is not None:
+                self.sections.start()
+            return self._forward_rowsplit(s, rope, masks, lmasks, logical_n)
         if local:
             if self.sections is not None:
                 self.sections.start()
@@ -2593,8 +2638,33 @@ class PreviewBlock(Module):
         for a, b in zip(layers, layers[1:]):
             a.next_layer = (b,)  # (a tuple: not a child module) its MLP post mix also gives b's first mHC statistics
 
+    def _local_masks(self, masks, lay):
+        """a50: the modality masks of this TP device's rows (mesh_partition along the rows), once per masks object."""
+        hit = getattr(self, "_lmasks", None)
+        if hit is not None and hit[0] is masks:
+            return hit[1]
+        lm_ = ModalityMasks(lay.rows_local(m) for m in masks)
+        self._lmasks = (masks, lm_)
+        return lm_
+
     def forward(self, s, rope, masks, logical_n):
         layers = list(self.layers)
+        lay0 = layers[0].layout if layers else None
+        if (ROWSPLIT["on"] and layers and lay0.tp > 1 and s.padded_shape[-2] % (32 * lay0.tp) == 0
+                and s.padded_shape[-2] >= ROWSPLIT["min_rows"]
+                and all(layer.colsplit_ok(s.padded_shape[-2]) for layer in layers)):  # fmt: skip
+            try:
+                lmasks = self._local_masks(masks, lay0)
+                x = lay0.rows_local(s)
+                for layer in layers:
+                    x = layer(x, rope, masks, logical_n, lmasks=lmasks)
+                return lay0.rows_full(x)
+            except Exception as e:  # noqa: BLE001 - any rejection: the other layouts from then on (rerun)
+                ROWSPLIT["on"] = False
+                lay0.rs_only = lay0.rs_rows = False
+                for layer in layers:
+                    layer._stats = None
+                logger.warning(f"row-split residual failed, using the other layouts: {type(e).__name__}: {e}")
         big = 0 < COLSPLIT.get("min_rows", 0) <= s.padded_shape[-2]
         if (COLSPLIT["on"] or big) and layers and all(layer.colsplit_ok(s.padded_shape[-2]) for layer in layers):
             lay = layers[0].layout
@@ -2733,6 +2803,30 @@ class Magi2PreviewTransformer(Module):
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
+
+    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts) -> list[PreviewSequence]:
+        """The CFG pair's sequences. With the row-split residual (a50) and ROW_PAD["mode"] "last" (MAGI2_ROW_PAD_MODE)
+        only the pair's total rows per device are padded to whole tiles per TP device, the extra tiles on the last
+        sequence (instead of each sequence to whole tiles per TP device, "each")."""
+        from . import layers_magi2 as lm
+
+        mode = lm.ROW_PAD.get("mode", "each")
+        tp = self.layout.tp
+        if not ROWSPLIT["on"] or mode == "each" or tp == 1:
+            return [self.sequence(video_thw, n_audio, n) for n in n_texts]
+        q = 32 * self.layout.sp
+        saved = lm.ROW_PAD["tp"]
+        lm.ROW_PAD["tp"] = 1
+        try:
+            n_tok = [math.prod(video_thw) + n_audio + n for n in n_texts]
+            tiles = [-(-n // q) for n in n_tok]
+            tiles[-1] += (-sum(tiles)) % tp
+            lm.ROW_PAD["force"] = [t * q for t in tiles]
+            seqs = [self.sequence(video_thw, n_audio, n) for n in n_texts]
+            assert all(s.n == n for s, n in zip(seqs, n_tok)), ([s.n for s in seqs], n_tok)
+            return seqs
+        finally:
+            lm.ROW_PAD["tp"], lm.ROW_PAD["force"] = saved, None
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
@@ -2939,7 +3033,7 @@ class Magi2PreviewTransformer(Module):
             return None
         # fused-expert layers have no plan (no loads to read back): only the speculative ones key and return loads
         spec_moes = [m for m in moes if not m.fused_experts]
-        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()))
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()), ROWSPLIT["on"])
         if self._tracer is None or self._tracer_sig != sig:
             self.release_trace()
 
