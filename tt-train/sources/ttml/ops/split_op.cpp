@@ -131,11 +131,11 @@ std::vector<autograd::TensorPtr> split(
         for (size_t i = 0; i < outs.size(); ++i) {
             if (outs[i]->is_grad_initialized()) {
                 ttnn::Tensor g = outs[i]->get_grad();
-                if (g.layout() != ref_value.layout()) {
-                    g = ttnn::to_layout(g, ref_value.layout());
-                }
                 if (g.memory_config() != memory_config) {
                     g = ttnn::to_memory_config(g, memory_config);
+                }
+                if (g.layout() != ref_value.layout()) {
+                    g = ttnn::to_layout(g, ref_value.layout());
                 }
                 if (g.dtype() != target_dtype) {
                     g = ttnn::typecast(g, target_dtype);
