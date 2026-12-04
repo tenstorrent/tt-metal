@@ -2433,6 +2433,9 @@ def test_preview_real_weights(mesh_device):
                       **fd)  # fmt: skip
                 check(f"real_layer_update_local_{tag}[{i}]", o - s_ref.float(), d_ref, pcc=ATTN_PCC, rmse=ATTN_RMSE,
                       asserted=False, **fd)  # fmt: skip
+                for name, rows in (("video", video_idx), ("audio", audio_idx), ("text", text_idx)):
+                    check(f"real_layer_update_local_{tag}[{i}][{name}]", (o - s_ref.float())[rows], d_ref[rows],
+                          pcc=ATTN_PCC, rmse=ATTN_RMSE, asserted=False, **fd)  # fmt: skip
             check(f"real_layer_update_fixmax_vs_online[{i}]", fix - s_ref.float(), onl - s_ref.float(), pcc=ATTN_PCC,
                   rmse=ATTN_RMSE, asserted=False, finite=bool(torch.isfinite(fix).all()), **fd)  # fmt: skip
         logger.info(f"REAL layer {i}: |s| ref {ref_out.float().abs().mean():.4g} max {ref_out.float().abs().max():.4g},"
