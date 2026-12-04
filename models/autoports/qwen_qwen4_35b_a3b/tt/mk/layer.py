@@ -90,6 +90,30 @@ class GdnLayerState:
         return GdnLayerState(gdn, rec_t, s_t)
 
 
+def dense_marks(b: MkBuilder) -> dict:
+    """probe mark slots (32 per RISC, qmk::mark(i & 31)) by stage, densely over the stages that have calls (a layer
+    program has > 32 stages, the stage index would wrap): wraps each stage's calls() to set MARK. Returns
+    {stage index: slot}, filled at build."""
+    slots: dict = {}
+
+    def wrap(s, orig):
+        def calls(bb):
+            cl = orig(bb)
+            if cl:
+                if len(slots) >= 32:
+                    raise ValueError("more than 32 stages with calls: probe marks would collide")
+                slots[s.index] = len(slots)
+                for c in cl:
+                    c.consts = dict(c.consts, MARK=slots[s.index])
+            return cl
+
+        return calls
+
+    for s in b.stages:
+        s.calls = wrap(s, s.calls)
+    return slots
+
+
 class LayerHandle:
     """the built program and its stages / buffers"""
 
@@ -135,5 +159,6 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
                     router_cores=rcores, xp_wdtype=xp_wdtype, ids_stored=moe_ids)  # fmt: skip
     h.wr_m = add_gr_write(b, rd_m, ar_out=h.moe.ar.out)
     h.rd_a, h.rd_m, h.in_buf, h.out_buf, h.b = rd_a, rd_m, in_buf, out_buf, b
+    h.mark_slot = dense_marks(b)
     h.prog = b.build()
     return h

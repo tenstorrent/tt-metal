@@ -55,7 +55,11 @@ def stage_times(h):
     m = h.prog.marks()[0]
     rows = []
     for s in h.b.stages:
-        ends = [int(v[o + s.index]) for v in m.values() for o in (0, 32, 64) if int(v[o + s.index]) > 0]
+        if s.index not in h.mark_slot:
+            continue
+        k = h.mark_slot[s.index]
+        # data-movement RISC marks only (the TRISC wall clock is not comparable on every core)
+        ends = [int(v[o + k]) for v in m.values() for o in (0, 32) if int(v[o + k]) > 0]
         if ends:
             rows.append((s.name, min(ends), max(ends)))
     # t0: the earliest kernel start (words 96 / 97 = BRISC / NCRISC start) over all cores
