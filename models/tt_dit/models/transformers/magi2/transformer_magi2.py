@@ -3198,7 +3198,8 @@ class Magi2PreviewTransformer(Module):
         fid = lambda k, d="": getattr(ttnn.MathFidelity, get(k, d)) if get(k, d) else None  # noqa: E731
         opt = lambda k, d="": get(k, d) == "1" if get(k, d) else None  # noqa: E731
         return dict(fidelity=getattr(ttnn.MathFidelity, get("FIDELITY", "HiFi2")), bf8_weights=get("BF8", "1") == "1",
-                    router_matmul=get("ROUTER", "1") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
+                    # a64: ROUTER=0 default (the exact a60 matrix-unit route: 1.827 vs 1.882 s at full size, 255347)
+                    router_matmul=get("ROUTER", "0") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
                     fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
                     bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
                     bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
