@@ -4,7 +4,7 @@
 
 Run only through the board lock:
   tools/devjob.sh qsa_test 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_qsa.py
-      [--B 1 8] [--ctx 100 3000 33000] [--steps 6] [--tie] [--time] [--time-only] [--builder [--builder-l1] [--builder-tiny]]
+      [--B 1 8] [--ctx 100 3000 33000] [--steps 6] [--tie] [--same] [--time] [--time-only] [--builder [--builder-l1] [--builder-tiny]]
       [--layer-cfg [--builder-tiny]]: the stage wired as in tt/mk/layer.py build_qsa_layer (layer_cfg_runner)
 Per (B, ctx): users at different positions (ctx + 3 u), caches prefilled by the oracle's prefill writer
 (qsa_ref.prefill_user) under a random block table; `steps` consecutive decode steps (crossing a group boundary), caches
@@ -38,9 +38,13 @@ def metrics(dev, ref):
     return err, pcc, gain, ref.abs().max().item()
 
 
-def make_users(B, ctx, w, gen, tie=False):
+def make_users(B, ctx, w, gen, tie=False, same=False):
     caches = []
     for u in range(B):
+        if same and u > 0:  # identical users (own copies: the caches advance per user)
+            c = caches[0]
+            caches.append(R.UserCache(c.kv.clone(), c.kc.clone(), c.tail.clone(), c.n))
+            continue
         L = ctx + 3 * u
         k_raw = torch.randn(L, R.HD, generator=gen)
         v = torch.randn(L, R.HD, generator=gen)
@@ -202,6 +206,8 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
 
     def step(xd):
         xin = torch.randn(B, 2048, generator=gen).bfloat16().float()
+        if args.same:
+            xin = xin[:1].expand(B, -1).clone()
         xp = torch.zeros(1, 1, tr, 2048)
         xp[0, 0, :B] = xin
         h = ttnn.from_torch(xp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile([tr, 32]),
@@ -241,7 +247,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     num_blocks = B * need + 16
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import paged_caches
 
-    caches = make_users(B, ctx, w, gen, tie)
+    caches = make_users(B, ctx, w, gen, tie, args.same)
     bt, _ = block_table(B, max_blocks, num_blocks, max_pos, gen)
     kv, kc, tail = paged_caches(caches + [None] * (32 - B), bt, num_blocks)
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
@@ -255,6 +261,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     worst = dict(err=0.0, pcc=1.0, gain=0.0)
     for s in range(steps):
         x = R.make_inputs(B, seed=99 + 31 * s + ctx)
+        if args.same:
+            x = x[:1].expand(B, -1).clone()
         xd = torch.zeros(32, R.XW)
         xd[:B] = x
         pos = torch.full((1, 32), -1, dtype=torch.int32)
@@ -265,6 +273,14 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         if args.layer_cfg:  # the device's own qkv projection is the QSA input
             x = xs
         o_dev = read_out()[:B]
+        if args.same and B > 1:  # batch invariance: identical rows -> bitwise identical outputs
+            rv = (o_dev - o_dev[:1]).abs().amax(dim=1)
+            if rv.max().item() != 0.0:
+                ok = False
+                bad = [u for u in range(B) if rv[u].item() != 0.0]
+                print(f"   ROWS DIFFER (identical users): max|row - row 0| {rv.max().item():.3g} rows {bad}")
+            else:
+                print(f"   identical users: all {B} rows bitwise equal")
         pre = [R.UserCache(c.kv, c.kc, c.tail.clone(), c.n) for c in caches]  # (a re-run with the device selection)
         o_ref, extras = R.decode_step(x, caches, w)
         err, pcc, gain, mx = metrics(o_dev, o_ref)
@@ -396,6 +412,9 @@ def main():
     ap.add_argument("--ctx", type=int, nargs="+", default=[100, 3000, 33000])
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--tie", action="store_true")
+    ap.add_argument(
+        "--same", action="store_true", help="identical users (inputs, caches, positions): rows bitwise equal"
+    )
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--time-only", action="store_true")
     ap.add_argument("--time-ctx", type=int, nargs="+", default=[4096, 32768, 1 << 20])
