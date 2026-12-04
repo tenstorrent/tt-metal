@@ -1,0 +1,176 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+// SPDX-License-Identifier: Apache-2.0
+//
+// QSA decode stage (tt/mk/qsa_stage.py): shared constants and the per-step PLAN that every data-movement RISC of every
+// core computes identically from the users' positions (no host work per step: the plan follows the device positions).
+//
+// Per user u (B <= 32; pos[u] < 0 = inactive slot): n = pos + 1 tokens after the append, cg = n / 4 complete groups;
+//   dense  (cg <= 512): attend tokens 0 .. pos                                    -> nch = ceil(n / 32) chunks
+//   sparse (cg  > 512): score the cg groups (ntr = ceil(cg / 32) compressed-key tile rows), top-512 groups
+//                       -> 64 chunks of 8 groups, + 1 tail chunk if n % 4 (tokens 4 cg .. pos)
+// Score work: the flattened list of all sparse users' tile rows, split evenly over the NC cores (core c takes
+// [TR c / NC, TR (c + 1) / NC)). Attention work: the flattened chunk list, q = max(ceil(CH / NC), MINCH) chunks per
+// core; a core's range is cut at user boundaries and every CHMAX chunks into PARTIALS (online-softmax partials
+// combined by the user's owner core u).
+#pragma once
+
+#include <cstdint>
+
+namespace qsa {
+
+constexpr uint32_t BMAX = 32;
+constexpr uint32_t GROUP = 4;
+constexpr uint32_t TOPK_G = 512;            // groups selected (2048 tokens)
+constexpr uint32_t BLOCK_TOK = 128;         // KV block (vLLM block_size): 128 tokens
+constexpr uint32_t PAGES_PER_BLOCK = 32;    // KV pages (one group of 4 tokens, 4 KiB) per block
+constexpr uint32_t KV_PAGE = 4096;          // 4 tokens x (k 256 | v 256) bf16
+constexpr uint32_t ROW = 1024;              // one token row
+constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row (128 dims)
+constexpr uint32_t CHMAX = 4;               // chunks (32 tokens) per partial
+constexpr uint32_t MINCH = 3;               // min chunks per core (bounds partials per user)
+constexpr uint32_t MAXPART = 32;            // partials per user (4 stacks of 8)
+constexpr uint32_t MAXSTACK = MAXPART / 8;  // 8 partials x 4 heads = 32 rows per stack tile
+constexpr uint32_t MAXTR = 256;             // compressed-key tile rows one core may score
+constexpr uint32_t MAXK = MAXTR * 32;       // keys one core may hold
+constexpr uint32_t T32 = 4096, T16 = 2048;  // fp32 / bf16 tile bytes
+constexpr uint32_t XW_TILES = 100;          // input row tiles (3200 fp32)
+// input column tiles (x [32, 3200] fp32, users as rows)
+constexpr uint32_t X_Q = 0;    // q head h dim tile d: h * 16 + d
+constexpr uint32_t X_G = 8;    // gate head h dim tile d: h * 16 + 8 + d
+constexpr uint32_t X_K = 64;   // k: 64 + d
+constexpr uint32_t X_V = 72;   // v: 72 + d
+constexpr uint32_t X_IQ = 80;  // indexer q head h tile d: 80 + 4 h + d
+constexpr uint32_t X_IK = 96;  // indexer k: 96 + d
+// constant tiles (cst [N_CONST * 32, 32] fp32 TILE)
+constexpr uint32_t C_WQK = 0;     // 8: rows 0-3 (1 + q_norm) / 16, row 4 (1 + k_norm)
+constexpr uint32_t C_WIX = 8;     // 4: rows 0-3 (1 + q_layernorm)
+constexpr uint32_t C_WKC = 12;    // 4: all rows (1 + k_layernorm)
+constexpr uint32_t C_MASK4 = 16;  // rows 0-3 = 1, else 0
+constexpr uint32_t C_W01 = 17;    // W01[h, c] = (c % 4 == h) for h < 4
+constexpr uint32_t C_ZERO = 18;
+constexpr uint32_t C_MASKV = 19;  // + v (v = 1..31): 0 in columns < v, -1e30 in columns >= v
+constexpr uint32_t N_CONST = C_MASKV + 32;
+// TRISC commands (CB_CMD pages: op, a, b, c)
+enum : uint32_t { OP_END = 0, OP_PRO = 1, OP_SCORE = 2, OP_ATT = 3, OP_COMB = 4 };
+// semaphores (ids: QSA_SEM_* from the builder's generated header; standalone: 0-6)
+#ifndef QSA_SEM_BAR
+#define QSA_SEM_BAR 0
+#define QSA_SEM_REL 1
+#define QSA_SEM_NC 2
+#define QSA_SEM_BR 3
+#define QSA_SEM_OWN 4
+#define QSA_SEM_PART 5
+#define QSA_SEM_X 6
+#endif
+constexpr uint32_t SEM_BAR = QSA_SEM_BAR;    // barrier master: arrivals
+constexpr uint32_t SEM_REL = QSA_SEM_REL;    // barrier release count
+constexpr uint32_t SEM_NC = QSA_SEM_NC;      // NCRISC -> BRISC (local): phase done
+constexpr uint32_t SEM_BR = QSA_SEM_BR;      // BRISC -> NCRISC (local): barrier passed
+constexpr uint32_t SEM_OWN = QSA_SEM_OWN;    // owner: contributor round reports
+constexpr uint32_t SEM_PART = QSA_SEM_PART;  // owner: partial arrivals
+constexpr uint32_t SEM_X = QSA_SEM_X;        // owner: the input rows are ready (builder mode: from core 0)
+// owner scratch layout (words): histograms of the three radix rounds (fine | coarse), contributor reports
+constexpr uint32_t H1F = 0, H1C = 1024, H2F = 1056, H2C = 2080, H3F = 2112, H3C = 4160, HREP = 4224;  // + 4 NC
+constexpr uint32_t OWN_WORDS = HREP + 4 * 64;
+// contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
+constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
+constexpr float NEG_BIG = -1.0e30f;
+
+struct UserPlan {
+    uint32_t n, cg, ntr, nch, tr0, ch0;
+    uint32_t active, sparse;
+};
+
+struct Plan {
+    uint32_t B, NC, TR, CH, q, any_sparse;
+    UserPlan u[BMAX];
+
+    void make(const volatile int32_t* pos, uint32_t B_, uint32_t NC_) {
+        B = B_;
+        NC = NC_;
+        TR = CH = 0;
+        any_sparse = 0;
+        for (uint32_t i = 0; i < B; ++i) {
+            UserPlan& p = u[i];
+            const int32_t ps = pos[i];
+            p.active = ps >= 0;
+            p.n = p.active ? static_cast<uint32_t>(ps) + 1 : 0;
+            p.cg = p.n / GROUP;
+            p.sparse = p.cg > TOPK_G;
+            p.ntr = p.sparse ? (p.cg + 31) / 32 : 0;
+            p.nch = !p.active ? 0 : (p.sparse ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
+            p.tr0 = TR;
+            p.ch0 = CH;
+            TR += p.ntr;
+            CH += p.nch;
+            any_sparse |= p.sparse;
+        }
+        q = (CH + NC - 1) / NC;
+        if (q < MINCH) {
+            q = MINCH;
+        }
+    }
+    // score range of core c: [tr_lo(c), tr_lo(c + 1))
+    uint32_t tr_lo(uint32_t c) const { return (TR * c) / NC; }
+    uint32_t ch_lo(uint32_t c) const {
+        const uint32_t v = q * c;
+        return v < CH ? v : CH;
+    }
+    // contributors (score cores) of user i: [first, first + count)
+    void contributors(uint32_t i, uint32_t& first, uint32_t& count) const {
+        first = 0;
+        count = 0;
+        const uint32_t a = u[i].tr0, b = u[i].tr0 + u[i].ntr;
+        for (uint32_t c = 0; c < NC; ++c) {
+            const uint32_t lo = tr_lo(c), hi = tr_lo(c + 1);
+            if (lo < b && hi > a) {
+                if (count == 0) {
+                    first = c;
+                }
+                ++count;
+            }
+        }
+    }
+    // partials of user i: number, and the index of the first partial of core c (count of partials on cores < c)
+    uint32_t parts_before(uint32_t i, uint32_t c_end) const {
+        const uint32_t a = u[i].ch0, b = u[i].ch0 + u[i].nch;
+        uint32_t n = 0;
+        for (uint32_t c = 0; c < c_end; ++c) {
+            const uint32_t lo = ch_lo(c), hi = ch_lo(c + 1);
+            const uint32_t x = lo > a ? lo : a, y = hi < b ? hi : b;
+            if (y > x) {
+                n += (y - x + CHMAX - 1) / CHMAX;
+            }
+        }
+        return n;
+    }
+    uint32_t nparts(uint32_t i) const { return parts_before(i, NC); }
+    // user owning flattened tile row t / chunk k
+    uint32_t user_of_tr(uint32_t t) const {
+        for (uint32_t i = 0; i < B; ++i) {
+            if (t < u[i].tr0 + u[i].ntr) {
+                return i;
+            }
+        }
+        return B;
+    }
+    uint32_t user_of_ch(uint32_t k) const {
+        for (uint32_t i = 0; i < B; ++i) {
+            if (k < u[i].ch0 + u[i].nch) {
+                return i;
+            }
+        }
+        return B;
+    }
+};
+
+// tile-row-in-face offsets: row r (0..31) of a tile, element column half (0: cols 0-15, 1: cols 16-31)
+inline uint32_t row_off32(uint32_t r, uint32_t half) { return ((r >> 4) * 2 + half) * 1024 + (r & 15) * 64; }
+inline uint32_t row_off16(uint32_t r, uint32_t half) { return ((r >> 4) * 2 + half) * 512 + (r & 15) * 32; }
+// the same for a [tr, 32] tile (tr = 8 / 16 / 32) of esz-byte elements
+inline uint32_t row_off_tr(uint32_t r, uint32_t half, uint32_t tr, uint32_t esz) {
+    const uint32_t fr = tr < 16 ? tr : 16;
+    return ((r >> 4) * 2 + half) * fr * 16 * esz + (r & 15) * 16 * esz;
+}
+
+}  // namespace qsa

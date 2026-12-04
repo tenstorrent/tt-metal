@@ -1,0 +1,408 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""QSA (Qwen sparse attention) decode stage of the fused decode layer, per chip (TP=4: chip c owns q-heads 4c..4c+3
+and their gates; KV head c // 2; the indexer is replicated so every chip selects the same tokens).
+
+Math: tt/mk/qsa_ref.py (fp32 oracle, validated against HF). Device code: kernels/stages/qsa_{common,cbs,dm,compute}.hpp
+(+ qsa_main_*.cpp for the standalone program).
+
+API
+  st = QsaStage(mesh, num_blocks=..., max_blocks=..., max_pos=..., grid=(8, 8))
+  t  = st.alloc(weights)          # device tensors (DRAM): caches, page table, positions, rope table, constants, I/O
+  st.run(t, loops=1)              # one decode step of every active user (pos[u] >= 0), in place on the caches
+Inputs per step: t["x"] [32, 3200] fp32 TILE (row u = user u: q_proj slice 4 x (q 256 | gate 256), k 256, v 256,
+indexer 4 x 128 q | 128 k; the matvec stage's output), t["pos"] [1, 32] int32 (current position, -1 = inactive),
+t["bt"] [32, max_blocks] int32 (vLLM block table). Output: t["out"] [32, 1024] bf16 ROW_MAJOR (row u = 4 heads x 256,
+already * sigmoid(gate): the o_proj input).
+
+CACHE LAYOUTS (per chip, per QSA layer; vLLM block_size = 128 tokens; block id b from the user's block table)
+  kv   [num_blocks * 32, 2048] bf16 ROW_MAJOR, one DRAM page (4 KiB) per group of 4 tokens: token t of a user lives in
+       page bt[u][t // 128] * 32 + (t % 128) // 4 at byte (t % 4) * 1024: k (256, RMSNorm(1 + k_norm) + RoPE_t) | v (256).
+       A selected group is ONE 4-KiB read; a dense 32-token chunk is 8 consecutive pages (8 banks).
+  kc   [num_blocks * 32, 128] bf16 TILE: block b's 32 groups are tile row b (4 tiles): group g of a user = row g % 32
+       of tile row bt[u][g // 32] (4 g // 128 = g // 32): RoPE_{4g}(RMSNorm(1 + k_layernorm)(mean of the 4 raw indexer
+       keys)). Written when the group completes.
+  tail [32, 4 x 128] fp32 ROW_MAJOR (per batch slot): slot s = raw indexer key of position 4 (n // 4) + s of the
+       incomplete group (n = tokens in the cache); slots >= n % 4 are don't-care.
+PREFILL WRITER CONTRACT (what a prefill of tokens 0..L-1 of user u must leave; qsa_ref.prefill_user is the reference):
+  kv rows of every token t < L; kc rows of every complete group g < L // 4; tail slots 0 .. L % 4 - 1 of the user's
+  batch slot (the decode step at position L then reads slots 0..2 when L % 4 == 3, and writes slot L % 4).
+
+STEP (one program, NC cores; core u < B is the OWNER of user u):
+  prologue (owner): input rows -> per-head RMSNorm, RoPE, sigmoid(gate) (fp32 SFPU); k|v row -> kv cache; raw indexer
+    key -> tail slot; on a group completion (pos % 4 == 3) the compressed key -> kc. Q (/16 folded into the weights),
+    q_idx, gates stay in the owner's L1.   [barrier 1]
+  score (sparse users, cg = (pos + 1) // 4 > 512): all compressed-key tile rows of all sparse users, split evenly over
+    the cores: S = q_idx . Kc^T (HiFi4, fp32), relu, head sum / sqrt(128) -> keys (fp32 bits) in L1 + histogram.
+  top-512 (exact, on device): distributed radix select, 3 digit rounds (10 + 10 + 11 bits) + a tie round; per round the
+    contributors send their nonzero histogram bins to the owner with NoC atomic increments; the owner broadcasts the
+    digit; ties at the threshold are taken in core order = LOWER GROUP INDEX FIRST (= HF select_topk_indices
+    deterministic=True; HF's default torch.topk breaks ties arbitrarily). The contributors write their selected KV
+    page ids into the owner's selection list.   [barrier 2; skipped when no user is sparse]
+  attention: all users' 32-token chunks (dense: tokens 0..pos; sparse: 64 chunks of 8 selected groups + the tail
+    chunk 4 cg .. pos) split evenly over the cores (>= 3 per core); per partial (<= 4 chunks of one user): gather rows
+    (4 KiB group reads), tilize, S = Q K^T, mask, m, P = exp(S - m), l, O = P V -> the owner's stacked buffers;
+  combine (owner): per-head max over partials, O = sum_p exp(m_p - M) O_p / sum_p exp(m_p - M) l_p, * sigmoid(gate)
+    -> bf16 output row.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+
+KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
+BLOCK_TOK = 128
+PAGES_PER_BLOCK = 32
+CHMAX = 4
+MINCH = 3
+MAXSTACK = 4
+MAXTR = 256
+N_CONST = 19 + 32
+C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
+FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
+KC_PAGES = 32
+SCR_BYTES = 28672
+N_SEM = 7
+SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
+
+# CB groups: the members of one group share an L1 region (lifetimes: prologue | score | attention / combine)
+# (name, dtype, page bytes, pages)
+CB_GROUPS = [
+    [("XQK", FP32, 4096, 8), ("QIS", FP32, 4096, 4), ("S", FP32, 4096, CHMAX)],
+    [("XG", FP32, 4096, 8), ("SR", FP32, 4096, 2), ("P", FP32, 4096, CHMAX)],
+    [("XV", FP32, 4096, 8), ("SC", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
+    [("WQK", FP32, 4096, 8), ("KC", BF16, 2048, KC_PAGES), ("O", FP32, 4096, 8)],
+    [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
+    [("XIX", FP32, 4096, 4)],
+    [("XCM", FP32, 4096, 4)],
+    [("ROPE", FP32, 4096, 4)],
+    [("MST", FP32, 4096, MAXSTACK)],  # owner stacks: initialized before barrier 1, written after it (no alias)
+    [("LST", FP32, 4096, MAXSTACK)],
+    [("WS", FP32, 4096, MAXSTACK)],
+    [("WIX", FP32, 4096, 4), ("MX", FP32, 4096, 1)],
+    [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
+    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 32)],
+    [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8)],
+    [("KC16", BF16, 2048, 4), ("L", FP32, 4096, 1)],
+    [("CMD", U32, 16, 8)],
+    [("M4", FP32, 4096, 1)],
+    [("TMP2", FP32, 4096, 2)],
+    [("Q32", FP32, 4096, 8)],
+    [("QI", FP32, 4096, 4)],
+    [("G", FP32, 4096, 8)],
+    [("KV", BF16, 2048, 16 * CHMAX)],
+    [("MB", FP32, 4096, 1)],
+    [("W01", FP32, 4096, 1)],
+    [("EW", FP32, 4096, 1)],
+    [("LINV", FP32, 4096, 1)],
+    [("OST", FP32, 4096, 8 * MAXSTACK)],
+    [("ZERO", U32, 4096, 1)],
+    [("SCR", U32, SCR_BYTES, 1)],
+]
+UNPACK_TO_DEST = {"XQK", "XG", "XV", "XIX", "XCM", "ROPE", "WQK", "WIX", "WKC", "M4", "TMP", "TMP2", "SR", "MASK", "S",
+                  "MX", "E", "MST", "MB", "LINV", "G"}  # fmt: skip
+CB = {}
+for _g in CB_GROUPS:
+    for _m in _g:
+        CB[_m[0]] = len(CB)
+assert len(CB) <= 64
+
+
+def f32_bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+def const_tiles(w: R.Weights) -> torch.Tensor:
+    """[N_CONST * 32, 32] fp32: the stage's constant tiles (qsa_common.hpp C_*)."""
+    t = torch.zeros(N_CONST, 32, 32)
+    for d in range(8):
+        t[C_WQK + d, 0:4] = (1.0 + w.q_norm[32 * d : 32 * d + 32]) / 16.0
+        t[C_WQK + d, 4] = 1.0 + w.k_norm[32 * d : 32 * d + 32]
+    for d in range(4):
+        t[C_WIX + d, 0:4] = 1.0 + w.iq_norm[32 * d : 32 * d + 32]
+        t[C_WKC + d, :] = 1.0 + w.ik_norm[32 * d : 32 * d + 32]
+    t[C_MASK4, 0:4] = 1.0
+    for h in range(4):
+        t[C_W01, h, h::4] = 1.0
+    for v in range(32):
+        t[C_MASKV + v, :, v:] = -1.0e30
+    return t.reshape(N_CONST * 32, 32)
+
+
+class QsaStage:
+    def __init__(self, mesh, *, num_blocks: int, max_blocks: int, max_pos: int, grid=(8, 8), B: int = 32):
+        assert max_blocks % 16 == 0
+        self.mesh = mesh
+        self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
+        self.gx, self.gy = grid
+        self.NC = self.gx * self.gy
+        assert self.NC >= B and self.NC <= 64
+        self.B = B
+        self.cores = [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(self.NC)]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        self.ndev = mesh.get_num_devices() if hasattr(mesh, "get_num_devices") else 1
+
+    # ------------------------------------------------------------------------------------------------ tensors
+    def _put(self, per_chip, dtype, layout):
+        """per_chip: list (one per device) of torch tensors of the same shape -> a mesh tensor sharded on dim 0."""
+        full = torch.cat([p for p in per_chip], 0)
+        t = ttnn.from_torch(full, dtype=dtype, layout=layout,
+                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
+        return ttnn.to_device(t, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _zeros(self, shape, dtype, layout):
+        """a per-chip zero tensor of shape (allocated on device: no host upload)"""
+        return ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=self.mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+    def alloc(self, w: R.Weights, kv=None, kc=None, tail=None, bt=None, pos=None, x=None, debug_sel=True):
+        """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device)."""
+        n = self.ndev
+        t = {}
+        put = (
+            lambda v, shape, dt, lay: self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay)
+        )  # noqa: E731
+        t["kv"] = put(kv, (self.num_blocks * PAGES_PER_BLOCK, 2048), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        t["kc"] = put(kc, (self.num_blocks * PAGES_PER_BLOCK, 128), BF16, ttnn.TILE_LAYOUT)
+        t["tail"] = put(tail, (32, 512), FP32, ttnn.ROW_MAJOR_LAYOUT)
+        t["bt"] = self._put(bt or [torch.zeros(32, self.max_blocks, dtype=torch.int32)] * n, ttnn.int32,
+                            ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+        t["pos"] = self._put(pos or [torch.full((1, 32), -1, dtype=torch.int32)] * n, ttnn.int32,
+                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+        t["rope"] = self._put([R.rope_table(self.max_pos)] * n, FP32, ttnn.ROW_MAJOR_LAYOUT)
+        t["cst"] = self._put([const_tiles(w)] * n, FP32, ttnn.TILE_LAYOUT)
+        t["x"] = put(x, (32, R.XW), FP32, ttnn.TILE_LAYOUT)
+        t["out"] = self._zeros((32, 1024), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        if debug_sel:
+            t["sel"] = self._put([torch.zeros(32, 512, dtype=torch.int32)] * n, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        return t
+
+    def write(self, t: dict, key: str, per_chip: list):
+        """overwrite device tensor t[key] in place (same shape / dtype / layout) from per-chip torch tensors"""
+        d = t[key]
+        h = ttnn.from_torch(torch.cat(per_chip, 0), dtype=d.dtype, layout=d.layout,
+                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, d)
+
+    def read(self, t: dict, key: str) -> list:
+        """per-chip torch copies of t[key]"""
+        return [ttnn.to_torch(x) for x in ttnn.get_device_tensors(t[key])]
+
+    # ------------------------------------------------------------------------------------------------ program
+    def program(self, t: dict, loops: int = 1):
+        cbs = []
+        for g in CB_GROUPS:
+            size = max(page * pages for _, _, page, pages in g)
+            cbs.append(ttnn.CBDescriptor(total_size=size, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
+                for name, dt, page, _ in g]))  # fmt: skip
+        defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
+        xy = []
+        for c in self.cores:
+            v = self.mesh.worker_core_from_logical_core(c)
+            xy.append(int(v.x) << 16 | int(v.y))
+        addr = lambda k: int(t[k].buffer_address())  # noqa: E731
+        base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
+                addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
+                addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0]  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [i] + base + xy
+        rt_c = ttnn.RuntimeArgs()
+        for c in self.cores:
+            rt_c[c.x][c.y] = []
+        kd = lambda src, rta, cfg: ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rta, defines=defines, config=cfg)  # fmt: skip
+        dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)  # noqa: E731
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for k in UNPACK_TO_DEST:
+            modes[CB[k]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        kernels = [
+            kd("qsa_main_brisc.cpp", rt, dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
+            kd("qsa_main_ncrisc.cpp", rt, dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+            kd("qsa_main_trisc.cpp", rt_c, cc),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(N_SEM)]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+
+    def run(self, t: dict, loops: int = 1):
+        io = [t[k] for k in ("x", "kv", "kc", "tail", "bt", "pos", "rope", "cst", "out", "sel") if k in t]
+        ttnn.generic_op(io, self.program(t, loops))
+        return t["out"]
+
+
+# ---------------------------------------------------------------------------------------------------- host helpers
+def paged_caches(users: list, bt: torch.Tensor, num_blocks: int):
+    """Oracle UserCaches (qsa_ref.UserCache, one per batch slot; None = empty) + block table [32, max_blocks] ->
+    the device layouts (kv [num_blocks*32, 2048], kc [num_blocks*32, 128], tail [32, 512]) as torch tensors."""
+    kv = torch.zeros(num_blocks * PAGES_PER_BLOCK, 4, 512)
+    kc = torch.zeros(num_blocks * PAGES_PER_BLOCK, 128)
+    tail = torch.zeros(32, 4, 128)
+    for u, uc in enumerate(users):
+        if uc is None:
+            continue
+        n = uc.n
+        tok = torch.arange(n)
+        page = bt[u, tok // BLOCK_TOK].long() * PAGES_PER_BLOCK + (tok % BLOCK_TOK) // 4
+        kv[page, tok % 4] = uc.kv[:n]
+        cg = uc.kc.shape[0]
+        g = torch.arange(cg)
+        kc[bt[u, g // 32].long() * 32 + g % 32] = uc.kc
+        tail[u] = uc.tail
+    return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
+
+
+def unpage_selection(page_ids: torch.Tensor, bt_row: torch.Tensor) -> torch.Tensor:
+    """KV page ids of one user -> group ids (inverse block table)."""
+    inv = {int(b): i for i, b in enumerate(bt_row.tolist())}
+    return torch.tensor([inv[int(p) // PAGES_PER_BLOCK] * 32 + int(p) % PAGES_PER_BLOCK for p in page_ids])
+
+
+def floor_us(B: int, ctx: int) -> float:
+    """DRAM floor of the stage per chip: selected KV rows + compressed keys at 512 GB/s."""
+    tok = min(ctx + 1, 2051)
+    cg = (ctx + 1) // 4
+    kc = cg * 128 * 2 if cg > 512 else 0
+    return B * (tok * 512 * 2 + kc) / 512e9 * 1e6
+
+
+if __name__ == "__main__":
+    print({k: v for k, v in CB.items()})
+    print("floors us:", {(b, c): round(floor_us(b, c), 1) for b in (1, 32) for c in (4096, 32768, 1 << 20)})
+    print(math.sqrt(128))
+
+
+# ---------------------------------------------------------------------------------------------------- builder stage
+class XL1:
+    """x (or out) in L1 of one core: tiles [tr, 32] (x: fp32, 100 tiles; out: bf16, 32 tiles) at `buf` (an L1 tensor or
+    an address). For x: the producer's semaphore `sem_key` on `core` reaches `target` (int or callable, resolved at
+    build) when x is complete; core must be the QSA stage's core 0. For out: every owner slot u < B increments
+    `sem_key` on `core` once per step (QsaMk.out_target: the consumer's cumulative target)."""
+
+    def __init__(self, core, buf, tr: int, sem_key=None, target=None):
+        self.core, self.buf, self.tr, self.sem_key, self.target = tuple(core), buf, tr, sem_key, target
+
+    def addr(self):
+        return int(self.buf.buffer_address()) if hasattr(self.buf, "buffer_address") else int(self.buf)
+
+
+def _make_qsa_mk():
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage
+
+    DT = {FP32: "fp32", BF16: "bf16", U32: "u32"}
+
+    class QsaMk(Stage):
+        """The QSA stage inside an MkBuilder program (tt/mk/builder.py). Same kernels as the standalone QsaStage
+        (kernels/stages/qsa.hpp -> qsa_dm.hpp / qsa_compute.hpp), role `name` on `cores` (default: the first
+        `ncores` worker cores outside the reader rectangles, row-major). Device tensors: QsaStage.alloc (self.t;
+        caches, page table, positions, rope, constants). x: the stage's DRAM tensor self.t["x"] (default) or an XL1
+        (the q|gate|k|v|indexer projection output landing on core 0); out: DRAM self.t["out"] (default) or an XL1.
+        CBs are NOT aliased here (the builder has one region per index): ~1.05 MB L1 per QSA core."""
+
+        headers: tuple = ()
+
+        def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,
+                     out=None, tensors=None):  # fmt: skip
+            self.name, self.w = name, weights
+            self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
+            self.cores, self.ncores, self.x, self.out = cores, ncores, x, out
+            self.t = tensors
+
+        def setup(self, b):
+            if self.cores is None:
+                used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs}
+                gx, gy = b.grid
+                free = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in used]
+                self.cores = free[: self.ncores]
+            self.cores = [tuple(c) for c in self.cores]
+            assert b.batch <= len(self.cores) <= 64, (b.batch, len(self.cores))
+            b.role(self.name, self.cores)
+            self.st = QsaStage(b.mesh, num_blocks=self.num_blocks, max_blocks=self.max_blocks, max_pos=self.max_pos,
+                               grid=(len(self.cores), 1), B=b.batch)  # fmt: skip
+            if self.t is None:
+                self.t = self.st.alloc(self.w, debug_sel=False)
+            self.cb = {}
+            for g in CB_GROUPS:
+                for name, dt, page, pages in g:
+                    kw = {}
+                    if name in ("CMD", "SCR", "ZERO"):
+                        kw["page_bytes"] = page
+                    self.cb[name] = b.cb((self.name, name), self.cores, DT[dt], pages,
+                                         fp32_dest=name in UNPACK_TO_DEST, **kw)  # fmt: skip
+            self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES}
+            if isinstance(self.out, XL1):
+                self.out_target = b.sem_add(self.out.sem_key, self.out.core, b.batch)
+            if isinstance(self.x, XL1):
+                assert self.x.core == self.cores[0], "x must land on the QSA stage's core 0"
+
+        def tensors(self):
+            out = list(self.t.values())
+            for io in (self.x, self.out):
+                if isinstance(io, XL1) and hasattr(io.buf, "buffer_address"):
+                    out.append(io.buf)
+            return out
+
+        def _gen_header(self):
+            lines = ["// generated by tt/mk/qsa_stage.py QsaMk"]
+            lines += [f"#define QSA_CB_{k} {v}" for k, v in self.cb.items()]
+            lines += [f"#define QSA_SEM_{k} {v}" for k, v in self.sem.items()]
+            lines.append(f"#define QSA_KC_PAGES {KC_PAGES}")
+            text = "\n".join(lines) + "\n"
+            import hashlib
+
+            d = os.path.join(os.path.expanduser("~"), ".cache", "qsa_gen")
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, f"qsa_cfg_{hashlib.sha1(text.encode()).hexdigest()[:12]}.hpp")
+            if not os.path.exists(path):
+                with open(path, "w") as f:
+                    f.write(text)
+            return path
+
+        def calls(self, b):
+            self.headers = (self._gen_header(), "stages/qsa.hpp")
+            t = self.t
+            addr = lambda k: int(t[k].buffer_address())  # noqa: E731
+            nocw = lambda c: (lambda xy: xy[0] << 16 | xy[1])(b.noc_xy(c))  # noqa: E731
+            if isinstance(self.x, XL1):
+                tgt = self.x.target() if callable(self.x.target) else int(self.x.target or 0)
+                xa, xs, xtr = self.x.addr(), nocw(self.x.core), self.x.tr
+                xw = (b.sem(self.x.sem_key, [self.x.core]), tgt) if self.x.sem_key is not None else (0, 0)
+            else:
+                xa, xs, xtr, xw = addr("x"), 0, 32, (0, 0)
+            if isinstance(self.out, XL1):
+                oa, os_, otr = self.out.addr(), nocw(self.out.core), self.out.tr
+                osem = b.sem(self.out.sem_key, [self.out.core])
+            else:
+                oa, os_, otr, osem = addr("out"), 0, 32, 0
+            NC = len(self.cores)
+            base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
+                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem]  # fmt: skip
+            xy = []
+            for c in self.cores:
+                xy.append(nocw(c))
+            idx = {c: i for i, c in enumerate(self.cores)}
+            rt = lambda chip, core: [idx[core]] + base + xy  # noqa: E731
+            hw = dict(HW_A=self.cb["QA"], HW_B=self.cb["KV"], HW_OUT=self.cb["S"])
+            return [
+                Call(self.name, "br", "qsa_br", {}, rt=rt),
+                Call(self.name, "nc", "qsa_nc", {}, rt=rt),
+                Call(self.name, "tr", "qsa_tr", hw),
+            ]
+
+    return QsaMk
+
+
+def QsaMk(*args, **kw):
+    """builder stage factory (imports tt/mk/builder lazily); see _make_qsa_mk"""
+    return _make_qsa_mk()(*args, **kw)
