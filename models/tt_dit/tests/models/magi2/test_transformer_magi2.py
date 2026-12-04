@@ -628,7 +628,7 @@ def test_ring_experts(mesh_device):
     axes = [None, None, SP_AXIS, TP_AXIS]
     results = {}
     timing = os.environ.get("MAGI2_RING_TIME") == "1"
-    for rows in [int(v) for v in os.environ.get("MAGI2_RING_ROWS", "512,14496").split(",")]:
+    for rows in [int(v) for v in os.environ.get("MAGI2_RING_ROWS", "512,14496").replace(":", ",").split(",")]:
         x = torch.randn(1, 1, rows * layout.sp, h * d, generator=gen).bfloat16()
         x_dev = tensor.from_torch(x, device=mesh_device, mesh_axes=axes)
         res = {}

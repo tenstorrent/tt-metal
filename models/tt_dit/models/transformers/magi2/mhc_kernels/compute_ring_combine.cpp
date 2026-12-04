@@ -86,7 +86,7 @@ void kernel_main() {
             tile_regs_acquire();
             if (has_sum) {
                 reconfig_data_format_srca(cb_sum);
-                copy_tile_to_dst_init_short(cb_sum);
+                copy_init(cb_sum);
                 for (uint32_t i = 0; i < OUT_CT; ++i) {
                     copy_tile(cb_sum, o + i, i);
                 }
