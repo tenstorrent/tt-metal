@@ -121,7 +121,7 @@ jobs:
           enable-llk-asserts: ${{ inputs.enable-llk-asserts }}
           auto-triage: true
       - name: ${{ matrix.test-group.name }}
-        timeout-minutes: ${{ matrix.test-group.timeout }}
+        timeout-minutes: 330  # [DO NOT MERGE] two passes (A/B)
         uses: ./docker-job/.github/actions/run-with-log
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
