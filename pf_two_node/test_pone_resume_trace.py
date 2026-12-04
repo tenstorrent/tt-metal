@@ -293,7 +293,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         for j, mode in enumerate(MODES):
             e2 = e2s[mode]
             for arm in arms:
-                assert arm in ("win", "nowin"), arm
+                assert arm in ("win", "nowin", "keys"), arm
                 monkeypatch.setenv("PONE_P_TRACE_WIN_KEY", "0" if arm == "nowin" else "1")
                 if k:
                     rt.ptraces.release_all()
@@ -302,6 +302,17 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                     rt.ptraces = PTraceSet(md, cs=cs_)
                     rt._ptrace_books, rt.ptrace_why = {}, {}
                 a = {}
+                if (
+                    arm == "keys"
+                ):  # (the keys and eager reasons of B's chunks, no capture: an empty frozen set; mock-safe)
+                    rt.ptrace_capture = False
+                    rt.ptraces.freeze()
+                    _, a["b_ms"], a["b_keys"], _ = run(f"K-{mode}", 8510 + 20 * j + 4 * k, mode)
+                    a["why_eager"] = dict(rt.ptrace_why)
+                    rec["arms"][f"keys-{mode}"] = a
+                    print(f"PONE_RTRACE arm keys [{mode}] {json.dumps(a)}", flush=True)
+                    k += 1
+                    continue
                 rt.ptrace_capture = True
                 t1, a["t1_b_ms"], a["t1_b_keys"], a["t1_b_req_ms"] = run(
                     f"T1-{arm}-{mode}", 8510 + 20 * j + 4 * k, mode
