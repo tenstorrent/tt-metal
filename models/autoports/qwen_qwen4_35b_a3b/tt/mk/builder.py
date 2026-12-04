@@ -261,6 +261,12 @@ class MkBuilder:
         self.role_nocs[name] = nocs or {c: 0 for c in cores}
         return cores
 
+    def rect_idle_cores(self, exclude=()) -> list:
+        """the reader rectangles' cores that are not readers and in no role (yet): they only receive the x feeds
+        (x_land), so a stage that runs between feeds (GDN) can use them. Column-major order."""
+        busy = set(self.readers.cores) | {c for cs in self.roles.values() for c in cs} | {tuple(c) for c in exclude}
+        return sorted({tuple(c) for c in self.rect_cores} - busy)
+
     def role_of(self, core):
         for n, cs in self.roles.items():
             if tuple(core) in cs:
