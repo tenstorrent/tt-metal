@@ -262,9 +262,12 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     // its width must be an even number of tiles; the matmul output collapses each pair to
     // one tile (silu(gate)*up).
     if (operation_attributes.fuse_swiglu) {
+        // a66 (MAGI-2): fuse_swiglu with fused_activation HARDTANH selects MAGI's swiglu7 (gate and up rounded to bf16,
+        // s = min(g, 7) * sigmoid(1.702 * min(g, 7)), out = s * (clamp(u, -7, 7) + 1)); no other activation.
         TT_FATAL(
-            !operation_attributes.fused_activation.has_value(),
-            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation");
+            !operation_attributes.fused_activation.has_value() ||
+                operation_attributes.fused_activation->op_type == ttnn::operations::unary::UnaryOpType::HARDTANH,
+            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation (HARDTANH: MAGI swiglu7)");
         TT_FATAL(
             !operation_attributes.fused_ternary_scalar.has_value(),
             "minimal_matmul cannot combine fuse_swiglu with fused ternary (addcmul)");

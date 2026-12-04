@@ -1465,6 +1465,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["mmsplit"] = "mmsplit" in toks  # a51: multi-modality linears split (sequences rebuilt by test_refiner_ab)
     rm.RF["side"] = "side" in toks  # a63: text queries as split-key side queries (sequences rebuilt by test_refiner_ab)
     rm.RF["gexp"] = "gexp" in toks  # a66: compact gate + gate multiply with the per-head broadcast in its reader
+    rm.RF["swfuse"] = "swfuse" in toks  # a66: up/gate linear + swiglu7 in one minimal_matmul
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks

@@ -327,6 +327,68 @@ def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: b
     return y
 
 
+# a66 "swfuse": the MLP's up/gate linear and swiglu7 as one minimal_matmul (fuse_swiglu with the swiglu7 variant,
+# selected by fused_activation HARDTANH): the weight's gate / up column tiles interleaved in pairs; the SFPU applies
+# swiglu7 to each pair in the last K block on the pack thread (gate / up rounded to bf16 first, as the linear's bf16
+# output), so the [R, 2 * 11008] bf16 product is never written nor read back. Single-modality layers. Checked against
+# the two-op path on its first call (max diff <= 1 bf16 ulp of the largest value, PCC >= 0.99999); off for good on a
+# mismatch.
+SWFUSE = {"ok": True}
+
+
+def _interleave_pairs(w: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, 1, K, 2n] (gate | up) -> [1, 1, K, 2n] with gate tile p at column tile 2p and up tile p at 2p + 1 (exact
+    copies, on device)."""
+    k, n2 = w.shape[2], w.shape[3]
+    nt = n2 // (2 * TILE_W)
+    # bfloat8_b (low precision): whole tiles move, so each tile's shared exponents stay as they are (exact round trip)
+    w16 = w if w.dtype == ttnn.bfloat16 else ttnn.typecast(w, ttnn.bfloat16)
+    rm_ = ttnn.to_layout(w16, ttnn.ROW_MAJOR_LAYOUT)
+    r = ttnn.reshape(rm_, [k, 2, nt, TILE_W])
+    p = ttnn.permute(r, (0, 2, 1, 3))
+    out = ttnn.to_layout(ttnn.reshape(p, [1, 1, k, n2]), ttnn.TILE_LAYOUT)
+    for t in (rm_, p) + ((w16,) if w16 is not w else ()):  # (reshapes are views)
+        ttnn.deallocate(t)
+    if w.dtype != ttnn.bfloat16:
+        o8 = ttnn.typecast(out, w.dtype)
+        ttnn.deallocate(out)
+        out = o8
+    return out
+
+
+def _up_gate_swiglu(rw: RowWeights, xn: ttnn.Tensor) -> ttnn.Tensor | None:
+    from . import a36_kernels as a36k
+    from . import layers_magi2 as lm
+
+    if not SWFUSE["ok"]:
+        return None
+    if getattr(rw, "up_gate_il", None) is None:
+        rw.up_gate_il = _interleave_pairs(rw.up_gate)
+    wt = rw.up_gate.shape[2] // TILE_W, rw.up_gate.shape[3] // TILE_W
+    cfg = lm.MM_BIG_CFG.get((wt[0], wt[1], str(xn.dtype), str(rw.up_gate.dtype), "DataType.BFLOAT16"))
+    gx, gy, mb, kb, nb, sh, sw = cfg[1:] if cfg else (12, 10, 8, 8, 8, 2, 2)
+    mc = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
+                                  compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))  # fmt: skip
+
+    def fast():
+        return ttnn.experimental.minimal_matmul(
+            input_tensor=xn, weight_tensor=rw.up_gate_il, config=mc, compute_kernel_config=rw.compute,
+            dtype=ttnn.bfloat16, fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDTANH), fuse_swiglu=True,
+        )  # fmt: skip
+
+    def ref():
+        u = matmul_rf(xn, rw.up_gate, compute=rw.compute, dtype=ttnn.bfloat16)
+        s = swiglu7_halves(u)
+        ttnn.deallocate(u)
+        return s
+
+    key = tuple(xn.padded_shape) + tuple(rw.up_gate.padded_shape)
+    got = a36k.checked("rf_swfuse", key, fast, ref, close=True)
+    if got is None or not a36k.CHECKED.get(("rf_swfuse", key), True):
+        SWFUSE["ok"] = False
+    return got
+
+
 def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> ttnn.Tensor:
     """RefinerLayer.forward in the row-split layout: x [1, 1, R / tp, 4096] (bf16 for layer 0, else fp32) -> fp32."""
     from . import transformer_magi2_refiner as rm
@@ -412,10 +474,12 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     ttnn.deallocate(a)
     # MLP
     xn = rm.norm_bf16(mlp.pre_norm, h, masks)
-    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
+    s = _up_gate_swiglu(rw, xn) if rf.get("swfuse") and rw.m == 1 else None
+    if s is None:
+        u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
+        s = swiglu7_halves(u)
+        ttnn.deallocate(u)
     ttnn.deallocate(xn)
-    s = swiglu7_halves(u)
-    ttnn.deallocate(u)
     d = _linear(rw, s, rw.down, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(s)
     out = rm.residual_add(h, d)
