@@ -31,7 +31,10 @@ enum class FieldsLayout : uint8_t {
     PER_ROUTER,
 };
 
-// The manifest's JSON for `facts`. It reads nothing but `facts`: the types and vocabulary blocks are derived from them.
+// The manifest's JSON for `facts`: the envelope (version, file kind, vocabulary, field_categories and field_sets), then
+// the facts as the walker writes them. It reads nothing but `facts`, the model and the source tables: the vocabulary
+// comes from the model's label types, field_categories from the source tables, and field_sets from the facts' fields
+// blocks.
 nlohmann::ordered_json make_manifest_json(
     const manifest::ManifestFacts& facts, FieldsLayout fields_layout = FieldsLayout::SHARED);
 

@@ -26,24 +26,16 @@ namespace tt::tt_fabric::manifest {
 
 namespace detail {
 
-// Calls `on_region` for each field in `fields_by_erisc` whose content is an L1 region or a stream register, with its
-// path: `fields_path`, then erisc<N> and the field's key.
-template <typename OnRegion>
-void visit_field_regions(std::string_view fields_path, const FieldsByErisc& fields_by_erisc, OnRegion& on_region) {
+// Calls `on_region` for each L1 region and stream register member of each ERISC's typed fields in `fields_by_erisc`,
+// with its path: `fields_path`, then erisc<N> and the member's name.
+template <typename Fields, typename OnRegion>
+void visit_typed_field_regions(
+    std::string_view fields_path, const ByErisc<Fields>& fields_by_erisc, OnRegion& on_region) {
     for (size_t erisc_id = 0; erisc_id < fields_by_erisc.size(); ++erisc_id) {
-        for (const Field& field : fields_by_erisc[erisc_id]) {
-            if (!field.content.has_value()) {
-                continue;
-            }
-            const std::string path = fmt::format("{}/erisc{}/{}", fields_path, erisc_id, field.key);
-            std::visit(
-                ttsl::overloaded{
-                    [&](const content::L1& l1) { on_region(std::string_view(path), l1); },
-                    [&](const content::StreamReg& stream) { on_region(std::string_view(path), stream); },
-                    [](const auto& /*value*/) {},
-                },
-                *field.content);
-        }
+        for_each_region_member(fields_by_erisc[erisc_id], [&](std::string_view member, const auto& region) {
+            const std::string path = fmt::format("{}/erisc{}/{}", fields_path, erisc_id, member);
+            on_region(std::string_view(path), region);
+        });
     }
 }
 
@@ -64,34 +56,34 @@ void visit_optional_l1(std::string_view path, const std::optional<content::L1>& 
 // are skipped. A stream register named by several fields comes once per field.
 template <typename OnRegion>
 void for_each_router_region(const Router& router, OnRegion&& on_region) {
-    for (const auto& layout : k_credit_counter_arrays) {
-        const std::string path = fmt::format("credit_counters/{}", lower_enum_name(layout.array));
-        on_region(std::string_view(path), router.credit_counters.*layout.member);
+    for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
+        const std::string path = fmt::format("credit_counters/{}", lower_enum_name(array));
+        on_region(std::string_view(path), router.credit_counters.get(array));
     }
     for (size_t vc = 0; vc < router.channels.senders.size(); ++vc) {
-        const std::vector<SenderChannel>& senders = router.channels.senders[vc];
+        const ByChannel<SenderChannel>& senders = router.channels.senders[vc];
         for (size_t channel = 0; channel < senders.size(); ++channel) {
             const std::string channel_path = fmt::format("channels/senders/vc{}/ch{}", vc, channel);
             detail::visit_optional_l1(channel_path + "/ring_buffer", senders[channel].ring_buffer, on_region);
-            detail::visit_field_regions(channel_path + "/fields", senders[channel].fields_by_erisc, on_region);
+            detail::visit_typed_field_regions(channel_path + "/fields", senders[channel].fields, on_region);
         }
     }
     for (size_t vc = 0; vc < router.channels.receivers.size(); ++vc) {
-        const std::vector<ReceiverChannel>& receivers = router.channels.receivers[vc];
+        const ByChannel<ReceiverChannel>& receivers = router.channels.receivers[vc];
         for (size_t channel = 0; channel < receivers.size(); ++channel) {
             const std::string channel_path = fmt::format("channels/receivers/vc{}/ch{}", vc, channel);
             detail::visit_optional_l1(channel_path + "/ring_buffer", receivers[channel].ring_buffer, on_region);
-            detail::visit_field_regions(channel_path + "/fields", receivers[channel].fields_by_erisc, on_region);
+            detail::visit_typed_field_regions(channel_path + "/fields", receivers[channel].fields, on_region);
         }
     }
     for (size_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
         for (const DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
             const std::string fields_path =
-                fmt::format("intra_chip_downstream_edges/vc{}/edge{}/fields", vc, edge.edge);
-            detail::visit_field_regions(fields_path, edge.fields_by_erisc, on_region);
+                fmt::format("intra_chip_downstream_edges/vc{}/{}/fields", vc, edge_key(edge.number.value));
+            detail::visit_typed_field_regions(fields_path, edge.fields, on_region);
         }
     }
-    detail::visit_field_regions("fields", router.fields_by_erisc, on_region);
+    detail::visit_typed_field_regions("fields", router.fields, on_region);
     detail::visit_optional_l1("leftover_l1", router.leftover_l1, on_region);
 }
 
@@ -101,7 +93,7 @@ void for_each_router_region(const Router& router, OnRegion&& on_region) {
 template <typename OnArea>
 void for_each_arch_area(const Arch& arch, OnArea&& on_area) {
     for (const ArchArea area : enchantum::values<ArchArea>) {
-        detail::visit_optional_l1(lower_enum_name(area), arch.areas.get(area), on_area);
+        detail::visit_optional_l1(lower_enum_name(area), arch.l1_areas.get(area), on_area);
     }
 }
 

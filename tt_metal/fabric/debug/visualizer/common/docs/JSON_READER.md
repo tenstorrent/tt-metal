@@ -88,10 +88,8 @@ RunInfo run = top.take("run").read_object([](JsonObjectReader& run_json) {
     run.run_id = run_json.take<std::string>("run_id");
     run.mpi_rank = run_json.take<uint32_t>("mpi_rank");
     run.world_size = run_json.take<uint32_t>("world_size");
-    // Written only for a job tt-run splits into sub-contexts.
-    if (const auto subcontext = run_json.take_optional("subcontext")) {
-        run.subcontext = subcontext->read_object([](JsonObjectReader& subcontext_json) { ... });
-    }
+    // Null unless tt-run splits the job into sub-contexts.
+    run.subcontext = run_json.take("subcontext").read_nullable_object([](JsonObjectReader& subcontext_json) { ... });
     run.host_name = run_json.take<std::string>("host_name");
     run.written_at = run_json.take<std::string>("written_at");
     return run;
@@ -126,7 +124,7 @@ You never build those pointers. Each reader extends its parent's pointer as it g
   pointer the same way:
 
   ```
-  Fabric manifest: /meshes/M0/chips/C0/routers/E0/link/peer names M0/C9/W0, a chip this manifest doesn't have
+  Fabric manifest: /meshes/M0/chips/C0/local/routers/E0/link/peer names M0/C9/W0, a chip this manifest doesn't have
   ```
 
 - **Whether values come back right.** The reader catches keys that are missing or extra. Wrong values take a round

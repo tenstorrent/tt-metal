@@ -64,7 +64,8 @@ std::optional<E> parse_lower_enum_name(std::string_view name) {
     return static_cast<E>(number);
 }
 
-// The manifest's spelling of a field kind: its content type's name in snake case, e.g. content::L1 is "l1".
+// The manifest's spelling of a variant alternative's kind: its type's name in snake case, e.g. SiblingRouter is
+// "sibling_router".
 template <typename K>
 std::string kind_name() {
     std::string name;
@@ -103,6 +104,18 @@ inline char direction_letter(eth_chan_directions direction) {
 inline std::string router_key(const RouterKey& key) {
     return fmt::format("{}{}", direction_letter(key.direction), key.routing_plane);
 }
+
+// An ERISC's key in a ByErisc, by its id, e.g. "erisc1".
+inline std::string erisc_key(size_t erisc) { return fmt::format("erisc{}", erisc); }
+
+// A VC's key in a ByVc, e.g. "vc1".
+inline std::string vc_key(size_t vc) { return fmt::format("vc{}", vc); }
+
+// A channel's key in a ByChannel, by its index on its VC, e.g. "ch1".
+inline std::string channel_key(size_t channel) { return fmt::format("ch{}", channel); }
+
+// A downstream edge's key, by the kernel's EDGE_<n>, e.g. "edge1".
+inline std::string edge_key(uint32_t edge) { return fmt::format("edge{}", edge); }
 
 // The field_sets key of the `index`th distinct fields block, e.g. "F0".
 inline std::string field_set_key(size_t index) { return fmt::format("F{}", index); }

@@ -208,7 +208,7 @@
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
 
-# Device-free manifest tests, manifest and schema validation using mock clusters.
+# Device-free manifest tests, and the manifest fixtures and rank check on mock clusters.
 - id: fabric-cpu-manifest
   name: fabric cpu manifest tests
   cmd: ./tests/scripts/run_fabric_manifest_tests.sh

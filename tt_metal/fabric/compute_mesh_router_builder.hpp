@@ -72,7 +72,8 @@ public:
 
     std::optional<RouterChannelLayout> get_channel_layout() const override;
 
-    manifest::Router collect_manifest_router(const ChipRoutingFacts& chip_facts) const override;
+    manifest::Router describe_for_manifest(
+        const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const override;
 
     // ============ Compute-Mesh Specific Methods ============
 
@@ -144,6 +145,12 @@ public:
 
     FabricEriscDatamoverBuilder& get_erisc_builder() { return *erisc_builder_; }
     const FabricEriscDatamoverBuilder& get_erisc_builder() const { return *erisc_builder_; }
+
+    const RouterVcShape& get_vc_shape() const { return vc_shape_; }
+    // What create_kernel built each RISC's kernel with. Empty until create_kernel has run.
+    const std::vector<KernelInputs>& get_kernel_inputs_by_erisc() const { return kernel_inputs_by_erisc_; }
+    // Every connection between the chip's routers, or null when FabricBuilder records none (the manifest is off).
+    const ConnectionRegistry* get_connection_registry() const { return connection_registry_.get(); }
 
     bool has_tensix_builder() const { return tensix_builder_.has_value(); }
     FabricTensixDatamoverBuilder& get_tensix_builder() {

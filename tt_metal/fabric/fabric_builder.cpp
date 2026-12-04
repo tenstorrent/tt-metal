@@ -13,7 +13,8 @@
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 #include "tt_metal/fabric/graph/graph_fabric_build_session.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_published_chips.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_chip.hpp"
 #include "dispatch/kernel_config/relay_mux.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <enchantum/enchantum.hpp>
@@ -356,40 +357,15 @@ std::unique_ptr<FabricBuildSession> create_fabric_build_session(FabricContext& f
 }
 
 void FabricBuilder::publish_manifest_chip() const {
-    const KernelCreationContext ctx = kernel_creation_context();
-
     TT_FATAL(
         connection_registry_ != nullptr,
         "Fabric manifest: chip {} recorded no router connections; FabricBuilder records them when the manifest is on",
         device_->id());
 
-    // Create the chip manifest. The topology pass resolves the master's channel and the connections to routers.
-    manifest::PublishedChip published{
-        .chip =
-            {
-                .z_port_role = z_role_of(chip_facts_.per_direction_capabilities),
-                .local_sync =
-                    manifest::LocalSync{
-                        .num_routers = static_cast<uint32_t>(ctx.num_local_fabric_routers),
-                        .router_channels_mask = ctx.router_channels_mask,
-                    },
-                .routers = {},
-            },
-        .local_sync_master_eth_chan = ctx.master_router_chan,
-        .connections = connection_registry_->get_all_connections(),
-    };
-
-    // Add the routers to the manifest
-    auto& routers = published.chip.routers;
-    routers.reserve(routers_.size());
-    for (const auto& [eth_chan, router_builder] : routers_) {
-        routers.push_back(router_builder->collect_manifest_router(chip_facts_));
-    }
-    std::sort(routers.begin(), routers.end(), [](const manifest::Router& a, const manifest::Router& b) {
-        return a.identity.eth_chan < b.identity.eth_chan;
-    });
     builder_context_.get_manifest_chips().publish(
-        device_->id(), std::move(published), builder_context_.get_num_fabric_initialized_routers(device_->id()));
+        device_->id(),
+        manifest::describe_local_chip(*this, manifest::get_fabric_manifest_context(fabric_context_)),
+        builder_context_.get_num_fabric_initialized_routers(device_->id()));
 }
 
 }  // namespace tt::tt_fabric

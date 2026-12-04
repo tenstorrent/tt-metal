@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Checks that need no device. The unit tests run them on hand-built facts, and every manifest fixture runs them on the
+// manifest it wrote.
+
+#pragma once
+
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <nlohmann/json.hpp>
+
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
+
+namespace tt::tt_fabric::manifest {
+
+// A written manifest, and the facts reading it gave back.
+struct ManifestUnderTest {
+    nlohmann::ordered_json written;  // In the SHARED layout.
+    ManifestFacts facts;             // parse_manifest_json(written)
+};
+
+// One check: the name of its test, and the function that runs it.
+struct ManifestCheck {
+    std::string_view name;
+    void (*run)(const ManifestUnderTest&);
+};
+
+// The first operations of the patch from `expected` to `actual`, each naming the pointer that differs.
+std::string describe_manifest_diff(const nlohmann::ordered_json& expected, const nlohmann::ordered_json& actual);
+
+// `facts` break none of the rules validate_manifest checks.
+void expect_valid(const ManifestFacts& facts);
+
+// Writing `facts`, reading them back and writing again gives the same JSON, in each fields layout, and either layout
+// reads into the same facts.
+void expect_round_trips(const ManifestFacts& facts);
+
+// The device-free checks, for a fixture to run on what it wrote.
+std::span<const ManifestCheck> device_free_manifest_checks();
+
+}  // namespace tt::tt_fabric::manifest
