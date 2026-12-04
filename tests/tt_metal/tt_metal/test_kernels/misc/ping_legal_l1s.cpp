@@ -26,7 +26,7 @@ void kernel_main() {
         noc_async_read_barrier();
 #if defined(ARCH_QUASAR)
         // Quasar L1 is cacheable: drop any stale cached copy of the buffer the NOC just filled.
-        invalidate_l1_dcache(intermediate_l1_addr);
+        flush_l1_dcache(intermediate_l1_addr);
         invalidate_l2_cache_range(intermediate_l1_addr, size_bytes);
 #endif
 
