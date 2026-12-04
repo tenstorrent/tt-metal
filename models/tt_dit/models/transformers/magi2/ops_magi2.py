@@ -242,7 +242,7 @@ class SparsePreviewAttention:
         dims[self.sp_axis] = 0
         dev = self.mesh_device
         geo = {
-            "nb": nb, "r64": r64, "nb_pad": nb_pad,
+            "nb": nb, "r64": r64, "nb_pad": nb_pad, "counts_host": counts,
             "counts": _replicated(counts.view(1, 1, 1, sp * nb_pad), dev, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             "avg": ttnn.from_torch(avg.expand(-1, heads, -1, -1).contiguous(), dtype=ttnn.bfloat16,
                                    layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -305,7 +305,7 @@ class SparsePreviewAttention:
             return None
         geo = self._last_geo
         t = ttnn.to_torch(ttnn.get_device_tensors(keep)[0]).float()[0]  # [H, nb_pad, sp * nb_pad], device 0
-        real = (ttnn.to_torch(ttnn.get_device_tensors(geo["counts"])[0]).view(-1) > 0)
+        real = geo["counts_host"].view(-1) > 0
         return float(t[:, : geo["nb"]][..., real].mean())
 
 

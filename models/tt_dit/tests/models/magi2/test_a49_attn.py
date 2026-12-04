@@ -390,6 +390,10 @@ def test_mask_study():
                 k = max(1, int(round(rho * nvalid)))
                 keep = torch.zeros_like(mn, dtype=torch.bool).scatter_(-1, order[..., :k], True)
                 rec[f"{name}_top{rho}"] = dropped(keep)
+            if name == "proxy":  # the model's rule (SparsePreviewAttention): within tau of the row's best proxy
+                for tau in (2.0, 3.0, 4.0, 6.0, 8.0):
+                    keep = score >= score.amax(-1, keepdim=True) - tau
+                    rec[f"proxy_tau{tau}"] = dropped(keep)
         # static temporal windows
         qb = torch.arange(nqb)
         q_dev, q_i = qb // (win // 64), qb % (win // 64)

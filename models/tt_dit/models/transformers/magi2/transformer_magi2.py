@@ -523,6 +523,8 @@ class PreviewAttention(Module):
         segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
         if self.lp_kv_dtype is not None and k.dtype != self.lp_kv_dtype:  # a49 LP: K / V in bfloat8_b
             k, v = ttnn.typecast(k, self.lp_kv_dtype), ttnn.typecast(v, self.lp_kv_dtype)
+            if self.lp_sparse is None:  # the ring op needs one dtype for q / k / v (sparse_ring_sdpa takes bf16 q)
+                q = ttnn.typecast(q, self.lp_kv_dtype)
         outs = []
         ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager  # ring_ccl: another link count (A/B)
         for a, b, n_tokens in segments:
