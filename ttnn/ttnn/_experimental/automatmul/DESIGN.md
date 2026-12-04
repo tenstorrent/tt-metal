@@ -5012,6 +5012,21 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
 - **The CB room counts a sharded output the call allocates** (4a28a418c4c, round 1's last fix).
 - Every new program passes GRD's launch check (test_automatmul_guard, and every program the suites build).
 
+**Round 3 (NAT, 2026-12-04 evening; origin/tcheda/automatmul 139f12b160f, ISR, merged first).**
+- [N, K] reads column by column (NAT-11 closed): the convoy, not the compute.
+- Batched weights [B, K, N] read in place by a batched mode (NAT-3), sharded activations still converted (NAT-13),
+  height-sharded-by-batch weights read but mispriced (NAT-14), the planner's pick not always the measured best (NAT-15).
+- Fused selu / softplus through tt-metal's own forms (NAT-6, cycles to measure).
+- What tt-metal main accepts on Blackhole, established on a BH Galaxy chip (`fp_model/nat/accept_probe.py`,
+  `results/glx_acc`): transpose_a, an L1-interleaved weight, an fp32 weight, a bf8 activation in 16x32 tiles, fused
+  selu / softplus and sub_device_id (an 8 x 4 sub-device): accepted. 8x32 block-float activations: refused
+  (matmul_device_operation.cpp:213). bf4 in 16x32 tiles: runs, PCC 0.985. fp8_e4m3: no TILE tensor
+  (tensor_spec.cpp:172: ROW_MAJOR only); mxfp4 / mxint8 / 4 / 2: no tensor (unsupported data format); mxfp8 / mxfp6: no
+  ttnn dtype. untilize_out (1D, ttnn.matmul): runs, wrong data (PCC 0.07). global_cb: a worker-sender global CB is
+  refused (matmul_device_operation.cpp:1283: the sender must be a DRAM core: the prefetcher's); the DRAM-prefetcher
+  path itself not built here. The probe also found automatmul returning wrong data for a bf8 / bf4 activation in
+  16x32 / 8x32 tiles (its typecast to bf16): refused now (NAT-5).
+
 **Against tt-metal on the same I/O** [M] (CMP protocol, tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, Galaxy
 bh-glx-120-d06u02 chip 0; table SUPPORT_MATRIX.md "NAT", cells NAT_HANDOVER §4): 39 cells per machine (dtype pairs at
 M 32 / 1024, L1 block-sharded ROW / COL_MAJOR, L1 width-sharded, Llama 70B Galaxy shapes). Best automatmul (in place or
@@ -5285,7 +5300,7 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   (tcheda/automatmul-isr b6957ea735d) measured 0.810 of tt there on a Galaxy: not duplicated here. 1D at one row tile
   (tt-metal's best config for it) was tried as a decode candidate and not enabled (NAT-8: its price does not order it
   against BANDS reliably).
-- **NAT-2: transpose_a.** transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
+- **NAT-2: transpose_a** (tt-metal accepts it on BH, round 3). transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
   strides, AMM_IN1_TR). transpose_a still runs ttnn.transpose per call (tt-metal reads it natively in 1D / 2D /
   reuse: the in0 readers' tile index swap and an in0 tile transpose in compute).
 - **NAT-3: batched weights [B, K, N]: the batched mode (round 3).** A weight [..., B, K, N] (DRAM interleaved, or
@@ -5315,15 +5330,18 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 - **NAT-4: weights read in place, what is left.** DRAM interleaved with any N and [N, K] are read in place (round 2);
   L1-resident weights (the same TensorAccessor read works; the read is priced only for DRAM banks), fp32 weights (a
   WeightDtype and its unpack / compute cycles) and DRAM height-sharded / ND weights (batched, NAT-3) need prepare_weight.
-- **NAT-5: block-float I/O in tiny tiles** (bf8 / bf4 in 8/16x32 tiles; 544 / 272 B pages are not 64 B aligned, the
-  writers' bank strides assume aligned tiles) and 8x32 tiles above M = 32 (IO-4).
-- **NAT-6: selu / softplus fused activations; fp8_e4m3 / mx formats.** tt-metal's ActivationApplyHelper (which the
-  epilogue already calls for every other op) has SELU (p0 scale, p1 alpha) and SOFTPLUS (p0 beta, p1 threshold, p2
-  1 / beta): adding them is the act_key table and the price (act_cycles: needs the measured cycles per tile, as the
-  other ops'; softplus's p2 collides with ActKey.p2's implementation bits). fp8 / mx: not measured on tt-metal.
-- **NAT-7: untilize_out** (tt-metal: 1D, ttnn.matmul only; 2 model rows, both also on the prefetcher) and the
-  prefetcher (global_cb / sub_device_id; ~12 rows, all Wormhole Galaxy defaults: BH models set use_prefetcher=False)
-  still converted / refused.
+- **NAT-5: block-float activations in tiny tiles.** tt-metal accepts bf8 in 16x32 tiles on BH (8x32: refused; bf4
+  16x32: runs at PCC 0.985). automatmul converted them with ttnn::typecast to bf16, which returned wrong data (PCC
+  0.02 / NaN on a BH Galaxy chip): refused since round 3 (ValueError). Native needs the tiny-tile BANDS plans to read
+  544 / 272 B block-float pages (not 64 B aligned: the readers' bank strides assume aligned tiles).
+- **NAT-6: fused selu / softplus: native (round 3);** their cycles priced at ACT_AB_DEFAULT until
+  test_automatmul_act_fast::test_act_selu_softplus_cycles' measurement goes into ACT_AB (C++ and _pyref).
+  fp8_e4m3 / mx formats: not tt-native on BH (no tiled tensor of them: round 3 evidence above).
+- **NAT-7: untilize_out and the prefetcher.** tt-metal's untilize_out returns wrong data on BH (PCC 0.07, round 3),
+  so automatmul's conversion (to_layout after the call) is the only correct path. global_cb: tt-metal refuses a
+  worker-sender global CB; its DRAM-prefetcher path (BH models run use_prefetcher=False) not established. sub_device_id:
+  accepted by tt-metal on BH, refused by automatmul (its plans use the whole grid: planning inside a sub-device's core
+  range is the change).
 - **NAT-8: the NAT paths' assumed terms, measured** (round 2, `fp_model/nat/nat8_probe.py`, QB2 qb2-120-p04t03,
   tree 243e614c3c6, `fp_model/nat/results/qb2_n8/probe.jsonl`: paired whole-call differences, one feature toggled):
   - the fused bias pass (BANDS M 32 / 1D M 128 / 2D M 1024 at K 2880, N 4096): measured +0.80 / +1.24 / +0.02 us
@@ -5363,6 +5381,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   core for one-tile requests at 40-100 cores and price it; until then cost1d keeps the even bank spread for [K, N]
   (which picked 97 cores) and uses the page-map bank loads only for [N, K].
 
+- **NAT-15: the batched mode's pick.** Measured every configuration (bt_probe, QB2): the best beats tt-metal on every
+  surveyed shape (wkv_b1 8.23 us vs tt 10.49 same I/O / 8.74 its batched-DRAM-sharded I/O; wkv_b2 7.79 vs 8.44 / 8.12;
+  128-head wkv_b2 35.4 vs 41.8), but the price's split between the launch's fixed cost and the per-batch cost is off
+  (meas / price 0.83-1.80; more cores measured faster than period()'s per-core floor says, and ibw 4 faster than 2),
+  so the pick lands 3-13 % above the best: 1.03 / 1.04 of tt on the two wkv_b2 shapes. Measure the batched program's
+  launch cost per core and per kernel argument (as TRC did for 1D) and its per-batch chain; then re-price.
 - **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
   ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
   (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).

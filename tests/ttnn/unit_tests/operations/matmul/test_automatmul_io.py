@@ -629,7 +629,7 @@ def test_io_bfp_tiny_tiles_refused(device, dt, th):
     """NAT round 3: block-float activations in 16x32 / 8x32 tiles are refused (ttnn's typecast of them to bf16 returned
     wrong data on Blackhole, so the old conversion silently gave wrong results; DESIGN NAT-5)."""
     w_t, w = weight(device, K0, N0)
-    a, _ = act(device, (1, 1, th, K0), dtype=dt, tile=ttnn.Tile((th, 32)))
+    a, _ = act(device, (1, 1, th, K0), dtype=dt, tile=(th, 32))
     with pytest.raises(ValueError, match="tiles is not supported"):
         amm.matmul(a, w)
 
