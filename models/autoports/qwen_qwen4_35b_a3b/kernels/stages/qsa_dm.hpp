@@ -17,13 +17,9 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
-// size-optimized DM code (kernel config budget: -2 KB per DM RISC). Deliberately NOT popped: the size win needs the
-// kernel_main that inlines qsa_brisc / qsa_ncrisc compiled at Os too (a push/pop scope around this header saves
-// ~nothing). Only DM kernel sources include this header (stages/qsa.hpp); stages included after it in the same
-// generated kernel source are size-optimized as well.
-#pragma GCC optimize("Os")
-// the per-step hot paths stay at O2 (Os costs several µs per step in the input reads and the top-k loops)
-#define QSA_HOT __attribute__((noinline, optimize("O2")))
+// (a size-optimized build, pragma Os, saved ~3.6 KB of DM text but cost ~6 µs in the owner's input reads and ~15 µs
+// in the top-k rounds at B=1; with the 96 KB kernel config window it is not needed)
+#define QSA_HOT __attribute__((noinline))
 
 namespace qsa {
 

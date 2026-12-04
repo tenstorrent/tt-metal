@@ -73,6 +73,7 @@ constexpr uint32_t SEM_X = QSA_SEM_X;        // owner: the input rows are ready 
 constexpr uint32_t H1F = 0, H1C = 1024, H2F = 1056, H2C = 2080, H3F = 2112, H3C = 4160, HREP = 4224;  // + 4 NC
 constexpr uint32_t OWN_WORDS = HREP + 4 * 64;
 constexpr uint32_t NRED = 8;  // histogram reducer cores (Plan::red)
+constexpr bool QSA_RED_ON = false;
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;
@@ -128,7 +129,9 @@ struct Plan {
     uint32_t gcore(uint32_t u) const { return hlp == 2 ? NC - 1 - Bh - u : qcore(u); }
     // top-k histogram reducers (one active user, enough cores): contributor c adds its per-bin counts on core
     // 1 + c % NRED instead of the owner (the owner's NoC endpoint serializes the atomics), the owner pulls the sums
-    uint32_t red() const { return (Bh == 1 && NC >= 24) ? NRED : 0; }
+    // OFF: measured round 1 -2.4 / -9.5 µs (4K / 32K) but the owner's two dependent pulls added ~6.5 µs to round 2
+    // (net +5 / -1); kept for a one-shot pull (coarse + all fine bins in one read per reducer)
+    uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= 24) ? NRED : 0; }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;
         mask = 3;
