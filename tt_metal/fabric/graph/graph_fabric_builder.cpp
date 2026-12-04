@@ -6,9 +6,12 @@
 
 #include <algorithm>
 
+#include <set>
+
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -23,8 +26,12 @@ GraphFabricBuilder::GraphFabricBuilder(
     const PhysicalGraph& graph) :
     FabricBuilder(device, program, fabric_context, dispatch_core_type), graph_(graph) {
     for (RouterIndex r = 0; r < graph_.logical.routers.size(); ++r) {
-        if (graph_.logical.routers[r].port.node == local_node_) {
+        const auto& port = graph_.logical.routers[r].port;
+        if (port.node == local_node_) {
             on_chip_.emplace(graph_.eth_chans[r], r);
+            if (port.capability == EdgeCapability::INTERDOMAIN || port.capability == EdgeCapability::INTRADOMAIN) {
+                chip_facts_.per_direction_capabilities.at(*port.direction) = port.capability;
+            }
         }
     }
 }
@@ -34,15 +41,52 @@ RouterVcShape GraphFabricBuilder::shape_of(RouterIndex router) const {
     const auto& counts = graph_.sender_counts[router];
     shape.num_vcs = static_cast<uint32_t>(counts.size());
     std::copy(counts.begin(), counts.end(), shape.sender_counts.begin());
-    for (ChannelIndex c : graph_.logical.routers[router].channels) {
-        const auto& ch = graph_.logical.channels[c];
-        if (ch.kind == ChannelKind::Receiver) {
-            shape.receiver_counts[ch.vc] = 1;
-        }
+    // stock-sized receivers until #65720, as the senders
+    for (size_t vc = 0; vc < shape.receiver_counts.size(); ++vc) {
+        shape.receiver_counts[vc] = graph_.layouts[router].receivers[vc].empty() ? 0 : 1;
     }
     finalize_vc_shape_bases(shape);
     return shape;
 }
+
+namespace {
+
+// where the router sits on the domain's VC2 grid, and the router on its plane facing each domain direction
+Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, const InterDomainMesh& domain) {
+    const auto& port = g.routers[router].port;
+    const auto shape = domain.shape();
+    const auto chip = domain.domain_chip.at(port.node);
+    Vc2DomainInputs vc2{.y = chip / shape[1], .x = chip % shape[1], .rows = shape[0], .cols = shape[1]};
+    // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed
+    std::set<RoutingDirection> on_chip;
+    for (const auto& r : g.routers) {
+        if (r.port.node != port.node) {
+            continue;
+        }
+        if (const auto d = domain.direction(port.node, r.port.peer)) {
+            on_chip.insert(*d);
+            if (r.port.plane != port.plane) {
+                continue;
+            }
+            const auto local = builder::routing_direction_to_eth_direction(*r.port.direction);
+            vc2.routers.at(builder::routing_direction_to_eth_direction(*d)) = local;
+            if (&r.port == &port) {
+                vc2.facing = builder::routing_direction_to_eth_direction(*d);
+            }
+        }
+    }
+    for (const RoutingDirection d : on_chip) {
+        TT_FATAL(
+            vc2.routers.at(builder::routing_direction_to_eth_direction(d)) != eth_chan_directions::COUNT,
+            "fabric graph: VC2 over the domain needs {} on {}'s plane {}, which has no router that way",
+            enchantum::to_string(d),
+            port.node,
+            port.plane);
+    }
+    return vc2;
+}
+
+}  // namespace
 
 // layouts and per-slot sender flags, legacy slots included
 RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
@@ -57,6 +101,19 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
         .layout = graph_.layouts[router],
         .injection = std::vector<bool>(num_senders, false),
         .serviced = std::vector<bool>(num_senders, false)};
+    in.inter_domain = !g.routers[router].peer.has_value();
+    in.on_domain_edge = std::any_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
+        return r.port.node == g.routers[router].port.node && r.port.capability == EdgeCapability::INTERDOMAIN;
+    });
+    if (fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards) {
+        const auto& domain = fabric_context_.get_inter_domain_mesh();
+        in.vc2_domain = vc2_domain_inputs(g, router, domain);
+        in.vc2_domain->translates = in.inter_domain && domain.translates();
+    }
+    if (g.routers[router].port.capability == EdgeCapability::INTRADOMAIN) {
+        const RouterIndex peer = *g.routers[router].peer;
+        in.link_peer = std::pair{g.routers[peer].port.node, graph_.eth_chans[peer]};
+    }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];
         in.injection[i] = graph_.enters_ring[c];
@@ -96,9 +153,10 @@ std::unique_ptr<FabricRouterBuilder> GraphFabricBuilder::make_router(const Route
         router.id,
         location.eth_chan,
         enchantum::to_string(location.direction));
-    TT_FATAL(router.peer.has_value(), "fabric graph: router {} has no link peer", router.id);
+    const bool perimeter = router.port.capability == EdgeCapability::INTERDOMAIN;
+    TT_FATAL(router.peer.has_value() || perimeter, "fabric graph: router {} has no link peer", router.id);
     TT_FATAL(
-        router.port.peer == location.remote_node,
+        perimeter || router.port.peer == location.remote_node,
         "fabric graph: router {} links to {}, but the live link goes to {}",
         router.id,
         router.port.peer,
@@ -121,6 +179,22 @@ std::unique_ptr<FabricRouterBuilder> GraphFabricBuilder::make_router(const Route
         nullptr,
         RouterArchetype{.shape = shape_of(r), .turns = {}},
         inputs_of(r));
+}
+
+std::vector<RouterLocation> GraphFabricBuilder::perimeter_router_locations() const {
+    std::vector<RouterLocation> locations;
+    for (const auto& [chan, r] : on_chip_) {
+        const auto& port = graph_.logical.routers[r].port;
+        if (port.capability == EdgeCapability::INTERDOMAIN || port.capability == EdgeCapability::INTRADOMAIN) {
+            const bool perimeter = port.capability == EdgeCapability::INTERDOMAIN;
+            locations.push_back(RouterLocation{
+                .eth_chan = chan,
+                .remote_node = perimeter ? local_node_ : port.peer,
+                .direction = *port.direction,
+                .is_dispatch_link = false});
+        }
+    }
+    return locations;
 }
 
 KernelCreationContext GraphFabricBuilder::kernel_creation_context() const {

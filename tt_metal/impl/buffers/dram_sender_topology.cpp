@@ -11,7 +11,7 @@
 #include <unordered_set>
 
 #include <tt_stl/assert.hpp>
-#include <device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -21,7 +21,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include "mesh_device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 
 namespace tt::tt_metal {
 
@@ -100,6 +100,14 @@ std::vector<CoreCoord> dram_sender_logical_cores(
     }
     TT_THROW(
         "Could not resolve the NOC1 worker-endpoint subchannel for DRAM bank_id={} on device {}", bank_id, device_id);
+}
+
+CoreCoord dram_seat_logical_core(
+    const metal_SocDescriptor& soc_desc, uint32_t bank_id, uint32_t noc, ChipId device_id) {
+    TT_FATAL(noc < 2, "DRAM seat {}:{} on device {} names NoC {}, not 0 or 1", bank_id, noc, device_id, noc);
+    constexpr uint32_t free_core = 0;
+    constexpr uint32_t noc1_endpoint_core = 1;
+    return dram_sender_logical_cores(soc_desc, bank_id, device_id).at(noc == 0 ? noc1_endpoint_core : free_core);
 }
 
 std::vector<std::pair<CoreCoord, CoreRangeSet>> build_dram_sender_mapping(
@@ -203,6 +211,11 @@ std::optional<DramSenderPlacement> dram_sender_placement(ContextId context_id, u
 std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx, uint8_t num_hw_cqs) {
     const Hal& hal = metal_ctx.hal();
     if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        // A bank's senders are picked from its layout. With TT_METAL_DRAM_KERNEL_SEATS metal takes only the DRAM
+        // cores named, so it runs no DRAM senders.
+        if (!metal_ctx.rtoptions().get_dram_kernel_seats().empty()) {
+            return std::nullopt;
+        }
         return DramSenderPlacement::DramCore;
     }
     // The dispatch engine's endpoints are served by the Tensor prefetcher kernels fast dispatch launches

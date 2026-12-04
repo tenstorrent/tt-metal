@@ -5,21 +5,21 @@
 #include <tt_stl/fmt.hpp>
 #include <initializer_list>
 #include <tt-logger/tt-logger.hpp>
-#include <mesh_command_queue.hpp>
-#include <mesh_coord.hpp>
-#include <mesh_device.hpp>
-#include <mesh_device_view.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
 #include "distributed/mesh_device_impl.hpp"
 #include "distributed/host_region.hpp"
 #include <tt_stl/small_vector.hpp>
-#include <sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include "impl/sub_device/sub_device_impl.hpp"
-#include <system_mesh.hpp>
-#include <maybe_remote.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/vocabulary/maybe_remote.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,15 +33,16 @@
 #include "impl/allocator/allocator.hpp"
 #include "pinned_memory_cache.hpp"
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
 #include "device/device_impl.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "host_api.hpp"
-#include "mesh_config.hpp"
+#include "tt-metalium/workload/legacy/host_api.hpp"
+#include "tt-metalium/observability/profiler/device_profiler.hpp"
+#include "tt-metalium/mesh/mesh_config.hpp"
 #include "mesh_trace.hpp"
-#include <tt-metalium/profiler_types.hpp>
+#include <tt-metalium/observability/profiler/profiler_types.hpp>
 #include <experimental/fabric/routing_table_generator.hpp>
-#include "shape_base.hpp"
+#include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
@@ -58,6 +59,8 @@
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
+#include "impl/internal/service/service_core_manager_impl.hpp"
+#include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
@@ -1029,8 +1032,19 @@ CoreCoord MeshDeviceImpl::compute_with_storage_grid_size() const {
     if (mesh_properties_.has_value()) {
         return mesh_properties_->compute_with_storage_grid_size;
     }
-    return validate_and_get_reference_value(
-        local_devices_, [](const auto* device) { return device->compute_with_storage_grid_size(); });
+    const auto& service_cores = metal_context().get_service_core_manager().impl();
+    if (!service_cores.has_any_claims() || local_devices_.empty()) {
+        return validate_and_get_reference_value(
+            local_devices_, [](const auto* device) { return device->compute_with_storage_grid_size(); });
+    }
+    // Service core claims shrink each chip's grid on their own, so chips can disagree. The mesh takes the smallest
+    // grid, which keeps a program sent to the whole mesh off every chip's service cores.
+    CoreCoord grid = local_devices_.front()->compute_with_storage_grid_size();
+    for (const auto* device : local_devices_) {
+        const CoreCoord device_grid = device->compute_with_storage_grid_size();
+        grid = CoreCoord(std::min(grid.x, device_grid.x), std::min(grid.y, device_grid.y));
+    }
+    return grid;
 }
 
 // Resolves every MeshProperties member. See MeshProperties for why these are worth establishing.
@@ -1054,6 +1068,24 @@ void MeshDeviceImpl::establish_device_property_caches() {
     properties.dram_size_per_channel = dram_size_per_channel();
     properties.ethernet_cores = ethernet_cores();
     mesh_properties_ = std::move(properties);
+}
+
+std::vector<SubDevice> MeshDeviceImpl::full_grid_sub_devices() const {
+    // For MeshDevice, we support uniform sub-devices across all devices and we do not support ethernet subdevices.
+    const auto& compute_grid_size = this->compute_with_storage_grid_size();
+    return {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}))})};
+}
+
+void MeshDeviceImpl::refresh_compute_grid() {
+    // Held for the same reason as in reshape: enqueue reads the property caches and the active sub-device.
+    auto lock = lock_api();
+    establish_device_property_caches();
+    validate_sub_device_manager_tracker();
+    TT_FATAL(
+        sub_device_manager_tracker_->get_active_sub_device_manager_id() ==
+            sub_device_manager_tracker_->get_default_sub_device_manager_id(),
+        "The compute grid can only change while the default sub-device manager is active");
+    sub_device_manager_tracker_->get_default_sub_device_manager()->reset_full_grid_sub_devices(full_grid_sub_devices());
 }
 
 tt::ARCH MeshDeviceImpl::arch() const { return metal_env().get_cluster().arch(); }
@@ -1253,7 +1285,6 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // handled by PersistentL1Arena::Seal's liveness token instead.
         sub_device_manager_tracker_.reset();
         scoped_devices_.reset();
-        parent_mesh_.reset();
         is_internal_state_initialized = false;
         if (distributed_context_) {
             distributed_context_.reset();
@@ -1266,6 +1297,8 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
         }
+        // Last: dropping it can destroy the parent, whose MetalContext owns this mesh's devices.
+        parent_mesh_.reset();
     }
 
     // TODO: This assumes only one MeshDevice per MetalEnv.
@@ -1863,10 +1896,7 @@ bool MeshDeviceImpl::initialize_impl(
 
     establish_device_property_caches();
 
-    // For MeshDevice, we support uniform sub-devices across all devices and we do not support ethernet subdevices.
-    const auto& compute_grid_size = this->compute_with_storage_grid_size();
-    auto sub_devices = {
-        SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}))})};
+    const auto sub_devices = full_grid_sub_devices();
 
     // Resource shared across mesh command queues.
     auto cq_shared_state = std::make_shared<CQSharedState>();
@@ -2364,6 +2394,13 @@ bool MeshDevice::is_local(const MeshCoordinate& coord) const { return pimpl_->is
 const MeshShape& MeshDevice::shape() const { return pimpl_->shape(); }
 void MeshDevice::reshape(const MeshShape& new_shape) { pimpl_->reshape(new_shape); }
 const MeshDeviceView& MeshDevice::get_view() const { return pimpl_->get_view(); }
+ttsl::optional_reference<const multihost::DistributedContext> MeshDevice::coowner_context() const {
+    const auto& context = pimpl_->coowner_context();
+    if (context == nullptr) {
+        return std::nullopt;
+    }
+    return *context;
+}
 uint32_t MeshDevice::get_system_mesh_id() const { return *get_view().mesh_id(); }
 std::string MeshDevice::to_string() const { return pimpl_->to_string(); }
 bool MeshDevice::is_parent_mesh() const { return pimpl_->is_parent_mesh(); }

@@ -175,9 +175,8 @@ public:
     std::vector<std::string> defines(const Params& params) const override {
         auto defines = HalJitBuildQueryBase::defines(params);
         defines.push_back("ARCH_BLACKHOLE");
-        // ttsim does not model every config register (PACK_GLOBAL_CFG_CTL). UMD picks ttsim over RTL emulation by
-        // the same .so test.
-        if (params.rtoptions.get_simulator_path().extension() == ".so") {
+        // ttsim does not model every config register (PACK_GLOBAL_CFG_CTL).
+        if (params.rtoptions.is_ttsim_simulator()) {
             defines.push_back("TT_METAL_TTSIM");
         }
         // Push back the physical erisc id
@@ -486,6 +485,7 @@ void Hal::initialize_bh(
     this->noc_addr_local_bits_ = NOC_ADDR_LOCAL_BITS;
     this->noc_addr_node_id_bits_ = NOC_ADDR_NODE_ID_BITS;
     this->noc_max_burst_size_bytes_ = NOC_MAX_BURST_SIZE;
+    this->noc_max_bytes_in_packet_ = NOC_MAX_BURST_SIZE;  // no overlay packetization below the burst size
     this->noc_encoding_reg_ = COORDINATE_VIRTUALIZATION_ENABLED ? NOC_CFG(NOC_ID_LOGICAL) : NOC_NODE_ID;
     this->noc_coord_reg_offset_ = NOC_COORD_REG_OFFSET;
     this->noc_overlay_start_addr_ = NOC_OVERLAY_START_ADDR;

@@ -11,7 +11,7 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/command_list_params.hpp"
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include <optional>
 #include <variant>
@@ -66,5 +66,6 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
     const tt::tt_metal::CoreRangeSet& sub_core_grids,
     const std::optional<Tensor>& indices_tensor = std::nullopt,
     const std::optional<std::tuple<Tensor, Tensor>>& preallocated_output_tensors = std::nullopt,
-    std::optional<uint32_t> output_k = std::nullopt);
+    std::optional<uint32_t> output_k = std::nullopt,
+    std::optional<uint32_t> prefetcher_signal_addr = std::nullopt);
 }  // namespace ttnn::prim

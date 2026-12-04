@@ -16,7 +16,7 @@ Options:
                          the edits are applied, with inserted includes respelled the
                          way the repo writes them (<tt-metalium/...>, <tt_stl/...>)
     -j N                 parallel clang-tidy processes (default: nproc)
-    --clang-tidy BIN     clang-tidy binary (default: clang-tidy-20, else clang-tidy)
+    --clang-tidy BIN     clang-tidy binary (default: clang-tidy-23, else clang-tidy)
 
 <build-dir> must have been configured with the `iwyu` preset (which turns on
 CMAKE_VERIFY_INTERFACE_HEADER_SETS and CMAKE_EXPORT_COMPILE_COMMANDS) and have had
@@ -70,7 +70,7 @@ UNUSED = re.compile(r"^included header (?P<header>.+) is not used directly$")
 
 # clang-tidy spells a header it asks to add as a quoted path relative to the
 # include directory it was found through ("tt_stl/span.hpp", "core_coord.hpp");
-# the repo writes <tt_stl/span.hpp> and <tt-metalium/core_coord.hpp>, and
+# the repo writes <tt_stl/span.hpp> and <tt-metalium/vocabulary/core_coord.hpp>, and
 # tt_metal/api has no quoted includes at all. (root relative to the repo,
 # include prefix), in lookup order: the include directories of the verification TUs.
 PROJECT_INCLUDE_ROOTS = (
@@ -230,6 +230,8 @@ def run_one(entry: dict, args: argparse.Namespace, out: str, root: str) -> Resul
             f"--config-file={args.config}",
             f"--export-fixes={fixes.name}",
             "--quiet",
+            # Forwarding headers warn when included; this checks include hygiene, not deprecation.
+            "--extra-arg=-DTT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS",
             entry["file"],
         ]
         start = time.monotonic()
@@ -394,7 +396,7 @@ def main() -> int:
     parser.add_argument("--fail-on-findings", action="store_true")
     parser.add_argument("--fix", action="store_true")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
-    parser.add_argument("--clang-tidy", default=shutil.which("clang-tidy-20") or "clang-tidy")
+    parser.add_argument("--clang-tidy", default=shutil.which("clang-tidy-23") or "clang-tidy")
     parser.add_argument("--artifact", default="include-cleaner-api-headers-results")
     args = parser.parse_intermixed_args()
 
