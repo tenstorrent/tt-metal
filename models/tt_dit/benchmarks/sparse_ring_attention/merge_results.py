@@ -91,8 +91,10 @@ def main():
                 newest[k] = r
         recs = list(newest.values())
     fa = [r for r in recs if r["backend"] == "fa"]
-    dense = {(r["platform"], r["device"], group_key(r), _rows(r)): r["ms_median"] for r in fa}
     plain = [r for r in fa if not {"rung", "row_multiple"} & set(r["config"] or {})]
+    # Where a padded fa run has the default run's rows per device, the default run is the baseline of those rows.
+    padded = [r for r in fa if r not in plain]
+    dense = {(r["platform"], r["device"], group_key(r), _rows(r)): r["ms_median"] for r in padded + plain}
     default = {(r["platform"], r["device"], group_key(r)): r["ms_median"] for r in plain}
     groups = {}
     for r in recs:
