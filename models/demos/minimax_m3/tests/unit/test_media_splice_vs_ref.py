@@ -333,15 +333,20 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (8, 4)], linear_fabric=True)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
 def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
-    """With fixed_height, no image (before any table upload), a whole-chunk image, a small one and none (twice) refill
-    the same table, lookup and is_img between replays of one captured embedding and splice, and each replay gets only
-    its own image rows. release_tables keeps the fixed table."""
+    """With fixed_height, the table's row 0 is zero once constructed, even over freed NaNs. No image, a whole-chunk
+    image, a small one and none (twice) refill the same table, lookup and is_img between replays of one captured
+    embedding and splice, and each replay gets only its own image rows. release_tables keeps the fixed table."""
     mesh_shape = tuple(mesh_device.shape)
     sp = mesh_shape[0]
     torch.manual_seed(0)
     table = torch.randn(VOCAB, HIDDEN, dtype=torch.bfloat16)
     emb = embedding(mesh_device, table, shard_vocab_on_sp)
     chunks = [PrefillChunk(0, 0, CHUNK)]
+    nans = torch.full((1, 2 * CHUNK, HIDDEN), float("nan"), dtype=torch.bfloat16)
+    mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+    ttnn.deallocate(
+        ttnn.from_torch(nans, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper)
+    )
     buffers = MediaSpliceBuffers(
         mesh_device,
         sp=sp,
@@ -353,6 +358,8 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
         by_position=not shard_vocab_on_sp,
         fixed_height=True,
     )
+    for chip_table in ttnn.get_device_tensors(buffers.table):
+        assert not ttnn.to_torch(chip_table)[..., 0, :].any(), "the fixed table's row 0 is not zero before any refill"
     addresses = lambda: [t.buffer_address() for t in (buffers.table, buffers.lookup, buffers.is_img)]
     before = addresses()
     tokens_dev = device_tokens(mesh_device, torch.zeros(CHUNK, dtype=torch.int32))
