@@ -16,6 +16,16 @@ State at 00:30 PST 12-04 (run 4713, hand-off `waiting`):
   code) here; go1297.done last. Task cap 4 jobs. At 00:24 PST the submit was refused by sulphur's hold
   blx04.test-hold (task 8534, expires 05:19 PST 12-04); the chain retries every 60 s. No job id yet.
 
+State at 01:27 PST 12-04 (run 4723):
+- Head run passed on 915bba64fe7a (tree copy data/t1297/tree-915bba64fe7a equals the head): blx04 job 604 (plan seq,
+  serving's calls from ltx-server 9c22d25fa) 6 clips, all 5 pairs bit-equal (rows-seq.txt); job 606 (plan tree) both
+  device tests passed (task switch with the tower dropped; weights switch). Job 609 (plan refill, ltx-server
+  92c215187) queued since 01:14 PST behind Quad's 607 and sulphur's 608.
+- Push: `ttp push --detach` from the task branch at 01:25 PST, marker
+  tt-project/state/pushes/t1297-20261204-092522-3230280.json. After it: steps 3-4 below (landed note, receipt o490,
+  `ttp note --reply c3dc6e4911d72e1d`), refill rows when job 609 ends:
+  `rows1297.py t1297:refill/v1t-ref-1 t1297:seq/v1t-freshref-1 t1297:refill/v1t-taskback-1 t1297:refill/v1t-fresh-1`.
+
 One line (TS-L): a module with no entry gets one because the table is filled again from the pipeline's current
 modules by the build's rules: a new module (the ref2v video encoder, an audio encoder built later) gets a new
 entry, a replacement (an assigned transformer, a rebuilt vision tower) takes the place of the one it replaces; no

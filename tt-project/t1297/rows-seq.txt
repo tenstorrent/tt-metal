@@ -1,0 +1,6 @@
+# rows1297.py on blx04 job 604's clips (head 915bba64fe7a, serving's calls from ltx-server 9c22d25fa), 01:24 PST 12-04
+ROW {"a": "t1297:seq/v1tm025-swapped-1", "b": "t1290:fin/v1tm025-fresh-1", "crc_a": "442beac0", "crc_b": "442beac0", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:seq/v1t-back-1", "b": "t1297:seq/v1t-fresh-1", "crc_a": "e771c80c", "crc_b": "e771c80c", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:seq/v1t-ref-1", "b": "t1297:seq/v1t-freshref-1", "crc_a": "25702f90", "crc_b": "25702f90", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:seq/v1t-taskback-1", "b": "t1297:seq/v1t-fresh-1", "crc_a": "e771c80c", "crc_b": "e771c80c", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:seq/v1t-fresh-1", "b": "t1290:s4a/v1t-fresh-1", "crc_a": "e771c80c", "crc_b": "e771c80c", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
