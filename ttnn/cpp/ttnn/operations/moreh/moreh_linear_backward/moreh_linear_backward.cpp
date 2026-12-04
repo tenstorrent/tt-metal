@@ -40,10 +40,10 @@ void get_tensor_dim(ttsl::SmallVector<uint32_t>& dim, const ttnn::Shape& shape) 
 }
 
 inline void moreh_linear_backward_validate(
-    const Tensor& /*output_grad*/,
+    const Tensor& output_grad,
     const Tensor& input,
     const Tensor& weight,
-    const std::optional<const Tensor>& bias,
+    const std::optional<const Tensor>& /*bias*/,
     const std::optional<const Tensor>& input_grad,
     const std::optional<const Tensor>& weight_grad,
     const std::optional<const Tensor>& bias_grad) {
@@ -61,14 +61,14 @@ inline void moreh_linear_backward_validate(
         const auto& bias_grad_tensor = bias_grad.value();
         TT_FATAL(
             is_scalar(bias_grad_tensor) || is_1d_tensor(bias_grad_tensor), "bias_grad tensor should be 1d or scalar");
-        // The bias-grad kernel walks the bias features; a bias_grad with a different last
-        // dimension leaves part of the buffer unwritten and reads past the rest.
-        if (bias.has_value() && !is_scalar(bias_grad_tensor)) {
+        // The bias-grad kernel writes one tile per output_grad width tile, so a narrower
+        // bias_grad would be written past its end instead of being rejected.
+        if (!is_scalar(bias_grad_tensor)) {
             TT_FATAL(
-                bias_grad_tensor.logical_shape()[-1] == bias->logical_shape()[-1],
-                "bias_grad last dimension {} must match the bias last dimension {}",
+                bias_grad_tensor.logical_shape()[-1] == output_grad.logical_shape()[-1],
+                "bias_grad last dimension {} must match the output_grad last dimension {}",
                 bias_grad_tensor.logical_shape()[-1],
-                bias->logical_shape()[-1]);
+                output_grad.logical_shape()[-1]);
         }
     }
 }
