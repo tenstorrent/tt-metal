@@ -62,6 +62,7 @@ from .mhc_mix import mhc_mix
 from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
                         mhc_post_stats, mhc_stats)  # fmt: skip
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+from . import router_fpu as rfpu
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
 
@@ -1441,6 +1442,8 @@ class CoreMultiHeadMoE(Module):
         `router_lanes` accumulator lanes, held in L1 when `router_l1` (else DRAM, or if L1 is too full).
         Low-precision configuration (`router_matmul`): three bf16 matmuls over the gate split into bf16 parts (lossy:
         ttnn.matmul accumulates below fp32; top-6 agreement with fp64 0.9976, sub-agent a2)."""
+        if rfpu.FPU["on"] and not self.router_matmul:  # a60: exact-lane matrix-unit route (router_fpu.py)
+            return rfpu.router_logits_fpu(x_heads, self.gate.data)
         if self.router_matmul:
             h, d, e = x_heads.shape[1], self.d, self.num_experts
             parts = self._const("gate_parts", lambda: self._split_bf16(ttnn.reshape(self.gate.data, [1, h, d, e])))
@@ -1541,7 +1544,8 @@ class CoreMultiHeadMoE(Module):
         h, s = x_heads.shape[1], x_heads.shape[2]
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         scores = sb = None
-        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul:
+        rfpu.maybe_compare(self, x_heads)
+        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul and not rfpu.FPU["on"]:
             # a36: sigmoid and the bias add in the router kernel's epilogue (router2 / router4), checked bitwise
             mode = 4 if a36k.A36["router4"] and self._router4_balanced(x_heads) else True if a36k.A36["router2"] else None
             if mode is not None:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -100,6 +101,58 @@ def split_x(x_heads: ttnn.Tensor, wx: int, n: int, fp32: bool = False) -> list[t
             r = ttnn.subtract(r, q)
         out.append(q if fp32 else ttnn.typecast(q, ttnn.bfloat16))
     return out
+
+
+# MAGI2_ROUTER_CMP=<n>: on n router calls (every MAGI2_ROUTER_CMP_STRIDE-th, default 97) compare the SFPU kernel's and
+# the FPU route's logits with fp64 on the host for every 4th device (real activations); logged as "ROUTER CMP".
+RCMP = {"n": int(os.environ.get("MAGI2_ROUTER_CMP", "0")), "stride": int(os.environ.get("MAGI2_ROUTER_CMP_STRIDE", "97")),
+        "calls": 0, "done": 0, "acc": []}  # fmt: skip
+
+
+def maybe_compare(moe, x_heads: ttnn.Tensor) -> None:
+    if not RCMP["n"]:
+        return
+    RCMP["calls"] += 1
+    if (RCMP["calls"] - 1) % RCMP["stride"] or RCMP["done"] >= RCMP["n"]:
+        return
+    RCMP["done"] += 1
+    on = FPU["on"]
+    FPU["on"] = False
+    try:
+        kern = moe.router_logits(x_heads)
+    finally:
+        FPU["on"] = on
+    fpu = router_logits_fpu(x_heads, moe.gate.data)
+    xs, ks, fs = (ttnn.get_device_tensors(t) for t in (x_heads, kern, fpu))
+    gs, bs = ttnn.get_device_tensors(moe.gate.data), ttnn.get_device_tensors(moe.expert_bias.data)
+    tot = {"rows": 0, "kernel_changed": 0, "fpu_changed": 0, "fpu_vs_kernel_changed": 0, "kernel_max_rel": 0.0,
+           "fpu_max_rel": 0.0, "kernel_max_ulp": 0.0, "fpu_max_ulp": 0.0, "kernel_sum_rel": 0.0, "fpu_sum_rel": 0.0,
+           "n": 0}  # fmt: skip
+    for dv in range(0, len(xs), 4):
+        x = ttnn.to_torch(xs[dv]).double()[0]  # [h, R, d]
+        g = ttnn.to_torch(gs[dv]).double().reshape(x.shape[0], x.shape[-1], -1)
+        b = ttnn.to_torch(bs[dv]).double().reshape(x.shape[0], 1, -1)
+        live = x.abs().amax(-1) > 0  # [h, R] (padding rows are zero)
+        ref = torch.einsum("hsd,hde->hse", x, g)
+        scale = torch.einsum("hsd,hde->hse", x.abs(), g.abs()).clamp(min=1e-30)
+        ulp = torch.ldexp(torch.ones_like(ref), torch.frexp(ref.float())[1].to(torch.int32) - 24).double()
+        ridx = torch.topk(torch.sigmoid(ref) + b, k=6, dim=-1).indices.sort(-1).values
+        idx = {}
+        for name, t in (("kernel", ks[dv]), ("fpu", fs[dv])):
+            got = ttnn.to_torch(t).double()[0][:, : x.shape[1]]
+            err = (got - ref).abs()
+            rel, eu = err / scale, err / ulp
+            tot[f"{name}_max_rel"] = max(tot[f"{name}_max_rel"], rel[live].max().item())
+            tot[f"{name}_max_ulp"] = max(tot[f"{name}_max_ulp"], eu[live].max().item())
+            tot[f"{name}_sum_rel"] += rel[live].mean(-1).sum().item()
+            idx[name] = torch.topk(torch.sigmoid(got) + b, k=6, dim=-1).indices.sort(-1).values
+            tot[f"{name}_changed"] += int(((idx[name] != ridx).any(-1) & live).sum())
+        tot["fpu_vs_kernel_changed"] += int(((idx["fpu"] != idx["kernel"]).any(-1) & live).sum())
+        tot["rows"] += int(live.sum())
+    RCMP["acc"].append(tot)
+    a = {k: sum(t[k] for t in RCMP["acc"]) for k in ("rows", "kernel_changed", "fpu_changed", "fpu_vs_kernel_changed")}
+    logger.info(f"ROUTER CMP call {RCMP['calls']}: {tot}; cumulative {a}, kernel mean_rel "
+                f"{tot['kernel_sum_rel'] / max(tot['rows'], 1):.3g}, fpu mean_rel {tot['fpu_sum_rel'] / max(tot['rows'], 1):.3g}")  # fmt: skip
 
 
 _CFG: dict = {}
