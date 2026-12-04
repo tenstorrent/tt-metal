@@ -75,6 +75,9 @@ constexpr uint32_t pv_fold = get_named_compile_time_arg_val("recipe_pv_fold");
 // dequantized latent; the RoPE tiles after them keep all three), and PV (V = the latent) runs phase 0 of its HiFi2.
 constexpr uint32_t qk_short_srca_tiles = get_named_compile_time_arg_val("recipe_qk_short_srca_tiles");
 constexpr bool pv_short_srca = get_named_compile_time_arg_val("recipe_pv_short_srca") != 0;
+// A power of two (FP32 bits; 0: none) every normalized output row is multiplied by, folded into the normalization's
+// reciprocal 1 / l (exact): the sparse fused dequant's 2^-OFFSET, whose V carries 2^OFFSET.
+constexpr uint32_t output_scale = get_named_compile_time_arg_val("recipe_output_scale");
 
 constexpr bool k_tail = k_primary_rows > 0;
 constexpr bool sink = sink_cb != 0;

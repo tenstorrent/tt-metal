@@ -30,6 +30,18 @@ namespace ckernel::sfpu {
 constexpr uint32_t kSdpaSfpuAddrMod6 = recipe::wormhole ? ADDR_MOD_2 : ADDR_MOD_6;
 constexpr uint32_t kSdpaSfpuAddrMod7 = recipe::wormhole ? ADDR_MOD_3 : ADDR_MOD_7;
 
+// The first column of dest tile 0 (a row's 1 / l, VectorMode::C) times a power of two: recipe::output_scale, folded
+// into the BF16-state normalization's reciprocal.
+template <uint32_t factor_bits>
+inline void calculate_sdpa_first_column_scale() {
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+    constexpr float factor = __builtin_bit_cast(float, factor_bits);
+    for (int d = 0; d < 4; ++d) {
+        sfpi::dst_reg[0] = sfpi::dst_reg[0] * factor;
+        sfpi::dst_reg += 2;
+    }
+}
+
 // Attention sink (recipe::sink): dest tile 0's first column (a row's denominator l) += k * exp(scale * (sink - m)),
 // with m in dest tile 1's first column (the maxima the row's P were taken against). k is the score exp's mean factor
 // (on average P = k * exp(scale * (s - m)), and l sums P), so the sink weighs like one more key with logit `sink`.
