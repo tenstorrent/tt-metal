@@ -1126,6 +1126,9 @@ ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI
 
 
 def padded_len(n: int, sp: int) -> int:
+    force = ROW_PAD.get("force")  # (tests: the next sequences' padded length, list consumed in order)
+    if force:
+        return force.pop(0)
     q = TILE * sp * max(1, ROW_PAD["tp"])
     return math.ceil(n / q) * q
 

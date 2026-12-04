@@ -308,7 +308,7 @@ def _arm_apply(arm, tm, lm, a36k, rk, defaults):
     rk.SFPI["gc4"] = "gc4" in toks
     for k in ("postrot", "qkrm"):  # a42 kernels ported by a50 (bit-identical, opt-in)
         a36k.A36[k] = k in toks
-    return "pad4" in toks
+    return next((t for t in ("pad4", "padB", "padC") if t in toks), "pad1")
 
 
 @MESH
@@ -335,11 +335,15 @@ def test_rowsplit_ab(mesh_device):
     model.speculate, model.trace = False, False
     defaults = {"colsplit": dict(tm.COLSPLIT), "sk": tm.PRESK_CORES, "router4": a36k.A36["router4"]}
     inputs = {}
-    for pad in (False, True):
-        lm.ROW_PAD["tp"] = model.layout.tp if pad else 1
+    sp = model.layout.sp
+    # padB / padC: only the pair's total rows per device in whole tiles per TP device (seq rows per device forced)
+    force = {"padB": [7232 * sp, 7360 * sp], "padC": [7264 * sp, 7328 * sp]}
+    for pad in sorted({_arm_apply(a, tm, lm, a36k, rk, defaults) for a in arms}):
+        lm.ROW_PAD["tp"] = model.layout.tp if pad == "pad4" else 1
+        lm.ROW_PAD["force"] = list(force.get(pad, []))
         inputs[pad] = _full_inputs(pipe, model, seconds)
-        logger.info(f"rowsplit ab: pad {pad}: rows per device {inputs[pad][0].local}")
-    lm.ROW_PAD["tp"] = 1
+        logger.info(f"rowsplit ab: {pad}: rows per device {inputs[pad][0].local}")
+    lm.ROW_PAD["tp"], lm.ROW_PAD["force"] = 1, None
 
     def step(pad):
         pair, pair_rows, tv, ta = inputs[pad]
