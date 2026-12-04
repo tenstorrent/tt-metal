@@ -140,6 +140,16 @@ TEST_F(ProgramSpecFabric1DTest, CPU_TwoFabricMuxesOnOneNodeFail) {
         ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpecs 'mux' and 'other' run on the same node")));
 }
 
+TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxOnNodeOutsideComputeGridFails) {
+    // A fabric mux runs on a node of the compute grid.
+    experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
+    mux.node = NodeCoord{fixture_device().compute_with_storage_grid_size().x, 0};
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(mux);
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' targets node")));
+}
+
 TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxWith65ClientsFails) {
     // A V2 mux has at most 64 clients; each node of each client kernel is one client.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(
