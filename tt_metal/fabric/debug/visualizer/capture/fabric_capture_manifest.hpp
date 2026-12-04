@@ -109,7 +109,7 @@ struct CapturePlan {
     uint32_t l1_size_bytes = 0;
     // The arch areas the manifest marks multi_sampled, the same on every router core, in the manifest's order.
     std::vector<MultiSampledRegion> multi_sampled_arch_areas;
-    // In the order they're read (manifest::k_core_registers): the low wall clock word latches the high one.
+    // In the order they're read: soft_reset, then the low wall clock word, which latches the high one.
     std::vector<CoreRegister> core_registers;
     // The chips this rank owns, in the manifest's order. Other ranks' chips are left out.
     std::vector<PlannedChip> chips;

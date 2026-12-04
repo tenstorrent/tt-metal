@@ -297,31 +297,40 @@ doesn't matter how the devices are numbered or which are visible. Capture fails 
 
 ## Testing
 
-- `fabric_capture_unit_tests` (in `tests/tt_metal/tt_fabric/fabric_capture/`) are device-free and link only the
-core. They cover:
-  - matching: every `ChipLocation` and `CoreLocation` case;
-  - the files: each read's offset finds its bytes, a round's as well as the full read's, a capture never replaces
+How the visualizer's tests are laid out and run, for every component, is in the tests'
+[README](../../../../../tests/tt_metal/tt_fabric/fabric_visualizer/README.md). This section covers what's specific to
+capture. Its tests are under `tests/tt_metal/tt_fabric/fabric_visualizer/capture/`.
+
+**Unit tests** (`unit/`, built as `fabric_capture_unit_tests`) need no device and link only `fabric_capture_core`.
+They cover:
+
+- matching: every `ChipLocation` and `CoreLocation` case;
+- the files: each read's offset finds its bytes, a round's as well as the full read's, a capture never replaces
   another, and an unfinished `.bin` leaves nothing behind;
-  - the record: one with every optional part (rounds, a failed round read, a router with no rounds) reads back and
+- the record: one with every optional part (rounds, a failed round read, a router with no rounds) reads back and
   writes again as the same JSON, and the reader fails on a key it doesn't read, a key it can't find, another kind or
   version, and a spelling the writer wouldn't write.
-- **The manifest fixtures** (`Manifest*Fixture` in `fabric_unit_tests`) check capture against real manifests, on
-every mock cluster `tests/scripts/run_fabric_manifest_tests.sh` brings up:
-  - `CapturePlan` reads each manifest through capture and checks the plan against the live fabric: ranks, the HAL's
-  L1 range and core registers, the multi-sampled arch areas, each router's channel, chip id and stream registers. It also matches the plan against
-  `collect_umd_cluster_facts` on the mock cluster's UMD driver, which must find every router.
-  - `Manifest1DFixture.CaptureRank*` run `capture_rank` end to end on a T3K's manifest, with a fake reader whose bytes
-  come from each read's chip, core and address, and read the result back with `load_capture`:
-    - every router's rounds read the core registers and only the multi-sampled regions, its full read reads the core
-    registers, the L1 and each stream register once, and every read's bytes come back as read;
-    - zero rounds reads each core in full only;
-    - dropping a chip and failing a core's full L1 read still writes the capture, and says what's missing;
-    - failing a round's read ends that router's rounds, and its full read still happens.
 
-  Each reads the record it wrote back and writes it again, which must give the same JSON.
+**Device checks** (`device/capture_live_checks.cpp`) run in every visualizer fixture, on the manifest that fixture's
+fabric wrote. Each reads the manifest from its file, the way the capture tool does.
 
-  Mock chips don't read, so these use a fake `DeviceReader`. UMD's reads themselves need hardware, which these don't
-  cover.
+- `Capture_Plan` checks capture's plan against the live fabric: the ranks, the HAL's L1 range and core registers, the
+  multi-sampled arch areas, and each router's channel, chip id and stream registers. It also matches the plan against
+  `collect_umd_cluster_facts` on the cluster's UMD driver, which must find every router.
+- The end-to-end checks run `capture_rank` on the whole rank and read the result back with `load_capture`:
+  - `Capture_EndToEnd`: every router's rounds read the core registers and only the multi-sampled regions; its full
+    read reads the core registers, the L1 and each stream register once; and every read's bytes come back as read.
+  - `Capture_NoRounds`: zero rounds reads each core in full only.
+  - `Capture_RecordsWhatItCouldNotRead`: a missing chip and a core whose full L1 read fails still give a capture,
+    and the record says what's missing.
+  - `Capture_StopsRoundsAtAFailedRead`: a failed round read ends that router's rounds, and its full read still
+    happens.
+
+  Each also reads the record it wrote back and writes it again, which must give the same JSON. They run only where
+  every router's L1 on the rank adds up to 64 MiB or less, and skip on bigger clusters, such as a galaxy.
+
+Mock chips don't read, so the end-to-end checks use `FakeDeviceReader`, a `DeviceReader` whose bytes come from each
+read's chip, core and address. UMD's reads themselves need hardware, which these tests don't cover.
 
 ## Limits and future work
 

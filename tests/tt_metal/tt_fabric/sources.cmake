@@ -88,21 +88,23 @@ set(FABRIC_MANIFEST_UNIT_TESTS_SRC
     fabric_visualizer/manifest/unit/test_validators.cpp
 )
 
+# Fabric capture's device-free tests, in their own binary.
+set(FABRIC_CAPTURE_UNIT_TESTS_SRC
+    fabric_visualizer/capture/unit/test_fabric_capture_files.cpp
+    fabric_visualizer/capture/unit/test_fabric_capture_record.cpp
+    fabric_visualizer/capture/unit/test_fabric_capture_targets.cpp
+)
+
 # The fabric visualizer's device fixtures: each brings up fabric once per config and runs every component's checks.
 set(FABRIC_VISUALIZER_DEVICE_TESTS_SRC
     fabric_visualizer/fixture/visualizer_fixture.cpp
     fabric_visualizer/fixture/test_visualizer_fixtures.cpp
     fabric_visualizer/manifest/device/manifest_live_checks.cpp
     fabric_visualizer/manifest/support/manifest_checks.cpp
+    fabric_visualizer/capture/device/capture_live_checks.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)
-
-set(UNIT_TESTS_FABRIC_CAPTURE_SRC
-    fabric_capture/test_fabric_capture_files.cpp
-    fabric_capture/test_fabric_capture_record.cpp
-    fabric_capture/test_fabric_capture_targets.cpp
-)
 
 set(TEST_SYSTEM_HEALTH_SMOKE_SOURCES system_health/test_system_health.cpp)
 
