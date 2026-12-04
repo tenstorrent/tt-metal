@@ -476,37 +476,57 @@ ALWI void op_attend(uint32_t nch, bool masked) {
 
 ALWI void op_combine(uint32_t nst) {
     tc_rewind(CB_WS);
+    tc_rewind(CB_EW);  // batches of 3 never straddle the ring end
     cb_wait_front(CB_MB, 1);
     cb_wait_front(CB_W01, 1);
     cb_wait_front(CB_MST, MAXSTACK);
     cb_wait_front(CB_LST, MAXSTACK);
     cb_wait_front(CB_OST, 8 * MAXSTACK);
     cb_wait_front(CB_G, 8);
-    for (uint32_t s = 0; s < nst; ++s) {
-        cb_reserve_back(CB_EW, 1);
+    // W_s = W01 * exp(m_s - m) (bcast rows), 3 stacks per DST acquire (m in DST 3; inits once per acquire)
+    for (uint32_t s0 = 0; s0 < nst; s0 += 3) {
+        const uint32_t m = nst - s0 < 3 ? nst - s0 : 3;
+        cb_reserve_back(CB_EW, m);
         tile_regs_acquire();
-        load(CB_MST, s, 0);
-        load(CB_MB, 0, 1);
-        sfsub(0, 1, 0);
+        reconfig_data_format_srca(CB_MST);
+        copy_init(CB_MST);
+        for (uint32_t j = 0; j < m; ++j) {
+            copy_tile(CB_MST, s0 + j, j);
+        }
+        load(CB_MB, 0, 3);
+        sub_binary_tile_init();
+        for (uint32_t j = 0; j < m; ++j) {
+            sub_binary_tile(j, 3, j, VectorMode::R);
+        }
         exp_tile_init();
-        exp_tile(0, VectorMode::R);
+        for (uint32_t j = 0; j < m; ++j) {
+            exp_tile(j, VectorMode::R);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_EW);
+        pack_reconfig_data_format(CB_EW);
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, CB_EW);
+        }
         tile_regs_release();
-        cb_push_back(CB_EW, 1);
-        cb_wait_front(CB_EW, 1);
-        cb_reserve_back(CB_WS, 1);
+        cb_push_back(CB_EW, m);
+        cb_wait_front(CB_EW, m);
+        cb_reserve_back(CB_WS, m);
         tile_regs_acquire();
         reconfig_data_format(CB_W01, CB_EW);
         mul_bcast_rows_init(CB_W01, CB_EW);
-        mul_tiles_bcast_rows(CB_W01, CB_EW, 0, 0, 0);
+        for (uint32_t j = 0; j < m; ++j) {
+            mul_tiles_bcast_rows(CB_W01, CB_EW, 0, j, j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_WS);
+        pack_reconfig_data_format(CB_WS);
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, CB_WS);
+        }
         tile_regs_release();
-        cb_push_back(CB_WS, 1);
-        cb_pop_front(CB_EW, 1);
+        cb_push_back(CB_WS, m);
+        cb_pop_front(CB_EW, m);
     }
     cb_wait_front(CB_WS, nst);
     // 1 / l

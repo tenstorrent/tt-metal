@@ -106,7 +106,7 @@ CB_GROUPS = [
     [("KV", BF16, 2048, 16 * CHMAX)],
     [("MB", FP32, 4096, 1)],
     [("W01", FP32, 4096, 1)],
-    [("EW", FP32, 4096, 1)],
+    [("EW", FP32, 4096, 3)],  # combine: 3 stacks per DST acquire
     [("LINV", FP32, 4096, 1)],
     [("OST", FP32, 4096, 8 * MAXSTACK)],
     [("ZERO", U32, 4096, 1)],

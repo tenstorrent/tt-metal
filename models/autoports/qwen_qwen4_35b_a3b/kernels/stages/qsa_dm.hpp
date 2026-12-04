@@ -17,6 +17,10 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
+// size-optimized DM code (kernel config budget); scoped to this header
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+
 namespace qsa {
 
 // scratch (CB_SCR) byte offsets
@@ -612,7 +616,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
     }
 }
 
-FORCE_INLINE void qsa_brisc(const DmArgs& args) {
+__attribute__((noinline)) void qsa_brisc(const DmArgs& args) {
     Ctx x;
     x.init(args);
     ts_init(x, 0);
@@ -1178,7 +1182,7 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     noc_async_write_barrier();
 }
 
-FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
+__attribute__((noinline)) void qsa_ncrisc(const DmArgs& args) {
     Ctx x;
     x.init(args);
     ts_init(x, 1);
@@ -1287,3 +1291,5 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
 #endif  // COMPILE_FOR_NCRISC
 
 }  // namespace qsa
+
+#pragma GCC pop_options
