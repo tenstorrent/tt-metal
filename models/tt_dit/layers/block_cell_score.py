@@ -17,6 +17,10 @@ ring of ``S`` devices with ``rows`` tokens each (``pc = rows / 16`` cells, ``pc_
 block pair, ``S`` the cell score matrix and ``f_u > 0`` one factor per row: the row order and proportions of the
 reference's log-sum-exp scores.
 
+``dba`` (blocks of 8 cells): ``weights[u, v]`` = the sum over the cell pairs of the block pair of
+``softmax(S / (2 * 16 * sqrt(D)))``, the softmax of a query cell taken over the real key cells of all shards: a row
+sums to the number of real cells of its query block.
+
 The kernels (``kernels/block_cell_score``) keep each core's reduced-Q tile rows resident and stream the head's reduced
 K once; the cores of a head split its Q tile rows. ``update`` writes the request's real cell counts into a buffer whose
 shape depends only on the constructor arguments, in place when traced, so one capture replays for every request.
@@ -52,7 +56,7 @@ L1_CB_BUDGET = 1_300_000
 # exp(GROWTH_LIMIT) bounds every exponential of a row against its reference; past it the reference is raised.
 GROWTH_LIMIT = 32 * math.log(2.0)
 CB_Q, CB_K, CB_CONST, CB_BIAS, CB_META, CB_META_W, CB_P, CB_E, CB_REF = range(9)
-CB_FLAG, CB_REF_NEW, CB_ALPHA, CB_STAT, CB_FAC, CB_F, CB_EF, CB_W = range(9, 17)
+CB_FLAG, CB_REF_NEW, CB_ALPHA, CB_STAT, CB_FAC, CB_F, CB_EF, CB_W, CB_PART, CB_Z = range(9, 19)
 
 
 def _f32_bits(x: float) -> int:
@@ -69,7 +73,9 @@ def score_scale(mode: str, head_dim: int) -> float:
 
 
 class BlockCellScore:
-    """Block weights for one shape (mode, local heads, head dim, local rows, SP factor)."""
+    """Block weights for one shape (mode, local heads, head dim, local rows, SP factor). ``math_fidelity`` is the
+    score matmul's; the selector matmuls that sum cells into blocks run at HiFi4. ``growth_limit`` (nats) is how far a
+    scaled score may pass its row's reference before the reference is raised."""
 
     def __init__(
         self,
@@ -81,8 +87,9 @@ class BlockCellScore:
         rows: int,
         mode: str,
         math_fidelity=ttnn.MathFidelity.HiFi4,
+        growth_limit: float = GROWTH_LIMIT,
     ) -> None:
-        assert mode == SUBBLOCK, mode
+        assert mode in BLOCK_CELLS, mode
         assert rows % CELL == 0 and head_dim % TILE == 0, (rows, head_dim)
         self.mesh_device = mesh_device
         self.sp_axis = sp_axis
@@ -92,6 +99,7 @@ class BlockCellScore:
         self.head_dim = head_dim
         self.mode = mode
         self.math_fidelity = math_fidelity
+        self.growth_limit = growth_limit
         self.block_cells = BLOCK_CELLS[mode]
         self.cell_dim = head_dim if mode == SUBBLOCK else head_dim * (CELL // 2)
         self.cells = rows // CELL
@@ -99,6 +107,10 @@ class BlockCellScore:
         self.nb = -(-self.cells // self.block_cells)
         self.nb_pad = _round_up(self.nb, TILE)
         self.scale = score_scale(mode, head_dim)
+        self.softmax = mode == DBA
+        # K column tiles per step: one DBA column tile is as many tiles as a whole SubBlock group.
+        self.step_tiles = 1 if mode == DBA else self.block_cells
+        self.n_consts = N_FIXED_CONSTS + self.block_cells + int(self.softmax)
         # The cores of a head split its Q tile rows; a core holds at most resident_rows of them.
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid_x = grid.x
@@ -110,15 +122,17 @@ class BlockCellScore:
             raise ValueError(f"block_cell_score circular buffers need {self.cb_bytes(self.resident_rows)} B of L1")
 
         g = self.block_cells
-        consts = torch.zeros(N_FIXED_CONSTS + g, TILE, TILE)
+        consts = torch.zeros(self.n_consts, TILE, TILE)
         consts[1] = SENTINEL
         cell = torch.arange(TILE)
         # Selector i sums the g cells of a block into column i * 32 / g + block: tile i of a group on the key side,
-        # selector 0 on the (transposed) query side.
+        # selector 0 on the (transposed) query side. The softmax's row sums come from an all-ones tile.
         for i in range(g):
             consts[N_FIXED_CONSTS + i, cell, i * (TILE // g) + cell // g] = 1.0
+        if self.softmax:
+            consts[N_FIXED_CONSTS + g] = 1.0
         self.consts = from_torch(
-            consts.reshape(1, 1, (N_FIXED_CONSTS + g) * TILE, TILE), device=mesh_device, dtype=ttnn.bfloat16
+            consts.reshape(1, 1, self.n_consts * TILE, TILE), device=mesh_device, dtype=ttnn.bfloat16
         )
         self.weights = from_torch(
             torch.zeros(1, num_heads, self.nb_pad, self.sp_factor * self.nb_pad),
@@ -157,27 +171,33 @@ class BlockCellScore:
 
     def _cb_sizes(self, nq: int) -> list[tuple[int, int, int, object]]:
         """(index, pages, page bytes, dtype) of every circular buffer of a core with ``nq`` resident Q tile rows."""
-        g, ct = self.block_cells, self.cell_dim // TILE
+        ks, ct = self.step_tiles, self.cell_dim // TILE
         nbgt = self.sp_factor * self.nb_pad // TILE
         bf16, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
-        return [
+        sizes = [
             (CB_Q, nq * ct, TILE_BYTES_BF16, bf16),
-            (CB_K, 2 * g * ct, TILE_BYTES_BF16, bf16),
-            (CB_CONST, N_FIXED_CONSTS + g, TILE_BYTES_BF16, bf16),
+            (CB_K, 2 * ks * ct, TILE_BYTES_BF16, bf16),
+            (CB_CONST, self.n_consts, TILE_BYTES_BF16, bf16),
             (CB_BIAS, 2, TILE_BYTES_FP32, f32),
             (CB_META, 1, META_WORDS * 4, u32),
-            (CB_META_W, 1, META_WORDS * 4, u32),
-            (CB_P, nq * g, TILE_BYTES_FP32, f32),
+            (CB_P, nq * ks, TILE_BYTES_FP32, f32),
             (CB_E, nq * nbgt, TILE_BYTES_FP32, f32),
             (CB_REF, nq, TILE_BYTES_FP32, f32),
             (CB_FLAG, 1, TILE_BYTES_FP32, f32),
             (CB_REF_NEW, 1, TILE_BYTES_FP32, f32),
             (CB_ALPHA, 1, TILE_BYTES_FP32, f32),
-            (CB_STAT, nq, TILE_BYTES_FP32, f32),
-            (CB_FAC, nq, TILE_BYTES_FP32, f32),
             (CB_F, nq, TILE_BYTES_FP32, f32),
             (CB_EF, nq, TILE_BYTES_FP32, f32),
             (CB_W, 2 * nq, TILE_BYTES_FP32, f32),
+        ]
+        if self.softmax:
+            # The open tile of a group between its steps, and the row sums.
+            return sizes + [(CB_PART, nq, TILE_BYTES_FP32, f32), (CB_Z, nq, TILE_BYTES_FP32, f32)]
+        # The references' round trip through the writer.
+        return sizes + [
+            (CB_META_W, 1, META_WORDS * 4, u32),
+            (CB_STAT, nq, TILE_BYTES_FP32, f32),
+            (CB_FAC, nq, TILE_BYTES_FP32, f32),
         ]
 
     def _build(self, q: ttnn.Tensor, k: ttnn.Tensor) -> ttnn.MeshProgramDescriptor:
@@ -208,20 +228,25 @@ class BlockCellScore:
             ("cores_per_head", cph),
             ("grid_x", nx),
             ("num_shards", S),
+            ("step_tiles", self.step_tiles),
+            ("softmax", int(self.softmax)),
+            ("score_fidelity", int(self.math_fidelity.value)),
             ("scale_bits", _f32_bits(self.scale)),
-            ("grow_bits", _f32_bits(GROWTH_LIMIT / self.scale)),
+            ("grow_bits", _f32_bits(self.growth_limit / self.scale)),
         ]
         counts = self.cell_counts.value
         config = ttnn.ComputeConfigDescriptor(
-            math_fidelity=self.math_fidelity,
+            math_fidelity=ttnn.MathFidelity.HiFi4,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             dst_full_sync_en=True,
         )
         # Exact fp32 copies of the sums, references and factors.
+        exact = {CB_BIAS, CB_E, CB_REF, CB_REF_NEW, CB_ALPHA, CB_FAC, CB_F, CB_PART, CB_Z}
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (CB_BIAS, CB_E, CB_REF, CB_REF_NEW, CB_ALPHA, CB_FAC, CB_F):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        for i, *_ in self._cb_sizes(1):
+            if i in exact:
+                modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         config.unpack_to_dest_mode = modes
 
         def kernel(name: str, tensors: list[ttnn.Tensor], kernel_config) -> ttnn.KernelDescriptor:

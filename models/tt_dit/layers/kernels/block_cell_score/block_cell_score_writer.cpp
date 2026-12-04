@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// block_cell_score writer. After the K pass compute hands over one statistics tile per resident Q tile row (column 0
-// = the row reference of each cell) and gets one factor tile back, the same tile with column 0 replaced by the
-// reference common to the cell's block: the largest reference of the block's real cells, or PAD_REF for a pad cell
-// (its factor exp(scale (ref - PAD_REF)) is 0).
+// block_cell_score writer. Without softmax, after the K pass compute hands over one statistics tile per resident Q
+// tile row (column 0 = the row reference of each cell) and gets one factor tile back, the same tile with column 0
+// replaced by the reference common to the cell's block: the largest reference of the block's real cells, or PAD_REF
+// for a pad cell (its factor exp(scale (ref - PAD_REF)) is 0).
 //
 // Then, per weight column tile j and resident row r, one fp32 tile from compute whose rows [0, 32 / G) are the block
 // rows of Q tile row i = first + r. They are stored as a partial tile, two runs of (32 / G) * 64 B (left and right
@@ -38,6 +38,7 @@ void kernel_main() {
     constexpr uint32_t CPH = get_named_compile_time_arg_val("cores_per_head");
     constexpr uint32_t NX = get_named_compile_time_arg_val("grid_x");
     constexpr uint32_t S = get_named_compile_time_arg_val("num_shards");
+    constexpr bool SOFTMAX = get_named_compile_time_arg_val("softmax") == 1;
     constexpr uint32_t NBGT = S * NBPT;
     constexpr uint32_t BAND_ROWS = 32 / G;
     constexpr uint32_t RUN_BYTES = BAND_ROWS * 64;
@@ -48,41 +49,44 @@ void kernel_main() {
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     const Rows rows = rows_of_core<QT, CPH>(ci);
     const auto weights = TensorAccessor(w_args, get_common_arg_val<uint32_t>(0));
-    const auto meta = TensorAccessor(meta_args, get_common_arg_val<uint32_t>(1));
+    [[maybe_unused]] const auto meta = TensorAccessor(meta_args, get_common_arg_val<uint32_t>(1));
 
     Noc noc;
-    CircularBuffer cmeta(cb_meta_w), cstat(cb_stat), cfac(cb_fac), cw(cb_w);
-    cmeta.reserve_back(1);
-    noc.async_read(meta, cmeta, META_BYTES, {.page_id = 0}, {.offset_bytes = 0});
-    noc.async_read_barrier();
-    const uint32_t local_real = CoreLocalMem<volatile uint32_t>(cmeta.get_write_ptr())[META_LOCAL];
+    CircularBuffer cw(cb_w);
+    if constexpr (!SOFTMAX) {
+        CircularBuffer cmeta(cb_meta_w), cstat(cb_stat), cfac(cb_fac);
+        cmeta.reserve_back(1);
+        noc.async_read(meta, cmeta, META_BYTES, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        const uint32_t local_real = CoreLocalMem<volatile uint32_t>(cmeta.get_write_ptr())[META_LOCAL];
 
-    cstat.wait_front(rows.count);
-    cfac.reserve_back(rows.count);
-    for (uint32_t r = 0; r < rows.count; ++r) {
-        CoreLocalMem<volatile uint32_t> src(cstat.get_read_ptr() + r * FP32_TILE);
-        CoreLocalMem<volatile uint32_t> dst(cfac.get_write_ptr() + r * FP32_TILE);
-        for (uint32_t w = 0; w < FP32_TILE / 4; ++w) {
-            dst[w] = src[w];
-        }
-        const uint32_t cell0 = (rows.first + r) * 32;
-        for (uint32_t m0 = 0; m0 < 32; m0 += G) {
-            bool any = false;
-            int32_t best = 0;
-            for (uint32_t m = m0; m < m0 + G && cell0 + m < local_real; ++m) {
-                const int32_t key = order_key(src[tile_word(m, 0)]);
-                best = (any && best > key) ? best : key;
-                any = true;
+        cstat.wait_front(rows.count);
+        cfac.reserve_back(rows.count);
+        for (uint32_t r = 0; r < rows.count; ++r) {
+            CoreLocalMem<volatile uint32_t> src(cstat.get_read_ptr() + r * FP32_TILE);
+            CoreLocalMem<volatile uint32_t> dst(cfac.get_write_ptr() + r * FP32_TILE);
+            for (uint32_t w = 0; w < FP32_TILE / 4; ++w) {
+                dst[w] = src[w];
             }
-            const uint32_t common =
-                best < 0 ? (0x80000000u | static_cast<uint32_t>(-best)) : static_cast<uint32_t>(best);
-            for (uint32_t m = m0; m < m0 + G; ++m) {
-                dst[tile_word(m, 0)] = cell0 + m < local_real ? common : PAD_REF;
+            const uint32_t cell0 = (rows.first + r) * 32;
+            for (uint32_t m0 = 0; m0 < 32; m0 += G) {
+                bool any = false;
+                int32_t best = 0;
+                for (uint32_t m = m0; m < m0 + G && cell0 + m < local_real; ++m) {
+                    const int32_t key = order_key(src[tile_word(m, 0)]);
+                    best = (any && best > key) ? best : key;
+                    any = true;
+                }
+                const uint32_t common =
+                    best < 0 ? (0x80000000u | static_cast<uint32_t>(-best)) : static_cast<uint32_t>(best);
+                for (uint32_t m = m0; m < m0 + G; ++m) {
+                    dst[tile_word(m, 0)] = cell0 + m < local_real ? common : PAD_REF;
+                }
             }
         }
+        cfac.push_back(rows.count);
+        cstat.pop_front(rows.count);
     }
-    cfac.push_back(rows.count);
-    cstat.pop_front(rows.count);
 
     for (uint32_t j = 0; j < NBGT; ++j) {
         cw.wait_front(rows.count);

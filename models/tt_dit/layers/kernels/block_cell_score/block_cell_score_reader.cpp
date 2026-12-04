@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // block_cell_score reader. Once per core: the meta page (real cells per shard), the constant tiles and the core's
-// resident reduced-Q tile rows. Then the head's gathered reduced K, shard by shard in global order and group by group
-// (block_cell_score_units.hpp): per group one batch of G column tiles (CT tiles each), of which only the tiles holding
-// a real cell are read; a group without one is not delivered. Before a batch whose last tile is ragged, one fp32 bias
-// tile for it: 0 in the real key columns, EXCLUDED in the pad ones.
+// resident reduced-Q tile rows. Then the head's gathered reduced K, shard by shard in global order, group by group and
+// step by step (block_cell_score_units.hpp): per step one batch of KS column tiles (CT tiles each), of which only the
+// tiles holding a real cell are read; a group without one is not delivered. Before a batch whose last tile is ragged,
+// one fp32 bias tile for it: 0 in the real key columns, EXCLUDED in the pad ones.
 //
 // Named compile-time args: q_tile_rows (QT), dim_tiles (CT), block_cells (G), block_tiles (NBPT), cores_per_head,
-// grid_x, num_shards. Positional: TensorAccessorArgs of q, k, consts and cell_counts.
+// grid_x, num_shards, step_tiles (KS), softmax. Positional: TensorAccessorArgs of q, k, consts and cell_counts.
 // Common runtime args: the four buffer addresses in the same order.
 
 #include <cstdint>
@@ -30,7 +30,8 @@ void kernel_main() {
     constexpr uint32_t CPH = get_named_compile_time_arg_val("cores_per_head");
     constexpr uint32_t NX = get_named_compile_time_arg_val("grid_x");
     constexpr uint32_t S = get_named_compile_time_arg_val("num_shards");
-    constexpr uint32_t N_CONST = KSEL + G;
+    constexpr uint32_t KS = get_named_compile_time_arg_val("step_tiles");
+    constexpr uint32_t N_CONST = KSEL + G + get_named_compile_time_arg_val("softmax");
     constexpr auto q_args = TensorAccessorArgs<0>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -69,28 +70,28 @@ void kernel_main() {
     for (uint32_t s = 0; s < S; ++s) {
         const uint32_t tiles = real_tiles<QT>(real[s]);
         for (uint32_t c = 0; c < NBPT; ++c) {
-            const uint32_t n = group_tiles<G>(tiles, c);
-            if (n == 0) {
-                break;
-            }
-            if (group_ragged<G>(real[s], tiles, c)) {
-                cbias.reserve_back(1);
-                CoreLocalMem<volatile uint32_t> bias(cbias.get_write_ptr());
-                const uint32_t real_cols = real[s] & 31;
-                for (uint32_t r = 0; r < 32; ++r) {
-                    for (uint32_t col = 0; col < 32; ++col) {
-                        bias[tile_word(r, col)] = col < real_cols ? 0u : EXCLUDED;
+            const uint32_t group = group_tiles<G>(tiles, c);
+            for (uint32_t t0 = 0; t0 < group; t0 += KS) {
+                const uint32_t n = group - t0 < KS ? group - t0 : KS;
+                if (t0 + KS >= group && group_ragged<G>(real[s], tiles, c)) {
+                    cbias.reserve_back(1);
+                    CoreLocalMem<volatile uint32_t> bias(cbias.get_write_ptr());
+                    const uint32_t real_cols = real[s] & 31;
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        for (uint32_t col = 0; col < 32; ++col) {
+                            bias[tile_word(r, col)] = col < real_cols ? 0u : EXCLUDED;
+                        }
                     }
+                    cbias.push_back(1);
                 }
-                cbias.push_back(1);
+                ck.reserve_back(KS * CT);
+                const uint32_t first = ((rows.head * S + s) * QT + G * c + t0) * CT;
+                for (uint32_t i = 0; i < n * CT; ++i) {
+                    noc.async_read(k, ck, BF16_TILE, {.page_id = first + i}, {.offset_bytes = i * BF16_TILE});
+                }
+                noc.async_read_barrier();
+                ck.push_back(KS * CT);
             }
-            ck.reserve_back(G * CT);
-            const uint32_t first = ((rows.head * S + s) * QT + G * c) * CT;
-            for (uint32_t i = 0; i < n * CT; ++i) {
-                noc.async_read(k, ck, BF16_TILE, {.page_id = first + i}, {.offset_bytes = i * BF16_TILE});
-            }
-            noc.async_read_barrier();
-            ck.push_back(G * CT);
         }
     }
 }
