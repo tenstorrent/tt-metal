@@ -191,7 +191,7 @@ class Matvec(Stage):
     headers = ("stages/matvec.hpp",)
 
     def __init__(self, name, w, xfeed: XFeed, *, wdtype="bf8", out_dtype="bf16", out=None, fidelity=None,
-                 nc: int | None = None, layout: str = "contig", kgroups: int = 1):  # fmt: skip
+                 nc: int | None = None, layout: str = "contig", kgroups: int = 1, x_local: bool = False):  # fmt: skip
         self.name, self.xfeed = name, xfeed
         self.w = w if isinstance(w, (list, tuple)) else None
         self.w1 = w if not isinstance(w, (list, tuple)) else None
@@ -204,6 +204,12 @@ class Matvec(Stage):
         # ceil(N / 32)) = x[:, group g] @ W[group g, n]. Runs as a matvec over [K/G, G * NT * 32] "virtual" columns
         # whose x tiles are offset by g * K/G (wq / N / nt are the virtual ones)
         self.kgroups = kgroups
+        # x_local (kgroups only): every reader computes one K group only and finds ITS group's x at x_land tile 0
+        # (x_land width K/G, not K): the x producer lands K tiles [g K/G, (g + 1) K/G) on the readers of group g only
+        # (x_ranges() after setup: per group the reader rectangles)
+        self.x_local = x_local
+        if x_local and kgroups < 2:
+            raise ValueError(f"{name}: x_local needs kgroups > 1")
 
     # ---- partition ---------------------------------------------------------------------------------------------
     def _split(self, R, nc):
@@ -221,8 +227,8 @@ class Matvec(Stage):
             K0, N0 = int(ws[0].shape[0]), int(ws[0].shape[1])
             if K0 % (G * TILE):
                 raise ValueError(f"{self.name}: K {K0} not a multiple of {G} x 32")
-            if K0 > self.xfeed.k:
-                raise ValueError(f"{self.name}: K {K0} > x width {self.xfeed.k}")
+            if (K0 // G if self.x_local else K0) > self.xfeed.k:
+                raise ValueError(f"{self.name}: K {K0} (x_local: K / {G}) > x width {self.xfeed.k}")
             nt0, kg = -(-N0 // TILE), K0 // G
             self.xg_nt = nt0
 
@@ -251,6 +257,14 @@ class Matvec(Stage):
         if split and nc != 1:
             raise ValueError(f"{self.name}: nc {nc} with split groups")
         self.nc, self.ranges, self.split = nc, rng, split
+        if self.x_local:
+            gpg = self.xg_nt // nc  # column groups per K group
+            self.x_group = []
+            for r, (u0, u1) in enumerate(rng):
+                g0, g1 = u0 // self.kt // gpg, (u1 - 1) // self.kt // gpg
+                if g0 != g1:
+                    raise ValueError(f"{self.name}: x_local: reader {r} spans K groups {g0}..{g1} (units {u0}..{u1})")
+                self.x_group.append(g0)
         self.tb = tile_bytes(self.wdtype)
         ch_fmt = max(1, b.chunk_bytes // self.tb)
         self.ch = max(nc, ch_fmt // nc * nc)
@@ -294,6 +308,18 @@ class Matvec(Stage):
                 torch.zeros(1, 1, tr, self.nt * TILE), dtype=DTYPES[self.out_dtype], layout=ttnn.TILE_LAYOUT,
                 tile=ttnn.Tile([tr, TILE]), device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
+
+    def x_ranges(self, b: MkBuilder) -> list:
+        """x_local: [(g, k tile0, k tile1 (of the real K), [(x0, y0, x1, y1)] logical rectangles of group g's readers)]:
+        the x producer lands x tiles [k tile0, k tile1) at x_land tile 0 of exactly these rectangles"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import rects_of
+
+        kg = self.kt
+        out = []
+        for g in range(self.kgroups):
+            cores = [b.readers.cores[r] for r, gr in enumerate(self.x_group) if gr == g]
+            out.append((g, g * kg, (g + 1) * kg, rects_of(cores)))
+        return out
 
     def _weights(self, b: MkBuilder, ws):
         rd = b.readers
@@ -388,7 +414,7 @@ class Matvec(Stage):
         c_consts = dict(CB_X=self.cb_x, XCAP=xcap, X_POP=int(self.x_pop), CB_W=self.cb_w, CAP=cap, CH=self.ch,
                         NC=self.nc, KT=self.kt, FID=int(FID[self.fid].value), CB_OUT=self.cb_out, CB_PART=self.cb_part,
                         CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out,
-                        PTR=b.ptr, XG_NT=self.xg_nt or self.nt)  # fmt: skip
+                        PTR=b.ptr, XG_NT=(1 << 16) if self.x_local else (self.xg_nt or self.nt))  # fmt: skip
         out = self.out
         if isinstance(out, OutDram):
             mode, ndest, dsem = 0, 0, 0
