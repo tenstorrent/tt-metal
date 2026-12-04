@@ -57,7 +57,13 @@ from helpers.perf.test_schemas import (
     PERF_TEST_SCHEMAS_QSR,
 )
 from helpers.perf.wide_schema import DB_SCHEMA, DROPPED_COLUMNS, OUTPUT_SCHEMA
-from helpers.profiler import Profiler, ProfilerData, _stats_l1_to_l1
+from helpers.perf.wide_schema_quasar import DB_SCHEMA as QSR_DB_SCHEMA
+from helpers.profiler import (
+    QUASAR_ACCOUNTING_VERSION,
+    Profiler,
+    ProfilerData,
+    _stats_l1_to_l1,
+)
 from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
@@ -66,7 +72,14 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
 )
 
-_SCHEMA_NAMES = {c.name for c in OUTPUT_SCHEMA}
+_WH_BH_NAMES = {c.name for c in OUTPUT_SCHEMA}
+
+
+def _schema_names():
+    # A Quasar run is validated against its own table, which adds the accounting version.
+    if getattr(TestConfig, "CHIP_ARCH", None) == ChipArchitecture.QUASAR:
+        return _WH_BH_NAMES | {c.name for c in QSR_DB_SCHEMA if c.origin == "test"}
+    return _WH_BH_NAMES
 
 
 def _fake_formats():
@@ -125,11 +138,23 @@ def _build(formats_config):
     )
 
 
+def test_only_quasar_reports_carry_the_accounting_version(monkeypatch):
+    monkeypatch.setattr(TestConfig, "CHIP_ARCH", ChipArchitecture.QUASAR, raising=False)
+    assert set(_build(_fake_formats())["accounting_version"]) == {
+        QUASAR_ACCOUNTING_VERSION
+    }
+
+    monkeypatch.setattr(
+        TestConfig, "CHIP_ARCH", ChipArchitecture.BLACKHOLE, raising=False
+    )
+    assert "accounting_version" not in _build(_fake_formats()).columns
+
+
 def test_report_columns_conform_to_output_schema():
     combined = _build(_fake_formats())
 
     # Every produced column must be a known output-schema column.
-    unknown = sorted(set(combined.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(combined.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, (
         f"PerfConfig produced columns not in helpers.perf.wide_schema.OUTPUT_SCHEMA: "
         f"{unknown}. Either the report changed (add them to OUTPUT_SCHEMA as "
@@ -163,7 +188,7 @@ def test_compile_only_template_is_omitted_from_report():
 def test_report_without_formats_still_conforms():
     # formats_config=None → no format columns; the rest must still be schema-clean.
     combined = _build(None)
-    unknown = sorted(set(combined.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(combined.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, f"columns not in OUTPUT_SCHEMA: {unknown}"
     assert not any(c.startswith("formats.") for c in combined.columns)
 
@@ -475,7 +500,7 @@ def test_run_end_to_end_conforms_to_output_schema(monkeypatch):
         run_count=2,
     )
 
-    unknown = sorted(set(frame.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(frame.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, f"run() produced columns not in OUTPUT_SCHEMA: {unknown}"
 
     assert_unique_columns(frame.columns, context="hw-free run()")
@@ -978,6 +1003,13 @@ def _frame(**extra):
     sweep = {"dest_acc": ["Yes"], "tile_cnt": [8], **{k: [v] for k, v in extra.items()}}
     return pd.DataFrame(
         {**sweep, MARKER: ["TILE_LOOP"], stat_column(MEAN, "L1_TO_L1"): [100.0]}
+    )
+
+
+def test_catalog_check_ignores_accounting_version(monkeypatch):
+    _register(monkeypatch, ["dest_acc", "tile_cnt", MARKER])
+    _assert_matches_catalog(
+        _frame(accounting_version=2), _EXAMPLE, "perf_example.csv"
     )
 
 

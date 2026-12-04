@@ -57,6 +57,8 @@ def _is_metric(col):
 
 
 MODULE_COL = "test_module"
+# Names the timing definition that wrote a report: one side lacking it must not match the other.
+ACCOUNTING_COL = "accounting_version"
 
 
 _HISTORY = None
@@ -237,7 +239,11 @@ def _one_sided_constants(mine, theirs):
     theirs_values = _module_values(theirs)
     drop = {}
     for (module, col), values in _module_values(mine).items():
-        if len(values) > 1 or (module, col) in theirs_values:
+        if (
+            col == ACCOUNTING_COL
+            or len(values) > 1
+            or (module, col) in theirs_values
+        ):
             continue
         drop.setdefault(module, set()).add(col)
     return drop

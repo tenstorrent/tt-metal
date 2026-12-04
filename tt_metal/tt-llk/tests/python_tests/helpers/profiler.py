@@ -219,6 +219,11 @@ def _sfpu_has_compute_zones(raw_data: pd.DataFrame) -> bool:
 
 
 FPU_THREADS = ("unpack", "math", "pack")
+
+# Bump when a Quasar timing definition changes. Reports carry it, so runs that measured the
+# zones differently are never compared. Reports without the column count as version 1.
+QUASAR_ACCOUNTING_VERSION = 2
+
 SFPU_STUB_FILE = "sfpu_stub.h"
 
 

@@ -22,7 +22,7 @@ from ..format_config import FormatConfig
 from ..llk_params import DestAccumulation, L1Accumulation, PerfRunType
 from ..logger import logger
 from ..metrics import compute_metrics, export_counters, export_metrics
-from ..profiler import Profiler, ProfilerData
+from ..profiler import QUASAR_ACCOUNTING_VERSION, Profiler, ProfilerData
 from ..stimuli_config import StimuliConfig
 from ..test_config import LLK_CODE_SHIFT, BuildMode, ProfilerBuild, TestConfig
 from ..test_variant_parameters import PERF_RUN_TYPE, RuntimeParameter, TemplateParameter
@@ -382,7 +382,8 @@ def _assert_combined_schema(dfs: list[pd.DataFrame], label: str):
 
 # Run mode, not a test parameter: identical for every test, and carried by the CSV
 # and DB_SCHEMA but deliberately not by the per-test catalog.
-NON_CATALOG_KEY_COLUMNS = frozenset({"speed_of_light"})
+ACCOUNTING_VERSION_COLUMN = "accounting_version"
+NON_CATALOG_KEY_COLUMNS = frozenset({"speed_of_light", ACCOUNTING_VERSION_COLUMN})
 
 
 def _assert_matches_catalog(frame: pd.DataFrame, base_name: str, label: str):
@@ -900,6 +901,11 @@ class PerfConfig(TestConfig):
         # the report so SoL and non-SoL measurements are never compared together.
         names.append("speed_of_light")
         values.append(TestConfig.SPEED_OF_LIGHT)
+
+        # Quasar only (its published table is separate). Other architectures never carried it.
+        if getattr(TestConfig, "CHIP_ARCH", None) == ChipArchitecture.QUASAR:
+            names.append(ACCOUNTING_VERSION_COLUMN)
+            values.append(QUASAR_ACCOUNTING_VERSION)
 
         for param in passed_templates + passed_runtimes:
             for name, value in PerfConfig._dataclass_name_and_values(param):
