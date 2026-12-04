@@ -33,7 +33,7 @@ def _variants() -> list[tuple[str, dict]]:
     if os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1":  # the job's prof step
         spec = os.environ.get("A59_PROF_VARIANTS", spec)
     out = []
-    for item in [s for s in spec.split(",") if s]:
+    for item in [s for s in spec.replace("+", ",").split(",") if s]:  # "+": sbatch --export splits on ","
         name, _, assigns = item.partition(":")
         env = dict(a.split("=", 1) for a in assigns.split(";") if a)
         out.append((name, env))
