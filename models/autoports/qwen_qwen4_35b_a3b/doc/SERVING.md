@@ -256,7 +256,10 @@ async timing (see model-contract skill for the two sampler bugs that garbled ser
 
 | File | Purpose |
 |---|---|
-| `tt/generator_vllm.py` | adapter skeleton `Qwen4TTForCausalLM`; plug-in points marked `>>> REAL MODEL:` |
+| `tt/generator_vllm.py` | adapter `Qwen4TTForCausalLM`; `QWEN4_BACKEND=real` (default) delegates to `tt/generator.py`, `stub` to the stub below |
+| `tt/generator.py`, `tt/gen_core.py` | the real generator (section 10) and its host-only parts (block mapping, page-copy tables, sampler replica, seeds, DRAM plan) |
+| `tools/served_check.py` | served batched == solo, session reuse == cold, seeds, TTFT / tok/s (`SERVED_CHECK=1 tools/serve_run.sh ...`) |
+| `tests/serving/test_gen_core.py`, `tests/test_generator_device.py`, `tests/test_generator_e2e.py` | host checks; device state plumbing; the plugin's calls replayed offline |
 | `tt/stub_model.py` | host-only stub with the real state shape (KV through page tables, GDN state in vLLM blocks, resident decode inputs, device sampler over 32 candidates, position-keyed seeds). Raises on wrong state block / null block / stale reads |
 | `tools/qwen4_vllm_shim/` | `vllm.general_plugins` entry point registering the `qwen4_moe` HF config (9.2) |
 | `tools/serve_run.sh`, `tools/serve_probe.py` | the one-script server lifecycle and request probe |
