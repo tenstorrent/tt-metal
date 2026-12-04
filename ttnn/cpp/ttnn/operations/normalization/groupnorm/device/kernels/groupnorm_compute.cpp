@@ -75,7 +75,6 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_args.hpp"
 #ifdef TRISC_MATH
-#include "lltt.h"
 #include "ckernel_sfpu_sqrt.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #endif
@@ -350,11 +349,11 @@ constexpr uint32_t AM_MOM_MUL = 4;      // srcA, srcB, Dst += 8
 constexpr uint32_t AM_MOM_MUL_PH = 5;   // srcA = srcB = Dst = 0, fidelity += 1
 
 #if defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
-// Wormhole: no ckernel::load_replay_buf (Blackhole wraps lltt::record to suspend instruction
+// Wormhole: no ckernel::load_replay_buf (Blackhole wraps the REPLAY load to suspend instruction
 // gathering, which Wormhole does not have); record directly, as the WH LLK does.
 template <typename Callable>
 inline void load_replay_buf(uint32_t start, uint32_t len, Callable&& callable) {
-    lltt::record(start, len);
+    TT_REPLAY(start, len, 0, 1);
     callable();
 }
 #endif
@@ -421,7 +420,7 @@ inline void moments_math_program() {
 // layout of the column sums). A move of a bf16 value is exact and independent of x. The slot is zero on entry (the
 // packer clears each DEST half after packing), as MOVB2D's DEST_NORM write of the high 16 bits requires.
 inline void moments_math_tile(const bool capture) {
-    lltt::replay(0, 16);
+    TTI_REPLAY(0, 16, 0, 0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
     if (capture) {
 #if defined(ARCH_WORMHOLE)
@@ -483,8 +482,10 @@ inline void moments_unpack_program() {
     ckernel_template tmp(
         1,
         1,
-        TT_OP_UNPACR(SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*SetDvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1),
-        TT_OP_UNPACR(SrcA, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*SetDvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1));
+        TT_OP_UNPACR(
+            p_srcs::SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*SetDvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1),
+        TT_OP_UNPACR(
+            p_srcs::SrcA, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*SetDvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1));
     tmp.program();
 }
 #endif
@@ -1007,15 +1008,15 @@ NOINLINE_BLOCK_OP void moments_rows(
 // stays the CB's full-tile face size, so UNPACR z+1 lands on face 1's row 0.
 constexpr ckernel::TensorShape P2_ROWB_SHAPE = ckernel::make_tensor_shape(1, 16, 1, 2);
 static constexpr uint32_t P2_UNP_B_ROW =
-    TT_OP_UNPACR(SrcB, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TT_OP_UNPACR(p_srcs::SrcB, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 #if defined(ARCH_WORMHOLE)
 // Wormhole: UNPACR_NOP is (block, NoOp); zero srcA, then publish it - the stock WH acc-to-dest ROW
 // unpack's pair (llk_unpack_A.h).
-static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_ZEROSRC);
-static constexpr uint32_t P2_UNP_A_DVALID = TT_OP_UNPACR_NOP(SrcA, p_unpacr_nop::UNP_SET_DVALID);
+static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(p_srcs::SrcA, p_unpacr_nop::UNP_ZEROSRC);
+static constexpr uint32_t P2_UNP_A_DVALID = TT_OP_UNPACR_NOP(p_srcs::SrcA, p_unpacr_nop::UNP_SET_DVALID);
 #else
 static constexpr uint32_t P2_UNP_A_ZERO = TT_OP_UNPACR_NOP(
-    SrcA, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+    p_srcs::SrcA, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
 #endif
 // Seed unpack of DEST tiles 0..cnt-1 from b' tiles ww, ww+1, ... (wrapping from wrap_at back to reset_to):
 // _llk_unpack_A_'s context protocol around per-tile (Z = 4 * (ww % 64), (b' row, zero A) x 2). The ADC Z counter is
