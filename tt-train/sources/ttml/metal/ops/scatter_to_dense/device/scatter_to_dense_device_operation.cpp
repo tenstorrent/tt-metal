@@ -132,74 +132,119 @@ ScatterToDenseDeviceOperation::tensor_return_value_t ScatterToDenseDeviceOperati
 
 std::vector<tt::tt_metal::TensorTopology> ScatterToDenseDeviceOperation::compute_output_topologies(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    if (!args.cluster_axis.has_value()) {
-        return {};
-    }
     const auto& ids = tensor_args.ids;
     auto* mesh_device = ids.device();
     if (mesh_device == nullptr) {
         return {};
     }
     const auto mesh_shape = mesh_device->shape();
-    const size_t axis = *args.cluster_axis;
-    if (axis >= mesh_shape.dims()) {
+    if (args.cluster_axis.has_value() && *args.cluster_axis >= mesh_shape.dims()) {
         return {};
     }
     using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
     using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
     using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
 
-    ttsl::SmallVector<Placement> placements(mesh_shape.dims(), Replicate{});
-    const auto& ref_topo =
-        tensor_args.values.has_value() ? tensor_args.values->tensor_topology() : ids.tensor_topology();
-    auto map_input_shard = [&](const Shard& s) -> std::optional<Placement> {
-        // ids is [N, S * k] (rank 2), values is [N, 1, S, k] (rank 4), output is [N, 1, S, local_V] (rank 4).
-        if (s.dim == 0) {
+    // Identify a unique non-trivial mesh axis for expanding collapsed 1D topologies (e.g. from
+    // shard_tensor_to_mesh_mapper without cluster_axis).
+    std::optional<size_t> unique_nontrivial_axis;
+    bool multiple_nontrivial = false;
+    for (size_t m = 0; m < mesh_shape.dims(); ++m) {
+        if (mesh_shape[m] > 1U) {
+            if (unique_nontrivial_axis.has_value()) {
+                multiple_nontrivial = true;
+            } else {
+                unique_nontrivial_axis = m;
+            }
+        }
+    }
+
+    auto normalize_dim = [](int dim, uint32_t rank) -> std::optional<uint32_t> {
+        const int norm = dim < 0 ? dim + static_cast<int>(rank) : dim;
+        if (norm < 0 || static_cast<uint32_t>(norm) >= rank) {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(norm);
+    };
+
+    auto map_ids_shard = [&](const Shard& s) -> std::optional<Shard> {
+        const uint32_t rank = ids.logical_shape().rank();
+        const auto norm = normalize_dim(s.dim, rank);
+        if (!norm.has_value()) {
+            return std::nullopt;
+        }
+        if (*norm == 0U) {
             return Shard{0};
         }
-        if (tensor_args.values.has_value() && s.dim == 2) {
-            return Shard{2};
-        }
-        if (!tensor_args.values.has_value() && ids.logical_shape().rank() == 2U && s.dim == 1) {
+        // Rank-2 ids [N, S * k] sharded on dim 1 (or -1) correspond to output sequence dim 2 in [N, 1, S, local_V].
+        if (rank == 2U && *norm == 1U) {
             return Shard{2};
         }
         return std::nullopt;
     };
-    if (ref_topo.distribution_shape() == mesh_shape && ref_topo.placements().size() == mesh_shape.dims()) {
-        for (size_t m = 0; m < mesh_shape.dims(); ++m) {
-            if (m == axis) {
-                continue;
-            }
-            if (const auto* s = std::get_if<Shard>(&ref_topo.placements()[m]); s != nullptr) {
-                if (auto mapped = map_input_shard(*s); mapped.has_value()) {
-                    placements[m] = *mapped;
-                }
-            }
+
+    auto map_values_shard = [&](const Shard& s) -> std::optional<Shard> {
+        const uint32_t rank = tensor_args.values->logical_shape().rank();
+        const auto norm = normalize_dim(s.dim, rank);
+        if (!norm.has_value()) {
+            return std::nullopt;
         }
-    } else if (
-        ref_topo.placements().size() == 1U && ref_topo.distribution_shape().mesh_size() == mesh_shape.mesh_size()) {
-        // Collapsed 1D topology (e.g. shard_tensor_to_mesh_mapper without cluster_axis): preserve shard if the mesh
-        // has a single non-trivial axis outside `axis`.
-        std::optional<size_t> non_trivial_axis;
-        bool multiple = false;
-        for (size_t m = 0; m < mesh_shape.dims(); ++m) {
-            if (mesh_shape[m] > 1U) {
-                if (non_trivial_axis.has_value()) {
-                    multiple = true;
-                } else {
-                    non_trivial_axis = m;
-                }
-            }
+        if (*norm == 0U) {
+            return Shard{0};
         }
-        if (!multiple && non_trivial_axis.has_value() && *non_trivial_axis != axis) {
-            if (const auto* s = std::get_if<Shard>(&ref_topo.placements()[0]); s != nullptr) {
-                if (auto mapped = map_input_shard(*s); mapped.has_value()) {
-                    placements[*non_trivial_axis] = *mapped;
-                }
-            }
+        if (*norm == 2U) {
+            return Shard{2};
         }
+        return std::nullopt;
+    };
+
+    ttsl::SmallVector<Placement> placements(mesh_shape.dims(), Replicate{});
+    auto merge_from_topology = [&](const tt::tt_metal::TensorTopology& topo, auto&& mapper) {
+        auto apply_axis = [&](size_t m, const Placement& p) {
+            if (args.cluster_axis.has_value() && m == *args.cluster_axis) {
+                return;
+            }
+            const auto* s = std::get_if<Shard>(&p);
+            if (s == nullptr) {
+                return;
+            }
+            const auto mapped = mapper(*s);
+            if (!mapped.has_value()) {
+                return;
+            }
+            if (const auto* existing = std::get_if<Shard>(&placements[m]); existing != nullptr) {
+                TT_FATAL(
+                    existing->dim == mapped->dim,
+                    "ScatterToDense: conflicting sharding on mesh axis {} (Shard({}) vs Shard({}))",
+                    m,
+                    existing->dim,
+                    mapped->dim);
+            } else {
+                placements[m] = *mapped;
+            }
+        };
+
+        if (topo.distribution_shape() == mesh_shape && topo.placements().size() == mesh_shape.dims()) {
+            for (size_t m = 0; m < mesh_shape.dims(); ++m) {
+                apply_axis(m, topo.placements()[m]);
+            }
+        } else if (
+            topo.placements().size() == 1U && topo.distribution_shape().mesh_size() == mesh_shape.mesh_size() &&
+            !multiple_nontrivial && unique_nontrivial_axis.has_value()) {
+            apply_axis(*unique_nontrivial_axis, topo.placements()[0]);
+        }
+    };
+
+    merge_from_topology(ids.tensor_topology(), map_ids_shard);
+    if (tensor_args.values.has_value()) {
+        merge_from_topology(tensor_args.values->tensor_topology(), map_values_shard);
     }
-    placements[axis] = Shard{3};
+    if (args.cluster_axis.has_value()) {
+        placements[*args.cluster_axis] = Shard{3};
+    }
+
+    const auto& ref_topo =
+        tensor_args.values.has_value() ? tensor_args.values->tensor_topology() : ids.tensor_topology();
     const auto storage_coords = ids.device_storage().get_coords();
     std::vector<tt::tt_metal::distributed::MeshCoordinate> coords =
         ref_topo.mesh_coords().size() == mesh_shape.mesh_size()

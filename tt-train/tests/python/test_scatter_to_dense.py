@@ -127,6 +127,20 @@ def test_scatter_to_dense_tp_mesh_windows(tp_mesh):
     )
     np.testing.assert_allclose(got_full, want_full, atol=1e-2, rtol=1e-2)
 
+    # Sequence-sharded rank-2 ids without cluster_axis must remap Shard(1) -> Shard(2) on output [N, 1, S, local_V].
+    seq_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 1)
+    ids_seq = _ids_tensor(ids, mapper=seq_mapper)
+    out_seq = ttml.ops.metal.scatter_to_dense(ids_seq, k, local_v, first_v=first_v)
+    seq_placements = out_seq.tensor_topology().placements()
+    assert len(seq_placements) == 2
+    assert isinstance(seq_placements[1], ttnn.PlacementShard) and seq_placements[1].dim == 2
+    seq_composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 2)
+    got_seq = np.asarray(
+        ttml.autograd.Tensor(out_seq, False).to_numpy(ttnn.DataType.FLOAT32, seq_composer), dtype=np.float32
+    )
+    want_seq = _reference_scatter(ids, local_v, values=None, first_v=first_v)
+    np.testing.assert_array_equal(got_seq, want_seq)
+
 
 @pytest.mark.requires_device
 def test_scatter_to_dense_validation(expect_error):
