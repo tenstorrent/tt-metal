@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The whole generator (tt/generator.py) on device without vLLM: the plugin's calls replayed with a fake block
+allocator and fake mamba_state, the checks of the served-check skill done offline first.
+
+  solo     : prompt (golden decode_P3000_T8 ids, or --prompt-len tokens of it) prefilled in 1024-token chunks (each chunk
+             resumes from the GDN state block the previous one wrote), then --steps greedy decode steps; top-1 of the
+             prefill logits vs the golden next token; tokens printed (and as text when the tokenizer loads)
+  batched  : the same prompt in rows 0 and 2 of a B-row batch (rows 1, 3.. inactive) == solo, token for token
+  reuse    : prefix-cache hit: a new request in another slot starts at 2048 from the kept state block (no recompute of
+             the first 2048 tokens) == the cold chunked prefill's logits (pcc) and greedy tokens
+  seeds    : T=1 top_k 20 top_p 0.95: same seed twice == identical, other seed differs
+
+Run: SNAPSHOT=1 tools/devjob.sh gen_e2e 3600 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e
+"""
+
+import argparse
+import json
+import time
+from dataclasses import dataclass
+
+import torch
+
+from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+from models.autoports.qwen_qwen4_35b_a3b.tt.generator import QSA_LAYERS, Qwen4Generator
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+GROOT = "/home/ubuntu/bringup/ref/goldens"
+GDN = [L for L in range(40) if L not in QSA_LAYERS]
+GROUPS = [GDN[10 * g : 10 * g + 10] for g in range(3)]
+
+
+@dataclass
+class Grp:
+    layer_names: list
+    start_blocks: torch.Tensor
+    windows: torch.Tensor
+    checkpoint_blocks: torch.Tensor | None = None
+
+
+@dataclass
+class MS:
+    groups: list
+    checkpoint_positions: torch.Tensor | None = None
+    intermediate_prefill_mask: torch.Tensor | None = None
+
+
+@dataclass
+class SP:
+    temperature: list
+    top_k: list
+    top_p: list
+    seed: list
+
+
+def specs(nvb):
+    out = []
+    for L in range(40):
+        if L in QSA_LAYERS:
+            out.append(((nvb, 1, GC.VB, 256), torch.bfloat16, QSA_LAYERS.index(L)))
+        else:
+            j = [g.index(L) for g in GROUPS if L in g][0]
+            out.append((((8, 128, 128), (3, 2048)), (torch.float32, torch.bfloat16), j))
+    return out
+
+
+class Alloc:
+    """vLLM-like block ids: attention blocks per request + one state block per group per state"""
+
+    def __init__(self, nvb):
+        self.free = list(range(1, nvb))
+
+    def take(self, n=1):
+        out, self.free = self.free[:n], self.free[n:]
+        return out
+
+
+def mstate(B, rows):
+    """rows {i: (start_blocks [3], windows [3], ckpt_blocks [3] | None)}"""
+    gs = []
+    for g in range(3):
+        sb = torch.zeros(B, dtype=torch.int32)
+        w = torch.zeros(B, 1, dtype=torch.int32)
+        for i, (s, wb, _) in rows.items():
+            sb[i], w[i, 0] = s[g], wb[g]
+        gs.append(Grp([f"model.layers.{L}.linear_attn" for L in GROUPS[g]], sb, w))
+    return MS(gs)
+
+
+class Req:
+    def __init__(self, ids, alloc, B, max_blocks=64):
+        self.ids = ids
+        self.blocks = alloc.take(-(-(len(ids) + 64) // GC.VB))
+        self.pt = torch.zeros(1, max_blocks, dtype=torch.int32)
+        self.pt[0, : len(self.blocks)] = torch.tensor(self.blocks)
+        self.state = [0, 0, 0]  # current state block per group
+        self.alloc = alloc
+
+
+def prefill(gen, B, req, slot, start, end, sampling=None, final=True, new_win=True):
+    win = req.alloc.take(3) if new_win else req.state
+    ms = mstate(B, {0: (req.state if start > 0 else [0, 0, 0], win, None)})
+    ms.intermediate_prefill_mask = torch.tensor([not final])
+    toks = torch.tensor(req.ids[:end]).reshape(1, -1)
+    out = gen.prefill(toks, [start], [end], req.pt, [slot], ms, sampling, [not final])
+    req.state = win
+    return out[0]
+
+
+def decode_run(gen, B, rows, steps, sampling=None):
+    """rows {slot: (req, first token, position)} -> {slot: [tokens]}"""
+    tok = torch.zeros(B, 1, dtype=torch.int64)
+    pos = torch.full((B,), -1, dtype=torch.int64)
+    pt = torch.zeros(B, 64, dtype=torch.int32)
+    for s, (req, t, p) in rows.items():
+        tok[s, 0], pos[s], pt[s] = t, p, req.pt[0]
+    sp = sampling or SP([0.0] * B, [1] * B, [1.0] * B, [None] * B)
+    out = {s: [] for s in rows}
+    t0 = time.time()
+    hs = []
+    for k in range(steps):
+        h = gen.decode(tok, pos, pt, sp, reload_inputs=k == 0, reload_page_table=False, reload_sampling_params=k == 0,
+                       reset_sampling_state=k == 0)  # fmt: skip
+        hs.append(h)
+        if len(hs) > 2:  # async-like: read step N after step N + 1 was submitted
+            t = gen.read_tokens(hs.pop(0))
+            for s in rows:
+                out[s].append(int(t[s]))
+    for h in hs:
+        t = gen.read_tokens(h)
+        for s in rows:
+            out[s].append(int(t[s]))
+    dt = time.time() - t0
+    return out, dt / steps
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--B", type=int, default=4)
+    ap.add_argument("--prompt-len", type=int, default=2600)
+    ap.add_argument("--steps", type=int, default=16)
+    ap.add_argument("--nvb", type=int, default=64)
+    ap.add_argument("--cases", default="solo,batched,reuse,seeds")
+    a = ap.parse_args()
+    cases = a.cases.split(",")
+    gold = f"{GROOT}/decode_P3000_T8"
+    idx = json.load(open(f"{gold}/index.json"))
+    ids = idx["token_ids"][: a.prompt_len]
+    gold_next = idx["token_ids"][a.prompt_len] if a.prompt_len == int(idx["P"]) else None
+    tok = None
+    try:
+        from transformers import AutoTokenizer
+
+        from models.autoports.qwen_qwen4_35b_a3b.reference.common import CKPT
+
+        tok = AutoTokenizer.from_pretrained(CKPT, trust_remote_code=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[gen_e2e] no tokenizer ({type(e).__name__}): token ids only")
+    B = a.B
+    mesh = open_mesh("torus", trace_region_size=256 << 20)
+    res, fails = {}, []
+    try:
+        t0 = time.time()
+        gen = Qwen4Generator(mesh, max_batch_size=B, max_seq_len=8192)
+        gen.allocate(specs(a.nvb), lambda e: isinstance(e[0][0], (tuple, list)))
+        gen.capture()
+        print(f"[gen_e2e] generator ready in {time.time() - t0:.0f} s")
+        alloc = Alloc(a.nvb)
+        P = len(ids)
+        cuts = list(range(0, P, GC.VB)) + [P]
+
+        def cold(slot):
+            r = Req(ids, alloc, B)
+            lg = None
+            t0 = time.time()
+            for s0, e in zip(cuts[:-1], cuts[1:]):
+                lg = prefill(gen, B, r, slot, s0, e, final=e == P)
+            return r, lg, time.time() - t0
+
+        r0, lg0, ttft = cold(0)
+        first = int(lg0.argmax())
+        print(f"[gen_e2e] prefill {P} tokens: {ttft:.2f} s; first token {first} (golden {gold_next})")
+        if gold_next is not None and first != gold_next:
+            print("[gen_e2e] NOTE: prefill top-1 differs from the golden next token")
+        if "solo" in cases or "batched" in cases:
+            out, step_s = decode_run(gen, B, {0: (r0, first, P)}, a.steps)
+            res["solo"] = [first] + out[0]
+            print(f"[gen_e2e] solo: {res['solo']} ({1e3 * step_s:.1f} ms/step at B={B})")
+            if tok is not None:
+                print(f"[gen_e2e] solo text: {tok.decode(res['solo'])!r}")
+        if "batched" in cases and B >= 3:
+            r2, lg2, _ = cold(2)
+            if int(lg2.argmax()) != first:
+                fails.append("batched: prefill in slot 2 differs")
+            out, _ = decode_run(gen, B, {0: (r0, first, P), 2: (r2, first, P)}, a.steps)
+            ok = [first] + out[0] == res["solo"] and [first] + out[2] == res["solo"]
+            print(f"[gen_e2e] batched == solo: {'PASS' if ok else 'FAIL'} {out}")
+            if not ok:
+                fails.append("batched != solo")
+        if "reuse" in cases and P > 2 * GC.VB:
+            # the cold request's state block after 2048 tokens: rerun its first two chunks into a kept block
+            rk = Req(ids, alloc, B)
+            prefill(gen, B, rk, 1, 0, GC.VB, final=False)
+            prefill(gen, B, rk, 1, GC.VB, 2 * GC.VB, final=False)
+            kept = list(rk.state)
+            # hit: new request (slot 3 if B > 3 else 1) shares the first two attention blocks, starts at 2048
+            slot = 3 if B > 3 else 1
+            rh = Req(ids, alloc, B)
+            rh.pt[0, :2] = rk.pt[0, :2]
+            rh.state = kept
+            t0 = time.time()
+            lgh = prefill(gen, B, rh, slot, 2 * GC.VB, P, final=True)
+            th = time.time() - t0
+            p_ = pcc(lgh, lg0)
+            ok = int(lgh.argmax()) == first and p_ > 0.999
+            print(f"[gen_e2e] reuse: suffix prefill {P - 2 * GC.VB} tokens {th:.2f} s (cold {ttft:.2f}); logits pcc "
+                  f"{p_:.6f}, top-1 {int(lgh.argmax())} vs {first}: {'PASS' if ok else 'FAIL'}")  # fmt: skip
+            if not ok:
+                fails.append("reuse != cold")
+            # the kept block must be unchanged: a second hit gives the same logits
+            rh2 = Req(ids, alloc, B)
+            rh2.pt[0, :2] = rk.pt[0, :2]
+            rh2.state = kept
+            lgh2 = prefill(gen, B, rh2, slot, 2 * GC.VB, P, final=True)
+            if not torch.equal(lgh2, lgh):
+                fails.append("second hit differs (start block modified?)")
+            print(f"[gen_e2e] second hit identical: {torch.equal(lgh2, lgh)}")
+        if "seeds" in cases:
+            sp = SP([1.0] * B, [20] * B, [0.95] * B, [1234] * B)
+            outs = []
+            for seed in (1234, 1234, 99):
+                sp.seed = [seed] * B
+                gen.book.admit(0, 1.0, 20, 0.95, seed)
+                first_s = GC.sample_device_rule(lg0, 1.0, 20, 0.95, gen.book.seed[0], P - 1)
+                gen.fresh[0] = (P, GC.ngram_ctx(ids, P))
+                # restore the prompt-end state of slot 0 from the final chunk's window blocks
+                for g in range(3):
+                    gen._gdn_xfer(GROUPS[g], 0, r0.state[g], to_block=False)
+                gen._ring_rmw({0: gen.ple_store[r0.state[0]][1]})
+                o, _ = decode_run(gen, B, {0: (r0, first_s, P)}, 8, sp)
+                outs.append([first_s] + o[0])
+            ok = outs[0] == outs[1] and outs[0] != outs[2]
+            print(f"[gen_e2e] seeds: {outs} {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                fails.append("seeded determinism")
+        print(f"[gen_e2e] timing {gen.timing}")
+    finally:
+        try:
+            gen.release()
+        except Exception:  # noqa: BLE001
+            pass
+        close_mesh(mesh)
+    print("[gen_e2e] ALL PASS" if not fails else f"[gen_e2e] FAIL: {fails}")
+    raise SystemExit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

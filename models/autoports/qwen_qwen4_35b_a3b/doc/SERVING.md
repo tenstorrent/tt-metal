@@ -313,3 +313,57 @@ structured output, this is required.
 9.10 The plugin suite skips 77 to 80 tests unless given `--tt-spec-k` and `--tt-chunked-prefill-budget`
 (`serve_run.sh` passes the latter via PYTEST_ARGS).
 9.11 The device lock is shared: a job queues behind other agents' jobs (a 1500 s job may wait before it starts).
+
+## 10. Generator (real model): tt/generator.py behind tt/generator_vllm.py
+
+`QWEN4_BACKEND=real` (default; `stub` = the host toy of sections 7-8). Host-only arithmetic in `tt/gen_core.py`
+(tests/serving/test_gen_core.py); device plumbing checks in tests/test_generator_device.py; the plugin's calls replayed
+without vLLM (solo / batched == solo / reuse == cold / seeds) in tests/test_generator_e2e.py.
+
+**State mapping (chosen; why).**
+| State | Where | vLLM side |
+|---|---|---|
+| QSA kv / kc (10 layers) | DeviceState paged caches, 128-token device blocks | one vLLM block (1024 tokens) = 8 device blocks; `bt[slot, 8j+k] = 8 vblock[j] + k`; `num_blocks = 8 x` vLLM blocks |
+| GDN recurrent state + conv records (30 layers), between prefill chunks and for prefix reuse | vLLM `MambaSpec` blocks, physically the 1 MiB region of vLLM block b inside the kv tensor of the QSA layer whose attention spec has the same `tensor_idx` (S = 128 fp32 tiles at region pages 0..127, the 8 conv records (36 KiB) after them) | `start_blocks` (read, never written), `checkpoint_blocks`, `windows` |
+| GDN state during decode | DeviceState slot rows (row i = slot i) | none: vLLM keeps no state decode reaches (retention interval 0) |
+| PLE n-gram ctx + 9-row conv history at a block boundary | host dict keyed by the GDN group's block id (295 KB) | dropped when the block is given to attention (`zero_kv_cache_blocks`) |
+| PLE ring (decode), decode rows (TOK/POS/CTX/sampling), QSA tail | per slot on device | `slot_remap`: host read-modify-write; GDN rows: device page copies (cycle through the null block 0 region) |
+
+Why aliasing and not a separate state pool: vLLM accounts a GDN state block exactly like an attention block (one shared
+pool; MambaSpec page padded to the attention page), so a separate pool would have to be sized for the worst case of
+blocks vLLM can hand to GDN groups (any of them): up to the whole pool again (10 x 0.54 MB per block). Aliasing costs no
+DRAM and keeps the 1M-context sizing a single number (tokens x 10.9 KB/chip). Moves are a table-driven DRAM page copy
+(`kernels/prefill/qsa_pf_copy.cpp`, the QSA prefill's kernel, via ttnn.generic_op) between the slot tensors (S: 4 KiB
+tiles, records: 4608-B rows, copied in 512-B units) and the 4 KiB kv pages. Decode does no state copy; copies happen
+at prefill start (a hit or a later chunk: block -> slot), at every chunk end (slot -> window block, prefill checkpoints)
+and on `slot_remap`. Cost per user per event: see section 11.
+
+**Prefill.** `supports_prefill_resume_inside_kv_block=False`: non-final chunks end on 1024-token blocks, so a QSA
+prefill never resumes inside an indexer group (the slot's QSA tail is empty at every chunk start). Rows run one by one
+(tt/prefill.py has no multi-row call). Per row: block table row -> start state from `start_blocks` (block -> slot,
+`Prefill.import_gdn_state`, PLE carry from the host dict) -> `Prefill.run` split at a checkpoint position if any ->
+`write_gdn_state` -> slot -> `windows` (and checkpoint) blocks. A final chunk also writes the slot's PLE ring row
+(rotated onto the device counter) and records the n-gram context for the first decode reload.
+Device sampling of the prefill's token: an exact host replica of the head's sampler (`gen_core.sample_device_rule`:
+top-k order (key desc, id asc), Q31 exp2 table, top-p prefix, `rng24(seed, position)`), so a seeded stream is the same
+whichever path drew a token.
+
+**Decode.** One traced step = PLE + 40 layers + head (`DecodeStack(head=True)`), replayed non-blocking. Reload
+(`reload_inputs`): DecodeState rows from host tokens/positions (n-gram context: the fresh prefill's, else the device
+row's shifted context when its position matches), stream = embedding x 4 branches, block table; steady async steps
+touch nothing but the QSA position tensor (host mirror +1 per step; open item: the head should advance it on device).
+After each replay the rows are copied into a ring of 4 output buffers, so step N's tokens are read after step N+1 was
+submitted. Host-sampled steps read the head's logits (read_logits, all chips). Buckets: one (= max_num_seqs) until
+decode stacks of several B share weights (`weight_cache.share_uploads`, done; GR W_up still has NG 16/32 variants).
+
+**Seeds.** Request seeds as unsigned 64 bit (the head's rng takes 64 bits; no reduction). Unseeded requests get a
+host `secrets.randbits(64)` seed when admitted (final prefill), kept across reloads and row moves.
+
+**DRAM / context (per chip, `gen_core.dram_plan`, allocatable 34.18 GB).** decode weights 9.0 + PLE table 10.24 + GDN slot
+rows (0.54 at 32 slots) + reserve 1.5 + prefill-only weights (9.0 with its own v0 experts; ~0.5 once prefill reads the
+decode expert banks, `QWEN4_PREFILL_XP_FROM_DECODE=1`). KV + GDN blocks: 10.88 KB per token.
+| prefill experts | slots | KV pool tokens | max context of one request |
+|---|---|---|---|
+| own copy (now) | 1 / 32 | 405,504 / 358,400 | 405K / 358K (1M does not fit) |
+| shared with decode | 1 / 32 | 1,186,816 / 1,138,688 | 1,048,576 fits; batch at 1M context: 1 |
+Batch cap at long context = pool / context (e.g. 32K context: 34 users with own experts, 34+ -> 32 with shared).

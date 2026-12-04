@@ -682,11 +682,31 @@ def _plan(out_dir, L, batch):
     return ldir, man, want
 
 
+# shared uploads (served: decode stacks of several batch buckets over ONE copy of the weights). None = off: every
+# load_layer uploads its own tensors (tests); share_uploads() turns it on for the process: a tensor is keyed by
+# (cache dir, layer dir, manifest item name incl. its ".ng" variant), uploaded once and kept alive by this dict.
+_SHARED: dict | None = None
+
+
+def share_uploads(on: bool = True):
+    global _SHARED
+    _SHARED = {} if on else None
+
+
+def shared_bytes() -> dict:
+    """{item name: per-chip bytes} of the shared uploads (DRAM accounting)"""
+    out = {}
+    for (_, ldir, name), t in (_SHARED or {}).items():
+        out[f"{os.path.basename(ldir)}/{name}"] = int(t.buffer().size()) if hasattr(t, "buffer") else 0
+    return out
+
+
 def read_host(out_dir, L, batch: int = 1, names=None, pool=None):
     """disk -> host tensors of layer L (no device work: can run ahead on a thread): a handle for load_layer(host=)"""
     ldir, man, want = _plan(out_dir, L, batch)
     pool = pool or ThreadPoolExecutor(8)
-    futs = {k: pool.submit(_load_host, ldir, it) for k, (n, it) in want.items() if names is None or k in names}
+    futs = {k: pool.submit(_load_host, ldir, it) for k, (n, it) in want.items()
+            if (names is None or k in names) and not (_SHARED is not None and (out_dir, ldir, n) in _SHARED)}  # fmt: skip
     return dict(ldir=ldir, man=man, want=want, futs=futs, small=pool.submit(torch.load, os.path.join(ldir, "small.pt")))
 
 
@@ -699,13 +719,19 @@ def load_layer(mesh, out_dir, L, batch: int = 1, check: bool = True, sync: bool 
     h = host or read_host(out_dir, L, batch, names)
     tensors, items = {}, {}
     ncores = mesh.shape[0] * mesh.shape[1]
+    if _SHARED is not None:
+        for k, (n, it) in h["want"].items():
+            if (names is None or k in names) and (out_dir, h["ldir"], n) in _SHARED:
+                tensors[k], items[k] = _SHARED[(out_dir, h["ldir"], n)], it
     for k, fut in h["futs"].items():
-        it = h["want"][k][1]
+        n, it = h["want"][k]
         hs = fut.result()
         if it["rep"]:
             hs = hs * ncores
         tensors[k] = ttnn.to_device(ttnn.from_host_shards(hs, mesh.shape), mesh, memory_config=_mc_from_json(it["mc"]))
         items[k] = it
+        if _SHARED is not None:
+            _SHARED[(out_dir, h["ldir"], n)] = tensors[k]
     if sync:
         ttnn.synchronize_device(mesh)
     return LayerWeights(mesh, h["ldir"], dict(h["man"], items=items), tensors, h["small"].result(), batch,

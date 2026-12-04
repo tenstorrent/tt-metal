@@ -165,11 +165,23 @@ class Qwen4Generator:
                                         device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         t1 = time.time()
+        from models.autoports.qwen_qwen4_35b_a3b.tt import weight_cache as WC
+
+        WC.share_uploads(True)  # one copy of every weight across the stack's two build passes (and future buckets)
         self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=range(40), tiny=True,
                               probe=False, head=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
-        self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table))
+        xp = None
+        if os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "0") == "1":  # prefill experts = the decode bank tensors
+            xp = {}
+            for L, h in self.ds.handles.items():
+                it = h.weights.man["items"]["moe_xp"]
+                assert it["dtype"] == "BFLOAT8_B" and it["sig"].get("ks") == 2 and it["sig"].get("E") == 257, it
+                assert it["mc"]["layout"] == "WIDTH_SHARDED" and it["mc"]["orient"] == "ROW_MAJOR", it["mc"]
+                xp[L] = h.weights["moe_xp"]
+        self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
+                                  xp_banks=xp)  # fmt: skip
         t3 = time.time()
         for _ in range(NOUT):
             self.out_bufs.append(ttnn.from_torch(torch.zeros(32, 16, dtype=torch.int32), dtype=ttnn.uint32,

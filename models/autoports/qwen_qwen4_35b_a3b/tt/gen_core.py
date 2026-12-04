@@ -262,7 +262,11 @@ def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_
     reserve for prefill activations / scratch / programs.  QWEN4_DRAM_JSON (a measured run) overrides."""
     decode_w = float(os.environ.get("QWEN4_DECODE_W_GB", "9.0"))
     ple = 10.24
-    pw = float(os.environ.get("QWEN4_PREFILL_W_GB", "9.0")) if prefill_weights_gb is None else prefill_weights_gb
+    # prefill v0 cache: 36 GB = ~9 GB/chip, of which routed experts ~8.6 (moe_xp 859 MB per layer over 4 chips); with
+    # QWEN4_PREFILL_XP_FROM_DECODE=1 prefill uses the decode bank tensors and keeps only ~0.5 GB/chip of its own
+    xp_shared = os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "0") == "1"
+    pw = float(os.environ.get("QWEN4_PREFILL_W_GB", "0.5" if xp_shared else "9.0"))
+    pw = pw if prefill_weights_gb is None else prefill_weights_gb
     gdn = N_GDN * slots * GDN_SLOT_BYTES / 1e9
     free = DRAM_PER_CHIP / 1e9 - decode_w - ple - pw - gdn - reserve_gb
     per_tok = N_QSA * KV_BYTES_PER_TOKEN_LAYER
