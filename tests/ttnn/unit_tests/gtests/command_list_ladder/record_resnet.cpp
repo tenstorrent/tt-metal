@@ -66,10 +66,15 @@ struct Piece {
     std::function<ttnn::Tensor(Tensors inputs)> run;
     // The prepared weights the piece reads.
     NamedTensors persistent;
+    // Every other device tensor the rung holds across the record scope: prepared weights the piece is believed not to
+    // read. They go into the recording's owners and not into its manifest.
+    Tensors unlisted = {};
 };
 
 // Records `piece` by the discipline at the top of record_resnet.hpp. The recording's input slots are the addresses
-// the recorded run's inputs had; nothing owns them, because the piece freed them.
+// the recorded run's inputs had; nothing owns them, because the piece freed them. Its owners are the piece's
+// persistent and unlisted tensors and the output: every tensor of the record half that is alive when the record
+// scope closes.
 Recording record_piece(distributed::MeshDevice& device, const Piece& piece) {
     // TTNN ops run on the calling thread's command queue, which is queue 0 unless something changed it.
     auto& cq = device.mesh_command_queue(0);
@@ -77,6 +82,9 @@ Recording record_piece(distributed::MeshDevice& device, const Piece& piece) {
     Recording recording;
     for (const auto& [name, tensor] : piece.persistent) {
         recording.manifest.persistent.push_back(slot_of(name, tensor));
+        recording.owners.push_back(std::make_shared<ttnn::Tensor>(tensor));
+    }
+    for (const ttnn::Tensor& tensor : piece.unlisted) {
         recording.owners.push_back(std::make_shared<ttnn::Tensor>(tensor));
     }
 
@@ -158,6 +166,30 @@ NamedTensors body_weights(const rn::Params& params) {
     return weights;
 }
 
+// The tensors of `weights`, without their names. For Piece::unlisted and record_ops()'s keep_alive, where a tensor
+// that is also listed as persistent does no harm.
+Tensors tensors_of(const NamedTensors& weights) {
+    Tensors tensors;
+    for (const auto& [name, tensor] : weights) {
+        tensors.push_back(tensor);
+    }
+    return tensors;
+}
+
+Tensors block_tensors(const rn::BottleneckParams& params) {
+    NamedTensors weights;
+    add_block(weights, "", params);
+    return tensors_of(weights);
+}
+
+Tensors stage_tensors(const std::vector<rn::BottleneckParams>& params) {
+    NamedTensors weights;
+    add_stage(weights, 0, params);
+    return tensors_of(weights);
+}
+
+void append(Tensors& tensors, const Tensors& more) { tensors.insert(tensors.end(), more.begin(), more.end()); }
+
 ttnn::Tensor image(rn::OpSet ops, distributed::MeshDevice& device, uint32_t seed) {
     return rn::upload_image(ops, device, rn::random_host_image(seed));
 }
@@ -175,15 +207,24 @@ Recording record_T7_fold(distributed::MeshDevice& device, rn::OpSet ops) {
         });
 }
 
-Recording record_T8_linear(distributed::MeshDevice& device, rn::OpSet ops) {
+Recording record_T8_linear(distributed::MeshDevice& device, rn::OpSet ops, bool list_bias) {
     const rn::HeadParams params = rn::prepare_head(ops, device, rn::random_host_params(kWeightSeed).head);
+    NamedTensors weights = head_weights(params);
+    Tensors unlisted;
+    if (!list_bias) {
+        // T8's control: the list reads a tensor the manifest leaves out.
+        TT_FATAL(weights.back().first == "fc.bias", "head_weights() no longer ends with the bias");
+        unlisted.push_back(weights.back().second);
+        weights.pop_back();
+    }
     return record_piece(
         device,
         Piece{
             .input_names = {"input"},
             .make_inputs = [&](uint32_t seed) { return one(rn::random_fc_input(ops, device, seed)); },
             .run = [&](Tensors inputs) { return rn::fc(ops, device, params, std::move(inputs[0])); },
-            .persistent = head_weights(params),
+            .persistent = std::move(weights),
+            .unlisted = std::move(unlisted),
         });
 }
 
@@ -269,6 +310,7 @@ Recording record_T12_max_pool(distributed::MeshDevice& device, rn::OpSet ops) {
                 },
             .run = [&](Tensors inputs) { return rn::stem_max_pool(ops, device, std::move(inputs[0])); },
             .persistent = {},
+            .unlisted = tensors_of(conv_weights("stem", stem)),
         });
 }
 
@@ -312,6 +354,7 @@ Recording record_T13_conv(distributed::MeshDevice& device, rn::OpSet ops, ConvRu
                             ops, device, block, rn::BlockConv::Conv2, params.conv2, std::move(inputs[0]));
                     },
                 .persistent = conv_weights("layer1_module1.conv2", params.conv2),
+                .unlisted = block_tensors(params),
             });
     }
 
@@ -324,6 +367,10 @@ Recording record_T13_conv(distributed::MeshDevice& device, rn::OpSet ops, ConvRu
     const rn::BlockId block{2, 1};
     const rn::BottleneckParams params =
         rn::prepare_bottleneck(ops, device, block, host.stages[1][0], stage2_input(kPrepareSeed));
+
+    // Stage 1's weights and the rest of layer2_module1's stay allocated across the record scope.
+    Tensors unlisted = stage_tensors(stage1);
+    append(unlisted, block_tensors(params));
 
     if (conv == ConvRung::Conv3x3Stride2) {
         return record_piece(
@@ -341,6 +388,7 @@ Recording record_T13_conv(distributed::MeshDevice& device, rn::OpSet ops, ConvRu
                             ops, device, block, rn::BlockConv::Conv2, params.conv2, std::move(inputs[0]));
                     },
                 .persistent = conv_weights("layer2_module1.conv2", params.conv2),
+                .unlisted = unlisted,
             });
     }
 
@@ -356,6 +404,7 @@ Recording record_T13_conv(distributed::MeshDevice& device, rn::OpSet ops, ConvRu
                         ops, device, block, rn::BlockConv::Downsample, *params.downsample, std::move(inputs[0]));
                 },
             .persistent = conv_weights("layer2_module1.downsample", *params.downsample),
+            .unlisted = unlisted,
         });
 }
 
@@ -399,6 +448,7 @@ Recording record_T14_bottleneck(distributed::MeshDevice& device, rn::OpSet ops, 
             .make_inputs = [&](uint32_t seed) { return one(module2_input(seed)); },
             .run = [&](Tensors inputs) { return rn::bottleneck(ops, device, block, params, std::move(inputs[0])); },
             .persistent = std::move(weights),
+            .unlisted = block_tensors(module1_params),
         });
 }
 
@@ -426,6 +476,10 @@ Recording record_T15_stage(distributed::MeshDevice& device, rn::OpSet ops, uint3
     const std::vector<rn::BottleneckParams>& params = stages[stage_number - 1];
     NamedTensors weights;
     add_stage(weights, stage_number, params);
+    Tensors unlisted;
+    for (uint32_t s = 1; s < stage_number; ++s) {
+        append(unlisted, stage_tensors(stages[s - 1]));
+    }
     return record_piece(
         device,
         Piece{
@@ -433,6 +487,7 @@ Recording record_T15_stage(distributed::MeshDevice& device, rn::OpSet ops, uint3
             .make_inputs = [&](uint32_t seed) { return one(stage_input(seed)); },
             .run = [&](Tensors inputs) { return rn::stage(ops, device, stage_number, params, std::move(inputs[0])); },
             .persistent = std::move(weights),
+            .unlisted = std::move(unlisted),
         });
 }
 
@@ -481,6 +536,8 @@ Recording record_T17_resnet50(distributed::MeshDevice& device, rn::OpSet ops, Ex
             .make_inputs = [&](uint32_t seed) { return one(image(ops, device, seed)); },
             .run = [&](Tensors inputs) { return run_model(ops, device, extent, params, std::move(inputs[0])); },
             .persistent = model_weights(params, extent),
+            // With Extent::Body the head's weights are prepared and not read.
+            .unlisted = tensors_of(model_weights(params, Extent::Full)),
         });
 }
 
@@ -523,7 +580,9 @@ Recording record_T18_resnet50_patchable(distributed::MeshDevice& device, rn::OpS
             egress("output", result, output);
             return {.outputs = {{"output", output}}, .persistent = weights};
         },
-        Cache::Warm);
+        Cache::Warm,
+        // With Extent::Body the head's weights are prepared and not read.
+        /*keep_alive=*/tensors_of(model_weights(params, Extent::Full)));
     add_input(recording, "input_spare", input_spare);
     add_output(recording, "output_spare", output_spare);
     return recording;

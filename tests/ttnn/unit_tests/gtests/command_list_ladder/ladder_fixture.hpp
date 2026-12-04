@@ -47,6 +47,13 @@ protected:
         if (arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) {
             GTEST_SKIP() << "The command-list ladder requires Wormhole B0 or Blackhole hardware";
         }
+        // For Transport::ScrubRestore: see seam.hpp.
+        start_allocation_log();
+    }
+
+    void TearDown() override {
+        stop_allocation_log();
+        MeshDeviceFixtureBase::TearDown();
     }
 };
 

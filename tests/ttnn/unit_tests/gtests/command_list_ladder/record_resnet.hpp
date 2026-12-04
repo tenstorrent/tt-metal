@@ -18,9 +18,15 @@
 //     enumerate it (test_ladder_ttnn.cpp, T5b). Which rungs hold such state, and how much, has not been measured.
 //  3. The input of the recorded run is uploaded, and anything in front of the piece is run normally to make it. Only
 //     then does the record scope open, around the piece and nothing else. A piece run with prepared weights is
-//     meant to launch device programs and do no other device work, so that the recording misses nothing. No test
-//     checks that: an op that uploaded a tensor from the host inside the record scope and freed it would leave stale
-//     bytes that every transport here still finds (seam.cpp, scrub_and_restore).
+//     meant to launch device programs and do no other device work, so that the recording misses nothing. Only
+//     ScrubRestore checks that, and only in part: a tensor that an op uploaded from the host inside the record scope
+//     and freed is overwritten there unless its address range meets a buffer the list still holds (seam.cpp,
+//     scrub_and_restore). InProcess and Teardown still find its stale bytes.
+//
+//     Every prepared weight the rung still holds at this point goes into the recording's owners, whether or not the
+//     piece is believed to read it: the weights of the layers run in front of the piece, the rest of a module, the
+//     head's weights under Extent::Body. ScrubRestore overwrites them all and restores only the listed ones, so a
+//     piece that read one of the others would fail there. The T8 control shows that for one weight.
 //  4. The record scope closes and nothing is allocated afterwards: a tensor allocated then could land on memory the
 //     list writes, or be written over an input the list still has to read.
 //
@@ -46,8 +52,9 @@ namespace command_list_ladder {
 
 // T7: the fold of the image and the reshape behind it.
 Recording record_T7_fold(tt::tt_metal::distributed::MeshDevice& device, resnet50::OpSet ops);
-// T8: the fully connected layer, with its weight and bias on the device.
-Recording record_T8_linear(tt::tt_metal::distributed::MeshDevice& device, resnet50::OpSet ops);
+// T8: the fully connected layer, with its weight and bias on the device. With list_bias false the manifest leaves the
+// bias out and only the owners hold it, which a replay after ScrubRestore must show.
+Recording record_T8_linear(tt::tt_metal::distributed::MeshDevice& device, resnet50::OpSet ops, bool list_bias = true);
 // T9: conv1 of layer1_module1, a 1x1 stride-1 convolution, which runs as a matmul.
 Recording record_T9_conv_1x1(tt::tt_metal::distributed::MeshDevice& device, resnet50::OpSet ops);
 // T10: the classifier head. On both op sets its global average pool launches a program that is not built from a

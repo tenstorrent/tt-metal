@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -16,7 +17,9 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace command_list_ladder {
@@ -80,6 +83,9 @@ struct Allocation {
     distributed::DeviceLocalBufferConfig config;
     DeviceAddr size = 0;
     DeviceAddr address = 0;
+    // The addresses it takes in each bank it is in are [address, address + size_per_bank).
+    DeviceAddr size_per_bank = 0;
+    std::optional<ShardSpecBuffer> shard_spec;
 };
 
 Allocation allocation_of(const Buffer& buffer) {
@@ -97,7 +103,65 @@ Allocation allocation_of(const Buffer& buffer) {
             },
         .size = buffer.size(),
         .address = buffer.address(),
+        .size_per_bank = buffer.aligned_size_per_bank(),
+        .shard_spec = shard_spec,
     };
+}
+
+bool is_swept(BufferType buffer_type) {
+    return buffer_type == BufferType::DRAM || buffer_type == BufferType::L1 || buffer_type == BufferType::L1_SMALL;
+}
+
+// Whether two allocations take the same memory, laid out the same way. Sharded allocations without a shard spec are
+// never taken to be the same.
+bool same_memory(const Allocation& a, const Allocation& b) {
+    if (a.config.buffer_type != b.config.buffer_type || a.address != b.address || a.size != b.size ||
+        a.config.page_size != b.config.page_size ||
+        a.config.sharding_args.buffer_layout() != b.config.sharding_args.buffer_layout()) {
+        return false;
+    }
+    if (!is_sharded(a.config.sharding_args.buffer_layout())) {
+        return true;
+    }
+    return a.shard_spec.has_value() && b.shard_spec.has_value() &&
+           a.shard_spec->tensor_shard_spec == b.shard_spec->tensor_shard_spec &&
+           a.shard_spec->page_shape == b.shard_spec->page_shape &&
+           a.shard_spec->tensor2d_shape_in_pages == b.shard_spec->tensor2d_shape_in_pages;
+}
+
+// Listens to the allocator for the allocation log of seam.hpp. Not a capture processor: it does not switch the ops
+// into graph-capture mode.
+class AllocationLog final : public IGraphProcessor {
+public:
+    bool is_capture_processor() const override { return false; }
+
+    void track_allocate(const Buffer* buffer) override {
+        if (!is_swept(buffer->buffer_type())) {
+            return;
+        }
+        Allocation allocation = allocation_of(*buffer);
+        // The runs of a rung allocate the same tensors at the same addresses again and again.
+        const bool seen = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) {
+            return same_memory(allocation, other);
+        });
+        if (!seen) {
+            allocations.push_back(std::move(allocation));
+        }
+    }
+
+    std::vector<Allocation> allocations;
+};
+
+std::shared_ptr<AllocationLog> allocation_log;
+
+void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
+    auto view = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = allocation.size},
+        allocation.config,
+        cq.device(),
+        allocation.address);
+    const std::vector<uint32_t> poison((allocation.size + sizeof(uint32_t) - 1) / sizeof(uint32_t), 0xDEADBEEF);
+    distributed::EnqueueWriteMeshBuffer(cq, view, poison, /*blocking=*/true);
 }
 
 // Destroys the record half's allocations, overwrites the memory they held, and writes back the persistent state.
@@ -105,28 +169,43 @@ Allocation allocation_of(const Buffer& buffer) {
 // What is overwritten is found from the allocator, not from the manifest: every allocation that is live before the
 // owners are destroyed and gone after. What is written back is only what the manifest lists as persistent, read just
 // before. So a list that reads a tensor that is in the owners and not in manifest.persistent replays garbage here,
-// where Teardown would still find the stale bytes. M4_UnlistedConstantIsScrubbed is the control for that.
+// where Teardown would still find the stale bytes.
 //
-// What this does not overwrite:
-//  - Memory the record half freed before cross_seam(): tensors that died when record_X returned, and anything an op
-//    uploaded and freed while it ran. Their stale bytes survive.
-//  - Memory the list itself holds: kernel binaries, its command buffer, and tensors its ops' factories allocated.
-// The TTNN and ResNet record halves (record_ops, record_piece) put only the manifest's own tensors in the owners, so
-// on T1 to T18 the overwritten set is the listed set: those rungs show that the listed weights are needed and
-// restored, and cannot show that an unlisted one is missing.
+// The owners are meant to be every device tensor the record half still held when its record scope closed, listed or
+// not: on the ResNet rungs all the prepared weights the rung held, not only those the piece is believed to read. The
+// record halves enumerate them by hand (Piece::unlisted, record_ops()'s keep_alive, OpsResult::unlisted); nothing
+// checks the enumeration against the allocator. The controls that an unlisted tensor in the owners does break the
+// replay are M4_UnlistedConstantIsScrubbed, T5a_UnlistedMaskIsScrubbed and T8_LinearUnlistedBiasIsScrubbed. The
+// control for the sweep is T5a_FreedMaskIsSwept.
 //
-// TODO: needs a hardware run, because it can turn passing rungs red. (1) Have the TTNN and ResNet record halves put
-// every device tensor they still hold when the record scope closes into Recording::owners (the whole rn::Params,
-// the tensors made in front of the piece), keeping manifest.persistent as the subset the list is believed to read.
-// (2) Add the control M4 has to a TTNN rung and a ResNet rung. (3) Sweep free memory here: after owners.clear(),
-// allocate, poison and free DRAM and L1 up to the highest address the record half ever used in each. That is not
-// the highest manifest address: the ResNet weights are prepared first and sit lowest, and the inputs, the
-// intermediates and anything an op uploads inside the record scope are allocated above them and above the output. So
-// the record half has to measure the bound (the largest end address over allocator()->get_allocated_buffers(),
-// sampled after each reference run and when the record scope closes, kept in Recording), or the sweep has to cover
-// all of L1 and a DRAM budget well above the model's peak.
+// Memory the record half freed before its record scope closed (anything an op uploaded and freed while it ran, the
+// intermediates, weights a rung prepared and dropped before recording) is overwritten by the sweep below, with the
+// exceptions listed there.
+//
+// What this does not overwrite: memory the list itself holds, which is kernel binaries, its command buffer, and
+// tensors its ops' factories allocated. So a pass shows that the listed persistent state is enough beside what the
+// list holds. It does not show that the manifest is enough for a replay from disk.
+//
+// The sweep. The fixture logs every DRAM, L1 and L1_SMALL buffer allocated on the test
+// thread from the moment the device is open (start_allocation_log). Each logged allocation that is free now is
+// overwritten through a view with the layout it had. So the bound of the sweep is what the record half really
+// allocated, intermediates and uploads inside the record scope included, and not the manifest's highest address.
+// What the sweep leaves:
+//  - A logged allocation whose address range meets a buffer that is still allocated is skipped whole, although part
+//    of it may be free. After owners.clear() the allocated buffers are the list's own.
+//  - Free memory that no logged allocation covered, and buffers allocated on another thread.
+//  - Padding between a buffer's size and its aligned size.
+// How many logged allocations were overwritten and how many skipped is logged on each call.
 void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) {
     auto& device = *cq.device();
+
+    // Nothing below is the record half's.
+    std::vector<Allocation> logged;
+    if (allocation_log) {
+        logged = std::move(allocation_log->allocations);
+        allocation_log->allocations.clear();
+        stop_allocation_log();
+    }
 
     std::vector<Bytes> persistent;
     for (const Slot& slot : recording.manifest.persistent) {
@@ -138,20 +217,45 @@ void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) 
         freed.emplace(buffer, allocation_of(*buffer));
     }
     recording.owners.clear();
+    std::vector<Allocation> live;
     for (Buffer* buffer : device.allocator()->get_allocated_buffers()) {
         freed.erase(buffer);
+        live.push_back(allocation_of(*buffer));
     }
 
+    std::vector<Allocation> poisoned;
     for (const auto& entry : freed) {
-        const Allocation& allocation = entry.second;
-        auto view = distributed::MeshBuffer::create(
-            distributed::ReplicatedBufferConfig{.size = allocation.size},
-            allocation.config,
-            &device,
-            allocation.address);
-        const std::vector<uint32_t> poison((allocation.size + sizeof(uint32_t) - 1) / sizeof(uint32_t), 0xDEADBEEF);
-        distributed::EnqueueWriteMeshBuffer(cq, view, poison, /*blocking=*/true);
+        poison(cq, entry.second);
+        poisoned.push_back(entry.second);
     }
+
+    // The sweep: what the record half allocated and freed before this function ran.
+    size_t swept = 0;
+    size_t skipped = 0;
+    for (const Allocation& allocation : logged) {
+        const bool held = std::any_of(live.begin(), live.end(), [&](const Allocation& other) {
+            return allocation.config.buffer_type == other.config.buffer_type &&
+                   allocation.address < other.address + other.size_per_bank &&
+                   other.address < allocation.address + allocation.size_per_bank;
+        });
+        const bool done = std::any_of(
+            poisoned.begin(), poisoned.end(), [&](const Allocation& other) { return same_memory(allocation, other); });
+        if (held) {
+            ++skipped;
+        } else if (!done) {
+            poison(cq, allocation);
+            poisoned.push_back(allocation);
+            ++swept;
+        }
+    }
+    log_info(
+        tt::LogTest,
+        "ScrubRestore overwrote {} allocations the owners held and {} more of the {} distinct allocations logged; "
+        "{} were skipped because their address range meets a buffer that is still allocated",
+        freed.size(),
+        swept,
+        logged.size(),
+        skipped);
 
     for (size_t i = 0; i < persistent.size(); ++i) {
         write_slot(cq, recording.manifest.persistent[i], persistent[i]);
@@ -159,6 +263,20 @@ void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) 
 }
 
 }  // namespace
+
+void start_allocation_log() {
+    stop_allocation_log();
+    allocation_log = std::make_shared<AllocationLog>();
+    GraphTracker::instance().push_processor(allocation_log);
+}
+
+void stop_allocation_log() {
+    if (allocation_log) {
+        // The log is the only processor this suite pushes, and nothing it calls leaves one behind.
+        GraphTracker::instance().pop_processor();
+        allocation_log.reset();
+    }
+}
 
 std::unique_ptr<ReplayList> make_metal_list(CommandList list) { return std::make_unique<MetalList>(std::move(list)); }
 
