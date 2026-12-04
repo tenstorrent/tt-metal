@@ -1487,7 +1487,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     if (cb > double(budget)) {
                         continue;
                     }
-                    const double in1_us = std::max(double(ibw * pcn) * C::C_REQ1_ALONE,
+                    const double in1_us = std::max(C::C_ISS1_BLK + double(ibw * pcn) * C::C_REQ1_ALONE,
                                                    double(ibw * pcn * w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
@@ -1497,8 +1497,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
-                    const double core = double(q) * (double(nb) * blk + act_us) + (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) +
-                                        C::L_RD_IN1 + out_us;
+                    // the in1 sender also writes the output (one RISC): batch j + 1's first read waits for batch j's
+                    // output, so the batches run back to back: each pays its first block's read latency, the last
+                    // block's compute after its read, the activation and the output write
+                    const double per_batch = double(nb) * blk + comp_us + act_us + out_us +
+                                             (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) + C::L_RD_IN1;
+                    const double core = double(q) * per_batch;
                     const double dram_b = double(B) * Kt * Nt * w_tb + (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                     const double dram_us = dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
