@@ -23,7 +23,13 @@ lcm(chunk, 192), 15360 at 5120): one more eager pass E3 and, per arm after T2, a
 resumed at h + RS_SHIFT up to n + RS_SHIFT: every chunk of B starts in the bucket (start mod chunk, start mod 192) of the chunk RS_SHIFT
 before it, so T3 replays T1's traces (the resume chunk at h included) at other positions of their classes; gate T3 == E3 bitwise.
 RS_HIST (view | slab, default view): slab keeps P's own slab history and the served index keys (no DS41_HISTORY_SRC=view /
-DS41_INDEX_K_SOURCE=store switch), the reads of tail's CLASS_AB setup."""
+DS41_INDEX_K_SOURCE=store switch), the reads of tail's CLASS_AB setup.
+
+Fresh vs used slot (coordinator 12-04, tail's cl_ab7: an eager prefix on a slot that served a request wrote L2's compressed history
+unlike a fresh slot [M .45, slab + served]): RS_FRESH=1 adds, after the eager passes and before any capture, X (an unrelated
+request, its own ids, n + chunk + 1536 long: rows past n), EU (A + B eager on the slot after X) and EF (A + B eager on a FRESH
+state: the slot's DS41DeviceState freed and built again), every item bitwise plus P's own compressed KV / index-key slabs of the
+KV sources RS_FRESH_SRC (default 2; 'pslab*'); 'PONE_RTRACE fresh {json}': EU vs EF, E2 vs EF, E2 vs EU."""
 
 from __future__ import annotations
 
@@ -46,6 +52,7 @@ NA = int(os.environ.get("RS_AFTER", "3"))
 HOFF = int(os.environ.get("RS_HOFF", "0"))
 MODES = [m for m in os.environ.get("RS_MODES", "plain").split(",") if m]
 SHIFT = int(os.environ.get("RS_SHIFT", "0"))
+FRESH = os.environ.get("RS_FRESH", "0") == "1"
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
 OUT = os.environ.get("PT_OUT", "/tmp")
 
@@ -94,7 +101,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
         SHIFT,
         chunk,
     )  # (RS_SHIFT: same (start mod chunk, start mod 192) for every chunk)
-    max_seq = -(-max(n + SHIFT + chunk, 131072) // (4 * chunk)) * 4 * chunk
+    max_seq = -(-max(n + SHIFT + chunk, n + 2 * chunk + 1536 if FRESH else 0, 131072) // (4 * chunk)) * 4 * chunk
     if os.environ.get("PT_ART"):
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 
@@ -122,7 +129,13 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     # (RS_SHIFT: the key owners' head slab covers n + RS_SHIFT, so the shifted chunks keep T1's store write plan (a chunk past the head
     # writes no head rows: another plan, another key, eager))
     head_pos = max(32768, -(-(n + SHIFT) // 4096) * 4096) if SHIFT else 32768
-    d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=head_pos, pages=-(-(n + SHIFT + 256) // 128))
+    d = SD._D(
+        md,
+        maxseq=max_seq,
+        layers=list(range(P.n_layers)),
+        head_pos=head_pos,
+        pages=-(-(max(n + SHIFT, n + chunk + 1536 if FRESH else 0) + 256) // 128),
+    )
     store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
     store.warm()
     # (the store's read views + the ring loader, as wire's build_backend under PONE_WIRE_RESUME=1, before any capture)
@@ -258,6 +271,20 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
             r = getattr(c, "ring", None)
             if r is not None and getattr(r, "t", None) is not None:
                 out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+        if FRESH:  # (P's own compressed KV / index-key slabs of the KV sources RS_FRESH_SRC (default 2), every chip)
+            want = {int(v) for v in os.environ.get("RS_FRESH_SRC", "2").split(",") if v}
+            for src, cc in sorted(getattr(st, "compress", {}).items()):
+                if int(src) not in want:
+                    continue
+                for nm in ("ckv", "index_k"):
+                    o = getattr(cc, nm, None)
+                    t = getattr(getattr(o, "slab", None), "tensor", None)
+                    if t is None:
+                        t = getattr(getattr(o, "served", None), "tensor", None)
+                    if t is not None:
+                        out[f"pslab_{nm}{src}"] = torch.cat(
+                            [bits(ttnn.to_torch(x)).reshape(-1) for x in ttnn.get_device_tensors(t)]
+                        )
         return out
 
     def run(name, rid, mode=MODES[0], sh=0):
@@ -330,6 +357,32 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 rec["modes"]["plain"]["eager_b_ms"],
                 rec["modes"]["plain"]["eager_deterministic"],
             )
+        if FRESH:  # (coordinator 12-04: fresh vs used slot, eager, before any capture)
+            mode = MODES[0]
+            nx = n + chunk + 1536
+            assert nx + 1 <= max_seq, (nx, max_seq)
+            gx = torch.Generator().manual_seed(77)
+            idx = torch.randint(100, 120000, (nx + 1,), generator=gx, dtype=torch.int64).numpy()
+            P.prefill_store(8600, idx, nx, store, user=user)  # (X: another request on the slot, longer, its own ids)
+            store.pool.release(int(user))
+            store.pool.sync_page_table()
+            eu, _, _, _ = run(f"EU-{mode}", 8602, mode)
+            key = (id(P.kv), 0)
+            old = rt._states.pop(
+                key
+            )  # (a FRESH state: the slot's DS41DeviceState freed, built again by the next rt.state)
+            old.free()
+            del old
+            ef, ef_ms, _, _ = run(f"EF-{mode}", 8604, mode)
+            fr = dict(
+                used_vs_fresh=diff(eu, ef),
+                e2_vs_fresh=diff(e2s[mode], ef),
+                e2_vs_used=diff(e2s[mode], eu),
+                fresh_b_ms=ef_ms,
+            )
+            rec["fresh"] = fr
+            print(f"PONE_RTRACE fresh {json.dumps(fr)}", flush=True)
+            del eu, ef
         rt.enable_ptraces()
         k = 0
         for j, mode in enumerate(MODES):
