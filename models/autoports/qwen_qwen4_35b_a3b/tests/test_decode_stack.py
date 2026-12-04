@@ -59,6 +59,19 @@ def park_test(args, mesh, st, ds, gdir, B):
         ds.stream.set(g0)
         ttnn.synchronize_device(mesh)
 
+    def junk_l1():
+        n = 600 * 1024 // 4 * 110  # ~600 KB of every L1 bank: random bytes over the stack's L1
+        junk = ttnn.from_torch(torch.randn(n // 1024, 1024), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        ttnn.synchronize_device(mesh)
+        ttnn.deallocate(junk)
+
+    # the generator's order: park (warmup prefill) BEFORE the stack's first run / capture
+    ds.park_l1()
+    junk_l1()
+    ds.restore_l1()
+    print("park test: parked + restored before the first run", flush=True)
     reset()
     ds.run()  # compile
     ttnn.synchronize_device(mesh)
@@ -71,12 +84,7 @@ def park_test(args, mesh, st, ds, gdir, B):
         for t in range(args.steps):
             if parked and t == args.steps // 2:
                 times["park_s"] = ds.park_l1()
-                n = 600 * 1024 // 4 * 110  # ~600 KB of every L1 bank: random bytes over the stack's L1
-                junk = ttnn.from_torch(torch.randn(n // 1024, 1024), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
-                                       device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
-                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-                ttnn.synchronize_device(mesh)
-                ttnn.deallocate(junk)
+                junk_l1()
                 times["restore_s"] = ds.restore_l1()
             ds.replay(blocking=True)
             lg = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
