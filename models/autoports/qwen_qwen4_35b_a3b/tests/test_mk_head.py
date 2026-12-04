@@ -56,6 +56,28 @@ def stage_times(prog):
     return [(s.name, best[s.name]) for s in prog.b.stages if s.name in best]
 
 
+def topk_profile(prog):
+    """hd_topk / hd_merge probe words (head.hpp), max over cores of chip 0: per RISC scan start (µs from the chip's
+    first kernel start), scan / finish+write cycles summed over users (µs); merge inbox-complete and done (µs)"""
+    m = list(prog.marks().values())[0]
+    t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
+
+    def mx(w, absolute):
+        xs = [int(v[w]) for v in m.values() if int(v[w]) > 0]
+        if not xs:
+            return None
+        return round(max(((x - t0) & 0xFFFFFFFF) if absolute else x for x in xs) / AICLK, 1)
+
+    out = {}
+    for r, nm in ((0, "br"), (1, "nc")):
+        out[f"{nm}_start"] = mx(100 + 4 * r, True)
+        out[f"{nm}_scan"] = mx(101 + 4 * r, False)
+        out[f"{nm}_finish_write"] = mx(102 + 4 * r, False)
+    out["merge_inbox_full"] = mx(108, True)
+    out["merge_done"] = mx(109, True)
+    return out
+
+
 def build(mesh, B, ck, emb_t, lm, mixer, wdtype):
     b = MkBuilder(mesh, batch=B, probe=True)
     lanes = [tuple(l) for l in DEFAULT_LANES]
@@ -215,6 +237,7 @@ def main():
                 prog.run()
             ttnn.synchronize_device(mesh)
             print(f"B={B} stage ends (µs):", " ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)
+            print(f"B={B} top-k profile: {topk_profile(prog)}", flush=True)
             t0 = time.time()
             for _ in range(20):
                 prog.run()

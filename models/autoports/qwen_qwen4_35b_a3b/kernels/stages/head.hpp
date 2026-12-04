@@ -39,6 +39,14 @@ FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { ret
 // its KC best by quickselect (order (key desc, id asc); ids are unique, so the order is strict) and the threshold
 // rises to the worst of them. finish(): cut + sort, n = min(n, KC). Inputs that arrive sorted can stop at the first
 // push() that returns false.
+// profile words of the probe array (98..126 are free): absolute timestamp or summed cycles
+FORCE_INLINE void stamp(uint32_t w, uint32_t v) {
+#if defined(QMK_PROBE_ADDR)
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[w] = v;
+#endif
+}
+FORCE_INLINE uint32_t now() { return static_cast<uint32_t>(get_timestamp()); }
+
 struct TopK {
     static constexpr uint32_t CAP = 4 * KC;
     uint32_t key[CAP];
@@ -205,6 +213,8 @@ FORCE_INLINE void hd_topk() {
     const uint32_t scr = get_write_ptr(C::SCR) + R * 2 * hd::KC * 4;
     qmk::sem_wait_ge(C::L_SEM, C::L_TARGET);
     invalidate_l1_cache();
+    uint32_t c_scan = 0, c_rest = 0, tp = hd::now();
+    hd::stamp(100 + 4 * R, tp);
     hd::TopK t;
     for (uint32_t u = 0; u < C::B; ++u) {
         t.init();
@@ -237,6 +247,8 @@ FORCE_INLINE void hd_topk() {
                 }
             }
         }
+        const uint32_t t1 = hd::now();
+        c_scan += t1 - tp;
         t.finish();
         noc_async_writes_flushed();  // the previous user's list left the scratch
         t.store(scr);
@@ -245,7 +257,11 @@ FORCE_INLINE void hd_topk() {
         noc_async_write(scr, get_noc_addr(mx, my, inbox + slot * 2 * hd::KC * 4), 2 * hd::KC * 4);
         noc_async_write_barrier();
         qmk::sem_inc(mx, my, C::IN_SEM);
+        tp = hd::now();
+        c_rest += tp - t1;
     }
+    hd::stamp(101 + 4 * R, c_scan);
+    hd::stamp(102 + 4 * R, c_rest);
     noc_async_write_barrier();
     qmk::mark(C::MARK);
 }
@@ -267,6 +283,7 @@ FORCE_INLINE void hd_merge() {
     constexpr uint32_t XTB = C::TR * 32 * 2;  // [TR, 32] bf16 tile bytes
     qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
     invalidate_l1_cache();
+    hd::stamp(108, hd::now());
     const uint32_t enc = get_write_ptr(C::SCR) + 4 * 2 * hd::KC * 4;  // 192 bf16 (12 runs of 16), after the top-k lists
     hd::TopK t;
     for (uint32_t j = 0; j < nu; ++j) {
@@ -302,6 +319,7 @@ FORCE_INLINE void hd_merge() {
     }
     qmk::sem_inc(px, py, C::C_SEM);
     noc_async_write_barrier();
+    hd::stamp(109, hd::now());
     qmk::mark(C::MARK);
 }
 #endif
