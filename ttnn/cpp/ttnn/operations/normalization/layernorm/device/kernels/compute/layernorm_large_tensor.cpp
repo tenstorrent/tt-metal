@@ -440,10 +440,10 @@ void kernel_main() {
                 // `fp32_dest_acc_en`, which ex2pe also is.
                 ckl::DestReuseBinary<
                     ckl::BinaryFpuOp::Mul,
-                    ckl::input(dfb_ex2pe_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
-                    ckl::DestReuseType::DEST_TO_SRCA,
-                    ckl::Dst::D0,
-                    ckl::DestOperandFormat::FromInput>{dfb_ex2pe},
+                    ckl::input(
+                        ckl::input(dfb_ex2pe_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
+                        ckl::DestOperandFormat::FromInput),
+                    ckl::DestReuseType::DEST_TO_SRCA>{dfb_ex2pe},
                 ckl::Optional<activate_after_normalize, FusedActivation>{},
                 ckl::PackTile<ckl::output(
                     dfb_im_or_out_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_im_or_out});

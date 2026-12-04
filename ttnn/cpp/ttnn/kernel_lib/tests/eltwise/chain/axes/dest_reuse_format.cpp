@@ -33,16 +33,15 @@ void kernel_main() {
     // FromInput programs both sides with the input CB; Inherit only the input-fed side.
     using ToSrcA = DestReuseBinary<
         BinaryFpuOp::Mul,
-        input(cb_c),
-        DestReuseType::DEST_TO_SRCA,
-        Dst::D0,
-        DestOperandFormat::FromInput>;
+        input(input(cb_c), DestOperandFormat::FromInput),
+        DestReuseType::DEST_TO_SRCA>;
     using ToSrcB = DestReuseBinary<
         BinaryFpuOp::Mul,
-        input(cb_c),
-        DestReuseType::DEST_TO_SRCB,
-        Dst::D0,
-        DestOperandFormat::FromInput>;
+        input(input(cb_c), DestOperandFormat::FromInput),
+        DestReuseType::DEST_TO_SRCB>;
+    // A plain input converts implicitly and leaves the DEST-fed side alone.
+    using Plain = DestReuseBinary<BinaryFpuOp::Mul, input(cb_c), DestReuseType::DEST_TO_SRCA>;
+    static_assert(Plain::reconfig_srca_dfb == NO_PREV_DFB && Plain::reconfig_srcb_dfb == cb_c);
     static_assert(ToSrcA::reconfig_srca_dfb == cb_c && ToSrcA::reconfig_srcb_dfb == cb_c);
     static_assert(ToSrcB::reconfig_srca_dfb == cb_c && ToSrcB::reconfig_srcb_dfb == cb_c);
 
@@ -56,6 +55,6 @@ void kernel_main() {
     eltwise_chain(
         IterationShape::tiles(n),
         BinaryFpu<BinaryFpuOp::Add, input(cb_a), input(cb_b)>{cb_a_obj, cb_b_obj},
-        DestReuseBinary<OP, input(cb_c), R, Dst::D0, F>{cb_c_obj},
+        DestReuseBinary<OP, input(input(cb_c), F), R>{cb_c_obj},
         PackTile<output(cb_out)>{cb_out_obj});
 }

@@ -242,6 +242,10 @@ constexpr BroadcastInputSpec input(
     return input(input(cb_id, wait, pop, reconfig), broadcast);
 }
 
+constexpr DestReuseInputSpec input(InputSpec input_spec, DestOperandFormat dest_format) noexcept {
+    return {input_spec, dest_format};
+}
+
 constexpr OutputSpec output(
     uint32_t cb_id,
     ReservePolicy reserve,
@@ -413,8 +417,8 @@ constexpr uint32_t binary_fpu_config_bits(
 }
 
 constexpr uint32_t dest_reuse_binary_config_bits(
-    BinaryFpuOp op, DestReuseType reuse, InputSpec input_spec, Dst dst, DestOperandFormat dest_format) noexcept {
-    return DestReuseBinaryConfig{op, reuse, input_spec, dst, dest_format}.bits;
+    BinaryFpuOp op, DestReuseType reuse, DestReuseInputSpec input, Dst dst) noexcept {
+    return DestReuseBinaryConfig{op, reuse, input.input_spec, dst, input.dest_format}.bits;
 }
 
 }  // namespace detail
