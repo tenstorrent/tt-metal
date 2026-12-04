@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""qmk routed-experts stage vs torch (random routes, B = 1 and 32) and its speed vs the DRAM floor.
+
+  tools/devjob.sh mk_xp 900 python -m pytest models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_experts.py -x -q
+  tools/devjob.sh mk_xp_speed 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_experts.py speed
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import pytest
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import PRODUCER, check, host_time, open_mesh, x_tensor
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import TOPK, Experts, H, TopkFeed
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
+
+TOPK_PRODUCER = (4, 5)
+AICLK_MHZ = float(os.environ.get("QMK_AICLK_MHZ", "1350"))
+
+
+@pytest.fixture(scope="module")
+def mesh():
+    m = open_mesh()
+    yield m
+    ttnn.close_mesh_device(m)
+
+
+def routes(B, *, skew=1.0, seed=0, E=256):
+    """top-8 ids / softmax-renormalised weights per row; skew > 1 concentrates the routes (fewer distinct experts)"""
+    g = torch.Generator().manual_seed(seed)
+    pop = torch.rand(E, generator=g) ** skew
+    logits = torch.randn(B, E, generator=g) + 3.0 * pop
+    v, ids = torch.topk(logits, TOPK, dim=-1)
+    w = torch.softmax(v, dim=-1)
+    return ids, w
+
+
+def build(mesh, B, *, skew=1.0, seed=0, rpb=3, probe=False, **kw):
+    torch.manual_seed(seed)
+    ids, wts = routes(B, skew=skew, seed=seed)
+    used = sorted(set(ids.reshape(-1).tolist()))
+    E = len(used)
+    gu = torch.randn(E, H, 256) / H**0.5
+    dn = torch.randn(E, 128, H) / 128**0.5
+    b = MkBuilder(mesh, batch=B, rpb=rpb, probe=probe)
+    x = torch.randn(B, H).bfloat16().float()
+    xf = b.add(XFeed("x", PRODUCER, H, x_dram=x_tensor(mesh, x, b.tr)))
+    tf = b.add(TopkFeed("topk", TOPK_PRODUCER, src=TopkFeed.tensor(mesh, ids, wts)))
+    xp = b.add(Experts("xp", gu, dn, xf, tf, ids_stored=used, **kw))
+    return b, x, ids, wts, xp, len(used)
+
+
+@pytest.mark.parametrize("B", [1, 32])
+def test_experts(mesh, B):
+    b, x, ids, wts, xp, n = build(mesh, B, skew=2.0 if B > 1 else 1.0)
+    b.build().run()
+    for chip in (0, 3):
+        check(f"experts B{B} union {n} chip{chip}", xp.result(chip, B), xp.reference(x, ids, wts, chip))
+
+
+def speed(mesh, B, skew, rpb=3):
+    b, x, ids, wts, xp, n = build(mesh, B, skew=skew, rpb=rpb, probe=True)
+    prog = b.build()
+    us = sorted(host_time(prog, mesh) for _ in range(5))[2]
+    byt = xp.dram_bytes(n)
+    marks = prog.marks()
+    rd = b.readers
+    lines = []
+    for chip in (0, 3):
+        rows = marks[chip]
+        st = [int(rows[c][0 + xp.index]) for c in rd.cores]  # BRISC (stream) end per reader
+        io = [int(rows[c][32 + xp.index]) for c in rd.cores]  # NCRISC end
+        feed = int(rows[TOPK_PRODUCER][b.stages[1].index])  # topk broadcast end on the producer
+        lines.append(
+            f"chip{chip}: topk->end {(max(io) - feed) / AICLK_MHZ:.1f} us, stream end {(max(st) - feed) / AICLK_MHZ:.1f}"
+            f" (min {(min(st) - feed) / AICLK_MHZ:.1f}) us"
+        )
+    print(
+        f"XSPEED B={B} rpb={rpb} union={n}: {byt / 1e6:.2f} MB/chip, floor {byt / 512e3:.1f} us; host {us:.1f} us/program;"
+        f" {' | '.join(lines)}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    m = open_mesh()
+    try:
+        if sys.argv[1:2] == ["speed"]:
+            for B, skew in ((1, 1.0), (32, 2.0), (32, 1.0)):
+                for rpb in (2, 3, 4):
+                    speed(m, B, skew, rpb=rpb)
+        else:
+            B = int(sys.argv[1])
+            b, x, ids, wts, xp, n = build(m, B, skew=2.0 if B > 1 else 1.0)
+            b.build().run()
+            check(f"experts B{B} union {n}", xp.result(0, B), xp.reference(x, ids, wts, 0))
+    finally:
+        ttnn.close_mesh_device(m)
