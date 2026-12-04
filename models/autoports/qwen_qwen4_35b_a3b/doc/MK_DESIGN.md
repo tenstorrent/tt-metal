@@ -755,6 +755,30 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   write 75, mlp GR x 107, router 111, top-k 116, experts 139, end 146.5), 225 us at B = 8 (gdn 55 us). Chain of layers
   4-6 traced: pcc 0.99995, 503 us / 3 layers. 29 GDN layer programs traced back to back: 4313 us/step = 148.7 us per
   layer (vs 146.5 us inside one program: the inter-program gap in a trace is ~2 us).
+- Decode stack end to end (2026-12-04 evening; tests/test_decode_stack.py; B = 1, tiny, decode_P200_T8, 8 steps):
+  - 40 layers + PosSync + PLE + head, traced: top-1 = golden at 8 / 8 steps, KL(fp32 || dev) mean 0.006 (max 0.033).
+    Logits pcc vs the golden 0.964 at t0: discrete drift where a layer's MoE takes the other side of a near-tie
+    (--per-layer --forced: every layer >= 0.9998 on golden input).
+  - Tie-aware gate (--tie-e2e + tests/tie_ref.py in ref_env): the fp32 reference follows the device's routing only at
+    near-ties (gap < 2 x 0.0095, judged on the device's own input to the layer); against it logits pcc 0.99946-0.99973
+    at every step, top-1 8 / 8, KL mean 0.0006; 17 accepted flips, 2 above the bound on the reference's trajectory
+    (L31 / L33 at t7: 0.0200 / 0.0222) being re-judged on the device's input.
+  - Time per step, traced: 7.44 ms with the 96 KB kernel config window (~41 us between programs: a program's
+    config ~70+ KB filled the window, so the next one's was written after it finished); 6.06 ms with 200 KB (gap
+    0.2 us; sweep 160 / 176 / 184 / 192 KB still left 32-37 us at GDN <-> QSA boundaries). DRAM floor 1.963 ms
+    (ctx 4096): util 0.25 -> ~0.32. Program durations: GDN 127-130 us, QSA 162-164 us (P200) / 185 (P3000), PLE ~65.
+  - Launch counts per program (QMK_DISPATCH_STATS): GDN 30 kernels / 78 kernel ranges / 390 CB ranges / 125 sem
+    ranges on 83 cores; QSA 30 / 63 / 369 / 129 on 74; head 14 / 50 / 216 / 65. Not the gap's cause.
+  - L1: all programs' static CBs must sit below every program's L1 tensors: each program sees every pool (pass 2 of
+    build_programs only showed the earlier programs'); scratch > 4 KB per shard is one pool for every program kind
+    (keyed by signature + occurrence), small tensors (counters) stay per kind. B = 8 with QSA layers: QsaMk's CB
+    region (~1.1 MB before the QSA L1 diet) collides with the other programs' tensors on the QSA cores; B = 32 out of
+    L1 at build. Pending: the QSA diet / x split and keeping other programs' tensors off the QSA cores.
+  - park_l1 / restore_l1 (generator prefill): park 6 ms, restore 134 ms (41 L1 tensors), bitwise identical to an
+    uninterrupted run, also when parked before the first run (restore rebuilds the tensor-bound CB descriptors: they
+    hold the buffer).
+  - Weight cache v5: PLE key captured with the sfpu glue's column permutation (the stack's layer 1 had pcc 0.43
+    before), GR variants per (NG, HV) incl. B = 32 (HV 2: own W_down); rebuild 2 min 55 s, 37 GB.
 - B=1 restructure, results (expected -> measured, phase deltas at 4K | 32K from the --phases marks; 2026-12-04):
   - D1 histogram reducers (8 cores, owner pulls coarse + threshold block): round 1 expected -3 | -12, measured
     -2.4 | -9.5; but the owner's two dependent pulls added +6.5 | +6.5 to round 2 (not expected), net +5 | -1:
