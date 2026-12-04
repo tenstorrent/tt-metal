@@ -57,6 +57,14 @@ namespace writer_common {
 enum : uint32_t { ROWS_ADDR, NUM_BANDS, ROW0, COUNT };
 }  // namespace writer_common
 
+// Option targets (PF.4, define CKV_ROWS_TARGETS): after the reader's and the writer's COUNT common args, per target
+// t at COUNT + target_common::COUNT t (MAX_TARGETS slots, zeros past n): reader (src addr, src_row0, bands), writer
+// (rows addr, row0, bands). NUM_BANDS is the sum; global band b belongs to the target whose running band range holds
+// it (the count itself is never read: no program per count).
+namespace target_common {
+enum : uint32_t { ADDR, ROW0, NUM_BANDS, COUNT };
+}  // namespace target_common
+
 // Compute common args: band count (per-call value).
 namespace compute_common {
 enum : uint32_t { NUM_BANDS, COUNT };

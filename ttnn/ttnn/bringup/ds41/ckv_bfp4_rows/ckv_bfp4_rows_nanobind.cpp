@@ -9,6 +9,7 @@
 #include <Python.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
 
 #include "device/ckv_bfp4_rows_device_operation_types.hpp"
 #include "device/ckv_bfp4_rows_program_factory.hpp"
@@ -71,6 +72,31 @@ void bind_ckv_bfp4_rows_operation(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("max_grid") = nb::none(),
         nb::arg("output_tensor") = nb::none());
+
+    ttnn::bind_function<"ckv_bfp4_rows_targets", "ttnn.bringup.ds41.">(
+        mod,
+        R"doc(
+        Option targets (deepseek_v41_flash_d_p PF.4): n ``ckv_bfp4_rows`` calls in ONE program. Target t converts rows
+        [src_row0s[t], src_row0s[t] + ns[t]) of ``srcs[t]`` into records [row0s[t], row0s[t] + ns[t]) of ``rows[t]``:
+        the bytes of the n single calls (a record is a function of its row alone). Every src shares srcs' first spec,
+        every record table rows' first; two targets never write overlapping rows of one table. Targets with n 0 are
+        skipped. One cached program per target count; every address and row is a per-run value.
+
+        Args:
+            srcs (list[ttnn.Tensor]), rows (list[ttnn.Tensor]): as ``ckv_bfp4_rows``'s src / rows, one per target.
+            src_row0s, ns, row0s (list[int]): as ``ckv_bfp4_rows``'s, one per target (n a multiple of 32).
+
+        Keyword Args:
+            max_grid (ttnn.CoreCoord or (x, y), optional): as ``ckv_bfp4_rows``.
+        )doc",
+        &ttnn::bringup::ds41::ckv_bfp4_rows_targets,
+        nb::arg("srcs"),
+        nb::arg("rows"),
+        nb::arg("src_row0s"),
+        nb::arg("ns"),
+        nb::arg("row0s"),
+        nb::kw_only(),
+        nb::arg("max_grid") = nb::none());
 
     // Programs built so far (cache misses), read by the package's _ROWS_PREPARED view when a test inspects it.
     mod.def("ckv_bfp4_rows_programs_built", []() -> std::size_t { return programs_built(); });

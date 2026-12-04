@@ -852,6 +852,8 @@ class TtServedRows:
             assert start % 32 == 0 and start < end <= start + g.chunk and end <= c.max_seq, (start, end, c.max_seq)
         from .glued_derive import cwrite_fast
 
+        if cr % 32 == 0 and settings.get("PACKED_SEG_WRITES") == "multi":  # PF.4: one call a target role
+            return TtServedRows._write_lanes_multi(items, rows_rm, idx_all, group)
         if cwrite_fast() and c0.ratio != 1 and cr % 32 == 0:
             return TtServedRows._write_lanes_window(items, rows_rm, idx_all, group)
         rows = ttnn.bringup.ds41.embedding(
@@ -951,6 +953,88 @@ class TtServedRows:
                 j0, m, t8 = next(x for x in r8 if x[0] <= j < x[0] + x[1])
                 for target in (c.served, *c.mirrors):
                     c._put_into(target, t8, start, end, window=((j - j0) * cr, cr))
+        dealloc(flat)
+        for _, _, t8 in r8:
+            dealloc(t8)
+
+    @staticmethod
+    def _write_lanes_multi(items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None) -> None:
+        """PF.4 (PACKED_SEG_WRITES=multi): ``_write_lanes_window`` (any ratio, cr % 32 == 0) with every segment's
+        write of one target role in ONE fork call: the rows of every cache gathered once ([1, 1, n W / r, width]) and
+        encoded once a group (as ``_write_lanes_window``), then per (served tensor, layer row, input) one
+        ttnn.bringup.ds41.update_padded_kv_cache_targets: segment j's slot, start and valid end (``_put_into``'s
+        values: tokens at ratio 1, compressed rows start / r and ceil32(end) / r above) and its input rows
+        [j W / r, (j + 1) W / r) as runtime args (rule 20: only the target count is in the program key). No
+        per-segment slice and no DeviceScalars pick. The same bytes as ``_write_lanes_window`` / ``write_lanes``:
+        each target writes the pages its own call wrote (distinct slots a call: disjoint pages)."""
+        c0 = items[0][0]
+        g, n = c0.geo, len(items)
+        cr = g.w // c0.ratio
+        rows = ttnn.bringup.ds41.embedding(
+            ttnn.reshape(idx_all, [1, n * g.w], sub_core_grids=sub_cores(idx_all)),
+            ttnn.reshape(rows_rm, [g.chunk, c0.tok_width], sub_core_grids=sub_cores(rows_rm)),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=DRAM,
+            max_grid=dm_grid(),
+        )  # [n W, tok_width]: cache j's server-order rows at [j W, (j + 1) W)
+        flat = ttnn.reshape(rows, [1, 1, n * cr, c0.width], sub_core_grids=sub_cores(rows))
+        if flat.buffer_address() != rows.buffer_address():
+            dealloc(rows)
+        r8 = []  # (first cache, caches, [1, 1, m cr, 192] the encoded rows of caches [first, first + m))
+        if c0.fp8:
+            gs = n if group is None else max(1, int(group))
+            for j0 in range(0, n, gs):
+                m = min(gs, n - j0)
+                if m == n:
+                    rows8 = fp8_rows(c0.mesh, flat)
+                else:
+                    src = ttnn.slice(
+                        flat,
+                        [0, 0, j0 * cr, 0],
+                        [1, 1, (j0 + m) * cr, c0.width],
+                        memory_config=DRAM,
+                        sub_core_grids=sub_cores(flat),
+                    )
+                    rows8 = fp8_rows(c0.mesh, src)
+                    dealloc(src)
+                r8.append((j0, m, rows8))
+        calls: dict = {}  # (tensor, layer row, layers, input) -> [[(slot, start, end, input row), ..], ..]
+        order: list = []
+        for j, (c, start, end) in enumerate(items):
+            c.version += 1  # (as ``_put``)
+            puts = [] if c.k_served else [(c.slab, flat, j * cr)]
+            if c.fp8:
+                j0, m, t8 = next(x for x in r8 if x[0] <= j < x[0] + x[1])
+                puts += [(target, t8, (j - j0) * cr) for target in (c.served, *c.mirrors)]
+            for target, inp, off in puts:
+                key = (target.tensor.buffer_address(), target.row, target.layers, id(inp))
+                if key not in calls:
+                    calls[key] = []
+                    order.append((key, target.tensor, inp))
+                lists = calls[key]  # (a slot at most once a call: its targets' pages never overlap)
+                dst = next((x for x in lists if all(t[0] != target.slot for t in x)), None)
+                if dst is None:
+                    dst = []
+                    lists.append(dst)
+                dst.append((target.slot, start, end, off))
+        r = c0.ratio
+        for key, tensor, inp in order:
+            for ts in calls[key]:
+                ttnn.bringup.ds41.update_padded_kv_cache_targets(
+                    tensor,
+                    inp,
+                    [t[0] for t in ts],
+                    [t[1] if r == 1 else t[1] // r for t in ts],  # (``_put_into``: tokens, or start / r)
+                    [t[2] if r == 1 else -(-t[2] // 32) * (32 // r) for t in ts],  # (end, or ceil32(end) / r)
+                    [t[3] for t in ts],
+                    cr,
+                    key[1],
+                    key[2],
+                    SP_AXIS,
+                    tp_axis=c0.tp_axis,
+                    max_grid=dm_grid(),
+                )
         dealloc(flat)
         for _, _, t8 in r8:
             dealloc(t8)

@@ -426,6 +426,46 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     return loc.tensor
 
 
+def _pack_targets(entries: list) -> None:
+    """PF.4 (PACKED_SEG_WRITES=multi): ``_pack(ckv, lo, hi, loc)`` for every entry [(ckv, lo, hi, loc)] of an owned
+    group (one per segment) in ONE fork call where every pack takes ``_pack_rows`` (dyn("hist"), each loc its own
+    record buffer): ttnn.bringup.ds41.ckv_bfp4_rows_targets, each entry's source row, row count and record row as
+    runtime values (rule 20). The same records (a record is a function of its row alone); otherwise one ``_pack`` an
+    entry, as before."""
+    from .page_copy import dyn
+
+    multi = settings.get("PACKED_SEG_WRITES") == "multi" and dyn("hist") and len(entries) > 1
+    multi = multi and all(e[3] is not None for e in entries)
+    if multi:  # (one accessor each: every slab of one spec, every record buffer of one spec)
+
+        def _geo(t):
+            return (tuple(t.shape), t.dtype, t.layout, t.memory_config())
+
+        s0, l0 = _geo(entries[0][0].slab.tensor), _geo(entries[0][3].tensor)
+        multi = all(_geo(c.slab.tensor) == s0 and _geo(loc.tensor) == l0 for c, _, _, loc in entries[1:])
+    if not multi:
+        for ckv, lo, hi, loc in entries:
+            with _Traced("pack", ckv, -1):
+                _pack(ckv, lo, hi, loc)
+        return
+    srcs, rows, src_row0s, ns, row0s = [], [], [], [], []
+    for ckv, lo, hi, loc in entries:
+        slab = ckv.slab
+        assert loc is not None and loc.bfp4 and loc.rows == slab.rows, ("P.77: no local record buffer", slab.rows)
+        a = lo // 32 * 32
+        b = -(-hi // 32) * 32  # (``_pack``'s dyn("hist") rows)
+        assert 0 <= a < b <= slab.rows, (lo, hi, a, b, slab.rows)
+        srcs.append(slab.tensor)
+        rows.append(loc.tensor)
+        src_row0s.append(slab.batch * slab.rows + a)
+        ns.append(b - a)
+        row0s.append(a)
+    with _Traced("pack", entries[0][0], -1):
+        ttnn.bringup.ds41.ckv_bfp4_rows_targets(srcs, rows, src_row0s, ns, row0s, max_grid=dm_grid())
+    for ckv, lo, hi, loc in entries:
+        loc.tensor.update_tensor_topology(_topology(ckv))
+
+
 def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, axis) -> None:
     """P.75: every owner's local rows [h, local_rows) -> rows [q R + h, q R + local_rows) of ``buf`` (its rows below h
     prefetched): a slice of the slab, one gather into the small buffer of that size, one slice_write.
@@ -862,14 +902,15 @@ def owned_prepare(group: OwnedGroup, chunk: int, locs: list) -> "OwnedPlan | Non
     buf = _buffer(group.mesh, group.history_key)
     assert buf is not None and buf.bfp4, ("PB.HG: the source's record buffer", group.history_key)
     entries = []
+    packs = []
     for ckv, st, loc in zip(group.ckvs, group.starts, locs):
         h = (int(st) // int(chunk)) * (ckv.stripe // ckv.ratio)
         assert h <= ckv.slab.rows, (h, ckv.slab.rows)
         buf.own.pop(id(ckv), None)
         if h > 0:
-            with _Traced("pack", ckv, -1):
-                _pack(ckv, 0, h, loc)
+            packs.append((ckv, 0, h, loc))
         entries.append((ckv, loc, h, int(st)))
+    _pack_targets(packs)  # (PF.4: one call for the group's packs, PACKED_SEG_WRITES=multi; else one an entry)
     if all(e[2] == 0 for e in entries):
         return None
     return OwnedPlan(group, buf, entries, int(group.owners))
@@ -909,6 +950,7 @@ def owned_tails_prepare(group: OwnedGroup, chunk: int, locs: list):
     buf = _buffer(group.mesh, group.history_key)
     assert buf is not None and buf.bfp4, ("PB.HG: the source's record buffer", group.history_key)
     ents = []
+    packs = []
     for ckv, st, loc in zip(group.ckvs, group.starts, locs):
         nb = -(-(int(st) + int(chunk)) // int(chunk))
         local_rows = nb * ckv.stripe // ckv.ratio
@@ -918,9 +960,9 @@ def owned_tails_prepare(group: OwnedGroup, chunk: int, locs: list):
         if pre is not None and pre[0] == "pre" and pre[1] == st and 0 <= ckv.version - pre[2] <= 1:
             h = pre[3]
         if h < local_rows:
-            with _Traced("pack", ckv, -1):
-                _pack(ckv, h, local_rows, loc)
+            packs.append((ckv, h, local_rows, loc))
         ents.append((ckv, loc, h, local_rows, st))
+    _pack_targets(packs)  # (PF.4: one call for the group's packs, PACKED_SEG_WRITES=multi; else one an entry)
     return (group, buf, ents)
 
 

@@ -48,8 +48,15 @@ uint32_t written_input_rows(
     return args.input_rows.value_or(input_seq - std::min(input_seq, args.input_row_offset));
 }
 
+// Option targets (PF.4): [slot, kv_actual_global, valid_global, input_row_offset] per target.
+constexpr uint32_t kTargetFields = 4;
+uint32_t num_targets(const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args) {
+    return static_cast<uint32_t>(args.targets.size() / kTargetFields);
+}
+
 bool has_input_window(const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args, uint32_t input_seq) {
-    return args.input_row_offset != 0 || written_input_rows(args, input_seq) != input_seq;
+    // A multi-target call always reads through the window (each target's rows at its own offset).
+    return !args.targets.empty() || args.input_row_offset != 0 || written_input_rows(args, input_seq) != input_seq;
 }
 
 // Window offset in page-rows. A windowed call is a plain page copy (no rope / scales), so a page-row is one token
@@ -154,6 +161,73 @@ void validate_input_window(
         rows);
 }
 
+// Option targets (PF.4): the per-target values are host values (common runtime args), checked on every call as the
+// scalar form checks its one target: alignment, slot range, the clamp inside the target's chunk and the cache, the
+// window inside the input. Two targets never share a slot (their pages could overlap: no write order is defined).
+void validate_targets(
+    const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
+    const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args) {
+    if (args.targets.empty()) {
+        return;
+    }
+    const auto& cache = tensor_args.cache;
+    const auto& input = tensor_args.input;
+    TT_FATAL(
+        args.targets.size() % kTargetFields == 0,
+        "targets holds [slot, kv_actual_global, valid_global, input_row_offset] per target (got {} values)",
+        args.targets.size());
+    TT_FATAL(
+        !tensor_args.slot_idx.has_value() && !tensor_args.kv_actual_global.has_value() &&
+            !tensor_args.valid_global.has_value() && !args.valid_global.has_value(),
+        "targets carries every target's slot / kv_actual_global / valid_global: no metadata tensors, no scalar clamp");
+    TT_FATAL(
+        !tensor_args.rope.has_value() && !tensor_args.scales.has_value() && !input.is_sharded(),
+        "targets supports only the plain page copy of an interleaved input (no rope/scales)");
+    TT_FATAL(args.input_rows.has_value(), "targets needs input_rows (every target's window rows)");
+    TT_FATAL(args.input_row_offset == 0, "targets carries each target's input_row_offset; the scalar one must be 0");
+    const uint32_t rows = input.padded_shape()[-2];
+    const uint32_t window = *args.input_rows;
+    const uint32_t page_row_unit = cache.layout() == Layout::ROW_MAJOR ? 1u : TILE_HEIGHT;
+    const uint32_t num_slots = cache.padded_shape()[0] / std::max(1u, args.num_layers);
+    const uint32_t sp_factor = ttnn::ccl::get_topological_dimension(cache, args.cluster_axis);
+    const uint32_t tp_factor = tp_dedup_factor(cache.device()->get_view(), args.tp_axis);
+    const uint64_t chunk_global_tokens = uint64_t{sp_factor} * window;
+    const uint64_t global_cache_capacity = uint64_t{sp_factor} * tp_factor * cache.padded_shape()[-2];
+    const uint32_t n = num_targets(args);
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint32_t slot = args.targets[kTargetFields * t];
+        const uint32_t kv = args.targets[kTargetFields * t + 1];
+        const uint32_t valid = args.targets[kTargetFields * t + 2];
+        const uint32_t offset = args.targets[kTargetFields * t + 3];
+        TT_FATAL(slot < num_slots, "target {}: slot_idx ({}) out of range for num_slots ({})", t, slot, num_slots);
+        for (uint32_t u = 0; u < t; ++u) {
+            TT_FATAL(args.targets[kTargetFields * u] != slot, "targets {} and {} share slot {}", u, t, slot);
+        }
+        TT_FATAL(
+            kv % page_row_unit == 0, "target {}: kv_actual_global ({}) must be a multiple of {}", t, kv, page_row_unit);
+        TT_FATAL(
+            offset % TILE_HEIGHT == 0 && window > 0 && window <= rows && offset <= rows - window,
+            "target {}: input row window [{}, {}) must be non-empty, 32-row aligned and inside the input's {} rows",
+            t,
+            offset,
+            uint64_t{offset} + window,
+            rows);
+        TT_FATAL(
+            valid >= kv && uint64_t{valid} <= kv + chunk_global_tokens,
+            "target {}: valid_global ({}) must lie in this chunk's window [{}, {}]",
+            t,
+            valid,
+            kv,
+            kv + chunk_global_tokens);
+        TT_FATAL(
+            tt::round_up(valid, TILE_HEIGHT) <= global_cache_capacity,
+            "target {}: valid_global ({}) would overflow global cache capacity ({})",
+            t,
+            valid,
+            global_cache_capacity);
+    }
+}
+
 // Runtime-arg checks shared by the cache-miss and cache-hit paths. The structural checks
 // (cluster_axis, tp_axis, layer_idx, 2D mesh) run on both paths. The slot_idx/kv_actual_global value
 // checks run only on the SCALAR path: there those are host values, so range/alignment/overflow can be
@@ -163,6 +237,7 @@ void validate_runtime_args(
     const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
     const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args) {
     validate_input_window(args, tensor_args);
+    validate_targets(args, tensor_args);
     TT_FATAL(
         !args.cluster_axis.has_value() || *args.cluster_axis < 2,
         "cluster_axis must be 0, 1, or None for a complete-mesh row-major cache; got {}",
@@ -394,7 +469,7 @@ void validate_runtime_args(
         }
     }
 
-    if (!tensor_args.slot_idx.has_value()) {
+    if (!tensor_args.slot_idx.has_value() && args.targets.empty()) {  // (targets: validate_targets)
         // The writer divides kv_actual_global by TILE_HEIGHT to get its tile offset, so it must be aligned.
         TT_FATAL(
             args.kv_actual_global % TILE_HEIGHT == 0,
@@ -633,6 +708,8 @@ ttsl::hash::hash_t UpdatePaddedKvCacheDeviceOperation::compute_program_hash(
         // A window's row count shapes the work split; its offset is a runtime arg patched on cache hits.
         has_input_window(args, input.padded_shape()[-2]),
         written_input_rows(args, input.padded_shape()[-2]),
+        // Option targets (PF.4): the count shapes the kernels' loop and common args; the values are runtime args.
+        num_targets(args),
         ::ttnn::operations::experimental::deepseek_prefill::chip_mapping_hash(
             *cache.device(), cache.device_storage().get_coords()));
 }
@@ -651,7 +728,9 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     const auto& input = tensor_args.input;
     auto* device = input.device();
     const bool has_metadata = tensor_args.slot_idx.has_value();
-    const bool has_valid = tensor_args.valid_global.has_value() || args.valid_global.has_value();
+    const uint32_t targets = num_targets(args);  // option targets (PF.4): 0 = the single forms
+    // (targets: every target is clamped at its own valid_global)
+    const bool has_valid = tensor_args.valid_global.has_value() || args.valid_global.has_value() || targets > 0;
     // linear_coord comes from the whole-mesh chip table, else (a per-chip program) common arg 0, which keeps it out
     // of the compile-time args so every chip shares one kernel binary. Nothing else uses `coord`.
     const std::vector<uint32_t> chip_table = whole_mesh_chip_table(args, tensor_args).value_or(std::vector<uint32_t>{});
@@ -932,6 +1011,20 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         reader_kernel.emplace_common_runtime_args({tensor_args.scales->buffer()});
     }
     writer_kernel.emplace_common_runtime_args({dst_buffer});
+    if (targets > 0) {
+        // Option targets (PF.4): NUM_TARGETS loops of the single-target body. Reader common args 10 + 2 t =
+        // (kv_actual_global, input_row_offset in page-rows) of target t; writer common args 12 + 3 t = (slot,
+        // kv_actual_global, valid_global). override_runtime_arguments patches them on cache hits.
+        for (KernelDescriptor* kernel : {&reader_kernel, &writer_kernel}) {
+            kernel->defines.emplace_back("NUM_TARGETS", std::to_string(targets));
+        }
+        const uint32_t row_unit = is_row_major ? 1u : TILE_HEIGHT;
+        for (uint32_t t = 0; t < targets; ++t) {
+            const uint32_t* v = &args.targets[kTargetFields * t];
+            reader_kernel.emplace_common_runtime_args({v[1], v[3] / row_unit});
+            writer_kernel.emplace_common_runtime_args({v[0], v[1], v[2]});
+        }
+    }
     // The chip table (size 0 without one) follows the other compile-time args (cache_dataflow_helpers.hpp).
     for (KernelDescriptor* kernel : {&reader_kernel, &writer_kernel}) {
         kernel->named_compile_time_args.emplace_back(
@@ -1037,7 +1130,29 @@ void UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_a
     // Arg 10: valid_global's address (metadata) or token count (scalar); 0 when not clamping.
     const uint32_t arg10 = tensor_args.valid_global.has_value() ? tensor_args.valid_global->mesh_buffer().address()
                                                                 : args.valid_global.value_or(0);
+    // Option targets (PF.4): per-target values after the reader's window offset (index 10 on) and the writer's
+    // destination binding (index 12 on), as create_descriptor placed them.
+    constexpr uint32_t kReaderTargetArgs = 10;
+    constexpr uint32_t kWriterTargetArgs = 12;
+    const uint32_t targets = num_targets(args);
+    const uint32_t row_unit = tensor_args.cache.layout() == Layout::ROW_MAJOR ? 1u : TILE_HEIGHT;
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
+        if (targets > 0) {
+            auto& reader_t = GetCommonRuntimeArgs(program, kReaderKernelHandle);
+            auto& writer_t = GetCommonRuntimeArgs(program, kWriterKernelHandle);
+            TT_FATAL(
+                reader_t.size() == kReaderTargetArgs + 2 * targets &&
+                    writer_t.size() == kWriterTargetArgs + 3 * targets,
+                "update_padded_kv_cache targets: common runtime args out of sync with create_descriptor");
+            for (uint32_t t = 0; t < targets; ++t) {
+                const uint32_t* v = &args.targets[kTargetFields * t];
+                reader_t[kReaderTargetArgs + 2 * t] = v[1];
+                reader_t[kReaderTargetArgs + 2 * t + 1] = v[3] / row_unit;
+                writer_t[kWriterTargetArgs + 3 * t] = v[0];
+                writer_t[kWriterTargetArgs + 3 * t + 1] = v[1];
+                writer_t[kWriterTargetArgs + 3 * t + 2] = v[2];
+            }
+        }
         auto& writer_common = GetCommonRuntimeArgs(program, kWriterKernelHandle);
         TT_FATAL(
             kArg10 < writer_common.size(), "update_padded_kv_cache writer is missing its per-call common runtime args");
@@ -1078,7 +1193,8 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& scales,
     uint32_t input_row_offset,
     std::optional<uint32_t> input_rows,
-    std::optional<CoreCoord> max_grid) {
+    std::optional<CoreCoord> max_grid,
+    const std::vector<uint32_t>& targets) {
     using OperationType = ttnn::operations::bringup::ds41::update_padded_kv_cache::UpdatePaddedKvCacheDeviceOperation;
     auto attrs = OperationType::operation_attributes_t{
         .slot_idx = slot_idx,
@@ -1091,6 +1207,7 @@ ttnn::Tensor update_padded_kv_cache(
         .input_row_offset = input_row_offset,
         .input_rows = input_rows,
         .max_grid = max_grid,
+        .targets = targets,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .cache = cache,

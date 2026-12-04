@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -22,7 +23,16 @@ struct CkvBfp4RowsParams {
     uint32_t row0 = 0;
     uint32_t grid_x = 1;
     uint32_t grid_y = 1;
+    // Bring-up option targets (deepseek_v41_flash_d_p PF.4): 0 < n <= MAX_TARGETS packs in ONE program, flattened
+    // [src_addr, src_row0, num_bands, rows_addr, row0] x n (TARGET_FIELDS). Every target's src has src's spec and every
+    // target's record table rows' spec (one accessor each); num_bands above is then the sum. Only the option's
+    // presence is in the key (not n: the kernels walk the targets by their band counts, MAX_TARGETS argument slots);
+    // the values (addresses included) are common args re-applied on every hit. Empty = the single form.
+    std::vector<uint32_t> targets;
 };
+
+constexpr uint32_t TARGET_FIELDS = 5;
+constexpr uint32_t MAX_TARGETS = 32;  // (a packed chunk's segments: at most one a chip of the 8x4)
 
 struct CkvBfp4RowsInputs {
     const Tensor& src;   // bf16 ROW_MAJOR, last dim 512, interleaved or ND-sharded

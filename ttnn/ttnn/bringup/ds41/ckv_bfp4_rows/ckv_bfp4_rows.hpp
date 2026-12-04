@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
@@ -26,5 +27,17 @@ void ckv_bfp4_rows(
     uint32_t row0,
     const std::optional<CoreCoord>& max_grid = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt);
+
+// Option targets (deepseek_v41_flash_d_p PF.4): n packs in ONE program. Target t: rows [src_row0s[t], src_row0s[t] +
+// ns[t]) of srcs[t] -> records [row0s[t], row0s[t] + ns[t]) of rows[t], the bytes of the n single calls. Every src
+// has srcs[0]'s spec and every record table rows[0]'s; two targets never write overlapping rows of one table.
+// Targets with n 0 are skipped; none left launches nothing. One cached program per target count.
+void ckv_bfp4_rows_targets(
+    const std::vector<Tensor>& srcs,
+    const std::vector<Tensor>& rows,
+    const std::vector<uint32_t>& src_row0s,
+    const std::vector<uint32_t>& ns,
+    const std::vector<uint32_t>& row0s,
+    const std::optional<CoreCoord>& max_grid = std::nullopt);
 
 }  // namespace ttnn::bringup::ds41

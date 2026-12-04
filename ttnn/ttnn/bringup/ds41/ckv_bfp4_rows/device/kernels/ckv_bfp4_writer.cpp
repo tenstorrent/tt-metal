@@ -53,7 +53,29 @@ void kernel_main() {
     const auto rounded_acc = TensorAccessor(rounded_args, rounded_addr, rounded_tile_bytes);
 #endif
 
+#if defined(CKV_ROWS_IN) && defined(CKV_ROWS_TARGETS)
+    // Option targets (PF.4): band b of the concatenated targets; target t's values at COUNT + 3 t.
+    uint32_t t = 0, t_first = 0;
+    auto target_arg = [](uint32_t t, uint32_t field) {
+        return get_common_arg_val<uint32_t>(
+            ckv_bfp4_rows::writer_common::COUNT + ckv_bfp4_rows::target_common::COUNT * t + field);
+    };
+    uint32_t t_bands = target_arg(0, ckv_bfp4_rows::target_common::NUM_BANDS);
+    (void)row0;
+#endif
     for (uint32_t b = band0; b < band0 + n_bands; b++) {
+#if defined(CKV_ROWS_IN) && defined(CKV_ROWS_TARGETS)
+        while (b >= t_first + t_bands) {
+            t_first += t_bands;
+            t_bands = target_arg(++t, ckv_bfp4_rows::target_common::NUM_BANDS);
+        }
+        [[maybe_unused]] const auto rows_t =
+            TensorAccessor(rows_args, target_arg(t, ckv_bfp4_rows::target_common::ADDR), row_bytes);
+        [[maybe_unused]] const uint32_t row_b = target_arg(t, ckv_bfp4_rows::target_common::ROW0) + (b - t_first) * 32;
+#else
+        [[maybe_unused]] const auto& rows_t = rows_acc;
+        [[maybe_unused]] const uint32_t row_b = row0 + b * 32;
+#endif
 #ifdef CKV_ROUNDED_OUT
         cb_wait_front(cb_rounded, tiles_per_band);
         uint32_t t_l1 = get_read_ptr(cb_rounded);
@@ -67,7 +89,7 @@ void kernel_main() {
         noc_async_write(rows_l1, rows_acc.get_noc_addr(row0 / 32 + b), row_bytes);  // one page a band
 #else
         for (uint32_t r = 0; r < 32; r++) {
-            noc_async_write(rows_l1 + r * row_bytes, rows_acc.get_noc_addr(row0 + b * 32 + r), row_bytes);
+            noc_async_write(rows_l1 + r * row_bytes, rows_t.get_noc_addr(row_b + r), row_bytes);
         }
 #endif
         noc_async_write_barrier();

@@ -74,6 +74,10 @@ void CkvBfp4RowsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     // The public entry already checked; a direct prim caller has not.
     TT_FATAL(attrs.num_bands > 0, "ckv_bfp4_rows: num_bands must be positive");
+    if (!attrs.targets.empty()) {  // (option targets: the entry checked every target's tensors and rows)
+        validate_output_tensor(tensor_args);
+        return;
+    }
     check_support(
         tensor_args.src, tensor_args.rows, attrs.src_row0, attrs.num_bands * tt::constants::TILE_HEIGHT, attrs.row0);
     validate_output_tensor(tensor_args);
@@ -82,6 +86,10 @@ void CkvBfp4RowsDeviceOperation::validate_on_program_cache_miss(
 void CkvBfp4RowsDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     // dtype / layout / width are pinned by the key; the row ranges vary per call.
+    if (!attrs.targets.empty()) {  // (option targets: the entry checked every target's tensors and rows)
+        validate_output_tensor(tensor_args);
+        return;
+    }
     const uint64_t n = uint64_t{attrs.num_bands} * tt::constants::TILE_HEIGHT;
     TT_FATAL(
         attrs.src_row0 + n <= tensor_args.src.padded_shape().volume() / ::ckv_bfp4_rows::WIDTH,
@@ -109,7 +117,9 @@ ttsl::hash::hash_t CkvBfp4RowsDeviceOperation::compute_program_hash(
         rows.dtype(),
         rows.layout(),
         rows.memory_config(),
-        rows.logical_shape()[-1]);
+        rows.logical_shape()[-1],
+        // option targets (PF.4): its presence only (MAX_TARGETS argument slots); n and every value are common args
+        !attrs.targets.empty());
     if (src.memory_config().is_sharded()) {
         hash = ttsl::hash::hash_objects(hash, src.logical_shape());
     }

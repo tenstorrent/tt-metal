@@ -8,6 +8,8 @@
 #include <optional>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "update_padded_kv_cache.hpp"
@@ -156,6 +158,43 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("input_row_offset") = 0,
             nb::arg("input_rows") = nb::none(),
             nb::arg("max_grid") = nb::none()));
+
+    using ttnn::operations::bringup::ds41::update_padded_kv_cache::update_padded_kv_cache_targets;
+    ttnn::bind_function<"update_padded_kv_cache_targets", "ttnn.bringup.ds41.">(
+        mod,
+        R"doc(
+            Multi-target form of ``update_padded_kv_cache`` (bring-up option targets, deepseek_v41_flash_d_p PF.4):
+            n scalar-form writes of windows of ONE input into ONE cache, in one program. Target t writes input rows
+            ``[input_row_offsets[t], input_row_offsets[t] + input_rows)`` of every head into slot ``slots[t]`` at
+            ``kv_actual_globals[t]``, clamped at ``valid_globals[t]``: the bytes of the n scalar calls
+            ``update_padded_kv_cache(cache, <that window>, slots[t], layer_idx, num_layers, kv_actual_globals[t],
+            cluster_axis, valid_global=valid_globals[t], tp_axis=tp_axis)``. ROW_MAJOR caches take any
+            kv_actual_global (one page a row), TILE ones multiples of 32. Plain page copy only; the slots are
+            distinct. Only n enters the program key: every value is a common runtime arg.
+
+            Args:
+                cache, input (ttnn.Tensor): as the scalar form (input interleaved).
+                slots, kv_actual_globals, valid_globals, input_row_offsets (list[int]): one value per target;
+                    offsets multiples of 32.
+                input_rows (int): rows of every target's window (multiple of 32).
+                layer_idx, num_layers, cluster_axis, tp_axis, max_grid: as the scalar form.
+
+            Returns:
+                ttnn.Tensor: handle to `cache`, written in place.
+        )doc",
+        &update_padded_kv_cache_targets,
+        nb::arg("cache").noconvert(),
+        nb::arg("input").noconvert(),
+        nb::arg("slots"),
+        nb::arg("kv_actual_globals"),
+        nb::arg("valid_globals"),
+        nb::arg("input_row_offsets"),
+        nb::arg("input_rows"),
+        nb::arg("layer_idx"),
+        nb::arg("num_layers"),
+        nb::arg("cluster_axis"),
+        nb::arg("tp_axis") = nb::none(),
+        nb::arg("max_grid") = nb::none());
 }
 
 }  // namespace ttnn::operations::bringup::ds41::update_padded_kv_cache::detail

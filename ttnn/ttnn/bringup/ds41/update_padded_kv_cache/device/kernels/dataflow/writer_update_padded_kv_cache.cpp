@@ -115,29 +115,6 @@ static void run_writer() {
         }
     }
 
-    const uint32_t valid_global_t = kClampGranularityTokens *
-                                    ((valid_tokens + kClampGranularityTokens - 1) / kClampGranularityTokens) /
-                                    tile_height;
-
-    // Cache linearization: users outer, layers inner.
-    const uint32_t batch_idx = slot_idx * num_layers + layer_idx;
-
-    const uint32_t update_idxt = local_cache_offset(kv_actual_global_t, my_sp_coord, sp_factor, chunk_local_t);
-
-    const uint32_t input_Ht = chunk_local_t;
-
-    // Real rows are a prefix on every chip, so their end is the staircase above at valid_global_t.
-    uint32_t rows_to_write = input_Ht;
-    if constexpr (HasValid) {
-        const uint32_t end_idxt = local_cache_offset(valid_global_t, my_sp_coord, sp_factor, chunk_local_t);
-        rows_to_write = (end_idxt > update_idxt) ? (end_idxt - update_idxt) : 0;
-        if (rows_to_write > input_Ht) {
-            rows_to_write = input_Ht;
-        }
-    }
-
-    const uint32_t start_idx = batch_idx * cache_CHtWt + update_idxt * Wt;
-
     const uint32_t page_bytes = get_local_cb_interface(cb_id_out).fifo_page_size;
     CircularBuffer cb(cb_id_out);
 
@@ -145,87 +122,125 @@ static void run_writer() {
     // `cache_args` and `noc` are declared above (shared with the optional metadata read).
     const auto s = TensorAccessor(cache_args, dst_addr);
 
-    // One block is one page-row (Wt pages) of one head, head-major / row-minor as the reader streams
-    // them. The cache's head stride (cache_HtWt) exceeds the input's (input_Ht * Wt) once the cache is
-    // deeper than one chunk, so each page id is recomputed from (head, row) rather than walked with ++,
-    // which would cross into the previous head's rows. Only reachable at C > 1.
-    // Exact: the program factory passes num_pages as num_blocks_per_core * Wt, so there is never a
-    // partial block to drop here.
-    const uint32_t num_blocks = num_pages / Wt;
-    for (uint32_t blk = 0; blk < num_blocks; ++blk) {
-        const uint32_t block = core_blocks_written + blk;
-        const uint32_t row = block % input_Ht;
-        const uint32_t page0 = start_idx + (block / input_Ht) * cache_HtWt + row * Wt;
-        const bool keep = !HasValid || row < rows_to_write;
-        // The copy path consumes one page at a time; untilize publishes a complete tile-row block.
-        constexpr uint32_t pages_per_batch = (HasRope || HasScaled) ? get_compile_time_arg_val(6) : onepage;
-        constexpr uint32_t rows_per_batch = (HasRope || TiledRope) ? tile_height : 1;
-        const uint32_t row_bytes = pages_per_batch * page_bytes / rows_per_batch;
-        const uint32_t first_page = (HasRope || TiledRope) ? page0 * tile_height : page0;
-        const uint32_t num_batches = (HasRope || TiledRope) ? 1 : Wt;
-        for (uint32_t batch = 0; batch < num_batches; ++batch) {
-            cb.wait_front(pages_per_batch);
-            constexpr uint32_t rope_cb_id = get_compile_time_arg_val(8);
-            constexpr uint32_t rope_tiles = packed::ROPE_WIDTH / tile_height;
-            CircularBuffer rope_cb(rope_cb_id);
-            if constexpr (TiledRope) {
-                rope_cb.wait_front(rope_tiles);
+#ifdef NUM_TARGETS
+    // Option targets (deepseek_v41_flash_d_p PF.4): the single-target body once per target, each target's slot /
+    // kv_actual_global / valid_global from common args 12 + 3 t (the reader streams the targets in the same order).
+    for (uint32_t target = 0; target < NUM_TARGETS; ++target) {
+        slot_idx = get_common_arg_val<uint32_t>(12 + 3 * target);
+        kv_actual_global_t = get_common_arg_val<uint32_t>(13 + 3 * target) / tile_height;
+        valid_tokens = get_common_arg_val<uint32_t>(14 + 3 * target);
+#else
+    {
+#endif
+        const uint32_t valid_global_t = kClampGranularityTokens *
+                                        ((valid_tokens + kClampGranularityTokens - 1) / kClampGranularityTokens) /
+                                        tile_height;
+
+        // Cache linearization: users outer, layers inner.
+        const uint32_t batch_idx = slot_idx * num_layers + layer_idx;
+
+        const uint32_t update_idxt = local_cache_offset(kv_actual_global_t, my_sp_coord, sp_factor, chunk_local_t);
+
+        const uint32_t input_Ht = chunk_local_t;
+
+        // Real rows are a prefix on every chip, so their end is the staircase above at valid_global_t.
+        uint32_t rows_to_write = input_Ht;
+        if constexpr (HasValid) {
+            const uint32_t end_idxt = local_cache_offset(valid_global_t, my_sp_coord, sp_factor, chunk_local_t);
+            rows_to_write = (end_idxt > update_idxt) ? (end_idxt - update_idxt) : 0;
+            if (rows_to_write > input_Ht) {
+                rows_to_write = input_Ht;
             }
-            if (keep) {
-                if constexpr (HasScaled) {
-                    constexpr uint32_t scale_bytes = packed::SCALE_WIDTH * sizeof(float);
-                    constexpr uint32_t rope_bytes = packed::ROPE_WIDTH * sizeof(uint16_t);
-                    for (uint32_t row = 0; row < rows_per_batch; ++row) {
-                        const uint32_t destination_row = first_page + batch * rows_per_batch + row;
-                        const uint32_t latent_offset = TiledRope ? 2 * row * page_bytes : 0;
-                        const uint32_t scale_offset = TiledRope ? (2 * row + 1) * page_bytes : page_bytes;
-                        noc.async_write(
-                            cb, s, packed::LATENT_WIDTH, {.offset_bytes = latent_offset}, {.page_id = destination_row});
-                        noc.async_write(
-                            cb,
-                            s,
-                            scale_bytes,
-                            {.offset_bytes = scale_offset},
-                            {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH});
-                        if constexpr (TiledRope) {
-                            noc.async_write(
-                                rope_cb,
-                                s,
-                                rope_bytes,
-                                {.offset_bytes = row * rope_bytes},
-                                {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + scale_bytes});
-                        } else {
+        }
+
+        const uint32_t start_idx = batch_idx * cache_CHtWt + update_idxt * Wt;
+
+        // One block is one page-row (Wt pages) of one head, head-major / row-minor as the reader streams
+        // them. The cache's head stride (cache_HtWt) exceeds the input's (input_Ht * Wt) once the cache is
+        // deeper than one chunk, so each page id is recomputed from (head, row) rather than walked with ++,
+        // which would cross into the previous head's rows. Only reachable at C > 1.
+        // Exact: the program factory passes num_pages as num_blocks_per_core * Wt, so there is never a
+        // partial block to drop here.
+        const uint32_t num_blocks = num_pages / Wt;
+        for (uint32_t blk = 0; blk < num_blocks; ++blk) {
+            const uint32_t block = core_blocks_written + blk;
+            const uint32_t row = block % input_Ht;
+            const uint32_t page0 = start_idx + (block / input_Ht) * cache_HtWt + row * Wt;
+            const bool keep = !HasValid || row < rows_to_write;
+            // The copy path consumes one page at a time; untilize publishes a complete tile-row block.
+            constexpr uint32_t pages_per_batch = (HasRope || HasScaled) ? get_compile_time_arg_val(6) : onepage;
+            constexpr uint32_t rows_per_batch = (HasRope || TiledRope) ? tile_height : 1;
+            const uint32_t row_bytes = pages_per_batch * page_bytes / rows_per_batch;
+            const uint32_t first_page = (HasRope || TiledRope) ? page0 * tile_height : page0;
+            const uint32_t num_batches = (HasRope || TiledRope) ? 1 : Wt;
+            for (uint32_t batch = 0; batch < num_batches; ++batch) {
+                cb.wait_front(pages_per_batch);
+                constexpr uint32_t rope_cb_id = get_compile_time_arg_val(8);
+                constexpr uint32_t rope_tiles = packed::ROPE_WIDTH / tile_height;
+                CircularBuffer rope_cb(rope_cb_id);
+                if constexpr (TiledRope) {
+                    rope_cb.wait_front(rope_tiles);
+                }
+                if (keep) {
+                    if constexpr (HasScaled) {
+                        constexpr uint32_t scale_bytes = packed::SCALE_WIDTH * sizeof(float);
+                        constexpr uint32_t rope_bytes = packed::ROPE_WIDTH * sizeof(uint16_t);
+                        for (uint32_t row = 0; row < rows_per_batch; ++row) {
+                            const uint32_t destination_row = first_page + batch * rows_per_batch + row;
+                            const uint32_t latent_offset = TiledRope ? 2 * row * page_bytes : 0;
+                            const uint32_t scale_offset = TiledRope ? (2 * row + 1) * page_bytes : page_bytes;
                             noc.async_write(
                                 cb,
                                 s,
-                                rope_bytes,
-                                {.offset_bytes = 2 * page_bytes},
-                                {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + scale_bytes});
+                                packed::LATENT_WIDTH,
+                                {.offset_bytes = latent_offset},
+                                {.page_id = destination_row});
+                            noc.async_write(
+                                cb,
+                                s,
+                                scale_bytes,
+                                {.offset_bytes = scale_offset},
+                                {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH});
+                            if constexpr (TiledRope) {
+                                noc.async_write(
+                                    rope_cb,
+                                    s,
+                                    rope_bytes,
+                                    {.offset_bytes = row * rope_bytes},
+                                    {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + scale_bytes});
+                            } else {
+                                noc.async_write(
+                                    cb,
+                                    s,
+                                    rope_bytes,
+                                    {.offset_bytes = 2 * page_bytes},
+                                    {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + scale_bytes});
+                            }
+                        }
+                    } else {
+                        for (uint32_t r = 0; r < rows_per_batch; ++r) {
+                            noc.async_write(
+                                cb,
+                                s,
+                                row_bytes,
+                                {.offset_bytes = r * row_bytes},
+                                {.page_id = first_page + batch * rows_per_batch + r});
                         }
                     }
-                } else {
-                    for (uint32_t r = 0; r < rows_per_batch; ++r) {
-                        noc.async_write(
-                            cb,
-                            s,
-                            row_bytes,
-                            {.offset_bytes = r * row_bytes},
-                            {.page_id = first_page + batch * rows_per_batch + r});
-                    }
                 }
+                if constexpr (HasRope || HasScaled) {
+                    noc.async_write_barrier();
+                } else if (keep) {
+                    noc.async_writes_flushed();
+                }
+                // Consume skipped batches too: the reader streams the complete padded slab.
+                if constexpr (TiledRope) {
+                    rope_cb.pop_front(rope_tiles);
+                }
+                cb.pop_front(pages_per_batch);
             }
-            if constexpr (HasRope || HasScaled) {
-                noc.async_write_barrier();
-            } else if (keep) {
-                noc.async_writes_flushed();
-            }
-            // Consume skipped batches too: the reader streams the complete padded slab.
-            if constexpr (TiledRope) {
-                rope_cb.pop_front(rope_tiles);
-            }
-            cb.pop_front(pages_per_batch);
         }
-    }
+    }  // (the target loop / the single target's block)
     noc.async_write_barrier();
 }
 

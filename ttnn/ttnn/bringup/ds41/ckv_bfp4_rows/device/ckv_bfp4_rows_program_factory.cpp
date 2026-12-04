@@ -112,9 +112,27 @@ ProgramDescriptor CkvBfp4RowsProgramFactory::create_descriptor(
         .bfp8_pack_precise = true,
     };
 
+    // Option targets (PF.4): each target's (address, first row, bands) after the reader's / writer's own args.
+    // MAX_TARGETS slots whatever n (the count is no program key, rule 20); slots past n hold zeros (never reached: the
+    // kernels stop at the band total).
+    const uint32_t targets = attrs.targets.empty() ? 0u : MAX_TARGETS;
+    if (targets > 0) {
+        reader.defines.emplace_back("CKV_ROWS_TARGETS", "1");
+        writer.defines.emplace_back("CKV_ROWS_TARGETS", "1");
+        const uint32_t n = static_cast<uint32_t>(attrs.targets.size() / TARGET_FIELDS);
+        for (uint32_t t = 0; t < targets; ++t) {
+            const uint32_t zero[TARGET_FIELDS] = {0, 0, 0, 0, 0};
+            const uint32_t* v = t < n ? &attrs.targets[TARGET_FIELDS * t] : zero;
+            // smuggled-rta-ok: target t's src / record-table addresses, re-applied by override_runtime_arguments
+            reader.common_runtime_args.insert(reader.common_runtime_args.end(), {v[0], v[1], v[2]});
+            writer.common_runtime_args.insert(writer.common_runtime_args.end(), {v[3], v[4], v[2]});
+        }
+    }
     TT_FATAL(
-        reader.common_runtime_args.size() == rows_args::reader_common::COUNT &&
-            writer.common_runtime_args.size() == rows_args::writer_common::COUNT &&
+        reader.common_runtime_args.size() ==
+                rows_args::reader_common::COUNT + rows_args::target_common::COUNT * targets &&
+            writer.common_runtime_args.size() ==
+                rows_args::writer_common::COUNT + rows_args::target_common::COUNT * targets &&
             compute.common_runtime_args.size() == rows_args::compute_common::COUNT,
         "ckv_bfp4_rows: common runtime argument layout is out of sync with ckv_bfp4_rows_args.hpp");
 
@@ -143,6 +161,21 @@ void CkvBfp4RowsProgramFactory::override_runtime_arguments(
     writer[rows_args::writer_common::ROW0] = attrs.row0;
     GetCommonRuntimeArgs(program, rows_args::kernel_index::COMPUTE)[rows_args::compute_common::NUM_BANDS] =
         attrs.num_bands;
+    // Option targets (PF.4): every target's values, zeros in the slots past n (the key holds neither).
+    const uint32_t targets = attrs.targets.empty() ? 0u : MAX_TARGETS;
+    const uint32_t n = static_cast<uint32_t>(attrs.targets.size() / TARGET_FIELDS);
+    for (uint32_t t = 0; t < targets; ++t) {
+        const uint32_t zero[TARGET_FIELDS] = {0, 0, 0, 0, 0};
+        const uint32_t* v = t < n ? &attrs.targets[TARGET_FIELDS * t] : zero;
+        const uint32_t r = rows_args::reader_common::COUNT + rows_args::target_common::COUNT * t;
+        const uint32_t w = rows_args::writer_common::COUNT + rows_args::target_common::COUNT * t;
+        reader[r + rows_args::target_common::ADDR] = v[0];
+        reader[r + rows_args::target_common::ROW0] = v[1];
+        reader[r + rows_args::target_common::NUM_BANDS] = v[2];
+        writer[w + rows_args::target_common::ADDR] = v[3];
+        writer[w + rows_args::target_common::ROW0] = v[4];
+        writer[w + rows_args::target_common::NUM_BANDS] = v[2];
+    }
 }
 
 }  // namespace ttnn::operations::bringup::ds41::ckv_bfp4_rows

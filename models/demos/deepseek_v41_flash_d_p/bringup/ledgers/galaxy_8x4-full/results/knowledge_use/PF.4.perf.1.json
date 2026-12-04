@@ -1,0 +1,117 @@
+{
+ "used": [
+  {
+   "id": "DS41-474",
+   "how": "the fork tests of the two new options are loaded by path from a model wrapper (tests/test_pf4_seg_writes.py), never imported as ttnn.bringup.ds41.<op>.tests",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-314",
+   "how": "PACKED_SEG_WRITES refreshed in hooks.batch_call_apply's load-time snapshot (a call-time switch the snapshot would freeze)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-54",
+   "how": "the multi form passes the metadata path's exact values (start / r, ceil32(end) / r) as runtime args and accepts ROW_MAJOR starts at any row (the scalar form's 32-token check is its TILE unit)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-387",
+   "how": "the multi write reads every segment through the input row window with tp_axis (no per-segment slice), as PB.GAP proved bit-identical",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-327",
+   "how": "the target: per-segment launches at ~25-50 us host each on the 8x4; one launch a cache role / group instead",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-388",
+   "how": "read the on side's 1.7-1.8 ms pack call at 1M (4x2k) as a queue back-pressure wait, not the call's cost; quoted host per call site from cProfile over several cells",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-470",
+   "how": "left results/fork_calls.json untouched (a capture would exceed the 500 KB hook; the new entries are documented in the forks' README / CHANGELOG instead)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "core/batch.shareable: only test files under models/ with BATCH_SHARED share the resident runner; a fork test needs a model-side wrapper (one line in a repo map would have saved a submit)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding: each target writes / packs only its own rows; the target count is the segment count (an empty pack is skipped, not padded)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "the orchestrator's A/B runs the ladder with 4x2k, 4x1792s and 8x1k (the gate's walls units); my report table quotes all three"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "the A/B and report quote steady and resumed for every case (the walls units measure both)"
+  }
+ ],
+ "cited_only": [
+  "DS41-487",
+  "DS41-488"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PF.4",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T02:16:12",
+  "head": "f595a887517",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PF.4.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_pf4_seg_writes.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/README.md",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/ckv_bfp4_rows.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/ckv_bfp4_rows.hpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/ckv_bfp4_rows_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/ckv_bfp4_rows_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/ckv_bfp4_rows_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/ckv_bfp4_rows_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/kernels/ckv_bfp4_rows_args.hpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/kernels/ckv_bfp4_rows_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/device/kernels/ckv_bfp4_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/ckv_bfp4_rows/tests/unit/test_ckv_bfp4_rows_targets.py",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/README.md",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kernels/dataflow/reader_update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kernels/dataflow/writer_update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/update_padded_kv_cache_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/update_padded_kv_cache_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/tests/unit/test_targets.py",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/update_padded_kv_cache.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/update_padded_kv_cache_nanobind.cpp"
+  ]
+ }
+}

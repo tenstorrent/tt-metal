@@ -56,6 +56,12 @@ struct UpdatePaddedKvCacheDeviceOperation {
         // on the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1) of the compute grid. Default (none) = the
         // whole grid. Hashed when set.
         std::optional<CoreCoord> max_grid = std::nullopt;
+        // Bring-up option targets (deepseek_v41_flash_d_p PF.4, the multi-target form): n > 0 writes, one program,
+        // flattened [slot, kv_actual_global, valid_global, input_row_offset] x n. Target t writes input rows
+        // [input_row_offset_t, input_row_offset_t + input_rows) of every head into slot_t of the cache at
+        // kv_actual_global_t, clamped at valid_global_t: what n scalar-form calls with those windows write. Only the
+        // count n is hashed; the values are common runtime args patched on cache hits. Empty = the single forms.
+        std::vector<uint32_t> targets;
     };
 
     struct tensor_args_t {
@@ -153,6 +159,7 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& scales = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
-    std::optional<CoreCoord> max_grid = std::nullopt);
+    std::optional<CoreCoord> max_grid = std::nullopt,
+    const std::vector<uint32_t>& targets = {});
 
 }  // namespace ttnn::prim::bringup::ds41

@@ -55,6 +55,11 @@ rounded values as a new bf16 TILE tensor (`rounded=True`).
   a served cache slab) at [row0, row0 + n) of `rows`; each core reads its bands' 32 rows, tilizes them on the core
   (cb 18) and packs as ckv_bfp4. Always prepared, one program per (mesh, src / rows geometry, max_grid): src_row0, n and
   row0 are per-run values (no program a row count or offset); every core of the grid, idle past the band count.
+- `ttnn.bringup.ds41.ckv_bfp4_rows_targets(srcs, rows, src_row0s, ns, row0s, max_grid=None)` (deepseek_v41_flash_d_p
+  PF.4, option targets): n `ckv_bfp4_rows` calls in ONE program, the same records. Every src shares srcs[0]'s spec,
+  every record table rows[0]'s (one accessor each; the addresses are per-run values); two targets never write
+  overlapping rows of one table (refused); n == 0 targets skipped. One program per target count. Core map: as
+  ckv_bfp4_rows (every core of the max_grid rectangle reads / tilizes + packs / writes; no matmul).
 - The SFPU round: the group max exponent (two loads, three lane rotations), then |x| + M - M with M = 2^23 x the
   group's LSB (the SFPU adder rounds to nearest even), clamped at the largest code. Equal to the host rule for bf16
   inputs (its alignment shift drops only zero bits).
@@ -84,6 +89,10 @@ rounded values as a new bf16 TILE tensor (`rounded=True`).
 - ckv_bfp4_rows (MB.4, 8x4, deepseek_v41_flash_d_p's history pack, 3 KV sources a chunk, ~8000 rows a chip at a
   1,024,000-token history): see the model's BREADCRUMBS MB.4 for the per-chunk device / host numbers vs the page copy
   + tilize + ckv_bfp4 pieces it replaces.
+
+- ckv_bfp4_rows_targets (PF.4, 8x4, deepseek_v41_flash_d_p packed chunks): history packs 24 / 30 / 48 calls -> 6 a
+  chunk (4 x 2k / 4 x 1792s / 8 x 1k); device 0.50 -> 0.16 ms (4 x 2k, 51,200), 3.95 -> 2.51 ms (8 x 1k, 1,024,000):
+  one program spreads every target's bands over the grid (results/PF.4_report.md).
 
 ## Consider it instead of
 - `ttnn.typecast(x, ttnn.bfloat4_b)` / any op with a bfloat4_b output where round-to-nearest matters (they truncate in

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
@@ -85,8 +86,28 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> input_rows = std::nullopt,
     std::optional<CoreCoord> max_grid = std::nullopt);
 
+// (3) Multi-target form (bring-up option targets, deepseek_v41_flash_d_p PF.4): n scalar-form writes of windows of
+//     one input into one cache, in ONE program. Target t writes input rows [input_row_offsets[t],
+//     input_row_offsets[t] + input_rows) of every head into slot slots[t] at kv_actual_globals[t], clamped at
+//     valid_globals[t]: the bytes of n scalar calls on those windows. Plain page copy only (no rope / scales); the
+//     slots are distinct. Only n is in the program key; every value is a common runtime arg.
+ttnn::Tensor update_padded_kv_cache_targets(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    const std::vector<uint32_t>& slots,
+    const std::vector<uint32_t>& kv_actual_globals,
+    const std::vector<uint32_t>& valid_globals,
+    const std::vector<uint32_t>& input_row_offsets,
+    uint32_t input_rows,
+    uint32_t layer_idx,
+    uint32_t num_layers,
+    std::optional<uint32_t> cluster_axis,
+    std::optional<uint32_t> tp_axis = std::nullopt,
+    std::optional<CoreCoord> max_grid = std::nullopt);
+
 }  // namespace ttnn::operations::bringup::ds41::update_padded_kv_cache
 
 namespace ttnn::bringup::ds41 {
 using ::ttnn::operations::bringup::ds41::update_padded_kv_cache::update_padded_kv_cache;
+using ::ttnn::operations::bringup::ds41::update_padded_kv_cache::update_padded_kv_cache_targets;
 }  // namespace ttnn::bringup::ds41

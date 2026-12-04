@@ -426,6 +426,17 @@ TABLE = {
         "the engram job starts). The same ids either way (host-only). Read per call (a held model takes the run's "
         "value through hooks.batch_call_apply)",
     ),
+    "PACKED_SEG_WRITES": Setting(
+        "multi",
+        ("multi", "per_segment"),
+        "PF.4 (OWNER 2026-12-03, PK.1 fix 4): a packed chunk's per-segment served writes and history packs. multi = "
+        "one fork call per cache role and layer for every segment (ttnn.bringup.ds41.update_padded_kv_cache_targets: "
+        "each segment's slot / start / valid / input rows as runtime args, no per-segment slice or metadata pick; "
+        "history_gather's owned packs as one ttnn.bringup.ds41.ckv_bfp4_rows_targets a group); per_segment = one "
+        "update_padded_kv_cache (and its slice / scalar picks) and one ckv_bfp4_rows per segment (PK.1: 8 / 6 calls a "
+        "segment, ~25-50 us of host each). The same bytes either way. Read per call (a held model takes the run's "
+        "value through hooks.batch_call_apply)",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),

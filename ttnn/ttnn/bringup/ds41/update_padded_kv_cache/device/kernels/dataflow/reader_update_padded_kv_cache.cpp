@@ -56,7 +56,7 @@ static void run_reader() {
     const uint32_t core_blocks_written = get_arg_val<uint32_t>(1);
 #ifdef INPUT_ROW_STRIDE_T
     // Window's first page-row in every head. A windowed call has no rope / scales bindings, so it follows src.
-    const uint32_t input_row_offset_t = get_common_arg_val<uint32_t>(9);
+    uint32_t input_row_offset_t = get_common_arg_val<uint32_t>(9);
 #endif
 
     const uint32_t linear_coord = kv_cache_dataflow::linear_coord_from_chip_table();
@@ -115,100 +115,113 @@ static void run_reader() {
         kv_actual_global = get_common_arg_val<uint32_t>(7);  // per-call; patched on cache hits
     }
 
-    // Source-row mapping. The TP-replicated input holds one SP chip's whole window (input_Ht rows, in the
-    // writer's rotated order) and this chip owns one chunk_local_t stripe of it. Inverting that rotation
-    // gives src(j) = base + j, plus `jump` once j leaves the stripe -- two runs only on the start's chip.
-    const uint32_t start_t = kv_actual_global / tile_height;  // chunk start, in page-rows
-    // Chunk start within this chip's stripe / its SP group's window; nonzero only on the chip that holds it
-    // (the stripe test is the writer's own expression, so this matches its update_idxt).
-    const uint32_t start_in_stripe =
-        (linear_coord == (start_t / chunk_local_t) % linear_factor) ? start_t % chunk_local_t : 0;
-    const uint32_t start_in_window =
-        (linear_coord / tp_factor == (start_t / input_Ht) % sp_factor) ? start_t % input_Ht : 0;
-    // + input_Ht keeps the numerator positive (start_in_window < input_Ht); sum < 2*input_Ht, one mod.
-    const uint32_t base =
-        ((linear_coord % tp_factor) * chunk_local_t + start_in_stripe + input_Ht - start_in_window) % input_Ht;
-    const uint32_t jump = chunk_local_t * (tp_factor - 1);  // skip the other TP stripes; 0 at tp_factor == 1
-
-    constexpr uint32_t onetile = 1;
     const auto s = TensorAccessor(src_args, src_addr);
     // CB page size, NOT get_tile_size(): in ROW_MAJOR a page is one token row, and a tile-size read
     // overruns the CB into the writer's metadata scratch. The writer derives its page bytes the same way.
     const uint32_t src_page_bytes = get_local_cb_interface(cb_id_in0).fifo_page_size;
 
-    const uint32_t num_blocks = HasRope ? num_pages : num_pages / Wt;
-    for (uint32_t block = 0; block < num_blocks; ++block) {
-        const uint32_t j = core_blocks_written + block;
-#ifdef INPUT_ROW_STRIDE_T
-        const uint32_t window_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
-        const uint32_t source_row =
-            (window_row / input_Ht) * INPUT_ROW_STRIDE_T + input_row_offset_t + window_row % input_Ht;
+#ifdef NUM_TARGETS
+    // Option targets (deepseek_v41_flash_d_p PF.4, a windowed plain copy): the single-target body once per target,
+    // each target's kv_actual_global and window offset (page-rows) from common args 10 + 2 t.
+    for (uint32_t target = 0; target < NUM_TARGETS; ++target) {
+        kv_actual_global = get_common_arg_val<uint32_t>(10 + 2 * target);
+        input_row_offset_t = get_common_arg_val<uint32_t>(11 + 2 * target);
 #else
-        const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
+    {
 #endif
-        if constexpr (HasScaled) {
-            constexpr auto rope_args = TensorAccessorArgs<HasScaled ? src_args.next_compile_time_args_offset() : 0>();
-            constexpr auto scale_args = TensorAccessorArgs<HasScaled ? rope_args.next_compile_time_args_offset() : 0>();
-            const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
-            const auto scales = TensorAccessor(scale_args, get_common_arg_val<uint32_t>(10));
-            // Field pages stay aligned; tiled RoPE uses its own untilize pipeline.
-            constexpr uint32_t rows_per_block = TiledRope ? tile_height : 1;
-            constexpr uint32_t pages_per_row = TiledRope ? 2 : 3;
-            constexpr uint32_t block_pages = rows_per_block * pages_per_row;
-            cb_in0.reserve_back(block_pages);
-            for (uint32_t row = 0; row < rows_per_block; ++row) {
-                const uint32_t token = source_row * rows_per_block + row;
-                const uint32_t offset = row * pages_per_row * src_page_bytes;
-                noc.async_read(s, cb_in0, packed::LATENT_WIDTH, {.page_id = token}, {.offset_bytes = offset});
-                noc.async_read(
-                    scales,
-                    cb_in0,
-                    packed::SCALE_WIDTH * sizeof(float),
-                    {.page_id = token},
-                    {.offset_bytes = offset + src_page_bytes});
-                if constexpr (!TiledRope) {
+        // Source-row mapping. The TP-replicated input holds one SP chip's whole window (input_Ht rows, in the
+        // writer's rotated order) and this chip owns one chunk_local_t stripe of it. Inverting that rotation
+        // gives src(j) = base + j, plus `jump` once j leaves the stripe -- two runs only on the start's chip.
+        const uint32_t start_t = kv_actual_global / tile_height;  // chunk start, in page-rows
+        // Chunk start within this chip's stripe / its SP group's window; nonzero only on the chip that holds it
+        // (the stripe test is the writer's own expression, so this matches its update_idxt).
+        const uint32_t start_in_stripe =
+            (linear_coord == (start_t / chunk_local_t) % linear_factor) ? start_t % chunk_local_t : 0;
+        const uint32_t start_in_window =
+            (linear_coord / tp_factor == (start_t / input_Ht) % sp_factor) ? start_t % input_Ht : 0;
+        // + input_Ht keeps the numerator positive (start_in_window < input_Ht); sum < 2*input_Ht, one mod.
+        const uint32_t base =
+            ((linear_coord % tp_factor) * chunk_local_t + start_in_stripe + input_Ht - start_in_window) % input_Ht;
+        const uint32_t jump = chunk_local_t * (tp_factor - 1);  // skip the other TP stripes; 0 at tp_factor == 1
+
+        constexpr uint32_t onetile = 1;
+
+        const uint32_t num_blocks = HasRope ? num_pages : num_pages / Wt;
+        for (uint32_t block = 0; block < num_blocks; ++block) {
+            const uint32_t j = core_blocks_written + block;
+#ifdef INPUT_ROW_STRIDE_T
+            const uint32_t window_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
+            const uint32_t source_row =
+                (window_row / input_Ht) * INPUT_ROW_STRIDE_T + input_row_offset_t + window_row % input_Ht;
+#else
+            const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
+#endif
+            if constexpr (HasScaled) {
+                constexpr auto rope_args =
+                    TensorAccessorArgs<HasScaled ? src_args.next_compile_time_args_offset() : 0>();
+                constexpr auto scale_args =
+                    TensorAccessorArgs<HasScaled ? rope_args.next_compile_time_args_offset() : 0>();
+                const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
+                const auto scales = TensorAccessor(scale_args, get_common_arg_val<uint32_t>(10));
+                // Field pages stay aligned; tiled RoPE uses its own untilize pipeline.
+                constexpr uint32_t rows_per_block = TiledRope ? tile_height : 1;
+                constexpr uint32_t pages_per_row = TiledRope ? 2 : 3;
+                constexpr uint32_t block_pages = rows_per_block * pages_per_row;
+                cb_in0.reserve_back(block_pages);
+                for (uint32_t row = 0; row < rows_per_block; ++row) {
+                    const uint32_t token = source_row * rows_per_block + row;
+                    const uint32_t offset = row * pages_per_row * src_page_bytes;
+                    noc.async_read(s, cb_in0, packed::LATENT_WIDTH, {.page_id = token}, {.offset_bytes = offset});
                     noc.async_read(
-                        rope,
+                        scales,
                         cb_in0,
-                        packed::ROPE_WIDTH * sizeof(uint16_t),
+                        packed::SCALE_WIDTH * sizeof(float),
                         {.page_id = token},
-                        {.offset_bytes = offset + 2 * src_page_bytes});
+                        {.offset_bytes = offset + src_page_bytes});
+                    if constexpr (!TiledRope) {
+                        noc.async_read(
+                            rope,
+                            cb_in0,
+                            packed::ROPE_WIDTH * sizeof(uint16_t),
+                            {.page_id = token},
+                            {.offset_bytes = offset + 2 * src_page_bytes});
+                    }
+                }
+                if constexpr (TiledRope) {
+                    constexpr uint32_t rope_cb_id = get_compile_time_arg_val(7);
+                    constexpr uint32_t rope_tiles = get_compile_time_arg_val(5);
+                    CircularBuffer rope_cb(rope_cb_id);
+                    rope_cb.reserve_back(rope_tiles);
+                    read_pages(noc, rope, rope_cb, source_row * rope_tiles, rope_tiles, get_tile_size(rope_cb_id));
+                    noc.async_read_barrier();
+                    rope_cb.push_back(rope_tiles);
+                } else {
+                    noc.async_read_barrier();
+                }
+                cb_in0.push_back(block_pages);
+            } else if constexpr (HasRope) {
+                constexpr auto rope_args =
+                    TensorAccessorArgs<(HasRope || HasScaled) ? src_args.next_compile_time_args_offset() : 0>();
+                const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
+                constexpr uint32_t latent_wt = get_compile_time_arg_val(4);
+                constexpr uint32_t rope_wt = get_compile_time_arg_val(5);
+                constexpr uint32_t block_tiles = latent_wt + rope_wt;
+                // Append both tile rows in L1 for the standard untilize compute kernel.
+                cb_in0.reserve_back(block_tiles);
+                read_pages(noc, s, cb_in0, source_row * latent_wt, latent_wt, src_page_bytes);
+                read_pages(noc, rope, cb_in0, source_row * rope_wt, rope_wt, src_page_bytes, latent_wt);
+                noc.async_read_barrier();
+                cb_in0.push_back(block_tiles);
+            } else {
+                for (uint32_t page = 0; page < Wt; ++page) {
+                    cb_in0.reserve_back(onetile);
+                    read_pages(noc, s, cb_in0, source_row * Wt + page, onetile, src_page_bytes);
+                    noc.async_read_barrier();
+                    cb_in0.push_back(onetile);
                 }
             }
-            if constexpr (TiledRope) {
-                constexpr uint32_t rope_cb_id = get_compile_time_arg_val(7);
-                constexpr uint32_t rope_tiles = get_compile_time_arg_val(5);
-                CircularBuffer rope_cb(rope_cb_id);
-                rope_cb.reserve_back(rope_tiles);
-                read_pages(noc, rope, rope_cb, source_row * rope_tiles, rope_tiles, get_tile_size(rope_cb_id));
-                noc.async_read_barrier();
-                rope_cb.push_back(rope_tiles);
-            } else {
-                noc.async_read_barrier();
-            }
-            cb_in0.push_back(block_pages);
-        } else if constexpr (HasRope) {
-            constexpr auto rope_args =
-                TensorAccessorArgs<(HasRope || HasScaled) ? src_args.next_compile_time_args_offset() : 0>();
-            const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
-            constexpr uint32_t latent_wt = get_compile_time_arg_val(4);
-            constexpr uint32_t rope_wt = get_compile_time_arg_val(5);
-            constexpr uint32_t block_tiles = latent_wt + rope_wt;
-            // Append both tile rows in L1 for the standard untilize compute kernel.
-            cb_in0.reserve_back(block_tiles);
-            read_pages(noc, s, cb_in0, source_row * latent_wt, latent_wt, src_page_bytes);
-            read_pages(noc, rope, cb_in0, source_row * rope_wt, rope_wt, src_page_bytes, latent_wt);
-            noc.async_read_barrier();
-            cb_in0.push_back(block_tiles);
-        } else {
-            for (uint32_t page = 0; page < Wt; ++page) {
-                cb_in0.reserve_back(onetile);
-                read_pages(noc, s, cb_in0, source_row * Wt + page, onetile, src_page_bytes);
-                noc.async_read_barrier();
-                cb_in0.push_back(onetile);
-            }
         }
-    }
+    }  // (the target loop / the single target's block)
 #endif  // INPUT_SHARDED
 }
 

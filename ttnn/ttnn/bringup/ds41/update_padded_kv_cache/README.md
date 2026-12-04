@@ -22,9 +22,19 @@ None (the relaxed check applies to ROW_MAJOR copy calls only; calls the stock op
 - The tensor form's input row window (`input_row_offset` / `input_rows`, upstream's) also with `tp_axis` (PB.GAP;
   plain page copy only, as upstream's): window vs slice bit-identical on the 8x4 (CHANGELOG PB.GAP).
 
+- Option targets (PF.4): `ttnn.bringup.ds41.update_padded_kv_cache_targets(cache, input, slots, kv_actual_globals,
+  valid_globals, input_row_offsets, input_rows, layer_idx, num_layers, cluster_axis, tp_axis=None, max_grid=None)`:
+  n windowed scalar-form writes into one cache in ONE program (the same bytes); per-target values are runtime args,
+  only n is in the program key; distinct slots; plain page copy only. Core map: as the single form (the work split of
+  one target's rows over the max_grid rectangle, each core loops the targets; no matmul).
+
 ## Measured
 Validation-only changes; kernels as upstream. tests/unit/test_row_stripes.py: 8x4 exact vs torch. After the d8954a394ca
 sync (P1.5a): 8x4 host 20.6 us a cached call (one program for the mesh); deepseek_v41_flash_d_p tests/test_upkv_resync.py.
+
+- Option targets (PF.4, 8x4, deepseek_v41_flash_d_p packed chunks): served writes 32 / 40 / 64 calls 0.18 / 0.21 /
+  0.34 ms -> 9 / 9 / 13 calls 0.07 / 0.09 / 0.14 ms a chunk (4 x 2k / 4 x 1792s / 8 x 1k), the same bytes (the
+  model's results/PF.4_report.md).
 
 ## Limits
 - The input seq stays a multiple of 32; the valid_global clamp still rounds to 32 page-rows (as the stock op).
@@ -38,7 +48,8 @@ layer_idx=l, num_layers=L, cluster_axis=0, tp_axis=1)`; see tests/unit/test_row_
 
 ## Used by
 deepseek_v41_flash_d_p (W.1): tt/compressor.py TtServedRows (compressed caches), tt/attention.py (window cache);
-PB.GAP: TtServedRows._write_lanes_window (the input row window with tp_axis, packed chunks).
+PB.GAP: TtServedRows._write_lanes_window (the input row window with tp_axis, packed chunks); PF.4:
+TtServedRows._write_lanes_multi (option targets, PACKED_SEG_WRITES=multi).
 
 ## History
 CHANGELOG.md
