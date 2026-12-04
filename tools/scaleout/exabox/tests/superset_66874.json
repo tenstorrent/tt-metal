@@ -493,6 +493,12 @@
    "test": null,
    "why": "a local variable or private helper of 66874's runner; the load argv is built by tiers.parts_plan and busbar.part_cmd"
   },
+  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::link_fault": {
+   "by": "rows_link_fault",
+   "kind": "relocated",
+   "test": "test_link_fault_reads_the_verify_rows_but_not_a_numeric_fault_spread_by_the_all_gather",
+   "why": "67606 inlines the verdict: busbar.ccl_error judges a step's output lines and busbar.rows_link_fault its verify rows"
+  },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::plan": {
    "by": "parts_plan",
    "in": "tools/scaleout/exabox/health_check_test_suite/tiers.py",

@@ -946,12 +946,12 @@ class TestLinks(unittest.TestCase):
         self.assertEqual({f["why"] for f in c.data["failed"]}, {"hung"})
         self.assertEqual(max(t for t in timeouts if t is not None), links.PAIR_S + links.OP_TIMEOUT_S + links.COMPILE_S)
 
-    # covered by: busbar.link_fault (the tail of the log), busbar._run_steps (the 40-line tail, only a step that is
+    # covered by: busbar.ccl_error (the tail of the log), busbar._run_steps (the 40-line tail, only a step that is
     # not ok can fault) and diag_runner.run_diag (a busbar_hang check arms the sweep, as a hung flag did)
     def test_link_fault_counts_ccl_errors_and_the_op_timeout_hang_line(self):
         def fault(*lines):
             tail = "\n".join(lines).splitlines()[-busbar.TAIL_LINES :]  # what _run_steps hands over
-            return busbar.link_fault(tail, Path("/nonexistent/rows.jsonl"))
+            return busbar.ccl_error(tail)
 
         hang = "TT_THROW TIMEOUT: device timeout, potential hang detected, the device is unrecoverable"
         self.assertTrue(fault(hang))  # the step exited with an error after the op timeout
@@ -963,7 +963,7 @@ class TestLinks(unittest.TestCase):
         self.assertTrue(fault("Timed out while waiting for active ethernet core"))
         self.assertFalse(fault("x | warning | fabric RuntimeError retried"))  # a warning line never counts
 
-    # covered by: busbar.link_fault
+    # covered by: busbar.rows_link_fault
     def test_link_fault_reads_the_verify_rows_but_not_a_numeric_fault_spread_by_the_all_gather(self):
         def fault(*chips, later=()):
             with tempfile.TemporaryDirectory() as d:
@@ -977,7 +977,7 @@ class TestLinks(unittest.TestCase):
                     if c
                 ]
                 (Path(d) / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-                return busbar.link_fault(["fine"], Path(d) / "rows.jsonl")
+                return busbar.rows_link_fault(Path(d) / "rows.jsonl")
 
         self.assertTrue(fault(["h3"], [], []))  # a CCL mismatch alone
         self.assertFalse(fault(["heavy", "h3"], ["h3"]))  # the chip with its own fault also has h3: numeric, not CCL

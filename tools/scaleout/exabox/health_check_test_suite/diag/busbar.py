@@ -286,12 +286,6 @@ def rows_link_fault(rows: Path, gdir: Path | None = None) -> bool:
     return bool(bad) and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad)
 
 
-def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
-    """True when a failed part step is a CCL failure: its rows name CCL parts alone, or a CCL or hang error is in the
-    part's own last lines, which count whatever the verify says."""
-    return rows_link_fault(rows, gdir) or ccl_error(tail)
-
-
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
     phase.add(Check(name=name, status=status, details=details, **kw))
 

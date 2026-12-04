@@ -182,7 +182,7 @@ class TestPartRunner(PartCase):
         self.run_stage((self.prog("prog.py", "print('TT_THROW: AllGather timed out'); raise SystemExit(1)"),))
         self.assertEqual(
             (self.verdict()["ok"], self.verdict()["link_fault"]),
-            (False, busbar.link_fault(["TT_THROW: AllGather timed out"], self.dir / "none")),
+            (False, busbar.ccl_error(["TT_THROW: AllGather timed out"])),
         )
 
     def test_a_hung_part_writes_its_verdict_before_the_stage_ends(self):
