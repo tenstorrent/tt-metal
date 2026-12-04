@@ -24,8 +24,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
@@ -504,8 +503,8 @@ def _case_patterns(mesh_device, fabric, pattern):
 
 
 def _case_determinism(mesh_device, fabric, source):
-    """The model's dispatches (on its grid), each RUNS times back to back and traced, compared bitwise on device against
-    the first run (measure/determinism.check_determinism): PREFIX routed and recorded on every call (the TX's dynamic
+    """The model's dispatches (on its grid), each run back to back and traced, compared bitwise on device against the
+    first run (measure/determinism.assert_deterministic): PREFIX routed and recorded on every call (the TX's dynamic
     slot choice against itself), then PREFIX + REST replayed (REST as one program), fp8 into the compact buffer. The
     first run's rows are exact, nothing else written. source: random top-k, every top-k entry valid (dense: the pools
     and credits under pressure), or a _pattern_rows pattern."""
@@ -553,8 +552,7 @@ def _case_determinism(mesh_device, fabric, source):
     poison_row = _row_sums(mesh_device, poison, 0)[0, 0, 0]
     _verify(mesh_device, d.output, _row_sums(mesh_device, cache, 2)[0, 0], landing, poison_row=poison_row, label=source)
     for name, step in (("routed PREFIX", routed), ("replayed PREFIX + REST", replayed)):
-        failure = check_determinism(mesh_device, step, lambda step=step: TracedStep(mesh_device, step))
-        assert failure is None, f"{fabric} {source} {name}: {failure}"
+        assert_deterministic(mesh_device, step, name=f"{fabric} {source} {name}", outputs=["output bits"])
 
 
 def _replay_status(buf):
