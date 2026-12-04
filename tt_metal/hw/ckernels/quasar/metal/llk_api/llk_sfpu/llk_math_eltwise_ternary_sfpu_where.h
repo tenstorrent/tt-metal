@@ -15,7 +15,8 @@ namespace ckernel {
 /**
  * @brief Initializes the SFPU for ternary where operations.
  *
- * Programs shared SFPU state (ADDR_MOD_7) via the common ternary init
+ * Programs ADDR_MOD_7 (dest.incr=0) via the common SFPU init, plus ADDR_MOD_6
+ * (dest.incr=2) for the replayed where body's stores.
  *
  * @tparam APPROXIMATE  Unused for where; kept for API parity with other SFPU ops.
  */
