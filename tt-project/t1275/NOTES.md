@@ -210,3 +210,9 @@ ttp obligation receipt o413. If a clip is missing: read the job's last 20 log li
   linear in rows) and 4.94^2 x 1287 s = 8.7 h (self-attention's square law): 4 forwards 7 to 35 h; VAE and export
   about 730 s x 4 x 158/124 = 1 h; text 4 min. E: about 8 to 36 hours on 4 threads, most likely 15 to 20 h; memory
   is the second risk (a 23646-row attention map is 2.2 GB per head in float32). Not measured: an estimate.
+
+## Job A rows (rowsA1275.sh, 2026-12-03 16:29 PST)
+
+Measure of RULE.txt (crf 17 export decoded back). Beside them: our shift (job 477) 75.7/80.4/79.1/79.2/79.1, clip mean 79.2; the pictures 125.05; 448x256 gives 113-116.
+- arm S (lxa-s6-d-s44, blx04 job 533, 1344x768 x 158): luma at frames 0/40/79/120/157 78.9/79.8/78.7/79.1/79.1, mean of the five 79.1, clip mean 79.0, lowest 77.2 at frame 6; rule 2: low; video sigmas [1.0, 0.94737, 0.85714, 0.66667, 0.0], audio sigmas [1.0, 0.9, 0.75, 0.5, 0.0]; start noise equal to job 477's; forwards 4 (dddd); driver warnings: none
+- arm H (lxa-hp-d-s44, blx04 job 533, 896x512 x 158): luma at frames 0/40/79/120/157 115.5/119.6/119.3/119.3/120.3, mean of the five 118.8, clip mean 119.0, lowest 115.5 at frame 0; rule 2: holds the level; video sigmas [1.0, 0.97297, 0.92308, 0.8, 0.0], audio sigmas [1.0, 0.9, 0.75, 0.5, 0.0]; start noise not job 477's; forwards 4 (dddd); driver warnings: none
