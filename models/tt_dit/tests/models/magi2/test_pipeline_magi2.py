@@ -928,7 +928,7 @@ def test_preview_layer_profile_full(mesh_device):
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
-    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
     logger.info(f"profile full size {seconds} s: tokens {[s.n for s in seqs]}, local rows {pair.local}")
@@ -993,7 +993,7 @@ def test_full_size_step_time(mesh_device):
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
-    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
     logger.info(f"full size {seconds} s: latent {(t_len, h, w)}, audio {n_audio}, tokens {[s.n for s in seqs]}")
