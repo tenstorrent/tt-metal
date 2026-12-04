@@ -129,7 +129,7 @@ def main():
         table = PS.PleTable(mesh)
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
-        cases = [(B, g, f, ty) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
+        cases = [(B, g, f, ty, rg) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
                  for ty in args.tiny for rg in args.ring]  # fmt: skip
         for B, with_gr, sigf, tiny, ring in cases:
             b = MkBuilder(mesh, batch=B, probe=True, tiny=bool(tiny))
