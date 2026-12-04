@@ -38,11 +38,16 @@
 #
 # Commands:
 #   host      Run explicitly llk_host-marked checks locally; no compiler/device.
-#   count     Count test variants (collection-only; prints an integer). Uses its
-#             own artifact entry, separate from compiled outputs.
+#   count     Count test variants (collection-only; prints the runtime variant
+#             count, the number of tests simulate runs, as an integer on stdout).
+#             Also prints "=== RUN_LLK_TESTS_COUNT === elf=<E> runtime=<R>" on
+#             stderr, E being the compile-producer (ELF) count. Uses its own
+#             artifact entry, separate from compiled outputs.
 #   compile   Compile-producer step (parallel, -x). Locks only its artifact entry.
 #   simulate  Run the pre-built variants. Takes the lock; rebuilds under it when
-#             the build stamp is not ours; then runs on the device/emulator.
+#             the build stamp is not ours; then runs on the device/emulator
+#             (serially, except --perf on silicon, which uses
+#             --dist loadgroup -n <consumer-jobs>).
 #   run       compile + run in one held-lock session (always rebuilds).
 #
 # Required:
@@ -55,6 +60,7 @@
 #                     few variants fail so their tile dumps reveal the pattern, then
 #                     pytest ends cleanly.
 #   --k        EXPR   pytest -k filter (applied to compile AND run).
+#   --op       OP     SFPU op filter for --perf sweeps (pytest --op; repeatable).
 #   --test-id  ID     Full parametrize id (quotes/brackets safe). A leading
 #                     "<arch>/" rootdir prefix is stripped automatically.
 #   --no-split        Combined compile+run in one pytest invocation.
@@ -70,21 +76,66 @@
 #   --stall    SECS   Log-stall seconds that mark a hang (default 180 emulator,
 #                     1800 emulator with ENABLE_WAVEFORM=1, 300 silicon). Also
 #                     settable via HANG_STALL.
+#   --speed-of-light  Pass pytest --speed-of-light (compile-time formats / SOL path).
+#   --perf            Perf sweep with CI's build: selects -m perf (and
+#                     --mode perf for SFPU sweep modules), sets
+#                     TT_LLK_DISABLE_ASSERTS=1 for Wormhole/Blackhole and =0
+#                     for Quasar, and on silicon runs the consumer with
+#                     --dist loadgroup -n <consumer-jobs>.
+#                     Unlike CI it does not stop at the first failure: the
+#                     default --maxfail and the compile -x are dropped, so one
+#                     failing variant does not cut the sweep short. Asserts off
+#                     is the Wormhole/Blackhole CI build; Quasar perf CI keeps
+#                     them by default. Prints the report directory in a
+#                     RUN_LLK_TESTS_PERF_REPORT line before the verdict, marked
+#                     partial when the consumer did not pass. Selecting no perf
+#                     variant is exit 4. Not a host option.
+#   --run-tag  TAG    Perf report directory name, perf_data/runs/<TAG>
+#                     (sets PERF_RUN_TAG; default local-<utc timestamp>-<pid>;
+#                     an existing report directory is refused, again under the
+#                     lock, which only serialises runs sharing that lock)
+#   --keep-runs N     Perf run directories to retain (sets PERF_KEEP_RUNS;
+#                     default 10; 0 keeps all). Raise it for A/B or repeat series.
+#   --consumer-jobs N Silicon consumer parallelism in --perf mode (default: 15,
+#                     as CI). 0 runs the consumer serially.
+#   --perf-counters   Pass --enable-perf-counters (a separate report kind).
+#   --dump-perf-counters
+#                     Also write raw counter values (<module>.counters.csv).
+#   --keep-asserts    In --perf mode, keep LLK_ASSERT compiled in. This is the
+#                     Quasar default and differs from Wormhole/Blackhole CI.
 #   --verbose         Print step headers to stderr.
 #
 # Exit codes:
 #   0  PASS   1  FAIL   2  COMPILE_FAIL   3  ENV_ERROR   4  BAD_ARGS   5  HANG
+#   With --perf, 4 is also an invalid or already used --run-tag, or no perf
+#   variants selected.
+#
+# Example — perf report, speed-of-light build as the nightly LLK perf run
+# measures. A run tag is single-use: pick a new one for every run.
+#   bash "$WORKTREE_DIR/.claude/scripts/run_test.sh" run \
+#       --worktree "$WORKTREE_DIR" --arch wormhole --test perf_pack_l1_acc.py \
+#       --perf --speed-of-light --run-tag pack-l1-acc-sol
 #
 # Verdict line (always last, on stderr):
 #   === RUN_LLK_TESTS_VERDICT === <V> (exit N, phase=<cmd>, test=<f>, arch=<a>)
 
 # ── Args ─────────────────────────────────────────────────────────────────────
 
+# The help text is the header comment, up to the Args marker.
+_print_help() {
+  sed -n '2,/^# ── Args/{/^# ── Args/d;s/^# \{0,1\}//p}' "$0"
+}
+
 CMD="${1:-}"
 shift 2>/dev/null || true
 
 WORKTREE="" ARCH="" TEST_FILE=""
-MAXFAIL="10" K_FILTER="" TEST_ID=""
+MAXFAIL="10" MAXFAIL_SET="false" K_FILTER="" TEST_ID=""
+OP_FILTERS=()
+SPEED_OF_LIGHT="false"
+PERF="false" PERF_RUN_TAG="" KEEP_RUNS="" PERF_REPORT_DIR=""
+CONSUMER_JOBS="15" CONSUMER_JOBS_SET="false"
+PERF_COUNTERS="false" DUMP_PERF_COUNTERS="false" KEEP_ASSERTS="false"
 JOBS="15"
 LOCKFILE="" SIM_PATH="" LOG_DIR=""
 RESULT_JSON_OUT=""
@@ -107,8 +158,9 @@ while [[ $# -gt 0 ]]; do
     --worktree)  WORKTREE="$2";  shift 2 ;;
     --arch)      ARCH="$2";      shift 2 ;;
     --test)      TEST_FILE="$2"; shift 2 ;;
-    --maxfail)   MAXFAIL="$2";   shift 2 ;;
+    --maxfail)   MAXFAIL="$2"; MAXFAIL_SET="true"; shift 2 ;;
     --k)         K_FILTER="$2";  shift 2 ;;
+    --op)        OP_FILTERS+=("$2"); shift 2 ;;
     --test-id)   TEST_ID="$2";   shift 2 ;;
     --port)      shift 2 ;;
     --jobs)      JOBS="$2";      shift 2 ;;
@@ -119,11 +171,19 @@ while [[ $# -gt 0 ]]; do
     --collect-only) HOST_COLLECT_ONLY=true; shift ;;
     --stall)     STALL="$2";     shift 2 ;;
     --no-split)  NO_SPLIT="true"; shift ;;
+    --speed-of-light) SPEED_OF_LIGHT="true"; shift ;;
+    --perf)      PERF="true";    shift ;;
+    --run-tag)   PERF_RUN_TAG="$2"; shift 2 ;;
+    --keep-runs) KEEP_RUNS="$2"; shift 2 ;;
+    --consumer-jobs) CONSUMER_JOBS="$2"; CONSUMER_JOBS_SET="true"; shift 2 ;;
+    --perf-counters) PERF_COUNTERS="true"; shift ;;
+    --dump-perf-counters) DUMP_PERF_COUNTERS="true"; shift ;;
+    --keep-asserts) KEEP_ASSERTS="true"; shift ;;
     --verbose|-v) VERBOSE="true"; shift ;;
     # Deprecated no-ops: the watcher bounds the run, so there is no timeout or
     # poll budget. Accepted (and ignored) so pre-rewrite callers don't hard-fail.
     --timeout|--poll-budget) shift 2 ;;
-    --help|-h)   sed -n 's/^# \{0,1\}//p' "$0" | head -78; exit 0 ;;
+    --help|-h)   _print_help; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; echo "Run with --help for usage." >&2; exit 4 ;;
   esac
 done
@@ -247,11 +307,91 @@ _validate() {
   TRIAGE="${WORKTREE}/.claude/scripts/llk_triage.py"
   RUN_TAG="ttllk_${ARCH}_$$"
 
+  # An inherited LLK_HOME would compile another tree and write its perf_data.
+  export LLK_HOME="${WORKTREE}"
+  _validate_perf
+
   [[ "$CMD" != "host" ]] || MODE="host"
   if [[ "$MODE" == "simulator" ]]; then
     _resolve_nng_channel || exit $?
     _vlog "NNG callback ${NNG_ADDR} -> local port ${NNG_LOCAL}"
   fi
+}
+
+# --perf options, checked before anything is built.
+_validate_perf() {
+  if [[ "$PERF" == "true" ]]; then
+    [[ "$CMD" != "host" ]] || { echo "ERROR: --perf is not a host option" >&2; exit 4; }
+    # A perf report covers the whole sweep; stopping early leaves a partial CSV.
+    [[ "$MAXFAIL_SET" == "false" ]] && MAXFAIL=""
+    if [[ -n "$MAXFAIL" && ( "$CMD" == "run" || "$CMD" == "simulate" ) ]]; then
+      echo "WARNING: --maxfail ${MAXFAIL} with --perf: the report is partial if the sweep stops early." >&2
+    fi
+    [[ -n "$PERF_RUN_TAG" ]] || PERF_RUN_TAG="local-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    # The report writer prunes this path's siblings, so refuse absolute or ../ tags.
+    if [[ ! "$PERF_RUN_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      echo "ERROR: --run-tag must match [A-Za-z0-9][A-Za-z0-9._-]*, got '${PERF_RUN_TAG}'" >&2
+      exit 4
+    fi
+    PERF_REPORT_DIR="${WORKTREE}/perf_data/runs/${PERF_RUN_TAG}"
+    # The report writer only replaces what this sweep produces, so a reused tag
+    # mixes old and new rows.
+    if [[ "$CMD" == "run" || "$CMD" == "simulate" ]] && [[ -e "$PERF_REPORT_DIR" ]]; then
+      echo "ERROR: perf report directory already exists: ${PERF_REPORT_DIR}" >&2
+      echo "       Pick a new --run-tag." >&2
+      exit 4
+    fi
+    if [[ -n "$KEEP_RUNS" && ! "$KEEP_RUNS" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: --keep-runs must be a non-negative integer, got '${KEEP_RUNS}'" >&2
+      exit 4
+    fi
+    if [[ ! "$CONSUMER_JOBS" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: --consumer-jobs must be a non-negative integer, got '${CONSUMER_JOBS}'" >&2
+      exit 4
+    fi
+    # A leading zero would otherwise read as octal ("08" is an error).
+    CONSUMER_JOBS=$((10#$CONSUMER_JOBS))
+    local op
+    for op in ${OP_FILTERS+"${OP_FILTERS[@]}"}; do
+      if [[ ! "$op" =~ ^[A-Za-z0-9_]+$ ]]; then
+        echo "ERROR: --op must be an SFPU op name, got '${op}'" >&2
+        exit 4
+      fi
+    done
+    # --perf build env: asserts off on Wormhole/Blackhole and on for Quasar, as in
+    # CI. Set both ways, so an exported TT_LLK_DISABLE_ASSERTS cannot override it.
+    if [[ "$KEEP_ASSERTS" == "true" || "$ARCH" == "quasar" ]]; then
+      export TT_LLK_DISABLE_ASSERTS=0
+    else
+      export TT_LLK_DISABLE_ASSERTS=1
+    fi
+  elif [[ -n "$PERF_RUN_TAG$KEEP_RUNS${OP_FILTERS[*]}" || "$CONSUMER_JOBS_SET$PERF_COUNTERS$DUMP_PERF_COUNTERS$KEEP_ASSERTS" == *true* ]]; then
+    echo "ERROR: --op, --run-tag, --keep-runs, --consumer-jobs, --perf-counters, --dump-perf-counters and --keep-asserts need --perf" >&2
+    exit 4
+  fi
+  [[ "$SPEED_OF_LIGHT" == "false" || "$CMD" != "host" ]] || { echo "ERROR: --speed-of-light is not a host option" >&2; exit 4; }
+}
+
+# pytest exit 5 means nothing was collected. Under --perf that is a module or
+# --k with no perf variants, not a hang or a compile failure.
+_no_perf_variants() {
+  echo "ERROR: no perf variants selected in ${TEST_FILE}${K_FILTER:+ with --k '${K_FILTER}'}${OP_FILTERS[*]:+ with --op ${OP_FILTERS[*]}}${TEST_ID:+ (--test-id)}" >&2
+}
+
+# pytest selection and report flags shared by every phase (count, compile,
+# simulate), so they all select and build the same variants.
+_selection_args() {
+  SELECTION_ARGS=()
+  [[ "$SPEED_OF_LIGHT" == "true" ]] && SELECTION_ARGS+=(--speed-of-light)
+  [[ "$PERF" == "true" ]] || return 0
+  SELECTION_ARGS+=(-m perf --mode perf)
+  [[ "$PERF_COUNTERS" == "true" ]] && SELECTION_ARGS+=(--enable-perf-counters)
+  [[ "$DUMP_PERF_COUNTERS" == "true" ]] && SELECTION_ARGS+=(--dump-perf-counters)
+  local op
+  for op in ${OP_FILTERS+"${OP_FILTERS[@]}"}; do
+    SELECTION_ARGS+=(--op "$op")
+  done
+  return 0
 }
 
 # SFPI (the RISC-V toolchain) is mandatory to compile. Fetch it if absent.
@@ -414,13 +554,16 @@ PY
     return 3
   fi
 
-  selector="${ARCH}|${TEST_FILE}|${TEST_ID}|${K_FILTER}|${NO_SPLIT}"
+  _selection_args
+  selector="${ARCH}|${TEST_FILE}|${TEST_ID}|${K_FILTER}|${NO_SPLIT}|${SELECTION_ARGS[*]}"
   ARTKEY="$(printf '%s' "$selector" | sha256sum | cut -d' ' -f1)"
   BUILD_INPUT_DIGEST="$({
     printf '%s\0' "tt-llk-local-build-input-v2"
     printf '%s\0' "$purpose" "$SOURCE_TREE_SHA256" "$COMPILER_SHA256"
     printf '%s\0' "$ARCH" "$TEST_FILE" "$TEST_ID" "$K_FILTER" "$NO_SPLIT"
     printf '%s\0' "sfploadmacro-disabled=${TT_METAL_DISABLE_SFPLOADMACRO:-}"
+    printf '%s\0' "llk-asserts-disabled=${TT_LLK_DISABLE_ASSERTS:-}"
+    printf '%s\0' "selection=${SELECTION_ARGS[*]}"
   } | sha256sum | cut -d' ' -f1)"
 
   RUN_IDENTITY="${manifest_run:-${CODEGEN_RUN_ID:-${RUN_ID:-manual}}}"
@@ -499,7 +642,8 @@ _lock_artifact_entry() {
 
 # Apply the optional -k filter to the selected file or node.
 _build_target() {
-  TARGET=()
+  _selection_args
+  TARGET=(${SELECTION_ARGS+"${SELECTION_ARGS[@]}"})
   [[ -z "$K_FILTER" ]] || TARGET+=(-k "$K_FILTER")
   TARGET+=("${TEST_ID:-$TEST_FILE}")
 }
@@ -647,9 +791,12 @@ _emit_verdict() {
 _producer() {
   local plog; plog="$(mktemp "${TMPDIR:-/tmp}/tt-llk-prod.XXXXXX")"
   local prc=1 attempt
+  # A perf sweep compiles every variant, as CI's producer does.
+  local -a exitfirst=(-x)
+  [[ "$PERF" == "true" ]] && exitfirst=()
   for attempt in 1 2 3; do
     : > "$plog"
-    ( CHIP_ARCH="$ARCH" pytest --compile-producer -n "$JOBS" -x \
+    ( CHIP_ARCH="$ARCH" pytest --compile-producer -n "$JOBS" ${exitfirst+"${exitfirst[@]}"} \
         --junitxml "$PRODUCER_JUNIT" "${TARGET[@]}" ) >"$plog" 2>&1
     prc=$?
     [[ -n "$LOG_DIR" ]] && { mkdir -p "$LOG_DIR"; cat "$plog" >> "${LOG_DIR}/compile.log"; }
@@ -693,7 +840,15 @@ _run_consumer() {
   CONSUMER_RETURN_CODE="" CONSUMER_TIMED_OUT="false"
   CONSUMER_SIGNAL="" CONSUMER_INFRA_CODE=""
 
-  local -a flags=(-rN "--maxfail=${MAXFAIL}" --junitxml "$CONSUMER_JUNIT")
+  local -a flags=(-rN --junitxml "$CONSUMER_JUNIT")
+  [[ -n "$MAXFAIL" ]] && flags+=("--maxfail=${MAXFAIL}")
+  if [[ "$PERF" == "true" ]]; then
+    if [[ "$MODE" == "hardware" && "$CONSUMER_JOBS" -gt 0 ]]; then
+      flags+=(--dist loadgroup -n "$CONSUMER_JOBS")
+    fi
+    export PERF_RUN_TAG
+    [[ -n "$KEEP_RUNS" ]] && export PERF_KEEP_RUNS="$KEEP_RUNS"
+  fi
   [[ "$MODE" == "simulator" ]] && flags+=(--run-simulator)
   [[ "$NO_SPLIT" == "false" ]] && flags+=(--compile-consumer)
 
@@ -821,9 +976,29 @@ _do_count() {
   cd "$TEST_DIR" || { echo "0"; return 3; }
   local rc=0
   _collect_tests || rc=$?
-  [[ $rc -ne 0 ]] && { echo "0"; return "$rc"; }
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected"])' \
-    "$COLLECTION_JSON" || { echo "0"; return 3; }
+  if [[ $rc -ne 0 ]]; then
+    echo "0"
+    if [[ "$PERF" == "true" && $rc -eq 5 ]]; then
+      echo "=== RUN_LLK_TESTS_COUNT === elf=0 runtime=0" >&2
+      return 0
+    fi
+    return "$rc"
+  fi
+  local runtime_count elf_count elf_output elf_rc=0
+  runtime_count="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected"])' \
+    "$COLLECTION_JSON")" || { echo "0"; return 3; }
+  # The ELF count: the producer collection collapses variants that differ only
+  # in runtime parameters (one ELF each).
+  elf_output="$( CHIP_ARCH="$ARCH" pytest --compile-producer --co -q "${TARGET[@]}" 2>&1 )" || elf_rc=$?
+  printf '%s\n' "$elf_output" >&2
+  # "N tests collected" or, after producer deselection, "N/M tests collected ...";
+  # native-extension teardown noise may follow it.
+  elf_count="$(printf '%s\n' "$elf_output" | grep -oE '^[0-9]+(/[0-9]+)? tests? collected' |
+    tail -1 | grep -oE '^[0-9]+' || true)"
+  [[ $elf_rc -eq 5 ]] && elf_count=0
+  [[ ( $elf_rc -eq 0 || $elf_rc -eq 5 ) && -n "$elf_count" ]] || elf_count="?"
+  echo "=== RUN_LLK_TESTS_COUNT === elf=${elf_count} runtime=${runtime_count}" >&2
+  echo "$runtime_count"
 }
 
 # Explicit host route. Collection and execution use the same isolated pytest
@@ -902,6 +1077,7 @@ _do_compile() {
   _build_target; cd "$TEST_DIR" || return 3
   local collection_rc=0
   _collect_tests || collection_rc=$?
+  [[ "$PERF" == "true" && $collection_rc -eq 5 ]] && { _no_perf_variants; return 4; }
   [[ $collection_rc -eq 4 ]] && return 4
   [[ $collection_rc -ne 0 ]] && return 2
   _vlog "compile ${TEST_FILE} (arch=${ARCH}, -n ${JOBS})"
@@ -942,8 +1118,17 @@ _run_under_lock() {
     _reap_previous_nng_job "$RUN_TAG" || return 3
   fi
 
+  # Checked again under the lock: a run queued behind another with the same
+  # tag must not append to its report.
+  if [[ "$PERF" == "true" && -e "$PERF_REPORT_DIR" ]]; then
+    echo "ERROR: perf report directory already exists: ${PERF_REPORT_DIR}" >&2
+    echo "=== RUN_LLK_TESTS_PERF_REPORT === none (${PERF_REPORT_DIR} was written by another run; pick a new --run-tag)" >&2
+    return 4
+  fi
+
   local collection_rc=0
   _collect_tests || collection_rc=$?
+  [[ "$PERF" == "true" && $collection_rc -eq 5 ]] && { _no_perf_variants; return 4; }
   [[ $collection_rc -eq 4 ]] && return 4
   [[ $collection_rc -ne 0 ]] && return 2
 
@@ -966,6 +1151,15 @@ _run_under_lock() {
   _run_consumer || execution_rc=$?
   if [[ "$NO_SPLIT" == "true" ]]; then
     _seal_artifacts || return 3
+  fi
+  if [[ "$PERF" == "true" ]]; then
+    if [[ -d "$PERF_REPORT_DIR" && $execution_rc -ne 0 ]]; then
+      echo "=== RUN_LLK_TESTS_PERF_REPORT === ${PERF_REPORT_DIR} (partial: consumer exit ${execution_rc})" >&2
+    elif [[ -d "$PERF_REPORT_DIR" ]]; then
+      echo "=== RUN_LLK_TESTS_PERF_REPORT === ${PERF_REPORT_DIR}" >&2
+    else
+      echo "=== RUN_LLK_TESTS_PERF_REPORT === none (expected ${PERF_REPORT_DIR}; every case deselected or the consumer never finished)" >&2
+    fi
   fi
   return "$execution_rc"
   # The lock (fd 9) is released when the script exits.
@@ -1004,7 +1198,7 @@ case "$CMD" in
   compile)  _do_compile     ; _rc=$? ;;
   simulate) _run_under_lock 0 ; _rc=$? ;;
   run)      _run_under_lock 1 ; _rc=$? ;;
-  help|--help|-h) sed -n 's/^# \{0,1\}//p' "$0" | head -78; exit 0 ;;
+  help|--help|-h) _print_help; exit 0 ;;
   "") echo "ERROR: no command. Use: host | count | compile | simulate | run" >&2; exit 4 ;;
   *)  echo "ERROR: unknown command '${CMD}'. Use: host | count | compile | simulate | run" >&2; exit 4 ;;
 esac
