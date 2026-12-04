@@ -374,14 +374,6 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         std::tie(c.P, c.cs, c.ks) = key;
         cands.push_back(from_bands(c));
     }
-    if (fnone && M <= 32 && !w_.il && (!th || *th == 32) && (one_d || cost1d::enabled())) {
-        // NAT: 1D at one row tile against BANDS (bounded by the best BANDS plan; tt-metal's decode choice)
-        const std::optional<double> bb = best < INF ? std::optional<double>(best) : std::nullopt;
-        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb);
-        if (p1) {
-            cands.push_back(*p1);
-        }
-    }
     if (others) {
         auto o = plan_others(M, th, in_l1, out_l1, best);
         cands.insert(cands.end(), o.begin(), o.end());

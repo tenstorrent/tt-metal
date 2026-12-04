@@ -37,9 +37,11 @@ using XY = noc::XY;
 using Seg = std::array<int64_t, 3>;  // (c0, width, bank) of one live strip, column order
 using Segs = std::vector<Seg>;
 
-// M <= 512: one M block per core; NAT: also one row tile (M <= 32), priced against BANDS
-inline constexpr int64_t MT_MIN = 1, MT_MAX = 16;
-inline int64_t mt_min(const WeightLayout&) { return MT_MIN; }
+inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
+// NAT: a weight read tile by tile (WeightLayout::il) has no BANDS plan: 1D also at one row tile (M <= 32). Not for
+// other weights: at one row tile 1D measured 0-1.8 us slower than BANDS in 3 of 4 decode shapes where the two prices sit
+// within the BANDS model's own +-1 us error (DESIGN 2.24 NAT-8), so a 1D pick there would be a coin toss
+inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
 inline constexpr double C_PG_L1_TT = 44.7;

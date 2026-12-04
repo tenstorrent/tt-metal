@@ -4981,6 +4981,30 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
 - Device-free parity (TTOP sandbox, sources 7384e842ffa + the bias commits): programs 1340 identical / 0 failing (94 not
   ported), call path 1434 same on the QB2 grid and on the Galaxy grid, cost model 25663 calls / 0 failing.
 
+**Round 2 decisions (NAT, 2026-12-04, after origin/tcheda/automatmul 94940acae3c, GRD's guard, was merged).**
+- **Plain interleaved weights read tile by tile (IO-5 closed).** tt-metal reads any DRAM-interleaved weight, and an
+  [N, K] one with transpose_b, natively; automatmul refused them (prepare_weight at load, a host round trip: not parity).
+  WeightLayout::il marks a weight with no strips (ceil(N / 32) % 8 != 0, or [N, K]: trb). Such a weight plans 1D / 2D
+  only: the in1 sender's stock read (tt-metal's own: one TensorAccessor page per tile, natural column order; 1D through
+  its w_interleaved path, 2D without IN1_STRIPS); [N, K]: the tile strides swapped (stride along N = Kt, along K = 1,
+  next K block = ibw, a column block starting at n0 Kt) and each tile transposed in the unpacker (AMM_IN1_TR:
+  matmul_block's transpose argument; the row loop has no transpose, so no AMM_FAST_MM and no remainder subblock).
+  Priced (C++ only): cost1d's w_interleaved read as before; cost2d's in1 read as one-tile requests spread evenly over
+  the 8 banks (il_segments: exact when ceil(N / 32) % 8 == 0, balanced within a tile per K row otherwise), no
+  read-ahead. No BANDS / ROWS / GATHER / half-tile plans for such a weight; the L1S route goes native 2D at any M.
+- **1D at one row tile: only for a weight read tile by tile.** Tried as a priced decode candidate for every weight
+  (MT_MIN 1 in C++ and _pyref: 7 of 1434 parity signatures moved to 1D, all within 1 % of BANDS) and measured (NAT-8):
+  at M 32 1D ran 0-1.8 us slower than BANDS in 3 of 4 shapes, and the two prices sit inside the BANDS model's own
+  +-1 us error there (BANDS K 2560 N 4160 over-priced by 0.5-0.9 us), so the pick was a coin toss that lost 4 % on
+  K 2560 N 4160 (the act / epi suites' BANDS cases). Reverted: 1D at one row tile only where BANDS cannot run (il).
+- **Bias in any float dtype, sharded, and with a sharded output.** Epilogue / CostEpi carry the bias's dtype (bdt):
+  its CB format and tile bytes in BANDS / 2D / 1D and in their CB budgets (BANDS' geometry now counts the bias CB,
+  which it did not); matmul_io fuses bf16 / bf8 / bf4 / fp32 biases, interleaved or sharded (the kernels read the bias
+  through its TensorAccessor), with any output placement; a sharded result a plan wrote without its bias gets the add
+  on an interleaved copy. Not fused: ROWS, SwiGLU, a full [M, N] bias (NAT-1).
+- **The CB room counts a sharded output the call allocates** (4a28a418c4c, round 1's last fix).
+- Every new program passes GRD's launch check (test_automatmul_guard, and every program the suites build).
+
 **Against tt-metal on the same I/O** [M] (CMP protocol, tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, Galaxy
 bh-glx-120-d06u02 chip 0; table SUPPORT_MATRIX.md "NAT", cells NAT_HANDOVER §4): 39 cells per machine (dtype pairs at
 M 32 / 1024, L1 block-sharded ROW / COL_MAJOR, L1 width-sharded, Llama 70B Galaxy shapes). Best automatmul (in place or
@@ -5142,35 +5166,65 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
-- **NAT-1: fused bias outside BANDS / GATHER / 2D / 1D.** tt-metal fuses it in 2D / 1D / reuse / DS; automatmul fuses
-  a row bias in BANDS / GATHER / 2D / 1D, also on in-place weights (§2.24); ROWS adds it after the call.
-  ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
-  passes' cycle constants are BANDS-measured [A] (NAT-8).
+- **NAT-1: fused bias, what is left.** Fused (§2.24, NAT round 2): a row bias in any float dtype (bf16 / bf8 / bf4 /
+  fp32: its CB format), interleaved or sharded (read through its TensorAccessor), with any output placement, in BANDS /
+  GATHER / 2D / 1D, on prepared, in-place and tile-by-tile weights. Not fused: ROWS (the planner adds bias_add_us and
+  picks another mode when it is cheaper; ROWS shares astream_out / compute.cpp with BANDS, its builder needs the bias
+  CB, args and io slot), SwiGLU (tt-metal has no fused SwiGLU), a full [M, N] bias (tt-metal adds it separately too).
 - **NAT-9: l70_qkv in place is 1.15x tt-metal** (§2.24): the in-place interleaved read of a weight with 5 tile columns
-  per bank (N = 1280) runs 64 % slower than BANDS' price (the strips' rate). Needs the in-place read measured per
-  columns-per-bank and priced (DRAM request pricing: ISR's area, tcheda/automatmul-isr), or 1D with tt-metal's
-  interleaved read as a candidate at M = 32 (cost1d MT_MIN), which tt-metal's best config is.
-- **NAT-2: transpose_a / transpose_b.** tt-metal reads the transposed operand natively in 1D / 2D / reuse (tile index
-  swap + a tile transpose in compute). automatmul transposes a with ttnn.transpose per call and needs
-  prepare_weight(transpose_b=True) for b.
-- **NAT-3: batched weights [B, K, N]** (tt-metal: reuse / MC / 2D / BHS): refused. A batched mode is a new program.
-- **NAT-4: weights read in place beyond DRAM width-sharded / interleaved with ceil(N/32) % 8 == 0**: other N (IO-5),
-  L1-resident and DRAM height-sharded / ND weights (tt-metal native) need prepare_weight.
+  per bank (N = 1280) runs 64 % slower than BANDS' price (the strips' rate). ISR's division-free in-place row reader
+  (tcheda/automatmul-isr b6957ea735d) measured 0.810 of tt there on a Galaxy: not duplicated here. 1D at one row tile
+  (tt-metal's best config for it) was tried as a decode candidate and not enabled (NAT-8: its price does not order it
+  against BANDS reliably).
+- **NAT-2: transpose_a.** transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
+  strides, AMM_IN1_TR). transpose_a still runs ttnn.transpose per call (tt-metal reads it natively in 1D / 2D /
+  reuse: the in0 readers' tile index swap and an in0 tile transpose in compute).
+- **NAT-3: batched weights [B, K, N]** (tt-metal: reuse / MC / 2D / BHS; ~14 model rows: per-head / per-expert): refused.
+  The tile-by-tile reader (round 2) reads a batch slice at a page offset (b Kt Nt), and the stock tt kernels carry
+  a batch loop (in0 MtKt / in1 KtNt strides, bcast_B), so a 2D program looping over B is a small step; but per-head
+  batches are small (DeepSeek kv_b: K 128-512, N 128-512 per head) and tt-metal spreads batches over cores, which the
+  whole-grid programs do not: a batch-parallel mode (batches over core groups) is the program to build and price.
+- **NAT-4: weights read in place, what is left.** DRAM interleaved with any N and [N, K] are read in place (round 2);
+  L1-resident weights (the same TensorAccessor read works; the read is priced only for DRAM banks), fp32 weights (a
+  WeightDtype and its unpack / compute cycles) and DRAM height-sharded / ND weights (batched, NAT-3) need prepare_weight.
 - **NAT-5: block-float I/O in tiny tiles** (bf8 / bf4 in 8/16x32 tiles; 544 / 272 B pages are not 64 B aligned, the
   writers' bank strides assume aligned tiles) and 8x32 tiles above M = 32 (IO-4).
-- **NAT-6: selu / softplus fused activations; fp8_e4m3 / mx formats** (tt-metal's validation accepts them; untested
-  there): refused.
-- **NAT-7: untilize_out** (tt-metal: 1D, ttnn.matmul only) and the prefetcher (global_cb / sub_device_id) still
-  converted / refused.
-- **NAT-8: [A] terms of the native 2D route on shards**: the sharded TensorAccessor's issue cost per page (priced as an
-  interleaved page) and the destination sharing of writes into output shards (priced as L1-interleaved writes).
-  Probe: zone timing of the tt in0 sender on a width-sharded vs an L1-interleaved input at equal pages, and of the
-  writers into width-sharded vs interleaved L1 outputs.
+- **NAT-6: selu / softplus fused activations; fp8_e4m3 / mx formats.** tt-metal's ActivationApplyHelper (which the
+  epilogue already calls for every other op) has SELU (p0 scale, p1 alpha) and SOFTPLUS (p0 beta, p1 threshold, p2
+  1 / beta): adding them is the act_key table and the price (act_cycles: needs the measured cycles per tile, as the
+  other ops'; softplus's p2 collides with ActKey.p2's implementation bits). fp8 / mx: not measured on tt-metal.
+- **NAT-7: untilize_out** (tt-metal: 1D, ttnn.matmul only; 2 model rows, both also on the prefetcher) and the
+  prefetcher (global_cb / sub_device_id; ~12 rows, all Wormhole Galaxy defaults: BH models set use_prefetcher=False)
+  still converted / refused.
+- **NAT-8: the NAT paths' assumed terms, measured** (round 2, `fp_model/nat/nat8_probe.py`, QB2 qb2-120-p04t03,
+  tree 243e614c3c6, `fp_model/nat/results/qb2_n8/probe.jsonl`: paired whole-call differences, one feature toggled):
+  - the fused bias pass (BANDS M 32 / 1D M 128 / 2D M 1024 at K 2880, N 4096): measured +0.80 / +1.24 / +0.02 us
+    sustained against +0.47 / +0.45 / +0.45 priced. Within 0.8 us of the call (0.6-3 %); constants kept.
+  - the native 2D route's sharded input (M 1024, K = N = 2048, L1 output, against L1 interleaved: 61.5 us measured,
+    59.7 priced): height-sharded 8 cores +0.2 us (priced +0.4), block COL_MAJOR 4 x 8 +0.9, block ROW_MAJOR 8 x 4 +4.0,
+    **width-sharded 8 cores +9.9** (priced +0.4). The page issue cost assumption holds (height / COL_MAJOR); the shard
+    core's port is under-priced where every in0 sender reads the same shard core for a K block (width shards, and
+    block shards with one K column per sender row): NAT-10.
+  - sharded output writes (L1 interleaved input): block 8 x 4 -0.1 us (priced 0), **height-sharded 8 cores +16.6**
+    (priced 0): every core of a grid row writes into the same output shard core (destination sharing): NAT-10.
+  - the tile-by-tile weight read (il / trb): 1D within -5 / +2 % of its price (M 32 / 128); 2D over-priced 20-28 % at
+    M 32 / 128 (so the planner keeps 1D there, which is also faster) and under-priced 6 % (N 4160) / 10 % ([N, K]) at
+    M 1024 (the [N, K] path's matmul_block, priced with the row loop's cycles).
+  - 1D at one row tile against BANDS (M 32; K x N 2560 x 4160, 4096 x 14336, 4096 x 2048, 2560 x 4096; L1 and DRAM io):
+    1D measured 0.2 us faster (4096 x 14336) to 2.8 us slower than BANDS; 1D's price within -0.25 / +1.8 us, BANDS'
+    within -0.9 / +0.6 us of the measurement. Too close for the prices to order them: not enabled (§2.24 round 2).
+- **NAT-10: shard-core port sharing in the native 2D route** (NAT-8's two under-prices): the in0 senders reading one
+  shard core per K block (in0_shard_cap prices a per-sender share of LINK_B_CLK, which the measured +9.9 us shows is not
+  the binding term) and the writers of a grid row into one output shard core. Price both as a per-K-block (per output
+  block) port-time term: the bytes one shard core serves (receives) per block over LINK_B_CLK x f, in the in0 (writer)
+  critical path; then re-measure with the probe. tt-metal comparison for height-sharded outputs is not in the CMP yet.
+- **NAT-11: the [N, K] compute path's cycles.** AMM_IN1_TR runs matmul_block (no row loop) with the unpacker's tile
+  transpose; cost1d / cost2d price it with the row loop's pair cycles. Measured 2D M 1024 +10 % over price. Measure
+  matmul_block's cycles with the transpose (as pair_cycles') and price them for trb.
 
-- **IO-5: in-place reads of any interleaved weight.** A DRAM-interleaved weight with ceil(N/32) % 8 != 0 (Qwen3.8 GDN
-  N = 4120, the 62080-column head; 6 rows) and `[N, K]` weights for transpose_b (DeepSeek, 9 rows) need
-  `prepare_weight` (host). The 1D mode already reads an interleaved weight tile by tile through its accessor
-  (`w_interleaved`, N14); BANDS / 2D would need the same reader for a weight whose columns change bank per K row.
+- **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
+  ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
+  (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).
 
 - **GRD-1 (2026-12-02): K6 inside one broadcast chain is not enforced.** The ISA rule names "another broadcast ... from
   any initiator", which includes a chain's own previous transaction; its mitigation is to have every broadcast

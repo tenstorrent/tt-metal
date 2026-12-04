@@ -41,7 +41,7 @@ from . import _cost2d as C2
 
 C = C2.C
 cdiv = lambda a, b: -(-a // b)
-MT_MIN, MT_MAX = 1, 16  # M <= 512: one M block per core (in0 CB = Mt x ibw); NAT: also one row tile, priced against BANDS
+MT_MIN, MT_MAX = 2, 16  # M = 33..512: the mode is priced for 2..16 row tiles (one M block per core, in0 CB = Mt x ibw)
 L1_CB_BUDGET = 1400 * 1024
 # translated NoC x of the 11 logical columns (the DRAM column between logical 6 and 7 adds 2 hops) [D] model2d_x
 TRANSLATED_COLS = (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13)

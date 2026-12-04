@@ -195,17 +195,18 @@ def test_raw_dram_sharded_l1s(device):
 # ---------------------------------------------------------------- N % 256 != 0, caching, fidelity
 @pytest.mark.parametrize("N", [4160, 352, 1056])
 def test_raw_interleaved_unaligned_n(device, N):
-    """an interleaved weight whose N tiles are not a multiple of 8 (N = 4160: 130 tiles, 352: 11, 1056: 33) cannot be
-    read in place: matmul refuses it with a pointer to prepare_weight, which converts it once (a strip-layout copy) and
-    then runs. (N = 1000 is 32 tiles: read in place, test_raw_interleaved.)"""
+    """an interleaved weight whose N tiles are not a multiple of 8 (N = 4160: 130 tiles, 352: 11, 1056: 33): NAT round 2
+    reads it in place tile by tile (1D / 2D, as tt-metal); prepare_weight still converts it once (a strip-layout copy,
+    BANDS-capable). (N = 1000 is 32 tiles: read in place through strips, test_raw_interleaved.)"""
     K, M = 2560, 32
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     t = raw_weight(device, w_t, "bf8", "interleaved")
     a_t = torch.randn(1, 1, M, K) * 0.5
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with pytest.raises(ValueError, match="multiple of 8.*prepare_weight"):
-        amm.matmul(a, t)
+    y0 = amm.matmul(a, t)
+    assert pcc(ttnn.to_torch(y0).float(), a_t @ w_t) >= PCC["bf8"]
+    assert amm._raw_weight(t, None).layout.il
     w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
     assert w.layout_kind == "strips" and w.wdtype == ttnn.bfloat8_b
     ttnn.deallocate(t)  # the converted copy is independent of the original
