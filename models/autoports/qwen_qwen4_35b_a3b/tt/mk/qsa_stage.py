@@ -382,11 +382,13 @@ def _make_qsa_mk():
             if self.t is None:
                 self.t = self.st.alloc(self.w, debug_sel=False)
             self.cb = {}
-            for g in CB_GROUPS:
+            for gi, g in enumerate(CB_GROUPS):
                 for name, dt, page, pages in g:
                     kw = {}
                     if name in ("CMD", "SCR", "ZERO"):
                         kw["page_bytes"] = page
+                    if len(g) > 1:  # one L1 region per group (lifetimes disjoint, as in the standalone program)
+                        kw["alias"] = (self.name, gi)
                     self.cb[name] = b.cb((self.name, name), self.cores, DT[dt], pages,
                                          fp32_dest=name in UNPACK_TO_DEST, **kw)  # fmt: skip
             self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES}

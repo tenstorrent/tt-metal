@@ -118,7 +118,10 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
     stg = b.add(QsaMk("qsa", w, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores, x=xin,
                       out=out, tensors=t))  # fmt: skip
     prog = b.build()
-    print(f"builder: QSA on {len(cores)} cores, TR {tr}, x/out in {'L1' if args.builder_l1 else 'DRAM'}")
+    print(
+        f"builder: QSA on {len(cores)} cores, TR {tr}, x/out in {'L1' if args.builder_l1 else 'DRAM'}, "
+        f"CB L1 per core {b.cb_bytes(cores[1])} B"
+    )
 
     def step(xd):
         if args.builder_l1:
