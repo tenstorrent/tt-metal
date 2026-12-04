@@ -24,7 +24,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

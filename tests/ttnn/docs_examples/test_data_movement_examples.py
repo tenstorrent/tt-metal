@@ -7,6 +7,15 @@ import torch
 from loguru import logger
 
 
+def test_unsqueeze_to_4D(device):
+    # Create a rank-2 tensor
+    input_tensor = ttnn.rand((32, 64), dtype=ttnn.bfloat16, device=device)
+
+    # Add dimensions of size 1 in front until the tensor has rank 4
+    output_tensor = ttnn.unsqueeze_to_4D(input_tensor)
+    logger.debug(f"Output Tensor Shape: {output_tensor.shape}")  # Shape([1, 1, 32, 64])
+
+
 def test_concat(device):
     # Create two tensors to concatenate
     tensor1 = ttnn.rand([1, 1, 64, 32], dtype=ttnn.bfloat16, device=device)
@@ -76,6 +85,16 @@ def test_permute(device):
     # Permute the tensor dimensions
     permuted_tensor = ttnn.permute(input_tensor, (0, 1, 3, 2))
     logger.debug(f"Permuted Tensor Shape: {permuted_tensor.shape}")  # Shape([1, 1, 32, 64])
+
+
+def test_copy(device):
+    # Create a tensor to copy from and a tensor of the same shape and layout to copy into
+    input_a = ttnn.rand((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_b = ttnn.zeros((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Copy the values of input_a into input_b
+    output = ttnn.copy(input_a, input_b)
+    logger.debug(f"Copied Tensor Shape: {output.shape}")  # Shape([1, 1, 64, 32])
 
 
 def test_reshape(device):
@@ -148,6 +167,15 @@ def test_repeat_interleave(device):
     # Repeat interleave the tensor
     repeated_tensor = ttnn.repeat_interleave(input_tensor, repeats=2, dim=0)
     logger.debug(f"Repeat Interleave Tensor Shape: {repeated_tensor.shape}")  # Shape([20, 10])
+
+
+def test_reshape_on_device(device):
+    # Create a rank-4 tensor to reshape
+    input_tensor = ttnn.rand((1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Reshape it to [W, Z, Y, X] = [1, 2, 64, 32]
+    reshaped_tensor = ttnn.reshape_on_device(input_tensor, 1, 2, 64, 32)
+    logger.debug(f"Reshaped Tensor Shape: {reshaped_tensor.shape}")  # Shape([1, 2, 64, 32])
 
 
 def test_slice(device):
@@ -227,6 +255,19 @@ def test_fill_ones_rm(device):
     logger.debug(f"Filled Ones Tensor Shape: {output.shape}")  # Shape([2, 3, 64, 96])
 
 
+def test_transpose(device):
+    # Create a tensor to transpose
+    input_tensor = ttnn.rand((1, 2, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+
+    # Swap the last two dimensions
+    transposed_tensor = ttnn.transpose(input_tensor, -2, -1)
+    logger.debug(f"Transposed Tensor Shape: {transposed_tensor.shape}")  # Shape([1, 2, 32, 64])
+
+    # Swap dimensions 1 and 2
+    transposed_tensor = ttnn.transpose(input_tensor, 1, 2)
+    logger.debug(f"Transposed Tensor Shape: {transposed_tensor.shape}")  # Shape([1, 64, 2, 32])
+
+
 def test_untilize(device):
     # Create a tilized tensor
     tilized_tensor = ttnn.rand((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
@@ -283,6 +324,21 @@ def test_indexed_fill(device):
     logger.debug("Indexed Fill Output Tensor Shape:", output_tensor.shape)
 
 
+def test_moe_routing_remap(device):
+    # Routing weights of 32 experts, 4 of them selected
+    routing_weights = torch.zeros((1, 32))
+    routing_weights[0, [3, 10, 17, 28]] = torch.tensor([0.5, 0.25, 0.125, 0.125])
+    routing_weights_tt = ttnn.from_torch(
+        routing_weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    # A single device is the only device along cluster_axis, so it keeps all 4 non-zero weights
+    local_weights = ttnn.moe_routing_remap(
+        routing_weights_tt, non_zero_weight_size=4, expert_parallel_size=1, cluster_axis=0
+    )
+    logger.debug(f"Local Routing Weights Shape: {local_weights.shape}")  # Shape([1, 32])
+
+
 def test_gather(device):
     # Create a tensor and an index tensor
     ttnn_input = ttnn.rand((4, 4), dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
@@ -296,6 +352,30 @@ def test_gather(device):
     # Gather elements along dimension 1 using the index tensor
     gathered_tensor = ttnn.gather(ttnn_input, 1, index=ttnn_index)
     logger.debug(f"Gathered Tensor Shape: {gathered_tensor.shape}")  # Shape([4, 2])
+
+
+def test_stack(device):
+    # Create two tensors of the same shape
+    tensor1 = ttnn.rand((2, 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, seed=1)
+    tensor2 = ttnn.rand((2, 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, seed=2)
+
+    # Stack them along a new dimension 1
+    stacked_tensor = ttnn.stack([tensor1, tensor2], dim=1)
+    logger.debug(f"Stacked Tensor Shape: {stacked_tensor.shape}")  # Shape([2, 2, 2])
+
+
+def test_split(device):
+    # Create a tensor to split
+    input_tensor = ttnn.rand((1, 1, 64, 96), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Split the last dimension into chunks of 32; the output is a list of tensors
+    chunks = ttnn.split(input_tensor, 32, dim=-1)
+    logger.debug(f"Number of chunks: {len(chunks)}")  # 3
+
+    # Split the last dimension into chunks of 64 and 32
+    chunks = ttnn.split(input_tensor, [64, 32], dim=-1)
+    logger.debug(f"First Chunk Shape: {chunks[0].shape}")  # Shape([1, 1, 64, 64])
+    logger.debug(f"Second Chunk Shape: {chunks[1].shape}")  # Shape([1, 1, 64, 32])
 
 
 def test_sort(device):
@@ -318,6 +398,51 @@ def test_sort(device):
     input_tensor_2d_ttnn = ttnn.from_torch(input_tensor_2d, dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
     sorted_tensor_dim, indices_dim = ttnn.sort(input_tensor_2d_ttnn, dim=1)
     logger.debug(f"Sorted Tensor along dim 1: {sorted_tensor_dim}, Indices: {indices_dim}")
+
+
+def test_reshard(device):
+    # Create a tensor height-sharded in L1 over 4 cores, 32 rows per core
+    height_sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            [32, 64],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    input_tensor = ttnn.from_torch(
+        torch.rand((1, 1, 128, 64)),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=height_sharded,
+    )
+
+    # Reshard it into 64x32 blocks on a 2x2 core grid
+    block_sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))}),
+            [64, 32],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    output_tensor = ttnn.reshard(input_tensor, block_sharded)
+    logger.debug(f"Shard Shape: {output_tensor.memory_config().shard_spec.shape}")  # [64, 32]
+    logger.debug(f"Resharded Tensor Shape: {output_tensor.shape}")  # Shape([1, 1, 128, 64])
+
+
+def test_isin(device):
+    # Create the tensor to check and the values to look for
+    elements = ttnn.from_torch(torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]]), dtype=ttnn.int32, device=device)
+    test_elements = ttnn.from_torch(torch.tensor([2, 3, 5, 7]), dtype=ttnn.int32, device=device)
+
+    # Check which values of elements are in test_elements; use invert=True for the opposite
+    output = ttnn.experimental.isin(elements, test_elements)
+    mask = ttnn.to_torch(output) != 0
+    logger.debug(f"Mask: {mask}")  # [[False, True, True], [False, True, False], [True, False, False]]
 
 
 def test_narrow(device):

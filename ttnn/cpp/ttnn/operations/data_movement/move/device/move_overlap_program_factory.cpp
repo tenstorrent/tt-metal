@@ -9,14 +9,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim {
 
@@ -25,7 +25,10 @@ using namespace tt::tt_metal;
 namespace {
 
 std::vector<CoreRange> get_multicast_regions(const CoreRangeSet& all_cores, const CoreCoord& logical_controller) {
-    TT_ASSERT(!all_cores.ranges().empty() and all_cores.ranges().size() <= 2);
+    TT_FATAL(
+        !all_cores.ranges().empty() and all_cores.ranges().size() <= 2,
+        "all_cores should contain 1 or 2 ranges but has {}",
+        all_cores.ranges().size());
     const CoreCoord logical_zero = {0, 0};
     TT_ASSERT(logical_controller == logical_zero);
 
@@ -61,7 +64,10 @@ std::vector<CoreRange> get_multicast_regions(const CoreRangeSet& all_cores, cons
         }
     }
 
-    TT_ASSERT(logical_core_ranges.size() <= 3);
+    TT_FATAL(
+        logical_core_ranges.size() <= 3,
+        "logical_core_ranges.size() ({}) should be at most 3 but isn't",
+        logical_core_ranges.size());
     return logical_core_ranges;
 }
 
