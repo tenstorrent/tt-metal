@@ -216,21 +216,26 @@ void CircularBufferImpl::set_global_buffer(const Buffer& buffer, uint32_t total_
     set_global_base_address(base_address);
 }
 
-void CircularBufferImpl::rebind_global_buffer_on_cache_hit(const Buffer& buffer, uint32_t address_offset) {
+BufferPlacement::BufferPlacement(const Buffer& buffer) :
+    buffer(&buffer),
+    lockstep_l1(buffer.is_l1() && !experimental::per_core_allocation::is_per_core_allocation(buffer)),
+    address(buffer.address()),
+    aligned_size(buffer.aligned_size()),
+    aligned_size_per_bank(buffer.aligned_size_per_bank()) {}
+
+void CircularBufferImpl::rebind_global_buffer_on_cache_hit(const BufferPlacement& placement, uint32_t address_offset) {
     TT_FATAL(!is_global_circular_buffer(), "CircularBuffer must not be a GlobalCircularBuffer!");
-    // A per-core buffer's address() is only one core's, so it says nothing about this CB's cores. A lockstep buffer at
-    // the CB's address with the sizes the CB was validated against would pass set_global_buffer's checks unchanged.
-    // Tensors of one spec can differ in size: a view can keep its owner's whole buffer.
-    if (globally_allocated() && !cb_buffer_is_unbound(config_) && buffer.is_l1() &&
-        !experimental::per_core_allocation::is_per_core_allocation(buffer) &&
+    // A lockstep buffer at the CB's address with the sizes the CB was validated against would pass set_global_buffer's
+    // checks unchanged. Tensors of one spec can differ in size: a view can keep its owner's whole buffer.
+    if (placement.lockstep_l1 && globally_allocated() && !cb_buffer_is_unbound(config_) &&
         config_.address_offset() == address_offset &&
-        globally_allocated_address_ == buffer.address() + address_offset &&
-        buffer.aligned_size() == config_.buffer_size() &&
-        buffer.aligned_size_per_bank() - address_offset == config_.max_size()) {
-        config_.shadow_global_buffer = &buffer;
+        globally_allocated_address_ == placement.address + address_offset &&
+        placement.aligned_size == config_.buffer_size() &&
+        placement.aligned_size_per_bank - address_offset == config_.max_size()) {
+        config_.shadow_global_buffer = placement.buffer;
         return;
     }
-    set_global_buffer(buffer, size(), address_offset);
+    set_global_buffer(*placement.buffer, size(), address_offset);
 }
 
 void CircularBufferImpl::assign_global_address() {
