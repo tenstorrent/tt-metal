@@ -1,6 +1,6 @@
 name: "LLK harness release"
 
-# Publishes the tt-llk Python test harness to PyPI, as tt-llk-harness, when its VERSION file changes on main
+# Publishes the tt-llk Python test harness to TestPyPI, as tt-llk-test-harness, when its VERSION file changes on main
 # (tt_metal/tt-llk/docs/tests/getting_started.md, "Releasing the harness").
 on:
   push:
@@ -74,12 +74,12 @@ jobs:
           if [ "$RELEASE" = "true" ]; then
             options+=(--release)
             # Greater than every release there is, whichever way this run was started. A lookup that fails stops
-            # the release; only a project PyPI does not have yet makes this the first one.
+            # the release; only a project TestPyPI does not have yet makes this the first one.
             newest="$(python3 "$LLK_PATH/tests/harness_wheel/newest_release.py")"
             if [ -n "$newest" ]; then
               options+=(--after "$newest")
             else
-              echo "No tt-llk-harness release on PyPI yet: this is the first one."
+              echo "No tt-llk-test-harness release on TestPyPI yet: this is the first one."
             fi
           fi
           # Sets the step's version, wheel and sha256 outputs.
@@ -98,16 +98,16 @@ jobs:
           retention-days: 1
 
   publish:
-    name: "Publish to PyPI"
+    name: "Publish to TestPyPI"
     needs: build-and-verify
     if: ${{ needs.build-and-verify.outputs.release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # PyPI trusts this repository, this workflow file and this environment, and not a branch: the environment's
+    # TestPyPI trusts this repository, this workflow file and this environment, and not a branch: the environment's
     # deployment rule (main only) is what keeps a run from another branch from publishing.
     environment: llk-harness-release
     permissions:
-      # The token PyPI's trusted publisher takes; no PyPI password or API token is stored. Only this job has it,
+      # The token TestPyPI's trusted publisher takes; no TestPyPI password or API token is stored. Only this job has it,
       # and it checks out and runs no code of the repository.
       id-token: write
     env:
@@ -122,9 +122,11 @@ jobs:
       - name: Check that it is the wheel that was verified
         shell: bash
         run: echo "$VERIFIED_SHA256  dist/$WHEEL" | sha256sum --check
-      # A version on PyPI cannot be replaced, or deleted for reuse. An upload that fails publishes nothing, so
+      # A version on TestPyPI cannot be replaced, or deleted for reuse. An upload that fails publishes nothing, so
       # the run can be started again once the cause is fixed.
-      - name: Publish the wheel to PyPI
+      - name: Publish the wheel to TestPyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+          # TestPyPI; without this the action uploads to pypi.org.
+          repository-url: https://test.pypi.org/legacy/

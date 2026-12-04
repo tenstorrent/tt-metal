@@ -31,7 +31,7 @@ newest_release = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(newest_release)
 
 VERSION = build_wheel.Version(number=(1, 2, 3), committed=0, commit=0xABC << 148)
-DIST_INFO = f"tt_llk_harness-{VERSION}.dist-info"
+DIST_INFO = f"tt_llk_test_harness-{VERSION}.dist-info"
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +46,7 @@ def files(wheel) -> dict[str, bytes]:
 
 
 def test_wheel_holds_what_an_installed_harness_needs(wheel, files):
-    assert wheel.name == f"tt_llk_harness-{VERSION}-py3-none-any.whl"
+    assert wheel.name == f"tt_llk_test_harness-{VERSION}-py3-none-any.whl"
     prefix = build_wheel.LLK_HOME_PREFIX
     for expected in (
         "tt_llk_harness/__init__.py",
@@ -194,7 +194,7 @@ def test_the_newest_release_is_the_greatest_number_published():
     assert newest_release.newest_release([]) is None
 
 
-def test_a_project_pypi_does_not_have_yet_has_no_release(tmp_path, monkeypatch):
+def test_a_project_the_index_does_not_have_yet_has_no_release(tmp_path, monkeypatch):
     """The first release; any other failed lookup must stop one."""
     document = tmp_path / "project.json"
     document.write_text('{"releases": {"0.0.1": [], "0.0.2": []}}')

@@ -39,7 +39,8 @@ from typing import NamedTuple
 
 LLK_ROOT = Path(__file__).resolve().parents[2]
 
-DISTRIBUTION = "tt_llk_harness"
+# The project on the index, as a wheel spells it; the package it installs stays tt_llk_harness.
+DISTRIBUTION = "tt_llk_test_harness"
 
 # Python packages: directory in tt-llk -> package in the wheel.
 PACKAGES = {
@@ -207,7 +208,7 @@ def _metadata(version: Version) -> bytes:
     return _headers(
         [
             ("Metadata-Version", "2.1"),
-            ("Name", "tt-llk-harness"),
+            ("Name", "tt-llk-test-harness"),
             ("Version", str(version)),
             ("Summary", "tt-llk Python test harness"),
             ("Home-page", "https://github.com/tenstorrent/tt-metal"),
