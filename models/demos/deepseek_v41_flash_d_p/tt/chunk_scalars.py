@@ -141,6 +141,31 @@ def upkv_scalars(mesh, slot: int, ratio: int, start: int, end: int):
     return slot_t, kv, valid
 
 
+def end_mask_on() -> bool:
+    """trace B (audit_trace.md §15.1 step 2; PONE_P_TRACE_END_MASK=1, default off until its device check): a partial chunk's pad masks
+    (attention TtWindowTables.mask_chip, compressor _gathered_tile / masked) compare against a device scalar, not a host float
+    """
+    import os
+
+    return os.environ.get("PONE_P_TRACE_END_MASK", "0") == "1"
+
+
+def valid_rows_f32(mesh, ratio: int, valid: int):
+    """the chunk's valid rows end // r - start // r as an fp32 [1, 1, 1, 1] TILE device scalar for a pad mask's lt (``end_mask_on``),
+    or None: off, no chunk context, or ``valid`` is not that value (the call site keeps its host float; checked every eager call)
+    """
+    if not end_mask_on():
+        return None
+    cs = instance(mesh)
+    if cs is None or cs.ctx is None:
+        return None
+    r = int(ratio)
+    fn = lambda c, r=r: int(c["end"]) // r - int(c["start"]) // r  # noqa: E731
+    if fn(cs.ctx) != int(valid):
+        return None
+    return cs.declare_f32(("valid_rows", r), fn)
+
+
 # ------------------------------------------------------------------ non-affine words (kern's indirect slots)
 RING, SNAP, RING_PIECES = 192, 128, 4  # attention.RING, attention.SNAP, window_send.RING_PIECES
 
@@ -262,6 +287,9 @@ class ChunkScalars:
         )
         self.table = self._dev(torch.zeros(1, WORDS, dtype=torch.int64))
         self._one = {}  # key -> (tensor, value function)
+        self._f32 = (
+            {}
+        )  # key -> (fp32 [1, 1, 1, 1] TILE tensor, value function): trace B's pad-mask thresholds (valid_rows_f32)
         self._ext = {}  # name -> (first word, count, value function -> list of count ints): P's named ranges
         self._ext_next = [lo for lo, _ in _RANGES]  # (the next free word of each range)
         self._store_fn = None  # the store's words 32-63 of a chunk context (attach_store), or None (zeros)
@@ -305,6 +333,31 @@ class ChunkScalars:
         self._one[key] = (t, fn)
         if self.ctx is not None:  # (declared mid-request on an eager path: give it the current chunk's value now)
             self._write_one(t, fn(self.ctx))
+        return t
+
+    def _host_f32(self, v: float):
+        import torch
+
+        ttnn = self._ttnn
+        return ttnn.from_torch(
+            torch.full((1, 1, 1, 1), float(v), dtype=torch.float32),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=self._mapper,
+        )
+
+    def declare_f32(self, key, fn):
+        """trace B (audit_trace.md §15.1 step 2): a persistent fp32 [1, 1, 1, 1] TILE device scalar ``key`` = float(fn(ctx)) at every
+        begin_chunk (an lt's broadcast operand; load time / first eager call only: refused once frozen)"""
+        hit = self._f32.get(key)
+        if hit is not None:
+            return hit[0]
+        if self.frozen:
+            raise RuntimeError(f"chunk scalar {key!r} declared after the P captures (no allocation may follow them)")
+        t = self._ttnn.to_device(self._host_f32(0.0), self.mesh, memory_config=self._ttnn.DRAM_MEMORY_CONFIG)
+        self._f32[key] = (t, fn)
+        if self.ctx is not None:
+            self._ttnn.copy_host_to_device_tensor(self._host_f32(fn(self.ctx)), t)
         return t
 
     def words_for(self, name, count: int, fn) -> int:
@@ -373,6 +426,8 @@ class ChunkScalars:
         self.write_words(words)
         for t, fn in self._one.values():
             self._write_one(t, fn(ctx))
+        for t, fn in self._f32.values():
+            self._ttnn.copy_host_to_device_tensor(self._host_f32(fn(ctx)), t)
         self.ctx = ctx
         return words
 

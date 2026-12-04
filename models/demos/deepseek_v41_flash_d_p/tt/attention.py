@@ -413,8 +413,17 @@ class WindowTables:
         offset ``valid`` zeroed (exact). Returns ``t`` when every row is valid."""
         if valid >= self.geo.chunk:
             return t
+        from . import chunk_scalars
+
+        vt = chunk_scalars.valid_rows_f32(
+            self.mesh, 1, valid
+        )  # (trace B: the threshold as device data; None: the host float)
         keep = ttnn.lt(
-            self._chip_iota, float(valid), dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(t)
+            self._chip_iota,
+            float(valid) if vt is None else vt,
+            dtype=ttnn.bfloat16,
+            memory_config=DRAM,
+            sub_core_grids=sub_cores(t),
         )  # (FIX.36: capped, rule 18)
         out = ttnn.multiply(t, keep, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(t))
         dealloc(keep)
