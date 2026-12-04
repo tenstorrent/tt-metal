@@ -63,6 +63,9 @@ void kernel_main() {
 #ifndef EX_RING
 #define EX_RING 0
 #endif
+#ifndef EX_FASTPLAN
+#define EX_FASTPLAN 0
+#endif
 #if EX_RING
     const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
 #else
@@ -251,7 +254,12 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
             uint32_t hunits = 0;
             if (me < EX_NCORES) {
+#if EX_FASTPLAN  // a70: one deal pass per hop, no budget search (EX_FASTPLAN - 1 slack row tiles)
+                hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me,
+                                                      EX_FASTPLAN - 1, hp + 1);
+#else
                 hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, hp + 1);
+#endif
             }
             ASSERT(hunits <= EX_PLAN_CAP);
             for (uint32_t u = 0; u < hunits; ++u) {

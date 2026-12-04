@@ -1104,6 +1104,10 @@ def test_moe_r2_step_time(mesh_device):
 
         rxmod.RING["on"] = "ring" in name
         rxmod.RING["wauto"] = 0 if "ringw0" in name else -1  # a70: "ringw0" = one budget search per hop deal
+        import re as _re
+
+        _mf = _re.search(r"ringf(\d+)", name)  # a70: "ringf<k>" = per-hop deals without a search (slack k - 1)
+        rxmod.RING["fast"] = int(_mf.group(1)) if _mf else 0
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 

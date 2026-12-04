@@ -394,7 +394,9 @@ def test_moe_r2(mesh_device):
 
         tm.R2X["xrm"], ring2.FAST["on"] = 0, fast0
         ring_x.RING["on"] = True
-        for rep in range(2):
+        fast0 = ring_x.RING["fast"]
+        for rep in range(4):
+            ring_x.RING["fast"] = 0 if rep < 2 else 3  # a70: then the per-hop deals without a search
             calls = ring_x.RING["calls"]
             out_ring = tok.to_host(moe(tok.to_device(x), tok.masks))
             assert ring_x.RING["calls"] > calls, "ring_x path not engaged"
@@ -404,6 +406,7 @@ def test_moe_r2(mesh_device):
             if not torch.equal(out_ring, out_r2):
                 fails.append(f"ring_x call {rep} not bit-identical to ring2")
             ring_x.TEST_FAILS = fails
+        ring_x.RING["fast"] = fast0
         # a70: combine + reduce-scatter as one ring program (ring_rs), without / with ring_x: another bf16 rounding
         # order of the SP sum (fp32 W @ Y + sum, one rounding per step), at the bars and PCC >= 0.9999 vs ring2
         from models.tt_dit.models.transformers.magi2 import ring_rs

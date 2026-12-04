@@ -37,7 +37,7 @@ constexpr uint32_t kUnitWords = 4;  // g, first row (in the expert's region), ro
 
 // Cores the deal with budget B needs; with record, this core's (me) units are written to out (*nunits: their count).
 // tiles[g]: row tiles of expert g (local memory).
-template <bool record>
+template <bool record, bool wrap = false>
 uint32_t deal(
     const uint16_t* tiles,
     volatile tt_l1_ptr uint32_t* counts,
@@ -84,7 +84,8 @@ uint32_t deal(
                 continue;
             }
             if constexpr (record) {
-                if (core == me) {
+                // wrap (a70 fast plan): a deal past the last core goes round again (core c runs on c mod ncores)
+                if ((wrap ? core % EX_DEAL_CORES : core) == me) {
                     uint32_t cnt = counts[g];
                     cnt = cnt < max_rows ? cnt : max_rows;
                     for (uint32_t c = 0; c < take; c += mt_max) {
@@ -98,7 +99,7 @@ uint32_t deal(
                         u[3] = left < mt * 32 ? left : mt * 32;
                         ++units;
                     }
-                } else if (core > me) {
+                } else if (!wrap && core > me) {
                     *nunits = units;
                     return core;
                 }
@@ -191,6 +192,38 @@ FORCE_INLINE uint32_t make_plan(
 #endif
     uint32_t units = 0;
     deal<true>(tiles, counts, num_experts, max_rows, mt_max, wcost, budget, me, out, &units);
+    return units;
+}
+
+// a70 fast plan (the ring's per-hop deals): no budget search, one deal pass at the lower bound plus `slack` row tiles;
+// pieces past the last core wrap round (core c runs on c mod ncores). The same units as a searched deal would make
+// up to the budget, so the same rows (bit-identical results), a little less balanced.
+FORCE_INLINE uint32_t make_plan_fast(
+    volatile tt_l1_ptr uint32_t* counts,
+    uint32_t num_experts,
+    uint32_t max_rows,
+    uint32_t mt_max,
+    uint32_t wcost,
+    uint32_t ncores,
+    uint32_t me,
+    uint32_t slack,
+    volatile tt_l1_ptr uint32_t* out) {
+    uint16_t tiles[EX_G];
+    uint32_t total = 0, pieces = 0;
+    for (uint32_t g = 0; g < num_experts; ++g) {
+        uint32_t c = counts[g];
+        c = c < max_rows ? c : max_rows;
+        tiles[g] = (c + 31) >> 5;
+        total += tiles[g];
+        pieces += (tiles[g] + mt_max - 1) / mt_max;
+    }
+    if (total == 0) {
+        return 0;
+    }
+    uint32_t budget = (total + pieces * wcost + ncores - 1) / ncores + slack;
+    budget = budget < wcost + 1 ? wcost + 1 : budget;
+    uint32_t units = 0;
+    deal<true, true>(tiles, counts, num_experts, max_rows, mt_max, wcost, budget, me, out, &units);
     return units;
 }
 
