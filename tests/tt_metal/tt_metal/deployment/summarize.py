@@ -293,6 +293,28 @@ def parse_pcie(lines):
     return res, minids
 
 
+STEP_START_RE = re.compile(r"^(Ethernet tests|DRAM tests|DRAM ACT test|DRAM retention test|PCIe read test|PCIe write test|NOC tests|DIDT tests)$")
+L1_HALT_RE = re.compile(r"Chip (\d+) core (\S+): BRISC (?:is )?halted on an L1 double-bit error at bank (\d+)")
+STEP_COLUMN = {"Ethernet tests": "ETH", "DRAM tests": "DRAM", "DRAM ACT test": "ACT", "DRAM retention test": "RET",
+               "PCIe read test": "PCIe", "PCIe write test": "PCIe"}
+
+
+def parse_l1_halts(lines):
+    """{(column, dev): 'L1 DBE core X-Y bank N'} from metal's L1 ECC halt messages, keyed by the deployment step
+    (log section) they appeared in. A core whose L1 has a double-bit error halts every workload that touches it, so
+    the step's failure belongs to that chip and core."""
+    out, step = {}, None
+    for _, t in lines:
+        m = STEP_START_RE.match(t.strip())
+        if m:
+            step = m.group(1)
+            continue
+        m = L1_HALT_RE.search(t)
+        if m and step in STEP_COLUMN:
+            out[(STEP_COLUMN[step], m.group(1))] = f"L1 DBE core {m.group(2)} bank {m.group(3)}"
+    return out
+
+
 def parse_reset(lines):
     """Per-dev reset failure from the reset's firmware-startup check, e.g.
     'Firmware startup error on device 19 at core 8-0 over NOC0: scratch_status=0x7, postcode=0xc0de0041,
@@ -429,6 +451,7 @@ def summarize(out_dir):
     link, link_raw = parse_link(lines)
     aer, aer_raw, klog = parse_aer(lines)
     reset = parse_reset(lines)
+    l1 = parse_l1_halts(lines)
     for src in (eth_cells, dram, act, ret, edc, link, aer, didt_cells):  # chips seen only in a sub-source
         for bdf in src:
             if BDF_RE.fullmatch(str(bdf)) and bdf not in chips:
@@ -446,8 +469,11 @@ def summarize(out_dir):
         row["RESET"] = reset.get(dev) or ("ok" if isinstance(reset_step, dict) and reset_step["passed"] > 0 else NA)
         row["ETH"] = eth_cells.get(bdf) or ("passed" if isinstance(eth_step, dict) and eth_step["passed"] == eth_step["total"] > 0 else NA)
         row["DRAM"] = dram.get(bdf, NA)
-        row["ACT"] = act.get(bdf, "ok" if act_meta["files"] else NA)
-        row["RET"] = ret.get(bdf, NA)
+        row["ACT"] = l1.get(("ACT", dev)) or act.get(bdf, "ok" if act_meta["files"] else NA)
+        row["RET"] = l1.get(("RET", dev)) or ret.get(bdf, NA)
+        for col in ("ETH", "DRAM", "PCIe"):
+            if ("" + col, dev) in l1 and row.get(col) in (NA, "ok", "PASS", "passed"):
+                row[col] = "FAIL " + l1[(col, dev)] if col == "DRAM" else l1[(col, dev)]
         row["EDC"] = edc.get(bdf, NA)
         row["PCIe"] = ("min(" + ",".join(sorted(minids[dev])) + ")") if dev in minids else ("ok" if pcie else NA)
         row["DIDT"] = didt_cells.get(bdf, "ok" if st else NA)
@@ -507,7 +533,7 @@ def cell_failure(name, value):
         m = LINKS_RE.match(v)
         if m:
             return v if int(m.group(1)) < int(m.group(2)) else None
-        return v if "FAIL" in v.upper() else None
+        return v if ("FAIL" in v.upper() or v.startswith("L1 DBE")) else None
     if name == "DRAM":
         return v[5:] if v.startswith("FAIL ") else (v if "FAIL" in v.upper() else None)
     if name in ("ACT", "RET"):
@@ -515,15 +541,12 @@ def cell_failure(name, value):
     if name == "EDC":
         return v if v.startswith("unc") else None
     if name == "PCIe":
-        return None  # "min(rd,wr)" marks the slowest chip; the step verdict says whether it failed
+        return v if v.startswith("L1 DBE") else None  # "min(rd,wr)" only marks the slowest chip
     if name == "DIDT":
         return v if v.startswith(("HANG", "ND", "FAIL")) else None
     if name == "LINK":
         return f"link changed during the run, now {v.rstrip('*')}" if v.endswith("*") else None
     return None
-
-
-STEP_START_RE = re.compile(r"^(Ethernet tests|DRAM tests|DRAM ACT test|DRAM retention test|PCIe read test|PCIe write test|NOC tests|DIDT tests)$")
 
 
 def started_steps(lines):
