@@ -48,6 +48,23 @@ The one notes file of this task. Read it alone after a compact. Times PST.
 - Step 3: pair gate passed 17:30:47, blx04 job 551 submitted 17:31:50 (clip.1), behind jobs 549 and 550.
 - Step 4 (look, page): tooling t1284/look1284.py (python_env python, -I), run after join1284.py device.
 - Step 5 (new): no push. Hand off numbers and page.
+- Post step (detached as post1284, log/rc in run folder 4664): t1284/post1284.sh waits for t1284/clip.done, then
+  cmp of the latent rows (rows-latents.txt), join1284.py device (rows-device.*; log data/t1284/device.log), posts
+  the 'join:' note, runs look1284.py (log data/t1284/look.log). t1284/post.done: 0 = read and page made; 3 = no
+  clip (job failed: quote the last 20 run.log lines and the first error line); 4 = latent rows differ (float join
+  must be made again from this clip's rows); 5 = join1284.py device failed; else look1284.py's rc.
+- After the post: read rows-device.txt, then the reading sheets in /home/smarton/fasth3/data/t1284/look/
+  (colour-, step-, zoom- sheets per window and join, detail-fur.png), judge by RULE-JOIN.txt's look, write
+  t1284/verdict.txt (paragraphs; the page shows it as 'What was read') and run look1284.py again (no page-only
+  mode): harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I -B t1284/look1284.py
+  /home/smarton/fasth3/data/t1284/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv 243 <job id>
+- Review (ponytail lane, opus thread, on 68ead95632ea..323246dd7e5e): pass, one note: the blend_clip_frames
+  re-export at models/tt_dit/models/vae/minimax_h3/vae_minimax_h3.py:56 is unused now and its comment is false.
+  Not changed here: the device clip is staged from 323246dd7e5e. It goes in the follow-up for the push task.
+  $TTP_RUN_DIR/ponytail.json written. ttp slop: one line, 'magic +4'.
+- To delete at the end (look first): /home/smarton/fasth3/data/t1284/try (trial page), and tree-323246dd7e5e,
+  jit, dit_cache once no retry needs them; then ttp machines change close 7246.
+- Obligations o413 and o379: progress recorded 17:38; next before 19:38. No receipt: nothing lands here.
 
 ## Facts for the later steps
 - Saved decodes: /home/smarton/fasth3/data/t1254/L/dec (4 CPU decodes of job 366's latents, authors' code, about
