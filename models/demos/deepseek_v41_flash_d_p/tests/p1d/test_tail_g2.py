@@ -52,6 +52,16 @@ three arms of the same request with the sink bound:
           and replayed, its host half (finish_host: the reads) after (TAILG2_FINISH_TRACE=0: PTail.finish eager)
 Gate: first token, logits, every tap row of every column, prev_cs 2 / 8 / 14, tap_n bit-equal across the three; no capture error; the
 sink tracker 0. Latency: synced wall per request (direct / eager, median of TAILG2_REPS) and the traced arm's device ms per layer.
+
+TAILG2_CARRY_AB=1 (pone trace B step 3: the window carry read from the ring, captured on F-S10's fixed read; the run sets PONE_TAIL_TRACE=1):
+the chunks that read their carry from the ring (the zone chunk after a partial cut, PONE_TAIL_STAIR=split, n 12017 at 5120; the chunk at
+a resume h whose prefix ended partial, n 12017 h 11264 at 5120 and, with the lane, n 2600 h 1536 at 1024; PONE_TAIL_RESUME_B=1), arms:
+  old     DS41_RING_CARRY_FIXED=0 eager (the page-copy / owner-run path)
+  fixed   DS41_RING_CARRY_FIXED=1 eager (F-S10's fixed read)
+  traced  fixed + PONE_P_TRACE_RING_CARRY=1: every layer of every chunk of the request captured and replayed, the carry ids written in each
+          chunk's host half (runners/adapter._prewrite_carry_ids; a capture needing a write raises "carry ids not prepared")
+Gate: fixed and traced bit-equal to old (first token, logits, taps, prev_cs, tap_n, P's window rings of layers 0 / 20 / 39 after the request),
+the ring-read chunks seen, no capture error, no prewrite refusal.
 """
 
 from __future__ import annotations
@@ -108,6 +118,7 @@ PROF_NS = [int(v) for v in os.environ.get("TAILG2_PROF_NS", "").split(",") if v.
 PROF_STEPS = [int(v) for v in os.environ.get("TAILG2_PROF_STEPS", "10,20,30").split(",") if v.strip()]
 PROF_TRACE = os.environ.get("TAILG2_PROF_TRACE", "1") == "1"
 TRACE_AB = os.environ.get("TAILG2_TRACE_AB", "0") == "1"
+CARRY_AB = os.environ.get("TAILG2_CARRY_AB", "0") == "1"
 FINISH_TRACE = (
     os.environ.get("TAILG2_FINISH_TRACE", "1") == "1"
 )  # (TRACE_AB's traced arm: the finish's device half traced too, part 4)
@@ -397,6 +408,18 @@ def test_tail_g2(mesh_device, monkeypatch):
         logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         assert good, res["resume"]
+        return
+    if CARRY_AB:
+        good = _carry_ab(
+            PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, mesh_device, monkeypatch
+        )
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        res.update(ok=good, result="PASS" if good else "FAIL")
+        logger.info(
+            f"TAILG2_RESULT {rid}: {res['result']} carry AB (sink programs after warm: {sink_new['n']}, not gated)"
+        )
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        assert good, res.get("carry_ab")
         return
     if TRACE_AB:
         good = _trace_ab(
@@ -762,6 +785,162 @@ def _prof_trace(pm, tokens, n, seq, md, groups_of, med):
         capture_errors=errs,
         capture_ms_median=med(list(cap_ms.values())),
     )
+
+
+def _carry_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, md, monkeypatch):
+    """TAILG2_CARRY_AB: see the module docstring"""
+    import ttnn
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import _prewrite_carry_ids, _ring_reads
+
+    seq = int(S.data["target"]["seq"])
+    cases = [("split", model, 12017, None), ("resume", model, 12017, 11264)]
+    if lane_model is not None:
+        cases.append(("resume", lane_model, 2600, 1536))
+    ring_layers = [0, 20, 39]
+    out, good = {}, True
+
+    def rows(r_, n):
+        t = stash_rows(n)
+        return dict(
+            tok=r_["tok"],
+            row=r_["row"].clone(),
+            taps=[x.clone() for x in t],
+            cs={L: v.clone() for L, v in cs_rows().items()},
+            tap_n=m.tap_n.get(USER),
+        )
+
+    def rings_of(st):
+        o = {}
+        for i in ring_layers:
+            r_ = getattr(st.window.get(i), "ring", None)
+            if r_ is not None and getattr(r_, "t", None) is not None:
+                o[i] = torch.cat([ttnn.to_torch(d).reshape(-1) for d in ttnn.get_device_tensors(r_.t)]).clone()
+        return o
+
+    def traced_run(pm, st, tokens, n, start, carry_from):
+        """every layer of every chunk its own capture, the ring-carry ids written in each chunk's host half (_prewrite_carry_ids)"""
+        plan = PT.zone_plan(
+            n, pm.chunk, start=start, exact_rows=pm.exact_rows() if pm.decoder else 2668, carry_from=carry_from
+        )
+        prev = tail_api.install(tail)
+        tail.bind(USER, n, True, chunk=pm.chunk)
+        errs, refused, reads_seen = {}, [], {}
+        try:
+            out_h, last_lo = None, plan[-1][0]
+            for lo, hi, last in plan:
+                ids = torch.full((pm.chunk,), 0xFFFFFFFF, dtype=torch.int64)
+                ids[: hi - lo] = tokens[lo:hi]
+                st.note_tokens(ids, lo, hi)
+                pm.begin_chunk(ids, lo, last=last)
+                if hasattr(pm, "wait_engram"):
+                    pm.wait_engram()
+                reads = _ring_reads(st, lo)
+                if reads:
+                    reads_seen[lo] = len(reads)
+                    why = _prewrite_carry_ids(st, lo, reads)
+                    if why is not None:
+                        refused.append((lo, why))
+                h = pm.embed(ids, lo)
+                ttnn.synchronize_device(md)
+                for i in pm.layers:
+                    tid, h2 = None, None
+                    try:
+                        tid = ttnn.begin_trace_capture(md, cq_id=0)
+                        try:
+                            h2 = pm.layer(i, h, lo, st, end=hi)
+                        finally:
+                            ttnn.end_trace_capture(md, tid, cq_id=0)
+                        ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
+                    except Exception as e:  # noqa: BLE001
+                        errs[f"{lo}/{i}"] = f"{type(e).__name__}: {str(e)[:300]}"
+                        if h2 is None:
+                            h2 = pm.layer(i, h, lo, st, end=hi)
+                    finally:
+                        if tid is not None:
+                            try:
+                                ttnn.release_trace(md, tid)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    pm.free(h)
+                    h = h2
+                if lo == last_lo:
+                    out_h = h
+                else:
+                    pm.free(h)
+            tok, row = tail.finish(out_h, last_lo)
+            pm.free(out_h)
+        except BaseException:
+            tail.unbind()
+            raise
+        finally:
+            tail_api.install(prev)
+        return dict(tok=tok, row=row, plan=plan), errs, refused, reads_seen
+
+    for name, pm, n, h in cases:
+        key = f"{name}/{pm.chunk}/n{n}" + (f"/h{h}" if h else "")
+        tokens = torch.randint(100, 120000, (n,), generator=torch.Generator().manual_seed(4242 + n), dtype=torch.int64)
+        got, info = {}, {}
+        for arm in ("old", "fixed", "traced"):
+            monkeypatch.setenv("DS41_RING_CARRY_FIXED", "0" if arm == "old" else "1")
+            monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1" if arm == "traced" else "0")
+            if name == "split":
+                monkeypatch.setenv("PONE_TAIL_STAIR", "split")
+            else:
+                monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+            for a in attns.values():
+                ttnn.copy(cs_tensor(), a.prev_cs)
+            st = pm.new_state(seq)
+            try:
+                if h:
+                    PT.run_request(
+                        pm, st, tokens, h, tail, user=USER, want_logits=False
+                    )  # (the prefix: its last chunk partial)
+                    for a in attns.values():
+                        ttnn.copy(cs_tensor(), a.prev_cs)
+                start, cf = (h, h) if h else (0, None)
+                if arm == "traced":
+                    r_, errs, refused, reads_seen = traced_run(pm, st, tokens, n, start, cf)
+                    info = dict(capture_errors=errs, prewrite_refused=refused, ring_read_chunks=reads_seen)
+                else:
+                    tok, row, plan = PT.run_request(
+                        pm, st, tokens, n, tail, user=USER, want_logits=True, start=start, carry_from=cf
+                    )
+                    r_ = dict(tok=tok, row=row, plan=plan)
+                pm.sync()
+                got[arm] = dict(rows(r_, n), rings=rings_of(st), plan=[tuple(p) for p in r_["plan"]])
+            finally:
+                st.free()
+                monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+                monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+        monkeypatch.setenv("DS41_RING_CARRY_FIXED", "1")
+        monkeypatch.delenv("PONE_P_TRACE_RING_CARRY", raising=False)
+        ref = got["old"]
+        eq = {}
+        for arm in ("fixed", "traced"):
+            x = got[arm]
+            eq[arm] = dict(
+                plan=x["plan"] == ref["plan"],
+                tok=x["tok"] == ref["tok"],
+                logits=bool(torch.equal(x["row"], ref["row"])),
+                taps=all(torch.equal(a, b) for a, b in zip(x["taps"], ref["taps"])),
+                prev_cs=all(torch.equal(x["cs"][L], ref["cs"][L]) for L in ref["cs"]),
+                tap_n=x["tap_n"] == ref["tap_n"] == n,
+                rings=set(x["rings"]) == set(ref["rings"])
+                and all(torch.equal(x["rings"][i], ref["rings"][i]) for i in ref["rings"]),
+            )
+        ok = (
+            all(all(v.values()) for v in eq.values())
+            and not info.get("capture_errors")
+            and not info.get("prewrite_refused")
+            and bool(info.get("ring_read_chunks"))
+        )
+        rec = dict(plan=ref["plan"], tok=ref["tok"], equal=eq, ok=ok, **info)
+        good &= ok
+        out[key] = rec
+        logger.info(f"TAILG2 {rid} carry_ab {key}: {json.dumps(rec, default=str)}")
+    res["carry_ab"] = out
+    return good
 
 
 def _trace_ab(PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, md, cols):
