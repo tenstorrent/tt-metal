@@ -317,16 +317,17 @@ class MultiHeadMoEDense:
 # ---------------------------------------------------------------- refiner block-window attention
 
 
-def core_unit_split(costs: list[int], cores: int, cap: int) -> list[int] | None:
-    """a73: unit counts per core (contiguous runs, each 1 ... cap units) with the least largest summed cost: binary
-    search on the bound, greedy fill; None if it cannot give every core a unit."""
-    if len(costs) < cores:
+def core_unit_split(costs: list[int], cores: int, cap: int, kmin: int = 1) -> list[int] | None:
+    """a73: unit counts per core (contiguous runs, each kmin ... cap units) with the least largest summed cost: binary
+    search on the bound, greedy fill; None if it cannot give every core a unit. kmin: sparse_ring_sdpa splits every
+    core's units into the same number of passes (largest count / slots per pass), so no core may hold fewer."""
+    if len(costs) < cores * kmin:
         return None
 
     def parts(t):
         out, cur, k = [], 0, 0
         for c in costs:
-            if k > 0 and (cur + c > t or k >= cap):
+            if k >= kmin and (cur + c > t or k >= cap):
                 out.append(k)
                 cur, k = 0, 0
             cur += c
@@ -344,18 +345,21 @@ def core_unit_split(costs: list[int], cores: int, cap: int) -> list[int] | None:
         else:
             lo = m
     p = parts(hi)
+    if len(p) > 1 and p[-1] < kmin:  # a short tail joins the run before it
+        p[-2] += p.pop()
     while len(p) < cores:  # split the largest run until every core has one
         i = max(range(len(p)), key=lambda j: p[j])
-        if p[i] < 2:
+        if p[i] < 2 * kmin:
             return None
         p[i : i + 1] = [p[i] // 2, p[i] - p[i] // 2]
     return p
 
 
 # a73 "wsplit": sparse_ring_sdpa cores get equal work instead of equal unit counts (TT_SPARSE_RING_CORE_UNITS from
-# RefinerWindowLayout.core_units; GQA share only). "cap": at most this many units per core (the even split's pass
-# count stays when cap <= passes x slots). Set by transformer_magi2_refiner (MAGI2_RF_WSPLIT, MAGI2_RF_WSPLIT_CAP).
-WSPLIT = {"on": False, "cap": 42}
+# RefinerWindowLayout.core_units; GQA share only). "cap": at most this many units per core (the op's pass count is
+# the largest count / its slots per pass, 5 at full size: 38 units = 8 passes; bench 256904: cap 48 42.5-45.7 ms vs
+# 44.8-49.4 even). Set by transformer_magi2_refiner (MAGI2_RF_WSPLIT, MAGI2_RF_WSPLIT_CAP).
+WSPLIT = {"on": False, "cap": 48}
 
 
 def _set_core_units(routing: dict, q, k, gqa: bool, program_config) -> None:
@@ -591,7 +595,7 @@ class RefinerWindowLayout:
         for s in range(self.sp):
             kept = self.mask[s, 0].sum(-1).tolist()  # per mask row (q chunk; side rows at bps + j)
             costs = [int(kept[c]) + 24 for c in chunk_of] * (heads // share)
-            p = core_unit_split(costs, cores, cap)
+            p = core_unit_split(costs, cores, cap, kmin=max(1, -(-cap // 4)))  # >= the passes at >= 4 slots
             if p is None:
                 return None
             lists.append(",".join(str(k) for k in p))

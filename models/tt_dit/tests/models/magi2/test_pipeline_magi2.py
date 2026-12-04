@@ -1692,7 +1692,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
 
     # a73: wsplit (cores get equal attention work, GQA share only), wcap<N> (at most N units per core)
     om.WSPLIT["on"] = "wsplit" in toks
-    om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 42)
+    om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 48)
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k_
 
     a36k_.A36["qkrmg"] = "qkrmg" in toks  # a73: qk_norm_rope row-tile-major with GQA k (cos / sin read once)
@@ -1703,6 +1703,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
 
     rr.IO["rm"] = "tileio" not in toks
     rr.IO["vio"] = "vio" in toks  # a51
+    rr.MMFILL["on"] = "mmfill" in toks  # a73: mmsplit text products written in place (no slices / concat)
     rr.set_mm_big("mmbig" in toks)  # a51
     if "timing" in toks:
         os.environ["MAGI2_RF_TIMING"] = "1"
