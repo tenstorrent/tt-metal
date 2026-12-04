@@ -121,6 +121,15 @@ for _g in CB_GROUPS:
 assert len(CB) <= 64
 
 
+def pack_xy(xys):
+    """NoC (x, y) of the stage's cores -> runtime-arg words, three cores per word (10 bits each: x << 5 | y)"""
+    out = [0] * ((len(xys) + 2) // 3)
+    for i, (x, y) in enumerate(xys):
+        assert 0 <= x < 32 and 0 <= y < 32, (x, y)
+        out[i // 3] |= (x << 5 | y) << (10 * (i % 3))
+    return out
+
+
 def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
@@ -218,10 +227,8 @@ class QsaStage:
             defines.append(("QSA_DEBUG_TS", "1"))
         if "sel" in t:
             defines.append(("QSA_DEBUG_SEL", "1"))
-        xy = []
-        for c in self.cores:
-            v = self.mesh.worker_core_from_logical_core(c)
-            xy.append(int(v.x) << 16 | int(v.y))
+        xy = pack_xy([(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c))
+                      for c in self.cores])  # fmt: skip
         addr = lambda k: int(t[k].buffer_address())  # noqa: E731
         base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
@@ -405,9 +412,7 @@ def _make_qsa_mk():
             NC = len(self.cores)
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
                     addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0]  # fmt: skip
-            xy = []
-            for c in self.cores:
-                xy.append(nocw(c))
+            xy = pack_xy([tuple(b.noc_xy(c)) for c in self.cores])
             idx = {c: i for i, c in enumerate(self.cores)}
             rt = lambda chip, core: [idx[core]] + base + xy  # noqa: E731
             hw = dict(HW_A=self.cb["QA"], HW_B=self.cb["KV"], HW_OUT=self.cb["S"])

@@ -55,7 +55,7 @@ struct DmArgs {
     uint32_t me, NC, B;
     uint32_t x_addr, kv_addr, kc_addr, tail_addr, bt_addr, pos_addr, rope_addr, cst_addr, out_addr;
     uint32_t bt_row_bytes;  // page-table row (max_blocks x 4 B)
-    uint32_t xy_arg0;       // runtime-arg index of the NC (x, y) NoC coordinates
+    uint32_t xy_arg0;       // runtime-arg index of the NC (x, y) NoC coordinates (packed 3 per word: qsa_stage.py)
     uint32_t loops;         // timing harness: run the stage this many times (1 = once)
     uint32_t sel_addr;      // debug: the owners' selections (KV page ids) -> DRAM [32, 512] u32 (0 = off)
     // builder mode (0 = standalone: x and out are the DRAM tensors above)
@@ -146,8 +146,9 @@ struct Ctx {
         out = dram(a.out_addr, 2048);
     }
     uint64_t core(uint32_t c, uint32_t addr) const {
-        const uint32_t v = get_arg_val<uint32_t>(a.xy_arg0 + c);  // x << 16 | y
-        return get_noc_addr(v >> 16, v & 0xFFFF, addr);
+        // three cores per word, 10 bits each: x << 5 | y
+        const uint32_t v = (get_arg_val<uint32_t>(a.xy_arg0 + c / 3) >> (10 * (c % 3))) & 0x3FF;
+        return get_noc_addr(v >> 5, v & 31, addr);
     }
     // row u, column half h of input tile j
     uint64_t xin(uint32_t j, uint32_t u, uint32_t h) const {
@@ -172,7 +173,7 @@ struct Ctx {
         return w32(scr + slot)[(off & 63) / 4];
     }
     // dst [addr, addr + bytes) = 0 (local NoC copies of the zero tile; caller barriers)
-    void zero_fill(uint32_t addr, uint32_t bytes) const {
+    __attribute__((noinline)) void zero_fill(uint32_t addr, uint32_t bytes) const {
         const uint64_t z = get_noc_addr(zero);
         while (bytes > 0) {
             const uint32_t n = bytes < T32 ? bytes : T32;
@@ -569,7 +570,7 @@ __attribute__((noinline)) void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32
     }
 }
 // cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
-FORCE_INLINE void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
+__attribute__((noinline)) void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
     for (uint32_t r = r0; r < r1; ++r) {
         for (uint32_t h = 0; h < 2; ++h) {
             noc_async_read(x.rope.get_noc_addr(q, 64 * h), ct + row_off32(r, h), 64);
@@ -577,7 +578,7 @@ FORCE_INLINE void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, 
         }
     }
 }
-FORCE_INLINE void copy_words(uint32_t dst, uint32_t src, uint32_t n) {
+__attribute__((noinline)) void copy_words(uint32_t dst, uint32_t src, uint32_t n) {
     volatile tt_l1_ptr uint32_t* d = w32(dst);
     volatile tt_l1_ptr uint32_t* s = w32(src);
     for (uint32_t i = 0; i < n; ++i) {
