@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Serving requirement: after a prefill call returns, prefill holds NO plain-L1 allocations (the decode stack
+re-allocates its L1 at fixed addresses after prefill; cached program semaphores etc. must live in L1_SMALL or DRAM).
+Checks ttnn.get_memory_view(mesh, L1) before the first prefill call == after the first (compile) and the second call,
+on layers 0-3 (GDN, PLE, QSA with the device QSA stage) and a chunked call (chunk < prompt).
+
+  SNAPSHOT=1 tools/devjob.sh pf_l1 600 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_l1.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")))
+
+import ttnn  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
+
+
+def view(mesh):
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    keys = [k for k in dir(v) if not k.startswith("_")]
+    return {k: str(getattr(v, k)) for k in keys if not callable(getattr(v, k))}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--S", type=int, default=1000)
+    ap.add_argument("--layers", type=int, default=4)
+    a = ap.parse_args()
+    ids = torch.tensor(json.load(open(os.path.join(GOLD, "index.json")))["token_ids"][: a.S])
+    mesh = open_mesh()
+    ok = True
+    try:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+        from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+        qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
+        st = DeviceState(mesh, B=1, max_ctx=a.S + 256, layers=qls)
+        qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=False, qsa=qsa)
+        ttnn.synchronize_device(mesh)
+        v0 = view(mesh)
+        print("L1 before:", v0)
+        for name, chunk in (("first call (compile)", 1024), ("second call", 1024), ("chunked call (512)", 512)):
+            carry, _ = pf.run(ids, chunk=chunk, logits=False)
+            del carry
+            ttnn.synchronize_device(mesh)
+            v = view(mesh)
+            same = v == v0
+            ok &= same
+            diff = {k: (v0.get(k), v[k]) for k in v if v0.get(k) != v[k]}
+            print(f"L1 after {name}: equal {same}" + ("" if same else f"; changed {diff}"))
+    finally:
+        close_mesh(mesh)
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
