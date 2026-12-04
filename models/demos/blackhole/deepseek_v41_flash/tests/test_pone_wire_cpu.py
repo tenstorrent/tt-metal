@@ -859,14 +859,18 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
 
 def test_halo_rows_refuses_a_position_without_carry(env, monkeypatch, expect_error):
     """g4e2: an APC record asked the carry at a position no window holds any more (halo_tap's _ring_carry ValueError): halo_rows raises
-    HaloRowsRefused (a ValueError the APC skips the record on), counts halo_rows_refused and frees the rows it had already selected"""
+    HaloRowsRefused (a ValueError the APC skips the record on), counts halo_rows_refused and frees the rows it had already selected
+    """
     import types
 
     from models.demos.deepseek_v41_flash_d_p.tt import halo_tap, store_api
 
     ft, m, p, st, tl, be = mk()
     freed = []
-    wins = {0: types.SimpleNamespace(ring=types.SimpleNamespace(holds=lambda a, b: True)), 1: types.SimpleNamespace(ring=None)}
+    wins = {
+        0: types.SimpleNamespace(ring=types.SimpleNamespace(holds=lambda a, b: True)),
+        1: types.SimpleNamespace(ring=None),
+    }
     monkeypatch.setattr(be, "_windows_of", lambda u: wins)
     monkeypatch.setattr(store_api, "select_carry", lambda wc, at, store: "sel0")
     monkeypatch.setattr(halo_tap, "free", lambda w, got: freed.append(dict(got)))
@@ -1294,10 +1298,22 @@ def test_store_rebuild_traces_captured_after_rels_last_capture_once(env):
     ft2, m2, p2, st2, tl2, be2 = mk()
     st2.kv_cache = V("old", False)
     assert be2.capture_store_traces() == 0 and calls == ["kv", "kb", "kb1024"]
-    ft3, m3, p3, st3, tl3, be3 = mk()  # (store bee5e67b60b: PagedPStore.capture_rebuild_traces covers every attached view, once)
+    (
+        ft3,
+        m3,
+        p3,
+        st3,
+        tl3,
+        be3,
+    ) = mk()  # (store bee5e67b60b: PagedPStore.capture_rebuild_traces covers every attached view, once)
     st3.kv_cache, st3.key_block = V("kv3", True), V("kb3", True)
     st3.capture_rebuild_traces = lambda: (calls.append("store"), 3)[1]
-    assert be3.capture_store_traces() == 3 and be3.capture_store_traces() == 0 and calls[-1] == "store" and calls.count("store") == 1
+    assert (
+        be3.capture_store_traces() == 3
+        and be3.capture_store_traces() == 0
+        and calls[-1] == "store"
+        and calls.count("store") == 1
+    )
 
 
 def test_capture_traces_captures_the_resumed_class_in_phase_b(env, monkeypatch):
@@ -1435,7 +1451,8 @@ def test_resume_at_h_keeps_the_start_and_zone_flag_needs_part_b(env, monkeypatch
 
 def _deferring_store(st, pieces):
     """store lever 4 (36985561a19) on the fake: bind(defer_rebuild=True) at h > 0 plans ``pieces`` pieces; rebuild_step(n) runs up to n
-    (-> True while some remain); chunk() / finish() drain the rest first; abort() drops the plan. Records every bind's kwargs."""
+    (-> True while some remain); chunk() / finish() drain the rest first; abort() drops the plan. Records every bind's kwargs.
+    """
     st.binds, st.ran, st.drained = [], 0, []
     st.plan = 0
     bind0, chunk0, finish0 = st.bind, st.chunk, st.finish
@@ -1540,7 +1557,9 @@ def test_prebind_at_a_decode_step_then_the_first_piece_skips_the_bind(env, monke
     assert pp.stats["prebind_declined_no_hit__image"] == 2 and st.binds == []
     assert pp.prebind(1, "a", h, n, tokens=t) == h
     assert st.binds == [dict(write_from=h, defer_rebuild=True)] and pp.lc.state(1) == PD.BOUND and be.rebuild_pending()
-    assert pp.prebind(2, "x", h, n) is None and pp.stats["prebind_declined_P_busy"] == 1  # (one P slot, the store bound)
+    assert (
+        pp.prebind(2, "x", h, n) is None and pp.stats["prebind_declined_P_busy"] == 1
+    )  # (one P slot, the store bound)
     assert pp.prebind(1, "a", h, n) is None and pp.stats["prebind_declined_bound"] == 1
     assert [pp.rebuild_tick() for _ in range(3)] == [True, False, False] and st.ran == 4
     pp.run([(1, t, h, h + CH)], {1: n}, {1: False}, {1: "a"}, None, False)
@@ -1590,7 +1609,13 @@ def test_prebind_hook_resolves_the_user_and_cancel_releases(env, monkeypatch):
     assert any(x.startswith(f"pone wire: resume bind user 1 (request a) at {h} of {n}: rebuild kv_from") for x in lines)
     assert PD.prebind_cancel(gen, "nope") is False and rel == [] and idx_rel == []
     assert PD.prebind_cancel(gen, "a", "ttl") is True
-    assert rel == [1] and idx_rel == ["a"] and not be.rebuild_pending() and pp.lc.state(1) == PD.FREE and pp.prebound_user("a") is None
+    assert (
+        rel == [1]
+        and idx_rel == ["a"]
+        and not be.rebuild_pending()
+        and pp.lc.state(1) == PD.FREE
+        and pp.prebound_user("a") is None
+    )
     assert ("abort", 1) in st.log and pp.stats["prebind_cancelled"] == 1
     assert PD.prebind_hook(gen, "b", -1, h, n) == h  # (the user is free again)
 
@@ -1670,11 +1695,23 @@ def test_gated_compositions_flip_with_one_line(env, monkeypatch):
     monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", True)
     e = dict(base)
     PW.compose_env(e, log=lambda s: None)
-    assert (e["PONE_STORE_REBUILD_TRACE"], e["DSV41_PONE_TRACE_B"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"]) == ("1", "1", "1")
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["DSV41_PONE_TRACE_B"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"]) == (
+        "1",
+        "1",
+        "1",
+    )
     names = [n for n, _, _ in PW.composed_flags(e)]
-    tb = ["PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE"]
+    tb = [
+        "PONE_P_TRACE_B",
+        "PONE_P_TRACE_ZONE_IX",
+        "PONE_P_TRACE_END_MASK",
+        "PONE_P_TRACE_RING_CARRY",
+        "PONE_TAIL_TRACE",
+    ]
     assert [n for n in names if n in tb] == tb  # (perf-trace's order, state/pone_trace_to_wire.md 02:30Z)
-    assert names.index("PONE_STORE_REBUILD_TRACE") > names.index("PONE_STORE_REBUILD_BATCH")  # (lever 1 needs REBUILD_BATCH)
+    assert names.index("PONE_STORE_REBUILD_TRACE") > names.index(
+        "PONE_STORE_REBUILD_BATCH"
+    )  # (lever 1 needs REBUILD_BATCH)
     assert PW.check_env(dict(e, PONE_WIRE_DEFER_REBUILD="1"))  # (lever 4 is allowed once lever 1 is composed)
     a = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0"}  # (Phase A: no rebuild at bind, so no REBUILD_SEL / REBUILD_TRACE)
     PW.compose_env(a, log=lambda s: None)
@@ -1698,11 +1735,21 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
-    assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"], e["PONE_STORE_REBUILD_SEL"]) == ("1", "1", "1")  # (c5: late capture)
-    assert "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e  # (gated off: g4e2)
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"], e["PONE_STORE_REBUILD_SEL"]) == (
+        "1",
+        "1",
+        "1",
+    )  # (c5: late capture)
+    assert (
+        "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e
+    )  # (gated off: g4e2)
     e_h = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_APC_HALO_A": "1"}
     PW.compose_env(e_h, log=lambda s: None)
-    assert (e_h["PONE_APC_DENSE_HEAD"], e_h["PONE_APC_BRANCH_RECORD"], e_h["PONE_APC_TOUCH_PATH"]) == ("65536", "1", "1")  # (one line back on)
+    assert (e_h["PONE_APC_DENSE_HEAD"], e_h["PONE_APC_BRANCH_RECORD"], e_h["PONE_APC_TOUCH_PATH"]) == (
+        "65536",
+        "1",
+        "1",
+    )  # (one line back on)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
     PW.compose_env(e2, log=lambda s: None)
@@ -2041,3 +2088,190 @@ def test_traced_final_chunk_finish_trace_and_last_out_ownership(env):
     out = serve(pp, 4, "c3", toks(3, 6000))
     assert out[4][0] == 1000 + 6000 % 997 and tl.log[-1][0] == "finish" and be.stats["finish_eager"] == 1
     assert kept["out"].is_allocated()
+
+
+# ============================================================================================================ the 1024 lane (tail 12-04)
+LANE = 1024
+
+
+class FakeLaneP(FakeP):
+    """P built with PONE_P_SIZES=5120,1024: the runtime serves both (sizes()), ``as_size`` swaps P's chunk / KV / model and the runtime's
+    slot states (PInProc.as_size + DS41PrefillRuntime.as_size); every prefill call records the size it ran at"""
+
+    def __init__(self, ft, owner, nl=NL):
+        super().__init__(ft, owner, nl=nl)
+        rt = self.runtime
+        rt.sizes = lambda: [CH, LANE]
+        rt.cur = CH
+        self._lane = dict(kv=object(), model=FakeModelP(ft, rt.decoder), states={})
+        orig = rt.prefill_chunk
+
+        def prefill(*a, **k):
+            orig(*a, **k)
+            rt.calls[-1]["size"] = rt.cur
+            rt.calls[-1]["kv"] = a[1] if len(a) > 1 else k.get("kv")
+
+        rt.prefill_chunk = prefill
+        with self.as_size(LANE):  # (the lane's slot state: P's load-time buffers, made at add_size / compile)
+            rt.state(self.kv, 0)
+
+    def as_size(self, size):
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            if int(size) == CH:
+                yield self
+                return
+            assert int(size) == LANE and self.runtime.cur == CH, "nested / unknown size"
+            rt, ln = self.runtime, self._lane
+            saved = (self.chunk, self.kv, self.model, rt.states)
+            self.chunk, self.kv, self.model, rt.states, rt.cur = LANE, ln["kv"], ln["model"], ln["states"], LANE
+            try:
+                yield self
+            finally:
+                ln["states"] = rt.states
+                self.chunk, self.kv, self.model, rt.states = saved
+                rt.cur = CH
+
+        return ctx()
+
+
+class FakeLaneStore(FakeStore):
+    """a store with a block key cache a P size (store d0dfc6b0afc): bind(size=) picks one, a chunk of the other size is refused"""
+
+    def bind(self, user, row, write_from, total, in_zone=False, tag=None, size=None):
+        b = super().bind(user, row, write_from, total, in_zone, tag)
+        self.size = size
+        self.log.append(("size", user, size))
+        return b
+
+    def chunk(self, lo, hi, S):
+        assert self.binding is not None and hi <= self.binding.total and S == self.size, (S, self.size)
+        self.log.append(("chunk", self.binding.user, lo, hi))
+
+
+def mk_lane(ft=None):
+    ft = ft or FT()
+    m = FakeRel7(ft)
+    p = FakeLaneP(ft, own_owner)
+    st = FakeLaneStore(ft)
+    tl = FakeTail(ft, store=st)
+    p.runtime.expect_store, p.runtime.expect_tail = st, tl
+
+    def payload(ids, lo, hi, size=CH):
+        assert hi - lo <= size
+        return ft.from_torch(torch.as_tensor(ids[lo:hi]), device=_MD())
+
+    scratch = ft.from_torch(torch.zeros(1, 1, 128, W), device=_MD())
+    be = PW.PoneBackend(
+        m, p, st, tl, tt=ft, payload=payload, log=lambda s: None, carry=fake_select_carry(ft), snap_scratch=scratch
+    )
+    return ft, m, p, st, tl, be
+
+
+def pp_lane(be):
+    cap = PD.PCapacity(step_tokens=CH, sizes=(LANE, CH), step_users=1, inflight=2)
+    return PD.PPrefill(be, cap, release_user=None, log=lambda s: None)
+
+
+def test_lane_composition(env):
+    e = {"DSV41_PONE": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert (
+        e["DSV41_PONE_SIZES"] == "5120" and "PONE_P_SIZES" not in e and "DSV41_PONE_LANE" not in e
+    )  # (gated off by default)
+    e = {"DSV41_PONE": "1", "DSV41_PONE_LANE": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert (
+        e["DSV41_PONE_SIZES"] == "1024,5120" and e["PONE_P_SIZES"] == "5120,1024" and e["DSV41_PONE_LANE_MAX"] == "1024"
+    )
+    assert "PONE_P_TRACE_RING_REP" not in e  # (only with trace B)
+    e = {"DSV41_PONE": "1", "DSV41_PONE_LANE": "1", "DSV41_PONE_TRACE_B": "1"}
+    PW.compose_env(e, log=lambda s: None)
+    assert e["PONE_P_TRACE_RING_REP"] == "1" and e["PONE_P_TRACE_B"] == "1"
+    e = {"DSV41_PONE": "1", "DSV41_PONE_LANE": "1", "DSV41_PONE_LANE_MAX": "2048"}  # (explicit values win)
+    PW.compose_env(e, log=lambda s: None)
+    assert e["DSV41_PONE_LANE_MAX"] == "2048"
+    assert PW.GATES["DSV41_PONE_LANE"] is False
+
+
+def test_lane_request_size_rule(env):
+    S = (LANE, CH)
+    assert (
+        PD.request_size(0, 1024, S) == LANE and PD.request_size(0, 1025, S) == CH and PD.request_size(0, 1, S) == LANE
+    )
+    assert (
+        PD.request_size(5120, 6000, S) == LANE and PD.request_size(5120, 7000, S) == CH
+    )  # (a resume: what P computes)
+    assert PD.request_size(0, 300, (CH,)) == CH  # (one size)
+    env.setenv("DSV41_PONE_LANE_MAX", "2048")
+    assert PD.request_size(0, 2048, S) == LANE and PD.request_size(0, 2049, S) == CH
+
+
+@pytest.mark.parametrize("n", [700, 1024, 1025, 6000, 12345])
+def test_lane_request_runs_one_size_end_to_end(env, n):
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    base = set(ft.live)
+    pp = pp_lane(be)
+    u, rid = 3, f"l{n}"
+    out = serve(pp, u, rid, toks(n, n))
+    assert out[u][0] == 1000 + n % 997
+    want = LANE if n <= 1024 else CH
+    calls = p.runtime.calls
+    assert calls and all(c["size"] == want for c in calls), [(c["lo"], c["hi"], c["size"]) for c in calls]
+    lane_kv = p._lane["kv"]
+    assert all((c["kv"] is lane_kv) == (want == LANE) for c in calls)  # (the lane's KV slots, P.as_size)
+    plan = PT.zone_plan(n, want)
+    assert [(c["lo"], c["hi"], c["last"]) for c in calls] == plan
+    assert ("size", u, want) in st.log and [x[2:] for x in st.log if x[0] == "chunk"] == [
+        (lo, hi) for lo, hi, _ in plan
+    ]
+    assert tl.log[-1] == ("finish", u, n, plan[-1][0], False)
+    for L in (0, 20, 39):  # (the carries from the request's own size's windows)
+        assert st.carry[(u, L)][0] == n
+    kept = {t.buf["uid"] for t in be._inps.values()} | ({be._inp.buf["uid"]} if be._inp is not None else set())
+    assert set(ft.live) - base <= kept, f"leaked {sorted(set(ft.live) - base - kept)}"  # (only the persistent inputs)
+    assert be.free_slots == [0] and not be.req and be.last_size[u] == want
+
+
+def test_lane_off_two_sizes_runs_the_main_size(env):
+    (
+        ft,
+        m,
+        p,
+        st,
+        tl,
+        be,
+    ) = mk_lane()  # (P built with both sizes, DSV41_PONE_LANE unset: every request at 5120, as before)
+    pp = pp_of(be)
+    out = serve(pp, 1, "o", toks(1, 700))
+    assert out[1][0] == 1000 + 700 % 997 and all(c["size"] == CH for c in p.runtime.calls)
+
+
+def test_lane_chunk_of_another_size_refused(env, expect_error):
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    t = toks(0, 700)
+    be.begin(2, "x", 0, 700, False)
+    assert be.req[2].size == LANE
+    with expect_error(ValueError, "geometry only"):
+        be.chunk(2, t, 0, 700, CH, True, None, False)
+    be.drop(2)
+
+
+def test_lane_warm_and_park(env):
+    env.setenv("DSV41_PONE_LANE", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    be.WARM_REQUESTS = (6000,)
+    be.warm(0)
+    by = {}
+    for c in p.runtime.calls:
+        by.setdefault(c["size"], []).append((c["lo"], c["hi"]))
+    assert by[LANE] == [(0, n) for n in be.LANE_REQUESTS] and by[CH] == [(0, 5120), (5120, 6000)]
+    be.begin(4, "y", 0, 700, False)
+    assert be.can_park(4) is not None  # (a lane request never parks)
+    be.drop(4)
+    env.delenv("DSV41_PONE_LANE")
+    assert be._lane_requests() == ()

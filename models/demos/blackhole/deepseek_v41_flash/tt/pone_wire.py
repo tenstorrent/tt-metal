@@ -68,6 +68,7 @@ GATES = {
     # capture_store_traces after rel7's last capture): g4e [M .44] had 6 trackgate blocks with the early capture; proof run: 0 blocks)
     "DSV41_PONE_TRACE_B": False,
     "PONE_APC_HALO_A": False,  # (apc 8b6f0b0c662's halo A records: g4e2 [M .44] engine died in halo_rows (a record at 1536, carry not kept): OFF)  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
+    "DSV41_PONE_LANE": False,  # (the 1024 lane, tail 12-04, post-rel8: P serves 5120 and 1024; ON after its served device check)
 }
 
 
@@ -135,7 +136,15 @@ def composed_flags(environ=None):
             "1",
             "P writes the served snapshots on the request's final chunk only (not a zone chunk before)",
         ),
-        ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
+        (
+            (
+                "DSV41_PONE_SIZES",
+                "1024,5120",
+                "the 1024 lane: a request runs 1024 or 5120 end to end (pone_driver.request_size)",
+            )
+            if gate_on("DSV41_PONE_LANE", env)
+            else ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)")
+        ),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
         (
             "DS41_TP_OUT_CHAIN",
@@ -252,9 +261,21 @@ def composed_flags(environ=None):
             # (apc 8b6f0b0c662, halo A records behind resident blocks; g4c_b16_44 [M]: branch points inside long prompts had no record.
             # GATED OFF: g4e2 [M .44] died in halo_rows (APC commit asked the carry at 1536, not kept by the ring))
             out += [
-                ("PONE_APC_DENSE_HEAD", "65536", "Phase B (gated): a halo record at every chunk end in a request's first 64k tokens"),
-                ("PONE_APC_BRANCH_RECORD", "1", "Phase B (gated): a lookup past its deepest record over resident blocks leaves a record there"),
-                ("PONE_APC_TOUCH_PATH", "1", "Phase B (gated): a hit refreshes the records of its whole path (BlockIndex.touch_path)"),
+                (
+                    "PONE_APC_DENSE_HEAD",
+                    "65536",
+                    "Phase B (gated): a halo record at every chunk end in a request's first 64k tokens",
+                ),
+                (
+                    "PONE_APC_BRANCH_RECORD",
+                    "1",
+                    "Phase B (gated): a lookup past its deepest record over resident blocks leaves a record there",
+                ),
+                (
+                    "PONE_APC_TOUCH_PATH",
+                    "1",
+                    "Phase B (gated): a hit refreshes the records of its whole path (BlockIndex.touch_path)",
+                ),
             ]
         if gate_on("PONE_STORE_REBUILD_TRACE", env):
             out.append(
@@ -313,6 +334,7 @@ def composed_flags(environ=None):
         )
     if env.get("DSV41_CKPT"):
         out.append(("BRINGUP_HF", env["DSV41_CKPT"], "P reads the same checkpoint"))
+    out += _lane_flags(env)
     return out
 
 
@@ -412,6 +434,40 @@ _REQUIRED = {
     "DS41_TRACE_SAFE": "on",
     "P7_P_LAYERS": "40",
 }
+
+
+def _lane_flags(env):
+    """the 1024 lane's composed rows (DSV41_PONE_LANE, gated; tail 12-04): P builds the 1024 sibling (its KV slots, warm-up, traces) and the
+    driver runs a request whose computed part is at most DSV41_PONE_LANE_MAX on it, end to end; under trace B its partial chunks replay too
+    """
+    if not gate_on("DSV41_PONE_LANE", env):
+        return []
+    out = [
+        (
+            "DSV41_PONE_LANE",
+            "1",
+            "the 1024 lane (gated): short requests run P's 1024 sibling end to end (the rows below)",
+        ),
+        (
+            "PONE_P_SIZES",
+            "5120,1024",
+            "the 1024 lane: P builds the 1024 sibling (every weight shared; own geometry, tables, KV slots)",
+        ),
+        (
+            "DSV41_PONE_LANE_MAX",
+            "1024",
+            "the 1024 lane: requests computing <= this many tokens run at 1024 (sched 12-04)",
+        ),
+    ]
+    if gate_on("DSV41_PONE_TRACE_B", env):
+        out.append(
+            (
+                "PONE_P_TRACE_RING_REP",
+                "1",
+                "the 1024 lane under trace B: the replicated ring write by P's words, its pad mask by the device threshold (tail cl_ln1 [M .45])",
+            )
+        )
+    return out
 
 
 def compose_env(environ=None, log=print):
@@ -576,6 +632,7 @@ class _Req:
         "eager_left",
         "img",
         "park_mode",
+        "size",
     )
 
     def __init__(self, rid, slot, total, nocommit, start=0):
@@ -595,6 +652,9 @@ class _Req:
         self.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2")) if int(start) > 0 else 0
         self.img = False
         self.park_mode = None  # ("halo": wire's switch halos; "apc": a halo record through ApcBackend.park)
+        self.size = (
+            None  # (the request's ONE P chunk size, set at begin: pone_driver.request_size under DSV41_PONE_LANE)
+        )
 
 
 class HaloRowsRefused(ValueError):
@@ -631,7 +691,12 @@ class PoneBackend:
             import ttnn as tt
         self.tt, self.m, self.p, self.store, self.tail, self.log = tt, m, p, store, tail, log
         self.md = m.md
-        self.csize = int(p.chunk)  # (P's chunk geometry)
+        self.csize = int(p.chunk)  # (P's chunk geometry: the main size)
+        # (the 1024 lane: every chunk size P serves (its runtime's lanes, PONE_P_SIZES), ascending; a request runs one of them end to end)
+        rt_sizes = getattr(p.runtime, "sizes", None)
+        self.sizes = tuple(sorted({int(s) for s in (rt_sizes() if callable(rt_sizes) else [self.csize])}))
+        self.last_size = {}  # (user -> the size of its last request: its slot's windows are that size's)
+        self._inps = {}  # (the lane sizes' persistent P inputs, as _inp is the main size's)
         self.slots = int(slots)
         if self.slots != 1:
             raise ValueError(
@@ -718,9 +783,19 @@ class PoneBackend:
             st0 = {k: v for k, v in getattr(self.store, "stats", {}).items() if str(k).startswith("host_ms_bind")}
         t_b = time.perf_counter()
         defer = h > 0 and os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") == "1"
+        size = self._request_size(h, total)
         try:
             # (VIEW_PREFIX: a cold bind's bytes are its own; a hit's are the APC entry's creator's (src from ApcBackend), unknown -> None)
-            self._bind_store(u, h, total, rid, defer=defer, keys=keys, src=src if src is not None else (rid if h == 0 else None))
+            self._bind_store(
+                u,
+                h,
+                total,
+                rid,
+                defer=defer,
+                keys=keys,
+                src=src if src is not None else (rid if h == 0 else None),
+                size=size,
+            )
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
@@ -739,11 +814,40 @@ class PoneBackend:
                 if str(k).startswith("host_ms_bind")
             }
         self.req[u] = _Req(rid, slot, total, nocommit, start=h)
+        self.req[u].size = size
+        self.last_size[u] = size
         self.last_slot[
             u
         ] = slot  # (the APC's halo hooks read the slot's windows right after the final chunk released it)
         self.stats["requests"] += 1
         return h
+
+    def _request_size(self, h, total):
+        """the request's ONE chunk size (the driver's plan uses the same rule from the same (h, total): pone_driver.request_size); the main
+        size without the lane"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+        if len(self.sizes) > 1 and PD.lane_on():
+            return PD.request_size(h, total, self.sizes)
+        return self.csize
+
+    def _sized(self, size):
+        """context: P at chunk size ``size`` (its lane's model, KV slots and runtime members: PInProc.as_size); the main size: nothing"""
+        import contextlib
+
+        if size is None or int(size) == self.csize or not hasattr(self.p, "as_size"):
+            return contextlib.nullcontext()
+        return self.p.as_size(int(size))
+
+    def _model_of(self, size):
+        """P's model at ``size`` (the lane's sibling, build_size; the main model otherwise)"""
+        with self._sized(size):
+            return self.p.model
+
+    def _state_of(self, slot, size):
+        """P's slot state of ``slot`` at ``size`` (the lane's states live in its lane; the object outlives the context)"""
+        with self._sized(size):
+            return self.p.runtime.state(self.p.kv, slot)
 
     def _ids(self, r, tokens):
         if r.ids is None:
@@ -754,20 +858,30 @@ class PoneBackend:
                 raise ValueError(f"pone wire: request {r.rid}: {r.ids.size} tokens given for a sequence of {r.total}")
         return r.ids
 
-    def _input(self, ids, lo, hi):
+    def _input(self, ids, lo, hi, size=None):
+        size = self.csize if size is None else int(size)
         if self._payload is not None:
-            return self._payload(ids, lo, hi)
+            return self._payload(ids, lo, hi) if size == self.csize else self._payload(ids, lo, hi, size)
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as SR
 
-        pay = SR.server_payload(ids[lo : lo + self.csize], lo, hi, chunk=self.csize, sp=int(self.p.sp))
+        pay = SR.server_payload(ids[lo : lo + size], lo, hi, chunk=size, sp=int(self.p.sp))
         if os.environ.get("PONE_WIRE_PERSIST_INPUT", "1") != "1":
             return C.payload_tensor(self.md, pay)
         # (one persistent input, made at the first chunk (the warm, before rel7's and P's captures) and rewritten in place: the server's
-        # Phase B boot [M .44 ~18:30Z] died on ttnn's trace allocation tracker, a per-chunk ttnn.to_device payload alive across P's replay)
-        if self._inp is None or not self._inp.is_allocated():
+        # Phase B boot [M .44 ~18:30Z] died on ttnn's trace allocation tracker, a per-chunk ttnn.to_device payload alive across P's replay;
+        # the 1024 lane: one a size, each made by that size's first warm chunk)
+        if size != self.csize:
+            cur = self._inps.get(size)
+            if cur is None or not cur.is_allocated():
+                self._inps[size] = C.payload_tensor(self.md, pay)
+                return self._inps[size]
+            inp_ = cur
+        elif self._inp is None or not self._inp.is_allocated():
             self._inp = C.payload_tensor(self.md, pay)
             return self._inp
+        else:
+            inp_ = self._inp
         tt = self.tt
         host = tt.from_torch(
             torch.from_numpy(np.asarray(pay).astype(np.int64)).to(torch.uint32),
@@ -777,8 +891,8 @@ class PoneBackend:
                 self.md, tt.MeshMapperConfig(placements=[tt.PlacementShard(0), tt.PlacementReplicate()])
             ),
         )  # (the same layout as payload_tensor's, on the host: one h2d into the persistent input)
-        tt.copy_host_to_device_tensor(host, self._inp)
-        return self._inp
+        tt.copy_host_to_device_tensor(host, inp_)
+        return inp_
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         from models.demos.deepseek_v41_flash_d_p.tt import store_api, tail_api
@@ -794,9 +908,11 @@ class PoneBackend:
             raise RuntimeError(
                 f"pone wire: chunk [{lo}, {hi}) of user {u} (request {r.rid}): its P state ends at {r.pos}"
             )
-        if int(size) != self.csize or not lo < hi <= lo + self.csize:
+        rs = self.csize if r.size is None else int(r.size)
+        if int(size) != rs or not lo < hi <= lo + rs:
             raise ValueError(
-                f"pone wire: chunk [{lo}, {hi}) as size {size}: Phase A runs P's {self.csize} geometry only (DSV41_PONE_SIZES)"
+                f"pone wire: chunk [{lo}, {hi}) as size {size}: request {r.rid} runs P's {rs} geometry only, end to end "
+                f"(sizes {self.sizes}; DSV41_PONE_SIZES / pone_driver.request_size)"
             )
         if bool(final) != (hi == r.total):
             raise ValueError(f"pone wire: chunk [{lo}, {hi}) final={final}, the request ends at {r.total}")
@@ -816,19 +932,20 @@ class PoneBackend:
         if self.engram_share and getattr(self.m, "hasher", None) is not None:
             # (one history only while this wire writes rel7's history of u after every chunk (self.engram); warm / the trace capture
             #  pass turn that off for their junk requests, so P keeps its own tails there: es 12-03 18:42Z, CHECK caught it)
-            bind_engram_tail(rt.state(self.p.kv, r.slot), self.engram, self.m.hasher.st, u, self.engram_share_check)
+            bind_engram_tail(self._state_of(r.slot, rs), self.engram, self.m.hasher.st, u, self.engram_share_check)
         if self.tail is not None and not r.tail_bound:
             self.tail.bind(
-                u, r.total, bool(want_logits), chunk=self.csize
-            )  # (the request's P size: the lane's when it lands)
+                u, r.total, bool(want_logits), chunk=rs
+            )  # (the request's P size: the lane's geometry under the 1024 lane)
             r.tail_bound = True
         prev_s = store_api.install(self.store)
         prev_t = tail_api.install(self.tail) if self.tail is not None else None
         inp = None
         # (PONE_WIRE_SNAP_FINAL: a zone chunk that is not the final one writes no served snapshot; the final chunk rewrites all of them)
-        no_snap = self.snap_final and last is None and not final and hasattr(self.p.model, "_snapshot")
+        pm = self._model_of(rs)  # (the request's size's P model: the lane's sibling under the 1024 lane)
+        no_snap = self.snap_final and last is None and not final and hasattr(pm, "_snapshot")
         if no_snap:
-            self.p.model._snapshot = _no_snapshot
+            pm._snapshot = _no_snapshot
             self.stats["snap_skipped_chunks"] = self.stats.get("snap_skipped_chunks", 0) + 1
         # (a resumed request's chunk at h and the one after it run EAGER, PONE_WIRE_RESUME_EAGER_CHUNKS (default 2): each layer's window
         # carry class at a resume (masked carry / rtail_end) is a host choice a capture would bake in; until perf-trace keys it)
@@ -847,24 +964,27 @@ class PoneBackend:
         why0 = sum(getattr(rt, "ptrace_why", {}).values()) if self.split_on else 0
         t_pre = time.perf_counter()
         try:
-            self.store.chunk(lo, hi, self.csize)
+            self.store.chunk(lo, hi, rs)
             t_sc = time.perf_counter()
-            inp = self._input(ids, lo, hi)
+            inp = self._input(ids, lo, hi, rs)
             t_in = time.perf_counter()
             rt.keep_last_out = bool(final)
             kw = {"req_ids": ids} if getattr(self.p, "ids_ctx", None) is not None else {}
-            rt.prefill_chunk(
-                inp,
-                self.p.kv,
-                slot_id=r.slot,
-                actual_start=lo,
-                actual_end=hi,
-                request_id=0,
-                last=last,
-                global_write_start=lo,
-                vis=vis,
-                **kw,
-            )
+            with self._sized(
+                rs
+            ):  # (the 1024 lane: P's sibling, its KV slots and runtime lane for this request's chunks)
+                rt.prefill_chunk(
+                    inp,
+                    self.p.kv,
+                    slot_id=r.slot,
+                    actual_start=lo,
+                    actual_end=hi,
+                    request_id=0,
+                    last=last,
+                    global_write_start=lo,
+                    vis=vis,
+                    **kw,
+                )
         except BaseException:
             rt.keep_last_out = False
             self._drop_last_out()
@@ -873,8 +993,8 @@ class PoneBackend:
             if pt_off:
                 rt.ptraces = pt_saved
             if no_snap:
-                self.p.model.__dict__.pop("_snapshot", None)
-            if inp is not None and inp is not self._inp:
+                pm.__dict__.pop("_snapshot", None)
+            if inp is not None and inp is not self._inp and inp is not self._inps.get(rs):
                 tt.deallocate(inp)
             store_api.install(prev_s)
             if self.tail is not None:
@@ -883,7 +1003,9 @@ class PoneBackend:
         if self.engram:
             self._engram(u, ids, lo, hi, vis)
         t_en = time.perf_counter()
-        if self.prepack and not final:
+        if (
+            self.prepack and not final and rs == self.csize
+        ):  # (prepack: the main size's engram worker; a lane chunk computes its own)
             self._prepack_next(r, ids, hi)
         t_pp = time.perf_counter()
         sp = self._sp(u)
@@ -963,7 +1085,7 @@ class PoneBackend:
 
         fc = self._final_carry or store_api.final_carry
         src = store_api.carry_source()
-        st = self.p.runtime.state(self.p.kv, r.slot)
+        st = self._state_of(r.slot, r.size)
         n = r.total if n is None else int(n)  # (a park: the carry at the request's position)
         layers = list(self.p.runtime.layer_ids) if layers is None else [int(L) for L in layers]
         if store_api.carry_batch_on() and getattr(self.store, "carry_all", None) is not None:
@@ -1097,6 +1219,8 @@ class PoneBackend:
             return None, "final"
         if r.zone_lo is not None:
             return None, "inside the tail zone"
+        if r.size is not None and int(r.size) != self.csize:
+            return None, "a 1024-lane request (its windows are the lane's replicated format: no park until checked)"
         tr = getattr(self.tail, "req", None) if r.tail_bound else None
         if tr is not None and (tr.get("tap_chunks") or tr.get("cs")):
             return None, "the tail holds taps / prev_cs of this request"
@@ -1173,7 +1297,7 @@ class PoneBackend:
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total} ({mode})")
         return None
 
-    def _bind_store(self, u, h, total, rid, defer=False, keys=None, src=None):
+    def _bind_store(self, u, h, total, rid, defer=False, keys=None, src=None, size=None):
         """the store's binding of user u's request (store fa884eed7fc): tag = the request id on EVERY bind (its first and each unpark / resume),
         so its switch halos load only for the same request; a store without tags (Phase A fakes) is bound as before. ``defer`` (a resume at
         h > 0 under PONE_WIRE_DEFER_REBUILD=1, store lever 4 36985561a19): the rebuild at h is only planned; rebuild_step enqueues it a piece
@@ -1188,6 +1312,9 @@ class PoneBackend:
             # (PONE_STORE_VIEW_PREFIX, store 60ac9510753: the request's keys + the rid whose pool rows its [0, h) are; the store keeps each
             # view's prefix only when src matches the view's content; keys None: nothing tracked, a resume rebuilds in full)
             kw["keys"], kw["src"] = keys, src
+        if size is not None and len(self.sizes) > 1 and "size" in params:
+            # (the 1024 lane: a store with a block key cache per P size (store d0dfc6b0afc) writes the request's keys into its size's)
+            kw["size"] = int(size)
         return self.store.bind(u, None, int(h), int(total), True, **kw)
 
     def _bind_line(self, what, u, rid, h, total):
@@ -1206,7 +1333,8 @@ class PoneBackend:
 
     def rebuild_step(self, k=None):
         """store lever 4: enqueue up to ``k`` (PONE_WIRE_REBUILD_K, default 2) more pieces of the bound request's deferred rebuild; called
-        between D's decode replays (PPrefill.rebuild_tick). -> True while pieces remain. No-op without a pending rebuild."""
+        between D's decode replays (PPrefill.rebuild_tick). -> True while pieces remain. No-op without a pending rebuild.
+        """
         if not self.rebuild_pending():
             return False
         k = int(os.environ.get("PONE_WIRE_REBUILD_K", "2")) if k is None else int(k)
@@ -1259,7 +1387,7 @@ class PoneBackend:
                 keys = vk(u) if vk is not None else None
                 if keys is None and r.ids is not None:
                     keys = torch.as_tensor(r.ids)
-            self._bind_store(u, r.pos, r.total, r.rid, keys=keys, src=r.rid)
+            self._bind_store(u, r.pos, r.total, r.rid, keys=keys, src=r.rid, size=r.size)
         except BaseException:
             self.free_slots.insert(0, slot)
             self.parked[u] = r
@@ -1381,26 +1509,48 @@ class PoneBackend:
     TRACE_B_REQUESTS = (
         None  # (PONE_P_TRACE_B: the extra junk request lengths of the capture pass; None: (4 c, c / 2, c + c / 4))
     )
+    # (the 1024 lane: requests the lane runs (pone_driver.request_size) in the boot warm and, under trace B, in the capture pass: a cold full
+    #  lane chunk (zone, the whole request), a cold partial one with its served snapshot inside it (zone_p_cold; trace B's chunk key refuses a
+    #  partial chunk whose snapshot starts before it) and a short one (eager under trace B: its snapshot starts before the chunk). Under trace
+    #  B the partial one also declares P's ring_rep words (PONE_P_TRACE_RING_REP) before the freeze.)
+    LANE_REQUESTS = (1024, 724, 100)
+
+    def _lane_requests(self):
+        """the 1024 lane's junk request lengths (LANE_REQUESTS) when P serves a lane and the lane is on; () otherwise"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+        return tuple(self.LANE_REQUESTS) if len(self.sizes) > 1 and PD.lane_on() else ()
 
     def capture_store_traces(self):
         """store lever 1, late capture (g4e trackgate): the views' rebuild pieces warmed eagerly in build_backend are captured here, once, AFTER
-        rel7's last capture (no program is built after this point: nothing lands on their scratch). -> the number of views captured"""
+        rel7's last capture (no program is built after this point: nothing lands on their scratch). -> the number of views captured
+        """
         if getattr(self, "_store_traces_done", False):
             return 0
         self._store_traces_done = True
         st = self.store
-        views, seen = [getattr(st, "kv_cache", None), getattr(st, "key_block", None), *(getattr(st, "key_blocks", None) or {}).values()], set()
+        views, seen = [
+            getattr(st, "kv_cache", None),
+            getattr(st, "key_block", None),
+            *(getattr(st, "key_blocks", None) or {}).values(),
+        ], set()
         views = [v for v in views if v is not None and not (id(v) in seen or seen.add(id(v)))]
         if not any(getattr(v, "_late_capture", False) for v in views):
             return 0
-        if hasattr(st, "capture_rebuild_traces"):  # (store bee5e67b60b: every attached view, the per-size key caches included; idempotent)
+        if hasattr(
+            st, "capture_rebuild_traces"
+        ):  # (store bee5e67b60b: every attached view, the per-size key caches included; idempotent)
             n = int(st.capture_rebuild_traces() or 0)
         else:
             n = 0
             for v in views:
                 if getattr(v, "_late_capture", False):
                     n += int(v.capture_rebuild_trace() or 0)
-        mib = {type(v).__name__: round(v.trace_bytes_per_chip() / 2**20, 1) for v in views if hasattr(v, "trace_bytes_per_chip")}
+        mib = {
+            type(v).__name__: round(v.trace_bytes_per_chip() / 2**20, 1)
+            for v in views
+            if hasattr(v, "trace_bytes_per_chip")
+        }
         self.log(f"pone wire: store rebuild traces captured after rel7's last capture ({n} captures; MiB a chip {mib})")
         return n
 
@@ -1426,6 +1576,7 @@ class PoneBackend:
             #  captured right after each final key's capture (_tail_finish).)
             c = self.csize
             sizes += self.TRACE_B_REQUESTS or (4 * c, c // 2, c + c // 4)
+            sizes += self._lane_requests()  # (the 1024 lane's zone / zone_p_cold keys, each request one lane chunk)
         rt.ptrace_capture = True
         p0 = self.stats.get("parks", 0)
         # (PONE_WIRE_CAPTURE_RESUME=1, default off until its device check: the capture's junk request parks / unparks so the resumed class
@@ -1484,7 +1635,8 @@ class PoneBackend:
         slot = r.slot if r is not None else self.last_slot.get(int(user))
         if slot is None:
             raise RuntimeError(f"pone wire: user {user} has no P slot (no request began)")
-        return self.p.runtime.state(self.p.kv, slot).window
+        size = r.size if r is not None else self.last_size.get(int(user))
+        return self._state_of(slot, size).window
 
     def halo_rows(self, user, at, layers):
         """{layer: the window rows [at - 128, at)}. Where the layer's ring holds them (a chunk end): the store's select_carry, every op
@@ -1584,6 +1736,7 @@ class PoneBackend:
 
             # (PONE_TAIL_STAIR=split: + a request whose cut chunk is a partial non-zone chunk, programs no other grid builds; tail 12:43Z)
             sizes = self.WARM_REQUESTS + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
+            sizes += self._lane_requests()
         eng = self.engram
         self.engram = False
         halos = os.environ.get("DSV41_PONE_APC", "0") == "1"  # (the APC's halo hooks run only under it)
@@ -1595,12 +1748,11 @@ class PoneBackend:
                 self.begin(
                     user, f"pone-wire-warm-{k}", 0, n, True
                 )  # (a request id: the store's halo tag, the park / unpark warm)
+                cs = int(
+                    self.req[int(user)].size or self.csize
+                )  # (the request's ONE size: the 1024 lane's for a short one)
                 lo = 0
-                for hi in (
-                    piece_ends(n, self.R, chunk=self.csize)
-                    if self.decoder
-                    else range(self.csize, n + self.csize, self.csize)
-                ):
+                for hi in piece_ends(n, self.R, chunk=cs) if self.decoder else range(cs, n + cs, cs):
                     hi = min(hi, n)
                     # (the APC's halo path as ApcBackend._one runs it: a tap armed at the tip inside the final chunk, the carry rows
                     # at every chunk end and at the tap, freed; builds those programs before rel7's captures, F-S10)
@@ -1608,7 +1760,7 @@ class PoneBackend:
                     tap = tip if (halos and hi == n and lo < tip < hi and tip - WINDOW >= lo) else None
                     armed = tap is not None and bool(self.tap_arm(user, tap))
                     try:
-                        self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
+                        self.chunk(user, ids, lo, hi, cs, hi == n, None, k % 2 == 1)
                         # (only where the APC asks: a chunk end on the 512 grid (p_apc.block_ends), the armed tip; pb4 [M .32]: the rows
                         # at a warm request's end 6000 are not kept under snapshot128 and the APC never asks for them)
                         for at in (
@@ -1757,9 +1909,14 @@ def build_backend(m, vision_install=None, log=print):
     from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
 
     cap = PD.PCapacity.from_env()
-    if cap.sizes != (cap.step_tokens,):
+    lane = PD.lane_on()
+    if not lane and cap.sizes != (cap.step_tokens,):
         raise ValueError(
             f"pone wire: Phase A runs P's {cap.step_tokens} geometry only, DSV41_PONE_SIZES gives {cap.sizes}"
+        )
+    if lane and (len(cap.sizes) != 2 or cap.sizes[-1] != cap.step_tokens):
+        raise ValueError(
+            f"pone wire: the 1024 lane serves two sizes, the lane and the step {cap.step_tokens}: DSV41_PONE_SIZES gives {cap.sizes}"
         )
     apc_of(m)  # (refuse rel7's own PagedApc before P is built)
     weight_source.install(PT.Rel7Weights(m))
@@ -1794,7 +1951,12 @@ def build_backend(m, vision_install=None, log=print):
         p.runtime, "sizes", None
     )  # (the 1024 lane, when P is built with several sizes: one sink, bind(chunk=) per request)
     tail = PT.PTail(m, p.chunk, sizes=sizes_of() if callable(sizes_of) else None)
-    store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
+    p_sizes = tuple(sorted(int(s) for s in sizes_of())) if callable(sizes_of) else (int(p.chunk),)
+    if lane and p_sizes != tuple(cap.sizes):
+        raise ValueError(
+            f"pone wire: the 1024 lane: P serves {p_sizes} (PONE_P_SIZES at its build), the driver plans {cap.sizes} (DSV41_PONE_SIZES)"
+        )
+    store = PS.PagedPStore(m, chunk_sizes=p_sizes if lane else (p.chunk,))
     from models.demos.deepseek_v41_flash_d_p.tt import store_api as _sa
 
     if _sa.carry_batch_on():  # (carry_all + ids, before store.warm() builds put_carries; block k = layer_ids[k])
@@ -1832,7 +1994,9 @@ def build_backend(m, vision_install=None, log=print):
             # eager programs stay here and the capture moves after rel7's LAST capture (PoneBackend.capture_store_traces))
             import inspect
 
-            late = "capture" in inspect.signature(kvc.warm_rebuild_trace).parameters and hasattr(kvc, "capture_rebuild_trace")
+            late = "capture" in inspect.signature(kvc.warm_rebuild_trace).parameters and hasattr(
+                kvc, "capture_rebuild_trace"
+            )
             kw_ = {"capture": False} if late else {}
             kvc.set_broadcast_out(ag_sp)
             kvc.warm_rebuild_trace(**kw_)
@@ -1840,7 +2004,26 @@ def build_backend(m, vision_install=None, log=print):
             kb.warm_rebuild_trace(**kw_)
             kvc._late_capture = kb._late_capture = late
             log(f"pone wire: store rebuild pieces warmed (lever 1, capture {'after rel7' if late else 'now'})")
-        store.attach_key_block(kb)
+        for S_ in (s for s in p_sizes if lane and s != int(p.chunk)):
+            # (the 1024 lane: a block key cache a P size (store d0dfc6b0afc); a request's bind(size=) makes its size's active; the lane's
+            # rebuild pieces follow the late capture too (store.warm_rebuild_traces / capture_store_traces cover every attached cache))
+            kl = PV.BlockKeyCache(store, S_, max_seq)
+            kl.set_gathers(lambda t: PCCL.all_gather(t, 2, TP_AXIS), lambda t: PCCL.all_gather(t, 2, SP_AXIS))
+            kl.warm()
+            kl.warm_rebuild()
+            if PV.rebuild_batch_on():
+                kl.warm_rebuild_all()
+            store.attach_key_block(kl)
+            log(f"pone wire: the 1024 lane's block key cache attached (grid {S_})")
+        store.attach_key_block(kb)  # (the main size's attached last: the store's default)
+        if lane and PV.rebuild_batch_on() and PV.rebuild_trace_on() and hasattr(store, "warm_rebuild_traces"):
+            store.warm_rebuild_traces(
+                lambda t, out: PCCL.all_gather(t, 2, TP_AXIS, out=out),
+                lambda t, out: PCCL.all_gather(t, 2, SP_AXIS, out=out),
+                capture=False,
+            )  # (the lane's key cache's rebuild pieces, warmed now, captured after rel7's last capture; the warmed views are skipped)
+            for v in getattr(store, "key_blocks", {}).values():
+                v._late_capture = True
         if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
             # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)
             import torch

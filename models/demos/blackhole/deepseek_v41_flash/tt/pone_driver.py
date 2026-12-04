@@ -98,6 +98,30 @@ def legal_sizes(step_tokens):
     return tuple(sizes)
 
 
+def lane_on():
+    """``DSV41_PONE_LANE=1`` (the 1024 lane, tail 12-04; composed by tt/pone_wire under its gate): P serves a second, smaller chunk size and a
+    request runs ONE size end to end (``request_size``)"""
+    v = composed_value("DSV41_PONE_LANE")
+    return v is not None and v.strip() == "1"
+
+
+def lane_max():
+    """``DSV41_PONE_LANE_MAX`` (default 1024, sched 12-04: AgentX's suffixes <= 1024 are 27 % (B=16) / 40 % (B=8); two 1024 chunks would lose
+    to one 5120 until traced 1024 times say otherwise): the most tokens a request computes on the lane"""
+    v = composed_value("DSV41_PONE_LANE_MAX")
+    return int(v) if v is not None and str(v).strip() else 1024
+
+
+def request_size(start, total, sizes):
+    """the ONE chunk size a request runs, end to end (P's slot state and KV slots are per size: d_p DS41PrefillRuntime.add_size): the smallest
+    of ``sizes`` when the part P computes, total - start, is at most ``lane_max()``, else the largest. With one size: that size.
+    """
+    sizes = sorted(int(s) for s in sizes)
+    if len(sizes) > 1 and int(total) - int(start) <= lane_max():
+        return sizes[0]
+    return sizes[-1]
+
+
 @dataclass(frozen=True)
 class PCapacity:
     """What one prefill step may hold (``capacity()``). ``step_tokens``: the P chunk = the plugin's per-step prefill budget (``max_num_batched_tokens``); ``sizes``: the legal chunk sizes;
@@ -493,6 +517,7 @@ class PPrefill:
         # (pone wire hunk, store lever 4 pre-bind: user -> rid of a request bound at a decode step before its first P step (prebind); its
         # first piece then skips the bind)
         self._prebound = {}
+        self._rsize = {}  # (DSV41_PONE_LANE: user -> (request id, its ONE chunk size), set at its begin: request_size)
         self._begin_kw = None  # (pone wire hunk, VIEW_PREFIX: whether backend.begin takes keys=)
         self.released_at = {}  # (user -> monotonic time its request finished in DECODE: placement's hold rows)
         self._inflight = deque()
@@ -528,7 +553,9 @@ class PPrefill:
         """
         old = self.lc.abort(user)
         self._prebound.pop(int(user), None)
-        if old == DECODE:  # (placement (c): a finished request's conversation may come back to this user's row within seconds)
+        if (
+            old == DECODE
+        ):  # (placement (c): a finished request's conversation may come back to this user's row within seconds)
             self.released_at[int(user)] = time.monotonic()
         if old != FREE:
             self.backend.drop(int(user))
@@ -567,7 +594,9 @@ class PPrefill:
                 # (pone wire hunk, pre-bind: the bind ran at a decode step; a piece at the bound start (or above it: the prebind's lost hit,
                 # P computes from there) continues; one below it aborts and binds again)
                 if st < life.pos:
-                    self.log(f"pone: prebound request {rid} (user {u}) at {life.pos}, its first piece starts at {st}: bound again")
+                    self.log(
+                        f"pone: prebound request {rid} (user {u}) at {life.pos}, its first piece starts at {st}: bound again"
+                    )
                     self.stats["prebind_lost"] = self.stats.get("prebind_lost", 0) + 1
                     self.abort(u)
                     life = None
@@ -587,6 +616,7 @@ class PPrefill:
                     out[u] = (0, None)
                     continue
                 h = st if got is None else int(got)
+                self._size_at(u, rid, h, total)
                 if h != st:  # A-10: the backend could not honour the start (a lost prefix hit)
                     if not 0 <= h < st:
                         self.abort(u)
@@ -607,7 +637,7 @@ class PPrefill:
             if not final:
                 self._check_zone_cut(u, rid, st, e, total)
             busy = False
-            for k_ch, ch in enumerate(plan_chunks(st, e, self.cap.sizes, total=total)):
+            for k_ch, ch in enumerate(plan_chunks(st, e, self._sizes_for(u, rid, st, total), total=total)):
                 self._throttle()
                 last = final and ch.hi == e
                 # (text: None; an image request: the chunk's VisChunk)
@@ -772,6 +802,7 @@ class PPrefill:
             self.abort(u)
             raise
         h = st if got is None else int(got)
+        self._size_at(u, rid, h, total)
         if h != st:
             if not 0 <= h < st:
                 self.abort(u)
@@ -780,6 +811,25 @@ class PPrefill:
         self._prebound[u] = rid
         self.stats["prebinds"] = self.stats.get("prebinds", 0) + 1
         return h
+
+    def _size_at(self, u, rid, h, total):
+        """DSV41_PONE_LANE: the request's ONE chunk size from where the backend began it (h: its hit, or 0 when Phase A recomputes), the same
+        rule the backend applies at its begin (request_size), so every chunk the plan hands it has that size"""
+        if lane_on():
+            self._rsize[int(u)] = (rid, request_size(h, total, self.cap.sizes))
+
+    def _sizes_for(self, u, rid, st, total):
+        """the sizes plan_chunks may use for user u's piece: the lane's per-request size (one size end to end), else every legal size (as before:
+        full chunks of the largest, the smallest that holds the rest)"""
+        if not lane_on():
+            return self.cap.sizes
+        got = self._rsize.get(int(u))
+        if (
+            got is None or got[0] != rid
+        ):  # (no begin seen for this request here: the rule at the piece's start, as the backend's)
+            got = (rid, request_size(st, total, self.cap.sizes))
+            self._rsize[int(u)] = got
+        return (got[1],)
 
     def prebound_user(self, rid):
         """pone wire hunk (pre-bind): the user a request is pre-bound on (no piece yet), else None"""
