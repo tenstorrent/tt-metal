@@ -23,9 +23,8 @@
 //
 // Loop shape, both paths:
 //   for h_chunks × for w_chunks × for hti_in_chunk:
-//     reserve TILE_HEIGHT entries → identity-fill (slab × entry_bytes)
-//                                → async_read real rows
-//                                → barrier + push TILE_HEIGHT
+//     reserve TILE_HEIGHT entries → conditional identity-fill + barrier (if padded)
+//                                → async_read real rows → barrier + push TILE_HEIGHT
 //
 // W reduce: outer iteration is h_chunks over this core's row range (rt_count rows starting at
 // rt_start). w_chunks inner — chunk_idx in compute resets per h_chunk.
@@ -76,15 +75,18 @@ void reduce_rm_reader() {
     const uint32_t page_bytes = dfb_rm.get_entry_size();
     const uint32_t valid_row_bytes = W_logical * elem_bytes;
 
-    // Stage one h-tile slab (TILE_HEIGHT entries) for the given W chunk:
-    //   reserve → bulk identity-fill the whole slab → async_read real_rows real rows → barrier → push.
-    // Padded rows past `real_rows` and padded columns past `valid_bytes` retain the identity (0 for
-    // SUM, -inf for MAX, +inf for MIN) from the fill, so they never change the result.
+    // Stage one h-tile slab: skip identity fill on full slabs; barrier before overlapping row reads.
     auto stage_slab = [&](uint32_t slab_first_global_row, uint32_t real_rows, const RmWChunkBytes& w_range) {
         dfb_rm.reserve_back(rm_rows_per_tile);
-        rm_fill_page_with_clear_template(
-            noc, dfb_rm, rm_rows_per_tile * page_bytes, clear_template_src, clear_template_bytes);
-        if (w_range.valid_bytes > 0) {
+        const bool needs_pad_fill = (real_rows < rm_rows_per_tile) || (w_range.valid_bytes < page_bytes);
+        if (needs_pad_fill) {
+            rm_fill_page_with_clear_template(
+                noc, dfb_rm, rm_rows_per_tile * page_bytes, clear_template_src, clear_template_bytes);
+        }
+        if (w_range.valid_bytes > 0 && real_rows > 0) {
+            if (needs_pad_fill) {
+                noc.async_read_barrier();
+            }
             for (uint32_t r = 0; r < real_rows; ++r) {
                 noc.async_read(
                     tensor_accessor,
