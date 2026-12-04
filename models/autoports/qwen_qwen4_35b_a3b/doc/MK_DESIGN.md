@@ -508,3 +508,23 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   layout: sum-of-squares / dot as tile reductions, the conv and silu as SFPU ops on [TR, 32] tiles, the DM only
   moves r and the ring): estimate ~5 agent-hours, glue to ~10 µs at any B.
 - Estimated 2.5 agent-hours for PLE; actual ~0.9 (incl. the DRAM probe, the converter run and the fixed-point glue rewrite).
+- B=1 restructure (design before building; 2026-12-04, from 16:45Z). Measured critical path at p15 with all marks
+  (--phases, QSA_TRISC_TS=1; µs, latest core; 4K | 32K): barrier 1 16.9 | 16.6; score TRISC done 19.8 | 23.2;
+  round-1 histograms complete at the owner 25.8 | 39.5; round 2 29.1 | 48.9; tie reports 31.9 | 52.2; selection
+  at the owner 35.2 | 56.5; barrier 2 36.3 | 57.7; KV gathered 45.4 | 66.8; partial on TRISC (tilize + S, max |
+  exp, sum | P V) 49.6 / 52.8 / 54.3 | 71.0 / 74.2 / 75.6; partials at the owner 57.2 | 78.3; combine 1/l 63.1 |
+  84.1, output 67.2 | 88.1, done 69.9 | 90.8. One user's work is already spread over all 62 score / 64 attention
+  cores; what is serial is the owner as the reduction root (histograms, selection) and the TRISC op latency of
+  the partial and the combine. The score itself is cheap (TRISC 0.9 µs at 4K); the histogram exchange is not
+  (6 µs at 4K, 16 µs at 32K: every core's per-bin atomics converge on ONE owner core).
+  Ideas, in order (expected, 4K | 32K):
+  - D1 histogram reduction off the single owner endpoint (bins striped over reducer cores, block totals + the
+    threshold block's bins to the owner; or a coarse-first exchange): round 1 -3 | -12, round 2 -1 | -6.
+  - D2 attention reads without serial hops: the filler row's block-table entry and Q prefetched before barrier 2,
+    the selection list pushed by the owner with the barrier-2 release instead of read after it: -3 | -3.
+  - D3 TRISC partial: init hoisting / fewer reconfigs (exp, max and sum inits per tile): -2 | -2.
+  - D4 combine: fewer, larger stacks at B=1 and the 1/l fold without the extra matmul: -4 | -4.
+  - D5 q_idx multicast with the barrier-1 release (no per-core read hop): -1.5 | -1.5.
+  Expected after D1-D5: ~55 | ~60 µs (from 69.9 | 90.8). 25 µs is not reachable with this structure: it would
+  also need the partial and combine TRISC paths at ~1/3 of their current op latency. Estimate 5 h for D1-D5;
+  B=32 must stay within noise (D1 also helps B=32 round 2, D2-D5 are B-independent or B=1-only).
