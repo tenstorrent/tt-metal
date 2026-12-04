@@ -77,7 +77,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(2, 3, 7, 2, 0);
         TTI_SFPMAD(1, 10, 11, 1, 0);
         TTI_SFPMAD(2, 3, 6, 2, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPMAD(2, 3, 5, 2, 0);
         TTI_SFPSTORE(0, 0, 7, 0);
         TTI_SFPMAD(2, 3, 9, 2, 0);
@@ -110,7 +110,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(0, 2, 7, 0, 0);
         TTI_SFPMAD(1, 10, 11, 1, 0);
         TTI_SFPMAD(0, 2, 6, 0, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 4, 4, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 4, 4, 1);
         TTI_SFPMAD(0, 2, 5, 0, 0);
         TTI_SFPSTORE(4, 0, 7, 2);
         TTI_SFPMAD(0, 2, 9, 0, 0);
@@ -143,7 +143,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(1, 2, 7, 1, 0);
         TTI_SFPMAD(4, 10, 11, 4, 0);
         TTI_SFPMAD(1, 2, 6, 1, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 3, 3, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 3, 3, 1);
         TTI_SFPMAD(1, 2, 5, 1, 0);
         TTI_SFPSTORE(3, 0, 7, 4);
         TTI_SFPMAD(1, 2, 9, 1, 0);
@@ -176,7 +176,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(3, 2, 7, 3, 0);
         TTI_SFPMAD(4, 10, 11, 4, 0);
         TTI_SFPMAD(3, 2, 6, 3, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPMAD(3, 2, 5, 3, 0);
         TTI_SFPSTORE(0, 0, 7, 6);
         TTI_SFPMAD(3, 2, 9, 0, 0);
@@ -209,7 +209,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(3, 2, 7, 3, 0);
         TTI_SFPMAD(4, 10, 11, 4, 0);
         TTI_SFPMAD(3, 2, 6, 3, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 1, 1, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 1, 1, 1);
         TTI_SFPMAD(3, 2, 5, 3, 0);
         TTI_SFPSTORE(1, 0, 7, 8);
         TTI_SFPMAD(3, 2, 9, 1, 0);
@@ -242,7 +242,7 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(3, 2, 7, 3, 0);
         TTI_SFPMAD(4, 10, 11, 4, 0);
         TTI_SFPMAD(3, 2, 6, 3, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPMAD(3, 2, 5, 3, 0);
         TTI_SFPSTORE(0, 0, 7, 0xa);
         TTI_SFPMAD(3, 2, 9, 0, 0);
@@ -283,14 +283,14 @@ inline void calculate_tanhshrink_bf16_scheduled() {
         TTI_SFPMAD(3, 2, 9, 3, 0);
         TTI_SFPAND(5, 6, 5, 1);
         TTI_SFPMAD(3, 2, 9, 2, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 1, 1, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 1, 1, 1);
         TTI_SFPSWAP(0, 4, 2, 9);
         TTI_SFPSETSGN(0, 2, 0, 0);
         TTI_SFPSETCC(0, 5, 0, 6);
         TTI_SFPSETCC(0, 6, 0, 2);
         TTI_SFPSETSGN(0, 0, 0, 1);
         TTI_SFPENCC(0, 0, 0, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 2, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 2, 1);
         TTI_SFPSTORE(1, 0, 7, 0xc);
         TTI_SFPSTORE(2, 0, 7, 0xe);
         TTI_SFPLOAD(4, 6, 7, 0x10);

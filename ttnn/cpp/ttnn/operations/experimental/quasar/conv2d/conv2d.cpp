@@ -677,6 +677,19 @@ Result conv2d_L1(
 
     const auto compute_grid_size = device->compute_with_storage_grid_size();
 
+    // The Quasar matmul has no width-sharded in0 path, so a 1x1 conv cannot run on a width-sharded input (e.g. a
+    // 2x1 grid, where max_pool2d picks WIDTH_SHARDED). Move it to DRAM interleaved; the conv then runs as an
+    // interleaved matmul, like a 1x1 conv on an interleaved input.
+    if (mm_conv && !conv_config.shard_layout.has_value() && input_tensor.is_sharded() &&
+        input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
+        Tensor interleaved_input =
+            ttnn::operations::experimental::quasar::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
+        if (conv_config.deallocate_activation && !input_tensor.memory_config().is_dram()) {
+            input_tensor.deallocate(/*force*/ true);
+        }
+        input_tensor = interleaved_input;
+    }
+
     bool auto_shard = false;
     if (!input_tensor.is_sharded() && !conv_config.shard_layout.has_value()) {
         if (!conv_config.weights_dtype.has_value()) {
@@ -1615,15 +1628,15 @@ public:
             pad_right = padding_n4[3];
             input_slice_width_end = input_width;
         }
-        uint32_t input_slice_height = input_slice_height_end - input_slice_height_start;
-        uint32_t input_slice_width = input_slice_width_end - input_slice_width_start;
         uint32_t output_slice_width = output_slice_width_end - output_slice_width_start;
         // Apply width rounding and adjust right padding if necessary
         uint32_t width_rounding_value =
             (conv_config.output_layout == tt::tt_metal::Layout::TILE) ? tt::constants::TILE_HEIGHT : 1;
 
-        bool single_slice =
-            (input_slice_height == std::get<0>(input_shape)) && (input_slice_width == std::get<1>(input_shape));
+        // One slice covering the whole output. Checking the input slice instead is wrong: with a large dilation
+        // on a small input, every output slice can need the whole input.
+        const bool single_slice = output_slice_height_start == 0 && output_slice_height_end == output_height &&
+                                  output_slice_width_start == 0 && output_slice_width_end == output_width;
 
         if (output_slice_width % width_rounding_value != 0 && !single_slice) {
             uint32_t additional_padded_width = width_rounding_value - (output_slice_width % width_rounding_value);
@@ -1748,8 +1761,16 @@ public:
         auto [output_slice_height, output_slice_width] = calculate_output_image_size(
             {input_slice_height, input_slice_width}, kernel_size, stride, slice_padding, dilation);
 
-        bool single_slice =
-            (input_slice_height == std::get<0>(input_shape)) && (input_slice_width == std::get<1>(input_shape));
+        // One slice covering the whole output (see get_input_slice_and_padding).
+        const auto [full_output_height, full_output_width] = calculate_output_image_size(
+            std::array<uint32_t, 2>{std::get<0>(input_shape), std::get<1>(input_shape)},
+            kernel_size,
+            stride,
+            padding_n4,
+            dilation);
+        const bool single_slice =
+            std::get<0>(output_slice_start) == 0 && std::get<0>(output_slice_end) == full_output_height &&
+            std::get<1>(output_slice_start) == 0 && std::get<1>(output_slice_end) == full_output_width;
 
         if (!conv_config.shard_layout.has_value()) {
             if (!conv_config.weights_dtype.has_value()) {

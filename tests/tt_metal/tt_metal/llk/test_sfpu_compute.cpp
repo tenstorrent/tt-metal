@@ -209,6 +209,35 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     {"expm1_r2", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
     {"expm1_c8", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 8>(0, VectorMode::C);"}}},
     {"expm1_r1", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 1>(0, VectorMode::R);"}}},
+    // rsqrt_tile and the binop-with-scalar ops with ITERATIONS and vector_mode: <op>_r2 is rows 0..3 of faces 0 and 1
+    // (VectorMode::R, 2), <op>_n1 rows 0..3 of the even columns of face 0 (VectorMode::None, 1). They run their op's
+    // golden and inputs (band_form_base); the lanes each writes are in sfpu_partial_tile_ops.
+    {"rsqrt_r2",
+     {{"SFPU_OP_CHAIN_0", "rsqrt_tile_init(); rsqrt_tile<RsqrtMode::Default, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
+    {"rsqrt_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "rsqrt_tile_init(); rsqrt_tile<RsqrtMode::Default, DST_ACCUM_MODE, 1>(0, VectorMode::None);"}}},
+    {"add_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); add_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
+    {"add_unary_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); add_unary_tile<DST_ACCUM_MODE, 1>(0, 0x3F800000u, VectorMode::None);"}}},
+    {"mul_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); mul_unary_tile<DST_ACCUM_MODE, 2>(0, 0x40000000u, VectorMode::R);"}}},
+    {"mul_unary_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); mul_unary_tile<DST_ACCUM_MODE, 1>(0, 0x40000000u, VectorMode::None);"}}},
+    {"sub_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); sub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F000000u, VectorMode::R);"}}},
+    {"div_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); div_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3E800000u, VectorMode::R);"}}},
+    {"rsub_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); rsub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
     // The rows forms of the binary and copy DEST ops (ITERATIONS and vector_mode, see eltwise_binary_sfpu.h): the
     // second operand is a copy of the input (add, mul) or its negation (sub, copy_dest) at DEST 1, the result goes
     // to DEST 0 in place; the lanes each form writes are in sfpu_partial_tile_ops, the rest keep the input. Names:
@@ -1263,6 +1292,15 @@ const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial
     {"expm1_r2", {{true, true, false, false}, 2}},
     {"expm1_c8", {{true, false, true, false}, 8}},
     {"expm1_r1", {{true, true, false, false}, 1}},
+    {"rsqrt_r2", {{true, true, false, false}, 2}},
+    {"add_unary_r2", {{true, true, false, false}, 2}},
+    {"mul_unary_r2", {{true, true, false, false}, 2}},
+    {"sub_unary_r2", {{true, true, false, false}, 2}},
+    {"div_unary_r2", {{true, true, false, false}, 2}},
+    {"rsub_unary_r2", {{true, true, false, false}, 2}},
+    {"rsqrt_n1", {{true, false, false, false}, 1}},
+    {"add_unary_n1", {{true, false, false, false}, 1}},
+    {"mul_unary_n1", {{true, false, false, false}, 1}},
     {"add_binary_rc1", {{true, true, true, true}, 1}},
     {"add_binary_rc2", {{true, true, true, true}, 2}},
     {"add_binary_rc8", {{true, true, true, true}, 8}},
@@ -1321,6 +1359,17 @@ bool is_written_by_partial_tile_op(const std::string& op_name, size_t element_in
     const auto& [faces, iterations] = sfpu_partial_tile_ops.at(op_name);
     const size_t row = (element_in_tile % 256) / 16, col = element_in_tile % 16;
     return faces[element_in_tile / 256] && 2 * (row / 4) + col % 2 < iterations;
+}
+
+// The op whose golden and inputs a band form of rsqrt_tile or a binop-with-scalar op (<op>_r2, <op>_n1) uses; any
+// other name is its own base.
+std::string band_form_base(const std::string& op_name) {
+    for (const char* base : {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary"}) {
+        if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1") {
+            return base;
+        }
+    }
+    return op_name;
 }
 
 // fill_rows_tile: the chain fill_rows_{begin}_{end}_{tag} fills tile rows [begin, end) with the tag's value (v5 = 5.0,
@@ -1690,6 +1739,9 @@ constexpr float quant_edge_case_values[] = {
 // Float32 consumes it directly. Keeping the math in one place is what lets the
 // two data-format paths stay in sync.
 float sfpu_function(const std::string& op_name, float input) {
+    if (const std::string base = band_form_base(op_name); base != op_name) {
+        return sfpu_function(base, input);
+    }
     const double d = input;  // for the goldens computed in double
     if (op_name == "datacopy") {
         return input;
@@ -2300,6 +2352,9 @@ std::vector<uint32_t> compute_packed_quant_binary_golden(
 }
 
 vector<uint32_t> generate_packed_sfpu_input(const unsigned int numel, const std::string& op_name, const int seed) {
+    if (const std::string base = band_form_base(op_name); base != op_name) {
+        return generate_packed_sfpu_input(numel, base, seed);
+    }
     const auto uniform = [&](float lo, float hi) {
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(lo, hi, numel, seed);
     };
@@ -4587,6 +4642,21 @@ inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_
     if (arch != tt::ARCH::QUASAR && sfpu_op == "rsub_unary_rne") {
         return true;
     }
+    // On Quasar, add/sub/mul_binary_tile, copy_dest_values, rsqrt_tile and the binop-with-scalar ops fix ITERATIONS at
+    // 8 (a static_assert in the compute API): their partial-iteration forms are not ported, so the kernel would not
+    // build. Their 8-iteration forms run.
+    if (arch == tt::ARCH::QUASAR && (sfpu_op.starts_with("add_binary_") || sfpu_op.starts_with("sub_binary_") ||
+                                     sfpu_op.starts_with("mul_binary_") || sfpu_op.starts_with("copy_dest_") ||
+                                     unit_tests::sfpu_util::band_form_base(sfpu_op) != sfpu_op)) {
+        const auto& partial_ops = unit_tests::sfpu_util::sfpu_partial_tile_ops;
+        if (const auto it = partial_ops.find(sfpu_op); it != partial_ops.end() && it->second.second < 8) {
+            return true;
+        }
+    }
+    // fill_rows_tile is not ported to Quasar yet (#66973).
+    if (arch == tt::ARCH::QUASAR && sfpu_op.starts_with("fill_rows_")) {
+        return true;
+    }
     return (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) &&
            (sfpu_op == "isinf" || sfpu_op == "isposinf" || sfpu_op == "isneginf" || sfpu_op == "isnan" ||
             sfpu_op == "isfinite");
@@ -4745,6 +4815,15 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
         std::make_tuple(1, "expm1_r1"),
+        std::make_tuple(1, "rsqrt_r2"),
+        std::make_tuple(1, "rsqrt_n1"),
+        std::make_tuple(1, "add_unary_r2"),
+        std::make_tuple(1, "add_unary_n1"),
+        std::make_tuple(1, "mul_unary_r2"),
+        std::make_tuple(1, "mul_unary_n1"),
+        std::make_tuple(1, "sub_unary_r2"),
+        std::make_tuple(1, "div_unary_r2"),
+        std::make_tuple(1, "rsub_unary_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -5069,6 +5148,15 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
         std::make_tuple(1, "expm1_r1"),
+        std::make_tuple(1, "rsqrt_r2"),
+        std::make_tuple(1, "rsqrt_n1"),
+        std::make_tuple(1, "add_unary_r2"),
+        std::make_tuple(1, "add_unary_n1"),
+        std::make_tuple(1, "mul_unary_r2"),
+        std::make_tuple(1, "mul_unary_n1"),
+        std::make_tuple(1, "sub_unary_r2"),
+        std::make_tuple(1, "div_unary_r2"),
+        std::make_tuple(1, "rsub_unary_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
