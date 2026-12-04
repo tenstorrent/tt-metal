@@ -87,7 +87,7 @@ def test_vae_decode_time(mesh_device):
             saved[k] = os.environ.get(k)
             os.environ[k] = v
         # blockings and fidelity are fixed when the decoder is built (weights laid out by C_in_block)
-        rebuild = any(s in env for s in ("BLK", "LOW_PRECISION", "FIDELITY"))
+        rebuild = any(s in env for s in ("BLK", "LOW_PRECISION", "FIDELITY", "TPAD"))
         if rebuild or reload_next:
             pipe.load_vae()
             pipe.vae.sync_stats = True

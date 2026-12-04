@@ -216,6 +216,17 @@ class TurboVAEDConv3d(LTXCausalConv3d):
                 packer_l1_acc=False,
             )
 
+        # MAGI2_VAE_TPAD_CONV=1: the replicated edge frames are read by conv3d (padding_mode replicate clamps the time
+        # index) instead of concatenated onto a copy of the input; the same values in the same order (identical).
+        # Only where no spatial padding is internal (H and W sharded), else replicate would also apply to H / W.
+        both_external = self.external_padding[1] > 0 and self.external_padding[2] > 0
+        halo_only = self._use_halo_conv and not (self._persist_pad and both_external)  # time pad zero in halo mode
+        if (os.environ.get("MAGI2_VAE_TPAD_CONV", "0") == "1" and self.time_pad > 0 and not halo_only
+                and self.internal_padding[1] == 0 and self.internal_padding[2] == 0):  # fmt: skip
+            self.internal_padding = (self.time_pad // 2, 0, 0)
+            self.time_pad = 0
+            self.conv_padding_mode = "replicate"
+
         key = (self.in_channels, self.out_channels, self.kernel_size)
         # Per-shape blockings (by the per-device input height, which tells the stage apart): the first entry's
         # C_in_block lays out the weights; entries with another C_in_block are skipped.
