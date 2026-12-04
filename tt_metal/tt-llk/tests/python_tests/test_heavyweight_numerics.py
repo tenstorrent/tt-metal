@@ -10,6 +10,8 @@ that is already the authority, which catches a model that is self-consistently
 wrong about the bytes the device actually receives.
 """
 
+import ml_dtypes
+import numpy as np
 import pytest
 import torch
 from helpers.format_config import DataFormat
@@ -283,25 +285,41 @@ def test_minus_zero_comes_out_as_plus_zero():
 # Dest storage, against torch's own cast
 
 
+#: The non-torch side of the cast check. numpy covers float16 natively and
+#: ml_dtypes supplies bfloat16, so the reference never runs torch's rounding.
+DEST_REFERENCE_DTYPE = {
+    DataFormat.Float16: np.float16,
+    DataFormat.Float16_b: ml_dtypes.bfloat16,
+}
+
+
 @pytest.mark.parametrize(
     "dest_format",
     [DataFormat.Float16, DataFormat.Float16_b],
     ids=lambda f: f.name,
 )
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
-def test_dest_storage_is_torch_s_cast_plus_the_flush(dest_format, distribution):
+def test_dest_storage_is_an_independent_cast_plus_the_flush(dest_format, distribution):
     """With ties left to IEEE, the only thing the model adds is the flush.
 
-    Two halves with different standing. The rounding is checked against torch's
-    own cast, which is an authority this package does not control, so a
-    hand-rolled narrowing creeping in fails here. The flush is restated rather
-    than referenced, because the thing it models is hardware behaviour and
-    there is no library that reproduces it. That half pins the threshold at the
-    target's smallest normal and nothing more.
+    Two halves with different standing, and the docstring says which is which
+    so a later reader does not take the whole thing for cross-validation.
+
+    The rounding is differential. The reference casts through numpy and
+    ml_dtypes rather than torch, so neither side runs the other's code and a
+    hand-rolled narrowing has to match a second implementation of the same
+    IEEE rule.
+
+    The flush is not. No library reproduces a hardware FTZ, so the rule is
+    restated here and this half is a regression guard: it pins the threshold
+    at the target's smallest normal and catches the flush being dropped or
+    moved, and it proves nothing about the threshold being the right one.
     """
     values = _distribution(distribution)
     target = format_dict[dest_format]
-    reference = values.to(target).to(torch.float32)
+    with np.errstate(over="ignore"):
+        narrowed = values.numpy().astype(DEST_REFERENCE_DTYPE[dest_format])
+    reference = torch.from_numpy(narrowed.astype(np.float32))
     reference = torch.where(
         reference.abs() < torch.finfo(target).smallest_normal,
         torch.zeros_like(reference),
