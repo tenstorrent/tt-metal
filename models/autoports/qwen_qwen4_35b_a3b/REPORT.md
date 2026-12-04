@@ -1,4 +1,4 @@
-STATUS: item=decode stack end-to-end: 40 layers + head traced at B=1, top-1 = golden at every step, logits pcc t0 0.964 (defect being fixed), t1-3 0.998-0.999 | started=2026-12-04T20:37Z | next=step-0 logits fix, B=8/32 stack, accuracy vs fp32, served smoke, gpqa10 | decode DRAM util @ b1 ctx32768: n/a yet (B=1 P200 traced 7.44 ms/step, 186 us/layer avg)
+STATUS: item=decode stack: 40 layers + head traced B=1 top-1 = golden 8/8, KL mean 0.006; t0 logits pcc 0.964 = late-layer MoE near-tie flip (tie-aware gate in progress); B=8 CB clash, B=32 cache variant rebuild; ~2 ms/step between programs | started=2026-12-04T20:37Z | next=program-gap fix, B=8/32 stack, served smoke (park-before-first-run crash), gpqa10 | decode DRAM util @ b1 ctx32768: 0.23 (8.47 ms/step vs floor 1.97 ms)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
