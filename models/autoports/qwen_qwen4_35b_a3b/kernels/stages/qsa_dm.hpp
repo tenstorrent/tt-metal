@@ -17,8 +17,10 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
-// size-optimized DM code (kernel config budget); scoped to this header
-#pragma GCC push_options
+// size-optimized DM code (kernel config budget: -2 KB per DM RISC). Deliberately NOT popped: the size win needs the
+// kernel_main that inlines qsa_brisc / qsa_ncrisc compiled at Os too (a push/pop scope around this header saves
+// ~nothing). Only DM kernel sources include this header (stages/qsa.hpp); stages included after it in the same
+// generated kernel source are size-optimized as well.
 #pragma GCC optimize("Os")
 
 namespace qsa {
@@ -234,6 +236,16 @@ struct Ctx {
     }
 };
 
+// rows 4-31 of the 4 CB_QIS tiles = 0 (the score's column sums; rows 0-3 = q_idx, written by the score read or the
+// owner's multicast)
+__attribute__((noinline)) void zero_qis_tail(const Ctx& x) {
+    for (uint32_t t = 0; t < 4; ++t) {
+        const uint32_t b = cb_base(CB_QIS) + t * T32;
+        x.zero_fill(b + 256, 768);
+        x.zero_fill(b + 1280, T32 - 1280);
+    }
+}
+
 // debug timestamps (risc 0 = BRISC, 1 = NCRISC); compiled in only with QSA_DEBUG_TS (kernel text budget)
 #if defined(QSA_DEBUG_TS)
 // this RISC's 32 timestamp words in the scratch (always written in a QSA_DEBUG_TS build, flushed only if ts_addr)
@@ -387,12 +399,16 @@ FORCE_INLINE void br_score(Ctx& x) {
         push_cmd(OP_SCORE, n);
         // the user's indexer q from its owner
         ocb_reserve_back(CB_QIS, 4);
-        for (uint32_t d = 0; d < 4; ++d) {  // rows 0-3 only (rows 4-31 of CB_QIS are zero: the column sums)
-            for (uint32_t h = 0; h < 2; ++h) {
-                rd(x.core(u, cb_base(CB_QI) + d * T32 + 1024 * h), get_write_ptr(CB_QIS) + d * T32 + 1024 * h, 256);
+        if (!(p.red() && x.a.mc[0] != 0)) {     // (one user: the owner multicast q_idx before barrier 1)
+            for (uint32_t d = 0; d < 4; ++d) {  // rows 0-3 only (rows 4-31 of CB_QIS are zero: the column sums)
+                for (uint32_t h = 0; h < 2; ++h) {
+                    rd(x.core(u, cb_base(CB_QI) + d * T32 + 1024 * h),
+                       get_write_ptr(CB_QIS) + d * T32 + 1024 * h,
+                       256);  // fmt: skip
+                }
             }
+            noc_async_read_barrier();
         }
-        noc_async_read_barrier();
         ocb_push_back(CB_QIS, 4);
         // the remaining compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
         uint32_t i = trl < x.npre ? (x.npre - trl < n ? x.npre - trl : n) : 0;
@@ -559,9 +575,6 @@ FORCE_INLINE void br_attend(Ctx& x) {
         noc_async_read_barrier();
         ocb_push_back(CB_QA, 8);
         invalidate_l1_cache();
-        // filler row for invalid rows: the current token (valid, finite)
-        const uint32_t fpage = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
-        const uint64_t frow = x.kv.get_noc_addr(fpage, (pos % 4) * ROW);
         // all chunks of the partial in flight at once (CB_KVRM holds CHMAX chunks; chunk j: transaction id 1 + j),
         // each pushed as soon as its reads land
         ocb_reserve_back(CB_KVRM, 16 * nch);
@@ -592,6 +605,10 @@ FORCE_INLINE void br_attend(Ctx& x) {
                         rd(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
                     } else {
                         uint32_t pg = 0;
+                        // filler row for invalid rows: the current token (valid, finite); only partial groups need it
+                        // (a block-table read: not on the selected chunks' path)
+                        const uint32_t fpage = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
+                        const uint64_t frow = x.kv.get_noc_addr(fpage, (pos % 4) * ROW);
                         if (vj > 0) {
                             pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
                         }
@@ -616,7 +633,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
     }
 }
 
-__attribute__((noinline)) void qsa_brisc(const DmArgs& args) {
+FORCE_INLINE void qsa_brisc(const DmArgs& args) {
     Ctx x;
     x.init(args);
     ts_init(x, 0);
@@ -820,7 +837,7 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
     x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
     x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
     x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
-    x.zero_fill(cb_base(CB_QIS), 4 * T32);
+    zero_qis_tail(x);
     if (comp) {
         ocb_push_back(CB_XCM, 4);
         ocb_push_back(CB_WKC, 4);
@@ -855,6 +872,13 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
         ocb_pop_front(CB_KC16, 4);
     }
     ocb_wait_front(CB_QI, 4);
+    if (x.pl->red() && x.a.mc[0] != 0) {  // one user: q_idx rows 0-3 to every core's CB_QIS (no read after barrier 1)
+        for (uint32_t d = 0; d < 4; ++d) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                x.mcast_all(get_read_ptr(CB_QI) + d * T32 + 1024 * h, cb_base(CB_QIS) + d * T32 + 1024 * h, 256, false);
+            }
+        }
+    }
     noc_async_write_barrier();
     noc_async_read_barrier();
     ts_mark(9);
@@ -1182,7 +1206,7 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     noc_async_write_barrier();
 }
 
-__attribute__((noinline)) void qsa_ncrisc(const DmArgs& args) {
+FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
     Ctx x;
     x.init(args);
     ts_init(x, 1);
@@ -1211,7 +1235,7 @@ __attribute__((noinline)) void qsa_ncrisc(const DmArgs& args) {
         } else {
             x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
             x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
-            x.zero_fill(cb_base(CB_QIS), 4 * T32);
+            zero_qis_tail(x);
             if (p.red() && x.a.me >= 1 && x.a.me <= NRED) {  // a histogram reducer
                 x.zero_fill(x.kvb + KV_OWN, HREP * 4);
             }
@@ -1291,5 +1315,3 @@ __attribute__((noinline)) void qsa_ncrisc(const DmArgs& args) {
 #endif  // COMPILE_FOR_NCRISC
 
 }  // namespace qsa
-
-#pragma GCC pop_options
