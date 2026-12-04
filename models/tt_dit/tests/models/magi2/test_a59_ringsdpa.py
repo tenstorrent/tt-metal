@@ -123,6 +123,21 @@ def test_ring_sdpa_variants(mesh_device):
     mesh_device.clear_program_cache()
     logger.info(f"A59 SUMMARY {json.dumps(res)}")
     out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir and os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1":  # keep the raw zones (prof step)
+        import glob
+        import gzip
+        import shutil
+
+        try:
+            ttnn.ReadDeviceProfiler(mesh_device)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"ReadDeviceProfiler: {e}")
+        os.makedirs(out_dir, exist_ok=True)
+        root = os.environ.get("TT_METAL_HOME", ".")
+        for path in glob.glob(f"{root}/generated/profiler/.logs/profile_log_device*.csv"):
+            with open(path, "rb") as src, gzip.open(os.path.join(out_dir, os.path.basename(path) + ".gz"), "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            logger.info(f"copied {path}")
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "a59_ringsdpa.json"), "w") as f:
