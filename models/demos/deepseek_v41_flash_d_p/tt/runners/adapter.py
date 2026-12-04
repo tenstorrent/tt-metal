@@ -756,7 +756,12 @@ class DS41PrefillRuntime:
                 ids = V.engram_ids(ids, run_end - start)
             st.note_tokens(ids, start, run_end)
             # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
-            model.begin_chunk(ids, start, last=last, write_start=write_start)
+            # (trace B §15.3: a partial chunk's real end into the chunk scalars' context (valid), as the device-ids path does: without
+            #  it every end-dependent Ind word of a partial chunk was computed for start + chunk, so a capture baked direct values)
+            from ..p_trace_set import trace_b_on
+
+            vkw = {"valid": int(run_end) - int(start)} if trace_b_on() else {}
+            model.begin_chunk(ids, start, last=last, write_start=write_start, **vkw)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
         if (
