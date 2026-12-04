@@ -322,3 +322,61 @@ def test_quasar_topk_large_indices(device):
         assert tt_indices.dtype == ttnn.uint32 and list(tt_indices.shape) == [num_rows, k]
         expected = torch.topk(torch_input.float(), k, dim=-1, largest=True, sorted=True).indices
         assert torch.equal(ttnn.to_torch(tt_indices, dtype=torch.uint32).to(torch.int64), expected)
+
+
+@pytest.mark.parametrize(
+    "input_shape, out_channels, kernel_size, padding, padding_mode",
+    [
+        ((1, 32, 8, 10, 9), 64, (3, 3, 3), (0, 1, 1), "zeros"),
+        ((1, 64, 8, 10, 9), 32, (3, 3, 3), (0, 1, 1), "replicate"),
+    ],
+    ids=["zeros", "replicate"],
+)
+def test_quasar_conv3d(device, input_shape, out_channels, kernel_size, padding, padding_mode):
+    torch.manual_seed(42)
+    N, C, D, H, W = input_shape
+    conv = torch.nn.Conv3d(C, out_channels, kernel_size, padding=padding, padding_mode=padding_mode, bias=True)
+    torch_input = torch.randn(input_shape)
+    expected = conv(torch_input).detach()
+
+    # NCDHW -> NDHWC, channels padded to the 32-byte L1 alignment.
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 4, 1), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+    grid = device.compute_with_storage_grid_size()
+    config = ttnn._ttnn.operations.experimental.quasar.Conv3dConfig(
+        weights_dtype=ttnn.bfloat16,
+        output_layout=ttnn.ROW_MAJOR_LAYOUT,
+        C_in_block=32,
+        compute_with_storage_grid_size=(grid.x, grid.y),
+    )
+    tt_weight = ttnn.experimental.quasar.prepare_conv3d_weights(
+        weight_tensor=ttnn.from_torch(conv.weight.data, dtype=ttnn.bfloat16, pad_value=0),
+        groups=1,
+        C_in_block=32,
+        alignment=32,
+        device=device,
+    )
+    tt_bias = ttnn.from_torch(
+        conv.bias.data.reshape(1, -1), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, pad_value=0
+    )
+    tt_output = ttnn.experimental.quasar.conv3d(
+        input_tensor=tt_input,
+        weight_tensor=tt_weight,
+        device=device,
+        bias_tensor=tt_bias,
+        dtype=ttnn.bfloat16,
+        output_channels=out_channels,
+        kernel_size=kernel_size,
+        stride=(1, 1, 1),
+        groups=1,
+        padding=padding,
+        padding_mode=padding_mode,
+        config=config,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=False
+        ),
+    )
+    actual = ttnn.to_torch(tt_output, dtype=torch.float32).reshape(expected.permute(0, 2, 3, 4, 1).shape)
+
+    assert_with_pcc(expected, actual.permute(0, 4, 1, 2, 3), 0.999)
