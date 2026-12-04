@@ -16,6 +16,12 @@ from tt_py_test_utils_common.utility_functions import is_blackhole, run_for_blac
 import tests.ttnn.unit_tests.operations.fused.test_group_norm_DRAM as base
 
 
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 # Legacy ROW_MAJOR shapes, PR #49501.
 GROUP_NORM_ROW_MAJOR_SHAPES = [
     # Model shapes that should benefit

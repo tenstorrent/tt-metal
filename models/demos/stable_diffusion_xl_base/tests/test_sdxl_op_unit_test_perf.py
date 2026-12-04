@@ -14,11 +14,9 @@ USE_PERF_TEST_MODE = True
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_dram_group_norm_two_pass_vae(device):
-    from tt_py_test_utils_common.group_norm_dram import run_group_norm_DRAM_with_input_mask
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_vae_dram_group_norm
 
-    run_group_norm_DRAM_with_input_mask(
-        device, 1, 256, 256, 256, 32, 4, 8, 8, "two_pass", perf_test_mode=USE_PERF_TEST_MODE
-    )
+    run_sdxl_vae_dram_group_norm(device, (1, 256, 256, 256), perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
@@ -137,8 +135,7 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # mean of 3 wh_n300_civ2 runs 2026-11-26 on 3 runners (1101886-1104502 ns)
-    expected_duration_ns = 1103537
+    expected_duration_ns = 511912  # Wormhole n150
 
     # Log the performance result
     print(
@@ -175,8 +172,11 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (68605-69215 ns)
-    expected_duration_ns = 68943
+    # #55698 (2026-09-25) migrated the GroupNorm kernels to eltwise_chain and set 68875 from its own measurement;
+    # #56292, three hours later, removed the legacy rsqrt from the sharded kernel (modern routine, fewer SFPU
+    # instructions per pass). Thirteen single-kernel readings since then span 67332-68004 ns, mean 67712.
+    # #57652 added a write barrier before each VALID multicast (8 per op): five N150 readings 69887-70075 ns, mean 69986.
+    expected_duration_ns = 33154  # Wormhole n150
 
     # Log the performance result
     print(
@@ -213,7 +213,7 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 460175  # Measured: ~460μs for GroupNorm SDXL negative mask
+    expected_duration_ns = 83955  # Wormhole n150
 
     # Log the performance result
     print(

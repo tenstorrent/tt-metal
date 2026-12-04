@@ -15,6 +15,12 @@ import tests.ttnn.unit_tests.operations.fused.test_group_norm as base
 from tests.ttnn.nightly.unit_tests.operations.fused.utility_functions import ttnn_group_norm, ttnn_group_norm_in_place
 
 
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 @pytest.mark.parametrize("specify_grid", [True, False])
 def test_group_norm_large_ex_external_cb(device, specify_grid):
     torch.manual_seed(0)

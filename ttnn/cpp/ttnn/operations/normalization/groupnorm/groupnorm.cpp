@@ -152,7 +152,7 @@ std::optional<Tensor> native_affine(std::string_view name, const std::optional<T
 // Which op ttnn::group_norm runs while the native one still exists: TTNN_GROUP_NORM_IMPL=new or native, unset or empty
 // for the default. Internal and temporary: it lets tests pin either op. Read on every call rather than once, so a
 // test can pin an op with monkeypatch.setenv in a process that runs both suites.
-constexpr bool kNewGroupNormIsDefault = false;
+constexpr bool kNewGroupNormIsDefault = true;
 
 bool use_new_group_norm() {
     const char* impl = std::getenv("TTNN_GROUP_NORM_IMPL");

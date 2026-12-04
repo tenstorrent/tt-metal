@@ -27,6 +27,13 @@ from tt_py_test_utils_common.utility_functions import (
     skip_for_blackhole,
 )
 
+
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 DEVICE_PARAMS_L1_SMALL_SIZE = [{"l1_small_size": 0}]
 # atol for the non-tile-aligned regressions, matching the tile-aligned specify_grid cases.
 NON_TILE_ALIGNED_ATOL = 0.08
