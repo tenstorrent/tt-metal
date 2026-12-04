@@ -398,7 +398,8 @@ struct watcher_msg_t {
 
 // Written by the Blackhole BRISC L1 ECC interrupt handler before it halts the core. The fields up to reason are ARC's
 // tile event header: ARC forwards the event (type, cause = reason) to the host and clears the magic. The host reads
-// the other fields from L1. Values are in hostdev/l1_ecc_halt_constants.h.
+// the other fields from L1. The magic and type are in hostdev/device_events.h, the other values in
+// hostdev/l1_ecc_halt_constants.h.
 struct l1_ecc_halt_msg_t {
     volatile uint32_t magic;
     volatile uint16_t type;

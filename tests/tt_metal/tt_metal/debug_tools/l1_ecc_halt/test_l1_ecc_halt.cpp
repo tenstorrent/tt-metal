@@ -32,6 +32,7 @@
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "impl/context/metal_context.hpp"
 #include <internal/l1_ecc_halt.hpp>
@@ -378,7 +379,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     EXPECT_EQ(record_.view().reason(), L1_ECC_HALT_REASON_UNEXPECTED);
     // The handler selects other views before it halts, so only the interrupt enables are checked.
     EXPECT_EQ(record_.view().ecc_ctrl() & ~ECC_CTRL_VIEW_MASK, l1_ecc_ctrl_irq_enables);
-    EXPECT_EQ(record_.view().type(), l1_ecc_halt_event_type);
+    EXPECT_EQ(record_.view().type(), DEVICE_EVENT_L1_ECC_HALT);
 
     // BRISC announced the record to ARC through the PMM. ARC firmware that handles the message clears the mailbox word
     // and the record's magic; without such firmware, both keep what BRISC wrote.
@@ -388,7 +389,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
         arc_pmm_message(x, y, arc_pmm_flag0, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
     const uint32_t magic = record_.view().magic();
     const bool arc_forwarded = pmm_word == 0 && magic == 0;
-    EXPECT_TRUE(arc_forwarded || (pmm_word == pmm_sent && magic == l1_ecc_halt_record_magic))
+    EXPECT_TRUE(arc_forwarded || (pmm_word == pmm_sent && magic == tile_event_record_magic))
         << std::hex << "PMM mailbox word 0x" << pmm_word << " (sent 0x" << pmm_sent << "), record magic 0x" << magic;
     log_info(
         tt::LogTest,
@@ -401,14 +402,14 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
 
     // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
     if (arc_forwarded && events) {
-        const uint16_t source = arc_event_source_tile(test_target_.x, test_target_.y);
+        const uint16_t source = device_event_source_tile(test_target_.x, test_target_.y);
         bool found = false;
         for (const tt::umd::DeviceEvent& e : events->read_for(16, std::chrono::milliseconds(1000)).events) {
             if (e.source != source) {
                 continue;
             }
             found = true;
-            EXPECT_EQ(e.type, l1_ecc_halt_event_type);
+            EXPECT_EQ(e.type, DEVICE_EVENT_L1_ECC_HALT);
             EXPECT_EQ(e.cause, L1_ECC_HALT_REASON_UNEXPECTED);
             EXPECT_EQ(e.data[0], record_.view().ecc_ctrl());
             EXPECT_EQ(e.data[1], record_.view().l1_counts());

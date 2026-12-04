@@ -19,6 +19,7 @@
 
 #include "context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -260,7 +261,7 @@ std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
         return std::nullopt;
     }
     return DeviceEventHandler{
-        .type = l1_ecc_halt_event_type,
+        .type = DEVICE_EVENT_L1_ECC_HALT,
         .on_event =
             [&ctx](ChipId device_id, const umd::DeviceEvent& e) {
                 log_debug(
