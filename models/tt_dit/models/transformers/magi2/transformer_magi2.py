@@ -3206,14 +3206,17 @@ class Magi2PreviewTransformer(Module):
                     moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "1") == "1",
                     lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
                     expk_bf4=get("EXPK_BF4", "0") == "1",
-                    expk_act=int(get("EXPK_ACT", "2")) or None)  # fmt: skip  (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
+                    expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
+                    sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
+                    bf4_linears=[s for s in get("BF4", "").split("/") if s])  # fmt: skip  a64: bfloat4_b weights
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
                           fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
-                          expk_bf4: bool = False, expk_act=None) -> None:  # fmt: skip
+                          expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
+                          bf4_linears=()) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3239,6 +3242,9 @@ class Magi2PreviewTransformer(Module):
         `lp_idx`: with the expert kernel, the routing index / combine_idx kernels as lossless (MAGI2_LP_IDX=1, default;
         0 = the ttnn index ops: scatter, cumsum, untilize, ~0.6 ms more per MoE layer and sequence, job 252426);
         `expk_bf4`: the expert kernel's weights in bfloat4_b (MAGI2_LP_EXPK_BF4=1; bf8_weights needed).
+        `sdpa_approx` (a64): the ring SDPA with math_approx_mode (approximate exp; MAGI2_LP_SDPA_APPROX=1);
+        `bf4_linears` (a64): linears whose attribute name contains one of these strings with bfloat4_b weights
+        (MAGI2_LP_BF4="down_proj/fc2", "/"-separated; irreversible within a process, as bf8).
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -3250,6 +3256,10 @@ class Magi2PreviewTransformer(Module):
         cfg, expert_cfg = mk(fidelity), mk(expert_fidelity)
         fused_cfg = mk(ttnn.MathFidelity.LoFi, False) if expert_fidelity == ttnn.MathFidelity.LoFi else None
         sdpa_cfg = mk(sdpa_fidelity, False)
+        if sdpa_approx:
+            sdpa_cfg = ttnn.init_device_compute_kernel_config(
+                dev.arch(), math_fidelity=sdpa_fidelity, math_approx_mode=True, fp32_dest_acc_en=False,
+                packer_l1_acc=False)  # fmt: skip
         swiglu_kw = {"dtype": ttnn.bfloat8_b if bf8_hidden else ttnn.bfloat16, "f32": not bf16_swiglu}
         self.release_trace()  # captured with the previous settings
         from . import layers_magi2 as lm
@@ -3263,11 +3273,15 @@ class Magi2PreviewTransformer(Module):
 
         lofi_cfg = mk(ttnn.MathFidelity.LoFi)
         for name, mod in walk(self):
-            if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
+            if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b):
                 mod.compute = lofi_cfg if any(s in name for s in lofi_linears) else cfg
                 if bf8_weights and mod.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
                     mod.weight.dtype = ttnn.bfloat8_b
+                    mod.weight.data = w
+                if any(s in name for s in bf4_linears) and mod.weight.dtype != ttnn.bfloat4_b:
+                    w = ttnn.typecast(mod.weight.data, ttnn.bfloat4_b)
+                    mod.weight.dtype = ttnn.bfloat4_b
                     mod.weight.data = w
             elif isinstance(mod, CoreMultiHeadMoE):
                 if mod.bf8_experts != bf8_weights:  # expert weights made again (in the new dtype) at the next call
@@ -3298,7 +3312,8 @@ class Magi2PreviewTransformer(Module):
                               "sdpa_fidelity": str(sdpa_fidelity),
                               "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
-                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act}  # fmt: skip
+                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act,
+                              "sdpa_approx": sdpa_approx, "bf4_linears": list(bf4_linears)}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:

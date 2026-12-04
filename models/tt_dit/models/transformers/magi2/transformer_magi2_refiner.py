@@ -484,10 +484,15 @@ class Magi2RefinerTransformer(Module):
         # PCC vs lossless 0.9986; HiFi2 without kv8: 9.27 s, 0.99997)
         return {"fidelity": f("MAGI2_RLP_FIDELITY", "LoFi"), "sdpa_fidelity": f("MAGI2_RLP_SDPA", "LoFi"),
                 "bf8_weights": os.environ.get("MAGI2_RLP_BF8", "1") == "1",
-                "kv8": os.environ.get("MAGI2_RLP_KV8", "1") == "1"}  # fmt: skip
+                "kv8": os.environ.get("MAGI2_RLP_KV8", "1") == "1",
+                # a64: approximate exp in the window attention (MAGI2_RLP_SDPA_APPROX=1); bf4 weights for linears
+                # whose name contains one of MAGI2_RLP_BF4 ("up_gate_proj/down_proj", "/"-separated)
+                "sdpa_approx": os.environ.get("MAGI2_RLP_SDPA_APPROX", "0") == "1",
+                "bf4_linears": [s for s in os.environ.get("MAGI2_RLP_BF4", "").split("/") if s]}  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, sdpa_fidelity=ttnn.MathFidelity.HiFi2,
-                          bf8_weights: bool = True, kv8: bool = False) -> None:  # fmt: skip
+                          bf8_weights: bool = True, kv8: bool = False, sdpa_approx: bool = False,
+                          bf4_linears=()) -> None:  # fmt: skip
         RF["kv8"] = kv8  # a51: the attention's K / V in bfloat8_b
         """The refiner's lossy configuration (a45; the pipeline applies it with MAGI2_LOW_PRECISION=1): the layers'
         linears at `fidelity` (fp32 accumulation kept) with bfloat8_b weights, the window attention at
@@ -497,18 +502,28 @@ class Magi2RefinerTransformer(Module):
         mk = lambda fid, acc=True: ttnn.init_device_compute_kernel_config(  # noqa: E731
             dev.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc)
         cfg, sdpa_cfg = mk(fidelity), mk(sdpa_fidelity, False)
+        if sdpa_approx:
+            sdpa_cfg = ttnn.init_device_compute_kernel_config(
+                dev.arch(), math_fidelity=sdpa_fidelity, math_approx_mode=True, fp32_dest_acc_en=False,
+                packer_l1_acc=False)  # fmt: skip
+        names = ("linear_qkv", "linear_g", "linear_proj", "up_gate_proj", "down_proj")
         for layer in self.layers:
             att, mlp = layer.attention, layer.mlp
-            for lin in (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj):
+            for name, lin in zip(names, (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj)):
                 lin.compute = cfg
                 if bf8_weights and lin.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(lin.weight.data, ttnn.bfloat8_b)
                     lin.weight.dtype = ttnn.bfloat8_b
                     lin.weight.data = w
+                if any(s in name for s in bf4_linears) and lin.weight.dtype != ttnn.bfloat4_b:
+                    w = ttnn.typecast(lin.weight.data, ttnn.bfloat4_b)
+                    lin.weight.dtype = ttnn.bfloat4_b
+                    lin.weight.data = w
             att.sdpa_compute = sdpa_cfg
             layer.__dict__.pop("_rows_w", None)
         self.low_precision = {"fidelity": str(fidelity), "sdpa_fidelity": str(sdpa_fidelity),
-                              "bf8_weights": bf8_weights}  # fmt: skip
+                              "bf8_weights": bf8_weights, "sdpa_approx": sdpa_approx,
+                              "bf4_linears": list(bf4_linears)}  # fmt: skip
         logger.info(f"refiner DiT low-precision configuration: {self.low_precision}")
 
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:

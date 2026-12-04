@@ -1047,6 +1047,98 @@ def test_full_size_step_time(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_full_size_lp_ab(mesh_device):
+    """a64: same-job A/B of low-precision configurations at full size (test_full_size_step_time's CFG step, untraced):
+    lossless first (warm-up + MAGI2_AB_REPS timed steps, its output the reference), then each configuration of
+    MAGI2_LP_AB ("name:KEY=v+KEY=v;name2:...", keys as low_precision_env's MAGI2_LP_* without the prefix; the first
+    is the LP reference; irreversible ones such as BF4 last) warmed up once, then MAGI2_AB_REPS rounds over all
+    configurations in turn (alternated). Per configuration: step times, and the output's PCC / relative RMSE vs
+    lossless and vs the first LP configuration. Writes lp_ab.json."""
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+    specs = [tuple(s.split(":", 1)) for s in os.environ.get("MAGI2_LP_AB", "default:").split(";") if ":" in s]
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return round(time.time() - t0, 4), [tuple(t.clone().float() for t in o) for o in out]
+
+    def compare(outs, ref):
+        res = []
+        for o1, o2 in zip(outs, ref):
+            for a, b in zip(o1, o2):
+                a, b = a.double().flatten(), b.double().flatten()
+                pcc = float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+                res.append({"pcc": round(pcc, 6), "rel_rmse": round(float((a - b).pow(2).mean().sqrt() / b.std()), 5)})
+        return res
+
+    res = {"tokens": [s.n for s in seqs], "lossless": {"times": []}}
+    step()  # warm-up
+    for _ in range(reps):
+        dt, ref = step()
+        res["lossless"]["times"].append(dt)
+    logger.info(f"LP AB lossless {res['lossless']}")
+
+    def apply(spec):
+        model.set_low_precision(**model.low_precision_env(spec))
+        model.prepare_expert_weights()
+
+    outs = {}
+    irreversible = lambda s: "BF4=" in s  # noqa: E731  (bf4 weights stay: measured after the alternated rounds)
+
+    def warm(name, spec):
+        try:
+            apply(spec)
+            res[name] = {"spec": spec, "config": dict(model.low_precision), "times": [], "first_s": step()[0]}
+            return True
+        except Exception as e:  # noqa: BLE001 - recorded, the others still run
+            res[name] = {"spec": spec, "error": f"{type(e).__name__}: {e}"}
+            logger.warning(f"LP AB {name} failed: {res[name]['error']}")
+            return False
+
+    live = [(n, s) for n, s in specs if not irreversible(s) and warm(n, s)]
+    for _ in range(reps):
+        for name, spec in live:
+            apply(spec)
+            dt, outs[name] = step()
+            res[name]["times"].append(dt)
+            logger.info(f"LP AB {name}: {dt:.4f} s")
+    for name, spec in specs:
+        if irreversible(spec) and warm(name, spec):
+            for _ in range(reps):
+                dt, outs[name] = step()
+                res[name]["times"].append(dt)
+                logger.info(f"LP AB {name}: {dt:.4f} s")
+            live.append((name, spec))
+    for name, _ in live:
+        r = res[name]
+        r["mean_s"] = round(sum(r["times"]) / len(r["times"]), 4)
+        r["vs_lossless"] = compare(outs[name], ref)
+        r["vs_first_lp"] = compare(outs[name], outs[live[0][0]])
+        logger.info(f"LP AB {name}: mean {r['mean_s']} s, vs lossless {r['vs_lossless']}")
+    res["lossless"]["mean_s"] = round(sum(res["lossless"]["times"]) / reps, 4)
+    logger.info(f"LP AB {json.dumps(res, default=str)}")
+    with open(os.path.join(out_dir, "lp_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+
+
+@MESH
 @pytest.mark.timeout(900)
 def test_full_size_router_ab(mesh_device):
     """a60: same-job A/B of the router logits route at full size (test_full_size_step_time's lossless CFG step,
@@ -1439,8 +1531,14 @@ def _refiner_switch(cfg: str, model=None) -> None:
     toks0 = set(cfg.split("+"))
     if model is not None and (toks0 & {"lp2", "lp0"}):
         f = ttnn.MathFidelity.LoFi if "lp0" in toks0 else ttnn.MathFidelity.HiFi2
-        if getattr(model, "low_precision", None) is None or model.low_precision.get("fidelity") != str(f):
-            model.set_low_precision(fidelity=f, sdpa_fidelity=f, bf8_weights=True)
+        # a64: lpax (approximate exp in the window attention), lpbf4 (MLP weights bf4), lpbf4all (all linears bf4;
+        # bf4 is irreversible: put it last)
+        ax = "lpax" in toks0
+        bf4 = ["up_gate_proj", "down_proj"] if "lpbf4" in toks0 else (["linear", "proj"] if "lpbf4all" in toks0 else [])
+        lp = getattr(model, "low_precision", None)
+        if (lp is None or lp.get("fidelity") != str(f) or lp.get("sdpa_approx", False) != ax
+                or (bf4 and lp.get("bf4_linears", []) != bf4)):  # fmt: skip
+            model.set_low_precision(fidelity=f, sdpa_fidelity=f, bf8_weights=True, sdpa_approx=ax, bf4_linears=bf4)
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
