@@ -9,7 +9,7 @@
 //   A, per direction d: part (k, pp) (k = 0 .. S - 1, pp < RC) when A(d, k, pp, l) of every link are set -> READY_A[d]
 //      += 1 (combine readers: the previous device's sum; parts of k = S - 1 are this device's final output, counted
 //      only so the program ends after they landed);
-//   Y: the hub semaphore MR_YDONE (one increment per expert core and hop) reaches NE (k + 1) -> MR_YREADY += 1.
+//   Y: hop k's counter (slot word YW + k, one increment per expert core) reaches NE -> MR_YREADY += 1.
 // The slots live in a persistent L1 buffer on this core (a peer may write before this program starts) and are cleared
 // once counted (each is set once per call).
 // Compile-time args: 0 cores in rectangle A, 1 in B, 2 in C (0: none).
@@ -29,7 +29,8 @@ void kernel_main() {
     constexpr uint32_t NAP = S * RC;  // parts per direction
     const uint32_t slot_base = get_common_arg_val<uint32_t>(0);
     volatile tt_l1_ptr uint32_t* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base);
-    volatile tt_l1_ptr uint32_t* ydone = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MR_YDONE));
+    // per-hop y counters after the A slots (sized for 32 parts per direction): one increment per expert core and hop
+    constexpr uint32_t YW = XW + 2 * 32 * L;
     auto rect = [&](uint32_t base, uint32_t addr) {
         const uint32_t x0 = get_common_arg_val<uint32_t>(base), y0 = get_common_arg_val<uint32_t>(base + 1);
         const uint32_t x1 = get_common_arg_val<uint32_t>(base + 2), y1 = get_common_arg_val<uint32_t>(base + 3);
@@ -106,7 +107,8 @@ void kernel_main() {
                 }
             }
         }
-        if (ky < S && *ydone >= NE * (ky + 1)) {
+        if (ky < S && slots[YW + ky] >= NE) {  // every expert core wrote hop ky's y
+            slots[YW + ky] = 0;
             MR_ST(8 + ky);
             bump(MR_YREADY);
             ++ky;

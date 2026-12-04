@@ -83,8 +83,10 @@ void kernel_main() {
     uint32_t gmask[S], glast[S];
 #if EX_MRING
     ring_seg::mring_groups<S>(get_common_arg_val<uint32_t>(5), gmask, glast);
-    const uint64_t ydone_hub = get_noc_addr(get_common_arg_val<uint32_t>(6), get_common_arg_val<uint32_t>(7),
-                                            get_semaphore(EX_YDONE_SEM));
+    // per-hop counters (a word per hop in the gate's persistent L1, common arg 8): a core may finish hop k + 1
+    // before another finishes hop k, so one running count would not say that hop k's y is complete
+    const uint32_t gx_ = get_common_arg_val<uint32_t>(6), gy_ = get_common_arg_val<uint32_t>(7);
+    const uint32_t ydone_base = get_common_arg_val<uint32_t>(8);
 #else
     ring_seg::groups<S>(get_common_arg_val<uint32_t>(5), EX_HOPG, gmask, glast);
 #endif
@@ -233,7 +235,7 @@ void kernel_main() {
 #if EX_RING
 #if EX_MRING
     noc.async_write_barrier();  // this hop's y rows landed (each tile-row's writes were already barriered)
-    noc_semaphore_inc(ydone_hub, 1);
+    noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * hop), 1);
     noc_async_atomic_barrier();
 #endif
     }  // hop

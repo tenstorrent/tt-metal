@@ -141,9 +141,10 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     gate = ttnn.CoreCoord(gx - 1, gy - 1 - split * nsend)  # split: the gate on its own core below the senders
     rc = MR["parts"]
     xw = 2 * s_ring * links
-    # (sized for the most parts: S RC <= 32 per direction)
+    # x slots, accumulator slots (sized for the most parts: S RC <= 32 per direction), per-hop y counters
+    yw = xw + 2 * 32 * links
     slots = _persist(("slots", id(mesh), xw, split), lambda: _l1_zeros(
-        mesh, ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)]), 1, 16 * ((xw + 2 * 32 * links + 15) // 16)))
+        mesh, ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)]), 1, 16 * ((yw + s_ring + 15) // 16)))
     done = _persist(("done", id(mesh), nsend), lambda: _l1_zeros(
         mesh, ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(gx - 1, gy - nsend), ttnn.CoreCoord(gx - 1, gy - 1))]),
         nsend, 32))  # fmt: skip
@@ -176,7 +177,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     for (_, prog), r in zip(mesh_prog, per_prog):
         k = prog.kernels
         k[0].common_runtime_args = a[:7] + [r]  # expert reader
-        k[1].common_runtime_args = [a[8], 0, a[4], a[2], a[6], r, gate_noc.x, gate_noc.y]  # expert writer
+        k[1].common_runtime_args = [a[8], 0, a[4], a[2], a[6], r, gate_noc.x, gate_noc.y, a[7] + 4 * yw]  # experts
         k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
         k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
         k[6].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
@@ -377,7 +378,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
                 read_rt[core.x][core.y] = [k // 2, k % 2]
             kernels = [
                 kd("reader_experts.cpp", ec, ex_reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), ex_defines),
-                kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 8, ttnn.WriterConfigDescriptor(), ex_defines),
+                kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 9, ttnn.WriterConfigDescriptor(), ex_defines),
                 kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
                 kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor(), rc_defines),
                 kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor(),
