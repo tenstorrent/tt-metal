@@ -1246,17 +1246,30 @@ void D2HStreamService::read_from_tensor(ttsl::Span<std::byte> bytes, ttsl::Span<
         const size_t rows = sshape.volume() / sshape[rank - 1];
         const auto& dhb = host_tensor.host_storage().host_tensor().buffer();
 
+        const auto& topo = host_tensor.tensor_topology();
+        const auto& dist_shape = topo.distribution_shape();
+        const auto& topo_coords = topo.mesh_coords();
+        TT_FATAL(
+            topo_coords.size() == dist_shape.mesh_size(),
+            "D2HStreamService::read_from_tensor: topology coord count {} != distribution size {}",
+            topo_coords.size(),
+            dist_shape.mesh_size());
+
         // Validate shards and compute destination offsets before spawning worker threads (avoid uncaught throws).
+        // Walk distribution-space coordinates so mappers with mesh_shape_override (e.g. flattened 1D sharding over
+        // a 2D physical mesh) apply placements in distribution space while fetching each shard by its physical coord.
         struct ShardWork {
             std::vector<size_t> off;
             ttsl::Span<const std::byte> src;
         };
         std::vector<ShardWork> work;
-        work.reserve(dhb.shard_coords().size());
+        work.reserve(topo_coords.size());
         std::set<std::vector<size_t>> seen_offsets;
-        for (const auto& coord : dhb.shard_coords()) {
+        size_t topo_idx = 0;
+        for (const auto& dist_coord : distributed::MeshCoordinateRange(dist_shape)) {
+            const auto& phys_coord = topo_coords[topo_idx++];
             std::vector<size_t> off(rank, 0);
-            for (size_t m = 0; m < placements.size() && m < coord.dims(); ++m) {
+            for (size_t m = 0; m < placements.size() && m < dist_coord.dims(); ++m) {
                 std::visit(
                     [&](auto&& arg) {
                         using T = std::decay_t<decltype(arg)>;
@@ -1267,7 +1280,7 @@ void D2HStreamService::read_from_tensor(ttsl::Span<std::byte> bytes, ttsl::Span<
                                 "D2HStreamService::read_from_tensor: shard dim {} out of range for rank {}",
                                 arg.dim,
                                 rank);
-                            off[static_cast<size_t>(d)] = static_cast<size_t>(coord[m]) * sshape[d];
+                            off[static_cast<size_t>(d)] = static_cast<size_t>(dist_coord[m]) * sshape[d];
                         }
                     },
                     placements[m]);
@@ -1284,7 +1297,7 @@ void D2HStreamService::read_from_tensor(ttsl::Span<std::byte> bytes, ttsl::Span<
                     sshape[d],
                     gshape[d]);
             }
-            auto shard = dhb.get_shard(coord);
+            auto shard = dhb.get_shard(phys_coord);
             TT_FATAL(shard.has_value(), "D2HStreamService::read_from_tensor: shard missing after read");
             const auto src = shard->view_bytes();
             TT_FATAL(

@@ -35,6 +35,9 @@ def _recv_exact(conn: socket.socket, view: memoryview) -> bool:
     return True
 
 
+_CANCELLED = object()
+
+
 class Ring:
     def __init__(self, path: str, slots: int, slot_bytes: int):
         self.slots = slots
@@ -43,7 +46,7 @@ class Ring:
         self.cv = threading.Condition()
         self.written = 0  # slots handed out
         self.consumed = 0
-        self.meta = [None] * slots  # (header tuple, ready flag)
+        self.meta = [None] * slots  # header tuple, _CANCELLED, or None while receiving
         self.lag_s = 0.0
 
     def acquire(self) -> int:
@@ -66,26 +69,39 @@ class Ring:
             self.meta[k % self.slots] = hdr
             self.cv.notify_all()
 
+    def cancel(self, k: int) -> None:
+        with self.cv:
+            self.meta[k % self.slots] = _CANCELLED
+            self.cv.notify_all()
+
 
 def serve(conn: socket.socket, ring: Ring, stats: dict, lock: threading.Lock) -> None:
     hdr_buf = bytearray(FRAME.size)
     while True:
-        if not _recv_exact(conn, memoryview(hdr_buf)):
+        try:
+            if not _recv_exact(conn, memoryview(hdr_buf)):
+                return
+        except OSError:
             return
         hdr = FRAME.unpack(hdr_buf)
         assert hdr[0] == FRAME_MAGIC, f"bad frame magic {hdr[0]!r}"
-        nbytes = hdr[8]
-        assert nbytes <= ring.slot_bytes, f"frame of {nbytes} B > slot of {ring.slot_bytes} B"
+        total_bytes = hdr[8] + hdr[9] + hdr[10]
+        assert total_bytes <= ring.slot_bytes, f"frame of {total_bytes} B > slot of {ring.slot_bytes} B"
         k = ring.acquire()
-        if not _recv_exact(conn, ring.view(k, nbytes)):
-            return
+        try:
+            if not _recv_exact(conn, ring.view(k, total_bytes)):
+                ring.cancel(k)
+                return
+        except Exception:
+            ring.cancel(k)
+            raise
         ring.publish(k, hdr)
         now = time.perf_counter()
         with lock:
             stats["t_first"] = stats["t_first"] or now
             stats["t_last"] = now
             stats["frames"] += 1
-            stats["bytes"] += FRAME.size + nbytes
+            stats["bytes"] += FRAME.size + total_bytes
 
 
 def consume(ring: Ring, stats: dict) -> None:
@@ -95,13 +111,24 @@ def consume(ring: Ring, stats: dict) -> None:
             while ring.consumed >= ring.written or ring.meta[k % ring.slots] is None:
                 ring.cv.wait()
             hdr = ring.meta[k % ring.slots]
-        if hdr[9]:
-            if zlib.crc32(ring.view(k, hdr[8])) != hdr[9]:
+        if hdr is _CANCELLED:
+            with ring.cv:
+                ring.consumed += 1
+                ring.cv.notify_all()
+            continue
+        pos_bytes, col_bytes, payload_bytes, crc_want = hdr[8], hdr[9], hdr[10], hdr[11]
+        total_bytes = pos_bytes + col_bytes + payload_bytes
+        if crc_want:
+            if zlib.crc32(ring.view(k, total_bytes)) != crc_want:
                 stats["crc_bad"] += 1
                 print(f"[tap-rx] CRC MISMATCH stage {hdr[1]} slot {hdr[2]} [{hdr[3]}, {hdr[4]})", flush=True)
             else:
                 stats["crc_ok"] += 1
-        if hdr[8] != hdr[5] * hdr[6] * hdr[7] * 2 or hdr[6] != hdr[4] - hdr[3]:
+        partial = pos_bytes > 0 or col_bytes > 0
+        shape_ok = payload_bytes == hdr[5] * hdr[6] * hdr[7] * 2 and (
+            (pos_bytes == hdr[6] * 4 and col_bytes == hdr[7] * 4) if partial else (hdr[6] == hdr[4] - hdr[3])
+        )
+        if not shape_ok:
             stats["shape_bad"] += 1
         with ring.cv:
             ring.consumed += 1

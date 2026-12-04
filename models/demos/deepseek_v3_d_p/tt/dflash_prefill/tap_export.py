@@ -220,11 +220,11 @@ class DFlashTapExport:
         logger.info(f"[dflash-taps] sidecar {self.sidecar_path}: {info}")
 
     def gate(self) -> None:
-        """Before a replay: publish the sidecar (first replay), then wait until the reader has drained enough that
-        this replay's send has a free FIFO slot."""
+        """Before a replay: publish the sidecar (first replay), then wait until all prior transfers have been
+        drained so the shared backing tensor and metadata slot are never overwritten while in flight."""
         if not self._sidecar_written:
             self._write_sidecar()
-        need = self.warmup_transfers + self.replays - (self.fifo_transfers - 1)
+        need = self.warmup_transfers + self.replays
         t0 = time.perf_counter()
         while need > 0:
             if self._done is None and os.path.exists(self.done_path):

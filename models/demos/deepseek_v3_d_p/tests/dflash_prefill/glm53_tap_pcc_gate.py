@@ -80,7 +80,8 @@ def main() -> None:
     print(f"[gate] exported layers {exported}; drafter targets {targets}; fc {tuple(w.shape)} fp32")
 
     results = {}
-    worst = 1.0
+    worst = float("inf")
+    evaluated = 0
     for slot, name in sorted(slots.items()):
         g = torch.load(os.path.join(a.golden, "traces", f"{name}.pt"), map_location="cpu", weights_only=False)
         gold = g["reduced_hidden"].float()
@@ -112,7 +113,10 @@ def main() -> None:
                 r["ranges"] = ranges
                 res[key] = r
                 if sh == 0 and off == 0:
+                    if not np.isfinite(r["pcc"]):
+                        raise SystemExit(f"[gate] FAIL: non-finite PCC ({r['pcc']}) for slot {slot} {name}")
                     worst = min(worst, r["pcc"])
+                    evaluated += 1
             del red, feats
         results[name] = res
         line = " ".join(
@@ -122,10 +126,15 @@ def main() -> None:
         base = res.get("shift+0_off+0")
         if base:
             print(f"[gate]   ranges: " + ", ".join(f"[{k}] {v:.5f}" for k, v in base["ranges"].items()), flush=True)
-    print(f"[gate] min PCC (shift 0, offset 0) over requests: {worst:.5f}")
     if a.out:
         json.dump(results, open(a.out, "w"), indent=1)
-    if a.threshold and worst < a.threshold:
+    if evaluated != len(slots):
+        raise SystemExit(
+            f"[gate] FAIL: evaluated shift 0 / offset 0 for only {evaluated}/{len(slots)} prompt slots "
+            f"(exported layers {exported} missing targets {targets})"
+        )
+    print(f"[gate] min PCC (shift 0, offset 0) over requests: {worst:.5f}")
+    if a.threshold and (not np.isfinite(worst) or worst < a.threshold):
         raise SystemExit(f"[gate] FAIL: min PCC {worst:.5f} < {a.threshold}")
 
 

@@ -100,11 +100,12 @@ class TapStream:
         return positions, taps[:, order][:, :, self.hidden_cols]
 
 
-# One frame per chunk and stage: this header, then the real rows [n_taps, rows, hidden_cols] bf16 bits.
+# One frame per chunk and stage: header, optional uint32 positions + uint32 hidden_cols (when partial host),
+# then the real rows [n_taps, rows, hidden_cols] bf16 bits.
 FRAME = struct.Struct(
-    "<4sIIIIIIIQI"
-)  # magic, stage, slot, pos_start, pos_end, n_taps, rows, hidden_cols, nbytes, crc32
-FRAME_MAGIC = b"DFT1"
+    "<4sIIIIIIIIIQI"
+)  # magic, stage, slot, pos_start, pos_end, n_taps, rows, hidden_cols, pos_bytes, col_bytes, nbytes, crc32
+FRAME_MAGIC = b"DFT2"
 
 
 class TapSender:
@@ -129,21 +130,55 @@ class TapSender:
         self.crc_s = 0.0
         self.bytes = 0
 
-    def send(self, slot: int, start: int, end: int, rows: np.ndarray) -> None:
+    def send(
+        self,
+        slot: int,
+        start: int,
+        end: int,
+        rows: np.ndarray,
+        positions: np.ndarray | None = None,
+        hidden_cols: np.ndarray | None = None,
+    ) -> None:
         rows = np.ascontiguousarray(rows)
         buf = memoryview(rows).cast("B")
+        pos_buf = (
+            memoryview(np.ascontiguousarray(positions, dtype=np.uint32)).cast("B") if positions is not None else b""
+        )
+        col_buf = (
+            memoryview(np.ascontiguousarray(hidden_cols, dtype=np.uint32)).cast("B") if hidden_cols is not None else b""
+        )
         t0 = time.perf_counter()
-        crc = zlib.crc32(buf) if self.checksum else 0
+        if self.checksum:
+            crc = zlib.crc32(pos_buf)
+            crc = zlib.crc32(col_buf, crc)
+            crc = zlib.crc32(buf, crc)
+        else:
+            crc = 0
         t1 = time.perf_counter()
         hdr = FRAME.pack(
-            FRAME_MAGIC, self.stage, slot, start, end, rows.shape[0], rows.shape[1], rows.shape[2], buf.nbytes, crc
+            FRAME_MAGIC,
+            self.stage,
+            slot,
+            start,
+            end,
+            rows.shape[0],
+            rows.shape[1],
+            rows.shape[2],
+            len(pos_buf),
+            len(col_buf),
+            buf.nbytes,
+            crc,
         )
         self.sock.sendall(hdr)
+        if pos_buf:
+            self.sock.sendall(pos_buf)
+        if col_buf:
+            self.sock.sendall(col_buf)
         self.sock.sendall(buf)
         t2 = time.perf_counter()
         self.crc_s += t1 - t0
         self.send_s += t2 - t1
-        self.bytes += FRAME.size + buf.nbytes
+        self.bytes += FRAME.size + len(pos_buf) + len(col_buf) + buf.nbytes
 
 
 def drain(sid: str, a, spec) -> None:
@@ -187,7 +222,10 @@ def drain(sid: str, a, spec) -> None:
             dumped.add((slot, start, end))
         if sender is not None:
             positions, rows = s.real_rows(taps, start, end)
-            sender.send(slot, start, end, rows)
+            if s.full:
+                sender.send(slot, start, end, rows)
+            else:
+                sender.send(slot, start, end, rows, positions=positions, hidden_cols=s.hidden_cols)
         t2 = time.perf_counter()
         print(
             f"[tap-reader] {sid} transfer {n}: slot {slot} [{start}, {end}) read {(t1 - t0) * 1e3:.1f} ms "
