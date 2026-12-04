@@ -134,11 +134,15 @@ class DeviceState:
             self.qsa_stage.write(next(iter(self.qsa.values())), "pos", [p] * self.ndev)
 
     # ------------------------------------------------------------------------------------------ prefilled state
-    def load_prefilled(self, golden_dir, user_slots, *, sampling: dict | None = None, positions=True) -> dict:
+    def load_prefilled(
+        self, golden_dir, user_slots, *, sampling: dict | None = None, positions=True, fill_to: int | None = None
+    ) -> dict:
         """Write cache_after_prefill of `golden_dir` (a path, or {slot: path}) into `user_slots`; slots not listed are
         zeroed / inactive (GDN state, KV, kc, tail). The decode row of every slot gets the golden's step-0 input
         (token ids[P], position P, ctx (ids[P-2], ids[P-1])) and `sampling` (dict temp / top_k / top_p / seed; default
-        greedy). Returns {slot: dict(P, token, ids)}. Records `ple_rings` for apply_ple."""
+        greedy). Returns {slot: dict(P, token, ids)}. Records `ple_rings` for apply_ple.
+        fill_to (timing at long context only): the QSA caches are extended to fill_to tokens with random k / v and
+        compressed keys at the prefill's per-dim mean / std (seeded; no exact duplicates, unlike tiling)."""
         t0 = time.time()
         slots = list(user_slots)
         gd = golden_dir if isinstance(golden_dir, dict) else {u: golden_dir for u in slots}
@@ -176,7 +180,7 @@ class DeviceState:
                 self.ple_rings = [ring.get(u, torch.zeros(9, 8192)) for u in range(max(ring) + 1)]
         # ---- QSA layers
         users = [None] * 32
-        P_of = {u: info[u]["P"] for u in slots}
+        P_of = {u: (fill_to or info[u]["P"]) for u in slots}
         for L in self.layers:
             if L not in QSA_LAYERS:
                 continue
@@ -191,9 +195,21 @@ class DeviceState:
                     tail = torch.zeros(R.GROUP, R.IXD)
                     tr = cache["qsa.idx_tail_raw"]
                     tail[: tr.shape[0]] = tr
+                    n = kv.shape[0]
+                    if fill_to is not None and fill_to > n:
+                        g = torch.Generator().manual_seed(1000 * L + c)
+
+                        def ext(x, rows):
+                            r = torch.randn(rows - x.shape[0], x.shape[1], generator=g) * x.std(0) + x.mean(0)
+                            return torch.cat([x, r]).to(torch.bfloat16).float()
+
+                        n = fill_to
+                        kv, kc = ext(kv, n), ext(kc, n // R.GROUP)
+                        tail = torch.zeros(R.GROUP, R.IXD)
+                        tail[: n % R.GROUP] = torch.randn(n % R.GROUP, R.IXD, generator=g) * tr.float().std()
                     for u in slots:
                         if info[u]["dir"] == d:
-                            ucs[u] = R.UserCache(kv, kc, tail, kv.shape[0])
+                            ucs[u] = R.UserCache(kv, kc, tail, n)
                 per_chip.append(paged_caches(ucs, self.bt, self.num_blocks))
             t = self.qsa[L]
             self.qsa_stage.write(t, "kv", [p[0] for p in per_chip])

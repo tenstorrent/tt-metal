@@ -254,7 +254,9 @@ def run(args):
     try:
         t0 = time.time()
         st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir)
-        st.load_prefilled(gdir, range(B))
+        # --fill: the QSA caches extended to --time-pos with random keys at the prefill's statistics (timing only: the
+        # correctness checks then fail by construction); without it the cache past P is empty (all-tie top-k)
+        st.load_prefilled(gdir, range(B), fill_to=args.time_pos if args.fill else None)
         res["state_s"] = time.time() - t0
         ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=args.gaps,
                          head=args.head)  # fmt: skip
@@ -386,6 +388,7 @@ def main():
         help="40 layers + head vs the fp32 reference that follows the device's near-tie router flips",
     )
     p.add_argument("--gaps", action="store_true", help="device timeline per program (run with QMK_NO_POOL=1)")
+    p.add_argument("--fill", action="store_true", help="--time-pos: random QSA caches up to it (timing only)")
     p.add_argument("--time-pos", type=int, default=None, help="timing with the decode rows at this position")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
