@@ -132,11 +132,10 @@ class _Gold:
 def mesh_device():
     from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import fabric
 
-    fabric.set_from_env()  # ML4_FABRIC / ML4_FABRIC_PAYLOAD; default 1D ring
+    fabric.set_from_env()  # ML4_FABRIC / ML4_FABRIC_PAYLOAD (fabric.py)
     # ML4_TRACE_REGION_MB reserves a trace region; 0 (default) = traces allocated from DRAM as captured
     region = int(os.environ.get("ML4_TRACE_REGION_MB", "0")) * 1024 * 1024
-    # ML4_L1_SMALL_SIZE: the L1_SMALL carve-out (bytes) the MoE block's persistent words need (MOE_IMPL=block)
-    l1_small = int(os.environ.get("ML4_L1_SMALL_SIZE", "0"))
+    l1_small = fabric.l1_small_size()  # ML4_L1_SMALL_SIZE, else the MoE block's carve-out under MOE_IMPL=block
     kw = {"trace_region_size": region} if region else {}
     if l1_small:
         kw["l1_small_size"] = l1_small
@@ -669,7 +668,9 @@ def test_e2e_full(mesh_device):
     gold = _Gold(seq // chunk, load_file)
     result = {"golden": str(GOLDEN), "layers": meta["layers"], "seq": seq, "chunk": chunk, "compare": {}}
     result["node"] = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
-    result["fabric"] = os.environ.get("ML4_FABRIC", "ring1d")
+    from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import fabric
+
+    result["fabric"] = fabric.name()
     result["fabric_payload"] = int(os.environ.get("ML4_FABRIC_PAYLOAD", "12288")) or None
     result["partition"] = os.environ.get("SLURM_JOB_PARTITION")
 

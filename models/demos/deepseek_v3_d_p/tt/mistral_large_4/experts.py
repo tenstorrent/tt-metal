@@ -76,6 +76,35 @@ def _dump(host: ttnn.Tensor, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def slot_weight(mesh, expert_weight, n_experts: int, slot: int, m: str, dtype, cache_dir=None) -> ttnn.Tensor:
+    """Local slot ``slot``'s matrix m (w1 / w3 / w2) on every chip as a host tensor: chip (r, c) holds expert
+    32c + 4r + slot, stored [K, N] (the checkpoint's transpose). Read from cache_dir when complete; otherwise converted
+    from expert_weight(e, m) ([out, in], any float dtype) and, with a cache_dir, written there."""
+    path = Path(cache_dir) / f"slot{slot}_{m}.tensorbin" if cache_dir is not None else None
+    if path is not None and cache_complete(cache_dir):
+        return ttnn.load_tensor(path)
+    groups, group_size = mesh.shape[TP_AXIS], mesh.shape[SP_AXIS]
+    ids = torch.arange(n_experts, dtype=torch.int32).reshape(groups, group_size, n_experts // (groups * group_size))
+    stack = torch.stack(
+        [
+            expert_weight(int(ids[c, r, slot]), m).to(torch.bfloat16).t().contiguous()
+            for r in range(group_size)
+            for c in range(groups)
+        ]
+    )
+    host = ttnn.from_torch(
+        stack.reshape(group_size, groups, *stack.shape[1:]),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(0, 1)),
+    )
+    del stack
+    host = ttnn.squeeze(ttnn.squeeze(host, 0), 0)
+    if path is not None:
+        _dump(host, path)
+    return host
+
+
 class TtExperts:
     # read at call time, not build time: settings may change between runs of one loaded model
     @property
@@ -151,27 +180,7 @@ class TtExperts:
         for slot in range(self.per_chip):
             mats = {}
             for m in ("w1", "w3", "w2"):
-                path = Path(cache_dir) / f"slot{slot}_{m}.tensorbin" if cache_dir is not None else None
-                if cached:
-                    host = ttnn.load_tensor(path)
-                else:
-                    stack = torch.stack(
-                        [
-                            expert_weight(int(ids[c, r, slot]), m).to(torch.bfloat16).t().contiguous()
-                            for r in range(self.group_size)
-                            for c in range(self.groups)
-                        ]
-                    )
-                    host = ttnn.from_torch(
-                        stack.reshape(self.group_size, self.groups, *stack.shape[1:]),
-                        dtype=self.weight_dtype,
-                        layout=ttnn.TILE_LAYOUT,
-                        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(0, 1)),
-                    )
-                    del stack
-                    host = ttnn.squeeze(ttnn.squeeze(host, 0), 0)
-                    if path is not None:
-                        _dump(host, path)
+                host = slot_weight(mesh, expert_weight, n_experts, slot, m, self.weight_dtype, cache_dir)
                 mats[m] = ttnn.to_device(host, mesh, ttnn.DRAM_MEMORY_CONFIG)
             self.w.append(mats)
         if cache_dir is not None and not cached:

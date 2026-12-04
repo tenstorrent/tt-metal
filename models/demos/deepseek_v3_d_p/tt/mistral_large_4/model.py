@@ -36,6 +36,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill.op import DRAMZeroFill
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4._bringup_interface import Ctx, run_block
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import sub_device
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.attention import _stamp_sp_topology, kv_cache_storage
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import (
     SP_AXIS,
@@ -335,7 +336,7 @@ class TtModel:
         def _router_ids():  # ROUTER_OUT=topk: the router's expert ids of this chunk (None: dense routing)
             return m["router"].take_indices() if cfg.is_moe(i) else None
 
-        overlap_on = settings.get("MOE_OVERLAP") != "off"
+        overlap_on = sub_device.enabled()
         if cfg.is_moe(i) and settings.get("MOE_IMPL") == "block":
             # one MoE block call gives routed + shared; the router and shared-expert steps hand its tensors on
             fns.update(

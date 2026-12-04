@@ -46,7 +46,9 @@ class MistralLarge4Config:
     """Static model constants the runner reads off ``model_config``."""
 
     NUM_LAYERS = 72
-    # fabric packet payload the runner opens the mesh with (mistral_large_4/fabric.py); 0 = the fabric's default
+    EMB_SIZE = 6144  # (tt/moe_impl.py sizes the MoE block's packet from it)
+    # fabric packet payload the runner opens the mesh with (mistral_large_4/fabric.py: under MOE_IMPL=block at least
+    # one block row); 0 = the fabric's default
     FABRIC_PAYLOAD_SIZE = fabric.payload() or fabric.RUNNER_DEFAULT_PAYLOAD
 
 
@@ -95,6 +97,11 @@ class MistralLarge4PrefillAdapter(PrefillModelAdapter):
     # the model's residual stream [1, 1, S / 8, H / 4] per chip is TP-sharded on the hidden dim
     pipeline_activation_emb_tp_sharded = True
     hf_repo_id = "mistralai/Mistral-Large-4-1T-A52B"
+
+    @property
+    def l1_small_size(self) -> int:
+        """The L1_SMALL carve-out the mesh opens with: the MoE block's under MOE_IMPL=block (fabric.py)."""
+        return fabric.l1_small_size()
 
     def hf_model_dir(self) -> str:
         return hf_model_dir(self)

@@ -25,7 +25,8 @@ last_segments = 1  # segments of the latest finished capture (for the tests' rec
 
 
 def enabled() -> bool:
-    return settings.get("MOE_OVERLAP") == "shared_dispatch"
+    """MOE_OVERLAP=shared_dispatch on the ttnn MoE (the MoE block computes the shared expert itself)."""
+    return settings.get("MOE_OVERLAP") == "shared_dispatch" and settings.get("MOE_IMPL") != "block"
 
 
 class Overlap:

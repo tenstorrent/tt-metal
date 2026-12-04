@@ -342,18 +342,19 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 
         if settings.get("MOE_IMPL") == "block":
-            from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import checkpoint_id
             from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import moe_block
 
             if step != "experts":
                 return moe_block.Passthrough()
+            cache_dir, ckpt_id, weight = _expert_source(spec, layer)
             return moe_block.TtMoEBlockLayer(
                 mesh,
                 Config(spec.hf_dir),
                 layer,
                 lambda i, keys: _layer_weights(spec, i, keys),
-                experts_cache_dir(spec, layer),
-                checkpoint_id(spec.hf_dir),
+                cache_dir,
+                ckpt_id,
+                weight,
             )
     if step in ("mlp", "shared_expert"):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.mlp import TtMlp
@@ -367,24 +368,11 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
         cfg = Config(spec.hf_dir)
         return TtRouter(mesh, _layer_weights(spec, layer, ["gate"])["gate"], cfg.top_k, cfg.routed_scale)
     if step == "experts":
-        import torch
-
-        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import (
-            checkpoint,
-            checkpoint_id,
-            dequant,
-            expert_store,
-        )
-        from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import TtExperts, cache_complete
+        from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import TtExperts
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS
 
         cfg = Config(spec.hf_dir)
-        cache_dir = experts_cache_dir(spec, layer)
-        ckpt_id = checkpoint_id(spec.hf_dir)
-        weight = None
-        if not cache_complete(cache_dir, ckpt_id):
-            le = expert_store(checkpoint(spec.hf_dir), cfg.n_experts).get(layer)
-            weight = lambda e, m: dequant(le.w[(e, m)], le.s[(e, m)], torch.bfloat16)  # noqa: E731  (exact in bf16)
+        cache_dir, ckpt_id, weight = _expert_source(spec, layer)
         return TtExperts(
             mesh,
             weight,
@@ -395,6 +383,28 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
             checkpoint_id=ckpt_id,
         )
     raise NotImplementedError(f"no device module for {step}")
+
+
+def _expert_source(spec, layer: int):
+    """Layer ``layer``'s routed experts: (cache dir, checkpoint id, expert_weight(e, m) or None when the cache is
+    complete)."""
+    import torch
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.model import Config
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.weights import (
+        checkpoint,
+        checkpoint_id,
+        dequant,
+        expert_store,
+    )
+    from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import cache_complete
+
+    cache_dir = experts_cache_dir(spec, layer)
+    ckpt_id = checkpoint_id(spec.hf_dir)
+    if cache_complete(cache_dir, ckpt_id):
+        return cache_dir, ckpt_id, None
+    le = expert_store(checkpoint(spec.hf_dir), Config(spec.hf_dir).n_experts).get(layer)
+    return cache_dir, ckpt_id, lambda e, m: dequant(le.w[(e, m)], le.s[(e, m)], torch.bfloat16)  # (exact in bf16)
 
 
 def experts_cache_dir(spec, layer: int):

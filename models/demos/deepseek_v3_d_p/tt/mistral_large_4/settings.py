@@ -206,9 +206,9 @@ TABLE = {
     "MOE_OVERLAP": Setting(
         "shared_dispatch",
         ("off", "shared_dispatch"),
-        "shared_dispatch = the shared expert's matmuls run on grid rows 1.. while the routed experts' dispatch runs "
-        "on row 0 (two sub-devices, sub_device.py; needs MOE_REDUCE=fused); a trace capture splits at the sub-device "
-        "load / clear",
+        "MOE_IMPL=ttnn: shared_dispatch = the shared expert's matmuls run on grid rows 1.. while the routed experts' "
+        "dispatch runs on row 0 (two sub-devices, sub_device.py; needs MOE_REDUCE=fused); a trace capture splits at "
+        "the sub-device load / clear. Off under MOE_IMPL=block",
     ),
     "MM_CONFIG": Setting(
         "tuned",
@@ -264,11 +264,10 @@ TABLE = {
         "routed expert weights; bfloat4_b fits all 72 layers on one Galaxy, bfloat8_b does not",
     ),
     "MOE_IMPL": Setting(
-        "ttnn",
-        ("ttnn", "block"),
-        "ttnn: router, routed experts (experts.py) and shared expert as separate steps; block: one call of the shared "
-        "MoE block (moe_block.py; needs ML4_FABRIC=torus_xy, ML4_FABRIC_PAYLOAD=12352, an L1_SMALL carve-out and a "
-        "complete expert cache)",
+        "block",
+        ("block", "ttnn"),
+        "block: one call of the shared MoE block (moe_block.py; the mesh opens with its fabric, packet and L1_SMALL "
+        "carve-out, fabric.py); ttnn: router, routed experts (experts.py) and shared expert as separate steps",
     ),
     "MOE_BLOCK_PADDING": Setting(
         "skip",
