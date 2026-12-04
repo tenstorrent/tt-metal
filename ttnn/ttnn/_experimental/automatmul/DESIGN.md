@@ -4792,6 +4792,9 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   column-split picks the QB2 dies run fast and this die slow: q27_gateup c2 65.1 vs c1 58.3 (QB2 54.5 vs 60.5), l8_down
   c2 43.6 vs c1 33.8 (QB2 34.5 vs 33.6). Profile (`fp_model/isr/out/prof_gx.jsonl.z`): bank 0's six row-11 readers end
   11-12 us after every other bank's: ISR-1 again, made worse by the split's deeper door-4 backlog (§4 ISR-1).
+- **Validation.** Parity (05f6f30964b): cost replay 25662 / 25662 bit-exact, call path 540 / 350 / 24 on the QB2 and
+  Galaxy grids. QB2 suite (p04t01): 951 passed / 5 skipped, ccl 49 / 49, traced C++ vs Python 54 / 54 equal. Galaxy
+  (d05u08 chip 0): 951 / 5 skipped, glxmesh 142 / 142 one process per case.
 - **Rejected (measured, not landed): the request VC map and a shallower ring for the in-place stream.** g31_qkv_sl
   P1c1k1 loses to tt (29.40 vs 27.86 us): bank 0's readers (door (0,11)) end 3-4 us after the other banks' (profile
   `fp_model/isr/out/prof_p.jsonl.z`); their row-11 requests pass door 4's router on the same VC (bank & 3 = 0), the
