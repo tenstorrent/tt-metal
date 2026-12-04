@@ -218,6 +218,7 @@ scaleout:
     bh_loudbox: 240
     bh_p300: 195
     bh_quietbox_2: 195
+    bh_galaxy: 15
   stress:
     wh_galaxy_perf: 120
   integration:
