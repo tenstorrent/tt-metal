@@ -41,10 +41,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
-# PREFILL_MLA_A2AMM=0 keeps the early-Q stem and the sparse path's wkv_b2 on the TTNN chain instead of
-# ttnn.experimental.all_to_all_matmul (A/B). Read at call time.
-MLA_A2AMM = os.environ.get("PREFILL_MLA_A2AMM", "1") != "0"
-
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
 
 
@@ -82,6 +78,14 @@ class ttMLA:
     def replicates_wkv_b1(config, tp_factor: int, has_indexer: bool) -> bool:
         """Layers on the early-Q path run wkv_b1 over every head, so they load it replicated."""
         return has_indexer and ttMLA.reshards_heads_to_seq(tp_factor)
+
+    @staticmethod
+    def uses_all_to_all_matmul(config, tp_factor: int, has_indexer: bool, is_blackhole: bool) -> bool:
+        """Early-Q sparse layers on a TP group of 4 on Blackhole run the early-Q stem and wkv_b2 as
+        ttnn.experimental.all_to_all_matmul (a 4-chip group over 2 fabric links); every other layer runs the TTNN chain.
+        Those layers load wkv_b2 replicated (every head on every chip, no TP shard): the converse call applies it to
+        this chip's tokens for every head before the exchange."""
+        return is_blackhole and tp_factor == 4 and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
 
     @staticmethod
     def merges_qkv_a(config, tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
@@ -151,6 +155,7 @@ class ttMLA:
         device: ttnn.MeshDevice | None = None,
         kv_only: bool = False,
         replicate_wkv_b1: bool = False,
+        replicate_wkv_b2: bool = False,
         tp_shard_q_a_norm: bool = False,
     ) -> dict | None:
         """
@@ -167,6 +172,8 @@ class ttMLA:
             device: None for cache-only (build cache), mesh_device for load to device
             replicate_wkv_b1: every head's wkv_b1 on every chip (see replicates_wkv_b1), cached as
                 ``layer_{i}.mla_repl.wkv_b1``. A cache build writes it beside the TP-sharded file.
+            replicate_wkv_b2: every head's wkv_b2 on every chip instead of the TP shard (see uses_all_to_all_matmul),
+                cached as ``layer_{i}.mla_repl.wkv_b2`` beside the TP-sharded file, as wkv_b1.
             tp_shard_q_a_norm: add each chip's TP slice of q_a_layernorm, cached as ``layer_{i}.mla_tp.q_a_layernorm``.
 
         Returns:
@@ -224,9 +231,9 @@ class ttMLA:
         mem = ttnn.DRAM_MEMORY_CONFIG if device else None
         has_host_weights = bool(state_dict) and "q_a_layernorm.weight" in state_dict
 
-        def _wkv_b1_as(mapper, name, on_device=True):
+        def _head_weight_as(weight, mapper, name, on_device=True):
             return ttnn.as_tensor(
-                wkv_b1,
+                weight,
                 device=device if on_device else None,
                 dtype=ttnn.bfloat8_b,
                 layout=ttnn.TILE_LAYOUT,
@@ -236,27 +243,28 @@ class ttMLA:
                 cache_dump_mode=weight_cache_dump_mode(),
             )
 
-        def _wkv_b1():
-            if not replicate_wkv_b1:
-                return _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+        def _head_weight(weight, wname, replicate):
+            """wkv_b1 / wkv_b2 [1, heads, ...]: TP-sharded over the heads, or every head on every chip (`replicate`)."""
+            if not replicate:
+                return _head_weight_as(weight, mapper_tp1, _cache_name(wname))
 
             def _tensorbin(name):
                 return name and Path(f"{name}_dtype_{ttnn.bfloat8_b.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin")
 
-            repl_name = _cache_name("wkv_b1", "mla_repl")
+            repl_name = _cache_name(wname, "mla_repl")
             repl_file = _tensorbin(repl_name)
-            tp1_file = _tensorbin(_cache_name("wkv_b1"))
+            tp1_file = _tensorbin(_cache_name(wname))
             if device is None or has_host_weights or (repl_file and repl_file.exists()):
                 if (device is None or (has_host_weights and cache_path)) and not (tp1_file and tp1_file.exists()):
                     # Any write of the cache keeps the TP-sharded file too: check_cache_complete looks for
                     # it. Written host-side only, so a load from host weights uploads just the replica;
                     # skipped when the file is already there, since as_tensor would only read it back.
-                    _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"), on_device=False)
-                return _wkv_b1_as(ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
+                    _head_weight_as(weight, mapper_tp1, _cache_name(wname), on_device=False)
+                return _head_weight_as(weight, ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
             # A cache holding only the TP-sharded file: gather the TP shards once, at load. Loading
             # the placeholder through as_tensor would write it to the cache as the weights.
-            logger.info(f"{repl_name}: no replicated wkv_b1 in the cache, gathering TP shards (rebuild to skip)")
-            shard = _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+            logger.info(f"{repl_name}: no replicated {wname} in the cache, gathering TP shards (rebuild to skip)")
+            shard = _head_weight_as(weight, mapper_tp1, _cache_name(wname))
             full = ttnn.all_gather(shard, dim=1, cluster_axis=tp_axis, memory_config=mem)
             ttnn.deallocate(shard)
             return full
@@ -340,17 +348,8 @@ class ttMLA:
                         cache_file_name=_cache_name("q_b_proj"),
                         cache_dump_mode=weight_cache_dump_mode(),
                     ),
-                    "wkv_b1": _wkv_b1(),
-                    "wkv_b2": ttnn.as_tensor(
-                        wkv_b2,
-                        device=device,
-                        dtype=ttnn.bfloat8_b,
-                        layout=ttnn.TILE_LAYOUT,
-                        memory_config=mem,
-                        mesh_mapper=mapper_tp1,
-                        cache_file_name=_cache_name("wkv_b2"),
-                        cache_dump_mode=weight_cache_dump_mode(),
-                    ),
+                    "wkv_b1": _head_weight(wkv_b1, "wkv_b1", replicate_wkv_b1),
+                    "wkv_b2": _head_weight(wkv_b2, "wkv_b2", replicate_wkv_b2),
                     "o_proj": ttnn.as_tensor(
                         o_proj,
                         device=device,
@@ -414,6 +413,9 @@ class ttMLA:
             device=None,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, mesh_device.shape[tp_axis], resolved_has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, mesh_device.shape[tp_axis], resolved_has_indexer, mesh_device.arch() == ttnn.Arch.BLACKHOLE
+            ),
             tp_shard_q_a_norm=ttMLA.uses_q_distnorm(
                 config, mesh_device.shape[tp_axis], kv_only, resolved_has_indexer, use_fused_rmsnorm
             ),
@@ -738,6 +740,9 @@ class ttMLA:
             device=mesh_device,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, self.tp_factor, self._has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, self.tp_factor, self._has_indexer, self._is_blackhole
+            ),
             tp_shard_q_a_norm=self._q_distnorm,
         )
         self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
@@ -763,10 +768,14 @@ class ttMLA:
                     self.ccl_num_links,
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
-        self._a2amm_refusals = set()
-        self._wkv_b2_full = None
-        if MLA_A2AMM and not kv_only and self._a2amm_wkv_b2_layer_refusal() is None:
-            self._wkv_b2_full_weight()
+        # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul). The op runs
+        # Ring only over a wrap link and Linear only without one, so its topology comes from the fabric's TP axis, not
+        # from tp_ccl_topology: that is the caller's argument, and a scalar one can say Linear on an axis that wraps.
+        self._use_a2amm = not kv_only and ttMLA.uses_all_to_all_matmul(
+            config, self.tp_factor, self._has_indexer, self._is_blackhole
+        )
+        if self._use_a2amm:
+            self._a2amm_topology = per_axis_topology(mesh_device=mesh_device)[self.tp_axis]
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -953,6 +962,9 @@ class ttMLA:
             self._attention = self._sparse_chunked_attn
         else:
             self._attention = self._dense_chunked_attn if self.is_chunked else self._dense_single_attn
+        if self._use_a2amm:
+            self._a2amm_q_stem_args = self._build_a2amm_args("q_stem", mesh_device)
+            self._a2amm_wkv_b2_args = self._build_a2amm_args("wkv_b2", mesh_device)
 
     def release_sparse_mla_overlap_manager(self) -> None:
         """Forward shared sparse-MLA overlap teardown to the model-wide TT_CCL owner."""
@@ -1689,11 +1701,11 @@ class ttMLA:
         """_q_stem after q_b_proj, for _early_q_reshard: one all-to-all heads -> sequence on the projected rows, the
         head split over all heads, wkv_b1 over all heads on this chip's 1/tp of the rows, then RoPE with the
         prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]. The all-to-all, head split and
-        wkv_b1 are one all_to_all_matmul call where the op takes them (_a2amm_q_stem)."""
-        wkv_b1_kwargs = self._early_q_wkv_b1_kwargs(seq_len_local)
-        fused = self._a2amm_q_stem(tt_q, wkv_b1_kwargs)
-        if fused is not None:
-            prefix, rope_seq = fused
+        wkv_b1 are one all_to_all_matmul call on layers that use it (uses_all_to_all_matmul)."""
+        if self._use_a2amm:
+            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(
+                tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args
+            )
             ttnn.deallocate(tt_q)
         else:
             # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
@@ -1716,7 +1728,7 @@ class ttMLA:
             )
             ttnn.deallocate(q_seq)
             # wkv_b1 holds every head here (replicate_wkv_b1).
-            prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **wkv_b1_kwargs)
+            prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **self._early_q_wkv_b1_kwargs(seq_len_local))
             ttnn.deallocate(nope_seq)
         if self._use_nope:
             # Identity rotation: the scalar start 0 indexes the one-slab table on every chunk, so no metadata.
@@ -1955,34 +1967,6 @@ class ttMLA:
             **self._get_mm_kwargs("wkv_b2", seq_len_local),
         )
 
-    _A2AMM_MAX_V_HEAD_DIM = 256  # the converse all_to_all_matmul's output width: one DEST subblock
-
-    def _a2amm_refused(self, site: str, reason: str | None) -> bool:
-        """True if `reason` keeps `site` on the chain; logs each reason once per layer."""
-        if reason is not None and (site, reason) not in self._a2amm_refusals:
-            self._a2amm_refusals.add((site, reason))
-            logger.info(f"MLA layer {self.layer_idx}: {site} stays on the TTNN chain: {reason}")
-        return reason is not None
-
-    def _a2amm_layer_refusal(self) -> str | None:
-        if not self._early_q_reshard:
-            return "not an early-Q sparse layer"
-        if self.tp_factor != 4:
-            return f"TP ring of {self.tp_factor}, all_to_all_matmul takes 4"
-        if self.ccl_num_links != 2:
-            return f"{self.ccl_num_links} fabric links, all_to_all_matmul takes 2"
-        dims = (self.qk_nope_head_dim, self.qk_rope_head_dim, self.kv_lora_rank, self.v_head_dim)
-        if any(d <= 0 or d % ttnn.TILE_SIZE for d in dims):
-            return f"head dims (qk_nope, qk_rope, kv_lora, v_head) = {dims} are not all tile-aligned"
-        return None
-
-    def _a2amm_wkv_b2_layer_refusal(self) -> str | None:
-        if (reason := self._a2amm_layer_refusal()) is not None:
-            return reason
-        if self.v_head_dim > self._A2AMM_MAX_V_HEAD_DIM:
-            return f"v_head_dim {self.v_head_dim} > {self._A2AMM_MAX_V_HEAD_DIM}"
-        return None
-
     @staticmethod
     def _compute_descriptor(kernel_config) -> ttnn.ComputeConfigDescriptor:
         descriptor = ttnn.ComputeConfigDescriptor()
@@ -1991,98 +1975,44 @@ class ttMLA:
         descriptor.math_approx_mode = kernel_config.math_approx_mode
         return descriptor
 
-    def _a2amm(self, site: str, x: ttnn.Tensor, weight: ttnn.Tensor, call_kwargs: dict, **kwargs):
-        """One all_to_all_matmul call on the TP axis with the resources shared by every layer, or None if the op
-        refuses these arguments."""
-        kwargs.update(
+    def _build_a2amm_args(self, site: str, mesh_device) -> dict:
+        """The all_to_all_matmul arguments of a call site, built once with the layer for its chunk
+        (active_seq_len_local rows per chip; the layer's other preallocated buffers fix it too): output placement, dtype
+        and math follow the chain's matmul. The resources (the op's global semaphores, kept for the model's life and
+        shared by every layer through TT_CCL) are made here from an input of the call's shape, as
+        preallocate_fused_rmsnorm_resources does: made at construction they sit at the top of L1, while made on a first
+        call mid-forward they land in whatever gap the live tensors leave, and a later program's circular buffers clash
+        with them."""
+        rows = self.active_seq_len_local
+        if site == "q_stem":
+            # q_b_proj's output; the untuned early-Q wkv_b1 carries no compute config (LoFi): the op takes HiFi2.
+            cols = self.num_heads // self.tp_factor * (self.qk_nope_head_dim + self.qk_rope_head_dim)
+            shape, layout = [1, 1, rows, cols], ttnn.TILE_LAYOUT
+            weight, mm = self.wkv_b1_weight, self._early_q_wkv_b1_kwargs(rows)
+            op_args = dict(qk_rope_head_dim=self.qk_rope_head_dim)
+            call_only = dict(rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major
+            shape, layout = [1, self.num_heads, rows // self.tp_factor, self.kv_lora_rank], ttnn.ROW_MAJOR_LAYOUT
+            weight, mm = self.wkv_b2_weight, self._get_mm_kwargs("wkv_b2", rows)
+            op_args, call_only = dict(in_dim=2, out_dim=1), {}
+        op_args.update(
             cluster_axis=self.tp_axis,
-            # From the fabric, not tp_ccl_topology: the op runs Ring only over a wrap link and Linear only without one.
-            topology=per_axis_topology(mesh_device=self.mesh_device)[self.tp_axis],
+            topology=self._a2amm_topology,
             num_links=self.ccl_num_links,
+            memory_config=mm["memory_config"],
+            compute_kernel_config=self._compute_descriptor(
+                mm.get("compute_kernel_config", self.default_compute_kernel_config)
+            ),
         )
-        try:
-            resources = self.tt_ccl.get_all_to_all_matmul_resources(x, weight, **kwargs)
-        except (NotImplementedError, ValueError, RuntimeError) as e:
-            self._a2amm_refused(site, f"no all_to_all_matmul resources for the call: {e}")
-            return None
-        return ttnn.experimental.all_to_all_matmul(x, weight, resources=resources, **kwargs, **call_kwargs)
-
-    def _a2amm_q_stem(self, tt_q: ttnn.Tensor, wkv_b1_kwargs: dict):
-        """(prefix, rope_seq) of the early-Q stem from the q_b_proj output [1, 1, S/sp, H/tp*(qk_nope+qk_rope)] in one
-        q-stem all_to_all_matmul call, with the chain's wkv_b1 output placement and math; None: the chain runs."""
-        site = "early-Q stem"
-        if not MLA_A2AMM or self._a2amm_refused(site, self._a2amm_layer_refusal()):
-            return None
-        rows = tt_q.shape[2]
-        mc = wkv_b1_kwargs["memory_config"]
-        if rows % (self.tp_factor * ttnn.TILE_SIZE):
-            reason = f"{rows} rows per chip do not split into tile-aligned TP shards"
-        elif tt_q.dtype != ttnn.bfloat16 or tt_q.layout != ttnn.TILE_LAYOUT:
-            reason = f"q_b_proj output is {tt_q.dtype} {tt_q.layout}, the op takes bfloat16 TILE"
-        elif tt_q.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            reason = "q_b_proj output is not interleaved"
-        elif mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            reason = "the chain's wkv_b1 output is not interleaved"
-        elif wkv_b1_kwargs.get("dtype", ttnn.bfloat16) != ttnn.bfloat16:
-            reason = f"the chain's wkv_b1 output is {wkv_b1_kwargs['dtype']}, the op writes bfloat16"
-        else:
-            reason = None
-        if self._a2amm_refused(site, reason):
-            return None
-        # The untuned wkv_b1 has no compute config (the matmul then runs LoFi); the op runs it at the model's HiFi2.
-        kernel_config = wkv_b1_kwargs.get("compute_kernel_config", self.default_compute_kernel_config)
-        return self._a2amm(
-            site,
-            tt_q,
-            self.wkv_b1_weight,
-            dict(rope_memory_config=ttnn.DRAM_MEMORY_CONFIG),
-            memory_config=mc,
-            compute_kernel_config=self._compute_descriptor(kernel_config),
-            qk_rope_head_dim=self.qk_rope_head_dim,
+        x = ttnn.empty(
+            shape, dtype=ttnn.bfloat16, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-
-    def _wkv_b2_full_weight(self) -> ttnn.Tensor:
-        """wkv_b2 for every head on every chip [1, H, kv_lora_rank, v_head_dim], gathered once from the TP shards,
-        as the converse all_to_all_matmul takes it."""
-        if self._wkv_b2_full is None:
-            self._wkv_b2_full = ttnn.all_gather(
-                self.wkv_b2_weight, dim=1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-        return self._wkv_b2_full
-
-    def _a2amm_wkv_b2(self, attn: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor | None:
-        """sparse_sdpa's row-major output [1, H, S/(sp*tp), kv_lora_rank] -> [1, H/tp, S/sp, v_head_dim]: the
-        all-to-all back to heads and wkv_b2 as one converse all_to_all_matmul call (wkv_b2 on this chip's rows for
-        every head first, then each chip's heads to it), the chain's output placement and dtype. None: the chain runs.
-        """
-        site = "wkv_b2"
-        if not MLA_A2AMM or self._a2amm_refused(site, self._a2amm_wkv_b2_layer_refusal()):
-            return None
-        kw = self._get_mm_kwargs("wkv_b2", seq_len_local)
-        if attn.layout != ttnn.ROW_MAJOR_LAYOUT or attn.dtype != ttnn.bfloat16:
-            reason = f"sparse_sdpa output is {attn.dtype} {attn.layout}, the op takes bfloat16 ROW_MAJOR"
-        elif attn.shape[2] % ttnn.TILE_SIZE:
-            reason = f"{attn.shape[2]} rows per chip are not tile-aligned"
-        elif kw["memory_config"].memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            reason = "the chain's wkv_b2 output is not interleaved"
-        elif kw["dtype"] != ttnn.bfloat8_b:
-            reason = f"the chain's wkv_b2 output is {kw['dtype']}, the op writes bfloat8_b"
-        elif kw["compute_kernel_config"].fp32_dest_acc_en:
-            reason = "the chain's wkv_b2 accumulates in fp32 DEST, the op in 16-bit DEST"
-        else:
-            reason = None
-        if self._a2amm_refused(site, reason):
-            return None
-        return self._a2amm(
-            site,
-            attn,
-            self._wkv_b2_full_weight(),
-            {},
-            memory_config=kw["memory_config"],
-            compute_kernel_config=self._compute_descriptor(kw["compute_kernel_config"]),
-            in_dim=2,
-            out_dim=1,
+        resources = self.tt_ccl.get_all_to_all_matmul_resources(
+            (site, tuple(shape), tuple(weight.shape)), x, weight, **op_args
         )
+        ttnn.deallocate(x)
+        return {**op_args, **call_only, "resources": resources}
 
     def _write_kvpe(self, kvpe_cache: MlaKvCache, tt_kvpe: ttnn.Tensor, cache_layer_idx: int) -> None:
         """DENSE single-shot cache fill: write this layer's whole kvpe slot (bf8/TILE, already in the
@@ -3306,8 +3236,11 @@ class ttMLA:
             ttnn.deallocate(out)
 
         if transpose_head_to_seq:
-            v = self._a2amm_wkv_b2(ret, seq_len_local)
-            if v is not None:
+            if self._use_a2amm:
+                # wkv_b2 on this chip's rows for every head, then each chip's heads to it: one converse call.
+                v = ttnn.experimental.all_to_all_matmul(
+                    ret, self.wkv_b2_weight, **self._a2amm_wkv_b2_args
+                )
                 ttnn.deallocate(ret)
                 return v
             # Invert the redistribution so the result matches the head-sharded

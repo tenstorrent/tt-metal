@@ -254,32 +254,17 @@ class TT_CCL:
             self.fused_rmsnorm_resources[key] = resources
         return resources
 
-    def get_all_to_all_matmul_resources(self, x, weight, **kwargs):
-        """ttnn.experimental.all_to_all_matmul_resources for a call with these arguments, made on its first use and
-        shared by every layer (their calls run one after another). They hold only the op's global semaphores (its
-        landing ring is a circular buffer of each call's program). Raises, on every call with these arguments, what the
-        op raised when making them."""
-        ckc = kwargs.get("compute_kernel_config")
-        key = (
-            tuple(x.shape),
-            x.dtype,
-            str(x.memory_config()),
-            tuple(weight.shape),
-            weight.dtype,
-            tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "compute_kernel_config")),
-            ckc and (ckc.math_fidelity, ckc.fp32_dest_acc_en, ckc.math_approx_mode),
-        )
-        if key not in self.all_to_all_matmul_resources:
-            try:
-                entry = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
-            except (NotImplementedError, ValueError, RuntimeError) as e:
-                entry = (type(e), str(e))
-            self.all_to_all_matmul_resources[key] = entry
-        entry = self.all_to_all_matmul_resources[key]
-        if isinstance(entry, tuple):
-            error, message = entry
-            raise error(message)
-        return entry
+    def get_all_to_all_matmul_resources(self, key, x, weight, **kwargs):
+        """ttnn.experimental.all_to_all_matmul_resources for a call site (`key`: the site and its input and weight
+        shapes), made on its first use and shared by every layer: their calls run one after another, and the op's
+        semaphores are counters whose values carry from one call to the next. They hold only those global semaphores (in
+        L1, the op's default); its landing ring is a circular buffer of each call's program."""
+        resources = self.all_to_all_matmul_resources.get(key)
+        if resources is None:
+            resources = self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(
+                x, weight, **kwargs
+            )
+        return resources
 
     def release_all_to_all_matmul_resources(self):
         """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
