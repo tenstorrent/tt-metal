@@ -341,7 +341,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     return good and ok
 
 
-def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8)):
+def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8), kc_common=0.0):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import floor_us
 
     gen = torch.Generator().manual_seed(7)
@@ -356,7 +356,10 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8)):
         bt[u, :nb_u] = perm[u * nb_u : (u + 1) * nb_u].int()
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=grid, B=32)
     nd = st.ndev
-    kc = torch.randn(num_blocks * 32, 128, generator=gen).bfloat16().float()  # random compressed keys (scores)
+    kc = torch.randn(num_blocks * 32, 128, generator=gen)  # random compressed keys (scores)
+    if kc_common:  # + a shared direction: scores cluster (same exponents: big top-k candidate sets, as real data)
+        kc = kc + kc_common * torch.randn(1, 128, generator=gen)
+    kc = kc.bfloat16().float()
     t = st.alloc(w, kc=[kc] * nd, bt=[bt] * nd, debug_sel=False, debug_ts=phases)
     pos = torch.full((1, 32), -1, dtype=torch.int32)
     pos[0, :B] = ctx
@@ -401,6 +404,7 @@ def main():
     ap.add_argument(
         "--time-grid", type=int, nargs=2, default=[8, 8], help="timing: QSA core grid (e.g. 8 3 ~ the layer's 23)"
     )
+    ap.add_argument("--time-kc-common", type=float, default=0.0, help="timing: + c x a shared key direction")
     ap.add_argument("--phases", action="store_true", help="--time with the debug timestamps (+ per-phase report)")
     ap.add_argument("--sel-tol", type=float, default=2e-3)
     ap.add_argument("--builder", action="store_true", help="run the stage inside an MkBuilder program")
@@ -449,7 +453,17 @@ def main():
                     if B * ctx * 1024 > 8 << 30:
                         print(f"TIME B={B} ctx={ctx}: skipped (KV {B * ctx * 1024 / 2**30:.0f} GiB per chip)")
                         continue
-                    time_case(ttnn, mesh, QsaStage, B, ctx, args.loops, args.phases, tuple(args.time_grid))
+                    time_case(
+                        ttnn,
+                        mesh,
+                        QsaStage,
+                        B,
+                        ctx,
+                        args.loops,
+                        args.phases,
+                        tuple(args.time_grid),
+                        args.time_kc_common,
+                    )
     finally:
         if args.layer_cfg or args.mesh4:
             from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh
