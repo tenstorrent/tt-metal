@@ -147,9 +147,10 @@ std::optional<Tensor> native_affine(std::string_view name, const std::optional<T
     return t->logical_shape().rank() < 4 ? std::optional(ttnn::unsqueeze_to_4D(*t)) : t;
 }
 
-}  // namespace
-
-Tensor group_norm(
+// nullopt_in_place: what inplace=nullopt means where the op can run in place (default_in_place). Native's C++
+// default ran out of place there and its Python default in place, so each entry keeps its own.
+Tensor group_norm_impl(
+    bool nullopt_in_place,
     const Tensor& input_tensor,
     int num_groups,
     float epsilon,
@@ -203,8 +204,19 @@ Tensor group_norm(
         }
     }
 
-    const bool in_place =
-        inplace.value_or(gn::default_in_place(input_tensor, output_tensor.has_value(), output_layout));
+    bool in_place = inplace.value_or(false);
+    if (!inplace.has_value() && gn::default_in_place(input_tensor, output_tensor.has_value(), output_layout)) {
+        in_place = nullopt_in_place;
+        if (!in_place && first_warning("inplace default")) {
+            log_warning(
+                tt::LogOp,
+                "ttnn::group_norm: inplace was not given for a sharded input, so the op runs out of place, as the "
+                "C++ default always has. The default will change to run in place here (the result overwrites the "
+                "input's buffer and is returned as the output). Pass inplace explicitly: false keeps this "
+                "behaviour, true opts in now. See {}.",
+                kRemovalIssue);
+        }
+    }
     if (output_layout.has_value()) {
         TT_FATAL(
             !(in_place && *output_layout != input_tensor.layout()),
@@ -218,7 +230,8 @@ Tensor group_norm(
             *output_layout,
             output_tensor->layout());
     }
-    // Native cloned a zero-volume input after checking only the arguments above, rank and num_groups | C.
+    // Native cloned a zero-volume input whatever inplace said, after checking only the arguments above, rank and
+    // num_groups | C.
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
         const auto& shape = input_tensor.logical_shape();
         if (shape.rank() != 4) {
@@ -228,9 +241,6 @@ Tensor group_norm(
         if (shape[3] % static_cast<uint32_t>(num_groups) != 0) {
             throw std::invalid_argument(
                 fmt::format("group_norm: num_groups={} must be >= 1 and divide C={}", num_groups, shape[3]));
-        }
-        if (in_place) {
-            return input_tensor;
         }
         if (output_tensor.has_value()) {
             TT_FATAL(
@@ -285,6 +295,45 @@ Tensor group_norm(
     return output;
 }
 
+}  // namespace
+
+Tensor group_norm(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& input_mask,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<Tensor>& negative_mask,
+    bool use_welford,
+    const std::optional<Tensor>& output_tensor) {
+    return group_norm_impl(
+        /*nullopt_in_place=*/false,
+        input_tensor,
+        num_groups,
+        epsilon,
+        input_mask,
+        weight,
+        bias,
+        memory_config,
+        dtype,
+        core_grid,
+        inplace,
+        output_layout,
+        num_out_blocks,
+        compute_kernel_config,
+        negative_mask,
+        use_welford,
+        output_tensor);
+}
+
 }  // namespace ttnn
 
 namespace ttnn::operations::normalization::group_norm {
@@ -292,6 +341,43 @@ namespace ttnn::operations::normalization::group_norm {
 void reset_deprecation_warnings() {
     const std::lock_guard lock(warned_mutex);
     warned.clear();
+}
+
+Tensor python_group_norm(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& input_mask,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<Tensor>& negative_mask,
+    bool use_welford,
+    const std::optional<Tensor>& output_tensor) {
+    return ttnn::group_norm_impl(
+        /*nullopt_in_place=*/true,
+        input_tensor,
+        num_groups,
+        epsilon,
+        input_mask,
+        weight,
+        bias,
+        memory_config,
+        dtype,
+        core_grid,
+        inplace,
+        output_layout,
+        num_out_blocks,
+        compute_kernel_config,
+        negative_mask,
+        use_welford,
+        output_tensor);
 }
 
 bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout) {
@@ -318,8 +404,8 @@ ResolvedCall resolve_call(
         if (first_warning("memory_config in place")) {
             log_warning(
                 tt::LogOp,
-                "ttnn.group_norm: memory_config is ignored when the op runs in place on a sharded input (inplace=True "
-                "or the default): the output is the input. Pass inplace=False and convert the result with "
+                "ttnn.group_norm: memory_config is ignored when the op runs in place on a sharded input (inplace=True, "
+                "or Python's default): the output is the input. Pass inplace=False and convert the result with "
                 "ttnn.to_memory_config to get another placement.");
         }
         requested = std::nullopt;

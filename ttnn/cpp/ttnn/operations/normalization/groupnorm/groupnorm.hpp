@@ -25,8 +25,9 @@ namespace ttnn {
 //                          nullopt = the input's own (as native). Sharded input: nullopt or the input's own config,
 //                          ignored when in place (the output is the input)
 //   inplace                true: sharded input only, the result overwrites the input's shard and the input is
-//                          returned. nullopt: in place for a sharded input when no output_tensor is given and
-//                          output_layout (if set) keeps the input's layout, out of place otherwise
+//                          returned. false: out of place. nullopt: out of place, as native's C++ default; where the
+//                          op could run in place (default_in_place) it warns once that this default will change to
+//                          in place. ttnn.group_norm's Python default is python_group_norm's instead
 //   compute_kernel_config  accepted and not used: the kernels need fp32 Dest accumulation and pick their own math
 //                          fidelity; warns once per process
 //   output_tensor          preallocated output matching the spec the op would allocate (not the input)
@@ -65,9 +66,30 @@ namespace ttnn::operations::normalization::group_norm {
 // Forgets which once-per-process deprecation warnings group_norm already logged, so a test sees them fire again.
 void reset_deprecation_warnings();
 
-// inplace=None: in place exactly where the native default (true) ran, a sharded input with no preallocated output
-// and no layout change.
+// Where an unset inplace prefers in place: a sharded input with no preallocated output and no layout change. Native's
+// Python default (true) ran in place on exactly these inputs wherever it ran at all.
 bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout);
+
+// ttnn.group_norm's Python entry: ttnn::group_norm, except that inplace=nullopt (Python's None, the default) runs in
+// place where default_in_place says so, as native's Python default (true) did, and out of place where native's
+// default refused (interleaved or TILE input, output_tensor, a layout change).
+Tensor python_group_norm(
+    const Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& input_mask,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::optional<MemoryConfig>& memory_config,
+    std::optional<DataType> dtype,
+    std::optional<CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<Tensor>& negative_mask,
+    bool use_welford,
+    const std::optional<Tensor>& output_tensor);
 
 // What ttnn::group_norm launches for plain weight / bias, with native's output memory default (the input's own)
 // applied. group_norm_plan resolves through it too, so a plan describes the call that runs.

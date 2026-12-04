@@ -9,7 +9,8 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * a sharded memory_config on an interleaved input: the result is computed interleaved and moved there.
   * epsilon <= 0.
   * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
-  * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
+  * zero-volume input: cloned to memory_config whatever inplace says, after the rank and num_groups checks native ran
+    first.
   * bias without weight, plain or in native's packed layout, interleaved and sharded.
   * Float32 weight / bias on a sharded bf16 input (height and block, ROW_MAJOR and TILE), packed or plain.
   * ROW_MAJOR sharded C % 32 != 0 whose shard sticks are L1-aligned (C = 40: 80 B).
@@ -252,6 +253,16 @@ def test_zero_volume(device, shape, layout, memory_config):
     assert list(out.shape) == list(shape)
     assert out.dtype == BF16
     assert out.memory_config() == (memory_config or tt_x.memory_config())
+
+
+def test_zero_volume_inplace_true_clones(device):
+    """Native cloned before inplace=True reached its interleaved check, so the call ran and returned a copy."""
+    tt_x = _zero_volume_input(device, (1, 1, 0, 64), RM)
+
+    out = ttnn.group_norm(tt_x, 8, epsilon=EPS, inplace=True, memory_config=L1)
+
+    assert list(out.shape) == [1, 1, 0, 64]
+    assert out.memory_config() == L1
 
 
 def test_zero_volume_still_checks_num_groups(device, expect_error):

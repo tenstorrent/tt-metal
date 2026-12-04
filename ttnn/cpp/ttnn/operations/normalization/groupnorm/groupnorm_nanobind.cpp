@@ -160,7 +160,9 @@ void bind_group_norm(nb::module_& mod) {
             inplace (bool, optional): True: sharded input only; write the result over the input shard and return
                 the input. False: always allocate a new output. Defaults to None: in place for a sharded input
                 when no output_tensor is given and output_layout (if set) keeps the input's layout, so the
-                returned tensor aliases the input's buffer; out of place otherwise.
+                returned tensor aliases the input's buffer, as the previous default (True) did; out of place
+                otherwise, where the previous default raised. C++ callers: ttnn::group_norm's std::nullopt runs
+                out of place, as before, and warns once on a sharded input that it will change to this.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): accepted and ignored, with a
                 warning once per process; the kernels need fp32 Dest accumulation and pick their own math fidelity.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
@@ -182,15 +184,15 @@ void bind_group_norm(nb::module_& mod) {
         Returns:
             ttnn.Tensor: the normalized tensor, with the input's dtype, the input's layout unless output_layout
             is given, and the input's memory config unless memory_config is given. With inplace=None a sharded
-            input's result is the input itself. A zero-volume input is returned as is in place, else cloned to
-            memory_config.
+            input's result is the input itself. A zero-volume input is cloned to memory_config, whatever inplace
+            says, or returned as output_tensor.
 
         Raises:
             ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, inplace,
                 memory_config).
             NotImplementedError: inputs outside the support contract, or no plan that fits (L1, shard grid).
         )doc",
-        &ttnn::group_norm,
+        &gn::python_group_norm,
         nb::arg("input_tensor"),
         nb::arg("num_groups"),
         nb::kw_only(),
@@ -208,6 +210,29 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("negative_mask") = nb::none(),
         nb::arg("use_welford") = false,
         nb::arg("output_tensor") = nb::none());
+
+    mod.def(
+        "_group_norm_cpp",
+        &ttnn::group_norm,
+        "Test hook: the C++ ttnn::group_norm, whose inplace=None keeps native's C++ default (out of place).",
+        nb::arg("input_tensor"),
+        nb::arg("num_groups"),
+        nb::kw_only(),
+        nb::arg("epsilon") = 1e-12,
+        nb::arg("input_mask") = nb::none(),
+        nb::arg("weight") = nb::none(),
+        nb::arg("bias") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("core_grid") = nb::none(),
+        nb::arg("inplace") = nb::none(),
+        nb::arg("output_layout") = nb::none(),
+        nb::arg("num_out_blocks") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("negative_mask") = nb::none(),
+        nb::arg("use_welford") = false,
+        nb::arg("output_tensor") = nb::none(),
+        nb::call_guard<nb::gil_scoped_release>());
 
     mod.def(
         "_group_norm_reset_deprecation_warnings",
