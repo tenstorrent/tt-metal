@@ -1500,6 +1500,24 @@ TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxLandsOnlyLocally) {
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
+// With VC1, the owner splits its VC1 senders too, onto the aux router's relay sender (VC0)
+TEST(FabricGraphSplit, WithVc1BothVcsSplitOntoTheAux) {
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}), /*with_vc1=*/true);
+    const auto aux = *g.find_router("m0.c0.N.p2");
+    const auto owner = *g.find_router("m0.c0.N.p0");
+    std::set<uint32_t> split_vcs;
+    for (const auto& e : g.edges) {
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender) {
+            EXPECT_EQ(g.channels[e.from].router, owner);
+            EXPECT_EQ(g.channels[e.to].router, aux);
+            EXPECT_TRUE(is_relay_sender(g, g.channels[e.to]));
+            split_vcs.insert(g.channels[e.from].vc);
+        }
+    }
+    EXPECT_EQ(split_vcs, (std::set<uint32_t>{0, 1}));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
 // split edges: (owner router id, aux router id)
 std::set<std::pair<std::string, std::string>> splits_of(const LogicalGraph& g) {
     std::set<std::pair<std::string, std::string>> out;
