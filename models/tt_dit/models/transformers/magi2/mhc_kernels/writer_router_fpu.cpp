@@ -31,26 +31,28 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbo(CB_OUT);
+    constexpr uint32_t GR = RF_GR, RTG = RT / GR, NT = GR * EG;  // output tile ri * EG + ee of the unit
     for (uint32_t u = start; u < start + count; ++u) {
-        const uint32_t key = u / RT;
-        const uint32_t r = u - key * RT;
+        const uint32_t key = u / RTG;
+        const uint32_t r0 = (u - key * RTG) * GR;
         const uint32_t h = key / NEG;
         const uint32_t eg = key - h * NEG;
-        const uint32_t base = (h * RT + r) * ET + eg * EG;
-        cbo.wait_front(EG);
-        for (uint32_t ee = 0; ee < EG; ++ee) {
-            noc.async_write(cbo, s_out, opage, {.offset_bytes = ee * opage}, {.page_id = base + ee});
+        cbo.wait_front(NT);
+        for (uint32_t t = 0; t < NT; ++t) {
+            const uint32_t page = (h * RT + r0 + t / EG) * ET + eg * EG + t % EG;
+            noc.async_write(cbo, s_out, opage, {.offset_bytes = t * opage}, {.page_id = page});
         }
 #if RF_EPI
-        cbo2.wait_front(EG);
-        for (uint32_t ee = 0; ee < EG; ++ee) {
-            noc.async_write(cbo2, s_out2, opage, {.offset_bytes = ee * opage}, {.page_id = base + ee});
+        cbo2.wait_front(NT);
+        for (uint32_t t = 0; t < NT; ++t) {
+            const uint32_t page = (h * RT + r0 + t / EG) * ET + eg * EG + t % EG;
+            noc.async_write(cbo2, s_out2, opage, {.offset_bytes = t * opage}, {.page_id = page});
         }
 #endif
         noc.async_write_barrier();
-        cbo.pop_front(EG);
+        cbo.pop_front(NT);
 #if RF_EPI
-        cbo2.pop_front(EG);
+        cbo2.pop_front(NT);
 #endif
     }
 }

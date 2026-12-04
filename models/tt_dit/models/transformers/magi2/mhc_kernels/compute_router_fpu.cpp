@@ -57,6 +57,7 @@ namespace {
 constexpr uint32_t CB_X = 0, CB_K = 1, CB_G = 2, CB_XP = 3, CB_BIAS = 4, CB_OUT = 16, CB_OUT2 = 17;
 constexpr uint32_t DT = RF_DT, EG = RF_EG, NG = RF_NG, NX = RF_NX, RT = RF_RT;
 constexpr uint32_t NGT = NG * DT * EG;
+constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // row tiles per unit (RF_EPI: GR * EG <= 4)
 constexpr uint32_t PAIRS[] = {RF_PAIRS};  // (i << 8) | j, in accumulation order
 constexpr uint32_t NP = sizeof(PAIRS) / sizeof(PAIRS[0]);
 }  // namespace
@@ -75,7 +76,7 @@ void kernel_main() {
 #endif
     uint32_t gcur = 0xFFFFFFFFu;
     for (uint32_t u = start; u < start + count; ++u) {
-        const uint32_t key = u / RT;
+        const uint32_t key = u / RTG;
         if (key != gcur) {
             if (gcur != 0xFFFFFFFFu) {
                 cbg.pop_front(NGT);
@@ -89,76 +90,79 @@ void kernel_main() {
 #endif
             gcur = key;
         }
-        // 1. split
-        cbx.wait_front(DT);
-        cbk.wait_front(1);
-        cbxp.reserve_back(NX * DT);
+        // 1. split (piece i of row tile ri, k tile c -> CB_XP page (ri * NX + i) * DT + c)
+        cbx.wait_front(GR * DT);
+        cbk.wait_front(GR);
+        cbxp.reserve_back(GR * NX * DT);
         pack_reconfig_data_format(CB_XP);
-        for (uint32_t c = 0; c < DT; ++c) {
-            tile_regs_acquire();
-            reconfig_data_format_srca(CB_X);
-            copy_init(CB_X);
-            copy_tile(CB_X, c, 0);
-            reconfig_data_format_srca(CB_K);
-            unary_bcast_init<BroadcastType::COL>(CB_K);
-            unary_bcast<BroadcastType::COL>(CB_K, 0, 1);
-            unary_bcast_uninit<BroadcastType::COL>(CB_K);
-            MATH((SFPU_UNARY_INIT(unused)));
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, rfpu_split, 0, VectorMode::RC_custom)));
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < NX; ++i) {
-                pack_tile<true>(2 + i, CB_XP, i * DT + c);
+        for (uint32_t ri = 0; ri < GR; ++ri) {
+            for (uint32_t c = 0; c < DT; ++c) {
+                tile_regs_acquire();
+                reconfig_data_format_srca(CB_X);
+                copy_init(CB_X);
+                copy_tile(CB_X, ri * DT + c, 0);
+                reconfig_data_format_srca(CB_K);
+                unary_bcast_init<BroadcastType::COL>(CB_K);
+                unary_bcast<BroadcastType::COL>(CB_K, ri, 1);
+                unary_bcast_uninit<BroadcastType::COL>(CB_K);
+                MATH((SFPU_UNARY_INIT(unused)));
+                MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, rfpu_split, 0, VectorMode::RC_custom)));
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < NX; ++i) {
+                    pack_tile<true>(2 + i, CB_XP, (ri * NX + i) * DT + c);
+                }
+                tile_regs_release();
             }
-            tile_regs_release();
         }
-        cbxp.push_back(NX * DT);
-        cbx.pop_front(DT);
-        cbk.pop_front(1);
-        // 2. matmul over the pairs
-        cbxp.wait_front(NX * DT);
+        cbxp.push_back(GR * NX * DT);
+        cbx.pop_front(GR * DT);
+        cbk.pop_front(GR);
+        // 2. matmul over the pairs: dest tile ri * EG + e (in0 row tiles at stride NX * DT)
+        cbxp.wait_front(GR * NX * DT);
         reconfig_data_format(CB_G, CB_XP);
-        matmul_block_init(CB_XP, CB_G, 0, EG, 1, DT);
+        matmul_block_init(CB_XP, CB_G, 0, EG, GR, NX * DT);
         tile_regs_acquire();
         for (uint32_t p = 0; p < NP; ++p) {
             const uint32_t i = PAIRS[p] >> 8, j = PAIRS[p] & 0xFF;
             for (uint32_t c = 0; c < DT; ++c) {
-                matmul_block(CB_XP, CB_G, i * DT + c, (j * DT + c) * EG, 0, 0, EG, 1, DT);
+                matmul_block(CB_XP, CB_G, i * DT + c, (j * DT + c) * EG, 0, 0, EG, GR, NX * DT);
             }
         }
 #if RF_EPI
+        constexpr uint32_t NT = GR * EG;
         sigmoid_tile_init<false>();
-        for (uint32_t e = 0; e < EG; ++e) {
-            sigmoid_tile<VectorMode::RC, false>(e);
+        for (uint32_t t = 0; t < NT; ++t) {
+            sigmoid_tile<VectorMode::RC, false>(t);
         }
         reconfig_data_format_srca(CB_BIAS);
         unary_bcast_init<BroadcastType::ROW>(CB_BIAS);
-        for (uint32_t e = 0; e < EG; ++e) {
-            unary_bcast<BroadcastType::ROW>(CB_BIAS, e, EG + e);
+        for (uint32_t t = 0; t < NT; ++t) {
+            unary_bcast<BroadcastType::ROW>(CB_BIAS, t % EG, NT + t);
         }
         unary_bcast_uninit<BroadcastType::ROW>(CB_BIAS);
         add_binary_tile_init();
-        for (uint32_t e = 0; e < EG; ++e) {
-            add_binary_tile(e, EG + e, EG + e);
+        for (uint32_t t = 0; t < NT; ++t) {
+            add_binary_tile(t, NT + t, NT + t);
         }
 #endif
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(CB_OUT);
-        cbo.reserve_back(EG);
-        for (uint32_t e = 0; e < EG; ++e) {
+        cbo.reserve_back(GR * EG);
+        for (uint32_t e = 0; e < GR * EG; ++e) {
             pack_tile(e, CB_OUT);
         }
-        cbo.push_back(EG);
+        cbo.push_back(GR * EG);
 #if RF_EPI
-        cbo2.reserve_back(EG);
-        for (uint32_t e = 0; e < EG; ++e) {
-            pack_tile(EG + e, CB_OUT2);
+        cbo2.reserve_back(GR * EG);
+        for (uint32_t t = 0; t < GR * EG; ++t) {
+            pack_tile(GR * EG + t, CB_OUT2);
         }
-        cbo2.push_back(EG);
+        cbo2.push_back(GR * EG);
 #endif
         tile_regs_release();
-        cbxp.pop_front(NX * DT);
+        cbxp.pop_front(GR * NX * DT);
     }
     if (gcur != 0xFFFFFFFFu) {
         cbg.pop_front(NGT);

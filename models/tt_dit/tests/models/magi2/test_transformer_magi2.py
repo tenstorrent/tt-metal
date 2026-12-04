@@ -1384,6 +1384,61 @@ def test_router_fpu(mesh_device):
     logger.info(f"ROUTER FPU results: {res}")
 
 
+@GALAXY
+@pytest.mark.timeout(900)
+def test_router_fpu_time(mesh_device):
+    """a60: router times at MAGI2_FPU_ROWS rows per device (default 14592, the batched CFG preview at full size): route()
+    with the SFPU kernel vs the FPU route, and the FPU route's parts (row_k; the kernel alone per (gr, eg) blocking,
+    logits checked bitwise against gr 1 / eg 4). Wall time over 20 calls; logged only."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import router_fpu as rf
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(62)
+    moe = tm.CoreMultiHeadMoE(layout)
+    h, d, e = moe.num_heads, moe.d, moe.num_experts
+    rows = int(os.environ.get("MAGI2_FPU_ROWS", "14592")) * layout.sp
+    moe.gate.load_torch_tensor(torch.randn(h, d, e, generator=gen) / 16)
+    moe.expert_bias.load_torch_tensor(torch.randn(h, 1, e, generator=gen) * 0.01)
+    x = (_structured_hidden(rows, h * d, gen).view(rows, h, d).permute(1, 0, 2)).bfloat16()
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    x_dev = tensor.from_torch(x.reshape(1, h, rows, d), device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=axes)
+    back = lambda t: tensor.to_torch(t, mesh_axes=axes)  # noqa: E731
+
+    def timed(fn, reps=20):
+        fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(reps):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        return round((time.time() - t0) * 1000 / reps, 3)
+
+    res = {"route_kernel": timed(lambda: moe.route(x_dev)), "logits_kernel": timed(lambda: moe.router_logits(x_dev))}
+    kt = rf.row_k(x_dev, rf.FPU["wx"])
+    res["row_k"] = timed(lambda: rf.row_k(x_dev, rf.FPU["wx"]))
+    base = back(rf.router_logits_fk(x_dev, moe.gate.data, gr=1, eg=4, kt=kt))
+    for gr, eg in ((1, 4), (2, 4), (2, 2), (4, 2), (1, 8), (1, 2)):
+        try:
+            same = bool(torch.equal(back(rf.router_logits_fk(x_dev, moe.gate.data, gr=gr, eg=eg, kt=kt)), base))
+            res[f"fk_gr{gr}_eg{eg}"] = (timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, gr=gr, eg=eg, kt=kt)),
+                                        same)  # fmt: skip
+        except Exception as err:  # noqa: BLE001 - log and go on
+            res[f"fk_gr{gr}_eg{eg}"] = f"failed {err}"
+        logger.info(f"ROUTER FPU TIME fk gr={gr} eg={eg}: {res[f'fk_gr{gr}_eg{eg}']}")
+    bias_dev = ttnn.reshape(moe.expert_bias.data, [1, h // layout.tp, 1, e])
+    for gr, eg in ((1, 4), (2, 2)):
+        res[f"fk_epi_gr{gr}_eg{eg}"] = timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, bias_dev, gr=gr, eg=eg,
+                                                                         kt=kt))  # fmt: skip
+    rf.FPU["on"] = True
+    try:
+        res["route_fpu"] = timed(lambda: moe.route(x_dev))
+    finally:
+        rf.FPU["on"] = False
+    logger.info(f"ROUTER FPU TIME {res}")
+
+
 def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:
     """t rounded to `bits` significant bits (implicit bit included)."""
     m, e = torch.frexp(t.double())

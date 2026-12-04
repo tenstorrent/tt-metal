@@ -47,9 +47,10 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbx(CB_X), cbk(CB_K), cbg(CB_G);
     uint32_t gcur = 0xFFFFFFFFu;
+    constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // RF_GR row tiles per unit
     for (uint32_t u = start; u < start + count; ++u) {
-        const uint32_t key = u / RT;
-        const uint32_t r = u - key * RT;
+        const uint32_t key = u / RTG;
+        const uint32_t r0 = (u - key * RTG) * GR;
         const uint32_t h = key / NEG;
         const uint32_t eg = key - h * NEG;
         if (key != gcur) {
@@ -76,14 +77,17 @@ void kernel_main() {
 #endif
             gcur = key;
         }
-        cbx.reserve_back(DT);
-        cbk.reserve_back(1);
-        for (uint32_t c = 0; c < DT; ++c) {
-            noc.async_read(s_x, cbx, xpage, {.page_id = (h * RT + r) * DT + c}, {.offset_bytes = c * xpage});
+        cbx.reserve_back(GR * DT);
+        cbk.reserve_back(GR);
+        for (uint32_t ri = 0; ri < GR; ++ri) {
+            for (uint32_t c = 0; c < DT; ++c) {
+                noc.async_read(s_x, cbx, xpage, {.page_id = (h * RT + r0 + ri) * DT + c},
+                               {.offset_bytes = (ri * DT + c) * xpage});
+            }
+            noc.async_read(s_k, cbk, kpage, {.page_id = h * RT + r0 + ri}, {.offset_bytes = ri * kpage});
         }
-        noc.async_read(s_k, cbk, kpage, {.page_id = h * RT + r}, {.offset_bytes = 0});
         noc.async_read_barrier();
-        cbx.push_back(DT);
-        cbk.push_back(1);
+        cbx.push_back(GR * DT);
+        cbk.push_back(GR);
     }
 }
