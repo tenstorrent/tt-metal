@@ -20,7 +20,9 @@ import torch
 import ttnn
 
 from .builder import Call, Stage
-from .fabric_ar import LANE_SYNC_WORDS, TB, WORD, l1_shards
+from .fabric_ar import TB, WORD, l1_shards
+
+MK_SYNC_WORDS = 64  # far_mk.hpp
 from .matvec import Matvec, OutL1
 
 DEFAULT_LANES = ((10, 8), (10, 9))  # outside the reader rectangles, at the end of the free-core order
@@ -28,11 +30,11 @@ _SYNC: dict = {}
 
 
 def far_sync(mesh, lanes):
-    """the persistent sync block of these lane cores (512 B per lane, zeroed once, shared by EVERY program that runs
+    """the persistent sync block of these lane cores (1 KB per lane, zeroed once, shared by EVERY program that runs
     an all-reduce stage on them: its counters are monotonic across programs, launches and trace replays)"""
     key = (id(mesh), tuple(lanes))
     if key not in _SYNC:
-        _SYNC[key] = l1_shards(mesh, lanes, LANE_SYNC_WORDS * WORD)
+        _SYNC[key] = l1_shards(mesh, lanes, MK_SYNC_WORDS * WORD)
     return _SYNC[key]
 
 

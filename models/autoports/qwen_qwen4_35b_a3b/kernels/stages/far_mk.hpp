@@ -40,6 +40,11 @@ constexpr uint32_t CRED = 11;  // BRISC: iterations credited to the peers so far
 constexpr uint32_t SENT = 12;  // BRISC -> NCRISC: = g once every packet of iteration g has left this core
 constexpr uint32_t AR2 = 24;   // AR2 + q (24..27): RS round-2 signalling packets landed from source q
 constexpr uint32_t ARX = 28;   // ARX + q (28..31): RS round-1 2-hop packets landed from source q (CB_X<q>)
+// receiver bookkeeping: word w + CONSUMED (w = an arrival counter) = the increments of w already consumed. Arrival
+// targets are relative to it, NOT derived from the iteration number: programs with different schedules / batch sizes
+// (different signals per iteration, or none on a counter) share these lanes.
+constexpr uint32_t CONSUMED = 32;
+constexpr uint32_t MK_SYNC_WORDS = 64;
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC)
 template <class C>
@@ -296,17 +301,24 @@ FORCE_INLINE void far_recv_impl() {
         const uint32_t t1 = (j + 1) * C::GRP * C::PKT_T < C::QP ? (j + 1) * C::GRP * C::PKT_T : C::QP;
         for (uint32_t q = 0; q < NSRC; q++) {
             if (q != p) {
-                wait_ge(word(sync, MkCbs<C>::cnt(q, p)), (g - 1) * NSIG + j + 1);
+                const uint32_t w = MkCbs<C>::cnt(q, p);
+                wait_ge(word(sync, w), *word(sync, w + CONSUMED) + j + 1);
                 cb_reserve_back(MkCbs<C>::cb(q, p), t1 - t0);
                 cb_push_back(MkCbs<C>::cb(q, p), t1 - t0);
             }
+        }
+    }
+    for (uint32_t q = 0; q < NSRC; q++) {
+        if (q != p) {
+            *word(sync, MkCbs<C>::cnt(q, p) + CONSUMED) += NSIG;
         }
     }
     cb_wait_front(C::CB_RED, C::QP);
     if constexpr (C::SCHED == 1) {
         for (uint32_t q = 0; q < NSRC; q++) {
             if (q != p) {
-                wait_ge(word(sync, AR2 + q), g * NSIG);
+                wait_ge(word(sync, AR2 + q), *word(sync, AR2 + q + CONSUMED) + NSIG);
+                *word(sync, AR2 + q + CONSUMED) += NSIG;
             }
         }
     }

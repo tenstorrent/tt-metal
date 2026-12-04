@@ -136,3 +136,38 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   (~18k cycles per item per core): more cores (e.g. the reader rectangles once the weight stream is idle, L1 budget
   ~200 KB per GDN core) is the main lever; at B=1 the critical path is input arrival (~2.6k cycles) -> reader scatter
   (~6k) -> prologue + pass 1 (~5-7k) -> pass 2 (~3-4k) -> norm (~2.5k).
+
+## Fabric all-reduce stage (tt/mk/far_stage.py; kernels stages/fabric_ar.hpp + far_mk.hpp + far_mv.hpp)
+- Mesh: open with `tt/mk/mesh.py open_mesh()` (default "torus": FABRIC_2D_TORUS_X + tools/qb2_1x4_ring_mgd.textproto,
+  every chip <= 2 hops from every other). Every program of the model must use it (the fabric config is per process).
+- API: `ar = FabricAllReduceStage(name, ArOut(cores, addr, sem_key), sched="auto")`, `b.add(FarMatvec(name, w, xfeed,
+  ar))` (a Matvec with N = 2048 whose output IS the partial), then `b.add(ar)`. Consumers wait
+  `qmk::sem_wait_ge(sem(sem_key), ar.out.targets[core])` (cumulative rule; +1 per lane per all-reduce).
+- Result layout at `addr` on every consumer core: the full packed [B, 2048] bf16 result, column tile n (32 columns) at
+  n * V: B <= 16: its B face-0 rows (cols 0-15) then its B face-1 rows (cols 16-31), V = 64 B; B > 16: the whole
+  [32, 32] tile (4 faces), V = 2048.
+- FarMatvec's NCRISC function (far_mv.hpp far_mv_io) is a copy of matvec.hpp mv_io with another destination: keep the
+  two in step (and its runtime args: the first 7 of mv_io's). `qmk::far::unpack_rows` turns it into tiles; `ar.unpack()` on the host.
+- Measured (tests/test_mk_far.py, logs/far_mk_*.json; exact vs bf16_rne of the fp32 sum of the device's own
+  partials, bitwise identical on all chips, launches + trace replays): chain of 10 x (matvec 2048x2048 -> all-reduce ->
+  x broadcast) vs the same chain with a local hand-off: the all-reduce adds 3.1 us (B = 1, mcast), 6.7 us (B = 8, rs;
+  mcast 8.3), 13.4 us (B = 32, rs; mcast 22.9). Single shot, last chip's matvec end -> consumer: 1.3 / 6.5 / 13.4 us.
+- Roles: "far_lanes" = 2 dedicated cores (default (10, 8), (10, 9): outside the reader rectangles, at the END of the
+  free-core order; stages that pick "free" cores must skip b.roles). The SAME lanes for every all-reduce of every
+  program: the 1-KB persistent sync block per lane (`far_sync`, the only L1 tensor) carries monotonic counters across
+  programs, launches and trace replays (arrival waits are relative to per-counter "consumed" words, so programs with
+  different batch sizes / schedules can share the lanes).
+- L1: everything else is program CBs on the lanes only (landing 4 x NBUF x QP pages, own PT, red QP, res PT; <= ~400 KB
+  at B = 32 on the 2 lane cores, nothing on other cores). A peer addresses our CBs with its own CB addresses (same
+  program on every chip), and only writes into them while we run the same launch (credits; the last NBUF of a launch
+  are deferred to the next launch's start).
+- Producer hand-off is folded into the matvec: the readers write the packed rows of their output tiles straight into
+  the lanes' CB_OWN (address published by the lane into the readers' "far_addr" semaphore at the first all-reduce of
+  the launch), then +1 on the lanes' "far_own" semaphore (cumulative target).
+- Semaphores used: lanes: far_own + 4 for the fabric connections (pinned ids); reader rectangles: far_addr; consumers:
+  the ArOut key.
+- Schedules: "mcast" (B < 8): one round, every chip multicasts its whole partial 2 hops east + 1 west and reduces all
+  64 tiles. "rs" (B >= 8): reduce-scatter (chip p sends segment q = 16 column tiles to chip q) + all-gather of the
+  reduced segments: 1/4 of the SFPU reduction, ~25% less link traffic, two fabric rounds.
+- Exact: fp32 sum ((p0 + p1) + (p2 + p3)) of the bf16 partials in the SFPU, RNE to bf16: bitwise identical on every
+  chip, equal to torch's bf16(fp32 sum).

@@ -14,6 +14,7 @@ Run (device jobs only through tools/devjob.sh):
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import statistics
 import sys
@@ -87,9 +88,10 @@ def check(tag, outs, parts):
 
 
 def lane_words(ar):
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.fabric_ar import LANE_SYNC_WORDS, read_words
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.fabric_ar import read_words
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import MK_SYNC_WORDS
 
-    return read_words(ar.sync, LANE_SYNC_WORDS)
+    return read_words(ar.sync, MK_SYNC_WORDS)
 
 
 def timing(prog, ar, mv, sink, b_readers, mhz):
@@ -209,6 +211,7 @@ def chain(mesh, B, R, use_ar, sched, launches, mhz):
             xf = b.add(XFeed(f"x{i + 1}", PRODUCER, 2048, buf=buf, in_key="xin", in_target=tgt))
             xfs.append(xf)
     prog = b.build()
+    print(f"chain B={B} R={R} ar={use_ar}: built", flush=True)
     per = []
     for _ in range(launches):
         prog.run()
@@ -223,7 +226,10 @@ def chain(mesh, B, R, use_ar, sched, launches, mhz):
     if use_ar:
         outs = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(buf)]
         same = all(torch.equal(outs[0], o) for o in outs[1:])
-    return statistics.median(per), same
+    r = statistics.median(per), same
+    del prog, b, buf
+    gc.collect()
+    return r
 
 
 def main():
@@ -237,6 +243,7 @@ def main():
     ap.add_argument("--time-launches", type=int, default=20)
     ap.add_argument("--mhz", type=float, default=1350.0)
     ap.add_argument("--json", default="")
+    ap.add_argument("--ar-first", action="store_true")
     ap.add_argument("--chain", type=int, default=0, help="R > 2: chain timing (period with / without all-reduce)")
     args = ap.parse_args()
     args.gen0 = 0
@@ -245,6 +252,8 @@ def main():
     try:
         for B in [int(v) for v in args.bs.split(",")]:
             if args.chain:
+                if args.ar_first:
+                    chain(mesh, B, args.chain, True, args.sched, 1, args.mhz)
                 base, _ = chain(mesh, B, args.chain, False, args.sched, args.time_launches, args.mhz)
                 with_ar, same = chain(mesh, B, args.chain, True, args.sched, args.time_launches, args.mhz)
                 print(
@@ -256,6 +265,7 @@ def main():
                 allok &= bool(same)
                 continue
             ok, r = run_b(mesh, B, args)
+            gc.collect()
             allok &= ok
             out[B] = r
     finally:
