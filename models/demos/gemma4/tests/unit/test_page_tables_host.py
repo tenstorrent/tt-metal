@@ -682,7 +682,7 @@ def test_second_request_gets_its_own_full_attention_row():
     assert model._sequential_row_cursor == 0
 
 
-def test_nested_activation_within_one_request_is_a_noop():
+def test_nested_activation_within_one_request_is_a_noop(monkeypatch):
     model = _Model_sequential_row_activation(_tables_sequential_row_activation())
     gen = _Generator_sequential_row_activation(model)
     gen._activate_sequential_per_layer_row(_slice_sequential_row_activation())
@@ -690,6 +690,75 @@ def test_nested_activation_within_one_request_is_a_noop():
     gen._activate_sequential_per_layer_row(_slice_sequential_row_activation())
     assert model._active_page_tables_per_layer[1].tolist() == [[101, 102, 0, 0]]
     assert model._sequential_row_cursor == 1
+    model._sequential_row_active = False
+    # GEMMA4_PREFILL_SPLIT: a request run as pieces re-enters the single-user call once per piece; all of its
+    # pieces see its own row and the cursor moves on by one
+    seen = []
+
+    def piece_call(tokens, page_table, *, kv_cache=None, num_cached_tokens=0, **kwargs):
+        gen._activate_sequential_per_layer_row(page_table)  # what the real call does first
+        seen.append(
+            (
+                int(tokens.shape[-1]),
+                num_cached_tokens,
+                kwargs["last_token_idx"],
+                model._active_page_tables_per_layer[1].tolist(),
+                model._sequential_row_active,
+            )
+        )
+        return None
+
+    gen.prefill_forward_single_user_text = piece_call
+    tokens = torch.ones(1, 4096, dtype=torch.long)
+    kwargs = dict(last_token_idx=100 + 3000 - 1, model_id=0, user_id=0)
+    gen._g4_prefill_in_pieces(
+        tokens, [(2048, 2048), (1024, 952)], _slice_sequential_row_activation(), object(), 100, kwargs
+    )
+    row = [[201, 202, 0, 0]]
+    assert seen == [(2048, 100, 2147, row, True), (1024, 2148, 3099, row, True)], seen
+    assert model._sequential_row_cursor == 2 and not model._sequential_row_active
+    # _g4_prefill_pieces plans pieces for an eager single-user text call over a paged KV cache only
+    gen.model_args = [SimpleNamespace(max_prefill_chunk_size=2048)]
+    gen._uses_bounded_sliding_kv = lambda model_id=-1: False
+    model.hidden_size_per_layer_input, model.mesh_config = 0, SimpleNamespace(lane_sharded=False)
+    monkeypatch.delenv("GEMMA4_CHUNKED_PREFILL_TRACE", raising=False)
+    monkeypatch.delenv("GEMMA4_PREFILL_SPLIT", raising=False)
+
+    def plan(page_table="slice", kv_cache="kv", **kw):
+        page_table = _slice_sequential_row_activation() if page_table == "slice" else page_table
+        kv_cache = object() if kv_cache == "kv" else kv_cache
+        return gen._g4_prefill_pieces(tokens, page_table, kv_cache, 100, dict(kwargs, **kw))
+
+    assert plan() == [(2048, 2048), (1024, 952)]
+    excluded = (
+        dict(kv_cache=None),
+        dict(page_table=None),
+        dict(last_token_idx=[3099]),
+        dict(batch_size=2),
+        dict(user_id=[0]),
+        dict(pixel_values=torch.zeros(1)),
+    )
+    for kw in excluded:
+        assert plan(**kw) is None, kw
+    for attr, value in (
+        ("hidden_size_per_layer_input", 256),
+        ("mesh_config", SimpleNamespace(lane_sharded=True)),
+        ("_g4_mm_prefill_embeds", (torch.zeros(1), 0)),
+    ):
+        saved = getattr(model, attr, None)
+        setattr(model, attr, value)
+        assert plan() is None, attr
+        setattr(model, attr, saved)
+    for gen_attr, value in (("_uses_bounded_sliding_kv", lambda model_id=-1: True), ("_g4_in_prefill_pieces", True)):
+        saved = getattr(gen, gen_attr, None)
+        setattr(gen, gen_attr, value)
+        assert plan() is None, gen_attr
+        setattr(gen, gen_attr, saved)
+    monkeypatch.setenv("GEMMA4_CHUNKED_PREFILL_TRACE", "1")
+    assert plan() is None
+    monkeypatch.delenv("GEMMA4_CHUNKED_PREFILL_TRACE")
+    monkeypatch.setenv("GEMMA4_PREFILL_SPLIT", "0")
+    assert plan() is None
 
 
 def test_more_requests_than_rows_raises(expect_error):
