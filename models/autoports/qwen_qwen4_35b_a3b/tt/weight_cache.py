@@ -39,6 +39,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -51,8 +52,9 @@ import ttnn
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
 DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
-CAPTURE_VERSION = 4  # bump when this file's capture recipe changes
+CAPTURE_VERSION = 5  # bump when this file's capture recipe changes
 NLAYERS = 40
+VARIANTS = (8, 16, 32)  # batch buckets whose GR layouts are captured: (NG, HV) = (16, 1), (32, 1), (32, 2)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
 PRODUCER = (4, 4)
@@ -344,12 +346,10 @@ def _check_item(ctx, stage, it, mc):
             raise StaleCache(f"stage '{stage.name}': {k} = {v} but the cache was built with {it['sig'].get(k)} "
                              f"(precision / stage parameters differ from the cache)")  # fmt: skip
     if it.get("ng") is not None and ctx.batch is not None:
-        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
-
-        ng = Layout(ctx.b.batch).NG
-        if ng != it["ng"]:
-            raise StaleCache(f"stage '{stage.name}': W_up is cached for NG = {it['ng']} (batch {ctx.batch}), the "
-                             f"builder has batch {ctx.b.batch} (NG {ng})")  # fmt: skip
+        key = _layout_key(ctx.b.batch)
+        if key != (it["ng"], it.get("hv") or 1):
+            raise StaleCache(f"stage '{stage.name}': cached for (NG, HV) = ({it['ng']}, {it.get('hv') or 1}) (batch "
+                             f"{ctx.batch}), the builder has batch {ctx.b.batch} {key}")  # fmt: skip
     if mc is not None and it.get("mc") is not None and _mc_json(mc) != it["mc"]:
         raise StaleCache(f"stage '{stage.name}': memory config {_mc_json(mc)} != cached {it['mc']}")
 
@@ -404,6 +404,39 @@ def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
     return ng
 
 
+def _layout_key(batch: int) -> tuple:
+    """(NG, HV) of the GR layout at a batch: the variants of the GR weights"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+
+    lay = Layout(batch)
+    return lay.NG, lay.HV
+
+
+def _vsuffix(batch: int) -> str:
+    ng, hv = _layout_key(batch)
+    return f"ng{ng}" + (f"h{hv}" if hv != 1 else "")
+
+
+def _parse_var(var: str):
+    """ "ng16" -> (16, 1), "ng32h2" -> (32, 2), other -> (None, None)"""
+    m = re.fullmatch(r"ng(\d+)(?:h(\d+))?", var)
+    return (int(m.group(1)), int(m.group(2) or 1)) if m else (None, None)
+
+
+def _gr_order(variants):
+    """two-halves (HV 2) layouts first: their W_down variant is renamed away before the HV 1 W_down (shared by the HV 1
+    layouts) is captured"""
+    return sorted(variants, key=lambda bt: -_layout_key(bt)[1])
+
+
+def _gr_rename(ctx, nm: str, bt: int):
+    """W_up per (NG, HV); W_down (| W_inj) is shared by the HV 1 layouts (identical blobs), its own variant at HV 2"""
+    v = _vsuffix(bt)
+    ctx.records[f"{nm}_up.{v}"] = ctx.records.pop(f"{nm}_up")
+    if _layout_key(bt)[1] != 1:
+        ctx.records[f"{nm}_down.{v}"] = ctx.records.pop(f"{nm}_down")
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # what a layer contains
 # ---------------------------------------------------------------------------------------------------------------------
@@ -423,7 +456,7 @@ def _precision(precision):
     return dict(PRECISIONS[precision]) if isinstance(precision, str) else dict(precision)
 
 
-def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
+def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=VARIANTS):
     """runs every weight-bearing stage setup of layer L under ctx (capture mode); returns the small tensors. The
     per-chip slicing of the projections is tt/mk/layer.py's (Gdn/QsaLayerWeights.load): the weights of the layer
     programs the integration builds"""
@@ -433,10 +466,9 @@ def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
     lw = (QsaLayerWeights if is_qsa(L) else GdnLayerWeights).load(ck, L)
     for nm, w in (("attn", lw.gr_attn), ("mlp", lw.gr_mlp)):
         small[f"hc_{nm}"] = w.hc_norm.clone()
-        for bt in variants:
+        for bt in _gr_order(variants):
             capture_gr(ctx, mesh, rpb, nm, w, prec["gr"], bt)
-            # W_down | W_inj does not depend on NG (the later variant's identical blob overwrites the record)
-            ctx.records[f"{nm}_up.ng{16 if bt <= 8 else 32}"] = ctx.records.pop(f"{nm}_up")
+            _gr_rename(ctx, nm, bt)
     if is_qsa(L):
         capture_matvec(ctx, mesh, rpb, "qkv_proj", lw.w_in, prec["dense"])
         n = lw.norms
@@ -459,22 +491,22 @@ def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
             lay = Layout(bt)
             wk = pw.key_proj.float().T[:, _key_perm(lay.NG, lay.T)].contiguous()
             capture_matvec(ctx, mesh, rpb, "pl_key", wk, prec["ple"])
-            ctx.records[f"pl_key.ng{lay.NG}"] = ctx.records.pop("pl_key")
+            ctx.records[f"pl_key.{_vsuffix(bt)}"] = ctx.records.pop("pl_key")
         capture_matvec(ctx, mesh, rpb, "pl_val", pw.value_proj.float().T.contiguous(), prec["ple"])
         small["ple"] = dict(norm_key=pw.norm_key, norm_query=pw.norm_query, norm_conv=pw.norm_conv, conv=pw.conv)
     return small
 
 
-def capture_head(ctx, mesh, ck, prec, rpb, variants=(8, 16)):
+def capture_head(ctx, mesh, ck, prec, rpb, variants=VARIANTS):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.head_stage import NCHIP, VCHIP
 
     small = {}
     mixer = GrWeights.from_checkpoint(ck, "hyper_connection_mixer.", inject=False)
     small["hc_mix"] = mixer.hc_norm.clone()
-    for bt in variants:
+    for bt in _gr_order(variants):
         capture_gr(ctx, mesh, rpb, "mix", mixer, prec["gr"], bt)
-        ctx.records[f"mix_up.ng{16 if bt <= 8 else 32}"] = ctx.records.pop("mix_up")
+        _gr_rename(ctx, "mix", bt)
     lm = ck.get("lm_head.weight", dtype=None)
     ws = [lm[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
     capture_matvec(ctx, mesh, rpb, "lm_head", ws, prec["lm_head"])
@@ -506,7 +538,7 @@ def _dump_records(ctx, mesh, ldir, only_after=None) -> dict:
         it = dict(files=files, rep=bool(rep), dtype=str(shards[0].dtype).split(".")[-1],
                   shape=list(shards[0].shape), layout=str(shards[0].layout).split(".")[-1], sig=sig,
                   mc=_mc_json(r["mc"]) if r["mc"] is not None and r["mc"].shard_spec is not None else None,
-                  ng=int(var[2:]) if var.startswith("ng") else None,
+                  ng=_parse_var(var)[0], hv=_parse_var(var)[1],
                   bytes=sum(os.path.getsize(os.path.join(ldir, f)) for f in files))  # fmt: skip
         items[name] = it
     return items
@@ -520,7 +552,7 @@ def _is_replicated(stage) -> bool:
     return stage.w1 is not None  # one weight tensor for every chip
 
 
-def build_cache(out_dir=None, layers=range(NLAYERS), precision="v1", head=True, rpb=3, mesh=None, variants=(8, 16),
+def build_cache(out_dir=None, layers=range(NLAYERS), precision="v1", head=True, rpb=3, mesh=None, variants=VARIANTS,
                 chunk_bytes=16384, ck=None, log=print):  # fmt: skip
     """Converts and stores the weights. Needs the device queue (importing ttnn opens the boards): run it through
     tools/devjob.sh. layers: iterable of layer ids; head: also the final mixer / lm_head / embedding. Resumable:
@@ -680,10 +712,11 @@ def _plan(out_dir, L, batch):
     lname = L if isinstance(L, str) else f"layer_{L:02d}"
     ldir = os.path.join(out_dir, lname)
     man = json.load(open(os.path.join(ldir, "manifest.json")))
-    ng = Layout(batch).NG
+    key = (Layout(batch).NG, Layout(batch).HV)
     want = {}
-    for name, it in man["items"].items():
-        if it["ng"] is not None and it["ng"] != ng:
+    # shared items first, then this layout's variants (an HV 2 W_down variant replaces the shared W_down)
+    for name, it in sorted(man["items"].items(), key=lambda kv: kv[1]["ng"] is not None):
+        if it["ng"] is not None and (it["ng"], it.get("hv") or 1) != key:
             continue
         want[name.split(".ng")[0]] = (name, it)
     return ldir, man, want
