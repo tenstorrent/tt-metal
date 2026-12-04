@@ -40,8 +40,7 @@ typedef struct {
 typedef struct {
     uint32_t num_metrics;
     uint32_t table_version;
-    Metric updated_metrics[256];
-    Metric original_metrics[256];
+    Metric metrics[256];
 } MetricsUpdated;
 
 

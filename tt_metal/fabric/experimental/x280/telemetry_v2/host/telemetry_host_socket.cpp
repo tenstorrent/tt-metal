@@ -145,6 +145,32 @@ bool process_metrics_updated_message(
     const MetricsMessageHeader& header,
     D2HSocket& socket
 ) {
+    std::cout << "Message Type: " << header.message_type << "\n";
+    std::cout << "Message Pages: " << header.message_pages << "\n";
+
+    if (header.message_pages == 0) {
+        std::cout << "Empty message body\n";
+        return false;
+    }
+
+    std::vector<uint8_t> pages(kPageSize * header.message_pages);
+    socket.read(pages.data(), header.message_pages);
+    for(int i = 0; i < header.message_pages; ++i) {
+        std::cout << "Page: " << i << "\n";
+        dump_page(pages);
+    }
+
+    MetricsUpdated updated;
+    std::memset(&updated, 0, sizeof(MetricsUpdated));
+    std::memcpy(&updated, pages.data(), kPageSize * header.message_pages);
+
+    for(int i = 0; i < updated.num_metrics; ++i) {
+        std::cout << "metric source: "      << updated.metrics[i].subsystem                     << "\n";
+        std::cout << "metric tag:    "      << updated.metrics[i].metric_tag                    << "\n";
+        std::cout << "metric value:  "      << updated.metrics[i].metric_value                  << "\n";
+        std::cout << "metric tag name: "    << g_arc_tag_names[updated.metrics[i].metric_tag]   << "\n";
+    }
+
     return true;
 }
 

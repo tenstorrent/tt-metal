@@ -347,7 +347,7 @@ uint32_t build_updated_metrics_message(MetricsUpdated* updated) {
     clear_memory(updated, sizeof(MetricsUpdated));
 
     int updated_metrics_idx = 0;
-    for(int i = 0; i < g_arc_info.length && i < ARRAY_SIZE(initial->metrics); ++i) {
+    for(int i = 0; i < g_arc_info.length && i < ARRAY_SIZE(updated->metrics); ++i) {
         uint32_t curr_word = g_arc_info.data[i];
         uint16_t tag_index = curr_word & 0xFFFF;
         uint16_t value_offset = curr_word >> 16;
@@ -359,7 +359,7 @@ uint32_t build_updated_metrics_message(MetricsUpdated* updated) {
                 updated->metrics[updated_metrics_idx].metric_tag = tag_index;
                 updated->metrics[updated_metrics_idx].metric_value = get_arc_value(value_offset);
                 g_arc_values[i] = updated->metrics[updated_metrics_idx].metric_value;
-                ++updated_metrics;
+                ++updated_metrics_idx;
             }
         }
 
