@@ -116,6 +116,7 @@ FORCE_INLINE void gr_norm_nc() {
     const uint32_t s = arg<C>(0);
     // packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox
     cb_wait_front(C::CB_PT, 1);
+    qmk::mark(24);
     const uint32_t src = get_read_ptr(C::CB_PT);
     const uint32_t inb = cb_base(C::CB_INB) + s * 256;
     for (uint32_t i = 0; i < C::NG; i++) {
@@ -127,11 +128,13 @@ FORCE_INLINE void gr_norm_nc() {
     }
     cb_pop_front(C::CB_PT, 1);
     qmk::sem_wait_ge(C::SEM_P, C::TGT_P);
+    qmk::mark(25);
     cb_reserve_back(C::CB_INB, C::NI);
     cb_push_back(C::CB_INB, C::NI);
     // n (bf16, flat) -> x landing tiles b 64 + s T + t
     constexpr uint32_t TB = 32 * C::TRB * 2;  // landing tile bytes
     cb_wait_front(C::CB_NB, C::NQ);
+    qmk::mark(26);
     uint32_t nb = get_read_ptr(C::CB_NB);
     if constexpr (C::TRB != C::RB) {
         const uint32_t stg = get_write_ptr(C::CB_STG);
@@ -143,6 +146,7 @@ FORCE_INLINE void gr_norm_nc() {
         mcast_land<C>(nb + b * C::T * TB, (b * 64 + s * C::T) * TB, C::T * TB);
     }
     noc_async_write_barrier();
+    qmk::mark(27);
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_NB, C::NQ);
     if (s == 0) {
@@ -181,6 +185,7 @@ FORCE_INLINE void gr_x_nc() {
     const uint32_t s = arg<C>(0);
     constexpr uint32_t TB = 32 * C::TRB * 2;
     cb_wait_front(C::CB_XB, 1);
+    qmk::mark(29);
     uint32_t xb = get_read_ptr(C::CB_XB);
     if constexpr (C::TRB != C::RB) {
         const uint32_t stg = get_write_ptr(C::CB_STG);
@@ -190,6 +195,7 @@ FORCE_INLINE void gr_x_nc() {
     }
     mcast_land<C>(xb, s * C::T * TB, C::T * TB);
     noc_async_write_barrier();
+    qmk::mark(30);
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
     cb_pop_front(C::CB_XB, 1);
     if (s == 0) {
@@ -350,6 +356,7 @@ FORCE_INLINE void gr_norm_tr() {
     GR_DBG(7);
     tile_regs_release();
     cb_push_back(C::CB_PT, 1);
+    qmk::mark(24);
     // total over the NG cores -> S = rsqrt(sum / 2048 + eps) -> CB_SB
     cb_wait_front(C::CB_INB, C::NI);
     cb_reserve_back(C::CB_SB, 1);
@@ -366,6 +373,7 @@ FORCE_INLINE void gr_norm_tr() {
     GR_DBG(7);
     tile_regs_release();
     cb_push_back(C::CB_SB, 1);
+    qmk::mark(25);
     cb_pop_front(C::CB_INB, C::NI);
     // n = r (1 + w) S -> CB_NF (fp32, kept for gr_x) and CB_NB (bf16, the feed)
     cb_wait_front(C::CB_SB, 1);

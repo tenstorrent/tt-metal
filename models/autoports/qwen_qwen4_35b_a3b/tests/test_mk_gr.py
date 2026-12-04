@@ -72,6 +72,13 @@ def spans(prog, b, label=""):
             ends[s.name] = (max(e) - t0) / AICLK
             out.append(f"{s.name}:{ends[s.name]:.1f}")
     print(f"SPANS{label} (stage end, µs from kernel start):", " ".join(out), flush=True)
+    sub = []
+    for w in range(24, 32):
+        for ri, rn in ((0, "br"), (1, "nc"), (2, "tr")):
+            vals = [int(v[32 * ri + w]) for v in m.values() if int(v[32 * ri + w]) > 0]
+            if vals:
+                sub.append(f"{w}{rn}:{(min(vals) - t0) / AICLK:.1f}-{(max(vals) - t0) / AICLK:.1f}")
+    print(f"SUBMARKS{label} (word risc: min-max over cores, µs):", " ".join(sub), flush=True)
     return ends
 
 
