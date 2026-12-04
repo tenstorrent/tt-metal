@@ -5,6 +5,7 @@
 Run only through the board lock:
   tools/devjob.sh qsa_test 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_qsa.py
       [--B 1 8] [--ctx 100 3000 33000] [--steps 6] [--tie] [--time] [--time-only] [--builder [--builder-l1] [--builder-tiny]]
+      [--layer-cfg [--builder-tiny]]: the stage wired as in tt/mk/layer.py build_qsa_layer (layer_cfg_runner)
 Per (B, ctx): users at different positions (ctx + 3 u), caches prefilled by the oracle's prefill writer
 (qsa_ref.prefill_user) under a random block table; `steps` consecutive decode steps (crossing a group boundary), caches
 carried on device and in the oracle independently. Per step: output max|err|, PCC, least-squares gain; the device
@@ -94,6 +95,8 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
     """-> step(x [32, 3200]), read_out() -> [32, 1024]: the standalone program, or (--builder) the stage inside an
     MkBuilder program (--builder-l1: x from / out to L1 tiles [TR, 32] on the stage's core 0)"""
     nd = st.ndev
+    if args.layer_cfg:
+        return layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos)
     if not args.builder:
 
         def step(xd):
@@ -141,6 +144,74 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
     return step, read_out
 
 
+def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
+    """--layer-cfg: the QSA stage wired exactly as in tt/mk/layer.py build_qsa_layer (tiny tiles if --builder-tiny):
+    x_in [B, 2048] -> XFeed -> qkv Matvec (2048 x 3200, bf8, fp32 OutL1 -> L1 of QSA core 0, semaphore "qsa_x") ->
+    QsaMk (the layer's core set: free cores column-major after the GR glue, minus 8 router cores; x waits on the
+    matvec's semaphore) -> out XL1 on the producer core (semaphore "qsa_out") -> XFeed "o" -> out_proj Matvec -> DRAM.
+    step() returns the QSA input the device produced (the oracle's x); after each step the out_proj result is checked
+    against its reference from the device's QSA output (catches an early o feed)."""
+    from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import x_tensor
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import PRODUCER, free_cores
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import XL1, QsaMk
+
+    b = MkBuilder(mesh, batch=B, tiny=args.builder_tiny)
+    tr = b.tr
+    lanes = [tuple(c) for c in DEFAULT_LANES]
+    b.role("gr", free_cores(b, [PRODUCER] + lanes)[: Layout(B).NG])  # the GR glue cores of the layer
+    avail = free_cores(b, [PRODUCER] + lanes)
+    cores = avail[: min(64, len(avail) - 8)]
+    gen = torch.Generator().manual_seed(77 + B)
+    nd = st.ndev
+    w_in = [torch.randn(2048, R.XW, generator=gen) / 2048**0.5 for _ in range(nd)]
+    w_out = [torch.randn(1024, 2048, generator=gen) / 1024**0.5 for _ in range(nd)]
+    x0 = torch.zeros(B, 2048)
+    xt = x_tensor(mesh, x0, tr)
+    xbuf = b.l1_sharded([cores[0]], [tr, R.XW], "fp32", tile_rows=tr)
+    obuf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
+    xf = b.add(XFeed("x", PRODUCER, 2048, x_dram=xt))
+    o_in = OutL1([cores[0]], xbuf, "qsa_x")
+    mv_in = b.add(Matvec("qkv_proj", w_in, xf, wdtype="bf8", out_dtype="fp32", out=o_in))
+    stg = b.add(QsaMk("qsa", w, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
+                      x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
+                      out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=t))  # fmt: skip
+    xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=stg.out_target))
+    mv_out = b.add(Matvec("out_proj", w_out, xo))
+    prog = b.build()
+    print(
+        f"layer-cfg: QSA on {len(cores)} cores (first {cores[:3]}), TR {tr}, mc {stg.st.last_mc if hasattr(stg.st, 'last_mc') else '-'}"
+    )
+    state = dict(ok=True)
+
+    def step(xd):
+        xin = torch.randn(B, 2048, generator=gen).bfloat16().float()
+        xp = torch.zeros(1, 1, tr, 2048)
+        xp[0, 0, :B] = xin
+        h = ttnn.from_torch(xp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile([tr, 32]),
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, xt)
+        prog.run()
+        xq = mv_in.result(0, B)[:, : R.XW]
+        _, ipcc, _, _ = metrics(xq, mv_in.reference(xin, 0)[:, : R.XW])
+        o = ttnn.to_torch(ttnn.get_device_tensors(obuf)[0]).float().reshape(tr, 1024)[:B]
+        _, opcc, _, _ = metrics(mv_out.result(0, B), mv_out.reference(o.bfloat16().float(), 0))
+        if ipcc < 0.9999 or opcc < 0.9999:
+            state["ok"] = False
+        print(f"   layer-cfg: qkv_proj pcc {ipcc:.6f}, out_proj (from the QSA output) pcc {opcc:.6f}")
+        return xq
+
+    def read_out():
+        o = ttnn.to_torch(ttnn.get_device_tensors(obuf)[0]).float().reshape(tr, 1024)
+        return torch.cat([o, torch.zeros(32 - tr, 1024)])
+
+    step.state = state
+    return step, read_out
+
+
 def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     gen = torch.Generator().manual_seed(1234 + B * 7 + ctx)
     w = R.Weights.random(seed=5)
@@ -156,7 +227,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
     nd = st.ndev
     # the selection dump (QSA_DEBUG_SEL) exists only in the standalone program
-    t = st.alloc(w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd, debug_sel=not args.builder)
+    t = st.alloc(w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd,
+                 debug_sel=not (args.builder or args.layer_cfg))  # fmt: skip
     step, read_out = make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos + 8)
     ok = True
     worst = dict(err=0.0, pcc=1.0, gain=0.0)
@@ -168,7 +240,9 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         for u in range(B):
             pos[0, u] = caches[u].n
         st.write(t, "pos", [pos] * nd)
-        step(xd)
+        xs = step(xd)
+        if args.layer_cfg:  # the device's own qkv projection is the QSA input
+            x = xs
         o_dev = read_out()[:B]
         o_ref, extras = R.decode_step(x, caches, w)
         err, pcc, gain, mx = metrics(o_dev, o_ref)
@@ -225,6 +299,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         if nt:
             etl = max(etl, (tail_d[u, :nt] - uc.tail[:nt]).abs().max().item())
     print(f"B={B} ctx={ctx} caches: kv rows max|err| {ekv:.3g}; kc rows ({nkc}) max|err| {ekc:.3g}; tail {etl:.3g}")
+    if args.layer_cfg and not step.state["ok"]:
+        ok = False
     good = worst["pcc"] > 0.999 and worst["gain"] < 5e-3 and ekv <= 0.0625 and ekc <= 0.0625 and etl < 1e-5
     print(f"B={B} ctx={ctx} worst: max|err| {worst['err']:.3g} pcc {worst['pcc']:.6f} |gain-1| {worst['gain']:.2e} "
           f"-> {'PASS' if good and ok else 'FAIL'}")  # fmt: skip
@@ -357,11 +433,21 @@ def main():
     ap.add_argument(
         "--builder-tiny", action="store_true", help="builder: MkBuilder(tiny=True) (x / out tiles of < 16 rows)"
     )
+    ap.add_argument(
+        "--layer-cfg",
+        action="store_true",
+        help="the stage wired as in layer.py build_qsa_layer (1x4 mesh, qkv matvec -> x, out -> o feed)",
+    )
     args = ap.parse_args()
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import QsaStage
 
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+    if args.layer_cfg:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import open_mesh
+
+        mesh = open_mesh("torus")
+    else:
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
     ok = True
     try:
         if not args.time_only:
@@ -379,7 +465,12 @@ def main():
                         continue
                     time_case(ttnn, mesh, QsaStage, B, ctx, args.loops, args.phases)
     finally:
-        ttnn.close_mesh_device(mesh)
+        if args.layer_cfg:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh
+
+            close_mesh(mesh)
+        else:
+            ttnn.close_mesh_device(mesh)
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
 
