@@ -239,15 +239,17 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
     pl.k_sem, pl.v_sem = b.sem("pl_k", pl.workers), b.sem("pl_v", pl.workers)
     pl.agg_sem, pl.res_sem_g = b.sem("pl_agg", pl.workers), b.sem("pl_gres", pl.workers)
     ch = pl.kt * 32
-    # int32 per worker: wkq, 1 + wc, conv taps (F24), then the sigmoid table (Q30, x = -16 + i / 64, i < 2049)
+    # int32 per worker: wkq (Q28), 1 + wc (F24), conv taps (Q32), then the sigmoid table (Q31 saturated, x = -16 + i / 64,
+    # i < 2049); the fixed-point formats bound the weights (checked)
     wt = torch.zeros(NW, 6 * ch + SIG_N, dtype=torch.float64)
     wkq = (1 + w.norm_key.double()) * (1 + w.norm_query.double())
+    assert float(wkq.abs().max()) < 8 and float(w.conv.abs().max()) < 0.5 and float((1 + w.norm_conv).abs().max()) < 64
     for i in range(NW):
         sl = slice(i * ch, (i + 1) * ch)
-        wt[i, :ch] = wkq[sl] * 2**24
+        wt[i, :ch] = wkq[sl] * 2**28
         wt[i, ch : 2 * ch] = (1 + w.norm_conv.double()[sl]) * 2**24
-        wt[i, 2 * ch : 6 * ch] = w.conv.double()[sl].reshape(-1) * 2**24
-        wt[i, 6 * ch :] = torch.sigmoid(torch.arange(SIG_N, dtype=torch.float64) / 64 - 16) * 2**30
+        wt[i, 2 * ch : 6 * ch] = w.conv.double()[sl].reshape(-1) * 2**32
+        wt[i, 6 * ch :] = torch.sigmoid(torch.arange(SIG_N, dtype=torch.float64) / 64 - 16) * 2**31
     pl.wtab = _l1_rows(b.mesh, pl.workers, _i32_as_f32(wt))
     pl.wpb = 64 // pl.kt
     # aggregator inbox: per aggregated user (<= ceil(B / WPB)) 4 WPB records of 4 int64; res: [32][4] x 16 B

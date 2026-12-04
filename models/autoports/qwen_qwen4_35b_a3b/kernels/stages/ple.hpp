@@ -127,16 +127,17 @@ FORCE_INLINE void ple_unpack() {
 // ple_glue (BRISC + NCRISC of the NW glue workers; integer math, the DM RISCs have no FPU): worker w owns key column
 // tiles [w KT, w KT + KT) (branch b = w KT / 64, never crossing a branch; WPB = 64 / KT workers per branch, w % WPB
 // its index in the branch) and the matching value tiles; RISC R the half [R KT / 2, (R + 1) KT / 2). Formats: F24 =
-// int32 x 2^24; per-user partial sums in int64 (A = sum k^2 with k at 2^16; D = sum k (r (1 + wk)(1 + wq)), Q = sum
-// r^2, V = sum v^2 at 2^40). Per user u:
+// int32 x 2^24; per-user partial sums in int64 (A = sum k^2 with k at 2^16; D = sum k (r (1 + wk)(1 + wq)) at 2^36;
+// Q = sum r^2, V = sum v^2 at 2^40); products by a constant via mulh (one instruction) where the format allows. Per
+// user u:
 //   phase 1: r of its channels (NoC reads from the r cores, flat layout) -> record (A, D, Q, V) -> the inbox of the
 //            user's aggregator for branch b: worker b WPB + u % WPB (BRISC); branch-0 workers also send theirs to
 //            the other 3 branches' aggregators (V is the norm of the one value vector, owned by branch 0)
 //   aggregate (BRISC of worker b WPB + u % WPB, fp32 in software, once per (user, branch)): gate = D rsqrt(A/H +
 //            eps) rsqrt(Q/H + eps) / sqrt(H), signed sqrt, s = sigmoid(gate), a = s rsqrt(s^2 V / H + eps) ->
-//            (s Q30, a Q20) to the res buffer of the branch's WPB workers, + 1 on their RES_SEM (target B)
+//            (s Q31, a Q20) to the res buffer of the branch's WPB workers, + 1 on their RES_SEM (target B)
 //   phase 3: g = v s; gvn = v (1 + wc) a; conv = w0 h[t-9] + w1 h[t-6] + w2 h[t-3] + w3 gvn (F24 ring of 9 per user
-//            in DRAM, slot = position % 9); silu via a 2049-entry sigmoid table on [-16, 16] (step 1/64, Q30, linear
+//            in DRAM, slot = position % 9); silu via a 2049-entry sigmoid table on [-16, 16] (step 1/64, Q31, linear
 //            interpolation); r += g + silu(conv) (F24 when |r| < 64, else at 2^40), rounded to fp32; h[t] = gvn
 namespace ple {
 FORCE_INLINE float f_of(uint32_t b) { return __builtin_bit_cast(float, b); }
@@ -269,6 +270,9 @@ FORCE_INLINE uint32_t f64q(int64_t x, int32_t S) {
     }
     return sign | (static_cast<uint32_t>(ex) << 23) | (static_cast<uint32_t>(m) & 0x7FFFFFu);
 }
+FORCE_INLINE int32_t mulh(int32_t a, int32_t b) {  // (a b) >> 32: one instruction
+    return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> 32);
+}
 FORCE_INLINE int32_t mulq(int32_t a, int32_t b, uint32_t sh) {
     return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> sh);
 }
@@ -276,11 +280,11 @@ FORCE_INLINE int32_t mulq(int32_t a, int32_t b, uint32_t sh) {
 
 // C: B, TR, RB (r rows), T (r column tiles per branch per r core), KT (key tiles per worker), NW, H_INV (1/2048 bits),
 // EPS (bits), K_SEM, K_TARGET, V_SEM, V_TARGET, AGG_SEM, RES_SEM, SCR, CT (state, conv ring), RT, MARK.
-// runtime args at RT: rank, kbuf, vbuf, wtab (per worker int32: wkq[KT 32], cw[KT 32] (F24), taps[KT 32][4] (F24),
-// sigmoid table [2049] (Q30)), state, ring (int32 F24 [32 x 9, 8192]), r address, inbox (records of 4 int64: user
-// slot lu = u / WPB: [lu][own 2 WPB | branch-0 2 WPB]), res ([32 users][4 branches] x 16 B: s Q30, a Q20), dbg (per
-// worker: gate fp32 at u 4 + b for the (user, branch) it aggregates; worker 0 words 128 + 16 R: profile), then NW
-// (x, y) workers, then the r cores (x, y)
+// runtime args at RT: rank, kbuf, vbuf, wtab (per worker int32: wkq[KT 32] (Q28), cw[KT 32] (F24), taps[KT 32][4]
+// (Q32: |w| < 1/2), sigmoid table [2049] (Q31, saturated)), state, ring (int32 F24 [32 x 9, 8192]), r address, inbox
+// (records of 4 int64: user slot lu = u / WPB: [lu][own 2 WPB | branch-0 2 WPB]), res ([32 users][4 branches] x 16 B: s
+// Q30, a Q20), dbg (per worker: gate fp32 at u 4 + b for the (user, branch) it aggregates; worker 0 words 128 + 16 R:
+// profile), then NW (x, y) workers, then the r cores (x, y)
 template <class C>
 FORCE_INLINE void ple_glue() {
 #if defined(COMPILE_FOR_BRISC)
@@ -366,7 +370,7 @@ FORCE_INLINE void ple_glue() {
                     const int32_t v = ple::q32(vp[c], 24);
                     const int32_t r = ple::q32(rv[j0 + c], 24);
                     A += static_cast<int64_t>(k) * k;
-                    D += static_cast<int64_t>(k) * ple::mulq(r, wkq[j0 + c], 24);
+                    D += static_cast<int64_t>(k) * ple::mulh(r, wkq[j0 + c]);  // 2^(16 + 24 + 28 - 32)
                     Q += (static_cast<int64_t>(r) * r) >> 8;
                     V += (static_cast<int64_t>(v) * v) >> 8;
                 }
@@ -423,7 +427,7 @@ FORCE_INLINE void ple_glue() {
                 Q += in[(lu * 4 * WPB + sl) * 4 + 2];
                 V += in[(lu * 4 * WPB + vb + sl) * 4 + 3];
             }
-            const float af = ple::f_of(ple::f64q(A, 32)), df = ple::f_of(ple::f64q(D, 40));
+            const float af = ple::f_of(ple::f64q(A, 32)), df = ple::f_of(ple::f64q(D, 36));
             const float qf = ple::f_of(ple::f64q(Q, 40)), vf = ple::f_of(ple::f64q(V, 40));
             float g = df * ple::frsqrt(af * hinv + eps) * ple::frsqrt(qf * hinv + eps) * 0.022097087f;  // 1/sqrt(2048)
             const float ag = g < 0.0f ? -g : g;
@@ -432,7 +436,8 @@ FORCE_INLINE void ple_glue() {
             dbg[u * 4 + b] = ple::b_of(g);
             const float sg = 1.0f / (1.0f + ple::fexp(-g));
             const float al = sg * ple::frsqrt(sg * sg * vf * hinv + eps);
-            aout[0] = static_cast<int32_t>(ple::q64(ple::b_of(sg), 30));
+            const int64_t sg31 = ple::q64(ple::b_of(sg), 31);
+            aout[0] = static_cast<int32_t>(sg31 > 0x7FFFFFFF ? 0x7FFFFFFF : sg31);
             aout[1] = static_cast<int32_t>(ple::q64(ple::b_of(al), 20));
             noc_async_writes_flushed();  // the previous user's aout left
             for (uint32_t w = b * WPB; w < (b + 1) * WPB; ++w) {
@@ -480,17 +485,15 @@ FORCE_INLINE void ple_glue() {
                     const uint32_t j = j0 + c;
                     const int32_t v = ple::q32(vp[c], 24);
                     const int32_t gn = ple::mulq(ple::mulq(v, cw[j], 24), al, 20);
-                    int64_t cv64 = (static_cast<int64_t>(tw[4 * j]) * taps[j] +
-                                    static_cast<int64_t>(tw[4 * j + 1]) * taps[CH + j] +
-                                    static_cast<int64_t>(tw[4 * j + 2]) * taps[2 * CH + j] +
-                                    static_cast<int64_t>(tw[4 * j + 3]) * gn) >>
-                                   24;
+                    int64_t cv64 = static_cast<int64_t>(ple::mulh(tw[4 * j], taps[j])) +
+                                   ple::mulh(tw[4 * j + 1], taps[CH + j]) + ple::mulh(tw[4 * j + 2], taps[2 * CH + j]) +
+                                   ple::mulh(tw[4 * j + 3], gn);  // taps Q32 x F24 >> 32 = F24
                     cv64 = cv64 > 0x7FFFFFFF ? 0x7FFFFFFF : (cv64 < -0x7FFFFFFF ? -0x7FFFFFFF : cv64);
                     const int32_t cv = static_cast<int32_t>(cv64);
-                    // sigmoid(cv), Q30: table on [-16, 16], step 2^-6 (2^18 in F24)
+                    // sigmoid(cv), Q31 (1 -> 2^31 - 1): table on [-16, 16], step 2^-6 (2^18 in F24)
                     int32_t sgm;
                     if (cv >= (16 << 24)) {
-                        sgm = 1 << 30;
+                        sgm = 0x7FFFFFFF;
                     } else if (cv < -(16 << 24)) {
                         sgm = sigt[0];
                     } else {
@@ -499,7 +502,7 @@ FORCE_INLINE void ple_glue() {
                         const int32_t a0 = sigt[i], a1 = sigt[i + 1];
                         sgm = a0 + static_cast<int32_t>((static_cast<int64_t>(a1 - a0) * fr) >> 18);
                     }
-                    const int32_t o = ple::mulq(v, sg, 30) + ple::mulq(cv, sgm, 30);  // F24
+                    const int32_t o = (ple::mulh(v, sg) + ple::mulh(cv, sgm)) << 1;  // F24 (Q31 x F24 >> 31)
                     gvn[j] = gn;
                     const uint32_t rb = rv[j];
                     if (((rb >> 23) & 0xFF) < 127 + 6 && o > -(1 << 30) && o < (1 << 30)) {  // |r| < 64: F24
