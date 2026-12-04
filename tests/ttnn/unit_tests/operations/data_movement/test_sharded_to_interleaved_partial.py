@@ -47,8 +47,7 @@ def _write_every_slice(
 ):
     """Shards each slice of ``values`` (``_CACHE_SHAPE``) in ``dtype`` and writes it with
     ttnn.sharded_to_interleaved_partial into a cache tensor of ``cache_dtype`` whose values all differ from the slices'.
-    After each write, the slice's rows must hold the slice and every other row must be unchanged. When the dtypes
-    differ, zeros are compared by value."""
+    After each write, the slice's rows must hold the slice and every other row must be unchanged."""
     width = _CACHE_SHAPE[-1]
     slice_height = values.numel() // width // _NUM_SLICES
     shard_shape, grids = _SLICE_SHARDS[memory_layout]
@@ -86,7 +85,7 @@ def _write_every_slice(
         assert output.memory_config() == cache_memory_config
         rows = slice(slice_index * slice_height, (slice_index + 1) * slice_height)
         expected[rows] = slice_rows[rows].to(torch.float64)
-        assert_exact(expected.reshape(_CACHE_SHAPE), ttnn.to_torch(cache_tensor), signed_zeros=cache_dtype == dtype)
+        assert_exact(expected.reshape(_CACHE_SHAPE), ttnn.to_torch(cache_tensor))
 
 
 @pytest.mark.parametrize(
@@ -129,7 +128,7 @@ def test_sharded_to_interleaved_partial_docstring_supported_inputs(
 def test_sharded_to_interleaved_partial_docstring_cache_dtype(input_dtype, cache_dtype, cache_buffer_type, device):
     """Writes every slice of a HEIGHT_SHARDED TILE input into a cache tensor of each dtype the
     ttnn.sharded_to_interleaved_partial docstring lists for an input of another dtype. The input values are exact in
-    both dtypes and hold no NaN, so the cache tensor holds them."""
+    both dtypes and hold no NaN or -0.0, as the docstring requires, so the cache tensor holds them."""
     check_readable(input_dtype, cache_dtype, cache_buffer_type)
     _write_every_slice(
         device,
