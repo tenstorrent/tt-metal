@@ -4,31 +4,32 @@
 
 // Metal 2.0 fork of indexer_score_common.hpp, included by the *_metal2 kernels.
 
-// Shared by reader/compute/writer: common compile-time dims, CB indices, derived tile counts, and
-// WorkUnitSpan (this core's cursor over its (group-phase x k-band) rectangle; one cell = QC x up-to-KC).
+// Shared by reader/compute/writer: common compile-time dims, derived tile counts, and WorkUnitSpan (this
+// core's cursor over its (group-phase x k-band) rectangle; one cell = QC x up-to-KC).
 
 #pragma once
 
 #include <cstdint>
 
-#include "indexer_score_cb.hpp"          // shared host/device CB-index argument layout (CbArg)
+#include "experimental/kernel_args.h"
+#include "indexer_score_cb.hpp"          // shared host/device McastRole
 #include "indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
 namespace iscore = ttnn::operations::experimental::quasar::indexer_score;
 
-// Common dim args 0..9 (same in every kernel). chunk_start is NOT here -- it's a per-device RUNTIME arg,
+// Common dims (same in every kernel). chunk_start is NOT here -- it's a per-device RUNTIME arg,
 // so distinct values reuse one program.
-constexpr uint32_t num_heads = get_compile_time_arg_val(0);         // indexer heads
-constexpr uint32_t q_len_tiles = get_compile_time_arg_val(1);       // q chunk rows, in tiles
-constexpr uint32_t k_len_tiles = get_compile_time_arg_val(2);       // total k positions, in tiles
-constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(3);    // head dim, in tiles
-constexpr uint32_t q_tiles_per_unit = get_compile_time_arg_val(4);  // q-tile-rows per work unit (q_chunk knob)
-constexpr uint32_t k_tiles_per_unit = get_compile_time_arg_val(5);  // k tiles per work unit (k_chunk knob)
-constexpr uint32_t heads_per_group = get_compile_time_arg_val(6);   // heads resident at once (head_group knob)
-constexpr uint32_t num_out_groups = get_compile_time_arg_val(7);    // output groups; score [B, num_out_groups, Sq, T]
-constexpr uint32_t block_tiles = get_compile_time_arg_val(8);       // block-max-pool width in k-tiles; 0 = no pooling
-constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(9);  // query tokens represented by one K row
-constexpr uint32_t num_dim_args = 10;
+constexpr uint32_t num_heads = get_arg(args::num_heads);                // indexer heads
+constexpr uint32_t q_len_tiles = get_arg(args::q_len_tiles);            // q chunk rows, in tiles
+constexpr uint32_t k_len_tiles = get_arg(args::k_len_tiles);            // total k positions, in tiles
+constexpr uint32_t head_dim_tiles = get_arg(args::head_dim_tiles);      // head dim, in tiles
+constexpr uint32_t q_tiles_per_unit = get_arg(args::q_tiles_per_unit);  // q-tile-rows per work unit (q_chunk knob)
+constexpr uint32_t k_tiles_per_unit = get_arg(args::k_tiles_per_unit);  // k tiles per work unit (k_chunk knob)
+constexpr uint32_t heads_per_group = get_arg(args::heads_per_group);    // heads resident at once (head_group knob)
+constexpr uint32_t num_out_groups = get_arg(args::num_out_groups);  // output groups; score [B, num_out_groups, Sq, T]
+constexpr uint32_t block_tiles = get_arg(args::block_tiles);        // block-max-pool width in k-tiles; 0 = no pooling
+constexpr uint32_t key_compression_ratio =
+    get_arg(args::key_compression_ratio);  // query tokens represented by one K row
 
 // Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into
 // num_out_groups groups of reduce_heads each, summed within a group (per-group planes).
@@ -38,20 +39,6 @@ constexpr uint32_t reduce_heads = num_heads / num_out_groups;
 // blocks_per_unit tiles (col-0 = per-query block max) instead of the full KC strip.
 constexpr bool block_pool = block_tiles != 0;
 constexpr uint32_t blocks_per_unit = block_pool ? (k_tiles_per_unit / block_tiles) : k_tiles_per_unit;
-
-// CB indices, forwarded from the factory in CbArg order after the dim args.
-constexpr uint32_t cb_q = get_compile_time_arg_val(num_dim_args + iscore::cb_q_arg);
-constexpr uint32_t cb_k = get_compile_time_arg_val(num_dim_args + iscore::cb_k_arg);
-constexpr uint32_t cb_w = get_compile_time_arg_val(num_dim_args + iscore::cb_w_arg);
-constexpr uint32_t cb_mask = get_compile_time_arg_val(num_dim_args + iscore::cb_mask_arg);
-constexpr uint32_t cb_qk = get_compile_time_arg_val(num_dim_args + iscore::cb_qk_arg);
-constexpr uint32_t cb_acc_strip = get_compile_time_arg_val(num_dim_args + iscore::cb_acc_strip_arg);
-constexpr uint32_t cb_out_strip = get_compile_time_arg_val(num_dim_args + iscore::cb_out_strip_arg);
-constexpr uint32_t cb_scaler = get_compile_time_arg_val(num_dim_args + iscore::cb_scaler_arg);
-constexpr uint32_t cb_pool_scratch = get_compile_time_arg_val(num_dim_args + iscore::cb_pool_scratch_arg);
-
-// Dim args + CB indices are common to all kernels; per-kernel compile-time args start here.
-constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;
 
 // One partial causal tile per compressed-key residue, followed by one all--inf tile.
 constexpr uint32_t num_mask_tiles = key_compression_ratio + 1;
@@ -115,96 +102,5 @@ struct WorkUnitSpan {
         const uint32_t start = k_tile_start();
         const uint32_t left = valid_k_len_tiles > start ? valid_k_len_tiles - start : 0;
         return left < k_tiles_per_unit ? left : k_tiles_per_unit;
-    }
-};
-
-/** One fused Ring Indexer work unit in shard-major physical order. Consecutive physical tiles stay within
- *  one SP shard, so the local shard can run without a Fabric dependency and every remote unit has exactly
- *  one readiness source. The block-cyclic inverse maps packed compute columns back to logical K positions.
- *
- *  KeyStripes may be finer than the physical SP sharding after a TP-inner gather. PhysicalSp remains the
- *  ring size while KeyStripes == PhysicalSp * TP and KeyStripeChunk == ChunkLocal / TP. Keep both geometries:
- *  using KeyStripes as the physical shard count shrinks tiles_per_shard, while using PhysicalSp for the
- *  logical inverse loses the TP stripe ordering. */
-template <bool BlockCyclic, uint32_t KeyStripeChunk, uint32_t KeyStripes, uint32_t PhysicalSp>
-struct ShardMajorWorkUnitSpan {
-    uint32_t group = 0;
-    uint32_t physical_tile_start = 0;
-    uint32_t tiles_per_shard = 0;
-    uint32_t key_stripe_capacity = 0;
-    uint32_t valid_k_len_tiles = k_len_tiles;
-
-    void set(uint32_t g, uint32_t physical_start, uint32_t shard_tiles) {
-        group = g;
-        physical_tile_start = physical_start;
-        tiles_per_shard = shard_tiles;
-        if constexpr (BlockCyclic && KeyStripes != PhysicalSp) {
-            constexpr uint32_t key_stripe_split = KeyStripes / PhysicalSp;
-            key_stripe_capacity = tiles_per_shard / key_stripe_split;
-        }
-    }
-    void set_valid_k_len_tiles(uint32_t tiles) { valid_k_len_tiles = tiles; }
-
-    uint32_t q_tile_start() const { return group * q_tiles_per_unit; }
-    uint32_t shard() const { return physical_tile_start / tiles_per_shard; }
-    uint32_t shard_offset() const { return physical_tile_start - shard() * tiles_per_shard; }
-
-    uint32_t logical_tile(uint32_t col) const {
-        if constexpr (!BlockCyclic) {
-            return physical_tile_start + col;
-        } else if constexpr (KeyStripes == PhysicalSp) {
-            const uint32_t local = shard_offset() + col;
-            const uint32_t slab = local / KeyStripeChunk;
-            const uint32_t slab_offset = local - slab * KeyStripeChunk;
-            return (slab * PhysicalSp + shard()) * KeyStripeChunk + slab_offset;
-        } else {
-            constexpr uint32_t key_stripe_split = KeyStripes / PhysicalSp;
-            const uint32_t local = shard_offset() + col;
-            const uint32_t tp_stripe = local / key_stripe_capacity;
-            const uint32_t within_stripe = local - tp_stripe * key_stripe_capacity;
-            const uint32_t slab = within_stripe / KeyStripeChunk;
-            const uint32_t within_chunk = within_stripe - slab * KeyStripeChunk;
-            const uint32_t chunk_local = KeyStripeChunk * key_stripe_split;
-            return (slab * PhysicalSp + shard()) * chunk_local + tp_stripe * KeyStripeChunk + within_chunk;
-        }
-    }
-
-    uint32_t capacity_tiles() const {
-        const uint32_t shard_left = tiles_per_shard - shard_offset();
-        return shard_left < k_tiles_per_unit ? shard_left : k_tiles_per_unit;
-    }
-
-    bool valid(uint32_t col) const { return col < capacity_tiles() && logical_tile(col) < valid_k_len_tiles; }
-
-    // Preserve the packed-prefix fast path when logical positions are monotonic (contiguous or SP-only).
-    // TP-striped positions can reset at a stripe-capacity boundary; there, if any column is valid, read and
-    // compute the whole in-capacity physical unit. Compute masks and writer suppresses each invalid column.
-    // Entirely invalid units still return zero so all three kernels skip them together.
-    uint32_t k_tiles() const {
-        const uint32_t capacity = capacity_tiles();
-        if constexpr (!BlockCyclic) {
-            const uint32_t left = valid_k_len_tiles > physical_tile_start ? valid_k_len_tiles - physical_tile_start : 0;
-            return left < capacity ? left : capacity;
-        }
-        if constexpr (KeyStripes == PhysicalSp) {
-            uint32_t valid_prefix = 0;
-            while (valid_prefix < capacity && valid(valid_prefix)) {
-                ++valid_prefix;
-            }
-            return valid_prefix;
-        }
-        // Within one TP stripe logical positions increase monotonically. Only the first column of each
-        // stripe segment can make an otherwise-empty unit active, so avoid scanning every KC column in
-        // capacity-sized schedules whose runtime prefix is short (the common Galaxy prefill case).
-        uint32_t col = 0;
-        while (col < capacity) {
-            if (valid(col)) {
-                return capacity;
-            }
-            const uint32_t local = shard_offset() + col;
-            const uint32_t within_stripe = local % key_stripe_capacity;
-            col += key_stripe_capacity - within_stripe;
-        }
-        return 0;
     }
 };

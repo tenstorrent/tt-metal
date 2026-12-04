@@ -265,3 +265,44 @@ def test_quasar_convert_to_hwc(device, buffer_type, B, C, HW):
 
     # Channels past C are padding to the 8-channel output row and are not written.
     assert torch.equal(ttnn.to_torch(tt_output)[..., :C], expected)
+
+
+_BLACKHOLE_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole-only op")
+
+
+@_BLACKHOLE_ONLY
+@pytest.mark.parametrize("flavour", ["dsa", "msa"])
+def test_quasar_indexer_score(device, flavour):
+    """score[s, t] = sum over heads of (q . k) gated by w (DSA: relu, learned gates, all heads in one plane; MSA: raw
+    dot times a scale, two GQA groups). Key t is visible to query s iff t <= chunk_start + s."""
+    heads, dim, sq, t, chunk_start = 8, 128, 64, 256, 128
+    # All heads resident, two k tiles per chunk (MSA with several groups needs both).
+    program_config = ttnn._ttnn.operations.experimental.quasar.IndexerScoreProgramConfig(
+        q_chunk_size=32, k_chunk_size=64, head_group_size=0
+    )
+    g = torch.Generator().manual_seed(42)
+    q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, t, dim, generator=g, dtype=torch.bfloat16)
+    w = torch.randn(1, 1, sq, heads, generator=g, dtype=torch.bfloat16)
+    tt = lambda x: ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+
+    scores = (q.float() @ k.float()[:, 0].unsqueeze(1).transpose(-2, -1))[0]  # [heads, sq, t]
+    if flavour == "dsa":
+        out = ttnn.experimental.quasar.indexer_score_dsa(
+            tt(q), tt(k), tt(w), chunk_start_idx=chunk_start, program_config=program_config
+        )
+        expected = (torch.relu(scores) * w.float()[0, 0].T.unsqueeze(-1)).sum(0, keepdim=True)
+    else:
+        scale, num_groups = 0.125, 2
+        out = ttnn.experimental.quasar.indexer_score_msa(
+            tt(q), tt(k), chunk_start_idx=chunk_start, scale=scale, num_groups=num_groups, program_config=program_config
+        )
+        expected = (scores * scale).reshape(num_groups, heads // num_groups, sq, t).sum(1)
+    future = torch.arange(t).unsqueeze(0) > chunk_start + torch.arange(sq).unsqueeze(1)
+    expected = expected.masked_fill(future, float("-inf")).unsqueeze(0)
+    actual = ttnn.to_torch(out).float()
+
+    assert actual.shape == expected.shape
+    masked = expected == float("-inf")
+    assert torch.equal(actual <= torch.finfo(torch.bfloat16).min, masked)
+    assert_with_pcc(expected[~masked], actual[~masked], 0.999)
