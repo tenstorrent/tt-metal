@@ -5,7 +5,7 @@
 """Image pre-processing on the host: a PIL image to `(pixel_values, grid_thws)`, as Kimi-K3's HF
 processor (`reference/kimi_k3_vision_processing.py`) produces them. Two steps: `resize_image` (resize and
 pad, uint8) and `pixels_to_patches` (normalize and patchify, float32); `image_to_patches` runs both.
-`resize_array` is `resize_image` for a uint8 RGB or RGBA array; an image that needs no resize skips PIL.
+`resize_array` is `resize_image` for a uint8 RGB array; an image that needs no resize skips PIL.
 
 This is layer 1 of the padding: the image is padded with black on the bottom and right to a multiple
 of `merge_kernel_size * patch_size` (28 px), and after normalization that black is -1.0. Those pad
@@ -67,17 +67,10 @@ def resize_image(image: Image.Image, config: MoonViTConfig) -> np.ndarray:
 
 
 def resize_array(media: np.ndarray, config: MoonViTConfig) -> np.ndarray:
-    """`resize_image` for uint8 pixels: RGB [height, width, 3], or RGBA [height, width, 4], which is composited onto
-    the chessboard after the resize. An image that needs no resize never goes through PIL (at scale 1 Pillow's resize
-    returns a copy, so this is the same), and an RGB one is copied once, into the padded array.
-
-    An array was converted from the image's own mode before the resize, where HF converts after it. The two give the
-    same pixels unless the image is resized and its mode was P, PA, 1, CMYK, I;16 or L with transparency."""
-    if media.dtype != np.uint8 or media.ndim != 3 or media.shape[2] not in (3, 4) or 0 in media.shape:
-        raise ValueError(
-            f"expected a non-empty uint8 RGB [height, width, 3] or RGBA [height, width, 4] array,"
-            f" got {media.dtype} {media.shape}"
-        )
+    """`resize_image` for uint8 RGB pixels [height, width, 3]. An image that needs no resize never goes through PIL
+    (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array."""
+    if media.dtype != np.uint8 or media.ndim != 3 or media.shape[2] != 3 or 0 in media.shape:
+        raise ValueError(f"expected a non-empty uint8 RGB [height, width, 3] array, got {media.dtype} {media.shape}")
     return _resize_and_pad(media, media.shape[1], media.shape[0], config)
 
 
@@ -99,9 +92,7 @@ def composite(rgba: np.ndarray) -> np.ndarray:
 def _to_rgb(image: Image.Image | np.ndarray) -> np.ndarray:
     """A resized image -> uint8 RGB pixels, as HF's `fill_transparent_bg_with`: RGB as it is, an image with alpha
     over the chessboard, any other mode through Pillow's conversion."""
-    if isinstance(image, np.ndarray):
-        return image if image.shape[2] == 3 else composite(image)
-    if image.mode == "RGB":
+    if isinstance(image, np.ndarray) or image.mode == "RGB":
         return np.asarray(image)
     if "A" in image.getbands() or "transparency" in image.info:
         return composite(np.asarray(image.convert("RGBA")))

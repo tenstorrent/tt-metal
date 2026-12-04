@@ -130,7 +130,7 @@ def test_constructor_loads_the_tokenizer(expect_error):
     "kind,array,message",
     [
         ("video", random_array(28, 28), "does not accept video"),
-        ("image", np.zeros((28, 28, 2), np.uint8), "RGB"),
+        ("image", np.zeros((28, 28, 4), np.uint8), "RGB"),
         ("image", np.zeros((28, 28, 3), np.float32), "uint8"),
         ("image", np.zeros((28, 28), np.uint8), "uint8"),
         ("image", random_array(0, 28), "non-empty"),
@@ -139,18 +139,6 @@ def test_constructor_loads_the_tokenizer(expect_error):
 def test_prepare_rejects(expect_error, kind, array, message):
     with expect_error(ValueError, message):
         KimiK3Media(MEDIA_CONFIG).prepare(kind, array)
-
-
-@pytest.mark.parametrize("hw", [(60, 100), (300, 8000)], ids=["60x100", "300x8000_resized"])
-def test_prepare_composites_rgba_as_hf(processor, hw):
-    rng = np.random.default_rng(0)
-    rgba = rng.integers(0, 256, (*hw, 4), dtype=np.uint8)
-    media = KimiK3Media(MEDIA_CONFIG)
-    item = media.prepare("image", rgba)
-    assert (item.height, item.width) == hw and item.pixels.shape[2] == 3
-    pixel_values, grid_thws = pixels_to_patches(item.pixels, media.config)
-    hf = processor.preprocess([{"type": "image", "image": Image.fromarray(rgba)}])
-    assert torch.equal(grid_thws, hf["grid_thws"]) and torch.equal(pixel_values, hf["pixel_values"])
 
 
 @pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])

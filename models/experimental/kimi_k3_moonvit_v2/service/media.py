@@ -78,8 +78,7 @@ def load_tokenizer(source: str):
 class K3Image:
     pixels: np.ndarray
     """Resized and padded RGB image, uint8 [height, width, 3], alpha already composited; height and width are
-    multiples of 28. encode
-    normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
+    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
     grid_w: int
@@ -171,14 +170,13 @@ class KimiK3Media:
         """Resize and pad one image on the CPU as HF's processor does, bit for bit (`tt/image_prep.py:resize_array`).
         encode does the rest of HF's processing (normalize, patchify), so the item stays uint8 and pickles small.
 
-        media: non-empty uint8 RGB [height, width, 3] or RGBA [height, width, 4], any size: the largest grid HF's
-        resize makes (67,320 patches) fits the device's 67,584 rows. RGBA is composited onto HF's chessboard after
-        the resize, as HF does for an image with alpha; `resize_array` names the modes whose result differs when
-        they are converted to an array before a resize.
+        media: non-empty uint8 RGB [height, width, 3], any size: the largest grid HF's resize makes (67,320
+        patches) fits the device's 67,584 rows. An image converted to RGB before this call has lost its alpha and,
+        if it is resized, may differ from HF in other modes too: `prepare_image` takes the image itself.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
-        pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB or RGBA array
+        pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB array
         height, width = media.shape[:2]
         return self._item(pixels, width, height)
 

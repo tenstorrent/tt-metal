@@ -188,7 +188,7 @@ def test_transparent_pixels_show_the_chessboard(config):
     rgba[:, :, :3] = (10, 100, 201)
     rgba[:8, :, 3] = 255
     rgba[8:, 8:, 3] = 128
-    out = image_prep.resize_array(rgba, config)
+    out = image_prep.resize_image(Image.fromarray(rgba), config)
     assert out.shape == (28, 28, 3)
     assert (out[:8, :16] == (10, 100, 201)).all()
     assert (out[8:16, :8] == image_prep.CHESSBOARD_GRAY).all()
@@ -198,47 +198,6 @@ def test_transparent_pixels_show_the_chessboard(config):
     )
     assert (out[8:16, 8:16] == expected).all()
     assert not out[16:].any() and not out[:, 16:].any()
-
-
-@pytest.mark.parametrize("size", NON_RGB_SIZES, ids=NON_RGB_SIZE_IDS)
-def test_resize_array_rgba_matches_hf(config, processor, size):
-    image = mode_image("RGBA", *size)
-    pixel_values, grid_thws = image_prep.pixels_to_patches(image_prep.resize_array(np.asarray(image), config), config)
-    hf_pixel_values, hf_grid_thws = hf_preprocess(processor, image)
-    assert torch.equal(grid_thws, hf_grid_thws) and torch.equal(pixel_values, hf_pixel_values)
-
-
-def converted_first(image: Image.Image) -> np.ndarray:
-    """The array a caller holds that converted the image before the resize: RGBA when it has alpha, else RGB."""
-    has_alpha = image.mode != "RGB" and ("A" in image.getbands() or "transparency" in image.info)
-    return np.asarray(image.convert("RGBA" if has_alpha else "RGB"))
-
-
-CONVERTED_FIRST_DIFFERS = {"PA", "P+tRNS", "L+tRNS", "P", "1", "CMYK", "I;16"}
-
-
-@pytest.mark.parametrize("size", NON_RGB_SIZES, ids=NON_RGB_SIZE_IDS)
-@pytest.mark.parametrize("mode, transparency", NON_RGB, ids=NON_RGB_IDS)
-def test_resize_array_of_a_converted_image(config, mode, transparency, size):
-    """An array converted before the resize equals the image's own result, except for the modes `resize_array`
-    names when the image is resized."""
-    image = mode_image(mode, *size, transparency=transparency)
-    expected = image_prep.resize_image(image.copy(), config)
-    actual = image_prep.resize_array(converted_first(image), config)
-    name = f"{mode}{'+tRNS' if transparency else ''}"
-    resized = max(size) > config.max_side_patches * config.patch_size
-    assert np.array_equal(actual, expected) != (resized and name in CONVERTED_FIRST_DIFFERS)
-
-
-def test_resize_array_rgba_skips_pil_at_scale_one(config, monkeypatch):
-    def no_resize(*args, **kwargs):
-        raise AssertionError("an image that needs no resize must not go through PIL")
-
-    rgba = np.asarray(mode_image("RGBA", 100, 57))
-    expected = image_prep.resize_image(Image.fromarray(rgba), config)
-    monkeypatch.setattr(Image.Image, "resize", no_resize)
-    monkeypatch.setattr(Image, "fromarray", no_resize)
-    assert np.array_equal(image_prep.resize_array(rgba, config), expected)
 
 
 @pytest.mark.parametrize(
@@ -295,11 +254,10 @@ def test_resize_array_skips_pil_at_scale_one(config, monkeypatch):
     [
         np.zeros((28, 28, 3), np.float32),
         np.zeros((28, 28), np.uint8),
-        np.zeros((28, 28, 2), np.uint8),
-        np.zeros((28, 28, 4), np.float32),
+        np.zeros((28, 28, 4), np.uint8),
         np.zeros((0, 28, 3), np.uint8),
     ],
-    ids=["float32", "2d", "two_channels", "float32_rgba", "empty"],
+    ids=["float32", "2d", "rgba", "empty"],
 )
 def test_resize_array_rejects(config, expect_error, media):
     with expect_error(ValueError, "expected a non-empty uint8 RGB"):
