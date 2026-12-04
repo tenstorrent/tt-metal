@@ -247,9 +247,9 @@ class Matvec(Stage):
         self.cb_x = b.cb_index("x_land")
         b.state.setdefault("rings", set()).add(self.wdtype)
         self.cb_w = b.cb(("ring", self.wdtype), rd.cores, self.wdtype, 3 * self.ch)
-        self.cb_part = b.cb("mv_part", rd.cores, "fp32", 2, tile_rows=tr)
-        self.cb_own = b.cb("mv_own", rd.cores, "fp32", 2, tile_rows=tr, fp32_dest=True)
-        self.cb_inbox = b.cb("mv_inbox", rd.cores, "fp32", 1, tile_rows=tr, fp32_dest=True)
+        self.cb_part = b.cb("mv_part", rd.cores, "fp32", 2, tile_rows=b.ptr)
+        self.cb_own = b.cb("mv_own", rd.cores, "fp32", 2, tile_rows=b.ptr, fp32_dest=True)
+        self.cb_inbox = b.cb("mv_inbox", rd.cores, "fp32", 1, tile_rows=b.ptr, fp32_dest=True)
         self.cb_out = b.cb(("mv_out", self.out_dtype), rd.cores, self.out_dtype, 8, tile_rows=tr)
         self.red_sem = b.sem("mv_red", rd.cores)
         self.x_sem = b.sem("x_epoch", b.rect_cores)
@@ -343,7 +343,7 @@ class Matvec(Stage):
         waddr = self.wt.buffer_address()
         tr = b.tr
         otb = tile_bytes(self.out_dtype, tr)
-        ptb = tile_bytes("fp32", tr)
+        ptb = tile_bytes("fp32", b.ptr)
 
         def rt_stream(chip, core):
             r = rank[core]

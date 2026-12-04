@@ -90,9 +90,9 @@ def build_single(mesh, K, N, B, *, wdtype="bf8", out_dtype="bf16", seed=0, rpb=3
 
 
 @pytest.mark.parametrize("K,N", SHAPES)
-@pytest.mark.parametrize("B", [1, 32])
-def test_matvec_shapes(mesh, K, N, B):
-    b, x, mv = build_single(mesh, K, N, B)
+@pytest.mark.parametrize("B,tiny", [(1, False), (1, True), (5, True), (32, False)])
+def test_matvec_shapes(mesh, K, N, B, tiny):
+    b, x, mv = build_single(mesh, K, N, B, tiny=tiny)
     prog = b.build()
     prog.run()
     for chip in range(b.chips):
@@ -141,11 +141,12 @@ def chain_reference(x, mvs, dependent):
     return outs
 
 
+@pytest.mark.parametrize("tiny", [False, True])
 @pytest.mark.parametrize("dependent", [False, True])
-def test_matvec_chain(mesh, dependent):
+def test_matvec_chain(mesh, dependent, tiny):
     shapes = [(2048, 2048), (2048, 1024), (1024, 2048), (2048, 640)] if dependent else \
         [(2048, 3088), (2048, 2048), (2048, 256), (2048, 640)]  # fmt: skip
-    b, x, mvs = build_chain(mesh, 4, shapes, dependent=dependent)
+    b, x, mvs = build_chain(mesh, 4, shapes, dependent=dependent, tiny=tiny)
     b.build().run()
     refs = chain_reference(x, mvs, dependent)
     for i, (mv, ref) in enumerate(zip(mvs, refs)):
@@ -170,7 +171,7 @@ def speed(mesh, B=1, rpb=3, layout="contig", reps=3):
     layer = [(8192, 256), (256, 8192), (2048, 3088), (1024, 2048), (8192, 256), (256, 8192), (2048, 2048),
              (2048, 256), (2048, 256), (2048, 640), (1024, 2048), (2048, 256)]  # fmt: skip
     torch.manual_seed(0)
-    b = MkBuilder(mesh, batch=B, rpb=rpb, probe=True)
+    b = MkBuilder(mesh, batch=B, rpb=rpb, probe=True, tiny=os.environ.get("QMK_TINY", "1") == "1")
     feeds, mvs = [], []
     # x from the producer's L1 (as in the fused layer, where the previous stage writes it there), one epoch per matvec
     # (an epoch's users must be consecutive stages); contents are irrelevant for timing
@@ -241,7 +242,9 @@ if __name__ == "__main__":
                         speed(m, B=B, rpb=rpb, layout=layout)
                         gc.collect()  # free the program's L1 tensors before the next build
         else:
-            b, x, mv = build_single(m, int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
+            b, x, mv = build_single(
+                m, int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), tiny=os.environ.get("QMK_TINY") == "1"
+            )
             prog = b.build()
             if os.environ.get("QMK_DUMP"):
                 for k, v in b.sources.items():

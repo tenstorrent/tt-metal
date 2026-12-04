@@ -57,6 +57,15 @@ def tile_rows_for(batch: int) -> int:
     raise ValueError(f"batch {batch} > 32")
 
 
+def tiny_rows_for(batch: int) -> int:
+    """tiny activation tiles (MkBuilder(tiny=True)): the smallest of 1 / 2 / 4 / 8 / 16 / 32 rows >= batch. Only the
+    bf16 activations (x, outputs, act) use them; fp32 partials that are unpacked to DST stay >= 16 rows (b.ptr)"""
+    for tr in (1, 2, 4, 8, 16, 32):
+        if batch <= tr:
+            return tr
+    raise ValueError(f"batch {batch} > 32")
+
+
 def tile_bytes(dtype: str, rows: int = TILE) -> int:
     return int(ttnn.Tile([rows, TILE]).get_tile_size(DTYPES[dtype]))
 
@@ -193,11 +202,15 @@ class Stage:
 class MkBuilder:
     def __init__(self, mesh, *, batch: int = 1, tile_rows: int | None = None, readers: ReaderSet | None = None,
                  rpb: int = 3, probe: bool = False, ring_kb: int = 400, chunk_bytes: int = 16384,
-                 max_tx: int = 16384):  # fmt: skip
+                 max_tx: int = 16384, tiny: bool = False):  # fmt: skip
         self.mesh = mesh
         self.chips = int(mesh.shape[0]) * int(mesh.shape[1])
         self.batch = batch
-        self.tr = tile_rows or tile_rows_for(batch)
+        self.tr = tile_rows or (tiny_rows_for(batch) if tiny else tile_rows_for(batch))
+        # rows of fp32 tiles that are packed from DST and unpacked back to DST (partials, accumulators): >= 16 (a
+        # tiny fp32 tile unpacked to DST comes back with its second face misplaced). A [TR, 32] matmul result packs
+        # into a [16, 32] tile (rows >= TR junk) and a [16, 32] DST tile packs into a [TR, 32] tile (first TR rows)
+        self.ptr = max(self.tr, 16)
         self.readers = readers or place_readers(mesh, rpb)
         self.ring_kb, self.chunk_bytes, self.max_tx = ring_kb, chunk_bytes, max_tx
         self.probe = probe

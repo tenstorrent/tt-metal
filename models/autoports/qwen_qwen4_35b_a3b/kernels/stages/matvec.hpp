@@ -167,7 +167,7 @@ FORCE_INLINE void mv_compute() {
     const uint32_t u1 = get_arg_val<uint32_t>(C::RT + 1);
     const uint32_t nred = get_arg_val<uint32_t>(C::RT + 2);
 
-    reconfig_data_format<SrcOrder::Reverse>(C::CB_X, C::CB_W);
+    reconfig_full_operand<SrcOrder::Reverse>(C::CB_X, C::CB_W);  // + tile geometry (tiny x tiles)
     qmk_mv::mm_init<F>(C::CB_X, C::CB_W, C::NC);
     cb_wait_front(C::CB_X, C::XCAP);
     uint32_t u = u0, k0 = 0;
@@ -198,7 +198,7 @@ FORCE_INLINE void mv_compute() {
                 tile_regs_commit();
                 cb_reserve_back(cb, C::NC);
                 tile_regs_wait();
-                pack_reconfig_data_format(cb);
+                pack_reconfig_data_format<true>(cb);  // CB_OUT: [TR, 32]; CB_PART / CB_OWN: [>= 16, 32]
                 for (uint32_t c = 0; c < C::NC; ++c) {
                     pack_tile(c, cb);
                 }
@@ -207,8 +207,8 @@ FORCE_INLINE void mv_compute() {
                 if (!complete && k0 == 0) {  // owner (NC == 1, always the last segment): + the contributors' partials
                     cb_wait_front(C::CB_OWN, 1);
                     cb_wait_front(C::CB_INBOX, nred);
-                    reconfig_data_format_srca(C::CB_OWN);
-                    pack_reconfig_data_format(C::CB_OUT);
+                    reconfig_full_operand_srca(C::CB_OWN);
+                    pack_reconfig_data_format<true>(C::CB_OUT);
                     tile_regs_acquire();
                     copy_init(C::CB_OWN);
                     copy_tile(C::CB_OWN, 0, 0);
