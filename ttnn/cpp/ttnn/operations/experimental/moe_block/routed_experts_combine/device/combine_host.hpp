@@ -31,9 +31,7 @@ inline constexpr uint32_t kNumHeaders = 8;      // rotating row headers per dest
 // the combine 1572 -> 1469 us with 16; no change at 2 pieces). Whole rows keep 8: the headers' L1 comes out of the
 // rings.
 inline constexpr uint32_t kNumHeadersSplit = 16;
-inline constexpr uint32_t row_header_count(uint32_t row_pieces) {
-    return row_pieces > 1 ? kNumHeadersSplit : kNumHeaders;
-}
+constexpr uint32_t row_header_count(uint32_t row_pieces) { return row_pieces > 1 ? kNumHeadersSplit : kNumHeaders; }
 inline constexpr uint32_t kHeaderStride = 128;  // bytes between them (row_header_stride)
 // the MISC block of the state (its words: kernels/dataflow/combine_formats.hpp, which the kernels include for them)
 inline constexpr uint32_t kMiscBytes = combine_formats::kMiscBytes;
