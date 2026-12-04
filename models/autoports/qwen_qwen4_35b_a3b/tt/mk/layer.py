@@ -421,7 +421,8 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
                            fidelity=PROJ_FID))  # fmt: skip
     h.qsa = b.add(QsaMk("qsa", lw.norms, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
                         x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
-                        out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=qsa_t))  # fmt: skip
+                        out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=qsa_t,
+                        kc_pages=int(os.environ["QMK_QSA_KC"]) if os.environ.get("QMK_QSA_KC") else None))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=h.qsa.out_target))
     h.xbuf, h.obuf = xbuf, obuf
     _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
