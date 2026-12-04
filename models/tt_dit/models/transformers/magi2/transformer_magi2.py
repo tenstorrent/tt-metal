@@ -107,6 +107,9 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
 # a46: the MoE x all-gather row-major with 4 rows per page (see CoreMultiHeadMoE.forward); opt-in MAGI2_XRMAG4=1
 XRMAG4 = {"on": os.environ.get("MAGI2_XRMAG4", "0") == "1"}
+# a46: no routing mask (gtz of the routing weights) when the routing-index path runs: it is not read there (a44's
+# nomask, bit-identical). MAGI2_NOMASK=1 (opt-in until measured).
+NOMASK = {"on": os.environ.get("MAGI2_NOMASK", "0") == "1"}
 # Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
 # of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
@@ -1620,7 +1623,12 @@ class CoreMultiHeadMoE(Module):
         if sec:
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
-        mask = ttnn.gtz(wl)
+        if (NOMASK["on"] and self.fused_experts and not NAN_WATCH["on"] and EXPIDX["on"] and COMBINE_KERNEL["on"]
+                and self._use_expk() and (self.lp_expk_fidelity is None or self.lp_idx)
+                and expert_kernel.index_supported(wl)):  # fmt: skip
+            mask = None  # a46 (a44's nomask): the routing-index path does not read it
+        else:
+            mask = ttnn.gtz(wl)
         if x_all.layout != ttnn.TILE_LAYOUT and not expert_kernel.index_supported(wl):
             x_all = ttnn.to_layout(x_all, ttnn.TILE_LAYOUT)  # (XRMAG4, but the routing-index path is not taken)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
