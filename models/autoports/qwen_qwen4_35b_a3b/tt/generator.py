@@ -344,6 +344,11 @@ class Qwen4Generator:
             self.ds.park_l1()
         try:
             self.pf.warm(slot=0)  # every bucket's programs (block-table row 0: null-block pages); slot 0 re-prefills
+            qp = self.pf.qsa_ext
+            if qp is not None and hasattr(qp, "warm"):  # QSA programs per (row bucket, context bucket <= max_seq_len)
+                t1 = time.time()
+                qp.warm(QSA_LAYERS[0], 0, GC.PREFILL_BUCKETS, self.max_seq_len)  # slot 0's layer-3 QSA caches
+                self.timing["qsa_warm_s"] = time.time() - t1
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
