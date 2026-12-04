@@ -16,6 +16,7 @@ sliding window over latent frames (`TurboVAED._sliding_window_decode`) stay with
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Sequence
@@ -305,6 +306,15 @@ class TurboVAEDResnetBlock3D(Module):
         self.norm_compute_kernel_config = _hifi4(mesh_device)
 
     def _norm(self, norm: RMSNorm, x: ttnn.Tensor, *, relu: bool = False) -> ttnn.Tensor:
+        if os.environ.get("MAGI2_VAE_NORM_FLAT", "0") == "1":
+            # (B, T, H, W, C) -> (1, 1, B T H W, C) before the tile round trip: no W padding to the tile (W = 120,
+            # 240 per device), same per-pixel norm over C
+            shape = list(x.shape)
+            x = self._norm_tiled(norm, ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1])), relu)
+            return ttnn.reshape(x, shape)
+        return self._norm_tiled(norm, x, relu)
+
+    def _norm_tiled(self, norm: RMSNorm, x: ttnn.Tensor, relu: bool) -> ttnn.Tensor:
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         if relu and os.environ.get("MAGI2_VAE_RELU_FUSE", "0") == "1":
             # the ReLU inside the norm kernel (as the SiLU of the other norms): one tensor pass less; relu commutes
@@ -576,9 +586,15 @@ class TurboVAEDDecoder(Module):
         for block in self.up_blocks:
             x, logical_h, logical_w = block(x, is_first_chunk, logical_h, logical_w)
 
+        shape = list(x.shape)
+        flat = os.environ.get("MAGI2_VAE_NORM_FLAT", "0") == "1"  # as TurboVAEDResnetBlock3D._norm
+        if flat:
+            x = ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1]))
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         x = self.norm_out(x, compute_kernel_config=self.norm_compute_kernel_config)
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        if flat:
+            x = ttnn.reshape(x, shape)
         return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
 
     def forward(
