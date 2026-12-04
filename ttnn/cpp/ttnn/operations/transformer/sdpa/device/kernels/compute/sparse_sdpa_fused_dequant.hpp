@@ -160,33 +160,37 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     UNPACK((llk_unpack_tilize_uninit(cb_packed)));
 }
 
-// Multiply Q's latent columns (the first latent_tiles of each tile row) by 2^-FUSED_DEQUANT_EXP_OFFSET in place,
-// so Q_latent . (2^OFFSET K_latent) == Q_latent . K_latent exactly. cb_q holds exactly one token, so after its
-// push the write pointer is back at the front and pack_tile<true> rewrites the tiles in place.
-template <uint32_t cb_q, uint32_t q_row_tiles, uint32_t row_tiles, uint32_t latent_tiles>
-ALWI void prescale_q_latent() {
-    constexpr uint32_t tiles_per_acquire = 4;
-    static_assert(latent_tiles % tiles_per_acquire == 0, "Q latent prescale packs four tiles per DEST acquire");
-    constexpr uint32_t inv_offset_fp32 = static_cast<uint32_t>(127 - FUSED_DEQUANT_EXP_OFFSET) << 23;
+// Multiply Q's RoPE columns (the last rope_tiles of each tile row) by 2^FUSED_DEQUANT_EXP_OFFSET in place, so every
+// score carries the K latent's 2^OFFSET: Q . K' = 2^OFFSET Q . K exactly (the host scales the softmax scale by
+// 2^-OFFSET, and the normalization folds 2^-OFFSET into 1 / l; main's #67681 layout). cb_q holds exactly one token,
+// so after its push the write pointer is back at the front and pack_tile<true> rewrites the tiles in place. One DEST
+// acquire takes up to a half DEST of tiles across the tile rows.
+template <uint32_t cb_q, uint32_t q_row_tiles, uint32_t row_tiles, uint32_t rope_tiles>
+ALWI void prescale_q_rope() {
+    constexpr uint32_t offset_fp32 = static_cast<uint32_t>(127 + FUSED_DEQUANT_EXP_OFFSET) << 23;
+    constexpr uint32_t total = q_row_tiles * rope_tiles;
+    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+    auto tile_of = [](uint32_t n) -> uint32_t {
+        return (n / rope_tiles) * row_tiles + row_tiles - rope_tiles + n % rope_tiles;
+    };
     CircularBuffer(cb_q).wait_front(q_row_tiles * row_tiles);
     reconfig_data_format_srca(cb_q);
     pack_reconfig_data_format(cb_q);
     copy_init(cb_q);
     binop_with_scalar_tile_init();
-    for (uint32_t r = 0; r < q_row_tiles; ++r) {
-        for (uint32_t t0 = 0; t0 < latent_tiles; t0 += tiles_per_acquire) {
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < tiles_per_acquire; ++i) {
-                copy_tile(cb_q, r * row_tiles + t0 + i, i);
-                mul_unary_tile(i, inv_offset_fp32);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < tiles_per_acquire; ++i) {
-                pack_tile<true>(i, cb_q, r * row_tiles + t0 + i);
-            }
-            tile_regs_release();
+    for (uint32_t n0 = 0; n0 < total; n0 += batch) {
+        const uint32_t n = total - n0 < batch ? total - n0 : batch;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            copy_tile(cb_q, tile_of(n0 + i), i);
+            mul_unary_tile(i, offset_fp32);
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile<true>(i, cb_q, tile_of(n0 + i));
+        }
+        tile_regs_release();
     }
 }
 

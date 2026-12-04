@@ -125,7 +125,12 @@ struct NoDenominatorHook {
 // scratch_cb must be a one-tile FP32 CB with unpack-to-destination enabled.
 // A zero or nonfinite denominator goes through the reciprocal unchanged (no epsilon or clamp);
 // fully masked rows have no defined output.
-template <uint32_t head_dim_tiles, uint32_t identity_cb = 32, typename DenominatorHook = NoDenominatorHook>
+// output_scale_bits (FP32 bits; 0: none): a power of two folded into the reciprocal (every output times it, exactly).
+template <
+    uint32_t head_dim_tiles,
+    uint32_t identity_cb = 32,
+    typename DenominatorHook = NoDenominatorHook,
+    uint32_t output_scale_bits = 0>
 ALWI void normalize_rows(
     uint32_t sum_cb,
     uint32_t numerator_cb,
@@ -152,8 +157,13 @@ ALWI void normalize_rows(
         tile_regs_commit();
         tile_regs_wait();
         hook.apply();
-        PACK(
-            (SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_state_reciprocal, 0, VectorMode::C)));
+        if constexpr (output_scale_bits == 0) {
+            PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_state_reciprocal, 0, VectorMode::C)));
+        } else {
+            PACK((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_state_reciprocal_scaled, (output_scale_bits), 0, VectorMode::C)));
+        }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         pack.single_tile(scratch_cb);
         pack_tile(0, scratch_cb);
