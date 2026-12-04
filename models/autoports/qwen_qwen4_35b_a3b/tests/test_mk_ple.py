@@ -11,6 +11,7 @@ layer_01.pt, 8 decode steps, conv ring from cache_after_prefill carried on devic
 """
 
 import argparse
+import gc
 import sys
 import time
 
@@ -71,7 +72,7 @@ def main():
         help="+ layer 1's attention GR read / write in the same program, "
         "gated by the PLE (add_gr_read wait=): x vs golden attn_gr.x, r vs golden stream_mid",
     )
-    p.add_argument("--sigf", type=int, nargs="+", default=[0], help="silu sigmoid: 0 fp32-accurate, 1 fast (bf16 exp)")
+    p.add_argument("--sigf", type=int, nargs="+", default=[1], help="silu sigmoid: 0 fp32-accurate, 1 fast (bf16 exp)")
     p.add_argument("--both", action="store_true", help="each B standalone, then with the attention GR (one mesh open)")
     args = p.parse_args()
     ck = Checkpoint()
@@ -118,7 +119,8 @@ def main():
             except RuntimeError as ex:  # e.g. L1: report and go on with the next case
                 print(f"B={B} gr={with_gr} sigf={sigf}: BUILD FAILED: {str(ex).splitlines()[0][:300]}", flush=True)
                 ok = False
-                del pl, b
+                del pl, b, stream, state
+                gc.collect()
                 continue
             PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B, pos=200)
             worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
@@ -182,7 +184,10 @@ def main():
                       f"writes): {PS.read_glue_prof(pl)}", flush=True)  # fmt: skip
             else:
                 print(f"B={B} glue sub-marks (µs):", glue_marks(prog, pl), flush=True)
-            del prog, pl
+            del prog, pl, b, stream, state  # free this case's L1 tensors before the next case allocates
+            if with_gr:
+                del rd, ybuf
+            gc.collect()
     finally:
         close_mesh(mesh)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")

@@ -169,7 +169,7 @@ class _Glue2(Stage):
                  CB_S=cb["S"], CB_GD=cb["GD"], T_H=cb["T_H"], T_K=cb["T_K"], T_V=cb["T_V"], T_PT=cb["T_PT"],
                  T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
-                 K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 0)),
+                 K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 1)),
                  HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"])  # fmt: skip
         ct = list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args())
         a = [pl.ring.buffer_address(), pl.kland.buffer_address(), pl.vland.buffer_address(), pl.step.buffer_address()]
