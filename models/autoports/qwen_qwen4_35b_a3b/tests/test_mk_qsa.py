@@ -19,6 +19,7 @@ budget).
 """
 
 import argparse
+import os
 import sys
 import time
 
@@ -328,6 +329,10 @@ def phase_report(ts, B, us):
         if v:
             out.append(f"{name} {max(v) * scale:.1f}")
     print(f"   phases (us, latest core; {end} ticks = {us:.1f} us): " + ", ".join(out))
+    for c in [int(v) for v in os.environ.get("QSA_PERCORE", "").split(",") if v]:  # per-core marks (debug)
+        row = [f"br{i} {(int(br[c, i]) - int(t0)) * scale:.1f}" for i in range(len(BR_MARKS))]
+        row += [f"nc{i} {(int(nc[c, i]) - int(t0)) * scale:.1f}" for i in range(len(NC_MARKS))]
+        print(f"   core {c}: " + ", ".join(row))
 
 
 def main():
