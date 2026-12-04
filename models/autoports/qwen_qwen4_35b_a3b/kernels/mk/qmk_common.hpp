@@ -59,9 +59,11 @@ FORCE_INLINE void sem_inc(uint32_t x, uint32_t y, uint32_t sem_id, uint32_t n = 
     noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem_id)), n);
 }
 
-// probe marks: QMK_PROBE_ADDR is a per-core L1 array of 128 uint32 (the builder's probe tensor, same address on every
-// core); BRISC words 0-31, NCRISC 32-63, TRISC (pack thread) 64-95: word = low 32 bits of the wall clock at mark i;
-// word 96 / 97 = BRISC / NCRISC kernel start; word 127 = this core's NoC (x << 16 | y)
+// probe marks: QMK_PROBE_ADDR is a per-core L1 array of 512 uint32 (the builder's probe tensor, same address on every
+// core). Legacy words 0-127: BRISC 0-31, NCRISC 32-63, TRISC (pack thread) 64-95 = low 32 bits of the wall clock at
+// mark i for i < 32; word 96 / 97 = BRISC / NCRISC kernel start; word 127 = this core's NoC (x << 16 | y).
+// Wide words (every i < 128, a whole layer's stage indices): BRISC 128 + i, NCRISC 256 + i, TRISC 384 + i
+// (host: MkProgram.mark_word(risc, i)).
 #if defined(QMK_PROBE_ADDR)
 FORCE_INLINE void mark(uint32_t i) {
 #if defined(COMPILE_FOR_BRISC)
@@ -69,8 +71,12 @@ FORCE_INLINE void mark(uint32_t i) {
 #else
     constexpr uint32_t R = 1;
 #endif
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[32 * R + (i & 31)] =
-        static_cast<uint32_t>(get_timestamp());
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR);
+    const uint32_t t = static_cast<uint32_t>(get_timestamp());
+    p[128 + 128 * R + (i & 127)] = t;
+    if (i < 32) {
+        p[32 * R + i] = t;
+    }
 }
 FORCE_INLINE void probe_id() {  // + the kernel start time: word 96 (BRISC) / 97 (NCRISC)
     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR);
@@ -171,10 +177,14 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 // ---------------------------------------------------------------------------------------------------------------
 namespace qmk {
 #if defined(QMK_PROBE_ADDR)
-FORCE_INLINE void mark(uint32_t i) {
+FORCE_INLINE void mark(uint32_t i) {  // TRISC pack thread: word 64 + i (i < 32) and 384 + i
     PACK(({
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[64 + (i & 31)] =
-            static_cast<uint32_t>(get_timestamp());
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR);
+        const uint32_t t = static_cast<uint32_t>(get_timestamp());
+        p[384 + (i & 127)] = t;
+        if (i < 32) {
+            p[64 + i] = t;
+        }
     }));
 }
 #else

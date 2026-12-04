@@ -21,8 +21,9 @@ What the builder owns:
              then kernel_main() calling the stage functions in order: fn<S<i>_<fn>>().
   args       per core one runtime-arg array per kernel: each call's slice starts at its constexpr RT offset (padded to
              the widest core); compile-time args (TensorAccessorArgs) likewise at CT.
-  probe      MkBuilder(probe=True): a 128-word L1 array per core (QMK_PROBE_ADDR); qmk::mark(i) stores the wall clock
-             (BRISC words 0-31, NCRISC 32-63, TRISC/pack 64-95, word 127 the core's NoC x << 16 | y) -> marks().
+  probe      MkBuilder(probe=True): a 512-word L1 array per core (QMK_PROBE_ADDR); qmk::mark(i) stores the wall clock
+             (legacy words for i < 32: BRISC 0-31, NCRISC 32-63, TRISC/pack 64-95; word 127 the core's NoC x << 16 | y;
+             every i < 128 also at MkProgram.mark_word(risc, i) = 128 / 256 / 384 + i) -> marks().
 """
 
 from __future__ import annotations
@@ -83,6 +84,9 @@ def crs(cores) -> ttnn.CoreRangeSet:
         ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y), ttnn.CoreCoord(x1, y)))
         i += 1
     return ttnn.CoreRangeSet(ranges)
+
+
+PROBE_WORDS = 512  # per-core probe array (qmk::mark): legacy words 0-127 + 128 / 256 / 384 + i per RISC
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -355,7 +359,7 @@ class MkBuilder:
         probe_t = None
         all_cores = sorted({c for cs in self.roles.values() for c in cs})
         if self.probe:
-            probe_t = self.l1_sharded(all_cores, [1, 128], "u32")
+            probe_t = self.l1_sharded(all_cores, [1, PROBE_WORDS], "u32")
         self._fit_rings()
         calls = []
         for s in self.stages:
@@ -574,15 +578,22 @@ class MkProgram:
     def run(self):
         ttnn.generic_op(self.io, self.mpd)
 
+    @staticmethod
+    def mark_word(risc: str, i: int) -> int:
+        """probe word of qmk::mark(i) (i < 128, e.g. a stage index) on risc "br" / "nc" / "tr" (TRISC pack thread)"""
+        assert 0 <= i < 128, i
+        return {"br": 128, "nc": 256, "tr": 384}[risc] + i
+
     def marks(self):
-        """{chip: {logical core: int64 tensor[128]}} of the probe array (BRISC 0-31, NCRISC 32-63, TRISC 64-95), keyed
-        by the NoC id each core wrote into word 127"""
+        """{chip: {logical core: int64 tensor[PROBE_WORDS]}} of the probe array (legacy: BRISC 0-31, NCRISC 32-63,
+        TRISC 64-95 for marks < 32; every mark at mark_word(risc, i)), keyed by the NoC id each core wrote into word
+        127"""
         if self.probe_t is None:
             return None
         noc = {self.b.noc_xy(c): c for c in self.cores}
         out = {}
         for chip, t in enumerate(ttnn.get_device_tensors(self.probe_t)):
-            a = ttnn.to_torch(t).reshape(-1, 128).to(torch.int64) & 0xFFFFFFFF
+            a = ttnn.to_torch(t).reshape(-1, PROBE_WORDS).to(torch.int64) & 0xFFFFFFFF
             rows = {}
             for i in range(a.shape[0]):
                 ident = int(a[i, 127])
