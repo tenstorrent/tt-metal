@@ -16,6 +16,7 @@
 #include "impl/debug/dprint_server.hpp"
 #include "fabric/fabric_host_utils.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "firmware/command_queue_initializer.hpp"
 #include "firmware/profiler_initializer.hpp"
@@ -491,6 +492,11 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
     initializers_[DispatchKernelInitializer::key]->configure();
     initializers_[FabricFirmwareInitializer::key]->configure();
 
+    // The fabric routers change the ethernet keepalive traffic, so rates of the running system are measured now.
+    for (auto* device : active_devices) {
+        host_capture::after_firmware_start(ctx_, *device);
+    }
+
     log_trace(tt::LogMetal, "Fabric and Dispatch Firmware initialized");
 }
 
@@ -692,6 +698,12 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
         }
         devices_to_close.push_back(mmio_device_id);
         mmio_devices_to_close.insert(mmio_device_id);
+    }
+
+    // The command queues are drained by now, and the fabric still runs, so the last snapshot of a run sees neither
+    // undelivered traffic nor the teardown of the routers.
+    for (const auto& dev_id : devices_to_close) {
+        host_capture::end_run(ctx_, *this->get_active_device(dev_id));
     }
 
     // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are
