@@ -1604,6 +1604,8 @@ class TtDS41Model:
         below it are an encoder replay: no history-cache row (compressed KV, index keys, layer 20's caches) below it is
         written, layer 20's KV head does not run on a chunk wholly below it, and the chunk is a replay (every window
         truncated at ``start``, as ``replay``) when it starts below it."""
+        if tail_api._sink is not None:  # pone trace B (PONE_TAIL_TRACE): the tail sink's per-chunk host half, first
+            tail_api.begin_chunk(int(start), self.chunk, last)
         g = int(start) if write_start is None else int(write_start)
         if g > start:
             if self.skip_mode != "decode":

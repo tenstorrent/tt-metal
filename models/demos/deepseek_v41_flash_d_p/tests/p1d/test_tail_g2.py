@@ -42,6 +42,15 @@ TAILG2_LANE=1024 cmp), per n of TAILG2_PROF_NS (default: one full and one partia
           the device-only ms per layer (median of 5 replays) = what a traced chunk pays; a layer whose capture fails is logged with the error
           and run eager. Engram jobs: ENGRAM_TABLE as the run sets it (their waits land in layers 1 / 14; model.engram_times logged).
 Out: res["prof"] + 'TAILG2 ... prof' lines. No gate (diagnostics).
+
+TAILG2_TRACE_AB=1 (pone trace B, the PTail parts; the run sets PONE_TAIL_TRACE=1 so PTail has its table): per size and n of TAILG2_NS,
+three arms of the same request with the sink bound:
+  direct  tail.trace off: today's path (host writes inside the hooks, direct row offsets)
+  eager   tail.trace on, eager: begin_chunk's host half + device-only hooks + indirect row copies
+  traced  tail.trace on, every layer of every chunk captured as its own trace WITH the sink bound and replayed (the hooks' ops inside
+          the captures), then PTail.finish eager
+Gate: first token, logits, every tap row of every column, prev_cs 2 / 8 / 14, tap_n bit-equal across the three; no capture error; the
+sink tracker 0. Latency: synced wall per request (direct / eager, median of TAILG2_REPS) and the traced arm's device ms per layer.
 """
 
 from __future__ import annotations
@@ -97,6 +106,7 @@ PROF = os.environ.get("TAILG2_PROF", "0") == "1"
 PROF_NS = [int(v) for v in os.environ.get("TAILG2_PROF_NS", "").split(",") if v.strip()]
 PROF_STEPS = [int(v) for v in os.environ.get("TAILG2_PROF_STEPS", "10,20,30").split(",") if v.strip()]
 PROF_TRACE = os.environ.get("TAILG2_PROF_TRACE", "1") == "1"
+TRACE_AB = os.environ.get("TAILG2_TRACE_AB", "0") == "1"
 
 
 def _pcc(a, b) -> float:
@@ -211,6 +221,11 @@ def test_tail_g2(mesh_device, monkeypatch):
         m, chunk, sizes=(chunk, LANE) if lane_model is not None else None
     )  # (load-time buffers: before any request)
     tail.warm()  # (every sink program built now, as before rel7's first capture: store F-S10 / wire F-W2)
+    if TRACE_AB:  # (both forms' programs: the direct path's too)
+        assert tail.trace, "TAILG2_TRACE_AB needs PONE_TAIL_TRACE=1 (PTail's table)"
+        tail.trace = False
+        tail.warm()
+        tail.trace = True
     # tracker (coordinator 12-03): programs the sink builds after warm(), counted around its own calls; must stay 0 for every request
     sink_new = {"n": 0, "calls": 0, "steps": [], "last": None}
 
@@ -357,6 +372,13 @@ def test_tail_g2(mesh_device, monkeypatch):
         request(
             "rel7", NS[0], torch.randint(100, 120000, (NS[0],), generator=g, dtype=torch.int64), dry=True, pm=lane_model
         )
+    if TRACE_AB:  # (the direct form's dry requests too)
+        tail.trace = False
+        for pm_ in [model] + ([lane_model] if lane_model is not None else []):
+            request(
+                "rel7", NS[0], torch.randint(100, 120000, (NS[0],), generator=g, dtype=torch.int64), dry=True, pm=pm_
+            )
+        tail.trace = True
     res["missed_by_warm"] = [(lb, d, sp) for lb, d, sp in sink_new["steps"]]
     res["dry_request_new_programs"] = sink_new["n"]
     logger.info(
@@ -371,6 +393,17 @@ def test_tail_g2(mesh_device, monkeypatch):
         logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         assert good, res["resume"]
+        return
+    if TRACE_AB:
+        good = _trace_ab(
+            PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, mesh_device, cols
+        )
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        good = good and sink_new["n"] == 0
+        res.update(ok=good, result="PASS" if good else "FAIL")
+        logger.info(f"TAILG2_RESULT {rid}: {res['result']} trace AB (sink programs after warm: {sink_new['n']})")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        assert good, res.get("trace_ab")
         return
     if PROF:
         _prof_zone(PT, model, lane_model, tail, request, res, rid, mesh_device)
@@ -725,6 +758,131 @@ def _prof_trace(pm, tokens, n, seq, md, groups_of, med):
         capture_errors=errs,
         capture_ms_median=med(list(cap_ms.values())),
     )
+
+
+def _trace_ab(PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, md, cols):
+    """TAILG2_TRACE_AB: see the module docstring"""
+    import ttnn
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+    med = lambda xs: round(sorted(xs)[len(xs) // 2], 3) if xs else None  # noqa: E731
+    seq = int(S.data["target"]["seq"])
+    sizes = [(model.chunk, model)] + ([(lane_model.chunk, lane_model)] if lane_model is not None else [])
+    out, good = {}, True
+
+    def rows(r_):
+        t = stash_rows(r_["n"])
+        return dict(
+            tok=r_["tok"],
+            row=r_["row"].clone(),
+            taps=[x.clone() for x in t],
+            cs={L: v.clone() for L, v in cs_rows().items()},
+            tap_n=m.tap_n.get(USER),
+        )
+
+    def traced(pm, tokens, n):
+        """every layer of every chunk its own capture (sink bound, trace mode), replayed; finish eager"""
+        for a in attns.values():
+            ttnn.copy(cs_tensor(), a.prev_cs)
+        plan = PT_zone_plan(pm, n)
+        st = pm.new_state(seq)
+        prev = tail_api.install(tail)
+        tail.bind(USER, n, True, chunk=pm.chunk)
+        dev, errs = {}, {}
+        try:
+            out_h, last_lo = None, plan[-1][0]
+            for lo, hi, last in plan:
+                ids = torch.full((pm.chunk,), 0xFFFFFFFF, dtype=torch.int64)
+                ids[: hi - lo] = tokens[lo:hi]
+                st.note_tokens(ids, lo, hi)
+                pm.begin_chunk(ids, lo, last=last)  # (P's host half: also the sink's, tail_api.begin_chunk)
+                if hasattr(pm, "wait_engram"):
+                    pm.wait_engram()  # (no write may land during a capture)
+                h = pm.embed(ids, lo)
+                ttnn.synchronize_device(md)
+                for i in pm.layers:
+                    tid, h2 = None, None
+                    try:
+                        tid = ttnn.begin_trace_capture(md, cq_id=0)
+                        try:
+                            h2 = pm.layer(i, h, lo, st, end=hi)
+                        finally:
+                            ttnn.end_trace_capture(md, tid, cq_id=0)
+                        ttnn.synchronize_device(md)
+                        tr = time.perf_counter()
+                        ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                        ttnn.synchronize_device(md)
+                        dev.setdefault(i, []).append((time.perf_counter() - tr) * 1e3)
+                    except Exception as e:  # noqa: BLE001
+                        errs[f"{lo}/{i}"] = f"{type(e).__name__}: {str(e)[:400]}"
+                        if h2 is None:
+                            h2 = pm.layer(i, h, lo, st, end=hi)
+                    finally:
+                        if tid is not None:
+                            try:
+                                ttnn.release_trace(md, tid)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    pm.free(h)
+                    h = h2
+                if lo == last_lo:
+                    out_h = h
+                else:
+                    pm.free(h)
+            tok, row = tail.finish(out_h, last_lo)
+            pm.free(out_h)
+        except BaseException:
+            tail.unbind()
+            raise
+        finally:
+            tail_api.install(prev)
+            st.free()
+        pm.sync()
+        return dict(tok=tok, row=row, n=n), dev, errs
+
+    for c, pm in sizes:
+        for n in NS:
+            key = f"{c}/n{n}"
+            tokens = torch.randint(
+                100, 120000, (n,), generator=torch.Generator().manual_seed(1357 + n), dtype=torch.int64
+            )
+            got, lat = {}, {}
+            for arm in ("direct", "eager"):
+                tail.trace = arm == "eager"
+                r_ = request("rel7", n, tokens, pm=pm)
+                got[arm] = rows(dict(r_, n=n))
+                xs = [request("rel7", n, tokens, timed=True, pm=pm) for _ in range(REPS)]
+                lat[arm] = dict(wall_ms=med([x["wall"] for x in xs]), finish_ms=med([x["fin"] for x in xs]))
+            tail.trace = True
+            t_r, dev, errs = traced(pm, tokens, n)
+            got["traced"] = rows(t_r)
+            ref = got["direct"]
+            eq = {}
+            for arm in ("eager", "traced"):
+                x = got[arm]
+                eq[arm] = dict(
+                    tok=x["tok"] == ref["tok"],
+                    logits=bool(torch.equal(x["row"], ref["row"])),
+                    taps=all(torch.equal(a, b) for a, b in zip(x["taps"], ref["taps"])),
+                    prev_cs=all(torch.equal(x["cs"][L], ref["cs"][L]) for L in ref["cs"]),
+                    tap_n=x["tap_n"] == ref["tap_n"] == n,
+                )
+            ok = all(all(v.values()) for v in eq.values()) and not errs
+            rec = dict(
+                plan=[(lo, hi, last) for lo, hi, last in PT_zone_plan(pm, n)],
+                tok=ref["tok"],
+                equal=eq,
+                capture_errors=errs,
+                lat=lat,
+                traced_device_ms_sum=round(sum(med(v) for v in dev.values()), 3) if dev else None,
+                traced_layer_calls=sum(len(v) for v in dev.values()),
+                ok=ok,
+            )
+            good &= ok
+            out[key] = rec
+            logger.info(f"TAILG2 {rid} trace_ab {key}: {json.dumps(rec, default=str)}")
+    res["trace_ab"] = out
+    return good
 
 
 def PT_zone_plan(pm, n):
