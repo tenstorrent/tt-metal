@@ -14,7 +14,6 @@
 void kernel_main() {
     constexpr uint32_t num_entries_per_consumer = get_arg(args::num_entries_per_consumer);
     constexpr uint32_t block_size = get_arg(args::block_size);
-    // Entries in one page of the tensor: 1, or a whole block.
     constexpr uint32_t entries_per_page = get_arg(args::entries_per_page);
     constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
 

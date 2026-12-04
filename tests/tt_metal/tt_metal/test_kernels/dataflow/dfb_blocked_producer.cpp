@@ -14,7 +14,6 @@
 void kernel_main() {
     constexpr uint32_t num_entries_per_producer = get_arg(args::num_entries_per_producer);
     constexpr uint32_t block_size = get_arg(args::block_size);
-    // Entries in one page of the tensor: 1, or a whole block.
     constexpr uint32_t entries_per_page = get_arg(args::entries_per_page);
     constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
 
@@ -24,6 +23,13 @@ void kernel_main() {
     DataflowBuffer dfb(dfb::out);
     Noc noc;
     const auto tensor_accessor = TensorAccessor(tensor::src_tensor);
+#if defined(DFB_TEST_PAGE_VIEW)
+    const PageView src(tensor_accessor);
+#elif defined(DFB_TEST_ACCESSOR_WRAPPER)
+    const AbstractTensorAccessorWrapper src(tensor_accessor);
+#else
+    const auto& src = tensor_accessor;
+#endif
 
     const uint32_t producer_idx = get_my_thread_id();
     const uint32_t num_producers = get_num_threads();
@@ -37,8 +43,7 @@ void kernel_main() {
         }
         if constexpr (implicit_sync) {
 #ifdef ARCH_QUASAR
-            noc.async_read<NocOptions::TXN_ID>(
-                tensor_accessor, dfb, {.page_id = block_base_page / entries_per_page}, {});
+            noc.async_read<NocOptions::TXN_ID>(src, dfb, {.page_id = block_base_page / entries_per_page}, {});
 #endif
         } else {
             // Pages are read one at a time: an interleaved tensor's block is not contiguous in DRAM.

@@ -222,6 +222,9 @@ constexpr uint8_t DFB_TRISC_MY_PRODUCER_ROLE = 0;
 // These map a page-order entry to where the block stores it; the identity when the block has no more pages than banks.
 namespace dfb {
 
+// This value is sent to tell a DM core to use one read/write per entry (per page)).
+constexpr uint8_t BLOCK_BANKS_ENTRY_TRANSFERS = 0;
+
 // Number of NoC transactions a block of `block_size` entries needs, one per bank it touches.
 constexpr uint32_t bank_major_num_runs(uint32_t block_size, uint32_t num_banks) {
     return block_size < num_banks ? block_size : num_banks;
@@ -298,9 +301,9 @@ struct dfb_hart_init_entry_t {
     uint16_t entries_to_jump;               // bytes 30-31; how many tiles the counter's cursor jumps on each
                                             // rotation of tile counters.
     uint8_t first_entry_in_block;           // byte 32; where in its block this hart's first slot is
-    uint8_t runs_per_block;                 // byte 33; NoC transactions per block on this side
-    uint8_t block_banks;                    // byte 34; amount of DRAM banks (1 = page order)
-    uint8_t _pad;                           // byte 35
+    uint8_t block_banks;                    // byte 33; number of DRAM banks (1 = page order), or
+                                            // dfb::BLOCK_BANKS_ENTRY_TRANSFERS
+    uint8_t _pad[2];                        // bytes 34-35
 } __attribute__((packed));
 static_assert(sizeof(dfb_hart_init_entry_t) == 36, "dfb_hart_init_entry_t must be 36B");
 static_assert(offsetof(dfb_hart_init_entry_t, capacity) == 26, "capacity must occupy former pad bytes 26-27");

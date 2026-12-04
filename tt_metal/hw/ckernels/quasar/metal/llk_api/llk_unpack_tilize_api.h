@@ -80,7 +80,7 @@ inline void llk_unpack_tilize_block(
 
     const LocalDFBInterface& local_dfb = get_local_dfb_interface(operand_id);
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb, "unpack_tilize_block");
-    ASSERT(!dfb_block_is_permuted(local_dfb));
+    dfb_require_page_order(local_dfb);
     const std::uint32_t rd_entry_idx = local_dfb.tc_slots[local_dfb.tc_idx].rd_entry_idx;
 
     // Compute how many l1_index units fit in one DFB entry.
@@ -224,7 +224,7 @@ inline void llk_unpack_tilizeA_B(
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_tilizeA_B operandA");
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_tilizeA_B operandB");
 
-    ASSERT(!dfb_block_is_permuted(local_dfb_interface_a));
+    dfb_require_page_order(local_dfb_interface_a);
     const std::uint32_t rd_entry_idx_a = local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx;
     // Compute how many l1_index units fit in one DFB entry.
     // _llk_unpack_reduce_col_tilizeA_strided_ internally scales

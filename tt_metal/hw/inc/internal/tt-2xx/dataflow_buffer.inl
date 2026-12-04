@@ -405,6 +405,10 @@ inline void DataflowBuffer<Pap, Cap>::push_back_impl(uint16_t num_entries) {
     ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
     llk_push_tiles<DFB_PACK_DONE_WAIT_MASK, Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
+    // Only the implicit-sync calls fill a bank-major ring; an explicit op would fill it in page order.
+    if constexpr (producer_blocked || consumer_blocked) {
+        dfb_require_page_order(local_dfb_interface_);
+    }
     if (producer_broadcast()) {
         // BROADCAST: post the full count to every counter (every consumer reads every entry).
         dfb_dm_all_tc_credit<true>(local_dfb_interface_, num_entries);
@@ -440,6 +444,10 @@ inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
     ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
     llk_wait_tiles<Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
+    // Only the implicit-sync calls drain a bank-major ring; an explicit op would read it in page order.
+    if constexpr (producer_blocked || consumer_blocked) {
+        dfb_require_page_order(local_dfb_interface_);
+    }
     if (consumer_split) {
         // SPLIT: the block belongs to every counter, wait for each one's share.
         dfb_dm_all_tc_wait<false>(local_dfb_interface_, dfb_dm_per_tc(local_dfb_interface_, num_entries));
@@ -466,6 +474,9 @@ inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
     ASSERT(ckernel::trisc::tile_counters[tc_id].f.buf_capacity >= dfb_trisc_per_counter(local_dfb_interface_, num_entries));
     llk_pop_tiles<DFB_UNPACK_DONE_WAIT_MASK, Pap, Cap>(logical_dfb_id_, num_entries);
 #elif !defined(COMPILE_FOR_TRISC)
+    if constexpr (producer_blocked || consumer_blocked) {
+        dfb_require_page_order(local_dfb_interface_);
+    }
     if (consumer_split) {
         // SPLIT: ack each counter its share of the block and step every bookmark past it.
         const uint16_t per_tc = dfb_dm_per_tc(local_dfb_interface_, num_entries);
@@ -544,22 +555,19 @@ inline uint32_t DataflowBuffer<Pap, Cap>::get_read_ptr_impl() const {
 }
 
 #ifndef COMPILE_FOR_TRISC
-template <typename Accessor>
-struct PageView;
 namespace dfb {
-// The remote side of the transfer is a tensor accessor, not a plain address.
-template <typename T, typename = void>
-inline constexpr bool noc_endpoint_has_dspec_v = false;
-template <typename T>
-inline constexpr bool noc_endpoint_has_dspec_v<T, std::void_t<decltype(T::DSpec::is_interleaved)>> = true;
-template <typename Accessor>
-inline constexpr bool noc_endpoint_has_dspec_v<PageView<Accessor>, void> = noc_endpoint_has_dspec_v<Accessor>;
 // The transfer arguments name a page (page_id), not one plain address.
 template <typename Args, typename = void>
 inline constexpr bool noc_args_have_page_id_v = false;
 template <typename Args>
 inline constexpr bool noc_args_have_page_id_v<Args, std::void_t<decltype(std::declval<Args&>().page_id)>> = true;
-// The remote side is an interleaved tensor, its pages are spread over banks.
+// The transfer arguments carry a byte offset.
+template <typename Args, typename = void>
+inline constexpr bool noc_args_have_offset_bytes_v = false;
+template <typename Args>
+inline constexpr bool noc_args_have_offset_bytes_v<Args, std::void_t<decltype(std::declval<Args&>().offset_bytes)>> =
+    true;
+// The remote side is an interleaved tensor (or a PageView of one), its pages are spread over banks.
 template <typename T, typename = void>
 inline constexpr bool noc_endpoint_is_interleaved_v = false;
 template <typename T>
@@ -577,22 +585,50 @@ template <typename Accessor>
 inline constexpr bool noc_endpoint_is_dram_interleaved_v<PageView<Accessor>, void> =
     noc_endpoint_is_dram_interleaved_v<Accessor>;
 
-template <typename RunCallback>
-inline void for_each_run(uint32_t block, uint32_t runs, RunCallback&& run) {
-    for (uint32_t r = 0; r < runs; ++r) {
-        run(bank_major_run_offset(block, runs, r), bank_major_run_length(block, runs, r), r);
+// The tensor accessor behind an endpoint that names pages.
+template <typename Accessor>
+inline const Accessor& endpoint_accessor(const Accessor& ep) {
+    return ep;
+}
+template <typename Accessor>
+inline const Accessor& endpoint_accessor(const PageView<Accessor>& ep) {
+    return ep.accessor;
+}
+
+// Whether this endpoint is an interleaved tensor with one DFB entry per page, so entry i of a block is page i.
+template <typename Ep>
+inline bool endpoint_page_is_entry(const Ep& ep, uint32_t entry_bytes) {
+    if constexpr (noc_endpoint_is_interleaved_v<Ep>) {
+        const auto& accessor = endpoint_accessor(ep);
+        constexpr uint32_t alignment =
+            interleaved_addr_gen::get_allocator_alignment<std::decay_t<decltype(accessor)>::is_dram>();
+        return align_power_of_2(accessor.get_aligned_page_size(), alignment) ==
+               align_power_of_2(entry_bytes, alignment);
+    } else {
+        return false;
     }
 }
 
-template <typename RunCallback>
-inline void for_each_bank_run(uint32_t block, RunCallback&& run) {
-    for_each_run(block, bank_major_num_runs(block, NUM_DRAM_BANKS), run);
+// A bank-major ring moves a block one DRAM bank at a time. Stops the kernel unless this endpoint is a
+// DRAM-interleaved tensor with one DFB entry per page, and the host counted the same number of DRAM banks.
+template <typename Ep>
+inline void require_bank_runs(const LocalDFBInterface& intf, const Ep& ep, uint32_t entry_bytes) {
+    bool bank_runs = false;
+    if constexpr (noc_endpoint_is_dram_interleaved_v<Ep>) {
+        bank_runs = intf.block_banks == NUM_DRAM_BANKS && endpoint_page_is_entry(ep, entry_bytes);
+    }
+    ASSERT(bank_runs, DebugAssertDfbBankMajorRing);
+    if (!bank_runs) {
+        __builtin_trap();
+    }
 }
 
-template <typename PageCallback>
-inline void for_each_page(uint32_t block, PageCallback&& page) {
-    for (uint32_t i = 0; i < block; ++i) {
-        page(i);
+// Calls run(first entry, entries, r) for each DRAM bank r of a block.
+template <typename RunCallback>
+inline void for_each_bank_run(uint32_t block, RunCallback&& run) {
+    const uint32_t runs = bank_major_num_runs(block, NUM_DRAM_BANKS);
+    for (uint32_t r = 0; r < runs; ++r) {
+        run(bank_major_run_offset(block, runs, r), bank_major_run_length(block, runs, r), r);
     }
 }
 }  // namespace dfb
@@ -626,8 +662,8 @@ inline uint32_t DataflowBuffer<Pap, Cap>::get_tile_address(uint32_t tile_index) 
         ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         // No wrap: wait_front(n) must not straddle slot.limit and tile_index is in [0, n).
-        address = address_units_to_bytes(
-            dfb_window_tile_addr_units(local_dfb_interface_, slot.rd_entry_idx, tile_index));
+        address =
+            address_units_to_bytes(dfb_window_tile_addr_units(local_dfb_interface_, slot.rd_entry_idx, tile_index));
         mailbox_write(ckernel::ThreadId::MathThreadId, address);
         mailbox_write(ckernel::ThreadId::PackThreadId, address);
         mailbox_write(ckernel::ThreadId::IsolateSfpuThreadId, address);
@@ -652,8 +688,8 @@ T DataflowBuffer<Pap, Cap>::read_tile_value(uint32_t tile_index, uint32_t elemen
         ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         // Same addressing as get_tile_address: the wait_front window does not wrap.
-        const uint32_t byte_address = address_units_to_bytes(
-            dfb_window_tile_addr_units(local_dfb_interface_, slot.rd_entry_idx, tile_index));
+        const uint32_t byte_address =
+            address_units_to_bytes(dfb_window_tile_addr_units(local_dfb_interface_, slot.rd_entry_idx, tile_index));
         value = reinterpret_cast<volatile T*>(byte_address)[element_offset];
         mailbox_write(ckernel::ThreadId::MathThreadId, static_cast<uint32_t>(value));
         mailbox_write(ckernel::ThreadId::PackThreadId, static_cast<uint32_t>(value));
@@ -686,12 +722,12 @@ inline typename DataflowBuffer<Pap, Cap>::ScopedLockRegion DataflowBuffer<Pap, C
     const ScopedLockRegion region{s.ptr, s.base_addr, s.limit};
     uint32_t addr = region.start;
     for (uint16_t k = 0; k < num_entries; ++k) {
-        RECORD_SCOPED_LOCK_EVENT(NocDebuggingEventMetadata::NocDebugEventType::DFB_LOCK, entry_addr(addr), entry);
+        RECORD_SCOPED_LOCK_EVENT(NocDebuggingEventMetadata::NocDebugEventType::DFB_LOCK, addr, entry);
         // TODO: with concurrent ALL consumers, this invalidates the same shared cache line once per
         // consumer; the redundant invalidations could be deduplicated (e.g. first-locker-per-round).
         // Currently this invalidates the L2 range, which also drops the matching L1 D$ line on all
         // DM cores.
-        scoped_lock_acquire_cache_ops(entry_addr(addr), entry);
+        scoped_lock_acquire_cache_ops(addr, entry);
         addr += stride;
         if (addr >= region.limit) {
             addr = region.base;
@@ -710,9 +746,9 @@ inline void DataflowBuffer<Pap, Cap>::lock_release_impl(ScopedLockRegion region,
         // Flush on release only for a write lock. A read lock never writes.
         if constexpr (is_write) {
             // Currently this flushes l2, which writes back + drops the matching L1 D$ line on all DM cores.
-            scoped_lock_release_cache_ops(entry_addr(addr), entry);
+            scoped_lock_release_cache_ops(addr, entry);
         }
-        RECORD_SCOPED_LOCK_EVENT(NocDebuggingEventMetadata::NocDebugEventType::DFB_UNLOCK, entry_addr(addr), entry);
+        RECORD_SCOPED_LOCK_EVENT(NocDebuggingEventMetadata::NocDebugEventType::DFB_UNLOCK, addr, entry);
         addr += stride;
         if (addr >= region.limit) {
             addr = region.base;
@@ -869,68 +905,47 @@ Noc::async_read(
     ASSERT(dst_args.offset_bytes == 0);
     const uint32_t entry_bytes = dst.get_entry_size();
     const uint32_t share = dst.get_producer_share();
-    // Reads `bytes` from page_offset pages past src_args into L1 at l1_addr, tagged txn_id.
-    auto issue = [&](uint32_t txn_id, uint32_t l1_addr, uint32_t bytes, uint32_t page_offset) {
+    auto issue = [&](uint32_t txn_id, uint32_t l1_addr, uint32_t bytes, uint32_t page_offset, uint32_t byte_offset) {
         noc_async_read_set_trid(txn_id, noc_id_);
         while (noc_available_transactions(noc_id_, txn_id) < ((NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2));
-        auto issue_at = [&](uint64_t src_noc_addr) {
-            noc_async_read_impl<NOC_MAX_BURST_SIZE + 1, true>(src_noc_addr, l1_addr, bytes, noc_id_, NOC_UNICAST_WRITE_VC);
-        };
         auto args = src_args;
-        uint64_t noc_offset = 0;
         if constexpr (dfb::noc_args_have_page_id_v<decltype(args)>) {
             args.page_id += page_offset;
-        } else {
-            noc_offset = static_cast<uint64_t>(page_offset) * entry_bytes;
         }
+        if constexpr (dfb::noc_args_have_offset_bytes_v<decltype(args)>) {
+            args.offset_bytes += byte_offset;
+            byte_offset = 0;
+        }
+        auto issue_at = [&](uint64_t src_noc_addr) {
+            noc_async_read_impl<NOC_MAX_BURST_SIZE + 1, true>(
+                src_noc_addr + byte_offset, l1_addr, bytes, noc_id_, NOC_UNICAST_WRITE_VC);
+        };
         if constexpr (noc_addrgen_push_v<Src>) {
-            ASSERT(noc_offset == 0);
             // The ordinary issue above always traces (noc_async_read_impl<..., true>); so does the pushed one.
             issue_read_maybe_pushed</*trace=*/true>(src, args, l1_addr, bytes, NOC_UNICAST_WRITE_VC, issue_at);
         } else {
-            const uint64_t src_noc_addr = get_src_ptr<AddressType::NOC>(src, args);
-            issue_at(src_noc_addr + noc_offset);
+            issue_at(get_src_ptr<AddressType::NOC>(src, args));
         }
     };
     if constexpr (Pap == dfb::AccessPattern::BLOCKED) {
-        // BLOCKED producer: one whole block per call, in the transactions the host chose for this side.
+        // BLOCKED producer: one whole block per call, as one NoC transaction.
+        // On a bank-major ring, one transaction per DRAM bank instead.
         const uint32_t txn_id = dst.prepare_implicit_read(share);
         const uint32_t block_addr = dst.get_noc_write_addr();
-        const uint32_t runs = dst.local_dfb_interface_.runs_per_block;
-        // One transaction per page, each to its own slot: always right, used when nothing faster is.
-        auto page_by_page = [&] {
-            ASSERT(runs == share);
-            dfb::for_each_page(share, [&](uint32_t i) {
-                issue(txn_id, dst.entry_addr(block_addr + i * entry_bytes), entry_bytes, i);
+        if (dst.local_dfb_interface_.block_banks > 1) {
+            dfb::require_bank_runs(dst.local_dfb_interface_, src, entry_bytes);
+            dfb::for_each_bank_run(share, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t r) {
+                issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, r, 0);
             });
-        };
-        if constexpr (dfb::noc_endpoint_is_dram_interleaved_v<Src>) {
-            if (dst.local_dfb_interface_.block_banks == NUM_DRAM_BANKS &&
-                runs == dfb::bank_major_num_runs(share, NUM_DRAM_BANKS)) {
-                // One transaction per DRAM bank run (pages first+r, first+r+N, ...).
-                dfb::for_each_bank_run(share, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t r) {
-                    issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, r);
-                });
-            } else if (runs == 1) {
-                // One page holds the whole block.
-                issue(txn_id, block_addr, share * entry_bytes, 0);
-            } else {
-                // The ring is not bank-major.
-                page_by_page();
+        } else if (dst.local_dfb_interface_.block_banks == dfb::BLOCK_BANKS_ENTRY_TRANSFERS) {
+            // The host found a tensor whose pages are not consecutive in memory: one transaction per entry.
+            const bool by_page = dfb::endpoint_page_is_entry(src, entry_bytes);
+            for (uint32_t i = 0; i < share; ++i) {
+                issue(
+                    txn_id, block_addr + i * entry_bytes, entry_bytes, by_page ? i : 0, by_page ? 0 : i * entry_bytes);
             }
-        } else if constexpr (
-            dfb::noc_endpoint_is_interleaved_v<Src> ||
-            (!dfb::noc_endpoint_has_dspec_v<Src> && dfb::noc_args_have_page_id_v<src_args_t<Src>>)) {
-            // Pages spread over L1 banks, or a layout this kernel cannot see.
-            page_by_page();
-        } else if (!dfb_block_is_permuted(dst.local_dfb_interface_)) {
-            // A contiguous block into a page-order ring: `runs` contiguous pieces (normally one).
-            dfb::for_each_run(share, runs, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t) {
-                issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, entry_offset);
-            });
         } else {
-            // A contiguous block into a bank-major ring.
-            page_by_page();
+            issue(txn_id, block_addr, entry_bytes * share, 0, 0);
         }
         dst.commit_implicit_read(share);
     } else {
@@ -942,7 +957,7 @@ Noc::async_read(
         }
         const uint32_t txn_id = dst.local_dfb_interface_.txn_ids[progress.txn_idx];
         const uint32_t stride_bytes = entry_bytes * dst.get_producer_stride_tiles();
-        issue(txn_id, dst.write_cursor_addr(progress.share_pos * stride_bytes), entry_bytes, 0);
+        issue(txn_id, dst.entry_addr(dst.get_noc_write_addr() + progress.share_pos * stride_bytes), entry_bytes, 0, 0);
         if (++progress.share_pos == share) {
             progress.share_pos = 0;
             dst.commit_implicit_read(share);
@@ -962,9 +977,18 @@ Noc::async_write(
     ASSERT(src_args.offset_bytes == 0);
     const uint32_t entry_bytes = src.get_entry_size();
     const uint32_t share = src.get_consumer_share();
-    // Writes `bytes` from L1 at src_addr to page_offset pages past dst_args, tagged txn_id.
-    auto issue = [&](uint32_t txn_id, uint32_t src_addr, uint32_t bytes, uint32_t page_offset) {
+    // Writes `bytes` to page_offset pages and byte_offset bytes past dst_args.
+    auto issue = [&](uint32_t txn_id, uint32_t src_addr, uint32_t bytes, uint32_t page_offset, uint32_t byte_offset) {
+        auto args = dst_args;
+        if constexpr (dfb::noc_args_have_page_id_v<decltype(args)>) {
+            args.page_id += page_offset;
+        }
+        if constexpr (dfb::noc_args_have_offset_bytes_v<decltype(args)>) {
+            args.offset_bytes += byte_offset;
+            byte_offset = 0;
+        }
         auto issue_at = [&](uint64_t dst_noc_addr) {
+            dst_noc_addr += byte_offset;
             RECORD_NOC_EVENT_WITH_ADDR(NocEventType::WRITE_WITH_TRID, src_addr, dst_noc_addr, bytes, -1, false, noc_id_);
             DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_id_, dst_noc_addr, src_addr, bytes);
             ncrisc_noc_fast_write_any_len<noc_mode, true, /*one_packet*/ false>(
@@ -981,54 +1005,31 @@ Noc::async_write(
                 /*posted*/ false,
                 txn_id);
         };
-        auto args = dst_args;
-        uint64_t noc_offset = 0;
-        if constexpr (dfb::noc_args_have_page_id_v<decltype(args)>) {
-            args.page_id += page_offset;
-        } else {
-            noc_offset = static_cast<uint64_t>(page_offset) * entry_bytes;
-        }
         if constexpr (noc_addrgen_push_v<Dst>) {
-            ASSERT(noc_offset == 0);
             issue_write_maybe_pushed</*posted=*/false, /*use_trid=*/true, /*trace=*/true>(
                 dst, args, src_addr, bytes, NOC_UNICAST_WRITE_VC, txn_id, issue_at);
         } else {
-            const uint64_t dst_noc_addr = get_dst_ptr<AddressType::NOC>(dst, args);
-            issue_at(dst_noc_addr + noc_offset);
+            issue_at(get_dst_ptr<AddressType::NOC>(dst, args));
         }
     };
     if constexpr (Cap == dfb::AccessPattern::BLOCKED) {
-        // BLOCKED consumer: the mirror image of the BLOCKED producer read above.
+        // BLOCKED consumer: one whole block per call, as one NoC transaction.
+        // On a bank-major ring, one transaction per DRAM bank run instead.
         const uint32_t txn_id = src.prepare_implicit_write(share);
         const uint32_t block_addr = src.get_noc_read_addr();
-        const uint32_t runs = src.local_dfb_interface_.runs_per_block;
-        auto page_by_page = [&] {
-            ASSERT(runs == share);
-            dfb::for_each_page(share, [&](uint32_t i) {
-                issue(txn_id, src.entry_addr(block_addr + i * entry_bytes), entry_bytes, i);
+        if (src.local_dfb_interface_.block_banks > 1) {
+            dfb::require_bank_runs(src.local_dfb_interface_, dst, entry_bytes);
+            dfb::for_each_bank_run(share, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t r) {
+                issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, r, 0);
             });
-        };
-        if constexpr (dfb::noc_endpoint_is_dram_interleaved_v<Dst>) {
-            if (src.local_dfb_interface_.block_banks == NUM_DRAM_BANKS &&
-                runs == dfb::bank_major_num_runs(share, NUM_DRAM_BANKS)) {
-                dfb::for_each_bank_run(share, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t r) {
-                    issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, r);
-                });
-            } else if (runs == 1) {
-                issue(txn_id, block_addr, share * entry_bytes, 0);
-            } else {
-                page_by_page();
+        } else if (src.local_dfb_interface_.block_banks == dfb::BLOCK_BANKS_ENTRY_TRANSFERS) {
+            const bool by_page = dfb::endpoint_page_is_entry(dst, entry_bytes);
+            for (uint32_t i = 0; i < share; ++i) {
+                issue(
+                    txn_id, block_addr + i * entry_bytes, entry_bytes, by_page ? i : 0, by_page ? 0 : i * entry_bytes);
             }
-        } else if constexpr (
-            dfb::noc_endpoint_is_interleaved_v<Dst> ||
-            (!dfb::noc_endpoint_has_dspec_v<Dst> && dfb::noc_args_have_page_id_v<dst_args_t<Dst>>)) {
-            page_by_page();
-        } else if (!dfb_block_is_permuted(src.local_dfb_interface_)) {
-            dfb::for_each_run(share, runs, [&](uint32_t entry_offset, uint32_t num_entries, uint32_t) {
-                issue(txn_id, block_addr + entry_offset * entry_bytes, num_entries * entry_bytes, entry_offset);
-            });
         } else {
-            page_by_page();
+            issue(txn_id, block_addr, entry_bytes * share, 0, 0);
         }
         src.commit_implicit_write(share);
     } else {
@@ -1040,7 +1041,7 @@ Noc::async_write(
         }
         const uint32_t txn_id = src.local_dfb_interface_.txn_ids[progress.txn_idx];
         const uint32_t stride_bytes = entry_bytes * src.get_consumer_stride_tiles();
-        issue(txn_id, src.read_cursor_addr(progress.share_pos * stride_bytes), entry_bytes, 0);
+        issue(txn_id, src.entry_addr(src.get_noc_read_addr() + progress.share_pos * stride_bytes), entry_bytes, 0, 0);
         if (++progress.share_pos == share) {
             progress.share_pos = 0;
             src.commit_implicit_write(share);

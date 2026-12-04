@@ -376,8 +376,7 @@ TEST_F(UnitMeshFixture, DfbSerializeGlobalHeader1Sx1S) {
 }
 
 // Checks the BLOCKED fields the serializer writes into each hart's init entry (block_size, split_tc,
-// entries_to_jump, first_entry_in_block) for a BLOCKED side facing STRIDED peers and the reverse.
-// Each hart on the STRIDED side starts at its own index inside the first block.
+// entries_to_jump) for a BLOCKED side facing STRIDED peers and the reverse.
 struct DfbBlockedInitEntryCase {
     const char* name;
     experimental::dfb::DataflowBufferConfig config;
@@ -385,9 +384,6 @@ struct DfbBlockedInitEntryCase {
     uint32_t consumer_jump;
     uint8_t producer_split_tc;
     uint8_t consumer_split_tc;
-    bool producers_start_at_index;
-    bool consumers_start_at_index;
-    bool bank_major = false;
 };
 
 TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
@@ -411,9 +407,7 @@ TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
          .producer_jump = 2 * 2,
          .consumer_jump = (2 - 1) * bs + 2,
          .producer_split_tc = 1,
-         .consumer_split_tc = 0,
-         .producers_start_at_index = false,
-         .consumers_start_at_index = true},
+         .consumer_split_tc = 0},
         // 2 STRIDED producers -> 2 BLOCKED consumers: the consumers are the split side.
         {.name = "2S->2B",
          .config =
@@ -429,51 +423,8 @@ TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
          .producer_jump = (2 - 1) * bs + 2,
          .consumer_jump = 2 * 2,
          .producer_split_tc = 0,
-         .consumer_split_tc = 1,
-         .producers_start_at_index = true,
-         .consumers_start_at_index = false},
-        {.name = "2B->2S implicit",
-         .config =
-             {.entry_size = 1024,
-              .num_entries = 16,
-              .producer_risc_mask = 0x3,
-              .num_producers = 2,
-              .pap = dfb::AccessPattern::BLOCKED,
-              .producer_block_size = bs,
-              .consumer_risc_mask = 0x30,
-              .num_consumers = 2,
-              .cap = dfb::AccessPattern::STRIDED,
-              .enable_producer_implicit_sync = true,
-              .enable_consumer_implicit_sync = true},
-         .producer_jump = 2 * 2,
-         .consumer_jump = (2 - 1) * bs + 2,
-         .producer_split_tc = 1,
-         .consumer_split_tc = 0,
-         .producers_start_at_index = false,
-         .consumers_start_at_index = true,
-         .bank_major = true},
-        {.name = "2S->2B implicit",
-         .config =
-             {.entry_size = 1024,
-              .num_entries = 16,
-              .producer_risc_mask = 0x3,
-              .num_producers = 2,
-              .pap = dfb::AccessPattern::STRIDED,
-              .consumer_risc_mask = 0x30,
-              .num_consumers = 2,
-              .cap = dfb::AccessPattern::BLOCKED,
-              .consumer_block_size = bs,
-              .enable_producer_implicit_sync = true,
-              .enable_consumer_implicit_sync = true},
-         .producer_jump = (2 - 1) * bs + 2,
-         .consumer_jump = 2 * 2,
-         .producer_split_tc = 0,
-         .consumer_split_tc = 1,
-         .producers_start_at_index = true,
-         .consumers_start_at_index = false,
-         .bank_major = true},
+         .consumer_split_tc = 1},
     };
-    const uint32_t num_dram_banks = static_cast<uint32_t>(this->device().num_dram_channels());
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
         Program program = CreateProgram(this->device());
@@ -491,8 +442,6 @@ TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
         const auto* ghdr = reinterpret_cast<const dfb_global_header_t*>(buf.data());
 
         // One DFB, so each participating hart's blob starts with this DFB's entry.
-        uint32_t producer_index = 0;
-        uint32_t consumer_index = 0;
         for (uint8_t h = 0; h < ::dfb::NUM_PARTICIPATING_HARTIDS; ++h) {
             const bool is_producer = (c.config.producer_risc_mask >> h) & 1u;
             const bool is_consumer = (c.config.consumer_risc_mask >> h) & 1u;
@@ -500,14 +449,10 @@ TEST_F(UnitMeshFixture, DfbSerializeBlockedInitEntries) {
                 continue;
             }
             SCOPED_TRACE("hart " + std::to_string(h));
-            const uint32_t index = is_producer ? producer_index++ : consumer_index++;
-            const bool starts_at_index = is_producer ? c.producers_start_at_index : c.consumers_start_at_index;
             const auto* entry = reinterpret_cast<const dfb_hart_init_entry_t*>(buf.data() + ghdr->hart_blob_offset[h]);
             EXPECT_EQ((entry->flags & DFB_HART_FLAG_IS_PRODUCER) != 0, is_producer);
             EXPECT_EQ(entry->block_size, bs);
             EXPECT_EQ(entry->split_tc, is_producer ? c.producer_split_tc : c.consumer_split_tc);
-            EXPECT_EQ(entry->first_entry_in_block, starts_at_index && c.bank_major ? index : 0u);
-            EXPECT_EQ(entry->block_banks, c.bank_major ? num_dram_banks : 1u);
             EXPECT_EQ(entry->entries_to_jump, is_producer ? c.producer_jump : c.consumer_jump);
         }
     }
@@ -1782,6 +1727,8 @@ struct M2ConfigDFBParams {
     bool implicit_sync = false;
     uint32_t block_size = 0;                                   // BLOCKED sides only: tiles per block
     std::optional<NodeRange> target_nodes = std::nullopt;      // override single-core default
+    // Changes the ProgramSpec just before the Program is built from it.
+    std::function<void(ProgramSpec&)> edit_spec = nullptr;
 };
 
 static inline Program build_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, const M2ConfigDFBParams& p) {
@@ -1898,6 +1845,9 @@ static inline Program build_single_dfb_program_2_0(distributed::MeshDevice& mesh
         .tensor_parameters = tensor_parameters,
         .work_units = {wu},
     };
+    if (p.edit_spec) {
+        p.edit_spec(spec);
+    }
     return Program(mesh_device, spec);
 }
 
@@ -2377,7 +2327,8 @@ TEST_F(UnitMeshFixture, B4_CachedThreshold_CountsNocPackets_Config_2_0) {
 }
 
 // BLOCKED sides move a whole block per NoC transaction, so the packets come from the block's bytes,
-// ceil(block_size * entry_size / packet), not block_size times the packets of one entry.
+// ceil(block_size * entry_size / packet), not block_size times the packets of one entry. A bank-major ring moves a
+// block in one transaction per DRAM bank instead, and in page order a side may move one entry per transaction.
 // 1B(DM)x1B(DM), block 4, num_entries=16, 2 txn ids: 8 entries = 2 transactions per txn id.
 TEST_F(UnitMeshFixture, B4_CachedThreshold_BlockedCountsPacketsPerBlock_Config_2_0) {
     if (this->device().arch() != ARCH::QUASAR) {
@@ -2389,14 +2340,14 @@ TEST_F(UnitMeshFixture, B4_CachedThreshold_BlockedCountsPacketsPerBlock_Config_2
 
     struct Case {
         uint32_t entry_size;
-        uint32_t packets_per_block;  // as one transaction (one DRAM bank)
+        uint32_t packets_per_block;
     };
     const std::vector<Case> cases = {
         {packet_bytes / 4, 1},      // exactly one packet per block
         {3 * packet_bytes / 8, 2},  // 1.5 packets per block; one entry is under a packet (per-entry count: 4)
         {4 * packet_bytes, 16},     // a block past the NoC max burst, 16 packets
     };
-    // With more DRAM banks the block of 4 moves one transaction per bank (pages p, p+N, ...), each its own packets.
+    // With more than one DRAM bank: one transaction per bank the block touches, each rounded up to whole packets.
     const uint32_t banks = std::min<uint32_t>(static_cast<uint32_t>(this->device().num_dram_channels()), 4u);
     for (const Case& c : cases) {
         uint32_t bank_run_packets = 0;
@@ -2427,6 +2378,171 @@ TEST_F(UnitMeshFixture, B4_CachedThreshold_BlockedCountsPacketsPerBlock_Config_2
             EXPECT_EQ(
                 desc->num_entries_to_process_threshold, 2u * (banks == 1u ? c.packets_per_block : bank_run_packets));
             EXPECT_EQ(desc->num_entries_per_txn_id, 8u);
+        }
+
+        // With an explicit-sync consumer the ring keeps page order, so with more than one DRAM bank the producer moves
+        // one entry per transaction: 4 transactions per block, each rounded up to whole packets.
+        p.edit_spec = [](ProgramSpec& spec) { disable_implicit_sync_for(spec.kernels[1], DFBSpecName{"dfb"}); };
+        Program explicit_program = build_single_dfb_program_2_0(this->device(), p);
+        explicit_program.impl().finalize_dataflow_buffer_configs();
+        const auto e = explicit_program.impl().dataflow_buffers_on_core(CoreCoord(0, 0)).at(0);
+        const auto entry_packets = [&](uint32_t entry_size) {
+            return 4u * ((entry_size + packet_bytes - 1) / packet_bytes);
+        };
+        ASSERT_EQ(e->producer_entry_transfers, banks > 1u);
+        ASSERT_EQ(e->producer_txn_descriptor.num_txn_ids, 2u);
+        EXPECT_EQ(
+            e->producer_txn_descriptor.num_entries_to_process_threshold,
+            2u * (banks == 1u ? c.packets_per_block : entry_packets(c.entry_size)));
+        if (banks > 1u) {
+            e->update_size(2u * packet_bytes, std::nullopt);
+            EXPECT_EQ(
+                e->producer_txn_descriptor.num_entries_to_process_threshold, 2u * entry_packets(2u * packet_bytes));
+        }
+    }
+}
+
+// The host makes the ring bank-major only when every implicit-sync BLOCKED DM side moves DRAM tensors with one entry
+// per page, and the other end can follow the ring's order. Otherwise it keeps page order. Each case changes one thing.
+TEST_F(UnitMeshFixture, BlockedBankMajorPlan_Config_2_0) {
+    if (this->device().arch() != ARCH::QUASAR) {
+        GTEST_SKIP() << "Implicit sync is Quasar-only";
+    }
+    using namespace m2_config_test_helpers;
+    const DFBSpecName DFB{"dfb"};
+    const DFBSpecName DFB_B{"dfb_b"};
+    const KernelSpecName PRODUCER_B{"producer_b"};
+    const KernelSpecName CONSUMER_B{"consumer_b"};
+    const TensorParamName BLOCK_TENSOR{"block_tensor"};
+    const auto block_page_spec = make_flat_dram_tensor_spec(4 * 1024, 4);
+    const bool many_banks = this->device().num_dram_channels() > 1;
+    const auto strided_consumer = [](ProgramSpec& spec) {
+        auto& binding = spec.kernels[1].dfb_bindings[0];
+        binding.access_pattern = DFBAccessPattern::STRIDED;
+        binding.block_size = 0;
+    };
+
+    struct Case {
+        const char* name;
+        M2PorCType consumer_type;
+        std::function<void(ProgramSpec&)> edit_spec;
+        bool bank_major;
+        // On a ring in page order: whether each side moves one entry per transaction.
+        bool producer_entry_transfers = false;
+        bool consumer_entry_transfers = false;
+        uint32_t entry_size = 1024;
+        bool two_nodes = false;
+    };
+    const std::vector<Case> cases = {
+        {"DM BLOCKED -> DM BLOCKED", M2PorCType::DM, nullptr, true},
+        {"explicit-sync consumer",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) { disable_implicit_sync_for(spec.kernels[1], DFB); },
+         false,
+         true},
+        {"consumer on trisc3",
+         M2PorCType::TENSIX,
+         [&](ProgramSpec& spec) { use_sfpu_pipeline_for(spec.kernels[1], DFB, DFBEndpointType::CONSUMER); },
+         false,
+         true},
+        {"one DRAM page per block",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) { spec.tensor_parameters[0].spec = block_page_spec; },
+         false,
+         false,
+         true},
+        {"second tensor of another kind",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) {
+             spec.tensor_parameters.push_back({.unique_id = BLOCK_TENSOR, .spec = block_page_spec});
+             spec.kernels[0].tensor_bindings.push_back(
+                 {.tensor_parameter_name = BLOCK_TENSOR, .accessor_name = "block_tensor"});
+         },
+         false,
+         true,
+         true},
+        {"implicit STRIDED consumer", M2PorCType::DM, strided_consumer, true},
+        {"explicit STRIDED consumer",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) {
+             strided_consumer(spec);
+             disable_implicit_sync_for(spec.kernels[1], DFB);
+         },
+         false,
+         true},
+        {"entry_size not a multiple of the DRAM alignment", M2PorCType::DM, nullptr, false, true, true, 1000},
+        // The device cannot tell one 32-byte entry per page from two, so both sides keep one transaction per block.
+        {"entry_size of half the DRAM alignment", M2PorCType::DM, nullptr, false, false, false, 32},
+        {"producer's page larger than the entry",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) { spec.tensor_parameters[0].spec = make_flat_dram_tensor_spec(1024, 16); },
+         false,
+         false,
+         true,
+         1000},
+        // The other DFB has the same device slot, and its producer binds a tensor with one page per block.
+        {"second DFB on another node",
+         M2PorCType::DM,
+         [&](ProgramSpec& spec) {
+             spec.tensor_parameters.push_back({.unique_id = BLOCK_TENSOR, .spec = block_page_spec});
+             auto dfb_b = spec.dataflow_buffers[0];
+             dfb_b.unique_id = DFB_B;
+             spec.dataflow_buffers.push_back(dfb_b);
+             auto producer_b = spec.kernels[0];
+             producer_b.unique_id = PRODUCER_B;
+             producer_b.dfb_bindings[0].dfb_spec_name = DFB_B;
+             producer_b.tensor_bindings[0].tensor_parameter_name = BLOCK_TENSOR;
+             auto consumer_b = spec.kernels[1];
+             consumer_b.unique_id = CONSUMER_B;
+             consumer_b.dfb_bindings[0].dfb_spec_name = DFB_B;
+             spec.kernels.push_back(producer_b);
+             spec.kernels.push_back(consumer_b);
+             spec.work_units.push_back(
+                 {.name = "wu_b", .kernels = {PRODUCER_B, CONSUMER_B}, .target_nodes = NodeCoord{1, 0}});
+         },
+         true,
+         false,
+         false,
+         1024,
+         true},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        M2ConfigDFBParams p{
+            .producer_type = M2PorCType::DM,
+            .consumer_type = c.consumer_type,
+            .num_producers = 1,
+            .num_consumers = 1,
+            .entry_size = c.entry_size,
+            .pap = DFBAccessPattern::BLOCKED,
+            .cap = DFBAccessPattern::BLOCKED,
+            .implicit_sync = true,
+            .block_size = 4,
+            .edit_spec = c.edit_spec,
+        };
+        Program program = build_single_dfb_program_2_0(this->device(), p);
+        program.impl().finalize_dataflow_buffer_configs();
+        const auto dfb = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb"));
+        EXPECT_EQ(dfb->block_banks, c.bank_major ? this->device().num_dram_channels() : 1);
+        // With one DRAM bank, pages are back to back in memory when entry_size is a multiple of the DRAM alignment.
+        const bool spread = many_banks || c.entry_size % 64 != 0;
+        EXPECT_EQ(dfb->producer_entry_transfers, c.producer_entry_transfers && spread);
+        EXPECT_EQ(dfb->consumer_entry_transfers, c.consumer_entry_transfers && spread);
+        if (c.two_nodes) {
+            const auto dfb_b = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_b"));
+            EXPECT_EQ(dfb->device_slot, dfb_b->device_slot);
+            EXPECT_EQ(dfb_b->block_banks, 1);
+            EXPECT_FALSE(dfb_b->producer_entry_transfers);
+        }
+        if (dfb->block_banks > 1) {
+            // Pages of one DRAM bank are back to back only when entry_size is a multiple of the DRAM alignment.
+            EXPECT_THAT(
+                [&] { dfb->update_size(1000u, std::nullopt); },
+                ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("DRAM alignment")));
+            // An override that leaves two entries in one page takes the ring back to page order.
+            program.impl().apply_dfb_size_overrides({{.dfb_id = dfb->id, .entry_size = c.entry_size / 2}});
+            EXPECT_EQ(dfb->block_banks, 1);
+            EXPECT_FALSE(dfb->producer_entry_transfers);
         }
     }
 }

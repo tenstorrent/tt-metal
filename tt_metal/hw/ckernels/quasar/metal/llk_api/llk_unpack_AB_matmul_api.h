@@ -12,7 +12,7 @@
  * LLK UNPACK AB MATMUL
  *************************************************************************/
 
-// What the tile-by-tile unpack of a bank-major operand needs at execute time.
+// What the tile-by-tile unpack of a bank-major operand needs at runtime.
 struct MatmulUnpackState {
     std::uint8_t bfd_a = 0;        // operand A (input0 -> SrcB, UNPACR1)
     std::uint8_t bfd_b = 0;        // operand B (input1 -> SrcA, UNPACR0)
@@ -77,16 +77,18 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
 
     _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
 
-    // A bank-major operand is unpacked tile by tile at execute time.
+    // A bank-major operand is unpacked tile by tile at runtime.
+#ifndef DFB_PAGE_ORDER_ONLY
     matmul_unpack_state = {
         .bfd_a = bfd_a,
         .bfd_b = bfd_b,
         .transpose = TRANSPOSE_EN,
         .full_tiles = src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.total_num_faces() == NUM_FACES};
+#endif
     if (!matmul_unpack_state.full_tiles && (dfb_block_is_permuted(get_local_dfb_interface(operandA_id)) ||
                                             dfb_block_is_permuted(get_local_dfb_interface(operandB_id)))) {
-        // Record the tiny-tile images again, exactly as _llk_unpack_matmul_variable_tile_mop_config_ did, to learn
-        // their lengths, the reused operand's image first, the streamed operand's after it.
+        // Record the tiny-tile images again, to learn their lengths, the reused operand's image first, the
+        // streamed operand's after it.
         const bool reuse_a = ct_dim >= rt_dim;
         matmul_unpack_state.reuse_len =
             reuse_a ? _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false>(0, bfd_a, src_b_shape, false)
@@ -268,8 +270,8 @@ inline void llk_unpack_AB_matmul_tilewise(
  * Output [rt_dim, ct_dim] = Input0 [rt_dim, kt_dim] x Input1 [kt_dim, ct_dim]
  * This unpacker only sets up Input0 [rt_dim, 1] x Input1 [1, ct_dim]
  * kt_dim is assumed to be iterated over outside this api call
- * Operand tile shapes are read from circular-buffer metadata. An operand on a bank-major ring is unpacked tile
- * by tile through the ring lookup instead of the MOP.
+ * Operand tile shapes are read from circular-buffer metadata.
+ * An operand on a bank-major ring is unpacked tile by tile through the ring lookup instead of the MOP.
  */
 inline void llk_unpack_AB_matmul(
     const std::uint32_t operandA,
@@ -301,9 +303,10 @@ inline void llk_unpack_AB_matmul(
     const LocalDFBInterface& local_dfb_interface_b = get_local_dfb_interface(operandB_id);
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_AB_matmul operandA");
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_AB_matmul operandB");
-    const std::uint32_t start_a =
+
+    const std::uint32_t l1_tile_idx_0 =
         local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx + tile_index_a;
-    const std::uint32_t start_b =
+    const std::uint32_t l1_tile_idx_1 =
         local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx + tile_index_b;
 
     WAYPOINT("UPMW");
@@ -311,22 +314,15 @@ inline void llk_unpack_AB_matmul(
         llk_unpack_AB_matmul_tilewise(
             local_dfb_interface_a,
             local_dfb_interface_b,
-            start_a,
-            start_b,
+            l1_tile_idx_0,
+            l1_tile_idx_1,
             ct_dim,
             rt_dim,
             kt_dim,
             src_b_shape,
             src_a_shape);
     } else {
-        _llk_unpack_matmul_(
-            ct_dim,
-            rt_dim,
-            kt_dim,
-            dfb_ring_entry(local_dfb_interface_a, start_a),
-            dfb_ring_entry(local_dfb_interface_b, start_b),
-            src_b_shape,
-            src_a_shape);
+        _llk_unpack_matmul_(ct_dim, rt_dim, kt_dim, l1_tile_idx_0, l1_tile_idx_1, src_b_shape, src_a_shape);
     }
     WAYPOINT("UPMD");
 }

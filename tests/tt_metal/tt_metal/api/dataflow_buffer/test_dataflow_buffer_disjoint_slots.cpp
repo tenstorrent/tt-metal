@@ -535,8 +535,8 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridOnDeviceDataflow1DFBEach) {
     EXPECT_EQ(result_b, input_b) << "right-half DFB round-trip mismatch";
 }
 
-// A device slot repeats across DFBs on disjoint nodes, and the layout of an implicit-sync BLOCKED side must come
-// from its own DFB's kernels
+// A device slot repeats across DFBs on disjoint nodes, and the layout of an implicit-sync BLOCKED DM side must come
+// from its own DFB's kernels.
 TEST_F(UnitMeshAnyDispatchFixture, HalfGridSlotReuseKeepsBlockLayoutPerDFB) {
     require_at_least_two_nodes(this->device());
     if (this->device().arch() != ARCH::QUASAR) {
@@ -549,8 +549,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridSlotReuseKeepsBlockLayoutPerDFB) {
     const NodeCoord node_b{1, 0};
 
     const auto dram_spec = make_flat_dram_tensor_spec(entry_size, num_entries, DataType::UINT32);
-    const auto shard_spec =
-        make_flat_dram_tensor_spec(entry_size, num_entries, DataType::UINT32, BufferType::L1, CoreCoord(0, 0));
+    const auto shard_spec = make_l1_tensor_spec(entry_size, num_entries, CoreCoord(0, 0));
     auto in_a = MeshTensor::allocate_on_device(this->device(), shard_spec);
     auto out_a = MeshTensor::allocate_on_device(this->device(), dram_spec);
     auto in_b = MeshTensor::allocate_on_device(this->device(), dram_spec);
@@ -622,7 +621,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGridSlotReuseKeepsBlockLayoutPerDFB) {
     const auto dfb_b_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_b"));
     ASSERT_EQ(dfb_a_impl->device_slot, dfb_b_impl->device_slot);
     EXPECT_EQ(dfb_a_impl->block_banks, 1u);
-    EXPECT_EQ(dfb_a_impl->producer_runs_per_block, 1u);
+    EXPECT_FALSE(dfb_a_impl->producer_entry_transfers);
 }
 
 TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerSlotReuseOnDevice) {
