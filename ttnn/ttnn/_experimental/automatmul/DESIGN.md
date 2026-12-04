@@ -191,6 +191,11 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
       unicast, class 0b00 / 0b01, and cannot hold a broadcast VC). Hook `K6=0` turns both off (A/B of a refused plan
       only). C++ `device/amm_guard.hpp` (header-only), Python `_pyref/_guards.py`; gtest
       `cpp-op/tests/test_automatmul_guard.cpp` replays 3000 random sets against the Python rule.
+      The C++ source scan does not use `std::regex`: its recursive matcher overflowed the stack on the GCL-era fabric
+      kernels (segfault in `matmul_reduce_scatter`'s launch on QB2, b73cba7 / c2c4f53; gone with the plain scan).
+    - **Hardware (QB2, main 21a3626 + release + GCL merge b87056f45f0 + GRD, tree 7626328896c, p03t08, reset first):**
+      the automatmul suite 1022 passed / 147 skipped / 0 failed (test_automatmul 164, _1d 82, _act 127, _act_fast 241,
+      _ccl 49, _epi 118, _guard 22, _l1room 11, _l1s 81, _mlp 17, _raw 110; _glxmesh 142 skipped: Galaxy only).
     - **L1S gather (forced decode K split).** The gather builder picks its own senders (up to 2 / 4 per band among
       the members, start-corner first). With `plan="gather:ks=2"` the second sender of each K part sits at its
       column's far corner and its tree wraps through the other K part's column: K6, on either NoC (the unfiltered
