@@ -693,7 +693,7 @@ ttnn::Tensor pad_to_tile_vol(
     auto padded_shape = tensor.padded_shape();
     auto rank = logical_shape.rank();
     if (padded_shape[-1] % tt::constants::TILE_WIDTH != 0 || padded_shape[-2] % tt::constants::TILE_HEIGHT != 0) {
-        TT_ASSERT(rank >= 2, "rank of tensor to pad to tile must be at least 2.");
+        TT_FATAL(rank >= 2, "rank of tensor to pad to tile must be at least 2 but is {}", rank);
 
         auto padded_height = tt::round_up(padded_shape[-2], tt::constants::TILE_HEIGHT);
         auto padded_width = tt::round_up(padded_shape[-1], tt::constants::TILE_WIDTH);
@@ -795,7 +795,7 @@ ttnn::Shape compute_padded_shape(
 ttnn::Shape pad_to_tile_shape(const ttnn::Shape& unpadded_shape) {
     using namespace tt::constants;
     auto rank = unpadded_shape.rank();
-    TT_ASSERT(rank >= 1, "rank of shape to pad to tile shape must be at least 1.");
+    TT_FATAL(rank >= 1, "rank of shape to pad to tile shape must be at least 1 but is {}", rank);
     ttsl::SmallVector<uint32_t> padded_shape_vec(rank);
 
     for (auto i = 0; i < rank; ++i) {
@@ -1359,6 +1359,22 @@ const BlockBufferSet& buffer_set_for_core(const BlockPlan& plan, const tt::tt_me
         core.str(),
         (in_full && in_cliffrow) ? "both" : "neither");
     return in_cliffrow ? plan.cliffrow : plan.full;
+}
+
+void validate_default_tile(const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label) {
+    if (tensor.layout() != tt::tt_metal::Layout::TILE) {
+        return;
+    }
+    const auto tile_shape = tensor.tensor_spec().tile().get_tile_shape();
+    TT_FATAL(
+        tile_shape[0] == tt::constants::TILE_HEIGHT && tile_shape[1] == tt::constants::TILE_WIDTH,
+        "{} supports only {}x{} tiles, but {} has a {}x{} tile",
+        op_name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tensor_label,
+        tile_shape[0],
+        tile_shape[1]);
 }
 
 bool codegen_supported_on_arch(const ttnn::Tensor& input) {

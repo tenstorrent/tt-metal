@@ -80,19 +80,21 @@ CASES = [
     *(MoEPerfCase("glm53", "xy4-sp1", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
-# fastest run, traced the mean of the runs. A case without targets only reports.
+# fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
+# CI legs where a case moved 1% or more: the mean of two runs (GLM-5.3 carve: one).
+# Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
+# the placement's own change (the same for the flat expert kernels' re-centre).
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (2.38, 2.27),
-    # K3 / K3.1 carve: mean of 2 CI runs of that run's number (10k: 1 run)
-    "kimi_k3_1-xy4-sp1-2560": (3.43, 3.38),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.42, 4.33),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (6.26, 6.15),
-    # GLM-5.3: each the mean over 3 runs of that run's number (fastest untraced sample, traced replay); carve 5k, 10k:
-    # mean of 2
-    "glm53-8x4-5120": (1.32, 1.21),
-    "glm53-xy4-sp1-2560": (1.55, 1.44),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.97, 1.88),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (3.00, 2.91),
+    "kimi_k3-8x4-5120": (2.11, 2.03),
+    # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
+    # gather, port polls once a packet group, mixed gate / up passes: -167 / -396 us)
+    "kimi_k3_1-xy4-sp1-2560": (3.08, 3.02),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.74, 3.64),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.38, 5.20),
+    "glm53-8x4-5120": (1.26, 1.20),
+    "glm53-xy4-sp1-2560": (1.36, 1.28),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.77, 1.67),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.78, 2.63),
 }
 
 

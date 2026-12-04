@@ -102,6 +102,8 @@ inline constexpr const char* kRoutingPlannerPerBlock = "routing_planner_per_bloc
 inline constexpr const char* kRoutingPlannerIdleTokens = "routing_planner_idle_tokens";
 inline constexpr const char* kRoutingPlannerIdleRowsCapacity = "routing_planner_idle_rows_capacity";
 inline constexpr const char* kRoutingPlannerIdleEntriesCapacity = "routing_planner_idle_entries_capacity";
+// (step 6's counts fit a byte: num_chips x min(top_k, fold) < 256 - a token's folded picks can repeat an expert)
+inline constexpr const char* kRoutingPlannerByteCounts = "routing_planner_byte_counts";
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
@@ -142,7 +144,6 @@ inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_ow
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";
 inline constexpr const char* kSharedExpertChunkRowTiles = "shared_expert_chunk_row_tiles";
 inline constexpr const char* kSharedExpertWRingSlots = "shared_expert_w_ring_slots";  // 0: no W ring
-inline constexpr const char* kSharedExpertGateUpPasses = "shared_expert_gate_up_passes";
 // (0: no passes)
 inline constexpr const char* kSharedExpertReduceScatterPasses = "shared_expert_reduce_scatter_passes";
 // (1: the dispatch prep runs after the last chunk)

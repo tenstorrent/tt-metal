@@ -287,7 +287,8 @@ def test_conv2d_block_sharded_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 994294  # Measured: ~0.9943ms for Conv2D SDXL block sharded
+    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (978394-979208 ns)
+    expected_duration_ns = 978728
 
     # Log the performance result
     print(
@@ -324,7 +325,8 @@ def test_conv2d_auto_sliced_vae_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 3135000  # Measured: ~3.135ms on main (avg of 3 runs)
+    # mean of 5 wh_n300_civ2 runs 2026-11-26 on 5 runners (3084691-3092577 ns)
+    expected_duration_ns = 3087697
 
     # Log the performance result
     print(
