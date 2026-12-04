@@ -16,9 +16,18 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+def _galaxy():
+    try:
+        return "GALAXY" in str(ttnn.cluster.get_cluster_type()).upper()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 pytestmark = [
     pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole"),
     pytest.mark.skipif(ttnn.get_num_devices() < 4, reason="needs the 4-die (1, 4) ring (QB2)"),
+    # GCL: a Galaxy's collectives are tested on its 8 x 4 mesh, both axes (test_automatmul_glxmesh.py)
+    pytest.mark.skipif(_galaxy(), reason="QB2's (1, 4) ring; Galaxy: test_automatmul_glxmesh.py"),
 ]
 MESH = pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 PARAMS = pytest.mark.parametrize(
@@ -452,7 +461,8 @@ def test_matmul_reduce_scatter_x_placement(mesh_device, path, kind):
 @pytest.mark.timeout(TIMEOUT)
 def test_ccl_input_checks(mesh_device):
     """FIX-1: refused before anything runs: RS x whose K is not the weight's per-die K (the fused paths used to read
-    past it), x in 16-row tiles, a gather K block that does not divide the slice, a mesh that is not (1, 4)."""
+    past it), x in 16-row tiles, a gather K block that does not divide the slice, a mesh that is not 2D (GCL: any 2D
+    mesh's axis runs the collectives; was: not (1, 4))."""
     from ttnn._experimental.automatmul import _ccl
 
     mesh = mesh_device
@@ -471,8 +481,8 @@ def test_ccl_input_checks(mesh_device):
     with pytest.raises(ValueError, match="kbw"):
         amm().prepare_ag_weight(mesh, [torch.randn(Kf, Nn) for _ in range(N)], kbw=5)
 
-    class Mesh24:
-        shape = (2, 2)
+    class Mesh3D:
+        shape = (1, 2, 2)
 
-    with pytest.raises(ValueError, match=r"\(1, 4\) mesh"):
-        _ccl._mesh_check(Mesh24())
+    with pytest.raises(ValueError, match="2D mesh"):
+        _ccl._mesh_check(Mesh3D())

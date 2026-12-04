@@ -40,6 +40,9 @@ inline constexpr double XRD_RD_ISSUE_US = 0.10, XRD_RD_NOC1_US = 0.11, XRD_RD_NO
 inline constexpr double XRS_SND_US = 0.19, XRS_RD_US = 0.19;
 inline constexpr std::array<double, 2> XRS_RET_US{0.021, 0.026};
 inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
+// GCL: one 4 KB fabric packet's wire time on a 400 Gb/s Ethernet port (~52 GB/s measured line rate, X1) [A: the
+// router's own loop at the call's AICLK is not priced]
+inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
@@ -60,9 +63,52 @@ struct RingGeo {
     uint32_t L = 2;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int> eth;
     uint32_t fx = 11, fy = 10;
+    // GCL (2026-12-01): the group the collective runs over, one line of a mesh axis: n dies, a ring when the fabric
+    // connects its ends (rank n - 1 and 0 are fabric neighbours), else a line. eth then holds only the existing
+    // (die, dir) neighbours. QB2's (1, 4) ring is n = 4, ring.
+    uint32_t n = N;
+    bool ring = true;
+    uint32_t groups = 1;  // the axis' groups (eth keyed by group * n + rank): placement prices take the worst die
+    bool galaxy = false;  // GCL: a Galaxy's groups (the split RS takes tt-metal's RS as measured there)
 };
 
 std::vector<uint32_t> ring_order(uint32_t r);
+
+// GCL: every group but the 4-die ring runs the general gather kernels (XAG_GEN; QB2's programs stay as they were)
+bool gen(const RingGeo& g);
+// the neighbour of rank r in direction d (0 forward r + 1, 1 backward r - 1), none past a line's end
+std::optional<uint32_t> nbr(const RingGeo& g, uint32_t r, uint32_t d);
+// G block b = 1..n-1 of rank r: delivered by the direction(s) in dirs (bit 0 forward workers, bit 1 backward) in their
+// received segment seg (ring: blocks in the order r - 1, r + 1, r - 2, r + 2, ..., the last (r + n / 2) a half from each
+// side; line: the same order without the ranks past either end)
+struct BlockSrc {
+    uint32_t dirs = 0, seg = 0;
+};
+std::vector<BlockSrc> block_table(const RingGeo& g, uint32_t r);
+// the slice in each G block of rank r (block 0: its own): its K order, by which the weight is permuted
+std::vector<uint32_t> ring_order(const RingGeo& g, uint32_t r);
+// one worker's segments per sub-block (xag_common.h XAG_GEN): sent (nss: A + forwards; 0 at a line's end) and received
+// (nsr), the ring's half last segment, the receiver's G block of each sent segment and this die's source block of each
+// forward segment (src[0] unused)
+struct WorkerSeg {
+    uint32_t nss = 0, nsr = 0;
+    bool half = false;
+    std::vector<uint32_t> dst, src;
+};
+WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d);
+// GCL multicast gather (FusedAG on a general group with the debug hook CCL_MC=1; default store-and-forward): worker (r, d)'s multicast
+// range for the first / second half of each sub-block's link packets (ring: n / 2 and n / 2 - 1 forward, the other way
+// backward; line: the hops to the end), its ready range, and its sources (ranks by distance upstream; on a ring the
+// farthest sends half)
+struct McWorker {
+    uint32_t ra = 0, rb = 0, rr = 0;
+    std::vector<uint32_t> src;
+    bool farhalf = false;
+};
+McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d);
+bool mc_ok(const RingGeo& g);
+// the fused programs' matmul grid: the full grid less its last row (QB2 11 x 9, Galaxy 12 x 9)
+std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g);
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);
 std::vector<uint32_t> divisors(uint32_t n, uint32_t cap = 40);  // _ccl._divisors
 
@@ -137,7 +183,8 @@ struct ChunkAt {
 };
 ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::Chunk& c, double f);
 // X9: busy core-cycle equivalents a 4-phase RS program adds to its 4 quarter-N matmul phases
-double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts);
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts,
+               int64_t restash = 3);
 
 // the call's automatmul plan (the split paths' matmul: automatmul's own plan on the full grid, DRAM io); throws if none
 using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
@@ -185,19 +232,26 @@ struct SplitPrice {
     double split = INF, amm = 0;
     std::optional<double> clk;
 };
-SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm);
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm, const RingGeo* ring = nullptr);
+// GCL: tt-metal's reduce_scatter_minimal_async run E on a Galaxy group (n, ring / line), measured behind a filler as
+// X5's QB2 table, interpolated in the bytes per die (S N 2); nullopt where no table covers the group
+std::optional<double> tt_rs_us_glx(uint32_t S, uint32_t N, uint32_t n, bool ring);
 // {"split", "fused", "decoupled"} in that order (choose_rs: the first cheapest)
 std::vector<std::pair<std::string, double>> rs_prices(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
     const AmmPlan& amm);
 std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices);
+// GCL: whether a general group runs the fused RS paths (FusedRS1 / FusedRSD with n phases)
+bool rs_gen_ok(const RingGeo& g);
 
 // FusedRSD's chunk rows multiple (bank pairs); FusedRS step blocks / weight runs
 uint32_t rsd_mult(uint32_t Nbt);
-std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k);
+// step k = 1..n of rank r on a ring of n: the first half of block r - k (forward chain) and the second half of block
+// r + k (backward chain); step n is the die's own block (GCL: n = 4 is X2's table)
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k, uint32_t n = N);
 std::vector<std::pair<uint32_t, uint32_t>> step_runs(
-    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0 = 0, std::optional<uint32_t> Nt = std::nullopt);
-std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt);
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0 = 0, std::optional<uint32_t> Nt = std::nullopt, uint32_t n = N);
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt, uint32_t n = N);
 
 // The epilogue the fused programs run with: act_variant(act_key(act), "bf16"), bf16 output.
 cost::CostEpi ccl_epi(const std::optional<std::string>& act);

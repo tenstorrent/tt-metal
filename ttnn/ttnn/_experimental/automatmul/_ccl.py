@@ -9,23 +9,17 @@ import collections.abc
 from . import _op
 
 
-def _galaxy():
-    try:
-        import ttnn
-
-        return "GALAXY" in str(ttnn.cluster.get_cluster_type()).upper()
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _mesh_check(mesh):
-    """The fused collectives run on QB2's (1, 4) ring only (the C++ op checks it too)."""
-    if _galaxy():  # GLX: N = 4 is built into the schedules; a Galaxy's TP8 needs an N = 8 ring (DESIGN.md 2.21)
-        raise NotImplementedError(
-            "automatmul fused collectives (all_gather_matmul / matmul_reduce_scatter) run on QB2's (1, 4) ring only; "
-            "on a Blackhole Galaxy use ttnn's collectives around automatmul.matmul")
-    if tuple(mesh.shape) != (1, 4):
-        raise ValueError(f"the fused collectives need the (1, 4) mesh, got {tuple(mesh.shape)}")
+    """The fused collectives run on one axis of a 2D mesh (QB2's (1, 4) ring; a Galaxy's 8 x 4 mesh on either axis,
+    GCL): the C++ op checks the axis and the groups."""
+    if len(tuple(mesh.shape)) != 2:
+        raise ValueError(f"the fused collectives need a 2D mesh, got {tuple(mesh.shape)}")
+
+
+def topology(mesh, axis):
+    """GCL: "ring" or "line": how the collectives run the groups of this mesh axis (the debug hook CCL_LINE=1 forces
+    the line)."""
+    return "ring" if _op().automatmul_ccl_topology(mesh, axis)[1] else "line"
 
 
 def _prices(cw, S, activation=None):

@@ -69,19 +69,40 @@ std::vector<uint32_t> fabric_args(const M& mesh, const F& src, const F& dst, uin
     return a;
 }
 
-// _ccl.Ring + eth_channels: the (1, 4) mesh as a ring
+template <typename M, typename F>
+std::optional<int> eth_dir(const M& mesh, const F& src, const F& dst) {
+    std::optional<int> out;
+    if constexpr (requires { tt::tt_fabric::get_eth_forwarding_direction(mesh, src, dst); }) {
+        if (const auto d = tt::tt_fabric::get_eth_forwarding_direction(mesh, src, dst)) {
+            out = int(*d);
+        }
+    } else {
+        if (const auto d = tt::tt_fabric::get_eth_forwarding_direction(src, dst)) {
+            out = int(*d);
+        }
+    }
+    return out;
+}
+
+// _ccl.Ring + eth_channels, GCL (2026-12-01): the groups of one mesh axis (axis 1: each mesh row, axis 0: each column),
+// n dies each, rank = the index along the axis. A group is a ring when the fabric connects its ends directly (the
+// direction from rank n - 1 to 0 differs from the one to n - 2, and from 0 to n - 1 from the one to 1: a wrap link,
+// not a route back along the line), for every group; else a line (debug hook CCL_LINE=1 forces a line).
 struct MeshRing {
-    std::vector<tt::tt_fabric::FabricNodeId> nodes;
-    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> links;
-    ccl::RingGeo geo;
+    uint32_t axis = 1, n = 0, groups = 0, R = 1, C = 1;
+    std::vector<std::vector<tt::tt_fabric::FabricNodeId>> nodes;  // [group][rank]
+    std::vector<std::vector<uint32_t>> lin;                         // [group][rank]: row-major die index
+    std::vector<std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>>> links;  // [group][(rank, rank')]
+    ccl::RingGeo geo;  // n, ring, L, the grid; eth keyed by (group * n + rank, dir, link)
 };
 
 std::mutex g_ccl_mu;
 // The per-mesh state below holds device objects (global semaphores, buffers): it lives on the heap and is never
 // destroyed, since at process exit its meshes are already closed (destroying their semaphores then crashes), as the
 // device objects a Python process holds in module globals are never torn down after the device either.
-// keyed by MeshDevice::id() (unique per opened mesh: a closed mesh's pointer is reused by the next one)
-std::map<int, std::unique_ptr<MeshRing>>& g_rings = *new std::map<int, std::unique_ptr<MeshRing>>();
+// keyed by (MeshDevice::id(), axis) (an id is unique per opened mesh: a closed mesh's pointer is reused by the next one)
+std::map<std::tuple<int, uint32_t, bool>, std::unique_ptr<MeshRing>>& g_rings =
+    *new std::map<std::tuple<int, uint32_t, bool>, std::unique_ptr<MeshRing>>();
 // per (mesh, worker cores): (arrival, ready) global semaphores (_ccl.sems: made once, before any trace)
 using SemMap = std::map<std::pair<int, std::vector<prim::Core>>, std::pair<GlobalSemaphore, GlobalSemaphore>>;
 SemMap& g_sems = *new SemMap();
@@ -96,48 +117,106 @@ struct RsSems {
 };
 std::map<int, RsSems>& g_rs_sems = *new std::map<int, RsSems>();
 
-MeshRing& ring_of(MeshDevice* mesh) {
+// the axis a collective runs on: the given one, else the only axis longer than 1 (QB2's (1, 4): axis 1)
+uint32_t axis_of(MeshDevice* mesh, std::optional<uint32_t> axis) {
+    const auto& shape = mesh->shape();
+    if (shape.dims() != 2) {
+        throw std::invalid_argument("automatmul: the fused collectives need a 2D mesh");
+    }
+    if (axis) {
+        if (*axis > 1 || shape[*axis] < 2) {
+            throw std::invalid_argument("automatmul: cluster_axis " + std::to_string(*axis) + " of the mesh (" +
+                                        std::to_string(shape[0]) + ", " + std::to_string(shape[1]) +
+                                        ") has no group of >= 2 dies");
+        }
+        return *axis;
+    }
+    if ((shape[0] > 1) == (shape[1] > 1)) {
+        throw std::invalid_argument("automatmul: the mesh (" + std::to_string(shape[0]) + ", " + std::to_string(shape[1]) +
+                                    ") has two axes: pass cluster_axis");
+    }
+    return shape[0] > 1 ? 0 : 1;
+}
+
+MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     std::lock_guard<std::mutex> lock(g_ccl_mu);
-    auto& p = g_rings[mesh->id()];
+    auto& p = g_rings[{mesh->id(), axis, force_line}];
     if (p) {
         return *p;
     }
-    if (galaxy()) {  // GLX: QB2-only for this release (N = 4 is built into the schedules; a Galaxy's TP8 needs N = 8)
-        throw std::runtime_error(
-            "automatmul fused collectives (all_gather_matmul / matmul_reduce_scatter) run on QB2's (1, 4) ring only; on a "
-            "Blackhole Galaxy use ttnn's collectives around automatmul.matmul");
-    }
     const auto& shape = mesh->shape();
-    TT_FATAL(shape.dims() == 2 && shape[0] == 1 && shape[1] == ccl::N, "automatmul: the fused collectives need the "
-             "(1, {}) mesh", ccl::N);
+    TT_FATAL(shape.dims() == 2 && axis <= 1 && shape[axis] >= 2, "automatmul: no collective group on axis {}", axis);
     auto r_ = std::make_unique<MeshRing>();
-    for (uint32_t r = 0; r < ccl::N; ++r) {
-        r_->nodes.push_back(mesh->get_fabric_node_id(MeshCoordinate(0, r)));
-    }
-    uint32_t L = 1000;
-    for (uint32_t r = 0; r < ccl::N; ++r) {
-        for (int d : {1, -1}) {
-            const uint32_t o = (r + ccl::N + d) % ccl::N;
-            r_->links[{r, o}] = forwarding_links(*mesh, r_->nodes[r], r_->nodes[o]);
-            L = std::min<uint32_t>(L, r_->links[{r, o}].size());
+    r_->axis = axis;
+    r_->R = shape[0];
+    r_->C = shape[1];
+    r_->n = shape[axis];
+    r_->groups = shape[1 - axis];
+    const uint32_t n = r_->n;
+    for (uint32_t gi = 0; gi < r_->groups; ++gi) {
+        std::vector<tt::tt_fabric::FabricNodeId> nd;
+        std::vector<uint32_t> li;
+        for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t row = axis == 1 ? gi : r, col = axis == 1 ? r : gi;
+            nd.push_back(mesh->get_fabric_node_id(MeshCoordinate(row, col)));
+            li.push_back(row * r_->C + col);
         }
+        r_->nodes.push_back(nd);
+        r_->lin.push_back(li);
     }
-    TT_FATAL(L >= 1 && L < 1000, "automatmul: not a ring on this fabric");
+    // ring: every group's ends are fabric neighbours (an even group of >= 4: the gather's halves)
+    bool ring = n >= 4 && n % 2 == 0 && !force_line;
+    for (uint32_t gi = 0; gi < r_->groups && ring; ++gi) {
+        const auto& nd = r_->nodes[gi];
+        const auto a = eth_dir(*mesh, nd[n - 1], nd[0]), b = eth_dir(*mesh, nd[n - 1], nd[n - 2]);
+        const auto c = eth_dir(*mesh, nd[0], nd[n - 1]), d = eth_dir(*mesh, nd[0], nd[1]);
+        ring = a && b && c && d && *a != *b && *c != *d && !forwarding_links(*mesh, nd[n - 1], nd[0]).empty() &&
+               !forwarding_links(*mesh, nd[0], nd[n - 1]).empty();
+    }
+    if (!galaxy() && r_->groups == 1 && n == ccl::N && !force_line) {
+        ring = true;  // QB2's (1, 4) mesh: a ring over the 2 x 2 box by construction (X1), as before
+    }
+    r_->geo.n = n;
+    r_->geo.ring = ring;
+    uint32_t L = 1000;
+    for (uint32_t gi = 0; gi < r_->groups; ++gi) {
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> lk;
+        for (uint32_t r = 0; r < n; ++r) {
+            for (uint32_t d = 0; d < 2; ++d) {
+                const auto o = ccl::nbr(r_->geo, r, d);
+                if (!o) {
+                    continue;
+                }
+                lk[{r, *o}] = forwarding_links(*mesh, r_->nodes[gi][r], r_->nodes[gi][*o]);
+                L = std::min<uint32_t>(L, lk[{r, *o}].size());
+            }
+        }
+        r_->links.push_back(lk);
+    }
+    TT_FATAL(L >= 1 && L < 1000, "automatmul: the fabric connects no neighbours of the group");
     r_->geo.L = L;
     const auto g = mesh->compute_with_storage_grid_size();
     r_->geo.fx = g.x;
     r_->geo.fy = g.y;
     // the Ethernet channel of each (die, dir, link): setup_fabric_connection's first argument on a throw-away program
-    for (uint32_t r = 0; r < ccl::N; ++r) {
-        for (uint32_t d = 0; d < 2; ++d) {
-            const uint32_t o = d == 0 ? (r + 1) % ccl::N : (r + ccl::N - 1) % ccl::N;
-            for (uint32_t l = 0; l < L; ++l) {
-                tt::tt_metal::ProgramDescriptor seed;
-                const auto a = fabric_args(*mesh, r_->nodes[r], r_->nodes[o], r_->links[{r, o}][l], seed, CoreCoord{0, 0});
-                r_->geo.eth[{r, d, l}] = int(a.at(0));
+    for (uint32_t gi = 0; gi < r_->groups; ++gi) {
+        for (uint32_t r = 0; r < n; ++r) {
+            for (uint32_t d = 0; d < 2; ++d) {
+                const auto o = ccl::nbr(r_->geo, r, d);
+                if (!o) {
+                    continue;
+                }
+                for (uint32_t l = 0; l < L; ++l) {
+                    tt::tt_metal::ProgramDescriptor seed;
+                    const auto a = fabric_args(*mesh, r_->nodes[gi][r], r_->nodes[gi][*o], r_->links[gi][{r, *o}][l], seed,
+                                               CoreCoord{0, 0});
+                    r_->geo.eth[{gi * n + r, d, l}] = int(a.at(0));
+                }
             }
         }
     }
+    r_->geo.groups = r_->groups;
+    r_->geo.galaxy = galaxy();
     p = std::move(r_);
     return *p;
 }
@@ -160,6 +239,33 @@ std::pair<uint32_t, uint32_t> sems_of(MeshDevice* mesh, const std::vector<prim::
             uint32_t(ttnn::global_semaphore::get_global_semaphore_address(it->second.second))};
 }
 
+// GCL: k global semaphores per (mesh, worker cores) beyond the (arrival, ready) pair: the multicast gather's per-rank
+// arrival counters (made once, before any trace)
+using SemNMap = std::map<std::tuple<int, std::vector<prim::Core>, uint32_t>, std::vector<GlobalSemaphore>>;
+SemNMap& g_sems_n = *new SemNMap();
+std::vector<uint32_t> sems_n_of(MeshDevice* mesh, const std::vector<prim::Core>& cores, uint32_t k) {
+    std::lock_guard<std::mutex> lock(g_ccl_mu);
+    const auto key = std::make_tuple(mesh->id(), cores, k);
+    auto it = g_sems_n.find(key);
+    if (it == g_sems_n.end()) {
+        std::vector<CoreRange> rs;
+        for (const auto& c : cores) {
+            rs.emplace_back(CoreCoord{c.first, c.second}, CoreCoord{c.first, c.second});
+        }
+        const CoreRangeSet crs(rs);
+        std::vector<GlobalSemaphore> v;
+        for (uint32_t i = 0; i < k; ++i) {
+            v.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+        }
+        it = g_sems_n.emplace(key, std::move(v)).first;
+    }
+    std::vector<uint32_t> out;
+    for (const auto& g : it->second) {
+        out.push_back(uint32_t(ttnn::global_semaphore::get_global_semaphore_address(g)));
+    }
+    return out;
+}
+
 Tensor buf(MeshDevice* mesh, const std::string& key, const std::vector<uint32_t>& shape) {
     std::lock_guard<std::mutex> lock(g_ccl_mu);
     const auto k = std::make_tuple(mesh->id(), key, shape);
@@ -180,25 +286,52 @@ std::vector<uint32_t> accessor_ct(const Tensor& t) {
     return tt::tt_metal::TensorAccessorArgs(*t.buffer()).get_compile_time_args();
 }
 
-ccl::CclEnv env_of(MeshDevice* mesh, const std::string& kernel_dir, const Tensor& a, const Tensor& out, const Tensor& w) {
-    auto& ring = ring_of(mesh);
+ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::string& kernel_dir, const Tensor& a,
+                   const Tensor& out, const Tensor& w) {
     ccl::CclEnv e;
     e.ring = ring.geo;
-    e.link_index = [&ring](uint32_t r, uint32_t o, uint32_t link) { return ring.links.at({r, o}).at(link); };
+    e.link_index = [&ring, gi](uint32_t r, uint32_t o, uint32_t link) { return ring.links.at(gi).at({r, o}).at(link); };
     e.xy = [mesh](const prim::Core& c) {
         const auto v = mesh->worker_core_from_logical_core(CoreCoord{c.first, c.second});
         return std::make_pair(uint32_t(v.x), uint32_t(v.y));
     };
-    e.fabric = [mesh, &ring](uint32_t r, uint32_t o, uint32_t li, tt::tt_metal::ProgramDescriptor& pd,
-                             const prim::Core& core) {
-        return fabric_args(*mesh, ring.nodes[r], ring.nodes[o], li, pd, CoreCoord{core.first, core.second});
+    e.fabric = [mesh, &ring, gi](uint32_t r, uint32_t o, uint32_t li, tt::tt_metal::ProgramDescriptor& pd,
+                                 const prim::Core& core) {
+        return fabric_args(*mesh, ring.nodes[gi][r], ring.nodes[gi][o], li, pd, CoreCoord{core.first, core.second});
     };
     e.sems = [mesh](const std::vector<prim::Core>& cores) { return sems_of(mesh, cores); };
+    e.sems_n = [mesh](const std::vector<prim::Core>& cores, uint32_t k) { return sems_n_of(mesh, cores, k); };
     e.kernel_dir = kernel_dir;
     e.a_accessor_ct = accessor_ct(a);
     e.out_accessor_ct = accessor_ct(out);
     e.w_accessor_ct = accessor_ct(w);
     return e;
+}
+
+// GCL: a builder run once per group of the axis (its env binds the group's fabric nodes), its per-rank programs placed
+// at the dies' row-major mesh indices
+template <typename B>
+std::vector<ccl::CclLaunch> per_group(MeshDevice* mesh, MeshRing& ring, const std::string& kernel_dir, const Tensor& a,
+                                      const Tensor& out, const Tensor& w, const B& build) {
+    std::vector<ccl::CclLaunch> all;
+    for (uint32_t gi = 0; gi < ring.groups; ++gi) {
+        auto ls = build(env_of(mesh, ring, gi, kernel_dir, a, out, w));
+        if (all.empty()) {
+            all = ls;
+            for (auto& ln : all) {
+                ln.dies.assign(ring.R * ring.C, {});
+            }
+        }
+        TT_FATAL(ls.size() == all.size(), "automatmul CCL: groups planned different launch counts");
+        for (size_t i = 0; i < ls.size(); ++i) {
+            TT_FATAL(ls[i].dies.size() == ring.n, "automatmul CCL: a launch with {} programs for {} ranks",
+                     ls[i].dies.size(), ring.n);
+            for (uint32_t r = 0; r < ring.n; ++r) {
+                all[i].dies[ring.lin[gi][r]] = std::move(ls[i].dies[r]);
+            }
+        }
+    }
+    return all;
 }
 
 // one converted launch (_dispatch.MeshLauncher): SPMD if the dies agree after the table conversion, else per die
@@ -241,7 +374,10 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     for (uint32_t d = 0; d < ln.dies.size(); ++d) {
         auto spec = std::make_shared<prim::LaunchSpec>(ln.dies[d], mc.common_slots, mc.core_slots[d]);
         out.keep.push_back(spec);
-        progs.emplace_back(ttnn::MeshCoordinateRange(MeshCoordinate(0, d), MeshCoordinate(0, d)), spec);
+        const auto& shape = mesh->shape();  // dies in row-major mesh order (per_group)
+        const uint32_t cols = shape[shape.dims() - 1];
+        const MeshCoordinate mc(d / cols, d % cols);
+        progs.emplace_back(ttnn::MeshCoordinateRange(mc, mc), spec);
     }
     out.mesh = std::make_shared<prim::MeshLaunchSpec>(std::move(progs));
     return out;
@@ -268,16 +404,16 @@ bool x_is_dram(const Tensor& x) {
 }
 Tensor x_dram(const Tensor& x) { return x_is_dram(x) ? x : ttnn::to_memory_config(x, ttnn::DRAM_MEMORY_CONFIG); }
 
-void mesh_check(MeshDevice* mesh) {
-    const auto& shape = mesh->shape();
-    if (!(shape.dims() == 2 && shape[0] == 1 && shape[1] == ccl::N)) {
-        throw std::invalid_argument("automatmul: the fused collectives need the (1, 4) mesh");
-    }
+// GCL: any 2D mesh; the collective's axis and its groups (ring_of): the group size n of the weight's split
+// the debug hook CCL_LINE=1 at prep: the weight's groups run the line schedule even where the fabric closes the ring
+bool line_hook() { return prim::debug::get("CCL_LINE") == std::optional<std::string>("1"); }
+MeshRing& mesh_check(MeshDevice* mesh, std::optional<uint32_t> axis) {
+    return ring_of(mesh, axis_of(mesh, axis), line_hook());
 }
 
 uint32_t ag_kbw(uint32_t Ktl, uint32_t kbw) {
     if (Ktl % 2) {
-        throw std::invalid_argument("automatmul: K / 4 = " + std::to_string(Ktl * 32) +
+        throw std::invalid_argument("automatmul: K / n = " + std::to_string(Ktl * 32) +
                                     " must be an even number of tiles (the gather's K blocks are tile pairs)");
     }
     kbw = kbw ? kbw : ccl::default_kbw(Ktl);
@@ -332,10 +468,12 @@ struct CclCall {
 };
 
 // ------------------------------------------------------------------------------------------------ weights
-std::vector<float> permute_k(const std::vector<float>& w_full, uint32_t r, uint32_t K, uint32_t Nc, uint32_t kbw,
-                             uint32_t ilv) {
-    TT_FATAL(w_full.size() == size_t(ccl::N) * K * Nc, "automatmul: permute_k needs [4 K, N'] rows");
-    const auto order = ccl::ring_order(r);
+// GCL: die r's weight rows in its G K order (ccl::ring_order of its group): own slice, then (ilv 2) every gather K
+// block of the remote slices in G block order; [n K, N'] row-major in and out
+std::vector<float> permute_k_order(const std::vector<float>& w_full, const std::vector<uint32_t>& order, uint32_t K,
+                                   uint32_t Nc, uint32_t kbw, uint32_t ilv) {
+    const uint32_t n = order.size();
+    TT_FATAL(w_full.size() == size_t(n) * K * Nc, "automatmul: permute_k needs [{} K, N'] rows", n);
     std::vector<float> out;
     out.reserve(w_full.size());
     auto rows = [&](uint32_t b, uint32_t r0, uint32_t r1) {  // rows [r0, r1) of slice b
@@ -345,35 +483,79 @@ std::vector<float> permute_k(const std::vector<float>& w_full, uint32_t r, uint3
     rows(order[0], 0, K);
     if (kbw && ilv == 2) {
         for (uint32_t i = 0; i < K / kbw; ++i) {
-            for (uint32_t s : {1u, 2u, 3u}) {
+            for (uint32_t s = 1; s < n; ++s) {
                 rows(order[s], i * kbw, (i + 1) * kbw);
             }
         }
     } else if (kbw) {
+        TT_FATAL(n == ccl::N, "automatmul: the K interleave {} is the 4-die ring's only", ilv);
         for (uint32_t i = 0; i < K / kbw; ++i) {
             rows(order[1], i * kbw, (i + 1) * kbw);
             rows(order[2], i * kbw, (i + 1) * kbw);
         }
         rows(order[3], 0, K);
     } else {
-        for (uint32_t s : {1u, 2u, 3u}) {
+        for (uint32_t s = 1; s < n; ++s) {
             rows(order[s], 0, K);
         }
     }
     return out;
 }
 
+std::vector<float> permute_k(const std::vector<float>& w_full, uint32_t r, uint32_t K, uint32_t Nc, uint32_t kbw,
+                             uint32_t ilv) {
+    return permute_k_order(w_full, ccl::ring_order(r), K, Nc, kbw, ilv);
+}
+
+namespace {
+// GCL: per-die weights of a collective: one per mesh die (row-major), or one per rank of the group, the same on every
+// group of the axis
+std::vector<std::vector<float>> all_dies(MeshDevice* mesh, const MeshRing& ring, const std::vector<std::vector<float>>& w,
+                                         const char* who) {
+    const uint32_t nd = mesh->num_devices();
+    if (w.size() == nd) {
+        return w;
+    }
+    if (w.size() != ring.n) {
+        throw std::invalid_argument(std::string("automatmul: ") + who + " needs " + std::to_string(ring.n) +
+                                    " per-rank or " + std::to_string(nd) + " per-die weights, got " +
+                                    std::to_string(w.size()));
+    }
+    std::vector<std::vector<float>> out(nd);
+    for (uint32_t gi = 0; gi < ring.groups; ++gi) {
+        for (uint32_t r = 0; r < ring.n; ++r) {
+            out[ring.lin[gi][r]] = w[r];
+        }
+    }
+    return out;
+}
+// the rank of die d (row-major) in its group
+uint32_t rank_of(const MeshRing& ring, uint32_t d) { return ring.axis == 1 ? d % ring.C : d / ring.C; }
+}  // namespace
+
+namespace {
+uint32_t ag_slice(const MeshRing& ring, uint32_t K, uint32_t ilv) {
+    if (K % (32 * ring.n)) {
+        throw std::invalid_argument("automatmul: K = " + std::to_string(K) + " must split into " + std::to_string(ring.n) +
+                                    " whole-tile slices");
+    }
+    if (ccl::gen(ring.geo) && ilv != 2) {
+        throw std::invalid_argument("automatmul: the gather of a group other than the 4-die ring needs ilv = 2");
+    }
+    return K / ring.n / 32;
+}
+}  // namespace
+
 CollectiveWeightPtr prepare_ag_weight(
     MeshDevice* mesh, const std::vector<std::vector<float>>& per_die, uint32_t K, uint32_t N,
-    tt::tt_metal::DataType dtype, prim::Fidelity fid, uint32_t kbw, uint32_t ilv) {
-    mesh_check(mesh);
-    TT_FATAL(per_die.size() == ccl::N, "automatmul: prepare_ag_weight needs {} per-die weights", ccl::N);
-    TT_FATAL(K % (32 * ccl::N) == 0, "automatmul: K = {} must split into {} whole-tile slices", K, ccl::N);
-    const uint32_t Ktl = K / ccl::N / 32;
+    tt::tt_metal::DataType dtype, prim::Fidelity fid, uint32_t kbw, uint32_t ilv, std::optional<uint32_t> axis) {
+    auto& ring = mesh_check(mesh, axis);
+    const auto all = all_dies(mesh, ring, per_die, "prepare_ag_weight");
+    const uint32_t Ktl = ag_slice(ring, K, ilv);
     kbw = ag_kbw(Ktl, kbw);
     std::vector<std::vector<float>> dies;
-    for (uint32_t r = 0; r < ccl::N; ++r) {
-        dies.push_back(permute_k(per_die[r], r, K / ccl::N, N, kbw * 32, ilv));
+    for (uint32_t d = 0; d < all.size(); ++d) {
+        dies.push_back(permute_k_order(all[d], ccl::ring_order(ring.geo, rank_of(ring, d)), K / ring.n, N, kbw * 32, ilv));
     }
     auto [W, layout] = prepare_weight_dies(mesh, dies, K, N, dtype, fid);
     prim::argtab::Store::of(mesh).reserve(ARENA_CCL_KB);  // X7: the collectives' tables, while L1 is still empty
@@ -385,21 +567,25 @@ CollectiveWeightPtr prepare_ag_weight(
     cw->Ktl = Ktl;
     cw->kbw = kbw;
     cw->ilv = ilv;
+    cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
 CollectiveWeightPtr prepare_ag_swiglu_weight(
     MeshDevice* mesh, const std::vector<std::vector<float>>& gates, const std::vector<std::vector<float>>& ups,
-    uint32_t K, uint32_t n, tt::tt_metal::DataType dtype, prim::Fidelity fid, uint32_t kbw, uint32_t ilv) {
-    mesh_check(mesh);
-    TT_FATAL(gates.size() == ccl::N && ups.size() == ccl::N, "automatmul: {} per-die gate / up weights", ccl::N);
-    TT_FATAL(K % (32 * ccl::N) == 0, "automatmul: K = {} must split into {} whole-tile slices", K, ccl::N);
-    const uint32_t Ktl = K / ccl::N / 32;
+    uint32_t K, uint32_t n, tt::tt_metal::DataType dtype, prim::Fidelity fid, uint32_t kbw, uint32_t ilv,
+    std::optional<uint32_t> axis) {
+    auto& ring = mesh_check(mesh, axis);
+    const auto ga = all_dies(mesh, ring, gates, "prepare_ag_weight (gates)");
+    const auto ua = all_dies(mesh, ring, ups, "prepare_ag_weight (ups)");
+    const uint32_t Ktl = ag_slice(ring, K, ilv);
     kbw = ag_kbw(Ktl, kbw);
     std::vector<std::vector<float>> dies;
-    for (uint32_t r = 0; r < ccl::N; ++r) {
-        const auto g = permute_k(gates[r], r, K / ccl::N, n, kbw * 32, ilv);
-        const auto u = permute_k(ups[r], r, K / ccl::N, n, kbw * 32, ilv);
+    for (uint32_t d = 0; d < ga.size(); ++d) {
+        const auto order = ccl::ring_order(ring.geo, rank_of(ring, d));
+        const auto g = permute_k_order(ga[d], order, K / ring.n, n, kbw * 32, ilv);
+        const auto u = permute_k_order(ua[d], order, K / ring.n, n, kbw * 32, ilv);
         dies.push_back(pair_columns(g, u, K, n));
     }
     const uint32_t Np = 2 * ((n + 31) / 32 * 32);
@@ -413,25 +599,32 @@ CollectiveWeightPtr prepare_ag_swiglu_weight(
     cw->Ktl = Ktl;
     cw->kbw = kbw;
     cw->ilv = ilv;
+    cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
 CollectiveWeightPtr prepare_rs_weight(
     MeshDevice* mesh, const std::vector<std::vector<float>>& per_die, uint32_t K, uint32_t N,
-    tt::tt_metal::DataType dtype, prim::Fidelity fid) {
-    mesh_check(mesh);
-    TT_FATAL(per_die.size() == ccl::N, "automatmul: prepare_rs_weight needs {} per-die weights", ccl::N);
-    TT_FATAL(N % (64 * ccl::N) == 0, "automatmul: N = {} must split into {} blocks of whole-tile halves", N, ccl::N);
+    tt::tt_metal::DataType dtype, prim::Fidelity fid, std::optional<uint32_t> axis) {
+    auto& ring = mesh_check(mesh, axis);
+    const auto all = all_dies(mesh, ring, per_die, "prepare_rs_weight");
+    if (N % (64 * ring.n)) {
+        throw std::invalid_argument("automatmul: N = " + std::to_string(N) + " must split into " + std::to_string(ring.n) +
+                                    " blocks of whole-tile halves");
+    }
     // natural column order: each step's program reads its two half blocks in place (step_runs), so the same weight
     // also serves a plain automatmul matmul (the split path)
-    auto [W, layout] = prepare_weight_dies(mesh, per_die, K, N, dtype, fid);
+    auto [W, layout] = prepare_weight_dies(mesh, all, K, N, dtype, fid);
     prim::argtab::Store::of(mesh).reserve(ARENA_CCL_KB);
     auto cw = std::make_shared<CollectiveWeight>();
     cw->kind = "rs";
     cw->W = W;
     cw->layout = layout;
     cw->mesh = mesh;
-    cw->Nb = N / ccl::N;
+    cw->Nb = N / ring.n;
+    cw->axis = ring.axis;
+    cw->force_line = line_hook();
     return cw;
 }
 
@@ -441,7 +634,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
     const auto& L = *w.layout;
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
-        auto& ring = ring_of(w.mesh);
+        auto& ring = ring_of(w.mesh, w.axis, w.force_line);
         const auto geo = cost::geometry(L);
         const auto p = ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S, [&](uint32_t M) { return amm_plan(L, epi, M); },
                                      &ring.geo, &geo);
@@ -451,7 +644,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
                 {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}};
     }
-    auto& ring = ring_of(w.mesh);
+    auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
     const auto epi = ccl::ccl_epi(std::nullopt);
     return ccl::rs_prices(L, w.Nb, S, ring.geo, geo, [&](uint32_t M) { return amm_plan(L, epi, M); });
@@ -489,7 +682,7 @@ Tensor all_gather_matmul(
         if (kind.empty()) {
             const auto geo = cost::geometry(L);
             kind = ccl::choose_ag(ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S,
-                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring_of(mesh).geo,
+                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring_of(mesh, w.axis, w.force_line).geo,
                                                 &geo));
         }
         ent->path = kind;
@@ -500,13 +693,13 @@ Tensor all_gather_matmul(
                                        tt::tt_metal::MemoryConfig{}));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring_of(mesh).geo, cost::geometry(L));
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring_of(mesh, w.axis, w.force_line).geo, cost::geometry(L));
         } else {
             ent->program = "AllGather";
         }
         w.calls[key] = ent;
     }
-    const Tensor G = buf(mesh, "G", {1, 1, S, 4 * w.Ktl * 32});
+    const Tensor G = buf(mesh, "G", {1, 1, S, ring_of(mesh, w.axis, w.force_line).n * w.Ktl * 32});
     const Tensor xd = x_dram(x);  // FIX-1: the kernels read DRAM interleaved pages (a copy is freed after the launch)
     struct Free {
         const Tensor& t;
@@ -521,12 +714,13 @@ Tensor all_gather_matmul(
         Tensor out = ttnn::create_device_tensor(ent->out_spec, mesh);
         const std::vector<uint32_t> addrs{addr_of(xd), addr_of(w.W), addr_of(out)};
         if (ent->launches.empty()) {
-            const auto env = env_of(mesh, kernel_dir, G, out, w.W);
             prim::Epilogue e;
             e.act = ccl::ccl_epi(activation).act;
             e.fp32_out = false;
-            const auto ls = ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
-                                                ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
+            const auto ls = per_group(mesh, ring_of(mesh, w.axis, w.force_line), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
+                return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
+                                           ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
+            });
             for (const auto& ln : ls) {
                 ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
             }
@@ -538,8 +732,11 @@ Tensor all_gather_matmul(
     }
     // split: own gather into G, then automatmul on the full grid
     if (ent->launches.empty()) {
-        const auto env = env_of(mesh, kernel_dir, xd, G, xd);
-        auto ln = ccl::build_all_gather(S, w.Ktl * 32, w.kbw, w.ilv, ring_of(mesh).geo.L, env, addr_of(xd), addr_of(G));
+        auto& ring = ring_of(mesh, w.axis, w.force_line);
+        auto ln = per_group(mesh, ring, kernel_dir, xd, G, xd, [&](const ccl::CclEnv& env) {
+            return std::vector<ccl::CclLaunch>{
+                ccl::build_all_gather(S, w.Ktl * 32, w.kbw, w.ilv, ring.geo.L, env, addr_of(xd), addr_of(G))};
+        })[0];
         for (auto& s : ln.slots) {
             s.io = s.io == 1 ? 2 : s.io;  // io [x, g] -> (x, -, g): g is the launch's output
         }
@@ -551,7 +748,7 @@ Tensor all_gather_matmul(
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
 namespace {
-Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L) {
+Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t axis, bool ring) {
     auto& st = g_rs_sems[mesh->id()];
     if (st.rs.empty()) {  // two sets, alternating per call (tt_transformers' TT_CCL); made on the first call
         const auto g = mesh->compute_with_storage_grid_size();
@@ -569,7 +766,8 @@ Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L) {
     st.i ^= 1;
     const tt::tt_metal::MemoryConfig dram{};
     return ttnn::experimental::reduce_scatter_minimal_async(
-        p, std::nullopt, 3, st.rs[i], st.bar[i], L, dram, dram, ttnn::ccl::Topology::Ring, std::nullopt, 1, 10, 8, 8);
+        p, std::nullopt, 3, st.rs[i], st.bar[i], L, dram, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
+        std::nullopt, axis, 10, 8, 8);
 }
 }  // namespace
 
@@ -583,7 +781,7 @@ Tensor matmul_reduce_scatter(
         throw std::invalid_argument("automatmul: x K = " + std::to_string(x.logical_shape()[3]) +
                                     " does not match the weight's per-die K " + std::to_string(L.K));
     }
-    auto& ring = ring_of(mesh);
+    auto& ring = ring_of(mesh, w.axis, w.force_line);
     const auto key = call_key("rs", S, std::nullopt, path, x);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
@@ -620,7 +818,7 @@ Tensor matmul_reduce_scatter(
     }
     if (ent->program == "split") {
         Tensor p = matmul(x, w.W, w.layout, std::nullopt, false, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L);
+        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
         p.deallocate(true);
         return y;
     }
@@ -648,20 +846,22 @@ Tensor matmul_reduce_scatter(
             const Tensor R = buf(mesh, "R", {1, 1, S, Nb});
             io.P = {addr_of(P0), addr_of(P1)};
             io.R = addr_of(R);
-            const auto env = env_of(mesh, kernel_dir, xd, P0, w.W);
-            ls = ccl::build_fused_rs(L, Nb, S, *ent->rs, env, io);
+            ls = per_group(mesh, ring, kernel_dir, xd, P0, w.W,
+                           [&](const ccl::CclEnv& env) { return ccl::build_fused_rs(L, Nb, S, *ent->rs, env, io); });
         } else if (ent->program == "FusedRS1") {
-            const Tensor P = buf(mesh, "PS3", {1, 1, 3 * S, Nb}), R = buf(mesh, "RS3", {1, 1, 3 * S, Nb});
+            const uint32_t n = ring.n;  // GCL: n - 1 stacked partials / received partials
+            const Tensor P = buf(mesh, "PS3", {1, 1, (n - 1) * S, Nb}), R = buf(mesh, "RS3", {1, 1, (n - 1) * S, Nb});
             io.P = {addr_of(P)};
             io.R = addr_of(R);
-            const auto env = env_of(mesh, kernel_dir, xd, P, w.W);
-            ls = ccl::build_fused_rs1(L, Nb, S, *ent->rs, env, io);
+            ls = per_group(mesh, ring, kernel_dir, xd, P, w.W,
+                           [&](const ccl::CclEnv& env) { return ccl::build_fused_rs1(L, Nb, S, *ent->rs, env, io); });
         } else {
-            const Tensor P = buf(mesh, "PD4", {1, 1, 4 * S, Nb}), R = buf(mesh, "RD3", {1, 1, 3 * S, Nb});
+            const uint32_t n = ring.n;
+            const Tensor P = buf(mesh, "PD4", {1, 1, n * S, Nb}), R = buf(mesh, "RD3", {1, 1, (n - 1) * S, Nb});
             io.P = {addr_of(P)};
             io.R = addr_of(R);
-            const auto env = env_of(mesh, kernel_dir, xd, P, w.W);
-            ls = ccl::build_fused_rsd(L, Nb, S, *ent->rs, env, io);
+            ls = per_group(mesh, ring, kernel_dir, xd, P, w.W,
+                           [&](const ccl::CclEnv& env) { return ccl::build_fused_rsd(L, Nb, S, *ent->rs, env, io); });
         }
         for (const auto& ln : ls) {
             ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
@@ -676,7 +876,7 @@ Tensor matmul_reduce_scatter(
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
-    auto& ring = ring_of(w.mesh);
+    auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
@@ -685,6 +885,11 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     }
     const auto epi = ccl::ccl_epi(std::nullopt);
     return ccl::choose_rs(ccl::rs_prices(L, w.Nb, S, ring.geo, geo, [&](uint32_t M) { return amm_plan(L, epi, M); }));
+}
+
+std::tuple<uint32_t, bool, uint32_t, uint32_t> ccl_topology(MeshDevice* mesh, uint32_t axis) {
+    const auto& r = ring_of(mesh, axis_of(mesh, axis), line_hook());
+    return {r.n, r.geo.ring, r.geo.L, r.groups};
 }
 
 std::vector<std::pair<std::string, CclCallInfo>> ccl_calls(const CollectiveWeight& w) {

@@ -625,6 +625,7 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("kbw", &amm::CollectiveWeight::kbw)
         .def_ro("ilv", &amm::CollectiveWeight::ilv)
         .def_ro("Nb", &amm::CollectiveWeight::Nb)
+        .def_ro("axis", &amm::CollectiveWeight::axis)
         .def_prop_ro("layout", [](const amm::CollectiveWeight& w) {
             return std::const_pointer_cast<prim::WeightLayout>(w.layout);
         })
@@ -651,6 +652,11 @@ void bind_automatmul(nb::module_& mod) {
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def(
+        "automatmul_ccl_topology",
+        [](tt::tt_metal::distributed::MeshDevice* mesh, uint32_t axis) { return amm::ccl_topology(mesh, axis); },
+        nb::arg("mesh"), nb::arg("axis"),
+        R"doc(GCL: a mesh axis' groups as the collectives see them: (dies per group, ring, links, groups).)doc");
 
     mod.def(
         "automatmul_matmul_stats",
@@ -760,17 +766,17 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("layout_dn"), nb::arg("memory_config") = nb::none(), nb::arg("plan") = nb::none(),
         nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true);
     ttnn::bind_function<"automatmul_prepare_ag_weight", "ttnn.experimental.">(
-        mod, R"doc(all_gather_matmul's weight: per_die[r] host float32 [K, N'] (K = 4 x the slice), natural K order.)doc",
+        mod, R"doc(all_gather_matmul's weight: per_die host float32 [K, N'] (K = n x the slice), natural K order: one per rank of the cluster_axis group (the same on every group) or one per mesh die, row-major.)doc",
         &ops::automatmul_prepare_ag_weight, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
-        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2);
+        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2, nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_prepare_ag_swiglu_weight", "ttnn.experimental.">(
         mod, R"doc(all_gather_matmul's paired SwiGLU weight: per-die gates and ups, host float32 [K, n'].)doc",
         &ops::automatmul_prepare_ag_swiglu_weight, nb::arg("mesh"), nb::arg("gates"), nb::arg("ups"), nb::arg("dtype"),
-        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2);
+        nb::arg("fidelity") = "LoFi", nb::arg("kbw") = 0, nb::arg("ilv") = 2, nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_prepare_rs_weight", "ttnn.experimental.">(
         mod, R"doc(matmul_reduce_scatter's weight: per_die[r] the row-parallel shard, host float32 [K_r, N].)doc",
         &ops::automatmul_prepare_rs_weight, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
-        nb::arg("fidelity") = "LoFi");
+        nb::arg("fidelity") = "LoFi", nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_all_gather_matmul", "ttnn.experimental.">(
         mod, R"doc(y_r = act(gather(x) @ W_r) on the (1, 4) ring; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
