@@ -56,10 +56,19 @@ std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<s
                                       int noc_w);
 
 // The call's epilogue as the cost model reads it from the weight (w.act, w.odt, w.half32).
+// ISR-5: an L1-sharded output's shard geometry: shard s = (r / mh) * ncol + q holds output tile rows [r mh, (r+1) mh)
+// and tile columns [q kw, (q+1) kw) on cores[s] (_l1s.shard_geom; the Python's w.out_geo)
+struct OutGeo {
+    uint32_t mh = 1, kw = 1, ncol = 1;
+    std::vector<Core> cores;
+    bool operator==(const OutGeo&) const = default;
+};
+
 struct CostEpi {
     std::optional<ActKey> act;  // act_variant applied
     bool fp32_out = false;
     bool half32 = false;
+    std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };
 
 struct Reader {
@@ -113,6 +122,9 @@ struct Plan {
     // BSM2: the DRAM output writes' resources per member (write_links; cached), insertion-ordered
     using WrLinks = std::vector<std::pair<Core, std::vector<std::pair<noc::Link, double>>>>;
     std::optional<WrLinks> wr_links;
+    // ISR-5: an L1-sharded output's geometry (build: epi.out_geo when out_l1) and its writes' NoC0 links (out_l1_links)
+    std::optional<OutGeo> out_geo;
+    std::optional<std::map<Core, std::map<noc::Link, double>>> ol_links;
 };
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)

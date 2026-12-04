@@ -43,7 +43,8 @@ struct Entry {
 };
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, fp32 out, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5)
-using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, bool, std::string, std::string>;
+using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, bool, std::string, std::string,
+                       std::string>;
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -364,8 +365,29 @@ Tensor matmul(
     cost::CostEpi epi;
     epi.act = prim::hw::act_variant(prim::hw::act_key(activation), fp32_out);
     epi.fp32_out = fp32_out;
+    // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
+    // cores, so the geometry the output will have is part of the plan and its key
+    std::string og_sig;
+    if (out_sh) {
+        try {
+            const uint32_t Mt = (M + th - 1) / th;
+            const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? layout->Nt / 2 : layout->Nt;
+            const auto mc = output.has_value() ? omc
+                                               : prim::l1s::default_out_mc(a.memory_config(), omc, layout->Kt, out_Nt,
+                                                                           Mt, th, layout->gx, layout->gy);
+            if (const auto g = prim::l1s::shard_geom(mc, Mt, out_Nt, th)) {
+                epi.out_geo = cost::OutGeo{g->mh, g->kw, g->ncol, g->cores};
+                og_sig = std::to_string(g->mh) + "," + std::to_string(g->kw) + "," + std::to_string(g->ncol);
+                for (const auto& c : g->cores) {
+                    og_sig += ";" + std::to_string(c.first) + "," + std::to_string(c.second);
+                }
+            }
+        } catch (const std::exception&) {  // a geometry GATHER cannot write (the conversion route takes it)
+            epi.out_geo.reset();
+        }
+    }
     const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), fp32_out,
-                  force.value_or(""), out_sig};
+                  force.value_or(""), out_sig, og_sig};
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {

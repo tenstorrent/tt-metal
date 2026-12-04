@@ -4911,6 +4911,37 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
 - **Validation.** Parity (05f6f30964b): cost replay 25662 / 25662 bit-exact, call path 540 / 350 / 24 on the QB2 and
   Galaxy grids. QB2 suite (p04t01): 951 passed / 5 skipped, ccl 49 / 49, traced C++ vs Python 54 / 54 equal. Galaxy
   (d05u08 chip 0): 951 / 5 skipped, glxmesh 142 / 142 one process per case.
+- **ISR-5 decision (2026-12-04, round 3): an L1-sharded output is written on NoC0, and its writes are priced on their
+  routes.** The +0.2-0.6 us of door_vcs on benign plans (and loss C, ISR-3, and q27_lmh c2's under-price) are one
+  mechanism: the L1S gather's output writes. Measured with one L1 timestamp pair per RISC and phase, written at kernel
+  exit and read after the run (`fp_model/isr/isr_stamp.py`; the profiler's zones change the result):
+  - The weight streams end at the same time under door_vcs and bank & 3 (g31_qkv_full last W end 31.0 / 31.1 us); the
+    difference is after it: the output phase (cb_out complete -> writes acked) of the last writers takes 2.6 / 2.2 us
+    (median 0.8 / 0.6). With door_vcs every member's output is ready within 0.4 us; with bank & 3 the coupled bank 4's
+    members are later, so the writes overlap their compute.
+  - Direct test: the same writes, same sizes, to the writing core's own L1 (no link crossed): the output phase drops to
+    0.21-0.31 us everywhere and P to g31_qkv_full 32.32 / 32.76 (door / bank & 3), l8_o c1 10.51 / 10.50, q27_lmh c2
+    94.59 / 96.82: the loss is in the routes, and door_vcs is then the faster map.
+  - The routes: tt-metal's decode output is width-sharded over the 8 cores of logical row 0 (physical row 2). NoC1, the
+    activation kernel's NoC, routes north then west, so every member's writes enter that row and go west on it:
+    130-608 KB on the busiest link (`isr/wtail.py`, p04t01 harvest), 1.5-7.2 us at 64 B/cycle, against measured output
+    tails of 1.6-6.9 us. NoC0 routes east then south, down each shard's own column: 36-144 KB.
+  - The swap variant (weights on NoC1, activation and output on NoC0) is no fix: g31_qkv_full 48.3, l8_o 15.3, q27_lmh
+    c2 176 us (the in-place stream on NoC1).
+  - Decision: the weight kernel issues the output writes on NoC0 (l1s_astream.cpp / wstream.cpp `AMM_OUT_NOCW`; K1
+    holds: each RISC stays on its own NoC). The activation kernel still decides every write and posts it into a mailbox
+    (entries at cb_part's base, which is dead on an output core once cb_out is complete; two semaphores, zero at every
+    launch); wstream issues the posted writes after its stream. Measured (P, p04t01, the tree's kernels): g31_qkv_full
+    34.26 -> 32.78 (tt 33.81), l8_o c1 12.16 -> 10.96 / c2 11.72 -> 10.83 (tt 11.51), q27_lmh c2 100.97 -> 95.76 / c3
+    96.09 -> 95.34 (b87056f 98.68), g31_qkv_sl 27.37 -> 26.67; PCC unchanged.
+  - Price: `_cost_bands.out_l1_links` / `cost_bands_sim.cpp out_l1_links`: every member's output tiles on the NoC0 route
+    to their shard core (inject and eject included); in the order the outputs become ready, each member's writes take
+    each of their links from the later of the ready time and the link's previous user, EP_B_PER_CLK per cycle. The output
+    geometry is part of the plan (`w.out_geo` / `CostEpi::out_geo`, set by the L1S entry from the output's memory config,
+    `default_out_mc` when it has no shard spec; in the plan keys). Without a geometry (L1-interleaved output) the
+    aggregate L1 write cap stays. Priced vs measured (p04t01): g31_qkv_full c1 33.22 / 32.78, l8_o c1 10.98 / 10.96, c2
+    10.76 / 10.83, q27_lmh c2 96.75 / 95.76, c3 96.29 / 95.34: picks l8_o c2 and q27_lmh c3 (round 2 priced q27_lmh c2
+    95.34 < c3 95.56 and measured 100.97 / 96.09).
 - **Rejected (measured, not landed): the request VC map and a shallower ring for the in-place stream.** g31_qkv_sl
   P1c1k1 loses to tt (29.40 vs 27.86 us): bank 0's readers (door (0,11)) end 3-4 us after the other banks' (profile
   `fp_model/isr/out/prof_p.jsonl.z`); their row-11 requests pass door 4's router on the same VC (bank & 3 = 0), the
@@ -5750,11 +5781,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **ISR-2: the door's per-response floor (T_RESP_MIN 32).** Measured only at 1.35 GHz; whether it is AICLK cycles (an
   NIU) or DRAM-side ns decides its Galaxy (0.8 GHz) value. It over-prices 12 readers of 576 B (q27_qkvg c3 25.8 vs 32
   cycles). Probe: 1 bank, 4 / 6 / 8 / 12 endpoint-row and off-row readers, 576-2304 B, at 2 clocks.
-- **ISR-3: short-K tail (CMP loss C).** l8_o P1c1k1 11.83 measured vs 10.60 priced, c2 11.28 vs 10.41: the model
+- **ISR-3 (resolved round 3 with ISR-5: the c1 tail was the output writes' NoC1 convergence; l8_o c1 10.96, c2 10.83 us
+  on NoC0, priced 10.98 / 10.76): short-K tail (CMP loss C).** l8_o P1c1k1 11.83 measured vs 10.60 priced, c2 11.28 vs 10.41: the model
   under-prices both, c1 by 1.2 us (q27_o c1 12.38 vs 10.79). Profile (`fp_model/isr/out/prof_p*`): the c1 output
   writes end 1.6 us after the weight stream (c2 1.0). The price now picks c2 for l8_o / ttt8_wo (wins); the c1 tail term
   is open.
-- **ISR-5: the cost of decoupling a benign pair.** door_vcs costs +0.2-0.6 us on c1 / c2 plans where bank 0 / 4's
+- **ISR-5 (resolved round 3, §2.24 "ISR-5 decision": the output writes' NoC1 routes; written on NoC0 now and priced on
+  their routes; the text below is the second round's state): the cost of decoupling a benign pair.** door_vcs costs +0.2-0.6 us on c1 / c2 plans where bank 0 / 4's
   shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
   invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
   leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.

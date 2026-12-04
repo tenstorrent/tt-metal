@@ -475,6 +475,7 @@ class AutoMatmulWeight:
         self._variants = {}
         self.last_info = None
         self.cb_room = None  # L1 left for CBs below the caller's L1 tensors (None: all of it), set per call
+        self.out_geo = None  # ISR-5: an L1-sharded output's (mh, kw, ncol, shard cores), set per call (_l1s.matmul)
 
     def perm_defines(self):
         """Output writers' defines: the column permutation of an in-place DRAM-interleaved weight."""
@@ -765,7 +766,8 @@ class AutoMatmulWeight:
         -> Plan (terms["variant"]: the variant program5 builds) or None."""
         in_l1, out_l1 = self._io(io)
         vkey = tuple(sorted(variant.items())) if variant else None
-        key = (M, P, th, cs, ks, in_l1, out_l1, self.cb_room, vkey, self.epi)
+        key = (M, P, th, cs, ks, in_l1, out_l1, self.cb_room, vkey, self.epi,
+               getattr(self, "out_geo", None) if out_l1 else None)
         if key in self._variants:
             r = self._variants[key]
             if r is None or bound is None or r.t_us < bound:
@@ -865,7 +867,7 @@ class AutoMatmulWeight:
         from . import _mode1d
 
         io = self._io(io)
-        key = (M, th, force, self.cb_room, io, self.epi, _debug.key())
+        key = (M, th, force, self.cb_room, io, self.epi, _debug.key(), getattr(self, "out_geo", None))
         if key in self._plans:
             return self._plans[key]
         if force == "1D":

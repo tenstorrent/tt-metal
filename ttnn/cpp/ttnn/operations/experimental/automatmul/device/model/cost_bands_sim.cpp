@@ -119,6 +119,45 @@ const Plan::WrLinks& write_links(const WeightLayout& w, const CostEpi& epi, Plan
     return *pl.wr_links;
 }
 
+// ISR-5 out_l1_links: an L1-sharded output's writes on NoC0 (l1s_astream.cpp AMM_OUT_NOCW / swap) -> member ->
+// {link (inject and eject included) of the NoC0 route to the shard core of each output tile it writes: bytes}; cached
+const std::map<Core, std::map<noc::Link, double>>& out_l1_links(
+    const WeightLayout& w, const CostEpi& epi, Plan& pl, const Geometry& die) {
+    if (pl.ol_links) {
+        return *pl.ol_links;
+    }
+    const auto& og = *pl.out_geo;
+    const bool pair = hw::is_pair(epi.act);
+    const double out_tb = double(pl.th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const uint32_t perm = w.out_perm;
+    std::map<Core, std::map<noc::Link, double>> ol;
+    for (const auto& [m, gb] : pl.member_of) {
+        const auto& [gi, bi] = gb;
+        if (pl.ks > 1 && bi > 0) {
+            continue;
+        }
+        const uint32_t mt0 = pl.ks > 1 ? 0 : bi * pl.m_r;
+        const uint32_t mv = pl.ks > 1 ? pl.m_r : std::min<uint32_t>(pl.m_r, pl.sh.Mt - bi * pl.m_r);
+        const XY src = die.ph(m);
+        auto& cnt = ol[m];
+        const uint32_t c0 = pl.lay.groups[gi].strip.c0;
+        for (uint32_t n = c0; n < c0 + pl.member_w.at(m); ++n) {
+            if (n >= w.Nt) {
+                continue;
+            }
+            const uint32_t oc = pair ? n / 2 : (perm ? (n % perm) * 8 + n / perm : n);
+            for (uint32_t r = mt0; r < mt0 + mv; ++r) {
+                const XY d = die.ph(og.cores.at((r / og.mh) * og.ncol + oc / og.kw));
+                for (const auto& l : noc::route(0, src, d)) {
+                    cnt[l] += out_tb;
+                }
+            }
+        }
+    }
+    pl.ol_links = std::move(ol);
+    return *pl.ol_links;
+}
+
 struct RState {
     const Reader* r = nullptr;
     double rate = 0;
@@ -1153,7 +1192,31 @@ std::tuple<double, double, Detail> Sim::run() {
         t_first = std::min(t_first, t);
     }
     double t_w = 0.0;
-    if (pl.out_l1) {
+    std::optional<std::map<Core, double>> fin;
+    if (pl.out_l1 && pl.out_geo.has_value()) {
+        // ISR-5 (_cost_bands.simulate): an L1-sharded output's writes on their NoC0 routes; in the order the members'
+        // outputs become ready, a member's writes take each of its links from the later of its ready time and the
+        // link's previous user, for its bytes on that link (EP_B_PER_CLK per cycle)
+        const auto& ol = out_l1_links(w, epi, pl, die);
+        std::vector<std::pair<Core, double>> order = out_starts;
+        std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
+            return std::make_pair(x.second, x.first) < std::make_pair(y.second, y.first);
+        });
+        std::map<noc::Link, double> avail;
+        fin.emplace();
+        for (const auto& [m, t] : order) {
+            double e_ = t;
+            if (auto it = ol.find(m); it != ol.end()) {
+                for (const auto& [l, nbytes] : it->second) {
+                    auto a_it = avail.find(l);
+                    const double a_ = std::max(a_it == avail.end() ? 0.0 : a_it->second, t) + us(nbytes / C::EP_B_PER_CLK);
+                    avail[l] = a_;
+                    e_ = std::max(e_, a_);
+                }
+            }
+            (*fin)[m] = e_;
+        }
+    } else if (pl.out_l1) {
         t_w = tot_out / (C::BW_W_L1 * fk);
     } else {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
@@ -1189,7 +1252,7 @@ std::tuple<double, double, Detail> Sim::run() {
     for (const auto& [m, t] : out_starts) {
         const double iss =
             nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
-        set_end(m, std::max(t + iss, t_first + t_w) + lwr);
+        set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;
     for (const auto& [m, v] : ends) {

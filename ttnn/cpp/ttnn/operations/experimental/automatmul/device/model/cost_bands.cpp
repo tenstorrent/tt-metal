@@ -405,6 +405,9 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     pl.cs = a.cs;
     pl.in_l1 = a.in_l1;
     pl.out_l1 = a.out_l1;
+    if (a.out_l1) {
+        pl.out_geo = epi.out_geo;  // ISR-5 (_cost_bands.build out_geo)
+    }
     pl.spill = sh.spill;
     pl.M = a.M;
     pl.act = a.act;
