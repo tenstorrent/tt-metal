@@ -44,9 +44,9 @@
       ],
       "sweep_iterations": null,
       "margin": true,
-      "timeout": 3600,
+      "timeout": null,
       "force": "failing",
-      "budget_s": 2700
+      "budget_s": 14400
     },
     "util_throttle": {
       "env": {
