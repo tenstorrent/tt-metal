@@ -1828,11 +1828,8 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
         "1",
         "1",
     )  # (c9: every built lever ON)
-    assert (e["PONE_WIRE_DEFER_REBUILD"], e["PONE_STORE_VIEW_PREFIX"], e["DS41_L1_SMALL"]) == (
-        "1",
-        "1",
-        "24576",
-    )  # (c9)
+    assert (e["PONE_WIRE_DEFER_REBUILD"], e["PONE_STORE_VIEW_PREFIX"]) == ("1", "1")  # (c9)
+    assert "DS41_L1_SMALL" not in e  # (P's own setting (spec | 20480): the lane's 24576 is the mesh's, checked at boot)
     assert e["PONE_APC_CONTIG_ROWS"] == "1"  # (c9: apc contig_c PASS [M .46])
     assert (
         e["PONE_APC_DENSE_HEAD"],
@@ -1845,12 +1842,11 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
         "1",
         "1",
     )  # (c9: halo A with apc's crash fix)  # fmt: skip
-    from contextlib import nullcontext
-
-    with expect_error(ValueError, "DS41_L1_SMALL >= 24576"):  # (the lane at the old L1_SMALL: refused, it OOMs at boot)
-        PW.check_env(dict(e, DS41_L1_SMALL="20480"))
-    with nullcontext():
-        assert PW.check_env(dict(e, DS41_L1_SMALL="20480", DSV41_PONE_LANE="0"))
+    with expect_error(
+        ValueError, "DS41_L1_SMALL='24576'"
+    ):  # (sched g4i: P's settings raise on it; refused here with the reason)
+        PW.check_env(dict(e, DS41_L1_SMALL="24576"))
+    assert PW.check_env(dict(e, DS41_L1_SMALL="20480")) and PW.check_env(dict(e, DS41_L1_SMALL="spec"))
     assert e["PONE_STORE_REBUILD_SEL"] == "1"
     tb = ("DSV41_PONE_TRACE_B", "PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE",
           "PONE_P_TRACE_PIN")  # fmt: skip
@@ -1945,6 +1941,31 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     be.drop(1)
     st.resume_ok = lambda: True
     assert be.resume_ok() is True and be.begin(1, "b", CH, 3 * CH, False) == CH
+
+
+def test_check_mesh_l1_small(monkeypatch, expect_error):
+    """the 1024 lane refuses a mesh opened below 24576 B of L1_SMALL a bank (c7 ON died at 20480); lane off or an unreadable view: no
+    refusal (an unreadable view is logged)"""
+    import sys
+    import types
+
+    class MV:
+        def __init__(self, a, f):
+            self.total_bytes_allocated_per_bank, self.total_bytes_free_per_bank = a, f
+
+    sizes = {}
+    fake = types.SimpleNamespace(
+        BufferType=types.SimpleNamespace(L1_SMALL="l1s"), get_memory_view=lambda md, bt: MV(*sizes[(md, bt)])
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+    logs = []
+    sizes[("m24", "l1s")], sizes[("m20", "l1s")], sizes[("m0", "l1s")] = (2432, 22144), (2432, 18048), (0, 0)
+    assert PW.check_mesh_l1_small("m24", True, log=logs.append) == 24576
+    with expect_error(ValueError, "l1_small_size >= 24576"):
+        PW.check_mesh_l1_small("m20", True, log=logs.append)
+    assert PW.check_mesh_l1_small("m20", False, log=logs.append) == 20480
+    assert PW.check_mesh_l1_small("m0", True, log=logs.append) is None and "not readable" in logs[-1]
+    assert PW.check_mesh_l1_small("none", True, log=logs.append) is None  # (KeyError: no view)
 
 
 def test_release_p_slabs_all_sizes(monkeypatch):

@@ -549,12 +549,9 @@ def _lane_flags(env):
             "1",
             "the 1024 lane (gated): short requests run P's 1024 sibling end to end (the rows below)",
         ),
-        (
-            "DS41_L1_SMALL",
-            "24576",
-            "the 1024 lane: its MoE words slab (~2.4 KB / bank, persistent sync counters, not shareable) needs L1_SMALL 24576 (c7 ON at 20480: "
-            "TT_FATAL L1_SMALL OOM [M .45]; coordinator 12-04 ~10:20Z); the server's l1_small_size must match",
-        ),
+        # (NO DS41_L1_SMALL row: that is P's own mesh setting (spec | 20480; any other value raises at P's settings read, sched g4i). The
+        #  lane needs the MESH's l1_small_size >= 24576, set by the process that opens it (the server's device params / the demo's
+        #  P7_L1_SMALL); build_backend checks the opened mesh (check_mesh_l1_small))
         (
             "PONE_P_SIZES",
             "5120,1024",
@@ -673,13 +670,11 @@ def check_env(environ=None, layers=None):
         bad.append(
             "PONE_WIRE_DEFER_REBUILD=1 needs PONE_WIRE_RESUME=1 + PONE_STORE_REBUILD_TRACE=1 + PONE_STORE_REBUILD_BATCH=1 (store lever 4 on lever 1)"
         )
-    if (
-        gate_on("DSV41_PONE_LANE", env)
-        and env.get("DSV41_PONE", "0") == "1"
-        and int(env.get("DS41_L1_SMALL", "24576") or 0) < 24576
-    ):
+    if env.get("DS41_L1_SMALL", "spec") not in ("spec", "20480"):
+        # (P's own setting: P-in-rel7 never opens the mesh; the lane's 24576 is the mesh's l1_small_size (check_mesh_l1_small at boot))
         bad.append(
-            "DSV41_PONE_LANE=1 needs DS41_L1_SMALL >= 24576 (the 1024 sibling's MoE words slab; c7 ON died at 20480)"
+            f"DS41_L1_SMALL={env.get('DS41_L1_SMALL')!r} (P's setting takes spec | 20480; the lane's 24576 is the mesh's l1_small_size, set "
+            "by the process that opens the mesh)"
         )
     if env.get("PONE_P_CROPE_SRC") == "rel7" and (
         env.get("DS41_ROPE_SRC") != "rel7"
@@ -2334,6 +2329,36 @@ def wrap_apc(m, inner, sizes, log=print):
     return ApcBackend(inner, pa, sizes=sizes, log=log)
 
 
+LANE_L1_SMALL = 24576  # (the 1024 lane: its sibling's MoE words slab, ~2.3 KB a bank of persistent sync counters; c7 ON at 20480 [M .45]:
+# TT_FATAL L1_SMALL OOM; coordinator 12-04 ~09:50Z: rel8 opens the mesh at 24576)
+
+
+def check_mesh_l1_small(md, lane, log=print):
+    """-> the opened mesh's L1_SMALL bank size (allocated + free, from ttnn's memory view), or None when it cannot be read. The 1024 lane
+    refuses a mesh opened below LANE_L1_SMALL (fails here, before P's build, not as an L1_SMALL OOM in the sibling's MoE build).
+    """
+    try:
+        import ttnn
+
+        mv = ttnn.get_memory_view(md, ttnn.BufferType.L1_SMALL)
+        size = int(mv.total_bytes_allocated_per_bank) + int(mv.total_bytes_free_per_bank)
+        assert size > 0, "an empty L1_SMALL view"
+    except Exception as e:  # noqa: BLE001 (a build without the view: not checked, said so)
+        log(
+            f"pone wire: the mesh's L1_SMALL bank size not readable ({type(e).__name__}): the lane's {LANE_L1_SMALL} not checked"
+        )
+        return None
+    log(
+        f"pone wire: the mesh's L1_SMALL {size} B a bank (lane {'on' if lane else 'off'}; the lane needs {LANE_L1_SMALL})"
+    )
+    if lane and size < LANE_L1_SMALL - 2048:  # (2 KiB slack for any allocator reserve; 20480 is far below)
+        raise ValueError(
+            f"pone wire: the 1024 lane needs the mesh opened with l1_small_size >= {LANE_L1_SMALL} (it has {size} B a bank): the server's "
+            f"device params / the demo's P7_L1_SMALL, not DS41_L1_SMALL (P's own setting)"
+        )
+    return size
+
+
 def release_p_slabs_all(p, sizes, slots, log=print):
     """store Z1 (PONE_P_SLABS_OFF=1), its 19:10Z recipe: P was built and compiled on its slabs; once it reads the store's views (Phase B's
     switch in build_backend), every slot state's non-shared compressed caches release their slabs and the engine's compress_kv / index_k
@@ -2375,6 +2400,8 @@ def build_backend(m, vision_install=None, log=print):
             f"pone wire: the 1024 lane serves two sizes, the lane and the step {cap.step_tokens}: DSV41_PONE_SIZES gives {cap.sizes}"
         )
     apc_of(m)  # (refuse rel7's own PagedApc before P is built)
+    if hasattr(m, "md"):
+        check_mesh_l1_small(m.md, lane, log=log)
     weight_source.install(PT.Rel7Weights(m))
     slots = int(os.environ.get("DSV41_PONE_P_SLOTS", "1"))
     max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
