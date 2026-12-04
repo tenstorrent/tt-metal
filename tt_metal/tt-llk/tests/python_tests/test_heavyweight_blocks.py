@@ -7,8 +7,8 @@ No kernel, no device. Two things here rot without failing, so each gets a test
 rather than a convention.
 
 * A warning blaming the wrong file. A hard-coded ``stacklevel`` is a claim
-  about the call stack that any new layer makes wrong, and a wrong one does
-  not raise. This package had six such constants and they disagreed.
+  about the call stack, any new layer makes it wrong, and a wrong one raises
+  nothing. This package had six such constants and they disagreed.
 * A step builder reaching a block by a name built from a string, which fails
   at run time on one path only.
 """
@@ -108,7 +108,7 @@ def test_warning_blames_the_caller(trigger):
     """A warning points outside the blocks, at whoever asked for the transfer.
 
     Before ``caller_stacklevel``, the stochastic-rounding warning blamed
-    ``data_transfer_blocks.py`` rather than the operation, because its
+    ``data_transfer_blocks.py`` instead of the operation, because its
     ``stacklevel`` was one short. Its neighbour in the same function, at the
     same depth, used a different number, so one of the two had to be wrong.
     """
@@ -121,12 +121,12 @@ def test_warning_blames_the_caller(trigger):
 
 
 def test_a_warning_from_the_operations_layer_blames_the_caller_too():
-    """The lint covers the whole golden, so it sends an ``operations/`` author
-    to ``caller_stacklevel``. Counting only to the blocks boundary returns 1
+    """The lint covers the whole golden, so it points an ``operations/`` author
+    at ``caller_stacklevel``. Counting only to the blocks boundary returns 1
     from out there, which blames the warn site itself.
 
-    Planted rather than waiting for a real warn site, because there are none
-    outside the blocks today and this is what would greet the first one.
+    Planted rather than waiting for a real warn site. There are none outside
+    the blocks today, and this is what would greet the first one.
     """
     planted = (
         "def _planted():\n"
@@ -154,8 +154,8 @@ def test_a_warning_from_the_operations_layer_blames_the_caller_too():
 def test_no_hard_coded_stacklevel_comes_back():
     """Every warn site computes who to blame rather than counting frames.
 
-    Over the whole heavyweight tree, not just the blocks: ``operations/`` and
-    ``mismatch.py`` are in the same package and could grow a ``warnings.warn``.
+    Over the whole heavyweight tree, not just the blocks. ``operations/`` and
+    ``mismatch.py`` sit in the same package and could grow a ``warnings.warn``.
     """
     offenders = []
     for root, dirs, names in os.walk(HEAVYWEIGHT_ROOT):

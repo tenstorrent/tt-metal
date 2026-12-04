@@ -121,9 +121,9 @@ def skip_if_direct_golden_unsupported(subject: str = "this golden") -> None:
     """Skip the cached-stimuli modes, which a directly built golden cannot serve.
 
     ``--stimuli-only`` and ``--use-stimuli`` reach ``GeneratorProxy`` through the
-    ``get_golden_generator`` hook. A golden the test constructs itself never passes
-    through that hook, so those modes have nothing to record or replay, and the
-    whole test is skipped rather than run against a golden that was never proxied.
+    ``get_golden_generator`` hook. A golden the test builds itself never passes
+    through that hook, so those modes have nothing to record or replay. The whole
+    test is skipped rather than run against a golden that was never proxied.
     Wrapping a directly built golden would lift this, at the cost of a
     ``helpers.golden_generators`` import back in the heavyweight path.
     """

@@ -4,10 +4,10 @@
 """Differential guards on the numbers the precision model produces.
 
 No kernel, no device. The per-rule checks in
-``test_heavyweight_data_transfer_blocks.py`` write out the value each rule
-should give. These do the other half: they check the model against the code
-that is already the authority, which catches a model that is self-consistently
-wrong about the bytes the device actually receives.
+``test_heavyweight_data_transfer_blocks.py`` spell out the value each rule
+should give. These do the other half and check the model against code that is
+already the authority. That catches a model which agrees with itself but is
+wrong about the bytes the device receives.
 """
 
 import ml_dtypes
@@ -63,10 +63,10 @@ BLOCK_CODECS = {
 def _distribution(name: str, seed: int = 5) -> torch.Tensor:
     """One tile of finite float32, shaped to stress a different part of a lattice.
 
-    Infinities are kept out deliberately: a block float derives its shared
-    exponent from the block's largest magnitude, so one infinity makes every
-    other datum in the block meaningless and the two sides disagree about
-    garbage.
+    Infinities are left out on purpose. A block float takes its shared exponent
+    from the block's largest magnitude, so a single infinity turns every other
+    datum in that block into garbage and the two sides disagree about nothing
+    useful.
     """
     g = torch.Generator().manual_seed(seed)
     values = {
@@ -111,10 +111,10 @@ def test_the_block_lattice_matches_a_pack_unpack_round_trip(
 ):
     """The model's lattice is the one the device's own stimuli land on.
 
-    ``round_to_block_lattice`` and ``pack_bfp*_b`` are meant to be the same
-    quantization reached by two routes. Checking the model against written-out
-    values cannot see them drift apart, because both sides would still agree
-    with the constants while disagreeing with each other.
+    ``round_to_block_lattice`` and ``pack_bfp*_b`` are the same quantization by
+    two routes. Checking each against written-out values would not catch them
+    drifting apart, since both could still match the constants while
+    disagreeing with each other.
     """
     _, pack, unpack = BLOCK_CODECS[magnitude_bits]
     values = _distribution(distribution)
@@ -156,11 +156,11 @@ def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
 ):
     """Truncation moves toward zero and lands on the format's grid.
 
-    The grid is read off the bits rather than by truncating twice, which a rule
-    keeping one bit too many would also survive. Only the spacing is checked.
-    Range is not, and an out-of-range input comes back out of range, which
-    :func:`test_the_e4m3_codec_overflows_rather_than_saturating` pins because
-    the codec's answer there is NaN rather than the format's maximum.
+    The grid is read off the bits, not by truncating twice, which a rule that
+    keeps one bit too many would also survive. Spacing is all this checks.
+    Range is not, and an out-of-range input comes back out of range. The codec
+    answers NaN there rather than the format's maximum, which
+    :func:`test_the_e4m3_codec_overflows_rather_than_saturating` pins.
     """
     keep = L1_MANTISSA_BITS[l1_format]
     values = _distribution(distribution)
@@ -190,8 +190,8 @@ def test_the_l1_lattice_truncates_onto_a_value_the_format_holds(
 
 
 def test_an_mx_or_block_format_has_no_l1_lattice_here():
-    """They quantize through their own codecs, so this returns None rather than
-    a value that looks authoritative."""
+    """They quantize through their own codecs, so this returns None instead of
+    a value that would look authoritative."""
     for l1_format in (DataFormat.Bfp8_b, DataFormat.MxFp8R):
         assert truncate_to_l1_lattice(torch.ones(16), l1_format) is None
 
@@ -201,9 +201,9 @@ def test_an_mx_or_block_format_has_no_l1_lattice_here():
 # departures from it
 
 
-#: The distributions that put datums inside a 16-bit normal range. ``subnormal``
-#: and ``near_fp32_max`` sit wholly outside it, where a cast is not an authority
-#: on this function, and are covered by the three departure tests below.
+#: The distributions that land datums inside a 16-bit normal range.
+#: ``subnormal`` and ``near_fp32_max`` sit entirely outside it, where a cast
+#: says nothing about this function. The three departure tests below cover them.
 IN_RANGE_DISTRIBUTIONS = ["normal", "wide_exponent", "with_zeros", "exact_powers"]
 
 
@@ -218,13 +218,13 @@ def test_the_early_round_is_torch_s_cast_away_from_its_three_departures(
 ):
     """Off a tie, a denormal and a non-finite, it is plain round-to-nearest.
 
-    Those three are where the packer is documented to differ, so everywhere
-    else torch's own cast is the authority and any extra narrowing shows up.
+    Those three are the documented departures. Everywhere else torch's cast is
+    the authority, so any extra narrowing shows up here.
 
-    Only inside `dtype`'s normal range, because the model keeps fp32's exponent
-    and trims the mantissa, where the cast switches to its own denormal grid
-    below the boundary and to infinity above it. Outside that window the two
-    are answering different questions, not disagreeing.
+    Restricted to `dtype`'s normal range. The model keeps fp32's exponent and
+    trims the mantissa, while the cast switches to its own denormal grid below
+    the boundary and to infinity above it. Outside that window the two answer
+    different questions rather than disagree.
     """
     values = _distribution(distribution)
     reference = values.to(dtype).to(torch.float32)
@@ -276,7 +276,7 @@ def test_a_nan_comes_out_as_an_infinity_of_the_same_sign():
 
 
 def test_minus_zero_comes_out_as_plus_zero():
-    """Stated in the docstring, and a sign that survived would reach L1."""
+    """The docstring promises this, and a surviving sign bit would reach L1."""
     out = pack_early_round(torch.tensor([-0.0, 0.0]), 7)
     assert not bool(torch.signbit(out).any())
 
@@ -300,20 +300,19 @@ DEST_REFERENCE_DTYPE = {
 )
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
 def test_dest_storage_is_an_independent_cast_plus_the_flush(dest_format, distribution):
-    """With ties left to IEEE, the only thing the model adds is the flush.
+    """With ties left to IEEE, the flush is the only thing the model adds.
 
-    Two halves with different standing, and the docstring says which is which
-    so a later reader does not take the whole thing for cross-validation.
+    The two halves carry different weight, so read them separately rather than
+    as one cross-validation.
 
-    The rounding is differential. The reference casts through numpy and
-    ml_dtypes rather than torch, so neither side runs the other's code and a
-    hand-rolled narrowing has to match a second implementation of the same
-    IEEE rule.
+    Rounding is differential. The reference casts through numpy and ml_dtypes
+    rather than torch, so neither side runs the other's code and a hand-rolled
+    narrowing has to match a second implementation of the same IEEE rule.
 
     The flush is not. No library reproduces a hardware FTZ, so the rule is
-    restated here and this half is a regression guard: it pins the threshold
-    at the target's smallest normal and catches the flush being dropped or
-    moved, and it proves nothing about the threshold being the right one.
+    restated here. That half is a regression guard. It pins the threshold at
+    the target's smallest normal and catches the flush being dropped or moved,
+    and says nothing about whether the threshold is right.
     """
     values = _distribution(distribution)
     target = format_dict[dest_format]
@@ -333,17 +332,17 @@ def test_dest_storage_is_an_independent_cast_plus_the_flush(dest_format, distrib
     "dest_format", [DataFormat.Float16, DataFormat.Float16_b], ids=lambda f: f.name
 )
 def test_ties_away_differs_from_ieee_only_on_an_exact_tie(dest_format):
-    """The two modes have to agree everywhere else, or `ties_away` is narrowing
+    """The modes have to agree everywhere else, or `ties_away` is narrowing
     values it was never meant to touch.
 
-    The ties are built rather than drawn. An exact tie is one float32 mantissa
-    in 2**(23 - keep), so a random sample of any size this test could afford
-    contains none and the tie half of the claim would never run.
+    The ties are built, not drawn. An exact tie is one float32 mantissa in
+    2**(23 - keep), so a random sample this test could afford would contain
+    none and the tie half of the claim would never run.
     """
     keep = DEST_MANTISSA_BITS[dest_format]
     drawn = _distribution("normal")
-    # Halfway between two kept values, above an even kept bit so the two modes
-    # disagree, which is the only place they are allowed to.
+    # Halfway between two kept values, above an even kept bit, which is the
+    # only place the two modes are allowed to disagree.
     half = 1 << (23 - keep - 1)
     stride = 1 << (23 - keep)
     raw = drawn[: TILE // 4].to(torch.float32).view(torch.int32)
@@ -358,8 +357,8 @@ def test_ties_away_differs_from_ieee_only_on_an_exact_tie(dest_format):
     away = to_dest_storage(values, dest_format, ties_away=True).to(torch.float32)
     differ = even != away
     assert torch.all(differ <= ties), "the modes diverged off a tie"
-    # Equality everywhere would satisfy a >= comparison, so the mode being
-    # inert has to fail here rather than pass quietly.
+    # A >= comparison is satisfied by equality everywhere, so an inert mode has
+    # to fail here rather than pass quietly.
     assert int(differ.sum()), "ties_away moved nothing, so the mode does nothing"
     assert torch.all(
         away[differ].abs() > even[differ].abs()
@@ -393,12 +392,12 @@ def test_mantissa_ties_flags_exactly_the_datums_the_mode_can_move():
 
 
 def test_the_flush_reads_the_stored_exponents_not_the_product_s():
-    """The rule is one binade pessimistic, and that is the whole point of it.
+    """The rule is one binade pessimistic by design.
 
     The FPU adds the two stored exponents and compares before the mantissa
-    product can carry, so a pair whose exact product is a normal still
-    flushes. Reading the product's own exponent would quietly make the model
-    more accurate than the hardware.
+    product can carry, so a pair whose exact product is normal still flushes.
+    Reading the product's own exponent would make the model more accurate than
+    the hardware.
     """
     floor_exp = min_normal_exponent(DataFormat.Float16_b)
     # stored exponents -63 and -64 sum to -127, one below the floor, while
@@ -414,11 +413,11 @@ def test_the_flush_reads_the_stored_exponents_not_the_product_s():
 
 
 def test_the_flush_never_misses_a_product_that_really_is_denormal():
-    """Pessimistic means a superset. A lane the exact product leaves denormal
-    has to be flushed, or the model keeps a value the hardware zeroed."""
+    """Pessimistic means a superset. Any lane whose exact product is denormal
+    has to flush, or the model keeps a value the hardware zeroed."""
     floor_exp = min_normal_exponent(DataFormat.Float16_b)
-    # scaled so the stored-exponent sum straddles the floor, giving lanes of
-    # both kinds rather than flushing everything
+    # scaled so the stored-exponent sum straddles the floor, which gives lanes
+    # of both kinds instead of flushing everything
     g = torch.Generator().manual_seed(7)
     a = torch.randn(4096, generator=g) * 2.0**-55
     b = torch.randn(4096, generator=g) * 2.0**-70
@@ -458,9 +457,9 @@ def test_an_integer_dest_has_no_flush_floor():
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
 def test_the_face_permutation_is_the_tilize_helpers_on_real_data(distribution):
     """The permutation is captured once by running an ``arange`` through the
-    helpers. That makes it an index map, and an index map can be right for the
-    integers that built it and wrong for the way it is applied, so apply it to
-    values and compare against the helpers themselves."""
+    helpers, which makes it an index map. An index map can be correct for the
+    integers that built it and still be applied wrongly, so this applies it to
+    real values and compares against the helpers."""
     values = _distribution(distribution)
     to_logical, to_face_order = face_order_permutation()
     expected = untilize_block(
@@ -550,13 +549,14 @@ E4M3_OVERFLOW_ABOVE = 464.0
 
 
 def test_the_e4m3_codec_overflows_rather_than_saturating():
-    """What the packer does past the format's maximum, which
-    :func:`truncate_to_l1_lattice` leaves to it and does not model.
+    """What the packer does past the format's maximum.
+    :func:`truncate_to_l1_lattice` leaves that to the codec and does not model
+    it.
 
     The answer is NaN, not the largest finite value, so a Blackhole pack of an
-    out-of-range datum to Fp8_e4m3 produces NaN in L1. Whether the device
-    agrees is unverified, and this pins the model's side of it so a change
-    shows up here rather than as a silent NaN in a sweep.
+    out-of-range datum to Fp8_e4m3 puts NaN in L1. Whether the device agrees is
+    unverified. This pins the model's side so a change shows up here instead of
+    as a silent NaN in a sweep.
     """
     values = torch.tensor(
         [
@@ -576,9 +576,9 @@ def test_the_e4m3_codec_overflows_rather_than_saturating():
 
 
 def test_the_l1_lattice_leaves_the_e4m3_range_to_the_codec():
-    """Truncation is spacing only, so it hands the codec a value the format
-    cannot hold and the codec decides. Named so the division of labour is
-    findable from either side."""
+    """Truncation is spacing only. It hands the codec a value the format cannot
+    hold and lets the codec decide. Named to match its partner above so the
+    split is findable from either side."""
     values = torch.tensor([1e30, -1e30])
     out = truncate_to_l1_lattice(values, DataFormat.Fp8_e4m3)
     assert out is not None

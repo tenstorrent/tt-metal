@@ -482,14 +482,14 @@ def test_matmul(
         )
 
         # Bound either way, so a run mode that reaches the comparison without a
-        # golden fails on the assert rather than on a NameError.
+        # golden fails on the assert instead of a NameError.
         golden_tensor = None
         if use_heavyweight:
             # L1-layout in and out, so no tilize afterwards.
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
-                # Packed once and shared, as the eltwise test does: the golden
+                # Packed once and shared, as the eltwise test does. The golden
                 # reads these images and the StimuliConfig writes the same bytes
                 # verbatim, so the two sides cannot drift apart.
                 # One list for both calls, so the pack and the decode cannot

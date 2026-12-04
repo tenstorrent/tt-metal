@@ -3,8 +3,8 @@
 
 """Host-side guards for the heavyweight golden's mismatch report.
 
-The report has to agree with ``passed_test`` about which datums fail, and
-non-finite values are where that is easiest to get wrong.
+The report has to agree with ``passed_test`` about which datums fail.
+Non-finite values are where that is easiest to get wrong.
 """
 
 import math
@@ -65,7 +65,7 @@ def test_matching_non_finites_agree(value):
 
 def test_a_non_mx_format_counts_non_finite_mismatches_too():
     """A NaN golden against a finite device value is a failure, not just a
-    difference: isclose rejects it and the both-NaN carve-out does not apply."""
+    difference. isclose rejects it and the both-NaN carve-out does not apply."""
     _, differ, over = _summary(*_pair(NAN, 1.0), output_format=DataFormat.Float16_b)
     assert (differ, over) == (1, 1)
 
@@ -99,7 +99,8 @@ def test_the_failure_count_matches_the_comparator(output_format):
 def test_a_format_without_a_lattice_counts_the_datums_that_actually_fail():
     """Differing is not failing. `passed_test` judges these formats with
     torch.isclose at the format's tolerance, so the report has to count the
-    same thing or the top of its table reads as the cause when it is noise."""
+    same thing. Otherwise the top of its table reads as the cause when it is
+    only noise."""
     golden = torch.ones(N, dtype=torch.bfloat16)
     actual = golden.clone()
     actual[0] = 2.0  # outside atol=0.05
@@ -111,8 +112,8 @@ def test_a_format_without_a_lattice_counts_the_datums_that_actually_fail():
 
 
 def test_the_no_lattice_branch_says_the_ranking_can_mislead():
-    """With rtol in play a large passing datum can outrank a small failing one,
-    so the report says so rather than letting the order imply a verdict."""
+    """With rtol in play a large passing datum can outrank a small failing one.
+    The report says so rather than letting the order imply a verdict."""
     golden = torch.ones(N, dtype=torch.bfloat16)
     actual = golden.clone()
     actual[0] = 1.5
@@ -126,7 +127,7 @@ def test_the_no_lattice_branch_says_the_ranking_can_mislead():
 
 
 def test_the_table_ranks_by_lattice_steps_not_absolute_error():
-    """The two orders disagree here, which is the whole reason for the column.
+    """The two orders disagree here, which is why the column exists.
 
     Index 10 is off by 16 and index 20 by 1, but at MxFp8R the step at magnitude
     80 is 16 and at magnitude 2 it is 0.5, so the small error is the worse one.
@@ -149,7 +150,7 @@ def test_device_zeros_are_judged_against_the_dest_format_s_floor(
 ):
     """A device zero against a nonzero golden is the one case the golden's Dest
     settles. Hardware writes no denormal, so a golden Dest at or above the Dest
-    format's smallest normal rules Dest flush-to-zero out as the explanation."""
+    format's smallest normal rules out Dest flush-to-zero as the cause."""
     golden, actual, dest = torch.zeros(N), torch.zeros(N), torch.zeros(N)
     golden[3] = dest[3] = 1e-30 if dest_above_floor else 1e-40
     golden[7] = dest[7] = 1e-40
@@ -166,7 +167,7 @@ def test_device_zeros_are_judged_against_the_dest_format_s_floor(
 
 
 def test_a_dest_of_the_wrong_length_says_so_instead_of_vanishing():
-    """The column is dropped either way, but silently dropping it leaves the
+    """The column is dropped either way. Dropping it silently would leave the
     caller who collected the Dest wondering where it went."""
     golden, actual = torch.ones(N), torch.zeros(N)
     report = describe_mismatch(
@@ -183,8 +184,8 @@ def test_a_dest_of_the_wrong_length_says_so_instead_of_vanishing():
 )
 def test_the_report_quotes_the_pcc_gate_that_actually_ran(output_format):
     """Three formats do not take the default, and they are the block floats,
-    which is the branch this line sits in. Quoting 0.99 at someone debugging a
-    Bfp4_b disagreement points them at a gate that was never applied."""
+    which is the branch this line sits in. Quote 0.99 at someone debugging a
+    Bfp4_b disagreement and you point them at a gate that never ran."""
     golden = torch.ones(N, dtype=torch.bfloat16)
     actual = golden.clone()
     actual[0] = 2.0
@@ -196,7 +197,7 @@ def _three_ulp_out(count=20, scale=0.001):
     """Lanes a step budget fails and the tolerance it replaces passes.
 
     Small magnitudes, where one representable step is ~1e-5 against an atol of
-    0.05, so the two gates reach opposite verdicts on the same tensors.
+    0.05. The two gates reach opposite verdicts on the same tensors.
     """
     golden = (torch.randn(N, generator=torch.Generator().manual_seed(1)) * scale).to(
         torch.bfloat16
@@ -207,7 +208,7 @@ def _three_ulp_out(count=20, scale=0.001):
 
 
 def test_a_step_budget_report_counts_the_lanes_the_budget_failed():
-    """Without the budget the report described the tolerance instead, and said
+    """Without the budget the report described the tolerance instead and said
     zero datums failed on a run that failed."""
     golden, actual = _three_ulp_out()
     assert not passed_test(
@@ -222,8 +223,8 @@ def test_a_step_budget_report_counts_the_lanes_the_budget_failed():
 
 
 def test_a_step_budget_report_names_no_gate_that_did_not_run():
-    """`max_ulp` skips the tolerance check and PCC in passed_test, so a report
-    quoting either sends someone to a gate that never ran."""
+    """`max_ulp` skips both the tolerance check and PCC in passed_test. A
+    report quoting either one sends someone to a gate that never ran."""
     golden, actual = _three_ulp_out()
     report = describe_mismatch(
         golden, actual, output_format=DataFormat.Float16_b, max_ulp=1
@@ -243,7 +244,7 @@ def test_without_a_budget_the_report_is_unchanged():
 @pytest.mark.parametrize("iterations", [1, 2, 4])
 def test_the_report_compounds_the_gate_over_l1_to_l1_iterations(iterations):
     """Bfp8_b's gate is pow(0.99, n). Quoting the uncompounded 0.99 after an
-    iterated run overstates the bar the comparator actually applied."""
+    iterated run overstates the bar the comparator applied."""
     golden = torch.ones(N, dtype=torch.bfloat16)
     actual = golden.clone()
     actual[0] = 2.0

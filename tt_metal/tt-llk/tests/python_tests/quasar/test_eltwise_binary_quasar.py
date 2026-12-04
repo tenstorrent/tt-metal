@@ -294,15 +294,15 @@ def test_eltwise_binary(
     # has already packed them.
     stimuli_A, stimuli_B = src_A, src_B
     # Bound either way, so a run mode that reaches the comparison without a
-    # golden fails on the assert rather than on a NameError.
+    # golden fails on the assert instead of a NameError.
     golden_tensor = None
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
-        # Packed once and shared: the golden reads these images and the
-        # StimuliConfig writes the same bytes to L1 verbatim, so the device
-        # sees exactly what the golden saw and nothing is packed twice.
+        # Packed once and shared. The golden reads these images and the
+        # StimuliConfig writes the same bytes to L1 verbatim, so the device sees
+        # exactly what the golden saw and nothing is packed twice.
         stimuli_A, stimuli_B = generate_golden.pack_stimuli(
             [src_A, src_B],
             formats.input_format,

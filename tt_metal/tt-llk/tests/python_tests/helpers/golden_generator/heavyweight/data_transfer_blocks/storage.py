@@ -206,8 +206,8 @@ _FLOAT_LAYOUT = {
 
 #: The output FTZ floor per format, copied from the existing golden rather than
 #: imported, so changing one does not silently move the other. Float16's entry
-#: is its smallest *subnormal* and not its smallest normal, which is narrower
-#: than the other two and is reproduced as found rather than reasoned about.
+#: is its smallest *subnormal*, not its smallest normal. That is narrower than
+#: the other two and is reproduced as found rather than reasoned about.
 #: Anything absent takes 1e-37, the same default.
 _OUTPUT_FTZ_THRESHOLD = {
     DataFormat.Float32: float(torch.finfo(torch.float32).tiny),
@@ -225,8 +225,8 @@ def flush_output_subnormals(
     The block-float codec rounds a zero datum up to the smallest magnitude its
     shared exponent can hold, so a block scaled near the floor comes back
     holding ~5.9e-39 where Dest held 0. The packers do not flush that
-    themselves, which is why it lands here and covers every output format
-    rather than only the block floats. Integers have no subnormals.
+    themselves. That is why it lands here and covers every output format, not
+    just the block floats. Integers have no subnormals.
     """
     if out_format.is_integer():
         return values

@@ -3,8 +3,8 @@
 
 """A step-ranked mismatch table, the golden's pre-pack Dest, and the chain.
 
-Use it alongside ``passed_test``, which answers *where* but cannot rank an MX
-failure, where the tolerance is lattice steps relative to each datum's own
+Use it alongside ``passed_test``. That answers *where*, but it cannot rank an
+MX failure, whose tolerance is lattice steps relative to each datum's own
 magnitude.
 """
 
@@ -66,11 +66,12 @@ def describe_mismatch(
 
     `output_format` selects the lattice. A format with no MX-float model falls
     back to absolute error and claims no tolerance. `dest` is the golden's
-    pre-pack Dest and `dest_format` the format it was held in, needed for the
-    flush-to-zero line since the floor differs by ~2^112 between fp16 and bf16.
+    pre-pack Dest and `dest_format` the format it was held in. The
+    flush-to-zero line needs both, since the floor differs by ~2^112 between
+    fp16 and bf16.
 
     Pass the same `max_ulp`, `near_zero_atol`, `flush_subnormals` and
-    `L1_to_L1_iterations` given to :func:`passed_test`. A step budget replaces
+    `L1_to_L1_iterations` you gave :func:`passed_test`. A step budget replaces
     the tolerance and PCC gates there, so a report that did not know about one
     would rank by a tolerance that never ran and name a gate that was skipped.
     """

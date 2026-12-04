@@ -66,12 +66,12 @@ REUSE_DEST_FORMATS = input_output_formats(
     ],
 ) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 
-#: Input formats whose one-step LoFi gate has a measurement behind it. The
-#: measurement is from the emulator, not a card, and one representable step is
-#: the width at which the two are most likely to disagree, on a tie or a flush.
-#: Treat a LoFi failure here as a question for silicon before it is a bug, and
-#: widen this set only once the same sweep has run on hardware. No CI job runs
-#: this test against a device, so nothing re-takes the measurement for you.
+#: Input formats whose one-step LoFi gate has a measurement behind it. That
+#: measurement came from the emulator, not a card. One representable step is
+#: the width where the two are most likely to disagree, on a tie or a flush.
+#: Treat a LoFi failure here as a question for silicon before calling it a bug,
+#: and widen this set only once the same sweep has run on hardware. No CI job
+#: runs this test against a device, so nothing re-takes the measurement.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
 
 # 32x32 is the pre-existing shape and the no-regression guard.
@@ -225,7 +225,7 @@ def test_eltwise_binary_reuse_dest_quasar(
 
     golden_dest = []
     # Bound either way, so a run mode that reaches the comparison without a
-    # golden fails on the assert rather than on a NameError.
+    # golden fails on the assert instead of a NameError.
     golden_tensor = None
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
@@ -233,9 +233,9 @@ def test_eltwise_binary_reuse_dest_quasar(
         generate_golden = get_golden(
             Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
         )
-        # Packed once and shared, as the eltwise and matmul tests do: the
-        # golden reads these images and the StimuliConfig writes the same
-        # bytes verbatim, so the two sides cannot disagree about the lattice.
+        # Packed once and shared, as the eltwise and matmul tests do. The
+        # golden reads these images and the StimuliConfig writes the same bytes
+        # verbatim, so the two sides cannot disagree about the lattice.
         stimuli_A, stimuli_B = generate_golden.pack_stimuli(
             [src_A_t, src_B_t],
             formats.input_format,
@@ -246,9 +246,9 @@ def test_eltwise_binary_reuse_dest_quasar(
             [stimuli_A, stimuli_B],
             formats.input_format,
             formats.output_format,
-            # A Float32 input does not name its own register family, so the
-            # golden refuses to guess it. Read it off the same rule the kernel
-            # was configured from rather than restating the answer here.
+            # A Float32 input does not name its own register family and the
+            # golden refuses to guess. Read it off the same rule the kernel was
+            # configured from rather than restating the answer here.
             dest_format=infer_unpack_out(
                 formats.input_format, formats.output_format, DestAccumulation.No
             ),
@@ -328,11 +328,11 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Verify results match golden
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    # LoFi runs bit exact on this sweep, so one representable step is the gate
-    # it deserves. The 5% tolerance it replaces is loose enough that a device
-    # zeroing every datum below 0.05 still passes. HiFi keeps the tolerance,
-    # because its fidelity phases accumulate and drift tens of steps. Which
-    # inputs have the measurement behind them is ULP_GATED_INPUT_FORMATS.
+    # LoFi runs bit exact on this sweep, so one representable step is the right
+    # gate. The 5% tolerance it replaces is loose enough that a device zeroing
+    # every datum below 0.05 still passes. HiFi keeps the tolerance, since its
+    # fidelity phases accumulate and drift tens of steps. ULP_GATED_INPUT_FORMATS
+    # lists the inputs with a measurement behind them.
     max_ulp = (
         1
         if math_fidelity == MathFidelity.LoFi
@@ -358,7 +358,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         dest=torch.cat(golden_dest) if golden_dest else None,
         dest_format=generate_golden.last_dest_format,
         # The same budget the assert above gates on, so the report explains the
-        # comparison that ran rather than the tolerance it replaced.
+        # comparison that ran instead of the tolerance it replaced.
         max_ulp=max_ulp,
     )
 

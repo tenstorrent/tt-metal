@@ -41,12 +41,12 @@ def caller_stacklevel() -> int:
 
         warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
 
-    The level is counted rather than hard-coded. A constant assumes a fixed
-    number of wrappers between a unit and the caller, and if that number is
-    wrong nothing fails, the warning just points at the wrong file. See
-    `README.md`, "Who a warning blames".
+    The level is counted, not hard-coded. A constant assumes a fixed number of
+    wrappers between a unit and the caller. Get that number wrong and nothing
+    fails, the warning just points at the wrong file. See `README.md`, "Who a
+    warning blames".
 
-    The boundary is the whole golden and not the blocks alone. Stopping at the
+    The boundary is the whole golden, not the blocks alone. Stopping at the
     blocks blamed the first ``operations/`` frame it reached, which is golden
     internals rather than the caller, and a warn site outside the blocks blamed
     its own line.
@@ -74,7 +74,7 @@ def warn_dest_ties_unmodelled(
 
     ``ties_away=None`` is the deliberate "unknown". Both writers of Dest, the
     FPU and the packer, gate on it here rather than each deciding for itself.
-    It stays quiet until it matters, because the two modes agree except on a
+    It stays quiet until it matters, since the two modes agree except on a
     datum landing half an ULP from both neighbours.
     """
     if ties_away is not None:
