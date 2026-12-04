@@ -256,6 +256,54 @@ for b in benches:
 PY
 }
 
+# pcie_links <label>: one PCIE_LINK line per Tenstorrent chip with its current PCIe link width and speed, read from
+# sysfs (no device open), echoed to the log and saved as $LOGDIR/pcie_links_<label>.txt.
+pcie_links() {
+	emit "PCIe link state ($1)"
+	pcie_links_file="$LOGDIR/pcie_links_$1.txt"
+	: > "$pcie_links_file"
+	for pdev in /sys/bus/pci/devices/*
+	do
+		[ "$(cat "$pdev/vendor" 2>/dev/null)" = "0x1e52" ] || continue
+		pw="$(cat "$pdev/current_link_width" 2>/dev/null)"
+		ps="$(cat "$pdev/current_link_speed" 2>/dev/null | cut -d' ' -f1)"
+		pmw="$(cat "$pdev/max_link_width" 2>/dev/null)"
+		pms="$(cat "$pdev/max_link_speed" 2>/dev/null | cut -d' ' -f1)"
+		pline="PCIE_LINK bdf=$(basename "$pdev") width=x$pw speed=${ps}GT/s max=x$pmw/${pms}GT/s"
+		emit "$pline"
+		printf '%s\n' "$pline" >> "$pcie_links_file"
+	done
+}
+
+# pcie_links_check <label>: take the link table now and compare it with the baseline taken after the first reset.
+# A chip whose width or speed is below its baseline fails the check (a link that re-trained low after a reset or a
+# hang, which no test traffic would notice). Sets last_pcie_link_ok.
+pcie_links_check() {
+	pcie_links "$1"
+	if [ ! -f "$LOGDIR/pcie_links_baseline.txt" ]
+	then
+		last_pcie_link_ok=1
+		return 0
+	fi
+	degraded="$(awk '
+		NR == FNR { split($3, w, "=x"); split($4, s, "="); sub(/GT\/s/, "", s[2]); base_w[$2] = w[2]; base_s[$2] = s[2]; next }
+		{ split($3, w, "=x"); split($4, s, "="); sub(/GT\/s/, "", s[2]);
+		  if (($2 in base_w) && (w[2] + 0 < base_w[$2] + 0 || s[2] + 0 < base_s[$2] + 0))
+		    printf "%s now x%s/%sGT/s (was x%s/%sGT/s)\n", $2, w[2], s[2], base_w[$2], base_s[$2] }
+	' "$LOGDIR/pcie_links_baseline.txt" "$pcie_links_file")"
+	if [ -n "$degraded" ]
+	then
+		emit "PCIe links degraded since the baseline:"
+		printf '%s\n' "$degraded" | while IFS= read -r dline; do emit "  $dline"; done
+		emit_status "PCIe link check:" failed
+		last_pcie_link_ok=0
+		return 1
+	fi
+	emit_status "PCIe link check:" passed
+	last_pcie_link_ok=1
+	return 0
+}
+
 # run_reset <message>: reset the boards and return its exit status.
 run_reset() {
 	emit_section "$1"
@@ -315,6 +363,15 @@ run_tests() {
 	run_test 'PCIe write test' run_benchmark ./build/tools/mem_bench --full --benchmark_filter='All MMIO Devices Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/iterations:5/manual_time' &&
 		last_pcie_write_ok=1 || last_pcie_write_ok=0
 
+	# Link width/speed of every chip against the baseline taken after the first reset.
+	emit_section 'PCIe link check'
+	if pcie_links_check "iteration$iteration"
+	then
+		passes=$((passes + 1))
+	else
+		failures=$((failures + 1))
+	fi
+
 	emit_section 'Test results'
 
 	if [ "$passes" -gt 0 ]
@@ -347,6 +404,7 @@ dram_act_pass=0
 retention_pass=0
 pcie_read_pass=0
 pcie_write_pass=0
+pcie_link_pass=0
 
 for iteration in $(seq 1 "$ITERATIONS")
 do
@@ -360,6 +418,11 @@ do
 			reset_failures=$((reset_failures + 1))
 		fi
 	fi
+	if [ "$reset_ok" -eq 1 ] && [ ! -f "$LOGDIR/pcie_links_baseline.txt" ]
+	then
+		# The links as they trained after the first reset: every later table is compared with this one.
+		pcie_links baseline
+	fi
 	if [ "$reset_ok" -eq 0 ]
 	then
 		last_eth_ok=0
@@ -368,6 +431,7 @@ do
 		last_retention_ok=0
 		last_pcie_read_ok=0
 		last_pcie_write_ok=0
+		last_pcie_link_ok=0
 		iteration_failures=$((iteration_failures + 1))
 		emit_banner "ITERATION $iteration FAILED (reset failed)"
 	elif run_tests
@@ -384,6 +448,7 @@ do
 	retention_pass=$((retention_pass + last_retention_ok))
 	pcie_read_pass=$((pcie_read_pass + last_pcie_read_ok))
 	pcie_write_pass=$((pcie_write_pass + last_pcie_write_ok))
+	pcie_link_pass=$((pcie_link_pass + last_pcie_link_ok))
 	if [ "$CONTINUE_ON_FAILURE" -eq 0 ] && [ "$iteration_failures" -gt 0 ]
 	then
 		emit "Stopping: iteration $iteration failed."
@@ -417,6 +482,10 @@ else
 		didt_ok=1 || didt_ok=0
 fi
 
+# The links once more after DIDT and its resets: a chip that hung can come back on a worse link.
+emit_section 'PCIe link check (after DIDT)'
+if pcie_links_check "after_didt"; then didt_link_ok=1; else didt_link_ok=0; fi
+
 emit_banner "DEPLOYMENT TEST SUITE - RESULTS SUMMARY (${iterations_run}/${ITERATIONS} iterations ran)"
 emit "$(printf '%-20s %s' 'Host:'            "$(hostname)")"
 emit_setup
@@ -428,6 +497,7 @@ emit "$(printf '%-20s %s' 'DRAM ACT test:'   "$dram_act_pass/$iterations_run ite
 emit "$(printf '%-20s %s' 'DRAM retention:'  "$retention_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe read test:'  "$pcie_read_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe write test:' "$pcie_write_pass/$iterations_run iterations passed")"
+emit "$(printf '%-20s %s' 'PCIe link check:' "$pcie_link_pass/$iterations_run iterations passed, after DIDT $([ "$didt_link_ok" -eq 1 ] && echo passed || echo failed)")"
 emit "$(printf '%-20s %s' 'DIDT tests:'      "$([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
 # One line per NOC integrity step from the DIDT runner's status.json: its result, failing chips and fallbacks.
 noc_status="$($PYTHON - "$LOGDIR/didt" << 'PY'
@@ -455,9 +525,9 @@ do
 	emit "$line"
 done
 emit "$RULE_LIGHT"
-if [ "$iteration_failures" -gt 0 ] || [ "$didt_ok" -eq 0 ]
+if [ "$iteration_failures" -gt 0 ] || [ "$didt_ok" -eq 0 ] || [ "$didt_link_ok" -eq 0 ]
 then
-	emit_bold "$(printf '%-20s %s' 'Overall:' "$((iterations_run - iteration_failures))/$iterations_run iterations passed, DIDT (with NOC integrity) $([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
+	emit_bold "$(printf '%-20s %s' 'Overall:' "$((iterations_run - iteration_failures))/$iterations_run iterations passed, DIDT (with NOC integrity) $([ "$didt_ok" -eq 1 ] && echo passed || echo failed), PCIe links after DIDT $([ "$didt_link_ok" -eq 1 ] && echo passed || echo failed)")"
 	emit "$RULE_HEAVY"
 	exit 1
 fi
