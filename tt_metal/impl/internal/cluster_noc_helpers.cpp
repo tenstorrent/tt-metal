@@ -126,6 +126,9 @@ DramBankDmabuf::DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id) {
         bank_id,
         device_id,
         num_dram_views);
+    TT_FATAL(
+        cluster.get_target_device_type() == tt::TargetDevice::Silicon,
+        "Exporting a DRAM bank as a dma-buf requires a silicon device");
 
     // Use the same NOC and per-view address offset as Cluster::read_dram_vec and write_dram_vec.
     const auto dram_view_id = static_cast<int>(bank_id);

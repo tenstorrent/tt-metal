@@ -293,10 +293,10 @@ void py_experimental_cluster_module(nb::module_& mod) {
                         Offset zero in the dma-buf is the start of this view.
 
                 Raises:
-                    RuntimeError: The device is not open, the bank does not exist, or the
-                        driver cannot export the bank. The driver requires an active RDMA
-                        port, a driver and kernel with dma-buf export support, and a free
-                        TLB window.
+                    RuntimeError: The device is not open, the bank does not exist, the
+                        device is not silicon, or the driver cannot export the bank. The
+                        driver requires an active RDMA port, a driver and kernel with
+                        dma-buf export support, and a free TLB window.
             )doc")
         .def_prop_ro("fd", &DramBankDmabuf::fd, "dma-buf descriptor, or -1 after ``close``.")
         .def_prop_ro(

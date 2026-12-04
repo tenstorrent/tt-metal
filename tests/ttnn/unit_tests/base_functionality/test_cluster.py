@@ -51,12 +51,15 @@ def _has_no_access(address, size):
 
 @pytest.fixture
 def dmabuf_device_id(device):
+    if os.environ.get("TT_METAL_SIMULATOR"):
+        pytest.skip("Whole-bank dma-buf tests require a silicon device")
     if device.arch() != ttnn.device.Arch.BLACKHOLE:
         pytest.skip("Whole-bank dma-buf tests require Blackhole")
     device_id = device.get_device_ids()[0]
     try:
         ttnn.experimental.DramBankDmabuf(device_id, 0).close()
     except RuntimeError as error:
+        # Skip when the driver is too old or no RDMA port is active, as UMD's own dma-buf tests do.
         if "dma-buf requires KMD" in str(error) or "dma-buf requires an active RDMA NIC" in str(error):
             pytest.skip(str(error))
         raise

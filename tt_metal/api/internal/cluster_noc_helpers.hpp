@@ -116,7 +116,8 @@ class DramBankDmabuf {
 public:
     /**
      * Export DRAM bank bank_id of device device_id. The bank ID identifies a DRAM view, as in get_dram_bank_table.
-     * Throws if the device is not open, the bank does not exist, or the driver cannot export the bank.
+     * Throws if the device is not open, the bank does not exist, the device is not silicon, or the driver
+     * cannot export the bank.
      */
     DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id);
     ~DramBankDmabuf();
