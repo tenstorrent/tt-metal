@@ -68,7 +68,7 @@ MAXTR = 256
 N_CONST = 19 + 32
 C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
 FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
-KC_PAGES = 32
+KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC ring (tiles); it aliases OST (128 KB): <= 64 free
 SCR_BYTES = 32768
 N_SEM = 7
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
@@ -400,7 +400,7 @@ def _make_qsa_mk():
                 self.t = self.st.alloc(self.w, debug_sel=False)
             if self.kc_pages is None:
                 self.kc_pages = KC_PAGES  # (KC aliases OST, 128 KB: fewer pages save nothing)
-            assert self.kc_pages % 4 == 0 and 8 <= self.kc_pages <= KC_PAGES, self.kc_pages
+            assert self.kc_pages % 4 == 0 and 8 <= self.kc_pages <= 64, self.kc_pages
             self.cb = {}
             for gi, g in enumerate(CB_GROUPS):
                 for name, dt, page, pages in g:
