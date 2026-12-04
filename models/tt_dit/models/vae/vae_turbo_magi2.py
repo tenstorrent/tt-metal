@@ -16,6 +16,7 @@ sliding window over latent frames (`TurboVAED._sliding_window_decode`) stay with
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Sequence
@@ -148,6 +149,61 @@ def frames_uint8(y_BTHWC: torch.Tensor, out: torch.Tensor, patch_size: int = 2) 
     out.copy_(x.to(torch.uint8))
 
 
+def device_u8_enabled() -> bool:
+    """MAGI2_VAE_DEVICE_U8 (default 1; identical frames, 254937): the decoder output turned into uint8 on device (frames_uint8_device), only uint8 read."""
+    return os.environ.get("MAGI2_VAE_DEVICE_U8", "1") == "1"
+
+
+def frames_uint8_device(y_tt: ttnn.Tensor) -> ttnn.Tensor:
+    """frames_uint8's arithmetic on device, before the unpatchify: bf16 ROW_MAJOR (any shape) -> uint8 ROW_MAJOR.
+
+    Bit-identical to the host's floor(fl(fl(y * 0.5 + 0.5).clamp(0, 1) * 255)): for a bf16 y, y * 0.5 + 0.5 is exact
+    in fp32 whenever it matters and fl(u * 255) never rounds up onto an integer (u * 255 = 255 (2^s + M) / 2^(s+1) is
+    at least 2^-(s+1) away from one, more than half an fp32 ulp, for every bf16 y = M / 2^s whose u is exact), so the
+    host result is floor(127.5 y + 127.5) clamped to [0, 255]. On device 127.5 y is exact in fp32 (8 x 8 bit
+    significands) and + 127.5 is exact when y >= 2^-16 in magnitude (smaller y give 127 whatever the rounding); floor
+    and clamp then leave integers 0..255, which the typecast converts exactly. Checked over all finite bf16 values by
+    test_vae_magi2.py::test_frames_uint8_device_exhaustive."""
+    x = ttnn.to_layout(y_tt, ttnn.TILE_LAYOUT)
+    x = ttnn.typecast(x, ttnn.float32)
+    x = ttnn.multiply(x, 127.5)
+    x = ttnn.add(x, 127.5)
+    x = ttnn.floor(x)
+    x = ttnn.clamp(x, 0.0, 255.0)
+    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    return ttnn.typecast(x, ttnn.uint8)
+
+
+def shard_frames_into(shard: torch.Tensor, out: torch.Tensor, r0: int, c0: int, rows: int, cols: int, c: int, p: int):
+    """One device's uint8 shard (1, T, h_s, w_s * c p p) -> its pixels of `out` (T, H, W, c): unpatchified, the
+    (rows, cols) valid shard pixels written at latent-grid offset (r0, c0) (frames_uint8's channel order)."""
+    t, hs = shard.shape[1], shard.shape[2]
+    x = shard[0].view(t, hs, -1, c, p, p)[:, :rows, :cols].permute(0, 1, 5, 2, 4, 3)
+    out[:, r0 * p : (r0 + rows) * p, c0 * p : (c0 + cols) * p].view(t, rows, p, cols, p, c).copy_(x)
+
+
+def _norm_rm_enabled() -> bool:
+    """MAGI2_VAE_NORM_RM=1: RMSNorm on the ROW_MAJOR activation (the layernorm op tilizes in its kernel and writes
+    ROW_MAJOR for a ROW_MAJOR interleaved input) instead of to_layout(TILE) -> norm -> to_layout(ROW_MAJOR)."""
+    return os.environ.get("MAGI2_VAE_NORM_RM", "1") == "1"
+
+
+def _norm_rm(norm: RMSNorm, x: ttnn.Tensor, compute_kernel_config, extra_activation=None) -> ttnn.Tensor:
+    """`norm` on a ROW_MAJOR x, flattened to (1, 1, rows, C); `extra_activation` (ReLU) replaces a None fused one."""
+    shape = list(x.shape)
+    x = ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1]))
+    saved = norm.fused_activation
+    if extra_activation is not None:
+        assert saved is None
+        norm.fused_activation = extra_activation
+    try:
+        x = norm(x, compute_kernel_config=compute_kernel_config)
+    finally:
+        norm.fused_activation = saved
+    assert x.layout == ttnn.ROW_MAJOR_LAYOUT, x.layout
+    return ttnn.reshape(x, shape)
+
+
 class TurboVAEDConv3d(LTXCausalConv3d):
     """`TurboVAEDCausalConv3d` (is_causal=False): (k_t - 1) / 2 replicated edge frames on each side, zero H/W pad."""
 
@@ -182,6 +238,17 @@ class TurboVAEDConv3d(LTXCausalConv3d):
                 fp32_dest_acc_en=True,
                 packer_l1_acc=False,
             )
+
+        # MAGI2_VAE_TPAD_CONV=1: the replicated edge frames are read by conv3d (padding_mode replicate clamps the time
+        # index) instead of concatenated onto a copy of the input; the same values in the same order (identical).
+        # Only where no spatial padding is internal (H and W sharded), else replicate would also apply to H / W.
+        both_external = self.external_padding[1] > 0 and self.external_padding[2] > 0
+        halo_only = self._use_halo_conv and not (self._persist_pad and both_external)  # time pad zero in halo mode
+        if (os.environ.get("MAGI2_VAE_TPAD_CONV", "1") == "1" and self.time_pad > 0 and not halo_only
+                and self.internal_padding[1] == 0 and self.internal_padding[2] == 0):  # fmt: skip
+            self.internal_padding = (self.time_pad // 2, 0, 0)
+            self.time_pad = 0
+            self.conv_padding_mode = "replicate"
 
         key = (self.in_channels, self.out_channels, self.kernel_size)
         # Per-shape blockings (by the per-device input height, which tells the stage apart): the first entry's
@@ -261,7 +328,27 @@ class TurboVAEDResnetBlock3D(Module):
         self.norm_compute_kernel_config = _hifi4(mesh_device)
 
     def _norm(self, norm: RMSNorm, x: ttnn.Tensor, *, relu: bool = False) -> ttnn.Tensor:
+        if os.environ.get("MAGI2_VAE_NORM_FLAT", "1") == "1":
+            # (B, T, H, W, C) -> (1, 1, B T H W, C) before the tile round trip: no W padding to the tile (W = 120,
+            # 240 per device), same per-pixel norm over C
+            shape = list(x.shape)
+            x = self._norm_tiled(norm, ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1])), relu)
+            return ttnn.reshape(x, shape)
+        return self._norm_tiled(norm, x, relu)
+
+    def _norm_tiled(self, norm: RMSNorm, x: ttnn.Tensor, relu: bool) -> ttnn.Tensor:
+        if _norm_rm_enabled():  # the norm reads / writes ROW_MAJOR itself (tilizes in its kernel)
+            return _norm_rm(norm, x, self.norm_compute_kernel_config, ttnn.UnaryOpType.RELU if relu else None)
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+        if relu and os.environ.get("MAGI2_VAE_RELU_FUSE", "1") == "1":
+            # the ReLU inside the norm kernel (as the SiLU of the other norms): one tensor pass less; relu commutes
+            # with the bf16 rounding of the output, so the values are the same
+            norm.fused_activation = ttnn.UnaryOpType.RELU
+            try:
+                x = norm(x, compute_kernel_config=self.norm_compute_kernel_config)
+            finally:
+                norm.fused_activation = None
+            return ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = norm(x, compute_kernel_config=self.norm_compute_kernel_config)
         if relu:
             x = ttnn.relu(x)
@@ -523,9 +610,18 @@ class TurboVAEDDecoder(Module):
         for block in self.up_blocks:
             x, logical_h, logical_w = block(x, is_first_chunk, logical_h, logical_w)
 
+        if _norm_rm_enabled():
+            x = _norm_rm(self.norm_out, x, self.norm_compute_kernel_config)
+            return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
+        shape = list(x.shape)
+        flat = os.environ.get("MAGI2_VAE_NORM_FLAT", "1") == "1"  # as TurboVAEDResnetBlock3D._norm
+        if flat:
+            x = ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1]))
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         x = self.norm_out(x, compute_kernel_config=self.norm_compute_kernel_config)
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        if flat:
+            x = ttnn.reshape(x, shape)
         return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
 
     def forward(
@@ -603,6 +699,11 @@ class TurboVAEDDecoder(Module):
         t_lo, t_hi = keep if keep is not None else (0, t)
         y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
         y_tt = ttnn.reshape(y_tt, (b, t_hi - t_lo, h, w * c))
+        u8 = device_u8_enabled()
+        if u8:
+            bf16_out = y_tt
+            y_tt = frames_uint8_device(y_tt)
+            ttnn.deallocate(bf16_out)
         mesh_coords = list(y_tt.tensor_topology().mesh_coords())
         if os.environ.get("MAGI2_VAE_CQ2_READ", "0") == "1":
             # read on command queue 1 (mesh opened with num_command_queues=2) once CQ0 has produced the output, so
@@ -626,5 +727,30 @@ class TurboVAEDDecoder(Module):
             y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, c)
             return y[:, :, :logical_h, :logical_w]
 
+        def finish_into(out: torch.Tensor, pool=None) -> None:
+            """MAGI2_VAE_DEVICE_U8: waits for the uint8 read and writes each device's shard straight into `out`
+            (T, H, W, out_channels) uint8, unpatchified (the shards' copies on `pool` when given)."""
+            ttnn.event_synchronize(event)
+            shards = ttnn.get_device_tensors(host)
+            shape = list(shards[0].shape)
+            trim = tuple(slice(0, d) for d in shape)
+            hs, ws = shape[2], shape[3] // c
+            ha, wa = pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis
+            jobs = []
+            for coord, s in zip(mesh_coords, shards):
+                r0, c0 = int(coord[ha]) * hs, int(coord[wa]) * ws
+                rows, cols = min(hs, logical_h - r0), min(ws, logical_w - c0)
+                if rows > 0 and cols > 0:
+                    jobs.append((tensor._to_torch_zero_copy(s)[trim], out, r0, c0, rows, cols, self.out_channels, p))
+            if pool is None:
+                for j in jobs:
+                    shard_frames_into(*j)
+            else:
+                for f in [pool.submit(shard_frames_into, *j) for j in jobs]:
+                    f.result()
+
+        p = self.patch_size
+        finish.u8 = u8
+        finish.into = finish_into
         finish.device_output = y_tt  # freed with `finish`, on the caller's thread, after the read
         return finish

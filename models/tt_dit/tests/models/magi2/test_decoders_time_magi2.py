@@ -78,6 +78,10 @@ def test_vae_decode_time(mesh_device):
     # MAGI2_VAE_AB="name:KEY=v+KEY=v;name2:...": configurations in turn (env set, then restored), each decoded
     # MAGI2_VAE_REPS times; frames compared with the first configuration's (identical pixels, PCC).
     spec = os.environ.get("MAGI2_VAE_AB", "base:")
+    extra = os.path.join(os.path.dirname(__file__), "vae_ab_extra.txt")  # more configurations for a job already queued
+    if os.environ.get("MAGI2_VAE_AB") and os.path.exists(extra):
+        with open(extra) as f:
+            spec += ";" + ";".join(line.strip() for line in f if ":" in line and not line.startswith("#"))
     configs = [tuple(item.split(":", 1)) for item in spec.split(";") if ":" in item]
     results, ref, reload_next = {}, None, False
     for name, env in configs:
@@ -87,7 +91,7 @@ def test_vae_decode_time(mesh_device):
             saved[k] = os.environ.get(k)
             os.environ[k] = v
         # blockings and fidelity are fixed when the decoder is built (weights laid out by C_in_block)
-        rebuild = any(s in env for s in ("BLK", "LOW_PRECISION", "FIDELITY"))
+        rebuild = any(s in env for s in ("BLK", "LOW_PRECISION", "FIDELITY", "TPAD"))
         if rebuild or reload_next:
             pipe.load_vae()
             pipe.vae.sync_stats = True
