@@ -27,7 +27,8 @@ DS41_INDEX_K_SOURCE=store switch), the reads of tail's CLASS_AB setup.
 
 Fresh vs used slot (coordinator 12-04, tail's cl_ab7: an eager prefix on a slot that served a request wrote L2's compressed history
 unlike a fresh slot [M .45, slab + served]): RS_FRESH=1 adds, after the eager passes and before any capture, X (an unrelated
-request, its own ids, n + chunk + 1536 long: rows past n), EU (A + B eager on the slot after X) and EF (A + B eager on a FRESH
+request, its own ids, RS_FRESH_XLEN long (default n + chunk + 1536: rows past n; = n: none, so the whole-buffer items
+compare too), EU (A + B eager on the slot after X) and EF (A + B eager on a FRESH
 state: the slot's DS41DeviceState freed and built again), every item bitwise plus P's own compressed KV / index-key slabs of the
 KV sources RS_FRESH_SRC (default 2; 'pslab*'); 'PONE_RTRACE fresh {json}': EU vs EF, E2 vs EF, E2 vs EU."""
 
@@ -359,7 +360,9 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
             )
         if FRESH:  # (coordinator 12-04: fresh vs used slot, eager, before any capture)
             mode = MODES[0]
-            nx = n + chunk + 1536
+            nx = int(
+                os.environ.get("RS_FRESH_XLEN", str(n + chunk + 1536))
+            )  # (= n: X leaves no row past n, whole buffers compare)
             assert nx + 1 <= max_seq, (nx, max_seq)
             gx = torch.Generator().manual_seed(77)
             idx = torch.randint(100, 120000, (nx + 1,), generator=gx, dtype=torch.int64).numpy()
