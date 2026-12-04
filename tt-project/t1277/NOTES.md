@@ -3,6 +3,36 @@
 Read this file alone after a compact. Times are PST.
 
 ## State (update at each step)
+- 2026-12-03 17:40 step 4 done, TASK ENDED: table, page, hand-off. No device job is left to run (3 of 4 used,
+  11.4 box-minutes), no follow-up render (the spec forbids one).
+  /home/smarton/fasth3/private/full-steps/plants-still/TABLE-STILL.txt sha256
+  921ea4d7f925d66bd293e1c6f02f6504fed5169328c347a429aed98f333706b9; verdicts.json; index.html (20 file references,
+  none missing; each colour video with its difference video directly below, labelled 2026-12-03, blx04, head
+  4e1ea29b1714, job id; six clips h264 1344x768 yuv420p 24 fps 243 frames).
+  VERDICTS (RULE-STILL.txt 8): line (1) base H3 full 'does not'; ErosMax full 'undecided'; ErosMax full + Mystic
+  0.25 'undecided' (N under 1 in every arm, but the look saw speckle in both finetunes). Line (2): ErosMax full
+  'undecided' (rB 1.04, rF 2.10, look more); ErosMax full + Mystic 0.25 'flickers more than base H3 full' (rB 1.66,
+  rF 2.74, look more); Sulphur 3 no verdict, not rendered.
+  PLANTS rows (change / B1 / B2 / rho / G / F / N): h3 0.26 / 0.34 / 0.23 / 0.66 / 8.69 / 0.026 / 0.46;
+  v1n 0.24 / 0.32 / 0.24 / 0.73 / 4.29 / 0.055 / 0.47; v1nm025 0.44 / 0.52 / 0.38 / 0.72 / 5.26 / 0.072 / 0.76.
+  WALL rows (change / B2 / N): h3 0.05 / 0.08 / 0.16; v1n 0.05 / 0.08 / 0.16; v1nm025 0.07 / 0.10 / 0.20. Null B2
+  0.000 (plants), 0.001 (wall).
+  READ: every arm's plants B2 is under 0.4 grey levels of 255, below the rule's 0.5 floor: no arm 'flickers' by
+  line (1). ErosMax full's rF of 2.10 comes from its texture G being half of base's (softer leaves: hair band 2.67
+  against 7.52), its B2 equals base's. Mystic 0.25 raises B2 by 1.66x.
+  DETAIL rows (hair / edge, frame 120): plants h3 7.70 / 17.57, v1n 2.87 / 8.18, v1nm025 4.00 / 9.11; face h3
+  7.54 / 18.93, v1n 2.82 / 11.20, v1nm025 2.98 / 11.59. The finetunes' face is softer than base H3 full's.
+  CAMERA: 'camera still' for all three by RULE-STILL-AMEND-1.txt (ended or settled 9/9; largest shift 0.37 px,
+  largest |zoom - 1| 0.0003); by the rule as first written 'camera moved' for all three (fits ended 2/9, 8/9, 2/9:
+  a fit did not reach its 0.002-px step in 30 iterations). The amendment was written 15:24 PST, before any clip.
+- 2026-12-03 17:35 step 3, the look: tt-project/t1277/look.json (sha256 85c8a5ea..., commit f8241a16fccb), written
+  and committed BEFORE `table` and before any flicker figure was printed or read. By an AI on sheet-<arm>.png,
+  strip-<arm>.png, detail-crops.png: h3 leaves 'none'; v1n 'speckle' (faint), against base 'more'; v1nm025
+  'speckle' (visible clusters; a patch in the middle of the box at frames 30-120 may be one leaf that trembles),
+  against base 'more'.
+- 2026-12-03 17:33 step 3, measure done (rc 0): 'camera still' for h3, v1n, v1nm025; rows.json and sheets written.
+  Update order o487 (17:32 PST, user msg 2976) is about the chunk-join fix (tasks 1278 / 1284), not this task:
+  nothing changed here for it.
 - 2026-12-03 17:31 step 3, boxes frozen BEFORE any residual (rows.json does not exist yet):
   /home/smarton/fasth3/private/full-steps/plants-still/BOXES-STILL.json
   sha256 f2e3b7b17db4ff3b55d02fc24107692eccc1a0b0c96e4ad749bfed27e0034b3f
@@ -14,7 +44,7 @@ Read this file alone after a compact. Times are PST.
   sliver, pipes), face [576,384]. v1nm025: plants [272,384] (kept), wall MOVED to [1136,256] (proposal [480,48]
   held a pennant, a plank, pipes), face [576,384]. Both moved wall boxes hold the tip of a hanging basket, a hook
   and a small hole in the plaster.
-  NEXT: measure -> look at sheets/sheet-<arm>.png, sheets/strip-<arm>.png, detail-crops.png -> look.json -> table
+  (was NEXT, all done by 17:40:) measure -> look at sheets/sheet-<arm>.png, sheets/strip-<arm>.png, detail-crops.png -> look.json -> table
   -> page -> hand-off.
 - 2026-12-03 17:27 step 3 started: export done for 3 arms (crc32 of the frames ok; clips.json equal_noise True,
   equal_prompt True), proposals in boxes-proposed.json, check pictures boxcheck-<arm>.png.
