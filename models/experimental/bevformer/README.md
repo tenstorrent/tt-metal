@@ -123,6 +123,85 @@ pytest --disable-warnings models/experimental/bevformer/tests/pcc/test_bevformer
 pytest models/experimental/bevformer/tests/e2e/test_bevformer_trace.py
 ```
 
+### Reduced grid
+
+Every grid, shard and program config is derived from the device. The backbone's and FPN's L1 plan in
+`model_config.py` is sized for P100's 11x10 grid; on a grid with fewer cores (`tt_common.reduced_grid`)
+the detector switches to a DRAM plan instead: the backbone runs one camera at a time with its
+activations in DRAM, its convs and pools in the slice counts conv2d and max_pool2d choose for the
+grid's L1, the stem pool's config tensors in DRAM, and the decoder, head and coder keep their activations
+in DRAM (`tt_common.activation_memory_config`). The DCN op runs a core's blocks in waves of as many as
+its L1 holds, and the fused MSDA takes its query counts from a device tensor, so that a core's runtime
+args name only its index instead of every tile it computes. The full grid keeps its L1 plan and the DCN
+op its single-pass program.
+On a reduced grid the attention linears also take a program config whose K blocks depend on their
+inputs alone (`tt_common.grid_linear`): ttnn's default sizes them to the L1 free at the call, which there
+changes with the buffers around it, and so would the rounding.
+
+The E2E test passes on every grid down to two worker cores, lowest output PCC on a Blackhole P100:
+
+| Grid | Override | tiny | small | base |
+|---|---|---|---|---|
+| 11x10 (full) | | 0.9955 | 0.9917 | 0.9932 |
+| 8x8 | `7,7` | 0.9941 | 0.9917 | 0.9928 |
+| 4x4 | `3,3` | 0.9939 | 0.9917 | 0.9928 |
+| 2x2 | `1,1` | 0.9942 | 0.9917 | 0.9928 |
+| 2x1 | `1,0` | 0.9942 | 0.9917 | 0.9928 |
+
+```sh
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 pytest models/experimental/bevformer/tests/pcc/test_bevformer.py
+```
+
+The override is the inclusive end coordinate of the worker grid, so `1,0` is a 2x1 grid. Every grid
+below the full one takes the same DRAM plan, so small and base give the same outputs on all four. With a cold kernel cache a run takes 7 to 14 minutes per grid and variant.
+
+What blocked the smaller grids, each now resolved as described above:
+
+| Blocker | Where | Fix |
+|---|---|---|
+| A camera batch's activations do not fit L1 | backbone, FPN | One camera at a time, activations in DRAM |
+| Width slices of a few pixels break conv2d's reader-index estimate | backbone convs | Height slices |
+| The stem pool's config tensors overflow L1_SMALL on a few banks | stem | Config tensors in DRAM |
+| Every block's accumulators stay in L1 at once | DCN op | Blocks in waves that fit L1 |
+| A core's tile list outgrows the runtime-arg limit | fused MSDA | Per-sample counts in a device tensor, filled on the device |
+| Matmul blocks sized by a core's whole share overrun L1 | decoder, head | Blocks of at most 8 tile rows |
+| The decoder's stacked layer outputs do not fit L1 | decoder | Stacked in DRAM |
+| Batched linears count rows without their tile padding | decoder | Rows counted padded |
+| K blocks follow the L1 free at the call, so a traced frame drifts from its live run | attention linears | K blocks from the inputs (`grid_linear`) |
+
+### Footprint
+
+On the full grid (11x10, P100), one frame with a previous BEV:
+
+| | tiny | small | base |
+|---|---|---|---|
+| Ops per frame | 1279 | 1778 | 1942 |
+| Most Tensix cores of one op | 110 | 110 | 110 |
+| Device time on all 110 cores | 41 % | 70 % | 88 % |
+| DRAM resident before the frame (weights, caches) | 96.6 MiB | 336.9 MiB | 474.4 MiB |
+| Peak DRAM during the frame | 166.9 MiB | 477.1 MiB | 945.7 MiB |
+
+The core counts are from Tracy (`tests/perf/test_bevformer_perf.py[live]`), the DRAM peak from a graph
+capture of the frame's buffer allocations on top of what was allocated before it.
+
+The grid-specific choices are the full grid's L1 plan in `model_config.py` (`FP32_ACC_STAGES`,
+`DRAM_ACTIVATION_STAGES` and `DRAM_ACTIVATION_LEVELS`, `DRAM_CONV_SLICES`, `CAMERA_GROUPS`,
+`BLOCK_SHARDED_STAGES`, `FPN_OUTPUT_CONV_DRAM_CONV_SLICES`, `DCN_SHARDED_INPUT_STAGES` and the
+`*_ACT_BLOCK_H` overrides), the 110-core threshold below which the DRAM plan replaces it
+(`tt_common.FULL_GRID_CORES`), and the L1 budgets (`tt_common.L1_INTERMEDIATE_SHARE`,
+`TTConv2D.L1_OUTPUT_MAX_SHARD_BYTES`). Every program config takes its grid from the device.
+
+### Reduced layer count
+
+`BEVFORMER_NUM_LAYERS=N` keeps the first `N` encoder and decoder layers and, in each ResNet layer, the
+first block, which alone strides and projects the shortcut, and `N` repeats of the block after it.
+The reference is reduced the same way, so the PCC thresholds still apply, but the reduced model is
+not the trained detector and no checkpoint loads into it:
+
+```sh
+BEVFORMER_NUM_LAYERS=1 pytest models/experimental/bevformer/tests/pcc/test_bevformer.py
+```
+
 ## Project Structure
 
 ```
