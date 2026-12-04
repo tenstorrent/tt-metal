@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import time
 
+import numpy as np
 import torch
 
 import ttnn
@@ -839,22 +840,40 @@ class Prefill:
                 for b in range(4)]  # fmt: skip
 
     # ---- final mixer + LM head on the last token
+    def tile_row(self, t, tr, page, dtype):
+        """[1, 1, R, H] TILE (interleaved) -> its tile row tr [1, 1, 32, H] via pf_gather (tr is table data)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather, upload_table, word
+
+        if not hasattr(self, "_rowg"):
+            self._rowg = Gather(self.mesh)
+        nt = H // 32
+        k = np.arange(nt)
+        tab = upload_table(self.mesh, word(0, tr * nt + k), word(1, k))
+        out = ttnn.empty([1, 1, 32, H], dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+        self._rowg.run(tab, nt, page, [(t, 0, 1), (out, 0, 1)])
+        ttnn.deallocate(tab)
+        return out
+
     def logits_last(self, r, S):
         cfg = _cfg()
         Sl = r[0].shape[-2]
         cl, j = divmod(S - 1, Sl)
         t0 = (j // 32) * 32
-        rt = [ttnn.slice(t, [0, 0, t0, 0], [1, 1, t0 + 32, H]) for t in r]  # every chip its tile row t0
+        # the tile rows are copied by a table-driven gather (the offsets are data, not op attributes: one program for
+        # every S of a bucket; a ttnn.slice would compile per offset)
+        rt = [self.tile_row(t, t0 // 32, 4096, ttnn.float32) for t in r]  # every chip its tile row t0
         x, _ = self.gr(rt, "mix", self.head["mix_wdi"], self.head["mix_wu"], inject=False)
         xa = self.gather(ttnn.typecast(x, ttnn.bfloat16))  # [1,1,128,2048]
         row = cl * 32 + (j - t0)
-        xr = ttnn.slice(xa, [0, 0, (row // 32) * 32, 0], [1, 1, (row // 32) * 32 + 32, H])
+        xr = self.tile_row(xa, row // 32, 2048, ttnn.bfloat16)
         if self.lm_dec is not None:
             lg = self.lm_dec.logits(xr, cfg[self.o.dense_fid])
         else:
             lg = ttnn.matmul(xr, self.head["lm_head"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.dense_fid],
                              memory_config=DRAM)  # fmt: skip
         out = torch.cat([t.float().reshape(32, -1)[row % 32] for t in chips(lg)])
+        for t in rt + [x, xa, xr, lg]:
+            ttnn.deallocate(t)
         return out
 
     def padded(self, S):
