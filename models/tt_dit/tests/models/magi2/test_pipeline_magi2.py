@@ -1692,6 +1692,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
 
     # a73: wsplit (cores get equal attention work, GQA share only), wcap<N> (at most N units per core)
     om.WSPLIT["on"] = "wsplit" in toks
+    om.NEED["on"] = "need" in toks  # a73: first pass waits only for the K/V shards a device reads
     om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 48)
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k_
 
@@ -1964,6 +1965,10 @@ def test_refiner_attn_bench(mesh_device):
                 cu = rows.core_units(h, h // kvh, gx * gy, int(var.get("wcap", 42))) or ""
                 logger.info(f"ATTN BENCH wsplit {tag}: shard 0 units {cu.split(';')[0] if cu else 'none'}")
             os.environ["TT_SPARSE_RING_CORE_UNITS"] = cu
+            # a73: need=1 (the first pass waits only for the shards this device reads)
+            os.environ["TT_SPARSE_RING_SHARD_NEED"] = rows.shard_need() if var.get("need") == "1" else ""
+            if var.get("need") == "1":
+                logger.info(f"ATTN BENCH need {tag}: {os.environ['TT_SPARSE_RING_SHARD_NEED']}")
             dev = []
             for t, nh in ((q_t, h), (k_t if kvh == h else k_kv, kvh), (v_t if kvh == h else v_kv, kvh)):
                 host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]

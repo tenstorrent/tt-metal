@@ -173,6 +173,7 @@ if _FAST and os.environ.get("MAGI2_RF_A73", "1") == "1":
 # computed alike on another core: bit-identical. MAGI2_RF_WSPLIT=1, MAGI2_RF_WSPLIT_CAP (units per core, default 42).
 _om.WSPLIT["on"] = os.environ.get("MAGI2_RF_WSPLIT", "0") == "1"
 _om.WSPLIT["cap"] = int(os.environ.get("MAGI2_RF_WSPLIT_CAP", "48"))
+_om.NEED["on"] = os.environ.get("MAGI2_RF_NEED", "0") == "1"  # a73 (ops_magi2.NEED)
 
 
 def _set_chains() -> None:
