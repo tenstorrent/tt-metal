@@ -60,6 +60,7 @@ from .layers_magi2 import (
 )
 from . import a36_kernels as a36k
 from . import mhc_mix as mix_mod
+from . import a69_kernels as a69k
 from .mhc_mix import mhc_mix
 from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
                         mhc_post_stats, mhc_stats)  # fmt: skip
@@ -2865,6 +2866,59 @@ class PreviewLayer(Module):
             self._mark("mhc_post")
         return s
 
+    def _pre_norm_a69(self, s: ttnn.Tensor, h: ttnn.Tensor, where: str, nrm, lmasks) -> ttnn.Tensor | None:
+        """a69 "pmn": `_pre` + the sublayer's `pre_norm.fused` (bf16) as one op (a69_kernels.pre_mix_norm) where the
+        norm is the exact one (row_sumsq + norm_apply); checked bitwise against those ops once per shape. The Sinkhorn
+        then runs as its own op in `_post` (no presk). None: not used."""
+        from .layers_magi2 import FUSED_NORM, LP_NORM
+
+        mm = nrm.num_modality
+        if not (self.fused_mix and MHC_COEF["on"] and MHC_STREAMS == 4 and s.dtype == ttnn.bfloat16
+                and not s.memory_config().is_sharded() and (mm == 1 or lmasks is not None)
+                and not (FUSED_NORM or (nrm.lp_fused and s.padded_shape[-2] < LP_NORM["fused_max_rows"]))):  # fmt: skip
+            return None
+        masks = list(lmasks)[:mm] if mm > 1 else None
+        try:
+            hp = self._hp(h, where)
+            wb = nrm._weight_bcast()
+        except Exception as e:  # noqa: BLE001
+            a69k.A69["pmn"] = False
+            logger.warning(f"a69 pmn setup failed: {type(e).__name__}: {e}")
+            return None
+
+        def ref():
+            self._hp_cache, self._coef_hp = None, (h, where, hp)
+            x = self._pre(s, h, where)
+            return nrm.fused(x, lmasks if mm > 1 else None, dtype=ttnn.bfloat16)
+
+        sk, sk_res = None, []
+        hr_hit = getattr(self, "_coef_hr", None)
+        if (a69k.A69["sk"] > 0 and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where and a36k.A36["hsk"]
+                and a36k.A36["coefres"] and not (LAYERFUSE["on"] and LAYERFUSE["hres"])):  # fmt: skip
+            res_ = self.affine[where]["res"]
+            sk = dict(h=hr_hit[2], mx=ttnn.max(hr_hit[2], dim=-1, keepdim=True), col_sum=res_.col_sum,
+                      row_sum=res_.row_sum, iters=res_.num_iters, eps=res_.eps, nn=MHC_STREAMS * MHC_STREAMS,
+                      cores=a69k.A69["sk"], half=bool(a36k.A36["skq"]))  # fmt: skip
+
+        def fast():
+            got = a69k.pre_mix_norm(s, hp, wb, masks, 1.0 / (s.shape[-1] // MHC_STREAMS), nrm.eps, sk=sk)
+            if sk is None:
+                return got
+            sk_res.append(got[1])
+            return got[0]
+
+        got = a36k.checked("a69pmn", (tuple(s.padded_shape), mm, sk is not None), fast, ref)  # fmt: skip
+        if got is None:
+            a69k.A69["pmn"] = False
+            return None
+        if not a36k.A36.get("a69pmn", True):  # mismatch: ref's output (made by _pre, which set the caches)
+            a69k.A69["pmn"] = False
+            return got
+        # the Sinkhorn from this op (checked in _post as presk's), else by its own op in _post
+        self._presk = (h, where, sk_res[-1]) if sk_res else None
+        self._hp_cache = (where, h, hp)
+        return got
+
     def _forward_rowsplit(self, s: ttnn.Tensor, rope, masks, lmasks, logical_n) -> ttnn.Tensor:
         """`forward` on the row-split residual (a50, ROWSPLIT): s [1, 1, R / tp, 12288] bf16 = this TP device's rows
         of all 4 streams; lmasks = the modality masks of those rows. The mHC chain and the pre-norm as the replicated
@@ -2875,10 +2929,12 @@ class PreviewLayer(Module):
                                 ("mlp", self.mhc_phi_fused_mlp, self.mlp)):  # fmt: skip
             h = self._h(s, phi, lmasks)
             self._mark("mhc_h")
-            x = self._pre(s, h, where)
-            self._mark("mhc_pre")
             nrm = sub.pre_norm
-            xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
+            xn = self._pre_norm_a69(s, h, where, nrm, lmasks) if a69k.A69["pmn"] else None
+            if xn is None:
+                x = self._pre(s, h, where)
+                self._mark("mhc_pre")
+                xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
             # a61 TP_AGMM (attention, one modality): the rows all-gather fused into the qkv matmul, linear_g on the
             # local rows + all-to-all (their outputs kept in the linears; x_full a stand-in only they read). The
             # MoE side keeps rows_full (job 255299: the fused op is fabric-bound at N 768, no gain).
