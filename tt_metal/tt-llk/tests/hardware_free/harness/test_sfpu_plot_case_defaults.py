@@ -2,10 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only guard for the ``Case`` dataclasses of the SFPU plot tests. Python 3.11+
-``dataclasses`` rejects a field default whose class is unhashable (``__hash__ is None``),
-which fails collection of the whole module. Apply the same rule on any Python version.
-"""
+"""Host-only guard: Python 3.11+ rejects an unhashable ``Case`` field default at import,
+so check the same rule here on any Python version."""
 
 import importlib
 from dataclasses import MISSING, fields
