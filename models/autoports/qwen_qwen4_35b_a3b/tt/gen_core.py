@@ -283,7 +283,7 @@ def ngram_ctx(history, pos: int):
 
 # ---------------------------------------------------------------------------------------------------------- DRAM
 GIB = 1 << 30
-DRAM_PER_CHIP = 4_272_341_376 * 8  # allocatable (tests/probes/dram_free.py): 34.18 GB
+DRAM_PER_CHIP = 4_238_786_944 * 8  # DRAM bank size x 8 with the served config (256 MiB trace region): 33.91 GB
 KV_BYTES_PER_TOKEN_LAYER = 1024 + 64  # kv row share (512 bf16) + kc row share (128 bf16 per 4 tokens)
 N_QSA = 10
 N_GDN = 30
@@ -294,12 +294,16 @@ def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_
     """per-chip DRAM plan -> KV pool tokens.  Weights: the decode cache (layers + head), PLE table, prefill-only
     weights (v0 own copy ~9 GB/chip until prefill reads the decode layouts), GDN slot rows (30 layers x slots), a
     reserve for prefill activations / scratch / programs.  QWEN4_DRAM_JSON (a measured run) overrides."""
-    decode_w = float(os.environ.get("QWEN4_DECODE_W_GB", "9.0"))
+    decode_w = float(
+        os.environ.get("QWEN4_DECODE_W_GB", "11.1")
+    )  # measured (serve 2026-12-04): 40 layers ~10.0 + head 1.02
     ple = 10.24
     # prefill v0 cache: 36 GB = ~9 GB/chip, of which routed experts ~8.6 (moe_xp 859 MB per layer over 4 chips); with
     # QWEN4_PREFILL_XP_FROM_DECODE=1 prefill uses the decode bank tensors and keeps only ~0.5 GB/chip of its own
     xp_shared = os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1"
-    pw = float(os.environ.get("QWEN4_PREFILL_W_GB", "0.5" if xp_shared else "9.0"))
+    pw = float(
+        os.environ.get("QWEN4_PREFILL_W_GB", "1.6" if xp_shared else "10.1")
+    )  # GR 0.71, lm_head, QSA proj (v0 cache)
     pw = pw if prefill_weights_gb is None else prefill_weights_gb
     gdn = N_GDN * slots * GDN_SLOT_BYTES / 1e9
     free = DRAM_PER_CHIP / 1e9 - decode_w - ple - pw - gdn - reserve_gb

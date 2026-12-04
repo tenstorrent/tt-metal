@@ -64,6 +64,11 @@ def qsa_norm_weights(cache_dir: str) -> dict:
     return out
 
 
+def _dram_gb(mesh) -> float:
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+    return round(v.num_banks * v.total_bytes_allocated_per_bank / 1e9, 3)
+
+
 class PageCopier:
     """list-driven DRAM page copy between two interleaved tensors on every chip (kernels/prefill/qsa_pf_copy.cpp, the
     QSA prefill's copy kernel, used as is). Tables are uploaded once per distinct entry list (cached by key)."""
@@ -224,6 +229,7 @@ class Qwen4Generator:
         from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
 
         t0 = time.time()
+        self.dram_gb = dict(start=_dram_gb(self.mesh))  # allocated per chip after each part (calibrates dram_plan)
         attn = [(L, e) for L, e in enumerate(per_layer_specs) if not is_mamba(e)]
         assert [L for L, _ in attn] == list(QSA_LAYERS), f"attention layers {[L for L, _ in attn]}"
         nvb, _heads, block, _dim = (int(x) for x in attn[0][1][0])
@@ -242,6 +248,7 @@ class Qwen4Generator:
                                         device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         t1 = time.time()
+        self.dram_gb["state"] = _dram_gb(self.mesh)
         from models.autoports.qwen_qwen4_35b_a3b.tt import weight_cache as WC
 
         WC.share_uploads(True)  # one copy of every weight across the stack's two build passes (and future buckets)
@@ -253,6 +260,7 @@ class Qwen4Generator:
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
+        self.dram_gb["decode"] = _dram_gb(self.mesh)
         xp = None
         # QWEN4_PREFILL_XP=loop: v0 per-expert ttnn matmuls (own expert copy; no L1-resident expert block: the experts
         # kernel's ~1.2 MB of static CBs clash with the decode stack's live L1 tensors, see SERVING.md 10)
@@ -282,12 +290,14 @@ class Qwen4Generator:
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
                                   xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
         t3 = time.time()
+        self.dram_gb["prefill"] = _dram_gb(self.mesh)
         for _ in range(NOUT):
             self.out_bufs.append(ttnn.from_torch(torch.zeros(32, 16, dtype=torch.int32), dtype=ttnn.uint32,
                                                  layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                                                  memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)))  # fmt: skip
         self.out_tbl = self.copier.table(None, torch.tensor([[r, 0, r, 0] for r in range(32)]))
+        logger.info(f"Qwen4 DRAM allocated per chip (GB) after each part: {self.dram_gb}")
         logger.info(f"Qwen4 generator: DeviceState {t1 - t0:.1f}s ({nvb} vLLM blocks = {GC.DEV_PER_VB * nvb} device "
                     f"blocks), decode stack {t2 - t1:.1f}s, prefill {t3 - t2:.1f}s")  # fmt: skip
         return self
