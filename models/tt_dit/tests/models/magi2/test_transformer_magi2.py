@@ -400,11 +400,35 @@ def test_moe_r2(mesh_device):
             assert ring_x.RING["calls"] > calls, "ring_x path not engaged"
             logger.info(f"a70 ring_x call {rep}: max |ring - r2| {float((out_ring - out_r2).abs().max())}, "
                         f"bitwise equal {torch.equal(out_ring, out_r2)}")  # fmt: skip
-            assert torch.equal(out_ring, out_r2), "ring_x not bit-identical to ring2"
+            fails = getattr(ring_x, "TEST_FAILS", [])
+            if not torch.equal(out_ring, out_r2):
+                fails.append(f"ring_x call {rep} not bit-identical to ring2")
+            ring_x.TEST_FAILS = fails
+        # a70: combine + reduce-scatter as one ring program (ring_rs), without / with ring_x: another bf16 rounding
+        # order of the SP sum (fp32 W @ Y + sum, one rounding per step), at the bars and PCC >= 0.9999 vs ring2
+        from models.tt_dit.models.transformers.magi2 import ring_rs
+
+        ts = tok.n // layout.sp // 32
+        parts0 = ring_rs.RS["parts"]
+        ring_rs.RS["parts"] = max(1, min(parts0, ts // 2))
+        ring_rs.RS["on"] = True
+        for ring_on in (False, True, True):
+            ring_x.RING["on"] = ring_on
+            calls = ring_rs.RS["calls"]
+            out_rs = tok.to_host(moe(tok.to_device(x), tok.masks))
+            assert ring_rs.RS["calls"] > calls, "ring_rs path not engaged"
+            pcc = torch.corrcoef(torch.stack([out_rs.flatten().float(), out_r2.flatten().float()]))[0, 1].item()
+            logger.info(f"a70 ring_rs (ring_x {ring_on}, parts {ring_rs.RS['parts']}): max |rs - r2| "
+                        f"{float((out_rs - out_r2).abs().max())}, PCC {pcc:.7f}")  # fmt: skip
+            check("moe_r2_ringrs", out_rs, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+            assert pcc >= 0.9999, pcc
+        ring_rs.RS["parts"] = parts0
+        assert not getattr(ring_x, "TEST_FAILS", []), ring_x.TEST_FAILS
     finally:
-        from models.tt_dit.models.transformers.magi2 import ring_x
+        from models.tt_dit.models.transformers.magi2 import ring_rs, ring_x
 
         ring_x.RING["on"] = os.environ.get("MAGI2_R2_RING", "0") == "1"
+        ring_rs.RS["on"] = os.environ.get("MAGI2_R2_RS", "0") == "1"
         tm.R2["on"] = False
         tm.R2X["xrm"] = int(os.environ.get("MAGI2_R2_XRM", "0"))
         ring2.FAST["on"] = os.environ.get("MAGI2_R2_FAST", "0") == "1"

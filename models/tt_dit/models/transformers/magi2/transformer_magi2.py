@@ -1076,7 +1076,7 @@ class CoreMultiHeadMoE(Module):
             sec.mark("fused_experts")
         for t in (xri, x_rm):
             ttnn.deallocate(t)
-        combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
+        combined = self._r2_combine(y, r2_all, tables, info, n)
         if R2.get("debug"):  # tests: per device (tp, sp) the pairs it ran and its own group's pairs (host read)
             g2, lw = hl * ring2.SLOTS, ring2.layout(hl)
             iv = tensor.to_torch(info, mesh_axes=[lay.tp_axis, lay.sp_axis]).to(torch.int64).reshape(lay.tp, lay.sp, -1)
@@ -1086,7 +1086,7 @@ class CoreMultiHeadMoE(Module):
                 "own_pairs_run": own.tolist()})  # fmt: skip
         for t in (y, r2_all, info, tables[0], tables[1]):
             ttnn.deallocate(t)
-        return ttnn.reshape(combined, [1, hl, n, d])
+        return combined
 
     def _forward_r2_ring(self, x_heads: ttnn.Tensor, weights: ttnn.Tensor, gu: ttnn.Tensor,
                          dn: ttnn.Tensor) -> ttnn.Tensor:  # fmt: skip
@@ -1111,9 +1111,21 @@ class CoreMultiHeadMoE(Module):
         if sec:
             sec.mark("fused_experts")
         ttnn.deallocate(xri)
-        combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
+        combined = self._r2_combine(y, r2_all, tables, info, n)
         for t in (y, r2_all, info, *tables[:2], tables[3]):
             ttnn.deallocate(t)
+        return combined
+
+    def _r2_combine(self, y, r2_all, tables, info, n: int) -> ttnn.Tensor:
+        """ring2_combine -> [1, hl, n, d]; or a70 ring_rs (MAGI2_R2_RS=1): the combine and the SP reduce-scatter as
+        one ring program -> [1, hl, R, d], already reduced (self._r2_reduced set: forward skips its reduce-scatter)."""
+        from . import ring2, ring_rs
+
+        lay, hl, d = self.layout, self.local_heads, self.d
+        if ring_rs.RS["on"] and ring_rs.supported(lay, n, d, ring2._heads(r2_all, self.top_k)[1]):
+            self._r2_reduced = True
+            return ring_rs.combine_rs(lay, y, r2_all, tables, info, self.top_k)
+        combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
         return ttnn.reshape(combined, [1, hl, n, d])
 
     def _use_expk(self) -> bool:
@@ -1938,10 +1950,14 @@ class CoreMultiHeadMoE(Module):
         if self._use_r2(x_heads):
             from . import layers_magi2 as lm
 
+            self._r2_reduced = False
             combined = self._forward_r2(x_heads, weights)
             if sec:
                 sec.mark("combine")
-            out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            if self._r2_reduced:  # a70 ring_rs: combine + reduce-scatter in one program
+                out = combined
+            else:
+                out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out
