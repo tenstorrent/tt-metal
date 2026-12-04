@@ -605,3 +605,35 @@ def test_kept_output_kind_with_pin():
         assert AD._keeps_out(kind), kind
     for kind in ("zone_p", "zone_p+pin", "cont+pin", "zone_cold", "cold", "zone_p@512+pin"):
         assert not AD._keeps_out(kind), kind
+
+
+def test_win_sig_marks_a_pin_sourced_carry():
+    """c9 review (coordinator 12-04): a layer whose carry at ``start`` comes from the PIN (attention._carry_ring: start == pin_at, the
+    ring not holding the rows) gets a third win-sig part, so such a chunk never replays a trace whose fixed read baked the ring's buffer
+    (or the reverse); without a pin-sourced carry the win sig is unchanged (old keys stay valid)"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    ring, pin = object(), object()
+
+    def cache(masked=False, kept=False, pin_at=None):
+        return types.SimpleNamespace(
+            carry_masked=lambda s: masked,
+            _kept=lambda s: kept,
+            ring=ring,
+            pin=pin,
+            pin_at=pin_at,
+            _carry_ring=lambda s, pa=pin_at: pin if s == pa else ring,
+        )
+
+    st = types.SimpleNamespace(window={0: cache(), 1: cache(), 20: cache(masked=True)})
+    assert AD._win_sig(st, 15360) == ((20,), ())  # (ring carries: unchanged form)
+    st_p = types.SimpleNamespace(
+        window={0: cache(pin_at=15360), 1: cache(pin_at=15360), 20: cache(masked=True, pin_at=15360)}
+    )
+    assert AD._win_sig(st_p, 15360) == ((20,), (), (0, 1))  # (layers 0 / 1 read the pin; 20 masked: no read)
+    assert AD._win_sig(st_p, 10240) == ((20,), ())
+    assert AD._win_sig(st_p, 0) == ((20,), ())  # (start 0: no carry)
+    kept_ = types.SimpleNamespace(window={0: cache(kept=True, pin_at=15360)})
+    assert AD._win_sig(kept_, 15360) == ((), (0,))  # (a kept tail is the carry, not the pin)

@@ -339,16 +339,27 @@ def _win_sig(st, start: int):
     choose (index table class, the carry read or not), so a chunk replays only on a trace with the same pattern (a resumed
     chunk, whose carry ST-3 loaded, need not match a normal continued one). None: a cache without these (not traceable).
     """
-    masked, kept = [], []
+    masked, kept, pinned = [], [], []
     for i, c in sorted((getattr(st, "window", None) or {}).items()):
         try:
-            if c.carry_masked(int(start)):
+            m_, k_ = c.carry_masked(int(start)), c._kept(int(start))
+            if m_:
                 masked.append(int(i))
-            if c._kept(int(start)):
+            if k_:
                 kept.append(int(i))
         except AttributeError:
             return None
-    return (tuple(masked), tuple(kept))
+        # (c9 review, coordinator 12-04: a carry read from the PIN, not the ring: attention._carry_ring picks it at start == pin_at when
+        #  the ring does not hold the rows; the fixed read (_ring_carry_fixed) bakes the chosen buffer's address into a capture, so a
+        #  chunk whose carry comes from the pin must not replay a trace that read the ring, or the reverse)
+        pin = getattr(c, "pin", None)
+        if pin is not None and int(start) > 0 and not m_ and not k_ and hasattr(c, "_carry_ring"):
+            try:
+                if c._carry_ring(int(start)) is pin:
+                    pinned.append(int(i))
+            except Exception:  # noqa: BLE001 (host bookkeeping a stand-in lacks: not pinned)
+                pass
+    return (tuple(masked), tuple(kept)) + ((tuple(pinned),) if pinned else ())
 
 
 def _ring_reads(st, start: int) -> tuple:
