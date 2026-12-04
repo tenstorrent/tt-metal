@@ -1,0 +1,58 @@
+Task 1288 rule, written 2026-12-03 18:29 PST, before any clip or tensor of this task was rendered, saved or opened
+(no job of this task had been submitted). Never rewritten: a miss or an unclear read is reported as numbers.
+
+Clips and saves (all: case ex4, both pictures as two plain references, base H3 + the LightX2V reference adapter
+minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16, sha256 e470d3043fb3, 4 forwards, Euler, shifts 12.0 / 3.0, strength
+1.0, seed 44, blx04):
+ clip (a)  = 1344x768 x 124 frames (the shape of the authors' ComfyUI workflow), ltx-rt 51a4e808fa4c, the load line
+             of task 1227's job 477 and task 1275's job 533.
+ clip (b)  = 1152x640 x 158 frames, same job, same load line. ex4's own two pictures (1344x768) are passed as they
+             are; the pipeline's own 'match' resize places them (by the code, references.py:124 and
+             packing_ref2va.py:399, at 1120x640; the clip record's picture latent shape is the fact). Task 1275's
+             arm H (896x512) had the pictures resized by hand to 896x512, which is what 'match' gives there too.
+ part B    = job 540's request on ltx-rt 51a4e808fa4c set like main, and job 514's request on tt-metal main
+             ef845e9eb28a, one job each, with saves of each stage.
+Known before this task: 1344x768 x 158 is low (five-frame mean 78.7, job 477); 896x512 x 158 holds (118.8, job 533);
+448x256 x 124 gives 113 to 116; the pictures' mean luma is 125.05. Video latent rows are read from each clip's
+record; by frame count and area (a) has about 0.78 and (b) about 0.71 of the full clip's rows, 896x512 x 158 has 0.44.
+
+(i) Level read, part A: rule 2 of task 1275 (tt-project/t1275/RULE.txt), unchanged.
+ Measure: mean luma (Y of yuv420p, whole frame, 0-255) per frame on the served-recipe export of each clip (x264
+ veryfast crf 17, no sharpen, made from the lossless frames), decoded back to frames.
+ 'The five frames': 0, 40, 79, 120, 157 for a 158-frame clip, as in task 1275. Clip (a) has 124 frames, so its
+ five are the same five places in the clip: 0, 31, 62, 93, 123 (first, quarter points, last).
+ An arm 'holds the level' when the mean of its luma at the five frames is 103 or more (within 10 grey levels of
+ the 113 to 116 these pictures give at 448x256; above 126 is said apart); 'low' otherwise.
+ Beside it, as numbers only: luma at frames 0, 8, 24 and 120 of each clip, and the clip mean.
+ Reading of the pair:
+  (a) low,   (b) holds -> the level falls with width and height alone (full size is low even when shorter, while
+                          a smaller frame with nearly the same rows holds).
+  (a) holds, (b) holds -> the level falls with rows (size times length): full size holds when shorter, so it is
+                          not size alone; the fall sits above about 0.78 of the full clip's rows.
+  (a) low,   (b) low   -> not separated by these two clips: a fall between 0.44 and 0.71 of the full clip's rows
+                          and a fall between 896x512 and 1152x640 both fit. Said so, with the numbers.
+  (a) holds, (b) low   -> neither reading fits alone. Said so, with the numbers.
+ If the two clips get the same word but their five-frame means are more than 10 grey levels apart, that is said too.
+ The authors' own shape, 1344x768 x 124, is 'dark on our device' when clip (a) is low, 'not dark' when it holds.
+
+(ii) Part B, when two saves of one stage have 'parted'. Basis: the size of bf16 rounding. No two saves of one stage
+ on one tree exist before these jobs, so the line cannot come from a repeat.
+ Stages, in order: start noise; reference encode (the clean encode of the two pictures, and the conditioning rows
+ as they sit on the device before forward 1); forward 1, 2, 3, 4 (the video latent on the device after each);
+ VAE decode (the Y plane of the lossless frames). b is main's save, a is ltx-rt's.
+ - Start noise is drawn on the host in fp32: it has parted if any byte differs (sha256 of the saved arrays). If it
+   parts, the two jobs are not twins and part B ends there.
+ - Every latent stage is stored or enters the device in bf16, which keeps 8 significant bits: one rounding step is
+   between 1/256 and 1/128 of the value. A stage has 'parted' when the relative L2 of the two saves,
+   ||a - b|| / ||b||, is above 1/128 = 0.0078: more than one full bf16 step on every value. Equal bytes are
+   'bit-equal'; above zero and up to 0.0078 is 'differs within one rounding step', not parted.
+ - The VAE decode is judged only if forward 4 has not parted. Frames are stored in 8 bits: it has parted when the
+   RMS difference of the Y planes is above 1 grey level (PSNR-Y under 48.1 dB).
+ - The first stage in the order above that has parted is the one named. PCC and the mean of each side are given as
+   numbers for every stage and decide nothing.
+ - Beside it, as numbers only: for each forward the step's own change (latent after minus latent before) with its
+   relative L2 and mean on each side, because the latent after forward 1 is still mostly the shared start noise
+   (the first step moves it by 0.027 of the velocity), and the text embeddings and audio rows if they were saved.
+ - Repeat check, as numbers only: the same two requests ran once before (jobs 540 and 514; final latent and
+   frames kept). The new final latent and frames of each tree are set beside the old ones of the same tree. If a
+   tree does not repeat itself bit for bit, the size of its own repeat difference is given beside the line above.
