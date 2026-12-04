@@ -20,6 +20,7 @@ import ttnn
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
 H = 2048
+MAX_ITEMS = 96  # work items per core per call (runtime args 4 + 3 x 96 words)
 WDT = {"bf8": (ttnn.bfloat8_b, 1088), "bf16": (ttnn.bfloat16, 2048)}
 FIDS = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
         "hifi4": ttnn.MathFidelity.HiFi4}  # fmt: skip
@@ -81,8 +82,11 @@ class PfExperts:
         self.last_items = per
         base = [xg.buffer_address(), wt.buffer_address(), y.buffer_address()]
         rt = ttnn.RuntimeArgs()
+        if max(len(p) for p in per) > MAX_ITEMS:
+            raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
         for c, its in zip(self.cores, per):
-            rt[c.x][c.y] = base + [len(its)] + [v for it in its for v in it]
+            # fixed arg count (the program cache keys on it): pad to MAX_ITEMS items
+            rt[c.x][c.y] = base + [len(its)] + [v for it in its for v in it] + [0] * (3 * (MAX_ITEMS - len(its)))
         MB = self.mb
 
         def cb(idx, fmt, page, n):

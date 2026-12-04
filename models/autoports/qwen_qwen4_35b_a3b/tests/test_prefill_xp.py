@@ -81,6 +81,13 @@ def main():
         a0 = ttnn.to_torch(ttnn.get_device_tensors(wt)[1])
         a1 = ttnn.to_torch(ttnn.get_device_tensors(wt2)[1])
         same = bool(torch.equal(a0, a1))
+        if not same:  # where: per bank (32 columns) and tile class (gate / up / down) of the first experts
+            t0_, t1_ = a0.reshape(-1, 96, 32, 8, 32), a1.reshape(-1, 96, 32, 8, 32)
+            for b in range(8):
+                eq = [(t0_[:4, r0:r1, :, b] == t1_[:4, r0:r1, :, b]).float().mean().item()
+                      for r0, r1 in ((0, 32), (32, 64), (64, 96))]  # fmt: skip
+                print(f"  bank {b}: equal fraction gate {eq[0]:.3f} up {eq[1]:.3f} down {eq[2]:.3f}")
+            print("  bank tensor shape", list(a0.shape), "sample", a0[0, :4].tolist(), a1[0, :4].tolist())
         res["relayout_equal"], res["relayout_s"] = same, t_conv
         print(f"relayout to bank layout: equal {same} ({t_conv:.3f} s incl. compile)")
         ok &= same
