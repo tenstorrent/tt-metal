@@ -133,10 +133,15 @@ RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", _d) == "1"
 # a66 "swfuse": row-split single-modality layers, up/gate linear + swiglu7 as one minimal_matmul (refiner_rows
 # _up_gate_swiglu; checked against the two-op path on first use)
 RF["swfuse"] = os.environ.get("MAGI2_RF_SWFUSE", _d) == "1"
+# a66 "srem": sparse_ring_sdpa's cross-device load balancing kept on with the side queries (TT_SPARSE_RING_SIDE_REMOTE;
+# the sequence shards at the ends of the T axis have 3-4 neighbour slices of work instead of 5: per-call device times
+# 30 / 37 / 43-46 ms, so every layer waits ~7 ms for the busiest shard). Opt-in until measured.
+RF["srem"] = os.environ.get("MAGI2_RF_SREM", "0") == "1"
 
 
 def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
+    os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = "1" if RF.get("srem") else "0"
     os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
 
 

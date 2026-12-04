@@ -32,6 +32,15 @@ inline uint32_t sparse_ring_gqa_share(uint32_t nqh, uint32_t nkh) {
     return (on && nkh > 0 && nqh > nkh && nqh % nkh == 0 && !sparse_ring_kv_chains_enabled()) ? nqh / nkh : 1u;
 }
 
+// a66: cross-device load balancing also with side queries (TT_SPARSE_RING_SIDE_REMOTE=1, default off; keyed in the
+// program hash). Side units are never swapped (they sit after the swappable local Q blocks of each head); only the
+// local Q blocks move between ring partners, which evens out the sequence shards' unequal window work (shards at
+// the ends of the T axis have 3-4 neighbour slices instead of 5: 30 vs 45 ms per call at 514k tokens).
+inline bool sparse_ring_side_remote() {
+    const char* e = std::getenv("TT_SPARSE_RING_SIDE_REMOTE");
+    return e != nullptr && e[0] == '1';
+}
+
 namespace detail {
 
 struct SparseRingSDPADescriptorAdapterOperation {

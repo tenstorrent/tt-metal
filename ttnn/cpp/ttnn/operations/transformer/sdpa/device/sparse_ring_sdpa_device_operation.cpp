@@ -535,7 +535,8 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.logical_n_tensor.has_value(),
         tensor_args.side_q.has_value(),
         sparse_ring_kv_chains_enabled(),
-        sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]));
+        sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]),
+        sparse_ring_side_remote());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(

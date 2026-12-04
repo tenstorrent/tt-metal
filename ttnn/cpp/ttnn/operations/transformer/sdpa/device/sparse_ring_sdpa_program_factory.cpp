@@ -349,7 +349,8 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
     }
     // a63: no cross-device swaps with side queries (their unit counts and outputs are this device's own).
-    c.remote = c.on && same_noc && !tensor_args.side_q.has_value() && args.ring_size > 1 &&
+    c.remote = c.on && same_noc && (!tensor_args.side_q.has_value() || sparse_ring_side_remote()) &&
+               args.ring_size > 1 &&
                !args.all_gather_operation_attributes.full_mesh &&
                tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);

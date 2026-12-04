@@ -1416,7 +1416,8 @@ def _refiner_state():
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
     saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
-    env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE")}
+    env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
+                                         "TT_SPARSE_RING_SIDE_REMOTE")}
 
     def restore():
         for d, v in saved:
@@ -1466,6 +1467,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["side"] = "side" in toks  # a63: text queries as split-key side queries (sequences rebuilt by test_refiner_ab)
     rm.RF["gexp"] = "gexp" in toks  # a66: compact gate + gate multiply with the per-head broadcast in its reader
     rm.RF["swfuse"] = "swfuse" in toks  # a66: up/gate linear + swiglu7 in one minimal_matmul
+    rm.RF["srem"] = "srem" in toks  # a66: cross-device load balancing with side queries
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1706,6 +1708,7 @@ def test_refiner_attn_bench(mesh_device):
         tag = ",".join(f"{a}={b}" for a, b in var.items())
         os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
         os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)
+        os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = var.get("srem", "0")  # a66: cross-device balancing with side
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
