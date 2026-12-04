@@ -56,8 +56,10 @@ def _sharded(mesh, cores, host: torch.Tensor, dtype):
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
     spec = ttnn.ShardSpec(grid, [rows, host.shape[1]], ttnn.ShardOrientation.ROW_MAJOR)
     mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
-    return ttnn.from_torch(host, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc,
-                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    # tilized on the host, then moved: from_torch(device=) tilizes on the device through a row-major L1 temporary of
+    # the same size, which (top-down allocator) pushes the tensor and everything after it down by that much
+    h = ttnn.from_torch(host, dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    return ttnn.to_device(h, mesh, memory_config=mc)
 
 
 def _stream_to_mat(st: torch.Tensor) -> torch.Tensor:
