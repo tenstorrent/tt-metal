@@ -216,3 +216,31 @@ ttp obligation receipt o413. If a clip is missing: read the job's last 20 log li
 Measure of RULE.txt (crf 17 export decoded back). Beside them: our shift (job 477) 75.7/80.4/79.1/79.2/79.1, clip mean 79.2; the pictures 125.05; 448x256 gives 113-116.
 - arm S (lxa-s6-d-s44, blx04 job 533, 1344x768 x 158): luma at frames 0/40/79/120/157 78.9/79.8/78.7/79.1/79.1, mean of the five 79.1, clip mean 79.0, lowest 77.2 at frame 6; rule 2: low; video sigmas [1.0, 0.94737, 0.85714, 0.66667, 0.0], audio sigmas [1.0, 0.9, 0.75, 0.5, 0.0]; start noise equal to job 477's; forwards 4 (dddd); driver warnings: none
 - arm H (lxa-hp-d-s44, blx04 job 533, 896x512 x 158): luma at frames 0/40/79/120/157 115.5/119.6/119.3/119.3/120.3, mean of the five 118.8, clip mean 119.0, lowest 115.5 at frame 0; rule 2: holds the level; video sigmas [1.0, 0.97297, 0.92308, 0.8, 0.0], audio sigmas [1.0, 0.9, 0.75, 0.5, 0.0]; start noise not job 477's; forwards 4 (dddd); driver warnings: none
+
+## Results (written 18:20 PST 12-03; the task is at its hand-off, nothing runs)
+Jobs, all through blx04's broker, --preemptable, 600 s, each after the line ahead of it: 533 (arms S and H, 147 s,
+ended 16:29 PST), 540 (twin, 163 s, ended 17:18 PST), 549 (main at its default, 420 s, ended 17:37 PST). 3 jobs,
+730 box seconds = 12.2 box-minutes of 30. No further job is allowed (stop condition).
+Table and page: /home/smarton/fasth3/private/lx-ref-dark/shift/TABLE.txt (31 lines), index.html, rows.json.
+- S (video shift 6.0 / audio 3.0, same request and start noise as job 477): five-frame mean 79.1 against ours 78.7
+  (pictures 125.05): low. Detail and flicker not worse (numbers and the look, look.json). Not a proposal (rule 4).
+- H (896x512 x 158, shifts 12 / 3, its own start noise): 118.8: holds the level.
+- Rule 6: S low, H holds: the low level is tied to full size, not to the shift.
+- Twin (ltx-rt 51a4e808fa4c set like main, job 514's request and start noise): not bit-identical; PSNR(Y) 20.9 dB,
+  PCC 0.839; level the same from frame 40 on (gaps 0.3-1.2), frame 0 is 87.8 against 76.6 (gap 11.2: 'differs' by
+  rule 1); its level falls to about 80 by frame 4-8 (largest level step 3.2 at frame 4). Not equal.
+  The table's one differing key, agmm_mode None against AgmmMode.BALANCED, is how ltx-rt records it only:
+  pipeline_minimax_h3.py:995-996 keeps None and agmm_config.py:100-113 resolves MINIMAX_H3_AGMM_MODE=balanced per
+  block, so the blocks ran balanced as on main. No recorded key explains the pixel difference.
+- look1275.py (gray decode of the exports, one measure for the three pairs): twin against ltx-rt's own clip (job
+  477) 21.04 dB / PCC 0.879; twin against main 19.58 dB / 0.839; ltx-rt as tested against main 22.3 dB / 0.913.
+  The twin is no nearer main than ltx-rt as tested is. Where it departs was not localized (no job left).
+- Job C (main ef845e9eb28a at its own default: dynamic length on, FSDP on, transformer converted in memory):
+  five-frame mean 80.9, clip mean 81.5: low; against job 514: same level (gaps 1.0-1.4), 22.0 dB, PCC 0.877.
+- Weight leaf: jobs 477, 514, 533 and 540 loaded the same prebuilt transformer leaf: this task's cache and main's
+  cache (t1257/dit_cache-main) are folders of links to the same 534 tensor files (same inodes; only the empty
+  cache_dict.json marker is a separate, equal file). Job 549 loaded no prebuilt leaf.
+- Eye read: look.json (a model's read of crops, sheets and stills; the videos were not played; no person looked).
+- Chore of the 15:27 PST digest: done at 18:10 PST, both commands exit 0 (the reply was already in Quad's inbox).
+- Full-size CPU reference (not asked, for the follow-up only): 1344x768 x 158 is about 53,200 rows against 4,782
+  at 448x256 x 124 (11.1x): 4 forwards 16 h (linear) to 176 h (quadratic) on 4 threads, 11 GB a head attention map.
