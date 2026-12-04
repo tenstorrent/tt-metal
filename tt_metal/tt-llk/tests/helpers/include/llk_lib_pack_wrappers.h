@@ -54,10 +54,7 @@ inline void _llk_pack_hw_configure_wrapper_(
     const std::uint32_t relu_config                 = 0)
 {
     static_assert(pack_mode != PackMode::Tilize, "Wormhole B0 LLK tests: pack hw configure supports PackMode::Default or PackMode::Untilize only");
-    // A narrow tile (num_faces_c_dim == 1) cannot be expressed through the legacy (face_r_dim,
-    // num_faces) mapping, so build the shape with an explicit face grid.
-    const ckernel::TensorShape tensor_shape = narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
-                                                          : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, pack_mode>(pack_src_format, pack_dst_format, tile_size, tensor_shape, partial_face, relu_config);
 }
 
@@ -73,8 +70,7 @@ inline void _llk_pack_reconfig_data_format_wrapper_(
     const bool narrow_tile                          = false,
     [[maybe_unused]] const std::uint32_t num_tiles  = 1)
 {
-    const ckernel::TensorShape tensor_shape = narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
-                                                          : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
     _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, tile_size, tensor_shape, partial_face);
 }
 
@@ -89,8 +85,7 @@ inline void _llk_pack_init_wrapper_(
     const std::uint32_t num_tiles                   = 1)
 {
     static_assert(pack_mode != PackMode::Tilize, "Wormhole B0 LLK tests: pack init supports PackMode::Default or PackMode::Untilize only");
-    const ckernel::TensorShape tensor_shape = narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
-                                                          : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
     _llk_pack_init_<pack_mode, zero_output>(pack_dst_format, tensor_shape, partial_face, num_tiles);
 }
 
@@ -107,8 +102,7 @@ inline void _llk_pack_init_with_src_wrapper_(
     [[maybe_unused]] const bool skip_bh_tilize_workaround = false)
 {
     static_assert(pack_mode != PackMode::Tilize, "Wormhole B0 LLK tests: pack init supports PackMode::Default or PackMode::Untilize only");
-    const ckernel::TensorShape tensor_shape = narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
-                                                          : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
     _llk_pack_init_<pack_mode, zero_output>(pack_dst_format, tensor_shape, partial_face, num_tiles);
 }
 

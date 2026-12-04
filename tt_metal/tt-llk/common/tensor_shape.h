@@ -290,10 +290,8 @@ constexpr TensorShape make_tensor_shape_from_legacy_narrow(const std::uint8_t fa
 }
 
 /**
- * @brief Build a TensorShape from the legacy (face_r_dim, tile_c_dim, num_faces) pack geometry.
- *
- * Face columns are min(tile_c_dim / 16, num_faces), as on the host (compute_num_faces_rc_dims), so a single
- * face stays one face; face rows are num_faces / face columns.
+ * @brief Build a TensorShape from the legacy (face_r_dim, tile_c_dim, num_faces) pack geometry; one face stays 1x1.
+ * @note Asserts num_faces is 1/2/4 and tile_c_dim is 16 or 32.
  */
 inline TensorShape tensor_shape_from_legacy_pack_geometry(const std::uint32_t face_r_dim, const std::uint32_t tile_c_dim, const std::uint32_t num_faces)
 {

@@ -137,7 +137,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
         formats.pack_src,
         formats.pack_dst,
-        16 * 16 * HW_CLEANUP_NUM_FACES /* tile_size */,
+        16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/,
         ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES));
     _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
         formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
@@ -154,7 +154,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
         formats.pack_src,
         formats.pack_dst,
-        16 * 16 * HW_CLEANUP_NUM_FACES /* tile_size */,
+        16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/,
         ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES));
     _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
         formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
