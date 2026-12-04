@@ -1,0 +1,115 @@
+RULE-EULER: 4 small + 2 full with the Euler step on ErosMax stream clips, and the served 8+3 recipe with the Euler step
+FastH3 task 1280. Written 16:27 PST 2026-12-03, before any clip of this task is rendered or opened. Not rewritten
+after a result; a later addition is dated and marked as one.
+
+(0) WHAT IS TESTED
+Model: the ErosMax low-step file v1t (/home/sulphur/models/v1/v1t.safetensors) only. Tree: ltx-rt 51a4e808fa4c, the
+build, load switches and driver of blx04 job 518 (task 1271), unchanged. No code change.
+ base   one pass 4 as served: 4 forwards at full size, Euler step, dense attention.
+ arm S  4 small + 2 full, Euler step in both passes: MINIMAX_H3_LOWRES_STEPS=4 MINIMAX_H3_LOWRES_SCALE=2/3
+        MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2 MINIMAX_H3_SAMPLER=euler.
+ arm W  the served start-picture recipe 8 small + 3 full (MINIMAX_H3_LOWRES_STEPS=8, MINIMAX_H3_REFINE_STEPS=3, same
+        scale and upscale keys) with MINIMAX_H3_SAMPLER=euler, against its twin with MINIMAX_H3_SAMPLER=lcm (as served).
+The card's two-pass workflow uses the LCM sampler. The Euler step is a deviation from the card, with a reason: the
+LCM step's fresh-noise re-noising makes the head sink in the first frames (task 1271). The table says so.
+
+(1) CLIPS
+All clips 10 s (243 frames, 24 fps), 1344x768. Arm and base of a pair start from the same noise (the records'
+start-noise sha256 is checked); a two-pass arm's second pass draws its own noise (seed + 1000), as in job 518.
+ Arm S: per seed a chain of two first+last-frame clips per arm. Clip 1 (c1) starts from the scene's first picture;
+   clip 2 (c2) starts from the same arm's c1 last frame; every clip gets the scene's last picture as its last picture.
+   The start frame of c2 is taken by the driver from c1's lossless frames (BT.601, 8 bits), as in jobs 488 and 518;
+   it is not grabbed from the export with ffmpeg (no new driver is written for this task).
+   Scene 1: ex4 (the hedgehog), seeds 44, 42, 43, 45, 46.
+   Scene 2: ex2 of /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs (beach bar, an animated young man with a
+   staff and a can; first.jpg and last.jpg through serving's cover_crop to 1344x768), seeds 44 and 42. Its last
+   picture is a closer framing than its first, so the camera moves in these clips.
+ Arm W: the ex4 first picture as a start picture (no last picture), seed 44: 8+3 Euler and 8+3 LCM, same noise, both
+   rendered in one job.
+ Jobs: A = ex4 chains; B = arm W, then the ex2 chains. Each arm runs as a block behind a dropped clip of its own arm.
+ Cut order if the 4 jobs or 40 box-minutes do not hold them: scene 2 to seed 44 alone, then ex4 to seeds 44, 42, 43, 45.
+ The measured file is the served stream export: x264 veryfast crf 17, no sharpen, made from the lossless frames and
+ decoded with -vf scale=flags=accurate_rnd+full_chroma_int. luma = (Y - 16) x 255 / 219, grey levels.
+
+(2) HEAD FIGURES (tasks 1260 and 1271, unchanged)
+Head window, native pixels: ex4: x 240..463, y 328..535 (both clips). ex2 c1: x 648..839, y 96..287 (the head in the
+first picture). ex2 c2: x 784..991, y 88..295 (the head in the last picture, where c1 ends). If a clip's frame 0
+does not show the head inside its window (read from the head strip), that clip's head figures are void and named.
+ shift: for t = 1..12 the whole-pixel shift (dx, dy), each within -24..24 px, at which the window of frame 0 best
+   matches frame t (smallest mean squared luma difference). dy > 0 is down. move[t] = sqrt(dx^2 + dy^2).
+ pulse (task 1260): (largest move[t], t = 1..6) - (smallest move[t], t = 7..12). 3 px or more counts as a dip.
+ sink (task 1271): the largest downward shift dy over frames 1..6, px; 0 when none is down.
+ head hair share: hair-band energy of the window in frame t over that of the clip's own start picture.
+Known before this task (ex4, seed 44): 4+2 LCM sink 14 and 21 px, pulse +1.3 and +4.3; one pass 4 sink 2 and 0, pulse
++0.6 and -0.9; 4+2 Euler (job 518) sink 6 and 6, pulse -4.7 and -2.7.
+
+(3) LINES FOR ARM S, per scene (arm against base of the same seed and clip number)
+Per clip (c1 and c2 of every seed):
+ E1 pulse: kept when the arm's pulse is under 3 px, or not more than the base's + 2 px. Else broken.
+ E2 sink: kept when the arm's sink is under 8 px, or not more than the base's + 3 px. Broken when it is 10 px or
+    more and more than the base's + 3 px. Else (8 or 9 px, more than base + 3) open.
+Per scene (the mean over the scene's clips, with a floor for a single clip):
+ E3 head hair: at each of frames 2, 4, 8 the mean of (arm's head hair share / base's) is at least 0.90, and no clip
+    is under 0.75.
+ E4 detail: hair band (Y minus its Gaussian blur of sigma 0.8, squared) and edge band (blur 0.8 minus blur 3.0,
+    squared), whole frame at native size, as a share of the clip's own start picture. At each of frames 8, 24, 120
+    the mean of (arm's share / base's) is at least 0.90 for both bands, and no clip is under 0.75. Frame 0 is
+    reported (it is conditioned on the picture in both arms).
+ E5 luma: whole-frame mean luma minus that of the clip's own start picture, frames 0, 8, 24, 120: at each frame the
+    mean |arm| is not more than the mean |base| + 2.0 grey levels, and no clip is more than 4.0 further from 0
+    than its base.
+ E6 flicker (ex4 only): still-pixel flicker (frames 24..last, frame-to-frame difference in a fixed 192 px window
+    with the mean step removed) on the sign text (x 1150, y 300) and the leaves (x 0, y 270): for each window,
+    mean of the arm's clips over mean of the base's is under 1.15, and no clip's ratio is 1.50 or more.
+    Words for a ratio: removed <= 0.60, reduced <= 0.85, no change < 1.15, worse >= 1.15.
+    ex2: the same figure in two fixed windows (roof x 1056, y 0; shore x 0, y 288) is reported only: the camera
+    moves there, so a fixed window reads motion. E10 judges its background.
+ E7 last frame: PSNR of Y against the scene's last picture: the arm's mean is not more than 1.0 dB under the
+    base's; mean luma offset: the arm's mean |offset| is not more than 2.0 levels over the base's.
+ E8 join step (c2): mean luma of c2's frame 0 minus mean luma of c1's last frame, whole frame: the arm's mean |step|
+    is not more than the base's + 1.0 grey level, and no join is more than 3.0 over its base.
+ E9 seconds per clip: the arm's mean whole-clip time is not more than the base's + 0.30 s, on one footing (see 5).
+ E10 background stability (tool of task 990, /home/smarton/fasth3/private/background-stability/TOOL; arm against
+    base, same seed and clip number). By the sheet's rule: a pair counts when both cameras move 0.5 px a frame or
+    more and within 3x of each other. The scene is outside when, over its counting pairs, mean ratio_own - 1 is
+    over twice the base's SD/mean of swim_mean over those clips (taken as 0.3 when lower, 0.5 when higher), or the
+    arm's mean static_frac is under 0.7 of the base's (base's 0.15 or more). Outside = the background swims = the
+    arm does not land. Pairs that do not count (still camera) are listed; with no counting pair the row is given
+    as 'not judged by the sheet rule' and E6 stands for the still background.
+ E11 VBench on the exports (subject_consistency, background_consistency, imaging_quality, motion_smoothness): for
+    each dimension the arm's scene mean is not under the base's by more than 0.005 (0.010 for imaging_quality).
+    These margins are set here, not measured. A dimension that could not be scored is named and does not enter.
+ E12 the look: side-by-side pairs (base left, arm right), their difference videos, the head strips (start picture
+    and frames 0, 2, 4, 6, 8, 12), the join strips (c1's last frames and c2's first frames) and the detail crops:
+    the arm shows no head bob, flash, step, blur, seam or swimming background that the base does not show.
+ Sound (reported for both arms alike, from each clip's own waveform): RMS level and peak in dBFS, clipped samples,
+    share of near-silent 50 ms blocks; the cosine of arm against base is a first pass only. It enters the verdict
+    only when the arm clips or goes silent where its base does not; that is named. Speech and lip sync are not
+    judged by a listener here; the table says so.
+
+(4) THE VERDICT PER SCENE
+ pass: E1 and E2 kept on every clip, E3-E11 all hold, E12 passes.
+ miss: E1 or E2 broken on any clip, or E10 outside, or E12 fails, or two or more of E3-E9 and E11 fail.
+ undecided: anything else (an E2 open with nothing broken, exactly one of E3-E9 and E11 failing, a planned clip
+    missing, E10 or E11 not run). The line names what is open.
+ A first-pass miss (PSNR, PCC, cosine of arm against base) is reported and never decides.
+ The proposed pick goes to sulphur only when both scenes pass. Otherwise there is no pick and the numbers go back
+ as a proposal. Whether streams switch is the user's and sulphur's call in every case.
+
+(5) SECONDS PER CLIP (blx04 only; nothing measured on a Beanfield box)
+From this task's own job logs, each chain clip of both arms: the whole request (the record's render_s) and
+whole = text encode + picture encode + other before the first forward + forwards (per-forward x forwards + set-up;
+for the arm: pass 1, the upscaler, pass 2) + outside the forwards + sound decode + video decode + residue (named).
+Each arm's first request in a job and the dropped clip before each block are left out. Footing: the log says for
+each clip whether the text encode was paid or reused (expected: c1 reuses it, c2 pays it, in both arms alike);
+means are given per clip number, whole and with the text encode taken out. Host load is recorded per clip.
+
+(6) ARM W (a finding, not a change to the recipe)
+Same head window and figures as ex4 above; detail, luma and flicker as E4-E6, against the ex4 first picture.
+ sink: 'gone' when 8+3 Euler's sink is 3 px or less; 'reduced' when it is at least 5 px under the LCM twin's and
+   under 8 px; else 'stays'. If the LCM twin itself reads under 5 px the test is void (known: 13 and 10 px).
+ sharpness: 'stays' when hair and edge share (whole frame, head window, fur window x 256..431, y 464..639) at
+   frames 8, 24, 120 are each at least 0.90 x the LCM twin's, whole-frame luma at frames 0, 8, 24, 120 is not more
+   than 2.0 grey levels further from 0, and the flicker ratio Euler / LCM is under 1.15 on both windows. Else
+   'does not stay', with the failing rows named.
+One seed and one scene: the finding says so.

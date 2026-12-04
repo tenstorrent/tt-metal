@@ -1,0 +1,51 @@
+RULE-8P3: the served two-pass start-picture recipe (8 small + 3 full) with the Euler step against the LCM step
+Task 1280, order of user message id 2955. Written 16:37 PST 2026-12-03, before any 8+3 Euler clip exists or is opened.
+This file replaces section 6 (arm W) of ../RULE-EULER.txt and its job order (the pair now runs first, on two models
+and three cells); the rest of RULE-EULER.txt (arm S, the 4+2 stream confirm) stands as written.
+
+0. What is tested
+  Models: ErosMax (v1t.safetensors) and Mystic 0.25 (v1tm025.safetensors), each judged alone.
+  Clips: start-picture jobs, 10 s (243 frames), 1344x768, 8 forwards, two passes as served (8 small at 2/3 size,
+  learned upscaler, 3 full), load switches and upscaler file as in two-pass-recipe/RECIPE.txt.
+  Arms, from the same noise per cell: LCM = MINIMAX_H3_SAMPLER=lcm (as served); Euler = MINIMAX_H3_SAMPLER=euler.
+  Nothing else differs. Euler is not the card's sampler: the card's workflow uses LCM.
+  Cells: (a) hedgehog ex4 first.jpg, seed 44; (b) the same, seed 42; (c) ex2 first.jpg (the animated young man at the
+  beach bar), seed 44. Why ex2: its prompt is a steady medium shot, so the subject stays in place; the head carries
+  hair with drawn strands; it is the one other scene whose 1344x768 fit and head window were made before this
+  re-order, so no time goes into a new fit. Its hair is stylised (3D animation): less fine texture than fur.
+  Measures on the lossless frames of each clip. No seconds are reported for the pair.
+
+1. Figures
+  Shift: best whole-pixel match of frame 0's head window in frame t, search +-24 px (measure1260.shift); dx, dy in px,
+  dy > 0 is down. Head windows (x, y, w, h): ex4 (240, 328, 224, 208); ex2 (648, 96, 192, 192).
+  Down-shift D = the largest dy over frames 1..8, 0 when no frame is lower than frame 0.
+  Also reported: task 1271's sink (largest dy over frames 1..6) and task 1260's pulse (largest move in frames 1..6
+  minus the smallest move in frames 7..12, move = hypot(dx, dy)).
+  Texture: hair-scale detail = mean (Y - gauss 0.8)^2, edge-scale = mean (gauss 0.8 - gauss 3.0)^2, at native size, as
+  a share of the start picture's in the same window (the picture as the job gets it, TV-range Y). Windows: ex4 fur
+  (256, 464, 176, 176), fixed; ex2 hair (656, 96, 176, 112), moved by the head's measured shift at that frame. The
+  whole-frame shares are reported for information.
+  Brightness: luma offset = mean Y of the frame minus mean (0.859 x picture Y + 16), whole frame, in grey levels.
+
+2. Lines (per cell)
+  H. Head. LCM dips in a cell when its D is 3 px or more. In such a cell Euler REMOVES the dip when its D is under
+     3 px and its pulse is under 3 px. REDUCED, not removed: Euler's D is at least 5 px or half under LCM's but not
+     under 3 px (a miss). Where LCM does not dip, Euler is NO WORSE when its D is not more than LCM's + 1 px.
+     If LCM dips in no cell of a model, the head part is void for that model (nothing to remove).
+  T. Texture kept: at frames 6, 12 and 24, in the cell's fur or hair window, Euler's share divided by LCM's share is
+     0.90 or more as the mean of the three frames, for hair scale and for edge scale, and no single frame is under
+     0.80; AND the 2x crops (start picture | LCM | Euler, one PNG per frame) show no smear in Euler's panel that
+     LCM's does not have. Numbers and crops must agree: if they do not, texture is UNDECIDED for the cell and no
+     number is quoted as a pass.
+  B. Brightness kept: over frames 0, 6, 8, 12, 24, 120 the mean of |Euler's offset| is not more than the mean of
+     |LCM's offset| + 2.0 grey levels, and at no frame is |Euler's offset| more than 4.0 over |LCM's|.
+
+3. Verdict per model
+  PASS: H removes the dip in every cell where LCM dips and is no worse in the others, T and B hold in all three cells.
+        Then the request keys go to serving as text (we change nothing on a serving box).
+  MISS: any line broken, or the dip only reduced. The numbers go out as a proposal and no key.
+  UNDECIDED: a cell missing (job cut), or texture undecided in a cell; said as such, no key.
+  For information only, never part of the verdict: sign-text (1150, 300, 192) and leaves (0, 270, 192) still-pixel
+  flicker on the hedgehog cells (frames 24 to the end), one sound row per clip (loudness, clipping), the mean luma
+  curve, and the VBench rows added later (a miss there is reported, never dropped).
+  The rule is not rewritten after the result. Only start-picture jobs are rendered: text jobs are not tested.
