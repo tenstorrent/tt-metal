@@ -34,7 +34,8 @@ void kernel_main() {
     uint32_t num_tiles_per_core = get_arg_val<uint32_t>(arg_idx++);
     uint32_t num_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
     uint32_t first_core_tile_start_offset = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t first_shard_id = get_arg_val<uint32_t>(arg_idx++);
+    // Then one shard id per input core of this link, in the order the loop below visits the cores
+    const uint32_t shard_ids_arg_idx = arg_idx;
 
     Noc noc_obj;
     CircularBuffer cb0(cb0_id);
@@ -54,7 +55,8 @@ void kernel_main() {
             input_shards,
             cb0,
             num_tiles_to_read_this_core * tensor0_page_size,
-            {.shard_id = first_shard_id + core_id, .offset_bytes = shard_tile_id * tensor0_page_size},
+            {.shard_id = get_arg_val<uint32_t>(shard_ids_arg_idx + core_id),
+             .offset_bytes = shard_tile_id * tensor0_page_size},
             {});
         noc_obj.async_read_barrier();
 
