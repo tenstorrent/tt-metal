@@ -117,6 +117,15 @@ class DecodeStack:
                   flush=True)  # fmt: skip
         return h
 
+    def set_input(self, tokens, embed):
+        """the step's input stream from host tokens (after a host reload of TOK; in a running loop the head's _Embed
+        writes it): r = embed[tok] repeated over the 4 branches (reference/model.py embed_stream). embed: [VOCAB, 2048]
+        host table (bf16 / fp32); tokens: B ids"""
+        import torch
+
+        x = embed[torch.as_tensor(list(tokens), dtype=torch.long)].float()
+        self.stream.set(x.repeat(1, 4))
+
     def run(self):
         """every layer program once (host dispatch, no sync)"""
         for p in self.programs:
