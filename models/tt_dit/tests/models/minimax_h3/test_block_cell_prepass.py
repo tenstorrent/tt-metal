@@ -28,7 +28,14 @@ where the shards are whole blocks and every token is real; elsewhere `_masked_sc
 that hold no real token left out (equal to `block_scores` where both apply: `test_reference_agrees`, CPU only).
 Every number is logged as one `RESULT {json}` line.
 
+`test_rejected_update`: a request the pre-pass refuses writes nothing, so the next call returns the mask and the
+block counts of the last accepted request on every device.
+`test_other_inputs_refused`: Q or K that are not bf16 tiles of the shard's shape raise instead of being reduced.
+`test_constructed_before_capture`: construction during a capture or while a captured trace is held is refused; a
+pre-pass constructed before a capture is not changed by replays of it.
+
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_cell_prepass.py -k "4x8 and quick" -s --tb=short
+(the other three by name: -k "test_rejected_update or test_other_inputs_refused or test_constructed_before_capture").
 """
 
 from __future__ import annotations
@@ -536,6 +543,10 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
     prepass.update(request(full, first))
     record = {"mode": mode, "rule": rule, "rows": rows, "kind": kind, "block": block, "nb_pad": prepass.nb_pad}
     record["host_reference_seconds"] = round(host_seconds, 1)
+    # The score piece's default for the mode: exact matmuls for subblock, the plain ones for dba.
+    record["exact_matmuls"] = prepass.scorer.exact_matmuls
+    record["score_passes"] = prepass.scorer.passes(prepass.scorer.resident_rows)
+    assert prepass.scorer.exact_matmuls == (mode == SUBBLOCK), (mode, prepass.scorer.exact_matmuls)
 
     def call() -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         routing = prepass(tq, tk)
@@ -635,3 +646,186 @@ def test_prepass(mesh_device, sp_axis, tp_axis, num_links, topology, mode, rule,
         assert record[f"{name}_mask_identical"], f"{name}: the replayed mask differs from the eager call's"
         assert record[f"{name}_output_identical"], f"{name}: the replayed output differs from the eager call's"
     assert record["new_programs_after_capture"] == 0, record["new_programs_after_capture"]
+
+
+# ----------------------------------------------------------------------------- refusals
+
+REFUSAL_ROWS = 512
+
+
+def _refusal_case(mesh_device, sp_axis, tp_axis, num_links, topology):
+    """The quick shape with peaky Q and K on the mesh, and a builder of pre-passes on it."""
+    mesh = _Mesh(mesh_device, sp_axis, tp_axis, num_links, topology, REFUSAL_ROWS)
+    q, k, _ = _tokens("peaky", mesh.tp * HEADS, mesh.shards * REFUSAL_ROWS, seed=0)
+
+    def build(mode: str, rule: str, k_max: int | None) -> BlockCellPrepass:
+        return BlockCellPrepass(
+            mesh_device=mesh_device,
+            ccl_manager=mesh.ccl_manager,
+            sp_axis=sp_axis,
+            num_heads=HEADS,
+            head_dim=HEAD_DIM,
+            rows=REFUSAL_ROWS,
+            mode=mode,
+            select=rule,
+            k_max=k_max,
+        )
+
+    def state(prepass: BlockCellPrepass, tq: ttnn.Tensor, tk: ttnn.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One call: the mask and the block counts of every device."""
+        routing = prepass(tq, tk)
+        ttnn.synchronize_device(mesh_device)
+        mask = mesh.read_mask(routing["block_mask"])
+        counts = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(routing["block_counts"])])
+        ttnn.deallocate(routing["block_mask"])
+        return mask, counts
+
+    return mesh, q, k, build, state
+
+
+@RING_4X8
+def test_rejected_update(mesh_device, sp_axis, tp_axis, num_links, topology, expect_error, reset_seeds):
+    """A request that is refused writes nothing: the next call returns the mask and the block counts of the last
+    accepted request on every device, and `request` still names it.
+
+    The first refused request is the one that showed the fault: shorter tokens with a keep ratio whose k is beyond the
+    sort width. Its tokens used to be in the reduce and score buffers by the time the selection refused its k, so the
+    next call returned a mask for mixed geometry (4,944 mask bits and the counts of the last shard on all 32 devices).
+    """
+    mesh, q, k, build, state = _refusal_case(mesh_device, sp_axis, tp_axis, num_links, topology)
+    rows, shards = REFUSAL_ROWS, mesh.shards
+    tq, tk = mesh.upload(q), mesh.upload(k)
+    full = (rows,) * shards
+    shorter = (rows,) * (shards - 1) + (rows - SHORT_BY,)
+    keep = KEEP_RATIOS[0]
+    cases = (
+        (
+            SUBBLOCK,
+            TOP_K,
+            {"keep_ratio": keep},
+            (
+                (PrepassRequest(shorter, keep_ratio=0.5), "beyond the sort width"),
+                (PrepassRequest(shorter, keep_ratio=0.0), "top_k takes keep_ratio"),
+                (PrepassRequest(shorter, keep_ratio=1.5), "top_k takes keep_ratio"),
+                (PrepassRequest(shorter), "top_k takes keep_ratio"),
+                (PrepassRequest(shorter, tau=0.9), "top_k takes keep_ratio"),
+                (PrepassRequest(shorter, tau=0.9, keep_ratio=keep), "top_k takes keep_ratio"),
+                (PrepassRequest(shorter[:-1], keep_ratio=keep), "tokens must be"),
+                (PrepassRequest(shorter[:-1] + (rows + 1,), keep_ratio=keep), "tokens must be"),
+                (PrepassRequest((0,) * shards, keep_ratio=keep), "at least one real token"),
+            ),
+        ),
+        (
+            DBA,
+            TOP_P,
+            {"tau": TAUS[0]},
+            (
+                (PrepassRequest(shorter, tau=0.0), "top_p takes tau"),
+                (PrepassRequest(shorter, tau=1.5), "top_p takes tau"),
+                (PrepassRequest(shorter), "top_p takes tau"),
+                (PrepassRequest(shorter, keep_ratio=keep), "top_p takes tau"),
+                (PrepassRequest(shorter, tau=TAUS[0], keep_ratio=keep), "top_p takes tau"),
+            ),
+        ),
+    )
+    for mode, rule, parameter, refused in cases:
+        # The sort holds the first request's k and no more.
+        k_max = None if rule == TOP_P else top_k_blocks(keep, real_blocks(full, SCORING[mode][1]))
+        prepass = build(mode, rule, k_max)
+        first = PrepassRequest(full, **parameter)
+        prepass.update(first)
+        mask, counts = state(prepass, tq, tk)
+        for request, message in refused:
+            with expect_error(ValueError, message):
+                prepass.update(request)
+            assert prepass.request == first, (mode, request)
+            again = state(prepass, tq, tk)
+            assert torch.equal(again[0], mask), f"{mode}: the mask changed after the refused {request}"
+            assert torch.equal(again[1], counts), f"{mode}: the block counts changed after the refused {request}"
+        # The comparison sees a request that is written: the shorter tokens change the mask and the counts.
+        prepass.update(PrepassRequest(shorter, **parameter))
+        other = state(prepass, tq, tk)
+        assert not torch.equal(other[0], mask) and not torch.equal(other[1], counts), mode
+        prepass.update(first)
+        restored = state(prepass, tq, tk)
+        assert torch.equal(restored[0], mask) and torch.equal(restored[1], counts), mode
+        logger.info(
+            f"{mode} / {rule}: {len(refused)} refused requests left the mask ({int(mask.sum())} bits kept of "
+            f"{mask.numel()}) and the block counts as they were on {counts.shape[0]} devices; the shorter request, "
+            f"once accepted, changed {int((other[0] != mask).sum())} mask bits"
+        )
+
+
+@RING_4X8
+def test_other_inputs_refused(mesh_device, sp_axis, tp_axis, num_links, topology, expect_error, reset_seeds):
+    """Q or K that are not bf16 tiles of the shard's shape in interleaved DRAM raise at the call. The reduce reads
+    2048 B bf16 tile pages, so it used to reduce a bf8 or a row-major K as other bytes and return a mask with no
+    error."""
+    mesh, q, k, build, state = _refusal_case(mesh_device, sp_axis, tp_axis, num_links, topology)
+    tq, tk = mesh.upload(q), mesh.upload(k)
+    axes = [None, tp_axis, sp_axis, None]
+
+    def other(x: torch.Tensor, **spec) -> ttnn.Tensor:
+        return from_torch(x[None], device=mesh_device, mesh_axes=axes, **{"dtype": ttnn.bfloat16, **spec})
+
+    others = {
+        "bfloat8_b": other(k, dtype=ttnn.bfloat8_b),
+        "row-major": other(k, layout=ttnn.ROW_MAJOR_LAYOUT),
+        "another shape": other(k[:, : mesh.shards * (REFUSAL_ROWS - 32)]),
+    }
+    for mode, rule in ((SUBBLOCK, TOP_P), (DBA, TOP_P)):
+        prepass = build(mode, rule, None)
+        prepass.update(PrepassRequest((REFUSAL_ROWS,) * mesh.shards, tau=TAUS[0]))
+        mask, counts = state(prepass, tq, tk)
+        for label, wrong in others.items():
+            with expect_error(ValueError, "k must be a bf16 tile-layout tensor"):
+                prepass(tq, wrong)
+            with expect_error(ValueError, "q must be a bf16 tile-layout tensor"):
+                prepass(wrong, tk)
+            logger.info(f"{mode}: K and Q as {label} refused")
+        again = state(prepass, tq, tk)
+        assert torch.equal(again[0], mask) and torch.equal(again[1], counts), mode
+
+
+@RING_4X8
+def test_constructed_before_capture(mesh_device, sp_axis, tp_axis, num_links, topology, expect_error, reset_seeds):
+    """The pre-pass is constructed before any trace is captured.
+
+    A replay writes to the addresses its capture used. A pre-pass constructed after the capture can have its buffers
+    there: one replay then changed the constants, the weights and the selectors of all three pieces on all 32 devices.
+    So construction is refused during a capture and while a captured trace is held, and allowed again once the trace
+    is released. The supported order holds: a pre-pass constructed before the capture returns the same mask after
+    replays of it.
+    """
+    mesh, q, k, build, state = _refusal_case(mesh_device, sp_axis, tp_axis, num_links, topology)
+    tq, tk = mesh.upload(q), mesh.upload(k)
+    request = PrepassRequest((REFUSAL_ROWS,) * mesh.shards, tau=TAUS[0])
+    prepass = build(SUBBLOCK, TOP_P, None)
+    prepass.update(request)
+    mask, counts = state(prepass, tq, tk)
+
+    # A trace whose intermediate is larger than all the buffers of a pre-pass of this shape together.
+    x = from_torch(torch.randn(1, HEADS, 2048, 256), device=mesh_device)
+    ttnn.deallocate(ttnn.add(ttnn.multiply(x, x), x))
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    with expect_error(RuntimeError, "a trace is being captured"):
+        build(SUBBLOCK, TOP_P, None)
+    y = ttnn.add(ttnn.multiply(x, x), x)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    for mode in (SUBBLOCK, DBA):
+        with expect_error(RuntimeError, "must be constructed before any trace is captured"):
+            build(mode, TOP_P, None)
+
+    for _ in range(3):
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    again = state(prepass, tq, tk)
+    assert torch.equal(again[0], mask), "replays of a later capture changed the mask of the earlier pre-pass"
+    assert torch.equal(again[1], counts), "replays of a later capture changed the block counts"
+
+    ttnn.release_trace(mesh_device, trace_id)
+    later = build(SUBBLOCK, TOP_P, None)
+    later.update(request)
+    same = state(later, tq, tk)
+    assert torch.equal(same[0], mask) and torch.equal(same[1], counts), "a pre-pass built after the release differs"
+    for t in (x, y):
+        ttnn.deallocate(t)
