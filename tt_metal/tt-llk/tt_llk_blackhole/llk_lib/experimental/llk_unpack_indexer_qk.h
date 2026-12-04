@@ -36,7 +36,7 @@ inline __attribute__((always_inline)) void _llk_unpack_indexer_qk_quad_q_()
 inline void _llk_unpack_indexer_qk_begin_(
     const std::uint32_t q0_address, const std::uint32_t q1_address, const std::uint32_t k_address, const std::uint32_t k_stride)
 {
-    volatile uint* cfg = get_cfg_pointer();
+    volatile std::uint32_t* cfg = get_cfg_pointer();
 
     wait_for_next_context(1);
     reset_config_context();
@@ -54,7 +54,7 @@ inline void _llk_unpack_indexer_qk_begin_(
 inline void _llk_unpack_indexer_qk_resident_begin_(
     const bool first_pass, const std::uint32_t q0_address, const std::uint32_t q1_address, const std::uint32_t k_stride, const std::uint32_t k_address)
 {
-    volatile uint* cfg = get_cfg_pointer();
+    volatile std::uint32_t* cfg = get_cfg_pointer();
 
     wait_for_next_context(1);
     reset_config_context();

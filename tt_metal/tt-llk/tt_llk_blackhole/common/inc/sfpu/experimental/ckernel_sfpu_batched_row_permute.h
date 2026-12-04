@@ -16,14 +16,14 @@
 
 namespace ckernel::sfpu
 {
-template <bool Pack, uint32_t Faces, uint32_t Face = 0, uint32_t Parity = 0>
+template <bool Pack, std::uint32_t Faces, std::uint32_t Face = 0, std::uint32_t Parity = 0>
 inline void batch2_permute()
 {
     // SFPTRANSP swaps the register-within-quartet and lane/8 axes.
     // Two transposes plus a register-bit rotation move the token axis
     // between a tile index and alternating 16-element rows. No arithmetic.
-    constexpr uint32_t row_base    = Face * 16 + Parity * 2;
-    constexpr uint32_t packed_base = Face * 32 + Parity * 2;
+    constexpr std::uint32_t row_base    = Face * 16 + Parity * 2;
+    constexpr std::uint32_t packed_base = Face * 32 + Parity * 2;
     TTI_SFPLOAD(0, 0, ADDR_MOD_7, Pack ? row_base + 0 : packed_base + 0);
     TTI_SFPLOAD(1, 0, ADDR_MOD_7, Pack ? row_base + 4 : packed_base + 8);
     TTI_SFPLOAD(2, 0, ADDR_MOD_7, Pack ? row_base + 8 : packed_base + 16);
@@ -66,11 +66,11 @@ inline void batch2_permute()
     }
 }
 
-template <bool Pack, uint32_t Faces, uint32_t Face = 0, uint32_t Parity = 0, uint32_t Group = 0>
+template <bool Pack, std::uint32_t Faces, std::uint32_t Face = 0, std::uint32_t Parity = 0, std::uint32_t Group = 0>
 inline void batch4_permute()
 {
-    constexpr uint32_t row_base    = Face * 16 + Parity * 2 + Group * 8;
-    constexpr uint32_t packed_base = Face * 64 + Parity * 2 + Group * 32;
+    constexpr std::uint32_t row_base    = Face * 16 + Parity * 2 + Group * 8;
+    constexpr std::uint32_t packed_base = Face * 64 + Parity * 2 + Group * 32;
     TTI_SFPLOAD(0, 0, ADDR_MOD_7, Pack ? row_base : packed_base);
     TTI_SFPLOAD(1, 0, ADDR_MOD_7, Pack ? row_base + 4 : packed_base + 4);
     TTI_SFPLOAD(2, 0, ADDR_MOD_7, Pack ? row_base + 64 : packed_base + 8);

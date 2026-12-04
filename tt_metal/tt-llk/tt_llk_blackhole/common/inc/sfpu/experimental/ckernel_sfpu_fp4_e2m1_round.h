@@ -34,7 +34,7 @@ sfpi_inline sfpi::vFloat fp4_round_to_one_mantissa_bit(sfpi::vFloat v)
 
 // Round the DEST vector at slot `value` (a raw address / 2) with the block maxima at slot `amax_slot`, lane for
 // lane. Below 1 the E2M1 step is 0.5: |y| / 2 + 0.5 lies in [0.5, 1), where one mantissa bit is that step.
-sfpi_inline void fp4_round_vector(uint32_t value, uint32_t amax_slot)
+sfpi_inline void fp4_round_vector(std::uint32_t value, std::uint32_t amax_slot)
 {
     sfpi::vFloat amax = sfpi::dst_reg[amax_slot];
     v_if (amax < 6.0f * 1.17549435e-38f)
@@ -80,12 +80,12 @@ sfpi_inline void fp4_round_vector(uint32_t value, uint32_t amax_slot)
 }
 
 // Butterfly row max over LREG0's 8 columns: rotate by 4, 2, 1 and keep the larger value. Clobbers LREG1.
-template <uint32_t shift>
+template <std::uint32_t shift>
 inline void fp4_rotate_max_8col()
 {
     TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
 #pragma GCC unroll 4
-    for (uint32_t i = 0; i < shift; ++i)
+    for (std::uint32_t i = 0; i < shift; ++i)
     {
         TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 3); // SUBVEC_SHFLROR1
     }
@@ -114,8 +114,8 @@ inline void fp4_row_abs_max_32()
 
 // Slots (raw address / 2) of DEST rows that hold staged block maxima: face 2 of the tile, which a 32-wide
 // tile of at most 16 rows leaves unused.
-constexpr uint32_t kFp4AmaxSlot       = 16;
-constexpr uint32_t kFp4SecondAmaxSlot = 17;
+constexpr std::uint32_t kFp4AmaxSlot       = 16;
+constexpr std::uint32_t kFp4SecondAmaxSlot = 17;
 
 // Each tile row of 32 values is one block (rows 0-3 of a tile at most four rows tall, e.g. [1, 32] tiles).
 inline void fp4_round_rows_32()

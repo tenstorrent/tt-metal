@@ -20,18 +20,18 @@ namespace ckernel
 namespace sfpu
 {
 
-template <uint32_t VALID_H, uint32_t VALID_W, uint32_t ADDR = 0>
+template <std::uint32_t VALID_H, std::uint32_t VALID_W, std::uint32_t ADDR = 0>
 inline void _sinkhorn_zero_rect_padding_addrs_()
 {
-    constexpr uint32_t face     = ADDR / 16;
-    constexpr uint32_t face_row = (face / 2) * 16;
-    constexpr uint32_t face_col = (face % 2) * 16;
-    constexpr uint32_t row_base = face_row + ((ADDR % 16) & ~3u);
-    constexpr uint32_t parity   = (ADDR & 2) ? 1 : 0;
+    constexpr std::uint32_t face     = ADDR / 16;
+    constexpr std::uint32_t face_row = (face / 2) * 16;
+    constexpr std::uint32_t face_col = (face % 2) * 16;
+    constexpr std::uint32_t row_base = face_row + ((ADDR % 16) & ~3u);
+    constexpr std::uint32_t parity   = (ADDR & 2) ? 1 : 0;
 
-    constexpr uint32_t valid_rows          = VALID_H <= row_base ? 0 : VALID_H >= row_base + 4 ? 4 : VALID_H - row_base;
-    constexpr uint32_t valid_width_in_face = VALID_W <= face_col ? 0 : VALID_W >= face_col + 16 ? 16 : VALID_W - face_col;
-    constexpr uint32_t valid_cols          = valid_width_in_face <= parity ? 0 : (valid_width_in_face - parity + 1) / 2;
+    constexpr std::uint32_t valid_rows          = VALID_H <= row_base ? 0 : VALID_H >= row_base + 4 ? 4 : VALID_H - row_base;
+    constexpr std::uint32_t valid_width_in_face = VALID_W <= face_col ? 0 : VALID_W >= face_col + 16 ? 16 : VALID_W - face_col;
+    constexpr std::uint32_t valid_cols          = valid_width_in_face <= parity ? 0 : (valid_width_in_face - parity + 1) / 2;
 
     if constexpr (valid_rows == 0 || valid_cols == 0)
     {
@@ -51,7 +51,7 @@ inline void _sinkhorn_zero_rect_padding_addrs_()
         }
         if constexpr (valid_rows < 4)
         {
-            v_if (sfpi::vConstTileId >= static_cast<int32_t>(16 * valid_rows))
+            v_if (sfpi::vConstTileId >= static_cast<std::int32_t>(16 * valid_rows))
             {
                 value = 0.0f;
             }
@@ -68,7 +68,7 @@ inline void _sinkhorn_zero_rect_padding_addrs_()
 
 // After elementwise exp, zero everything outside the compile-time logical
 // rectangle before any row/column reduction.
-template <uint32_t VALID_H, uint32_t VALID_W>
+template <std::uint32_t VALID_H, std::uint32_t VALID_W>
 inline void _sinkhorn_zero_rect_padding_()
 {
     static_assert(VALID_H >= 1 && VALID_H <= 32);
@@ -80,7 +80,7 @@ inline void _sinkhorn_zero_rect_padding_()
 }
 
 // Lane-parity mask register for the row-norm pair fold. Not LREG11 (see header).
-constexpr uint32_t SINKHORN_PARITY_MASK_LREG = p_sfpu::LREG14;
+constexpr std::uint32_t SINKHORN_PARITY_MASK_LREG = p_sfpu::LREG14;
 
 // Program SINKHORN_PARITY_MASK_LREG = lane-parity mask: lane k -> (2k & 2),
 // i.e. 2 at odd lanes, 0 at even. Used by the row-norm 2-lane pair fold
@@ -105,7 +105,7 @@ inline void _sinkhorn_program_parity_mask_()
 // mask, LREG13 = eps. Called once per tile (exp_tile_init reprograms LREG12/13
 // every tile, so this must run after exp, inside the tile loop).
 // EPS_BITS is the fp32 bit pattern of the eps constant.
-template <uint32_t EPS_BITS>
+template <std::uint32_t EPS_BITS>
 inline void _sinkhorn_program_constants_()
 {
     _sinkhorn_program_parity_mask_();
@@ -167,16 +167,16 @@ inline void _sinkhorn_row_max_sub_4x4_()
 
 // Add the softmax floor only to logical entries. LREG4/5 are scratch;
 // padding must remain zero throughout subsequent row/column normalization.
-template <uint32_t ADDR, uint32_t REG, uint32_t VALID_H, uint32_t VALID_W>
+template <std::uint32_t ADDR, std::uint32_t REG, std::uint32_t VALID_H, std::uint32_t VALID_W>
 inline void _sinkhorn_add_softmax_eps_()
 {
-    constexpr uint32_t face   = ADDR / 16;
-    constexpr uint32_t row    = (face / 2) * 16 + (ADDR % 16 / 4) * 4;
-    constexpr uint32_t col    = (face % 2) * 16;
-    constexpr uint32_t parity = (ADDR / 2) % 2;
-    constexpr uint32_t rows   = VALID_H <= row ? 0 : (VALID_H >= row + 4 ? 4 : VALID_H - row);
-    constexpr uint32_t width  = VALID_W <= col ? 0 : (VALID_W >= col + 16 ? 16 : VALID_W - col);
-    constexpr uint32_t cols   = width <= parity ? 0 : (width - parity + 1) / 2;
+    constexpr std::uint32_t face   = ADDR / 16;
+    constexpr std::uint32_t row    = (face / 2) * 16 + (ADDR % 16 / 4) * 4;
+    constexpr std::uint32_t col    = (face % 2) * 16;
+    constexpr std::uint32_t parity = (ADDR / 2) % 2;
+    constexpr std::uint32_t rows   = VALID_H <= row ? 0 : (VALID_H >= row + 4 ? 4 : VALID_H - row);
+    constexpr std::uint32_t width  = VALID_W <= col ? 0 : (VALID_W >= col + 16 ? 16 : VALID_W - col);
+    constexpr std::uint32_t cols   = width <= parity ? 0 : (width - parity + 1) / 2;
     if constexpr (rows > 0 && cols > 0)
     {
         TTI_SFPMOV(0, p_sfpu::LREG13, p_sfpu::LREG4, 0);
@@ -203,7 +203,7 @@ inline void _sinkhorn_add_softmax_eps_()
 // LREG4..7 are scratch; LREG14 holds the lane-parity mask and LREG13 the eps
 // constant (both programmed per tile and untouched by SFPTRANSP, so nothing
 // is reloaded per iteration).
-template <bool FIRST, uint32_t ADDR, uint32_t VALID_H, uint32_t VALID_W>
+template <bool FIRST, std::uint32_t ADDR, std::uint32_t VALID_H, std::uint32_t VALID_W>
 inline void _sinkhorn_strip_pair_body_()
 {
     // ── Row-norm: pair_sum + per-pair sum + recip + multiply. ──────────
@@ -335,8 +335,8 @@ inline void _sinkhorn_strip_pair_body_()
 // addrs are face-relative offsets:
 //   strip 0 even cols at addr_e0, strip 0 odd cols at addr_o0 (= addr_e0 + 2),
 //   strip 1 even cols at addr_e1, strip 1 odd cols at addr_o1 (= addr_e1 + 2).
-template <uint32_t addr_e0, uint32_t addr_o0, uint32_t addr_e1, uint32_t addr_o1, uint32_t VALID_H, uint32_t VALID_W>
-inline void _sinkhorn_strip_pair_multi_(uint32_t iters)
+template <std::uint32_t addr_e0, std::uint32_t addr_o0, std::uint32_t addr_e1, std::uint32_t addr_o1, std::uint32_t VALID_H, std::uint32_t VALID_W>
+inline void _sinkhorn_strip_pair_multi_(std::uint32_t iters)
 {
     // ── Load 4 LREGs (2 strips × 2 parities). ──────────────────────────
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_7, addr_e0);
@@ -345,7 +345,7 @@ inline void _sinkhorn_strip_pair_multi_(uint32_t iters)
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, addr_o1);
 
     _sinkhorn_strip_pair_body_<true, addr_e0, VALID_H, VALID_W>();
-    for (uint32_t i = 1; i < iters; ++i)
+    for (std::uint32_t i = 1; i < iters; ++i)
     {
         _sinkhorn_strip_pair_body_<false, addr_e0, VALID_H, VALID_W>();
     }
@@ -367,7 +367,7 @@ inline void _sinkhorn_strip_pair_multi_(uint32_t iters)
     TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_7, addr_o1);
 }
 
-template <uint32_t NUM_FACES_USED, uint32_t ITERS, uint32_t EPS_BITS, bool SINGLE_SUBMAT, uint32_t VALID_H, uint32_t VALID_W>
+template <std::uint32_t NUM_FACES_USED, std::uint32_t ITERS, std::uint32_t EPS_BITS, bool SINGLE_SUBMAT, std::uint32_t VALID_H, std::uint32_t VALID_W>
 inline void _sinkhorn_4x4_()
 {
     // Row-norm + col-norm in SFPU, configurable over 1..4 faces.
