@@ -913,7 +913,7 @@ TABLE = {
     # ---- engram host path (2x2 session, bringup/ENGRAM_HOST_PATH.md; ENGRAM_TABLE / _GATHER_THREADS: rows bit-identical)
     "ENGRAM_TABLE": Setting(
         "resident",
-        ("mmap", "resident"),
+        ("mmap", "resident", "shared"),
         "where tt/engram.py reads the engram tables (layers 1, 14; 94.5 GiB each, 8-bit). mmap = the checkpoint "
         "mapping with MADV_RANDOM over the table's bytes (one 4 KB page a row; owner 2026-11-06: the read-ahead mapping, "
         "each random 256-byte row faulting in up to read_ahead_kb, is gone, and 'random' is this mode's old name); "
@@ -924,7 +924,10 @@ TABLE = {
         "holds the rows already as bfloat8_b (272 B a row, 104.4 GB a layer; built in 84 s at 1.24 GB/s) and a 5120-token "
         "chunk takes 7.6 ms on 8 threads from hash to TILE bytes. Default resident (owner 2026-10-28; random before). "
         "Tests: mmap (owner 2026-10-28: no table build at every test's start; rows bit-identical, "
-        "tests/test_engram_table_modes.py); a timed gate sets DS41_ENGRAM_TABLE=resident (X.3, owner 2026-11-06)",
+        "tests/test_engram_table_modes.py); a timed gate sets DS41_ENGRAM_TABLE=resident (X.3, owner 2026-11-06). "
+        "shared (pone, tail 12-03, relpf/pone/audit_tail.md 'Engram sharing'): no table of P's own; rel7's raw table in the "
+        "same process (its load_ram copy), installed by the pone wire (DSV41_PONE_ENGRAM_SHARE=1, tt/engram.install_shared) and "
+        "read per chunk like mmap (gather + pack_rows + tiling): the resident packed table's bytes, ~194.6 GiB of host RAM less",
         test="mmap",
     ),
     "ENGRAM_HUGEPAGES": Setting(
@@ -957,6 +960,25 @@ TABLE = {
         "of the rows changes none (today's device engram_kv: rel 4.1e-3 from the bfp8 weights); 2x2 ladder bf16 vs bfp8: "
         "every metric within 1.3 %. Host 8 ms pack + 7 ms tiling vs bf16's ~40 ms. Default bfp8 (owner 2026-10-28; "
         "the Galaxy 40-layer ladder + K.1 is the confirmation)",
+    ),
+    "ENGRAM_PREPACK": Setting(
+        "off",
+        ("off", "on"),
+        "pone Engram sharing (tail 12-03; HOST_HIDE's TP rows, a table without packed rows: ENGRAM_TABLE=shared / mmap): the NEXT chunk's "
+        "host work (hash, gather, bfp8 pack, tiling) runs on the engram worker right after this chunk's jobs (the pone wire calls "
+        "TtDS41Model.engram_prepack after enqueueing a chunk, with the next piece's ids), into a second staging set; the next fill_tp of "
+        "exactly those tokens and tail only uploads (other tokens / tail: a miss, recomputed). Same function, same bytes. The A/B of "
+        "12-03 (es): SHARE costs +35 % P chunk wall without it (host-bound: the raw-table gather + pack)",
+    ),
+    "ENGRAM_SHARED_JOB": Setting(
+        "one",
+        ("one", "split"),
+        "pone Engram sharing (tail 12-03; ENGRAM_TABLE=shared with ENGRAM_HOST_IMPL=cpp, HOST_HIDE's TP rows): how a layer's host job "
+        "reads rel7's raw table. one = ONE C++ call (tt/engram_host_cpp.fill_job_raw): valid / tail / hash as fill_job, then each row "
+        "gathered and packed to bfloat8_b straight into every chip's TILE bytes (the bytes of fill_job over the packed table, "
+        "tests/test_engram_shared_cpu.py). split = the 12-03 es arms' path: the torch gather, pack_rows, then tile_bytes per chip "
+        "(es2 [M] per layer a chunk: lookup ~12 ms + pack ~30 ms vs the packed table's ~3 ms lookup_pack). ENGRAM_PREPACK's job "
+        "uses the same choice",
     ),
     "ENGRAM_ASYNC": Setting(
         "on",

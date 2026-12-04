@@ -149,6 +149,13 @@ def composed_flags(environ=None):
             "the store's key ids written per chunk into persistent tables (read by address in a replay)",
         ),
         (
+            "DSV41_PONE_ENGRAM_SHARE",
+            "1",
+            "one Engram table + one history for rel7 and P (tail eo 02321465a62; coordinator 12-04 decision; [M .45] P chunk +0.8 %, decode identical, "
+            "~196 GiB host RAM freed); PREPACK stays off",
+        ),
+        ("DSV41_ENGRAM_RAM_BG", "1", "rel7's Engram load_ram on a background thread from before the layer build (tail eo)"),
+        (
             "PONE_STORE_CARRY_BATCH",
             "1",
             "the final carries of every layer as ONE put_carries (store 29223d90bac, g1_batch1: 10.12 -> 3.39 ms host / 5 layers)",
@@ -232,6 +239,80 @@ PHASE_A_FORCE = (
 PHASE_B_DROPS_FORCE = ("DSV41_APC_PAGED_XROW",)
 
 
+# DSV41_PONE_ENGRAM_SHARE=1 (default off; tail 12-03, relpf/pone/audit_tail.md "Engram sharing"): one Engram table and one history for rel7 and P.
+# P reads rel7's raw host table per chunk (its load_ram copy; bit-exact for both: P's packed bytes are pack_rows of the same bytes) and
+# takes its n-gram tails from rel7's history (st.cache) of the request's user. Overrides the catalog's P table mode (logged).
+ENGRAM_SHARE_FORCE = (
+    ("DS41_ENGRAM_TABLE", "shared", "P holds no Engram table: rel7's host table, read per chunk (Engram sharing)"),
+)
+# DSV41_PONE_ENGRAM_PREPACK=1 (with SHARE; default off; tail 12-03): the next chunk's Engram host bytes (gather + pack from the raw table) on
+# P's engram worker while this chunk runs (the es A/B: SHARE alone made P's chunk host-bound, +35 %)
+ENGRAM_PREPACK_FORCE = (
+    (
+        "DS41_ENGRAM_PREPACK",
+        "on",
+        "the next chunk's Engram host bytes computed ahead on P's engram worker (Engram sharing)",
+    ),
+)
+
+
+def engram_prepack_on(environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    return engram_share_on(env) and env.get("DSV41_PONE_ENGRAM_PREPACK", "0") == "1"
+
+
+def engram_share_on(environ=None) -> bool:
+    return (os.environ if environ is None else environ).get("DSV41_PONE_ENGRAM_SHARE", "0") == "1"
+
+
+def rel7_tail(cache, user: int, start: int, n: int, dead: int = -1) -> torch.Tensor:
+    """the compressed ids of the ``n`` positions before ``start`` from rel7's n-gram history row of ``user`` (``cache``: hasher.st.cache,
+    written by the wire's chunk writes, the APC restore and decode; DEAD at image positions), DEAD where a position does not exist: P's
+    engram tail under DSV41_PONE_ENGRAM_SHARE=1 (P's DS41DeviceState.tail_src)."""
+    out = torch.full((int(n),), int(dead), dtype=torch.int64)
+    a, start = max(0, int(start) - int(n)), int(start)
+    if start > a:
+        out[int(n) - (start - a) :] = torch.as_tensor(cache[int(user), a:start]).long()
+    return out
+
+
+def bind_engram_tail(pst, writes: bool, st, user: int, check: bool = False) -> None:
+    """P's slot state ``pst`` (DS41DeviceState) for the next chunk of rel7 user ``user``: ``writes`` (the wire writes rel7's n-gram history
+    ``st`` (hasher.st) of the user after every chunk) -> P's tails from that history (one history; ``check``: also P's own, raise on a
+    difference); else P's own tails (warm's / the trace capture's junk requests write no rel7 history)."""
+    if writes:
+        pst.tail_src = lambda start, n, _c=st.cache, _u=int(user), _d=int(st.DEAD): rel7_tail(_c, _u, start, n, _d)
+        pst.tail_check = bool(check)
+    else:
+        pst.tail_src, pst.tail_check = None, False
+
+
+def install_shared_engram(m, log=print) -> None:
+    """DSV41_PONE_ENGRAM_SHARE=1, before P is built: P's engram rows read rel7's host tables (``m.host_rows.tables``: the load_ram copy,
+    or the checkpoint mapping with DSV41_ENGRAM_RAM=0; read at every gather, so a table that moves into RAM later is followed).
+    """
+    from models.demos.deepseek_v41_flash_d_p.tt import engram as PE
+
+    hr = getattr(m, "host_rows", None)
+    if hr is None or getattr(m, "hasher", None) is None:
+        raise ValueError("pone wire: DSV41_PONE_ENGRAM_SHARE=1 but rel7 has no host Engram table (host_rows / hasher)")
+    if int(m.hasher.st.DEAD) != -1:
+        raise ValueError(
+            f"pone wire: rel7's n-gram DEAD is {m.hasher.st.DEAD}, P's is -1: the histories do not share an encoding"
+        )
+    tabs = hr.tables
+
+    def provider(layer):
+        t = tabs[int(layer)]
+        return t.w.view(torch.uint8), t.s.view(torch.uint8)
+
+    PE.install_shared(provider)
+    log(
+        f"pone wire: Engram sharing ON: P reads rel7's host tables (layers {sorted(tabs)}, in RAM "
+        f"{[bool(getattr(t, 'in_ram', False)) for t in tabs.values()]}), P's tails from rel7's n-gram history"
+    )
+
+
 # a value the composed path cannot run with (refused when set explicitly)
 _REQUIRED = {
     "DS41_STORE": "paged",
@@ -254,7 +335,11 @@ def compose_env(environ=None, log=print):
             done[name] = val
     forced = {}
     phase_b = env.get("PONE_WIRE_RESUME", "0") == "1"
-    for name, val, why in PHASE_A_FORCE:
+    for name, val, why in (
+        PHASE_A_FORCE
+        + (ENGRAM_SHARE_FORCE if engram_share_on(env) else ())
+        + (ENGRAM_PREPACK_FORCE if engram_prepack_on(env) else ())
+    ):
         if phase_b and name in PHASE_B_DROPS_FORCE:
             continue
         if env.get(name, val) != val:
@@ -299,6 +384,17 @@ def check_env(environ=None, layers=None):
         )
     if env.get("DSV41_APC_PAGED", "0") == "1" and env.get("DSV41_PONE_APC", "0") != "1":
         bad.append("DSV41_APC_PAGED=1 needs DSV41_PONE_APC=1 (rel7's PagedApc commits rel7's prefill state)")
+    if env.get("DSV41_PONE_ENGRAM_PREPACK", "0") == "1" and not engram_share_on(env):
+        bad.append(
+            "DSV41_PONE_ENGRAM_PREPACK=1 needs DSV41_PONE_ENGRAM_SHARE=1 (the packed resident table needs no prepack)"
+        )
+    if engram_share_on(env):
+        if env.get("DS41_ENGRAM_TABLE") != "shared":
+            bad.append("DSV41_PONE_ENGRAM_SHARE=1 needs DS41_ENGRAM_TABLE=shared (P holds no table of its own)")
+        if env.get("DS41_ENGRAM_DEVICE", "off") == "on" or env.get("DS41_ENGRAM_DEVICE_TABLES", "off") == "on":
+            bad.append(
+                "DSV41_PONE_ENGRAM_SHARE=1 with DS41_ENGRAM_DEVICE / _TABLES=on: the device tables are P's own copy"
+            )
     if env.get("DSV41_PONE_IMAGES", "0") == "1":
         if env.get("DSV41_VISION", "0") != "1":
             bad.append("DSV41_PONE_IMAGES=1 needs DSV41_VISION=1 (rel7's vision tower makes P's image rows)")
@@ -459,10 +555,17 @@ class PoneBackend:
         self.snap_scratch = snap_scratch if snap_scratch is not None else self._new_scratch()
         # PONE_WIRE_SNAP_FINAL=1: P's served snapshots only on the request's final chunk (a zone chunk before it would write all 40, rewritten)
         self.snap_final = os.environ.get("PONE_WIRE_SNAP_FINAL", "0") == "1"
+        # (Engram sharing: P's tails from rel7's history of the chunk's user; _CHECK = also P's own, raise on a difference)
+        self.engram_share = engram_share_on()
+        self.engram_share_check = os.environ.get("DSV41_PONE_ENGRAM_SHARE_CHECK", "0") == "1"
         self.stats = dict(
             requests=0, chunks=0, zone_chunks=0, carries=0, aborts=0, host_ms_chunk=0.0, host_ms_final=0.0,
             inflight_wait_ms=0.0, first_wait_ms=0.0,
         )  # fmt: skip
+        self.prepack = engram_prepack_on()
+        # (per layer: the sums of P's engram job times, live: hash / lookup / pack / upload / wait, prepacked / prepack_miss counts)
+        self.stats["engram_ms"] = getattr(getattr(p, "model", None), "engram_acc", None)
+        self.stats["prepack_calls"] = 0
 
     # ---- PBackend --------------------------------------------------------------------------------------------------------------------------
     def resume_ok(self):
@@ -579,6 +682,10 @@ class PoneBackend:
         if final:
             r.last_lo = lo
         rt = self.p.runtime
+        if self.engram_share and getattr(self.m, "hasher", None) is not None:
+            # (one history only while this wire writes rel7's history of u after every chunk (self.engram); warm / the trace capture
+            #  pass turn that off for their junk requests, so P keeps its own tails there: es 12-03 18:42Z, CHECK caught it)
+            bind_engram_tail(rt.state(self.p.kv, r.slot), self.engram, self.m.hasher.st, u, self.engram_share_check)
         if self.tail is not None and not r.tail_bound:
             self.tail.bind(u, r.total, bool(want_logits))
             r.tail_bound = True
@@ -636,15 +743,18 @@ class PoneBackend:
         if self.engram:
             self._engram(u, ids, lo, hi, vis)
         t_en = time.perf_counter()
+        if self.prepack and not final:
+            self._prepack_next(r, ids, hi)
+        t_pp = time.perf_counter()
         sp = self._sp(u)
         if sp is not None:
             ms = lambda a, b: round(1e3 * (b - a), 2)  # noqa: E731
             ch = dict(lo=lo, hi=hi, zone=last is None, eager=pt_off or getattr(rt, "ptraces", None) is None
                       or sum(getattr(rt, "ptrace_why", {}).values()) > why0,
                       ids=ms(t0, t_ids), pre=ms(t_ids, t_pre), store_chunk=ms(t_pre, t_sc), input=ms(t_sc, t_in),
-                      prefill=ms(t_in, t_pc), engram=ms(t_pc, t_en))  # fmt: skip
+                      prefill=ms(t_in, t_pc), engram=ms(t_pc, t_en), prepack=ms(t_en, t_pp))  # fmt: skip
             sp["n_chunks"] += 1
-            sp["chunks_ms"] = round(sp.get("chunks_ms", 0.0) + ms(t0, t_en), 2)
+            sp["chunks_ms"] = round(sp.get("chunks_ms", 0.0) + ms(t0, t_pp), 2)
             if len(sp["chunks"]) < 3:
                 sp["chunks"].append(ch)
         r.pos = hi
@@ -658,6 +768,21 @@ class PoneBackend:
         if final:
             self.done[u] = self._final(u, r, bool(want_logits))
         return ev
+
+    def _prepack_next(self, r, ids, hi) -> int:
+        """DSV41_PONE_ENGRAM_PREPACK=1: the request's next piece as the plugin cuts it (tail's piece_end on P's grid) handed to P's
+        engram_prepack in P's host-id form (natural order, pad past its end: ids_from_request.natural_ids). A different next chunk (a
+        user switch, another cut, image rows: the sentinel ids) is a miss: P recomputes, the same bytes either way."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+        from pf_two_node.ids_from_request import natural_ids
+
+        nxt = PT.piece_end(hi, min(hi + self.csize, r.total), r.total, self.csize, R=self.R, start=r.start)
+        if nxt <= hi:
+            return 0
+        toks = torch.from_numpy(natural_ids(ids, hi, nxt, self.csize))
+        n = self.p.model.engram_prepack(toks, hi)
+        self.stats["prepack_calls"] += 1 if n else 0
+        return n
 
     def _engram(self, u, ids, lo, hi, vis=None):
         """rel7's host n-gram history of user u, positions [lo, hi) (decode hashes the new token with it); positions inside an image span
@@ -1331,6 +1456,8 @@ def build_backend(m, vision_install=None, log=print):
     weight_source.install(PT.Rel7Weights(m))
     slots = int(os.environ.get("DSV41_PONE_P_SLOTS", "1"))
     max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
+    if engram_share_on():
+        install_shared_engram(m, log=log)
     Cls = _pinproc_cls()
     Cls.vision_install = vision_install
     # (Phase B: P's own build compiles / warms its chunk with no store installed and no views yet: it runs on its slab history and served

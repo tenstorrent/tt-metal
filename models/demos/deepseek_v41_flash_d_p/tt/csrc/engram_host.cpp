@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -318,6 +319,218 @@ int64_t run_tile(const TileArgs& a, int threads, bool checked = false) {
 // stored as uint8 (wraps as numba's store), and per value byte_t[b, min(gap, 31)] (0 for +-0).
 constexpr int64_t kPackBlock = 64;
 
+struct PackTables {
+    const int32_t* et;  // [256] the e4m3 byte's exponent (before the scale)
+    const uint8_t* zt;  // [256] (bool bytes) +-0
+    const uint8_t* bt;  // [256, gaps] the magnitude byte for a gap
+    int64_t gaps;
+};
+
+// 16 e4m3 bytes ``wr`` with their e8m0 scale ``sc`` -> the group's shared exponent byte (returned) and 16 magnitude
+// bytes into ``mo`` (the resident build's pack and the raw job's tiling, one arithmetic).
+inline uint8_t pack16(const uint8_t* wr, int32_t sc, const PackTables& p, uint8_t* mo) {
+    int64_t mx = 0;
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t v = wr[j];
+        if (!p.zt[v]) {
+            mx = std::max<int64_t>(mx, p.et[v] + sc);
+        }
+    }
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t v = wr[j];
+        mo[j] = p.zt[v] ? 0 : p.bt[v * p.gaps + std::min<int64_t>(mx - (p.et[v] + sc), p.gaps - 1)];
+    }
+    return static_cast<uint8_t>(mx);
+}
+
+// ------------------------------------------------------------------------------------- the raw-table TILE gather
+// ENGRAM_TABLE=shared (pone Engram sharing, tail 12-03): rel7's table holds the checkpoint's bytes (e4m3 [N, dim], e8m0
+// [N, dim / 32]), not P's packed rows. The packed gather's loop (tile_block) with each 16-value group packed on the fly
+// (pack16 = the resident build's pack): the same TILE bytes as tile_block over pack_into of the same table, in one
+// pass. The fast form of pack16 (the same bytes): an e4m3 byte's exponent ET depends on its 7 magnitude bits only and
+// never decreases as they grow, and only magnitude 0 is +-0, so the group's largest (ET + sc) over its non-zero bytes
+// is ET[max(byte & 0x7f)] + sc (one vectorizable max, one lookup); with that maximum d = ET[max] (18 values) every
+// byte's gap is d - ET[v], so its magnitude is one lookup in mag_d[d][v] = BT[v, min(d - ET[v], gaps - 1)] (0 for +-0).
+// Checked against the tables (FastPack::ok) when built; else (or a group whose d + sc < 0) pack16.
+struct FastPack {
+    bool ok = false;
+    int32_t d_min = 0;
+    std::vector<uint8_t> mag_d;  // [(d_max - d_min + 1), 256]
+
+    explicit FastPack(const PackTables& p) {
+        int32_t lo = INT32_MAX, hi = INT32_MIN;
+        bool good = p.zt[0] && p.zt[0x80];
+        for (int v = 0; v < 256 && good; ++v) {
+            const int a = v & 0x7F;
+            good = (p.et[v] == p.et[a]) && (static_cast<bool>(p.zt[v]) == (a == 0));
+            if (good && a > 1) {
+                good = p.et[a] >= p.et[a - 1];
+            }
+            if (a) {
+                lo = std::min(lo, p.et[v]);
+                hi = std::max(hi, p.et[v]);
+            }
+        }
+        if (!good || hi - lo > 64) {
+            return;
+        }
+        d_min = lo;
+        mag_d.assign(static_cast<size_t>(hi - lo + 1) * 256, 0);
+        for (int32_t d = lo; d <= hi; ++d) {
+            for (int v = 0; v < 256; ++v) {
+                const int64_t gap = static_cast<int64_t>(d) - p.et[v];
+                mag_d[(d - lo) * 256 + v] =
+                    (p.zt[v] || gap < 0) ? 0 : p.bt[v * p.gaps + std::min<int64_t>(gap, p.gaps - 1)];
+            }
+        }
+        ok = true;
+    }
+};
+
+inline uint8_t pack16_fast(const uint8_t* wr, int32_t sc, const PackTables& p, const FastPack& f, uint8_t* mo) {
+    uint8_t mx_abs = 0;
+    for (int j = 0; j < 16; ++j) {
+        mx_abs = std::max<uint8_t>(mx_abs, wr[j] & 0x7F);
+    }
+    if (mx_abs == 0) {  // (all +-0: exponent 0, magnitudes 0, as pack16)
+        std::memset(mo, 0, 16);
+        return 0;
+    }
+    const int32_t d = p.et[mx_abs];
+    if (d + sc < 0) {  // (the max is clamped at 0: gaps are not d - ET; never for a real scale byte)
+        return pack16(wr, sc, p, mo);
+    }
+    const uint8_t* row = f.mag_d.data() + static_cast<size_t>(d - f.d_min) * 256;
+    for (int j = 0; j < 16; ++j) {
+        mo[j] = row[wr[j]];
+    }
+    return static_cast<uint8_t>(d + sc);
+}
+
+struct RawTileArgs {
+    const uint8_t* w;  // [num_rows, w_stride] (dim e4m3 bytes a row)
+    int64_t w_stride;
+    const uint8_t* sc;  // [num_rows, sc_stride] (n_scales e8m0 bytes a row)
+    int64_t sc_stride, num_rows, dim, n_scales;
+    PackTables pt;
+    const FastPack* fast;  // (nullptr: pack16)
+    const int64_t* ids;    // [>= valid, slots]
+    int64_t slots, valid, q;
+    std::vector<uint8_t*> outs;
+};
+
+void raw_tile_block(const RawTileArgs& a, int64_t blk) {
+    const int64_t g = a.dim / 16, slots = a.slots, q = a.q, valid = a.valid, per_scale = a.dim / a.n_scales;
+    const int64_t w_stride = a.w_stride, sc_stride = a.sc_stride;
+    const int64_t tcols = slots * g / 2;
+    const int64_t s = q * static_cast<int64_t>(a.outs.size());
+    const uint8_t* const W = a.w;
+    const uint8_t* const SC = a.sc;
+    const int64_t* const ids = a.ids;
+    const PackTables pt = a.pt;
+    const FastPack* const fast = a.fast;
+    const int64_t t0 = blk * kTileRows, t1 = std::min(s, t0 + kTileRows);
+    for (int64_t t = t0; t < t1; ++t) {
+        uint8_t* const out = a.outs[t / q];
+        const int64_t lt = t % q;
+        const int64_t tr = lt / 32, ri = lt % 32;
+        const int64_t fr = ri / 16, rr = ri % 16;
+        for (int64_t j = 0; j < slots; ++j) {
+            const int64_t rid = t < valid ? ids[t * slots + j] : -1;
+            const uint8_t* const wr = rid < 0 ? nullptr : W + rid * w_stride;
+            const uint8_t* const sr = rid < 0 ? nullptr : SC + rid * sc_stride;
+            for (int64_t k = 0; k < g; ++k) {
+                const int64_t col = j * g + k;
+                const int64_t f = fr * 2 + (col & 1);
+                uint8_t* const tile = out + (tr * tcols + (col >> 1)) * 1088;
+                uint8_t* const mo = tile + 64 + f * 256 + rr * 16;
+                if (wr == nullptr) {
+                    tile[f * 16 + rr] = 0;
+                    std::memset(mo, 0, 16);
+                } else if (fast != nullptr) {
+                    tile[f * 16 + rr] = pack16_fast(wr + k * 16, sr[(k * 16) / per_scale], pt, *fast, mo);
+                } else {
+                    tile[f * 16 + rr] = pack16(wr + k * 16, sr[(k * 16) / per_scale], pt, mo);
+                }
+            }
+        }
+    }
+}
+
+void run_raw_tile(const RawTileArgs& a, int threads) {
+    const int64_t s = a.q * static_cast<int64_t>(a.outs.size());
+    const int64_t blocks = (s + kTileRows - 1) / kTileRows;
+    const int64_t parts = std::min<int64_t>(threads, blocks);
+    pool().parallel_for(parts, threads, [&](int64_t p) {
+        for (int64_t b = blocks * p / parts; b < blocks * (p + 1) / parts; ++b) {
+            raw_tile_block(a, b);
+        }
+    });
+}
+
+// The valid prefix, the new tail (checked against want_tail), the hash into h with the fused range check: the part of
+// engram_job before the tiling (GIL released by the caller). Returns (valid, ids outside the vocabulary, rows outside
+// the table, tail ok).
+struct JobHead {
+    int64_t valid = 0, bad_ids = 0, bad_rows = 0;
+    bool tail_ok = true;
+};
+
+JobHead job_head(
+    const int64_t* ids,
+    int64_t s,
+    int64_t valid,
+    const int64_t* tail,
+    const int64_t* want,
+    int64_t* new_tail,
+    const int64_t* tmap,
+    const int64_t* mult,
+    const int64_t* primes,
+    const int64_t* offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    int64_t num_rows,
+    std::vector<int64_t>& h,
+    int threads) {
+    JobHead r;
+    if (valid < 0) {
+        valid = s;
+        for (int64_t t = 0; t < s; ++t) {
+            if (ids[t] < 0 || ids[t] >= vocab) {
+                valid = t;
+                break;
+            }
+        }
+    }
+    valid = std::max<int64_t>(0, std::min(valid, s));
+    r.valid = valid;
+    // the new tail: [tail | token_map[ids[valid - tail_len : valid]]][-tail_len:]
+    std::vector<int64_t> comp(tail, tail + tail_len);
+    for (int64_t t = std::max<int64_t>(0, valid - tail_len); t < valid; ++t) {
+        comp.push_back(ids[t] >= 0 && ids[t] < vocab ? tmap[ids[t]] : dead);
+    }
+    for (int64_t i = 0; i < tail_len; ++i) {
+        new_tail[i] = comp[comp.size() - tail_len + i];
+    }
+    if (want) {
+        r.tail_ok = std::equal(new_tail, new_tail + tail_len, want);
+    }
+    const int64_t slots = (m - 1) * heads;
+    h.assign(static_cast<size_t>(valid * slots), 0);
+    std::atomic<int64_t> bad_rows{0};
+    if (valid) {
+        HashArgs ha{
+            ids, tail, tmap, mult, primes, offsets, valid, tail_len, vocab, m, heads, pad_id, dead, h.data(), num_rows};
+        r.bad_ids = run_hash(ha, threads, bad_rows);
+    }
+    r.bad_rows = bad_rows.load();
+    return r;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------- the bindings
@@ -470,8 +683,7 @@ py::tuple engram_job(
     const std::vector<uintptr_t>& outs,
     int64_t q,
     int threads) {
-    int64_t r_valid = 0, r_bad_ids = 0, r_bad_rows = 0;
-    bool tail_ok = true;
+    JobHead r;
     double hash_us = 0, tile_us = 0;
     {
         py::gil_scoped_release nogil;
@@ -483,58 +695,38 @@ py::tuple engram_job(
             ids64.assign(i32, i32 + s);
             ids = ids64.data();
         }
-        if (valid < 0) {
-            valid = s;
-            for (int64_t t = 0; t < s; ++t) {
-                if (ids[t] < 0 || ids[t] >= vocab) {
-                    valid = t;
-                    break;
-                }
-            }
-        }
-        valid = std::max<int64_t>(0, std::min(valid, s));
-        r_valid = valid;
-        // the new tail: [tail | token_map[ids[valid - tail_len : valid]]][-tail_len:]
-        const int64_t* tail = reinterpret_cast<const int64_t*>(tail_p);
-        const int64_t* tmap = reinterpret_cast<const int64_t*>(token_map);
-        std::vector<int64_t> comp(tail, tail + tail_len);
-        for (int64_t t = std::max<int64_t>(0, valid - tail_len); t < valid; ++t) {
-            comp.push_back(ids[t] >= 0 && ids[t] < vocab ? tmap[ids[t]] : dead);
-        }
-        int64_t* new_tail = reinterpret_cast<int64_t*>(new_tail_p);
-        for (int64_t i = 0; i < tail_len; ++i) {
-            new_tail[i] = comp[comp.size() - tail_len + i];
-        }
-        if (want_tail_p) {
-            const int64_t* want = reinterpret_cast<const int64_t*>(want_tail_p);
-            tail_ok = std::equal(new_tail, new_tail + tail_len, want);
-        }
-        const int64_t slots = (m - 1) * heads;
-        std::vector<int64_t> h(static_cast<size_t>(valid * slots));
-        std::atomic<int64_t> bad_rows{0};
-        if (valid) {
-            HashArgs ha{
-                ids,
-                tail,
-                tmap,
-                reinterpret_cast<const int64_t*>(mult),
-                reinterpret_cast<const int64_t*>(primes),
-                reinterpret_cast<const int64_t*>(offsets),
-                valid,
-                tail_len,
-                vocab,
-                m,
-                heads,
-                pad_id,
-                dead,
-                h.data(),
-                num_rows};
-            r_bad_ids = run_hash(ha, threads, bad_rows);
-        }
-        r_bad_rows = bad_rows.load();
+        std::vector<int64_t> h;
+        r = job_head(
+            ids,
+            s,
+            valid,
+            reinterpret_cast<const int64_t*>(tail_p),
+            reinterpret_cast<const int64_t*>(want_tail_p),
+            reinterpret_cast<int64_t*>(new_tail_p),
+            reinterpret_cast<const int64_t*>(token_map),
+            reinterpret_cast<const int64_t*>(mult),
+            reinterpret_cast<const int64_t*>(primes),
+            reinterpret_cast<const int64_t*>(offsets),
+            tail_len,
+            vocab,
+            m,
+            heads,
+            pad_id,
+            dead,
+            num_rows,
+            h,
+            threads);
         const auto t1 = std::chrono::steady_clock::now();
-        if (r_bad_ids == 0 && r_bad_rows == 0) {
-            TileArgs ta{reinterpret_cast<const uint8_t*>(packed), num_rows, row_bytes, h.data(), slots, valid, q, {}};
+        if (r.bad_ids == 0 && r.bad_rows == 0) {
+            TileArgs ta{
+                reinterpret_cast<const uint8_t*>(packed),
+                num_rows,
+                row_bytes,
+                h.data(),
+                (m - 1) * heads,
+                r.valid,
+                q,
+                {}};
             for (auto p : outs) {
                 ta.outs.push_back(reinterpret_cast<uint8_t*>(p));
             }
@@ -544,7 +736,121 @@ py::tuple engram_job(
         hash_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         tile_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
     }
-    return py::make_tuple(r_valid, r_bad_ids, r_bad_rows, tail_ok, hash_us, tile_us);
+    return py::make_tuple(r.valid, r.bad_ids, r.bad_rows, r.tail_ok, hash_us, tile_us);
+}
+
+// engram_job for ENGRAM_TABLE=shared (pone Engram sharing): the same head (valid, tail, hash, range check), then the
+// gather from rel7's raw table (e4m3 w [num_rows, dim] at row stride w_stride, e8m0 sc [num_rows, n_scales] at
+// sc_stride) packed to bfloat8_b on the fly into every chip's TILE bytes (raw_tile_block: the bytes of engram_job over
+// pack_into of the same table). Same returns as engram_job; the second time is the fused gather + pack + tile.
+py::tuple engram_job_raw(
+    uintptr_t ids_p,
+    bool ids_int32,
+    int64_t s,
+    int64_t valid,
+    uintptr_t tail_p,
+    uintptr_t want_tail_p,
+    uintptr_t new_tail_p,
+    uintptr_t token_map,
+    uintptr_t mult,
+    uintptr_t primes,
+    uintptr_t offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    uintptr_t w,
+    int64_t w_stride,
+    uintptr_t sc,
+    int64_t sc_stride,
+    int64_t num_rows,
+    int64_t dim,
+    int64_t n_scales,
+    uintptr_t exp_t,
+    uintptr_t zero_t,
+    uintptr_t byte_t,
+    int64_t gaps,
+    const std::vector<uintptr_t>& outs,
+    int64_t q,
+    int threads,
+    bool use_fast) {
+    JobHead r;
+    double hash_us = 0, tile_us = 0;
+    {
+        py::gil_scoped_release nogil;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<int64_t> ids64;
+        const int64_t* ids = reinterpret_cast<const int64_t*>(ids_p);
+        if (ids_int32) {
+            const int32_t* i32 = reinterpret_cast<const int32_t*>(ids_p);
+            ids64.assign(i32, i32 + s);
+            ids = ids64.data();
+        }
+        std::vector<int64_t> h;
+        r = job_head(
+            ids,
+            s,
+            valid,
+            reinterpret_cast<const int64_t*>(tail_p),
+            reinterpret_cast<const int64_t*>(want_tail_p),
+            reinterpret_cast<int64_t*>(new_tail_p),
+            reinterpret_cast<const int64_t*>(token_map),
+            reinterpret_cast<const int64_t*>(mult),
+            reinterpret_cast<const int64_t*>(primes),
+            reinterpret_cast<const int64_t*>(offsets),
+            tail_len,
+            vocab,
+            m,
+            heads,
+            pad_id,
+            dead,
+            num_rows,
+            h,
+            threads);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (r.bad_ids == 0 && r.bad_rows == 0) {
+            const PackTables pt{
+                reinterpret_cast<const int32_t*>(exp_t),
+                reinterpret_cast<const uint8_t*>(zero_t),
+                reinterpret_cast<const uint8_t*>(byte_t),
+                gaps};
+            static std::mutex fp_mutex;
+            static std::unique_ptr<FastPack> fp;  // (the tables are module constants: built once)
+            const FastPack* fast = nullptr;
+            if (use_fast) {
+                std::lock_guard<std::mutex> lk(fp_mutex);
+                if (!fp) {
+                    fp = std::make_unique<FastPack>(pt);
+                }
+                fast = fp->ok ? fp.get() : nullptr;
+            }
+            RawTileArgs ra{
+                reinterpret_cast<const uint8_t*>(w),
+                w_stride,
+                reinterpret_cast<const uint8_t*>(sc),
+                sc_stride,
+                num_rows,
+                dim,
+                n_scales,
+                pt,
+                fast,
+                h.data(),
+                (m - 1) * heads,
+                r.valid,
+                q,
+                {}};
+            for (auto p : outs) {
+                ra.outs.push_back(reinterpret_cast<uint8_t*>(p));
+            }
+            run_raw_tile(ra, threads);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        hash_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        tile_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
+    }
+    return py::make_tuple(r.valid, r.bad_ids, r.bad_rows, r.tail_ok, hash_us, tile_us);
 }
 
 void pack(
@@ -572,6 +878,7 @@ void pack(
     const uint8_t* ZT = reinterpret_cast<const uint8_t*>(zero_t);  // (bool bytes)
     const uint8_t* BT = reinterpret_cast<const uint8_t*>(byte_t);  // [256, gaps]
     const int64_t per_scale = d / n_scales;
+    const PackTables pt{ET, ZT, BT, gaps};
     pool().parallel_for((n + kPackBlock - 1) / kPackBlock, threads, [&](int64_t b) {
         const int64_t r1 = std::min(n, (b + 1) * kPackBlock);
         for (int64_t r = b * kPackBlock; r < r1; ++r) {
@@ -579,19 +886,7 @@ void pack(
             const uint8_t* sr = S + r * s_stride;
             uint8_t* mr = M + r * m_stride;
             for (int64_t k = 0; k < d / 16; ++k) {
-                const int32_t sc = sr[(k * 16) / per_scale];
-                int64_t mx = 0;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t v = wr[k * 16 + j];
-                    if (!ZT[v]) {
-                        mx = std::max<int64_t>(mx, ET[v] + sc);
-                    }
-                }
-                E[r * e_stride + k] = static_cast<uint8_t>(mx);
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t v = wr[k * 16 + j];
-                    mr[k * 16 + j] = ZT[v] ? 0 : BT[v * gaps + std::min<int64_t>(mx - (ET[v] + sc), gaps - 1)];
-                }
+                E[r * e_stride + k] = pack16(wr + k * 16, sr[(k * 16) / per_scale], pt, mr + k * 16);
             }
         }
     });
@@ -605,5 +900,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("hash_tile_chips", &hash_tile_chips, nogil);
     mod.def("pack", &pack, nogil);
     mod.def("engram_job", &engram_job);  // (releases the GIL itself: it builds its result tuple after)
+    mod.def("engram_job_raw", &engram_job_raw);  // (the same: ENGRAM_TABLE=shared's raw table)
     mod.def("set_spin_us", [](int64_t us) { pool().spin_us.store(us); });
 }

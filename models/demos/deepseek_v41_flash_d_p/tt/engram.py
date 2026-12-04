@@ -17,7 +17,8 @@ This runs in the device model's ``begin_chunk(tokens, start)`` (agent rule 5: a 
 
 Where the table is read from (ENGRAM_TABLE; bringup/ENGRAM_HOST_PATH.md): mmap = the checkpoint mapping with
 MADV_RANDOM over the table's bytes (one 4 KB page a row; the kernel's read-ahead would fault in up to read_ahead_kb a
-random 256-byte row: ~7 s a 5120-token chunk cold on the QB, so the mapping never reads ahead); resident = the table held in
+random 256-byte row: ~7 s a 5120-token chunk cold on the QB, so the mapping never reads ahead); shared = rel7's table in the same process (its load_ram copy;
+pone DSV41_PONE_ENGRAM_SHARE=1), read like mmap's, P holds no table; resident = the table held in
 anonymous memory from build on (4 KB pages unless ENGRAM_HUGEPAGES=on; the file pages it read dropped from the page cache;
 with ENGRAM_BUILD=background built on one thread while the weights load, the first chunk waits for it): with
 ENGRAM_ROWS=bfp8 already as bfloat8_b (272 B a row, exponents next to the magnitudes; tt/engram_bfp8.py), the chunk's
@@ -61,6 +62,52 @@ def _host_impl():
     else:
         from . import engram_bfp8 as impl
     return impl
+
+
+# ---------------------------------------------------------------------- ENGRAM_TABLE=shared (pone, tail 12-03: Engram sharing)
+# One host table for the whole process: rel7's (the D model's) raw table, its load_ram copy (or its mapping), read by P per chunk the
+# way the mmap mode reads the checkpoint: gather the e4m3 / e8m0 bytes, pack bfloat8_b (pack_rows), tile. The bytes equal the resident
+# packed table's (that table is pack_rows of the same bytes), and rel7 keeps its exact rows: bit-exact on both sides
+# (relpf/pone/audit_tail.md "Engram sharing" E4). Installed by the pone wire (DSV41_PONE_ENGRAM_SHARE=1) before P is built.
+_SHARED = None  # provider(layer) -> (weight uint8 [N, 256] e4m3 bits, scale uint8 [N, dim / 32] e8m0 bits)
+
+
+def install_shared(provider) -> None:
+    """``provider(layer)`` -> the raw table bytes of an engram layer as uint8 views (read at every gather: a table that moves from
+    its mapping into RAM while P runs is followed); None uninstalls."""
+    global _SHARED
+    _SHARED = provider
+
+
+def shared_installed() -> bool:
+    return _SHARED is not None
+
+
+def tail_from_history(history, start: int, tail: torch.Tensor, token_map: torch.Tensor) -> torch.Tensor:
+    """P's own engram tail at ``start``: ``tail`` (a new tail, DEAD everywhere) with its last positions = the compressed ids of the
+    raw ids ``history[start - len(tail) : start]`` (fewer at the sequence start: those stay DEAD). The image sentinel's token-map
+    entry is DEAD (vision_p.enable_engram_sentinel), so an image position is DEAD as in rel7's history."""
+    last = history[max(0, start - tail.shape[0]) : start]
+    if last.numel():
+        tail[-last.numel() :] = token_map[last]
+    return tail
+
+
+def engram_tail(history, start: int, rows, tail_src=None, check: bool = False, layer=None) -> torch.Tensor:
+    """the tail a chunk at ``start`` hashes with (DS41DeviceState.note_tokens, per engram layer ``rows``): P's own from its history,
+    or with ``tail_src`` (pone Engram sharing, DSV41_PONE_ENGRAM_SHARE=1: ``tail_src(start, n)`` = the compressed ids from rel7's n-gram
+    history of the request's user) that one: one history. ``check``: the own tail is computed too and a difference raises (the A/B).
+    """
+    if tail_src is None:
+        return tail_from_history(history, start, rows.new_tail(), rows.hasher.token_map)
+    shared = tail_src(start, rows.new_tail().shape[0]).long()
+    if check:
+        own = tail_from_history(history, start, rows.new_tail(), rows.hasher.token_map)
+        if not torch.equal(shared, own):
+            raise RuntimeError(
+                f"pone Engram sharing: layer {layer} tail at {start} from rel7's history {shared.tolist()} != P's own {own.tolist()}"
+            )
+    return shared
 
 
 def _build_in_background(fn):
@@ -230,8 +277,24 @@ class TtEngramRows:
         self.weight, self.scale, self._packed = table.weight, table.scale, None
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
         self._staged_tp = None  # HOST_HIDE=on (P.78): the per-chip staging host tensor (_staging_tp)
+        self._pre = None  # ENGRAM_PREPACK=on: (tokens, tail, future of _host_tp) of the next chunk, computed ahead on the engram worker
         ck = getattr(table, "ckpt", None)
-        if self.mode == "mmap":
+        if self.mode == "shared":  # (no table of P's own: rel7's bytes through install_shared, checked here once)
+            if _SHARED is None:
+                raise RuntimeError(
+                    "ENGRAM_TABLE=shared: no shared table installed (the pone wire installs rel7's, DSV41_PONE_ENGRAM_SHARE=1)"
+                )
+            w, sc = _SHARED(layer)
+            if (
+                tuple(w.shape) != (table.num_rows, table.dim)
+                or tuple(sc.shape) != tuple(table.scale.shape)
+                or w.dtype != torch.uint8
+            ):
+                raise ValueError(
+                    f"ENGRAM_TABLE=shared: layer {layer} table {tuple(w.shape)} / {tuple(sc.shape)} {w.dtype}, P expects "
+                    f"{(table.num_rows, table.dim)} / {tuple(table.scale.shape)} uint8"
+                )
+        elif self.mode == "mmap":
             madvise_random(ck, layer)
         elif self.mode == "resident" and self.format == "bfp8":
 
@@ -256,23 +319,47 @@ class TtEngramRows:
             p = self._packed = p.result()
         return p
 
+    def _raw_job(self) -> bool:
+        """ENGRAM_TABLE=shared with the C++ host path and ENGRAM_SHARED_JOB=one: fill_tp / the prepack job are one fill_job_raw call."""
+        return (
+            self.mode == "shared"
+            and settings.get("ENGRAM_HOST_IMPL") == "cpp"
+            and settings.get("ENGRAM_SHARED_JOB") == "one"
+        )
+
+    def table_bytes(self):
+        """(weight, scale) uint8: rel7's shared table (ENGRAM_TABLE=shared, read now: it may have moved into RAM since the last
+        chunk), else this layer's own."""
+        if self.mode == "shared":
+            return _SHARED(self.layer)
+        return self.weight, self.scale
+
     def gather(self, ids: torch.Tensor):
         """The 8-bit table bytes of ids [...] in their order: (e4m3 [n, dim], e8m0 [n, dim / 32]) uint8, the gather
-        split over self.threads, from self.weight / scale."""
+        split over self.threads, from self.weight / scale (ENGRAM_TABLE=shared: rel7's table)."""
+        weight, scale = self.table_bytes()
         flat = ids.reshape(-1)
         n = flat.numel()
+        dead = (
+            flat < 0
+        )  # (-1: an image position, P_VIS: a zero row, as the packed gather's; packs to exponent 0, magnitudes 0)
+        if n and bool(dead.any()):
+            assert int(flat.min()) >= -1, "engram row out of range"
+            w, s = self.gather(flat.clamp(min=0))
+            w[dead], s[dead] = 0, 0
+            return w, s
         assert int(flat.min()) >= 0 and int(flat.max()) < self.table.num_rows, "engram row out of range"
         order = torch.argsort(flat)  # sorted reads: neighbouring rows share pages
         sids = flat[order]
         w = torch.empty(n, self.table.dim, dtype=torch.uint8)
-        s = torch.empty(n, self.scale.shape[1], dtype=torch.uint8)
+        s = torch.empty(n, scale.shape[1], dtype=torch.uint8)
         k = max(1, min(self.threads, n))
         edges = [n * j // k for j in range(k + 1)]
 
         def part(j):
             a, b = edges[j], edges[j + 1]
-            w[order[a:b]] = self.weight[sids[a:b]]
-            s[order[a:b]] = self.scale[sids[a:b]]
+            w[order[a:b]] = weight[sids[a:b]]
+            s[order[a:b]] = scale[sids[a:b]]
 
         if self.pool is None or k == 1:
             part(0) if k == 1 else [part(j) for j in range(k)]
@@ -547,10 +634,19 @@ class TtEngramRows:
             ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _staging_tp(self, q: int):
+    def _staging_tp(self, q: int, slot: int = 0):
         """HOST_HIDE=on: (the mesh host tensor of [1, 1, q, width] bfloat8_b per chip, every chip its own bytes; per chip
         in row-major mesh order a writable uint8 view, and the same views as a tuple of numpy arrays), made once a
-        layer (as ``_staging``: no copy a chunk)."""
+        layer (as ``_staging``: no copy a chunk). ``slot`` 1: ENGRAM_PREPACK's second set (the next chunk's bytes are written
+        while this chunk's set may still be read)."""
+        if slot:
+            alt = getattr(self, "_staged_tp_alt", None)
+            if alt is None or alt._staged_tp is None or alt._staged_tp[0] != q:
+                alt = object.__new__(type(self))
+                alt.mesh, alt.width, alt._staged_tp = self.mesh, self.width, None
+                type(self)._staging_tp(alt, q)
+                self._staged_tp_alt = alt
+            return alt._staged_tp[1:4]
         if self._staged_tp is None or self._staged_tp[0] != q:
             n_chips = int(self.mesh.get_num_devices())
             nbytes = q * self.width * 17 // 16
@@ -570,12 +666,26 @@ class TtEngramRows:
         """Worker thread, HOST_HIDE=on (P.78): ``fill`` into ``allocate_tp``'s rows: the numba hash, one compiled
         gather + tiling call for every chip's share (resident table; mmap: host_bfp8 then the tile bytes per share)
         and one upload of 1 / TP of ``fill``'s bytes (each chip its own share; ``fill`` sends every mesh row's rows to
-        all TP chips of the row). The bytes of chip (r, c) are ``fill``'s rows [c q, (c+1) q) of mesh row r."""
-        from .engram_bfp8 import tile_bytes
-
-        tile_rows_chips = _host_impl().tile_rows_chips
+        all TP chips of the row). The bytes of chip (r, c) are ``fill``'s rows [c q, (c+1) q) of mesh row r. ENGRAM_PREPACK=on: a
+        prepack_submit of exactly these tokens and tail leaves only the upload."""
         times = {}
         t0 = time.perf_counter()
+        if self._raw_job() and self._pre is None:
+            # ENGRAM_TABLE=shared, ENGRAM_SHARED_JOB=one: the same one-call job over rel7's raw table (gather + pack + tile fused)
+            from .engram_host_cpp import fill_job_raw
+
+            q = tokens.numel() // int(self.mesh.get_num_devices())
+            host, views, outs = self._staging_tp(q)
+            w, sc = self.table_bytes()
+            t0b = time.perf_counter()
+            _, t = fill_job_raw(
+                self.hasher, self.layer, tokens, tail, w, sc, outs, q, threads or self.threads, valid, want_tail
+            )
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
+            t0 = time.perf_counter()
+            _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+            times["upload"] = (time.perf_counter() - t0) * 1e3
+            return times
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
             # ENGRAM_HOST_IMPL=cpp: the whole host job in ONE C++ call (valid prefix, tail check, hash, range check,
             # gather into every chip's share), no torch operation around it: the GIL is taken back once after it and
@@ -594,12 +704,47 @@ class TtEngramRows:
             _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
             times["upload"] = (time.perf_counter() - t0) * 1e3
             return times
+        pre, self._pre = self._pre, None
+        if (
+            pre is not None
+        ):  # ENGRAM_PREPACK=on: this chunk's bytes computed ahead (the same _host_tp, the same staging), if it is that chunk
+            p_tokens, p_tail, fut = pre
+            res = (
+                fut.result()
+            )  # (one FIFO worker: done before this job; a miss still waits, so it never writes the staging after us)
+            if torch.equal(p_tokens, tokens.reshape(-1)) and torch.equal(p_tail, tail.long()):
+                host, new_tail, pt = res
+                times.update({"pre_" + k: v for k, v in pt.items()}, prepacked=1.0)
+                assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (
+                    self.layer,
+                    new_tail,
+                    want_tail,
+                )
+                t0 = time.perf_counter()
+                _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+                times["upload"] = (time.perf_counter() - t0) * 1e3
+                return times
+            times["prepack_miss"] = 1.0
+        host, new_tail = self._host_tp(tokens, tail, valid, threads, times, t0)
+        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
+        t0 = time.perf_counter()
+        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+        times["upload"] = (time.perf_counter() - t0) * 1e3
+        return times
+
+    def _host_tp(self, tokens, tail, valid, threads, times: dict, t0: float, slot: int = 0):
+        """fill_tp's host work below its C++ one-call path: hash, gather (+ pack from the raw bytes), tile every chip's share into the
+        TP staging (``slot``: _staging_tp's) -> (the staging host tensor, new tail). Also ENGRAM_PREPACK's job (the same bytes, computed
+        one chunk ahead into slot 1)."""
+        from .engram_bfp8 import tile_bytes
+
+        tile_rows_chips = _host_impl().tile_rows_chips
         ids = tokens.reshape(-1).long()
         s = ids.shape[0]
         valid = self._valid(ids, valid)
         n_chips = int(self.mesh.get_num_devices())
         q = s // n_chips
-        host, views, outs = self._staging_tp(q)
+        host, views, outs = self._staging_tp(q, slot)
         if self._packed is not None:
             packed = self.packed
             t0b = time.perf_counter()
@@ -612,17 +757,38 @@ class TtEngramRows:
             times.update(
                 build_wait=(t0b - t0) * 1e3, hash=(t1 - t0b) * 1e3, lookup_pack=(time.perf_counter() - t1) * 1e3
             )
+        elif self._raw_job():  # (ENGRAM_PREPACK's job with ENGRAM_SHARED_JOB=one: the one-call raw job into this slot)
+            from .engram_host_cpp import fill_job_raw
+
+            w, sc = self.table_bytes()
+            t0b = time.perf_counter()
+            nt, t = fill_job_raw(
+                self.hasher, self.layer, ids, tail.long().contiguous(), w, sc, outs, q, threads or self.threads, valid
+            )
+            new_tail = torch.from_numpy(nt)
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
         else:
             exps, mags, new_tail = self.host_bfp8(tokens, tail, valid, times, threads=threads, fast=True)
             t1 = time.perf_counter()
             for k in range(n_chips):
                 views[k].copy_(tile_bytes(exps[k * q : (k + 1) * q], mags[k * q : (k + 1) * q]))
             times["pack"] = times.get("pack", 0.0) + (time.perf_counter() - t1) * 1e3
-        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
-        t0 = time.perf_counter()
-        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
-        times["upload"] = (time.perf_counter() - t0) * 1e3
-        return times
+        return host, new_tail
+
+    def prepack_submit(self, pool, tokens: torch.Tensor, tail: torch.Tensor, threads=None) -> None:
+        """ENGRAM_PREPACK=on: the next chunk's fill_tp host work (``_host_tp``: hash, gather, pack, tile into the TP staging) on the engram
+        worker now, behind this chunk's jobs; the next fill_tp of the same tokens and tail only uploads it (else recomputes: a miss)
+        """
+        tokens, tail = tokens.reshape(-1).clone(), tail.long().clone()
+
+        def job():
+            times = {}
+            t0 = time.perf_counter()
+            host, new_tail = self._host_tp(tokens, tail, None, threads, times, t0, slot=1)
+            times["total"] = (time.perf_counter() - t0) * 1e3
+            return host, new_tail, times
+
+        self._pre = (tokens, tail, pool.submit(job))
 
     def __call__(self, tokens: torch.Tensor, tail: torch.Tensor, valid: int | None = None):
         """begin_chunk work for this layer: (device rows [1, 1, S/SP, width] in ENGRAM_ROWS' format, new tail)."""

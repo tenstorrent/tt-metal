@@ -331,6 +331,11 @@ class DS41DeviceState:
         self.tail = {i: model.engram[i].new_tail() for i in model.engram}
         self.tokens = None
         self.history = None  # this slot's real token ids by position (host; the engram tail of any start)
+        # pone Engram sharing (DSV41_PONE_ENGRAM_SHARE=1, tail 12-03): ``tail_src(start, n)`` -> the compressed ids of the n positions
+        # before ``start`` from rel7's n-gram history of the request's user (DEAD where a position does not exist / is an image), set by
+        # the wire per chunk: one history. ``tail_check``: also compute the own tail and raise on a difference (the device A/B)
+        self.tail_src = None
+        self.tail_check = False
         # P.87 (ENGRAM_DEVICE=on): the slot's id history on the device (made at its first device-path chunk), and
         # where the engram tails are current: "host" (st.tail / history; a device chunk first takes them over as an
         # explicit tail), "device" (the device history; a host-path chunk first reads it back), "both"
@@ -378,12 +383,11 @@ class DS41DeviceState:
             self.history = torch.zeros(self.max_seq, dtype=torch.int64)
         self.history[start:end] = tokens.reshape(-1)[: end - start].long()
         self.engram_where = "host"
+        from .engram import engram_tail
+
+        # (tail_src: pone Engram sharing, one history = rel7's; tt/engram.engram_tail)
         for i, rows in self.model.engram.items():
-            t = rows.new_tail()
-            last = self.history[max(0, start - t.shape[0]) : start]
-            if last.numel():
-                t[-last.numel() :] = rows.hasher.token_map[last]
-            self.tail[i] = t
+            self.tail[i] = engram_tail(self.history, start, rows, self.tail_src, self.tail_check, i)
 
     def device_engram(self, start: int):
         """P.87: (the device id history, the explicit tail tensor or None) for a device-path chunk at ``start``; a slot
@@ -1224,6 +1228,9 @@ class TtDS41Model:
 
             self._engram_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-async")
         self.engram_times = {}
+        # per layer the SUM of every chunk's engram times (ms; "n" chunks, "prepacked" / "prepack_miss" counts): the pone Engram
+        # sharing A/B's stage split (hash / lookup / pack / upload / wait, pre_* for the prepacked jobs)
+        self.engram_acc = {}
         # HOST_HIDE=on (P.78; with ENGRAM_ASYNC=on): every engram layer's job hashes in numba and gathers on
         # HOST_HIDE_THREADS threads (the device idles for the first one after layer 0); every later engram layer's job is held
         # (_engram_pending) until the main thread has launched HOST_HIDE_DEFER layers past the first engram layer, so
@@ -1943,6 +1950,32 @@ class TtDS41Model:
                 self._engram_pending[i] = job
         self._hide_trigger = None if first is None else first + self._hide_defer
 
+    def engram_prepack(self, tokens: torch.Tensor, start: int) -> int:
+        """ENGRAM_PREPACK=on (pone Engram sharing): the next chunk's engram host bytes (natural-order ids ``tokens`` [chunk], pad past its
+        end, at ``start``) computed on the engram worker now, behind this chunk's jobs, for every HOST_HIDE TP layer without packed rows;
+        its tail = what note_tokens will give at ``start`` (engram_tail: the shared source when bound, else P's history, which holds
+        [0, start) by now). -> layers queued (0: off / not applicable)."""
+        if (
+            settings.get("ENGRAM_PREPACK") != "on"
+            or self._engram_pool is None
+            or not self._host_hide
+            or not self.engram
+        ):
+            return 0
+        from .engram import engram_tail
+
+        st = self.state
+        if st is None or (start > 0 and st.history is None):
+            return 0
+        n = 0
+        for i, rows in self.engram.items():
+            if i not in self._engram_full or rows._packed is not None:
+                continue
+            tail = rows.new_tail() if start == 0 else engram_tail(st.history, start, rows, st.tail_src, False, i)
+            rows.prepack_submit(self._engram_pool, tokens, tail, self._hide_threads)
+            n += 1
+        return n
+
     def _submit_pending(self) -> None:
         """HOST_HIDE=on (P.78): every held engram job to the worker, layer order."""
         for i in sorted(self._engram_pending):
@@ -1966,6 +1999,10 @@ class TtDS41Model:
         times = job.result()
         times["wait"] = (time.perf_counter() - t0) * 1e3
         self.engram_times[layer] = times
+        acc = self.engram_acc.setdefault(int(layer), {})
+        for k, v in times.items():
+            acc[k] = acc.get(k, 0.0) + float(v)
+        acc["n"] = acc.get("n", 0) + 1
 
     def prefetch_history(self) -> None:
         """HISTORY_GATHER_HIDE=on (P.75; STATIC_TABLES=off, HISTORY_GATHER=rows): every gathered source's history
