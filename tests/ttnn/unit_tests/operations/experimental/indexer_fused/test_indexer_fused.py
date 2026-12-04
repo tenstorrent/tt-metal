@@ -19,6 +19,8 @@
 - post_commit marks the fast tier: one production cell per model on the TP ring, a Ring refusal and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
+- Contract: the refusals (support contract, default 32x32 tiles, tensors on every device of the mesh), resources that
+  hold no L1 between calls, and the outputs' placement labels (those of the ops the stem replaces).
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     NUM_USERS,
     TILE,
     IndexerCase,
+    create_ttnn_input_tensor,
     cell_feasible,
     system_mesh_shape,
     tp_axis_of,
@@ -490,7 +493,7 @@ def test_cache_slot_addressing(slot, layer, sp_axis, mesh_device):
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
 def test_deterministic(sp_axis, mesh_device):
     """The same call three times is bit-identical on every device: q, head weights and the cache (no race between
-    the projections and the transport, no stale scratch from the previous call)."""
+    the projections and the transport, no stale landing data from the previous call)."""
     case = _regression_case(mesh_device, sp_axis)
 
     def snapshot():
@@ -557,6 +560,18 @@ def _refusals():
     def one_output(case):
         return {"output_tensors": [None]}
 
+    def hidden_16x32_tiles(case):
+        case.tt_hidden = create_ttnn_input_tensor(case.hidden, case.mesh, dtype=ttnn.bfloat16, tile=ttnn.Tile((16, 32)))
+        return {}
+
+    def weights_proj_row_major(case):
+        case.tt_weights_proj = ttnn.to_layout(case.tt_weights_proj, ttnn.ROW_MAJOR_LAYOUT)
+        return {}
+
+    def slot_on_one_device(case):
+        case.tt_slot = ttnn.combine_device_tensors(tensors=ttnn.get_device_tensors(case.tt_slot)[:1])
+        return {}
+
     return [
         pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
         pytest.param(lofi, NotImplementedError, "math_fidelity", id="lofi"),
@@ -565,6 +580,9 @@ def _refusals():
         pytest.param(slot_bf16, ValueError, "slot_idx must be a uint32", id="slot_bf16"),
         pytest.param(valid_in_l1, ValueError, "valid_global must be a uint32", id="valid_in_l1"),
         pytest.param(one_output, ValueError, "output_tensors must hold 2 entries", id="one_output"),
+        pytest.param(hidden_16x32_tiles, NotImplementedError, "hidden_states must use the default 32x32", id="tile16"),
+        pytest.param(weights_proj_row_major, NotImplementedError, "weights_proj must use the default", id="wp_rm"),
+        pytest.param(slot_on_one_device, ValueError, "slot_idx must be stored on every device", id="slot_part"),
     ]
 
 
@@ -594,19 +612,79 @@ def test_trace_replay(sp_axis, mesh_device):
     """Production prefill captures the op once and replays it for every chunk, changing only the contents of the
     hidden / qr buffers and the three position tensors. Capture on the first chunk, then replay the whole schedule:
     every chunk's q, head weights and cache write must match the reference for that chunk's positions. A position
-    read on the host (frozen into the capture) writes every chunk at the first chunk's offset."""
+    read on the host (frozen into the capture) writes every chunk at the first chunk's offset. The op allocates
+    nothing but its outputs (its exchange buffers are circular buffers of the program), so an L1 tensor allocated
+    after the capture survives the replays."""
     mesh = mesh_device
     case = _regression_case(mesh, sp_axis)
-    scratch = case.scratch()
-    output = case.call(scratch_tensor=scratch)  # compile outside the capture; its outputs are reused
+    output = case.call()  # compile outside the capture; its outputs are reused
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-    case.call(scratch_tensor=scratch, output_tensors=list(output))
+    case.call(output_tensors=list(output))
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    marker = torch.full((1, 1, 1024, 1024), 7.0, dtype=torch.bfloat16)
+    tt_marker = ttnn.from_torch(
+        marker,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
     try:
         for chunk in range(len(case.schedule)):
             case.load_chunk(chunk)
             before = case.read_cache()
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
             case.check(output, chunk, before)
+        for dev, t in enumerate(ttnn.get_device_tensors(tt_marker)):
+            assert torch.equal(
+                ttnn.to_torch(t), marker
+            ), f"device {dev}: an L1 tensor allocated after the capture changed"
     finally:
         ttnn.release_trace(mesh, tid)
+        ttnn.deallocate(tt_marker)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_resources_keep_no_l1(sp_axis, mesh_device):
+    """The resources hold only the counters and mailboxes (L1_SMALL when the mesh has room there), and a call
+    allocates nothing but its DRAM outputs: L1 holds no exchange buffer between calls."""
+    case = _regression_case(mesh_device, sp_axis)
+    before = mesh_device.lowest_occupied_compute_l1_address()
+    case.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+    with_res = mesh_device.lowest_occupied_compute_l1_address()
+    if before is not None and with_res is not None:
+        assert before - with_res <= 4096, f"resources took {before - with_res} B of L1 per core"
+    cache_before = case.read_cache()
+    output = case.call()
+    case.check(output, 0, cache_before)
+    for t in output:
+        ttnn.deallocate(t)
+    assert mesh_device.lowest_occupied_compute_l1_address() == with_res, "a call left L1 occupied"
+
+
+def _placements(t):
+    return [repr(p) for p in t.tensor_topology().placements()]
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_output_topology(sp_axis, mesh_device):
+    """The outputs carry the labels of the ops the stem replaces: q that of linear(qr, wq_b), the head weights that of
+    matmul_reduce_scatter_prefill(hidden_states, weights_proj) scattering the rows (dim 2) over the TP axis."""
+    case = _regression_case(mesh_device, sp_axis)
+    q, weights = case.call()
+    want_q = ttnn.linear(case.tt_qr, case.tt_wq_b)
+    want_w = ttnn.experimental.matmul_reduce_scatter_prefill(
+        case.tt_hidden,
+        case.tt_weights_proj,
+        cluster_axis=case.tp_axis,
+        scatter_dim=-2,
+        topology=ttnn.Topology.Linear,
+        num_links=1,
+    )
+    assert _placements(q) == _placements(want_q), f"q {_placements(q)}, linear gives {_placements(want_q)}"
+    assert _placements(weights) == _placements(
+        want_w
+    ), f"weights {_placements(weights)}, matmul_reduce_scatter_prefill gives {_placements(want_w)}"
+    for t in (q, weights, want_q, want_w):
+        ttnn.deallocate(t)

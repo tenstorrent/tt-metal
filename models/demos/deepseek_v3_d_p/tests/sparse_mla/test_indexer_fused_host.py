@@ -12,7 +12,8 @@ start (synchronized), it records:
   - e2e: call to the end of ttnn.synchronize_device (host dispatch plus whatever device time it does not hide);
   - burst: BURST stem calls back to back, then one synchronize, per call (steady eager throughput: host and device
     overlap).
-Medians over ITERS calls after WARMUP. INDEXER_BENCH_LABEL names the build in the JSON file name (e.g. generic,
+Medians over ITERS calls after WARMUP, at every rows-per-SP-chip size of test_indexer_stem; a size the chain refuses
+records the refusal. INDEXER_BENCH_LABEL names the build in the JSON file name (e.g. generic,
 native).
 """
 
@@ -150,13 +151,17 @@ def _measure(mesh, stem, args):
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2", "8x4")), indirect=True)
-def test_indexer_host(request, mesh_device, device_params, variant, config_only):
-    case = _case(mesh_device, device_params, variant, config_only)
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, rows",
+    _params(("1x4", "2x2", "8x4"), sweep=True),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_indexer_host(request, mesh_device, device_params, variant, rows, config_only):
+    case = _case(mesh_device, device_params, variant, config_only, rows)
     clock = _hold_clock(request, variant)
     mla, idx = case.mla, case.mla._indexer
     qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
-    chunk, cache = _sizes(mesh_device)
+    chunk, cache = _sizes(mesh_device, rows)
     start, end = cache, cache + chunk
     meta = [idx._fused_position(v) for v in (0, start, end)]
     args = (
@@ -179,13 +184,20 @@ def test_indexer_host(request, mesh_device, device_params, variant, config_only)
         "mesh": mesh,
         "build": LABEL,
         "host_clock": clock.status,
+        "rows_per_sp_chip": rows,
         "chunk": chunk,
         "cache": cache,
         "iters": ITERS,
         "burst": BURST,
     }
     for name, stem in (("chain", idx._chain_stem), ("fused", idx._fused_stem)):
-        result[name] = _measure(mesh_device, stem, args)
+        try:
+            result[name] = _measure(mesh_device, stem, args)
+        except RuntimeError as e:
+            assert name == "chain", e
+            result["chain_refused"] = str(e).split("\n")[0]
+            print(f"\n{variant.name} chain refused at {rows} rows: {result['chain_refused']}")
+            continue
         print(f"\n{variant.name} {mesh} {LABEL} {name}: {json.dumps(result[name])}")
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"host_{mesh}_{variant.name}_{LABEL}.json").write_text(json.dumps(result, indent=1))
+    (OUT / f"host_{mesh}_{variant.name}_{rows}_{LABEL}.json").write_text(json.dumps(result, indent=1))

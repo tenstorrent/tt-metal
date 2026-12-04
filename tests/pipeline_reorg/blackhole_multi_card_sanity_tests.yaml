@@ -70,7 +70,8 @@
 
 - name: ttnn indexer_fused fast tests (QB2 only)
   # The post_commit tier: each model's production cell on the 1x4 TP ring, a Ring refusal and the input refusals. The
-  # full suite, the rows-per-chip sweep and the perf gates run in the Blackhole E2E job (bh-qb2-ttnn-indexer-fused).
+  # full suite, the rows-per-chip sweep and the perf gates run in the L2 nightly (ops_unit_tests.yaml,
+  # dp_op_unit_tests).
   cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -m post_commit -v --timeout=300
   skus:
     bh_quietbox_2:

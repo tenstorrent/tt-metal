@@ -79,9 +79,6 @@ struct IndexerFusedInputs {
     const std::optional<Tensor>& sin_matrix;
     const std::optional<Tensor>& trans_matrix;
     const std::optional<Tensor>& rotation;
-    // Exchange scratch on the A cells (exchange_scratch_spec): the caller's scratch_tensor, or one the entry
-    // allocated for this call.
-    const Tensor& scratch;
     // Preallocated outputs in return order: q (1, H, S/G, 128) bf8, weights (1, 1, S/G, H) bf16.
     const std::optional<Tensor>& q_output;
     const std::optional<Tensor>& weights_output;

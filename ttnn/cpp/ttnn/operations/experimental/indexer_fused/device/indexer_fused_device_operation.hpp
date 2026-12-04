@@ -30,14 +30,19 @@ struct IndexerFusedDeviceOperation {
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
-    // Given outputs, in-place refusal and the exchange scratch against the plan.
+    // Every tensor on the full mesh, the given outputs and the in-place refusal; the same on a hit (the key fixes the
+    // plan, not where the tensors are stored).
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes the plan and the scratch spec; the given outputs and the scratch's placement are checked again.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    // The labels of the ops the stem replaces: q as linear(qr, wq_b) labels it; weights as
+    // matmul_reduce_scatter_prefill labels hidden_states @ weights_proj reduce-scattered over tp_axis along the rows
+    // (dim 2).
+    static std::vector<tt::tt_metal::TensorTopology> compute_output_topologies(
+        const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 

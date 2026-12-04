@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -35,6 +36,7 @@
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/global_semaphore.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused {
@@ -77,25 +79,6 @@ KernelDescriptor::RTArgList as_arg_list(const ArgVec& values) {
 
 Buffer* optional_buffer(const std::optional<Tensor>& t) { return t.has_value() ? t->buffer() : nullptr; }
 
-// One scratch-backed CB of the exchange: its id, tile offset in the cell's scratch shard and its tiles.
-struct ExchangeCb {
-    uint32_t id;
-    uint32_t offset_tiles;
-    uint32_t tiles;
-};
-
-std::array<ExchangeCb, 5> exchange_cbs(const pl::Plan& plan) {
-    const uint32_t k_tiles = plan.R * kTileRowTiles;
-    const uint32_t w_tiles = plan.R * plan.Hw;
-    return {{
-        {ifa::cb::KW_SEND, pl::kSendOffsetTiles, plan.R * plan.E},
-        {ifa::cb::LAND_K_FWD, pl::landing_offset_tiles(plan, 0, pl::FWD), k_tiles},
-        {ifa::cb::LAND_K_BWD, pl::landing_offset_tiles(plan, 0, pl::BWD), k_tiles},
-        {ifa::cb::LAND_W_FWD, pl::landing_offset_tiles(plan, 1, pl::FWD), w_tiles},
-        {ifa::cb::LAND_W_BWD, pl::landing_offset_tiles(plan, 1, pl::BWD), w_tiles},
-    }};
-}
-
 // The neighbour of `coord` along its TP group in direction dir, if any.
 std::optional<ttnn::MeshCoordinate> tp_peer(const pl::Plan& plan, const ttnn::MeshCoordinate& coord, uint32_t dir) {
     const auto st = pl::st_of(coord[0], coord[1], plan.in.sp_axis);
@@ -137,28 +120,42 @@ CoreRangeSet resources_port_row(const distributed::MeshDevice& mesh) {
     return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, 0)));
 }
 
-TensorSpec resources_mailbox_spec(const distributed::MeshDevice& mesh) {
+TensorSpec resources_mailbox_spec(const distributed::MeshDevice& mesh, BufferType buffer_type) {
     const CoreCoord grid = mesh.compute_with_storage_grid_size();
     const auto gx = static_cast<uint32_t>(grid.x);
     const auto gy = static_cast<uint32_t>(grid.y);
     const uint32_t words = (gx - pl::kQGridX) * (gy - 1) * pl::kMailboxSlotBytes / sizeof(uint32_t);
     const MemoryConfig mb_mc(
         TensorMemoryLayout::HEIGHT_SHARDED,
-        BufferType::L1,
+        buffer_type,
         ShardSpec(resources_port_row(mesh), {1, words}, ShardOrientation::ROW_MAJOR));
     return TensorSpec(ttnn::Shape({gx, words}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), mb_mc));
 }
 
 IndexerFusedResources create_resources(distributed::MeshDevice& mesh) {
-    const TensorSpec spec = resources_mailbox_spec(mesh);
+    // The counters and mailboxes live as long as the resources: in L1_SMALL, out of the L1 that circular buffers and
+    // other ops use, when the mesh has an L1_SMALL region with room for them; else in L1.
+    constexpr uint32_t kCounters = 5;
+    BufferType type = ttnn::ccl::prefer_l1_small_buffer_type(mesh);
+    if (type == BufferType::L1_SMALL) {
+        const uint64_t align = hal::get_l1_alignment();
+        const uint64_t page = resources_mailbox_spec(mesh, type).compute_page_size_bytes();
+        const uint64_t need = ((page + align - 1) / align * align) + (kCounters * align);
+        if (mesh.allocator()->get_statistics(BufferType::L1_SMALL).largest_free_block_bytes < need) {
+            type = BufferType::L1;
+        }
+    }
+    ttnn::ccl::warn_if_semaphores_fall_back_to_l1(type);
+    const TensorSpec spec = resources_mailbox_spec(mesh, type);
     Tensor mailbox = Tensor::from_vector(std::vector<uint32_t>(spec.logical_shape().volume(), 0u), spec, &mesh);
     const CoreRangeSet a_region = resources_a_region(mesh);
     std::array<GlobalSemaphore, 4> arrive{
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0)};
-    GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, resources_port_row(mesh), 0);
+        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
+        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
+        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
+        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type)};
+    GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, resources_port_row(mesh), 0, type);
+    static_assert(std::tuple_size_v<decltype(arrive)> + 1 == kCounters);
     // Every counter is zero before any chip's first call increments a neighbour's.
     tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
     return IndexerFusedResources{.mailbox = std::move(mailbox), .arrive = std::move(arrive), .ready = std::move(ready)};
@@ -189,7 +186,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const Tensor& wp = tensors.weights_proj;
     const Tensor& cache = tensors.index_kv_cache;
     const Tensor& kv = tensors.kv_actual_global;
-    const Tensor& scratch = tensors.scratch;
     const Tensor& q_out = outputs.at(0);
     const Tensor& w_out = outputs.at(1);
 
@@ -240,22 +236,25 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
 
     ProgramDescriptor desc;
 
-    // ---- circular buffers: Q group (+ qr injector), A group (+ [wk | wp] injector), exchange scratch, ports ----
+    // ---- circular buffers: exchange (first), Q group (+ qr injector), A group (+ [wk | wp] injector), ports ----
+    // The exchange CBs are the program's first, on the A group and the ports, so each sits at the same L1 address on
+    // every core of every chip: a port reads a cell's cb_kw_send and writes a neighbour's landing zone at its own
+    // CB's address. They exist only while the program runs; a port sends into a neighbour's landing zones only after
+    // that chip's ready, which it sends from inside this program. The [wk | wp] injector holds them too, so the
+    // A-group CBs it multicasts into sit at its own addresses on the cells.
+    const CoreRangeSet exchange_crs = a_group.merge(plan.ports_crs);
+    for (const auto& c : pl::exchange_cbs(plan)) {
+        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, exchange_crs, c.page_size));
+    }
     for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, q_group, c.page_size));
     }
     for (const auto& c : pl::a_cbs(plan, depth_wp)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, a_group, c.page_size));
     }
-    for (const auto& x : exchange_cbs(plan)) {
-        desc.cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
-            static_cast<uint8_t>(x.id), scratch, x.offset_tiles * xtile, x.tiles * xtile, plan.cells_crs));
+    for (const auto& c : pl::port_cbs(plan)) {
+        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, plan.ports_crs, c.page_size));
     }
-    const uint32_t port_meta_bytes = pl::kMetaStride + (plan.mailbox_slots * 16 * (1 + (2 * R)));
-    desc.cbs.push_back(
-        local_cb(ifa::cb::PORT_STAGE, pl::kExchangeDtype, pl::kDepthPort * plan.slot_tiles, plan.ports_crs));
-    desc.cbs.push_back(local_cb(ifa::cb::PORT_DESC, DataType::UINT32, pl::kDepthPort, plan.ports_crs, pl::kDescBytes));
-    desc.cbs.push_back(local_cb(ifa::cb::PORT_META, DataType::UINT32, 1, plan.ports_crs, port_meta_bytes));
 
     // Virtual coordinates of the ports (index port_index(d, l)) and of the A cells.
     std::vector<uint32_t> port_coords;
@@ -689,20 +688,11 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::DEPTH] = pl::kDepthPort;
         TensorAccessorArgs(*kv.buffer()).append_to(c);
         port_reader.compile_time_args = std::move(c);
-        // SCRATCH_ADDR is the scratch Buffer* (the send entries start at it); LAND_* are the landing zones' byte
-        // offsets from it, fixed by the plan.
-        static_assert(pl::kSendOffsetTiles == 0, "port_reader sends from the scratch base");
-        const auto xcbs = exchange_cbs(plan);
         ArgVec common(cm::CELLS, 0u);
         common[cm::KV_ADDR] = kv.buffer();
         common[cm::P] = t;
         common[cm::S] = s;
         common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
-        common[cm::SCRATCH_ADDR] = scratch.buffer();
-        common[cm::LAND_K_FWD] = xcbs[1].offset_tiles * xtile;
-        common[cm::LAND_K_BWD] = xcbs[2].offset_tiles * xtile;
-        common[cm::LAND_W_FWD] = xcbs[3].offset_tiles * xtile;
-        common[cm::LAND_W_BWD] = xcbs[4].offset_tiles * xtile;
         common[cm::ARRIVE_K_FWD] = arrive[0];
         common[cm::ARRIVE_K_BWD] = arrive[1];
         common[cm::ARRIVE_W_FWD] = arrive[2];
@@ -787,16 +777,10 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     const IndexerFusedParams& attrs,
     const IndexerFusedInputs& tensors,
     IndexerFusedOutputs& outputs) {
-    // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s),
-    // the mailbox and counter addresses (per-mesh, stable) and the landing offsets. A hit writes every tensor
-    // address, the scratch address and its CBs, layer_idx and num_layers.
-    //
-    // The record of what the last completed update wrote is the program's own common-arg slots: every slot below
-    // holds exactly what the miss or the last hit left there, so a call whose values all equal them returns before
-    // the first write (a steady loop writes nothing). The scratch-backed CBs are covered by port_reader's
-    // SCRATCH_ADDR, written only after every CB was re-pointed: a throw while re-pointing leaves it stale, so the
-    // next call re-writes everything. A CB is re-pointed whenever that address moved; a same-address scratch on a
-    // new Buffer needs no re-point, since the CB dereferences its Buffer only when it is pointed at it.
+    // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s) and
+    // the mailbox and counter addresses (per-mesh, stable). A hit writes every tensor address, layer_idx and
+    // num_layers. Every slot below holds what the miss or the last hit wrote, so a call whose values all equal them
+    // writes nothing.
     const pl::Plan& plan = plan_of(attrs, tensors);
     const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
     auto addr_of = [](const Tensor& x) { return static_cast<uint32_t>(x.buffer()->address()); };
@@ -811,7 +795,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     const uint32_t wqb = addr_of(tensors.wq_b);
     const uint32_t q_addr = addr_of(outputs.at(0));
 
-    // Calls f(common args, slot, value) for every common-arg slot the hook writes, SCRATCH_ADDR aside.
+    // Calls f(common args, slot, value) for every common-arg slot the hook writes.
     auto for_each_slot = [&](const auto& f) {
         auto add = [&program, &f](uint32_t kernel, std::initializer_list<std::pair<uint32_t, uint32_t>> slots) {
             RuntimeArgsData& args = GetCommonRuntimeArgs(program, kernel);
@@ -864,39 +848,13 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
         }
         add(ifa::kernel_index::port_reader(n), {{ifa::port_reader_common::KV_ADDR, kv}});
     };
-    auto& port_common = GetCommonRuntimeArgs(program, ifa::kernel_index::port_reader(n));
-    const Buffer& scratch = *tensors.scratch.buffer();
-    const auto scratch_addr = static_cast<uint32_t>(scratch.address());
-    const bool scratch_moved = port_common[ifa::port_reader_common::SCRATCH_ADDR] != scratch_addr;
-
     bool args_changed = false;
     for_each_slot([&args_changed](const RuntimeArgsData& args, uint32_t slot, uint32_t value) {
         args_changed = args_changed || args[slot] != value;
     });
-    if (!args_changed && !scratch_moved) {
-        return;
+    if (args_changed) {
+        for_each_slot([](RuntimeArgsData& args, uint32_t slot, uint32_t value) { args[slot] = value; });
     }
-    for_each_slot([](RuntimeArgsData& args, uint32_t slot, uint32_t value) { args[slot] = value; });
-    if (!scratch_moved) {
-        return;
-    }
-    // Scratch-backed CBs, found by CB index.
-    const uint32_t xtile = dtype_tile_bytes(pl::kExchangeDtype);
-    const auto xcbs = exchange_cbs(plan);
-    for (const auto& circular_buffer : program.circular_buffers()) {
-        if (!circular_buffer->globally_allocated()) {
-            continue;
-        }
-        const auto& indices = circular_buffer->buffer_indices();
-        for (const auto& x : xcbs) {
-            if (!indices.contains(x.id)) {
-                continue;
-            }
-            UpdateDynamicCircularBufferAddress(program, circular_buffer->id(), scratch, x.offset_tiles * xtile);
-            break;
-        }
-    }
-    port_common[ifa::port_reader_common::SCRATCH_ADDR] = scratch_addr;  // last: records the CBs' address
 }
 
 IndexerFusedMeshWorkloadFactory::cached_mesh_workload_t IndexerFusedMeshWorkloadFactory::create_mesh_workload(

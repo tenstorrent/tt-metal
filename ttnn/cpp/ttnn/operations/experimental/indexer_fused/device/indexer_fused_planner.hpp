@@ -113,7 +113,6 @@ struct Plan {
     std::vector<tt::tt_metal::CoreCoord> ports;  // index port_index(d, l) = 2 * l + d
     tt::tt_metal::CoreRangeSet ports_crs;
     uint32_t mailbox_slots, slot_tiles;
-    uint32_t scratch_tiles;  // 3 * R * E exchange tiles per cell
     // (rows per chunk, chunks in flight) of cb_q_out / the cos-sin stream (q_out_chunks)
     uint32_t q_out_rows, q_out_depth;
 
@@ -135,8 +134,16 @@ struct CbSpec {
 // Every Q-group CB at (kb_q, rope_rows); rope_rows is read under rope_hadamard only.
 std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows);
 
-// Every locally allocated A-group CB at depth_wp (the exchange CBs live in the scratch).
+// Every A-group CB at depth_wp, the exchange CBs aside.
 std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp);
+
+// The exchange CBs (cb_kw_send, then the landing zones LAND_K_FWD .. LAND_W_BWD), the program's first CBs on the A
+// group and the ports: they sit at the same L1 address on every core of every chip, so a port reads a cell's send
+// entries and writes a neighbour's landing zone at its own CB's address.
+std::vector<CbSpec> exchange_cbs(const Plan& plan);
+
+// The port CBs (stage, descriptors, per-call tables), after the exchange CBs on the ports.
+std::vector<CbSpec> port_cbs(const Plan& plan);
 
 // Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, after the per-mesh resources are
 // allocated): throws std::invalid_argument when the Q block or the A band does not fit.
@@ -160,14 +167,5 @@ uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint3
 
 // (s, t) of a mesh coordinate (row, col) for this sp_axis.
 std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis);
-
-// Exchange scratch: L1 height-sharded on cells_crs, shard (scratch_tiles * 32, 32), bf16 TILE, shape
-// [num_cells * scratch_tiles * 32, 32].
-tt::tt_metal::TensorSpec exchange_scratch_spec(const Plan& plan);
-
-// Tile offsets inside a cell's scratch shard: the send area, then the landing areas.
-constexpr uint32_t kSendOffsetTiles = 0;
-// part 0 = k, 1 = w; dir FWD / BWD.
-uint32_t landing_offset_tiles(const Plan& plan, uint32_t part, uint32_t dir);
 
 }  // namespace ttnn::operations::experimental::indexer_fused::planner
