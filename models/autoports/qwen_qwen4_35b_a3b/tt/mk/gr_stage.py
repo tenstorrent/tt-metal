@@ -39,10 +39,13 @@ def f32_bits(x: float) -> int:
 
 
 def glue_rows(B: int) -> int:
+    """glue rows per half (B > 16: two halves of 16 rows)"""
     for rb in (1, 2, 4, 8, 16):
         if B <= rb:
             return rb
-    raise ValueError(f"GR glue: batch {B} > 16 not supported yet")
+    if B <= 32:
+        return 16
+    raise ValueError(f"GR glue: batch {B} > 32")
 
 
 def _sharded(mesh, cores, host: torch.Tensor, dtype):
@@ -68,30 +71,38 @@ def _mat_to_stream(m: torch.Tensor) -> torch.Tensor:
 
 
 class Layout:
-    """the flat layout of a batch: RB rows, NG cores x T tiles per branch, NQ pages per core"""
+    """the flat layout of a batch: HV halves (2 if B > 16) of RB rows, NG cores x T tiles per branch, NQ pages per core
+    and half (half v: pages v NQ .. v NQ + NQ - 1, rows 16 v ..)"""
 
     def __init__(self, B: int):
         self.B, self.RB = B, glue_rows(B)
+        self.HV = 2 if B > 16 else 1
         self.NG = 16 if self.RB <= 8 else 32
         self.T = 64 // self.NG
         self.NT = 4 * self.T
         self.NQ = max(1, self.T * self.RB // 8)
 
     def to_flat(self, r: torch.Tensor) -> torch.Tensor:
-        """r [rows <= RB, 8192] -> [NG, NQ * 1024] streams (core s: chunk j = b T + t: face h rows beta, 16 cols)"""
-        RB, NG, T = self.RB, self.NG, self.T
-        full = torch.zeros(RB, HC * H)
+        """r [rows <= HV RB, 8192] -> [NG, HV NQ * 1024] streams (core s, half v: chunk j = b T + t: face h rows beta,
+        16 cols)"""
+        RB, NG, T, HV = self.RB, self.NG, self.T, self.HV
+        full = torch.zeros(HV * RB, HC * H)
         full[: r.shape[0]] = r.float()
-        v = full.reshape(RB, HC, NG, T, 2, 16)  # beta, b, s, t, h, c
-        v = v.permute(2, 1, 3, 4, 0, 5).reshape(NG, self.NT * 32 * RB)
-        out = torch.zeros(NG, self.NQ * 1024)
-        out[:, : v.shape[1]] = v
-        return out
+        out = torch.zeros(NG, HV, self.NQ * 1024)
+        for hv in range(HV):
+            v = full[hv * RB : (hv + 1) * RB].reshape(RB, HC, NG, T, 2, 16)  # beta, b, s, t, h, c
+            v = v.permute(2, 1, 3, 4, 0, 5).reshape(NG, self.NT * 32 * RB)
+            out[:, hv, : v.shape[1]] = v
+        return out.reshape(NG, -1)
 
     def from_flat(self, st: torch.Tensor, rows: int) -> torch.Tensor:
-        RB, NG, T = self.RB, self.NG, self.T
-        v = st.reshape(NG, -1)[:, : self.NT * 32 * RB].reshape(NG, HC, T, 2, RB, 16)
-        return v.permute(4, 1, 0, 2, 3, 5).reshape(RB, HC * H)[:rows]
+        RB, NG, T, HV = self.RB, self.NG, self.T, self.HV
+        st = st.reshape(NG, HV, -1)
+        parts = []
+        for hv in range(HV):
+            v = st[:, hv, : self.NT * 32 * RB].reshape(NG, HC, T, 2, RB, 16)
+            parts.append(v.permute(4, 1, 0, 2, 3, 5).reshape(RB, HC * H))
+        return torch.cat(parts)[:rows]
 
     def host(self, r: torch.Tensor) -> torch.Tensor:
         return _stream_to_mat(self.to_flat(r))
@@ -248,7 +259,8 @@ class _Glue(Stage):
 
         cb = rd.cbs
         land = b.state["x"]["land"].buffer_address()
-        common = dict(NG=lay.NG, T=lay.T, RB=lay.RB, TRB=b.tr, B=b.batch, NQ=lay.NQ, NRECT=len(b.readers.rects),
+        common = dict(NG=lay.NG, T=lay.T, RB=lay.RB, TRB=b.tr, B=b.batch, NQ=lay.NQ, HV=lay.HV,
+                      NRECT=len(b.readers.rects),
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"])  # fmt: skip
         if self.kind == "norm":
@@ -329,7 +341,8 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     rd.wait_sem = b.sem(wait[0], cores) if wait is not None else 0
     rd.first = not b.state.get("gr_norm_seen", False)
     b.state["gr_norm_seen"] = True
-    RB, NQ, NG = lay.RB, lay.NQ, lay.NG
+    RB, NQ, NG, HV = lay.RB, lay.NQ, lay.NG, lay.HV
+    assert HV == 1 or tr == 32, "two glue halves need 32-row landing tiles"
     rd.ni = max(1, NG * 256 // 4096)
     rd.nd = -(-9 * 32 * RB // 1024)  # d: 9 chunks
     rd.nh = 1  # h: one chunk per core s < 8
@@ -339,8 +352,10 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
         return b.cb(("gr", key), cores, dtype, pages, tile_rows=32, fp32_dest=fp32_dest)
 
     gbytes = 256 * 32 * tr * 2  # the leader's gather buffer: 256 bf16 landing tiles (same address on every glue core)
-    cbs = dict(PT=cb("PT", f, 1), INB=cb("INB", f, rd.ni, True), SB=cb("SB", f, 1, True), NF=cb("NF", f, NQ, True),
-               NB=cb("NB", "bf16", NQ), DIN=cb("DIN", f, rd.nd, True), C=cb("C", f, 1, True),
+    # per half: PT, SB, NB, DIN, HB, UIN, XB, YIN cycle once per half; INB, NF, C hold both halves
+    cbs = dict(PT=cb("PT", f, 1), INB=cb("INB", f, HV * rd.ni, True), SB=cb("SB", f, 1, True),
+               NF=cb("NF", f, HV * NQ, True), NB=cb("NB", "bf16", NQ), DIN=cb("DIN", f, rd.nd, True),
+               C=cb("C", f, HV, True),
                HB=cb("HB", "bf16", rd.nh), UIN=cb("UIN", f, NQ, True), XB=cb("XB", "bf16", 1),
                YIN=cb("YIN", "bf16", 1),
                G=b.cb(("gr", "G"), cores, "u32", 1, page_bytes=gbytes),
@@ -349,7 +364,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     b.bind_cb(("gr", "R"), stream.r)
     cbs["MM"] = b.cb_tensor(("gr", "MM"), cores, f, tile_rows=32, fp32_dest=True)
     b.bind_cb(("gr", "MM"), stream.mm)
-    wt = (1.0 + w.hc_norm.float()).reshape(1, HC * H).expand(RB, -1)
+    wt = (1.0 + w.hc_norm.float()).reshape(1, HC * H).expand(HV * RB, -1)
     rd.wtile = _sharded(b.mesh, cores, lay.host(wt), ttnn.float32)
     cbs["W"] = b.cb_tensor(("gr", "W", name), cores, f, tile_rows=32, fp32_dest=True)
     b.bind_cb(("gr", "W", name), rd.wtile)
@@ -361,9 +376,9 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     rd.cbs = cbs
     # semaphores
     rd.sem_p = b.sem("gr_p", cores)
-    rd.tgt_p = b.sem_add("gr_p", cores[0], NG)
+    rd.tgt_p = b.sem_add("gr_p", cores[0], HV * NG)  # per half NG incs (the kernel waits tgt - (HV - 1 - v) NG)
     for c in cores[1:]:
-        b.sem_add("gr_p", c, NG)
+        b.sem_add("gr_p", c, HV * NG)
     leader = cores[0]
 
     def feed(key, k, senders):

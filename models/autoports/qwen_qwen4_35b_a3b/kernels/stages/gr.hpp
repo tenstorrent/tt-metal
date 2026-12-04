@@ -61,25 +61,37 @@ FORCE_INLINE uint64_t leader_addr(uint32_t addr) {
 FORCE_INLINE void local_copy(uint32_t dst, uint32_t src, uint32_t bytes) {
     noc_async_read(get_noc_addr(src), dst, bytes);
 }
-// n tiles of [TRB, 32] (element bytes E) at src -> flat chunks of RB rows at dst (rows >= RB dropped)
-template <uint32_t TRB, uint32_t RB, uint32_t E>
+// n tiles of [TRB, 32] (element bytes E, STRIDE bytes apart) at src -> flat chunks of RB rows at dst (rows >= RB
+// dropped). Two glue halves (HV 2): a half of a [32, 32] tile is a [16, 32] tile at + 512 E (faces 2-3), so the
+// callers pass TRB = 16 and STRIDE = the [32, 32] tile.
+template <uint32_t TRB, uint32_t RB, uint32_t E, uint32_t STRIDE = 32 * TRB * E>
 FORCE_INLINE void to_flat(uint32_t dst, uint32_t src, uint32_t n) {
-    if constexpr (TRB == RB) {
-        local_copy(dst, src, n * 32 * RB * E);
+    constexpr uint32_t CH = 32 * RB * E;
+    if constexpr (TRB == RB && STRIDE == CH) {
+        local_copy(dst, src, n * CH);
     } else {
         for (uint32_t i = 0; i < n; i++) {
-            local_copy(dst + i * 32 * RB * E, src + i * 32 * TRB * E, 16 * RB * E);
-            local_copy(dst + i * 32 * RB * E + 16 * RB * E, src + i * 32 * TRB * E + 16 * TRB * E, 16 * RB * E);
+            if constexpr (TRB == RB) {
+                local_copy(dst + i * CH, src + i * STRIDE, CH);
+            } else {
+                local_copy(dst + i * CH, src + i * STRIDE, CH / 2);
+                local_copy(dst + i * CH + CH / 2, src + i * STRIDE + 16 * TRB * E, CH / 2);
+            }
         }
     }
 }
-// flat chunks of RB rows at src -> n tiles of [TRB, 32] at dst (rows >= RB untouched)
-template <uint32_t TRB, uint32_t RB, uint32_t E>
-FORCE_INLINE void from_flat(uint32_t dst, uint32_t src, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) {
-        local_copy(dst + i * 32 * TRB * E, src + i * 32 * RB * E, 16 * RB * E);
-        local_copy(dst + i * 32 * TRB * E + 16 * TRB * E, src + i * 32 * RB * E + 16 * RB * E, 16 * RB * E);
-    }
+// landing-tile geometry of C (element bytes E): tile stride, rows of a half, offset of half v
+template <class C>
+constexpr uint32_t trh() {
+    return C::TRB / C::HV;
+}
+template <class C, uint32_t E>
+constexpr uint32_t ltb() {
+    return 32 * C::TRB * E;
+}
+template <class C, uint32_t E>
+FORCE_INLINE uint32_t half_off(uint32_t v) {
+    return v * 32 * trh<C>() * E;
 }
 #if defined(COMPILE_FOR_NCRISC)
 constexpr uint32_t MY_RISC = 1;
@@ -103,23 +115,27 @@ FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
         noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 6 * r + 4));
     }
 }
-// this core's n_chunks flat chunks at src (bf16, RB rows) -> the leader's gather buffer, landing tiles tile0 ..
+// this core's n_chunks flat chunks at src (bf16, RB rows of half v) -> the leader's gather buffer, landing tiles
+// tile0 .. (half v: rows 16 v ..)
 template <class C>
-FORCE_INLINE void gather(uint32_t src, uint32_t tile0, uint32_t n_chunks) {
-    constexpr uint32_t TB = 32 * C::TRB * 2, CH = 32 * C::RB * 2;
-    const uint32_t g = cb_base(C::CB_G) + tile0 * TB;
+FORCE_INLINE void gather(uint32_t src, uint32_t tile0, uint32_t n_chunks, uint32_t v) {
+    constexpr uint32_t TB = ltb<C, 2>(), CH = 32 * C::RB * 2, TRH = trh<C>();
+    const uint32_t g = cb_base(C::CB_G) + tile0 * TB + half_off<C, 2>(v);
     if constexpr (C::TRB == C::RB) {
         noc_async_write(src, leader_addr<C>(g), n_chunks * TB);
     } else {
         for (uint32_t i = 0; i < n_chunks; i++) {
-            noc_async_write(src + i * CH, leader_addr<C>(g + i * TB), CH / 2);
-            noc_async_write(src + i * CH + CH / 2, leader_addr<C>(g + i * TB + TB / 2), CH / 2);
+            if constexpr (TRH == C::RB) {
+                noc_async_write(src + i * CH, leader_addr<C>(g + i * TB), CH);
+            } else {
+                noc_async_write(src + i * CH, leader_addr<C>(g + i * TB), CH / 2);
+                noc_async_write(src + i * CH + CH / 2, leader_addr<C>(g + i * TB + 16 * TRH * 2), CH / 2);
+            }
         }
     }
 }
 template <class C>
-FORCE_INLINE void gather_done() {
-    noc_async_write_barrier();
+FORCE_INLINE void gather_done() {  // after every half's writes (barrier + CB pop per half by the caller)
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
 }
 template <class C>
@@ -168,33 +184,41 @@ FORCE_INLINE void gr_norm_nc() {
         cb_reserve_back(C::CB_GT, 1);
         cb_push_back(C::CB_GT, 1);
     }
-    // packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox
-    cb_wait_front(C::CB_PT, 1);
-    qmk::mark(24);
-    const uint32_t src = get_read_ptr(C::CB_PT);
-    const uint32_t inb = cb_base(C::CB_INB) + s * 256;
-    for (uint32_t i = 0; i < C::NG; i++) {
-        noc_async_write(src, core_addr<C>(i, inb), 256);
+    // per half: packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox (half v:
+    // inbox pages v NI ..)
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_wait_front(C::CB_PT, 1);
+        qmk::mark(24);
+        const uint32_t src = get_read_ptr(C::CB_PT);
+        const uint32_t inb = cb_base(C::CB_INB) + v * C::NI * P32 + s * 256;
+        for (uint32_t i = 0; i < C::NG; i++) {
+            noc_async_write(src, core_addr<C>(i, inb), 256);
+        }
+        noc_async_write_barrier();
+        for (uint32_t i = 0; i < C::NG; i++) {
+            noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
+        }
+        cb_pop_front(C::CB_PT, 1);
     }
-    noc_async_write_barrier();
-    for (uint32_t i = 0; i < C::NG; i++) {
-        noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        qmk::sem_wait_ge(C::SEM_P, C::TGT_P - (C::HV - 1 - v) * C::NG);
+        qmk::mark(25);
+        cb_reserve_back(C::CB_INB, C::NI);
+        cb_push_back(C::CB_INB, C::NI);
     }
-    cb_pop_front(C::CB_PT, 1);
-    qmk::sem_wait_ge(C::SEM_P, C::TGT_P);
-    qmk::mark(25);
-    cb_reserve_back(C::CB_INB, C::NI);
-    cb_push_back(C::CB_INB, C::NI);
     // n (bf16, flat) -> gather buffer tiles b 64 + s T + t
-    cb_wait_front(C::CB_NB, C::NQ);
-    qmk::mark(26);
-    const uint32_t nb = get_read_ptr(C::CB_NB);
-    for (uint32_t b = 0; b < 4; b++) {
-        gather<C>(nb + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T, C::T);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_wait_front(C::CB_NB, C::NQ);
+        qmk::mark(26);
+        const uint32_t nb = get_read_ptr(C::CB_NB);
+        for (uint32_t b = 0; b < 4; b++) {
+            gather<C>(nb + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T, C::T, v);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(C::CB_NB, C::NQ);
     }
     gather_done<C>();
     qmk::mark(27);
-    cb_pop_front(C::CB_NB, C::NQ);
     if (s == 0) {
         leader_bcast<C>(256, C::VAL_SEM);
         qmk::mark(31);
@@ -208,10 +232,13 @@ template <class C>
 FORCE_INLINE void gr_mid_nc() {
     using namespace gr;
     if (arg<C>(1)) {
-        cb_wait_front(C::CB_HB, C::NH);
-        gather<C>(get_read_ptr(C::CB_HB), arg<C>(0), 1);
+        for (uint32_t v = 0; v < C::HV; v++) {
+            cb_wait_front(C::CB_HB, C::NH);
+            gather<C>(get_read_ptr(C::CB_HB), arg<C>(0), 1, v);
+            noc_async_write_barrier();
+            cb_pop_front(C::CB_HB, C::NH);
+        }
         gather_done<C>();
-        cb_pop_front(C::CB_HB, C::NH);
     }
     if (arg<C>(0) == 0) {
         leader_bcast<C>(8, C::VAL_SEM);
@@ -224,12 +251,15 @@ template <class C>
 FORCE_INLINE void gr_x_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
-    cb_wait_front(C::CB_XB, 1);
-    qmk::mark(29);
-    gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_wait_front(C::CB_XB, 1);
+        qmk::mark(29);
+        gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+        noc_async_write_barrier();
+        cb_pop_front(C::CB_XB, 1);
+    }
     gather_done<C>();
     qmk::mark(30);
-    cb_pop_front(C::CB_XB, 1);
     if (s == 0) {
         leader_bcast<C>(64, C::VAL_SEM);
         qmk::mark(28);
@@ -258,17 +288,20 @@ template <class C>
 FORCE_INLINE void gr_mid_br() {
     using namespace gr;
     qmk::sem_wait_ge(C::SEM_D, C::TGT_D);
-    cb_reserve_back(C::CB_DIN, C::ND);
-    const uint32_t w = get_write_ptr(C::CB_DIN);
-    constexpr uint32_t TB = 32 * C::TRB * 4, CH = 32 * C::RB * 4;
-    if (arg<C>(1)) {  // h core (s < 8): d chunk s (tile s of the landing) -> DIN chunk 0
-        to_flat<C::TRB, C::RB, 4>(w, C::D_LAND + arg<C>(0) * TB, 1);
+    constexpr uint32_t TB = ltb<C, 4>(), CH = 32 * C::RB * 4;
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_reserve_back(C::CB_DIN, C::ND);
+        const uint32_t w = get_write_ptr(C::CB_DIN);
+        const uint32_t d = C::D_LAND + half_off<C, 4>(v);
+        if (arg<C>(1)) {  // h core (s < 8): d chunk s (tile s of the landing) -> DIN chunk 0
+            to_flat<trh<C>(), C::RB, 4, TB>(w, d + arg<C>(0) * TB, 1);
+        }
+        if constexpr (C::INJECT) {
+            to_flat<trh<C>(), C::RB, 4, TB>(w + 8 * CH, d + 8 * TB, 1);
+        }
+        noc_async_read_barrier();
+        cb_push_back(C::CB_DIN, C::ND);
     }
-    if constexpr (C::INJECT) {
-        to_flat<C::TRB, C::RB, 4>(w + 8 * CH, C::D_LAND + 8 * TB, 1);
-    }
-    noc_async_read_barrier();
-    cb_push_back(C::CB_DIN, C::ND);
     qmk::mark(C::MARK);
 }
 
@@ -277,12 +310,14 @@ FORCE_INLINE void gr_mid_br() {
 template <class C>
 FORCE_INLINE void gr_x_br() {
     using namespace gr;
-    cb_reserve_back(C::CB_UIN, C::NQ);
-    const uint32_t w = get_write_ptr(C::CB_UIN);
     qmk::sem_wait_ge(C::SEM_U, C::TGT_U);
-    to_flat<C::TRB, C::RB, 4>(w, C::U_LAND, 4 * C::T);
-    noc_async_read_barrier();
-    cb_push_back(C::CB_UIN, C::NQ);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_reserve_back(C::CB_UIN, C::NQ);
+        const uint32_t w = get_write_ptr(C::CB_UIN);
+        to_flat<trh<C>(), C::RB, 4, ltb<C, 4>()>(w, C::U_LAND + half_off<C, 4>(v), 4 * C::T);
+        noc_async_read_barrier();
+        cb_push_back(C::CB_UIN, C::NQ);
+    }
     qmk::mark(C::MARK);
 }
 
@@ -293,26 +328,31 @@ template <class C>
 FORCE_INLINE void gr_write_br() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
-    cb_reserve_back(C::CB_YIN, 1);
-    const uint32_t w = get_write_ptr(C::CB_YIN);
     if constexpr (C::Y_MODE == 1) {
         qmk::sem_wait_ge(C::SEM_Y, C::TGT_Y);
     }
     constexpr uint32_t V = 64 * C::B;
     const uint32_t src = C::Y_ADDR + s * C::T * V;
-    if constexpr (C::B == C::RB) {
-        local_copy(w, src, C::T * V);
-    } else {
-        for (uint32_t i = 0; i < C::T * 16 * C::RB; i++) {
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w)[i] = 0;
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_reserve_back(C::CB_YIN, 1);
+        const uint32_t w = get_write_ptr(C::CB_YIN);
+        const uint32_t bh = C::B - v * C::RB < C::RB ? C::B - v * C::RB : C::RB;  // valid rows of this half
+        if (C::HV == 1 && C::B == C::RB) {
+            local_copy(w, src, C::T * V);
+        } else {
+            if (bh < C::RB) {
+                for (uint32_t i = 0; i < C::T * 16 * C::RB; i++) {
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w)[i] = 0;
+                }
+            }
+            for (uint32_t t = 0; t < C::T; t++) {
+                local_copy(w + t * 64 * C::RB, src + t * V + v * 32 * C::RB, 32 * bh);
+                local_copy(w + t * 64 * C::RB + 32 * C::RB, src + t * V + 32 * C::B + v * 32 * C::RB, 32 * bh);
+            }
         }
-        for (uint32_t t = 0; t < C::T; t++) {
-            local_copy(w + t * 64 * C::RB, src + t * V, 32 * C::B);
-            local_copy(w + t * 64 * C::RB + 32 * C::RB, src + t * V + 32 * C::B, 32 * C::B);
-        }
+        noc_async_read_barrier();
+        cb_push_back(C::CB_YIN, 1);
     }
-    noc_async_read_barrier();
-    cb_push_back(C::CB_YIN, 1);
     qmk::mark(C::MARK);
 }
 #endif  // BRISC
@@ -327,11 +367,11 @@ ALWI void copy(uint32_t cb, uint32_t i, uint32_t d) {
     copy_init(cb);
     copy_tile(cb, i, d);
 }
-ALWI void copy_n(uint32_t cb, uint32_t n, uint32_t d0) {
+ALWI void copy_n(uint32_t cb, uint32_t n, uint32_t d0, uint32_t i0 = 0) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
     for (uint32_t i = 0; i < n; i++) {
-        copy_tile(cb, i, d0 + i);
+        copy_tile(cb, i0 + i, d0 + i);
     }
 }
 ALWI void pack_from(uint32_t cb, uint32_t d0, uint32_t n) {
@@ -353,11 +393,11 @@ ALWI void pack_from(uint32_t cb, uint32_t d0, uint32_t n) {
 
 namespace gr {
 template <class C, int Q>
-ALWI void norm_apply_tile() {
+ALWI void norm_apply_tile(uint32_t v) {
     if constexpr (Q < C::NQ) {
         tile_regs_acquire();
-        copy(C::CB_R, Q, 0);
-        copy(C::CB_W, Q, 1);
+        copy(C::CB_R, v * C::NQ + Q, 0);
+        copy(C::CB_W, v * C::NQ + Q, 1);
         copy(C::CB_SB, 0, 2);
         MATH((SFPU_UNARY_INIT(unused)));
         GR_SFPU(gr2_apply, (C::RB, C::T, Q));
@@ -366,10 +406,12 @@ ALWI void norm_apply_tile() {
         pack_from(C::CB_NF, 0, 1);
         pack_from(C::CB_NB, 0, 1);
         if constexpr (Q == 0) {
-            GR_DBG(0);
+            if (v == 0) {
+                GR_DBG(0);
+            }
         }
         tile_regs_release();
-        norm_apply_tile<C, Q + 1>();
+        norm_apply_tile<C, Q + 1>(v);
     }
 }
 }  // namespace gr
@@ -378,9 +420,10 @@ ALWI void norm_apply_tile() {
 template <class C>
 FORCE_INLINE void gr_norm_tr() {
     using namespace gr;
+    constexpr uint32_t NR = C::HV * C::NQ;  // r / (1 + w) pages: both halves
     if constexpr (C::FIRST) {  // the persistent CBs: the pack thread owns their counters (r is updated in place)
-        cb_reserve_back(C::CB_R, C::NQ);
-        cb_push_back(C::CB_R, C::NQ);
+        cb_reserve_back(C::CB_R, NR);
+        cb_push_back(C::CB_R, NR);
         cb_reserve_back(C::CB_MM, 1);
         cb_push_back(C::CB_MM, 1);
     }
@@ -388,52 +431,60 @@ FORCE_INLINE void gr_norm_tr() {
         cb_wait_front(C::CB_GT, 1);
         cb_pop_front(C::CB_GT, 1);
     }
-    cb_reserve_back(C::CB_W, C::NQ);  // this GR's (1 + w) (its own tensor-backed CB, used once)
-    cb_push_back(C::CB_W, C::NQ);
-    cb_wait_front(C::CB_R, C::NQ);
-    cb_wait_front(C::CB_W, C::NQ);
+    cb_reserve_back(C::CB_W, NR);  // this GR's (1 + w) (its own tensor-backed CB, used once)
+    cb_push_back(C::CB_W, NR);
+    cb_wait_front(C::CB_R, NR);
+    cb_wait_front(C::CB_W, NR);
     cb_wait_front(C::CB_MM, 1);
-    // packed partial sums of r^2 -> CB_PT
-    cb_reserve_back(C::CB_PT, 1);
-    tile_regs_acquire();
-    copy_n(C::CB_R, C::NQ, 0);
-    copy(C::CB_MM, 0, 6);
-    MATH((SFPU_UNARY_INIT(unused)));
-    GR_SFPU(gr2_partials, (C::RB, C::T, 6, 7));
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_from(C::CB_PT, 7, 1);
-    GR_DBG(7);
-    tile_regs_release();
-    cb_push_back(C::CB_PT, 1);
+    // packed partial sums of r^2 -> CB_PT (one page per half)
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_reserve_back(C::CB_PT, 1);
+        tile_regs_acquire();
+        copy_n(C::CB_R, C::NQ, 0, v * C::NQ);
+        copy(C::CB_MM, 0, 6);
+        MATH((SFPU_UNARY_INIT(unused)));
+        GR_SFPU(gr2_partials, (C::RB, C::T, 6, 7));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_from(C::CB_PT, 7, 1);
+        if (v == 0) {
+            GR_DBG(7);
+        }
+        tile_regs_release();
+        cb_push_back(C::CB_PT, 1);
+    }
     qmk::mark(24);
-    // total over the NG cores -> S = rsqrt(sum / 2048 + eps) -> CB_SB
-    cb_wait_front(C::CB_INB, C::NI);
-    cb_reserve_back(C::CB_SB, 1);
-    tile_regs_acquire();
-    copy_n(C::CB_INB, C::NI, 0);
-    copy(C::CB_MM, 0, 6);
-    MATH((SFPU_UNARY_INIT(unused)));
-    GR_SFPU(gr2_total, (C::RB, C::NG, 6, 7, C::INV_H, C::EPS_BITS));
-    rsqrt_tile_init();
-    rsqrt_tile(7);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_from(C::CB_SB, 7, 1);
-    GR_DBG(7);
-    tile_regs_release();
-    cb_push_back(C::CB_SB, 1);
-    qmk::mark(25);
-    cb_pop_front(C::CB_INB, C::NI);
-    // n = r (1 + w) S -> CB_NF (fp32, kept for gr_x) and CB_NB (bf16, the feed)
-    cb_wait_front(C::CB_SB, 1);
-    cb_reserve_back(C::CB_NF, C::NQ);
-    cb_reserve_back(C::CB_NB, C::NQ);
-    norm_apply_tile<C, 0>();
-    cb_push_back(C::CB_NF, C::NQ);
-    cb_push_back(C::CB_NB, C::NQ);
-    cb_pop_front(C::CB_SB, 1);
-    cb_pop_front(C::CB_W, C::NQ);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        // total over the NG cores -> S = rsqrt(sum / 2048 + eps) -> CB_SB
+        cb_wait_front(C::CB_INB, C::NI);
+        cb_reserve_back(C::CB_SB, 1);
+        tile_regs_acquire();
+        copy_n(C::CB_INB, C::NI, 0);
+        copy(C::CB_MM, 0, 6);
+        MATH((SFPU_UNARY_INIT(unused)));
+        GR_SFPU(gr2_total, (C::RB, C::NG, 6, 7, C::INV_H, C::EPS_BITS));
+        rsqrt_tile_init();
+        rsqrt_tile(7);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_from(C::CB_SB, 7, 1);
+        if (v == 0) {
+            GR_DBG(7);
+        }
+        tile_regs_release();
+        cb_push_back(C::CB_SB, 1);
+        qmk::mark(25);
+        cb_pop_front(C::CB_INB, C::NI);
+        // n = r (1 + w) S -> CB_NF (fp32, kept for gr_x) and CB_NB (bf16, the feed)
+        cb_wait_front(C::CB_SB, 1);
+        cb_reserve_back(C::CB_NF, C::NQ);
+        cb_reserve_back(C::CB_NB, C::NQ);
+        norm_apply_tile<C, 0>(v);
+        cb_push_back(C::CB_NF, C::NQ);
+        cb_push_back(C::CB_NB, C::NQ);
+        cb_pop_front(C::CB_SB, 1);
+    }
+    cb_pop_front(C::CB_W, NR);
     qmk::mark(C::MARK);
 }
 
@@ -442,39 +493,41 @@ template <class C>
 FORCE_INLINE void gr_mid_tr() {
     using namespace gr;
     const bool has_h = get_arg_val<uint32_t>(C::RT + 1) != 0;
-    cb_wait_front(C::CB_DIN, C::ND);
-    if constexpr (C::INJECT) {
-        cb_reserve_back(C::CB_C, 1);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_wait_front(C::CB_DIN, C::ND);
+        if constexpr (C::INJECT) {
+            cb_reserve_back(C::CB_C, 1);
+        }
+        if (has_h) {
+            cb_reserve_back(C::CB_HB, C::NH);
+        }
+        tile_regs_acquire();
+        copy_n(C::CB_DIN, C::ND, 0);
+        copy(C::CB_MM, 0, 6);
+        sigmoid_tile_init();  // + the reciprocal's constant (_sfpu_sigmoid_)
+        if constexpr (C::INJECT) {
+            GR_SFPU(gr2_c, (C::RB, 6, 7));
+        }
+        if (has_h) {
+            GR_SFPU(gr2_h, (C::RB < 2 ? 2 : C::RB));  // one chunk = 2 RB rows of 16 = RB planes, >= 1 plane pair
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        if constexpr (C::INJECT) {
+            pack_from(C::CB_C, 7, 1);
+        }
+        if (has_h) {
+            pack_from(C::CB_HB, 0, C::NH);
+        }
+        tile_regs_release();
+        if constexpr (C::INJECT) {
+            cb_push_back(C::CB_C, 1);
+        }
+        if (has_h) {
+            cb_push_back(C::CB_HB, C::NH);
+        }
+        cb_pop_front(C::CB_DIN, C::ND);
     }
-    if (has_h) {
-        cb_reserve_back(C::CB_HB, C::NH);
-    }
-    tile_regs_acquire();
-    copy_n(C::CB_DIN, C::ND, 0);
-    copy(C::CB_MM, 0, 6);
-    sigmoid_tile_init();  // + the reciprocal's constant (_sfpu_sigmoid_)
-    if constexpr (C::INJECT) {
-        GR_SFPU(gr2_c, (C::RB, 6, 7));
-    }
-    if (has_h) {
-        GR_SFPU(gr2_h, (C::RB < 2 ? 2 : C::RB));  // one chunk = 2 RB rows of 16 = RB planes, >= 1 plane pair
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    if constexpr (C::INJECT) {
-        pack_from(C::CB_C, 7, 1);
-    }
-    if (has_h) {
-        pack_from(C::CB_HB, 0, C::NH);
-    }
-    tile_regs_release();
-    if constexpr (C::INJECT) {
-        cb_push_back(C::CB_C, 1);
-    }
-    if (has_h) {
-        cb_push_back(C::CB_HB, C::NH);
-    }
-    cb_pop_front(C::CB_DIN, C::ND);
     qmk::mark(C::MARK);
 }
 
@@ -482,21 +535,23 @@ FORCE_INLINE void gr_mid_tr() {
 template <class C>
 FORCE_INLINE void gr_x_tr() {
     using namespace gr;
-    cb_wait_front(C::CB_UIN, C::NQ);
-    cb_wait_front(C::CB_NF, C::NQ);
-    cb_reserve_back(C::CB_XB, 1);
-    tile_regs_acquire();
-    copy_n(C::CB_UIN, C::NQ, 0);
-    copy_n(C::CB_NF, C::NQ, C::NQ);
-    sigmoid_tile_init();
-    GR_SFPU(gr2_x, (C::RB, C::T, C::NQ));
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_from(C::CB_XB, 0, 1);
-    tile_regs_release();
-    cb_push_back(C::CB_XB, 1);
-    cb_pop_front(C::CB_UIN, C::NQ);
-    cb_pop_front(C::CB_NF, C::NQ);
+    for (uint32_t v = 0; v < C::HV; v++) {
+        cb_wait_front(C::CB_UIN, C::NQ);
+        cb_wait_front(C::CB_NF, C::NQ);
+        cb_reserve_back(C::CB_XB, 1);
+        tile_regs_acquire();
+        copy_n(C::CB_UIN, C::NQ, 0);
+        copy_n(C::CB_NF, C::NQ, C::NQ);
+        sigmoid_tile_init();
+        GR_SFPU(gr2_x, (C::RB, C::T, C::NQ));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_from(C::CB_XB, 0, 1);
+        tile_regs_release();
+        cb_push_back(C::CB_XB, 1);
+        cb_pop_front(C::CB_UIN, C::NQ);
+        cb_pop_front(C::CB_NF, C::NQ);
+    }
     qmk::mark(C::MARK);
 }
 
@@ -504,23 +559,25 @@ FORCE_INLINE void gr_x_tr() {
 template <class C>
 FORCE_INLINE void gr_write_tr() {
     using namespace gr;
-    cb_wait_front(C::CB_YIN, 1);
-    cb_wait_front(C::CB_C, 1);
-    tile_regs_acquire();
-    copy_n(C::CB_R, C::NQ, 0);
-    copy(C::CB_YIN, 0, C::NQ);
-    copy(C::CB_C, 0, C::NQ + 1);
-    MATH((SFPU_UNARY_INIT(unused)));
-    GR_SFPU(gr2_write, (C::RB, C::T, C::NQ));
-    tile_regs_commit();
-    cb_pop_front(C::CB_R, C::NQ);
-    cb_reserve_back(C::CB_R, C::NQ);
-    tile_regs_wait();
-    pack_from(C::CB_R, 0, C::NQ);
-    tile_regs_release();
-    cb_push_back(C::CB_R, C::NQ);
-    cb_pop_front(C::CB_YIN, 1);
-    cb_pop_front(C::CB_C, 1);
+    for (uint32_t v = 0; v < C::HV; v++) {  // half v = the front NQ pages of CB_R (FIFO: pop, re-reserve in place)
+        cb_wait_front(C::CB_YIN, 1);
+        cb_wait_front(C::CB_C, 1);
+        tile_regs_acquire();
+        copy_n(C::CB_R, C::NQ, 0);
+        copy(C::CB_YIN, 0, C::NQ);
+        copy(C::CB_C, 0, C::NQ + 1);
+        MATH((SFPU_UNARY_INIT(unused)));
+        GR_SFPU(gr2_write, (C::RB, C::T, C::NQ));
+        tile_regs_commit();
+        cb_pop_front(C::CB_R, C::NQ);
+        cb_reserve_back(C::CB_R, C::NQ);
+        tile_regs_wait();
+        pack_from(C::CB_R, 0, C::NQ);
+        tile_regs_release();
+        cb_push_back(C::CB_R, C::NQ);
+        cb_pop_front(C::CB_YIN, 1);
+        cb_pop_front(C::CB_C, 1);
+    }
     qmk::mark(C::MARK);
 }
 #endif  // TRISC
