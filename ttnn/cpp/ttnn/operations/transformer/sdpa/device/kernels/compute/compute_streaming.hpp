@@ -64,7 +64,9 @@ constexpr bool kSdpaP1Group = SDPA_RING_P1_GROUP == 1;
 #ifndef SDPA_RING_REORDER
 #define SDPA_RING_REORDER 0
 #endif
-constexpr bool kSdpaReorder = SDPA_RING_REORDER == 1 && !kSdpaP1Group;
+constexpr bool kSdpaReorder = (SDPA_RING_REORDER == 1 || SDPA_RING_REORDER == 2) && !kSdpaP1Group;
+// =2 also lags each row's max reduce by one matmul block (no reduce trigger).
+constexpr bool kSdpaLag = SDPA_RING_REORDER == 2 && kSdpaReorder;
 #ifdef SDPA_RING_ZONES
 constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
 constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
@@ -1064,6 +1066,26 @@ static void sdpa_inner_loop_step(
         CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
     }
 
+    // Row max of Q@K^T row `row` into cur.max (and the writer's staging copy).
+    auto ph1_reduce = [&](uint32_t row, bool trigger, bool overlap) {
+        CircularBuffer(cur.max).reserve_back(qkt_subblock_h);
+        configure_single_tile_pack(cur.max);
+        reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, KT_stride>(
+            cur.max, prev.max, row, !is_first_iter /*do_eltwise_max*/, qkt_subblock_h, active_Sk, trigger,
+            save_max_cb, overlap);
+        CircularBuffer(cur.max).push_back(qkt_subblock_h);
+        if (save_max_cb != INVALID_CB) {
+            CircularBuffer(save_max_cb).push_back(qkt_subblock_h);
+        }
+    };
+    // In-place softmax of column block `block` of row `row` (reorder / lag modes).
+    [[maybe_unused]] auto ph1_sub = [&](uint32_t row, uint32_t block) {
+        sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+            cb_qkt_im, cur.max, cur.sum, KT_stride, row, block * actual_sbw, qkt_subblock_h, actual_sbw,
+            /*skip_pack_configure=*/false);
+        sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
+    };
+
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)");
         CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
@@ -1171,7 +1193,25 @@ static void sdpa_inner_loop_step(
             // block j, not before it, so the matmul hides the previous row's max round trip (reduce -> pack ->
             // unpack); the last block is deferred past this row's reduce (below), so the reduce does not wait
             // behind its exp in the pack queue. Same tiles, same per-tile order: bit-identical.
-            if (kSdpaReorder && q_subblock > 0 && kt_subblock + 1 < kt_num_full_subblocks) {
+            // Lag mode (SDPA_RING_REORDER=2): the previous row's reduce runs after this row's first matmul block
+            // (its input was packed a whole row earlier), and its column block j - 1 after matmul block j.
+            if (kSdpaLag && q_subblock > 0) {
+                sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+                if (kt_subblock == 0) {
+                    ph1_reduce(q_subblock - 1, false, false);
+                    sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
+                    if (kt_subblock + 1 < kt_num_full_subblocks) {
+                        sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+                    }
+                } else {
+                    ph1_sub(q_subblock - 1, kt_subblock - 1);
+                    sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+                    if (kt_subblock + 1 < kt_num_full_subblocks) {
+                        sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+                    }
+                }
+            }
+            if (kSdpaReorder && !kSdpaLag && q_subblock > 0 && kt_subblock + 1 < kt_num_full_subblocks) {
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                     cb_qkt_im,
@@ -1289,26 +1329,12 @@ static void sdpa_inner_loop_step(
         }
 
         // Max reduce: reads from cb_qkt_im at q_subblock position
-        {
+        // Use reduce_trigger to enable early reduce start (before all matmul output is ready).
+        // When reduce_trigger=true, the packer signals the unpacker via semaphore after partial output.
+        // Lag mode reduces a row one matmul block into the next row (or here for the last row).
+        if (!kSdpaLag || q_subblock + 1 == q_num_subblocks) {
             MaybeDeviceZoneScopedN(profiling_enabled, "Reduce max");
-            CircularBuffer(cur.max).reserve_back(qkt_subblock_h);
-            configure_single_tile_pack(cur.max);
-            // Use reduce_trigger to enable early reduce start (before all matmul output is ready).
-            // When reduce_trigger=true, the packer signals the unpacker via semaphore after partial output.
-            reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, KT_stride>(
-                cur.max,
-                prev.max,
-                q_subblock,
-                !is_first_iter /*do_eltwise_max*/,
-                qkt_subblock_h,
-                active_Sk,
-                reduce_trigger,
-                save_max_cb,
-                overlap_first_half);
-            CircularBuffer(cur.max).push_back(qkt_subblock_h);
-            if (save_max_cb != INVALID_CB) {
-                CircularBuffer(save_max_cb).push_back(qkt_subblock_h);
-            }
+            ph1_reduce(q_subblock, reduce_trigger, overlap_first_half);
         }
 
         // Reordered phase 1: the previous row's last column block, deferred past this row's reduce.
@@ -2875,7 +2901,7 @@ void sdpa_ring_v2(
                 apply_mask,
                 lw_partial_tile_idx,
                 active_Sk_param,
-                can_reduce_trigger && (active_Sk_param == Sk_chunk_t) && !(kSdpaAblate & 12u),
+                can_reduce_trigger && (active_Sk_param == Sk_chunk_t) && !(kSdpaAblate & 12u) && !kSdpaLag,
                 chunk_sbw,
                 step_save_out_cb,
                 step_save_max_cb,
