@@ -463,7 +463,7 @@ def test_interleaved_to_sharded_docstring_blackhole_inputs(
 def test_interleaved_to_sharded_docstring_output_dtype(input_dtype, output_dtype, buffer_type, device):
     """Converts a TILE input to each output dtype the ttnn.interleaved_to_sharded docstring lists for an input of
     another dtype: with a memory config, into a preallocated output of the output dtype and from a core grid. The input
-    values are exact in both dtypes and hold no NaN, so the output keeps them. Zeros are compared by value."""
+    values are exact in both dtypes and hold no NaN or -0.0, as the docstring requires, so the output keeps them."""
     check_readable(input_dtype, output_dtype, buffer_type)
     input_tensor = ttnn.from_torch(
         convertible_input(_I2S_SHAPE, input_dtype, output_dtype),
@@ -498,7 +498,7 @@ def test_interleaved_to_sharded_docstring_output_dtype(input_dtype, output_dtype
     for output in outputs:
         assert output.dtype == output_dtype
         assert output.memory_config() == memory_config
-        assert_exact(expected, ttnn.to_torch(output), signed_zeros=False)
+        assert_exact(expected, ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
