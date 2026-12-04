@@ -48,7 +48,8 @@ FORCE_INLINE void read_input_row(
     uint32_t in_row_size_bytes,
     const experimental::CB& dst,
     uint32_t dst_offset,
-    uint32_t size_bytes) {
+    uint32_t size_bytes,
+    uint32_t trid) {
     if constexpr (Reader::DSpec::tensor_shape_static) {
         if constexpr ((reader.dspec().rank() > 1) && (reader.dspec().tensor_shape()[1] > 1)) {
             // Width/block sharded RowMajor tensors may split a logical row across multiple pages.
@@ -58,22 +59,42 @@ FORCE_INLINE void read_input_row(
             const uint32_t in_offset_bytes = c_in_offset_bytes - (col_page_idx * in_row_size_bytes);
             ASSERT(col_page_idx < width_in_pages);
             const uint32_t in_page_id = page_idx * width_in_pages + col_page_idx;
-            noc.async_read(
-                reader,
-                dst,
-                size_bytes,
-                {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
-                {.offset_bytes = dst_offset});
+            if (trid != 0) {
+                noc.async_read<NocOptions::TXN_ID>(
+                    reader,
+                    dst,
+                    size_bytes,
+                    {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
+                    {.offset_bytes = dst_offset},
+                    {.trid = trid});
+            } else {
+                noc.async_read(
+                    reader,
+                    dst,
+                    size_bytes,
+                    {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
+                    {.offset_bytes = dst_offset});
+            }
             return;
         }
     }
 
-    noc.async_read(
-        reader,
-        dst,
-        size_bytes,
-        {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
-        {.offset_bytes = dst_offset});
+    if (trid != 0) {
+        noc.async_read<NocOptions::TXN_ID>(
+            reader,
+            dst,
+            size_bytes,
+            {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
+            {.offset_bytes = dst_offset},
+            {.trid = trid});
+    } else {
+        noc.async_read(
+            reader,
+            dst,
+            size_bytes,
+            {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
+            {.offset_bytes = dst_offset});
+    }
 }
 
 template <uint32_t dram_read_alignment, typename Reader>
@@ -134,12 +155,13 @@ FORCE_INLINE void read_input_row_maybe_staged(
     const experimental::CB& dst,
     uint32_t dst_offset,
     uint32_t size_bytes,
-    const experimental::CB& scratch_cb) {
+    const experimental::CB& scratch_cb,
+    uint32_t trid = 0) {
     if constexpr (EnableDramReadStaging && Reader::DSpec::is_interleaved && Reader::DSpec::is_dram) {
         read_input_row_staged_from_dram<dram_read_alignment>(
             noc, reader, page_idx, c_in_offset_bytes, dst, dst_offset, size_bytes, scratch_cb);
     } else {
-        read_input_row(noc, reader, page_idx, c_in_offset_bytes, in_row_size_bytes, dst, dst_offset, size_bytes);
+        read_input_row(noc, reader, page_idx, c_in_offset_bytes, in_row_size_bytes, dst, dst_offset, size_bytes, trid);
     }
 }
 
@@ -406,15 +428,16 @@ void gather_rows_to_shard(
             for (uint32_t w_idx = 0; w_idx < w_count; w_idx++) {
                 const int32_t w_in = w_shard_start + static_cast<int32_t>(w_col_start + w_idx);
                 // Trid ring: free this slot if it's been used N_TRIDS reads ago, then tag the
-                // upcoming read with this iteration's trid.  Both N_TRIDS==0 (host-disabled)
-                // and use_ring=false (small-burst fallback) bypass; the constexpr branch keeps
-                // the disabled binary clean.
+                // upcoming read with this iteration's trid (0 = untagged).  Both N_TRIDS==0
+                // (host-disabled) and use_ring=false (small-burst fallback) bypass; the constexpr
+                // branch keeps the disabled binary clean.
+                uint32_t trid = 0;
                 if constexpr (N_TRIDS != 0) {
                     if (use_ring) {
                         if (issued >= N_TRIDS) {
-                            experimental::async_read_barrier_with_trid(noc, trid_for(issued - N_TRIDS));
+                            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid_for(issued - N_TRIDS)});
                         }
-                        experimental::set_read_trid(noc, trid_for(issued));
+                        trid = trid_for(issued);
                     }
                 }
                 if constexpr (check_padding) {
@@ -480,7 +503,8 @@ void gather_rows_to_shard(
                                         shard_cb,
                                         shard_offset,
                                         C_in_block_bytes,
-                                        dram_read_scratch_cb);
+                                        dram_read_scratch_cb,
+                                        trid);
                                 }
                             } else if constexpr (is_padding_zeros) {
                                 zeroPad<C_in_block_bytes>(noc, shard_cb, shard_offset);
@@ -498,7 +522,8 @@ void gather_rows_to_shard(
                                     shard_cb,
                                     shard_offset,
                                     C_in_block_bytes,
-                                    dram_read_scratch_cb);
+                                    dram_read_scratch_cb,
+                                    trid);
                             }
                         } else {
                             const uint32_t page_idx = batch_page_base + static_cast<uint32_t>(t_in) * H_in_W_in +
@@ -512,7 +537,8 @@ void gather_rows_to_shard(
                                 shard_cb,
                                 shard_offset,
                                 C_in_block_bytes,
-                                dram_read_scratch_cb);
+                                dram_read_scratch_cb,
+                                trid);
                         }
                     }  // end logical_masked else
                 } else {
@@ -543,7 +569,8 @@ void gather_rows_to_shard(
                             shard_cb,
                             shard_offset,
                             C_in_block_bytes,
-                            dram_read_scratch_cb);
+                            dram_read_scratch_cb,
+                            trid);
                     }
                 }
                 if constexpr (N_TRIDS != 0) {
@@ -562,11 +589,14 @@ void gather_rows_to_shard(
             // trid_for(issued - to_drain).
             const uint32_t to_drain = issued < N_TRIDS ? issued : N_TRIDS;
             for (uint32_t k = 0; k < to_drain; k++) {
-                experimental::async_read_barrier_with_trid(noc, trid_for(issued - to_drain + k));
+                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid_for(issued - to_drain + k)});
             }
-            // Restore untagged state so vol2col / pre_zero / shift reads (which use trid 0)
-            // don't get accounted against a stale per-trid counter.
-            experimental::set_read_trid(noc, 0);
+            // The read cmd buf's packet tag is sticky: restore trid 0 so the untagged vol2col / shift
+            // reads that follow are not counted against a ring trid. Setting read state is the Noc API's
+            // only tag write without a transfer; vol2col_shard_to_cb sets its own read state before reading.
+            UnicastEndpoint self_ep;
+            noc.set_async_read_state<NocOptions::TXN_ID>(
+                self_ep, 0, experimental::local_addr(shard_cb.get_write_ptr(), noc.get_noc_id()), {.trid = 0});
         } else {
             // Small-burst fallback: ring code never set a trid this call, so no reset needed.
             noc.async_read_barrier();
