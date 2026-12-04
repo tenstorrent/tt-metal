@@ -191,7 +191,7 @@ class Prefill:
         self.w = {L: PW.load(mesh, L, root) for L in self.layers}
         if self.o.xp == "kernel":
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
-            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfExperts
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfExperts
 
             # v0 cache -> the decode bank layout on device (served: the decode Experts stage's tensor, one copy)
             conv = ExpertsToBank(mesh)
@@ -200,6 +200,7 @@ class Prefill:
                 w["xp_bank"] = conv(w.pop("xp_gu"), w.pop("xp_dn"))
             ttnn.deallocate(conv.table)
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid)
+            self.comb = PfCombine(mesh)
         self.head = PW.load(mesh, "head", root) if head else None
         self.load_s = time.time() - t0
         self.qsa_ext = qsa
@@ -389,50 +390,62 @@ class Prefill:
         y = ttnn.multiply(sh, sgs, memory_config=DRAM)
         for t in (hs, act, sh, sg, sgs):
             ttnn.deallocate(t)
-        # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token)
+        # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
+        # returns shared + routed for its tokens
         mc = max(128, self.o.moe_chunk // 128 * 128)
         if Sp <= mc:
-            yr = self._routed(w, xa, ids, wts, S, Sp, f)
-            y2 = ttnn.add(y, yr, memory_config=DRAM)
-            for t in (y, yr):
-                ttnn.deallocate(t)
-            y = y2
+            y = self._routed(w, xa, ids, wts, S, Sp, f, y)
         else:
             parts = []
             for t0 in range(0, Sp, mc):
                 t1 = min(Sp, t0 + mc)
                 n = max(0, min(S, t1) - t0)
                 xs = ttnn.slice(xa, [0, 0, t0, 0], [1, 1, t1, H])
-                parts.append(self._routed(w, xs, ids[t0 : t0 + n], wts[t0 : t0 + n], n, t1 - t0, f))
+                ys = ttnn.slice(y, [0, 0, t0, 0], [1, 1, t1, H])
+                parts.append(self._routed(w, xs, ids[t0 : t0 + n], wts[t0 : t0 + n], n, t1 - t0, f, ys))
                 ttnn.deallocate(xs)
-            yr = ttnn.concat(parts, dim=2, memory_config=DRAM)
+            ttnn.deallocate(y)
+            y = ttnn.concat(parts, dim=2, memory_config=DRAM)
             for t in parts:
                 ttnn.deallocate(t)
-            y2 = ttnn.add(y, yr, memory_config=DRAM)
-            for t in (y, yr):
-                ttnn.deallocate(t)
-            y = y2
         if rec is not None:
             rec["topk_ids"], rec["topk_w"], rec["router_logits"] = ids, wts, lg
         ttnn.deallocate(xa)
         return y
 
-    def _routed(self, w, xa, ids, wts, S, Sp, f):
-        """routed-expert output (fp32 [1, 1, Sp, 2048], this chip's partial) of the rows xa [1, 1, Sp, 2048] bf16 with
-        routes ids / wts [S, 8] (S <= Sp real tokens)"""
-        y = None
+    def _routed(self, w, xa, ids, wts, S, Sp, f, ysh):
+        """ysh (fp32 [1, 1, Sp, 2048], consumed) + the routed-expert output (this chip's partial) of the rows xa [1, 1,
+        Sp, 2048] bf16 with routes ids / wts [S, 8] (S <= Sp real tokens)"""
+        if self.o.xp == "kernel":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import scatter_tables
+
+            # padded tokens get weight-0 routes so every slab row is written; experts kernel scatters rows to the
+            # token-major slabs, the combine kernel sums them (fp32) onto the shared expert's output
+            idf, plan, idx, dst, wk = scatter_tables(ids, wts, S, Sp)
+            npad = idx.numel()
+            xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
+            idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            xg = ttnn.reshape(ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), (1, 1, npad, H))
+            ttnn.deallocate(xrm)
+            ttnn.deallocate(idx_t)
+            dst_t = up_rep(self.mesh, dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            wk_t = up_rep(self.mesh, wk, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+            slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+            self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=dst_t)
+            out = self.comb.run(slabs, wk_t, ysh)
+            for t in (xg, dst_t, wk_t, slabs, ysh):
+                ttnn.deallocate(t)
+            return out
+        y = ysh
         if S == 0:
-            return ttnn.zeros([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+            return y
         plan, idx, pos = expert_plan(ids, S, Sp)
         npad = idx.numel()
         xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
         idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         xg = ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)  # [1, npad, 2048]
         xg = ttnn.reshape(xg, (1, 1, npad, H))
-        if self.o.xp == "kernel":
-            Y = self.xpk.run(xg, plan, wt=w["xp_bank"])
-        else:
-            Y = self._xp_loop(w, xg, plan, f)
+        Y = self._xp_loop(w, xg, plan, f)
         ttnn.deallocate(xg)
         # combine: fp32 rows gathered as two bf16 halves (hi + lo) so the gather keeps ~16 mantissa bits
         yhi = ttnn.typecast(Y, ttnn.bfloat16)
@@ -449,8 +462,7 @@ class Prefill:
                                    ttnn.float32)  # fmt: skip
                 part = gk if part is None else ttnn.add(part, gk)
             wk = ttnn.slice(wt_t, [0, 0, 0, kk], [1, 1, Sp, kk + 1])
-            yk = ttnn.multiply(part, wk)
-            y = yk if y is None else ttnn.add(y, yk, memory_config=DRAM)
+            y = ttnn.add(y, ttnn.multiply(part, wk), memory_config=DRAM)
         for t in (xrm, idx_t, Y, yhi, ylo, *tabs, wt_t):
             ttnn.deallocate(t)
         return y
