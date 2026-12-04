@@ -92,17 +92,16 @@ CB_GROUPS = [
     [("QIS", FP32, 4096, 4), ("LST", FP32, 4096, MAXSTACK)],
     # score-phase CBs share regions with the owner's combine stacks (init_stacks after the score at sparse steps)
     [("SR", FP32, 4096, 4), ("MST", FP32, 4096, MAXSTACK)],
-    [("SC", FP32, 4096, 8), ("WS", FP32, 4096, 2 * MAXSTACK)],  # WS: W_s, then W_s / l
+    # PIX-only inputs (WIX, XIX, XCM, WKC: the owner, before barrier 1; the PREST inputs load alongside, the KC
+    # prefetch too) share regions with CBs first used after the PIX on that core
+    [("SC", FP32, 4096, 8), ("WS", FP32, 4096, 2 * MAXSTACK), ("WIX", FP32, 4096, 4)],  # WS: W_s, then W_s / l
     [("KC", BF16, 2048, KC_PAGES), ("OST", FP32, 4096, 8 * MAXSTACK)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
-    [("XIX", FP32, 4096, 4)],
-    [("XCM", FP32, 4096, 4)],
     [("ROPE", FP32, 4096, 4)],
-    [("WIX", FP32, 4096, 4)],
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
-    [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
-    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * CHMAX)],
-    [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8)],
+    [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2), ("EW", FP32, 4096, 3)],  # EW: combine, 3 stacks per acquire
+    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * CHMAX), ("XIX", FP32, 4096, 4)],
+    [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8), ("XCM", FP32, 4096, 4)],
     [("KC16", BF16, 2048, 4), ("L", FP32, 4096, 1)],
     [("CMD", U32, 16, 8)],
     [("M4", FP32, 4096, 1)],
@@ -113,7 +112,6 @@ CB_GROUPS = [
     [("KV", BF16, 2048, 16 * CHMAX)],
     [("MB", FP32, 4096, 1)],
     [("W01", FP32, 4096, 1)],
-    [("EW", FP32, 4096, 3)],  # combine: 3 stacks per DST acquire
     [("LINV", FP32, 4096, 1)],
     [("ZERO", U32, 4096, 1)],
     [("SCR", U32, SCR_BYTES, 1)],
@@ -382,7 +380,7 @@ def _make_qsa_mk():
         def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,
                      out=None, tensors=None, kc_pages=None):  # fmt: skip
             self.name, self.w = name, weights
-            self.kc_pages = kc_pages  # CB_KC ring (tiles, multiple of 4); None: 32 at B=1, else 16 (-32 KB L1 per core)
+            self.kc_pages = kc_pages  # CB_KC ring (tiles, multiple of 4); None: 32 (it aliases OST)
             self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
             self.cores, self.ncores, self.x, self.out = cores, ncores, x, out
             self.t = tensors
