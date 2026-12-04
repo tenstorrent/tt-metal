@@ -1748,6 +1748,10 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
           "PONE_P_TRACE_PIN")  # fmt: skip
     assert all(e[k_] == "1" for k_ in tb)  # (c7, USER 12-04: the traced final chunk)
     assert (e["DSV41_PONE_LANE"], e["DSV41_PONE_LANE_MAX"], e["PONE_P_TRACE_RING_REP"]) == ("1", "1024", "1")  # (c7: the 1024 lane)
+    assert (e["PONE_P_TRACE_LANE_RESUME"], e["PONE_P_TRACE_START_CLASS"], e["PONE_P_TRACE_START_CLASS_SIZES"]) == ("1", "1", "1024")  # (c8)
+    e_a = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0"}  # (Phase A: no hits, no lane resume / start classes)
+    PW.compose_env(e_a, log=lambda s: None)
+    assert "PONE_P_TRACE_LANE_RESUME" not in e_a and "PONE_P_TRACE_START_CLASS" not in e_a
     assert (
         "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e
     )  # (gated off: g4e2)

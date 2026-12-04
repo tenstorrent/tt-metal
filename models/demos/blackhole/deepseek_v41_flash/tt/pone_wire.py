@@ -69,6 +69,8 @@ GATES = {
     "DSV41_PONE_TRACE_B": True,  # (USER 12-04: the traced final chunk in rel8; wire tb2 [M .46] on vs off bit-exact, perf-trace tbp / tbr1024
     # (PIN, near-max_seq guard 78e965198055))
     "PONE_APC_HALO_A": False,  # (apc 8b6f0b0c662's halo A records: g4e2 [M .44] engine died in halo_rows (a record at 1536, carry not kept): OFF)  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
+    "PONE_P_TRACE_LANE_RESUME": True,  # (c8 candidate (coordinator 12-04 ~09:50Z): the lane's APC hits traced, start classes scoped to 1024
+    # (perf-trace c37b19672e5f); tag only after wire's .45 lr arm + perf-trace's .46 lane-hit check pass)
     "DSV41_PONE_LANE": True,  # (USER 12-04: the 1024 lane in rel8 (tail 3608caf60b26: P serves 5120 and 1024))
 }
 
@@ -473,6 +475,14 @@ def _lane_flags(env):
                 "the 1024 lane under trace B: the replicated ring write by P's words, its pad mask by the device threshold (tail cl_ln1 [M .45])",
             )
         )
+        if gate_on("PONE_P_TRACE_LANE_RESUME", env) and env.get("PONE_WIRE_RESUME", "0") == "1":
+            # (c8: the lane's APC hits traced (tail 90b07ba6af48); start classes for the 1024 size only (perf-trace c37b19672e5f): 5120
+            #  stays as c7 (its off-grid zone_p@q finals are not device-validated))
+            out += [
+                ("PONE_P_TRACE_LANE_RESUME", "1", "c8: the 1024 lane's APC hits replay their resumed keys (captured at boot)"),
+                ("PONE_P_TRACE_START_CLASS", "1", "c8: start classes (h mod 1024 x h mod 192) for the lane's resumed chunks"),
+                ("PONE_P_TRACE_START_CLASS_SIZES", "1024", "c8: start classes scoped to the 1024 size (5120 off-grid finals stay eager)"),
+            ]
     return out
 
 
