@@ -195,7 +195,9 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
         ds.stream.set(g0["stream_in"][t : t + 1].expand(B, -1))
         for (kind, L), prog in zip(ds.keys, ds.programs):
             if kind == "ple" or (kind == "layer" and L != PLE_LAYER):  # the stream entering layer L (pre-PLE at L 1)
-                dev_in[(L, t)] = ds.stream.get(0)[0].clone()
+                dev_in[(L, t)] = ds.stream.get(0)[
+                    :B
+                ].clone()  # every row (tie_ref uses row 0; rows diagnose batch variance)
             prog.run()
             ttnn.synchronize_device(mesh)
             if kind == "layer":

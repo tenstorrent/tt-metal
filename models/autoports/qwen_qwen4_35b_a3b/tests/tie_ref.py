@@ -28,6 +28,11 @@ TIE_BOUND = 2 * 0.0095
 KL_MAX = 0.01
 
 
+def _row0(x):
+    """the stream entering a layer: [8192] (older dumps) or [B, 8192] (row 0)"""
+    return x if x.dim() == 1 else x[0]
+
+
 def metrics(dev, ref):
     dev, ref = dev.double().flatten(), ref.double().flatten()
     err = (dev - ref).abs().max().item()
@@ -122,7 +127,7 @@ def main():
                         return torch.zeros_like(x)
 
                     RM.moe = moe_cap
-                    RM.run_layer(cfg, L, W, dev_in[(L, t)][None].float(), tid[P + t : P + t + 1], P + t,
+                    RM.run_layer(cfg, L, W, _row0(dev_in[(L, t)])[None].float(), tid[P + t : P + t + 1], P + t,
                                  copy.deepcopy(s_), table, score_rows=[0])  # fmt: skip
                     RM.moe = moe_follow
                     cur["dev_lg"] = cap["lg"]
