@@ -25,6 +25,9 @@ NUM_ANCHORS = 9
 NUM_LEVELS = 5
 # torchvision's BoxCoder clamp, which keeps exp() of the width and height deltas finite.
 BBOX_XFORM_CLIP = math.log(1000.0 / 16)
+# Widest row ttnn.topk sends to its multi-core large-k path on Blackhole; a wider row runs on one
+# core, which takes seconds for P3's 3.4M logits.
+TOPK_MAX_WIDTH = 1 << 19
 
 
 def level_sizes(image_size):
@@ -54,6 +57,16 @@ def retinanet_anchors(image_size):
     return list(anchors.split([height * width * NUM_ANCHORS for height, width in sizes]))
 
 
+def topk_rows(width, k):
+    """Fewest rows that split ``width`` evenly into rows of at most TOPK_MAX_WIDTH, each still
+    holding at least ``k`` elements."""
+    rows = 1
+    while width % rows or width // rows > TOPK_MAX_WIDTH:
+        rows += 1
+    assert width // rows >= k, f"Splitting {width} logits into rows of at most {TOPK_MAX_WIDTH} leaves fewer than {k}"
+    return rows
+
+
 class TTDetectionDecoder:
     """Per level: top-k over the flattened (anchor, class) logits, then the boxes of the selected
     anchors decoded with torchvision's BoxCoder (unit weights) and clipped to the image. The
@@ -65,6 +78,15 @@ class TTDetectionDecoder:
         anchors_per_level = retinanet_anchors(self.image_size)
         self.anchors_per_level = [len(anchors) for anchors in anchors_per_level]
         self.topk = [min(topk_candidates, count * NUM_CLASSES) for count in self.anchors_per_level]
+        # A level wider than TOPK_MAX_WIDTH is split into rows: a top-k per row, then a top-k over
+        # the rows' candidates. Each row's first index is added back to give the flat index.
+        self.topk_rows = [topk_rows(count * NUM_CLASSES, k) for count, k in zip(self.anchors_per_level, self.topk)]
+        self.row_offsets = [
+            self._to_device(torch.arange(rows, dtype=torch.float32).reshape(rows, 1) * (count * NUM_CLASSES // rows))
+            if rows > 1
+            else None
+            for rows, count in zip(self.topk_rows, self.anchors_per_level)
+        ]
 
         # Boxes are decoded with one coordinate per row and one anchor per column, so the gather
         # runs along the last dimension and every row pair shares the same elementwise ops.
@@ -110,14 +132,27 @@ class TTDetectionDecoder:
             start = end
         return boxes, scores, labels
 
-    def _decode_level(self, level, logits, deltas, count):
+    def _select(self, level, logits, count):
+        """The top-k logits of the level and their flat (anchor, class) indices as int32."""
         k = self.topk[level]
-        logits = ttnn.reshape(logits, (1, 1, 1, count * NUM_CLASSES))
-        # Sigmoid is monotonic, so it runs on the k selected logits only.
+        rows = self.topk_rows[level]
+        logits = ttnn.reshape(logits, (1, 1, rows, count * NUM_CLASSES // rows))
         values, indices = ttnn.topk(logits, k, dim=-1, largest=True, sorted=True)
+        if rows == 1:
+            return values, ttnn.typecast(indices, ttnn.int32)
+        # The flat indices stay below 2^24, so float32 holds them exactly.
+        indices = ttnn.add(ttnn.typecast(ttnn.typecast(indices, ttnn.int32), ttnn.float32), self.row_offsets[level])
+        values = ttnn.reshape(values, (1, 1, 1, rows * k))
+        indices = ttnn.reshape(indices, (1, 1, 1, rows * k))
+        values, picked = ttnn.topk(values, k, dim=-1, largest=True, sorted=True)
+        indices = ttnn.gather(indices, -1, ttnn.typecast(picked, ttnn.uint32))
+        return values, ttnn.typecast(indices, ttnn.int32)
+
+    def _decode_level(self, level, logits, deltas, count):
+        # Sigmoid is monotonic, so it runs on the k selected logits only.
+        values, indices = self._select(level, logits, count)
         scores = ttnn.sigmoid(ttnn.typecast(values, ttnn.float32))
 
-        indices = ttnn.typecast(indices, ttnn.int32)
         anchor_index = ttnn.div(indices, NUM_CLASSES, rounding_mode="floor")
         labels = ttnn.subtract(indices, ttnn.multiply(anchor_index, NUM_CLASSES))
 
