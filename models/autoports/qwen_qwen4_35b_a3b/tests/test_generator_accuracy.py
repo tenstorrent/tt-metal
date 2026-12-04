@@ -30,6 +30,7 @@ import torch
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import Alloc, mstate, specs
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
 REF = "/home/ubuntu/bringup/ref/accuracy"
@@ -109,6 +110,13 @@ def run_batch(gen, B, rows):
         for s, p in live.items():
             rows[s].record(p, lg[s].float())
             cur[s] = p + 1
+        if steps < 3:  # teacher forcing relies on the head shifting the FED token into the n-gram context
+            dev = gen.state.decode.get(0)
+            for s, p in live.items():
+                got = (int(dev[s, HS.S_CTX0]), int(dev[s, HS.S_CTX1]), int(dev[s, HS.S_POS]))
+                exp = (rows[s].ids[p - 1], rows[s].ids[p], p + 1)
+                if got != exp:
+                    raise RuntimeError(f"row {s} after the step at {p}: device ctx / pos {got}, expected {exp}")
         steps += 1
         if steps % 500 == 0:
             print(f"[gen_acc] step {steps}: {(time.time() - t1) / steps * 1e3:.1f} ms/step (incl. logits read)",
