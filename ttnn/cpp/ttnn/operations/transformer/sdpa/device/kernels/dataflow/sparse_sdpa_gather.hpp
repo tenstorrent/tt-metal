@@ -130,6 +130,14 @@ FORCE_INLINE void scatter_packed_scales(
     }
 }
 
+// scatter_packed_scales, out of line: trid_ring_gather_staged calls it once per landed batch.
+template <uint32_t ScaleBlocks, bool FusedDequant, uint32_t PackedRowBytes, uint32_t LatentRowBytes>
+__attribute__((noinline)) void scatter_landed_scales(
+    uint32_t packed_l1, uint32_t scale_tiles_l1, uint32_t row_begin, uint32_t row_end) {
+    scatter_packed_scales<ScaleBlocks, FusedDequant>(
+        packed_l1, scale_tiles_l1, row_begin, row_end, PackedRowBytes, LatentRowBytes);
+}
+
 // Zero column 0 of the scale broadcast tiles for rows [row_begin, row_end) of a run of slabs (the padded suffix).
 template <uint32_t ScaleBlocks, bool FusedDequant>
 FORCE_INLINE void clear_scale_rows(uint32_t scale_tiles_l1, uint32_t row_begin, uint32_t row_end) {
@@ -263,8 +271,8 @@ FORCE_INLINE void compiler_barrier() { asm volatile("" ::: "memory"); }
 
 // trid_ring_gather, except picks inside staged blocks are read from the staged copy and the
 // rest from `kv` in DRAM, issued with noc_async_read_one_packet_with_trid: the same destinations and ring (RingDepth
-// reads in flight). on_landed(first, end) gets the landed rows in order, LANDED_BATCH rows per fence, so their work
-// overlaps the reads still in flight.
+// reads in flight). The landed rows' scales are expanded into the scale broadcast tiles at scale_tiles_l1 in order,
+// LANDED_BATCH rows per fence, so that work overlaps the reads still in flight.
 template <
     bool BlockCyclic,
     uint32_t ChunkLocal,
@@ -272,9 +280,12 @@ template <
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
     uint32_t RingDepth,
+    uint32_t ScaleBlocks,
+    bool FusedDequant,
+    uint32_t PackedRowBytes,
+    uint32_t LatentRowBytes,
     typename Stage,
-    typename Accessor,
-    typename OnLanded>
+    typename Accessor>
 FORCE_INLINE void trid_ring_gather_staged(
     const Accessor& kv,
     const Stage& stage,
@@ -283,9 +294,9 @@ FORCE_INLINE void trid_ring_gather_staged(
     uint32_t base,
     uint32_t lo,
     uint32_t hi,
-    uint32_t k_row_bytes,
     uint32_t page_offset,
-    OnLanded&& on_landed) {
+    uint32_t scale_tiles_l1) {
+    constexpr uint32_t k_row_bytes = PackedRowBytes;
     static_assert(noc_mode == DM_DEDICATED_NOC, "reads are counted in noc_reads_num_issued (dedicated NoC mode)");
     constexpr uint32_t D = RingDepth;
     static_assert(
@@ -295,7 +306,7 @@ FORCE_INLINE void trid_ring_gather_staged(
     const uint32_t cnt = hi - lo;
     uint32_t dst = dst_l1 + lo * k_row_bytes;
     uint32_t trid = 1;
-    uint32_t handed = 0;  // rows [lo, lo + handed) went to on_landed; every pick before i - D landed
+    uint32_t handed = 0;  // rows [lo, lo + handed) had their scales expanded; every pick before i - D landed
     for (uint32_t i = 0; i < cnt; ++i) {
         if (i >= D) {
             noc_async_read_barrier_with_trid_no_poll(trid);  // pick i - D landed: its trid is free
@@ -316,7 +327,8 @@ FORCE_INLINE void trid_ring_gather_staged(
         noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
         if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
             compiler_barrier();
-            on_landed(lo + handed, lo + i - D + 1);
+            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
             handed = i - D + 1;
         }
         dst += k_row_bytes;
@@ -328,7 +340,8 @@ FORCE_INLINE void trid_ring_gather_staged(
     }
     if (handed < cnt) {
         compiler_barrier();
-        on_landed(lo + handed, lo + cnt);
+        scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+            dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
     }
     noc_async_read_set_trid(0);
     noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
@@ -343,6 +356,11 @@ inline __attribute__((noinline)) void inc_remote_sem(uint64_t core, uint32_t id)
     noc_semaphore_inc(core | get_semaphore(id), 1);
 }
 
+// The kv_stage block of pick v, clamped to kv_stage::PAST_BLOCKS.
+FORCE_INLINE uint32_t clamped_block(uint32_t v) {
+    return v >> tuning::BLOCK_SHIFT < kv_stage::PAST_BLOCKS ? v >> tuning::BLOCK_SHIFT : kv_stage::PAST_BLOCKS;
+}
+
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
 // then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
 template <uint32_t TopK>
@@ -350,9 +368,6 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
     compiler_barrier();
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
-    const auto block = [](uint32_t v) {
-        return v >> tuning::BLOCK_SHIFT < kv_stage::PAST_BLOCKS ? v >> tuning::BLOCK_SHIFT : kv_stage::PAST_BLOCKS;
-    };
     volatile tt_l1_ptr kv_stage::BlockId* blocks = reinterpret_cast<volatile tt_l1_ptr kv_stage::BlockId*>(slot + 1);
     uint32_t n = 0;
     for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
@@ -360,7 +375,7 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
         if (v == INDEX_SENTINEL) {
             break;
         }
-        blocks[n] = block(v);
+        blocks[n] = clamped_block(v);
     }
     slot[0] = n;
 }
@@ -380,31 +395,33 @@ struct BlockPlan {
     static inline kv_stage::BlockId
         seen[Samplers * tuning::SAMPLES];  // pass 1's blocks (an L1 load costs ~40 cycles here)
 
+    // Pass 1, one sample: note block b and move it up one count level.
+    static FORCE_INLINE void count(uint32_t b, uint32_t nblocks, uint32_t& nseen) {
+        if (b >= nblocks) {
+            return;  // the partial last block, and blocks clamped to kv_stage::PAST_BLOCKS
+        }
+        seen[nseen++] = b;
+        const uint32_t v = counts[b];
+        if (v + 1 < LEVELS) {
+            counts[b] = v + 1;
+            if (v > 0) {
+                level[v]--;
+            }
+            level[v + 1]++;
+        }
+    }
+
     static FORCE_INLINE uint32_t plan(uint32_t meta, uint32_t nblocks, volatile tt_l1_ptr kv_stage::BlockId* list) {
         if (nblocks == 0 || CapBlocks == 0) {
             return 0;
         }
         uint32_t nseen = 0, total = 0;  // stageable samples; all samples (the partial last block's always miss)
-        const auto count = [&](uint32_t b) __attribute__((always_inline)) {
-            if (b >= nblocks) {
-                return;  // the partial last block, and blocks clamped to kv_stage::PAST_BLOCKS
-            }
-            seen[nseen++] = b;
-            const uint32_t v = counts[b];
-            if (v + 1 < LEVELS) {
-                counts[b] = v + 1;
-                if (v > 0) {
-                    level[v]--;
-                }
-                level[v + 1]++;
-            }
-        };
         for (uint32_t c = 0; c < Samplers; ++c) {
             const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * SlotBytes);  // landed
             total += slot[0];
             const kv_stage::BlockId* blocks = reinterpret_cast<const kv_stage::BlockId*>(slot + 1);
             for (uint32_t j = 0; j < slot[0]; ++j) {
-                count(blocks[j]);
+                count(blocks[j], nblocks, nseen);
             }
         }
         if (nseen == 0) {

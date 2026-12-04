@@ -328,6 +328,104 @@ ALWI void tilize_packed_field() {
     tilize_uninit(input_cb, output_cb);
 }
 
+// compute_kernel_hw_startup for the kernel's first operation, the Q tilize (raw Q -> tiled Q). Once per op: cold (see
+// normalize_rows_untilize).
+template <uint32_t q_rm_cb, uint32_t q_cb>
+__attribute__((cold, noinline)) void hw_startup() {
+    compute_kernel_hw_startup(q_rm_cb, q_cb);
+}
+
+// Tilize a token's H Q rows -> [H / 32, DHt] tiles. With the fused dequant, which keeps K latent scaled by
+// 2^FUSED_DEQUANT_EXP_OFFSET, also scale Q's RoPE to match (the host folds the inverse into the softmax scale). Once
+// per segment: cold (see normalize_rows_untilize).
+template <uint32_t q_rm_cb, uint32_t q_cb, uint32_t H, uint32_t DHt, uint32_t vDHt, bool fused_dequant>
+__attribute__((cold, noinline)) void tilize_q() {
+    constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
+    compute_kernel_lib::tilize<DHt, q_rm_cb, q_cb>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
+    if constexpr (fused_dequant) {
+        sparse_sdpa::fused_dequant::prescale_q_rope<q_cb, Sqt, DHt, vDHt>();
+        pack_to_unpack_sync();  // in-place Q packs must be visible to the QK unpack
+    }
+}
+
+// split-K TAIL: merge core i+1's HEAD state X into ours R (the cur buffers) into the free prev buffers, one term at a
+// time through cb_corr:
+//   m = max(m_R, m_X); c_R = exp((m_R-m)*s); c_X = exp((m_X-m)*s)
+//   out = out_R*c_R + out_X*c_X; sum = sum_R*c_R + sum_X*c_X
+// Returns false, merging nothing, if core i+1 sent no state (an empty HEAD). Once per split token: cold (see
+// normalize_rows_untilize).
+template <
+    uint32_t Sqt,
+    uint32_t qsb,
+    uint32_t vDHt,
+    uint32_t max_pack_width,
+    uint32_t scale_fp32,
+    uint32_t cb_merge_ctrl,
+    uint32_t cb_recv_out,
+    uint32_t cb_recv_max,
+    uint32_t cb_recv_sum,
+    uint32_t cb_qk_im,
+    uint32_t cb_corr>
+__attribute__((cold, noinline)) bool merge_split_tail(
+    CircularBuffer& max_prev,
+    CircularBuffer& max_cur,
+    CircularBuffer& sum_prev,
+    CircularBuffer& sum_cur,
+    CircularBuffer& out_prev,
+    CircularBuffer& out_cur) {
+    CircularBuffer merge_ctrl(cb_merge_ctrl);
+    merge_ctrl.wait_front(1);
+    const uint32_t partial = ckernel::read_tile_value(cb_merge_ctrl, 0, 0);
+    merge_ctrl.pop_front(1);
+    if (partial != sparse_sdpa::SPLIT_PARTIAL_VALID) {
+        return false;
+    }
+    CircularBuffer recv_out(cb_recv_out), recv_max(cb_recv_max), recv_sum(cb_recv_sum);
+    // max_prev / out_prev / sum_prev are empty here (consumed by this chunk, or never filled).
+    recv_max.wait_front(Sqt);
+    max_cur.wait_front(Sqt);
+    // The last chunk left both sources and the packer on BF16 intermediates (as cb_qk_im).
+    reconfig_data_format_srca(cb_qk_im, cb_recv_max);
+    pack_reconfig_data_format(cb_qk_im, max_prev.get_cb_id());
+    pack_reconfig_l1_acc(0);
+    configure_single_tile_pack(max_prev.get_cb_id());
+    max_block_sfpi(max_cur.get_cb_id(), cb_recv_max, max_prev.get_cb_id(), Sqt);
+    out_prev.reserve_back(Sqt * vDHt);
+    sum_prev.reserve_back(Sqt);
+    reconfig_data_format(cb_recv_max, out_cur.get_cb_id(), cb_qk_im, cb_corr);
+    rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
+        max_cur.get_cb_id(),
+        max_prev.get_cb_id(),
+        cb_corr,
+        out_cur.get_cb_id(),
+        sum_cur.get_cb_id(),
+        out_prev.get_cb_id(),
+        sum_prev.get_cb_id(),
+        0,
+        /*accumulate=*/false);
+    pack_to_unpack_sync();  // first-term packs land before the L1-accumulated second term
+    rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
+        cb_recv_max,
+        max_prev.get_cb_id(),
+        cb_corr,
+        cb_recv_out,
+        cb_recv_sum,
+        out_prev.get_cb_id(),
+        sum_prev.get_cb_id(),
+        0,
+        /*accumulate=*/true);
+    out_prev.push_back(Sqt * vDHt);
+    sum_prev.push_back(Sqt);
+    out_cur.pop_front(Sqt * vDHt);
+    sum_cur.pop_front(Sqt);
+    recv_out.pop_front(Sqt * vDHt);
+    recv_max.pop_front(Sqt);
+    recv_sum.pop_front(Sqt);
+    max_prev.pop_front(Sqt);
+    pack_to_unpack_sync();  // merged packs must be visible to normalize's unpack
+    return true;
+}
+
 void kernel_main() {
     constexpr bool sink_per_row = true;  // sparse query rows represent different heads
     constexpr bool use_attention_sink = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::USE_ATTENTION_SINK) != 0;
@@ -410,7 +508,7 @@ void kernel_main() {
     const uint32_t n_segs = (head_c0 != 0 ? 1u : 0u) + tok_count + (tail_c1 != 0 ? 1u : 0u);
 
     // Q tilize is the first operation, so startup must configure raw-Q -> tiled-Q.
-    [&]() __attribute__((cold, noinline)) { compute_kernel_hw_startup(cb_q_rm, cb_q_in); }();
+    hw_startup<cb_q_rm, cb_q_in>();
 
     scale_cb.wait_front(1);  // persistent reduce scaler; the streaming reduce assumes it is ready
 
@@ -436,16 +534,7 @@ void kernel_main() {
         const bool split_head = split_k && seg_kind == sparse_sdpa::seg_kind::HEAD;
         const bool split_tail = split_k && seg_kind == sparse_sdpa::seg_kind::TAIL;
 
-        // tilize Q rows -> [Sqt, DHt]. Once per segment: cold (see normalize_rows_untilize).
-        [&]() __attribute__((cold, noinline)) {
-            compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
-            if constexpr (fused_dequant) {
-                // The fused dequant keeps K latent scaled by 2^FUSED_DEQUANT_EXP_OFFSET; scale Q's RoPE to match (the
-                // host folds the inverse into the softmax scale).
-                sparse_sdpa::fused_dequant::prescale_q_rope<cb_q_in, Sqt, DHt, vDHt>();
-                pack_to_unpack_sync();  // in-place Q packs must be visible to the QK unpack
-            }
-        }();
+        tilize_q<cb_q_rm, cb_q_in, H, DHt, vDHt, fused_dequant>();
 
         // Flash running state, ping-pong. Reset every token; all buffers start empty. A split-K HEAD starts so that
         // its last chunk lands in the b buffers, which the writer sends from.
@@ -757,65 +846,20 @@ void kernel_main() {
                 // attention sink: -> cb_out_im, untilized at the end of the token).
                 // normalize_row_streaming is DST-safe for any sbh, so it does all Sqt rows in one call.
                 uint32_t fin_sum = sum_cur.get_cb_id(), fin_out = out_cur.get_cb_id();
-                if (split_tail) {
-                    // Once per split token: cold (see normalize_rows_untilize).
-                    [&]() __attribute__((cold, noinline)) {
-                        // split-K TAIL: merge core i+1's HEAD state X into ours R, then normalize as usual.
-                        //   m = max(m_R, m_X); c_R = exp((m_R-m)*s); c_X = exp((m_X-m)*s)
-                        //   out = out_R*c_R + out_X*c_X; sum = sum_R*c_R + sum_X*c_X  (into the free prev buffers, one
-                        //   term at a time through cb_corr)
-                        CircularBuffer merge_ctrl(cb_merge_ctrl);
-                        merge_ctrl.wait_front(1);
-                        const uint32_t partial = ckernel::read_tile_value(cb_merge_ctrl, 0, 0);
-                        merge_ctrl.pop_front(1);
-                        if (partial == sparse_sdpa::SPLIT_PARTIAL_VALID) {
-                            CircularBuffer recv_out(cb_recv_out), recv_max(cb_recv_max), recv_sum(cb_recv_sum);
-                            // max_prev / out_prev / sum_prev are empty here (consumed by this chunk, or never filled).
-                            recv_max.wait_front(Sqt);
-                            max_cur.wait_front(Sqt);
-                            // The last chunk left both sources and the packer on BF16 intermediates (as cb_qk_im).
-                            reconfig_data_format_srca(cb_qk_im, cb_recv_max);
-                            pack_reconfig_data_format(cb_qk_im, max_prev.get_cb_id());
-                            pack_reconfig_l1_acc(0);
-                            configure_single_tile_pack(max_prev.get_cb_id());
-                            max_block_sfpi(max_cur.get_cb_id(), cb_recv_max, max_prev.get_cb_id(), Sqt);
-                            out_prev.reserve_back(Sqt * vDHt);
-                            sum_prev.reserve_back(Sqt);
-                            reconfig_data_format(cb_recv_max, out_cur.get_cb_id(), cb_qk_im, cb_corr);
-                            rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
-                                max_cur.get_cb_id(),
-                                max_prev.get_cb_id(),
-                                cb_corr,
-                                out_cur.get_cb_id(),
-                                sum_cur.get_cb_id(),
-                                out_prev.get_cb_id(),
-                                sum_prev.get_cb_id(),
-                                0,
-                                /*accumulate=*/false);
-                            pack_to_unpack_sync();  // first-term packs land before the L1-accumulated second term
-                            rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
-                                cb_recv_max,
-                                max_prev.get_cb_id(),
-                                cb_corr,
-                                cb_recv_out,
-                                cb_recv_sum,
-                                out_prev.get_cb_id(),
-                                sum_prev.get_cb_id(),
-                                0,
-                                /*accumulate=*/true);
-                            out_prev.push_back(Sqt * vDHt);
-                            sum_prev.push_back(Sqt);
-                            out_cur.pop_front(Sqt * vDHt);
-                            sum_cur.pop_front(Sqt);
-                            recv_out.pop_front(Sqt * vDHt);
-                            recv_max.pop_front(Sqt);
-                            recv_sum.pop_front(Sqt);
-                            max_prev.pop_front(Sqt);
-                            pack_to_unpack_sync();  // merged packs must be visible to normalize's unpack
-                            fin_sum = sum_prev.get_cb_id();
-                            fin_out = out_prev.get_cb_id();
-                        }
-                    }();
+                if (split_tail && merge_split_tail<
+                                      Sqt,
+                                      qsb,
+                                      vDHt,
+                                      max_pack_width,
+                                      scale_fp32,
+                                      cb_merge_ctrl,
+                                      cb_recv_out,
+                                      cb_recv_max,
+                                      cb_recv_sum,
+                                      cb_qk_im,
+                                      cb_corr>(max_prev, max_cur, sum_prev, sum_cur, out_prev, out_cur)) {
+                    fin_sum = sum_prev.get_cb_id();
+                    fin_out = out_prev.get_cb_id();
                 }
                 if constexpr (use_attention_sink) {
                     normalize_row_streaming<
