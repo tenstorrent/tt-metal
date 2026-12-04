@@ -65,8 +65,19 @@ def stage_times(h):
     # t0: the earliest kernel start (words 96 / 97 = BRISC / NCRISC start) over all cores
     t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
     if os.environ.get("QMK_LAYER_DBG"):
-        for n, lo, hi in rows:
-            print(f"   {n}: first end {(lo - t0) / AICLK:.1f} last end {(hi - t0) / AICLK:.1f}", flush=True)
+        st = sorted((min(int(v[w]) for w in (96, 97) if int(v[w]) > 0), xy) for xy, v in m.items()
+                    if any(int(v[w]) > 0 for w in (96, 97)))  # fmt: skip
+        print(f"   kernel start spread {(st[-1][0] - t0) / AICLK:.1f} us; latest: " +
+              ", ".join(f"{xy}@{(c - t0) / AICLK:.1f}" for c, xy in st[-6:]), flush=True)  # fmt: skip
+        for s in h.b.stages:
+            if s.index not in h.mark_slot:
+                continue
+            k = h.mark_slot[s.index]
+            e = [(int(v[o + k]), xy) for xy, v in m.items() for o in (0, 32) if int(v[o + k]) > 0]
+            if e:
+                lo, hi = min(e), max(e)
+                print(f"   {s.name}: first end {(lo[0] - t0) / AICLK:.1f} {lo[1]} last end {(hi[0] - t0) / AICLK:.1f}"
+                      f" {hi[1]}", flush=True)  # fmt: skip
     out, prev = [], t0
     for n, _, e in rows:
         out.append((n, (e - t0) / AICLK, (e - prev) / AICLK))
