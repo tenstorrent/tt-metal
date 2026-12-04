@@ -155,6 +155,24 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                     out[f"ring{i}"] = torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(r.t)])
                 else:
                     out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+            if (
+                os.environ.get("ST_HOST_STATE", "0") == "1"
+            ):  # (trace B debug: the window cache's host bookkeeping, as ints)
+
+                def _iv(v):
+                    return -1 if v is None else int(v)
+
+                vals = []
+                if r is not None:
+                    vals += [_iv(x) for x in getattr(r, "pos", [])] + [_iv(x) for x in getattr(r, "vend", [])]
+                    vals += [_iv(x) for x in getattr(r, "own", [])] + [_iv(getattr(r, "end", None))]
+                    vals += [int(bool(getattr(r, "history", False)))]
+                for nm in ("snap_cap", "rtail_end", "cut"):
+                    vals.append(_iv(getattr(c, nm, None)))
+                for nm in ("snap_missing", "missing", "_tail_blocks", "_tail"):
+                    v = getattr(c, nm, None)
+                    vals += [-1, -1] if v is None else [_iv(v[0]), _iv(v[1]) if not hasattr(v[1], "shape") else -2]
+                out[f"host{i}"] = torch.tensor(vals, dtype=torch.int64)
         return out
 
     chunk_keys = []  # (the trace key each chunk got: start -> its window carry pattern / class)
