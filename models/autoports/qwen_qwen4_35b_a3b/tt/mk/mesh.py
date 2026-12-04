@@ -33,11 +33,32 @@ def set_mesh_env(topology: str = "torus"):
     os.environ["TT_MESH_GRAPH_DESC_PATH"] = MGD[topology]
 
 
-def open_mesh(topology: str = "torus", trace_region_size: int = 0, l1_small_size: int = 24576, **kw):
+# Tensix kernel config window (text + runtime args + CB / semaphore config of one program per core): it spans
+# [KERNEL_CONFIG base, L1 unreserved base); tt-metal's default is ~69 KB (70688 B on Blackhole). worker_l1_size at mesh
+# open moves the unreserved base: window = L1 size - worker_l1_size - KCFG_BASE. Every extra byte is taken from the
+# L1 of EVERY core (CBs and L1 tensors start higher). Measured (tests/time_mk_boundary.py): no launch-gap change
+# between 69 / 96 / 141 KB windows.
+L1_SIZE = 1536 * 1024
+KCFG_BASE = 41888  # Blackhole: L1 allocator base 112576 at the default window of 70688 B
+KERNEL_CONFIG_KB = int(os.environ.get("QMK_KERNEL_CONFIG_KB", "96"))  # 0: tt-metal's default
+
+
+def worker_l1_size(kernel_config_kb: int) -> int:
+    return 0 if not kernel_config_kb else L1_SIZE - (KCFG_BASE + kernel_config_kb * 1024)
+
+
+def open_mesh(
+    topology: str = "torus",
+    trace_region_size: int = 0,
+    l1_small_size: int = 24576,
+    kernel_config_kb: int = KERNEL_CONFIG_KB,
+    **kw,
+):
     set_mesh_env(topology)
     import ttnn
 
     ttnn.set_fabric_config(fabric_config(topology))
+    kw.setdefault("worker_l1_size", worker_l1_size(kernel_config_kb))
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=l1_small_size, trace_region_size=trace_region_size, **kw
     )
