@@ -43,6 +43,7 @@ ARENA_PAGES = 2048  # 2 MiB per chip: ~25 pages per table (one per group / direc
 MULTI_KERNEL = os.path.join(MF, "kernels", "gen", "page_copy.cpp")
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp: table page + NBUF x UNIT_MAX)
 QSA_LAYERS = tuple(range(3, 40, 4))
+PF_BUCKETS = os.environ.get("QWEN4_PREFILL_BUCKETS", "1") == "1"  # 0: exact chunk lengths (bisect only; compiles per S)
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
 
@@ -303,7 +304,7 @@ class Qwen4Generator:
             dense.setdefault(39, {})["lm_head"] = lm
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
                                   xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode),
-                                  buckets=GC.PREFILL_BUCKETS)  # fmt: skip
+                                  buckets=GC.PREFILL_BUCKETS if PF_BUCKETS else None)  # fmt: skip
         t3 = time.time()
         self.dram_gb["prefill"] = _dram_gb(self.mesh)
         for _ in range(NOUT):
@@ -345,7 +346,8 @@ class Qwen4Generator:
         if park:
             self.ds.park_l1()
         try:
-            self.pf.warm(slot=0)  # every bucket's programs (block-table row 0: null-block pages); slot 0 re-prefills
+            if PF_BUCKETS:
+                self.pf.warm(slot=0)  # every bucket's programs
             qp = self.pf.qsa_ext
             if qp is not None and hasattr(qp, "warm"):  # QSA programs per (row bucket, context bucket <= max_seq_len)
                 t1 = time.time()

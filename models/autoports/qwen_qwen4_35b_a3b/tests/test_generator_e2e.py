@@ -193,6 +193,12 @@ def main():
 
         r0, lg0, ttft = cold(0)
         first = int(lg0.argmax())
+        if gold_next is not None:  # the golden's last-prompt-token logits (fp32 reference, final.pt row 0)
+            gl = torch.load(f"{gold}/final.pt")["logits"][0].double()
+            dl = lg0.double().flatten()[: gl.numel()]
+            kl = float(torch.sum(torch.softmax(gl, -1) * (torch.log_softmax(gl, -1) - torch.log_softmax(dl, -1))))
+            print(f"[gen_e2e] prefill logits vs golden: pcc {pcc(dl, gl):.4f} KL {kl:.4f} top-1 {first} vs "
+                  f"{int(gl.argmax())}")  # fmt: skip
         print(f"[gen_e2e] prefill {P} tokens: {ttft:.2f} s; first token {first} (golden {gold_next})")
         if gold_next is not None and first != gold_next:
             print("[gen_e2e] NOTE: prefill top-1 differs from the golden next token")
@@ -262,11 +268,11 @@ def main():
         if "reuse" in cases and P > 2 * GC.VB:
             # the cold request's state block after 2048 tokens: rerun its first two chunks into a kept block
             rk = Req(ids, alloc, B)
-            prefill(gen, B, rk, 1, 0, GC.VB, final=False)
-            prefill(gen, B, rk, 1, GC.VB, 2 * GC.VB, final=False)
+            prefill(gen, B, rk, min(1, B - 1), 0, GC.VB, final=False)
+            prefill(gen, B, rk, min(1, B - 1), GC.VB, 2 * GC.VB, final=False)
             kept = list(rk.state)
             # hit: new request (slot 3 if B > 3 else 1) shares the first two attention blocks, starts at 2048
-            slot = 3 if B > 3 else 1
+            slot = 3 if B > 3 else min(1, B - 1)  # B=1: slot 0 (the solo case is done)
             rh = Req(ids, alloc, B)
             rh.pt[0, :2] = rk.pt[0, :2]
             rh.state = kept
