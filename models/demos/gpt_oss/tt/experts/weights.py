@@ -586,10 +586,13 @@ def load_decode_down_bal(
     """The down weights of DecodeExpertWeights dw again, in the balanced layout of the fused verify MoE
     (fused_decode/stream.py down_bal_plan / stream_down_bal_layout: more down columns on the DRAM bank whose gate|up
     pairs are padding, no all-padding K tiles), from its cache or rebuilt from dw.down_stream (exact: whole BFP4
-    tiles move). Returns (tensor, (bank_cols, seg_inter))."""
+    tiles move). The GPTQ-rounded native down stream (GPT_OSS_DECODE_SPLIT_NATIVE: raw BFP4 bytes of transposed tiles)
+    is unpacked exactly and laid out again in transposed BFP4 tiles. Returns (tensor, (bank_cols, seg_inter))."""
+    from ..fused_decode import mxfp4_split as ms
     from ..fused_decode.stream import (
         EXPERT_BANK_ROT,
         NBIAS,
+        _native_round_only,
         as_stream_tensor,
         bank_workers,
         columns_per_bank,
@@ -614,7 +617,12 @@ def load_decode_down_bal(
     bank_cols, seg_inter = plan
     C = max(n for _, n in bank_cols)
     n_tiles = -(-H // tile)
+    # the GPTQ-rounded native down stream (GPT_OSS_DECODE_SPLIT_NATIVE): raw BFP4 bytes of transposed tiles
+    native = _native_round_only(*ms.split_spec(dw.down_dtype))
     suffix = f"decode_i{inter_pad}_b{banks}_nb{NBIAS}_rot{EXPERT_BANK_ROT}"
+    if native:  # transposed tiles, named by the rounded weights' source (as the decode stream's own cache)
+        src = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip().rstrip("/")
+        suffix += "_t" + (("_g" + hashlib.sha1(src.encode()).hexdigest()[:10]) if src else "_rk")
     cache = get_cache_file_name(
         tensor_cache_path, f"down_bal_{suffix}_s{seg_inter}_" + "_".join(str(n) for _, n in bank_cols)
     )
@@ -625,11 +633,82 @@ def load_decode_down_bal(
         hosts = ttnn.to_torch(dw.down_stream, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=1))[0]
         layouts = []
         for h in hosts:  # [E, columns, K tiles (I_pad / 32 + bias), 32, 32] of this device, logical column order
-            cols = torch.zeros(E, Cs * banks, seg, tile, tile, dtype=h.dtype)
+            cols = torch.zeros(E, Cs * banks, seg, tile, tile, dtype=torch.float32 if native else h.dtype)
             for b in range(banks):
                 L = (b + EXPERT_BANK_ROT) % banks
+                if native:  # bank b's bytes: [E, Cs, seg tiles] of BFP4 tiles (stored transposed), unpacked exactly
+                    raw = h[:, b * 64 : (b + 1) * 64].reshape(-1)[: E * Cs * seg * ms.BFP4_BYTES]
+                    t = ms.unpack_bfp(raw.reshape(-1, ms.BFP4_BYTES), 3).reshape(E, Cs, seg, tile, tile)
+                    cols[:, L * Cs : (L + 1) * Cs] = t
+                    continue
                 cols[:, L * Cs : (L + 1) * Cs] = h[:, b * tile : (b + 1) * tile].reshape(E, Cs, seg, tile, tile)
             cols = torch.cat([cols[:, :n_tiles, :seg_inter], cols[:, :n_tiles, -1:]], dim=2)
             layouts.append(stream_down_bal_layout(cols, bank_cols))
     t = as_stream_tensor(mesh_device, layouts, E * C * (seg_inter + 1) * tile, weight_dtype, cache)
+    return t, plan
+
+
+def load_decode_down_bal_split(mesh_device, config: ExpertConfig, mesh_config: MeshConfig, dw, tensor_cache_path):
+    """The exact MXFP4 split down stream of DecodeExpertWeights dw (GPT_OSS_DECODE_EXPERTS_SPLIT with a rounded part,
+    "split_r<k>", k > 0: segments [BFP4 part][BFP2 part][rounded BFP4 part]) again, in the balanced layout of the fused
+    verify MoE (as load_decode_down_bal): per bank its columns bank_cols[b], expert-major, each segment's K tiles
+    trimmed to the unpadded intermediate (seg_inter) before the bias tile. Whole BFP tiles move, as bytes. Returns
+    (uint8 tensor, (bank_cols, seg_inter)) for fused_decode/union.py ExpertDownUnion(split=True)."""
+    from ..fused_decode import mxfp4_split as ms
+    from ..fused_decode.stream import EXPERT_BANK_ROT, bank_workers, columns_per_bank, down_bal_plan
+
+    tp = mesh_config.decode.tp
+    inter_local = config.intermediate_size // tp
+    inter_pad = dw.intermediate_padded
+    E, H = config.num_experts, config.hidden_size
+    banks = mesh_device.dram_grid_size().x
+    tile = ttnn.TILE_SIZE
+    workers = bank_workers(mesh_device)
+    rows = {}
+    for b, w in enumerate(workers):
+        rows.setdefault(w.y, []).append(b)
+    shared = [g for g in rows.values() if len(g) > 1]
+    plan = down_bal_plan(H, inter_pad, inter_local, banks, EXPERT_BANK_ROT, shared_rows=shared)
+    bank_cols, seg_inter = plan
+    C = max(n for _, n in bank_cols)
+    n_tiles = -(-H // tile)
+    kd = inter_pad // tile
+    B4, B2 = ms.BFP4_BYTES, ms.BFP2_BYTES
+    full_seg = 2 * (kd + 1) * B4 + kd * B2  # [p4: kd + bias][p2: kd][r4: kd + bias] (fused_decode/mxfp4_split.py)
+    new_seg = 2 * (seg_inter + 1) * B4 + seg_inter * B2
+    bank_bytes = E * C * new_seg
+    src = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip().rstrip("/")
+    tag = f"down_bal_split_i{inter_pad}_b{banks}_rot{EXPERT_BANK_ROT}_s{seg_inter}_" + "_".join(
+        str(n) for _, n in bank_cols
+    )
+    tag += ("_g" + hashlib.sha1(src.encode()).hexdigest()[:10]) if src else "_rk"
+    name = get_cache_file_name(tensor_cache_path, tag)
+    cached = tensor_cache_path is not None and os.path.isfile(f"{name}_dtype_UINT8_layout_ROW_MAJOR.tensorbin")
+    per_device = None
+    if not cached:
+        Cs = columns_per_bank(H, banks)
+        host = ttnn.to_torch(dw.down_stream, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=1))[0]
+        assert host.shape[-1] == banks * 64, host.shape
+        p4 = (kd + 1) * B4
+
+        def trim(seg):  # [..., full_seg] -> [..., new_seg]: each part's first seg_inter K tiles and its bias tile
+            a, b2, r = seg[..., :p4], seg[..., p4 : p4 + kd * B2], seg[..., p4 + kd * B2 :]
+            keep4 = lambda x: torch.cat([x[..., : seg_inter * B4], x[..., kd * B4 : (kd + 1) * B4]], -1)
+            return torch.cat([keep4(a), b2[..., : seg_inter * B2], keep4(r)], -1)
+
+        per_device = []
+        for h in host:  # [rows, banks * 64] uint8 of this device
+            cols = torch.zeros(E, Cs * banks, full_seg, dtype=torch.uint8)
+            for b in range(banks):
+                L = (b + EXPERT_BANK_ROT) % banks
+                raw = h[:, b * 64 : (b + 1) * 64].reshape(-1)[: E * Cs * full_seg]
+                cols[:, L * Cs : (L + 1) * Cs] = raw.reshape(E, Cs, full_seg)
+            cols = trim(cols[:, :n_tiles])  # [E, n_tiles, new_seg]
+            streams = []
+            for c0, n in bank_cols:
+                sh = torch.zeros(E, C, new_seg, dtype=torch.uint8)
+                sh[:, :n] = cols[:, c0 : c0 + n]
+                streams.append(sh.reshape(-1))
+            per_device.append(streams)
+    t = _split_stream_tensor(mesh_device, per_device, tag, tensor_cache_path, bank_bytes)
     return t, plan

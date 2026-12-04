@@ -39,6 +39,36 @@ inline uint32_t make_order(
     return kept;
 }
 
+// make_order for the exact top-1 layers (UNION_SPLIT): bit 16 of pred[k] = the prefetch holds that expert's exact
+// parts, else its GPTQ-rounded part (set by the router, MOE_EXACT_TOP1); a prediction is kept when its union slot's
+// exactness (bit s of xmask, the router's exact mask) matches what was prefetched, else that slot is streamed.
+template <uint32_t P>
+inline uint32_t make_order_split(
+    const uint32_t* pred, volatile tt_l1_ptr uint16_t* uni, uint32_t* order, uint32_t* kept_pred, uint32_t xmask) {
+    const uint32_t n = uni[0];
+    uint32_t used = 0;
+    uint32_t kept = 0;
+    for (uint32_t k = 0; k < P; ++k) {
+        const uint32_t id = pred[k] & 0xFFFF, ex = (pred[k] >> 16) & 1;
+        for (uint32_t s = 0; s < n; ++s) {
+            if (uni[1 + s] == id && !((used >> s) & 1) && ((xmask >> s) & 1) == ex) {
+                order[kept] = s;
+                kept_pred[kept] = k;
+                used |= 1u << s;
+                ++kept;
+                break;
+            }
+        }
+    }
+    uint32_t i = kept;
+    for (uint32_t s = 0; s < n; ++s) {
+        if (!((used >> s) & 1)) {
+            order[i++] = s;
+        }
+    }
+    return kept;
+}
+
 // Read the P (<= 8) predicted ids (32 B at pred_addr in the hub core's L1) through scratch_l1 and tell the hub
 // (program semaphore sem_id) that they were read (the router overwrites them for the next round once every reader
 // did).
