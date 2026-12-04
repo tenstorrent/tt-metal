@@ -1327,6 +1327,11 @@ static void sdpa_inner_loop_step(
             sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
             // Back to the post-reduce unpack formats the next row and phase 2 assume.
             sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_qkt_im, cb_qkt_im, cb_identity_scale_in>();
+            // The last row's reduce no longer orders this block's in-place pack before phase 2 reads the row:
+            // post a PACK_DONE token that phase 2 takes before its first V matmul over this row.
+            if (q_subblock == q_num_subblocks - 1) {
+                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            }
         }
 
         q_index_offset += qkt_subblock_h * in0_block_w;
@@ -1373,6 +1378,15 @@ static void sdpa_inner_loop_step(
         // when the QK solver falls back to subblock_h == 1 (Sk_chunk_t not divisible by 4) while
         // Phase 2 widens qktv_h to 2, i.e. exactly Sq_chunk_t == 2.
         constexpr bool qktv_first_group_reads_inplace_row = (q_num_subblocks - 1) * qkt_subblock_h < qktv_h;
+        // Reorder mode: phase 1 posted a PACK_DONE token after the second-to-last row's deferred block; take it
+        // before the first V matmul that reads that row (row group reorder_row_group).
+        constexpr bool reorder_token = kSdpaReorder && q_num_subblocks >= 2;
+        constexpr uint32_t reorder_row_group =
+            q_num_subblocks >= 2 ? ((q_num_subblocks - 2) * qkt_subblock_h) / qktv_h : 0;
+        if constexpr (reorder_token && reorder_row_group == 0) {
+            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        }
         constexpr uint32_t qktv_v_num_subblocks = vDHt / qktv_subblock_w;
         constexpr uint32_t qktv_output_num_tiles = Sq_chunk_t * vDHt;
         // cb_qkt_im row width is KT_stride (for pointer alignment), not Sk_chunk_t
@@ -1545,9 +1559,15 @@ static void sdpa_inner_loop_step(
         // (PACK writes); the upcoming V matmul (UNPACK reads) targets those same positions.
         // Without an explicit handshake, UNPACK can see stale L1 bytes — observed as wildly
         // wrong V matmul output (rmse > 1) on small-DHt + small-chunk causal shapes.
+        // Reorder mode: UNPACK takes the token only before the first V row group that reads the drained row
+        // (drain_read_group), so the row groups before it do not wait for the drain's exp to be packed.
+        constexpr bool late_drain_barrier = kSdpaReorder && !qktv_first_group_reads_inplace_row && !kt_inplace_v;
+        constexpr uint32_t drain_read_group = ((q_num_subblocks - 1) * qkt_subblock_h) / qktv_h;
         PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        if constexpr (!late_drain_barrier) {
+            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        }
 
         // Per-row normalization lambda — fires on last K chunk (standard or deferred norm).
         // Takes sbh so it works for both full subblocks (qktv_h) and remainder (qktv_remainder_h).
@@ -1640,6 +1660,18 @@ static void sdpa_inner_loop_step(
                 sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, cur_h, KT_stride);
                 // Configure once before v_subblock loop; skip inside.
                 configure_row_pack_width(out_cb, qktv_subblock_w);
+                if constexpr (reorder_token && reorder_row_group > 0) {
+                    if (q_subblock == reorder_row_group) {
+                        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                    }
+                }
+                if constexpr (late_drain_barrier) {
+                    if (q_subblock == drain_read_group) {
+                        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                    }
+                }
                 for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
                     // Same in-place-vs-materialized V addressing as the q_subblock-0 drain above.
                     // kt_inplace_v is constexpr-true only when Sq_chunk_t == 1, which yields a
