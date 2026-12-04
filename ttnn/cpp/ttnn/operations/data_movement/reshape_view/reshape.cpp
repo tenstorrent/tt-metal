@@ -689,7 +689,10 @@ ttnn::Tensor host_tensor_to_spec(
     }
 }
 
-// fill is the value for the new shape's tile padding (see the call site); without it the padding is 0.
+// fill is the value for the new shape's tile padding (see the call site); without it the padding is 0. A host
+// readback keeps its device memory config, whose shard spec is sized for the old shape. So the row-major copy is
+// interleaved, and a sharded output gets a shard spec derived for the new shape, as the device reshape derives an
+// inherited one.
 ttnn::Tensor retile_host_tensor(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
     using tt::tt_metal::DataType;
@@ -698,15 +701,23 @@ ttnn::Tensor retile_host_tensor(
     using tt::tt_metal::TensorSpec;
     const DataType dtype = tensor.dtype();
     const DataType row_major_dtype = is_packed_block_format(dtype) ? DataType::FLOAT32 : dtype;
+    const MemoryConfig interleaved(tensor.memory_config().buffer_type());
     const TensorSpec row_major_spec(
-        tensor.logical_shape(),
-        TensorLayout(row_major_dtype, PageConfig(ttnn::ROW_MAJOR_LAYOUT), tensor.memory_config()));
+        tensor.logical_shape(), TensorLayout(row_major_dtype, PageConfig(ttnn::ROW_MAJOR_LAYOUT), interleaved));
     const ttnn::Tensor reshaped =
         ttnn::experimental::view(host_tensor_to_spec(tensor, row_major_spec), logical_shape, logical_shape);
-    const TensorSpec tile_spec(
-        logical_shape,
-        TensorLayout(dtype, PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()), tensor.memory_config()));
-    return host_tensor_to_spec(reshaped, tile_spec, fill);
+    const PageConfig tile_page(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile());
+    const TensorSpec interleaved_tile_spec(logical_shape, TensorLayout(dtype, tile_page, interleaved));
+    MemoryConfig output_mem_config = drop_normalized_nd_shard_spec(tensor.memory_config());
+    if (is_nd_sharded_memory_config(output_mem_config)) {
+        output_mem_config = derive_nd_shard_spec_for_reshaped_output(
+            output_mem_config, tensor.padded_shape(), interleaved_tile_spec.padded_shape(), /*is_tiled=*/true);
+    } else if (output_mem_config.is_sharded()) {
+        output_mem_config = recompute_shard_spec_for_output(
+            output_mem_config, interleaved_tile_spec, /*explicit_memory_config=*/false, output_mem_config.shard_spec());
+    }
+    return host_tensor_to_spec(
+        reshaped, TensorSpec(logical_shape, TensorLayout(dtype, tile_page, output_mem_config)), fill);
 }
 
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
