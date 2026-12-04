@@ -92,7 +92,7 @@ def run(args):
     ok = True
     try:
         for B in args.B:
-            b = MkBuilder(mesh, batch=B, probe=True, tiny=args.tiny)
+            b = MkBuilder(mesh, batch=B, probe=True, tiny=args.tiny, ring_kb=args.ring_kb)
             stream = GrStream(mesh, B, worker_cores(b))
             ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
             rds = []
@@ -197,6 +197,7 @@ def main():
     p.add_argument("--tiny", action="store_true")
     p.add_argument("--debug", action="store_true")
     p.add_argument("--wait", action="store_true")
+    p.add_argument("--ring-kb", type=int, default=400)  # B > 16: x_land [32, 8192] needs 512 KB next to the rings
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
