@@ -12,11 +12,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// Whether the LUT approx kernels (calculate_sigmoid_appx, calculate_tanh<true>, calculate_gelu_appx)
-// advance dest from their SFPSTORE through ADDR_MOD_6 (programmed by their inits) or with a
-// TTI_INCRWC after it. A throttled matmul (MM_THROTTLE > 0) programs ADDR_MOD_6 for its own MOP,
-// and the fused-activation matmul / conv kernels run the activation's init once, before
-// matmul_init, so in a kernel built with MM_THROTTLE neither the inits nor the kernels touch it.
+// LUT approx stores step dest through ADDR_MOD_6, except under MM_THROTTLE, where the throttled
+// matmul MOP owns ADDR_MOD_6 and the stores are followed by TTI_INCRWC instead.
 #if defined(MM_THROTTLE) && MM_THROTTLE > 0
 constexpr bool LUT_APPX_STORE_INCR = false;
 #else
@@ -66,17 +63,8 @@ inline void calculate_sigmoid_appx_rows() {
     sfpi::l_reg[sfpi::LRegs::LReg2] = si2;
 }
 
-// result = lut(x) + 0.5 over the 3-entry 8-bit SFPLUT table in LReg0/1/2 (sigmoid_appx_init).
-//
-// Raw TTI rather than sfpi::lut: sfpi writes the LUT result back into LReg3, the register SFPLUT
-// reads its input from, so every row is a serial load / lut / nop / addi / nop / store chain
-// (7 slots). The hardware leaves the LUT destination free, so the rows alternate their result
-// between LReg4 and LReg5 and pipeline: each row's load and store fill the previous row's SFPLUT
-// and SFPADDI shadows (4 slots per row, no SFPNOP). The two-row steady state is recorded once and
-// replayed; the stores walk dest through ADDR_MOD_2 -- physical slot 6 under the SFPU addr-mod
-// base, programmed by sigmoid_appx_init as dest += 2 -- so no TTI_INCRWC per row (one per row
-// under MM_THROTTLE, see LUT_APPX_STORE_INCR). The pipeline runs rows in pairs from four rows
-// up; other counts take calculate_sigmoid_appx_rows.
+// lut(x) + 0.5 (table in LReg0-2, sigmoid_appx_init). Raw TTI so results alternate LReg4/LReg5 and
+// rows pipeline at 4 slots each; needs an even row count >= 4, else calculate_sigmoid_appx_rows.
 template <int ITERATIONS = 8>
 inline void calculate_sigmoid_appx() {
     if constexpr (ITERATIONS < 4 || ITERATIONS % 2 != 0) {

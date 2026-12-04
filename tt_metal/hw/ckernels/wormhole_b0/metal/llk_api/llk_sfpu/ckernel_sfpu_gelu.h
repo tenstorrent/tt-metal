@@ -235,18 +235,8 @@ void gelu_init() {
     }
 }
 
-// result = 0.5 * x + lut(x): 6-entry SFPLUTFP32 table in LReg0-2/4-6 and 0.5 in vConstFloatPrgm0
-// (LReg12), both loaded by gelu_init<true>.
-//
-// Raw TTI rather than sfpi::lut: sfpi serialises every row on LReg3, the register SFPLUTFP32 reads
-// its input from (load / lut / nop / mad / nop / store, 7 slots). The hardware leaves the LUT
-// destination free, so the result lives in LReg7 and the rows pipeline: the next row's SFPLOAD
-// and the previous row's SFPSTORE fill the LUT and SFPMAD shadows (5 slots per row). One SFPNOP
-// per row remains: LReg7 is the only free register next to the table, and the MAD needs both x
-// (LReg3) and lut(x) (LReg7) live. The steady-state body is recorded once and replayed; the store
-// walks dest through ADDR_MOD_2 -- physical slot 6 under the SFPU addr-mod base, programmed by
-// gelu_init as dest += 2 -- so no TTI_INCRWC per row (one per row under MM_THROTTLE, see
-// LUT_APPX_STORE_INCR). A single row skips the body and goes straight to the drain.
+// 0.5 * x + lut(x) (table in LReg0-2/4-6, 0.5 in LReg12, gelu_init<true>). Raw TTI so lut(x) goes to
+// LReg7 and rows pipeline at 5 slots each; the SFPNOP stays because LReg7 is the only free register.
 template <int ITERATIONS>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one row");

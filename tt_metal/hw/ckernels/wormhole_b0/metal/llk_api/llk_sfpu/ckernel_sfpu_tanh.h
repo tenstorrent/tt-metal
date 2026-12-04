@@ -154,18 +154,8 @@ sfpi_inline void _sfpu_tanh_polynomial_x2_(
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanh() {
     if constexpr (APPROXIMATION_MODE) {
-        // Slopes in LReg0/1/2 packed hi/lo, intercepts in LReg4/5/6 -- where WH and BH keep a
-        // 6-entry SFPLUTFP32 table, loaded by tanh_init. gelu_appx uses the same six registers.
-        //
-        // Raw TTI rather than sfpi::lut: sfpi writes the LUT result back into LReg3, the register
-        // SFPLUTFP32 reads its input from, so every row is a serial load / lut / nop / store chain
-        // (5 slots). The hardware leaves the LUT destination free, so the result goes to LReg7
-        // and the rows pipeline: the next row's SFPLOAD and the previous row's SFPSTORE fill the
-        // LUT's one-cycle shadow (3 slots per row, no SFPNOP). The steady-state body is recorded
-        // once and replayed; the store walks dest through ADDR_MOD_2 -- physical slot 6 under the
-        // SFPU addr-mod base, programmed by tanh_init as dest += 2 -- so no TTI_INCRWC per row
-        // (one per row under MM_THROTTLE, see LUT_APPX_STORE_INCR). A single row skips the body
-        // and goes straight to the drain.
+        // Table in LReg0-2/4-6 (tanh_init). Raw TTI so the LUT result can go to LReg7 instead of
+        // sfpi's LReg3 input register, letting rows pipeline at 3 slots each.
         static_assert(ITERATIONS >= 1, "calculate_tanh<true> needs at least one row");
         constexpr unsigned LUT_MODE = sfpi::SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 | sfpi::SFPLUTFP32_MOD0_SGN_RETAIN;
         constexpr unsigned BODY_LEN = 2 + LUT_APPX_STORE_SLOTS;
