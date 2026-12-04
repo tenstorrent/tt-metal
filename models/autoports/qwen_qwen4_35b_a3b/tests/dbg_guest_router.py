@@ -17,6 +17,8 @@ def _topk_dbg(m, B, chip=0):
     ids, wts, sg = _orig(m, B, chip)
     lg = MS.router_logits(m, B, chip).double()
     rows = min(B, 2)
+    d = (lg[:B] - lg[0:1]).abs().amax(-1)  # identical-input rows: logits row r vs row 0
+    print(f"DBG logits rows vs row 0 (max|diff|): {[f'{float(v):.3g}' for v in d]}", flush=True)
     print(f"DBG logits: nan {int(lg.isnan().sum())} inf {int(lg.isinf().sum())} max|v| "
           f"{float(lg.nan_to_num().abs().max()):.4g}", flush=True)  # fmt: skip
     for r in range(rows):
