@@ -16,16 +16,6 @@ namespace ttnn::experimental::prim {
 
 using namespace tt::tt_metal;
 
-static DataflowBufferSpec make_dfb(
-    const DFBSpecName& dfb_name, const DataType& dtype, const uint32_t& page_size_bytes) {
-    return DataflowBufferSpec{
-        .unique_id = dfb_name,
-        .entry_size = page_size_bytes,
-        .num_entries = 1,
-        .data_format_metadata = datatype_to_dataformat_converter(dtype),
-    };
-}
-
 ttnn::device_operation::ProgramArtifacts IsInProgramFactory::create_program_artifacts(
     const IsinParams& args, const IsinInputs& tensor_args, Tensor& output_tensor) {
     const KernelSpecName READER{"reader"};
@@ -101,9 +91,24 @@ ttnn::device_operation::ProgramArtifacts IsInProgramFactory::create_program_arti
         .name = "isin",
         .dataflow_buffers =
             {
-                make_dfb(ELEMENTS_DFB, elements_dtype, elements_subchunk_size_bytes),
-                make_dfb(TEST_ELEMENTS_DFB, test_elements_dtype, test_elements_subchunk_size_bytes),
-                make_dfb(OUTPUT_DFB, OUTPUT_TENSOR_DATA_TYPE, output_subchunk_size_bytes),
+                DataflowBufferSpec{
+                    .unique_id = ELEMENTS_DFB,
+                    .entry_size = elements_subchunk_size_bytes,
+                    .num_entries = 1,
+                    .data_format_metadata = datatype_to_dataformat_converter(elements_dtype),
+                },
+                DataflowBufferSpec{
+                    .unique_id = TEST_ELEMENTS_DFB,
+                    .entry_size = test_elements_subchunk_size_bytes,
+                    .num_entries = 1,
+                    .data_format_metadata = datatype_to_dataformat_converter(test_elements_dtype),
+                },
+                DataflowBufferSpec{
+                    .unique_id = OUTPUT_DFB,
+                    .entry_size = output_subchunk_size_bytes,
+                    .num_entries = 1,
+                    .data_format_metadata = datatype_to_dataformat_converter(OUTPUT_TENSOR_DATA_TYPE),
+                },
             },
         .tensor_parameters =
             {
