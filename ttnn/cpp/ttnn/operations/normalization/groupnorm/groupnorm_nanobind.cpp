@@ -255,12 +255,11 @@ void bind_group_norm(nb::module_& mod) {
                 warning once per process; the kernels need fp32 Dest accumulation and pick their own math fidelity.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
             mean (ttnn.Tensor, optional): preallocated output for the per-group mean, interleaved TILE of shape
-                [1, 1, N, num_groups] in the input's dtype. Only the native op (TTNN_GROUP_NORM_IMPL=native, while it
-                exists) writes it; this op refuses it. Defaults to None.
+                [1, 1, N, num_groups] in the input's dtype. This op does not write it and refuses it. Defaults to None.
             rstd (ttnn.Tensor, optional): the same for the per-group reciprocal standard deviation
                 1 / sqrt(var + epsilon). Defaults to None.
             return_mean_rstd (bool, optional): True: return [output, mean, rstd], creating a mean / rstd not passed.
-                Only the native op supports it (TTNN_GROUP_NORM_IMPL=native); this op refuses it. Defaults to False.
+                This op does not support it and refuses it. Defaults to False.
 
         Deprecated:
             Accepted for compatibility with the previous group_norm and removed after the deprecation period
