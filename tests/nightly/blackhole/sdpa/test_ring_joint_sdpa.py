@@ -9982,11 +9982,11 @@ def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
 @pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
 @pytest.mark.parametrize("joint_seq_len", [0, 128], ids=["no_joint", "joint"])
 def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
-    """Program-cache hits whose tensors sit at new addresses with new contents. A hit rewrites only the buffer
-    bindings that changed since the last call, so the calls move every tensor (A -> B), move them back (B -> A, where a
-    stale record would skip the rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output
-    must match torch and, byte for byte, a fresh-cache run of the same inputs. Ring merges the per-chip programs into
-    one; on Linear the ends' runtime-arg counts differ, the merge declines and the hits patch per-chip programs."""
+    """Program-cache hits whose tensors sit at new addresses with new contents. A hit re-patches every buffer binding;
+    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time, and finally run on
+    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. Ring
+    merges the per-chip programs into one; on Linear the ends' runtime-arg counts differ, the merge declines and the
+    hits patch per-chip programs."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology)
     mesh_device = runtime.mesh_device
     try:
@@ -10136,11 +10136,10 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
 
 @pytest.mark.timeout(1800)
 def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
-    """A hit records each binding's runtime-arg slot once and keeps it across calls. Dispatch retargets those slots in
-    place: at the first enqueue, in a trace capture, and when cached command sequences are rebuilt. So the hits here
-    alternate the tensor sets around a trace capture + replay, under another sub-device manager (its own command
-    sequences) and after switching back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run
-    of the same inputs."""
+    """A hit re-patches the merged program's buffer addresses, and dispatch retargets runtime args at the first
+    enqueue, in a trace capture and when cached command sequences are rebuilt. So the hits here alternate the tensor
+    sets around a trace capture + replay, under another sub-device manager (its own command sequences) and after
+    switching back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run of the same inputs."""
     runtime = open_ring_joint_sdpa_runtime(
         MESH_CONFIG, topology=Topology.Ring, trace_region_size=RING_JOINT_TRACE_REGION_SIZE
     )

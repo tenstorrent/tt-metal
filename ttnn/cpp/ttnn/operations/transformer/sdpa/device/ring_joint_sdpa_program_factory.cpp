@@ -25,7 +25,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <span>
 #include <cmath>
 #include <string>
 #include <deque>
@@ -4188,8 +4187,7 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         auto& shared = cached_workload.shared_variables.at(coordinate_range);
         if (!shared.descriptor.resolved_bindings.empty()) {
-            ttnn::device_operation::apply_changed_bindings(
-                program, shared.descriptor.resolved_bindings, shared.bindings, collected.buffers);
+            tt::tt_metal::apply_resolved_bindings(program, shared.descriptor.resolved_bindings, collected.buffers);
         } else if (!shared.descriptor.unpatchable_buffer_addresses.empty()) {
             // As the adapter checks for an op without an override: an entry built from a call that passed one buffer in
             // two tensor slots cannot be re-patched, so a hit must bring the buffers it was built with.
