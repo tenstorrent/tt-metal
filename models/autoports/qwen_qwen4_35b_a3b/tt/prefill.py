@@ -389,7 +389,40 @@ class Prefill:
         y = ttnn.multiply(sh, sgs, memory_config=DRAM)
         for t in (hs, act, sh, sg, sgs):
             ttnn.deallocate(t)
-        # routed experts: rows sorted by expert (host plan), one matmul pair per active expert
+        # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token)
+        mc = max(128, self.o.moe_chunk // 128 * 128)
+        if Sp <= mc:
+            yr = self._routed(w, xa, ids, wts, S, Sp, f)
+            y2 = ttnn.add(y, yr, memory_config=DRAM)
+            for t in (y, yr):
+                ttnn.deallocate(t)
+            y = y2
+        else:
+            parts = []
+            for t0 in range(0, Sp, mc):
+                t1 = min(Sp, t0 + mc)
+                n = max(0, min(S, t1) - t0)
+                xs = ttnn.slice(xa, [0, 0, t0, 0], [1, 1, t1, H])
+                parts.append(self._routed(w, xs, ids[t0 : t0 + n], wts[t0 : t0 + n], n, t1 - t0, f))
+                ttnn.deallocate(xs)
+            yr = ttnn.concat(parts, dim=2, memory_config=DRAM)
+            for t in parts:
+                ttnn.deallocate(t)
+            y2 = ttnn.add(y, yr, memory_config=DRAM)
+            for t in (y, yr):
+                ttnn.deallocate(t)
+            y = y2
+        if rec is not None:
+            rec["topk_ids"], rec["topk_w"], rec["router_logits"] = ids, wts, lg
+        ttnn.deallocate(xa)
+        return y
+
+    def _routed(self, w, xa, ids, wts, S, Sp, f):
+        """routed-expert output (fp32 [1, 1, Sp, 2048], this chip's partial) of the rows xa [1, 1, Sp, 2048] bf16 with
+        routes ids / wts [S, 8] (S <= Sp real tokens)"""
+        y = None
+        if S == 0:
+            return ttnn.zeros([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
         plan, idx, pos = expert_plan(ids, S, Sp)
         npad = idx.numel()
         xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
@@ -401,7 +434,6 @@ class Prefill:
         else:
             Y = self._xp_loop(w, xg, plan, f)
         ttnn.deallocate(xg)
-        xg = None
         # combine: fp32 rows gathered as two bf16 halves (hi + lo) so the gather keeps ~16 mantissa bits
         yhi = ttnn.typecast(Y, ttnn.bfloat16)
         ylo = ttnn.typecast(ttnn.subtract(Y, ttnn.typecast(yhi, ttnn.float32)), ttnn.bfloat16)
@@ -417,10 +449,9 @@ class Prefill:
                                    ttnn.float32)  # fmt: skip
                 part = gk if part is None else ttnn.add(part, gk)
             wk = ttnn.slice(wt_t, [0, 0, 0, kk], [1, 1, Sp, kk + 1])
-            y = ttnn.add(y, ttnn.multiply(part, wk), memory_config=DRAM)
-        if rec is not None:
-            rec["topk_ids"], rec["topk_w"], rec["router_logits"] = ids, wts, lg
-        for t in (xa, xrm, idx_t, Y, yhi, ylo, *tabs, wt_t):
+            yk = ttnn.multiply(part, wk)
+            y = yk if y is None else ttnn.add(y, yk, memory_config=DRAM)
+        for t in (xrm, idx_t, Y, yhi, ylo, *tabs, wt_t):
             ttnn.deallocate(t)
         return y
 
