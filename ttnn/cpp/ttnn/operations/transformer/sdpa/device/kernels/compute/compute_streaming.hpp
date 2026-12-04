@@ -47,6 +47,21 @@ constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 #endif
 ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width >= MIN_BLOCKED_PACK_TILES; }
 
+// Diagnostics (ring joint only, host env TT_SDPA_RING_ABLATE / TT_SDPA_RING_ZONES): drop one phase of the K step to
+// time it (outputs are wrong), or record the device-profiler zones. 0 / unset: the kernel as before.
+//   1 QK matmul  2 PV matmul  4 max reduce (+8)  8 no reduce trigger  16 sub max  32 exp  64 row-sum pack
+#ifndef SDPA_RING_ABLATE
+#define SDPA_RING_ABLATE 0
+#endif
+constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
+#ifdef SDPA_RING_ZONES
+constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
+constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
+#else
+constexpr bool kSdpaRingZones = false;
+constexpr bool kSdpaRingCoarseZones = false;
+#endif
+
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_streaming_common.hpp"
 
 // Set by ring joint SDPA; other kernels that include this header keep the one-segment capacity.
@@ -190,11 +205,13 @@ void blocked_matmul_and_pack(
     uint32_t dst_index = 0;
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-        sdpa_matmul_block_no_mop(
-            in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
-        in0_index++;
-        in1_index += in1_stride;
+    if constexpr (!(kSdpaAblate & (transpose ? 1u : 2u))) {
+        for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+            sdpa_matmul_block_no_mop(
+                in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
+            in0_index++;
+            in1_index += in1_stride;
+        }
     }
     tile_regs_commit();
 
@@ -202,8 +219,10 @@ void blocked_matmul_and_pack(
     if (!skip_pack_configure) {
         configure_row_pack_width(out_cb, subblock_w);
     }
-    pack_contiguous_rows_nocfg(
-        out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
+    if constexpr (!(kSdpaAblate & (transpose ? 128u : 256u))) {
+        pack_contiguous_rows_nocfg(
+            out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
+    }
     tile_regs_release();
 }
 
@@ -291,6 +310,25 @@ void reduce_c_row_group(
 
     tile_regs_acquire();
 
+    if constexpr (kSdpaAblate & 4u) {
+        if (do_eltwise_max) {
+            CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
+        }
+        CircularBuffer(in0_cb).wait_front(cumulative_input_tiles);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < group_size; i++) {
+            pack_tile<false>(i, out_cb);
+        }
+        if (mirror_cb != INVALID_CB) {
+            for (uint32_t i = 0; i < group_size; i++) {
+                pack_tile<false>(i, mirror_cb);
+            }
+        }
+        tile_regs_release();
+        return;
+    }
+
     if (do_eltwise_max) {
         CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
         sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
@@ -364,7 +402,7 @@ void sub_exp_block_bcast_cols(
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "SUB");
         uint32_t dst_index = 0;
-        for (uint32_t i = 0; i < tiles_per_row; i++) {
+        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 16u); i++) {
             uint32_t in0_tile_index = (max_row_base + i) * cols_in_row + global_col_base;
             sub_tiles_bcast_cols_custom(
                 inout_cb, max_cb, in0_tile_index, max_row_base + i, dst_index, tiles_per_column);
@@ -380,7 +418,7 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
-        for (uint32_t i = 0; i < tiles_per_row; i++) {
+        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 32u); i++) {
             for (uint32_t j = 0; j < tiles_per_column; j++) {
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
             }
@@ -394,7 +432,8 @@ void sub_exp_block_bcast_cols(
         // In Phase 1, the caller pre-configures (cb_qkt_im, actual_sbw) before the kt loop
         // and blocked_matmul_and_pack restores it after each sub_exp. Skip the redundant
         // reconfigure here when the caller guarantees the state.
-        if (skip_pack_configure) {
+        if constexpr (kSdpaAblate & 512u) {
+        } else if (skip_pack_configure) {
             pack_contiguous_rows_nocfg(
                 inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         } else {
@@ -404,7 +443,7 @@ void sub_exp_block_bcast_cols(
         {
             uint32_t dst_index = 0;
 #pragma GCC unroll 1
-            for (uint32_t i = 0; i < tiles_per_row; i++) {
+            for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 64u); i++) {
                 if (global_col_base > 0) {
                     PACK((llk_pack_reconfig_l1_acc(1)));
                 } else {
@@ -1007,7 +1046,12 @@ static void sdpa_inner_loop_step(
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
-    CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
+    {
+    MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph1");
+    {
+        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwk");  // compute waiting for K
+        CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
+    }
 
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)");
@@ -1215,9 +1259,11 @@ static void sdpa_inner_loop_step(
             }
         }
 
+
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
     }
+    }  // P1 zone
 
     // In-place latent-V reads K^T again in Phase 2, so defer the K^T pop until after the
     // softmax@V matmul (handled where the materialized-V pop would normally fire).
@@ -1242,6 +1288,7 @@ static void sdpa_inner_loop_step(
     // After Phase 1: all rows are pushed (via hold_wr_ptr) in cb_qkt_im.
     // Rows 0..N-2 are softmax'd in-place; row N-1 has raw matmul output.
     {
+        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2");
         constexpr uint32_t qktv_h =
             ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
         constexpr uint32_t qktv_remainder_h = Sq_chunk_t % qktv_h;
@@ -1303,6 +1350,7 @@ static void sdpa_inner_loop_step(
                     }
                     if (kt_sub == 0) {
                         CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
+                        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwv");  // compute waiting for V
                         CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
                     }
                     if (kt_sub > 0) {
@@ -1443,7 +1491,7 @@ static void sdpa_inner_loop_step(
         // prev.out is consumed row-by-row: always read from CB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
             PACK((llk_pack_reconfig_l1_acc(1)));
-            {
+            if constexpr (!(kSdpaAblate & 1024u)) {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and cb_exp_max_diff are popped row-by-row (read from front).
                 // sum_q_subblock=salad_row: prev.sum uses cumulative indexing (not popped per-row).
@@ -2662,8 +2710,9 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-kstep");
             sdpa_inner_loop_step<
-                false,  // profiling_enabled
+                kSdpaRingZones,  // profiling_enabled
                 Sq_chunk_t,
                 Sk_chunk_t,
                 Skt,
@@ -2708,7 +2757,7 @@ void sdpa_ring_v2(
                 apply_mask,
                 lw_partial_tile_idx,
                 active_Sk_param,
-                can_reduce_trigger && (active_Sk_param == Sk_chunk_t),
+                can_reduce_trigger && (active_Sk_param == Sk_chunk_t) && !(kSdpaAblate & 12u),
                 chunk_sbw,
                 step_save_out_cb,
                 step_save_max_cb,
