@@ -262,11 +262,13 @@ def placement_weights() -> list:
 
 def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores, state: DecodeState, emb,
              *, wdtype: str = "bf8", m: int | None = None, gr_wdtype: str = "bf16",
-             topk_on_glue: bool = True) -> Head:  # fmt: skip
+             topk_on_glue: bool = True, ring_tiles: int | None = None) -> Head:  # fmt: skip
     """mixer -> LM head -> top-k -> exchange -> sample -> next input. cores: the "hd" cores (disjoint from the stream's
     glue cores, the producer and the all-reduce lanes); lm_head: HF [VOCAB, 2048]. topk_on_glue: the LM head output
     and the local top-k also go to the stream's glue cores ("gr" role, idle once the mixer's x is out): the top-k scan
-    is bound by the DM RISCs' L1 loads, so it scales with the core count"""
+    is bound by the DM RISCs' L1 loads, so it scales with the core count. ring_tiles: request a deeper LM-head weight
+    ring (the builder's ("ring", wdtype) CB, shrunk to fit L1 at build): the readers prefetch LM-head weights while the
+    mixer runs"""
     hd = Head()
     hd.stream, hd.producer, hd.state, hd.emb = stream, tuple(producer), state, emb
     hd.cores = [tuple(c) for c in cores]
@@ -280,6 +282,8 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.mroles = ["hd"] + (["gr"] if any(c in hd.merge for c in map(tuple, stream.cores)) else [])
     tr = b.tr
     hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
+    if ring_tiles:
+        b.cb(("ring", wdtype), b.readers.cores, wdtype, ring_tiles)
     # LM head: chip c's vocab slice; output tile n -> top-k core n % NT, slot n // NT (+ its ready flag)
     nt_v = VCHIP // TILE
     hd.nslots = -(-nt_v // hd.nt)

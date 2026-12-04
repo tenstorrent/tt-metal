@@ -12,6 +12,7 @@ vs the fp32 goldens (decode_P200_T8 final.pt; input r = layer_39 stream_out of d
 """
 
 import argparse
+import gc
 import math
 import sys
 import time
@@ -79,14 +80,14 @@ def topk_profile(prog):
     return out
 
 
-def build(mesh, B, ck, emb_t, lm, mixer, wdtype):
+def build(mesh, B, ck, emb_t, lm, mixer, wdtype, ring=None):
     b = MkBuilder(mesh, batch=B, probe=True)
     lanes = [tuple(l) for l in DEFAULT_LANES]
     workers = worker_cores(b, [PRODUCER] + lanes)
     ng = Layout(B).NG
     stream = GrStream(mesh, B, workers[:ng])
     state = HS.DecodeState(mesh)
-    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[ng:], state, emb_t, wdtype=wdtype)
+    hd = HS.add_head(b, stream, mixer, lm, PRODUCER, workers[ng:], state, emb_t, wdtype=wdtype, ring_tiles=ring)
     t = time.time()
     prog = b.build()
     print(f"B={B}: {len(workers) - ng} hd cores, {ng} glue cores, M={hd.m}, build {time.time() - t:.1f}s, ring {getattr(b, 'ring_fit', None)}",
@@ -211,6 +212,7 @@ def main():
     p.add_argument("--stat", type=int, default=0, help="launches for the T=1 distribution check (at the largest B)")
     p.add_argument("--wdtype", default="bf8")
     p.add_argument("--reps", type=int, default=5)
+    p.add_argument("--ring", type=int, nargs="+", default=[0], help="LM-head weight ring tiles (0: builder default)")
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/final.pt")
@@ -228,8 +230,14 @@ def main():
     seed_tok = {}
     try:
         emb_t = HS.embedding_tensor(mesh, embed)
-        for B in args.B:
-            prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype)
+        for B, ring in [(B, rg) for B in args.B for rg in args.ring]:
+            print(f"--- B={B} ring={ring}", flush=True)
+            try:
+                prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype, ring or None)
+            except Exception as e:  # noqa: BLE001
+                print(f"B={B} BUILD FAILED: {e}", flush=True)
+                ok = False
+                continue
             g_ok, logits = check_greedy(prog, hd, stream, state, B, gold, l39, embed)
             print(f"B={B} greedy checks: {'PASS' if g_ok else 'FAIL'}", flush=True)
             ok &= g_ok
@@ -251,11 +259,12 @@ def main():
             toks2, _ = run_seeds(prog, stream, state, B, l39[0:1], base, seeds, mesh)
             print(f"B={B} T=1 tokens {toks}; repeat equal {toks == toks2}", flush=True)
             ok &= toks == toks2
-            seed_tok[B] = toks
+            seed_tok.setdefault(B, toks)
             if args.stat and B == max(args.B):
                 for cfg in ((1.0, 20, 0.95), (2.0, 20, 1.0)):
                     ok &= stat_check(prog, hd, stream, state, B, gold, l39, args.stat, *cfg)
-            del prog, hd
+            del prog, hd, stream, state
+            gc.collect()
     finally:
         close_mesh(mesh)
     if len(seed_tok) > 1:
