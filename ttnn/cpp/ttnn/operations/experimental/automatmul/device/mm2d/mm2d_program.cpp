@@ -217,6 +217,7 @@ Mm2dProgram build_mm2d_program(
     if (!il) {
         in1_s_def.emplace_back("IN1_STRIPS", "1");
     } else if (w.trb) {
+        in1_s_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
         in1_s_ct[0] = Kt;   // stride along N
         in1_s_ct[1] = 1;    // stride along K
         in1_s_ct[2] = ibw;  // next K block

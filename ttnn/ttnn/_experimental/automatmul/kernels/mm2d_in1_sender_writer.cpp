@@ -688,7 +688,29 @@ void kernel_main() {
 
                         // Copy in1 block into CB, as the default kernel
                         uint32_t in1_tensor_row_start_tile_id = in1_tensor_current_inner_dim_block_start_tile_id;
+#ifdef AMM_IN1_COLREAD
+                        // NAT (an [N, K] weight, Kt % 8 == 0): one K row's tiles of every column sit in one bank (page
+                        // n Kt + k), so the row-major order sends every sender's requests to one bank at a time; walk
+                        // the block column by column (consecutive K rows: consecutive banks), same CB placement
+                        for (uint32_t w = 0; w < in1_block_w; ++w) {
+                            if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
+                                for (uint32_t h = 0; h < in1_block_h; ++h) {
+                                    noc.async_read(
+                                        s1,
+                                        dfb_in1,
+                                        in1_single_tile_size_bytes,
+                                        {.page_id = tid},
+                                        {.offset_bytes = (h * in1_block_w + w) * in1_aligned_tile_size_bytes});
+                                    tid += in1_tensor_stride_h;
+                                }
+                            }
+                        }
+                        in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
+                        for (uint32_t h = 0; h < 0; ++h) {
+#else
                         for (uint32_t h = 0; h < in1_block_h; ++h) {
+#endif
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in1_block_w; ++w) {
                                 if (bw < num_blocks_w_dim - 1 || w < last_block_w) {

@@ -340,6 +340,9 @@ Mode1DProgram build_1d_program(
         segs.push_back(std::move(seg));
     }
     hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    if (w.trb) {
+        in1_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
+    }
     if (bias) {
         in1_def.emplace_back("FUSE_BIAS", "1");
     }
