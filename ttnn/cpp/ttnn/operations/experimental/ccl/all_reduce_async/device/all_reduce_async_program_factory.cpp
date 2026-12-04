@@ -803,6 +803,23 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
     // Reduction kernel setup
     auto output_cores_vec = corerange_to_cores(output_tensor_cores, std::nullopt, true);
 
+    // Input core i feeds output core i. Both core lists are row-major. The input accessor numbers its shards in
+    // its own core order and that order follows the shard orientation. For COL_MAJOR, we look up the shard id
+    // of each input core in the accessor's order.
+    const auto input_cores_vec = corerange_to_cores(input_tensor_cores, std::nullopt, true);
+    const auto& input_distribution_spec = input_tensor.buffer()->buffer_distribution_spec();
+    TT_FATAL(input_distribution_spec.has_value(), "The input tensor must have a buffer distribution spec");
+    const auto& input_shard_cores = input_distribution_spec->cores();
+    std::vector<uint32_t> input_shard_id_of_core;
+    input_shard_id_of_core.reserve(input_cores_vec.size());
+    for (const auto& input_core : input_cores_vec) {
+        const auto shard_core_it = std::find(input_shard_cores.begin(), input_shard_cores.end(), input_core);
+        TT_FATAL(
+            shard_core_it != input_shard_cores.end(), "Input core {} holds no shard of the input tensor", input_core);
+        input_shard_id_of_core.push_back(
+            static_cast<uint32_t>(std::distance(input_shard_cores.begin(), shard_core_it)));
+    }
+
     // Create output tensor splits
     // TODO: Currently does not support output shards being split across multiple links
     std::vector<CoreRangeSet> output_corerangeset_per_link;
@@ -1056,8 +1073,6 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
         uint32_t input_first_core_tile_start_offset = input_tensor_tile_offset_per_link[link];
         uint32_t output_first_core_tile_start_offset = 0;
 
-        // The input shard i sits on the i-th core of the input grid. The reader only needs the first shard id.
-        const uint32_t input_first_shard_id = input_cores_idx_per_link[link].first;
         std::vector<uint32_t> output_tensor_cores_x;
         output_tensor_cores_x.reserve(num_output_cores_in_link[link]);
         std::vector<uint32_t> output_tensor_cores_y;
@@ -1075,8 +1090,11 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
             input_tensor_shard_num_pages,        // num_tiles_per_core
             worker_num_tiles_to_read,            // num_tiles_to_read
             input_first_core_tile_start_offset,  // first_core_tile_start_offset
-            input_first_shard_id,                // first_shard_id
         };
+        // Then one shard id per input core of this link, in the order the reader visits the cores
+        for (uint32_t i = input_cores_idx_per_link[link].first; i < input_cores_idx_per_link[link].second; i++) {
+            reader_rt_args.push_back(input_shard_id_of_core[i]);
+        }
         log_trace(tt::LogOp, "Reader Runtime Args:");
         for ([[maybe_unused]] const auto& arg : reader_rt_args) {
             log_trace(tt::LogOp, "\t{}", arg);
