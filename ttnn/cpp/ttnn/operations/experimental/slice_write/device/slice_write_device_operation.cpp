@@ -81,6 +81,18 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
         !input_tensor.is_sharded() || input_tensor.padded_shape().rank() == 4,
         "Sharded input tensor should be of rank 4. Got {}",
         input_tensor.padded_shape().rank());
+    TT_FATAL(
+        !input_tensor.is_sharded() || input_tensor.layout() != Layout::ROW_MAJOR ||
+            output_tensor.layout() == Layout::ROW_MAJOR,
+        "Slice write with a ROW_MAJOR sharded input expects output tensor to be in ROW_MAJOR layout, got {}",
+        output_tensor.layout());
+    TT_FATAL(
+        !input_tensor.is_sharded() || input_tensor.layout() != Layout::ROW_MAJOR ||
+            output_padded_shape[-1] == output_tensor.logical_shape()[-1],
+        "Slice write with a ROW_MAJOR sharded input expects the output's padded last dim to equal its logical last "
+        "dim, got padded {} vs logical {}",
+        output_padded_shape[-1],
+        output_tensor.logical_shape()[-1]);
 }
 
 ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(

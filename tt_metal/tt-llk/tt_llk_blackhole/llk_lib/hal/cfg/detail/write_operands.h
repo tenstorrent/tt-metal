@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "../../utils/gpr.h"
+#include "../../utils/helpers.h"
 #include "../access_types.h"
 #include "../field.h"
 #include "register_layout.h"
@@ -32,7 +33,7 @@ class FieldAssignment
 {
 public:
     static_assert(F.width <= 32, "field wider than 32b cannot be assigned through a single value");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
 
     static constexpr RegisterScope scope = F.scope;     ///< Destination register space.
     static constexpr std::uint32_t addr  = F.addr32(S); ///< Destination word address within scope.
@@ -58,7 +59,7 @@ class ConstantFieldAssignment
 {
 public:
     static_assert(F.width <= 32, "field wider than 32b cannot be assigned through a single value");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
 
     static constexpr RegisterScope scope = F.scope;     ///< Destination register space.
@@ -87,7 +88,7 @@ class GprWrite
 {
 public:
     static_assert(F.scope == RegisterScope::State, "GPR-backed CFG writes require a state-CFG destination");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(F.shamt(S) == 0, "GPR-backed CFG writes must start at the beginning of a CFG word");
 
     static constexpr RegisterScope scope = F.scope;                                    ///< Destination register space, restricted to state CFG.
