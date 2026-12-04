@@ -33,7 +33,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats.unpack_A_dst,
         formats.unpack_B_dst,
         in1_tensor_shape,
-        in0_tensor_shape, // in0
+        in0_tensor_shape,
         params.TILE_SIZE_UNPACK_B,
         params.TILE_SIZE_UNPACK_A);
     _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();

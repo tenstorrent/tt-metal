@@ -60,7 +60,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_dst,
             formats.unpack_B_dst,
             in1_tensor_shape,
-            in0_tensor_shape, // in0
+            in0_tensor_shape,
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
         _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);

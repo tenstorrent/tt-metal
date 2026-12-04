@@ -85,8 +85,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, DEFAULT_TENSOR_SHAPE.total_num_faces()),
-            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, DEFAULT_TENSOR_SHAPE.total_num_faces()));
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
 
         // Poison op (see the file header).
         const std::uint32_t poison_tile_bytes = SCALE_DATUM_SIZE(formats.unpack_A_src, DEFAULT_TENSOR_SHAPE.total_tensor_size());
