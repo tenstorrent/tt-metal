@@ -203,6 +203,9 @@ def _switches(model):
             a.sdpa_compute = sdpa_cfgs[on]
 
     sw["sdpalofi"] = (_sdpa_lofi, lambda: str(attns[0].sdpa_compute))
+    # a49 LP candidate: the ring SDPA's K / V in bfloat8_b
+    sw["sdpakv"] = (lambda on: [setattr(a, "lp_kv_dtype", ttnn.bfloat8_b if on else None) for a in attns],
+                    lambda: str(attns[0].lp_kv_dtype))  # fmt: skip
     if hasattr(lm, "MODSPLIT"):
         sw["modsplit"] = (lambda on: lm.MODSPLIT.update(on=on), lambda: dict(lm.MODSPLIT))
     # LP: the exact pre-norms (norm_apply) instead of the fused LP norm, which lets the column-split residual engage
@@ -285,7 +288,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask"))  # back to the default
+            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask", "sdpakv"))  # back to the default
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")

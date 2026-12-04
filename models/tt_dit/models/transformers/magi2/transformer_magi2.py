@@ -362,6 +362,7 @@ class PreviewAttention(Module):
         self._qkvg: tuple | None = None  # (qkv weight data, g weight data, kcat, [q | g, 0 | k | v] weight) for GQKV
         self._gate_head: ttnn.Tensor | None = None  # 0/1 [128, hl * 128]: the gate head's columns 0..hl-1 broadcast
         self.lp_fused = False  # low-precision configuration: fused q / k norm + RoPE (as MAGI2_FUSED_QK=1)
+        self.lp_kv_dtype = None  # a49 low-precision configuration: K / V dtype for the ring SDPA (MAGI2_LP_SDPA_KV=bf8)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         sinks = state.pop("sinks", None)
@@ -519,6 +520,8 @@ class PreviewAttention(Module):
         # logical_n: one sequence's token count, or (first row, end row, token count) per sequence when several
         # sequences (CFG cond and uncond) share the rows; they never attend to each other.
         segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
+        if self.lp_kv_dtype is not None and k.dtype != self.lp_kv_dtype:  # a49 LP: K / V in bfloat8_b
+            k, v = ttnn.typecast(k, self.lp_kv_dtype), ttnn.typecast(v, self.lp_kv_dtype)
         outs = []
         ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager  # ring_ccl: another link count (A/B)
         for a, b, n_tokens in segments:
@@ -3001,14 +3004,15 @@ class Magi2PreviewTransformer(Module):
                     moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "1") == "1",
                     lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
                     expk_bf4=get("EXPK_BF4", "0") == "1",
-                    expk_act=int(get("EXPK_ACT", "2")) or None)  # fmt: skip  (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
+                    expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
+                    sdpa_kv=get("SDPA_KV", "0"))  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
                           fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
-                          expk_bf4: bool = False, expk_act=None) -> None:  # fmt: skip
+                          expk_bf4: bool = False, expk_act=None, sdpa_kv: str = "0") -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3033,7 +3037,8 @@ class Magi2PreviewTransformer(Module):
         (MAGI2_LP_LOFI="qkv/fc1", "/"-separated; the MoE output K-concat follows merge_linear);
         `lp_idx`: with the expert kernel, the routing index / combine_idx kernels as lossless (MAGI2_LP_IDX=1, default;
         0 = the ttnn index ops: scatter, cumsum, untilize, ~0.6 ms more per MoE layer and sequence, job 252426);
-        `expk_bf4`: the expert kernel's weights in bfloat4_b (MAGI2_LP_EXPK_BF4=1; bf8_weights needed).
+        `expk_bf4`: the expert kernel's weights in bfloat4_b (MAGI2_LP_EXPK_BF4=1; bf8_weights needed);
+        `sdpa_kv`: "bf8" = the ring SDPA's K / V in bfloat8_b (q stays bf16; MAGI2_LP_SDPA_KV=bf8, a49), "0" = bf16.
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -3083,6 +3088,7 @@ class Magi2PreviewTransformer(Module):
             elif isinstance(mod, PreviewAttention):
                 mod.lp_fused = fused_qk
                 mod.sdpa_compute = sdpa_cfg
+                mod.lp_kv_dtype = ttnn.bfloat8_b if sdpa_kv == "bf8" else None
             elif isinstance(mod, (PreviewMLP, MultiHeadMoELayer)):
                 mod.swiglu_kw = swiglu_kw
                 if isinstance(mod, MultiHeadMoELayer):
@@ -3093,7 +3099,7 @@ class Magi2PreviewTransformer(Module):
                               "sdpa_fidelity": str(sdpa_fidelity),
                               "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
-                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act}  # fmt: skip
+                              "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act, "sdpa_kv": sdpa_kv}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:

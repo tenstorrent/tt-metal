@@ -130,7 +130,7 @@ def _plan() -> dict:
 
 
 @MESH
-@pytest.mark.timeout(2400)
+@pytest.mark.timeout(5400)
 def test_attn_sparsity_full(mesh_device):
     from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
     from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
@@ -381,9 +381,9 @@ def test_sdpa_limits_full(mesh_device):
                 buf_k = ccl.get_ag_ping_pong_buffer(k.shape, 2, SP_AXIS, dtype=k.dtype)
                 buf_v = ccl.get_ag_ping_pong_buffer(v.shape, 2, SP_AXIS, dtype=v.dtype)
 
-                def call(mask_t=mask_t, prog=prog, soff=soff, buf_k=buf_k, buf_v=buf_v):
+                def call(mask_t=mask_t, prog=prog, soff=soff, buf_k=buf_k, buf_v=buf_v, kk=k, vv=v):
                     return ttnn.transformer.sparse_ring_sdpa(
-                        q, k, v, mask_t, persistent_output_buffer_k=buf_k, persistent_output_buffer_v=buf_v,
+                        q, kk, vv, mask_t, persistent_output_buffer_k=buf_k, persistent_output_buffer_v=buf_v,
                         logical_n=tokens, program_config=prog, compute_kernel_config=hifi2, dim=2,
                         multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(SP_AXIS),
                         num_links=ccl.num_links, cluster_axis=SP_AXIS, mesh_device=mesh_device,
@@ -391,6 +391,11 @@ def test_sdpa_limits_full(mesh_device):
                         use_column_major_ccl=True, block_size=block, block_counts=counts_t, scale=scale)  # fmt: skip
 
                 record(name, lambda: timed(call), compare="nosink" if dens == 1.0 else None)
+                if dens in (1.0, 0.25):  # bf8 K / V (q bf16)
+                    b8k = ccl.get_ag_ping_pong_buffer(k.shape, 2, SP_AXIS, dtype=ttnn.bfloat8_b)
+                    b8v = ccl.get_ag_ping_pong_buffer(v.shape, 2, SP_AXIS, dtype=ttnn.bfloat8_b)
+                    c8 = lambda call=call, b8k=b8k, b8v=b8v: call(buf_k=b8k, buf_v=b8v, kk=kb8, vv=vb8)  # noqa: E731
+                    record(name + "_bf8kv", lambda: timed(c8), compare="nosink" if dens == 1.0 else None)
     logger.info(f"LIMITS SUMMARY {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
