@@ -158,6 +158,59 @@ Lean (a) — less coupling.
 
 ~19–26 hrs = **~2.5–3.5 days** of focused work.
 
+## REVISION after re-reading the specs (Dec 5 ~01:30 IST)
+
+**CB budget problem discovered**:
+- r4 uses 30 CBs (14 structural + 10 scratch + 4 twiddle + 2 Y_OUT)
+- rfft PASS B needs 11 CBs that CANNOT reuse r4's because of endpoint-type
+  mismatches:
+    - Z_K/MK R/I: writer-produced, compute-consumed (r4's X0..X3 are
+      reader-produced — can't repurpose mid-program)
+    - UNSCR_K/MK R/I: compute-produced, writer-consumed
+    - OUTER_TW R/I: reader-produced lifetime-persistent, compute-consumed
+    - CONST_HALF: reader-produced lifetime-persistent, compute-consumed
+- Compute-local scratch (INT_A/D R/I) CAN reuse r4's TW/TMP scratch (both
+  compute self-loops, both empty after butterfly loop finishes) — saves 4 CBs.
+- **Total after reuse: ~42 CBs. WH limit: 32. Overflow: ~10.**
+
+This kills the naive "copy both kernels, stitch into one" approach.
+Options to explore tomorrow:
+
+| Option | Pros | Cons |
+|---|---|---|
+| (a) Refactor r4 to use fewer CBs (fuse A1/B1/C1/D1 scratch, maybe eliminate TW/TMP by keeping values in tile_regs DST between ops) | In-place solution, keeps one kernel | High-risk kernel rewrite; r4 SFPU pipeline would need re-thinking |
+| (b) Two-program chain: program 1 = r4 butterfly loop, program 2 = unscramble + DMA out | Clean separation, each kernel fits | Loses in-L1 benefit between passes — the whole STATE row has to round-trip L1→DRAM→L1 between programs → probably eats the r4 win |
+| (c) Use PART of r4 — per-tile r4 (not 4-tile batched) — needs only 4 X CBs instead of 8 (X0,X1,X2,X3 each half-used). Saves 4 CBs → total ~38. Still over. | Simpler reader | Still overflows; and 25% SFPU util on top |
+| (d) Refactor the rfft PASS B to use FEWER CBs (merge Z_K+Z_MK by alternating slots in one CB; merge UNSCR_K+UNSCR_MK similarly). Could save 4 CBs → total 38. | Isolated change | Writer re-pack logic becomes trickier; still overflows |
+| (e) Combined (a) + (d): both r4 and PASS B get CB-trimmed. Target: fit in 32. | Best-case workable | Both kernels need major refactor |
+
+**Decision deferred to tomorrow after a night's sleep.**
+
+## Minimum-viable progress tonight: Phase 2f-A only
+
+Skip the full rfft-r4 push until tomorrow.  Tonight's work is just
+**Phase 2f-A** — add HAS_R2_CLEANUP branch to the EXISTING r4 kernels so
+they work at odd LOG2_N (N=2048, N=8192).  This is a required prerequisite
+regardless of which CB-budget strategy we pick tomorrow.
+
+Scope:
+1. `spl_r4_compute.cpp`: remove `static_assert(LOG2_N == 12u)` and
+   `static_assert(!HAS_R2_CLEANUP)`.  Add one r2 butterfly code path that
+   runs NUM_TILES/2 iterations after the r4 loop (when HAS_R2_CLEANUP).
+2. `spl_r4_reader.cpp`: remove N and NUM_TILES asserts.  Add r2 cleanup
+   scatter/gather after the r4 loops.
+3. `spl_r4_program_spec.hpp`: wire the already-declared `R2_TW_R_T` /
+   `R2_TW_I_T` tensor params into reader_bindings if needed.
+4. `single_pass_large_r4_factory.cpp`: generate r2 cleanup twiddle when
+   LOG2_N is odd; build as another `op_owned_tensor`.
+5. `fft_device_operation.cpp`: allow N=8192 to dispatch to r4 (behind
+   the TT_FFT_USE_R4 env var or similar opt-in, since we want to A/B
+   this before flipping default).
+
+Testable by: temporarily dispatching N=8192 complex FFT through r4 with
+`TT_FFT_USE_R4=1` and running `test_fft_matches_torch[N=8192]` for
+correctness.
+
 ## Risks + mitigations
 
 | Risk | Mitigation |
