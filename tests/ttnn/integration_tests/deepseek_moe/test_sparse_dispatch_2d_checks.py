@@ -8,21 +8,16 @@ block_stages.py (the experts + combine checks' block).
 * test_sparse_dispatch_2d_determinism: CALLS dispatches of the same rows; the filled xbuf (in place: every chip's own
   rows and every row it received) bit-identical across calls, compared on the device."""
 
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from block_stages import (  # noqa: E402
+from tests.ttnn.integration_tests.deepseek_moe.block_stages import (
     CALLS,
     PARAMS,
     BlockStages,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
 )
-from op_checks import DeterminismMarker  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import DeterminismMarker
 
 
 @PARAMS

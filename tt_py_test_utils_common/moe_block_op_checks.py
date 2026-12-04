@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Checks the MoE block op tests share: determinism folded on the device, and device time per op from the real-time
-program profiler (no Tracy build, no CSVs).
+program profiler (no Tracy build, no CSVs). Lives here so model tests and ttnn tests can both import it.
 
 * DeterminismMarker: the first call's outputs kept on the device; every later call's outputs compared to them with
   ttnn.ne (as bf16: max has no uint32 path) and folded into one running max - one scalar a chip goes to the host at
@@ -17,19 +17,13 @@ program profiler (no Tracy build, no CSVs).
 
 import os
 import statistics
-import sys
-from pathlib import Path
 
-import pytest
 import torch
-
 from loguru import logger
 
 import ttnn
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[6]))  # (the repo root: tests.ttnn.profiling)
-from models.common.ci_failure import assert_perf_gate  # noqa: E402
-from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged  # noqa: E402
+from models.common.ci_failure import assert_perf_gate
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 # the MoE block's ops, each by a path its program's kernel sources contain
 BLOCK_OPS = {

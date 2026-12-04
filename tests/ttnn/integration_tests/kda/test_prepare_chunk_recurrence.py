@@ -18,7 +18,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
+from tests.ttnn.integration_tests.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 
 pytestmark = [

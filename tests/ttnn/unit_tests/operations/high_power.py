@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host TDP check for perf tests, without importing a model package."""
+"""Host TDP check for perf tests, without importing a model package. Source: models/demos/deepseek_v3_d_p/utils/smbus_telemetry.py."""
 
 import json
 import os

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Blackhole prefetcher sender/receiver map for unit tests."""
+"""Blackhole prefetcher sender/receiver map for unit tests. Source: models/ttt_compat/tt/prefetcher.py and models/ttt_compat/tt/prefetcher/prefetcher_config.yaml."""
 
 ARCH_CONFIG = {
     "blackhole": {

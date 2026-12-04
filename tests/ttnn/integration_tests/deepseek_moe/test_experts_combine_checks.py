@@ -17,18 +17,12 @@ block_stages.py.
   it together), the op's slowest chip, median, against its baseline in COMBINE_US.
 """
 
-import sys
-from pathlib import Path
-
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from block_stages import (  # noqa: E402
+from tests.ttnn.integration_tests.deepseek_moe.block_stages import (
     CALLS,
     CASE_PARAMS,
     LARGE_PARAMS,
@@ -38,7 +32,7 @@ from block_stages import (  # noqa: E402
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
 )
-from op_checks import (  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     DeterminismMarker,
     PERF_RUNS,

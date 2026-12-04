@@ -13,9 +13,9 @@ from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
+from tests.ttnn.integration_tests.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
+from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
     BF16_ALLOWED,
     CHUNK_SIZE,
     PROTOCOL_NAMES,
@@ -667,7 +667,7 @@ def test_recurrent_chunk_scan_does_not_expose_prototype_modes(
 @pytest.mark.parametrize("width", [32, 128])
 def test_padding_scan_preserves_valid_group_states(device, width):
     """Shortening one trace preserves group indices and the fixed-slot final carry."""
-    from tests.ttnn.nightly.unit_tests.operations.experimental.kda.test_prepare_chunk_recurrence import (
+    from tests.ttnn.integration_tests.kda.test_prepare_chunk_recurrence import (
         _device_inputs,
         _host_inputs,
         _run,

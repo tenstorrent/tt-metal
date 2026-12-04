@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""On-device mismatch folding for attn-res determinism tests."""
+"""On-device mismatch folding for attn-res determinism tests. Source: models/demos/deepseek_v3_d_p/tests/measure/determinism.py."""
 
 import torch
 
