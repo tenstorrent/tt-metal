@@ -50,6 +50,7 @@
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
@@ -375,30 +376,37 @@ void lane_recv(size_t a) {
             }
             return get_noc_multicast_addr(x0, y0, x1, y1, addr);
         };
+        // multicast entries: data (linked) then the semaphore SET along the same path -- ordered, no barrier;
+        // unicast entries: data, one write barrier, then the increments
+        *word(sync, SETVAL) = g;
+        bool any_uni = false;
         size_t c = grp + 2;
         for (uint32_t k = 0; k < n_cons; k++, c += 8) {
             const uint32_t n = get_arg_val<uint32_t>(c + 4);
             const uint32_t dst = get_arg_val<uint32_t>(c + 5);
             const uint32_t src = res + get_arg_val<uint32_t>(c + 6);
             const uint32_t len = get_arg_val<uint32_t>(c + 7);
-            if (len == 0) {
-                continue;
-            }
             if (n == 0) {
-                noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1), dst), len);
+                any_uni = true;
+                if (len) {
+                    noc_async_write(
+                        src, get_noc_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1), dst), len);
+                }
             } else {
-                noc_async_write_multicast(src, mc(c, dst), len, n);
+                if (len) {
+                    noc_async_write_multicast(src, mc(c, dst), len, n, true /*linked*/);
+                }
+                noc_semaphore_set_multicast(sync + SETVAL * WORD, mc(c, sem_addr), n);
             }
         }
-        noc_async_write_barrier();
-        *word(sync, SETVAL) = g;
-        c = grp + 2;
-        for (uint32_t k = 0; k < n_cons; k++, c += 8) {
-            const uint32_t n = get_arg_val<uint32_t>(c + 4);
-            if (n == 0) {
-                noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1), sem_addr), 1);
-            } else {
-                noc_semaphore_set_multicast(sync + SETVAL * WORD, mc(c, sem_addr), n);
+        if (any_uni) {
+            noc_async_write_barrier();
+            c = grp + 2;
+            for (uint32_t k = 0; k < n_cons; k++, c += 8) {
+                if (get_arg_val<uint32_t>(c + 4) == 0) {
+                    noc_semaphore_inc(
+                        get_noc_addr(get_arg_val<uint32_t>(c), get_arg_val<uint32_t>(c + 1), sem_addr), 1);
+                }
             }
         }
         grp = c;
@@ -416,11 +424,31 @@ void lane_recv(size_t a) {
 #endif
 
 // ---------------------------------------------------------------- lane TRISC: fixed-order reduction
-// C: PT, NBUF, CB_LAND, CB_RES. Runtime args at `a`: sync, iters, p. Exact fp32: the 4 bf16 slots are copied into fp32
+// C: PT, NBUF, CB_LAND, CB_RES, RED (2 default: one-pass SFPU sum; 0: 3 SFPU binary adds; 1: inexact FPU pairs).
+// Runtime args at `a`: sync, iters, p. Exact fp32: the 4 bf16 slots are copied into fp32
 // DST (exact) and summed by the SFPU in fp32 as ((s0 + s1) + (s2 + s3)), rounded to bf16 (RNE), packed. (The FPU
 // eltwise add rounds its sum below fp32 precision: ~2.5% of outputs 1 bf16 ulp off torch's fp32 sum, measured
 // 2026-12-04.)
 #if defined(COMPILE_FOR_TRISC)
+#if defined(TRISC_MATH)
+namespace sfpu {
+// one SFPU pass over DST slots 0..3 (fp32): slot 0 <- bf16_rne((s0 + s1) + (s2 + s3)), fp32 adds
+template <int ITERATIONS>
+inline void sum4_rne(const uint32_t, const uint32_t, const uint32_t) {
+    constexpr uint32_t T = 32;  // one tile in DST in sfpi rows
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat s01 = sfpi::dst_reg[0];
+        s01 = s01 + sfpi::dst_reg[T];
+        sfpi::vFloat s23 = sfpi::dst_reg[2 * T];
+        s23 = s23 + sfpi::dst_reg[3 * T];
+        sfpi::dst_reg[0] = ::float32_to_bf16_rne(s01 + s23);
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace sfpu
+#endif
+
 template <class C>
 void lane_reduce(size_t a) {
     const uint32_t sync = get_arg_val<uint32_t>(a++);
@@ -435,29 +463,83 @@ void lane_reduce(size_t a) {
         }
     }
     for (uint32_t it = 0; it < iters; it++) {
-        for (uint32_t t = 0; t < C::PT; t++) {
-            tile_regs_acquire();
-            // the pair holding this chip's own slot (p / 2) arrives first (own + a 1-hop neighbour): sum it while
-            // the other pair is in flight; the result is ((s0 + s1) + (s2 + s3)) either way
-            for (uint32_t k = 0; k < 2; k++) {
-                const uint32_t pr = k == 0 ? p / 2 : 1 - p / 2;
+        if constexpr (C::RED == 2) {
+            // 4 exact copies into fp32 DST (own pair first: it arrives first), ONE SFPU pass ((s0 + s1) + (s2 + s3))
+            // with RNE to bf16
+            for (uint32_t t = 0; t < C::PT; t++) {
+                tile_regs_acquire();
                 copy_init(C::CB_LAND);
-                for (uint32_t q = 2 * pr; q < 2 * pr + 2; q++) {
-                    cb_wait_front(C::CB_LAND + q, t + 1);
-                    copy_tile(C::CB_LAND + q, t, q);
+                for (uint32_t k = 0; k < 2; k++) {
+                    const uint32_t pr = k == 0 ? p / 2 : 1 - p / 2;
+                    for (uint32_t q = 2 * pr; q < 2 * pr + 2; q++) {
+                        cb_wait_front(C::CB_LAND + q, t + 1);
+                        copy_tile(C::CB_LAND + q, t, q);
+                    }
                 }
                 add_binary_tile_init();
-                add_binary_tile(2 * pr, 2 * pr + 1, 2 * pr);
+                MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne<8>, 0, 1, 0, VectorMode::RC)));
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(C::CB_RES, 1);
+                pack_tile(0, C::CB_RES);
+                cb_push_back(C::CB_RES, 1);
+                tile_regs_release();
             }
-            // last add rounds to bf16 with round-to-nearest-even in the SFPU (torch's fp32 -> bf16 cast); the packer
-            // then packs an exact bf16 value (its own fp32 -> bf16 rounding is half-away-from-zero)
-            add_binary_tile<ckernel::DstRoundingMode::NearestEven, false>(0, 2, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(C::CB_RES, 1);
-            pack_tile(0, C::CB_RES);
-            cb_push_back(C::CB_RES, 1);
-            tile_regs_release();
+        } else if constexpr (C::RED == 0) {
+            // SFPU only: 4 exact copies into fp32 DST, 3 SFPU fp32 adds (~0.5 us per page)
+            for (uint32_t t = 0; t < C::PT; t++) {
+                tile_regs_acquire();
+                // the pair holding this chip's own slot (p / 2) arrives first (own + a 1-hop neighbour): sum it
+                // while the other pair is in flight; the result is ((s0 + s1) + (s2 + s3)) either way
+                for (uint32_t k = 0; k < 2; k++) {
+                    const uint32_t pr = k == 0 ? p / 2 : 1 - p / 2;
+                    copy_init(C::CB_LAND);
+                    for (uint32_t q = 2 * pr; q < 2 * pr + 2; q++) {
+                        cb_wait_front(C::CB_LAND + q, t + 1);
+                        copy_tile(C::CB_LAND + q, t, q);
+                    }
+                    add_binary_tile_init();
+                    add_binary_tile(2 * pr, 2 * pr + 1, 2 * pr);
+                }
+                // last add rounds to bf16 with round-to-nearest-even in the SFPU (torch's fp32 -> bf16 cast); the
+                // packer then packs an exact bf16 value (its own fp32 -> bf16 rounding is half-away-from-zero)
+                add_binary_tile<ckernel::DstRoundingMode::NearestEven, false>(0, 2, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(C::CB_RES, 1);
+                pack_tile(0, C::CB_RES);
+                cb_push_back(C::CB_RES, 1);
+                tile_regs_release();
+            }
+        } else {
+            // RED 1 (NOT exact, diagnostics only: the FPU eltwise add rounds its sum below fp32, ~2.4% of outputs
+            // 1 bf16 ulp off, measured 2026-12-04): FPU pair sums s0 + s1 and s2 + s3, then one SFPU fp32 add (RNE);
+            // 2 pages per DST acquire (4 fp32 slots: page j -> pair 0 in slot 2j, pair 1 in slot 2j + 1)
+            for (uint32_t t0 = 0; t0 < C::PT; t0 += 2) {
+                const uint32_t n = C::PT - t0 < 2 ? C::PT - t0 : 2;
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < 2; k++) {
+                    const uint32_t pr = k == 0 ? p / 2 : 1 - p / 2;  // own pair first (arrives first)
+                    cb_wait_front(C::CB_LAND + 2 * pr, t0 + n);
+                    cb_wait_front(C::CB_LAND + 2 * pr + 1, t0 + n);
+                    add_init(C::CB_LAND + 2 * pr, C::CB_LAND + 2 * pr + 1, false);
+                    for (uint32_t j = 0; j < n; j++) {
+                        add_tiles(C::CB_LAND + 2 * pr, C::CB_LAND + 2 * pr + 1, t0 + j, t0 + j, 2 * j + pr);
+                    }
+                }
+                add_binary_tile_init();
+                for (uint32_t j = 0; j < n; j++) {
+                    add_binary_tile<ckernel::DstRoundingMode::NearestEven, false>(2 * j, 2 * j + 1, 2 * j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(C::CB_RES, n);
+                for (uint32_t j = 0; j < n; j++) {
+                    pack_tile(2 * j, C::CB_RES);
+                }
+                cb_push_back(C::CB_RES, n);
+                tile_regs_release();
+            }
         }
         for (uint32_t q = 0; q < NSRC; q++) {
             cb_pop_front(C::CB_LAND + q, C::PT);

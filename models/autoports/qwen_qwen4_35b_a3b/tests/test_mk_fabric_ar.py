@@ -27,8 +27,9 @@ ap.add_argument("--bs", default="1,8,32")
 ap.add_argument("--iters", type=int, default=1000)
 ap.add_argument("--launches", type=int, default=6)
 ap.add_argument("--replays", type=int, default=20)
-ap.add_argument("--lanes", type=int, default=1)
+ap.add_argument("--lanes", type=int, default=2)
 ap.add_argument("--nbuf", type=int, default=0)
+ap.add_argument("--red", type=int, default=2)
 ap.add_argument("--topo", default="torus")
 ap.add_argument("--time-iters", type=int, default=2000)
 ap.add_argument("--skip-correct", action="store_true")
@@ -82,8 +83,10 @@ def check(name, ar, got, xs):
 def run_b(mesh, b, mhz, res):
     nbuf = args.nbuf or None
     lanes = [(0, 0), (1, 0)][: args.lanes]
-    ar = far.StandaloneAllReduce(mesh, b, lanes=lanes, nbuf=nbuf, topology=args.topo)
-    print(f"B={b}: lanes={ar.lanes} PT={ar.pt} pages/lane nbuf={ar.nbuf} V={ar.v} B/tile pkt_tiles={ar.pkt_tiles}")
+    ar = far.StandaloneAllReduce(mesh, b, lanes=lanes, nbuf=nbuf, topology=args.topo, red=args.red)
+    print(
+        f"B={b}: red={ar.red} lanes={ar.lanes} PT={ar.pt} pages/lane nbuf={ar.nbuf} V={ar.v} B/tile pkt_tiles={ar.pkt_tiles}"
+    )
     r = res.setdefault(str(b), {})
     x = ar.output()
     y = ar.output()

@@ -118,12 +118,13 @@ class FabricAllReduce:
         mesh,
         b: int,
         *,
-        lanes=((0, 0),),
+        lanes=((0, 0), (1, 0)),
         nbuf: int | None = None,
         pkt_tiles: int = 2,
         grp: int = 4,
         topology: str = "torus",
         credit_next: bool = True,
+        red: int = 2,
     ):
         assert 1 <= b <= 32 and len(lanes) in (1, 2)
         assert tuple(mesh.shape) == (1, 4), mesh.shape
@@ -139,6 +140,9 @@ class FabricAllReduce:
         self.pkt_tiles = min(pkt_tiles, self.pt)
         self.grp = grp
         self.credit_next = credit_next
+        self.red = (
+            red  # TRISC reduction: 2 one-pass SFPU sum (exact), 0 SFPU binary adds (exact), 1 FPU pairs (inexact)
+        )
         self.lane_sync = l1_shards(mesh, self.lanes, LANE_SYNC_WORDS * WORD)
         self.lane_buf = l1_tiles(mesh, self.lanes, (4 * self.nbuf + 1) * self.pt)
         self.land = self.lane_buf.buffer_address()
@@ -155,6 +159,7 @@ class FabricAllReduce:
             CREDIT_NEXT=int(self.credit_next),
             CB_LAND=CB_LAND,
             CB_RES=CB_RES,
+            RED=self.red,
         )
 
     def producer_consts(self) -> dict:
@@ -248,7 +253,7 @@ class FabricAllReduce:
         kt = ttnn.KernelDescriptor(
             kernel_source=src(
                 '#include "api/compute/compute_kernel_hw_startup.h"\n'
-                "void kernel_main() {\n    compute_kernel_hw_startup(FarC::CB_LAND, FarC::CB_RES);\n"
+                "void kernel_main() {\n    compute_kernel_hw_startup(FarC::CB_LAND, FarC::CB_LAND + 1, FarC::CB_RES);\n"
                 "    qmk::far::lane_reduce<FarC>(0);\n}\n"
             ),
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
