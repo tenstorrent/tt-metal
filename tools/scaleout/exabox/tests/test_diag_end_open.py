@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -144,7 +145,7 @@ class TestRunEndOpen(unittest.TestCase):
 
         with mock.patch.object(resets, "run", fake_run), mock.patch.object(
             end_open, "resolve_tt_smi", lambda p: p
-        ), contextlib.redirect_stdout(io.StringIO()):
+        ), mock.patch.object(os, "geteuid", return_value=0), contextlib.redirect_stdout(io.StringIO()):
             run_end_open(
                 Path("/nonexistent"), {}, phase, "tt-smi", dry_run, self.aux / "logs", sys_root=self.root, opener=opener
             )

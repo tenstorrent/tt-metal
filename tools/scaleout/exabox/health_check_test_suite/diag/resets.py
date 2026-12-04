@@ -18,8 +18,10 @@ from .common import (
     emit_running,
     log,
     print_phase_summary,
+    root_cmd,
     run,
     run_with_timeout,
+    sudo_allows_ipmi_reset_step,
     write_command_log,
 )
 from .eth_status import read_pcie_functions
@@ -95,10 +97,14 @@ def recount_chips(sys_root: Path = Path("/sys")) -> tuple[int, list[str]]:
     return len(answering), [format_bdf(b) for b in expected if b not in answering]
 
 
-def reset_gate(cmd: str | None) -> str:
-    """Why the --reset-gate command refuses a reset now (its last output line), or "" when it allows it."""
+def reset_gate(cmd: str | None, tt_smi: str, flag: str) -> str:
+    """Why the --reset-gate command refuses a reset now (its last output line), or "" when it allows it. With no gate command,
+    a reset needs root or a sudo rule for tt-smi or its IPMI step (a rootless glx_reset resets the chips, then fails at that
+    step and leaves them unmappable)."""
     if not cmd:
-        return ""
+        if root_cmd([tt_smi, flag])[0] or sudo_allows_ipmi_reset_step():
+            return ""
+        return f"not root, and sudo -n -l lists no ALL, {Path(tt_smi).name} or ipmitool raw 0x30 0x8B"
     try:
         rc, out, err, _ = run_with_timeout(shlex.split(cmd), 300)
     except OSError as e:
@@ -155,7 +161,7 @@ def reset_loop(
     def _glx(check_name: str, flag: str) -> list[str] | None:
         """One reset as *check_name*, then the rescan and recount: the chips still missing, or None when the reset gate
         refused it (a SKIP that says why)."""
-        why = "" if dry_run else reset_gate(gate)
+        why = "" if dry_run else reset_gate(gate, tt_smi, flag)
         if why:
             log(f"{check_name}: reset cannot run: {why}")
             phase.add(Check(name=check_name, status=SKIP, details=f"reset cannot run: {why}", ip="other"))
@@ -163,7 +169,7 @@ def reset_loop(
         capture("reset", check_name, "-")  # the HSC latches and AER before it; masks the reset's own VR falls
         emit_running(check_name)
         t0 = time.time()
-        cp = run([tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)
+        cp = run(root_cmd([tt_smi, flag])[0] or [tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)
         dt = time.time() - t0
 
         if logs_dir is not None and not dry_run:

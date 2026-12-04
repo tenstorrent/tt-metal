@@ -75,6 +75,9 @@ class TestResetLoop(unittest.TestCase):
         self.root = self.aux / "sysfs"
         fake_sysfs(self.root)
         self.calls = []
+        euid = mock.patch.object(os, "geteuid", return_value=0)  # root unless a test says otherwise
+        euid.start()
+        self.addCleanup(euid.stop)
 
     def _stash(self) -> Path:
         """A copy of the fake sysfs to restore from."""
@@ -160,6 +163,29 @@ class TestResetLoop(unittest.TestCase):
         )
         self.assertEqual(self.calls, [])
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), gate="true").checks], [PASS])
+
+    def test_with_no_gate_a_reset_needs_root_or_a_sudo_rule_for_tt_smi_or_its_ipmi_step(self):
+        no = "reset cannot run: not root, and sudo -n -l lists no ALL, tt-smi or ipmitool raw 0x30 0x8B"
+        for name, rules, ok in (
+            ("no rules", (), False),
+            ("another ipmitool read", ((True, "*ipmitool", ("sel", "elist")),), False),
+            ("ALL", ((True, "", ()),), True),
+            ("tt-smi", ((True, "*tt-smi", ()),), True),
+            ("the IPMI step", ((True, "*ipmitool", ("raw", "0x30", "0x8B")),), True),
+            (
+                "the IPMI step, any arguments, any case",
+                ((True, "/usr/bin/ipmitool", ("raw", "0x30", "0x8b", "*")),),
+                True,
+            ),
+        ):
+            with self.subTest(name), mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(
+                common, "sudo_rules", return_value=rules
+            ):
+                self.calls.clear()
+                (check,) = self._loop(("-glx_reset",)).checks
+            smi = ["sudo", "-n", "tt-smi", "-glx_reset"] if name in ("ALL", "tt-smi") else ["tt-smi", "-glx_reset"]
+            self.assertEqual((check.status, self.calls), (PASS, [smi]) if ok else (SKIP, []))
+            self.assertEqual(check.details == no, not ok)
 
     def test_cpld_banner_is_not_a_warning(self):
         def fake_run(cmd, dry_run=False, **kw):

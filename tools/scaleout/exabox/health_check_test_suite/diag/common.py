@@ -262,6 +262,15 @@ def sudo_allows(cmd: list[str]) -> bool:
     return ok
 
 
+def sudo_allows_ipmi_reset_step() -> bool:
+    """Whether a sudo rule lets this user run ``ipmitool raw 0x30 0x8B`` (the step tt-smi's galaxy reset issues), with
+    any trailing arguments and in any letter case."""
+    return any(
+        ok and prog.endswith("ipmitool") and " ".join(args).lower().startswith("raw 0x30 0x8b")
+        for ok, prog, args in sudo_rules()
+    )
+
+
 def root_cmd(cmd: list[str]) -> tuple[list[str] | None, str]:
     """*cmd* run as root: as is for root, under sudo -n when the one ``sudo -n -l`` listing allows it; else None and why not."""
     if os.geteuid() == 0:
