@@ -99,6 +99,9 @@ if RF["gqa"] and "MAGI2_RF_HPC" not in os.environ:
 # a51 "bs": the sparse block (= SDPA Q chunk) of the window layout, 64 (two blocks per 8x4x4 window) or 128 (one
 # block per window: twice the Q rows per step). Fixed when a RefinerSequence is made.
 RF["bs"] = int(os.environ.get("MAGI2_RF_BS", str(SPARSE_BLOCK)))
+# a45 / a51 "spread": the text (tail) blocks spread over their shard (RefinerWindowLayout.spread_tail; a reordering
+# of rows, same attention): the uncond pass's text Q blocks no longer sit on one core per head
+RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -387,7 +390,8 @@ class RefinerSequence:
         self.geometry = g
         bs = RF["bs"]  # a51: 64 or 128 tokens per sparse block
         natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
-        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs)
+        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
+                                        spread_tail=RF["spread"])  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row

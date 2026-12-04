@@ -1379,6 +1379,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     if rm.RF["gqa"] and not any(t.startswith("hpc") for t in toks):
         rm.RF["hpc"] = 8
     rm.RF["bs"] = 128 if "bs128" in toks else 64
+    rm.RF["spread"] = "spread" in toks
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1426,9 +1427,16 @@ def test_refiner_ab(mesh_device):
     logger.info(f"refiner A/B {configs} at {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
                 f"rows per device {seqs[0].rows.rows_per_shard}")  # fmt: skip
 
+    fwd_times: list = []  # a51: per-forward (cond, uncond) wall times of the last pass
+
     def cfg_pass():
         t0 = time.time()
-        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        outs = []
+        fwd_times.clear()
+        for s, r in zip(seqs, rows):
+            t1 = time.time()
+            outs.append(model(s, r, tv))  # host output: synchronous
+            fwd_times.append(round(time.time() - t1, 3))
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0, outs
 
@@ -1487,7 +1495,8 @@ def test_refiner_ab(mesh_device):
 
     for cfg in configs:
         _refiner_switch(cfg, model)
-        if seqs[0].rows.block != rm_.RF["bs"]:  # a51: the block size fixes the row layout: new sequences
+        # a51: the block size and the text spread fix the row layout: new sequences
+        if (seqs[0].rows.block, seqs[0].rows.spread_tail) != (rm_.RF["bs"], rm_.RF["spread"]):
             seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
             rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")
@@ -1505,7 +1514,7 @@ def test_refiner_ab(mesh_device):
             results[cfg] = {"error": f"{type(e).__name__}: {str(e)[:300]}", "finite": True}
             continue
         res = {"first_s": round(first, 3), "cfg_pass_s": [round(t, 3) for t in times],
-               "finite": all(bool(torch.isfinite(o).all()) for o in outs)}  # fmt: skip
+               "finite": all(bool(torch.isfinite(o).all()) for o in outs), "fwd_s": list(fwd_times)}  # fmt: skip
         if ref_out is None:
             ref_out = outs
         else:

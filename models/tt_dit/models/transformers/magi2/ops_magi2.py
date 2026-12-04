@@ -329,7 +329,7 @@ class RefinerWindowLayout:
     pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
-                 block: int = SPARSE_BLOCK):  # fmt: skip
+                 block: int = SPARSE_BLOCK, spread_tail: bool = False):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window)."""
         self.geometry, self.sp, self.block = geometry, sp, block
         g = geometry
@@ -357,6 +357,23 @@ class RefinerWindowLayout:
         for j in range(n_tail_blocks):
             start[tail0 + j] = g.n_video + j * B
             count[tail0 + j] = min(B, g.n_tail - j * B)
+        self.spread_tail = spread_tail
+        if spread_tail and n_tail_blocks > 0:
+            # a45 (e4d4ddf3): a tail (text) Q block attends every key, ~40x a window block's work, and sparse_ring_sdpa
+            # deals a core consecutive Q blocks: the tail blocks, consecutive at the end of the last shard, land on one
+            # core per head (the uncond pass's 7 text blocks made its attention ~2x the cond pass's). Spread them
+            # evenly over their shard's slots (a reordering of rows: the same attention).
+            s_last = tail0 // self.bps
+            lo, hi = s_last * self.bps, (s_last + 1) * self.bps
+            tails = list(range(tail0, tail0 + n_tail_blocks))
+            if tails[-1] < hi:
+                n, k = hi - lo, len(tails)
+                targets = {lo + (i * n) // k + n // (2 * k) for i in range(k)}
+                others = iter(b for b in range(lo, hi) if b < tail0 or b >= tail0 + k)
+                ti = iter(tails)
+                perm = torch.arange(sp * self.bps)
+                perm[lo:hi] = torch.tensor([next(ti) if p in targets else next(others) for p in range(lo, hi)])
+                start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
         self.block_count = count
 
         # Row r (global, shard-major) -> refiner token index, -1 for pad rows.
@@ -370,8 +387,7 @@ class RefinerWindowLayout:
         for w in range(g.n_windows):
             adj_w[w, g.neighbours(w)] = True
         real = count > 0
-        is_tail = torch.zeros_like(real)
-        is_tail[tail0 : tail0 + n_tail_blocks] = True
+        is_tail = (window_of_block < 0) & real  # the text blocks, wherever they sit
         is_video = window_of_block >= 0
         adj = torch.zeros(sp * self.bps, sp * self.bps, dtype=torch.bool)
         wv = window_of_block[is_video]
