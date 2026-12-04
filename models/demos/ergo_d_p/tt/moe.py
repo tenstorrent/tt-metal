@@ -8,9 +8,10 @@ Routing is DeepSeek-V3's with one expert group: ``sigmoid(x @ W)`` scores, the c
 selection only, top-8, the selected scores normalized and scaled by ``sqrt(8)``; ``moe_grouped_topk`` does
 all of it with ``n_groups=1`` and sentinel-marks the pad rows of a chunk. Dispatch, combine and the weighted
 reduce are the DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one
-dispatch group per mesh column). The fused routed-expert kernels only implement gated activations, so each
-local expert runs as extract -> ``relu(x @ up)^2 @ down`` -> its own RMSNorm -> insert. The norm has to sit
-between the expert and the weighted sum, which is why it cannot fold into the down projection.
+dispatch group per mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by
+each expert's real token count on device: its ReLU-GLU activation ``relu(gate) * up`` with the up weights passed
+as the gate weights is ``relu(x @ up)^2``. Each expert's output RMSNorm then runs as extract -> norm -> insert;
+it has to sit between the expert and the weighted sum, so it cannot fold into the down projection.
 """
 
 
@@ -216,8 +217,9 @@ class ErgoMoE:
         self.router_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
         )
+        # Kimi K3 / GLM-5.3: bfp4 experts at LoFi, fp32 dest.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
         )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
@@ -236,29 +238,28 @@ class ErgoMoE:
         return self._padding[key]
 
     def _experts(self, dispatched, counts, offsets):
-        """Each local expert in turn: extract its tokens, ReLU^2 FFN, its RMSNorm, insert back in place."""
+        """All local experts in one launch, then each expert's RMSNorm in place on its rows."""
+        out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+            dispatched,
+            offsets,
+            counts,
+            self.global_expert_idx,
+            self.up,
+            self.up,
+            self.down,
+            max_dispatched_tokens_per_expert=self.max_tokens,
+            compute_kernel_config=self.expert_compute,
+            activation=ttnn.RoutedExpertActivation.ReluGlu,
+        )
         for local in range(self.experts_per_chip):
-            tokens = ttnn.experimental.deepseek_prefill.extract(
-                dispatched,
+            y = ttnn.experimental.deepseek_prefill.extract(
+                out,
                 offsets,
                 counts,
                 self.global_expert_idx,
                 local_expert_id=local,
                 max_dispatched_tokens_per_expert=self.max_tokens,
             )
-            rows = tokens.shape[0]
-            h = ttnn.linear(
-                ttnn.reshape(tokens, (1, 1, rows, tokens.shape[1])),
-                self.up[local],
-                dtype=ttnn.bfloat16,
-                activation="relu",
-                compute_kernel_config=self.expert_compute,
-            )
-            tokens.deallocate(True)
-            h2 = ttnn.square(h)
-            h.deallocate(True)
-            y = ttnn.linear(h2, self.down[local], dtype=ttnn.bfloat16, compute_kernel_config=self.expert_compute)
-            h2.deallocate(True)
             y_norm = ttnn.rms_norm(
                 y,
                 weight=self.expert_norm[local],
@@ -267,15 +268,10 @@ class ErgoMoE:
             )
             y.deallocate(True)
             ttnn.experimental.deepseek_prefill.insert(
-                dispatched,
-                ttnn.reshape(y_norm, (rows, y_norm.shape[-1])),
-                offsets,
-                counts,
-                self.global_expert_idx,
-                local_expert_id=local,
+                out, y_norm, offsets, counts, self.global_expert_idx, local_expert_id=local
             )
             y_norm.deallocate(True)
-        return dispatched
+        return out
 
     def route(self, x, actual_start: int, actual_len: int):
         """Top-k weights and expert ids [chunk/SP, k] of ``x``; pad rows get the sentinel expert."""
@@ -321,11 +317,8 @@ class ErgoMoE:
         )
         weights = ttnn.to_memory_config(weights, ttnn.DRAM_MEMORY_CONFIG)
         indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
-        dispatched_tiled = ttnn.to_layout(
-            ttnn.squeeze(ttnn.squeeze(dispatched, dim=0), dim=0), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
-        )
+        expert_out = self._experts(ttnn.squeeze(ttnn.squeeze(dispatched, dim=0), dim=0), counts, region_offsets)
         ttnn.deallocate(dispatched)
-        expert_out = self._experts(dispatched_tiled, counts, region_offsets)
         combined = self.combine(
             ttnn.unsqueeze(ttnn.unsqueeze(expert_out, dim=0), dim=0),
             metadata,
