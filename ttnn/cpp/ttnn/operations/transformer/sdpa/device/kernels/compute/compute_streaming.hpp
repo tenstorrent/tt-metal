@@ -1355,7 +1355,7 @@ static void sdpa_inner_loop_step(
     // ========== P@V interleave: drain the last row group, then push all rows ==========
     if constexpr (il_ct) {
         if (interleave_pv) {
-            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2");
+            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "P2IL");
             const uint32_t r = q_num_subblocks - 1;
             if (!il_v_ready) {
                 CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
