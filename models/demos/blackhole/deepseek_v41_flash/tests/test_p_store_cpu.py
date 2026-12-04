@@ -1973,6 +1973,77 @@ def test_block_key_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces, c
             assert torch.equal(got[rows], w[rows]), (L, k)
 
 
+@pytest.mark.parametrize("h", [3072, 6144 + 512])
+def test_rebuild_sel_precomputed(fk, monkeypatch, h):
+    """step 0 (coordinator 12-04, PONE_STORE_REBUILD_SEL=1): warm_rebuild_all precomputes rebuild_all's sel table for every shape and mesh
+    row (persistent); a rebuild then computes and uploads none (one h2d less a piece, no _sel_multi) and leaves the block caches EXACTLY
+    as without it; free releases them"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "512,1024")
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    U, b, S = 2, 5, 1024
+    got = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_SEL", on)
+        d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+        st = PS.PagedPStore(d, chunk_sizes=(S,))
+        kb = PV.BlockKeyCache(st, S, 8192)
+        kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+        kb.warm()
+        kb.warm_rebuild_all()
+        shapes = {k[:3] for k in kb._sel}
+        assert (len(kb._sel) == len(shapes) * ROWS and shapes) if on == "1" else not kb._sel, sorted(kb._sel)
+        st.attach_key_block(kb)
+        store_api.install(st)
+        st.bind(b, None, 0, 8 * S)
+        for lo in range(0, 8 * S, S):
+            st.chunk(lo, lo + S, S)
+            for L in (2, 8, 14, 20):
+                r = PS.SRC_RATIO[L]
+                t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+                store_api.publish(("keys", L), t, lo, lo + S)
+                fk.deallocate(t)
+        st.finish()
+        for L in kb.buf:
+            for k in kb.view(L).d:
+                kb.view(L).d[k].fill_(SENT)
+        calls = []
+        monkeypatch.setattr(kb, "_sel_multi", lambda *a, _f=kb._sel_multi: calls.append(a) or _f(*a))
+        ups = []
+        monkeypatch.setattr(st, "_upload", lambda ids, dims, _o=st._upload: ups.append(1) or _o(ids, dims))
+        live = set(fk.live)
+        st.bind(b, None, h, 8 * S)
+        stats = st.finish()
+        h2d = len(ups)
+        assert set(fk.live) == live
+        if on == "1":
+            assert not calls, calls
+        else:
+            assert len(calls) == stats["rebuild_key_pieces"]
+        got[on] = (
+            {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf},
+            h2d,
+            stats["rebuild_key_pieces"],
+        )
+        if on == "1":
+            n = len(kb._sel)
+            kb.free()
+            assert not kb._sel and n
+        store_api.install(None)
+    (a, ha, pa), (bb, hb, pb) = got["0"], got["1"]
+    assert pa == pb and hb == ha - pa, (ha, hb, pa)  # (one upload less a piece)
+    for L in a:
+        for k in a[L]:
+            assert torch.equal(a[L][k], bb[L][k]), (L, k)
+
+
 def _two_size_store(fk, monkeypatch, sizes, both=True):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV

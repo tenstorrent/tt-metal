@@ -699,6 +699,9 @@ class BlockKeyCache:
         self.content = None  # (PONE_STORE_VIEW_PREFIX: ViewContent, kept by the store)
         self.W = self.S // self.sp
         self.buf, self.crows, self._ids, self._cur = {}, {}, {}, {}
+        self._sel = (
+            {}
+        )  # (PONE_STORE_REBUILD_SEL: rebuild_all's sel tables a (r, P, K, mesh row), made by warm_rebuild_all)
         rs = sorted({int(ix.ratio) for ix in store.owners.values()})
         for layer, ix in store.owners.items():
             r = int(ix.ratio)
@@ -867,6 +870,19 @@ class BlockKeyCache:
         st._free([pids, stage, gt, gs, tb, rm, tab, emb, k8, cid], keep=(self.buf[layer], ix.k_cache, sel))
 
     # ---- PONE_STORE_REBUILD_BATCH=1: the owners of a ratio rebuilt together, pieces sized to what is left
+    @staticmethod
+    def sel_cache_on():
+        """PONE_STORE_REBUILD_SEL=1 (coordinator 12-04, step 0; default off): rebuild_all's selection tables (a pure function of the ratio,
+        piece size, group size and the user's mesh row; ~2.5-5 ms of host torch a piece at 512k, g1_rbtime [M]) precomputed at
+        warm_rebuild_all for every shape and mesh row, persistent (KiB a chip), instead of computed and uploaded every piece
+        """
+        import os
+
+        return os.environ.get("PONE_STORE_REBUILD_SEL", "0") == "1"
+
+    def sel_bytes_per_chip(self):
+        return sum(int(t.shape[-1]) * 4 for t in self._sel.values())
+
     def _key_sizes(self, r):
         """the piece sizes (entries) for ratio r: PONE_STORE_REBUILD_KEY_PIECES (default "5120,10240,25600"), each rounded up to the unit
         of _piece_rows (whole tile rows of every column, whole chunk periods) and of 128 x cols"""
@@ -962,10 +978,13 @@ class BlockKeyCache:
         tb = ttnn.typecast(gs, ttnn.bfloat16)
         rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
         tab = ttnn.reshape(rm, [R * K * P, KEY_DIM])
-        sel = st._upload(
-            torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long) if warm else self._sel_multi(r, P, K, mrow),
-            dims=(0, None),
-        )
+        sel = self._sel.get((int(r), int(P), K, int(mrow))) if self.sel_cache_on() else None
+        own = sel is None  # (a table made for this piece, freed with it; a precomputed one is kept)
+        if own:
+            sel = st._upload(
+                torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long) if warm else self._sel_multi(r, P, K, mrow),
+                dims=(0, None),
+            )
         emb = ttnn.embedding(
             sel, tab, layout=ttnn.TILE_LAYOUT
         )  # [1, K P / sp, 128]: owner after owner, local-row order
@@ -984,8 +1003,8 @@ class BlockKeyCache:
         )
         copy_multi([self.buf[L] for L in Ls], k8, cid, n_out, base=0, n_cores=64, row_b=BFP8_TILE)
         st._free(
-            [pids, stage, gt, gs, tb, rm, tab, sel, emb, k8, cid],
-            keep=tuple(self.buf[L] for L in Ls) + tuple(ix.k_cache for ix in ixs),
+            [pids, stage, gt, gs, tb, rm, tab, emb, k8, cid] + ([sel] if own else []),
+            keep=tuple(self.buf[L] for L in Ls) + tuple(ix.k_cache for ix in ixs) + (() if own else (sel,)),
         )
 
     def warm_rebuild_all(self):
@@ -1001,6 +1020,12 @@ class BlockKeyCache:
                     for P in sizes:
                         if P <= P0 and (len(Ls), P) not in done:
                             done.add((len(Ls), P))
+                            if self.sel_cache_on():  # (step 0: this shape's sel for every mesh row, persistent)
+                                for m in range(self.sp):
+                                    if (r, P, len(Ls), m) not in self._sel:
+                                        self._sel[(r, P, len(Ls), m)] = self.store._upload(
+                                            self._sel_multi(r, P, len(Ls), m), dims=(0, None)
+                                        )
                             self._key_piece_multi(Ls, r, 0, 0, P, 0, warm=True)
 
     def warm_rebuild(self):
@@ -1037,10 +1062,10 @@ class BlockKeyCache:
                 break  # (one program a chunk rows n: the owners share its shape)
 
     def free(self):
-        for t in [*self.buf.values(), *self._ids.values()]:
+        for t in [*self.buf.values(), *self._ids.values(), *self._sel.values()]:
             if t.is_allocated():
                 self.ttnn.deallocate(t)
-        self.buf, self._ids = {}, {}
+        self.buf, self._ids, self._sel = {}, {}, {}
 
 
 class RingCarryLoader:
