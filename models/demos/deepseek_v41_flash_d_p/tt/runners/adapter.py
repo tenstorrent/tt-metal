@@ -404,6 +404,11 @@ def _snap_outside(start: int, run_end: int, chunk: int) -> bool:
 _WINDOW = _SNAP = 128  # attention.WINDOW / attention.SNAP (no ttnn import here)
 
 
+def _keeps_out(kind) -> bool:
+    """a trace key's kind keeps the final chunk's last output ('+out', p_trace_set.chunk_key), whatever suffix follows it ('+pin')"""
+    return "out" in str(kind).split("+")[1:]
+
+
 def _ring_carry_blocked() -> bool:
     """pone perf-trace §14.2: since F-S10 (59f320e77d7) an eager carry read takes the fixed path (_ring_carry_fixed) and a
     capture the page-copy / slice path, whose programs no eager chunk builds: a capture of a chunk that reads its carry from
@@ -674,7 +679,9 @@ class DS41PrefillRuntime:
         buf, layers = self._ptrace_ids, list(self.layer_ids)
         # (trace B, §15.5: a final-chunk key with keep_last_out keeps the last layer's output as the trace's kept output; after every
         #  replay ``last_out`` is that same DevH, trace-owned: the caller reads it (tail.finish) and must not free it)
-        keep = str(key.kind).endswith("+out")
+        # ('+out' anywhere after the base kind: '+pin' (PONE_P_TRACE_PIN) follows it, 'zone_p+out+pin' [M .46 c9 10:30Z: endswith missed it,
+        #  the tapped final's last output was not kept])
+        keep = _keeps_out(key.kind)
 
         def device_half():
             h = model.embed(None, start, dev_ids=buf)

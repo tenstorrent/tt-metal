@@ -233,6 +233,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
 
     def diff(a, b):
         bad = sorted(k for k in a if k not in b or a[k].shape != b[k].shape or not torch.equal(bits(a[k]), bits(b[k])))
+        bad += sorted(
+            f"missing:{k}" for k in b if k not in a
+        )  # (an item one pass lacks: [M .46 c9] T lacked the +out+pin last_out)
         out = dict(equal=not bad, differ=bad[:20], n=len(a))
         nan = {
             k: int(torch.isnan(v).sum()) for k, v in a.items() if v.is_floating_point() and bool(torch.isnan(v).any())

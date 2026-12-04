@@ -595,3 +595,13 @@ def test_start_class_sizes_scope(monkeypatch):
     assert PT.key_of(10240, 15360, 5120, 32, False, last=False).kind == "cont"  # (on-grid keys unchanged)
     monkeypatch.setenv("PONE_P_TRACE_START_CLASS", "0")
     assert PT.key_of(1536, 2236, 1024, 32, False, last=None) is None
+
+
+def test_kept_output_kind_with_pin():
+    """[M .46 c9 10:30Z]: 'zone_p@2048+out+pin' (PONE_P_TRACE_PIN after '+out') must keep the last output; endswith('+out') missed it"""
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    for kind in ("zone_p+out", "zone_p+out+pin", "zone_p@2048+out+pin", "zone_cold+out", "zone_p_cold+out+pin"):
+        assert AD._keeps_out(kind), kind
+    for kind in ("zone_p", "zone_p+pin", "cont+pin", "zone_cold", "cold", "zone_p@512+pin"):
+        assert not AD._keeps_out(kind), kind
