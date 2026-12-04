@@ -1085,6 +1085,17 @@ def test_moe_r2_step_time(mesh_device):
         res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
         outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
         logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+    # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
+    for name in ("r2nb", "r2"):
+        tmod.R2["on"], tmod.R2["balance"], tmod.R2["debug"], tmod.R2["debug_log"] = True, name == "r2", True, []
+        step()
+        ratios = []
+        for e in tmod.R2["debug_log"]:
+            p = torch.tensor(e["pairs_run"], dtype=torch.float64)
+            ratios.append(float(p.max() / p.mean()))
+        res[f"{name}_busiest_over_mean"] = [round(min(ratios), 3), round(sum(ratios) / len(ratios), 3), round(max(ratios), 3)]
+        logger.info(f"R2 AB {name}: busiest / mean device pairs per MoE call min / mean / max {res[f'{name}_busiest_over_mean']}")
+    tmod.R2["debug"] = False
     for name in outs:
         if name != "off" and "off" in outs:
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])

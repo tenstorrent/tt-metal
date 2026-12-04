@@ -934,6 +934,13 @@ class CoreMultiHeadMoE(Module):
         for t in (xri, x_rm):
             ttnn.deallocate(t)
         combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
+        if R2.get("debug"):  # tests: per device (tp, sp) the pairs it ran and its own group's pairs (host read)
+            g2, lw = hl * ring2.SLOTS, ring2.layout(hl)
+            iv = tensor.to_torch(info, mesh_axes=[lay.tp_axis, lay.sp_axis]).to(torch.int64).reshape(lay.tp, lay.sp, -1)
+            own = iv[:, :, :g2].reshape(lay.tp, lay.sp, hl, ring2.SLOTS)[..., :32].sum((-1, -2))
+            R2.setdefault("debug_log", []).append({
+                "layer": getattr(self, "layer_idx", -1), "pairs_run": iv[:, :, lw["cuts"] + 2].tolist(),
+                "own_pairs_run": own.tolist()})  # fmt: skip
         for t in (y, r2_all, info, tables[0], tables[1]):
             ttnn.deallocate(t)
         return ttnn.reshape(combined, [1, hl, n, d])
