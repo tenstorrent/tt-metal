@@ -24,6 +24,8 @@ void kernel_main() {
     uint32_t combine_addr = get_arg_val<uint32_t>(0);
     uint32_t token_start_idx = get_arg_val<uint32_t>(1);
     uint32_t num_chunks = get_arg_val<uint32_t>(2);
+    const uint32_t col_group = get_arg_val<uint32_t>(3);  // jw: this core's 1024-column group (0 when not split)
+    const uint32_t src_off = col_group * emb_dim_bytes;
 
     Noc noc;
     CircularBuffer cb_combine_input(cb_combine_input_id);
@@ -34,15 +36,18 @@ void kernel_main() {
         for (uint32_t token_idx = 0; token_idx < TOKENS_PER_CHUNK; ++token_idx) {
             uint32_t global_token_idx = token_start_idx + token_idx;
 
+            // jw: all of this token's expert rows in flight at once, one barrier (the CB holds two tokens)
+            cb_combine_input.reserve_back(num_experts * emb_dim_cb_tiles);
+            const uint32_t wp = cb_combine_input.get_write_ptr();
             for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
-                cb_combine_input.reserve_back(emb_dim_cb_tiles);
-
                 uint32_t expert_page_idx = global_token_idx * num_experts + expert_idx;
-                noc.async_read(
-                    combine_addrg, cb_combine_input, emb_dim_bytes, {.page_id = expert_page_idx}, {.offset_bytes = 0});
-                noc.async_read_barrier();
-                cb_combine_input.push_back(emb_dim_cb_tiles);
+                noc_async_read(
+                    combine_addrg.get_noc_addr(expert_page_idx, src_off),
+                    wp + expert_idx * emb_dim_cb_tiles * cb_combine_input.get_tile_size(),
+                    emb_dim_bytes);
             }
+            noc_async_read_barrier();
+            cb_combine_input.push_back(num_experts * emb_dim_cb_tiles);
         }
         token_start_idx += TOKENS_PER_CHUNK;
     }

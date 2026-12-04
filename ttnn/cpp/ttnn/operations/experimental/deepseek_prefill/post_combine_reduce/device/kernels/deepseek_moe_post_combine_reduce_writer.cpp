@@ -36,6 +36,8 @@ constexpr auto indices_accessor_args =
     TensorAccessorArgs<dispatch_table_accessor_args.next_compile_time_args_offset()>();
 constexpr bool use_dispatch_table_skip =
     get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset()) != 0;
+// jw: output tiles of one FULL row (emb_dim_out_tiles above is this core's column group's share)
+constexpr uint32_t emb_dim_out_tiles_total = get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 1);
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
@@ -49,16 +51,19 @@ void kernel_main() {
     uint32_t indices_addr;
     uint32_t token_start_idx;
     uint32_t num_chunks;
+    uint32_t col_group;
     if constexpr (use_dispatch_table_skip) {
         dispatch_table_addr = get_arg_val<uint32_t>(2);
         indices_addr = get_arg_val<uint32_t>(3);
         token_start_idx = get_arg_val<uint32_t>(4);
         num_chunks = get_arg_val<uint32_t>(5);
+        col_group = get_arg_val<uint32_t>(6);
     } else {
         dispatch_table_addr = 0;
         indices_addr = 0;
         token_start_idx = get_arg_val<uint32_t>(2);
         num_chunks = get_arg_val<uint32_t>(3);
+        col_group = get_arg_val<uint32_t>(4);
     }
 
     Noc noc;
@@ -136,16 +141,17 @@ void kernel_main() {
                 }
             }
 
+            // jw: all of this token's weights in flight at once, one barrier (the CB holds two tokens)
+            cb_weights.reserve_back(num_experts);
             for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
-                cb_weights.reserve_back(1);
-
+                const uint32_t off = expert_idx * weight_tile_size;
                 if constexpr (use_dispatch_table_skip) {
                     bool is_last = (expert_idx == num_experts - 1);
                     if (!has_local && is_last) {
                         // No local experts for this token — zero the weight tile so compute's
                         // must_zero_init multiply produces zeros regardless of combine_output.
                         volatile tt_l1_ptr uint32_t* ptr =
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_weights.get_write_ptr());
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_weights.get_write_ptr() + off);
                         for (uint32_t w = 0; w < weight_tile_size / sizeof(uint32_t); w++) {
                             ptr[w] = 0;
                         }
@@ -156,17 +162,16 @@ void kernel_main() {
                             cb_weights,
                             weight_tile_size,
                             {.page_id = weight_page_idx},
-                            {.offset_bytes = 0});
-                        noc.async_read_barrier();
+                            {.offset_bytes = off});
                     }
                 } else {
                     uint32_t weight_page_idx = global_token_idx * num_experts + expert_idx;
                     noc.async_read(
-                        weight_addrg, cb_weights, weight_tile_size, {.page_id = weight_page_idx}, {.offset_bytes = 0});
-                    noc.async_read_barrier();
+                        weight_addrg, cb_weights, weight_tile_size, {.page_id = weight_page_idx}, {.offset_bytes = off});
                 }
-                cb_weights.push_back(1);
             }
+            noc.async_read_barrier();
+            cb_weights.push_back(num_experts);
         }
 
         // Phase 2: Write output tiles after compute finishes this chunk.
@@ -176,7 +181,7 @@ void kernel_main() {
         cb_output.wait_front(cb_output_tiles);
 
         uint32_t tile_row = token_start_idx / TOKENS_PER_CHUNK;
-        uint32_t start_tile_idx = tile_row * emb_dim_out_tiles;
+        uint32_t start_tile_idx = tile_row * emb_dim_out_tiles_total + col_group * emb_dim_out_tiles;
 
         for (uint32_t tile_idx = 0; tile_idx < emb_dim_out_tiles; ++tile_idx) {
             noc.async_write(
