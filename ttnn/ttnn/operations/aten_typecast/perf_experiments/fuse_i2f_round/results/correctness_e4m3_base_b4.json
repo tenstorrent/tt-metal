@@ -1,0 +1,17 @@
+{
+ "variant": "base",
+ "recipe": "i2f_e4m3",
+ "block_tiles": 4,
+ "n": 262144,
+ "in_range": 196304,
+ "in_range_mismatch": 0,
+ "out_of_range": 65840,
+ "out_of_range_nan": 0,
+ "out_of_range_inf": 65840,
+ "out_of_range_finite": 0,
+ "out_of_range_holder_bits": [
+  "7f80"
+ ],
+ "examples": [],
+ "finite_out_examples": []
+}

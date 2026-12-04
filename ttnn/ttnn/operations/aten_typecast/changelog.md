@@ -443,6 +443,229 @@ The decode shapes `(1, 1, 1024)` (32 tiles) and `(1, 1, 16, 128)` (4 tiles) are 
     A/B runs.
   - `probes/probe_009.py`, `probe_010.py`: the bank / anchor / coordinate topology probes behind the placement analysis.
 
+## Perf 1 — SFPLOADMACRO rounding elements (e4m3, rne_bf16, trunc, fused int → bf16 / e4m3)
+- Date: 2026-12-04
+- Scope: perf tournament round 1 of 2. No SUPPORTED change. Every measured cell has more than 32 tiles.
+- **Focus.** No LOOSE_CASES entry is perf-flagged, so the targets are free-selected: every golden cell of more than
+  32 tiles (22 cells), the two unpinned prefill directions, and 10 guard cells. The guard cells cover the trunc_wrap
+  chains, 4096-tile multi-block cores, L1-interleaved output and a non-aligned float8 cell.
+- **Driver and tools.**
+  - Driver: `tests/ttnn/unit_tests/operations/aten_typecast/test_aten_typecast_perf_tournament.py`.
+  - Tools: `perf_experiments/_coordinator/` (`zones.py` per-zone table, `compare.py`, `ab.py` median-of-N A/B,
+    `old_kernels/` the pre-Perf-1 compute kernel for A/B).
+- **Measurements.** BH p150b, Tracy `DEVICE KERNEL DURATION`, one chip (CHIP 4).
+
+### Instrumentation (permanent)
+- **Header.** `ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp` (`MaybeDeviceZoneScope`) was missing from this
+  checkout. It is restored from a0eb0c5ea51, unchanged.
+- **Zones.** Every zone sits outside the per-block loops (3–4 per RISC per dispatch, far below the 125-zone budget):
+  - reader: `reader_total` ⊃ `reader_issue` (issue loop, including per-trid retires past `read_depth`) +
+    `reader_drain` (the final trid barriers, i.e. the read latency left after issuing);
+  - writer: `writer_total` ⊃ `writer_wait_first` (starvation before the first output block, hoisted ahead of the
+    loop) + `writer_stream` + `writer_barrier`;
+  - compute: `compute_wait_first` (the first input block, hoisted; only unpack waits) + `compute_convert` (the chain).
+- **Ablation knob.** `ABLATE` in the program descriptor, empty in production; the driver sets it from
+  `ATEN_TYPECAST_ABLATE=reads+writes+sfpu+compute`. It stubs payloads and keeps every CB and barrier handshake:
+  - `sfpu`: the recipe's SFPU elements, keeping unpack + pack;
+  - `compute`: the whole chain (`CKL_ELTWISE_CHAIN_SKIP_COMPUTE`).
+
+### Measured breakdown (before)
+Cumulative peel, one fresh run per variant (ns). "−sfpu" stubs only the recipe element. "−cmp" stubs all compute.
+"sync" stubs compute, reads and writes. "cmp only" stubs reads and writes.
+
+| Cell | full | −sfpu | −cmp | −cmp −rd | −cmp −wr | sync | cmp only |
+|---|---|---|---|---|---|---|---|
+| (2,3,64,512) bf16 → f8 | 3881 | 2402 | 2547 | 1818 | 1750 | 1041 | 2954 |
+| (2,3,64,512) f32 → f8 | 4690 | 3976 | 3771 | 1793 | 2624 | 1008 | 3104 |
+| (2,3,64,512) int32 → f8 | 5032 | 3918 | 3627 | 1820 | 2712 | 1001 | 3390 |
+| (3,50,200) int32 → bf16 | 2473 | 2078 | 1364 | 1210 | 1374 | 984 | 1680 |
+| (2,3,64,512) bf16 → int32 | 3794 | 3409 | 3402 | 2879 | 1739 | 1089 | 1956 |
+| (1,128,1024) f32 → bf16 | 2796 | 2479 | 2678 | 1569 | 2036 | 1049 | 1761 |
+| (2,3,64,512) f32 → bf16 | 3941 | 3850 | 3504 | 1861 | 2557 | 1084 | 1799 |
+| (2,3,64,512) int64 → int32 (copy) | 4239 | 4147 | 4390 | 2869 | 2573 | 1015 | 1331 |
+| (1,128,3072) bf16 → f32 | 6144 | 6158 | 6221 | 4801 | 2524 | 1106 | 1380 |
+| (64,4096) f32 → f32 | 6061 | 5944 | 5750 | 4521 | 3111 | 1059 | 1434 |
+
+- **Sync floor, about 1.0–1.1 µs on every cell.** About 470 ns of it is the launch skew (`FIRST TO LAST START`);
+  the rest is about 0.4–0.57 µs of per-core kernel overhead. It is not a kernel-level lever.
+- **Data movement is at the roofline.**
+  - With compute stubbed, the DRAM stream runs at 450–515 GB/s, measured as (−cmp − sync) against the bytes moved.
+    The spec is 512 GB/s. The `noc_estimate` CLI is still not built here, so the DRAM-spec cap is the gate.
+  - The reader and writer are therefore gated out of the portfolio.
+  - Same-format copies (f32 → f32, int64 → int32) lose ≤ 5% (noise) when the whole compute pass is removed, so a
+    "writer reads `cb_input_tiles` directly" bypass was not floated.
+  - No input is re-read by several cores (pure elementwise), so the standing shared-input mcast idea does not apply.
+- **SFPU on the critical path.** Measured as −sfpu vs full, confirmed by a repeat pair:
+  - bf16 → f8: −1.48 µs (−38%);
+  - int32 → f8: −1.1 µs (−22%);
+  - f32 → f8: −0.7 to −0.96 µs (−15 to −20%);
+  - (3,50,200) int32 → bf16: −0.4 µs (−16%; one tile per core, latency-bound);
+  - bf16 → int32 / int64: −0.3 to −0.4 µs (−9 to −14%);
+  - (1,128,1024) f32 → bf16: −0.32 µs (−11%).
+- **Per-tile SFPU cost** (cmp only − sync, at 2 tiles per core): e4m3 ~1 µs, i2f + e4m3 ~1.2 µs, trunc ~0.45–0.53 µs,
+  rne_bf16 ~0.36 µs, copy ~0.12–0.2 µs.
+- **Ranked bottleneck**:
+  1. the E4m3 element;
+  2. the two-element i2f + X chains;
+  3. trunc on bf16 input;
+  4. rne_bf16 at 128 tiles.
+- **Noise.** DRAM-bound 192-tile cells move ±5–8% run to run, and cells whose code is byte-identical move up to ±6%
+  in a median of 3. SFPU-bound cells move < 1%.
+
+### Portfolio and verdicts (5 floated, 5 WIN, 0 null)
+Wave 1 ran on chips 5, 6 and 7; wave 2 on chips 5 and 6. Each idea was measured in its own
+`perf_experiments/<slug>/` against the op's current approach.
+
+| Idea (slug) | Verdict | Options measured (SFPU ns per tile, single-core bench; all exact unless noted) | Focus whole-op (bench) | Domain |
+|---|---|---|---|---|
+| Rewrite the e4m3 algorithm (`e4m3_lean_sfpu`) | WIN | see note 1 | bf16 → f8 3858 → 2661, f32 → f8 4738 → 3978, int32 → f8 5133 → 3854 | everywhere tested; BH only |
+| SFPLOADMACRO e4m3 (`e4m3_loadmacro`) | WIN (algorithm); macro scheduling alone FLAT on the whole op | see note 2 | 3862 → 2566 / 4775 → 3713 / 5020 → 3690 | everywhere tested; macros BH only |
+| Faster f32 → bf16 RNE (`rne_bf16_fast`) | WIN | see note 3 | (1,128,1024) 2824 → 2581 | all rne_bf16 cells and the int32 → bf16 second step; BH only |
+| Faster truncation (`trunc_fast`) | WIN | see note 4 | (2,3,64,512) bf16 → int32 3696 → 3471 | Float32 and Float16_b sources, trunc_wrap*; BH only |
+| Fuse i2f with the rounding (`fuse_i2f_round`) | WIN | see note 5 | (3,50,200) int32 → bf16 2257 → 2150 (over the improved two-element base; old op 2465) | all integer-source → bf16 / f8 pairs; BH only |
+
+1. **`e4m3_lean_sfpu`**:
+   - The new algorithm is SFPMAD magic-number rounding.
+   - It proves BH SFPMAD rounds to nearest even exactly: every float32 |x| ≤ 464, both signs, on device, 0 mismatches.
+   - Options (ns per tile): base 893; `magic` 418; `mad2` 301; `mad2_tile` 290 (raw TTI, bit-identical to base);
+     `sfpi2_tile` 326 (plain sfpi, same bits); `sgn2_tile` 266 (±inf sign differs out of contract).
+   - `*_nonan` 196–346 trades NaN above 464 for a finite value. It fails `test_float32_to_float8_above_464_is_not_finite`.
+2. **`e4m3_loadmacro`**:
+   - Algorithm mad3: `t = x & 0x7F800000`, `M = t·(2^20−32)+2^14`, `s = x+M`, `r = s−M`. Exact over all 2^32 inputs
+     on the BH SFPMAD model.
+   - Options (ns per tile): `mad3_plain` 165; `mad3_lm_tile` 106; **`mad3nan_lm_tile` 164 (NaN above 464 kept)**;
+     `mad3nan_plain` 212.
+   - The no-NaN variants fail the same above-464 test.
+   - A macro init re-emitted per group costs ~25 ns.
+3. **`rne_bf16_fast`**:
+   - **Packer rounding is DISPROVED**: the BH packer rounds Float32 → Float16_b ties away from zero, wrong on 32,518
+     of 65,031 ties. No packer setting gives RNE.
+   - `SFP_STOCH_RND` nearest also rounds ties away.
+   - Exact options (whole-op ns at the focus): `unroll` 1.23× / 2743; `raw6` 1.34× / 2736 (packer truncation);
+     `m4_and` 1.49× / 2611 (no erratum); `m3_rz` 1.71× / 2607; **`m3t_rz` 1.82× / 2581**.
+   - Round step: 241 → 85 ns per tile.
+4. **`trunc_fast`**:
+   - Options (ns per tile): base 401; `plain_cc` 259; `plain_cct` 253; `lm6` 194; **`lm6t` 155**. All are exact in
+     range.
+   - None of them saturates out of range (undefined in torch; no test pins it). Keeping saturation needs ≥ 7 slots per
+     row, not built.
+   - bf16 → int64 3737 → 3516. f32 → int32 is flat (DRAM-bound).
+5. **`fuse_i2f_round`**:
+   - Options: `fused_plain`; **`fused_lm6`** (bf16, Veltkamp split, 6 slots per row); **`fused_lm7`** (f8, magic
+     int → float + mad3nan, 7 slots per row).
+   - SFPU ns per tile: bf16 248 → 156, f8 327 → 182.
+   - (3,50,200) int32 → f8 ~2370 → 2170.
+   - Flat at (2,3,64,512), which is DRAM-bound.
+
+### Aggregation (fastest non-conflicting set)
+- **Fusions supersede components.** The two fusions supersede their components inside the int32 recipes:
+  - `I2fRneBf16` replaces Typecast<Int32, Float32> + rne;
+  - `I2fE4m3` replaces Typecast<Int32, Float32> + e4m3.
+- **Standalone float-source recipes.** `RneBf16` and `E4m3` run alone there.
+- **E4m3 choice.** `mad3nan_lm_tile` (164 ns per tile) over `mad2_tile` (290):
+  - it is the fastest option that keeps NaN above 464;
+  - it is the same algorithm family as `fused_lm7`, so both elements share constants and schedule conventions;
+  - its whole-op gain over `mad2_tile` is inside the noise band on DRAM-bound cells, but on the L1-output cell it is
+    not (see the guard table).
+- **RneBf16 choice.** `m3t_rz` over `m4_and`: it is the fastest exact option. It relies on the BH SFP_STOCH_RND
+  round-to-zero erratum, which is documented in the BH functional model and verified on device. `m4_and` (no erratum)
+  is the fallback, at 1.49× instead of 1.82× on compute.
+- **TruncInt32 choice.** `lm6t`.
+
+### What graduated
+Five SFPLOADMACRO chain elements are now in `kernels/aten_typecast_lm_elements.hpp`. Each is the op's **single,
+unqualified path** for its recipe on every supported cell. There are **no carve-outs, no predicates and no fallback**.
+
+| Recipe | Element | Domain | Replaced and deleted |
+|---|---|---|---|
+| rne_bf16 | `RneBf16` | every f32 → bf16 cell | the `typecast<>` → `Typecast<Float32, Float16_b>` call |
+| trunc and the first step of trunc_wrap16 / 8 / u8 | `TruncInt32` | every f32 / bf16 / f8 / bool → int32, int64, int16, int8, uint8 cell | `Typecast<in_df, Int32>` in both recipes |
+| i2f_rne_bf16 | `I2fRneBf16` | every integer → bf16 cell | the two-element `Typecast<Int32, Float32>` + `Typecast<Float32, Float16_b>` chain |
+| e4m3 | `E4m3` | every f32 / bf16 → f8 cell | the R4 sfpi element `calculate_aten_typecast_e4m3`, deleted from `aten_typecast_elements.hpp` |
+| i2f_e4m3 | `I2fE4m3` | every integer → f8 cell | the `Typecast<Int32, Float32>` + E4m3 chain |
+
+- Recipe ids, the host table, CBs, blocking and the reader and writer are untouched.
+- `op_design.md`'s recipe table and API mapping are updated.
+- `copy`, `i2f` (already an LLK load macro), `wrap*` and `nonzero_*` keep their helper or sfpi paths.
+- Out-of-contract behaviour changes (outside the golden contract, and no test pins them):
+  - f32 / bf16 → int32 no longer saturates out of range: (−2^32, −2^31] → INT_MIN, [2^31, 2^32) → 0, beyond that
+    arbitrary. Torch leaves this undefined.
+  - int → f8 above ±464 is written as +inf (was ±inf). Torch gives NaN, which the bf16 holder cannot carry.
+  - Negative e4m3 underflow is +0.0 in DEST. The holder never carried −0.0.
+
+### Whole-op before / after and guard set
+- **Method.** The same session alternated the pre-Perf-1 compute kernel (A, `_coordinator/old_kernels/`, with the
+  same zones) with Perf 1 (B), A B A B A B, over all 34 cells. Values are medians of 3, in ns.
+
+| Cell | A | B | Δ |
+|---|---|---|---|
+| (2,3,64,512) bf16 → f8 | 3873 | 2659 | **−31.3%** |
+| (2,3,64,512) f32 → f8 | 4719 | 3467 | **−26.5%** |
+| (2,3,64,512) int32 → f8 | 5154 | 3693 | **−28.3%** |
+| (1,1,2048,2048) f32 → f8 | 74083 | 58901 | **−20.5%** |
+| (1,128,3072) bf16 → f8, L1 out | 5739 | 3158 | **−45.0%** |
+| (3,50,200) bf16 → f8 | 2762 | 2044 | **−26.0%** |
+| (3,50,200) int32 → bf16 | 2456 | 2188 | **−10.9%** |
+| (1,1,2048,2048) int32 → bf16 | 62857 | 58694 | **−6.6%** |
+| (1,128,1024) f32 → bf16 | 2847 | 2584 | **−9.2%** |
+| (1,128,3072) f32 → bf16, L1 out | 5121 | 4764 | **−7.0%** |
+| (1,1,2048,2048) f32 → bf16 | 60304 | 57744 | **−4.2%** |
+| (2,3,64,512) bf16 → uint8 (trunc_wrapu8) | 3960 | 3717 | **−6.1%** |
+| (2,3,64,512) f32 → int8 (trunc_wrap8) | 4225 | 4096 | −3.1% |
+| (2,3,64,512) f32 → bf16 | 3896 | 3806 | −2.3% (DRAM-bound) |
+| (2,3,64,512) int32 → bf16 | 3654 | 3736 | +2.2% (DRAM-bound, noise) |
+| (1,128,3072) f32 → bf16 | 6427 | 6553 | +2.0% (DRAM-bound, noise) |
+| (2,3,64,512) bf16 → int32 / → int64 | 3573 / 3541 | 3547 / 3524 | −0.7 / −0.5% |
+| (1,1,2048,2048) bf16 → int32 | 58347 | 59211 | +1.5% (noise) |
+| (2,3,64,512) f32 → int32 | 3926 | 4120 | +4.9%, re-checked below |
+
+- **Byte-identical cells** (the kernels are the same in A and B: copy, i2f, wrap*, nonzero_*) moved −6.2% (int32 →
+  f32), −5.5% (int32 → int16), −5.0% (f8 → f32) and +4.2% ((1,128,3072) bf16 → f32). That is the noise envelope for
+  DRAM-bound cells here.
+- **f32 → int32 re-check**: two focused sessions of 3 pairs each, A/B alternated.
+  - First session: 3973 → 4129 (+3.9%).
+  - Second session, with a byte-identical control (int64 → int32, same 4 KB → 4 KB stream): f32 → int32 3998 → 4044
+    (+1.2%); the control 4150 → 4119, with single runs swinging up to 7%.
+  - Over all 9 pairs: median 3973 → 4115 (+3.6%), inside the control's envelope.
+  - Compute-only A/B on that same cell (reads and writes stubbed): 2114 / 2093 → 1610 / 1623 (**−23%**). The element
+    is faster; the cell is DRAM-bound.
+  - Classified **flat**. That is not a measured material regression, so no carve-out was earned.
+  - bf16 → int32 / int64 in the first focused session: −7.8% / −3.5%.
+- **Golden** stays green throughout: `scripts/run_safe_pytest.sh eval/golden_tests/aten_typecast/` 35 / 35. The
+  acceptance, precision and tournament files: 530 passed, 9 skipped (the skips are unchanged). That covers:
+  - every bf16 → f8 value and every float8 midpoint;
+  - the RNE ties;
+  - every boundary of truncation and wrap;
+  - multi-block (1,1,2048,2048) for every recipe family.
+- **Remaining SFPU headroom (for round 2).** Full vs −sfpu on the final code: within noise on almost every cell. The
+  exceptions are about 0.18–0.23 µs (7–9%), which is now about one tile of e4m3 per core:
+  - (2,3,64,512) bf16 → f8;
+  - (3,50,200) bf16 → f8;
+  - (1,128,3072) bf16 → f8 with L1 output.
+
+  The op is now at its data-movement floor on most cells. The sync floor (~1 µs, 470 ns of it launch skew) and DRAM
+  (~450–515 GB/s) are what is left.
+
+### Helper bypasses
+- **Units.** "helper ns" / "raw ns" are whole-op DEVICE KERNEL DURATION medians from the A/B above, on the cell named.
+- **Per-tile SFPU cost.** The per-tile SFPU cost from the single-core benches is in each row.
+- **Kind.** Every row is a `capability` gap: the helper cannot express SFPLOADMACRO scheduling or a fused
+  two-conversion element. The kernel-head justification is in `kernels/aten_typecast_lm_elements.hpp` and
+  `kernels/aten_typecast_compute.cpp`.
+
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::Typecast<Float32, Float16_b>` (→ `calculate_typecast_fp32_to_fp16b`) | capability | Its LLK is a plain `unroll 0` loop of 7 serial SFPU instructions per row; its load macro was removed upstream (#46751), because it relied on a FP16B store truncating. Nothing in the helper or LLK can schedule round + mask on the MAD / Simple / Round / Store sub-units (SFPLOADMACRO), use SFPMUL24 for the lsb, or use SFP_STOCH_RND round-to-zero as the mask. Per tile: 241 → 85 ns. | 2847 ((1,128,1024) f32 → bf16) | 2584 | `aten_typecast_compute.cpp:158` |
+| `compute_kernel_lib::Typecast<Float32 \| Float16_b, Int32>` (→ `calculate_typecast_fp32_to_int32`) | capability | 16 CC-predicated instructions per row, including a saturation tail. Predication cannot be pipelined across rows, and the helper has no CC-free formulation (denormal-flush multiply, SFPSHFT2, sign-magnitude SFPCAST) and no SFPLOADMACRO schedule. Per tile: 401 → 155 ns. | 3715 ((2,3,64,512) bf16 → int32, focused A/B) | 3424 | `aten_typecast_compute.cpp:164`, `:187` |
+| `Typecast<Int32, Float32>` + `Typecast<Float32, Float16_b>` (two chain elements) | capability | No element performs two conversions in registers. Both inits program LREG12 and the load-macro slots, so the cohort is non-uniform: two inits per DEST group and two DEST round trips per tile. (`Typecast<Int32, Float16_b>` is not a substitute: one rounding, ties away from zero.) Per tile: 248 → 156 ns. | 2456 ((3,50,200) int32 → bf16) | 2188 | `aten_typecast_compute.cpp:175` |
+| no helper covers this (`Typecast` family: no Float8_e4m3fn target) | capability | Nothing in the LLK or helpers rounds to the e4m3fn grid, and the packer's Fp8 formats are neither e4m3fn nor torch's rounding. This replaces R4's custom sfpi element (already a bypass) with an SFPMAD magic-number + SFPLOADMACRO element. Per tile: 893 → 164 ns. | 3873 ((2,3,64,512) bf16 → f8; "helper" = the R4 custom element) | 2659 | `aten_typecast_compute.cpp:206` |
+| `Typecast<Int32, Float32>` + E4m3 (two chain elements) | capability | Same gap as the int32 → bf16 row; also needs an int → f32 that is exact only where the float8 result is finite (magic add / subtract), which no helper offers. Per tile: 327 → 182 ns. | 5154 ((2,3,64,512) int32 → f8; "helper" = Typecast + the R4 element) | 3693 | `aten_typecast_compute.cpp:210` |
+
+- **Summary.** 5 ideas measured: 5 WIN, 0 null; all graduated (2 as supersets of their components); no carve-outs;
+  no measured regression.
+- **Whole op.** Faster on every SFPU-bound cell: f8 targets −26 to −45%, int32 → bf16 −7 to −11%, f32 → bf16 −4 to
+  −9%, trunc_wrap −3 to −6%. DRAM-bound cells are flat.
+
 ## Refinement queue
 
 See `op_requirements.md`:

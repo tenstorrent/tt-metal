@@ -1,0 +1,34 @@
+{
+ "bf16_every_pattern": {
+  "checked": 40449,
+  "out_of_range_saturated": "384/25087"
+ },
+ "f32_boundaries": {
+  "checked": 32339,
+  "out_of_range_saturated": "0/429"
+ },
+ "f32_random_bits": {
+  "checked": 65536,
+  "out_of_range_saturated": null
+ },
+ "f32_multiblock_2048x2048": {
+  "checked": 4194304,
+  "out_of_range_saturated": null
+ },
+ "bf16_multiblock_2048x2048": {
+  "checked": 4192120,
+  "out_of_range_saturated": "0/2184"
+ },
+ "f32_focus_2x3x64x512": {
+  "checked": 196608,
+  "out_of_range_saturated": null
+ },
+ "bf16_focus_2x3x64x512": {
+  "checked": 196608,
+  "out_of_range_saturated": null
+ },
+ "bf16_every_pattern_to_int64": {
+  "checked": 40449,
+  "out_of_range_saturated": "384/25087"
+ }
+}

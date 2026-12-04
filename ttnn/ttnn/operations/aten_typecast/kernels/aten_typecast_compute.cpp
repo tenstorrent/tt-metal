@@ -16,17 +16,22 @@
 // (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
 // "recipe_<name>" from that same module, so no id number is written here.
 //
-// The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) and the Refinement 4 element (E4m3) are custom
-// DEST-only chain elements in aten_typecast_elements.hpp; that header states why no existing LLK API / helper element
-// covers them.
+// The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) are custom sfpi DEST-only chain elements in
+// aten_typecast_elements.hpp. The rounding recipes' elements (RneBf16, TruncInt32, I2fRneBf16, E4m3, I2fE4m3) are
+// SFPLOADMACRO elements in aten_typecast_lm_elements.hpp (Perf 1): RAW LLK that bypasses compute_kernel_lib::Typecast
+// <Float32, Float16_b> / <Float32|Float16_b, Int32> and the two-element Typecast<Int32, Float32> chains, for a measured
+// 1.6-5.4x less SFPU time per tile and 6-34% less whole-op device time on the SFPU-bound cells. That header states the
+// mechanisms no helper reaches and the measurements.
 
 #include <cstdint>
 
 #include "api/compile_time_args.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "aten_typecast_elements.hpp"
+#include "aten_typecast_lm_elements.hpp"
 
 namespace recipe {
 // identity in DEST; unpack / pack formats do the (exact) widening
@@ -132,38 +137,54 @@ void kernel_main() {
     const IterationShape core_shape =
         IterationShape::tiles(num_blocks * block_tiles).block_size(block_tiles, BlockTailSync::FullBlock);
 
-    if constexpr (recipe_id == recipe::COPY) {
+    {
+        // Starvation before the first input block (unpack is the only thread that waits on tiles; the chain's wait on
+        // block 0 then returns at once). Every core owns at least one block.
+        MaybeDeviceZoneScope("compute_wait_first");
+        input_tiles.wait_front(block_tiles);
+    }
+    MaybeDeviceZoneScope("compute_convert");
+#ifdef ATEN_TYPECAST_ABLATE_SFPU
+    // Ablation only: unpack + pack with no recipe element (wrong values by design).
+    if constexpr (true) {
+        eltwise_chain(core_shape, CopyTile<in_block>{input_tiles}, PackTile<out_block>{output_tiles});
+    } else
+#endif
+        if constexpr (recipe_id == recipe::COPY) {
         copy<in_block, out_block>(core_shape, input_tiles, output_tiles);
     } else if constexpr (recipe_id == recipe::RNE_BF16) {
-        // Typecast<Float32, Float16_b>: formats derived from the bound CBs.
-        typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
+        // RNE to bf16 on the fp32 DEST value (raw Float32 via UnpackToDestFp32); the Float16_b pack is then exact.
+        eltwise_chain(
+            core_shape, CopyTile<in_block>{input_tiles}, aten_typecast::RneBf16<>{}, PackTile<out_block>{output_tiles});
     } else if constexpr (recipe_id == recipe::TRUNC) {
-        // Typecast<Float32 | Float16_b, Int32>: both run calculate_typecast_fp32_to_int32 on the fp32 DEST value.
-        typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
+        // Toward zero on the fp32 DEST value (Float32 raw, Float16_b widened exactly), stored as Int32.
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            aten_typecast::TruncInt32<>{},
+            PackTile<out_block>{output_tiles});
     } else if constexpr (recipe_id == recipe::I2F) {
         // Typecast<Int32, Float32>: round to nearest even.
         typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
     } else if constexpr (recipe_id == recipe::I2F_RNE_BF16) {
-        // Never Typecast<Int32, Float16_b>: it rounds once, ties away from zero. The two Typecast inits both
-        // program LREG12 (vConstIntPrgm0), so the SFPU cohort is non-uniform and the chain re-emits each
-        // element's init per DEST group (chain.inl, chain_sfpu_inits_uniform) instead of hoisting them.
+        // Never Typecast<Int32, Float16_b>: it rounds once, ties away from zero. I2fRneBf16 keeps torch's two roundings
+        // (int -> f32 RNE, then f32 -> bf16 RNE) in registers: one element, one init per core.
         eltwise_chain(
             core_shape,
             CopyTile<in_block>{input_tiles},
-            Typecast<df::INT32, df::FLOAT32>{},
-            Typecast<df::FLOAT32, df::FLOAT16_B>{},
+            aten_typecast::I2fRneBf16<>{},
             PackTile<out_block>{output_tiles});
     } else if constexpr (Wrap::is_wrap && !Wrap::truncates_first) {
         // Int32 -> narrow integer: one DEST-only element; the chain hoists its init (uniform SFPU cohort).
         eltwise_chain(
             core_shape, CopyTile<in_block>{input_tiles}, typename Wrap::Element{}, PackTile<out_block>{output_tiles});
     } else if constexpr (Wrap::is_wrap && Wrap::truncates_first) {
-        // float -> narrow integer: trunc (Typecast<Float32 | Float16_b, Int32>, stores Int32), then wrap on the
-        // Int32 DEST value. Two SFPU element types: the chain emits each init right before its element per group.
+        // float -> narrow integer: trunc (TruncInt32, stores Int32), then wrap on the Int32 DEST value. Two SFPU
+        // element types: the chain emits each init right before its element per group.
         eltwise_chain(
             core_shape,
             CopyTile<in_block>{input_tiles},
-            Typecast<in_df, df::INT32>{},
+            aten_typecast::TruncInt32<>{},
             typename Wrap::Element{},
             PackTile<out_block>{output_tiles});
     } else if constexpr (recipe_id == recipe::NONZERO_F) {
@@ -179,18 +200,14 @@ void kernel_main() {
             aten_typecast::NonzeroInt<>{},
             PackTile<out_block>{output_tiles});
     } else if constexpr (recipe_id == recipe::E4M3) {
-        // One DEST-only element on the fp32 DEST value (Float32 raw via UnpackToDestFp32, Float16_b widened exactly).
+        // One DEST-only element on the fp32 DEST value (Float32 raw via UnpackToDestFp32, Float16_b widened exactly):
+        // SFPMAD magic-number rounding onto the float8 grid (aten_typecast_lm_elements.hpp).
         eltwise_chain(
             core_shape, CopyTile<in_block>{input_tiles}, aten_typecast::E4m3<>{}, PackTile<out_block>{output_tiles});
     } else if constexpr (recipe_id == recipe::I2F_E4M3) {
-        // i2f (Typecast<Int32, Float32>, RNE) then e4m3 on the fp32 result: two SFPU element types, so the chain
-        // emits each init right before its element per DEST group (Typecast's init programs LREG12 / load macros).
+        // int -> f32 (exact wherever the float8 result is finite) then e4m3, in registers: one element, one init.
         eltwise_chain(
-            core_shape,
-            CopyTile<in_block>{input_tiles},
-            Typecast<df::INT32, df::FLOAT32>{},
-            aten_typecast::E4m3<>{},
-            PackTile<out_block>{output_tiles});
+            core_shape, CopyTile<in_block>{input_tiles}, aten_typecast::I2fE4m3<>{}, PackTile<out_block>{output_tiles});
     } else {
         static_assert(
             recipe_id == recipe::COPY || recipe_id == recipe::RNE_BF16 || recipe_id == recipe::TRUNC ||

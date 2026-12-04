@@ -1,0 +1,133 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "order": [
+  "baseline",
+  "plain_cc",
+  "lm6",
+  "lm6t",
+  "plain_cct"
+ ],
+ "rows": [
+  {
+   "case": "bench_1c_64t_b1_bf16",
+   "variant": "baseline",
+   "ns": 27689.0,
+   "ns_per_tile": 432.640625
+  },
+  {
+   "case": "bench_1c_64t_b1_bf16",
+   "variant": "plain_cc",
+   "ns": 18600.0,
+   "ns_per_tile": 290.625
+  },
+  {
+   "case": "bench_1c_64t_b1_bf16",
+   "variant": "lm6",
+   "ns": 14416.0,
+   "ns_per_tile": 225.25
+  },
+  {
+   "case": "bench_1c_64t_b1_bf16",
+   "variant": "lm6t",
+   "ns": 11801.0,
+   "ns_per_tile": 184.390625
+  },
+  {
+   "case": "bench_1c_64t_b1_bf16",
+   "variant": "plain_cct",
+   "ns": 18211.0,
+   "ns_per_tile": 284.546875
+  },
+  {
+   "case": "bench_1c_64t_b4_bf16",
+   "variant": "baseline",
+   "ns": 27284.0,
+   "ns_per_tile": 426.3125
+  },
+  {
+   "case": "bench_1c_64t_b4_bf16",
+   "variant": "plain_cc",
+   "ns": 18224.0,
+   "ns_per_tile": 284.75
+  },
+  {
+   "case": "bench_1c_64t_b4_bf16",
+   "variant": "lm6",
+   "ns": 14076.0,
+   "ns_per_tile": 219.9375
+  },
+  {
+   "case": "bench_1c_64t_b4_bf16",
+   "variant": "lm6t",
+   "ns": 11514.0,
+   "ns_per_tile": 179.90625
+  },
+  {
+   "case": "bench_1c_64t_b4_bf16",
+   "variant": "plain_cct",
+   "ns": 17861.0,
+   "ns_per_tile": 279.078125
+  },
+  {
+   "case": "bench_1c_64t_b1_f32",
+   "variant": "baseline",
+   "ns": 31664.0,
+   "ns_per_tile": 494.75
+  },
+  {
+   "case": "bench_1c_64t_b1_f32",
+   "variant": "plain_cc",
+   "ns": 22523.0,
+   "ns_per_tile": 351.921875
+  },
+  {
+   "case": "bench_1c_64t_b1_f32",
+   "variant": "lm6",
+   "ns": 18414.0,
+   "ns_per_tile": 287.71875
+  },
+  {
+   "case": "bench_1c_64t_b1_f32",
+   "variant": "lm6t",
+   "ns": 16459.0,
+   "ns_per_tile": 257.171875
+  },
+  {
+   "case": "bench_1c_64t_b1_f32",
+   "variant": "plain_cct",
+   "ns": 22107.0,
+   "ns_per_tile": 345.421875
+  },
+  {
+   "case": "bench_64c_2t_b1_bf16",
+   "variant": "baseline",
+   "ns": 1714.0,
+   "ns_per_tile": 857.0
+  },
+  {
+   "case": "bench_64c_2t_b1_bf16",
+   "variant": "plain_cc",
+   "ns": 1399.0,
+   "ns_per_tile": 699.5
+  },
+  {
+   "case": "bench_64c_2t_b1_bf16",
+   "variant": "lm6",
+   "ns": 1273.0,
+   "ns_per_tile": 636.5
+  },
+  {
+   "case": "bench_64c_2t_b1_bf16",
+   "variant": "lm6t",
+   "ns": 1224.0,
+   "ns_per_tile": 612.0
+  },
+  {
+   "case": "bench_64c_2t_b1_bf16",
+   "variant": "plain_cct",
+   "ns": 1421.0,
+   "ns_per_tile": 710.5
+  }
+ ]
+}

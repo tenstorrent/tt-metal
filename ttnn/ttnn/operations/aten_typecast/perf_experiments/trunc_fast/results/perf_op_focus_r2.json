@@ -1,0 +1,72 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "order": [
+  "lm6t",
+  "lm6",
+  "plain_cc",
+  "baseline"
+ ],
+ "rows": [
+  {
+   "case": "op_2x3x64x512_bf16_i32",
+   "variant": "lm6t",
+   "ns": 3441.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i32",
+   "variant": "lm6",
+   "ns": 3735.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i32",
+   "variant": "plain_cc",
+   "ns": 3580.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i32",
+   "variant": "baseline",
+   "ns": 3583.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i64",
+   "variant": "lm6t",
+   "ns": 3467.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i64",
+   "variant": "lm6",
+   "ns": 3830.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i64",
+   "variant": "plain_cc",
+   "ns": 3619.0
+  },
+  {
+   "case": "op_2x3x64x512_bf16_i64",
+   "variant": "baseline",
+   "ns": 3469.0
+  },
+  {
+   "case": "op_2x3x64x512_f32_i32",
+   "variant": "lm6t",
+   "ns": 4076.0
+  },
+  {
+   "case": "op_2x3x64x512_f32_i32",
+   "variant": "lm6",
+   "ns": 3871.0
+  },
+  {
+   "case": "op_2x3x64x512_f32_i32",
+   "variant": "plain_cc",
+   "ns": 4070.0
+  },
+  {
+   "case": "op_2x3x64x512_f32_i32",
+   "variant": "baseline",
+   "ns": 4111.0
+  }
+ ]
+}

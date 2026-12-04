@@ -1,0 +1,123 @@
+{
+ "variant": "m3t_rz",
+ "recipe": "rne_bf16",
+ "n": 1638400,
+ "in_contract": {
+  "n": 1535988,
+  "value_mismatch": 0,
+  "bit_mismatch": 0,
+  "examples": [],
+  "samples": []
+ },
+ "overflow": {
+  "n": 32788,
+  "value_mismatch": 0,
+  "bit_mismatch": 0,
+  "examples": [],
+  "samples": [
+   "7f7f8000->7f80 (torch 7f80)",
+   "7f7f8001->7f80 (torch 7f80)",
+   "7f7fc000->7f80 (torch 7f80)",
+   "7f7fffff->7f80 (torch 7f80)",
+   "ff7f8000->ff80 (torch ff80)",
+   "ff7f8001->ff80 (torch ff80)",
+   "ff7fc000->ff80 (torch ff80)",
+   "ff7fffff->ff80 (torch ff80)",
+   "7f7f8000->7f80 (torch 7f80)",
+   "7f7f8001->7f80 (torch 7f80)",
+   "7f7f8002->7f80 (torch 7f80)",
+   "7f7f8003->7f80 (torch 7f80)"
+  ]
+ },
+ "zero": {
+  "n": 65515,
+  "value_mismatch": 0,
+  "bit_mismatch": 2,
+  "examples": [],
+  "samples": [
+   "00000000->0000 (torch 0000)",
+   "80000000->0000 (torch 8000)",
+   "00000000->0000 (torch 0000)",
+   "80000000->0000 (torch 8000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)",
+   "00000000->0000 (torch 0000)"
+  ]
+ },
+ "subnormal": {
+  "n": 2054,
+  "value_mismatch": 2036,
+  "bit_mismatch": 2041,
+  "examples": [
+   "00008001->0000 (torch 0001)",
+   "0000c000->0000 (torch 0001)",
+   "0000ffff->0000 (torch 0001)",
+   "00010000->0000 (torch 0001)",
+   "00010001->0000 (torch 0001)",
+   "00014000->0000 (torch 0001)"
+  ],
+  "samples": [
+   "00000001->0000 (torch 0000)",
+   "00004000->0000 (torch 0000)",
+   "00007fff->0000 (torch 0000)",
+   "00008000->0000 (torch 0000)",
+   "00008001->0000 (torch 0001)",
+   "0000c000->0000 (torch 0001)",
+   "0000ffff->0000 (torch 0001)",
+   "00010000->0000 (torch 0001)",
+   "00010001->0000 (torch 0001)",
+   "00014000->0000 (torch 0001)",
+   "00017fff->0000 (torch 0001)",
+   "00018000->0000 (torch 0002)"
+  ]
+ },
+ "inf": {
+  "n": 4,
+  "value_mismatch": 0,
+  "bit_mismatch": 0,
+  "examples": [],
+  "samples": [
+   "7f800000->7f80 (torch 7f80)",
+   "ff800000->ff80 (torch ff80)",
+   "7f800000->7f80 (torch 7f80)",
+   "ff800000->ff80 (torch ff80)"
+  ]
+ },
+ "nan": {
+  "n": 2051,
+  "value_mismatch": 2051,
+  "bit_mismatch": 2051,
+  "examples": [
+   "7f800001->7f80 (torch ffff)",
+   "7f804000->7f80 (torch ffff)",
+   "7f807fff->7f80 (torch ffff)",
+   "7f808000->7f80 (torch ffff)",
+   "7f808001->7f80 (torch ffff)",
+   "7f80c000->7f80 (torch ffff)"
+  ],
+  "samples": [
+   "7f800001->7f80 (torch ffff)",
+   "7f804000->7f80 (torch ffff)",
+   "7f807fff->7f80 (torch ffff)",
+   "7f808000->7f80 (torch ffff)",
+   "7f808001->7f80 (torch ffff)",
+   "7f80c000->7f80 (torch ffff)",
+   "7f80ffff->7f80 (torch ffff)",
+   "7f810000->7f80 (torch ffff)",
+   "7f810001->7f80 (torch ffff)",
+   "7f814000->7f80 (torch ffff)",
+   "7f817fff->7f80 (torch ffff)",
+   "7f818000->7f80 (torch ffff)"
+  ]
+ },
+ "pos_zero_ok": true,
+ "ties": {
+  "n": 65031,
+  "value_mismatch": 0
+ }
+}

@@ -1,0 +1,228 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "rows": [
+  {
+   "case": "op_3x50x200_bf16",
+   "variant": "nosfpu",
+   "ns": 1995.0,
+   "mismatch": 29997
+  },
+  {
+   "case": "op_3x50x200_bf16",
+   "variant": "fused_lm6",
+   "ns": 2161.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_bf16",
+   "variant": "fused_plain",
+   "ns": 2330.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_bf16",
+   "variant": "base",
+   "ns": 2246.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_bf16",
+   "variant": "old_base",
+   "ns": 2484.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_f8",
+   "variant": "nosfpu",
+   "ns": 1994.0,
+   "mismatch": 29960
+  },
+  {
+   "case": "op_3x50x200_f8",
+   "variant": "fused_plain",
+   "ns": 2188.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_f8",
+   "variant": "base",
+   "ns": 2410.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_3x50x200_f8",
+   "variant": "old_base",
+   "ns": 3053.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_bf16",
+   "variant": "nosfpu",
+   "ns": 3830.0,
+   "mismatch": 196598
+  },
+  {
+   "case": "op_2x3x64x512_bf16",
+   "variant": "fused_lm6",
+   "ns": 3670.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_bf16",
+   "variant": "fused_plain",
+   "ns": 3651.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_bf16",
+   "variant": "base",
+   "ns": 3903.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_bf16",
+   "variant": "old_base",
+   "ns": 3769.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_f8",
+   "variant": "nosfpu",
+   "ns": 3770.0,
+   "mismatch": 196384
+  },
+  {
+   "case": "op_2x3x64x512_f8",
+   "variant": "fused_plain",
+   "ns": 3866.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_f8",
+   "variant": "base",
+   "ns": 3656.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_2x3x64x512_f8",
+   "variant": "old_base",
+   "ns": 5099.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x32x32_bf16",
+   "variant": "nosfpu",
+   "ns": 1341.0,
+   "mismatch": 1024
+  },
+  {
+   "case": "op_1x32x32_bf16",
+   "variant": "fused_lm6",
+   "ns": 1657.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x32x32_bf16",
+   "variant": "fused_plain",
+   "ns": 1799.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x32x32_bf16",
+   "variant": "base",
+   "ns": 1724.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x32x32_bf16",
+   "variant": "old_base",
+   "ns": 1879.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x128x1024_bf16",
+   "variant": "nosfpu",
+   "ns": 2517.0,
+   "mismatch": 131064
+  },
+  {
+   "case": "op_1x128x1024_bf16",
+   "variant": "fused_lm6",
+   "ns": 2627.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x128x1024_bf16",
+   "variant": "fused_plain",
+   "ns": 3053.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x128x1024_bf16",
+   "variant": "base",
+   "ns": 2889.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x128x1024_bf16",
+   "variant": "old_base",
+   "ns": 3199.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_bf16",
+   "variant": "nosfpu",
+   "ns": 57672.0,
+   "mismatch": 4194172
+  },
+  {
+   "case": "op_1x1x2048x2048_bf16",
+   "variant": "fused_lm6",
+   "ns": 58798.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_bf16",
+   "variant": "fused_plain",
+   "ns": 62383.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_bf16",
+   "variant": "base",
+   "ns": 60646.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_bf16",
+   "variant": "old_base",
+   "ns": 63112.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_f8",
+   "variant": "nosfpu",
+   "ns": 57279.0,
+   "mismatch": 4189826
+  },
+  {
+   "case": "op_1x1x2048x2048_f8",
+   "variant": "fused_plain",
+   "ns": 60547.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_f8",
+   "variant": "base",
+   "ns": 62441.0,
+   "mismatch": 0
+  },
+  {
+   "case": "op_1x1x2048x2048_f8",
+   "variant": "old_base",
+   "ns": 78421.0,
+   "mismatch": 0
+  }
+ ]
+}

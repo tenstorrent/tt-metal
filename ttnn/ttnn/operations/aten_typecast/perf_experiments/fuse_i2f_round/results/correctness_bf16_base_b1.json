@@ -1,0 +1,9 @@
+{
+ "variant": "base",
+ "recipe": "i2f_rne_bf16",
+ "block_tiles": 1,
+ "n": 524288,
+ "mismatch": 0,
+ "int_min_ok": true,
+ "examples": []
+}

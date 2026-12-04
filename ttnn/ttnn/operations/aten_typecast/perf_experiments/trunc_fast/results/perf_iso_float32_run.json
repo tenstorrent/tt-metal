@@ -1,0 +1,83 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "order": [
+  "baseline",
+  "plain_cc",
+  "lm6",
+  "lm6t",
+  "plain_cct"
+ ],
+ "rows": [
+  {
+   "case": "iso_float32_hoisted",
+   "variant": "baseline",
+   "ns": 401.40625,
+   "t1": 861.0,
+   "tR": 103621.0
+  },
+  {
+   "case": "iso_float32_hoisted",
+   "variant": "plain_cc",
+   "ns": 259.30859375,
+   "t1": 693.0,
+   "tR": 67076.0
+  },
+  {
+   "case": "iso_float32_hoisted",
+   "variant": "lm6",
+   "ns": 194.07421875,
+   "t1": 656.0,
+   "tR": 50339.0
+  },
+  {
+   "case": "iso_float32_hoisted",
+   "variant": "lm6t",
+   "ns": 154.81640625,
+   "t1": 617.0,
+   "tR": 40250.0
+  },
+  {
+   "case": "iso_float32_hoisted",
+   "variant": "plain_cct",
+   "ns": 253.30078125,
+   "t1": 693.0,
+   "tR": 65538.0
+  },
+  {
+   "case": "iso_float32_reinit",
+   "variant": "baseline",
+   "ns": 407.4375,
+   "t1": 832.0,
+   "tR": 105136.0
+  },
+  {
+   "case": "iso_float32_reinit",
+   "variant": "plain_cc",
+   "ns": 268.1484375,
+   "t1": 699.0,
+   "tR": 69345.0
+  },
+  {
+   "case": "iso_float32_reinit",
+   "variant": "lm6",
+   "ns": 223.796875,
+   "t1": 701.0,
+   "tR": 57993.0
+  },
+  {
+   "case": "iso_float32_reinit",
+   "variant": "lm6t",
+   "ns": 182.8828125,
+   "t1": 683.0,
+   "tR": 47501.0
+  },
+  {
+   "case": "iso_float32_reinit",
+   "variant": "plain_cct",
+   "ns": 262.203125,
+   "t1": 695.0,
+   "tR": 67819.0
+  }
+ ]
+}

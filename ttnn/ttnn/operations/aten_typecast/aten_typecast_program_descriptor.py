@@ -68,6 +68,18 @@ RANGE_ORDER = "dram_column"
 # (1, 1, 2048, 2048) with bank-major ranges).
 AFFINITY_ROWS = False
 
+# Perf measurement only (never set in production): "+"-joined payload stages to stub while every CB / barrier
+# handshake stays — "reads" / "writes" (the NoC transfers), "sfpu" (the recipe's SFPU elements: unpack + pack only),
+# "compute" (the whole chain, CKL_ELTWISE_CHAIN_SKIP_COMPUTE). Outputs are wrong by design. Peel stages cumulatively
+# (they overlap). Set from the perf tournament driver (ATEN_TYPECAST_ABLATE=reads+writes ...).
+ABLATE = ""
+_ABLATE_DEFINES = {
+    "reads": "ATEN_TYPECAST_ABLATE_READS",
+    "writes": "ATEN_TYPECAST_ABLATE_WRITES",
+    "sfpu": "ATEN_TYPECAST_ABLATE_SFPU",
+    "compute": "CKL_ELTWISE_CHAIN_SKIP_COMPUTE",
+}
+
 # ---- mechanism caps (hardware facts, not tunables) --------------------------------------------------------------
 # One block is one DEST group of the compute chain (per-block CB sync with BlockTailSync::FullBlock), so a block must
 # fit DEST: fp32 DEST (fp32_dest_acc_en=True) in half-sync (dst_full_sync_en=False) holds DEST_AUTO_LIMIT = 4 tiles.
@@ -484,6 +496,14 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         runtime_args=compute_rt,
         config=compute_config,
     )
+
+    # Perf-only payload ablation (ABLATE, empty in production): stub payloads, keep every CB / barrier handshake.
+    ablate = set(filter(None, ABLATE.split("+")))
+    assert ablate <= set(_ABLATE_DEFINES), f"aten_typecast: unknown ABLATE stage(s) {ablate - set(_ABLATE_DEFINES)}"
+    for kernel, stages in ((reader, ("reads",)), (writer, ("writes",)), (compute, ("sfpu", "compute"))):
+        defines = [(_ABLATE_DEFINES[stage], "1") for stage in stages if stage in ablate]
+        if defines:
+            kernel.defines = defines
 
     return ttnn.ProgramDescriptor(
         kernels=[reader, writer, compute],

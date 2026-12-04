@@ -31,6 +31,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "aten_typecast_page_walk.hpp"
 
 void kernel_main() {
@@ -61,30 +62,43 @@ void kernel_main() {
         return a >= cb_end ? a - cb_bytes : a;
     };
 
+    MaybeDeviceZoneScope("reader_total");
     uint32_t remaining = walk.total();
-    for (uint32_t block = 0; block < num_blocks; ++block) {
-        const uint32_t trid = (block % read_depth) + 1;
-        if (block >= read_depth) {
-            // Retire block (block - read_depth): it carries this same id.
-            dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
-            cb_push_back(cb_input_tiles, block_tiles);
+    {
+        // Issue every block (and, past read_depth blocks, retire the oldest per trid: that wait is inside this zone).
+        MaybeDeviceZoneScope("reader_issue");
+        for (uint32_t block = 0; block < num_blocks; ++block) {
+            const uint32_t trid = (block % read_depth) + 1;
+            if (block >= read_depth) {
+                // Retire block (block - read_depth): it carries this same id.
+                dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
+                cb_push_back(cb_input_tiles, block_tiles);
+            }
+            const uint32_t in_flight = block < read_depth ? block : read_depth - 1;
+            cb_reserve_back(cb_input_tiles, (in_flight + 1) * block_tiles);
+            dataflow_kernel_lib::set_read_trid(noc, trid);  // tags every read below until changed
+            const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+            uint32_t l1_addr = slot(get_write_ptr(cb_input_tiles), in_flight);
+            for (uint32_t i = 0; i < extent; ++i) {
+#ifdef ATEN_TYPECAST_ABLATE_READS
+                (void)walk.next();
+#else
+                noc_async_read_page(walk.next(), x_accessor, l1_addr);
+#endif
+                l1_addr += in_page_bytes;
+            }
+            remaining -= extent;
         }
-        const uint32_t in_flight = block < read_depth ? block : read_depth - 1;
-        cb_reserve_back(cb_input_tiles, (in_flight + 1) * block_tiles);
-        dataflow_kernel_lib::set_read_trid(noc, trid);  // tags every read below until changed
-        const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
-        uint32_t l1_addr = slot(get_write_ptr(cb_input_tiles), in_flight);
-        for (uint32_t i = 0; i < extent; ++i) {
-            noc_async_read_page(walk.next(), x_accessor, l1_addr);
-            l1_addr += in_page_bytes;
-        }
-        remaining -= extent;
     }
     // Drain the youngest min(num_blocks, read_depth) blocks, oldest first.
-    const uint32_t to_drain = num_blocks < read_depth ? num_blocks : read_depth;
-    for (uint32_t d = 0; d < to_drain; ++d) {
-        dataflow_kernel_lib::async_read_barrier_with_trid(noc, ((num_blocks - to_drain + d) % read_depth) + 1);
-        cb_push_back(cb_input_tiles, block_tiles);
+    {
+        // Wait for the youngest blocks to land (the read latency left after the issue loop) and publish them.
+        MaybeDeviceZoneScope("reader_drain");
+        const uint32_t to_drain = num_blocks < read_depth ? num_blocks : read_depth;
+        for (uint32_t d = 0; d < to_drain; ++d) {
+            dataflow_kernel_lib::async_read_barrier_with_trid(noc, ((num_blocks - to_drain + d) % read_depth) + 1);
+            cb_push_back(cb_input_tiles, block_tiles);
+        }
     }
     dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged reads, as the firmware expects
 }

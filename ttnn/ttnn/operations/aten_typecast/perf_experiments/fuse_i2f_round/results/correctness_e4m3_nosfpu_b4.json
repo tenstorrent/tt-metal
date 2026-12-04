@@ -1,0 +1,42 @@
+{
+ "variant": "nosfpu",
+ "recipe": "i2f_e4m3",
+ "block_tiles": 4,
+ "n": 262144,
+ "in_range": 196304,
+ "in_range_mismatch": 66379,
+ "out_of_range": 65840,
+ "out_of_range_nan": 0,
+ "out_of_range_inf": 418,
+ "out_of_range_finite": 65422,
+ "out_of_range_holder_bits": [
+  "0000",
+  "0080",
+  "0089",
+  "00ab",
+  "00b6",
+  "00ca",
+  "00d2",
+  "00e1"
+ ],
+ "examples": [
+  "-464->-inf (torch -448.0)",
+  "-463->-inf (torch -448.0)",
+  "-462->-inf (torch -448.0)",
+  "-461->-inf (torch -448.0)",
+  "-460->-inf (torch -448.0)",
+  "-459->-inf (torch -448.0)",
+  "-458->-inf (torch -448.0)",
+  "-457->-inf (torch -448.0)"
+ ],
+ "finite_out_examples": [
+  "465->0.0",
+  "466->0.0",
+  "467->0.0",
+  "468->0.0",
+  "469->0.0",
+  "470->0.0",
+  "471->0.0",
+  "472->0.0"
+ ]
+}

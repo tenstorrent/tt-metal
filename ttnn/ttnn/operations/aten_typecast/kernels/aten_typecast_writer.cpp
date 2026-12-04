@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "aten_typecast_page_walk.hpp"
 
 void kernel_main() {
@@ -35,18 +36,35 @@ void kernel_main() {
 
     const auto out_accessor = TensorAccessor(out_args, out_addr, out_page_bytes);
 
-    uint32_t remaining = walk.total();
-    for (uint32_t block = 0; block < num_blocks; ++block) {
-        const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+    MaybeDeviceZoneScope("writer_total");
+    {
+        // Starvation before the first output block (read latency + first convert); the loop's wait on block 0 then
+        // returns at once. Every core owns at least one block (seg0_count >= 1).
+        MaybeDeviceZoneScope("writer_wait_first");
         cb_wait_front(cb_output_tiles, block_tiles);
-        uint32_t l1_addr = get_read_ptr(cb_output_tiles);
-        for (uint32_t i = 0; i < extent; ++i) {
-            noc_async_write_page(walk.next(), out_accessor, l1_addr);
-            l1_addr += out_page_bytes;
-        }
-        noc_async_writes_flushed();
-        cb_pop_front(cb_output_tiles, block_tiles);
-        remaining -= extent;
     }
-    noc_async_write_barrier();
+    uint32_t remaining = walk.total();
+    {
+        MaybeDeviceZoneScope("writer_stream");
+        for (uint32_t block = 0; block < num_blocks; ++block) {
+            const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+            cb_wait_front(cb_output_tiles, block_tiles);
+            uint32_t l1_addr = get_read_ptr(cb_output_tiles);
+            for (uint32_t i = 0; i < extent; ++i) {
+#ifdef ATEN_TYPECAST_ABLATE_WRITES
+                (void)walk.next();
+#else
+                noc_async_write_page(walk.next(), out_accessor, l1_addr);
+#endif
+                l1_addr += out_page_bytes;
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_output_tiles, block_tiles);
+            remaining -= extent;
+        }
+    }
+    {
+        MaybeDeviceZoneScope("writer_barrier");
+        noc_async_write_barrier();
+    }
 }
