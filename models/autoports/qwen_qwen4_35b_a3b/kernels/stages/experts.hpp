@@ -164,11 +164,15 @@ FORCE_INLINE void xp_io() {
     const uint32_t nb = (m + C::M - 1) / C::M;
     auto bsize = [&](uint32_t s) { return (s + 1) * C::M < m ? C::M : m - s * C::M; };
     uint32_t hp_front = 0, ao_front = 0;  // tiles pushed by the compute and not yet popped
+    qmk::mark(29);                        // the mover enters the block loop
+    qmk::mark(29);                        // the mover enters the block loop
     for (uint32_t s = 0; s < nb + C::L2; ++s) {
         // (a) GU(s) partials ready -> the owners
         if (s < nb) {
             hp_front += bsize(s) * C::NP;
             cb_wait_front(C::CB_HP, hp_front);
+            qmk::mark(28);  // the block's GU partials packed (seen by the mover)
+            qmk::mark(28);  // the block's GU partials packed (seen by the mover)
             if constexpr (C::KS == 8) {
                 for (uint32_t j = 0; j < 4; ++j) {
                     qmk::sem_inc(mx(j), my(j), C::S_HPR);
