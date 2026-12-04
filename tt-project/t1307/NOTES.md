@@ -65,7 +65,7 @@ different classes of the rule, both are said; the rule is not rewritten.
 - The tree's own note `models/tt_dit/models/MiniMaxH3.md` "## Precision" records a fused conditioner PCC of 85.82 %
   against the reference at HiFi4 (70.89 % at HiFi2), on the fl2va conditioner, "the gain is all in the 50-layer decoder".
 
-## Result (run 4756, 10:50 PST 2026-12-04): PRECISION ALONE by the rule
+## Result (run 4756, 10:47 PST 2026-12-04): PRECISION ALONE by the rule
 
 The chain ended rc 0; all six arms ran 50 layers. The table: `/home/smarton/fasth3/private/lx-ref-dark/decoder/TABLE-DECODER.txt`
 (beside the rule; figures from `/home/smarton/fasth3/data/t1307/post.json`). Picture rows, rel L2 / PCC against FP32:
