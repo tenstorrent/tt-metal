@@ -3,7 +3,15 @@
 
 """DSV41_TRACE_ALLOC_LOG=1 (with TT_METAL_TRACE_ALLOC_TRACKING=1, optionally TT_METAL_TRACE_ALLOC_TRACEBACKS=1): the ttnn trace-allocation tracker RAISES at the first ``execute_trace`` that finds a
 buffer allocated after the trace's capture and still alive ("will be corrupted on replay"). This turns the raise into a log line (once per distinct buffer set): the trace id, the number of buffers,
-and a count per allocating op (+ the model frame when tracebacks are on), then lets the replay go on."""
+and a count per allocating op (+ the model frame when tracebacks are on), then lets the replay go on.
+
+Two switches for served measurement runs (sched 12-04, g4f2: the per-replay cost of the tracker; both default off):
+  DSV41_TRACE_ALLOC_NOGC=1       ttnn's verify_before_replay runs a full gc.collect() and builds a referrer report BEFORE EVERY REPLAY of a trace that has a
+                                 live post-capture buffer (g4f2: 18 such traces, decode traces among them -> seconds per bind, ITL p99 ~1 s). With this switch
+                                 the check is one C++ query (get_unsafe_tracked_ids): the first occurrence of each buffer set is logged in the same format,
+                                 nothing is collected, nothing raises (a buffer that only gc would have freed is reported: logging, not a gate on its own).
+  DSV41_TRACE_ALLOC_OFF_FILE=P   when the file P exists, every later replay skips the check (latched: the launcher touches it after trackgate, so the
+                                 AgentX window runs without per-replay checks; the C++ allocation accounting stays on: it is set at process start)."""
 
 import os
 import re
@@ -25,8 +33,33 @@ def install():
     if getattr(cls, "_dsv41_diag", False):
         return
     orig = cls.verify_before_replay
+    nogc = os.environ.get("DSV41_TRACE_ALLOC_NOGC") == "1"
+    off_file = os.environ.get("DSV41_TRACE_ALLOC_OFF_FILE") or None
+    state = {"off": False, "calls": 0}
+    query = getattr(T, "get_unsafe_tracked_ids", None)
 
     def verify(mesh_device, trace_id):
+        if off_file is not None and not state["off"]:
+            state["calls"] += 1
+            if state["calls"] % 16 == 1 and os.path.exists(off_file):
+                state["off"] = True
+                print(f"TRACE-ALLOC-DIAG off: {off_file} exists, replays are no longer checked", flush=True)
+        if state["off"]:
+            return None
+        if nogc and query is not None:
+            live = query(mesh_device, trace_id)
+            if not live:
+                return None
+            ids = tuple(sorted(int(b) for b in live))
+            key = (trace_id if isinstance(trace_id, int) else id(trace_id), ids)
+            if key in _SEEN:
+                return None
+            _SEEN.add(key)
+            ops = Counter(str(ctx or "?").splitlines()[0][:60] if str(ctx or "?").strip() else "?" for ctx in live.values())
+            print(f"TRACE-ALLOC-DIAG trace {trace_id}: {len(ids)} buffers alive before replay (allocated after its capture)", file=sys.stdout, flush=True)
+            for k, v in ops.most_common():
+                print(f"TRACE-ALLOC-DIAG   x{v} {k}", flush=True)
+            return None
         try:
             return orig(mesh_device, trace_id)
         except RuntimeError as e:
