@@ -30,3 +30,17 @@ dashboards:
       - job: tsan-build
         when:
           changed: [any-code, image]
+      # runtime-smoke-tests and ttnn-smoke-tests on the p150b and n300 SKUs
+      # (the llmbox and cpu-only legs are separate slices).
+      - job: runtime-smoke-p150b-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      - job: runtime-smoke-n300-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-smoke-p150b-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-smoke-n300-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
