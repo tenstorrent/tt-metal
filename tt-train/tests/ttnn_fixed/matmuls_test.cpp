@@ -14,6 +14,7 @@
 #include "core/device.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ops/matmul_op.hpp"
+#include "utils/memory_utils.hpp"
 
 class MatmulsTest : public ::testing::Test {
 public:
@@ -284,27 +285,34 @@ TEST_F(MatmulsTest, MatMulOpSkipsUnneededGradients) {
     const auto t_out_grad = core::from_xtensor(out_grad_host, device);
     const auto [expected_grad_a, expected_grad_b] = ::matmul_backward(a_host, b_host, out_grad_host, false, true);
 
-    {
-        auto a = autograd::create_tensor(t_a, /*requires_grad=*/true);
-        auto b = autograd::create_tensor(t_b, /*requires_grad=*/false);
+    auto measure_allocs = [&](bool a_grad, bool b_grad) {
+        auto a = autograd::create_tensor(t_a, a_grad);
+        auto b = autograd::create_tensor(t_b, b_grad);
         auto out = ops::matmul_op(a, b, /*transpose_a=*/false, /*transpose_b=*/true);
         out->set_grad(t_out_grad);
-        out->backward();
-        ASSERT_TRUE(a->is_grad_initialized());
-        EXPECT_FALSE(b->is_grad_initialized());
-        EXPECT_TRUE(xt::allclose(core::to_xtensor(a->get_grad()), expected_grad_a));
+        utils::MemoryUsageTracker::clear();
+        int64_t allocs = 0;
+        {
+            const auto guard = utils::MemoryUsageTracker::begin_capture();
+            out->backward();
+            utils::MemoryUsageTracker::end_capture("matmul_bw");
+            allocs = utils::MemoryUsageTracker::get_dram_usage("matmul_bw").total_allocations;
+        }
+        EXPECT_EQ(a->is_grad_initialized(), a_grad);
+        EXPECT_EQ(b->is_grad_initialized(), b_grad);
+        if (a_grad) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(a->get_grad()), expected_grad_a));
+        }
+        if (b_grad) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(b->get_grad()), expected_grad_b));
+        }
         autograd::ctx().reset_graph();
-    }
-    {
-        auto a = autograd::create_tensor(t_a, /*requires_grad=*/false);
-        auto b = autograd::create_tensor(t_b, /*requires_grad=*/true);
-        auto out = ops::matmul_op(a, b, /*transpose_a=*/false, /*transpose_b=*/true);
-        out->set_grad(t_out_grad);
-        out->backward();
-        EXPECT_FALSE(a->is_grad_initialized());
-        ASSERT_TRUE(b->is_grad_initialized());
-        EXPECT_TRUE(xt::allclose(core::to_xtensor(b->get_grad()), expected_grad_b));
-        autograd::ctx().reset_graph();
-    }
+        return allocs;
+    };
+
+    const int64_t full_allocs = measure_allocs(true, true);
+    ASSERT_GT(full_allocs, 0);
+    EXPECT_LT(measure_allocs(true, false), full_allocs);
+    EXPECT_LT(measure_allocs(false, true), full_allocs);
 }
 }  // namespace ttml::ttnn_fixed::tests

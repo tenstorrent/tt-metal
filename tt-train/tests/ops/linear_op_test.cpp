@@ -7,13 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <vector>
-#include <xtensor/generators/xbuilder.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "init/tensor_initializers.hpp"
+#include "test_utils/random_data.hpp"
+#include "utils/memory_utils.hpp"
 
 class LinearOpTest : public ::testing::Test {
 protected:
@@ -107,41 +109,138 @@ TEST_F(LinearOpTest, TTNNLargeLinearOpWithBias) {
 
 TEST_F(LinearOpTest, LinearBackwardSkipsUnneededGradients) {
     auto* device = &ttml::autograd::ctx().get_device();
-    const auto x_val = ttml::core::from_xtensor(xt::xarray<float>({2U, 1U, 32U, 64U}, 0.5F), device);
-    const auto w_val = ttml::core::from_xtensor(xt::xarray<float>({1U, 1U, 32U, 64U}, 0.25F), device);
-    const auto b_val = ttml::core::from_xtensor(xt::xarray<float>({1U, 1U, 1U, 32U}, 0.125F), device);
-    const auto upstream = ttml::core::from_xtensor(xt::xarray<float>({2U, 1U, 32U, 32U}, 0.75F), device);
+    using Shape4 = std::array<std::size_t, 4>;
+    const auto x_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{2U, 1U, 64U, 128U}, -1.0F, 1.0F, 1U), device);
+    const auto w_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 96U, 128U}, -1.0F, 1.0F, 2U), device);
+    const auto b_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 1U, 96U}, -1.0F, 1.0F, 3U), device);
+    const auto upstream = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{2U, 1U, 64U, 96U}, -1.0F, 1.0F, 4U), device);
 
-    // Reference: all three operands require gradients.
+    // Reference: all three operands require gradients; also capture DRAM allocations to verify skipped paths allocate
+    // less.
     auto x_ref = ttml::autograd::create_tensor(x_val, /*requires_grad=*/true);
     auto w_ref = ttml::autograd::create_tensor(w_val, /*requires_grad=*/true);
     auto b_ref = ttml::autograd::create_tensor(b_val, /*requires_grad=*/true);
     auto out_ref = ttml::ops::linear_op(x_ref, w_ref, b_ref);
     out_ref->set_grad(upstream);
-    out_ref->backward();
+    ttml::utils::MemoryUsageTracker::clear();
+    int64_t full_allocs = 0;
+    {
+        const auto guard = ttml::utils::MemoryUsageTracker::begin_capture();
+        out_ref->backward();
+        ttml::utils::MemoryUsageTracker::end_capture("linear_full");
+        full_allocs = ttml::utils::MemoryUsageTracker::get_dram_usage("linear_full").total_allocations;
+    }
     const auto dx_ref = x_ref->get_grad();
     const auto dw_ref = w_ref->get_grad();
     const auto db_ref = b_ref->get_grad();
     ttml::autograd::ctx().reset_graph();
+    ASSERT_GT(full_allocs, 0);
+
+    struct Mask {
+        bool x_grad;
+        bool w_grad;
+        bool b_grad;
+        bool has_bias;
+    };
+    const std::vector<Mask> masks = {
+        {false, true, true, true},    // frozen data input
+        {true, false, false, true},   // frozen weight and bias (e.g. frozen LM head)
+        {false, false, true, true},   // bias only
+        {true, true, false, true},    // frozen bias
+        {true, false, false, false},  // no bias, frozen weight
+    };
+    for (const auto& m : masks) {
+        auto x = ttml::autograd::create_tensor(x_val, m.x_grad);
+        auto w = ttml::autograd::create_tensor(w_val, m.w_grad);
+        auto b = m.has_bias ? ttml::autograd::create_tensor(b_val, m.b_grad) : nullptr;
+        auto out = ttml::ops::linear_op(x, w, b);
+        out->set_grad(upstream);
+
+        ttml::utils::MemoryUsageTracker::clear();
+        int64_t allocs = 0;
+        {
+            const auto guard = ttml::utils::MemoryUsageTracker::begin_capture();
+            out->backward();
+            ttml::utils::MemoryUsageTracker::end_capture("linear_masked");
+            allocs = ttml::utils::MemoryUsageTracker::get_dram_usage("linear_masked").total_allocations;
+        }
+        EXPECT_LT(allocs, full_allocs);
+
+        EXPECT_EQ(x->is_grad_initialized(), m.x_grad);
+        EXPECT_EQ(w->is_grad_initialized(), m.w_grad);
+        if (b != nullptr) {
+            EXPECT_EQ(b->is_grad_initialized(), m.b_grad);
+        }
+        if (m.x_grad) {
+            compare_tensors(x->get_grad(), dx_ref, 0.0F);
+        }
+        if (m.w_grad) {
+            compare_tensors(w->get_grad(), dw_ref, 0.0F);
+        }
+        if (b != nullptr && m.b_grad) {
+            compare_tensors(b->get_grad(), db_ref, 0.0F);
+        }
+        ttml::autograd::ctx().reset_graph();
+    }
+
+    // Direct call with no operand requiring a gradient must allocate nothing.
+    auto x_none = ttml::autograd::create_tensor(x_val, /*requires_grad=*/false);
+    auto w_none = ttml::autograd::create_tensor(w_val, /*requires_grad=*/false);
+    auto b_none = ttml::autograd::create_tensor(b_val, /*requires_grad=*/false);
+    auto out_none = ttml::autograd::create_tensor(upstream, /*requires_grad=*/false);
+    out_none->set_grad(upstream);
+    ttml::utils::MemoryUsageTracker::clear();
+    {
+        const auto guard = ttml::utils::MemoryUsageTracker::begin_capture();
+        ttml::ops::ttnn_linear_backward(x_none, w_none, b_none, out_none);
+        ttml::utils::MemoryUsageTracker::end_capture("linear_none");
+        EXPECT_EQ(ttml::utils::MemoryUsageTracker::get_dram_usage("linear_none").total_allocations, 0);
+    }
+    EXPECT_FALSE(x_none->is_grad_initialized());
+    EXPECT_FALSE(w_none->is_grad_initialized());
+    EXPECT_FALSE(b_none->is_grad_initialized());
+}
+
+TEST_F(LinearOpTest, MorehLinearBackwardSkipsUnneededGradients) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    using Shape4 = std::array<std::size_t, 4>;
+    const auto x_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 64U, 64U}, -1.0F, 1.0F, 11U), device);
+    const auto w_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 64U, 64U}, -1.0F, 1.0F, 12U), device);
+    const auto b_val = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 1U, 64U}, -1.0F, 1.0F, 13U), device);
+    const auto upstream = ttml::core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(Shape4{1U, 1U, 64U, 64U}, -1.0F, 1.0F, 14U), device);
+
+    auto make_out = [&]() {
+        auto o = ttml::autograd::create_tensor(upstream, /*requires_grad=*/true);
+        o->set_grad(upstream);
+        return o;
+    };
+
+    auto x_ref = ttml::autograd::create_tensor(x_val, /*requires_grad=*/true);
+    auto w_ref = ttml::autograd::create_tensor(w_val, /*requires_grad=*/true);
+    auto b_ref = ttml::autograd::create_tensor(b_val, /*requires_grad=*/true);
+    ttml::ops::moreh_linear_backward(x_ref, w_ref, b_ref, make_out());
+    const auto dx_ref = x_ref->get_grad();
+    const auto dw_ref = w_ref->get_grad();
+    const auto db_ref = b_ref->get_grad();
 
     struct Mask {
         bool x_grad;
         bool w_grad;
         bool b_grad;
     };
-    const std::vector<Mask> masks = {
-        {false, true, true},   // frozen data input
-        {true, false, false},  // frozen weight and bias (e.g. frozen LM head)
-        {false, false, true},  // bias only
-        {true, true, false},   // frozen bias
-    };
-    for (const auto& m : masks) {
+    for (const auto& m : std::vector<Mask>{{false, true, true}, {true, false, false}, {false, false, false}}) {
         auto x = ttml::autograd::create_tensor(x_val, m.x_grad);
         auto w = ttml::autograd::create_tensor(w_val, m.w_grad);
         auto b = ttml::autograd::create_tensor(b_val, m.b_grad);
-        auto out = ttml::ops::linear_op(x, w, b);
-        out->set_grad(upstream);
-        out->backward();
+        ttml::ops::moreh_linear_backward(x, w, b, make_out());
 
         EXPECT_EQ(x->is_grad_initialized(), m.x_grad);
         EXPECT_EQ(w->is_grad_initialized(), m.w_grad);
@@ -155,19 +254,7 @@ TEST_F(LinearOpTest, LinearBackwardSkipsUnneededGradients) {
         if (m.b_grad) {
             compare_tensors(b->get_grad(), db_ref, 0.0F);
         }
-        ttml::autograd::ctx().reset_graph();
     }
-
-    // Direct call with no operand requiring a gradient is a no-op.
-    auto x_none = ttml::autograd::create_tensor(x_val, /*requires_grad=*/false);
-    auto w_none = ttml::autograd::create_tensor(w_val, /*requires_grad=*/false);
-    auto b_none = ttml::autograd::create_tensor(b_val, /*requires_grad=*/false);
-    auto out_none = ttml::autograd::create_tensor(upstream, /*requires_grad=*/false);
-    out_none->set_grad(upstream);
-    ttml::ops::ttnn_linear_backward(x_none, w_none, b_none, out_none);
-    EXPECT_FALSE(x_none->is_grad_initialized());
-    EXPECT_FALSE(w_none->is_grad_initialized());
-    EXPECT_FALSE(b_none->is_grad_initialized());
 }
 
 // Currently raises SEGFAULT
