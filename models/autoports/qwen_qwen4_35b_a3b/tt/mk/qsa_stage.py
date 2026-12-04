@@ -419,6 +419,8 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append("#define QSA_ONE_STEP 1")
+            if "sel" in self.t:  # the selection dump (tests): QsaStage.alloc(debug_sel=True)
+                lines.append("#define QSA_DEBUG_SEL 1")
             text = "\n".join(lines) + "\n"
             import hashlib
 
@@ -449,7 +451,7 @@ def _make_qsa_mk():
             NC = len(self.cores)
             xys = [tuple(b.noc_xy(c)) for c in self.cores]
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
-                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0] + mc_rects(
+                    addr("cst"), oa, self.max_blocks * 4, 1, addr("sel") if "sel" in t else 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0] + mc_rects(
                     xys)  # fmt: skip
             xy = pack_xy(xys)
             idx = {c: i for i, c in enumerate(self.cores)}

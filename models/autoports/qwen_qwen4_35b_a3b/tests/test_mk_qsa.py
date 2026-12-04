@@ -214,6 +214,7 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
         return torch.cat([o, torch.zeros(32 - tr, 1024)])
 
     step.state = state
+    step.l1 = [xbuf, obuf, xt]
     return step, read_out
 
 
@@ -232,8 +233,9 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
     nd = st.ndev
     # the selection dump (QSA_DEBUG_SEL) exists only in the standalone program
-    t = st.alloc(w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd,
-                 debug_sel=not (args.builder or args.layer_cfg))  # fmt: skip
+    t = st.alloc(
+        w, kv=[kv] * nd, kc=[kc] * nd, tail=[tail] * nd, bt=[bt] * nd, debug_sel=not args.builder
+    )  # fmt: skip (--layer-cfg: QsaMk with the selection dump)
     step, read_out = make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos + 8)
     ok = True
     worst = dict(err=0.0, pcc=1.0, gain=0.0)
@@ -310,6 +312,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     print(f"B={B} ctx={ctx} worst: max|err| {worst['err']:.3g} pcc {worst['pcc']:.6f} |gain-1| {worst['gain']:.2e} "
           f"-> {'PASS' if good and ok else 'FAIL'}")  # fmt: skip
     for v in t.values():
+        ttnn.deallocate(v)
+    for v in getattr(step, "l1", []):  # --layer-cfg: its L1 buffers (lockstep allocations would pile up)
         ttnn.deallocate(v)
     return good and ok
 
