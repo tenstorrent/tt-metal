@@ -141,7 +141,7 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
     """``asic_thermal_precheck`` (FAIL at a chip's thermal limit, WARN within 20 C of it) and ``c8_telemetry`` (WARN)."""
     # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
     # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
-    # Readings outside 1-150 °C are torn reads and are ignored.
+    # Readings outside 1-150 °C are torn reads and are ignored, with a WARN naming the chip.
     temps, ignored, limits = [], [], {}
     for d in devs:
         tel = d.get("telemetry", {})
@@ -165,9 +165,12 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
         hottest_bdf, hottest_t = max(temps, key=lambda x: x[1]) if temps else (None, None)
         over = [b for b, t in temps if t >= limits[b]]
         warm = [b for b, t in temps if limits[b] - 20 <= t < limits[b]]
-        status = FAIL if over else WARN if warm else PASS
+        # a temperature outside 1-150 °C is not judged, and a real 151 °C chip must not pass silently: WARN naming the chip
+        unjudged = [i["bdf"] for i in ignored if i["reading"] == "asic_temperature"]
+        status = FAIL if over else WARN if warm or unjudged else PASS
         hot = dict(temps)
         notes = [f"{format_bdf(b)} {hot[b]:.1f}°C at limit {limits[b]:g}°C" for b in over + warm]
+        notes += [f"{format_bdf(b)} temperature reading outside 1-150°C, not judged" for b in unjudged]
         notes = notes or ["no chip within 20°C of its limit"]
         if ignored:
             notes.append(f"{len(ignored)} implausible readings ignored")
@@ -183,12 +186,12 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
                     "all_temps_c": hot,
                     "over": over,
                     "warm": warm,
-                    "blamed_chips": blamed(over + warm),
+                    "blamed_chips": blamed(over + warm + unjudged),
                     "ignored": ignored,
                 },
                 ip="thermal",
-                console_visible=bool(over or warm),
-                parts=_parts(over + warm),
+                console_visible=bool(over or warm or unjudged),
+                parts=_parts(over + warm + unjudged),
             )
         )
 

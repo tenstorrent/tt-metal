@@ -179,16 +179,15 @@ class TestThermalPrecheck(unittest.TestCase):
 
     def test_implausible_readings_are_ignored(self):
         c = self.check({BDFS[4]: 0.0, BDFS[5]: 4000.0})
-        self.assertEqual((c.status, [i["bdf"] for i in c.data["ignored"]]), (PASS, [BDFS[4], BDFS[5]]))
+        self.assertEqual((c.status, [i["bdf"] for i in c.data["ignored"]]), (WARN, [BDFS[4], BDFS[5]]))
+        self.assertEqual(len(c.parts), 2)  # warned, naming both chips
         self.assertIn("2 implausible readings ignored", c.details)
         self.assertNotIn(BDFS[5], c.data["all_temps_c"])
 
     def test_all_readings_torn_still_writes_the_check(self):
         c = self.check({b: 0.0 for b in BDFS})
-        self.assertEqual(
-            (c.status, c.details, c.data["hottest_temp_c"]),
-            (PASS, "no chip within 20°C of its limit; 32 implausible readings ignored", None),
-        )
+        self.assertEqual((c.status, c.data["hottest_temp_c"], len(c.parts)), (WARN, None, 32))
+        self.assertTrue(c.details.endswith("32 implausible readings ignored"))
         snap = Phase(name="snapshot")
         snap.add(c)
         self.assertEqual(_analyze(snap)[1]["max_asic_temp_c"], "")

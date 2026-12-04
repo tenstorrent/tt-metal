@@ -1107,7 +1107,7 @@ while `eth_links_up` reads the `ETH_LIVE_STATUS` telemetry from the snapshot.
 | `dm_app_fw_consistent`, `dm_bl_fw_consistent` | — | always **SKIP** (DMC not applicable to Galaxy) |
 
 ### Thermal (JSON-only)
-`asic_thermal_precheck` judges each chip against its own `thm_limit` (110 °C if missing): FAIL at or over it, WARN within 20 °C below it; readings outside 1–150 °C are ignored and counted.
+`asic_thermal_precheck` judges each chip against its own `thm_limit` (110 °C if missing): FAIL at or over it, WARN within 20 °C below it; readings outside 1–150 °C are ignored and counted, with a WARN naming the chip.
 
 ### ETH status (flash, full)
 

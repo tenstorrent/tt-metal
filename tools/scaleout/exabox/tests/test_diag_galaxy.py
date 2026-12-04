@@ -20,7 +20,7 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
 from diag.aer import AerWindow, aer_check, aer_new, read_aer_totals  # noqa: E402
-from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf  # noqa: E402
+from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.naming import chip  # noqa: E402
 from diag.snapshot_checks import _thermal_and_telemetry  # noqa: E402
@@ -90,16 +90,30 @@ class TestThermalAndTelemetry(unittest.TestCase):
             devs[0]["board_info"]["bus_id"], asic_temperature="65535", power="0", current="n/a", voltage="-1"
         )
         out = _checks(devs)
-        self.assertEqual(out["asic_thermal_precheck"].status, PASS)
         self.assertEqual(out["c8_telemetry"].status, PASS)
         self.assertEqual(len(out["asic_thermal_precheck"].data["ignored"]), 4)
         self.assertIn("4 implausible readings ignored", out["asic_thermal_precheck"].details)
-        self.assertFalse(out["asic_thermal_precheck"].console_visible)
+
+    def test_an_ignored_temperature_warns_naming_the_chip(self):
+        bdfs = all_bdfs()
+        for reading in ("151.0", "65535", "n/a"):  # a real 151 C chip reads like a torn one
+            devs = [_good(b) for b in bdfs]
+            devs[0] = _dev(bdfs[0], asic_temperature=reading, power="120.0", current="90.0", voltage="0.75")
+            c = _checks(devs)["asic_thermal_precheck"]
+            self.assertEqual(c.status, WARN, reading)
+            self.assertEqual(c.parts, [format_bdf(bdfs[0])])
+            self.assertEqual(c.data["blamed_chips"], [chip(bdfs[0])])
+            self.assertIn(f"{format_bdf(bdfs[0])} temperature reading outside 1-150", c.details)
+            self.assertTrue(c.console_visible)
+        # another ignored reading (power) is counted, not a WARN
+        devs = [_good(b) for b in bdfs]
+        devs[0] = _dev(bdfs[0], asic_temperature="45.0", power="0", current="90.0", voltage="0.75")
+        self.assertEqual(_checks(devs)["asic_thermal_precheck"].status, PASS)
 
     def test_all_garbage_names_no_hottest_chip(self):
         out = _checks([_dev(b, asic_temperature="65535") for b in all_bdfs()])
         self.assertIsNone(out["asic_thermal_precheck"].data["hottest_chip"])
-        self.assertEqual(out["asic_thermal_precheck"].status, PASS)
+        self.assertEqual(out["asic_thermal_precheck"].status, WARN)  # every chip named, none judged
 
     def test_over_limit_fails_and_names_chip(self):
         devs = [_good(b) for b in all_bdfs()]
