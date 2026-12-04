@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""qmk MoE half of a decode layer as builder stages (doc/MK_DESIGN.md "MoE block"):
+
+    x [B, 2048] (XFeed) -> router Matvec (x @ [W_gate^T | w_sg^T], bf16 weights, fp32 out, 257 columns)
+        -> RouterSelect (router cores: top-8, renormalised softmax weights, sg = sigmoid(x . w_sg); integer math,
+           kernels/stages/moe_math.hpp) -> MoeTopkFeed (the top-k buffer multicast to the reader rectangles)
+        -> MoeExperts (routed experts + the shared expert as expert 256 with routing weight sg, this chip's expert-TP
+           slice; output = the chip's partial of routed + sg * shared, written straight into the all-reduce lanes)
+        -> FabricAllReduceStage (sum over the 4 chips) -> consumers (ArOut).
+
+    mw = MoeWeights.from_checkpoint(ck, layer, chips=4)
+    moe = add_moe(b, mw, xfeed, ArOut([core], buf, sem_key="moe_res"))   # -> handle: .router, .select, .topk,
+                                                                        #    .experts, .ar
+Top-k buffer (extends the experts contract, tt/mk/experts.py): uint32 [544]: ids [B][8] at word 0, weights fp32 [B][8]
+at word 256, sg fp32 [B] at word 512; then semaphore "topk_epoch" = epoch. Every chip computes the same router result
+(replicated x and weights, deterministic integer math): no cross-chip exchange.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+
+from .builder import TILE, Call, MkBuilder, Stage, tile_bytes
+from .experts import I_CHIP, TOPK, Experts, H, TopkFeed
+from .far_stage import ArOut, FabricAllReduceStage
+from .matvec import Bcast, Matvec, OutL1, XFeed, _hook
+
+SH_ID = 256  # the shared expert's id in the experts stage
+TB_WORDS = 544  # top-k buffer words (ids 256 | weights 256 | sg 32)
+N_EXPERTS = 256
+# router cores (logical, outside the reader rectangles; workers live in columns 3-6 and 10)
+DEFAULT_ROUTER_CORES = ((3, 0), (3, 1), (3, 2), (3, 3), (5, 0), (5, 1), (5, 2), (5, 3))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# weights
+# ---------------------------------------------------------------------------------------------------------------------
+@dataclass
+class MoeWeights:
+    """per chip c: gu[c] [257, 2048, 256] (gate | up columns [128c, 128c + 128) of experts 0..255, then the shared
+    expert), dn[c] [257, 128, 2048] (down rows [128c, 128c + 128)); wr [2048, 257] = [W_gate^T | w_sg^T]"""
+
+    gu: list
+    dn: list
+    wr: torch.Tensor
+
+    @staticmethod
+    def from_tensors(gate_up, down, sh_gate, sh_up, sh_down, w_gate, w_sg, chips: int = 4) -> "MoeWeights":
+        """checkpoint layouts: gate_up [256, 1024, 2048], down [256, 2048, 512], shared gate / up [512, 2048], shared
+        down [2048, 512], w_gate [256, 2048], w_sg [1, 2048] (any float dtype; kept as given until sliced)"""
+        inter = down.shape[-1]
+        ic = inter // chips
+        assert ic == I_CHIP, (inter, chips)
+        gus, dns = [], []
+        for c in range(chips):
+            s = slice(ic * c, ic * c + ic)
+            g = torch.cat([gate_up[:, s], gate_up[:, inter + ic * c : inter + ic * c + ic]], 1)  # [256, 256, 2048]
+            gsh = torch.cat([sh_gate[s], sh_up[s]], 0)[None]  # [1, 256, 2048]
+            gus.append(torch.cat([g, gsh], 0).float().transpose(1, 2).contiguous())  # [257, 2048, 256]
+            d = torch.cat([down[:, :, s], sh_down[None, :, s]], 0)  # [257, 2048, 128]
+            dns.append(d.float().transpose(1, 2).contiguous())  # [257, 128, 2048]
+        wr = torch.cat([w_gate, w_sg], 0).float().T.contiguous()  # [2048, 257]
+        return MoeWeights(gus, dns, wr)
+
+    @staticmethod
+    def from_checkpoint(ck, layer: int, chips: int = 4) -> "MoeWeights":
+        p = f"model.language_model.layers.{layer}.mlp."
+        g = lambda n: ck.get(p + n, dtype=None)  # noqa: E731  (bf16 as stored)
+        return MoeWeights.from_tensors(g("experts.gate_up_proj"), g("experts.down_proj"),
+                                       g("shared_expert.gate_proj.weight"), g("shared_expert.up_proj.weight"),
+                                       g("shared_expert.down_proj.weight"), g("gate.weight"),
+                                       g("shared_expert_gate.weight"), chips)  # fmt: skip
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# top-k broadcast (544-word buffer)
+# ---------------------------------------------------------------------------------------------------------------------
+class MoeTopkFeed(TopkFeed):
+    """the MoE top-k buffer (u32 [544], module docstring) from the router leader's L1 (buf / in_key) or a DRAM tensor
+    (src, tests) to the readers' "topk" landing"""
+
+    def __init__(self, name, core, *, src=None, buf=None, in_key=None, in_target=None):
+        Bcast.__init__(self, name, core, pages=1, page_bytes=4 * TB_WORDS, src=src, buf=buf, in_key=in_key,
+                       in_target=in_target)  # fmt: skip
+
+    def declare(self, b, st):
+        _hook(b, _alloc_moe_topk_landing)
+
+    @staticmethod
+    def tensor(mesh, ids: torch.Tensor, wts: torch.Tensor, sg: torch.Tensor):
+        buf = torch.zeros(TB_WORDS, dtype=torch.int64)
+        B = ids.shape[0]
+        buf[: B * TOPK] = ids.reshape(-1).long()
+        buf[256 : 256 + B * TOPK] = wts.float().reshape(-1).contiguous().view(torch.int32).long() & 0xFFFFFFFF
+        buf[512 : 512 + B] = sg.float().reshape(-1).contiguous().view(torch.int32).long() & 0xFFFFFFFF
+        t = torch.from_numpy(buf.numpy().astype("uint32").view("int32")).reshape(1, TB_WORDS)
+        return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+
+def _alloc_moe_topk_landing(b: MkBuilder):
+    st = b.state["topk"]
+    st["land"] = b.l1_sharded(b.rect_cores, [1, TB_WORDS], "u32")
+
+
+def unpack_topk(words: torch.Tensor, B: int):
+    """u32 [544] words -> ids [B, 8] int64, weights [B, 8] float, sg [B] float"""
+    w = words.reshape(-1)[:TB_WORDS].to(torch.int32)
+    ids = (w[: B * TOPK].long() & 0xFFFFFFFF).reshape(B, TOPK)
+    wts = w[256 : 256 + B * TOPK].contiguous().view(torch.float32).reshape(B, TOPK)
+    sg = w[512 : 512 + B].contiguous().view(torch.float32)
+    return ids, wts.clone(), sg.clone()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# router selection
+# ---------------------------------------------------------------------------------------------------------------------
+class RouterSelect(Stage):
+    """top-8 + weights + shared gate on the router cores (kernels/stages/moe_route.hpp). mv: the router Matvec (its
+    OutL1 lands the [TR, 288] fp32 logits in lbuf on every router core); workers: (core, "nc" | "br") pairs, rows dealt
+    round robin; tbuf: u32 [544] on every router core (the leader = cores[0] gathers the rows)."""
+
+    headers = ("stages/moe_math.hpp", "stages/moe_route.hpp")
+
+    def __init__(self, name, mv: Matvec, cores, lbuf, tbuf, workers):
+        self.name, self.mv, self.cores = name, mv, [tuple(c) for c in cores]
+        self.lbuf, self.tbuf, self.workers = lbuf, tbuf, workers
+        self.leader = self.cores[0]
+
+    def setup(self, b: MkBuilder):
+        self.roles = {}
+        for c in self.cores:
+            role = f"prod_{c[0]}_{c[1]}"  # the Bcast producer naming: the top-k feed runs on the leader's role
+            if role not in b.roles:
+                b.role(role, [c])
+            self.roles[c] = role
+        self.lg_sem = b.sem(self.mv.out.sem_key, self.cores)
+        self.done_key = ("rt_done", self.name)
+        self.done_sem = b.sem(self.done_key, [self.leader])
+        self.done_target = b.sem_add(self.done_key, self.leader, len(self.workers))
+
+    def tensors(self):
+        return [self.lbuf, self.tbuf]
+
+    def calls(self, b: MkBuilder):
+        tr = b.tr
+        lead = b.noc_xy(self.leader)
+        out = []
+        for w, (core, risc) in enumerate(self.workers):
+            consts = dict(LG_SEM=self.lg_sem, LG_TARGET=self.mv.out.targets[core], TR=tr,
+                          LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), DONE_SEM=self.done_sem)  # fmt: skip
+            rt = [self.lbuf.buffer_address(), self.tbuf.buffer_address(), w, *lead]
+            out.append(Call(self.roles[core], risc, "moe_route", consts, rt=lambda chip, c, rt=rt: rt))
+        return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# experts (+ shared) -> all-reduce lanes
+# ---------------------------------------------------------------------------------------------------------------------
+class MoeExperts(Experts):
+    """Experts with the shared expert folded in (stored as the last slot, id 256, routing weight sg) and the output
+    written into all-reduce `ar`'s lanes (kernels/stages/moe_xp.hpp xpm_io): the chip's partial of routed + sg *
+    shared goes through ONE all-reduce. gu / dn: per chip [E + 1, ...] with the shared expert last; ids_stored: the
+    routed ids of rows 0..E-1 (default 0..255)."""
+
+    def __init__(self, name, gu, dn, xfeed, topk: MoeTopkFeed, ar: FabricAllReduceStage, *, ids_stored=None, **kw):
+        E = int(gu[0].shape[0]) - 1
+        ids = list(ids_stored) if ids_stored is not None else list(range(E))
+        super().__init__(name, gu, dn, xfeed, topk, ids_stored=ids + [SH_ID], out_dtype="bf16",
+                         out=OutL1(list(ar.lanes), 0, "far_own"), **kw)  # fmt: skip
+        if ar.src is not None:
+            raise ValueError(f"{ar.name} already has a producer")
+        self.ar = ar
+        ar.src = self
+        self.headers = ("stages/matvec.hpp", "stages/experts.hpp", "stages/moe_xp.hpp")
+
+    def setup(self, b: MkBuilder):
+        super().setup(b)
+        self.addr_sem = b.sem("far_addr", b.rect_cores)
+
+    def calls(self, b: MkBuilder):
+        lane_xy = [u for l in self.ar.lanes for u in b.noc_xy(l)]
+        sh_addr = self.wt.buffer_address() + self.slot[SH_ID] * 96 * self.tb
+        out = []
+        for c in super().calls(b):
+            if c.risc != "nc":
+                out.append(c)
+                continue
+            gm = self.ar.geom
+            consts = dict(c.consts, SHARED=1, OUT_MODE=2, LANES=self.ar.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt,
+                          ADDR_SEM=self.addr_sem)  # fmt: skip
+
+            def rt(chip, core, base=c.rt):
+                return list(base(chip, core))[:22] + [sh_addr] + lane_xy
+
+            out.append(Call(c.role, "nc", "xpm_io", consts, rt=rt, ct=c.ct))
+        return out
+
+    def reference(self, x, ids, wts, sg, chip: int = 0) -> torch.Tensor:
+        """this chip's partial (the quantized weights; act rounded to bf16 as the device packs it)"""
+        gu, dn = self.guq[chip], self.dnq[chip]
+        B = x.shape[0]
+        y = torch.zeros(B, H)
+        for r in range(B):
+            sel = [(int(ids[r, k]), float(wts[r, k])) for k in range(TOPK)] + [(SH_ID, float(sg[r]))]
+            for e, w in sel:
+                s = self.slot[e]
+                h = x[r].float() @ gu[s]
+                act = torch.nn.functional.silu(h[:I_CHIP]) * h[I_CHIP:] * w
+                y[r] += act.bfloat16().float() @ dn[s]
+        return y
+
+    def n_union(self, ids) -> int:
+        """experts streamed for these ids (the union + the shared expert)"""
+        return len(set(int(i) for i in ids.reshape(-1).tolist())) + 1
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the block
+# ---------------------------------------------------------------------------------------------------------------------
+class Moe:
+    """handle of one MoE block in a program (add_moe)"""
+
+
+def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: str = "moe",
+            router_cores=DEFAULT_ROUTER_CORES, n_router: int | None = None, xp_wdtype: str = "bf8",
+            router_wdtype: str = "bf16", router_fidelity: str = "hifi4", ids_stored=None, sched: str = "auto",
+            **xp_kw) -> Moe:  # fmt: skip
+    """router matvec -> selection -> top-k feed -> experts (+ shared) -> all-reduce into ar_out"""
+    m = Moe()
+    B, tr = b.batch, b.tr
+    R = n_router or max(1, min(len(router_cores), -(-B // 2)))
+    cores = [tuple(c) for c in router_cores[:R]]
+    workers = [(c, r) for c in cores for r in ("nc", "br")][: min(B, 2 * R)]
+    m.lbuf = b.l1_sharded(cores, [tr, 9 * TILE], "fp32", tile_rows=tr)
+    m.tbuf = b.l1_sharded(cores, [1, TB_WORDS], "u32")
+    lg = OutL1(cores, m.lbuf, f"{name}_lg")
+    m.router = b.add(Matvec(f"{name}_router", mw.wr, xfeed, wdtype=router_wdtype, out_dtype="fp32", out=lg,
+                            fidelity=router_fidelity))  # fmt: skip
+    m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers))
+    m.topk = b.add(MoeTopkFeed(f"{name}_topk", cores[0], buf=m.tbuf, in_key=m.select.done_key,
+                               in_target=m.select.done_target))  # fmt: skip
+    m.ar = FabricAllReduceStage(f"{name}_ar", ar_out, sched=sched)
+    gu, dn = mw.gu, mw.dn
+    if ids_stored is not None:  # a subset of the routed experts (tests): rows ids_stored + the shared expert
+        rows = list(ids_stored) + [N_EXPERTS]
+        gu = [g[rows] for g in gu]
+        dn = [d[rows] for d in dn]
+    m.experts = b.add(MoeExperts(f"{name}_xp", gu, dn, xfeed, m.topk, m.ar, ids_stored=ids_stored, wdtype=xp_wdtype,
+                                 **xp_kw))  # fmt: skip
+    b.add(m.ar)
+    m.cores, m.workers = cores, workers
+    return m
+
+
+def read_l1(t, chip: int = 0) -> torch.Tensor:
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
+
+
+def router_logits(m: Moe, B: int, chip: int = 0) -> torch.Tensor:
+    """the router matvec's output on the leader: [B, 257] fp32 (logits | shared-gate logit)"""
+    t = read_l1(m.lbuf, chip).float()
+    tr = t.shape[0] // len(m.cores)
+    return t[:tr][:B, :257]
+
+
+def topk_result(m: Moe, B: int, chip: int = 0):
+    return unpack_topk(read_l1(m.tbuf, chip).reshape(len(m.cores), -1)[0], B)
