@@ -145,8 +145,9 @@ RF["bal"] = os.environ.get("MAGI2_RF_BAL", "0") == "1"
 # a66 "sbal": window rows swapped between sequence shards so each shard has the same attention work
 # (RefinerWindowLayout._balance_shards; a reordering of rows: same attention, K/V accumulation order differs).
 # Fixed when a RefinerSequence is made. Attention bench 51.0 -> 49.6 ms per call, shard work within 1 %, text rows
-# vs CPU unchanged (255860). Default on with MAGI2_REFINER_FAST (pending A/B + refined pipeline, 256081).
-RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", _d) == "1"
+# vs CPU unchanged (255860). Off: no gain in the full model (256092, functional, alternated: CFG pass 10.19 / 10.22,
+# 10.24 / 10.24 s off vs 10.24 / 10.23, 10.23 / 10.25 s on; velocity PCC 0.999987; refined pipeline CLIP 33.12 with it).
+RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
 
 
 def _set_chains() -> None:
