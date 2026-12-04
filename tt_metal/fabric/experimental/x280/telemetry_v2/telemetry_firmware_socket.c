@@ -50,6 +50,7 @@ const uint32_t kPageSizeBytes = 64;
 
 static volatile Heartbeat* g_heartbeat = (volatile Heartbeat*)X280_STANDALONE_HEARTBEAT_ADDR;
 const uint64_t g_ticks_per_ms = X280_MTIME_HZ / 1000;
+const uint64_t g_ticks_per_2s = g_ticks_per_ms * 2000;
 const uint64_t g_ticks_per_5s = g_ticks_per_ms * 5000;
 uint64_t g_next_heartbeat = 1867;
 
@@ -154,23 +155,25 @@ uint32_t calculate_pages(uint32_t bytes_to_send) {
     return (bytes_to_send + padding) / kPageSizeBytes;
 }
 
-void wait_for_room(
+bool wait_for_room(
     uint32_t bytes_to_send
 ) {
     // Nothing to send?
     if (bytes_to_send == 0) {
-        return;
+        return false;
     }
 
     // Too much to send?
     if (bytes_to_send > g_socket_config->fifo_size) {
-        return;
+        return false;
     }
 
     // Pad to a 64-byte page.
     uint32_t padding = (kPageSizeBytes - bytes_to_send % kPageSizeBytes) % kPageSizeBytes;
     bytes_to_send += padding; 
 
+    uint64_t last_change_time = x280_mtime();
+    uint32_t curr_bytes_acked = 0;
     uint32_t bytes_acked = 0;
     uint32_t bytes_free = 0;
     do {
@@ -178,25 +181,41 @@ void wait_for_room(
 
         x280_fence_iorw();
         bytes_acked = g_socket_config->bytes_acked;
+        if (bytes_acked != curr_bytes_acked) {
+            last_change_time = x280_mtime();
+            curr_bytes_acked = bytes_acked;
+        }
+
+        // Check how long it's been since a change.
+        if (x280_mtime() - last_change_time >= g_ticks_per_2s) {
+            return false;
+        }
 
         uint32_t bytes_sent = g_socket_config->bytes_sent;
         
         bytes_free = g_socket_config->fifo_size - (bytes_sent - bytes_acked);
+
+        x280_pause();
     } while (bytes_free < bytes_to_send);
+
+    return true;
 }
 
-void write_data_to_socket(
+bool write_data_to_socket(
     const uint8_t* src_bytes, 
     size_t num_bytes,
-    const x280_noc_coord_t* coords,
     uint64_t fifo_addr,
-    uint64_t bytes_sent_addr
+    uint64_t bytes_sent_addr,
+    const x280_noc_coord_t* coords
 ) {
     heart_beat();
 
-    wait_for_room(num_bytes);
 
-    
+    bool result = wait_for_room(num_bytes);
+    if (!result) {
+        return false;
+    }
+
     volatile uint8_t* fifo_ptr = NULL;
     noc_window_status_t win_status = noc_open_window_2m(
         16,             
@@ -205,6 +224,7 @@ void write_data_to_socket(
         NOC_ORDER_STRICT,
         (volatile void**)&fifo_ptr);
     if (win_status != NOC_WINDOW_OPEN) {
+        result = false;
         goto cleanup;
     }
 
@@ -245,6 +265,7 @@ void write_data_to_socket(
         NOC_ORDER_STRICT,
         (volatile void**)&bytes_sent_ptr);
     if (win_status != NOC_WINDOW_OPEN) {
+        result = false;
         goto cleanup;
     }
 
@@ -254,6 +275,8 @@ void write_data_to_socket(
     
 cleanup:
     noc_clear_tlb_2m(16);
+
+    return result;
 }
 
 
@@ -279,9 +302,9 @@ bool write_protocol_message_to_socket(
     const uint8_t* message,
     uint32_t size,
     uint32_t message_type,
-    const x280_noc_coord_t* coords,
     uint64_t fifo_addr,
-    uint64_t bytes_sent_addr
+    uint64_t bytes_sent_addr,
+    const x280_noc_coord_t* coords
 ) {
     MetricsMessageHeader header;
 
@@ -289,21 +312,28 @@ bool write_protocol_message_to_socket(
     header.protocol_version = PROTOCOL_VERSION;
     header.message_pages = calculate_pages(size);
 
-    write_data_to_socket(
+    bool result = write_data_to_socket(
         (const uint8_t*) &header,
         sizeof(MetricsMessageHeader),
-        coords,
         fifo_addr,
-        bytes_sent_addr);
-
+        bytes_sent_addr,
+        coords
+    );
+    if (!result) {
+        return false;
+    }
     
     // Write the static strings to the socket.
-    write_data_to_socket(
+    result = write_data_to_socket(
         message,
         size,
-        coords,
         fifo_addr,
-        bytes_sent_addr);
+        bytes_sent_addr,
+        coords
+    );
+    if (!result) {
+        return false;
+    }
 
     return true;
 }
@@ -375,107 +405,194 @@ uint32_t build_updated_metrics_message(MetricsUpdated* updated) {
     return (updated->num_metrics * sizeof(Metric)) + sizeof(uint32_t) + sizeof(uint32_t);
 }
 
+void wait_for_connection(
+    uint64_t* fifo_addr,
+    uint64_t* bytes_sent_addr,
+    x280_noc_coord_t* coords
+) {
+    *fifo_addr = 0;
+    *bytes_sent_addr = 0;
+    clear_memory(coords, sizeof(x280_noc_coord_t));
+
+    // Make sure config is there.
+    // TODO: Should we give up at some point.
+    for(;;) {
+        x280_fence_iorw();
+        heart_beat();
+        if (g_socket_config->is_d2h == 1 &&
+            g_socket_config->bytes_sent == 0 &&
+            g_socket_config->fifo_size >= 1 &&
+            g_socket_config->pcie_xy_enc != 0) {
+            break;
+        } 
+        x280_pause();
+    }
+
+    // Fifo Address.
+    uint64_t addr_high = g_socket_config->fifo_addr_hi;
+    uint64_t addr_lo =  g_socket_config->fifo_addr_lo;
+    *fifo_addr = addr_high << 32;
+    *fifo_addr += addr_lo;
+
+    // Bytes sent addr.
+    addr_high = g_socket_config->bytes_sent_addr_hi;
+    addr_lo = g_socket_config->bytes_sent_addr_lo;
+    *bytes_sent_addr = addr_high << 32;
+    *bytes_sent_addr += addr_lo;
+
+    // PCIE tile co-ords that we need to send data to host.
+    uint32_t pcie_xy_enc = g_socket_config->pcie_xy_enc;
+    coords->x = pcie_xy_enc & 0x3F;
+    coords->y = (pcie_xy_enc >> 6) & 0x3F;
+
+    // X280_noc_coord_t coords = {
+    //     .x = pcie_xy_enc & 0x3F,
+    //     .y = (pcie_xy_enc >> 6) & 0x3F
+    // };
+}
+
+bool send_initial_connection_data(
+    uint64_t fifo_addr,
+    uint64_t bytes_sent_addr,
+    x280_noc_coord_t* coords
+) {
+    // Send the hello message.
+    Bonjour hello;
+    uint32_t bytes = build_bonjour_message(&hello);
+    bool result = write_protocol_message_to_socket(
+        (const uint8_t*) &hello,
+        bytes,
+        0,
+        fifo_addr,
+        bytes_sent_addr,
+        coords
+    );
+    if (!result) {
+        return false;
+    }
+
+    // Send the first static strings table.
+    MetricsStaticStrings static_strs;
+    bytes = build_static_strings(&static_strs);
+    result = write_protocol_message_to_socket(
+        (const uint8_t*) &static_strs,
+        bytes,
+        1,
+        fifo_addr,
+        bytes_sent_addr,
+        coords
+    );
+    if (!result) {
+        return false;
+    }
+
+    // Send the initial metrics snapshot.
+    result = read_arc();
+    if (!result) {
+        // Go back into waiting state?
+        return false;
+    }
+
+    MetricsInitial initial;
+    bytes = build_initial_metrics_message(&initial);
+    result = write_protocol_message_to_socket(
+        (const uint8_t*) &initial,
+        bytes,
+        2,
+        fifo_addr,
+        bytes_sent_addr,
+        coords
+    );
+    if (!result) {
+        return false;
+    }
+
+    return true;
+}
+
 int main(uint64_t hartid) {
     if (hartid == 0) {
         clear_memory(g_heartbeat, sizeof(Heartbeat));
         g_heartbeat->counter = 0;
         x280_fence_ow();
-        g_heartbeat->magic = X280_STANDALONE_HEARTBEAT_MAGIC;  
+        g_heartbeat->magic = X280_STANDALONE_HEARTBEAT_MAGIC;
 
-        // Make sure config is there.
-        // TODO: Should we give up at some point.
-        for(;;) {
-            x280_fence_iorw();
-            heart_beat();
-            if (g_socket_config->is_d2h == 1 &&
-                g_socket_config->fifo_size >= 1) {
-                break;
-            } 
-            x280_pause();
-        }
+        uint64_t fifo_addr = 0;
+        uint64_t bytes_sent_addr = 0;
+        x280_noc_coord_t coords;
+        clear_memory(&coords, sizeof(x280_noc_coord_t));
 
-        // Fifo Address.
-        uint64_t addr_high = g_socket_config->fifo_addr_hi;
-        uint64_t addr_lo =  g_socket_config->fifo_addr_lo;
-        uint64_t fifo_addr = addr_high << 32;
-        fifo_addr += addr_lo;
-
-        // Bytes sent addr.
-        addr_high = g_socket_config->bytes_sent_addr_hi;
-        addr_lo = g_socket_config->bytes_sent_addr_lo;
-        uint64_t bytes_sent_addr = addr_high << 32;
-        bytes_sent_addr += addr_lo;
-
-        // PCIE tile co-ords that we need to send data to host.
-        uint32_t pcie_xy_enc = g_socket_config->pcie_xy_enc;
-        x280_noc_coord_t coords = {
-            .x = pcie_xy_enc & 0x3F,
-            .y = (pcie_xy_enc >> 6) & 0x3F
-        };
-
-        // Send the hello message.
-        Bonjour hello;
-        uint32_t bytes = build_bonjour_message(&hello);
-        write_protocol_message_to_socket(
-            (const uint8_t*) &hello,
-            bytes,
-            0,
-            &coords,
-            fifo_addr,
-            bytes_sent_addr            
-        );
-
-        // Send the first static strings table.
-        MetricsStaticStrings static_strs;
-        bytes = build_static_strings(&static_strs);
-        write_protocol_message_to_socket(
-            (const uint8_t*) &static_strs,
-            bytes,
-            1,
-            &coords,
-            fifo_addr,
-            bytes_sent_addr            
-        );
-
-        // Send the initial metrics snapshot.
-        bool result = read_arc();
-        if (!result) {
-            // Not sure what I can do.
-        }
-
-        MetricsInitial initial;
-        bytes = build_initial_metrics_message(&initial);
-        write_protocol_message_to_socket(
-            (const uint8_t*) &initial,
-            bytes,
-            2,
-            &coords,
-            fifo_addr,
-            bytes_sent_addr            
-        );
-
+        bool connection_flag = true;
         uint64_t next_work = x280_mtime() + g_ticks_per_5s;
-        for(;;) {
 
-            if (x280_mtime() >= next_work) {
+        uint32_t last_bytes_acked = 0;
+        uint64_t last_ack_time = x280_mtime();
+        uint32_t expected_bytes_sent = 0;
+        for(;;) {
+            if (connection_flag) {
+                wait_for_connection(
+                    &fifo_addr,
+                    &bytes_sent_addr,
+                    &coords
+                );
+                bool result = send_initial_connection_data(
+                    fifo_addr,
+                    bytes_sent_addr,
+                    &coords
+                );
+                if (!result) {
+                    connection_flag = true;
+                } else {
+                    connection_flag = false;
+
+                    last_bytes_acked = g_socket_config->bytes_acked;
+                    last_ack_time = x280_mtime();
+                    expected_bytes_sent = g_socket_config->bytes_sent;
+                }
+            }
+
+            // Check if bytes acked has done anything in the last little while.
+            if (!connection_flag) {
+                x280_fence_iorw();
+                uint32_t bytes_sent = g_socket_config->bytes_sent;
+                uint32_t bytes_acked = g_socket_config->bytes_acked;
+            
+                if (bytes_sent != expected_bytes_sent) {
+                    connection_flag = true;
+                } else if (bytes_sent == bytes_acked || bytes_acked != last_bytes_acked) {
+                    last_bytes_acked = bytes_acked;
+                    last_ack_time = x280_mtime();
+                } else if (x280_mtime() - last_ack_time >= g_ticks_per_2s) {
+                    connection_flag = true;
+                }
+            }
+
+            if (!connection_flag && x280_mtime() >= next_work) {
                 next_work += g_ticks_per_5s;
 
                 MetricsUpdated updated;
-                bytes = build_updated_metrics_message(&updated);
-                write_protocol_message_to_socket(
+                uint32_t bytes = build_updated_metrics_message(&updated);
+                bool result = write_protocol_message_to_socket(
                     (const uint8_t*) &updated,
                     bytes,
                     3,
-                    &coords,
                     fifo_addr,
-                    bytes_sent_addr            
-                );                
+                    bytes_sent_addr,
+                    &coords
+                );   
+                if (!result) {
+                    connection_flag = true;
+                } else {
+                    expected_bytes_sent = g_socket_config->bytes_sent;
+                }
 
             }
 
             heart_beat();
             x280_pause();
         }
+
+        return 0;
     }
 
     for (;;) {
