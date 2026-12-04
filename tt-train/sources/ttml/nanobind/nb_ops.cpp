@@ -534,8 +534,12 @@ void py_module(nb::module_& m) {
             nb::arg("theta") = 10000.0F,
             nb::arg("rope_scaling_params") = RopeScalingParams{},
             nb::arg("rotary_dim") = nb::none(),
+            nb::arg("inv_freq") = nb::none(),
             "Builds the RoPE tables for positions [0, sequence_length). rotary_dim: the number of leading channels of "
-            "each head that rotate (default head_dim); the other channels pass through unchanged.");
+            "each head that rotate (default head_dim); the other channels pass through unchanged. inv_freq: "
+            "rotary_dim // 2 finite pair frequencies (e.g. YaRN) used instead of the ones derived from theta; "
+            "attention "
+            "scaling such as YaRN's attention_factor is the caller's to apply.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
