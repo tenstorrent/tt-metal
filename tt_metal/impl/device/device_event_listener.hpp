@@ -22,19 +22,16 @@ struct DeviceEvent;
 
 namespace tt::tt_metal::internal {
 
-// Reacts to the device events of one type. Both functions run on the listener thread, so they must be quick and
-// thread-safe.
+// Reacts to the device events of one type. on_event runs on the listener thread, so it must be quick and thread-safe.
+// An error the open cannot recover from goes to MetalContext::report_device_error.
 struct DeviceEventHandler {
     uint16_t type;
     std::function<void(ChipId, const umd::DeviceEvent&)> on_event;
-    // Events of this type may have been lost on the chip: records were dropped before they were read, or the device
-    // was reset.
-    std::function<void(ChipId)> on_lost;
 };
 
-// Reads the chips' device events on a background thread and passes each to the handler for its type. Chips without a
-// PCIe device, or whose KMD does not publish events, are left out. No thread starts when there are no handlers or no
-// chip can be read.
+// Reads the chips' device events on a background thread and passes each to the handler for its type. Lost events, whose
+// types are unknown, are only logged. Chips without a PCIe device, or whose KMD does not publish events, are left out.
+// No thread starts when there are no handlers or no chip can be read.
 class DeviceEventListener {
 public:
     DeviceEventListener(
@@ -48,7 +45,6 @@ public:
 
 private:
     void run();
-    void report_lost(ChipId device_id) const;
 
     std::vector<DeviceEventHandler> handlers_;
     std::unique_ptr<umd::ClusterDeviceEventListener> listener_;

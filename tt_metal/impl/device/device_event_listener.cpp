@@ -58,12 +58,6 @@ DeviceEventListener::~DeviceEventListener() {
     thread_.join();
 }
 
-void DeviceEventListener::report_lost(ChipId device_id) const {
-    for (const DeviceEventHandler& handler : handlers_) {
-        handler.on_lost(device_id);
-    }
-}
-
 void DeviceEventListener::run() {
     try {
         while (!stop_.load(std::memory_order_acquire)) {
@@ -77,12 +71,10 @@ void DeviceEventListener::run() {
                         device_id,
                         batch.lost,
                         batch.device_lost ? " to a device reset or removal" : "");
-                    report_lost(device_id);
                 }
                 for (const umd::DeviceEvent& e : batch.events) {
                     if (e.type == fw_events_lost_event_type) {
                         log_warning(tt::LogMetal, "Chip {}: ARC lost {} device events", device_id, e.data[0]);
-                        report_lost(device_id);
                         continue;
                     }
                     auto handler = std::find_if(handlers_.begin(), handlers_.end(), [&e](const DeviceEventHandler& h) {
@@ -92,7 +84,17 @@ void DeviceEventListener::run() {
                         log_debug(tt::LogMetal, "Chip {}: no handler for device event type 0x{:x}", device_id, e.type);
                         continue;
                     }
-                    handler->on_event(device_id, e);
+                    // One failing handler must not stop the events of every other type.
+                    try {
+                        handler->on_event(device_id, e);
+                    } catch (const std::exception& error) {
+                        log_warning(
+                            tt::LogMetal,
+                            "Chip {}: device event type 0x{:x} not handled: {}",
+                            device_id,
+                            e.type,
+                            error.what());
+                    }
                 }
             }
         }

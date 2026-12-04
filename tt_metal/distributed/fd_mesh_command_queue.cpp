@@ -238,9 +238,9 @@ FDMeshCommandQueue::~FDMeshCommandQueue() {
     auto target_type = this->get_target_device_type();
     bool is_mock = target_type == tt::TargetDevice::Mock || target_type == tt::TargetDevice::Emule;
 
-    // After an L1 ECC halt the dispatcher waits forever on the halted worker, so this would never complete.
+    // After a device error the dispatcher waits forever on the failed worker, so this would never complete.
     if (in_use_ && !thread_exception_state_.load(std::memory_order_acquire) &&
-        !mesh_device_->impl().metal_context().l1_ecc_halt_detected()) {
+        !mesh_device_->impl().metal_context().device_error_detected()) {
         // If the FDMeshCommandQueue is being used, have it clear worker state
         // before going out of scope. This is a blocking operation - it waits
         // for all queued up work to complete.
