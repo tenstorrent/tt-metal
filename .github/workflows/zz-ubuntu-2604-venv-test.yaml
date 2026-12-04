@@ -56,6 +56,9 @@ jobs:
           python --version
           python -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           /usr/bin/python3 --version
+          # ttnn derives TT_METAL_HOME from the cwd when it is unset; set it so the import
+          # does not depend on the cwd.
+          export TT_METAL_HOME="$GITHUB_WORKSPACE"
           cd / && python -c 'import ttnn; print("ttnn", ttnn.__file__)'
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
