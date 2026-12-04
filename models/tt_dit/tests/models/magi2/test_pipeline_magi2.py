@@ -1534,9 +1534,9 @@ def test_refiner_ab(mesh_device):
     stall = float(os.environ.get("MAGI2_AB_STALL", "240"))
 
     def watchdog():
-        while True:
+        while not beat.get("done"):  # a63: ends with the test (later tests of the session may run long)
             time.sleep(10)
-            if time.time() - beat["t"] > stall:
+            if not beat.get("done") and time.time() - beat["t"] > stall:
                 logger.error(f"REFINER AB STALL: no progress for {stall:.0f} s after {beat['what']}; exiting")
                 os._exit(3)
 
@@ -1615,6 +1615,7 @@ def test_refiner_ab(mesh_device):
                 res[f"maxdiff{i}"] = round(float((a - b).abs().max()), 4)
         results[cfg] = res
         logger.info(f"REFINER AB {cfg}: {json.dumps(res)}")
+    beat["done"] = True
     restore()  # a51: back to the session's switches (was _refiner_switch("base"))
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
