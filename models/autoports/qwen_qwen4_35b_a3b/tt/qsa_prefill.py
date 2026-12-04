@@ -63,6 +63,29 @@ FP32, BF16 = ttnn.float32, ttnn.bfloat16
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp)
 
 
+CTX_POW2_MAX = 8192  # context buckets: powers of two 128 .. 8192, then multiples of 8192
+
+
+def ctx_bucket(T, Sp):
+    """the context length every attention shape of a chunk uses (K / V rows, mask columns, score row stride, CB sizes):
+    the smallest bucket >= max(T, Sp). Positions >= T are zero K / V rows, always masked: one program set per
+    (Sp, bucket), so no program compiles after QsaPrefill.warm"""
+    n = max(T, Sp, 128)
+    if n <= CTX_POW2_MAX:
+        return 1 << (n - 1).bit_length()
+    return (n + CTX_POW2_MAX - 1) // CTX_POW2_MAX * CTX_POW2_MAX
+
+
+def ctx_buckets(Sp, max_ctx):
+    """every context bucket a chunk of Sp rows can use with contexts <= max_ctx"""
+    out, b = [], ctx_bucket(Sp, Sp)
+    while True:
+        out.append(b)
+        if b >= max_ctx:
+            return out
+        b = ctx_bucket(b + 1, Sp)
+
+
 def rup(a, b):
     return (a + b - 1) // b * b
 
@@ -226,9 +249,7 @@ class QsaPrefill:
 
     def _copy(self, src, dst, tbl, unit, src_page, dst_page):
         """dst pages <- src pages per the table (tbl = (device table, n entries))"""
-        tdev, n = tbl
-        if n == 0:
-            return
+        tdev, n = tbl  # n == 0 still launches (a no-op): the program set does not depend on the chunk geometry
         assert unit <= 4096 and unit % 16 == 0
         nr = 2 * len(self.cores)
         per = (n + nr - 1) // nr
@@ -360,6 +381,28 @@ class QsaPrefill:
         ttnn.generic_op([xw, rope, wt, q16, kv, iq] + ([rk] if rk is not None else []), prog)
         return q16, kv, iq
 
+    # -------------------------------------------------------------------------------------------- warm-up
+    def warm(self, L, slot, buckets, max_ctx):
+        """compile every program a QSA prefill call can use (outside a trace): one call of layer L per (row bucket Sp,
+        context bucket) pair with contexts <= max_ctx, zero activations. Every shape of a call is a function of that
+        pair (ctx_bucket), so afterwards no QSA prefill call compiles a program. Overwrites `slot`'s QSA caches of
+        layer L (positions < max_ctx); frees everything it allocated."""
+        n = 0
+        for Sp in sorted(buckets):
+            x = self._zeros((1, 1, Sp, 2048), BF16, ttnn.TILE_LAYOUT)
+            for Tc in ctx_buckets(Sp, max_ctx):
+                T = min(Tc, max_ctx)
+                S = min(Sp, T)
+                pos0 = T - S
+                if ctx_bucket(T, Sp) != Tc:  # max_ctx inside a lower bucket's range: covered already
+                    continue
+                y = self(L, x, slot=slot, pos0=pos0, S=S)
+                ttnn.deallocate(y)
+                n += 1
+            ttnn.deallocate(x)
+        self.release()
+        return n
+
     # -------------------------------------------------------------------------------------------- plan
     def release(self):
         """free every per-chunk device tensor held between calls (the chunk plan: rope / copy tables; debug outputs).
@@ -379,7 +422,7 @@ class QsaPrefill:
         T = pos0 + S
         P = {}
         P["Sp"], P["T"] = Sp, T
-        P["Tp"] = Tp = rup(T, 128)
+        P["Tp"] = Tp = ctx_bucket(T, Sp)  # attention shapes: the context bucket (rows >= T: zero K / V, masked)
         # rope of the chunk's positions
         c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp))
         P["cos"] = self._rep(c.reshape(1, 1, Sp, 32), FP32)
@@ -397,7 +440,7 @@ class QsaPrefill:
         # indexer raw rows: r = pos0 % 4 tail rows (from the tail slot), then the chunk's S rows
         r = pos0 % 4
         P["r"] = r
-        P["Rp"] = Rp = rup(r + S, 128)
+        P["Rp"] = Rp = Sp + 128  # >= r + S (r <= 3): fixed by the bucket
         P["tail_r"] = self._table(
             torch.tensor([[slot, 512 * j, j, 0] for j in range(r)], dtype=torch.long).reshape(-1, 4)
         )
@@ -409,6 +452,13 @@ class QsaPrefill:
         nt = (r + S) % 4  # new tail rows
         P["tail_w"] = self._table(torch.tensor([[4 * ng + j, 0, slot, 512 * j] for j in range(nt)],
                                                dtype=torch.long).reshape(-1, 4))  # fmt: skip
+        e0 = g0 % 32
+        P["e0"] = e0
+        # kc tile rows of the chunk, built row-major in kcb [Rp // 4 + 32, 128] bf16: rows < e0 keep the cache's first
+        # tile row, rows e0 .. e0 + ng - 1 the new groups (row copies: no shape depends on e0 / ng)
+        P["kcb_old"] = self._table(torch.tensor([[j, 0, j, 0] for j in range(e0)], dtype=torch.long).reshape(-1, 4))
+        P["kcb_new"] = self._table(torch.tensor([[j, 0, e0 + j, 0] for j in range(ng)],
+                                                dtype=torch.long).reshape(-1, 4))  # fmt: skip
         if ng:
             gc, gs = R.rope_cos_sin(torch.arange(g0, g0 + Rp // 4) * 4)
             P["gcos"] = self._rep(gc.reshape(1, 1, Rp // 4, 32), FP32)
@@ -426,9 +476,10 @@ class QsaPrefill:
         # kc gather for scoring: complete groups 0 .. T//4 - 1, tile rows
         G = T // 4
         P["G"] = G
-        P["Gp"] = Gp = max(32, rup(G, 32))
-        P["kc_g"] = self._table(torch.tensor([[4 * int(bt[j]) + d, 0, 4 * j + d, 0] for j in range(Gp // 32)
-                                              for d in range(4)], dtype=torch.long))  # fmt: skip
+        P["Gp"] = Gp = Tp // 4  # score row stride / selection CB sizes: fixed by the context bucket
+        P["kc_g"] = self._table(torch.tensor([[4 * int(bt[j]) + d, 0, 4 * j + d, 0]
+                                              for j in range(min(Gp // 32, bt.numel())) for d in range(4)],
+                                             dtype=torch.long).reshape(-1, 4))  # fmt: skip
         nbt = rup(max(1, Gp // 32), 16)
         btrow = torch.zeros(1, nbt, dtype=torch.int32)
         btrow[0, : min(nbt, bt.numel())] = bt[:nbt].int()
@@ -509,18 +560,14 @@ class QsaPrefill:
             sl = [ttnn.slice(raw4, (0, 0, 0, 128 * j), (1, 1, Rq, 128 * j + 128)) for j in range(4)]
             mean = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(sl[0], sl[1]), sl[2]), sl[3]), 0.25)
             kcn = self._rope(self._rms(mean, W["ikn"]), P["gcos"], P["gsin"])  # [1, 1, Rq, 128] fp32
-            kcn = ttnn.to_layout(ttnn.typecast(kcn, BF16), ttnn.ROW_MAJOR_LAYOUT)
-            kcn = ttnn.slice(kcn, (0, 0, 0, 0), (1, 1, P["ng"], 128))
-            e0 = P["e0"]
-            if e0:
-                old = self._zeros((1, 1, 32, 128), BF16, ttnn.TILE_LAYOUT)
-                self._copy(st["kc"], old, P["kc_old"], 2048, 2048, 2048)
-                old = ttnn.slice(ttnn.to_layout(old, ttnn.ROW_MAJOR_LAYOUT), (0, 0, 0, 0), (1, 1, e0, 128))
-                kcn = ttnn.concat([old, kcn], dim=2)
-            n = e0 + P["ng"]
-            if n % 32:
-                kcn = ttnn.pad(kcn, [(0, 0), (0, 0), (0, rup(n, 32) - n), (0, 0)], 0.0)
-            kct = ttnn.to_layout(kcn, ttnn.TILE_LAYOUT)
+            kcn = ttnn.to_layout(ttnn.typecast(kcn, BF16), ttnn.ROW_MAJOR_LAYOUT)  # [1, 1, Rq, 128]
+            old = self._zeros((1, 1, 32, 128), BF16, ttnn.TILE_LAYOUT)
+            self._copy(st["kc"], old, P["kc_old"], 2048, 2048, 2048)
+            old = ttnn.to_layout(old, ttnn.ROW_MAJOR_LAYOUT)
+            kcb = self._zeros((1, 1, Rq + 32, 128), BF16, ttnn.ROW_MAJOR_LAYOUT)  # rows past e0 + ng stay 0
+            self._copy(old, kcb, P["kcb_old"], 256, 256, 256)
+            self._copy(kcn, kcb, P["kcb_new"], 256, 256, 256)
+            kct = ttnn.to_layout(kcb, ttnn.TILE_LAYOUT)
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
@@ -529,7 +576,7 @@ class QsaPrefill:
         kvd = ttnn.to_layout(kvd, ttnn.TILE_LAYOUT)
         K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
         V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
-        any_sparse = (T // 4) > R.TOPK_G
+        any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
             self._copy(st["kc"], kcd, P["kc_g"], 2048, 2048, 2048)
@@ -546,8 +593,7 @@ class QsaPrefill:
         Cq = min(Cq, Sp)
         for c0 in range(0, Sp, Cq):
             n = min(Cq, Sp - c0)
-            p_last = pos0 + c0 + n - 1
-            sparse = (p_last + 1) // 4 > R.TOPK_G
+            sparse = Tp // 4 > R.TOPK_G  # by the bucket, not the position: one program set per bucket
             scores = None
             if sparse and self.score_kernel:
                 # every column the selection reads is written by the kernel (no zero fill: 64 MB / chunk at 32K)
