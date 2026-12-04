@@ -861,6 +861,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             "model_id": model_id,
             "kv_cache": kv_cache,
             "forward_kwargs": forward_kwargs,
+            "model_trace_state": self._model_prefill_trace_state(model_id),
             # These matrices will actually be pointing to the whole cos_matrix and sin_matrix that was allocated on device in the RotarySetup class
             "rot_mats_global": host_inputs[1],
             "rot_mats_local": host_inputs[2],
@@ -884,6 +885,12 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         ttnn.synchronize_device(mesh_device)
         logger.info("Done Compiling Model")
         return prepared
+
+    def _model_prefill_trace_state(self, model_id):
+        """Opt-in hook (GPT-OSS): model forward state set by prepare_prefill_inputs_trace that the capture must see
+        again (restore_prefill_trace_state in _record_trace_prefill); None for models without it."""
+        state = getattr(self.model[model_id], "prefill_trace_state", None)
+        return state() if state is not None else None
 
     def _record_pending_prefill_traces(self):
         """Record single-user traces; retain prepared batched inputs for capture on first use."""
@@ -911,6 +918,11 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         """
         mesh_device = self.model_args[prepared["model_id"]].mesh_device
         device_inputs = prepared["device_inputs"]
+        # Opt-in hook (GPT-OSS): the forward state this trace was compiled with; other buckets prepared (or untraced
+        # prefills run) since then changed it, and capture does not prepare the inputs again.
+        restore_state = getattr(self.model[prepared["model_id"]], "restore_prefill_trace_state", None)
+        if restore_state is not None:
+            restore_state(prepared.get("model_trace_state"))
         # Release our handle on the compile-pass output before capturing, matching the pre-split behaviour.
         # A deferred warmup caller may still be holding it; that is its own reference to keep or drop.
         prepared.pop("compile_output", None)
@@ -1115,6 +1127,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     if global_user_id is not None:
                         prefill_kwargs["global_user_id"] = global_user_id
                     host_inputs = self.model[model_id].prepare_prefill_inputs_trace(prefill_ids, **prefill_kwargs)
+                    prepared["model_trace_state"] = self._model_prefill_trace_state(model_id)
                     prepared["rot_mats_global"], prepared["rot_mats_local"] = host_inputs[1:3]
                     prepared["device_inputs"] = copy_host_to_device(
                         (host_inputs[0], host_inputs[3], host_inputs[4], host_inputs[5]),
@@ -1672,6 +1685,15 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 )
 
             if enable_trace_current_prompt:
+                # Opt-in hook (GPT-OSS): a batch-1 trace selects the last token's tile itself, so the LM head runs on
+                # 32 rows; the index is written into the trace's inputs before the compile pass and every replay.
+                set_trace_last_token = getattr(self.model[model_id], "set_prefill_trace_last_token", None)
+                if set_trace_last_token is not None:
+                    set_trace_last_token(
+                        None
+                        if use_batched_prefill or return_hidden_states
+                        else last_token_idx - (num_cached_tokens if num_cached_tokens > 0 else 0)
+                    )
                 logits = self._easy_trace_prefill(
                     prefill_ids,
                     page_table=page_table_user,
