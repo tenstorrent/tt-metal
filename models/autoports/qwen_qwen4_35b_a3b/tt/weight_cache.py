@@ -51,7 +51,7 @@ import ttnn
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
 DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
-CAPTURE_VERSION = 2  # bump when this file's capture recipe changes
+CAPTURE_VERSION = 3  # bump when this file's capture recipe changes
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
@@ -113,7 +113,7 @@ def _stage_modules():
 def prep_fingerprints() -> dict:
     """sha256 of the SOURCE of every function that decides a cached layout (not of whole files: kernel-side edits in
     the stage .py files do not stale the cache) + the git blob hash of each stage file (informational / strict)"""
-    from models.autoports.qwen_qwen4_35b_a3b.tests import test_mk_gdn_layer as TG
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import layer as LY
 
     m = _stage_modules()
     fns = {
@@ -132,7 +132,8 @@ def prep_fingerprints() -> dict:
         "gdn_ref.chip_slice": m["gdn_ref"].chip_slice,
         "gdn_layout.head_constants": m["gdn_layout"].head_constants,
         "gdn_layout.conv_to_records": m["gdn_layout"].conv_to_records,
-        "test_gdn_layer.chip_weights": TG.chip_weights,
+        "layer.GdnLayerWeights.load": LY.GdnLayerWeights.load,
+        "layer.QsaLayerWeights.load": LY.QsaLayerWeights.load,
         "qsa_ref.Weights": m["qsa_ref"].Weights,
         "qsa_stage.const_tiles": m["qsa_stage"].const_tiles,
         "ple.PleWeights": m["ple_stage"].PleWeights,
@@ -358,24 +359,6 @@ def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
 # ---------------------------------------------------------------------------------------------------------------------
 # what a layer contains
 # ---------------------------------------------------------------------------------------------------------------------
-def qsa_chip_weights(ck, L):
-    """QSA projection matvecs per chip (no stage-side function exists; layout = tt/mk/qsa_ref.py docstring): x row
-    [3200] = q_proj heads 4c..4c+3 (q 256 | gate 256 each) | k (KV head c // 2) | v | indexer (4 x 128 q, 128 k);
-    o_proj [1024 rows per chip, 2048]"""
-    p = f"layers.{L}.self_attn."
-    q, k, v = (ck.text(p + n + ".weight") for n in ("q_proj", "k_proj", "v_proj"))
-    ix, o = ck.text(p + "indexer.index_qk_proj.weight"), ck.text(p + "o_proj.weight")
-    w_qkv, w_o = [], []
-    for c in range(4):
-        kv = slice(256 * (c // 2), 256 * (c // 2) + 256)
-        rows = torch.cat([q[2048 * c : 2048 * c + 2048], k[kv], v[kv], ix])  # [3200, 2048]
-        w_qkv.append(rows.T.contiguous())
-        w_o.append(o[:, 1024 * c : 1024 * c + 1024].T.contiguous())  # [1024, 2048]
-    names = ("self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.indexer.q_layernorm.weight",
-             "self_attn.indexer.k_layernorm.weight")  # fmt: skip
-    return w_qkv, w_o, {n: ck.text(f"layers.{L}." + n) for n in names}
-
-
 def _gr_prefix(L, which):
     return f"layers.{L}.{which}_hyper_connection."
 
@@ -393,34 +376,31 @@ def _precision(precision):
 
 
 def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
-    """runs every weight-bearing stage setup of layer L under ctx (capture mode); returns the small tensors"""
-    from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn_layer import chip_weights
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
+    """runs every weight-bearing stage setup of layer L under ctx (capture mode); returns the small tensors. The
+    per-chip slicing of the projections is tt/mk/layer.py's (Gdn/QsaLayerWeights.load): the weights of the layer
+    programs the integration builds"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import GdnLayerWeights, QsaLayerWeights
 
     small = {}
-    for which, nm in (("attn", "attn"), ("mlp", "mlp")):
-        w = GrWeights.from_checkpoint(ck, _gr_prefix(L, which))
+    lw = (QsaLayerWeights if is_qsa(L) else GdnLayerWeights).load(ck, L)
+    for nm, w in (("attn", lw.gr_attn), ("mlp", lw.gr_mlp)):
         small[f"hc_{nm}"] = w.hc_norm.clone()
         for bt in variants:
             capture_gr(ctx, mesh, rpb, nm, w, prec["gr"], bt)
             # W_down | W_inj does not depend on NG (the later variant's identical blob overwrites the record)
             ctx.records[f"{nm}_up.ng{16 if bt <= 8 else 32}"] = ctx.records.pop(f"{nm}_up")
     if is_qsa(L):
-        w_qkv, w_o, qn = qsa_chip_weights(ck, L)
-        capture_matvec(ctx, mesh, rpb, "qkv_proj", w_qkv, prec["dense"])
-        capture_matvec(ctx, mesh, rpb, "out_proj", w_o, prec["dense"])
-        small["qsa"] = qn
+        capture_matvec(ctx, mesh, rpb, "qkv_proj", lw.w_in, prec["dense"])
+        n = lw.norms
+        small["qsa"] = dict(q_norm=n.q_norm, k_norm=n.k_norm, iq_norm=n.iq_norm, ik_norm=n.ik_norm)
     else:
-        w_in, w_out, params, layer = chip_weights(ck, L)
-        capture_matvec(ctx, mesh, rpb, "in_proj", w_in, prec["dense"])
-        capture_matvec(ctx, mesh, rpb, "out_proj", w_out, prec["dense"])
-        small["gdn_params"] = params
-        small["gdn_layer"] = layer
-    mw = MoeWeights.from_checkpoint(ck, L)
+        capture_matvec(ctx, mesh, rpb, "in_proj", lw.w_in, prec["dense"])
+        small["gdn_params"] = lw.params
+    capture_matvec(ctx, mesh, rpb, "out_proj", lw.w_out, prec["dense"])
+    mw = lw.moe
     capture_matvec(ctx, mesh, rpb, "moe_router", mw.wr, prec["router"])
     capture_experts(ctx, mesh, rpb, "moe_xp", mw.gu, mw.dn, prec["experts"])
-    del mw
+    del mw, lw
     if L == PLE_LAYER:
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleWeights
 
@@ -727,7 +707,8 @@ class Placeholders:
     def qsa_weights(self):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 
-        return R.Weights.from_checkpoint(self.small["qsa"])
+        n = self.small["qsa"]
+        return R.Weights(n["q_norm"], n["k_norm"], n["iq_norm"], n["ik_norm"])
 
     @property
     def ple(self):
