@@ -18,7 +18,6 @@
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
-#include "device/device_event_handlers.hpp"
 #include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -67,6 +66,15 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
         return kFunctionalSimTimeoutMs;
     }
     return kDefaultTimeoutMs;
+}
+
+// The handler of every device event type tt-metal handles. A new type adds its handler here.
+std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ctx) {
+    std::vector<internal::DeviceEventHandler> handlers;
+    if (auto handler = internal::l1_ecc_halt_event_handler(ctx)) {
+        handlers.push_back(std::move(*handler));
+    }
+    return handlers;
 }
 
 }  // namespace
@@ -248,7 +256,7 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
             }
         }
         device_events_ = std::make_unique<internal::DeviceEventListener>(
-            *cluster_.get_driver(), device_ids, internal::device_event_handlers(descriptor_->metal_context()));
+            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
     }
     initialized_ = true;
 }
