@@ -1048,6 +1048,60 @@ def test_full_size_step_time(mesh_device):
 
 @MESH
 @pytest.mark.timeout(900)
+def test_full_size_router_ab(mesh_device):
+    """a60: same-job A/B of the router logits route at full size (test_full_size_step_time's lossless CFG step,
+    untraced): the exact SFPU kernel (MAGI2_ROUTER_FPU off) vs the matrix-unit route (router_fpu.py), alternated
+    MAGI2_AB_REPS times (default 3) after a warm-up of each; outputs on vs off compared. Writes router_ab.json."""
+    from models.tt_dit.models.transformers.magi2 import router_fpu as rf
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+    rf.RCMP["n"] = 0  # (the comparison hook would add host time to the timed steps)
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+    def step(on):
+        rf.FPU["on"] = on
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, [tuple(t.clone() for t in o) for o in out]
+
+    res = {"off": [], "on": []}
+    outs = {False: step(False)[1], True: step(True)[1]}  # warm-up (compile) of both
+    step(False)
+    for _ in range(reps):
+        for on in (False, True):
+            dt, outs[on] = step(on)
+            res["on" if on else "off"].append(round(dt, 4))
+            logger.info(f"ROUTER AB fpu={on}: {dt:.4f} s")
+    rf.FPU["on"] = os.environ.get("MAGI2_ROUTER_FPU", "1") == "1"
+    cmp = []
+    for o1, o2 in zip(outs[False], outs[True]):
+        for a, b in zip(o1, o2):
+            a, b = a.double().flatten(), b.double().flatten()
+            cmp.append({"pcc": float(torch.corrcoef(torch.stack([a, b]))[0, 1]), "max_diff": float((a - b).abs().max())})
+    res.update(mean_off=sum(res["off"]) / reps, mean_on=sum(res["on"]) / reps, outputs_on_vs_off=cmp,
+               tokens=[s.n for s in seqs])  # fmt: skip
+    logger.info(f"ROUTER AB {json.dumps(res)}")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "router_ab.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
+@MESH
+@pytest.mark.timeout(900)
 def test_sdpa_ab_step_time(mesh_device):
     """Same-job A/B of the ring SDPA config: one CFG step (cond + uncond in one pass, untraced) at each clip length in
     MAGI2_AB_SECONDS (default "1,10": test and full size), real weights, random text features; the fixed config
