@@ -170,6 +170,19 @@ inline constexpr bool _zero_comp_writes_zero_() {
 }
 
 /**
+ * @brief Whether COMP_MODE is a single integer compare of the raw word (gtz, and ltez as its complement).
+ *
+ * Those two take the compare as a lane mask (SFPGT/SFPLE writing all ones or all zeros to an LREG)
+ * instead of as a condition for a predicated store: one Dest store per row and no lane-flag state.
+ * eqz/nez (a zero test that ignores the sign) and ltz/gtez (two compares, -0 excluded) keep the
+ * default + predicated store.
+ */
+template <SfpuType COMP_MODE>
+inline constexpr bool _zero_comp_is_single_compare_() {
+    return COMP_MODE == SfpuType::greater_than_zero || COMP_MODE == SfpuType::less_than_equal_zero;
+}
+
+/**
  * @brief Program the dest-increment addr mod shared by every comparison-to-zero instantiation.
  *
  * @c ADDR_MOD_6 (dest.incr=2) lets the body's SFPSTORE advance the dest counter, so
@@ -191,11 +204,16 @@ inline void init_zero_comp() {
 /**
  * @brief Element-wise comparison-to-zero over a tile, written as 1/0 booleans.
  *
- * Defaults each result lane and writes the opposite into the lanes matching COMP_MODE (eqz/nez/ltz/gtz
- * default 0 and write 1; gtez/ltez default 1 and write 0 — see @ref _zero_comp_writes_zero_), in FMT's
- * native encoding (see @ref zero_comp_traits). The default is stored to Dest and the other value
- * stored over it on the predicate's lanes. The predicated SFPSTORE rides @c ADDR_MOD_6 (dest.incr=2,
- * programmed in @ref init_zero_comp) to advance the dest counter, so the loop needs no dst_reg++.
+ * gtz/ltez are one integer compare, so they take it as a lane mask (all ones or all zeros, see
+ * @ref _zero_comp_is_single_compare_), AND it with the bits of 1 and store once.
+ *
+ * The other modes default each result lane and write the opposite into the lanes matching COMP_MODE
+ * (eqz/nez/ltz default 0 and write 1; gtez defaults 1 and writes 0 — see @ref _zero_comp_writes_zero_).
+ * The default is stored to Dest and the other value stored over it on the predicate's lanes.
+ *
+ * Either way the result is in FMT's native encoding (see @ref zero_comp_traits), and the last SFPSTORE
+ * of a row rides @c ADDR_MOD_6 (dest.incr=2, programmed in @ref init_zero_comp) to advance the dest
+ * counter, so the loop needs no dst_reg++.
  *
  * @tparam APPROXIMATION_MODE: Unused (no approx path); retained for dispatcher signature symmetry.
  * @tparam FMT: SFPU DataFormat (sfpu_math): Int32/Int16/Int8/UInt16/UInt8, or Float32 for any float
@@ -217,6 +235,22 @@ inline void calculate_zero_comp() {
 
     using traits = zero_comp_traits<FMT>;
 
+    if constexpr (_zero_comp_is_single_compare_<COMP_MODE>()) {
+        // The bits of 1 in the result encoding, loaded once per call.
+        const sfpi::vUInt one_bits = sfpi::as<sfpi::vUInt>(traits::one());
+
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            const sfpi::vInt bits = traits::load();
+            // Same integer compare of the raw word as _zero_comp_pred_; ltez is the complement of gtz,
+            // so -0 (INT32_MIN) reads as <= 0.
+            const sfpi::vUInt lanes =
+                COMP_MODE == SfpuType::greater_than_zero ? sfpi::mask(bits > 0) : sfpi::mask(bits <= 0);
+            traits::store(sfpi::as<typename traits::result_t>(lanes & one_bits));
+        }
+        return;
+    }
+
     // gtez/ltez default to 1 and write 0 on their (strict-sign) predicate; the other modes default
     // to 0 and write 1 (see @ref _zero_comp_writes_zero_).
     constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
@@ -233,8 +267,6 @@ inline void calculate_zero_comp() {
     for (int d = 0; d < ITERATIONS; d++) {
         const sfpi::vInt bits = traits::load();
 
-        // TODO(tt-metal#67405): gtz/lez can store sfpi::mask(bits > 0) & one once ttsim models the
-        // mask form of SFPGT/SFPLE.
         traits::template store<false /*INCR*/>(default_result);
         v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
         v_endif;
@@ -308,6 +340,46 @@ inline void _calculate_comp_unary_int_(int scalar) {
 }
 
 /**
+ * @brief 1 in the lanes of the two's-complement Int32 @c x that satisfy COMP_MODE against zero, else 0.
+ *
+ * Zero is a single word in two's complement, so nothing here needs the default + predicated select of
+ * @ref calculate_zero_comp:
+ * - gtz/ltez are one integer compare against zero, taken as a lane mask (all ones or all zeros) and
+ *   ANDed with 1;
+ * - ltz is the sign bit shifted down, gtez its complement;
+ * - eqz is ltez without the negative lanes, nez is gtz plus them (sfpi's vInt == compares
+ *   sign-magnitude, where INT_MIN reads as -0).
+ * Every compare is against zero, so no operand pair can be 2^31 or more apart.
+ *
+ * @param x: The element, two's complement.
+ * @param one: Integer 1 in every lane; not read by ltz.
+ */
+template <SfpuType COMP_MODE>
+inline __attribute__((always_inline)) sfpi::vUInt _int32_zero_comp_(sfpi::vInt x, [[maybe_unused]] sfpi::vUInt one) {
+    static_assert(
+        COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
+            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
+            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
+        "_int32_zero_comp_: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
+    if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
+        return sfpi::mask(x > 0) & one;
+    } else if constexpr (COMP_MODE == SfpuType::less_than_equal_zero) {
+        return sfpi::mask(x <= 0) & one;
+    } else {
+        const sfpi::vUInt negative = sfpi::as<sfpi::vUInt>(x) >> 31;
+        if constexpr (COMP_MODE == SfpuType::less_than_zero) {
+            return negative;
+        } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
+            return negative ^ one;
+        } else if constexpr (COMP_MODE == SfpuType::equal_zero) {
+            return (sfpi::mask(x <= 0) & one) ^ negative;
+        } else {
+            return (sfpi::mask(x > 0) & one) | negative;
+        }
+    }
+}
+
+/**
  * @brief Int32 comparison-to-zero over a tile, written as 1/0 Int32: {eqz,nez,gtz,gez,ltz,lez}_tile_int32.
  *
  * The compute API calls this with the zero-compare SfpuType modes on every arch; on Quasar it is the
@@ -319,18 +391,15 @@ inline void _calculate_comp_unary_int_(int scalar) {
  */
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
-    static_assert(
-        COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
-            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
-            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
-    constexpr SfpuType scalar_mode = COMP_MODE == SfpuType::equal_zero             ? SfpuType::unary_eq
-                                     : COMP_MODE == SfpuType::not_equal_zero       ? SfpuType::unary_ne
-                                     : COMP_MODE == SfpuType::less_than_zero       ? SfpuType::unary_lt
-                                     : COMP_MODE == SfpuType::greater_than_zero    ? SfpuType::unary_gt
-                                     : COMP_MODE == SfpuType::less_than_equal_zero ? SfpuType::unary_le
-                                                                                   : SfpuType::unary_ge;
-    calculate_comp_unary_int<APPROXIMATION_MODE, scalar_mode, ITERATIONS>(0);
+    // Integer 1, loaded once per call; ltz does not read it and leaves it at 0, which emits nothing.
+    const sfpi::vUInt one = COMP_MODE == SfpuType::less_than_zero ? 0 : 1;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::as<sfpi::vInt>(_int32_zero_comp_<COMP_MODE>(x, one));
+        sfpi::dst_reg++;
+    }
 }
 
 // Quasar has no UInt32 data format, so the UInt32 unary comparisons (unary_*_tile_uint32) reject the call here
