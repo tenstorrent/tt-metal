@@ -6,9 +6,12 @@
 // [.,I] tensors) and `swiglu_packed_bw` (one packed [.,2I] tensor).
 //
 // Given the gate branch (the one that is silu'd), the up branch, and the upstream grad dL/dh:
-//   dL/d(up)   = dL/dh * silu(gate),                       silu(gate) = gate * sigmoid(gate)
-//   dL/d(gate) = dL/dh * up * silu'(gate),
-//                 silu'(gate) = sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+//   dL/d(up)   = dL/dh * silu(gate)
+//   dL/d(gate) = (dL/dh * up) * silu'(gate)
+//
+// One SFPU pass (swiglu_gate_bw_tile, swiglu_gate_bw_sfpu.h) computes both from gate, dL/dh and up in DEST, with one
+// sigmoid, in fp32, and rounds each to BF16 once. It reads three DEST tiles per tile of the block and needs a BF16
+// DEST, so the programs run with fp32_dest_acc_en = false and a block goes through DEST two tiles at a time.
 //
 // KERNEL-SIDE ONLY: include this from a compute kernel .cpp; it pulls in the LLK compute API.
 
@@ -16,120 +19,62 @@
 
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/swiglu_gate_bw_sfpu.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 // Compute one block of the SwiGLU-gating backward. The caller must have already
-// waited `block_size` tiles on cb_gate / cb_up / cb_dh; this function fully manages the internal
-// cb_sigmoid / cb_scratch / cb_silu_grad and leaves cb_grad_gate / cb_grad_up pushed. Input CBs
-// are popped by the caller.
+// waited `block_size` tiles on cb_gate / cb_up / cb_dh; this function leaves cb_grad_gate / cb_grad_up pushed.
+// Input CBs are popped by the caller.
 template <
     uint32_t cb_gate,       // gate branch (silu'd)
     uint32_t cb_up,         // up branch
     uint32_t cb_dh,         // upstream grad dL/dh
     uint32_t cb_grad_gate,  // out: grad wrt gate branch
     uint32_t cb_grad_up,    // out: grad wrt up branch
-    uint32_t cb_sigmoid,
-    uint32_t cb_scratch,
-    uint32_t cb_silu_grad,
     uint32_t block_size>
 inline void swiglu_gate_bw_block() {
-    constexpr uint32_t one = 0x3F800000;  // 1.0f bits
+    // gate, dL/dh and up of one tile take DEST tiles 3k, 3k + 1 and 3k + 2.
+    constexpr uint32_t tiles_per_pass = compute_kernel_lib::DEST_AUTO_LIMIT / 3U;
+    static_assert(tiles_per_pass >= 1U, "swiglu_gate_bw_tile needs three DEST tiles");
 
-    // sigmoid(gate) -> cb_sigmoid, stored for reuse in both gradients.
-    tile_regs_acquire();
-    copy_init(cb_gate);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        copy_tile(cb_gate, i, i);
-    }
-    sigmoid_tile_init();
-    for (uint32_t i = 0; i < block_size; ++i) {
-        sigmoid_tile(i);
-    }
-    tile_regs_commit();
-    pack_and_push_block(cb_sigmoid, block_size);
+    for (uint32_t first = 0; first < block_size; first += tiles_per_pass) {
+        const uint32_t n = block_size - first < tiles_per_pass ? block_size - first : tiles_per_pass;
 
-    // dL/d(up) = dL/dh * silu(gate), silu(gate) = gate * sigmoid(gate).
-    cb_wait_front(cb_sigmoid, block_size);
-    tile_regs_acquire();
-    mul_init(cb_gate, cb_sigmoid);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_gate, cb_sigmoid, i, i, i);
-    }
-    tile_regs_commit();
-    pack_and_push_block(cb_scratch, block_size);
+        tile_regs_acquire();
+        copy_init(cb_gate);
+        for (uint32_t k = 0; k < n; ++k) {
+            copy_tile(cb_gate, first + k, 3U * k);
+        }
+        copy_init(cb_dh);
+        for (uint32_t k = 0; k < n; ++k) {
+            copy_tile(cb_dh, first + k, 3U * k + 1U);
+        }
+        copy_init(cb_up);
+        for (uint32_t k = 0; k < n; ++k) {
+            copy_tile(cb_up, first + k, 3U * k + 2U);
+        }
+        swiglu_gate_bw_tile_init();
+        for (uint32_t k = 0; k < n; ++k) {
+            swiglu_gate_bw_tile(3U * k);
+        }
+        tile_regs_commit();
 
-    cb_wait_front(cb_scratch, block_size);
-    tile_regs_acquire();
-    mul_init(cb_scratch, cb_dh);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_scratch, cb_dh, i, i, i);
+        cb_reserve_back(cb_grad_gate, n);
+        cb_reserve_back(cb_grad_up, n);
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_grad_gate);
+        for (uint32_t k = 0; k < n; ++k) {
+            pack_tile(3U * k, cb_grad_gate);
+        }
+        pack_reconfig_data_format(cb_grad_up);
+        for (uint32_t k = 0; k < n; ++k) {
+            pack_tile(3U * k + 1U, cb_grad_up);
+        }
+        tile_regs_release();
+        cb_push_back(cb_grad_gate, n);
+        cb_push_back(cb_grad_up, n);
     }
-    tile_regs_commit();
-    cb_pop_front(cb_scratch, block_size);
-    pack_and_push_block(cb_grad_up, block_size);
-
-    // silu'(gate) = sigmoid(gate) * (1 + gate * (1 - sigmoid(gate))).
-    tile_regs_acquire();
-    copy_init(cb_sigmoid);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        copy_tile(cb_sigmoid, i, i);
-    }
-    binop_with_scalar_tile_init();
-    for (uint32_t i = 0; i < block_size; ++i) {
-        rsub_unary_tile(i, one);
-    }
-    tile_regs_commit();
-    pack_and_push_block(cb_scratch, block_size);
-
-    cb_wait_front(cb_scratch, block_size);
-    tile_regs_acquire();
-    mul_init(cb_gate, cb_scratch);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_gate, cb_scratch, i, i, i);
-    }
-    binop_with_scalar_tile_init();
-    for (uint32_t i = 0; i < block_size; ++i) {
-        add_unary_tile(i, one);
-    }
-    tile_regs_commit();
-    cb_pop_front(cb_scratch, block_size);
-    pack_and_push_block(cb_silu_grad, block_size);
-
-    cb_wait_front(cb_silu_grad, block_size);
-    tile_regs_acquire();
-    mul_init(cb_sigmoid, cb_silu_grad);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_sigmoid, cb_silu_grad, i, i, i);
-    }
-    tile_regs_commit();
-    cb_pop_front(cb_silu_grad, block_size);
-    pack_and_push_block(cb_silu_grad, block_size);
-
-    // dL/d(gate) = dL/dh * up * silu'(gate).
-    cb_wait_front(cb_silu_grad, block_size);
-    tile_regs_acquire();
-    mul_init(cb_up, cb_dh);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_up, cb_dh, i, i, i);
-    }
-    tile_regs_commit();
-    pack_and_push_block(cb_scratch, block_size);
-
-    cb_wait_front(cb_scratch, block_size);
-    tile_regs_acquire();
-    mul_init(cb_scratch, cb_silu_grad);
-    for (uint32_t i = 0; i < block_size; ++i) {
-        mul_tiles(cb_scratch, cb_silu_grad, i, i, i);
-    }
-    tile_regs_commit();
-    cb_pop_front(cb_scratch, block_size);
-    cb_pop_front(cb_silu_grad, block_size);
-    pack_and_push_block(cb_grad_gate, block_size);
-
-    cb_pop_front(cb_sigmoid, block_size);
 }

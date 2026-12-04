@@ -238,6 +238,7 @@ class RunTimeOptions {
 
     bool profiler_enabled = false;
     bool profile_dispatch_cores = false;
+    bool profile_idle_eth_cores = false;
     bool profiler_sync_enabled = false;
     bool profiler_mid_run_dump = false;
     bool profiler_trace_profiler = false;
@@ -254,6 +255,19 @@ class RunTimeOptions {
     // the two device producers overlay the same L1 profiler region and the two hosts would both drive it.
     bool streaming_profiler_enabled = false;
     uint32_t profiler_perf_counter_mode = 0;
+    bool profiler_dram_counters_enabled = false;
+    bool profiler_dram_counters_calibrate = true;
+    bool profiler_eth_counters_enabled = false;
+    bool profiler_eth_counters_calibrate = true;
+    bool profiler_riscv_pmc_enabled = false;
+    uint32_t profiler_riscv_pmc_event3 = 0;
+    uint32_t profiler_riscv_pmc_event4 = 0;
+    uint32_t profiler_riscv_pmc_dm_event3 = 0;
+    uint32_t profiler_riscv_pmc_dm_event4 = 0;
+    uint32_t profiler_riscv_pmc_dm_event5 = 0;
+    uint32_t profiler_riscv_pmc_dm_event6 = 0;
+    uint32_t profiler_noc_counters_groups = 0;
+    uint32_t profiler_router_counters_mask = 0;
     std::string profiler_noc_events_report_path;
     bool profiler_disable_dump_to_files = false;
     bool profiler_disable_push_to_tracy = false;
@@ -290,7 +304,8 @@ class RunTimeOptions {
     bool skip_loading_fw = false;
 
     bool jit_analytics_enabled = false;
-    bool riscv_debug_info_enabled = false;
+    // TT_METAL_RISCV_DEBUG_INFO when set; unset, get_riscv_debug_info_enabled() picks the default.
+    std::optional<bool> riscv_debug_info_override;
     uint32_t watcher_debug_delay = 0;
 
     bool validate_kernel_binaries = false;
@@ -310,6 +325,10 @@ class RunTimeOptions {
 
     // Quasar interim path: dispatch cores from core descriptor YAML (Tensix grid) instead of soc dispatch-engine tiles.
     bool use_quasar_tensix_dispatch_cores = false;
+
+    // Quasar: dispatch engines signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    // Temporary, for ttsim: remove once ttsim supports FDS.
+    bool disable_fds = false;
 
     std::string noc_att_map_;
     bool noc_att_specified_ = false;
@@ -367,6 +386,10 @@ class RunTimeOptions {
     //   false   = force disable (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0)
     std::optional<bool> blackhole_dram_programmable_cores_override;
 
+    // The only Blackhole DRAM cores metal takes for its kernels, as (bank, noc) seats (TT_METAL_DRAM_KERNEL_SEATS).
+    // Empty: metal takes every DRAM core it can program.
+    std::vector<std::pair<uint32_t, uint32_t>> dram_kernel_seats;
+
     // Log kernels compilation commands
     bool log_kernels_compilation_commands = false;
 
@@ -397,6 +420,8 @@ class RunTimeOptions {
 
     // EXPERIMENTAL: Build fabric routers from the fabric graph instead of the stock builder
     bool fabric_graph_builder = false;
+
+    bool fabric_inter_domain = false;
 
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
@@ -436,7 +461,8 @@ class RunTimeOptions {
     // Bypass FD CQ payload copies for simulator tensor preloads (TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES=1)
     bool simulator_direct_tensor_writes = false;
 
-    // Serve simulation devices over sockets for a debug tool to attach; enable with TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1.
+    // Serve simulation devices over sockets for a debug tool to attach; enable with
+    // TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1.
     bool simulator_serve_over_sockets = false;
 
     // Use the DRAM size the soc descriptor declares on the emulator models that back less
@@ -479,6 +505,7 @@ class RunTimeOptions {
 
     // Enable hybrid lockstep + per-core L1 allocator mode
     bool allocator_mode_hybrid = false;
+    bool socket_coowners_mirror = false;
 
     struct TraceAllocationOptions {
         bool tracking_enabled = false;
@@ -488,8 +515,7 @@ class RunTimeOptions {
 
     static const TraceAllocationOptions& get_trace_allocation_options();
 
-    // Disable shared memory tracking for tt-smi
-    bool shm_tracking_disabled = false;
+    bool shm_tracking_disabled = true;
     bool shm_verbose = false;
 
     SanitizerSettings sanitizer_settings;
@@ -583,6 +609,9 @@ public:
     bool get_disable_sfploadmacro() const { return disable_sfploadmacro; }
 
     bool get_allocator_mode_hybrid() const { return allocator_mode_hybrid; }
+    void set_allocator_mode_hybrid(bool enable) { allocator_mode_hybrid = enable; }
+
+    bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
@@ -735,7 +764,33 @@ public:
             compile_hash_str += "_att:";
             compile_hash_str += noc_att_map_;
         }
+        // The selects are compile-time constants, so runs with different selects need separate builds.
+        if (profiler_riscv_pmc_enabled) {
+            compile_hash_str += fmt::format("_pmc{:x}_{:x}", profiler_riscv_pmc_event3, profiler_riscv_pmc_event4);
+        }
+        // The NoC counter group mask is a compile-time constant of the firmware; appended only when the feature is on.
+        if (profiler_noc_counters_groups != 0) {
+            compile_hash_str += fmt::format("_noc{:x}", profiler_noc_counters_groups);
+        }
+        // Likewise the router counter option mask.
+        if (profiler_router_counters_mask != 0) {
+            compile_hash_str += fmt::format("_rtr{:x}", profiler_router_counters_mask);
+        }
         return compile_hash_str;
+    }
+
+    // The data-movement selects only exist on Quasar, so only its build key takes them.
+    std::string get_riscv_pmc_dm_hash_string() const {
+        std::string hash;
+        if (profiler_riscv_pmc_enabled) {
+            if (profiler_riscv_pmc_dm_event3 != 0 || profiler_riscv_pmc_dm_event4 != 0) {
+                hash += fmt::format("_dm{:x}_{:x}", profiler_riscv_pmc_dm_event3, profiler_riscv_pmc_dm_event4);
+            }
+            if (profiler_riscv_pmc_dm_event5 != 0 || profiler_riscv_pmc_dm_event6 != 0) {
+                hash += fmt::format("_dmu{:x}_{:x}", profiler_riscv_pmc_dm_event5, profiler_riscv_pmc_dm_event6);
+            }
+        }
+        return hash;
     }
 
     // Used for both watcher and dprint servers, this dev option (no corresponding env var) sets
@@ -748,6 +803,7 @@ public:
 
     bool get_profiler_enabled() const { return profiler_enabled; }
     bool get_profiler_do_dispatch_cores() const { return profile_dispatch_cores; }
+    bool get_profiler_do_idle_eth_cores() const { return profile_idle_eth_cores; }
     bool get_profiler_sync_enabled() const { return profiler_sync_enabled; }
     bool get_profiler_trace_only() const { return profiler_trace_profiler; }
     bool get_profiler_trace_tracking() const { return profiler_trace_tracking; }
@@ -766,6 +822,21 @@ public:
     bool get_streaming_profiler_inline_enabled() const { return streaming_profiler_inline_enabled; }
     bool get_streaming_profiler_enabled() const { return streaming_profiler_enabled; }
     uint32_t get_profiler_perf_counter_mode() const { return profiler_perf_counter_mode; }
+    bool get_profiler_dram_counters_enabled() const { return profiler_dram_counters_enabled; }
+    bool get_profiler_dram_counters_calibrate() const { return profiler_dram_counters_calibrate; }
+    bool get_profiler_eth_counters_enabled() const { return profiler_eth_counters_enabled; }
+    bool get_profiler_eth_counters_calibrate() const { return profiler_eth_counters_calibrate; }
+    bool get_profiler_riscv_pmc_enabled() const { return profiler_riscv_pmc_enabled; }
+    uint32_t get_profiler_riscv_pmc_event3() const { return profiler_riscv_pmc_event3; }
+    uint32_t get_profiler_riscv_pmc_event4() const { return profiler_riscv_pmc_event4; }
+    uint32_t get_profiler_riscv_pmc_dm_event3() const { return profiler_riscv_pmc_dm_event3; }
+    uint32_t get_profiler_riscv_pmc_dm_event4() const { return profiler_riscv_pmc_dm_event4; }
+    uint32_t get_profiler_riscv_pmc_dm_event5() const { return profiler_riscv_pmc_dm_event5; }
+    uint32_t get_profiler_riscv_pmc_dm_event6() const { return profiler_riscv_pmc_dm_event6; }
+    uint32_t get_profiler_noc_counters_groups() const { return profiler_noc_counters_groups; }
+    bool get_profiler_noc_counters_enabled() const { return profiler_noc_counters_groups != 0; }
+    uint32_t get_profiler_router_counters_mask() const { return profiler_router_counters_mask; }
+    bool get_profiler_router_counters_enabled() const { return profiler_router_counters_mask != 0; }
     std::string get_profiler_noc_events_report_path() const { return profiler_noc_events_report_path; }
     bool get_profiler_disable_dump_to_files() const { return profiler_disable_dump_to_files; }
     bool get_profiler_disable_push_to_tracy() const { return profiler_disable_push_to_tracy; }
@@ -824,9 +895,21 @@ public:
     bool get_jit_analytics_enabled() const { return jit_analytics_enabled; }
     void set_jit_analytics_enabled(bool enable) { jit_analytics_enabled = enable; }
 
-    // Whether to compile with -g to include DWARF debug info in the binary.
-    bool get_riscv_debug_info_enabled() const { return riscv_debug_info_enabled; }
-    void set_riscv_debug_info_enabled(bool enable) { riscv_debug_info_enabled = enable; }
+    // Whether to compile with -g to include DWARF debug info in the binary. TT_METAL_RISCV_DEBUG_INFO=0/1 decides
+    // when set. Unset, it follows the Inspector (tt-triage reads the debug info for hang callstacks), except on a
+    // simulator, where nothing reads it unless DPRINT is on (enum names and callstacks) or a debug tool can attach
+    // (TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS).
+    bool get_riscv_debug_info_enabled() const {
+        if (riscv_debug_info_override) {
+            return *riscv_debug_info_override;
+        }
+        if (get_simulator_enabled() && !get_feature_enabled(RunTimeDebugFeatureDprint) &&
+            !simulator_serve_over_sockets) {
+            return false;
+        }
+        return get_inspector_enabled();
+    }
+    void set_riscv_debug_info_enabled(bool enable) { riscv_debug_info_override = enable; }
 
     unsigned get_num_hw_cqs() const { return num_hw_cqs; }
     void set_num_hw_cqs(unsigned num) { num_hw_cqs = num; }
@@ -869,6 +952,8 @@ public:
         return std::filesystem::path(simulator).filename().string();
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
+    // UMD picks ttsim over RTL emulation by the .so extension.
+    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
@@ -880,6 +965,9 @@ public:
 
     // If this fallback is removed, should also remove dispatch_cores entry from core descriptor YAML files.
     bool get_use_quasar_tensix_dispatch_cores() const { return use_quasar_tensix_dispatch_cores; }
+
+    // Quasar: whether dispatch engines must signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    bool get_disable_fds() const { return disable_fds; }
 
     // Quasar ATT map selected for device NoC traffic (TT_METAL_NOC_ATT); nullopt = plain XY addressing.
     std::optional<std::string_view> get_noc_att_map() const {
@@ -919,6 +1007,8 @@ public:
     std::optional<bool> get_blackhole_dram_programmable_cores_override() const {
         return blackhole_dram_programmable_cores_override;
     }
+
+    const std::vector<std::pair<uint32_t, uint32_t>>& get_dram_kernel_seats() const { return dram_kernel_seats; }
 
     bool is_custom_fabric_mesh_graph_desc_path_specified() const { return is_custom_fabric_mesh_graph_desc_path_set; }
     std::string get_custom_fabric_mesh_graph_desc_path() const { return custom_fabric_mesh_graph_desc_path; }
@@ -989,6 +1079,9 @@ public:
     // EXPERIMENTAL: graph-based fabric builder
     bool get_fabric_graph_builder() const { return fabric_graph_builder; }
     void set_fabric_graph_builder(bool enable) { fabric_graph_builder = enable; }
+
+    bool get_fabric_inter_domain() const { return fabric_inter_domain; }
+    void set_fabric_inter_domain(bool enable) { fabric_inter_domain = enable; }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }

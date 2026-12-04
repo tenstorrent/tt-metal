@@ -31,6 +31,7 @@ from ....pipelines.minimax_h3.packing_ref2va import (
     reference_from_video_file,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
+from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
 from .common_av import artifact_dir, log_pipeline_perf, to_uint8_frames, weights_dir, write_artifacts
 from .test_pipeline_ref2va_minimax_h3 import MESHES
 
@@ -85,7 +86,7 @@ def _references(assets: Path, case: dict) -> list[MiniMaxH3Reference]:
 
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_pdd_bench_samples(mesh_device, reset_seeds):
+def test_pdd_bench_samples(mesh_device, reset_seeds, monkeypatch):
     export_env = os.environ.get("MINIMAX_H3_PDD_EXPORT")
     assets_env = os.environ.get("H3BENCH_ASSETS")
     if not export_env or not assets_env:
@@ -94,6 +95,8 @@ def test_pdd_bench_samples(mesh_device, reset_seeds):
     if not export.is_dir() or not assets.is_dir():
         pytest.fail(f"not a directory: export={export} assets={assets}")
     attention = os.environ.get("PDD_ATTENTION", "vsa")
+    if attention == "dense":
+        monkeypatch.setenv(VSA_SPARSITY_ENV, "0")
     selected = [name for name in os.environ.get("H3BENCH_CASES", ",".join(CASES)).split(",") if name]
 
     # Reference videos and audio bring their encoders onto a 4x8 already full with the DiT and the text encoder;
@@ -106,7 +109,6 @@ def test_pdd_bench_samples(mesh_device, reset_seeds):
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
         task="ref2va",
         pdd_export_dir=export,
-        vsa_config=MiniMaxH3PDDPipeline.export_vsa_config(export) if attention == "vsa" else None,
     )
     steps = pipeline.pdd.num_forwards + 1
     directory = artifact_dir("h3_pdd_bench")
