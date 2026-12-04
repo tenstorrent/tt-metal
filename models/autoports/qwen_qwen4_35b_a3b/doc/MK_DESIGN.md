@@ -624,8 +624,24 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   (estimate 5-6 agent-hours); measured 0 / 13 / 16 / 39.
   Floor: projection weights 22.3 MB bf8 = 43.5 µs (+ 16 table rows of 256 B and one [B, 2048] all-reduce ~3 µs):
   ~47 µs. The projections end at 59 / 67 / 79 / 106 µs (B 1 / 8 / 16 / 32).
+- L1 (b723ba35ab9): the glue's CBs are ONE pool CB (pages: 6 tap pages, key / value flat chunks, cv0, partials,
+  inbox, 2 gn pages; `Pool<C>` offsets in ple_sfpu.hpp) in the alias group "glue_scratch", which the GR read's G CB
+  joins (`b.state["gr_g_alias"]`, GR owner's hook ee5de949bef: G is written only after the norm all-gather, when the
+  glue is done) + 16 B token CBs (T_H / T_K / T_V / T_PT / T_INB / T_GN) for the RISC hand-offs; the pages are
+  addressed by index (pack_tile<true>, one reserve / push of the whole pool). Taps stream per page (2 slots), gn per
+  page (2 slots). DONE is raised after the ring write barrier (the next GR read may follow at once). Fixes the
+  PLE + GR B=16 clash (static CBs 148 KB -> pool + tokens). silu uses the fast sigmoid (sigf=1, default: out pcc
+  unchanged, -1..2 µs).
+- Results (pool version, e832d80cd48, s7: `--B 1 8 16 32 --both`): ALL PASS at B 1 / 8 / 16 / 32, standalone and
+  with the attention GR read / write in the same program (x pcc vs golden attn_gr.x and stream_mid as before).
+  Stage ends (µs, standalone | with GR): pl_val 60.8 / 67.4 / 86.9 / 109.9 | 64.6 / 70.9 / 80.7 / 100.7; ple_glue
+  (ring written, DONE) 67.7 / 85.4 / 111.7 / 154.1 | 71.6 / 88.8 / 105.5 / 145.0; GR write after it 104.9 / 132.2
+  / 154.8 / 235.8. Glue after the projections: 6.9 / 18.0 / 24.8 / 44.2 µs (B 16: gate at 91.8, o2 done 100.0,
+  ring write + DONE 111.7; the ring write now sits before DONE: +7..11 µs vs s4's DONE-before-write).
+  Left for <= 15 µs at B >= 8: the ring write after the last o2 page (start it per gn page, DONE after the last
+  barrier), o2 ~2.4 µs per page (B 32: 8 pages), the gate's all-gather skew (~5 µs at B 16).
 - Estimated 2.5 agent-hours for PLE; actual ~0.9 (incl. the DRAM probe, the converter run and the fixed-point glue rewrite).
-  SFPU glue: estimated 5-6 agent-hours, actual ~2 so far.
+  SFPU glue: estimated 5-6 agent-hours, actual ~3.5 (incl. the pool rewrite for the GR B=16 L1 clash).
 - B=1 restructure (design before building; 2026-12-04, from 16:45Z). Measured critical path at p15 with all marks
   (--phases, QSA_TRISC_TS=1; µs, latest core; 4K | 32K): barrier 1 16.9 | 16.6; score TRISC done 19.8 | 23.2;
   round-1 histograms complete at the owner 25.8 | 39.5; round 2 29.1 | 48.9; tie reports 31.9 | 52.2; selection
