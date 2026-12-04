@@ -97,8 +97,10 @@ class Experts(Stage):
         self.cb_wl = b.cb("xp_wl", c, "u32", 1, page_bytes=4 * 528)
         ptr, M = b.ptr, self.M
         self.cb_hp = b.cb("xp_hp", c, "fp32", self.dh * M * self.np, tile_rows=ptr)
-        self.cb_in = b.cb("xp_in", c, "fp32", 4 * self.ns, tile_rows=ptr, fp32_dest=True)
-        self.cb_wt = b.cb("xp_wt", c, "fp32", 2, tile_rows=ptr, fp32_dest=True)
+        # owners pull the partials of IG experts with one read barrier (ks 2: the whole block)
+        self.ig = self.M if ks == 2 else 1
+        self.cb_in = b.cb("xp_in", c, "fp32", 2 * self.ns * max(2, self.ig), tile_rows=ptr, fp32_dest=True)
+        self.cb_wt = b.cb("xp_wt", c, "fp32", max(2, self.ig), tile_rows=ptr, fp32_dest=True)
         self.cb_ao = b.cb("xp_ao", c, "bf16", self.da * M, tile_rows=tr)
         self.cb_act = b.cb("xp_act", c, "bf16", 4 * M, tile_rows=tr)
         self.cb_y = b.cb("xp_y", c, "fp32", 8, tile_rows=ptr, fp32_dest=True)
@@ -229,7 +231,7 @@ class Experts(Stage):
             return [g, bank, topk_land, self.table.buffer_address(), *mem, *gm, *dargs]
 
         io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, PTR=b.ptr,
-                  M=self.M, KS=self.ks, NP=self.np, NS=self.ns,
+                  M=self.M, KS=self.ks, NP=self.np, NS=self.ns, IG=self.ig,
                   PTB=ptb, ATB=atb, OUT_TB=otb, CB_TAB=self.cb_tab, CB_META=self.cb_meta, CB_WL=self.cb_wl,
                   CB_HP=self.cb_hp, CB_IN=self.cb_in, CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act,
                   CB_Y=self.cb_y, CB_YG=self.cb_yg, CB_OUT=self.cb_out, S_TOPK=self.s_topk,

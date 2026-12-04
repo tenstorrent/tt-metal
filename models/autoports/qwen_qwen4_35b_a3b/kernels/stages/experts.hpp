@@ -76,11 +76,11 @@ FORCE_INLINE void xp_stream() {
 #if defined(COMPILE_FOR_NCRISC)
 // ---------------------------------------------------------------------------------------------------------------
 // C: BATCH, TOPK, RPB, L1, L2, M, KS, NP (partials per expert per reader), NS (partial sources per owner), DH (hp
-// block slots), DA (act block slots), PTR, PTB (fp32 [PTR, 32] tile bytes), ATB (act tile bytes), OUT_TB, CB_TAB,
-// CB_META, CB_WL, CB_HP, CB_IN, CB_WT, CB_AO, CB_ACT, CB_Y, CB_YG, CB_OUT, S_TOPK, TOPK_EPOCH, S_HPR, S_HPD, S_ACR,
-// S_ACD, S_YG, S_YO, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT (TensorAccessorArgs: table, then
-// out (mode 0)). runtime args at RT: group, bank, topk landing address, table address, group members' noc (x, y) x 8
-// (bank order), group-0 reader of this bank (x, y), then the out args (as matvec).
+// block slots), DA (act block slots), IG (experts per partials read barrier), PTR, PTB (fp32 [PTR, 32] tile bytes), ATB
+// (act tile bytes), OUT_TB, CB_TAB, CB_META, CB_WL, CB_HP, CB_IN, CB_WT, CB_AO, CB_ACT, CB_Y, CB_YG, CB_OUT, S_TOPK,
+// TOPK_EPOCH, S_HPR, S_HPD, S_ACR, S_ACD, S_YG, S_YO, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT
+// (TensorAccessorArgs: table, then out (mode 0)). runtime args at RT: group, bank, topk landing address, table address,
+// group members' noc (x, y) x 8 (bank order), group-0 reader of this bank (x, y), then the out args (as matvec).
 namespace qmkx {
 FORCE_INLINE uint32_t fp32_offset(uint32_t r, uint32_t c, uint32_t tr) {
     // word offset of element (r, c) in a [tr, 32] fp32 tile (faces of fr = min(tr, 16) rows x 16 columns, row-major)
@@ -191,37 +191,43 @@ FORCE_INLINE void xp_io() {
             qmk::sem_wait_ge(C::S_HPR, C::NS * (i + 1));
             qmk::mark(24);  // owner: the block's partials ready
             const uint32_t blk = hp_base + (i % C::DH) * C::M * C::NP * C::PTB;
-            for (uint32_t el = 0; el < mb; ++el) {
-                // routing weight column (fp32 [PTR, 32], column 0 of both column faces) of the expert
-                cb_reserve_back(C::CB_WT, 1);
-                volatile tt_l1_ptr uint32_t* wt =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WT));
-                const uint32_t e = wl[1 + 256 + i * C::M + el];
-                for (uint32_t r = 0; r < C::PTR; ++r) {
-                    uint32_t v = 0;
-                    if (r < C::BATCH) {
-                        for (uint32_t k = 0; k < C::TOPK; ++k) {
-                            if ((ids[r * C::TOPK + k] & 255) == e) {
-                                v = wts[r * C::TOPK + k];
+            for (uint32_t e0 = 0; e0 < mb; e0 += C::IG) {  // IG experts per read barrier
+                const uint32_t ne = mb - e0 < C::IG ? mb - e0 : C::IG;
+                // routing weight columns (fp32 [PTR, 32], column 0 of both column faces) of the experts
+                cb_reserve_back(C::CB_WT, ne);
+                cb_reserve_back(C::CB_IN, 2 * C::NS * ne);
+                const uint32_t dst = get_write_ptr(C::CB_IN);
+                for (uint32_t q = 0; q < ne; ++q) {
+                    // the gate-j / up-j partials of the expert: gate at [0, NS), up at [NS, 2 NS)
+                    const uint32_t slot = blk + (e0 + q) * C::NP * C::PTB;
+                    const uint32_t d = dst + q * 2 * C::NS * C::PTB;
+                    for (uint32_t r = 0; r < C::NS; ++r) {
+                        const uint32_t sb = src_bank(r);
+                        noc_async_read(get_noc_addr(mx(sb), my(sb), slot + gi * C::PTB), d + r * C::PTB, C::PTB);
+                        noc_async_read(
+                            get_noc_addr(mx(sb), my(sb), slot + (gi + NPH) * C::PTB), d + (C::NS + r) * C::PTB, C::PTB);
+                    }
+                }
+                for (uint32_t q = 0; q < ne; ++q) {
+                    volatile tt_l1_ptr uint32_t* wt =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WT) + q * C::PTB);
+                    const uint32_t e = wl[1 + 256 + i * C::M + e0 + q];
+                    for (uint32_t r = 0; r < C::PTR; ++r) {
+                        uint32_t v = 0;
+                        if (r < C::BATCH) {
+                            for (uint32_t k = 0; k < C::TOPK; ++k) {
+                                if ((ids[r * C::TOPK + k] & 255) == e) {
+                                    v = wts[r * C::TOPK + k];
+                                }
                             }
                         }
+                        wt[qmkx::fp32_offset(r, 0, C::PTR)] = v;
+                        wt[qmkx::fp32_offset(r, 16, C::PTR)] = v;
                     }
-                    wt[qmkx::fp32_offset(r, 0, C::PTR)] = v;
-                    wt[qmkx::fp32_offset(r, 16, C::PTR)] = v;
                 }
-                cb_push_back(C::CB_WT, 1);
-                // the gate-j / up-j partials of the expert: gate at [0, NS), up at [NS, 2 NS)
-                cb_reserve_back(C::CB_IN, 2 * C::NS);
-                const uint32_t dst = get_write_ptr(C::CB_IN);
-                const uint32_t slot = blk + el * C::NP * C::PTB;
-                for (uint32_t r = 0; r < C::NS; ++r) {
-                    const uint32_t sb = src_bank(r);
-                    noc_async_read(get_noc_addr(mx(sb), my(sb), slot + gi * C::PTB), dst + r * C::PTB, C::PTB);
-                    noc_async_read(
-                        get_noc_addr(mx(sb), my(sb), slot + (gi + NPH) * C::PTB), dst + (C::NS + r) * C::PTB, C::PTB);
-                }
+                cb_push_back(C::CB_WT, ne);
                 noc_async_read_barrier();
-                cb_push_back(C::CB_IN, 2 * C::NS);
+                cb_push_back(C::CB_IN, 2 * C::NS * ne);
             }
             for (uint32_t r = 0; r < C::NS; ++r) {
                 qmk::sem_inc(mx(src_bank(r)), my(src_bank(r)), C::S_HPD);
