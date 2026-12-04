@@ -117,7 +117,8 @@ RF["qkva2a"] = os.environ.get("MAGI2_RF_QKVA2A", "0") == "1"
 # K-concatenated product on the text rows only (the spread puts them at the same local rows on every device), instead
 # of the K-concatenated product (3x the FLOPs) on all rows; video rows bit-identical (the other modalities' products
 # are exact zeros), pad rows differ (ignored by the attention's block counts)
-RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", "0") == "1"
+# default on with MAGI2_REFINER_FAST (254749, functional node: 8.96 -> 8.34 s per CFG pass, velocity PCC 0.999993)
+RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
 
 
 def _set_chains() -> None:
