@@ -1423,10 +1423,18 @@ def test_refiner_ab(mesh_device):
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     logger.info(f"refiner A/B {configs} at {seconds} s: latent {thw}, tokens {[s.n for s in seqs]}, "
                 f"rows per device {seqs[0].rows.rows_per_shard}")  # fmt: skip
+    # a45 token "spread": sequences whose text blocks are spread over their shard (made on first use)
+    seq_sets = {False: (seqs, rows)}
+    cur = {"spread": False}
 
     def cfg_pass():
         t0 = time.time()
-        outs = [model(s, r, tv) for s, r in zip(seqs, rows)]
+        if cur["spread"] not in seq_sets:
+            ss = [model.sequence(thw, n, spread_tail=True) for n in TEXT_TOKENS]
+            seq_sets[True] = (ss, [model.prepare_text(s, x) for s, x in zip(ss, texts)])
+            t0 = time.time()
+        sq, rw = seq_sets[cur["spread"]]
+        outs = [model(s, r, tv) for s, r in zip(sq, rw)]
         ttnn.synchronize_device(mesh_device)
         return time.time() - t0, outs
 
@@ -1483,6 +1491,7 @@ def test_refiner_ab(mesh_device):
     results, ref_out = {}, None
     for cfg in configs:
         _refiner_switch(cfg, model)
+        cur["spread"] = "spread" in cfg.split("+")
         beat.update(t=time.time(), what=f"{cfg} switch")
         try:
             first, outs = first_pass(cfg)

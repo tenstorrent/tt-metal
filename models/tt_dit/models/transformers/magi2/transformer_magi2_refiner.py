@@ -357,12 +357,16 @@ class RefinerSequence:
     Holds the device RoPE tables, modality masks and the attention block mask, which only depend on the shape."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_text: int,
-                 rope_bands: torch.Tensor | None = None):  # fmt: skip
+                 rope_bands: torch.Tensor | None = None, spread_tail: bool | None = None):  # fmt: skip
         self.layout, self.video_thw, self.n_text = layout, tuple(video_thw), n_text
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
         natural = RefinerWindowLayout(g, layout.sp).bps
-        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8))
+        # a45: MAGI2_RF_SPREAD=1 spreads the text blocks over their shard (RefinerWindowLayout.spread_tail)
+        if spread_tail is None:
+            spread_tail = os.environ.get("MAGI2_RF_SPREAD", "0") == "1"
+        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8),
+                                        spread_tail=spread_tail)  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
@@ -454,8 +458,8 @@ class Magi2RefinerTransformer(Module):
                               "bf8_weights": bf8_weights}  # fmt: skip
         logger.info(f"refiner DiT low-precision configuration: {self.low_precision}")
 
-    def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
-        return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
+    def sequence(self, video_thw: tuple[int, int, int], n_text: int, spread_tail: bool | None = None) -> RefinerSequence:
+        return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands, spread_tail=spread_tail)
 
     def _set_k_chunk(self, k_chunk: int) -> None:
         """The SDPA K chunk follows the rows per device (`vsa_k_chunk_size`)."""
