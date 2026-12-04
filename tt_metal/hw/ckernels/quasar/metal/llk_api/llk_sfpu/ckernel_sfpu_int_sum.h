@@ -63,7 +63,6 @@ inline void sum_int_init() {
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, uint32_t DST_OFFSET>
 inline void add_int() {
-    // The operand is always the tile right after the first (dst_reg[32]).
     static_assert(DST_OFFSET == 1, "Quasar add_int always adds tile idst + 1; DST_OFFSET must be 1");
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

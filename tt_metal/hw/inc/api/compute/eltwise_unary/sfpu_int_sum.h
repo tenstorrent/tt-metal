@@ -52,6 +52,9 @@ ALWI void sfpu_add_int(uint32_t idst) {
          trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, trisc::DstTileShape::Tile32x32>()),
         "sfpu_add_int operand tile idst + 1 exceeds max dest tiles"));
 #else
+    static_assert(
+        dst_offset < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
+        "sfpu_add_int dst_offset must be smaller than the number of Dest tiles");
     // Tested via a copy in tt-llk's sfpu_int_sum_add_test.cpp (test_sfpu_int_sum_add.py); keep the two in step.
     MATH(LLK_ASSERT(
         (static_cast<std::uint64_t>(idst) + dst_offset <
