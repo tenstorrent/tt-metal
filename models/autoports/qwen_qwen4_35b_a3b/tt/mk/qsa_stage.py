@@ -275,16 +275,17 @@ class QsaStage:
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
                 addr("ts") if "ts" in t else 0] + (mc_rects(xys) if self.mcast else [0, 0])  # fmt: skip
         self.last_mc = mc_rects(xys) if self.mcast else [0, 0]
+        rows = {(c.x, c.y): [i] + base + xy for i, c in enumerate(self.cores)}
         rt = ttnn.RuntimeArgs()
-        for i, c in enumerate(self.cores):
-            rt[c.x][c.y] = [i] + base + xy
+        for c in self.cores:
+            rt[c.x][c.y] = rows[(c.x, c.y)]
         rt_c = ttnn.RuntimeArgs()
         for c in self.cores:
             rt_c[c.x][c.y] = []
-        kd = lambda src, rta, cfg: ttnn.KernelDescriptor(  # noqa: E731
+        kd = lambda src, rta, cfg, crs=None: ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "stages", src)),
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rta, defines=defines, config=cfg)  # fmt: skip
+            core_ranges=crs or self.crs, compile_time_args=[], runtime_args=rta, defines=defines, config=cfg)  # fmt: skip
         dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)  # noqa: E731
         fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3}
         cc = ttnn.ComputeConfigDescriptor(
@@ -296,11 +297,22 @@ class QsaStage:
         for k in UNPACK_TO_DEST:
             modes[CB[k]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        kernels = [
-            kd("qsa_main_brisc.cpp", rt, dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
-            kd("qsa_main_ncrisc.cpp", rt, dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-            kd("qsa_main_trisc.cpp", rt_c, cc),
-        ]
+        kernels = [kd("qsa_main_trisc.cpp", rt_c, cc)]
+        # experiment QSA_NOC_ALT=1: the cores of odd rows run their BRISC on NOC 1 and NCRISC on NOC 0 (both NoCs carry
+        # the score / gather reads); default: BRISC NOC 0, NCRISC NOC 1 everywhere
+        alt = os.environ.get("QSA_NOC_ALT") == "1"
+        for flip in (False, True) if alt else (False,):
+            cs = [c for c in self.cores if (c.y % 2 == 1) == flip] if alt else self.cores
+            if not cs:
+                continue
+            crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs]) if alt else self.crs
+            rtg = ttnn.RuntimeArgs()
+            for c in cs:
+                rtg[c.x][c.y] = rows[(c.x, c.y)]
+            n0, n1 = (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0) if flip else (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+            for src, proc, noc in (("qsa_main_brisc.cpp", ttnn.DataMovementProcessor.RISCV_0, n0),
+                                   ("qsa_main_ncrisc.cpp", ttnn.DataMovementProcessor.RISCV_1, n1)):  # fmt: skip
+                kernels.append(kd(src, rtg if alt else rt, dm(proc, noc), crs))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(N_SEM)]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
