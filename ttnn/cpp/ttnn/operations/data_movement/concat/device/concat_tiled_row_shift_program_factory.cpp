@@ -10,6 +10,7 @@
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
+#include <tt-metalium/utils/math.hpp>
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -140,6 +141,20 @@ bool can_use_tiled_row_shift_concat(
             input.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH ||
             input.padded_shape()[-1] != first.padded_shape()[-1]) {
             return false;
+        }
+        // The program sizes every input's pages from the output's padded
+        // width, which is the logical width rounded up to whole tiles, and
+        // steps over the batch dims as if they were unpadded. Inputs padded
+        // beyond that keep the per-shape path.
+        const auto& logical = input.logical_shape();
+        const auto& padded = input.padded_shape();
+        if (padded[-1] != tt::round_up(logical[-1], tt::constants::TILE_WIDTH)) {
+            return false;
+        }
+        for (uint32_t i = 0; i + 2 < rank; ++i) {
+            if (padded[i] != logical[i]) {
+                return false;
+            }
         }
     }
     return true;
