@@ -908,7 +908,9 @@ def test_a_chunk_with_an_armed_tap_runs_eager(env, monkeypatch):
     del w0._tap_pin_at
     be.chunk(1, t, 2 * CH, 3 * CH, CH, False, None, False)
     assert seen == [pt, None, pt] and rt.ptraces is pt and be.stats["tap_eager_chunks"] == 1
-    monkeypatch.setenv("PONE_P_TRACE_PIN", "1")  # (c7: the pin's position is device data in the trace: an armed tap replays, no eager)
+    monkeypatch.setenv(
+        "PONE_P_TRACE_PIN", "1"
+    )  # (c7: the pin's position is device data in the trace: an armed tap replays, no eager)
     w0._tap_pin_at = 7
     be.chunk(1, t, 3 * CH, 4 * CH, CH, False, None, False)
     del w0._tap_pin_at
@@ -1631,7 +1633,8 @@ def test_switch_preunpark_and_timing_parts(env, monkeypatch):
     """rr switch cost (coordinator 12-04 ~06:40Z): every park / unpark logs one 'pone wire switch:' line with its host-ms parts (park:
     carries + store_finish; unpark: free_slot + bind + seed + restore); PD.prebind_hook for a live PARKED rid -> PPrefill.preunpark: at a
     decode step the holder is parked and the parked request bound at c with its rebuild deferred (ticks run it); its next piece runs only
-    the seed + carry restore (no second bind) and continues bit-for-bit as an ordinary unpark; declined for a request that is not parked"""
+    the seed + carry restore (no second bind) and continues bit-for-bit as an ordinary unpark; declined for a request that is not parked
+    """
     import types
 
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
@@ -1665,7 +1668,9 @@ def test_switch_preunpark_and_timing_parts(env, monkeypatch):
     pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)  # (B parks A at CH)
     park_l = [x for x in lines if x.startswith("pone wire switch: park user 1")]
     assert park_l and "carries" in park_l[0] and "store_finish" in park_l[0]
-    assert PD.prebind_hook(gen, "B", -1, CH, nB) is None and pp.stats["preunpark_declined"] == 1  # (B holds the slot: not parked)
+    assert (
+        PD.prebind_hook(gen, "B", -1, CH, nB) is None and pp.stats["preunpark_declined"] == 1
+    )  # (B holds the slot: not parked)
     n_b = len(st.binds)
     assert PD.prebind_hook(gen, "A", -1, CH, nA) == CH  # (decode step: B parked, A bound at CH, rebuild deferred)
     assert st.binds[-1] == dict(write_from=CH, defer_rebuild=True) and len(st.binds) == n_b + 1 and 2 in be.parked
@@ -1819,19 +1824,60 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
-    assert "PONE_STORE_REBUILD_TRACE" not in e and "PONE_STORE_REBUILD_KEYS_LOCALSEL" not in e  # (c7: off in rel8)
+    assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"]) == (
+        "1",
+        "1",
+    )  # (c9: every built lever ON)
+    assert (e["PONE_WIRE_DEFER_REBUILD"], e["PONE_STORE_VIEW_PREFIX"], e["DS41_L1_SMALL"]) == (
+        "1",
+        "1",
+        "24576",
+    )  # (c9)
+    assert e["PONE_APC_CONTIG_ROWS"] == "1"  # (c9: apc contig_c PASS [M .46])
+    assert (
+        e["PONE_APC_DENSE_HEAD"],
+        e["PONE_APC_BRANCH_RECORD"],
+        e["PONE_APC_TOUCH_PATH"],
+        e["DSV41_APC_PAGED_HALO_TIP"],
+    ) == (
+        "65536",
+        "1",
+        "1",
+        "1",
+    )  # (c9: halo A with apc's crash fix)  # fmt: skip
+    from contextlib import nullcontext
+
+    with expect_error(ValueError, "DS41_L1_SMALL >= 24576"):  # (the lane at the old L1_SMALL: refused, it OOMs at boot)
+        PW.check_env(dict(e, DS41_L1_SMALL="20480"))
+    with nullcontext():
+        assert PW.check_env(dict(e, DS41_L1_SMALL="20480", DSV41_PONE_LANE="0"))
     assert e["PONE_STORE_REBUILD_SEL"] == "1"
     tb = ("DSV41_PONE_TRACE_B", "PONE_P_TRACE_B", "PONE_P_TRACE_ZONE_IX", "PONE_P_TRACE_END_MASK", "PONE_P_TRACE_RING_CARRY", "PONE_TAIL_TRACE",
           "PONE_P_TRACE_PIN")  # fmt: skip
     assert all(e[k_] == "1" for k_ in tb)  # (c7, USER 12-04: the traced final chunk)
-    assert (e["DSV41_PONE_LANE"], e["DSV41_PONE_LANE_MAX"], e["PONE_P_TRACE_RING_REP"]) == ("1", "1024", "1")  # (c7: the 1024 lane)
-    assert (e["PONE_P_TRACE_LANE_RESUME"], e["PONE_P_TRACE_START_CLASS"], e["PONE_P_TRACE_START_CLASS_SIZES"]) == ("1", "1", "1024")  # (c8)
+    assert (e["DSV41_PONE_LANE"], e["DSV41_PONE_LANE_MAX"], e["PONE_P_TRACE_RING_REP"]) == (
+        "1",
+        "1024",
+        "1",
+    )  # (c7: the 1024 lane)
+    assert (e["PONE_P_TRACE_LANE_RESUME"], e["PONE_P_TRACE_START_CLASS"], e["PONE_P_TRACE_START_CLASS_SIZES"]) == (
+        "1",
+        "1",
+        "1024",
+    )  # (c8)
     e_a = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0"}  # (Phase A: no hits, no lane resume / start classes)
     PW.compose_env(e_a, log=lambda s: None)
     assert "PONE_P_TRACE_LANE_RESUME" not in e_a and "PONE_P_TRACE_START_CLASS" not in e_a
+    e_h0 = {
+        "DSV41_PONE": "1",
+        "DSV41_ROPE_SHARD": "0",
+        "PONE_WIRE_RESUME": "1",
+        "PONE_APC_HALO_A": "0",
+    }  # (explicit off wins)
+    PW.compose_env(e_h0, log=lambda s: None)
     assert (
-        "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e
-    )  # (gated off: g4e2)
+        "PONE_APC_DENSE_HEAD" not in e_h0 and "PONE_APC_BRANCH_RECORD" not in e_h0 and "PONE_APC_TOUCH_PATH" not in e_h0
+    )
     e_h = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_APC_HALO_A": "1"}
     PW.compose_env(e_h, log=lambda s: None)
     assert (e_h["PONE_APC_DENSE_HEAD"], e_h["PONE_APC_BRANCH_RECORD"], e_h["PONE_APC_TOUCH_PATH"]) == (
@@ -1849,9 +1895,47 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     PW.compose_env(e3, log=lambda s: None)
     with expect_error(ValueError, "PONE_STORE_IDS_DATA"):
         PW.check_env(e3)
-    with expect_error(ValueError, "PONE_WIRE_CAPTURE_RESUME=1 with DS41_RING_CARRY_FIXED"):  # (perf-trace §14.1)
-        PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1"))
-    assert PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1", DS41_RING_CARRY_FIXED="0"))
+    with expect_error(
+        ValueError, "PONE_WIRE_CAPTURE_RESUME=1 with DS41_RING_CARRY_FIXED"
+    ):  # (perf-trace §14.1, without trace B's RING_CARRY)
+        PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1", PONE_P_TRACE_RING_CARRY="0"))
+    assert PW.check_env(dict(e, PONE_WIRE_CAPTURE_RESUME="1", DS41_RING_CARRY_FIXED="0", PONE_P_TRACE_RING_CARRY="0"))
+    # (c9: composed ON under trace B; RING_CARRY's fixed read with prewritten ids lifts the page-copy refusal (perf-trace 16117e7962ed))
+    assert e["PONE_WIRE_CAPTURE_RESUME"] == "1" and e["PONE_P_TRACE_RING_CARRY"] == "1" and PW.check_env(e)
+    assert (e["DSV41_PONE_ENGRAM_PREPACK"], e["DS41_ENGRAM_PREPACK"]) == ("1", "on")  # (c9: tail eop, with SHARE)
+    # (c9, store 12-04: Z1 + Z5 + the LUT latent kernel + LAT_ONCE composed in Phase B; Z5 only with rel7's rope tables)
+    assert (e["PONE_P_SLABS_OFF"], e["PONE_P_CROPE_SRC"], e["PONE_STORE_LAT_KERNEL"], e["PONE_STORE_LAT_ONCE"]) == (
+        "1",
+        "rel7",
+        "lut",
+        "1",
+    )
+    assert "PONE_STORE_LAT_CAST" not in e and "PONE_STORE_REBUILD_CALL_STATS" not in e  # (not bit-exact / a diagnostic)
+    for k_ in ("PONE_P_SLABS_OFF", "PONE_P_CROPE_SRC", "PONE_STORE_LAT_KERNEL", "PONE_STORE_LAT_ONCE"):
+        assert k_ not in e2  # (Phase A: none)
+    e_r = {"DSV41_PONE": "1", "PONE_WIRE_RESUME": "1"}  # (rel7's own sharded rope: no Z5)
+    PW.compose_env(e_r, log=lambda s: None)
+    assert "PONE_P_CROPE_SRC" not in e_r and e_r["PONE_P_SLABS_OFF"] == "1"
+    e_o = {
+        "DSV41_PONE": "1",
+        "DSV41_ROPE_SHARD": "0",
+        "PONE_WIRE_RESUME": "1",
+        "PONE_P_SLABS_OFF": "0",
+        "PONE_P_CROPE_SRC": "p",
+        "PONE_STORE_LAT_KERNEL": "stock",
+        "PONE_STORE_LAT_ONCE": "0",
+    }  # (the c9 gate's OFF arm: explicit values win)  # fmt: skip
+    o0 = dict(e_o)
+    PW.compose_env(e_o, log=lambda s: None)
+    assert all(e_o[k_] == v_ for k_, v_ in o0.items()) and PW.check_env(e_o)
+    with expect_error(ValueError, "PONE_P_CROPE_SRC=rel7 needs"):
+        PW.check_env(dict(e, DS41_ROPE_SRC="own"))
+    with expect_error(ValueError, "PONE_P_CROPE_SRC=rel7 needs"):
+        PW.check_env(dict(e, DS41_POS_DYNAMIC="off"))
+    with expect_error(ValueError, "PONE_P_SLABS_OFF=1 needs"):
+        PW.check_env(dict(e, DS41_STATIC_TABLES="on"))
+    with expect_error(ValueError, "PONE_STORE_LAT_ONCE=1 needs"):
+        PW.check_env(dict(e2, PONE_STORE_LAT_ONCE="1"))
     ft, m, p, st, tl, be = mk()
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
     st.resume_ok = lambda: False
@@ -1861,6 +1945,50 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     be.drop(1)
     st.resume_ok = lambda: True
     assert be.resume_ok() is True and be.begin(1, "b", CH, 3 * CH, False) == CH
+
+
+def test_release_p_slabs_all_sizes(monkeypatch):
+    """store Z1 in build_backend: every P size's slot states (the 1024 lane's are its own, under PInProc.as_size) release their slabs
+    with that size's KV caches; a P without as_size releases its one size"""
+    from contextlib import contextmanager
+
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api as SA
+
+    got = []
+    monkeypatch.setattr(
+        SA,
+        "release_p_slabs",
+        lambda states, kv, log=None: (got.append((kv, list(states))), dict(caches=len(states)))[1],
+    )
+
+    class RT:
+        def state(self, kv, s):
+            return (kv, s)
+
+    class P:
+        def __init__(self):
+            self.kvs, self.kv, self.runtime, self.chunk = {5120: "kv5120", 1024: "kv1024"}, "kv5120", RT(), 5120
+
+        @contextmanager
+        def as_size(self, S):
+            saved = self.kv
+            self.kv = self.kvs[int(S)]
+            try:
+                yield self
+            finally:
+                self.kv = saved
+
+    p = P()
+    out = PW.release_p_slabs_all(p, (1024, 5120), 2, log=lambda s: None)
+    assert out == [dict(caches=2), dict(caches=2)] and p.kv == "kv5120"
+    assert got == [("kv1024", [("kv1024", 0), ("kv1024", 1)]), ("kv5120", [("kv5120", 0), ("kv5120", 1)])]
+    got.clear()
+
+    class P1:
+        kv, runtime, chunk = "kv", RT(), 5120
+
+    PW.release_p_slabs_all(P1(), (5120,), 1, log=lambda s: None)
+    assert got == [("kv", [("kv", 0)])]
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):
@@ -2061,7 +2189,9 @@ def test_attach_vision_only_with_p_vision_and_a_tower(env):
 # ---------------------------------------------------------------------------------------------------------------- trace B in the served path
 def test_trace_b_composition_is_opt_in_and_ordered(monkeypatch):
     """DSV41_PONE_TRACE_B=1 composes perf-trace's trace B flags + tail's PONE_TAIL_TRACE in their order; without it none of them"""
-    monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", False)  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
+    monkeypatch.setitem(
+        PW.GATES, "DSV41_PONE_TRACE_B", False
+    )  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
     names = [
         "PONE_P_TRACE_B",
         "PONE_P_TRACE_ZONE_IX",
@@ -2266,7 +2396,9 @@ def pp_lane(be):
 
 
 def test_lane_composition(env, monkeypatch):
-    monkeypatch.setitem(PW.GATES, "DSV41_PONE_LANE", False)  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
+    monkeypatch.setitem(
+        PW.GATES, "DSV41_PONE_LANE", False
+    )  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
     monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", False)
     e = {"DSV41_PONE": "1"}
     PW.compose_env(e, log=lambda s: None)
