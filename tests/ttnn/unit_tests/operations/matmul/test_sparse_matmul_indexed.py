@@ -45,10 +45,10 @@ def _sparse_pc(m, n, tile_h, tile_w):
     )
 
 
-def _make_indices(active_ids, device):
-    """[1,1,1,num_active] UINT16 ROW_MAJOR device tensor of group ids (compact-output slot order)."""
-    t = torch.tensor(active_ids, dtype=torch.int32).reshape(1, 1, 1, len(active_ids))
-    return ttnn.from_torch(t, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+def _make_indices(active_ids, device, layout=ttnn.ROW_MAJOR_LAYOUT, rank=4):
+    """[1,...,1,num_active] UINT16 device tensor of group ids (compact-output slot order)."""
+    t = torch.tensor(active_ids, dtype=torch.int32).reshape([1] * (rank - 1) + [len(active_ids)])
+    return ttnn.from_torch(t, dtype=ttnn.uint16, layout=layout, device=device)
 
 
 def _make_sparsity(active_ids, num_experts, device):
@@ -276,13 +276,52 @@ def _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc, **kwargs):
 
 
 def test_indices_rejects_multi_stick_shape(device, expect_error):
-    """The id list is fetched with a single page-0 read, so it must live in one ROW_MAJOR stick.
+    """The id list is fetched with a single page-0 read, so it must be a single row.
     A same-volume [1,1,N,1] tensor is N separate one-element pages."""
     in0_t, in1_t, sparsity_t, active_ids, pc, _ = _contract_inputs(device)
     t = torch.tensor(active_ids, dtype=torch.int32).reshape(1, 1, len(active_ids), 1)
     indices_t = ttnn.from_torch(t, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
-    with expect_error(RuntimeError, "single ROW_MAJOR stick"):
+    with expect_error(RuntimeError, "indices must be a single row"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
+@pytest.mark.parametrize("rank", [2, 4], ids=["2d", "4d"])
+def test_indices_accepts_tile_row(device, rank):
+    """A TILE row of ids -- what ttnn.topk returns for one token -- keeps ids 0..k-1 in the first row of tile face
+    0, at a ROW_MAJOR stick's offsets, so it is read as it is and computes the same compact output."""
+    in0_t, in1_t, sparsity_t, active_ids, pc, _ = _contract_inputs(device)
+    tile_indices_t = _make_indices(active_ids, device, layout=ttnn.TILE_LAYOUT, rank=rank)
+    expected = ttnn.to_torch(_run_indexed(in0_t, in1_t, sparsity_t, _make_indices(active_ids, device), pc))
+    got = ttnn.to_torch(_run_indexed(in0_t, in1_t, sparsity_t, tile_indices_t, pc))
+    assert torch.equal(got, expected), "TILE indices computed a different output than the same ROW_MAJOR indices"
+
+
+def test_indices_rejects_tile_row_wider_than_a_face(device, expect_error):
+    """A TILE row holds only a face row (16) of ids at a stick's offsets; id 16 lives in the next face."""
+    in0_t, in1_t, sparsity_t, _, pc, _ = _contract_inputs(device, num_experts=32)
+    indices_t = _make_indices(list(range(17)), device, layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "TILE indices keep their ids in the first row of tile face 0"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
+def test_indices_rejects_tile_transposed_within_faces(device, expect_error):
+    """A tile transposed within its faces stores face 0's first row down its first column, so the ids after the
+    first are a face height apart rather than at a stick's offsets."""
+    in0_t, in1_t, sparsity_t, active_ids, pc, _ = _contract_inputs(device)
+    t = torch.tensor(active_ids, dtype=torch.int32).reshape(1, 1, 1, len(active_ids))
+    indices_t = ttnn.from_torch(
+        t, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((32, 32), transpose_tile=True), device=device
+    )
+    with expect_error(RuntimeError, "TILE indices must not transpose within their faces"):
+        _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
+
+
+def test_indices_rejects_empty_list(device, expect_error):
+    """An empty list would leave the kernels in mask mode (num_active == 0 means "not indexed")."""
+    in0_t, in1_t, sparsity_t, _, pc, _ = _contract_inputs(device)
+    indices_t = _make_indices([], device)
+    with expect_error(RuntimeError, "indices must list at least one group id"):
         _run_indexed(in0_t, in1_t, sparsity_t, indices_t, pc)
 
 
