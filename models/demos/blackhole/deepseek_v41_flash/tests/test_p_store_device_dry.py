@@ -113,9 +113,14 @@ class DryTTNN(C.FakeTTNN):
         mark = self._marks[tid]
         assert mark is not None, f"trace {tid} still capturing"
         start = getattr(self, "_starts", {}).get(tid, 0)
-        if all(uid in self.live for uid in range(start + 1, mark + 1)):
+        if all(
+            uid in self.live for uid in range(start + 1, mark + 1)
+        ):  # (membership tests only: no iteration of the live dict)
             return {}
-        return {uid: f"{t.dtype} {list(t.shape)}" for uid, t in self.live.items() if uid > mark and t.buf.alive}
+        live = list(
+            self.live.items()
+        )  # (a snapshot: test_p_store_rebuild_load's load thread replays while the main thread allocates)
+        return {uid: f"{t.dtype} {list(t.shape)}" for uid, t in live if uid > mark and t.buf.alive}
 
     def release_trace(self, md, tid):
         assert self._marks.get(tid) is not None, f"release_trace({tid}): not a finished capture"
@@ -1066,3 +1071,47 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
             assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r
     assert ("trace_mib_per_chip" in res) == (trace == "1"), res.keys()
     assert ("rebuild_trace_late_captures" in res) == late, res.keys()
+
+
+# ==================================================================================================== the rebuild under load (coordinator 12-04 ~07:10Z)
+def test_p_store_rebuild_load_dry(dk, monkeypatch, tmp_path):
+    """test_p_store_rebuild_load runs through on the fake device: the decode-like load thread (a captured add chain + a token read-back),
+    every arm (eager / traced / traced_loc) at every h, idle and loaded; its JSON: the eager arm's pieces ran eagerly (no replay of a
+    rebuild trace), the traced arms' pieces replayed; the main-thread call timers saw the load thread's calls not at all
+    """
+    for k in list(os.environ):
+        if k.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(k)
+    env = dict(
+        PSTORE_MODE="device",
+        PSTORE_OUT=str(tmp_path),
+        PSTORE_RB_HS="2048,4096",
+        PSTORE_CHUNK="1024",
+        PSTORE_REPS="1",
+        PSTORE_LOAD_PERIOD_MS="5",
+        PSTORE_LOAD_OPS="4",
+    )
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    mod = _load(monkeypatch, "rbload")
+    ccl = sys.modules[_PTT + ".ccl"]
+    monkeypatch.setattr(ccl, "configure", lambda: None, raising=False)
+    monkeypatch.setattr(ccl, "setup", lambda md: None, raising=False)
+    mod.test_p_store_rebuild_load(dk.md, {}, monkeypatch)
+    with open(os.path.join(str(tmp_path), f"pstore_rbload_{mod.R_}x{mod.C_}_1024.json")) as f:
+        res = json.load(f)
+    assert sorted(res["arms"]) == ["eager", "traced", "traced_loc"], res["arms"].keys()
+    assert res["load"]["replays_a_step"] >= 1
+    for arm, ra in res["arms"].items():
+        assert sorted(ra) == sorted(f"{h}/{m}" for h in (2048, 4096) for m in ("idle", "load")), ra.keys()
+        for key, rows in ra.items():
+            (r,) = rows
+            assert r["pieces"] >= 2 and r["host_ms"] >= 0, (arm, key, r)
+            calls = r["calls"]
+            if arm == "eager":  # (eager pieces: their programs, no rebuild replay on the main thread)
+                assert "execute_trace" not in calls and "gather_raw" in calls, (arm, key, calls)
+            else:  # (a piece = its table h2d + one replay; nothing eager)
+                assert calls["execute_trace"][0] == r["pieces"] and "gather_raw" not in calls, (arm, key, calls)
+                assert r["eager_pieces"] == 0, (arm, key, r)
+            if key.endswith("/idle"):
+                assert r["load_steps"] == 0, (arm, key, r)

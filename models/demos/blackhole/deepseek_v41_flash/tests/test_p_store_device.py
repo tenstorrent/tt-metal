@@ -1966,3 +1966,283 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
     kv.free()
     kb.free()
     store.free()
+
+
+# ==================================================================================================== the rebuild under a decode-like load
+# (coordinator 12-04 ~07:10Z: g4f2 [M .44] resume binds 4.0 s p50 / 24.1 s p90 with REBUILD_TRACE + KEYS_LOCALSEL under decode load, eager
+#  g4c 92 / 235 ms: a micro-repro. A second thread replays a decode-like trace and reads a token back (blocking) every ~40 ms while the
+#  main thread binds at h; per arm (eager SEL / traced / traced LOCALSEL) the host time of each call type on the main thread.)
+LOAD_PERIOD_MS = float(os.environ.get("PSTORE_LOAD_PERIOD_MS", "40"))
+LOAD_STEP_MS = float(os.environ.get("PSTORE_LOAD_STEP_MS", "30"))
+LOAD_OPS = int(os.environ.get("PSTORE_LOAD_OPS", "64"))
+LOAD_ARMS = [a for a in os.environ.get("PSTORE_LOAD_ARMS", "eager,traced,traced_loc").split(",") if a]
+
+
+class _DecodeLoad:
+    """a decode-like load on a second thread: a step = ``k`` replays of a captured chain of LOAD_OPS elementwise adds (k sized at setup
+    so a step is ~LOAD_STEP_MS of device time), then one blocking read of a tiny tensor (the token read-back); one step every
+    LOAD_PERIOD_MS (the rest of the period idle on the host)"""
+
+    def __init__(self, md, sync):
+        import threading
+
+        self.md, self.sync, self.keep = md, sync, []
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        rep = ttnn.ReplicateTensorToMesh(md)
+
+        def up(shape):
+            return ttnn.from_torch(
+                torch.ones(*shape),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=rep,
+            )
+
+        def buf(shape):
+            return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, dram)
+
+        self.x, self.t32 = up([1, 1, 1024, 2048]), up([1, 1, 32, 32])
+        self.y, self.z, self.tok = buf([1, 1, 1024, 2048]), buf([1, 1, 1024, 2048]), buf([1, 1, 32, 32])
+        self._body()  # (eager: every program built before the capture)
+        sync()
+        self.tid = ttnn.begin_trace_capture(md, cq_id=0)
+        self._body()
+        ttnn.end_trace_capture(md, self.tid, cq_id=0)
+        sync()
+        ts = []
+        for _ in range(3):
+            t = time.perf_counter()
+            ttnn.execute_trace(md, self.tid, cq_id=0, blocking=False)
+            sync()
+            ts.append(1e3 * (time.perf_counter() - t))
+        self.one_ms = sorted(ts)[1]
+        self.k = max(1, int(round(LOAD_STEP_MS / max(self.one_ms, 0.01))))
+        self.steps, self.step_ms, self._th = 0, [], None
+        self._stop = threading.Event()
+
+    def _keep(self, out, want):
+        if out is not want:  # (an op that ignored output_tensor: its output kept for the trace's life)
+            self.keep.append(out)
+
+    def _body(self):
+        a, b = self.y, self.z
+        self._keep(ttnn.add(self.x, self.x, output_tensor=a), a)
+        for _ in range(LOAD_OPS - 1):
+            self._keep(ttnn.add(a, self.x, output_tensor=b), b)
+            a, b = b, a
+        self._keep(ttnn.add(self.t32, self.t32, output_tensor=self.tok), self.tok)
+
+    def _run(self):
+        period = LOAD_PERIOD_MS / 1e3
+        while not self._stop.is_set():
+            t = time.perf_counter()
+            for _ in range(self.k):
+                ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
+            ttnn.to_torch(ttnn.get_device_tensors(self.tok)[0])  # (the token read-back: blocking)
+            dt = time.perf_counter() - t
+            self.steps += 1
+            self.step_ms.append(1e3 * dt)
+            self._stop.wait(max(0.0, period - dt))
+
+    def start(self):
+        import threading
+
+        self._stop.clear()
+        self.steps, self.step_ms = 0, []
+        self._th = threading.Thread(target=self._run, name="decode-load", daemon=True)
+        self._th.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._th is not None:
+            self._th.join(timeout=120)
+            assert not self._th.is_alive(), "decode-load thread did not stop"
+        self._th = None
+
+    def free(self):
+        ttnn.release_trace(self.md, self.tid)
+        for t in [self.x, self.t32, self.y, self.z, self.tok, *self.keep]:
+            if t.is_allocated():
+                ttnn.deallocate(t)
+
+
+def _call_timers(monkeypatch, views, main):
+    """host ms of each call type on the main thread only (the load thread's calls pass through untimed): h2d into a live buffer
+    (copy_host_to_device_tensor), h2d with an allocation (to_device), host tensors (from_torch), replays (execute_trace), allocations,
+    frees, and the eager path's programs / gathers"""
+    import threading
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    acc = {}
+
+    def wrap(name, fn):
+        def call(*a, **k):
+            if threading.get_ident() != main:
+                return fn(*a, **k)
+            t0 = time.perf_counter()
+            out = fn(*a, **k)
+            e = acc.setdefault(name, [0, 0.0])
+            e[0] += 1
+            e[1] += 1e3 * (time.perf_counter() - t0)
+            return out
+
+        return call
+
+    for nm in (
+        "copy_host_to_device_tensor",
+        "execute_trace",
+        "to_device",
+        "from_torch",
+        "allocate_tensor_on_device",
+        "deallocate",
+        "typecast",
+        "to_layout",
+        "embedding",
+    ):
+        monkeypatch.setattr(ttnn, nm, wrap(nm, getattr(ttnn, nm)))
+    monkeypatch.setattr(PV, "gather_raw", wrap("gather_raw", PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_runs", wrap("copy_runs", PS.copy_runs))
+    monkeypatch.setattr(PS, "copy_multi", wrap("copy_multi", PS.copy_multi))
+    for v in views:
+        for a in ("_bcast", "_g_tp", "_g_sp"):
+            if getattr(v, a, None) is not None:
+                monkeypatch.setattr(v, a, wrap(f"gather{a}", getattr(v, a)))
+    return acc
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((R_, C_), _params(), id=f"rbload-{R_}x{C_}")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(7200)
+def test_p_store_rebuild_load(mesh_device, device_params, monkeypatch):
+    """the bind at h (rebuild_views, the server's path) with and without a decode-like load on a second thread (_DecodeLoad), arms
+    ``eager`` (PONE_STORE_REBUILD_TRACE=0, SEL=1), ``traced`` (TRACE=1, LOCALSEL 0) and ``traced_loc`` (TRACE=1, LOCALSEL 1), one process
+    (two BlockKeyCaches: their traces captured with LOCALSEL 0 / 1): per (arm, h, load) the bind's host / synced ms, its pieces, the host
+    ms of every call type on the main thread (``other`` = the rest of the host time), the load's steps during the bind and their ms.
+    P not loaded (timing only, junk bytes, as test_p_store_rebuild_time)."""
+    import threading
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+    if MODE == "mock":
+        pytest.skip("the decode-like load is a captured trace: device only (the simulated Galaxy cannot capture)")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_SEL", "1")
+    pccl.configure()
+    pccl.setup(mesh_device)
+    maxseq = max(RB_HS) + CHUNK
+    t0 = time.time()
+    d = _D(mesh_device, maxseq=maxseq, layers=[2, 8, 14, 20], alloc_only=True)
+    store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))
+    store.warm()
+    kv = PV.KVCache(store)
+    kv.set_broadcast(lambda t: pccl.all_gather(t, 2, SP_AXIS))
+    kv.warm()
+    kv.warm_rebuild_all()
+    kv.set_broadcast_out(lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out))
+    kv.warm_rebuild_trace()
+    kbs = {}
+    for loc in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
+        kb = PV.BlockKeyCache(store, CHUNK, maxseq)
+        kb.set_gathers(lambda t: pccl.all_gather(t, 2, TP_AXIS), lambda t: pccl.all_gather(t, 2, SP_AXIS))
+        kb.warm()
+        kb.warm_rebuild_all()
+        kb.set_gathers_out(
+            lambda t, out: pccl.all_gather(t, 2, TP_AXIS, out=out),
+            lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out),
+        )
+        kb.warm_rebuild_trace()
+        kbs[loc] = kb
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", "0")
+    store.attach_kv_cache(kv)
+
+    def sync():
+        ttnn.synchronize_device(mesh_device)
+
+    load = _DecodeLoad(mesh_device, sync)
+    sync()
+    res = dict(
+        chunk=CHUNK,
+        maxseq=maxseq,
+        hs=RB_HS,
+        user=USER,
+        setup_s=round(time.time() - t0, 1),
+        load=dict(
+            period_ms=LOAD_PERIOD_MS,
+            step_ms_target=LOAD_STEP_MS,
+            ops=LOAD_OPS,
+            replay_ms=round(load.one_ms, 3),
+            replays_a_step=load.k,
+        ),
+        arms={},
+    )
+    logger.info(f"PSTORE_RBLOAD setup: {json.dumps(res, default=str)}")
+    arm_env = {"eager": ("0", "0"), "traced": ("1", "0"), "traced_loc": ("1", "1")}
+    reps = max(1, int(os.environ.get("PSTORE_REPS", "2")))
+    main = threading.get_ident()
+    for arm in LOAD_ARMS:
+        trace_on, loc = arm_env[arm]
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", trace_on)
+        store.attach_key_block(kbs[loc])
+        ra = res["arms"][arm] = {}
+        for h in RB_HS:
+            for loaded in (False, True):
+                rows = []
+                for _ in range(reps):
+                    store.bind(USER, None, 0, h + CHUNK)  # (the user's pages to h + CHUNK)
+                    store.finish()
+                    sync()
+                    if loaded:
+                        load.start()
+                        time.sleep(0.5)  # (steady state: a few load steps queued / done)
+                    s0 = load.steps
+                    with monkeypatch.context() as mp:
+                        acc = _call_timers(mp, (kv, kbs[loc]), main)
+                        tb = time.perf_counter()
+                        store.bind(USER, None, h, h + CHUNK)  # (the server's path: rebuild_views at bind)
+                        tbh = time.perf_counter()
+                    steps_in = load.steps - s0
+                    step_ms = list(load.step_ms[s0 : load.steps])
+                    if loaded:
+                        load.stop()
+                    sync()
+                    tsy = time.perf_counter()
+                    sf = store.finish()
+                    host = 1e3 * (tbh - tb)
+                    timed = sum(v[1] for v in acc.values())
+                    pcs = int(sf.get("rebuild_kv_pieces", 0)) + int(sf.get("rebuild_key_pieces", 0))
+                    rows.append(
+                        dict(
+                            host_ms=round(host, 2),
+                            synced_ms=round(1e3 * (tsy - tb), 2),
+                            host_ms_per_1k=round(host / (h / 1024), 4),
+                            pieces=pcs,
+                            calls={k: [v[0], round(v[1], 2)] for k, v in sorted(acc.items())},
+                            other_ms=round(host - timed, 2),
+                            eager_pieces=int(sf.get("rebuild_eager_pieces", 0)),
+                            load_steps=steps_in,
+                            load_step_ms=[round(x, 1) for x in step_ms[:8]],
+                        )
+                    )
+                key = f"{h}/{'load' if loaded else 'idle'}"
+                ra[key] = rows
+                logger.info(
+                    f"PSTORE_RBLOAD {arm} h={h} {'load' if loaded else 'idle'}: {json.dumps(rows, default=str)}"
+                )
+    json.dump(res, open(os.path.join(OUT, f"pstore_rbload_{R_}x{C_}_{CHUNK}.json"), "w"), indent=1, default=str)
+    logger.info(f"PSTORE_RESULT rbload: {json.dumps(res, default=str)}")
+    load.free()
+    kv.free()
+    for kb in kbs.values():
+        kb.free()
+    store.free()
