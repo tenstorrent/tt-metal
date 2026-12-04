@@ -8,8 +8,9 @@
 // DRAM cores have translated coordinates outside the grid (x >= 17 or y >= 12), so these tests check:
 // 1. A message carrying the sender's physical coordinates lands in that mailbox word, from Tensix, ERISC and DRISC.
 // 2. A message carrying an ERISC's or DRISC's translated coordinates changes no mailbox word.
-// ARC firmware that handles PMM messages takes the record: it clears the mailbox word and then the record's magic.
-// Without such firmware, both keep what was written. The tests accept either.
+// ARC firmware handles PMM messages when it publishes device events and NOC translation is on. It then takes the
+// record: it clears the mailbox word and then the record's magic, and raises an event. Otherwise both keep what was
+// written. The tests expect whichever applies.
 // Each test clears the words it uses, before and after, so it leaves no message behind for ARC firmware.
 
 #include <gtest/gtest.h>
@@ -99,7 +100,11 @@ protected:
             events_.reset();
             log_info(tt::LogTest, "No device events from KMD: {}", e.what());
         }
-        log_info(tt::LogTest, "Device events {}", events_ ? "checked" : "not checked");
+        // ARC firmware forwards tile records only when it publishes events and NOC translation is on.
+        arc_handles_pmm_ =
+            events_ != nullptr &&
+            MetalContext::instance().get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(chip_);
+        log_info(tt::LogTest, "ARC firmware {} PMM messages", arc_handles_pmm_ ? "handles" : "does not handle");
     }
 
     // After ARC took s's record: finds the event it raised, and checks it and the record left in s's L1.
@@ -325,7 +330,7 @@ protected:
         clear_slot(p);
         const std::vector<uint32_t> before = snapshot();
         const uint32_t sent = send(s, p) & arc_pmm_mailbox_mask;
-        const bool taken = arc_took_record(s, p);
+        const bool taken = arc_handles_pmm_ && arc_took_record(s, p);
         const uint32_t word = read_slot(p);
         const uint32_t magic = read_record_magic(s);
         clear_slot(p);
@@ -340,12 +345,20 @@ protected:
             word,
             sent,
             magic,
-            taken ? "ARC took the record" : "no ARC handler, the message is still in the mailbox");
-        if (!taken) {
+            taken             ? "ARC took the record"
+            : arc_handles_pmm_ ? "ARC did not take the record"
+                               : "no ARC handler, the message is still in the mailbox");
+        if (arc_handles_pmm_) {
+            // ARC clears the mailbox word even when it rejects the record, and the magic only when it takes it.
+            EXPECT_TRUE(taken) << s.name
+                               << (word == 0 ? ": ARC cleared the mailbox word but rejected the record"
+                                             : ": ARC did not take the record");
+            if (taken) {
+                expect_event(s, p);
+            }
+        } else {
             EXPECT_EQ(word, sent) << s.name << ": message with physical coordinates did not land";
             EXPECT_EQ(magic, tile_event_record_magic) << s.name << ": record magic changed";
-        } else {
-            expect_event(s, p);
         }
         std::vector<uint32_t> after = snapshot();
         after[arc_pmm_grid_x * p.y + p.x] = before[arc_pmm_grid_x * p.y + p.x];
@@ -465,6 +478,7 @@ protected:
     tt_cxy_pair arc_{};
     // Null when KMD or ARC firmware does not publish device events.
     std::unique_ptr<tt::umd::DeviceEventReader> events_;
+    bool arc_handles_pmm_ = false;
 };
 
 // Baseline: a Tensix kernel's message lands like the BRISC halt handler's. Past a harvested column a Tensix's physical
