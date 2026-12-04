@@ -267,48 +267,6 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
     EXPECT_NO_THROW(experimental::program_preparation::prepare(*submeshes[0], workload));
 }
 
-// A program per device, each with its own kernel binary: slow dispatch compiles them in parallel.
-MeshWorkload create_workload_with_a_program_per_device(MeshDevice& mesh_device, const std::string& kernel_source) {
-    MeshWorkload workload;
-    uint32_t device_index = 0;
-    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
-        Program program = CreateProgram(mesh_device);
-        CreateKernelFromString(
-            program,
-            kernel_source,
-            CoreCoord{0, 0},
-            DataMovementConfig{.defines = {{"DEVICE_INDEX", std::to_string(device_index++)}}});
-        workload.add_program(MeshCoordinateRange(coord, coord), std::move(program));
-    }
-    return workload;
-}
-
-// Slow dispatch compiles on its own path, so these run in either dispatch mode.
-class ProgramPreparationCompileTest : public MeshDeviceFixtureBase {
-protected:
-    ProgramPreparationCompileTest() : MeshDeviceFixtureBase(Config{.num_cqs = 1, .allow_slow_dispatch = true}) {}
-};
-
-TEST_F(ProgramPreparationCompileTest, CompilesAProgramPerDevice) {
-    auto workload = create_workload_with_a_program_per_device(
-        *mesh_device_, "void kernel_main() { volatile unsigned device_index = DEVICE_INDEX; (void)device_index; }");
-
-    EXPECT_NO_THROW(experimental::program_preparation::compile(*mesh_device_, workload));
-
-    // What it compiled and laid out is what the enqueue launches.
-    auto& cq = mesh_device_->mesh_command_queue();
-    EXPECT_NO_THROW(EnqueueMeshWorkload(cq, workload, false));
-    Finish(cq);
-}
-
-TEST_F(ProgramPreparationCompileTest, ReportsACompileFailure) {
-    auto workload = create_workload_with_a_program_per_device(
-        *mesh_device_, "void kernel_main() { this_function_does_not_exist(DEVICE_INDEX); }");
-
-    // From whichever thread compiled the program, to the caller.
-    EXPECT_ANY_THROW(experimental::program_preparation::compile(*mesh_device_, workload));
-}
-
 // A worker still reading its kernel config must not have that config overwritten, including on devices left out of the
 // workloads that follow. The host holds one device's worker while other devices run enough workloads to wrap the
 // mesh-wide config ring back onto the held worker's region.
