@@ -24,7 +24,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         .value("Silu", RoutedExpertActivation::Silu)
         .value("SwiGluOai", RoutedExpertActivation::SwiGluOai)
         .value("SituGlu", RoutedExpertActivation::SituGlu)
-        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu);
+        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu)
+        .value("ReluGlu", RoutedExpertActivation::ReluGlu);
 
     // The worker rectangle this op fixes regardless of device grid. Exported so a hybrid forward can
     // pass moe_fused_swiglu the same grid -- that op defaults to the whole device instead -- without
@@ -62,7 +63,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             activation (ttnn.RoutedExpertActivation, optional):
                 Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 / gpt-oss),
                 SituGlu (tanh-capped, Kimi K3; Blackhole only), or ClampedSiluGlu
-                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only).
+                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only), or ReluGlu
+                (relu(gate) * up; ReLU^2 with gate == up, Amazon Ergo).
 
             l1_end (int, optional): L1 address the op's circular buffers must end below; 0 (default)
                 uses the whole L1. Pass the lowest address of buffers kept resident in L1

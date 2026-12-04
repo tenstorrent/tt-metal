@@ -79,10 +79,10 @@
 // in the op called. The program factory sets exactly one variant define; each variant
 // caches as a distinct program, so a stray second define would mean wrong numerics with no
 // host-side signal.
-#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU)) > 1
-#error "SWIGLU_OAI, SITU_GLU and CLAMPED_SILU_GLU are mutually exclusive activation variants"
+#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU) + defined(RELU_GLU)) > 1
+#error "SWIGLU_OAI, SITU_GLU, CLAMPED_SILU_GLU and RELU_GLU are mutually exclusive activation variants"
 #endif
-#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU)
+#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU) || defined(RELU_GLU)
 #define FUSED_BINARY_ACT 1
 #endif
 
@@ -105,6 +105,11 @@
 #ifdef CLAMPED_SILU_GLU
 // Computes silu(min(gate,L)) * clamp(up,±L). Bakes ClampedSiluGluConfigDsV4 (limit=10.0).
 #include "api/compute/clamped_silu_glu.h"
+#endif
+
+#ifdef RELU_GLU
+// Computes relu(gate) * up.
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/relu_glu_sfpu.h"
 #endif
 
 // Plain SiLU (no variant define): evaluate silu(gate) * up as one binary SFPU op over the raw
@@ -776,6 +781,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
 // clamped_silu_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() clamped_silu_glu_tile_init()
 #define BINARY_ACT_TILE(fp32, g, u, o) clamped_silu_glu_tile(g, u, o)
+#elif defined(RELU_GLU)
+#define BINARY_ACT_INIT() relu_glu_tile_init()
+#define BINARY_ACT_TILE(fp32, g, u, o) relu_glu_tile(g, u, o)
 #elif defined(FAST_SILU_GLU)
 #define BINARY_ACT_INIT() fast_silu_glu_tile_init()
 #define BINARY_ACT_TILE(fp32, g, u, o) fast_silu_glu_tile(g, u, o)

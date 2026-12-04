@@ -57,6 +57,8 @@ enum class RoutedExpertActivation : uint8_t {
     SituGlu = 2,
     // clamped SiLU-GLU: silu(min(gate,L)) * clamp(up,±L)  (DeepSeek V4)
     ClampedSiluGlu = 3,
+    // ReLU-GLU: relu(gate) * up; gate == up weights gives ReLU^2  (Amazon Ergo)
+    ReluGlu = 4,
 };
 
 // Attributes (the constants known at host time).

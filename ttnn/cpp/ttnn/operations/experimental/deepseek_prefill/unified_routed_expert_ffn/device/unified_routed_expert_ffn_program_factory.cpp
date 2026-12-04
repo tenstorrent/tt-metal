@@ -1220,6 +1220,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // Clamped SiLU-GLU (DeepSeek V4), with limit=10.0 (ClampedSiluGluConfigDsV4) baked
         // into the kernel.
         compute_defines.emplace_back("CLAMPED_SILU_GLU", "1");
+    } else if (op.activation == RoutedExpertActivation::ReluGlu) {
+        compute_defines.emplace_back("RELU_GLU", "1");
     }
     if (fuse_bias) {
         // FUSE_BIAS: add gate/up bias (broadcast across rows) before the fused binary
