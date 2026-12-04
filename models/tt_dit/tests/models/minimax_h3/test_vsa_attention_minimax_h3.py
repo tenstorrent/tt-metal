@@ -631,8 +631,14 @@ def test_vsa_attention(
     perf_only,
     reset_seeds,
     monkeypatch,
+    request,
 ) -> None:
-    """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only."""
+    """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+
+    Every run logs one ``VSA_ATTENTION_RESULT`` line (arch, mesh, test id, arm, rows, prefix share, padded length, the
+    requested TDP limit, warm-run timing, and for VSA perf runs the prepass / sparse op times on their own), so one parser turns
+    any set of runs, on either arch, into the VSA vs dense table. ``VSA_ATTENTION_REPEATS=N`` times N more warm runs.
+    """
     if attention == "dense" and not perf_only:
         pytest.skip("the oracle is VSA; dense attention correctness is test_minimax_h3_attention")
     vsa = attention == "vsa"
@@ -775,17 +781,63 @@ def test_vsa_attention(
     tt_out = run_attention()
     host_ms["warm run"] = (time.perf_counter() - t0) * 1e3
     signpost("stop")
-    if repeats := int(os.environ.get("VSA_ATTENTION_REPEATS", "0")):  # N more warm runs for a median / min / max
+    repeats = int(os.environ.get("VSA_ATTENTION_REPEATS", "0"))
+    times = [host_ms["warm run"]]
+    if repeats:  # N more warm runs for a median / min / max
         times = []
         for _ in range(repeats):
             ttnn.deallocate(tt_out)
             t0 = time.perf_counter()
             tt_out = run_attention()
             times.append((time.perf_counter() - t0) * 1e3)
-        logger.info(
-            f"{attention} warm runs: n={repeats} median={statistics.median(times):.3f} ms "
-            f"min={min(times):.3f} max={max(times):.3f}"
+
+    def timed(fn) -> float:
+        """Median host time of `fn` (already warm), over the same number of runs as the layer."""
+        samples = []
+        for _ in range(max(repeats, 1)):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            out = fn()
+            ttnn.synchronize_device(mesh_device)
+            samples.append((time.perf_counter() - t0) * 1e3)
+            ttnn.deallocate(out)
+        return statistics.median(samples)
+
+    breakdown = ""
+    if vsa and perf_only:  # check mode wraps _sparse_attention to capture the mask, so time the pieces in perf only
+        # The two VSA pieces on their own, on Q / K / V sharded as the module shards them: the pre-pass (pooling,
+        # coarse attention, top-k block mask) and the sparse op (fine attention over the kept blocks and the exempt
+        # rows). The rest of the layer (projections, norms, RoPE, gate, to_out) is what is left of the layer time.
+        qkv = [
+            bf16_tensor_2dshard(
+                torch.randn(1, NUM_HEADS, rung, HEAD_DIM), device=mesh_device, shard_mapping={sp_axis: 2, tp_axis: 1}
+            )
+            for _ in range(3)
+        ]
+
+        def prepass_only() -> ttnn.Tensor:
+            routing = tt_model.vsa_prepass(*qkv)
+            ttnn.deallocate(routing["coarse_out"])
+            return routing["block_mask"]
+
+        routing = tt_model.vsa_prepass(*qkv)
+        ttnn.deallocate(prepass_only())
+        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing))
+        breakdown = (
+            f" prepass_ms={timed(prepass_only):.3f}"
+            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing)):.3f}"
         )
+        for tensor in (*qkv, routing["block_mask"], routing["coarse_out"]):
+            ttnn.deallocate(tensor)
+
+    mesh = f"{'x'.join(map(str, tuple(mesh_device.shape)))}_sp{sp_axis}_tp{tp_axis}_nl{num_links}_fsdp{int(is_fsdp)}"
+    logger.info(
+        f"VSA_ATTENTION_RESULT arch={str(mesh_device.arch()).split('.')[-1].lower()} mesh={mesh} "
+        f"id={request.node.callspec.id} arm={attention} rows={seq_len} prefix_rows={sum(prefix_segments)} "
+        f"prefix_pct={100 * sum(prefix_segments) / seq_len:.1f} padded={rung} "
+        f"tdp_w={os.environ.get('TT_METAL_TDP_LIMIT_WATTS', 'default')} n={len(times)} "
+        f"median_ms={statistics.median(times):.3f} min_ms={min(times):.3f} max_ms={max(times):.3f}{breakdown}"
+    )
     logger.info(f"{attention} host times:\n" + format_host_times(host_ms))
     if perf_only:
         return
