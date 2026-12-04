@@ -4,11 +4,14 @@
 """Device-time perf gates for ttnn.experimental.indexer_fused on a Blackhole QuietBox 2.
 
 The sparse MLA indexer stem of Kimi K3.1 (NoPE) and GLM-5.3 (interleaved RoPE + Hadamard) at production precision
-(bfloat8_b wk / wq_b, HiFi2, fp32 DEST), 640 rows per device, the whole box as the production TP ring of 4 (1x4 under
-FABRIC_2D_TORUS_XY, 2 links), the fabric opened at each model's production packet payload. Each case: an eager call (compile; outputs and cache write checked), one traced call, one
-discarded replay, then REPLAYS back-to-back replays in one real-time profiler window; the gate is the median device
-time of the op's program (the slowest device per replay) within +/- MARGIN of the case's expected time. A case faster
-than the band fails too: update its number, so the gate stays tight.
+(bfloat8_b wk / wq_b, HiFi2, fp32 DEST), the whole box as a TP group of 4 (1x4, 2 links), the fabric opened at each
+model's production packet payload. At the rows per SP chip of three 4x4-stage chunks: 2560 tokens (640 rows, also the
+8x4 at 5120), 10240 (_10k: 2560 rows) and 512 (_512: 128 rows). On the TP ring (FABRIC_2D_TORUS_XY, topology=Ring) and on
+the TP line (FABRIC_2D, topology=Linear: the 4x4 prefill stage's TP axis). Each case: an eager call (compile; outputs
+and cache write checked), one traced call, one discarded replay, then REPLAYS back-to-back replays in one real-time
+profiler window; the gate is the median device time of the op's program (the slowest device per replay) at most
+MARGIN above the case's expected time. It fails only on a regression: a box faster than the one the numbers come from
+passes, and a case more than MARGIN faster is logged so its number can be tightened.
 """
 
 import statistics
@@ -29,24 +32,46 @@ TRACE_REGION_BYTES = 1 << 20
 MESH = (1, 4)
 KERNELS = "experimental/indexer_fused/device/kernels/"
 
+MODELS = {
+    "kimi_k31": ((1792, 1536, 4096), "nope", "kimi_k3_1"),
+    "glm_53": ((1536, 2048, 4096), "rope_hadamard", "glm_5_3"),
+}
+CHUNK_ROWS = {"": 640, "_10k": 2560, "_512": 128}  # rows per SP chip of the 2560-, 10240- and 512-token chunks
 # name: (per-device (hidden_states, wq_b) shapes, variant, model)
 PERF_CASES = {
-    "kimi_k31": (((1, 1, 640, 1792), (1536, 4096)), "nope", "kimi_k3_1"),
-    "glm_53": (((1, 1, 640, 1536), (2048, 4096)), "rope_hadamard", "glm_5_3"),
+    f"{name}{suffix}": (((1, 1, rows, hs), (q, n)), variant, model)
+    for name, ((hs, q, n), variant, model) in MODELS.items()
+    for suffix, rows in CHUNK_ROWS.items()
+}
+TOPOLOGIES = {
+    "ring": (ttnn.FabricConfig.FABRIC_2D_TORUS_XY, ttnn.Topology.Ring),
+    "line": (ttnn.FabricConfig.FABRIC_2D, ttnn.Topology.Linear),
 }
 
-# Expected device time [ns] per case: CI QuietBox 2, medians of back-to-back traced replays.
+# Expected device time [ns] per (topology, case): medians of back-to-back traced replays on a QuietBox 2. The 640-row
+# ring cases from the CI QuietBox 2; the others the slowest median of three runs on another QuietBox 2 (the 640-row ring
+# cases matched CI there within 1%). Cases without an entry measure and skip.
 EXPECTED_NS = {
-    "kimi_k31": 29_500,
-    "glm_53": 50_900,
+    ("ring", "kimi_k31"): 29_500,
+    ("ring", "glm_53"): 50_900,
+    ("ring", "kimi_k31_10k"): 84_800,
+    ("ring", "glm_53_10k"): 170_100,
+    ("ring", "kimi_k31_512"): 24_600,
+    ("ring", "glm_53_512"): 35_200,
+    ("line", "kimi_k31"): 33_900,
+    ("line", "glm_53"): 51_100,
+    ("line", "kimi_k31_10k"): 86_400,
+    ("line", "glm_53_10k"): 170_100,
+    ("line", "kimi_k31_512"): 27_500,
+    ("line", "glm_53_512"): 35_200,
 }
 
 
-def perf_device_params(model):
+def perf_device_params(model, fabric_config):
     router = ttnn._ttnn.fabric.FabricRouterConfig()
     router.max_packet_payload_size_bytes = model_fabric_payload(model)
     return {
-        "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        "fabric_config": fabric_config,
         "fabric_router_config": router,
         "require_exact_physical_num_devices": True,
         "trace_region_size": TRACE_REGION_BYTES,
@@ -77,7 +102,8 @@ def traced_device_ns(mesh_device, run_once):
         for record in records:
             if any(KERNELS in source.replace("\\", "/") for source in record["kernel_sources"]):
                 per_chip.setdefault(record["chip_id"], []).append(record["duration_ns"])
-        num_chips = mesh_device.get_num_devices()
+        # The chips this process drives: all of them, except on a mesh two hosts share.
+        num_chips = sum(1 for _ in mesh_device.get_view().get_local_mesh_coord_range())
         assert len(per_chip) == num_chips and all(REPLAYS <= len(d) <= REPLAYS + 1 for d in per_chip.values()), (
             f"expected {REPLAYS} indexer_fused records on each of {num_chips} devices, got "
             f"{ {chip: len(d) for chip, d in per_chip.items()} }"
@@ -88,17 +114,42 @@ def traced_device_ns(mesh_device, run_once):
     return statistics.median(durations), durations, traced
 
 
+def gate(label, median_ns, durations, expected_ns):
+    logger.info(
+        f"INDEXER-FUSED-PERF {label}: median {median_ns / 1e3:.2f} us over {REPLAYS} replays "
+        f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f}), expected "
+        f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}"
+    )
+    if expected_ns is None:
+        pytest.skip(f"{label}: no expected device time yet; measured {median_ns:.0f} ns")
+    upper = expected_ns * (1 + MARGIN)
+    assert_perf_gate(
+        median_ns <= upper,
+        f"{label}: device time {median_ns:.0f} ns above {upper:.0f} ns (expected {expected_ns} ns + {MARGIN:.0%}): "
+        "a regression",
+    )
+    if median_ns < expected_ns * (1 - MARGIN):
+        logger.warning(
+            f"{label}: device time {median_ns:.0f} ns is more than {MARGIN:.0%} below the expected {expected_ns} ns; "
+            "update the expected time if this box is the reference"
+        )
+
+
 @run_for_blackhole("indexer_fused perf gates are Blackhole numbers")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("LLK asserts perturb kernel timing; perf checks are not meaningful with them.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 @pytest.mark.parametrize(
-    "case_name, device_params",
-    [pytest.param(name, perf_device_params(case[2]), id=name) for name, case in PERF_CASES.items()],
+    "topology, case_name, device_params",
+    [
+        pytest.param(topology, name, perf_device_params(case[2], fabric), id=f"{topology}-{name}")
+        for topology, (fabric, _) in TOPOLOGIES.items()
+        for name, case in PERF_CASES.items()
+    ],
     indirect=["device_params"],
 )
-def test_indexer_fused_perf(mesh_device, case_name):
+def test_indexer_fused_perf(mesh_device, topology, case_name):
     require_realtime_profiler("indexer_fused perf checks")
     inputs, variant, model = PERF_CASES[case_name]
     payload = ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes()
@@ -113,7 +164,7 @@ def test_indexer_fused_perf(mesh_device, case_name):
         variant=variant,
         fp32_dest_acc_en=True,
         sp_axis=0,
-        topology=ttnn.Topology.Ring,
+        topology=TOPOLOGIES[topology][1],
         num_links=2,
         mesh_device=mesh_device,
     )
@@ -129,20 +180,7 @@ def test_indexer_fused_perf(mesh_device, case_name):
 
     check(case.call(), "eager")  # compile + program cache
 
-    label = f"qb2 ring {case_name}"
+    label = f"qb2 {topology} {case_name} (fabric payload {payload} B)"
     median_ns, durations, traced = traced_device_ns(mesh_device, case.call)
     check(traced, "traced")
-
-    expected_ns = EXPECTED_NS[case_name]
-    logger.info(
-        f"INDEXER-FUSED-PERF {label}: median {median_ns / 1e3:.2f} us over {REPLAYS} replays "
-        f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f}), expected "
-        f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}, fabric payload {payload} B"
-    )
-    assert expected_ns is not None, f"{label}: no expected device time yet; measured {median_ns:.0f} ns"
-    lower, upper = expected_ns * (1 - MARGIN), expected_ns * (1 + MARGIN)
-    assert_perf_gate(
-        lower <= median_ns <= upper,
-        f"{label}: device time {median_ns:.0f} ns outside [{lower:.0f}, {upper:.0f}] ns "
-        f"(expected {expected_ns} ns +/- {MARGIN:.0%}); a faster op needs its expected time updated",
-    )
+    gate(label, median_ns, durations, EXPECTED_NS.get((topology, case_name)))

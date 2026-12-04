@@ -335,20 +335,13 @@ enum : uint32_t {
     COUNT
 };
 }
-// SCRATCH_ADDR: the exchange scratch (a Buffer* slot the hit hook rewrites); the send entries start at it
-// (planner::kSendOffsetTiles == 0). LAND_*: byte offsets of the landing zones from it, fixed by the plan. CELLS: the
-// tail, (x, y) virtual coords per A cell, 2 * num_cells words.
+// CELLS: the tail, (x, y) virtual coords per A cell, 2 * num_cells words.
 namespace port_reader_common {
 enum : uint32_t {
     KV_ADDR,
     P,
     S,
     MAILBOX_ADDR,
-    SCRATCH_ADDR,
-    LAND_K_FWD,
-    LAND_K_BWD,
-    LAND_W_FWD,
-    LAND_W_BWD,
     ARRIVE_K_FWD,
     ARRIVE_K_BWD,
     ARRIVE_W_FWD,

@@ -33,7 +33,6 @@ IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDev
 //
 // resources: the mesh's indexer_fused_resources.
 // output_tensors: preallocated [q, weights], either may be None.
-// scratch_tensor: the exchange scratch (indexer_fused_scratch_tensor); allocated per call when absent.
 // Returns (q, weights). Refusals: UnsupportedAxisValue (support contract), std::invalid_argument (ValueError).
 std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& hidden_states,
@@ -58,28 +57,6 @@ std::tuple<Tensor, Tensor> indexer_fused(
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear,
     std::optional<int32_t> num_links = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
-    const std::optional<Tensor>& scratch_tensor = std::nullopt);
-
-// The exchange scratch a call with these arguments uses, for passing as scratch_tensor on later calls.
-Tensor indexer_fused_scratch_tensor(
-    const Tensor& hidden_states,
-    const Tensor& qr,
-    const Tensor& wk,
-    const Tensor& k_norm_weight,
-    const Tensor& k_norm_bias,
-    const Tensor& wq_b,
-    const Tensor& weights_proj,
-    const Tensor& index_kv_cache,
-    int32_t layer_idx,
-    int32_t num_layers,
-    int32_t sp_axis,
-    int32_t tp_axis,
-    double epsilon = 1e-6,
-    const std::optional<std::map<std::string, Tensor>>& rope_tensors = std::nullopt,
-    const std::optional<Tensor>& rotation = std::nullopt,
-    tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear,
-    std::optional<int32_t> num_links = std::nullopt,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt);
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt);
 
 }  // namespace ttnn::experimental

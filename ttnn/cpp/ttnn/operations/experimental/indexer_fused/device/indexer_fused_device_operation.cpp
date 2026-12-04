@@ -4,15 +4,20 @@
 #include "indexer_fused_device_operation.hpp"
 
 #include <array>
+#include <functional>
+#include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused {
@@ -77,7 +82,7 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         return;
     }
     const Buffer* out = given->buffer();
-    const std::array<const Tensor*, 13> inputs{
+    const std::array<const Tensor*, 12> inputs{
         &t.hidden_states,
         &t.qr,
         &t.wk,
@@ -89,7 +94,6 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         &t.slot_idx,
         &t.kv_actual_global,
         &t.valid_global,
-        &t.scratch,
         &t.mailbox};
     for (const Tensor* in : inputs) {
         require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
@@ -102,45 +106,43 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
     }
 }
 
-// The exchange scratch is the call's own memory: on the call's mesh and sharing no memory (buffer type and per-bank
-// address range) with an input or an output. Checked on every call, hits included: the key holds its spec only.
-void refuse_shared_scratch(const IndexerFusedInputs& t) {
-    require(
-        t.scratch.device() == t.hidden_states.device(),
-        "indexer_fused: scratch_tensor must be on the mesh of hidden_states");
-    const Buffer* scratch = t.scratch.buffer();
-    auto overlaps = [scratch](const Tensor& other) {
-        const Buffer* b = other.buffer();
-        if (b == scratch) {
-            return true;
-        }
-        if (b->buffer_type() != scratch->buffer_type()) {
-            return false;
-        }
-        const uint64_t s0 = scratch->address();  // smuggled-rta-ok: overlap check only, never a kernel argument
-        const uint64_t b0 = b->address();        // smuggled-rta-ok: overlap check only, never a kernel argument
-        return s0 < b0 + b->aligned_size_per_bank() && b0 < s0 + scratch->aligned_size_per_bank();
-    };
-    for (const Tensor* in :
-         {&t.hidden_states,
-          &t.qr,
-          &t.wk,
-          &t.k_norm_weight,
-          &t.k_norm_bias,
-          &t.wq_b,
-          &t.weights_proj,
-          &t.index_kv_cache,
-          &t.slot_idx,
-          &t.kv_actual_global,
-          &t.valid_global,
-          &t.mailbox}) {
-        require(!overlaps(*in), "indexer_fused: scratch_tensor must not share memory with an input");
-    }
-    for (const auto* opt :
-         {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation, &t.q_output, &t.weights_output}) {
+// On the mesh of hidden_states and stored on every device of it: the programs launch on the coordinates the tensors
+// occupy, and every chip waits on its TP neighbours. Checked on every call, hits included.
+void check_on_full_mesh(const IndexerFusedInputs& t) {
+    const auto* mesh = t.hidden_states.device();
+    auto check = [mesh](const Tensor& x, std::string_view name) {
+        require(x.device() == mesh, "indexer_fused: {} must be on the mesh of hidden_states", name);
         require(
-            !opt->has_value() || !overlaps(**opt),
-            "indexer_fused: scratch_tensor must not share memory with an input or an output");
+            x.device_storage().get_coords().size() == mesh->num_devices(),
+            "indexer_fused: {} must be stored on every device of the mesh ({} of {})",
+            name,
+            x.device_storage().get_coords().size(),
+            mesh->num_devices());
+    };
+    for (const auto& [name, x] : std::initializer_list<std::pair<std::string_view, const Tensor*>>{
+             {"hidden_states", &t.hidden_states},
+             {"qr", &t.qr},
+             {"wk", &t.wk},
+             {"k_norm_weight", &t.k_norm_weight},
+             {"k_norm_bias", &t.k_norm_bias},
+             {"wq_b", &t.wq_b},
+             {"weights_proj", &t.weights_proj},
+             {"index_kv_cache", &t.index_kv_cache},
+             {"slot_idx", &t.slot_idx},
+             {"kv_actual_global", &t.kv_actual_global},
+             {"valid_global", &t.valid_global}}) {
+        check(*x, name);
+    }
+    for (const auto& [name, opt] : std::initializer_list<std::pair<std::string_view, const std::optional<Tensor>*>>{
+             {"cos_matrix", &t.cos_matrix},
+             {"sin_matrix", &t.sin_matrix},
+             {"trans_matrix", &t.trans_matrix},
+             {"rotation", &t.rotation},
+             {"output_tensor (q)", &t.q_output},
+             {"output_tensor (weights)", &t.weights_output}}) {
+        if (opt->has_value()) {
+            check(**opt, name);
+        }
     }
 }
 
@@ -215,20 +217,14 @@ IndexerFusedDeviceOperation::program_factory_t IndexerFusedDeviceOperation::sele
 
 void IndexerFusedDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    check_on_full_mesh(t);
     validate_outputs(attrs, t);
-    refuse_shared_scratch(t);
-    const TensorSpec scratch_spec = planner::exchange_scratch_spec(plan_of(attrs, t));
-    require(
-        t.scratch.tensor_spec() == scratch_spec,
-        "indexer_fused: scratch_tensor spec {} does not match the plan's {}",
-        t.scratch.tensor_spec(),
-        scratch_spec);
 }
 
 void IndexerFusedDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    check_on_full_mesh(t);
     validate_outputs(attrs, t);
-    refuse_shared_scratch(t);
 }
 
 ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
@@ -266,8 +262,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         t.index_kv_cache.tensor_spec(),
         t.slot_idx.tensor_spec(),
         t.kv_actual_global.tensor_spec(),
-        t.valid_global.tensor_spec(),
-        t.scratch.tensor_spec());
+        t.valid_global.tensor_spec());
     for (const auto* opt : {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation}) {
         hash = ttsl::hash::hash_objects(hash, opt->has_value());
         if (opt->has_value()) {
@@ -290,6 +285,24 @@ IndexerFusedDeviceOperation::spec_return_value_t IndexerFusedDeviceOperation::co
             ttnn::Shape({1, 1, rows, H}),
             TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG)),
     };
+}
+
+std::vector<TensorTopology> IndexerFusedDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    namespace common = ttnn::operations::ccl::common;
+    const TensorTopology& qr_topology = t.qr.tensor_topology();
+    TensorTopology q_topology = common::union_topology(
+        {std::cref(qr_topology), std::cref(t.wq_b.tensor_topology())}, qr_topology.mesh_coords());
+    const TensorTopology& hidden_topology = t.hidden_states.tensor_topology();
+    TensorTopology partial = common::union_topology(
+        {std::cref(hidden_topology), std::cref(t.weights_proj.tensor_topology())}, hidden_topology.mesh_coords());
+    std::optional<TensorTopology> weights_topology = common::reduce_scatter_output_topology(
+        partial,
+        attrs.tp_axis,
+        t.hidden_states.device()->shape(),
+        static_cast<uint32_t>(t.hidden_states.logical_shape().rank()),
+        2);
+    return {std::move(q_topology), std::move(weights_topology).value_or(std::move(partial))};
 }
 
 IndexerFusedDeviceOperation::tensor_return_value_t IndexerFusedDeviceOperation::create_output_tensors(

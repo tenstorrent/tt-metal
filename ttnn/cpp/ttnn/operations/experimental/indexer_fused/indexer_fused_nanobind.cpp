@@ -84,8 +84,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    const std::optional<Tensor>& scratch_tensor) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     const auto rope = rope_map_of(rope_tensors);
     const nb::gil_scoped_release release;
     return ttnn::experimental::indexer_fused(
@@ -111,8 +110,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         topology,
         num_links,
         compute_kernel_config,
-        output_tensors,
-        scratch_tensor);
+        output_tensors);
 }
 
 }  // namespace
@@ -125,9 +123,10 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         "IndexerFusedResources",
         R"doc(
         The state ttnn.experimental.indexer_fused keeps on one mesh between calls: four arrival counters on the A region,
-        the port ready counter and the port mailboxes (L1). Every call returns the counters to zero, so one object serves
-        any number of calls on its mesh, one at a time. Created by ttnn.experimental.indexer_fused_resources; freed when
-        the last reference goes, which must be after the last call that uses it has finished.
+        the port ready counter and the port mailboxes, in L1_SMALL when the mesh was opened with one (else L1, with a
+        warning). Every call returns the counters to zero, so one object serves any number of calls on its mesh, one at
+        a time. Created by ttnn.experimental.indexer_fused_resources; freed when the last reference goes, which must be
+        after the last call that uses it has finished.
         )doc");
 
     ttnn::bind_function<"indexer_fused_resources", "ttnn.experimental.">(
@@ -153,12 +152,12 @@ void bind_indexer_fused_operation(nb::module_& mod) {
 
         Args:
             hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, DRAM interleaved.
-            qr (ttnn.Tensor): (1, 1, S / G, Q) bfloat16, DRAM interleaved.
-            wk (ttnn.Tensor): (Hs, 128), same dtype as wq_b.
+            qr (ttnn.Tensor): (1, 1, S / G, Q) bfloat16 TILE, DRAM interleaved.
+            wk (ttnn.Tensor): (Hs, 128) TILE, DRAM interleaved, same dtype as wq_b.
             k_norm_weight (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
             k_norm_bias (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
-            wq_b (ttnn.Tensor): (Q, H * 128), bfloat8_b or bfloat16.
-            weights_proj (ttnn.Tensor): (Hs, H) bfloat16.
+            wq_b (ttnn.Tensor): (Q, H * 128) TILE, DRAM interleaved, bfloat8_b or bfloat16.
+            weights_proj (ttnn.Tensor): (Hs, H) bfloat16 TILE, DRAM interleaved.
             index_kv_cache (ttnn.Tensor): (U * L, 1, T_local, 128) bfloat8_b TILE in DRAM, written in place.
             slot_idx (ttnn.Tensor): cache slot of the user, element 0 of a uint32 ROW_MAJOR DRAM interleaved tensor
                 (read on device).
@@ -183,11 +182,6 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
-            scratch_tensor (ttnn.Tensor, optional): exchange scratch of the call
-                (ttnn.experimental.indexer_fused_scratch_tensor); allocated in L1 per call when None. Like any op's
-                intermediate buffers, a per-call scratch captured in a trace is reused by its replays, so nothing may
-                be allocated between capture and replay; a scratch that outlives the trace lifts that, at the cost of
-                L1 held between calls.
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
@@ -221,8 +215,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
-            nb::arg("output_tensors") = nb::none(),
-            nb::arg("scratch_tensor") = nb::none()),
+            nb::arg("output_tensors") = nb::none()),
         ttnn::gil_held_overload_t(
             &indexer_fused_any_rope,
             nb::arg("hidden_states"),
@@ -248,37 +241,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
-            nb::arg("output_tensors") = nb::none(),
-            nb::arg("scratch_tensor") = nb::none()));
-
-    ttnn::bind_function<"indexer_fused_scratch_tensor", "ttnn.experimental.">(
-        mod,
-        R"doc(
-        The exchange scratch tensor a call of ttnn.experimental.indexer_fused with these arguments uses (L1,
-        height-sharded on the call's A cells). Pass it as scratch_tensor to calls with the same arguments to skip the
-        per-call allocation or to keep a traced call's scratch alive. Takes
-        ttnn.experimental.indexer_fused's arguments without the three position tensors and refuses what it refuses.
-        )doc",
-        &ttnn::experimental::indexer_fused_scratch_tensor,
-        nb::arg("hidden_states"),
-        nb::arg("qr"),
-        nb::arg("wk"),
-        nb::arg("k_norm_weight"),
-        nb::arg("k_norm_bias"),
-        nb::arg("wq_b"),
-        nb::arg("weights_proj"),
-        nb::arg("index_kv_cache"),
-        nb::kw_only(),
-        nb::arg("layer_idx"),
-        nb::arg("num_layers"),
-        nb::arg("sp_axis"),
-        nb::arg("tp_axis"),
-        nb::arg("epsilon") = 1e-6,
-        nb::arg("rope_tensors") = nb::none(),
-        nb::arg("rotation") = nb::none(),
-        nb::arg("topology") = tt::tt_fabric::Topology::Linear,
-        nb::arg("num_links") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none());
+            nb::arg("output_tensors") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused

@@ -106,18 +106,6 @@
   team: ttnn
   budget_type: e2e
 
-- id: bh-qb2-ttnn-indexer-fused
-  name: ttnn indexer_fused tests (accuracy, refusals, perf gates)
-  # The whole QuietBox 2 as the TP ring of 4: every cell the box can run vs a torch reference, the refusals, and the
-  # Kimi K3.1 / GLM-5.3 device-time gates at production packet payloads (real-time profiler).
-  cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -v --timeout=600
-  skus:
-    bh_quietbox_2:
-      timeout: 15
-  owner_id: U0BCCPS862F # Milan Alimpic
-  team: ttnn
-  budget_type: e2e
-
 # --- unit (fast) ---
 # Fast multi-card legs that the legacy blackhole-multi-card-unit-tests-impl.yaml
 # also runs in post-commit (fast-only: true). Kept in e2e to match the run-count

@@ -108,7 +108,9 @@ void check_resources(const IndexerFusedResources& res, const tt::tt_metal::distr
     };
     namespace op = operations::experimental::indexer_fused;
     const CoreRangeSet a_region = op::resources_a_region(*mesh);
-    bool ok = res.mailbox.device() == mesh && res.mailbox.tensor_spec() == op::resources_mailbox_spec(*mesh) &&
+    const BufferType type = res.mailbox.memory_config().buffer_type();
+    bool ok = res.mailbox.device() == mesh && (type == BufferType::L1 || type == BufferType::L1_SMALL) &&
+              res.mailbox.tensor_spec() == op::resources_mailbox_spec(*mesh, type) &&
               on_mesh(res.ready, op::resources_port_row(*mesh));
     for (const auto& sem : res.arrive) {
         ok = ok && on_mesh(sem, a_region);
@@ -174,8 +176,7 @@ Resolved resolve(
     Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ComputeConfigDescriptor>& compute_kernel_config,
-    const IndexerFusedResources* resources,
-    bool with_plan) {
+    const IndexerFusedResources& resources) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
@@ -355,8 +356,29 @@ Resolved resolve(
     for (size_t i = 3; i < expect.size(); ++i) {
         require_on_mesh(*expect[i].tensor, mesh, expect[i].name);
     }
-    if (!with_plan) {
-        return r;  // nothing allocated, nothing planned
+    // The planner and the kernels assume 32 x 32 tiles of 16 x 16 faces in the default order.
+    std::vector<std::pair<const char*, const Tensor*>> tiled{
+        {"hidden_states", &hidden_states},
+        {"qr", &qr},
+        {"wk", &wk},
+        {"k_norm_weight", &k_norm_weight},
+        {"k_norm_bias", &k_norm_bias},
+        {"wq_b", &wq_b},
+        {"weights_proj", &weights_proj},
+        {"index_kv_cache", &index_kv_cache}};
+    for (size_t i = 3; i < expect.size(); ++i) {
+        tiled.emplace_back(expect[i].name, expect[i].tensor);
+    }
+    for (const auto& [name, t] : tiled) {
+        const tt::tt_metal::Tile& tile = t->tensor_spec().tile();
+        if (t->layout() != Layout::TILE || tile != tt::tt_metal::Tile() || tile.get_transpose_within_face() ||
+            tile.get_transpose_of_faces()) {
+            throw UnsupportedAxisValue(fmt::format(
+                "indexer_fused: {} must use the default 32x32 TILE layout (no transpose), got {} {}",
+                name,
+                t->layout(),
+                tile));
+        }
     }
 
     r.mesh = mesh;
@@ -374,16 +396,14 @@ Resolved resolve(
         .mesh_rows = mesh_shape[0],
         .mesh_cols = mesh_shape[1],
     };
-    if (resources != nullptr) {
-        check_resources(*resources, mesh);
-        const auto addr = [](const tt::tt_metal::GlobalSemaphore& sem) { return static_cast<uint32_t>(sem.address()); };
-        r.params.arrive_k_fwd_addr = addr(resources->arrive[0]);
-        r.params.arrive_k_bwd_addr = addr(resources->arrive[1]);
-        r.params.arrive_w_fwd_addr = addr(resources->arrive[2]);
-        r.params.arrive_w_bwd_addr = addr(resources->arrive[3]);
-        r.params.ready_addr = static_cast<uint32_t>(resources->ready.address());
-        r.params.mailbox_addr = static_cast<uint32_t>(resources->mailbox.buffer()->address());
-    }
+    check_resources(resources, mesh);
+    const auto addr = [](const tt::tt_metal::GlobalSemaphore& sem) { return static_cast<uint32_t>(sem.address()); };
+    r.params.arrive_k_fwd_addr = addr(resources.arrive[0]);
+    r.params.arrive_k_bwd_addr = addr(resources.arrive[1]);
+    r.params.arrive_w_fwd_addr = addr(resources.arrive[2]);
+    r.params.arrive_w_bwd_addr = addr(resources.arrive[3]);
+    r.params.ready_addr = static_cast<uint32_t>(resources.ready.address());
+    r.params.mailbox_addr = static_cast<uint32_t>(resources.mailbox.buffer()->address());
     const planner::PlanInputs inputs =
         plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
     const planner::Blocking blocking = blocking_for(*mesh, inputs, static_cast<uint32_t>(mesh->id()));
@@ -426,8 +446,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    const std::optional<Tensor>& scratch_tensor) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -447,8 +466,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         topology,
         num_links,
         compute_kernel_config,
-        &resources,
-        /*with_plan=*/true);
+        resources);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -460,9 +478,6 @@ std::tuple<Tensor, Tensor> indexer_fused(
         weights_output = (*output_tensors)[1];
     }
     check_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
-    const Tensor scratch = scratch_tensor.has_value()
-                               ? *scratch_tensor
-                               : create_device_tensor(planner::exchange_scratch_spec(*r.plan), r.mesh);
     const IndexerFusedInputs inputs{
         .hidden_states = hidden_states,
         .qr = qr,
@@ -479,56 +494,12 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .sin_matrix = r.sin,
         .trans_matrix = r.trans,
         .rotation = rotation,
-        .scratch = scratch,
         .q_output = q_output,
         .weights_output = weights_output,
         .mailbox = resources.mailbox,
     };
     auto outputs = ttnn::prim::indexer_fused(r.params, inputs);
     return {outputs[0], outputs[1]};
-}
-
-Tensor indexer_fused_scratch_tensor(
-    const Tensor& hidden_states,
-    const Tensor& qr,
-    const Tensor& wk,
-    const Tensor& k_norm_weight,
-    const Tensor& k_norm_bias,
-    const Tensor& wq_b,
-    const Tensor& weights_proj,
-    const Tensor& index_kv_cache,
-    int32_t layer_idx,
-    int32_t num_layers,
-    int32_t sp_axis,
-    int32_t tp_axis,
-    double epsilon,
-    const std::optional<std::map<std::string, Tensor>>& rope_tensors,
-    const std::optional<Tensor>& rotation,
-    tt::tt_fabric::Topology topology,
-    std::optional<int32_t> num_links,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
-    const Resolved r = resolve(
-        hidden_states,
-        qr,
-        wk,
-        k_norm_weight,
-        k_norm_bias,
-        wq_b,
-        weights_proj,
-        index_kv_cache,
-        layer_idx,
-        num_layers,
-        sp_axis,
-        tp_axis,
-        epsilon,
-        rope_tensors,
-        rotation,
-        topology,
-        num_links,
-        compute_kernel_config,
-        nullptr,
-        /*with_plan=*/true);
-    return create_device_tensor(planner::exchange_scratch_spec(*r.plan), r.mesh);
 }
 
 IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDevice& mesh_device) {

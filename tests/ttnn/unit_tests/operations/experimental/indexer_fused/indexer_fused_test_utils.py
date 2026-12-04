@@ -355,7 +355,7 @@ def _stacked_mapper(mesh_device):
     return ttnn.ShardTensor2dMesh(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape))
 
 
-def create_ttnn_input_tensor(stacked, mesh_device, *, dtype, layout=ttnn.TILE_LAYOUT, memory_config=None):
+def create_ttnn_input_tensor(stacked, mesh_device, *, dtype, layout=ttnn.TILE_LAYOUT, memory_config=None, tile=None):
     """Single chokepoint for a stacked (R, C, *shape) torch tensor -> mesh tensor: device (r, c) receives
     stacked[r, c]. Don't bypass this with `ttnn.from_torch(...)` in test code."""
     assert tuple(stacked.shape[:2]) == tuple(mesh_device.shape), f"stacked {tuple(stacked.shape[:2])} vs mesh"
@@ -363,6 +363,7 @@ def create_ttnn_input_tensor(stacked, mesh_device, *, dtype, layout=ttnn.TILE_LA
         _global_of(stacked),
         dtype=dtype,
         layout=layout,
+        tile=tile,
         device=mesh_device,
         memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=_stacked_mapper(mesh_device),
@@ -850,10 +851,6 @@ class IndexerCase:
                 self.tt_valid,
                 **{**self._kwargs(), "resources": self.resources, **overrides},
             )
-
-    def scratch(self):
-        """A caller-owned exchange scratch for the case's calls (ttnn.experimental.indexer_fused_scratch_tensor)."""
-        return ttnn.experimental.indexer_fused_scratch_tensor(*self._weights(), **self._kwargs())
 
     def reference(self, chunk):
         kv, valid = self.schedule[chunk]

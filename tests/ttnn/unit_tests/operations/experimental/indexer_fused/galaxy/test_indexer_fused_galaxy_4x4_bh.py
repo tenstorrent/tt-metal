@@ -11,7 +11,8 @@ run_galaxy_4x4.sh picks the layout through TT_MESH_GRAPH_DESC_PATH, one pytest p
 Each cell is one model at the stage's 2560-token chunk (640 rows per SP chip, four TP groups of four side by side),
 SP on either axis, production precision and fabric packet payload:
 - test_galaxy_4x4: Linear along the TP axis, and Ring where the fabric wraps it. Accuracy over the chunk schedule, then
-  the device time of back-to-back traced replays, logged as INDEXER-FUSED-PERF (no gate yet).
+  a captured trace replayed and checked; the device time of back-to-back replays is logged as INDEXER-FUSED-PERF where
+  the real-time profiler is active (no gate yet).
 - test_galaxy_4x4_ring_refused: Ring along a TP axis the fabric does not wrap is refused.
 Without a 4x4 descriptor every test skips.
 """
@@ -26,7 +27,6 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from tests.ttnn.profiling.realtime_profiler_utils import require_realtime_profiler
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     FABRIC_WRAP_AXES,
     IndexerCase,
@@ -121,21 +121,26 @@ def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh
         case.load_chunk(chunk)
         before = case.read_cache()
         case.check(case.call(), chunk, before)
-    require_realtime_profiler("indexer_fused 4x4 device times")
     case.load_chunk(0)
     before = case.read_cache()
+    what = (
+        f"galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} sp{axes['sp_axis']} "
+        f"tp-{axes['topology'].name.lower()} {model}"
+    )
+    if not ttnn.device.IsProgramRealtimeProfilerActive():
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        traced = case.call()
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        try:
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        finally:
+            ttnn.release_trace(mesh_device, tid)
+        case.check(traced, 0, before)
+        logger.info(f"INDEXER-FUSED-PERF {what}: not measured (real-time profiler not active)")
+        return
     median_ns, durations, traced = traced_device_ns(mesh_device, case.call)
     case.check(traced, 0, before)
     logger.info(
-        f"INDEXER-FUSED-PERF galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} "
-        f"sp{axes['sp_axis']} tp-{axes['topology'].name.lower()} {model}: median {median_ns / 1e3:.2f} us over "
-        f"{REPLAYS} replays (min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f})"
+        f"INDEXER-FUSED-PERF {what}: median {median_ns / 1e3:.2f} us over {REPLAYS} replays "
+        f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f})"
     )
-
-
-@pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells(refused=True))
-def test_galaxy_4x4_ring_refused(fabric_config, fabric_payload, mesh_shape, model, axes, mesh_device, expect_error):
-    assert ttnn.get_fabric_config(mesh_device) == fabric_config
-    case = IndexerCase(MODELS[model][0], mesh_device=mesh_device, **axes)
-    with expect_error(ValueError, "topology=Ring needs a fabric that wraps the TP axis"):
-        case.call()

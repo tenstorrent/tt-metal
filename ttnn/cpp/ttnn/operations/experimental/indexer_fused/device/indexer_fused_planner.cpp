@@ -199,7 +199,6 @@ Plan build_geometry(const PlanInputs& in) {
     TT_FATAL(p.L > 0, "indexer_fused: num_links must be positive");
     p.mailbox_slots = tt::div_up(p.num_cells, p.L);
     p.slot_tiles = std::max<uint32_t>(4, p.Hw);
-    p.scratch_tiles = 3 * p.R * p.E;
     return p;
 }
 
@@ -294,11 +293,34 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp) {
     return cbs;
 }
 
+std::vector<CbSpec> exchange_cbs(const Plan& p) {
+    const uint32_t k_tiles = p.R * kTileRowTiles;
+    const uint32_t w_tiles = p.R * p.Hw;
+    return {
+        {cb::KW_SEND, kExchangeDtype, p.R * p.E, 0},
+        {cb::LAND_K_FWD, kExchangeDtype, k_tiles, 0},
+        {cb::LAND_K_BWD, kExchangeDtype, k_tiles, 0},
+        {cb::LAND_W_FWD, kExchangeDtype, w_tiles, 0},
+        {cb::LAND_W_BWD, kExchangeDtype, w_tiles, 0},
+    };
+}
+
+std::vector<CbSpec> port_cbs(const Plan& p) {
+    return {
+        {cb::PORT_STAGE, kExchangeDtype, kDepthPort * p.slot_tiles, 0},
+        {cb::PORT_DESC, DataType::UINT32, kDepthPort, kDescBytes},
+        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + (p.mailbox_slots * 16 * (1 + (2 * p.R)))},
+    };
+}
+
 namespace {
 
-int64_t cb_budget(const Plan& p, uint64_t free_l1) {
-    return static_cast<int64_t>(free_l1) - int64_t{kL1Reserve} -
-           (int64_t{p.scratch_tiles} * dtype_tile_bytes(kExchangeDtype));
+int64_t cb_budget(uint64_t free_l1) { return static_cast<int64_t>(free_l1) - int64_t{kL1Reserve}; }
+
+// The A cells and the ports hold the exchange CBs below their own.
+bool a_fits(const Plan& p, uint32_t depth_wp, int64_t budget) {
+    const int64_t exchange = cb_bytes(exchange_cbs(p));
+    return exchange + cb_bytes(a_cbs(p, depth_wp)) <= budget && exchange + cb_bytes(port_cbs(p)) <= budget;
 }
 
 }  // namespace
@@ -306,15 +328,14 @@ int64_t cb_budget(const Plan& p, uint64_t free_l1) {
 bool blocking_fits(const PlanInputs& inputs, const Blocking& blocking, uint64_t free_l1) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
-    const int64_t budget = cb_budget(p, free_l1);
-    return cb_bytes(q_cbs(p, blocking.kb_q, blocking.rope_rows)) <= budget &&
-           cb_bytes(a_cbs(p, blocking.depth_wp)) <= budget;
+    const int64_t budget = cb_budget(free_l1);
+    return cb_bytes(q_cbs(p, blocking.kb_q, blocking.rope_rows)) <= budget && a_fits(p, blocking.depth_wp, budget);
 }
 
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
-    const int64_t budget = cb_budget(p, free_l1);
+    const int64_t budget = cb_budget(free_l1);
     std::vector<uint32_t> rr_opts;
     if (inputs.rope) {
         for (uint32_t d = std::min(p.Rb, kRopeRowsMax); d > 0; --d) {
@@ -343,12 +364,12 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     uint32_t depth_wp = kDepthA;
     for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
         depth_wp = d;
-        if (cb_bytes(a_cbs(p, d)) <= budget) {
+        if (a_fits(p, d, budget)) {
             break;
         }
         depth_wp = kDepthA;
     }
-    if (cb_bytes(a_cbs(p, depth_wp)) > budget) {
+    if (!a_fits(p, depth_wp, budget)) {
         throw std::invalid_argument(
             fmt::format("indexer_fused: the A band (R={}, Kt_a={}) does not fit L1", p.R, p.Kt_a));
     }
@@ -437,24 +458,6 @@ uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint3
     const uint32_t result = n.value_or(0);
     cache.emplace(std::move(key), result);
     return result;
-}
-
-TensorSpec exchange_scratch_spec(const Plan& plan) {
-    const uint32_t shard_h = plan.scratch_tiles * 32;
-    const MemoryConfig mc(
-        TensorMemoryLayout::HEIGHT_SHARDED,
-        BufferType::L1,
-        ShardSpec(plan.cells_crs, {shard_h, 32}, ShardOrientation::ROW_MAJOR));
-    return TensorSpec(
-        ttnn::Shape({plan.num_cells * shard_h, 32}), TensorLayout(kExchangeDtype, PageConfig(Layout::TILE), mc));
-}
-
-uint32_t landing_offset_tiles(const Plan& plan, uint32_t part, uint32_t dir) {
-    const uint32_t base = plan.R * plan.E;
-    if (part == 0) {
-        return dir == FWD ? base : base + (4 * plan.R);
-    }
-    return dir == FWD ? base + (8 * plan.R) : base + (8 * plan.R) + (plan.Hw * plan.R);
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused::planner

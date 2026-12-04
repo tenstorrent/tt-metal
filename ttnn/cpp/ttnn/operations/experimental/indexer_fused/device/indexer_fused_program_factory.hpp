@@ -16,10 +16,12 @@
 
 namespace ttnn::operations::experimental::indexer_fused {
 
-// The cores the resources live on, and the mailbox's spec ((1, a_region_cells * 16 / 4) uint32 per port-row core).
+// The cores the resources live on, and the mailbox's spec in buffer_type ((1, a_region_cells * 16 / 4) uint32 per
+// port-row core).
 tt::tt_metal::CoreRangeSet resources_a_region(const tt::tt_metal::distributed::MeshDevice& mesh);
 tt::tt_metal::CoreRangeSet resources_port_row(const tt::tt_metal::distributed::MeshDevice& mesh);
-tt::tt_metal::TensorSpec resources_mailbox_spec(const tt::tt_metal::distributed::MeshDevice& mesh);
+tt::tt_metal::TensorSpec resources_mailbox_spec(
+    const tt::tt_metal::distributed::MeshDevice& mesh, tt::tt_metal::BufferType buffer_type);
 
 // Creates the zeroed resources of `mesh` and waits until they are on device (writes the device: not during trace
 // capture).
@@ -34,8 +36,8 @@ struct IndexerFusedProgramFactory {
         IndexerFusedOutputs& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
 
-    // Writes every tensor address (common args), the scratch address, the scratch-backed CBs, layer_idx and
-    // num_layers, all the same on every chip. The key pins every other slot.
+    // Writes every tensor address (common args), layer_idx and num_layers, all the same on every chip. The key pins
+    // every other slot.
     static void override_runtime_arguments(
         tt::tt_metal::Program& program,
         const IndexerFusedParams& attrs,
