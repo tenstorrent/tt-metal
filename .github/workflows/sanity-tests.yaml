@@ -108,6 +108,21 @@ on:
         type: boolean
         default: true
         description: "Publish the AI run summary. A caller that invokes this workflow more than once per run must pass false on all but one invocation, or the reports collide on the artifact name."
+      use-soci:
+        required: false
+        type: boolean
+        default: false
+        description: "Run the SOCI lazy-pull probe (needs <tag>-soci images from build-all-docker-images enable-soci)"
+      soci-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Where the SOCI probe pulls from: ghcr (direct) or harbor (pull-through prefix)"
+      soci-runs-on:
+        required: false
+        type: string
+        default: "ubuntu-latest"
+        description: "Runner label for the SOCI probe (needs passwordless sudo + /dev/fuse; Harbor needs a self-hosted label)"
   workflow_dispatch:
     inputs:
       with-retries:
@@ -217,6 +232,24 @@ on:
         type: string
         default: ""
         description: "Commit SHA to test (default: HEAD)"
+      use-soci:
+        required: false
+        default: false
+        type: boolean
+        description: "Run the SOCI lazy-pull probe (needs <tag>-soci images from build-all-docker-images enable-soci)"
+      soci-pull-source:
+        required: false
+        default: "ghcr"
+        type: choice
+        options:
+          - ghcr
+          - harbor
+        description: "Where the SOCI probe pulls from (harbor needs a self-hosted soci-runs-on)"
+      soci-runs-on:
+        required: false
+        default: "ubuntu-latest"
+        type: string
+        description: "Runner label for the SOCI probe (needs passwordless sudo + /dev/fuse)"
   push:
     # Every push to main runs the simulator legs only (see generate-sku-matrix), so a
     # sim-visible break goes red on the commit that caused it. Silicon stays on the cron.
@@ -502,6 +535,92 @@ jobs:
           echo "run-wormhole=$run_wormhole" >> "$GITHUB_OUTPUT"
           echo "run-blackhole=$run_blackhole" >> "$GITHUB_OUTPUT"
           echo "run-sim=$run_sim" >> "$GITHUB_OUTPUT"
+
+  # SOCI lazy-pull probe (opt-in, use-soci). The test legs below run in `container:`,
+  # which is executed by the runner's Docker daemon; Docker cannot use the SOCI
+  # snapshotter without reconfiguring the daemon on every runner, so the legs keep
+  # using standard pulls. This job instead starts an isolated containerd +
+  # soci-snapshotter-grpc next to Docker, then pulls and starts the same images
+  # that the legs use, once with a standard pull of the original tag and once lazily
+  # via <tag>-soci, and reports time and bytes received for both. It gates nothing.
+  soci-pull-probe:
+    name: "SOCI lazy-pull probe"
+    needs: [check-harbor, build-artifact]
+    if: ${{ !cancelled() && inputs.use-soci && needs.build-artifact.result == 'success' }}
+    runs-on: ${{ inputs.soci-runs-on || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts
+            .github/actions/setup-soci-snapshotter
+          sparse-checkout-cone-mode: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up SOCI snapshotter
+        id: soci
+        uses: ./.github/actions/setup-soci-snapshotter
+
+      - name: Resolve pull source
+        id: source
+        env:
+          SOURCE: ${{ inputs.soci-pull-source || 'ghcr' }}
+          HARBOR_PREFIX: ${{ needs.check-harbor.outputs.harbor-prefix }}
+        run: |
+          set -euo pipefail
+          PREFIX=""
+          if [ "$SOURCE" = "harbor" ]; then
+            if [ -n "$HARBOR_PREFIX" ]; then
+              PREFIX="$HARBOR_PREFIX"
+            else
+              echo "::warning::soci-pull-source=harbor but Harbor is unavailable (empty prefix); using direct GHCR"
+            fi
+          fi
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Standard pull vs SOCI lazy pull
+        env:
+          SOCI_RUNTIME: ${{ steps.soci.outputs.runtime }}
+          SOCI_PULL_PREFIX: ${{ steps.source.outputs.prefix }}
+          CI_TEST_IMAGE: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+          DEV_IMAGE: ${{ needs.build-artifact.outputs.dev-docker-image }}
+          BASIC_DEV_IMAGE: ${{ needs.build-artifact.outputs.basic-dev-docker-image }}
+        run: |
+          set -euo pipefail
+          IMAGES=()
+          for img in "$CI_TEST_IMAGE" "$DEV_IMAGE" "$BASIC_DEV_IMAGE"; do
+            [ -n "$img" ] && IMAGES+=("$img")
+          done
+          .github/scripts/soci-pull-benchmark.sh "${IMAGES[@]}"
+
+      - name: Upload SOCI logs and results
+        if: ${{ always() && steps.soci.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: soci-pull-probe-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/soci-results.jsonl
+            ${{ steps.soci.outputs.root }}/logs/
+          if-no-files-found: warn
+
+      - name: Stop SOCI snapshotter
+        if: ${{ always() && steps.soci.outcome != 'skipped' }}
+        env:
+          SOCI_RUNTIME: ${{ steps.soci.outputs.runtime }}
+        run: |
+          "$SOCI_RUNTIME" stop || true
 
   # TTNN sanity tests
   ttnn-sanity-tests:

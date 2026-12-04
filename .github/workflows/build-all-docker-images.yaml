@@ -46,6 +46,15 @@ on:
         type: string
         default: "tt-ubuntu-light"
         description: "Runner label for the Harbor health check job"
+      enable-soci:
+        required: false
+        type: boolean
+        # Off for workflow_call: a caller's downstream jobs wait for every job in this
+        # reusable workflow, so the SOCI jobs would add to the merge-gate critical path.
+        default: false
+        description: >-
+          Also publish a SOCI-enabled (lazy-pull) copy of every runnable image as <tag>-soci.
+          Original tags are not modified. See dockerfile/README.md "SOCI lazy pulling".
     outputs:
       # Ubuntu 22.04 images (from build-docker-artifact platform=Ubuntu 22.04)
       ubuntu-2204-ci-build-light-tag:
@@ -128,6 +137,11 @@ on:
         type: boolean
         default: true
         description: "Prewarm built images into Harbor from GHCR"
+      enable-soci:
+        required: false
+        type: boolean
+        default: true
+        description: "Also publish a SOCI-enabled (lazy-pull) copy of every runnable image as <tag>-soci"
 
 permissions:
   contents: read
@@ -435,3 +449,96 @@ jobs:
           harbor-prefix: ${{ needs.preflight.outputs.harbor-prefix }}
           images: ${{ steps.images-2404.outputs.list }}
           title: "Ubuntu 24.04 images"
+
+  # ── SOCI (Seekable OCI) lazy-pull images ─────────────────────────────────
+  # For every image that CI runs as a container, publish <tag>-soci: a gzip copy
+  # of the image packaged with a SOCI v2 index (soci convert). The original zstd
+  # tag is untouched, so nothing that pulls it today changes. Runs for images that
+  # already existed too (tags are content hashes, so a branch run with no Dockerfile
+  # changes indexes main's images); an up-to-date -soci tag is skipped.
+  # Tool and venv images are deliberately not indexed: they are only consumed as
+  # BuildKit build contexts (docker-image://), which never go through a containerd
+  # snapshotter, so a SOCI index could not be used for them.
+  # Details and caveats: dockerfile/README.md "SOCI lazy pulling".
+  soci-plan:
+    name: "📋 SOCI image list"
+    needs: [preflight, build-2204, build-2404, build-llk]
+    if: >-
+      always() && !cancelled() && inputs.enable-soci &&
+      needs.build-2204.result == 'success' && needs.build-2404.result == 'success' &&
+      needs.build-llk.result != 'failure'
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - name: Collect runnable image tags
+        id: list
+        env:
+          U2204: ${{ toJSON(needs.build-2204.outputs) }}
+          U2404: ${{ toJSON(needs.build-2404.outputs) }}
+          LLK_CI_TAG: ${{ needs.preflight.outputs.llk-ci-tag }}
+        run: |
+          set -euo pipefail
+          # Keys are build-docker-artifact outputs; *-venv-tag and tool-tags are excluded on purpose.
+          KEYS='["ci-build-light-tag","ci-build-tag","ci-test-light-tag","ci-test-tag","dev-light-tag","dev-tag","basic-dev-tag","basic-ttnn-runtime-tag","manylinux-tag"]'
+          IMAGES=$(jq -cn --argjson a "$U2204" --argjson b "$U2404" --argjson keys "$KEYS" --arg llk "$LLK_CI_TAG" '
+            [ ($a, $b) as $o | $keys[] | $o[.] // empty ] + [ $llk ]
+            | map(select(. != null and . != "")) | unique')
+          echo "SOCI will index:"
+          jq -r '.[]' <<< "$IMAGES" | sed 's/^/  /'
+          echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+
+  soci-index:
+    name: "🐳 SOCI index"
+    needs: [soci-plan]
+    if: ${{ !cancelled() && needs.soci-plan.result == 'success' && needs.soci-plan.outputs.images != '[]' }}
+    # Experimental: a failure here shows up red on the job but does not fail the workflow.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        image: ${{ fromJSON(needs.soci-plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Free disk space
+        run: |
+          # A gzip re-export of the largest images is ~2-3 GB and is held up to 3x
+          # (BuildKit cache, OCI layout, soci's working copy).
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / /mnt || true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install soci + oras (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          .github/scripts/soci-install-tools.sh "${RUNNER_TEMP}/soci-bin" soci oras
+          echo "${RUNNER_TEMP}/soci-bin" >> "$GITHUB_PATH"
+
+      - name: Create and push SOCI-enabled image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          # /mnt is the large scratch disk on GitHub-hosted runners.
+          if sudo mkdir -p /mnt/soci-work && sudo chown "$(id -u):$(id -g)" /mnt/soci-work; then
+            export SOCI_WORK_DIR=/mnt/soci-work
+          fi
+          .github/scripts/soci-create-index-image.sh "$IMAGE"

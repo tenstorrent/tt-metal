@@ -1,0 +1,76 @@
+name: "Set up SOCI snapshotter"
+description: >-
+  Install pinned containerd + nerdctl + soci-snapshotter-grpc and start an
+  isolated containerd/soci pair in the background, next to (not replacing) the
+  runner's Docker daemon. Use the `runtime` output to run
+  `<runtime> nerdctl --snapshotter soci pull|run ...`, and call
+  `<runtime> stop` in an `if: always()` step at the end of the job.
+  Requires passwordless sudo and /dev/fuse. Registry credentials are copied
+  from the runner's Docker config (run docker/login-action first for private
+  images). See dockerfile/README.md "SOCI lazy pulling".
+
+inputs:
+  background-fetch:
+    description: >-
+      Keep soci's background fetcher enabled (it downloads the rest of each
+      lazily-mounted layer after a quiet period). Disable to make byte counts
+      reflect only on-demand fetches.
+    required: false
+    default: "true"
+  log-level:
+    description: "soci-snapshotter-grpc log level (debug is needed for per-layer lazy/eager reporting)"
+    required: false
+    default: "debug"
+
+outputs:
+  runtime:
+    description: "Path to soci-runtime.sh (subcommands: nerdctl, status, stop)"
+    value: ${{ steps.paths.outputs.runtime }}
+  bin-dir:
+    description: "Directory with soci, soci-snapshotter-grpc, containerd, nerdctl"
+    value: ${{ steps.paths.outputs.bin-dir }}
+  root:
+    description: "State directory of the isolated runtime (logs under <root>/logs)"
+    value: ${{ steps.paths.outputs.root }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve paths
+      id: paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS="$(cd "${GITHUB_ACTION_PATH}/../../scripts" && pwd)"
+        {
+          echo "runtime=${SCRIPTS}/soci-runtime.sh"
+          echo "installer=${SCRIPTS}/soci-install-tools.sh"
+          echo "bin-dir=${RUNNER_TEMP}/soci-bin"
+          echo "root=${RUNNER_TEMP}/soci-rt"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install containerd, nerdctl, soci (pinned, sha256-verified)
+      shell: bash
+      env:
+        INSTALLER: ${{ steps.paths.outputs.installer }}
+        BIN_DIR: ${{ steps.paths.outputs.bin-dir }}
+      run: |
+        set -euo pipefail
+        "$INSTALLER" "$BIN_DIR" soci nerdctl
+
+    - name: Start isolated containerd + soci-snapshotter-grpc
+      shell: bash
+      env:
+        RUNTIME: ${{ steps.paths.outputs.runtime }}
+        SOCI_RT_BIN: ${{ steps.paths.outputs.bin-dir }}
+        SOCI_RT_ROOT: ${{ steps.paths.outputs.root }}
+        SOCI_RT_LOG_LEVEL: ${{ inputs.log-level }}
+        SOCI_RT_BACKGROUND_FETCH: ${{ inputs.background-fetch }}
+      run: |
+        set -euo pipefail
+        # Later steps call the runtime script directly; export its settings for them.
+        {
+          echo "SOCI_RT_BIN=${SOCI_RT_BIN}"
+          echo "SOCI_RT_ROOT=${SOCI_RT_ROOT}"
+        } >> "$GITHUB_ENV"
+        "$RUNTIME" start

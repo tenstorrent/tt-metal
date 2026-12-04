@@ -186,6 +186,63 @@ Tool image tags are passed between workflows as a single JSON bundle instead of 
 }
 ```
 
+## SOCI lazy pulling (experimental)
+
+[SOCI](https://github.com/awslabs/soci-snapshotter) (Seekable OCI) lets containerd start a container before the image is fully downloaded: a *SOCI index* holds a zTOC (table of contents plus decompression checkpoints) for each large layer, and the `soci-snapshotter-grpc` containerd plugin mounts those layers over FUSE and fetches file contents with HTTP range requests on first access.
+
+### What CI publishes
+
+`build-all-docker-images.yaml` with `enable-soci: true` (the default for manual dispatch, off for `workflow_call`) adds two jobs after the image builds:
+
+- `soci-plan` lists every image CI runs as a container: `ci-build(-light)`, `ci-test(-light)`, `dev(-light)`, `basic-dev`, `basic-ttnn-runtime` for both Ubuntu versions, `manylinux`, and the LLK CI image.
+- `soci-index` (one matrix leg per image, `continue-on-error`) runs `.github/scripts/soci-create-index-image.sh`, which pushes `<tag>-soci` next to `<tag>`. The original tag is never modified.
+
+Tool and venv images are not indexed. They are only consumed as BuildKit build contexts (`docker-image://...`), which never go through a containerd snapshotter.
+
+Images are indexed whether or not this run rebuilt them, because tags are content hashes. A `-soci` tag is skipped when its `org.tenstorrent.soci.source-manifest` annotation already matches the source manifest digest.
+
+### How the index is built
+
+```text
+docker buildx build "FROM <tag>@<digest>"  --output type=oci,compression=gzip,force-compression=true  ->  OCI layout (gzip layers)
+soci convert --standalone                                                                              ->  OCI layout (SOCI v2 index)
+oras cp --from-oci-layout                                                                              ->  ghcr.io/...:<tag>-soci
+```
+
+Two constraints drive this shape:
+
+1. **zstd is not indexable.** Our images use `compression=zstd`. soci v0.16.1 only builds zTOCs for gzip and uncompressed layers (zstd support is [awslabs/soci-snapshotter#519](https://github.com/awslabs/soci-snapshotter/issues/519), still open). Running `soci convert` directly on a tt-metal image fails with `no ztocs created`. So the script re-exports a gzip copy first. Contents and `diff_id`s are identical, but the gzip copy's layer blobs are new, so GHCR stores the layers a second time. Measured on `basic-dev`: the zstd layers total 0.61 GB and the gzip copy is 0.76 GB.
+2. **SOCI index v2, not v1.** `soci create` + `soci push` produce a v1 index, which is discovered through the OCI referrers API. GHCR does not implement that API, so a v1 index there also needs a `sha256-<digest>` fallback tag. In addition, soci-snapshotter v0.10.0 and later ignore v1 unless `[pull_modes.soci_v1]` is enabled. `soci convert` (v2) instead writes an ordinary OCI image index with two entries: the image manifest, annotated with `com.amazon.soci.index-digest`, and the SOCI index manifest. No referrers API or fallback tag is involved, and the index travels with the tag through any registry or proxy that stores OCI image indexes. `soci convert --standalone` works on an on-disk OCI layout, so the build runner needs no containerd.
+
+zTOCs are built for layers of at least `SOCI_MIN_LAYER_SIZE` (default 10 MiB, the soci default). Smaller layers are downloaded in full at pull time. `SOCI_SPAN_SIZE` (default 4 MiB) sets the granularity of range fetches.
+
+### Consuming a `-soci` image
+
+Docker cannot use the SOCI snapshotter without reconfiguring the daemon, so the `container:` jobs keep pulling the normal tag. To lazy-pull, use the `.github/actions/setup-soci-snapshotter` composite action. It installs pinned containerd/nerdctl 2.4.2 and soci 0.16.1, and starts an **isolated** containerd + `soci-snapshotter-grpc` pair under `$RUNNER_TEMP` and `/run/soci-rt`. It leaves the runner's Docker and containerd alone. It needs passwordless sudo, `/dev/fuse`, and overlayfs support on `$RUNNER_TEMP`.
+
+```yaml
+- uses: ./.github/actions/setup-soci-snapshotter
+  id: soci
+- run: |
+    "${{ steps.soci.outputs.runtime }}" nerdctl --snapshotter soci pull "$IMAGE-soci"
+    "${{ steps.soci.outputs.runtime }}" nerdctl --snapshotter soci run --rm --net host "$IMAGE-soci" <cmd>
+- if: always()
+  run: "${{ steps.soci.outputs.runtime }}" stop
+```
+
+`sanity-tests.yaml` has an opt-in `soci-pull-probe` job (`use-soci: true`). It pulls the `ci-test`, `dev` and `basic-dev` images that the run uses, once with a standard overlayfs pull of `<tag>` and once lazily via `<tag>-soci`, and starts a container from each. It reports pull and first-run wall time, bytes received on the host NICs, and how many layers were mounted lazily versus fetched eagerly. Results go to the job summary and to the `soci-pull-probe-*` artifact, along with the daemon logs. Inputs:
+
+- `soci-pull-source`: `ghcr` (direct) or `harbor` (the `check-harbor` pull-through prefix).
+- `soci-runs-on`: runner label. The default is `ubuntu-latest`. Harbor is only reachable from self-hosted runners.
+
+### Caveats
+
+- **Experimental.** Nothing gates on SOCI. A SOCI failure falls back to a full pull inside the snapshotter (the probe warns when that happens) and never affects the normal tags.
+- **Harbor.** Lazy loading needs HTTP `Range` support on blob fetches. Harbor's proxy cache may not honor `Range` for blobs it has not cached yet, and may not cache the non-image SOCI manifest or the zTOC blobs. Compare `soci-pull-source: harbor` with `ghcr` before relying on it. `prewarm-harbor` does not prewarm `-soci` tags.
+- **GHCR storage.** Each indexed image adds one package version (`<tag>-soci`) plus a gzip copy of its layers and the zTOC blobs. Old `-soci` versions need the same cleanup policy as the base tags.
+- **Background fetch.** By default `soci-snapshotter-grpc` keeps downloading the rest of each lazily mounted layer after a quiet period. The probe's byte counts cover only the measured window.
+- **Workloads that read most of the image** (for example, importing large Python packages from the venv) will fetch most of it anyway. SOCI helps most when a job reads a small fraction of a large image.
+
 ## When to Use CI vs Local Builds
 
 - **CI (GitHub Actions)**: The `build-docker-artifact.yaml` workflow builds tool images, Python venv images, and main images automatically using manual `docker buildx bake` with GHCR context overrides. Used by merge-gate, pr-gate, and build-artifact.
@@ -263,6 +320,7 @@ docker buildx bake -f dockerfile/docker-bake.hcl --no-cache dev
 | `build-docker-python-venvs.yaml` | Builds Python venv images |
 | `build-evaluation-image.yaml` | Builds the evaluation image with explicit tool layer build-contexts |
 | `check-harbor.yaml` | Checks Harbor registry availability, outputs `harbor-prefix` |
+| `sanity-tests.yaml` (`use-soci`) | Optional `soci-pull-probe` job: standard vs SOCI lazy pull timing/bytes |
 
 ## Utility Scripts And Actions
 
@@ -276,6 +334,7 @@ These utilities are part of the build architecture even though they are not Dock
 | `.github/scripts/dockerfile-hash.sh` | Hashes a Dockerfile together with its `COPY` inputs and selected extra files | This is the cache-drift guardrail for content-addressed image tags. When tool-related files change, downstream image tags change automatically |
 | `.github/actions/manual-docker-bake` | Shared wrapper that runs `docker buildx bake` via CLI with retries, env setup, and post-build validation | CI intentionally uses manual Bake instead of `docker/bake-action`, so this action centralizes the reliable invocation pattern in one place |
 | `.github/scripts/get-target-tools.sh` | Queries `docker buildx bake --print <target>` and returns space-separated tool names by extracting `-layer` context keys. For groups (e.g. `tools`), returns the group's targets array. Used by workflows to derive tool lists without hardcoding them | Centralizes the bake `--print` query pattern so all callers (`build-docker-artifact.yaml`, `build-docker-tools.yaml`, `validate-docker-bake-ci.py`) get tool lists from the same source |
+| `.github/scripts/soci-*.sh`, `.github/actions/setup-soci-snapshotter` | Build `<tag>-soci` images and run an isolated containerd + soci-snapshotter on a runner (see "SOCI lazy pulling") | SOCI is optional and experimental; keeping it in its own scripts leaves the normal build path untouched |
 | `.github/actions/prewarm-images` | Pulls images through Harbor or GHCR to warm caches after builds | `tool-tags` is consumed as structured JSON outside the build steps themselves, so adding a new `"<tool>-tag"` key may require updating explicit key lists in callers such as `build-all-docker-images.yaml` |
 
 ### Why both `compute-tool-tags` and `compute-tool-data` exist
