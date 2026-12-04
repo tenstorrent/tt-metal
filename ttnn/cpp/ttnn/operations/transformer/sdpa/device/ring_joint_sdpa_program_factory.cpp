@@ -2522,6 +2522,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && zones[0] == '1') {
         defines["SDPA_RING_ZONES"] = "1";
     }
+    if (args.program_config.has_value() && args.program_config->interleave_pv && use_streaming_compute) {
+        defines["SDPA_RING_PV_INTERLEAVE"] = "1";
+    }
     if (args.program_config.has_value() && args.program_config->matmul_math_fidelity.has_value()) {
         TT_FATAL(use_streaming_compute, "matmul_math_fidelity needs the streaming compute path (fp32_dest_acc_en=false)");
         defines["SDPA_MATMUL_FIDELITY"] =

@@ -1170,7 +1170,7 @@ def sdpa_extra_cores(grid, ccl_cores: int = SDPA_CCL_CORES) -> int:
 
 
 def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None, extra: bool = False,
-               ccl_cores: int = SDPA_CCL_CORES):  # fmt: skip
+               ccl_cores: int = SDPA_CCL_CORES, interleave_pv: bool = False):  # fmt: skip
     """SDPA program config with one row ("row") or column ("column") of cores left for the ring's collectives, as the
     stage 1b op tests ran them (HiFi2, fp32_dest_acc off: streaming compute). extra (row reserve, full width): the
     reserved row's cores past the all-gather's also run SDPA (sub_core_grids)."""
@@ -1185,6 +1185,8 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
+    if interleave_pv:  # a59: P@V of each row group inside the Q@K^T phase (bit-identical, ring joint SDPA)
+        program_config.interleave_pv = True
     if extra:
         assert reserve == "row" and worker == (grid.x, grid.y - 1), "extra SDPA cores need the full-width row reserve"
         program_config.sub_core_grids = ttnn.CoreRangeSet(

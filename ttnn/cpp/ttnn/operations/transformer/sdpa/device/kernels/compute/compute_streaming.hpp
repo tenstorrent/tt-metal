@@ -59,6 +59,12 @@ constexpr bool kSdpaRingZones = true;
 #else
 constexpr bool kSdpaRingZones = false;
 #endif
+// SDPAProgramConfig::interleave_pv (ring joint): P@V of each row group inside Phase 1 (sdpa_inner_loop_step).
+#ifdef SDPA_RING_PV_INTERLEAVE
+constexpr bool kSdpaPvInterleave = true;
+#else
+constexpr bool kSdpaPvInterleave = false;
+#endif
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_streaming_common.hpp"
 
@@ -1021,6 +1027,63 @@ static void sdpa_inner_loop_step(
     constexpr uint32_t row_tiles = qkt_subblock_h * KT_stride;  // Use KT_stride for cb_qkt_im row width
     static_assert(!(use_padded_mask && ring_mode), "use_padded_mask and ring_mode are mutually exclusive");
 
+    // P@V interleave (ring joint, SDPA_RING_PV_INTERLEAVE): row group r's P@V and SALAD run in Phase 1, right after
+    // row group r + 1's Q@K^T and max reduce, so the FPU-bound P@V overlaps the pack thread's softmax work of the
+    // next rows instead of running as a separate phase. Same operations per row in the same order: bit-identical.
+    // Rows' sum / output pushes wait until the K step ends; the last K step of the last ring iteration (row
+    // normalization) keeps the two-phase path.
+    constexpr uint32_t il_h =
+        ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
+    constexpr bool il_ct = kSdpaPvInterleave && ring_mode && !kt_inplace_v && !use_provided_mask &&
+                           il_h == qkt_subblock_h && Sq_chunk_t % il_h == 0 && vDHt % qktv_subblock_w == 0 &&
+                           il_h * qktv_subblock_w <= dst_size && !has_q_base_tiles;
+    const bool interleave_pv = il_ct && !is_last_iter;
+    const uint32_t il_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
+    bool il_v_ready = false;
+    // P@V of row group r (all of this K chunk's columns) + its SALAD correction, outputs at absolute rows (no row
+    // pushed yet). Row group r's exp is complete (PACK_DONE token posted after its last column block).
+    [[maybe_unused]] auto il_pv_row = [&](uint32_t r) {
+        if (!il_v_ready) {
+            CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
+            CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+            il_v_ready = true;
+        }
+        CircularBuffer(cb_qkt_im).wait_front((r + 1) * il_h * KT_stride);
+        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_v_in, cb_identity_scale_in, cb_qkt_im>();
+        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, il_h, KT_stride);
+        configure_row_pack_width(il_out_cb, qktv_subblock_w);
+        for (uint32_t v_subblock = 0; v_subblock < vDHt / qktv_subblock_w; ++v_subblock) {
+            blocked_matmul_and_pack<false, vDHt, vDHt>(
+                cb_qkt_im,
+                cb_v_in,
+                il_out_cb,
+                r * il_h * KT_stride,
+                v_subblock * qktv_subblock_w,
+                r,
+                v_subblock * qktv_subblock_w,
+                qktv_subblock_w,
+                il_h,
+                active_Sk,
+                KT_stride,
+                /*skip_pack_configure=*/true);
+        }
+        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_identity_scale_in>();
+        if (!is_first_iter) {
+            exp_packthread_tile_init<EXP_APPROX_MODE>();
+            CircularBuffer(cb_exp_max_diff).reserve_back(il_h);
+            sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(prev.max, cur.max, cb_exp_max_diff, r, il_h);
+            CircularBuffer(cb_exp_max_diff).push_back(il_h);
+            PACK((llk_pack_reconfig_l1_acc(1)));
+            salad_correct_fused<il_h, vDHt, dst_size>(prev.out, prev.sum, cb_exp_max_diff, il_out_cb, cur.sum, 0, r, r);
+            CircularBuffer(cb_exp_max_diff).pop_front(il_h);
+            CircularBuffer(prev.out).pop_front(il_h * vDHt);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+        }
+    };
+
     uint32_t pushed_rows = 0;
     // Q lives at [q_base_tiles, q_base_tiles + Sq_chunk_t*DHt) from the CB front. wait_front counts
     // from the front, so the wait target includes the chunks of earlier passes that stay resident.
@@ -1120,6 +1183,10 @@ static void sdpa_inner_loop_step(
                     qkt_subblock_h,
                     actual_sbw,
                     /*skip_pack_configure=*/true);
+                if (interleave_pv && kt_subblock + 1 == kt_num_full_subblocks) {
+                    // Row group prev_q_subblock's exp is complete: its P@V (after this row's reduce) may read it.
+                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                }
                 sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
                 sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
                 sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
@@ -1249,6 +1316,13 @@ static void sdpa_inner_loop_step(
             }
         }
 
+        if constexpr (il_ct) {
+            if (interleave_pv && q_subblock > 0) {
+                MaybeDeviceZoneScopedN(profiling_enabled, "IL P@V");
+                il_pv_row(q_subblock - 1);
+            }
+        }
+
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
     }
@@ -1271,6 +1345,72 @@ static void sdpa_inner_loop_step(
     }
 
     // Lightweight ring mask tiles are permanently fronted — no pop needed.
+
+    // ========== P@V interleave: drain the last row group, then push all rows ==========
+    if constexpr (il_ct) {
+        if (interleave_pv) {
+            MaybeDeviceZoneScopedN(profiling_enabled, "IL drain");
+            const uint32_t r = q_num_subblocks - 1;
+            if (!il_v_ready) {
+                CircularBuffer(il_out_cb).reserve_back(Sq_chunk_t * vDHt);
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                il_v_ready = true;
+            }
+            CircularBuffer(cb_qkt_im).wait_front(Sq_chunk_t * KT_stride);
+            // Split drain as in Phase 2: each column block's exp, then its partial P@V (L1-accumulated).
+            for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
+                sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
+                    cb_qkt_im, cur.max, cur.sum, KT_stride, r, kt_sub * actual_sbw, qkt_subblock_h, actual_sbw);
+                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                if (kt_sub > 0) {
+                    PACK((llk_pack_reconfig_l1_acc(1)));
+                }
+                sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im>();
+                sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, il_h, KT_stride);
+                configure_row_pack_width(il_out_cb, qktv_subblock_w);
+                UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                for (uint32_t v_subblock = 0; v_subblock < vDHt / qktv_subblock_w; ++v_subblock) {
+                    blocked_matmul_and_pack<false, vDHt, vDHt>(
+                        cb_qkt_im,
+                        cb_v_in,
+                        il_out_cb,
+                        r * il_h * KT_stride + kt_sub * actual_sbw,
+                        kt_sub * actual_sbw * vDHt + v_subblock * qktv_subblock_w,
+                        r,
+                        v_subblock * qktv_subblock_w,
+                        qktv_subblock_w,
+                        il_h,
+                        actual_sbw,
+                        KT_stride,
+                        /*skip_pack_configure=*/true);
+                }
+                sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+                if (kt_sub > 0) {
+                    PACK((llk_pack_reconfig_l1_acc(0)));
+                }
+            }
+            if (!is_first_iter) {
+                exp_packthread_tile_init<EXP_APPROX_MODE>();
+                CircularBuffer(cb_exp_max_diff).reserve_back(il_h);
+                sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(prev.max, cur.max, cb_exp_max_diff, r, il_h);
+                CircularBuffer(cb_exp_max_diff).push_back(il_h);
+                PACK((llk_pack_reconfig_l1_acc(1)));
+                salad_correct_fused<il_h, vDHt, dst_size>(
+                    prev.out, prev.sum, cb_exp_max_diff, il_out_cb, cur.sum, 0, r, r);
+                CircularBuffer(cb_exp_max_diff).pop_front(il_h);
+                CircularBuffer(prev.out).pop_front(il_h * vDHt);
+                PACK((llk_pack_reconfig_l1_acc(0)));
+            }
+            CircularBuffer(cur.sum).push_back(Sq_chunk_t);
+            CircularBuffer(il_out_cb).push_back(Sq_chunk_t * vDHt);
+            if (!keep_kv) {
+                CircularBuffer(cb_v_in).pop_front(KT_stride * v_cb_physical_width_t);
+            }
+            CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
+            return;
+        }
+    }
 
     // ========== PHASE 2: Drain last row + QKT@V + SALAD ==========
     // After Phase 1: all rows are pushed (via hold_wr_ptr) in cb_qkt_im.
