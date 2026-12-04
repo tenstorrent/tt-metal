@@ -10,6 +10,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "tt_stl/small_vector.hpp"
+#include "ttnn/types.hpp"
 
 namespace ttnn::operations::data_movement::detail {
 
