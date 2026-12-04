@@ -16,6 +16,7 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.param_config import get_max_dst_index, max_dest_tiles
+from helpers.stimuli_config import StimuliConfig
 
 
 # =========================
@@ -169,6 +170,79 @@ def matmul_config_from_axes(
 
 # Keep in sync with tests/helpers/include/perf.h (PERF_ADDRESS wrap).
 PERF_RING_TILES = 16
+
+# Top of the L1 the stimuli buffers may use: the perf-counter region starts here
+# (keep in sync with PERF_COUNTERS_BASE_ADDR in helpers/include/perf.h).
+STIMULI_L1_END = 0x169000
+
+
+def matmul_ring_tile_counts(
+    rt_dim: int,
+    ct_dim: int,
+    kt_dim: int,
+    res_tiles: int,
+    block_tiles: int,
+    tile_bytes_a: int,
+    tile_bytes_b: int,
+    tile_bytes_res: int,
+    l1_start: int,
+    l1_end: int = STIMULI_L1_END,
+) -> Tuple[int, int, int]:
+    """Tiles of A, B and result to put in L1 for a matmul; the kernel wraps its tile indices there.
+
+    The real counts (A rt*kt, B kt*ct, result ``res_tiles``) when they fit in
+    [l1_start, l1_end), so the kernel never wraps. Otherwise each buffer keeps
+    the tiles one block touches (A: the (rt-1)*kt+1 tile span of one unpack
+    call, B: ct, result: ``block_tiles``) and the rest of L1 is shared in
+    proportion to the real bytes.
+    """
+    wanted = (rt_dim * kt_dim, kt_dim * ct_dim, res_tiles)
+    sizes = (tile_bytes_a, tile_bytes_b, tile_bytes_res)
+    minimum = ((rt_dim - 1) * kt_dim + 1, ct_dim, block_tiles)
+    budget = l1_end - l1_start
+    wanted_bytes = sum(n * size for n, size in zip(wanted, sizes))
+    if wanted_bytes <= budget:
+        return wanted
+    minimum_bytes = sum(n * size for n, size in zip(minimum, sizes))
+    if minimum_bytes > budget:
+        raise ValueError(
+            f"matmul {rt_dim}x{ct_dim}x{kt_dim} needs {minimum_bytes} bytes of L1 "
+            f"for one block, {budget} are available"
+        )
+    spare = budget - minimum_bytes
+    counts = []
+    for want, floor, size in zip(wanted, minimum, sizes):
+        share = spare * want * size // wanted_bytes
+        counts.append(min(want, floor + share // size))
+    return tuple(counts)
+
+
+def matmul_formats_ring_tile_counts(
+    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int, num_blocks: int = 1
+) -> Tuple[int, int, int]:
+    """matmul_ring_tile_counts for a ``matmul_test.cpp`` variant, with the L1 layout StimuliConfig gives it."""
+    layout = StimuliConfig(
+        None,
+        formats.input_format,
+        None,
+        formats.input_format,
+        formats.output_format,
+        tile_count_A=rt_dim * kt_dim,
+        tile_count_B=kt_dim * ct_dim,
+        tile_count_res=rt_dim * ct_dim * num_blocks,
+    )
+    return matmul_ring_tile_counts(
+        rt_dim,
+        ct_dim,
+        kt_dim,
+        rt_dim * ct_dim * num_blocks,
+        rt_dim * ct_dim,
+        layout.tile_size_A_bytes,
+        layout.tile_size_B_bytes,
+        layout.buf_res_tile_size,
+        layout.buf_a_addr,
+    )
+
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
 # Filtered by dest capacity. Dest-fill vectors/square and mid-fill stay separate.

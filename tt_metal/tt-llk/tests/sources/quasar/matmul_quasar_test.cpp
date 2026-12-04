@@ -50,14 +50,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
+    // Perf (LOOP_FACTOR > 2; functional uses at most 2) starts every K step at tile 0 of the PERF_ADDRESS ring.
+    // _llk_unpack_matmul_ still strides A by KT_DIM per output row, so tall blocks run into the B/C/output rings.
+    const bool perf_ring = LOOP_FACTOR > 2;
+    if (perf_ring)
+    {
+        LLK_ASSERT((rt_block - 1) * KT_DIM < 4 * PERF_RING_TILES && CT_DIM - 1 < 3 * PERF_RING_TILES, "unpack walk leaves the PERF_ADDRESS ring area");
+    }
+    const std::uint32_t addr_a = perf_ring ? L1_ADDRESS(PERF_INPUT_A) : L1_ADDRESS(buffer_A[0]);
+    const std::uint32_t addr_b = perf_ring ? L1_ADDRESS(PERF_INPUT_B) : L1_ADDRESS(buffer_B[0]);
+
     {
         START_PERF_MEASURE("INIT")
         set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
         // Matmul flips the unpacker roles: _llk_unpack_matmul_init_ arg0 drives UNPACR1/SrcB, arg1 drives
         // UNPACR0/SrcA -- so operand A is recorded under Unp1 and operand B under Unp0 (matches product).
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape_A, addr_a, formats.unpack_A_src);
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_B, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_B, addr_b, formats.unpack_B_src);
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
@@ -83,7 +93,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, block * rt_block * KT_DIM + j, j * CT_DIM, tensor_shape_A, tensor_shape_B);
+                        const std::uint32_t tile_a = perf_ring ? 0 : block * rt_block * KT_DIM + j;
+                        const std::uint32_t tile_b = perf_ring ? 0 : j * CT_DIM;
+                        _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, tile_a, tile_b, tensor_shape_A, tensor_shape_B);
                     }
                 }
             }
@@ -204,6 +216,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
+    // Perf (LOOP_FACTOR > 2): every block packs to the start of the PERF_OUTPUT ring.
+    const bool perf_ring = LOOP_FACTOR > 2;
+    if (perf_ring)
+    {
+        LLK_ASSERT(rt_block * CT_DIM <= PERF_RING_TILES, "pack walk exceeds the PERF_ADDRESS ring");
+    }
+    const std::uint32_t addr_res = perf_ring ? L1_ADDRESS(PERF_OUTPUT) : L1_ADDRESS(buffer_Res[0]);
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.
@@ -217,7 +236,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
         }
 
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, addr_res, formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
@@ -236,7 +255,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, perf_ring ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
                 }
             }
         }
@@ -246,7 +265,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, perf_ring ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
