@@ -34,7 +34,7 @@ void kernel_main() {
     constexpr uint32_t PAGE = 32 * 32 * 2 * RC_DT;  // 16 KB: a token tile's 32 rows
     constexpr uint32_t NCH = PAGE / CH;
     constexpr uint32_t K = RC_SEND_K;
-    constexpr uint32_t S = RC_S, L = RC_L;
+    constexpr uint32_t S = RC_S, L = RC_LW;  // L: sender shares per direction (links x workers per link)
     size_t arg = 0;
     const uint32_t l = get_arg_val<uint32_t>(arg++);
     const uint32_t dir = get_arg_val<uint32_t>(arg++);

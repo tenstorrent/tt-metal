@@ -30,7 +30,9 @@ from .mhc_mix import KERNEL_DIR, TILE
 RS = {"on": os.environ.get("MAGI2_R2_RS", "0") == "1", "calls": 0, "parts": int(os.environ.get("MAGI2_R2_RS_PARTS", "4")),
       "send_k": int(os.environ.get("MAGI2_R2_RS_SENDK", "2")),
       # 1: the last step packs tiles straight into a TILE output (no row-major output + tilize)
-      "tile": int(os.environ.get("MAGI2_R2_RS_TILE", "0"))}  # fmt: skip
+      "tile": int(os.environ.get("MAGI2_R2_RS_TILE", "0")),
+      # sender cores per link and direction (each its own fabric connection; ttnn's CCLs use several workers per link)
+      "workers": int(os.environ.get("MAGI2_R2_RS_WORKERS", "1"))}  # fmt: skip
 READY_SEM, DONE_SEM = 0, 1
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
 BF16_TILE, F32_TILE = TILE * TILE * 2, TILE * TILE * 4
@@ -46,7 +48,7 @@ def supported(layout, n: int, d: int, pack1: int) -> bool:
     if RS["parts"] * (layout.sp - 1) > 32:  # per-direction done counters
         return False
     grid = layout.mesh_device.compute_with_storage_grid_size()
-    return r % TILE == 0 and (r // TILE) >= 2 * RS["parts"] and grid.y > 2 * layout.ccl_manager.num_links
+    return r % TILE == 0 and (r // TILE) >= 2 * RS["parts"] and grid.y > 2 * layout.ccl_manager.num_links * RS["workers"]
 
 
 def _slots(mesh_device, gate: ttnn.CoreCoord, words: int) -> ttnn.Tensor:
@@ -110,10 +112,10 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     r_rows = n // s_ring
     grid = mesh.compute_with_storage_grid_size()
     gate = ttnn.CoreCoord(grid.x - 1, grid.y - 1)
-    rc = RS["parts"]
-    slots = _slots(mesh, gate, s_ring * 2 * rc * links)
+    rc, w = RS["parts"], RS["workers"]
+    slots = _slots(mesh, gate, s_ring * 2 * rc * links * w)
     buf = _buf(mesh, hl * n, d)
-    done = _done(mesh, grid, 2 * links)
+    done = _done(mesh, grid, 2 * links * w)
     tile = int(bool(RS["tile"]))
     if tile:
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, r_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
@@ -122,11 +124,11 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([hl * r_rows, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, buf, slots, done, out]
-    key = ("r2rs", id(mesh), y.shape[0], d, hl, n, p_chunks, top_k, rc, RS["send_k"], pack1, tile,
+    key = ("r2rs", id(mesh), y.shape[0], d, hl, n, p_chunks, top_k, rc, RS["send_k"], pack1, tile, w,
            repr([str(t.memory_config()) for t in io]))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
-        hit = _PROGS[key] = _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile)
+        hit = _PROGS[key] = _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile, w)
     mesh_prog, per_prog = hit
     a = [t.buffer_address() for t in io]
     for (_, prog), r in zip(mesh_prog, per_prog):
@@ -146,7 +148,7 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     return tiled
 
 
-def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0):
+def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
     from . import ring2
 
     mesh = layout.mesh_device
@@ -154,7 +156,8 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0):
     y, r2_all, cnt, ltab, info, buf, slots, done, out = io
     grid = mesh.compute_with_storage_grid_size()
     gx, gy = grid.x, grid.y
-    nsend = 2 * links
+    lw = links * w  # sender shares per direction: w workers per link
+    nsend = 2 * lw
     ncores = gx * gy - nsend
     work = ttnn.CoreRangeSet([
         ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
@@ -178,7 +181,7 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0):
         ("EX_SLOTS", str(slots_k)), ("EX_DZERO", "1"),
         ("RC_S", str(s_ring)), ("RC_C", str(rc)), ("RC_TS", str(ts)), ("RC_HL", str(hl)), ("RC_NC", str(ncores)),
         ("RC_GRID_Y", str(gy)), ("RC_READY_SEM", str(READY_SEM)), ("RC_DONE_SEM", str(DONE_SEM)),
-        ("RC_L", str(links)), ("RC_TILEOUT", str(tile)), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", str(send_k))]  # fmt: skip
+        ("RC_L", str(links)), ("RC_LW", str(lw)), ("RC_TILEOUT", str(tile)), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", str(send_k))]  # fmt: skip
 
     def cb(index, pages, dtype, pg, cores=work):
         return ttnn.CBDescriptor(total_size=pages * pg, core_ranges=cores, format_descriptors=[
@@ -247,7 +250,7 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0):
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
             src = mesh.get_fabric_node_id(coord)
             for k, core in enumerate(senders):
-                link, fwd = k // 2, k % 2 == 0
+                link, fwd = (k // 2) % links, k % 2 == 0
                 peer = [coord[0], coord[1]]
                 peer[sp_axis] = (peer[sp_axis] + (1 if fwd else -1)) % s_ring
                 dst = mesh.get_fabric_node_id(ttnn.MeshCoordinate(*peer))

@@ -19,7 +19,7 @@ void kernel_main() {
     constexpr uint32_t READY_SEM = get_compile_time_arg_val(0);
     constexpr uint32_t NA = get_compile_time_arg_val(1);
     constexpr uint32_t NB = get_compile_time_arg_val(2);
-    constexpr uint32_t S = RC_S, L = RC_L;
+    constexpr uint32_t S = RC_S, L = RC_LW;  // L: sender shares per direction (links x workers per link)
     const uint32_t slot_base = get_common_arg_val<uint32_t>(0);
     const uint32_t r = get_common_arg_val<uint32_t>(1);
     volatile tt_l1_ptr uint32_t* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base);

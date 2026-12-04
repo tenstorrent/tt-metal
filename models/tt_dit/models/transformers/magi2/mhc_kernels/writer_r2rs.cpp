@@ -27,7 +27,7 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<buf_args.next_compile_time_args_offset()>();
     constexpr uint32_t ROW_BYTES = DT * 32 * 2;
     constexpr uint32_t TROW_BYTES = 32 * ROW_BYTES;
-    constexpr uint32_t S = RC_S, L = RC_L;
+    constexpr uint32_t S = RC_S, L = RC_LW;  // L: sender shares per direction (links x workers per link)
     const auto buf_acc = TensorAccessor(buf_args, buf_addr, TROW_BYTES);
     const auto out_acc = TensorAccessor(out_args, out_addr, RC_TILEOUT ? 2048 : ROW_BYTES);
     const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
