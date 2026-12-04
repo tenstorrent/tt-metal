@@ -293,7 +293,8 @@ class Qwen4Generator:
                 assert getattr(lm, a, None) is not None, ("lm_head", a)
             dense.setdefault(39, {})["lm_head"] = lm
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
-                                  xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
+                                  xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode),
+                                  buckets=GC.PREFILL_BUCKETS)  # fmt: skip
         t3 = time.time()
         self.dram_gb["prefill"] = _dram_gb(self.mesh)
         for _ in range(NOUT):
@@ -330,14 +331,12 @@ class Qwen4Generator:
         if park:
             self.ds.park_l1()
         try:
-            ids = torch.zeros(self.prefill_chunk, dtype=torch.int64)
-            carry, _ = self.pf.run(ids, carry=self.PF.Carry(), slot=0, chunk=self.prefill_chunk, logits=True)
-            carry.release()
+            self.pf.warm(slot=0)  # every bucket's programs (block-table row 0: null-block pages); slot 0 re-prefills
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
                 self.ds.restore_l1()
-        logger.info(f"Qwen4 prefill warmup ({self.prefill_chunk} tokens) {time.time() - t0:.1f}s")
+        logger.info(f"Qwen4 prefill warmup (buckets {GC.PREFILL_BUCKETS}) {time.time() - t0:.1f}s")
 
     def _reset_slot_rows_after_warmup(self):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS

@@ -41,6 +41,9 @@ EOS_IDS = (248046, 248044)
 EOS_CTX = 248044  # head_stage.EOS: n-gram context initialisation
 VOCAB = 248320
 KC = 32
+# prefill chunk lengths (tt/prefill.py buckets): every chunk runs at the smallest bucket >= its length, so every
+# prefill program exists before the decode trace capture (Qwen4Generator._warm_prefill -> Prefill.warm)
+PREFILL_BUCKETS = (128, 512, 1024, 2048, 4096, 8192)
 
 
 # ---------------------------------------------------------------------------------------------------------- blocks
