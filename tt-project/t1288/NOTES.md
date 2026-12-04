@@ -9,6 +9,14 @@ every 2 h, `ttp obligation receipt o413 "<evidence>"` once the deliverable is ch
 ## State
 - 2026-12-03 18:29 PST: RULE-SIZE.txt written (sha256 8f83ea62adcf...), copy at
   /home/smarton/fasth3/private/lx-ref-dark/size/RULE-SIZE.txt. No job submitted before it.
+- 19:05 PST: chain1288 launched (ttp detach, run 4676). Job A = blx04 job 561 (ended 19:08 PST, both clips kept;
+  rows below, the 'size:' note sent). Job B = blx04 job 562 (ended 19:11 PST, twin clip and 19 stage files kept;
+  its final latent and frames are bit-equal to job 540's). Job C = blx04 job 563 (main), submitted 19:11 PST.
+  3 of 3 jobs used: no further job in this task.
+- Stage saves: the text embeddings are a device tensor in both drivers and were not saved (save error 'prompt');
+  enc-audio and dev0-cond-audio are empty (no audio conditioning rows). Every other array is saved.
+- cmp1288.py (stage compare), post1288.py (table + page) and post1288.sh are written; the chain's end runs
+  post1288.sh. By hand: tt-project/harness/bin/fasth3-cpu bash tt-project/t1288/post1288.sh
 
 ## Plan
 - Data: /home/smarton/fasth3/data/t1288 (out/, tmp/); ledger entry #7249 on blx04 (undo: rm -rf that folder).
