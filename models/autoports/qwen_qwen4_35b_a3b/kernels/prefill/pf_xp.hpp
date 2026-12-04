@@ -16,16 +16,25 @@
 // sync) accumulated over all 64 K tiles (no partial reload), then silu(g) * u -> act [mb, 4] bf16. D: per row tile and
 // bank group of 8 output columns, 8 fp32 tiles over 4 K tiles -> Y.
 //
+// -DPFXP_RMOUT (with PFXP_SCATTER): the table pages are 64 words (32 destination rows, then the 32 rows' routing
+//    weights as fp32 bits); D is computed in groups of 4 output tiles, scaled by the row weight in fp32 DST (SFPU) and
+//    packed UNTILIZED as bf16 rows: y = ROW_MAJOR bf16 [8 Sp + 32, 2048], each 256-B row segment written to its row.
+//
 // runtime args (all three RISCs): x_addr, w_base, y_addr, dst_addr, n_items, then per item: slot, rt0, mb
 #pragma once
 
 #include <cstdint>
 
 namespace pfxp {
-constexpr uint32_t CB_X = 0, CB_W = 1, CB_ACT = 3, CB_DW = 4, CB_OUT = 5, CB_DST = 6;
+constexpr uint32_t CB_X = 0, CB_W = 1, CB_ACT = 3, CB_DW = 4, CB_OUT = 5, CB_DST = 6, CB_WT = 7;
 constexpr uint32_t KT = 64, XC = 16;                           // K tiles, x chunk (tiles)
 constexpr uint32_t NT = 64;                                    // output column tiles
 constexpr uint32_t X_TB = 2048, Y_TB = 4096, W_TB = PFXP_WTB;  // weight tile bytes: bf8 1088, bf16 2048
 constexpr uint32_t ARG_ITEMS = 5;
+#if defined(PFXP_RMOUT)
+constexpr uint32_t TABW = 64;  // table words per row tile
+#else
+constexpr uint32_t TABW = 32;
+#endif
 constexpr uint32_t MB = PFXP_MB;  // max row tiles per item; ACT blocks are always MB rows (CB pushes sum to capacity)
 }  // namespace pfxp

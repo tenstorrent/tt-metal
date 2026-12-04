@@ -10,6 +10,8 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_xp.hpp"
 
@@ -55,6 +57,36 @@ void kernel_main() {
         cb_wait_front(CB_ACT, MB * 4);
         cb_wait_front(CB_DW, 4 * NT);
         pack_reconfig_data_format(CB_OUT);
+#if defined(PFXP_RMOUT)
+        cb_wait_front(CB_WT, MB);
+        pack_untilize_dest_init<4, 4>(CB_OUT);
+        for (uint32_t r = 0; r < mb; r++) {
+            for (uint32_t g = 0; g < 16; g++) {
+                const uint32_t n0 = 8 * (g / 2) + 4 * (g % 2);
+                tile_regs_acquire();
+                matmul_block_init(CB_ACT, CB_DW, 0, 4, 1, 4);
+                for (uint32_t k = 0; k < 4; k++) {
+                    matmul_block(CB_ACT, CB_DW, r * 4 + k, k * NT + n0, 0, 0, 4, 1, 4);
+                }
+                reconfig_data_format_srca(CB_DW, CB_WT);
+                copy_init(CB_WT);
+                copy_tile(CB_WT, r, 4);
+                mul_binary_tile_init();
+                for (uint32_t t = 0; t < 4; t++) {
+                    mul_binary_tile(t, 4, t);
+                }
+                reconfig_data_format_srca(CB_WT, CB_DW);
+                tile_regs_commit();
+                cb_reserve_back(CB_OUT, 4);
+                tile_regs_wait();
+                pack_untilize_dest<4, 4>(CB_OUT, 1, 0);
+                tile_regs_release();
+                cb_push_back(CB_OUT, 4);
+            }
+        }
+        pack_untilize_uninit(CB_OUT);
+        cb_pop_front(CB_WT, MB);
+#else
         matmul_block_init(CB_ACT, CB_DW, 0, 8, 1, 4);
         for (uint32_t r = 0; r < mb; r++) {
             for (uint32_t b = 0; b < 8; b++) {
@@ -72,6 +104,7 @@ void kernel_main() {
                 cb_push_back(CB_OUT, 8);
             }
         }
+#endif
         cb_pop_front(CB_DW, 4 * NT);
         cb_pop_front(CB_ACT, MB * 4);
     }

@@ -74,9 +74,10 @@ class PfExperts:
             heapq.heappush(heap, (c + 3.0 + it[2], i))
         return per
 
-    def run(self, xg, plan, y=None, wt=None, dst=None):
-        """dst: None -> y [Rp, 2048] in sorted-row order; else a uint32 [Rp / 32, 32] ROW_MAJOR tensor of destination
-        rows: y = the token-major slabs [8 Sp + 32, 2048] (scatter writer)"""
+    def run(self, xg, plan, y=None, wt=None, dst=None, rm=False):
+        """dst: None -> y [Rp, 2048] in sorted-row order; else a uint32 ROW_MAJOR table of destination rows (pages of
+        32 words; rm: 64 words = rows + routing-weight bits): y = the token-major slabs [8 Sp + 32, 2048] (scatter
+        writer; fp32 TILE, or rm: weighted bf16 ROW_MAJOR)"""
         wt = wt if wt is not None else self.wt
         npad = xg.shape[-2]
         if y is None:
@@ -104,10 +105,17 @@ class PfExperts:
 
         if self.wtb != 1088:
             raise ValueError("pf_xp: the L1-resident expert block (GU 512 + D 256 tiles) fits L1 only in bf8")
+        assert not rm or dst is not None
         cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
-               cb(4, self.wfmt, self.wtb, 256), cb(5, ttnn.float32, 4096, 16), cb(6, ttnn.uint32, 128, 1)]  # fmt: skip
-        defs = [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))] + (
-            [("PFXP_SCATTER", "1")] if dst is not None else []
+               cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
+        if rm:
+            cbs += [cb(5, ttnn.bfloat16, 2048, 8), cb(7, ttnn.float32, 4096, MB)]
+        else:
+            cbs += [cb(5, ttnn.float32, 4096, 16)]
+        defs = (
+            [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
+            + ([("PFXP_SCATTER", "1")] if dst is not None else [])
+            + ([("PFXP_RMOUT", "1")] if rm else [])
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -115,6 +123,10 @@ class PfExperts:
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
                                           dst_full_sync_en=True)  # fmt: skip
+        if rm:
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),
@@ -191,4 +203,69 @@ def scatter_tables(ids, wts, S, Sp):
     k = torch.arange(8).repeat(Sp, 1)
     t = torch.arange(Sp)[:, None].expand(Sp, 8)
     dst[pos.reshape(-1)] = (k * Sp + t).reshape(-1)
-    return idf, plan, idx, dst, wf.t().contiguous().reshape(8 * Sp // 32, 32)
+    wsr = torch.zeros(npad)
+    wsr[pos.reshape(-1)] = wf.reshape(-1)
+    return idf, plan, idx, dst, wf.t().contiguous().reshape(8 * Sp // 32, 32), wsr
+
+
+class PfCombineRM:
+    """out [1, 1, Sp, 2048] fp32 = ysh + sum_k slab_k (kernels/prefill/pf_combr*): ys = the weighted bf16 ROW_MAJOR
+    token-major slabs of PfExperts.run(dst=..., rm=True)"""
+
+    CG = 16
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, ys, ysh, out=None):
+        Sp = ysh.shape[-2]
+        if out is None:
+            out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        nu = (Sp // 32) * (64 // self.CG)
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        base = [ys.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
+        for i, c in enumerate(self.cores):
+            u0, u1 = i * nu // nc, (i + 1) * nu // nc
+            rt[c.x][c.y] = base + [u0, u1 - u0]
+
+        def cb(idx, fmt, page, n):
+            return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+
+        defs = [("PFC_CG", str(self.CG))]
+        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=inline_source(os.path.join(KDIR, src)),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
+            runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        CG = self.CG
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
+                kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("pf_combr_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, 8 * CG), cb(2, ttnn.float32, 4096, 2),
+                 cb(3, ttnn.float32, 4096, 2)],
+        )  # fmt: skip
+        ttnn.generic_op([ys, ysh, out], prog)
+        return out
+
+
+def rm_table(dst, wf_sorted):
+    """destination rows [npad] + routing weight per sorted row [npad] -> uint32 [npad / 32, 64] (PFXP_RMOUT table)"""
+    npad = dst.numel()
+    t = torch.zeros(npad // 32, 64, dtype=torch.int32)
+    t[:, :32] = dst.reshape(-1, 32).to(torch.int32)
+    t[:, 32:] = wf_sorted.float().contiguous().view(torch.int32).reshape(-1, 32)
+    return t

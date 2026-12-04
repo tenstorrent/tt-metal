@@ -66,6 +66,7 @@ class Opts:
         self.moe_chunk = 8192  # tokens per MoE sub-pass (bounds the gathered rows)
         self.router_fp32_x = False  # router matmul on fp32 x (else bf16 x)
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
+        self.xp_rm = True  # experts output: weighted bf16 row-major slabs (else fp32 tile slabs + fp32-weight combine)
         self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
@@ -191,7 +192,7 @@ class Prefill:
         self.w = {L: PW.load(mesh, L, root) for L in self.layers}
         if self.o.xp == "kernel":
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
-            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfExperts
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfCombineRM, PfExperts
 
             # v0 cache -> the decode bank layout on device (served: the decode Experts stage's tensor, one copy)
             conv = ExpertsToBank(mesh)
@@ -201,6 +202,7 @@ class Prefill:
             ttnn.deallocate(conv.table)
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid)
             self.comb = PfCombine(mesh)
+            self.combr = PfCombineRM(mesh)
         self.head = PW.load(mesh, "head", root) if head else None
         self.load_s = time.time() - t0
         self.qsa_ext = qsa
@@ -421,13 +423,23 @@ class Prefill:
 
             # padded tokens get weight-0 routes so every slab row is written; experts kernel scatters rows to the
             # token-major slabs, the combine kernel sums them (fp32) onto the shared expert's output
-            idf, plan, idx, dst, wk = scatter_tables(ids, wts, S, Sp)
+            idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
             npad = idx.numel()
             xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
             idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             xg = ttnn.reshape(ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), (1, 1, npad, H))
             ttnn.deallocate(xrm)
             ttnn.deallocate(idx_t)
+            if self.o.xp_rm:  # weighted bf16 row-major slabs (256-B row writes), combine tilizes
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import rm_table
+
+                tab_t = up_rep(self.mesh, rm_table(dst, wsr), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
+                self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True)
+                out = self.combr.run(slabs, ysh)
+                for t in (xg, tab_t, slabs, ysh):
+                    ttnn.deallocate(t)
+                return out
             dst_t = up_rep(self.mesh, dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             wk_t = up_rep(self.mesh, wk, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
             slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)

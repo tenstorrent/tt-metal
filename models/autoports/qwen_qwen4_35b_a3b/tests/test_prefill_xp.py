@@ -124,7 +124,7 @@ def main():
         S = a.S - 24
         Sp = (S + 127) // 128 * 128
         ids, wts = routes(S, g), torch.rand(S, 8, generator=g)
-        idf, plan, idx, dst, wk = scatter_tables(ids, wts, S, Sp)
+        idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
         xa = torch.randn(Sp, H, generator=g).bfloat16()
         ysh = torch.randn(Sp, H, generator=g) * 0.1
 
@@ -141,8 +141,10 @@ def main():
         xp.run(xg, plan, y=slabs, dst=dst_t)
         out = comb.run(slabs, wt_t, ysh_t)
         od = [ttnn.to_torch(t).reshape(Sp, H) for t in ttnn.get_device_tensors(out)]
+        refs = []
         for c in range(a.chips):
             ref = ysh.clone()
+            refs.append(ref)
             for k in range(8):
                 for e in idf[:S, k].unique().tolist():
                     tk = (idf[:S, k] == e).nonzero()[:, 0]
@@ -155,11 +157,23 @@ def main():
             print(f"scatter+combine chip {c}: pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f} "
                   f"finite {pad_ok}")  # fmt: skip
             ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3 and pad_ok
-        for t in (xg, dst_t, wt_t, ysh_t, slabs, out):
+        # row-major bf16 weighted slabs + tilizing combine (the pipeline default)
+        combr = PfCombineRM(mesh)
+        tab_t = rep(rm_table(dst, wsr), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        slr = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xp.run(xg, plan, y=slr, dst=tab_t, rm=True)
+        out2 = combr.run(slr, ysh_t)
+        od2 = [ttnn.to_torch(t).reshape(Sp, H) for t in ttnn.get_device_tensors(out2)]
+        for c in range(a.chips):
+            st = stats(od2[c][:S], refs[c][:S])
+            res[f"combr_chip{c}"] = st
+            print(f"rm scatter+combine chip {c}: pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f}")
+            ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
+        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2):
             ttnn.deallocate(t)
         for S in a.time_S:
             Sp = S
-            idf, plan, idx, dst, wk = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
+            idf, plan, idx, dst, wk, wsr = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
             npad = idx.numel()
             xg = ttnn.full([1, 1, npad, H], 0.01, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
@@ -180,8 +194,20 @@ def main():
             def f_comb():
                 comb.run(slabs, wt_t, ysh_t, out=out)
 
+            tab_t = rep(rm_table(dst, wsr), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            slr = ttnn.empty(
+                [1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+
+            def f_rm():
+                xp.run(xg, plan, y=slr, dst=tab_t, rm=True)
+
+            def f_combr():
+                combr.run(slr, ysh_t, out=out)
+
             tm = {}
-            for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb)):
+            for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
+                           ("combine_rm", f_combr)):  # fmt: skip
                 fn.mesh = mesh
                 tm[nm] = timed(fn, a.reps) * 1e3
             rt = npad // 32
@@ -193,9 +219,9 @@ def main():
             byt = npad * H * 2 + items * 768 * 1088 + npad * H * 4
             res[f"t{S}"] = dict(tm, fpu_ms=fpu, dram_ms=byt / 512e9 * 1e3, rows=npad, items=items, max_items=nmax)
             print(f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: sorted {tm['sorted']:.3f}, scatter "
-                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
+                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
                   f"{byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms")  # fmt: skip
-            for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out):
+            for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr):
                 ttnn.deallocate(t)
     finally:
         close_mesh(mesh)
