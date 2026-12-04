@@ -37,6 +37,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     TENSOR_DIMS,
     _dest_acc_for_typecast_formats,
     _prepare_typecast_input,
+    _skip_ttsim_int32_to_int8,
     run_eltwise_unary_sfpu_quasar,
     typecast_formats,
 )
@@ -94,7 +95,16 @@ _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.UInt16, DataFormat.Int32),
     InputOutputFormat(DataFormat.Int32, DataFormat.Int16),
     InputOutputFormat(DataFormat.Int16, DataFormat.Int32),
+    # An 8-bit result is stored as a whole word in the 32-bit Dest and narrowed by the packer.
+    InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
 ]
+
+# The 8-bit outputs saturate: Int8 is sign-magnitude, so [-127, 127], and UInt8 clamps negatives to 0.
+_EIGHT_BIT_OUTPUT_RANGE = {
+    DataFormat.Int8: (-127, 127),
+    DataFormat.UInt8: (0, 255),
+}
 
 # Planted last, after the shared helper's leading Float16_b RNE ties: -1 is 0xFFFFFFFF in two's complement
 # and -(2**31 - 1) read as sign-magnitude. An Int32 source also gets INT32_MIN, which sign-magnitude cannot hold.
@@ -130,6 +140,7 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
 )
 def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimensions):
     """Int32 typecast pairs with two's-complement Int32 staging and negative values."""
+    _skip_ttsim_int32_to_int8(MathOperation.Typecast, formats)
     dest_acc = DestAccumulation.Yes  # a 32-bit endpoint needs a 32-bit Dest
     variant = resolve_quasar_sfpu_variant(MathOperation.Typecast, formats, dest_acc)
     assert variant is not None, f"no Quasar SFPU variant for Typecast {formats}"
@@ -144,7 +155,13 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     src_A = _prepare_int32_typecast_input(src_A, src_B, formats)
     # Integer-valued stimuli apart from the -0.3 seed, which truncation and RNE both take to 0, so the
     # torch cast is the exact conversion (RNE narrows to bf16).
-    golden_tensor = src_A.to(torch.float32).to(format_dict[formats.output_format])
+    golden_values = src_A.to(torch.float32)
+    if formats.output_format in _EIGHT_BIT_OUTPUT_RANGE:
+        # The planted seeds include negatives and INT32_MIN, which the 8-bit outputs saturate.
+        golden_values = golden_values.clamp(
+            *_EIGHT_BIT_OUTPUT_RANGE[formats.output_format]
+        )
+    golden_tensor = golden_values.to(format_dict[formats.output_format])
 
     num_faces = MAX_NUM_FACES
     test_config_kwargs = {

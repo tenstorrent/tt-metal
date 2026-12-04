@@ -16,11 +16,11 @@
 
 #include <internal/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "kernels/sparse_dispatch_2d_layout.hpp"
@@ -158,7 +158,8 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
          {names::kRowBytes, row_bytes},
          {names::kGroup, args.group},
          {names::kManifestBatch, args.manifest_batch},
-         {names::kRowsPerPacket, args.pack}});
+         {names::kRowsPerPacket, args.pack},
+         {names::kRowPieces, row_pieces(row_bytes, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())}});
     KernelDescriptor::CompileTimeArgs sender_ct;
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(sender_ct);
 

@@ -14,7 +14,6 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_math_eltwise_unary_sfpu.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -370,7 +369,7 @@ inline void perform_reduce_col_sum_avg() {
         }
 
         // Step 1: Tree-reduce across registers (LREG0-3→LREG0, LREG4-7→LREG4) without transpose.
-        lltt::replay(0, 6);
+        TTI_REPLAY(0, 6, 0, 0);
 
         // Step 2: Cross-face addition — all 4 positions carry meaningful partial sums.
         if constexpr (is_integer_mode) {
@@ -387,14 +386,14 @@ inline void perform_reduce_col_sum_avg() {
 
         // Step 4: Final tree-reduce across LREG0-3 only (LREG4-7 no longer needed).
         if constexpr (is_integer_mode) {
-            lltt::replay(0, 3);  // Reuse first 3 positions of sequential integer buffer (A1,A2,A3)
+            TTI_REPLAY(0, 3, 0, 0);  // Reuse first 3 positions of sequential integer buffer (A1,A2,A3)
         } else {
             // Half reduce A1, A3 | A2: A2 reads A3's LREG0, and the SFPSTORE (SUM) or
             // SFPMUL (AVG) reads A2's, so each needs one slot in between. LREG4-7 are dead after the transpose,
             // so both slots take the next face pair's first lower loads instead of NOPs (NOPs on the last pair).
-            lltt::replay(COL_SUM_FLOAT_HALF_START, COL_SUM_FLOAT_A2_SLOT - COL_SUM_FLOAT_HALF_START);  // A1, A3
+            TTI_REPLAY(COL_SUM_FLOAT_HALF_START, COL_SUM_FLOAT_A2_SLOT - COL_SUM_FLOAT_HALF_START, 0, 0);  // A1, A3
             load_next_lower_or_nop<INSTRUCTION_MODE, clear_high_bits>(has_next, p_sfpu::LREG4, next_lower_base);
-            lltt::replay(COL_SUM_FLOAT_A2_SLOT, 1);  // A2 -> LREG0
+            TTI_REPLAY(COL_SUM_FLOAT_A2_SLOT, 1, 0, 0);  // A2 -> LREG0
             load_next_lower_or_nop<INSTRUCTION_MODE, clear_high_bits>(
                 has_next, p_sfpu::LREG5, next_lower_base + ROWS_PER_LOAD);
         }
@@ -563,7 +562,7 @@ static_assert(
  */
 template <HorizontalFold fold>
 inline void record_horizontal_reduce_stage() {
-    lltt::record(horizontal_stage_replay_start<fold>(), horizontal_stage_replay_len<fold>());
+    TTI_REPLAY(horizontal_stage_replay_start<fold>(), horizontal_stage_replay_len<fold>(), 0, 1);
     if constexpr (horizontal_stage_lead_len<fold>() != 0) {
         TTI_SFPNOP;
     }
@@ -581,22 +580,22 @@ template <HorizontalFold fold>
 inline void horizontal_stage_ror1() {
     constexpr std::uint32_t start = horizontal_stage_replay_start<fold>();
     constexpr std::uint32_t lead = horizontal_stage_lead_len<fold>();
-    lltt::replay(start, lead + HORIZONTAL_ROTATE_LEN);
-    lltt::replay(start + lead + 2 * HORIZONTAL_ROTATE_LEN, horizontal_fold_len<fold>());
+    TTI_REPLAY(start, lead + HORIZONTAL_ROTATE_LEN, 0, 0);
+    TTI_REPLAY(start + lead + 2 * HORIZONTAL_ROTATE_LEN, horizontal_fold_len<fold>(), 0, 0);
 }
 
 template <HorizontalFold fold>
 inline void horizontal_stage_ror2() {
-    lltt::replay(horizontal_stage_replay_start<fold>(), horizontal_stage_replay_len<fold>());
+    TTI_REPLAY(horizontal_stage_replay_start<fold>(), horizontal_stage_replay_len<fold>(), 0, 0);
 }
 
 template <HorizontalFold fold>
 inline void horizontal_stage_ror4() {
     constexpr std::uint32_t start = horizontal_stage_replay_start<fold>();
     constexpr std::uint32_t lead = horizontal_stage_lead_len<fold>();
-    lltt::replay(start, lead + 2 * HORIZONTAL_ROTATE_LEN);
-    lltt::replay(start + lead + HORIZONTAL_ROTATE_LEN, HORIZONTAL_ROTATE_LEN);
-    lltt::replay(start + lead + HORIZONTAL_ROTATE_LEN, HORIZONTAL_ROTATE_LEN + horizontal_fold_len<fold>());
+    TTI_REPLAY(start, lead + 2 * HORIZONTAL_ROTATE_LEN, 0, 0);
+    TTI_REPLAY(start + lead + HORIZONTAL_ROTATE_LEN, HORIZONTAL_ROTATE_LEN, 0, 0);
+    TTI_REPLAY(start + lead + HORIZONTAL_ROTATE_LEN, HORIZONTAL_ROTATE_LEN + horizontal_fold_len<fold>(), 0, 0);
 }
 
 /**
@@ -798,7 +797,7 @@ inline void perform_reduce_row_sum_tile(
                 tile_row_offset + face_pair_base + ROWS_PER_FACE + row_offset_second + 2);
 
             // Replay the full tree-reduce buffer (both int and float use 6 instructions)
-            lltt::replay(0, 6);
+            TTI_REPLAY(0, 6, 0, 0);
 
             // Horizontal reduction: consolidate all 8 SFPU columns into column 0 (interleaved for latency hiding)
             horizontal_reduce<is_integer_mode>();
@@ -1206,16 +1205,16 @@ inline void configure_addrmod_max_min(std::uint32_t num_cols) {
     addr_mod_t{
         .srca = {.incr = 0},
         .srcb = {.incr = 0},
-        .dest = {.incr = 16},
+        .dest = {.incr = static_cast<std::int16_t>(skip_rows)},
     }
-        .set(ADDR_MOD_6);
+        .set(ADDR_MOD_5);
 
     addr_mod_t{
         .srca = {.incr = 0},
         .srcb = {.incr = 0},
-        .dest = {.incr = static_cast<std::int16_t>(skip_rows)},
+        .dest = {.incr = 16},
     }
-        .set(ADDR_MOD_5);
+        .set(ADDR_MOD_4);
 }
 
 // ============================================================================
@@ -1237,7 +1236,7 @@ template <InstrModLoadStore INSTRUCTION_MODE, PoolType pool_type>
 inline void init_reduce_max_min_int32() {
     _init_sfpu_config_reg();
 
-    lltt::record(0, COL_MAX_MANUAL_REPLAY_LEN);
+    TTI_REPLAY(0, COL_MAX_MANUAL_REPLAY_LEN, 0, 1);
     TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, 1);
     TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG5, 1);
     TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, 1);
@@ -1271,7 +1270,7 @@ inline void init_reduce_max_min_int32_uint32() {
 
     // Two of the four per-face maps live in the window, so the column path issues 6 fewer instructions per face.
     // The transposed pass (emit_manual_col_reduce) is emitted inline.
-    lltt::record(0, COL_MAX_INT32_REPLAY_LEN);
+    TTI_REPLAY(0, COL_MAX_INT32_REPLAY_LEN, 0, 1);
     to_swap_order<swap_order, p_sfpu::LREG6>();
     to_swap_order<swap_order, p_sfpu::LREG7>();
     TTI_SFPSWAP(0 /*imm12_math*/, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
@@ -1324,7 +1323,7 @@ inline void init_reduce_max_min([[maybe_unused]] std::uint32_t num_cols) {
     // When clearing high bits (UInt16 in 32-bit dest), two extra SFPAND ops mask the garbage high bits
     // of the manually loaded face-1 columns (LREG0/LREG1) before the compare-and-swap, so the buffer
     // grows from 9 to 11 instructions.
-    lltt::record<lltt::NoExec>(0, col_max_loadmacro_replay_len<clear_high_bits>());
+    TTI_REPLAY(0, col_max_loadmacro_replay_len<clear_high_bits>(), 0, 1);
     TTI_INCRWC(0, 4, 0, 0);
     TTI_SFPLOADMACRO(5, INSTRUCTION_MODE, ADDR_MOD_3, 2);
     TTI_SFPLOAD(p_sfpu::LREG0, INSTRUCTION_MODE, ADDR_MOD_3, 16);
@@ -1338,7 +1337,7 @@ inline void init_reduce_max_min([[maybe_unused]] std::uint32_t num_cols) {
     TTI_SFPLOADMACRO(0, INSTRUCTION_MODE, ADDR_MOD_3, 0);
 
     // Dummy loads to increment dest counters
-    TTI_SFPLOAD(8, INSTRUCTION_MODE, ADDR_MOD_2, 0);
+    TTI_SFPLOAD(8, INSTRUCTION_MODE, ADDR_MOD_0, 0);
     TTI_SFPLOAD(8, INSTRUCTION_MODE, ADDR_MOD_1, 0);
 }
 
@@ -1378,7 +1377,7 @@ inline void init_reduce_sum_avg() {
     if constexpr (is_integer_mode) {
         // Integer replay buffer: 6 sequential instructions (1-cycle SFPIADD latency, no NOPs needed)
         // Positions 0-2 form a natural half-reduce for LREG0-3 (reusable via replay(0, 3))
-        lltt::record(0, COL_SUM_INT_REPLAY_LEN);
+        TTI_REPLAY(0, COL_SUM_INT_REPLAY_LEN, 0, 1);
 
         // Upper face column summation (LREG0-3)
         TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, 4);  // LREG2 = LREG2 + LREG3
@@ -1393,7 +1392,7 @@ inline void init_reduce_sum_avg() {
         // Float replay buffer: 9 instructions total
         // Positions 0-5: Full reduce, interleaved to eliminate NOPs (B hides A's 2-cycle latency)
         // Positions 6-8: Half reduce for LREG0-3 only (A1 A3 | A2), replayed in two pieces by the column body
-        lltt::record(0, COL_SUM_FLOAT_REPLAY_LEN);
+        TTI_REPLAY(0, COL_SUM_FLOAT_REPLAY_LEN, 0, 1);
 
         // Full reduce (positions 0-5): interleaved upper/lower face summation
         TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, 0);  // A1
@@ -1548,7 +1547,7 @@ inline void calculate_reduce_max_min_uint16() {
         for (std::uint32_t i = 2; i < NUM_FACES; i++) {
             load_face_data<INSTRUCTION_MODE, clear_high_bits, p_sfpu::LREG4>(FACE_ADDRS[j][i], COLUMN_OFFSETS[i]);
 
-            lltt::replay(0, 3);  // compare-and-swap reduce LREG4-7 -> LREG4
+            TTI_REPLAY(0, 3, 0, 0);  // compare-and-swap reduce LREG4-7 -> LREG4
 
             fold_lower_face_partial(manual_col_lreg(j, i & 1));
         }
@@ -1622,7 +1621,7 @@ inline void calculate_reduce_max_min_int32_uint32_col() {
             to_swap_order<swap_order, p_sfpu::LREG4>();
             to_swap_order<swap_order, p_sfpu::LREG5>();
 
-            lltt::replay(0, COL_MAX_INT32_REPLAY_LEN);  // map LREG6/7, plain SFPSWAP reduce LREG4-7 -> LREG4
+            TTI_REPLAY(0, COL_MAX_INT32_REPLAY_LEN, 0, 0);  // map LREG6/7, plain SFPSWAP reduce LREG4-7 -> LREG4
 
             fold_lower_face_partial(manual_col_lreg(j, i & 1));
         }
@@ -1704,26 +1703,26 @@ inline void calculate_reduce_max_min(
         TTI_SFPLOAD(p_sfpu::LREG7, INSTRUCTION_MODE, ADDR_MOD_3, 18);
 
         // First tile processing (F0, F1, F2, F3)
-        lltt::replay(0, replay_buffer_offset);
-        lltt::replay(0, replay_buffer_offset);
-        lltt::replay(0, replay_buffer_next_face);
+        TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+        TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+        TTI_REPLAY(0, replay_buffer_next_face, 0, 0);
 
-        lltt::replay(0, replay_buffer_offset);
-        lltt::replay(0, replay_buffer_offset);
-        lltt::replay(0, replay_buffer_offset);
-        lltt::replay(0, replay_buffer_next_face + 1);
+        TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+        TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+        TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+        TTI_REPLAY(0, replay_buffer_next_face + 1, 0, 0);
 
         // Remaining tiles
         for (std::uint32_t i = 0; i < block_rt_dim - 1; i++) {
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_next_face);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_next_face, 0, 0);
 
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_offset);
-            lltt::replay(0, replay_buffer_next_face + 1);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_offset, 0, 0);
+            TTI_REPLAY(0, replay_buffer_next_face + 1, 0, 0);
         }
 
         // Reset dest RWC counter

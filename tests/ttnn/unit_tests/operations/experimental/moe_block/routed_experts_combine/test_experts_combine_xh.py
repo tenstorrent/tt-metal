@@ -17,7 +17,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from block_stages import (  # noqa: E402
