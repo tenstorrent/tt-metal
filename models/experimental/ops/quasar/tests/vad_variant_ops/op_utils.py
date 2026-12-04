@@ -158,7 +158,8 @@ def xfail_on_quasar(reason: str) -> None:
 #   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`` bfloat8_b -> MXFP8P (``ttnn.mxfp8_e4m3``, 4-bit exponent)
 #
 # The switches apply on every architecture, so a stand-in can also be checked on Wormhole /
-# Blackhole. Only the files that call ``bf8_dtype`` honour them.
+# Blackhole. Only the files that call ``bf8_dtype`` honour them. The oft_ops suite imports these
+# helpers from here, so both suites always pick the same stand-in.
 
 
 def _env_flag(name: str) -> bool:
@@ -177,6 +178,9 @@ if BF8_AS_BF16 + BF8_AS_MXFP8R + BF8_AS_MXFP8P > 1:
 BF8_STAND_IN = (
     ttnn.bfloat16 if BF8_AS_BF16 else ttnn.mxfp8_e5m2 if BF8_AS_MXFP8R else ttnn.mxfp8_e4m3 if BF8_AS_MXFP8P else None
 )
+
+# Block-float dtypes: values share a per-block exponent, so results get a looser PCC floor.
+BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
 
 
 def bf8_dtype(name: str):
