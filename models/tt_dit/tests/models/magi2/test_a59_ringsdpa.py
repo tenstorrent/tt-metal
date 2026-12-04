@@ -60,24 +60,33 @@ def test_ring_sdpa_variants(mesh_device):
         t[:, :, tokens:] = 0
     q, k, v = (tensor.from_torch(t, device=mesh_device, mesh_axes=axes) for t in host)
     sink = ops.sink_tensor(CHECKPOINT_SINKS, scale, mesh_device, TP_AXIS)
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+    ccls = {}
     g = mesh_device.compute_with_storage_grid_size()
     reps = int(os.environ.get("A59_REPS", "10"))
     rows = torch.randperm(tokens, generator=gen)[:1024].sort().values
+
     def make_config():
-        """The model's auto config; per variant A59_EXTRA=1 (extra CCL-row cores), A59_Q / A59_K overrides."""
+        """The model's auto config; per variant A59_EXTRA=1 (extra CCL-row cores), A59_Q / A59_K overrides,
+        A59_LINKS (ring links)."""
+        nonlocal ccl
+        links = int(os.environ.get("A59_LINKS", NUM_LINKS))
+        if links not in ccls:
+            ccls[links] = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring)
+        ccl = ccls[links]
         k_chunk = int(os.environ.get("A59_K", "512"))
-        extra = (g.x - 2 * NUM_LINKS) if os.environ.get("A59_EXTRA", "0") == "1" else 0
+        extra = (g.x - 2 * links) if os.environ.get("A59_EXTRA", "0") == "1" else 0
         qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, k_chunk, extra=extra)
         qa = int(os.environ.get("A59_Q", qa))
         pc, compute, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=k_chunk, reserve="row",
                                       worker=(wa, g.y - 1) if wa else None, extra=bool(extra),
-                                      ccl_cores=2 * NUM_LINKS,
+                                      ccl_cores=2 * links,
                                       interleave_pv=os.environ.get("A59_IL", "0") == "1")  # fmt: skip
         if os.environ.get("A59_PACK"):
             pc.min_blocked_pack_tiles = int(os.environ["A59_PACK"])
-        return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} il{int(pc.interleave_pv)} pack{pc.min_blocked_pack_tiles}"
+        return pc, compute, off, (f"q{qa} k{k_chunk} w{wa} extra{extra} il{int(pc.interleave_pv)} "
+                                  f"pack{pc.min_blocked_pack_tiles} links{links}")  # fmt: skip
 
+    ccl = None
     pc, compute, off, desc = make_config()
     logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, {desc}, reps {reps}")
 
