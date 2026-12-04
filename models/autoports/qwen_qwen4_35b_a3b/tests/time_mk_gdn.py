@@ -19,6 +19,7 @@ def main():
     p.add_argument("--reps", type=int, default=50)
     p.add_argument("--max-cores", type=int, nargs="+", default=[None])
     p.add_argument("--timeline", action="store_true")
+    p.add_argument("--perm", action="store_true")  # in_perm: fp32 input, columns permuted (scatter-free reader)
     p.add_argument("--split", type=int, nargs="+", default=[None])
     a = p.parse_args()
     import ttnn
@@ -28,14 +29,19 @@ def main():
                   norm_w=torch.ones(128))  # fmt: skip
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
     try:
-        st = GdnStage(mesh, params)
+        st = GdnStage(mesh, params, in_perm=a.perm)
         for B in a.B:
             conv = torch.randn(B, 2048, 3)
             S = torch.randn(B, 8, 128, 128) * 0.02
             rec_t, s_t = st.make_state(conv, S)
             out = st.output(B)
             x = torch.randn(B, R.WIDTH)
-            xt = ttnn.from_torch(x.reshape(1, 1, B, R.WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+            if a.perm:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import in_proj_perm
+
+                x = x[:, in_proj_perm()]
+            xt = ttnn.from_torch(x.reshape(1, 1, B, R.WIDTH), dtype=ttnn.float32 if a.perm else ttnn.bfloat16,
+                                 layout=ttnn.TILE_LAYOUT, device=mesh,
                                  memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
             fl = floor_us(B)
             if a.timeline:

@@ -48,7 +48,7 @@ def run(args):
     try:
         g = mesh.compute_with_storage_grid_size()
         print(f"grid {g.x}x{g.y}")
-        stage = GdnStage(mesh, params, in_fp32=args.fp32_in)
+        stage = GdnStage(mesh, params, in_fp32=args.fp32_in, in_perm=args.perm)
         for B in args.B:
             gen = torch.Generator().manual_seed(1000 + B)
             conv = torch.randn(B, R.CONV_CH, 3, generator=gen).bfloat16().float() * 2.0
@@ -59,7 +59,7 @@ def run(args):
             worst = dict(err=0.0, pcc=1.0, gain_dev=0.0)
             for t in range(args.steps):
                 x = make_inputs(B, gen)
-                xt = ttnn.from_torch(x.reshape(1, 1, B, R.WIDTH), dtype=ttnn.float32 if args.fp32_in else ttnn.bfloat16,
+                xt = ttnn.from_torch(dev_x(x, args), dtype=ttnn.float32 if args.fp32_in or args.perm else ttnn.bfloat16,
                                      layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
                 stage(xt, rec_t, s_t, out, B=B, max_cores=args.max_cores, split=args.split)
                 o_dev = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(B, -1)
@@ -98,15 +98,25 @@ def run(args):
     return ok
 
 
+def dev_x(x, args):
+    """the device input [1, 1, B, WIDTH]: --perm permutes the columns as in_proj_perm (the in_proj weight would)"""
+    if args.perm:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import in_proj_perm
+
+        x = x[:, in_proj_perm()]
+    return x.reshape(1, 1, x.shape[0], R.WIDTH)
+
+
 def xt_keep(ttnn, mesh, B, args):
     x = make_inputs(B, torch.Generator().manual_seed(7))
-    return ttnn.from_torch(x.reshape(1, 1, B, R.WIDTH), dtype=ttnn.float32 if args.fp32_in else ttnn.bfloat16,
+    return ttnn.from_torch(dev_x(x, args), dtype=ttnn.float32 if args.fp32_in or args.perm else ttnn.bfloat16,
                            layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--B", type=int, nargs="+", default=[1, 4, 32])
+    p.add_argument("--perm", action="store_true")  # in_perm: fp32 input, columns permuted (scatter-free reader)
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--chip", type=int, default=1)
     p.add_argument("--layer", type=int, default=0)
