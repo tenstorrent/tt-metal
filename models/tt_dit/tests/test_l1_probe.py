@@ -185,6 +185,10 @@ _CASES = [
     ("ideogram", (4, 8), {**ring_params_req_exact_devices, **_IDEOGRAM}),
 ]
 
+# The cases measured on Wormhole. The other presets were measured on Blackhole
+# only, and some do not fit a Wormhole mesh of the same shape.
+_WORMHOLE_CASES = {("klein", (2, 4)), ("wan", (4, 8))}
+
 
 def _lowest_allocated(device: ttnn.MeshDevice) -> int | None:
     """Return the lowest allocated L1 address of the device's allocator, or None
@@ -218,6 +222,9 @@ def test_l1_probe(
 
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
+
+    if not ttnn.device.is_blackhole() and (model, tuple(mesh_device.shape)) not in _WORMHOLE_CASES:
+        pytest.skip(f"the {model} preset for {tuple(mesh_device.shape)} is measured on Blackhole only")
 
     run, module, cls, method = _MODELS[model]
     lowest: dict[tuple[int, int], int] = {}
