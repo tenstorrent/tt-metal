@@ -78,7 +78,7 @@ def build(mesh, ck, L, B, gold, wdtype, fid=None):
     workers = worker_cores(b, [PRODUCER] + lanes)
     stream = GrStream(mesh, B, workers[:16])
     wgr = GrWeights.from_checkpoint(ck, f"layers.{L}.attn_hyper_connection.")
-    rd = add_gr_read(b, "attn", stream, wgr, PRODUCER)
+    rd = add_gr_read(b, "attn", stream, wgr, fidelity="hifi4")
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
@@ -151,8 +151,9 @@ def run(args):
                     rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
                     stream.set(rep(gold["stream_in"]))
                     prog.run()
-                    xd = ttnn.to_torch(ttnn.get_device_tensors(rd.xbuf)[0]).float()[:B]
-                    mx = acc("x", metrics(xd, rep(gold["attn_gr.x"])))
+                    # x: in the readers' landing buffer; the o feed (K 1024) overwrote columns 0..1023 since
+                    land = ttnn.to_torch(ttnn.get_device_tensors(prog.b.state["x"]["land"])[0]).float()
+                    mx = acc("x", metrics(land[:B, 1024:2048], rep(gold["attn_gr.x"])[:, 1024:]))
                     on_ref = gated_norm_ref(gold["gdn.core_out"][t : t + 1], gold["gdn.z"][t : t + 1],
                                             T["layer"]["norm.weight"])  # fmt: skip
                     mo = None
