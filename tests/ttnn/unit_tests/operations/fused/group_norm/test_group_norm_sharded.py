@@ -44,7 +44,9 @@ CASES = [
     pytest.param(((1, 1, 4096, 384), 32, (8, 8)), ttnn.ROW_MAJOR_LAYOUT, id="rm_4096x384_8x8_k2"),
     pytest.param(((1, 1, 4096, 960), 32, (8, 8)), ttnn.ROW_MAJOR_LAYOUT, id="rm_4096x960_8x8_w15"),
     pytest.param(((2, 1, 1024, 640), 32, (4, 8)), ttnn.ROW_MAJOR_LAYOUT, id="rm_2x1024x640_4x8"),
-    pytest.param(((1, 1, 256, 640), 32, (4, 4)), ttnn.ROW_MAJOR_LAYOUT, id="rm_256x640_4x4"),
+    pytest.param(
+        ((1, 1, 256, 640), 32, (4, 4)), ttnn.ROW_MAJOR_LAYOUT, id="rm_256x640_4x4", marks=pytest.mark.merge_gate
+    ),
 ]
 
 

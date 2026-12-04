@@ -344,6 +344,7 @@ def _rm_affine(t, device, dtype=BF16):
     return ttnn.from_torch(t.to(torch_dtype), dtype=dtype, layout=RM, device=device, memory_config=DRAM)
 
 
+@pytest.mark.merge_gate
 def test_bias_only_dram_packed(device):
     """Native test_group_norm_optional_weight_bias[bias_only]: DRAM TILE, bias packed by
     dram_group_norm_params_from_torch."""
@@ -371,6 +372,7 @@ def test_bias_only_dram_packed(device):
     )
 
 
+@pytest.mark.merge_gate
 def test_bias_only_height_sharded_packed(device):
     """Native test_group_norm_with_height_sharded_optional_weight_bias[bias_only]: RM, HEIGHT_SHARDED on 8x1 cores
     (COL_MAJOR), bias packed by create_group_norm_weight_bias_rm, the default (in place) call."""
