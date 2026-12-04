@@ -252,6 +252,7 @@ class SlotTable:
         new_len: int = 0,
         fit: bool = False,
         row_free: dict | None = None,
+        hold_rows=(),
     ) -> int:
         """Prefill of a NEW request (pone, DSV41_PONE_PLACEMENT=ctx; audit-base's PLACEMENT rule 12-03): the free model user of the mesh row with the SMALLEST
         total live context (``ctx`` {physical user: tokens it holds or will hold}; a decode round runs at the busiest row: every row's users scan their whole
@@ -260,7 +261,9 @@ class SlotTable:
         the HEAVIEST such row (best fit: a short prompt pairs with a long decoder and the light rows keep their free users for the next long prompt).
         ``row_free`` {mesh row: free APC pages} (coordinator 12-04, apc's B=16 replay: 203 / 350 claims saw no live context and the lowest-row tie
         sent every warm-up request to row 0): rows tied on the lead key go to the row with the MOST free APC pages (fewest resident blocks), then
-        the fewer live users, then the lower row. The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it).
+        the fewer live users, then the lower row. ``hold_rows`` (coordinator 12-04 (c)): rows whose conversation just finished (its next turn,
+        seconds away, hits only on that row without a cross-row copy): their LAST free user goes to a new request only when no other row has
+        one. The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it).
         Free logical slots hold no state: the swap is invisible to the plugin. Returns the physical user.
         """
         if not 0 <= logical < self.n_logical:
@@ -277,6 +280,9 @@ class SlotTable:
             if j == logical or (self.phys[j] not in self.live and self.phys[j] not in avoid)
         ]
         n_rows = -(-self.n_phys // U)
+        nfree = {}
+        for j in free:
+            nfree[self.phys[j] // U] = nfree.get(self.phys[j] // U, 0) + 1
 
         def after(r):  # the busiest row once the new prompt sits on row r
             return max([row_ctx.get(x, 0) for x in range(n_rows) if x != r] + [row_ctx.get(r, 0) + int(new_len)])
@@ -285,7 +291,8 @@ class SlotTable:
             r = self.phys[j] // U
             lead = (after(r), -row_ctx.get(r, 0)) if fit else (row_ctx.get(r, 0),)
             free_ = -int(row_free.get(r, 0)) if row_free else 0
-            return (r in full_rows, *lead, free_, live_row.get(r, 0), r, j != logical, self.phys[j])
+            held = r in hold_rows and nfree.get(r, 0) <= 1
+            return (r in full_rows, held, *lead, free_, live_row.get(r, 0), r, j != logical, self.phys[j])
 
         best = min(free, key=key)
         if best != logical:

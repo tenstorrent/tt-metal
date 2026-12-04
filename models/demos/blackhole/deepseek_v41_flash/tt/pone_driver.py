@@ -463,6 +463,7 @@ class PPrefill:
         # (the per-chunk vision slice: p_vision.chunk_vis(seq, start, n) -> vision_p.VisChunk, imported at the first image chunk; tests pass a stand-in)
         self.chunk_vis = chunk_vis
         self.lc = PLifecycle()
+        self.released_at = {}  # (user -> monotonic time its request finished in DECODE: placement's hold rows)
         self._inflight = deque()
         self.last = {}
         self.stats = {
@@ -495,6 +496,8 @@ class PPrefill:
         In-flight chunks of the user are NOT waited for: the device queue runs them before anything enqueued later can reuse the pages. -> the state the user was in.
         """
         old = self.lc.abort(user)
+        if old == DECODE:  # (placement (c): a finished request's conversation may come back to this user's row within seconds)
+            self.released_at[int(user)] = time.monotonic()
         if old != FREE:
             self.backend.drop(int(user))
         if self.release_user is not None:
@@ -938,6 +941,20 @@ def apc_free_pages(gen):
         return None
 
 
+def hold_rows(gen, now=None):
+    """placement (c) (coordinator 12-04): mesh rows with a user whose request finished in the last DSV41_PONE_PLACEMENT_HOLD_S seconds (default 3;
+    0 = off) and is still free: that conversation's next turn hits only on that row (no cross-row copy), so a new request without a hit leaves
+    the row's last free user to it when another row has one"""
+    hold = float(os.environ.get("DSV41_PONE_PLACEMENT_HOLD_S", "3") or 0)
+    pp, U = getattr(gen, "pp", None), getattr(gen, "U", None)
+    if hold <= 0 or pp is None or not U or not getattr(pp, "released_at", None):
+        return set()
+    now = time.monotonic() if now is None else now
+    for u in [u for u, t in pp.released_at.items() if now - t >= hold or u in gen.slots.live]:
+        del pp.released_at[u]  # (expired, or the user is taken again: by its own next turn or by another request)
+    return {u // U for u in pp.released_at}
+
+
 def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
     """a free user for a new request: the rel7 adapter's choice (lowest in-row index when decode / slot buckets are on, else balanced over the rows when the rows have few prefill slots, else
     the slot's own user), minus the users reserved for APC hits; DSV41_PONE_PLACEMENT=ctx: the least-context row (``placement``)
@@ -950,9 +967,12 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
                 rows[q // U] = rows.get(q // U, 0) + int(n)
         mode = placement()
         free = apc_free_pages(gen)
-        p = gen.slots.claim_least_context(slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free)
+        held = hold_rows(gen)
+        p = gen.slots.claim_least_context(
+            slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free, hold_rows=held
+        )
         gen_log(
-            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}"
+            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}; hold rows {sorted(held)}"
         )
         return p
     load = {}
