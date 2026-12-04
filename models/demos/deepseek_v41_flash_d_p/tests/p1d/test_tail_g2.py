@@ -821,9 +821,11 @@ def _class_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_ten
     monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
     monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")
     seq = int(S.data["target"]["seq"])
-    cases = [(model, 1024, 1024 + 15360, 5820), (model, 11264, 11264 + 15360, 1100)]
+    # (identity controls first: h2 = h1 replays at the capture's own start: a mismatch there is the harness / the replay itself, not the start
+    #  class; then the same-class pairs h2 = h1 + lcm(chunk, 192))
+    cases = [(model, 1024, 1024, 5820), (model, 1024, 1024 + 15360, 5820), (model, 11264, 11264 + 15360, 1100)]
     if lane_model is not None:
-        cases.append((lane_model, 1536, 1536 + 3072, 1100))
+        cases += [(lane_model, 1536, 1536, 1100), (lane_model, 1536, 1536 + 3072, 1100)]
     out, good = {}, True
 
     def rows(tok, row, n, st):
@@ -948,6 +950,16 @@ def _class_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_ten
             rec["bsel_ref"] = bool(_bsel_at(pm, st_r, h2))
         finally:
             st_r.free()
+        # every program of request 1's resume built eagerly first (a scratch slot): the capture must build none
+        reset_cs()
+        st_w = pm.new_state(seq)
+        try:
+            PT.run_request(pm, st_w, t1, h1, tail, user=USER, want_logits=False)
+            reset_cs()
+            PT.run_request(pm, st_w, t1, n1, tail, user=USER, want_logits=True, start=h1, carry_from=h1)
+            pm.sync()
+        finally:
+            st_w.free()
         # ONE slot state for both requests (as P's served slot): request 1 captures at h1, request 2 replays at h2
         st = pm.new_state(seq)
         buf = pm._host_emb_ids(torch.zeros(pm.chunk, dtype=torch.int64))
@@ -983,6 +995,9 @@ def _class_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_ten
             rings=set(got["rings"]) == set(ref["rings"])
             and all(torch.equal(got["rings"][i], ref["rings"][i]) for i in ref["rings"]),
         )
+        rec["rings_by_layer"] = {
+            i: bool(torch.equal(got["rings"][i], ref["rings"][i])) for i in ref["rings"] if i in got["rings"]
+        }
         same_class = rec["bsel_h1"] == rec["bsel_h2"]
         ok = (
             same_class
