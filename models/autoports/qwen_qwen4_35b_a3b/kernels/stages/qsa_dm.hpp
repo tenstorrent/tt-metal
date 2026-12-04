@@ -662,17 +662,11 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
     };
     while (k < hi) {
         const uint32_t u = p.user_of_ch(k);
-        if (u >= p.B || p.u[u].ch0 >= hi) {  // only padding left (users' spans are aligned to q)
-            break;
-        }
         const UserPlan& up = p.u[u];
-        if (k < up.ch0) {
-            k = up.ch0;
-        }
-        const uint32_t k0 = k - up.ch0;
+        const uint32_t k0 = k - up.ch0;  // (a multiple of cp: core ranges start at partials)
         uint32_t k1 = (hi < up.ch0 + up.nch ? hi : up.ch0 + up.nch) - up.ch0;
-        if (k1 - k0 > CHMAX) {
-            k1 = k0 + CHMAX;
+        if (k1 - k0 > p.cp) {
+            k1 = k0 + p.cp;
         }
         const uint32_t nch = k1 - k0;
         const uint32_t pos = up.n - 1;
@@ -700,57 +694,61 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
             ocb_push_back(CB_QA, 8);
         }
         invalidate_l1_cache();
-        // all chunks of the partial in flight at once (CB_KVRM holds CHMAX chunks; chunk j: transaction id 1 + j),
-        // each pushed as soon as its reads land
-        ocb_reserve_back(CB_KVRM, 16 * nch);
+        // up to QSA_KVR chunks of the partial in flight (CB_KVRM ring; chunk j: transaction id 1 + j), each pushed
+        // as soon as its reads land; chunk j + QSA_KVR is issued once the TRISC has tilized chunk j
         const uint32_t kvb = cb_base(CB_KVRM), kvo = get_write_ptr(CB_KVRM) - kvb;
         if (masked) {
             ocb_reserve_back(CB_MASK, 1);
             rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
         }
-        for (uint32_t kk = k0; kk < k1; ++kk) {
+        uint32_t kk = k0;
+        for (uint32_t jp = 0;; ++jp) {
+            for (; kk < k1 && kk - k0 < jp + QSA_KVR; ++kk) {
+                ocb_reserve_back(CB_KVRM, 16 * (kk - k0 + 1 - jp));
 #if defined(QSA_DBG_NOGATHER)
-            continue;  // timing experiment only: the chunks are pushed with whatever L1 holds
+                continue;  // timing experiment only: the chunks are pushed with whatever L1 holds
 #endif
-            noc_async_read_set_trid(1 + kk - k0);
-            const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * CHMAX * T16);
-            uint32_t v = 32;
-            if (up.sparse && kk < 64) {
-                volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
-                for (uint32_t j = 0; j < 8; ++j) {
-                    rd(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
-                }
-            } else {
-                // dense chunk kk (tokens 32 kk ..) or the sparse tail chunk (tokens 4 cg .. pos)
-                const uint32_t g0 = up.sparse ? up.cg : 8 * kk;
-                const uint32_t t0 = 4 * g0;
-                v = up.n - t0 < 32 ? up.n - t0 : 32;
-                for (uint32_t j = 0; j < 8; ++j) {
-                    const uint32_t tj = t0 + 4 * j;
-                    const uint32_t vj = v > 4 * j ? (v - 4 * j < 4 ? v - 4 * j : 4) : 0;
-                    if (vj == 4) {
-                        const uint32_t pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
-                        rd(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
-                    } else {
-                        uint32_t pg = 0;
-                        // filler row for invalid rows: the current token (valid, finite); only partial groups need it
-                        // (a block-table read: not on the selected chunks' path)
-                        const uint32_t fpage = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
-                        const uint64_t frow = x.kv.get_noc_addr(fpage, (pos % 4) * ROW);
-                        if (vj > 0) {
-                            pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
-                        }
-                        for (uint32_t r = 0; r < 4; ++r) {
-                            const uint64_t src = r < vj ? x.kv.get_noc_addr(pg, r * ROW) : frow;
-                            rd(src, w + j * KV_PAGE + r * ROW, ROW);
+                noc_async_read_set_trid(1 + kk - k0);
+                const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * QSA_KVR * T16);
+                uint32_t v = 32;
+                if (up.sparse && kk < 64) {
+                    volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        rd(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
+                    }
+                } else {
+                    // dense chunk kk (tokens 32 kk ..) or the sparse tail chunk (tokens 4 cg .. pos)
+                    const uint32_t g0 = up.sparse ? up.cg : 8 * kk;
+                    const uint32_t t0 = 4 * g0;
+                    v = up.n - t0 < 32 ? up.n - t0 : 32;
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        const uint32_t tj = t0 + 4 * j;
+                        const uint32_t vj = v > 4 * j ? (v - 4 * j < 4 ? v - 4 * j : 4) : 0;
+                        if (vj == 4) {
+                            const uint32_t pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
+                            rd(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
+                        } else {
+                            uint32_t pg = 0;
+                            // filler row for invalid rows: the current token (valid, finite); only partial groups need
+                            // it (a block-table read: not on the selected chunks' path)
+                            const uint32_t fpage = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
+                            const uint64_t frow = x.kv.get_noc_addr(fpage, (pos % 4) * ROW);
+                            if (vj > 0) {
+                                pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
+                            }
+                            for (uint32_t r = 0; r < 4; ++r) {
+                                const uint64_t src = r < vj ? x.kv.get_noc_addr(pg, r * ROW) : frow;
+                                rd(src, w + j * KV_PAGE + r * ROW, ROW);
+                            }
                         }
                     }
                 }
             }
-        }
-        noc_async_read_set_trid(0);
-        for (uint32_t j = 0; j < nch; ++j) {
-            noc_async_read_barrier_with_trid(1 + j);
+            noc_async_read_set_trid(0);
+            if (jp == nch) {
+                break;
+            }
+            noc_async_read_barrier_with_trid(1 + jp);
             ocb_push_back(CB_KVRM, 16);
         }
         if (masked) {
@@ -1179,21 +1177,37 @@ QSA_HOT void nc_score(Ctx& x) {
             const uint32_t st = x.scr + SCR_SELST + (dst & 15);
             volatile tt_l1_ptr uint32_t* o = w32(st);
             volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
+            // in key order (a bitmap over the segment's keys in SCR_TL, free after the rounds): the owner's list is
+            // then in group order whatever the contributor split (seli holds the rounds' picks round by round, the
+            // tie quota comes last), so a user's chunks hold the same groups in every slot (batch invariance)
+            uint32_t* bm = reinterpret_cast<uint32_t*>(x.scr + SCR_TL);
+            const uint32_t nw = (s.nkeys + 31) / 32;
+            for (uint32_t w = 0; w < nw; ++w) {
+                bm[w] = 0;
+            }
             for (uint32_t j = 0; j < ntot; ++j) {
                 const uint32_t idx = j < s.nsel ? seli[s.koff + j] : cand[s.koff + (j - s.nsel)];
-                const uint32_t tl = idx / 32;  // the segment's tile row (segments start at a tile row)
-                o[j] = bts[s.trl + tl] * PAGES_PER_BLOCK + (idx % 32);
+                bm[idx / 32] |= 1u << (idx % 32);
+            }
+            uint32_t j = 0;
+            for (uint32_t w = 0; w < nw; ++w) {  // w: the segment's tile row (segments start at a tile row)
+                uint32_t b = bm[w];
+                for (uint32_t t = 0; b != 0; ++t, b >>= 1) {
+                    if (b & 1) {
+                        o[j++] = bts[s.trl + w] * PAGES_PER_BLOCK + t;
+                    }
+                }
             }
             wr(st, x.core(s.u, dst), 4 * ntot);
-            if (p.w4()) {  // ... and straight into the attention cores' SCR_SELL (chunk kk = i / 8 on core kk / q)
+            if (p.w4()) {  // ... and straight into the attention cores' SCR_SELL (chunk kk = i / 8 on core kk / cp)
                 for (uint32_t i = off; i < off + ntot;) {
-                    const uint32_t kk = i / 8, c = kk / p.q;
-                    uint32_t e = 8 * p.q * (c + 1);
+                    const uint32_t kk = i / 8, c = kk / p.cp;  // (W4: one partial per core)
+                    uint32_t e = 8 * p.cp * (c + 1);
                     if (e > off + ntot) {
                         e = off + ntot;
                     }
                     wr(st + 4 * (i - off),
-                       x.core(c, x.scr + SCR_SELL + 32 * (kk - p.q * c) + 4 * (i % 8)),
+                       x.core(c, x.scr + SCR_SELL + 32 * (kk - p.cp * c) + 4 * (i % 8)),
                        4 * (e - i));
                     i = e;
                 }
@@ -1213,17 +1227,11 @@ __attribute__((noinline)) void nc_attend(Ctx& x) {
     uint32_t last_u = 0xFFFFFFFF, pidx = 0;
     while (k < hi) {
         const uint32_t u = p.user_of_ch(k);
-        if (u >= p.B || p.u[u].ch0 >= hi) {  // only padding left (users' spans are aligned to q)
-            break;
-        }
         const UserPlan& up = p.u[u];
-        if (k < up.ch0) {
-            k = up.ch0;
-        }
-        const uint32_t k0 = k - up.ch0;
+        const uint32_t k0 = k - up.ch0;  // (a multiple of cp: core ranges start at partials)
         uint32_t k1 = (hi < up.ch0 + up.nch ? hi : up.ch0 + up.nch) - up.ch0;
-        if (k1 - k0 > CHMAX) {
-            k1 = k0 + CHMAX;
+        if (k1 - k0 > p.cp) {
+            k1 = k0 + p.cp;
         }
         if (u != last_u) {
             pidx = p.parts_before(u, x.a.me);

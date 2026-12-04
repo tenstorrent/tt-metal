@@ -10,8 +10,8 @@
 //                       -> 64 chunks of 8 groups, + 1 tail chunk if n % 4 (tokens 4 cg .. pos)
 // Score work: the flattened list of all sparse users' tile rows, split evenly over the NC cores (core c takes
 // [qt c, qt (c + 1)) with qt = ceil(TR / NC): a prefix of the cores, so each user's contributors are consecutive).
-// Attention work: the flattened chunk list, q = max(ceil(CH / NC), MINCH) chunks per core; a core's range is cut at
-// user boundaries and every CHMAX chunks into PARTIALS (online-softmax partials combined by the user's owner core u).
+// Attention work: each user's chunks cut into PARTIALS of cp chunks from the user's own start (online-softmax
+// partials combined by the user's owner core u in partial order); the flattened partial list split qp per core.
 #pragma once
 
 #include <cstdint>
@@ -27,8 +27,8 @@ constexpr uint32_t KV_PAGE = 4096;          // 4 tokens x (k 256 | v 256) bf16
 constexpr uint32_t ROW = 1024;              // one token row
 constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row (128 dims)
 constexpr uint32_t CHMAX = 4;               // chunks (32 tokens) per partial
-constexpr uint32_t MINCH = 3;               // min chunks per core (bounds partials per user)
-constexpr uint32_t MAXPART = 32;            // partials per user (4 stacks of 8)
+constexpr uint32_t MINCH = 3;               // min chunks per partial (bounds partials per user)
+constexpr uint32_t MAXPART = 24;            // partials per user (3 stacks of 8; the plan keeps nparts <= it)
 constexpr uint32_t MAXSTACK = MAXPART / 8;  // 8 partials x 4 heads = 32 rows per stack tile
 constexpr uint32_t MAXTR = 256;             // compressed-key tile rows one core may score
 constexpr uint32_t MAXK = MAXTR * 32;       // keys one core may hold
@@ -91,6 +91,10 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #define QSA_W4 0
 #endif
 // KEEPQ (define QSA_KEEPQ, env QSA_KEEPQ): a core's consecutive partials of one user share one Q read (B > 1)
+// CB_KVRM ring in chunks (env QSA_KVR, default 2): chunk j + QSA_KVR is gathered once chunk j is tilized
+#ifndef QSA_KVR
+#define QSA_KVR 2
+#endif
 #ifndef QSA_KEEPQ
 #define QSA_KEEPQ 0
 #endif
@@ -100,12 +104,13 @@ constexpr float NEG_BIG = -1.0e30f;
 constexpr uint32_t SCR_TS_OFF = 27648;  // scratch: debug timestamps (BRISC words 0-31, NCRISC 32-47, TRISC 48-63)
 
 struct UserPlan {
-    uint32_t n, cg, ntr, nch, tr0, ch0;
-    uint32_t active, sparse;
+    uint32_t n, cg;
+    uint16_t ntr, nch, tr0, ch0, pp0, np;  // np partials, the first one at index pp0 of the flattened list
+    uint16_t active, sparse;
 };
 
 struct Plan {
-    uint32_t B, NC, TR, CH, q, qt, any_sparse;
+    uint32_t B, NC, TR, CH, P, cp, qp, qt, any_sparse;  // attention: cp chunks per partial, qp partials per core
     uint32_t Bh;   // 1 + the last active slot (slots are often mostly empty: helpers follow the active span, not B)
     uint32_t hlp;  // helpers per user: 2 (Bh <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
                    // core NC - 1 - Bh - u part 2b (v row, gates); 1 (Bh <= NC / 4): core NC - 1 - u both; 0: the
@@ -137,37 +142,36 @@ struct Plan {
         hlp = (8 * Bh <= NC && NC >= 2 * Bh + B) ? 2 : ((4 * Bh <= NC && NC >= Bh + B) ? 1 : 0);
         const uint32_t NS = NC - hlp * Bh;
         qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
-        // attention: q chunks per core; every user's chunk span starts at a multiple of q (padded), so each core
-        // range lies inside one user and every user's partials have the same chunk split and combine order whatever
-        // its slot (batch invariance: identical rows give bit-identical outputs)
-        q = (CH + NC - 1) / NC;
-        if (q < MINCH) {
-            q = MINCH;
-        }
-        for (;; ++q) {
-            uint32_t ch = 0;
+        // attention: every user's chunk list is cut into partials of cp chunks from ITS OWN start (the last one
+        // shorter), and the flattened partial list is split qp partials per core. A user's partials (their chunk
+        // split and the owner's combine order) do not depend on its slot or on the other users (batch invariance:
+        // identical rows give bit-identical outputs); cp in [MINCH, CHMAX] minimizes the chunks per core
+        uint32_t best = 0xFFFFFFFF;
+        for (uint32_t c = MINCH; c <= CHMAX; ++c) {
+            uint32_t np = 0, mx = 0;
             for (uint32_t i = 0; i < B; ++i) {
-                ch += (u[i].nch + q - 1) / q * q;
+                const uint32_t n = (u[i].nch + c - 1) / c;
+                np += n;
+                mx = n > mx ? n : mx;
             }
-            if (ch <= q * NC) {
-                break;
+            const uint32_t cost = (np + NC - 1) / NC * c;
+            if (mx <= MAXPART && cost <= best) {  // (ties: the larger cp, fewer partials)
+                best = cost;
+                cp = c;
             }
         }
-        CH = 0;
+        CH = P = 0;
         for (uint32_t i = 0; i < B; ++i) {
             u[i].ch0 = CH;
-            CH += (u[i].nch + q - 1) / q * q;
+            u[i].pp0 = P;
+            u[i].np = (u[i].nch + cp - 1) / cp;
+            CH += u[i].nch;
+            P += u[i].np;
         }
+        qp = (P + NC - 1) / NC;
     }
-    // core c holds attention chunks (not only padding)
-    bool has_ch(uint32_t c) const {
-        const uint32_t k = ch_lo(c), hi = ch_lo(c + 1);
-        if (k >= hi) {
-            return false;
-        }
-        const uint32_t i = user_of_ch(k);
-        return i < B && (k > u[i].ch0 ? k : u[i].ch0) < hi;
-    }
+    // core c holds attention partials
+    bool has_ch(uint32_t c) const { return qp * c < P; }
     // the cores holding user u's q (part 2a) and gates (part 2b); the user whose part 2 core c runs (or B) and which
     // parts (mask: 1 = q / k, 2 = v / gates)
     uint32_t qcore(uint32_t u) const { return hlp ? NC - 1 - u : u; }
@@ -177,7 +181,7 @@ struct Plan {
     // OFF: measured round 1 -2.4 / -9.5 µs (4K / 32K) but the owner's two dependent pulls added ~6.5 µs to round 2
     // (net +5 / -1); kept for a one-shot pull (coarse + all fine bins in one read per reducer)
     uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= 24) ? NRED : 0; }
-    bool w4() const { return QSA_W4 && Bh == 1 && q <= CHMAX; }
+    bool w4() const { return QSA_W4 && Bh == 1 && qp == 1; }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;
         mask = 3;
@@ -197,9 +201,15 @@ struct Plan {
         const uint32_t v = qt * c;
         return v < TR ? v : TR;
     }
-    uint32_t ch_lo(uint32_t c) const {
-        const uint32_t v = q * c;
-        return v < CH ? v : CH;
+    // first chunk of core c's attention range (the chunk of its first partial; CH if none)
+    __attribute__((noinline)) uint32_t ch_lo(uint32_t c) const {
+        const uint32_t g = qp * c;
+        for (uint32_t i = 0; i < B; ++i) {
+            if (g < u[i].pp0 + u[i].np) {
+                return u[i].ch0 + (g - u[i].pp0) * cp;
+            }
+        }
+        return CH;
     }
     // contributors (score cores) of user i: [first, first + count)
     __attribute__((noinline)) void contributors(uint32_t i, uint32_t& first, uint32_t& count) const {
@@ -217,19 +227,11 @@ struct Plan {
         }
     }
     // partials of user i: number, and the index of the first partial of core c (count of partials on cores < c)
-    __attribute__((noinline)) uint32_t parts_before(uint32_t i, uint32_t c_end) const {
-        const uint32_t a = u[i].ch0, b = u[i].ch0 + u[i].nch;
-        uint32_t n = 0;
-        for (uint32_t c = 0; c < c_end; ++c) {
-            const uint32_t lo = ch_lo(c), hi = ch_lo(c + 1);
-            const uint32_t x = lo > a ? lo : a, y = hi < b ? hi : b;
-            if (y > x) {
-                n += (y - x + CHMAX - 1) / CHMAX;
-            }
-        }
-        return n;
+    uint32_t parts_before(uint32_t i, uint32_t c_end) const {
+        const uint32_t g = qp * c_end;
+        return g <= u[i].pp0 ? 0 : (g - u[i].pp0 < u[i].np ? g - u[i].pp0 : u[i].np);
     }
-    uint32_t nparts(uint32_t i) const { return parts_before(i, NC); }
+    uint32_t nparts(uint32_t i) const { return u[i].np; }
     // user owning flattened tile row t / chunk k
     __attribute__((noinline)) uint32_t user_of_tr(uint32_t t) const {
         for (uint32_t i = 0; i < B; ++i) {

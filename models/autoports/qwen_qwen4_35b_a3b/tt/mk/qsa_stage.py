@@ -63,18 +63,21 @@ BLOCK_TOK = 128
 PAGES_PER_BLOCK = 32
 CHMAX = 4
 MINCH = 3
-MAXSTACK = 4
+MAXSTACK = 3  # partial stacks per user (qsa_common.hpp MAXPART = 8 MAXSTACK)
 MAXTR = 256
 N_CONST = 19 + 32
 C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
 FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
-KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC ring (tiles); it aliases OST (128 KB): <= 64 free
+KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC ring (tiles); it aliases OST (96 KB): <= 48 free
 SCR_BYTES = 32768
 N_SEM = 7
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
 W4 = int(os.environ.get("QSA_W4", "1"))
+# CB_KVRM ring in chunks (qsa_common.hpp QSA_KVR): gathers double-buffered against the TRISC tilize
+KVR = int(os.environ.get("QSA_KVR", "2"))
+assert 1 <= KVR <= CHMAX, KVR
 W2 = int(os.environ.get("QSA_W2", "0"))
 KEEPQ = int(
     os.environ.get("QSA_KEEPQ", "0")
@@ -100,7 +103,7 @@ CB_GROUPS = [
     [("ROPE", FP32, 4096, 4)],
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2), ("EW", FP32, 4096, 3)],  # EW: combine, 3 stacks per acquire
-    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * CHMAX), ("XIX", FP32, 4096, 4)],
+    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * KVR), ("XIX", FP32, 4096, 4)],
     [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8), ("XCM", FP32, 4096, 4)],
     [("KC16", BF16, 2048, 4), ("L", FP32, 4096, 1)],
     [("CMD", U32, 16, 8)],
@@ -252,6 +255,7 @@ class QsaStage:
         defines += [
             ("QSA_RED_MODE", str(RED_MODE)),
             ("QSA_W4", str(W4)),
+            ("QSA_KVR", str(KVR)),
             ("QSA_W2", str(W2)),
             ("QSA_KEEPQ", str(KEEPQ)),
         ]
@@ -521,6 +525,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_KC_PAGES {self.kc_pages}")
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
+            lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")
