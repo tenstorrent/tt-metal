@@ -24,6 +24,7 @@ private:
     // TODO: consider making host data const when it's only read from.
     void* host_data_ = nullptr;
     std::optional<BufferRegion> region_;
+    uint64_t host_page_stride_ = 0;
     std::shared_ptr<experimental::PinnedMemory> pinned_memory_ = nullptr;
     friend class experimental::ShardDataTransferHelper;
 
@@ -33,6 +34,7 @@ public:
     MeshCoordinate shard_coord() const { return shard_coord_; }
     void* host_data() const { return host_data_; }
     std::optional<BufferRegion> region() const { return region_; }
+    uint64_t host_page_stride() const { return host_page_stride_; }
 
     ShardDataTransfer& shard_coord(const MeshCoordinate& shard_coord) {
         shard_coord_ = shard_coord;
@@ -44,6 +46,12 @@ public:
     }
     ShardDataTransfer& region(std::optional<BufferRegion> region) {
         region_ = region;
+        return *this;
+    }
+    // Bytes from the start of one page to the next in host_data; 0 means the pages are contiguous. Only for writes to
+    // interleaved buffers through fast dispatch, which then copy each page through the command queue.
+    ShardDataTransfer& host_page_stride(uint64_t host_page_stride) {
+        host_page_stride_ = host_page_stride;
         return *this;
     }
 };

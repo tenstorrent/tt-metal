@@ -41,24 +41,35 @@ void write_tensor_regions(
             std::ranges::find(coords, w.coord) != coords.end(),
             "Coordinate {} is not a device of this tensor",
             w.coord);
+        uint64_t size = w.data.size();
+        if (w.src_page_stride != 0 && size != 0) {
+            TT_FATAL(
+                w.src_page_stride >= page_size && size >= page_size && (size - page_size) % w.src_page_stride == 0,
+                "{} bytes at a stride of {} are not whole pages of {} bytes",
+                size,
+                w.src_page_stride,
+                page_size);
+            size = ((size - page_size) / w.src_page_stride + 1) * page_size;
+        }
         TT_FATAL(
-            w.byte_offset % page_size == 0 && w.data.size() % page_size == 0,
+            w.byte_offset % page_size == 0 && size % page_size == 0,
             "Region [{}, {}) is not whole pages of {} bytes",
             w.byte_offset,
-            w.byte_offset + w.data.size(),
+            w.byte_offset + size,
             page_size);
         TT_FATAL(
-            w.byte_offset <= shard_size && w.data.size() <= shard_size - w.byte_offset,
+            w.byte_offset <= shard_size && size <= shard_size - w.byte_offset,
             "Region of {} bytes at {} exceeds the shard size {}",
-            w.data.size(),
+            size,
             w.byte_offset,
             shard_size);
-        if (w.data.empty()) {
+        if (size == 0) {
             continue;
         }
         transfers.push_back(ShardDataTransfer{w.coord}
                                 .host_data(const_cast<std::byte*>(w.data.data()))
-                                .region(tt::tt_metal::BufferRegion(w.byte_offset, w.data.size())));
+                                .region(tt::tt_metal::BufferRegion(w.byte_offset, size))
+                                .host_page_stride(w.src_page_stride));
     }
     // Non-owning: the tensor keeps the buffer alive for the call.
     std::shared_ptr<MeshBuffer> buffer(std::shared_ptr<MeshBuffer>{}, &mesh_buffer);

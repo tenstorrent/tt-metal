@@ -912,7 +912,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& region,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
-    const tt::tt_metal::CoreRangeSet* logical_core_filter) {
+    const tt::tt_metal::CoreRangeSet* logical_core_filter,
+    uint64_t host_page_stride) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return false;
@@ -940,7 +941,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         .cq_idle = !in_use_.load(std::memory_order_acquire),
         .rtoptions = &mesh_device_->impl().metal_env().get_rtoptions(),
     };
-    if (tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
+    if (host_page_stride == 0 &&
+        tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
         return false;
     }
 #endif
@@ -955,7 +957,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         this->dispatch_core_type(),
         sub_device_ids,
         pinned_memory,
-        logical_core_filter);
+        logical_core_filter,
+        host_page_stride);
 }
 
 void FDMeshCommandQueue::read_shard_from_device(
