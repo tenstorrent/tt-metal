@@ -28,7 +28,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage,
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
-def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16"):
+def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16", gdn_cores=None, rect=False):
     torch.manual_seed(layer_seed)
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     tr = b.tr
@@ -53,6 +53,11 @@ def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16")
     used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs}
     gx, gy = b.grid
     workers = [(x_, y_) for y_ in range(gy) for x_ in range(gx) if (x_, y_) not in used]
+    if gdn_cores is not None:  # the layer's budget (outside the reader rectangles)
+        workers = workers[:gdn_cores]
+    if rect:  # + the reader rectangles' non-reader cores (idle while GDN runs: x feeds land there before / after)
+        busy = set(b.readers.cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
+        workers += [c for c in b.rect_cores if tuple(c) not in busy]
     st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
                      in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
                      in_perm=perm is not None))  # fmt: skip
@@ -90,7 +95,8 @@ def run(args):
     try:
         params = [R.chip_slice(layer, c) for c in range(4)]
         for B in args.B:
-            prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny, inmode=args.inmode)
+            prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny, inmode=args.inmode,
+                            gdn_cores=args.gdn_cores, rect=args.rect)  # fmt: skip
             inv = torch.argsort(T["perm"]) if T["perm"] is not None else None
             st = T["st"]
             print(f"B={B}: GDN on {st.n} cores, split {st.sp}, tile rows {prog.b.tr}", flush=True)
@@ -153,6 +159,8 @@ def main():
     p.add_argument("--layer", type=int, default=0)
     p.add_argument("--time", action="store_true")
     p.add_argument("--tiny", action="store_true", help="tiny tiles (B 1: [1, 32] bf16 in_proj rows)")
+    p.add_argument("--gdn-cores", type=int, default=None, help="cap the cores outside the reader rectangles")
+    p.add_argument("--rect", action="store_true", help="+ the reader rectangles' non-reader cores")
     p.add_argument("--inmode", default="bf16", choices=["bf16", "fp32", "perm"], help="in_proj output format")
     args = p.parse_args()
     ok = run(args)
