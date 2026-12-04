@@ -1588,7 +1588,6 @@ def test_refiner_attn_bench(mesh_device):
     lay = pipe.layout
     (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
     thw = pipe.refiner_latent_shape(t_len)
-    g = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, TEXT_TOKENS[0])
     spec = os.environ.get("MAGI2_ATTN_VARIANTS", "h=4,gx=8,gy=8,bm=8")
     wdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
                         "workers")  # fmt: skip
@@ -1598,26 +1597,48 @@ def test_refiner_attn_bench(mesh_device):
             spec = open(vf).read().strip() or spec
             break
     variants = [dict(kv.split("=") for kv in v.split(",")) for v in spec.split(";") if v.strip()]
-    gen = torch.Generator().manual_seed(SEED)
     H = 8
     # a51: k / v from 2 kv heads repeated x4 (the refiner's GQA): MHA variants take the repeated heads, GQA variants
     # (kvh=2) the kv heads themselves, so every variant computes the same attention
-    q_t = torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen)
-    k_kv, v_kv = (torch.randn(2, g.n_tokens, HEAD_DIM_T, generator=gen) for _ in range(2))
-    k_t, v_t = (t.repeat_interleave(H // 2, dim=0) for t in (k_kv, v_kv))
+    # a53: per text length (tx=, default the cond sequence's) its own geometry, inputs and reference variant (the
+    # first with that tx); sp=1 spreads the text blocks (spp= parts), nt=1 drops the text queries from the sparse op
+    # (pccv: video rows only), txo=1 adds them back by ops_magi2.text_attention (txms: its time alone)
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+
+    inputs: dict = {}
+
+    def get_inputs(n_text):
+        if n_text not in inputs:
+            g = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, n_text)
+            gen = torch.Generator().manual_seed(SEED)
+            q_t = torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen)
+            k_kv, v_kv = (torch.randn(2, g.n_tokens, HEAD_DIM_T, generator=gen) for _ in range(2))
+            inputs[n_text] = (g, q_t, k_kv, v_kv)
+        return inputs[n_text]
+
     ccl = lay.ccl_manager
-    ref, results = None, []
+    refs, results = {}, []
     for var in variants:
         h, gx, gy = int(var.get("h", 4)), int(var.get("gx", 8)), int(var.get("gy", 8))
         bm = int(var.get("bm", 8))
         bs = int(var.get("bs", SPARSE_BLOCK))  # a45: block size (Q chunk); 128 = one block per window
+        n_text = int(var.get("tx", TEXT_TOKENS[0]))
+        g, q_t, k_kv, v_kv = get_inputs(n_text)
+        k_t, v_t = (t.repeat_interleave(H // 2, dim=0) for t in (k_kv, v_kv))
+        txo = var.get("txo") == "1"
         natural = RefinerWindowLayout(g, lay.sp, block=bs).bps
-        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs)
+        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
+                                   spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
+                                   tail_queries=not (txo or var.get("nt") == "1"))  # fmt: skip
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
         os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
         os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)
+        if "txq" in var:
+            om.TEXT_ATTN["q_chunk"] = int(var["txq"])
+        if "txk" in var:
+            om.TEXT_ATTN["k_chunk"] = int(var["txk"])
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
@@ -1645,26 +1666,50 @@ def test_refiner_attn_bench(mesh_device):
                       use_column_major_ccl=True, block_counts=routing["block_counts"], block_size=bs)  # fmt: skip
             if qbp is not None:
                 kw["q_blocks_per_pass"] = qbp
-            call = lambda: ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)  # noqa: E731
+            text = rows.upload_text(mesh_device, h, lay.sp_axis) if txo else None
+
+            def call():
+                o = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)
+                if text is not None:
+                    o2 = om.text_attention(dev[0], o, kw["persistent_output_buffer_k"],
+                                           kw["persistent_output_buffer_v"], text, comp)  # fmt: skip
+                    ttnn.deallocate(o)
+                    o = o2
+                return o
+
             out = call()
             ttnn.synchronize_device(mesh_device)
-            times = []
+            times, txms = [], []
             for _ in range(3):
                 t0 = time.time()
                 o2 = call()
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t0)
                 ttnn.deallocate(o2)
+            if text is not None:  # the text part alone (on the last call's gathered K / V)
+                for _ in range(3):
+                    t0 = time.time()
+                    o2 = om.text_attention(dev[0], out, kw["persistent_output_buffer_k"],
+                                           kw["persistent_output_buffer_v"], text, comp)  # fmt: skip
+                    ttnn.synchronize_device(mesh_device)
+                    txms.append(round(1000 * (time.time() - t0), 2))
+                    ttnn.deallocate(o2)
             y = tensor.to_torch(out, mesh_axes=[lay.sp_axis, None, None, None]).float()  # [sp, h, rps, D]
             y = rows.from_rows(y)  # [h, n, D]
             res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
+            if txms:
+                res["txms"] = txms
+            ref = refs.get(n_text)
             if ref is None:
-                ref = y
+                refs[n_text] = y
             else:
                 hh = min(ref.shape[0], y.shape[0])
-                a, b = y[:hh].double().flatten(), ref[:hh].double().flatten()
-                ac, bc = a - a.mean(), b - b.mean()
-                res["pcc"] = round(float((ac @ bc) / (ac.norm() * bc.norm())), 6)
+                for name, sl in (("pcc", slice(None)), ("pccv", slice(0, g.n_video)),
+                                 ("pcct", slice(g.n_video, None))):  # fmt: skip
+                    a, b = y[:hh, sl].double().flatten(), ref[:hh, sl].double().flatten()
+                    ac, bc = a - a.mean(), b - b.mean()
+                    res[name] = round(float((ac @ bc) / (ac.norm() * bc.norm() + 1e-300)), 6)
+                res["maxdiff"] = round(float((y[:hh] - ref[:hh]).abs().max()), 5)
             for t in dev + [out]:
                 ttnn.deallocate(t)
         except Exception as e:  # noqa: BLE001

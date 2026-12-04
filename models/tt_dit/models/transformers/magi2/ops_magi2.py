@@ -329,7 +329,8 @@ class RefinerWindowLayout:
     pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
-                 block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1):  # fmt: skip
+                 block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1,
+                 tail_queries: bool = True):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
         `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
         quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
@@ -417,6 +418,12 @@ class RefinerWindowLayout:
         adj[:, is_tail] = True
         adj[is_tail, :] = True
         adj &= real[:, None] & real[None, :]
+        # a53 "textout": the tail (text) Q blocks leave the sparse op (their mask rows empty: zeros out), computed
+        # by a separate dense attention (`text_attention`); every block still attends the text keys
+        self.tail_queries = tail_queries
+        self.is_tail = is_tail
+        if not tail_queries:
+            adj[is_tail, :] = False
 
         # Columns s*nb_pad + b; rows per shard padded to nb_pad.
         col_of_block = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
@@ -456,6 +463,97 @@ class RefinerWindowLayout:
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         return {"block_mask": mask, "block_counts": counts, "_block": self.block}
+
+    def text_spans(self) -> tuple[int, list[tuple[int, int]]]:
+        """a53: (shard, [(local row start, rows)]) of the tail (text) Q blocks: rows rounded up to whole tiles of
+        their real tokens (real tokens first in a block)."""
+        blocks = torch.nonzero(self.is_tail).squeeze(1).tolist()
+        shards = {b // self.bps for b in blocks}
+        assert len(shards) == 1, f"text blocks on several shards {shards}"
+        spans = [((b % self.bps) * self.block, TILE * math.ceil(int(self.block_count[b]) / TILE)) for b in blocks]
+        return shards.pop(), spans
+
+    def upload_text(self, mesh_device, num_heads: int, sp_axis: int, head_dim: int = 128) -> dict | None:
+        """a53 "textout": the tensors of `text_attention` (None without text): the key mask [1, 1, Tq, padded_len]
+        (0 at real key rows of the gathered K / V, -1e9 at pad rows) and the select [1, H, Tq, D] (1 on the text
+        shard's devices, 0 elsewhere)."""
+        if not bool(self.is_tail.any()):
+            return None
+        shard, spans = self.text_spans()
+        tq = sum(n for _, n in spans)
+        bias = torch.where(self.token_of_row >= 0, 0.0, -1e9).to(torch.bfloat16)
+        # one row uploaded (replicated over 32 devices), widened to Tq rows on device
+        try:
+            row = _replicated(bias.view(1, 1, 1, -1).contiguous(), mesh_device, ttnn.bfloat16,
+                              layout=ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            tile = ttnn.to_layout(ttnn.repeat(row, ttnn.Shape([1, 1, TILE, 1])), ttnn.TILE_LAYOUT)
+            ttnn.deallocate(row)
+        except Exception:  # noqa: BLE001 - row-major repeat limits: upload the tile row
+            tile = _replicated(bias.view(1, 1, 1, -1).expand(1, 1, TILE, -1).contiguous(), mesh_device, ttnn.bfloat16)
+        kmask = ttnn.repeat(tile, ttnn.Shape([1, 1, tq // TILE, 1])) if tq > TILE else tile
+        sel = torch.zeros(self.sp, num_heads, tq, head_dim, dtype=torch.bfloat16)
+        sel[shard] = 1
+        mapper_dims = [None, None]
+        mapper_dims[sp_axis] = 0
+        sel_t = ttnn.from_torch(sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape),
+                                                                   dims=mapper_dims))  # fmt: skip
+        return {"spans": spans, "kmask": kmask, "sel": sel_t, "tq": tq}
+
+
+# a53 "textout": the dense attention of the text queries. Program config per (device, Q chunk, K chunk).
+TEXT_ATTN = {"q_chunk": int(os.environ.get("MAGI2_RF_TXQ", "32")), "k_chunk": int(os.environ.get("MAGI2_RF_TXK", "512"))}
+
+
+def text_attention(q: ttnn.Tensor, out: ttnn.Tensor, buf_k: ttnn.Tensor, buf_v: ttnn.Tensor, text: dict,
+                   compute_kernel_config) -> ttnn.Tensor:  # fmt: skip
+    """a53: the text (tail) queries' attention over every key, outside sparse_ring_sdpa. q [1, H, rows, D] (the
+    sparse op's input), out [1, H, rows, D] its output (zeros at the text rows: their mask rows are empty), buf_k /
+    buf_v the gathered K / V it left [1, Hkv, padded_len, D]. Every device computes its rows at the text spans (only
+    the text shard's are text; `sel` keeps the sparse output elsewhere) with a dense non-causal SDPA (GQA) and a key
+    mask for the pad rows, and writes them into out (slices + concat). Same fidelity / accumulation as the sparse op."""
+    from .layers_magi2 import sdpa_setup
+
+    dev = q.device()
+    key = (id(dev), TEXT_ATTN["q_chunk"], TEXT_ATTN["k_chunk"])
+    pc = _TEXT_PC.get(key)
+    if pc is None:
+        g = dev.compute_with_storage_grid_size()
+        pc = _TEXT_PC[key] = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), q_chunk_size=TEXT_ATTN["q_chunk"],
+            k_chunk_size=TEXT_ATTN["k_chunk"], exp_approx_mode=False)  # fmt: skip
+    H, R, D = q.shape[1], q.shape[2], q.shape[3]
+    spans = text["spans"]
+    qs = [ttnn.slice(q, [0, 0, s, 0], [1, H, s + n, D]) for s, n in spans]
+    qt = qs[0] if len(qs) == 1 else ttnn.concat(qs, dim=2)
+    if len(qs) > 1:
+        for t in qs:
+            ttnn.deallocate(t)
+    ot = ttnn.transformer.scaled_dot_product_attention(qt, buf_k, buf_v, attn_mask=text["kmask"], is_causal=False,
+                                                       program_config=pc, compute_kernel_config=compute_kernel_config)  # fmt: skip
+    ttnn.deallocate(qt)
+    pieces, pos, off = [], 0, 0
+    sel = text["sel"]
+    for s, n in spans:
+        if s > pos:
+            pieces.append(ttnn.slice(out, [0, 0, pos, 0], [1, H, s, D]))
+        o_sp = ttnn.slice(out, [0, 0, s, 0], [1, H, s + n, D])
+        t_sp = ttnn.slice(ot, [0, 0, off, 0], [1, H, off + n, D])
+        s_sp = ttnn.slice(sel, [0, 0, off, 0], [1, H, off + n, D])
+        # sel * text + (1 - sel) * sparse, sel 0 / 1: exact in bf16
+        pieces.append(ttnn.add(ttnn.multiply(s_sp, t_sp), ttnn.multiply(ttnn.rsub(s_sp, 1.0), o_sp)))
+        pos, off = s + n, off + n
+    if pos < R:
+        pieces.append(ttnn.slice(out, [0, 0, pos, 0], [1, H, R, D]))
+    ttnn.deallocate(ot)
+    res = ttnn.concat(pieces, dim=2)
+    for t in pieces:
+        ttnn.deallocate(t)
+    return res
+
+
+_TEXT_PC: dict = {}
 
 
 # a45: the fused all-gather's K / V output buffers. The CCL manager's ping-pong pair is keyed by shape, so K and V
