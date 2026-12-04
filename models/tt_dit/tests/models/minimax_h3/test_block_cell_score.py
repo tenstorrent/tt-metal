@@ -18,6 +18,8 @@ gathered reduced K. The reference block weights come from the same rounded tenso
   5. a second eager call and a traced replay reproduce the first call bit for bit; a shorter request written in place
      is honoured by the same capture with no new program, and writing the first request back restores its weights;
   6. the replay time of the program alone (2 warm-up replays, then 10, each followed by a device sync; median).
+The `norm` cases run the same checks on larger tokens (scores of tens of nats): the error of a matmul on the matrix
+engine grows with ``|q| |k|``, so only exact matmuls keep check 1 there.
 `test_reference_raises`: with a growth limit of half a nat the row references are raised all through the K pass and
 the weights still meet checks 1 to 4.
 Every number is logged as one `RESULT {json}` line.
@@ -62,6 +64,10 @@ HEADS = 14
 HEAD_DIM = 128
 TOPICS = 8
 PEAKY_GAIN = 0.72
+# Larger tokens: `peaky` at two and three times the gain (token norms of about 21 and 31 against 10), and `flat`
+# times 8 (the same bf16 mantissas, scores times 64).
+LARGE_GAINS = {"peaky_g144": 1.44, "peaky_g216": 2.16}
+FLAT_X8 = 8.0
 TOP_K_RATIO = 0.1
 TAU = 0.9
 WARMUP, REPS = 2, 10
@@ -82,12 +88,26 @@ MAX_ROW_SUM_ERROR = 2e-3
 # HiFi2 reads one bit less of every Q value in the score matmul: its bounds of checks 1 and 2 are twice as wide.
 HIFI2_SLACK = 2.0
 
-FIDELITIES = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}
+# `exact`: HiFi4 with exact matmuls asked for; the other names leave the layer's default (exact for `subblock` at
+# HiFi4, the plain matmuls otherwise).
+FIDELITIES = {
+    "hifi4": ttnn.MathFidelity.HiFi4,
+    "hifi3": ttnn.MathFidelity.HiFi3,
+    "hifi2": ttnn.MathFidelity.HiFi2,
+    "exact": ttnn.MathFidelity.HiFi4,
+}
 
 
 def _params(prefix: str, cases: tuple) -> list:
     return [
-        pytest.param(mode, rows, kind, FIDELITIES[name], id=f"{prefix}-{mode}-{rows}-{kind}-{name}")
+        pytest.param(
+            mode,
+            rows,
+            kind,
+            FIDELITIES[name],
+            True if name == "exact" else None,
+            id=f"{prefix}-{mode}-{rows}-{kind}-{name}",
+        )
         for mode, rows, kind, name in cases
     ]
 
@@ -139,6 +159,26 @@ PRODUCTION = _params(
 )
 
 
+# Token norms the first cases do not reach. Their cell scores span tens of nats, where the plain score matmul breaks
+# check 1 for `subblock` (2.7e-3 of the row maximum at a token norm of 21, 1e-2 to 1.5e-2 at 31); its default, exact
+# matmuls, keeps it. `dba` on the plain matmuls stays inside at 1184 rows and a token norm of 31 (1.5e-3) but not at
+# 13696 rows (2.7e-3), so that shape is run with exact matmuls asked for.
+NORMS = _params(
+    "norm",
+    (
+        (SUBBLOCK, 1184, "peaky_g144", "hifi4"),
+        (SUBBLOCK, 1184, "peaky_g216", "hifi4"),
+        (SUBBLOCK, 1184, "flat_x8", "hifi4"),
+        (SUBBLOCK, 13696, "peaky_g144", "hifi4"),
+        (SUBBLOCK, 13696, "peaky_g216", "hifi4"),
+        (SUBBLOCK, 13696, "flat_x8", "hifi4"),
+        (DBA, 1184, "peaky_g216", "hifi4"),
+        (DBA, 1184, "peaky_g216", "exact"),
+        (DBA, 13696, "peaky_g216", "exact"),
+    ),
+)
+
+
 RAISES = _params(
     "raise",
     (
@@ -159,7 +199,8 @@ def _tokens(kind: str, heads: int, shards: int, rows: int, run: int, seed: int) 
     """Seeded Q, K ``[heads, shards * rows, D]``. ``flat``: unit-variance noise, a nearly uniform softmax. ``peaky``:
     runs of ``run`` tokens share one of TOPICS directions in Q and K. ``spike``: peaky, plus a few query cells of
     shard 2 that match key cells of shard 3 by about 35 nats and key cells of shard 6 by about 80 (two raises of the
-    row reference in the middle of the K pass)."""
+    row reference in the middle of the K pass). ``peaky_g144``, ``peaky_g216``: peaky at the gains of LARGE_GAINS.
+    ``flat_x8``: flat times FLAT_X8."""
     gen = torch.Generator().manual_seed(seed)
     n = shards * rows
 
@@ -168,10 +209,14 @@ def _tokens(kind: str, heads: int, shards: int, rows: int, run: int, seed: int) 
 
     if kind == "flat":
         return noise(heads, n, HEAD_DIM), noise(heads, n, HEAD_DIM)
+    if kind == "flat_x8":
+        q, k = noise(heads, n, HEAD_DIM), noise(heads, n, HEAD_DIM)
+        return FLAT_X8 * q, FLAT_X8 * k
+    gain = LARGE_GAINS.get(kind, PEAKY_GAIN)
     topics = noise(TOPICS, HEAD_DIM)
     topic = torch.randint(0, TOPICS, (n // run + 1,), generator=gen).repeat_interleave(run)[:n]
-    q = PEAKY_GAIN * (topics[topic] + 0.7 * noise(n, HEAD_DIM) + 0.3 * noise(heads, n, HEAD_DIM))
-    k = PEAKY_GAIN * (topics[topic] + 0.7 * noise(n, HEAD_DIM) + 0.3 * noise(heads, n, HEAD_DIM))
+    q = gain * (topics[topic] + 0.7 * noise(n, HEAD_DIM) + 0.3 * noise(heads, n, HEAD_DIM))
+    k = gain * (topics[topic] + 0.7 * noise(n, HEAD_DIM) + 0.3 * noise(heads, n, HEAD_DIM))
     if kind == "spike":
         low, high = noise(HEAD_DIM), noise(HEAD_DIM)
         low, high = low / low.norm(), high / high.norm()
@@ -442,8 +487,8 @@ def _violations(result: dict, label: str, slack: float) -> list[str]:
 
 
 @RING_4X8
-@pytest.mark.parametrize(("mode", "rows", "kind", "fidelity"), QUICK + PRODUCTION)
-def test_block_weights(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity, reset_seeds):
+@pytest.mark.parametrize(("mode", "rows", "kind", "fidelity", "exact"), QUICK + PRODUCTION + NORMS)
+def test_block_weights(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity, exact, reset_seeds):
     case = _Case(mesh_device, sp_axis, tp_axis, mode, rows, kind, seed=0)
     score = BlockCellScore(
         mesh_device=mesh_device,
@@ -453,6 +498,7 @@ def test_block_weights(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity
         rows=rows,
         mode=mode,
         math_fidelity=fidelity,
+        exact_matmuls=exact,
     )
     score.update(case.full, traced=False)
     slack = HIFI2_SLACK if fidelity == ttnn.MathFidelity.HiFi2 else 1.0
@@ -467,7 +513,9 @@ def test_block_weights(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity
         "host_seconds": round(case.host_seconds, 1),
         "cores_per_head": score.cores_per_head,
         "resident_rows": score.resident_rows,
-        "cb_bytes": score.cb_bytes(score.resident_rows),
+        "exact_matmuls": score.exact_matmuls,
+        "passes": score.passes(score.resident_rows),
+        "cb_bytes": score.cb_bytes(score.resident_rows // score.passes(score.resident_rows)),
     }
     p_max = case.refs[0]["p_max"]
     record["cell_p_max"] = float(p_max.max())
@@ -525,8 +573,8 @@ def test_block_weights(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity
 
 
 @RING_4X8
-@pytest.mark.parametrize(("mode", "rows", "kind", "fidelity"), RAISES)
-def test_reference_raises(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity, reset_seeds):
+@pytest.mark.parametrize(("mode", "rows", "kind", "fidelity", "exact"), RAISES)
+def test_reference_raises(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidelity, exact, reset_seeds):
     """The rare path made common: every raise rescales the sums of its row, so wrong rescaling shows in the checks.
     That raises happen shows in the bits: the rescaled sums round differently from the default limit's."""
     case = _Case(mesh_device, sp_axis, tp_axis, mode, rows, kind, seed=0)
@@ -542,6 +590,7 @@ def test_reference_raises(mesh_device, sp_axis, tp_axis, mode, rows, kind, fidel
             mode=mode,
             math_fidelity=fidelity,
             growth_limit=limit,
+            exact_matmuls=exact,
         )
         score.update(case.full, traced=False)
         weights[name] = case.to_host(score(case.q, case.k))
