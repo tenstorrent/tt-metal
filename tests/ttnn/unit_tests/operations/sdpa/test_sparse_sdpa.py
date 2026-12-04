@@ -1058,27 +1058,42 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
     "T,TOPK", [(1500, 1024), (3 * 2048 + 700, 2048)], ids=["below_one_block", "staged_blocks_and_partial_tail"]
 )
 @pytest.mark.parametrize("nv_id", ["all", "causal"])
-def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id):
+@pytest.mark.parametrize("grid", [None, "reversed_ranges", "four_rects"])
+def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
     """KV staging changes where picks are read from, never the output: staged and unstaged runs are bit-identical,
-    with picks in staged blocks, in the never-staged partial last block and sentinel tails."""
+    with picks in staged blocks, in the never-staged partial last block and sentinel tails. reversed_ranges lists the
+    grid's right half first, so the op's core 0 (which plans and multicasts) is not the grid's first core in row-major
+    order; four_rects is more rectangles than one multicast covers, so staging is skipped."""
+    if grid is not None and T < 2048:
+        pytest.skip("the grid cases need staged blocks")
     H, S, kc = 64, 160, 256
     nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=91)
     tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=92)
     tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
     device.clear_program_cache()  # both runs build their program: the CB count tells them apart
+    rows = device.compute_with_storage_grid_size().y
+    cols = lambda x0, x1: ttnn.CoreRange(ttnn.CoreCoord(x0, 0), ttnn.CoreCoord(x1, rows - 1))
+    kwargs = {
+        None: {},
+        "reversed_ranges": dict(sub_core_grids=ttnn.CoreRangeSet([cols(4, 7), cols(0, 3)])),
+        "four_rects": dict(sub_core_grids=ttnn.CoreRangeSet([cols(0, 1), cols(3, 4), cols(6, 7), cols(9, 10)])),
+    }[grid]
 
     def run(kv):
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
         try:
-            out = ttnn.to_torch(scaled_sdpa(tt_q, kv, tt_idx, kc))
+            out = ttnn.to_torch(scaled_sdpa(tt_q, kv, tt_idx, kc, **kwargs))
         finally:
             graph = ttnn.graph.end_graph_capture()
         return out, sum(node["node_type"] == "circular_buffer_allocate" for node in graph)
 
     staged, staged_cbs = run(tt_packed)
     unstaged, unstaged_cbs = run(unstaged_kv(device, tt_packed))
-    assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
+    if grid == "four_rects":
+        assert staged_cbs == unstaged_cbs, "no staging on a grid one multicast does not cover"
+    else:
+        assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
     assert torch.equal(staged, unstaged)
     assert_pcc_per_token(unstaged, golden(q, reconstructed, indices, SCALE, V_DIM))
 

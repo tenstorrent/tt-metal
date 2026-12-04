@@ -206,9 +206,10 @@ void kernel_main() {
             const auto* list = reinterpret_cast<const volatile tt_l1_ptr ks::BlockId*>(
                 meta + ks::list_offset(stage_num_cores, stage_align));
             stage.slots = meta + ks::meta_bytes(stage_num_cores, stage_align);
-            const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
-            sparse_sdpa::wait_sem_at_least(plan_l1, 1);
-            const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - 1;
+            constexpr auto stage_mcast = dataflow_kernel_lib::McastArgs<
+                get_named_compile_time_arg_val("stage_mcast_ct_offset"),
+                get_named_compile_time_arg_val("stage_mcast_rt_offset")>();
+            const uint32_t staged = stage_mcast.observe_signal() - 1;
             if (staged > 0) {
                 Stage::build_table(
                     list, staged, ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS)));
@@ -223,7 +224,7 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ks::WRITER_SEMAPHORE_ID)), 1);
                 // The staged gathers read other cores' copies: their coordinates, from the reader's common args (the
                 // reader left their address in the scratch slot before LIVE).
-                sparse_sdpa::wait_sem_at_least(get_semaphore(ks::LIVE_SEMAPHORE_ID), 1);
+                stage_mcast.observe_signal(ks::LIVE);
                 Stage::init_coords(
                     reinterpret_cast<const ks::Xy*>(*reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
                         meta + ks::scratch_offset(stage_num_cores, stage_align))));

@@ -123,11 +123,10 @@ enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_N
 // the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
 // does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
 //   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (SAMPLES_SEM).
-//   2. Core 0 picks the blocks (BlockPlan), sends the staged block list to every core, then its length + 1 (PLAN_SEM).
-//      Each RISC maps logical block -> staged block in its own local memory (KvStage::table).
+//   2. Core 0 picks the blocks (BlockPlan) and multicasts the staged block list with its length + 1 on the stage_mcast
+//      flag (kernel_lib mcast). Each RISC maps logical block -> staged block in its own memory (KvStage::table).
 //   3. Each core's reader and writer copy its runs of the staged blocks (KvStage), then count in on core 0
-//   (STAGED_SEM),
-//      which sets LIVE_SEM on every core; attention starts after it.
+//      (STAGED_SEM), which raises the flag to LIVE on every core; attention starts after it.
 namespace kv_stage {
 // Rows of one DRAM bank copied per read (a run). A run group's num_banks * run logical rows must map to consecutive
 // physical pages, so in a block-cyclic cache they must lie inside one block of chunk_local rows.
@@ -211,19 +210,14 @@ constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + XY_PER_WOR
 constexpr uint32_t xy_in_word(uint32_t i, uint32_t x, uint32_t y) {
     return static_cast<uint32_t>(pack_xy(x, y)) << (sizeof(Xy) * 8 * (i % XY_PER_WORD));
 }
-// A NoC rectangle, corners (x0, y0) and (x1, y1), as one word (never 0: worker coordinates are not all 0).
-constexpr uint32_t pack_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    return x0 | (y0 << COORD_BITS) | (x1 << (2 * COORD_BITS)) | (y1 << (3 * COORD_BITS));
-}
-// pack_rect's field i: x0, y0, x1, y1.
-constexpr uint32_t rect_field(uint32_t rect, uint32_t i) { return (rect >> (COORD_BITS * i)) & COORD_MASK; }
 // The reader and the writer copy alternate runs of the staged blocks.
 constexpr uint32_t COPY_RISCS = 2;
 constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
 constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed
-constexpr uint32_t PLAN_SEMAPHORE_ID = 4;     // staged block count + 1 (set by core 0 after the list)
-constexpr uint32_t LIVE_SEMAPHORE_ID = 5;     // 1 once every core's copy landed (set by core 0)
+// Core 0's staging multicast flag: the staged block count + 1 with the list, then LIVE once every core's copy landed
+// (above any count, so it is waited for with observe_signal(LIVE)).
+constexpr uint32_t LIVE = MAX_STAGED_BLOCKS + 2;
 }  // namespace kv_stage
 // Values the HEAD sender adds to core i-1's semaphore.
 constexpr uint32_t SPLIT_PARTIAL_EMPTY = 1;  // the HEAD had no active chunk (sentinel tail): nothing to merge
@@ -267,7 +261,6 @@ enum : uint32_t {
     STAGE_L1_ALIGNMENT,  // kv_stage::Alignment
     STAGE_DRAM_ALIGNMENT,
     GATHER_SLABS,  // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
-    STAGE_RECT,    // the staging cores' NoC rectangle (kv_stage::pack_rect), 0 when they are not one
     END,
 };
 }  // namespace reader_ct_arg

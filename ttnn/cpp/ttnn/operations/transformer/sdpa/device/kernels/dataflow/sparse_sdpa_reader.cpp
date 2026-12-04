@@ -102,7 +102,6 @@ void kernel_main() {
     static_assert(
         stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
     constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
-    constexpr uint32_t stage_rect = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_RECT);
 
     // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
     // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
@@ -181,24 +180,26 @@ void kernel_main() {
                     noc.async_read_barrier();
                     sparse_sdpa::sample_picks<topk>(idx_ptr, slot);
                 }
-                sparse_sdpa::stores_processed(scratch);  // slot[0] is stored last
+                dataflow_kernel_lib::l1_stores_landed(scratch);  // slot[0] is stored last
                 noc_async_write(
                     scratch, core0 | (meta + (core / sparse_sdpa::tuning::SAMPLER_STRIDE) * sample_slot), sample_slot);
                 noc_async_write_barrier();
                 sparse_sdpa::inc_remote_sem(core0, ks::SAMPLES_SEMAPHORE_ID);
             }
-            const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
+            // Core 0 multicasts the staged block list with its count + 1, then ks::LIVE once every copy landed.
+            constexpr auto stage_mcast = dataflow_kernel_lib::McastArgs<
+                get_named_compile_time_arg_val("stage_mcast_ct_offset"),
+                get_named_compile_time_arg_val("stage_mcast_rt_offset")>();
+            auto stage_sender = stage_mcast.optional_sender(noc);  // core 0
             if (core == 0) {
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), samplers);
-                const uint32_t staged = Plan::plan(meta, nblocks, list);
-                if (staged != 0) {
-                    sparse_sdpa::broadcast_plan<stage_num_cores, stage_rect, stage_align.l1>(
-                        list_l1, staged, Stage::coord);
-                }
-                sparse_sdpa::broadcast_value<stage_num_cores, stage_rect>(plan_l1, staged + 1, Stage::coord);
+                const uint32_t planned = Plan::plan(meta, nblocks, list);
+                // An empty list still sends one aligned word (unread), so the plan has one send path.
+                dataflow_kernel_lib::l1_stores_landed(list_l1 + (planned > 0 ? planned - 1 : 0) * sizeof(ks::BlockId));
+                stage_sender->send(
+                    list_l1, list_l1, ks::list_bytes(planned > 0 ? planned : 1, stage_align.l1), planned + 1);
             }
-            sparse_sdpa::wait_sem_at_least(plan_l1, 1);
-            const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - 1;
+            const uint32_t staged = stage_mcast.observe_signal() - 1;
             if (staged > 0) {  // nothing staged skips the copy and its handshake
                 Stage::build_table(list, staged, nblocks);
                 sparse_sdpa::stage_copy_runs<
@@ -208,21 +209,18 @@ void kernel_main() {
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
                     stage_num_cores>(stage, kv, kv_batch_page_offset, list, staged, core, 0);
+                // The writer read the count before it posted: LIVE (on the same flag) cannot reach it first.
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
                 // For the writer, which builds its coordinates after LIVE.
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     meta + ks::scratch_offset(stage_num_cores, stage_align)) = xy_l1;
-                sparse_sdpa::stores_processed(meta + ks::scratch_offset(stage_num_cores, stage_align));
+                dataflow_kernel_lib::l1_stores_landed(meta + ks::scratch_offset(stage_num_cores, stage_align));
                 sparse_sdpa::inc_remote_sem(core0, ks::STAGED_SEMAPHORE_ID);
-                const uint32_t live_l1 = get_semaphore(ks::LIVE_SEMAPHORE_ID);
                 if (core == 0) {
                     sparse_sdpa::wait_sem_at_least(get_semaphore(ks::STAGED_SEMAPHORE_ID), stage_num_cores);
-                    sparse_sdpa::broadcast_value<stage_num_cores, stage_rect>(live_l1, 1, Stage::coord);
+                    stage_sender->send_signal(ks::LIVE);
                 }
-                sparse_sdpa::wait_sem_at_least(live_l1, 1);
-            }
-            if (core == 0) {
-                noc_async_write_barrier();  // the plan and LIVE broadcasts
+                stage_mcast.observe_signal(ks::LIVE);
             }
             stage.rows = staged * ks::BLOCK;
         }();

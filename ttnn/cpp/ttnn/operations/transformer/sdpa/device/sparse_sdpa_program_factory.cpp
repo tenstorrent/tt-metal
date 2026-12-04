@@ -7,6 +7,8 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
+#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>  // NUM_CIRCULAR_BUFFERS
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -319,8 +321,10 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     }
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
-    // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block.
-    if (attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded()) {
+    // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block, or when the grid is more
+    // worker rectangles than one hardware multicast covers (the staging plan is multicast to every core).
+    if (attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded() &&
+        attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES) {
         namespace ks = ::sparse_sdpa::kv_stage;
         const bool bc = attrs.has_block_cyclic();
         const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
@@ -375,9 +379,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         for (const uint32_t id :
              {::sparse_sdpa::kv_stage::SAMPLES_SEMAPHORE_ID,
               ::sparse_sdpa::kv_stage::STAGED_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::PLAN_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::LIVE_SEMAPHORE_ID}) {
+              ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID}) {
             desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
                 .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
         }
@@ -426,15 +428,6 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
     reader_ct.push_back(dq_slab_group);
-    // The staging cores' NoC rectangle, for one-packet broadcasts (a logical rectangle: a multicast skips the
-    // non-worker columns inside it).
-    uint32_t stage_rect = 0;
-    if (stage_pages > 0 && core_grid.bounding_box().size() == num_cores) {
-        const auto lo = device->worker_core_from_logical_core(core_grid.bounding_box().start_coord);
-        const auto hi = device->worker_core_from_logical_core(core_grid.bounding_box().end_coord);
-        stage_rect = ::sparse_sdpa::kv_stage::pack_rect(lo.x, lo.y, hi.x, hi.y);
-    }
-    reader_ct.push_back(stage_rect);
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -663,6 +656,25 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         for (auto* kernel : {&reader_desc, &writer_desc, &compute_desc}) {
             kernel->emplace_runtime_args(core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, i});
         }
+    }
+
+    // KV staging: core 0's reader multicasts the staged block list with its count, then LIVE once every core's copy
+    // landed (kv_stage::LIVE); every core's reader and writer (an observer: it uses the other NoC) observe the flag.
+    if (stage_pages > 0) {
+        namespace mcast = ttnn::kernel_lib::host;
+        const mcast::Mcast stage_mcast(
+            *device,
+            mcast::McastConfig{
+                .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch()), .handshake = false},
+            core_grid,
+            num_cores,
+            mcast::McastExplicitFixedSenderConfig{.senders_per_group = {cores[0]}});  // the op's core 0
+        const std::array sender{std::ref(reader_desc)};
+        const std::array observer{std::ref(writer_desc)};
+        stage_mcast.attach(desc, "stage_mcast", sender, static_cast<uint32_t>(desc.semaphores.size()), observer);
+    } else {
+        ttnn::kernel_lib::host::attach_absent_mcast(reader_desc, "stage_mcast");
+        ttnn::kernel_lib::host::attach_absent_mcast(writer_desc, "stage_mcast");
     }
 
     desc.kernels.push_back(std::move(reader_desc));

@@ -11,6 +11,7 @@
 #include <type_traits>
 #include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
 #include "block_cyclic_remap.hpp"  // tt::block_cyclic::logical_to_physical_page (invP remap, rows)
 
@@ -340,55 +341,6 @@ inline __attribute__((noinline)) void wait_sem_at_least(uint32_t sem_l1, uint32_
 // Add 1 to semaphore `id` on the core at NoC address `core` (its address 0).
 inline __attribute__((noinline)) void inc_remote_sem(uint64_t core, uint32_t id) {
     noc_semaphore_inc(core | get_semaphore(id), 1);
-}
-
-FORCE_INLINE uint32_t sem_value(uint32_t sem_l1) { return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1); }
-
-// Multicast NoC address of `l1` on every staging core: Rect is their NoC rectangle (kv_stage::pack_rect; NoC 1 names
-// it from its other corner).
-template <uint32_t Rect>
-FORCE_INLINE uint64_t stage_mcast_addr(uint32_t l1) {
-    constexpr uint32_t x0 = kv_stage::rect_field(Rect, 0), y0 = kv_stage::rect_field(Rect, 1);
-    constexpr uint32_t x1 = kv_stage::rect_field(Rect, 2), y1 = kv_stage::rect_field(Rect, 3);
-    return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, l1) : get_noc_multicast_addr(x1, y1, x0, y0, l1);
-}
-
-// Call between this RISC's stores to L1 and the NoC transfer or signal that depends on them. The NoC can read the old
-// bytes while the stores still wait at the L1 port; a fence does not wait for that. A load of the last store's address
-// is processed after it (and after every earlier L1 store of this RISC), and consuming its result holds the next
-// instruction until it returns (Blackhole MemoryOrdering.md, "Instructing the NoC").
-FORCE_INLINE void stores_processed(uint32_t last_store_l1) {
-    uint32_t v = *reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(last_store_l1);
-    asm volatile("mv %0, %0" : "+r"(v)::"memory");
-}
-
-// Write `bytes` at `l1` to the same address on every staging core, this one included: one multicast when the cores
-// form a rectangle (Rect != 0; linked: another multicast to them follows), else unicasts, waited for.
-template <uint32_t NumCores, uint32_t Rect>
-__attribute__((noinline)) void broadcast(uint32_t l1, uint32_t bytes, bool linked, const uint32_t* coord) {
-    if constexpr (Rect != 0) {
-        noc_async_write_multicast_loopback_src(l1, stage_mcast_addr<Rect>(l1), bytes, NumCores, linked);
-    } else {
-        for (uint32_t c = 0; c < NumCores; ++c) {
-            noc_async_write(l1, noc_addr_at(coord[c], l1), bytes);
-        }
-        noc_async_write_barrier();
-    }
-}
-
-// Core 0: write the staged block list (staged > 0) on every staging core, ahead of the PLAN semaphore.
-template <uint32_t NumCores, uint32_t Rect, uint32_t L1Align>
-FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* coord) {
-    stores_processed(list_l1 + (staged - 1) * sizeof(kv_stage::BlockId));
-    broadcast<NumCores, Rect>(list_l1, kv_stage::list_bytes(staged, L1Align), true, coord);
-}
-
-// Set the semaphore at `sem_l1` to `value` on every staging core (the caller waits for the writes).
-template <uint32_t NumCores, uint32_t Rect>
-FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_t* coord) {
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1) = value;
-    stores_processed(sem_l1);
-    broadcast<NumCores, Rect>(sem_l1, sizeof(uint32_t), false, coord);
 }
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
