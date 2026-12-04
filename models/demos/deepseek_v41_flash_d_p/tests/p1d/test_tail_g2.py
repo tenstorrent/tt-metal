@@ -864,7 +864,10 @@ def _class_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_ten
                 ids = torch.full((pm.chunk,), 0xFFFFFFFF, dtype=torch.int64)
                 ids[: hi - lo] = toks[lo:hi]
                 st.note_tokens(ids, lo, hi)
-                pm.begin_chunk(ids, lo, last=last)  # (P's host half: chunk scalars, Engram, the sink's begin_chunk)
+                # (P's host half: chunk scalars, Engram, the sink's begin_chunk; ``valid`` = the chunk's real end: without it the chunk
+                #  scalars' end is lo + chunk and every Ind word of a partial chunk is wrong in a capture / replay (eager falls back to its
+                #  direct values): perf-trace c8fa31a1291, the cause of CLASS_AB run 1's mismatches)
+                pm.begin_chunk(ids, lo, last=last, valid=hi - lo)
                 if hasattr(pm, "wait_engram"):
                     pm.wait_engram()
                 reads = _ring_reads(st, lo)
