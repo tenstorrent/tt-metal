@@ -110,6 +110,9 @@ FORCE_INLINE void feed_publish(uint32_t src) {
 template <class C>
 FORCE_INLINE void feed_join() {
     noc_async_write_barrier();
+    if constexpr (C::FEED_KIND != 1) {
+        qmk::mark(C::FEED_KIND == 0 ? 31 : 28);  // own (west) half done: 31 n, 28 x
+    }
     qmk::sem_wait_ge(C::DONE_SEM, C::FEED_K);
 }
 // x epoch semaphore := epoch on every reader rectangle core (val_sem: a local semaphore word used as the source)
@@ -256,7 +259,9 @@ FORCE_INLINE void gr_feed_br() {
     } else {
         mcast_land<C>(src, s * C::T * TB, C::T * TB);
     }
+    qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: source received
     noc_async_write_barrier();
+    qmk::mark(24 + C::FEED_KIND);  // 24 n, 25 h, 26 x: east half done
     *qmk::sem_ptr(C::DONE_SEM) = C::FEED_K;
     qmk::mark(C::MARK);
 }

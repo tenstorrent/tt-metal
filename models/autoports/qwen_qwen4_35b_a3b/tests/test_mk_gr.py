@@ -73,7 +73,7 @@ def spans(prog, b, label=""):
             out.append(f"{s.name}:{ends[s.name]:.1f}")
     print(f"SPANS{label} (stage end, µs from kernel start):", " ".join(out), flush=True)
     sub = []
-    for w in range(24, 32):
+    for w in range(20, 32):
         for ri, rn in ((0, "br"), (1, "nc"), (2, "tr")):
             vals = [int(v[32 * ri + w]) for v in m.values() if int(v[32 * ri + w]) > 0]
             if vals:
