@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
@@ -77,22 +78,28 @@ TEST_F(SortPrimValidationFixture, PaddedSortDimKeepsPaddingIndicesOut) {
 
 // The composite rejects UINT16 indices for a sort dimension of more than 65536 before dispatch, so these call the
 // prim directly to reach its own check: UINT16 preallocated indices for 131072 elements raise, UINT32 ones don't.
+// The message is checked, so another error for this shape can't stand in for the index check.
 TEST_F(SortPrimValidationFixture, RejectsUint16IndicesForWideSortDim) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
     auto& device = *device_;
     const ttnn::Shape shape({1, 1, 32, 131072});
     const auto input = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
     const auto values = ttnn::zeros(shape, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
     const auto indices = ttnn::zeros(shape, DataType::UINT16, ttnn::TILE_LAYOUT, device);
-    EXPECT_THROW(
-        ttnn::prim::sort(
-            input,
-            /*dim=*/-1,
-            /*descending=*/false,
-            /*stable=*/false,
-            input.memory_config(),
-            std::vector<std::optional<Tensor>>{values, indices},
-            /*sort_dim_padded=*/false),
-        std::exception);
+    EXPECT_THAT(
+        [&] {
+            ttnn::prim::sort(
+                input,
+                /*dim=*/-1,
+                /*descending=*/false,
+                /*stable=*/false,
+                input.memory_config(),
+                std::vector<std::optional<Tensor>>{values, indices},
+                /*sort_dim_padded=*/false);
+        },
+        ThrowsMessage<std::exception>(HasSubstr(
+            "Output indices tensor dtype must be UINT32 when the sort dimension has more than 65536 elements")));
 }
 
 TEST_F(SortPrimValidationFixture, AcceptsUint32IndicesForWideSortDim) {
