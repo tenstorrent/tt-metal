@@ -25,6 +25,7 @@ import torch
 
 import ttnn
 
+from . import moe_xp_gen
 from .builder import TILE, Call, MkBuilder, Stage, tile_bytes
 from .experts import I_CHIP, TOPK, Experts, H, TopkFeed
 from .far_stage import ArOut, FabricAllReduceStage
@@ -164,7 +165,7 @@ class RouterSelect(Stage):
 # ---------------------------------------------------------------------------------------------------------------------
 class MoeExperts(Experts):
     """Experts with the shared expert folded in (stored as the last slot, id 256, routing weight sg) and the output
-    written into all-reduce `ar`'s lanes (kernels/stages/moe_xp.hpp xpm_io): the chip's partial of routed + sg *
+    written into all-reduce `ar`'s lanes (xpm_io, generated from xp_io by tt/mk/moe_xp_gen.py): the chip's partial of routed + sg *
     shared goes through ONE all-reduce. gu / dn: per chip [E + 1, ...] with the shared expert last; ids_stored: the
     routed ids of rows 0..E-1 (default 0..255)."""
 
@@ -177,7 +178,7 @@ class MoeExperts(Experts):
             raise ValueError(f"{ar.name} already has a producer")
         self.ar = ar
         ar.src = self
-        self.headers = ("stages/matvec.hpp", "stages/experts.hpp", "stages/moe_xp.hpp")
+        self.headers = ("stages/matvec.hpp", *moe_xp_gen.headers())  # xpm_io generated from the current xp_io
 
     def setup(self, b: MkBuilder):
         super().setup(b)
@@ -195,8 +196,8 @@ class MoeExperts(Experts):
             consts = dict(c.consts, SHARED=1, OUT_MODE=2, LANES=self.ar.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt,
                           ADDR_SEM=self.addr_sem)  # fmt: skip
 
-            def rt(chip, core, base=c.rt):
-                return list(base(chip, core))[:22] + [sh_addr] + lane_xy
+            def rt(chip, core, base=c.rt):  # xp_io's args without its OutL1 dests (5 per lane), + shared, lanes
+                return list(base(chip, core))[: -5 * self.ar.L] + [sh_addr] + lane_xy
 
             out.append(Call(c.role, "nc", "xpm_io", consts, rt=rt, ct=c.ct))
         return out
