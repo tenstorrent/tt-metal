@@ -59,10 +59,10 @@ inline void rfpu_split() { rfpu_split_t<RF_NX, RF_WX>(); }
 inline void rfpu_absmax() {
 #pragma GCC unroll 1
     for (int p = 0; p < 32; ++p) {  // (dst_reg++: one plane)
-        sfpi::vFloat m = sfpi::abs(sfpi::dst_reg[0]);
+        sfpi::vFloat m = sfpi::abs(sfpi::vFloat(sfpi::dst_reg[0]));
 #pragma GCC unroll 8
         for (int s = 1; s < RF_DT; ++s) {
-            const sfpi::vFloat a = sfpi::abs(sfpi::dst_reg[s * 32]);
+            const sfpi::vFloat a = sfpi::abs(sfpi::vFloat(sfpi::dst_reg[s * 32]));
             v_if(a > m) { m = a; }
             v_endif;
         }
@@ -76,8 +76,8 @@ inline void rfpu_k() {
     const sfpi::vFloat kmul = 1.5f * float(1u << (25 - RF_WX));
 #pragma GCC unroll 1
     for (int p = 0; p < 32; ++p) {
-        const sfpi::vInt bits = sfpi::reinterpret<sfpi::vInt>(sfpi::vFloat(sfpi::dst_reg[0])) & 0x7F800000;
-        sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(bits) * kmul;
+        const sfpi::vInt bits = sfpi::as<sfpi::vInt>(sfpi::vFloat(sfpi::dst_reg[0])) & 0x7F800000;
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(bits) * kmul;
         sfpi::dst_reg++;
     }
 }
