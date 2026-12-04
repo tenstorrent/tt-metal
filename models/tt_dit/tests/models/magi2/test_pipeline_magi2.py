@@ -1352,6 +1352,31 @@ def test_refiner_pass_time(mesh_device):
     assert finite
 
 
+def _refiner_state():
+    """a51: the module-level refiner switches (RF, rows IO, MM_BIG table, gather buffers), to restore after an A/B:
+    ending on _refiner_switch('base') left later tests of the same session (the refined pipeline) on the stage-2
+    path."""
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
+
+    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS)]
+    env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE")}
+
+    def restore():
+        for d, v in saved:
+            d.clear()
+            d.update(v)
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    return restore
+
+
 def _refiner_switch(cfg: str, model=None) -> None:
     """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
     per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter), mm (minimal_matmul), addss (fused residual
@@ -1499,6 +1524,7 @@ def test_refiner_ab(mesh_device):
     results, ref_out = {}, None
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm_
 
+    restore = _refiner_state()
     for cfg in configs:
         _refiner_switch(cfg, model)
         # a51: the block size and the text spread fix the row layout: new sequences
@@ -1533,7 +1559,7 @@ def test_refiner_ab(mesh_device):
                 res[f"maxdiff{i}"] = round(float((a - b).abs().max()), 4)
         results[cfg] = res
         logger.info(f"REFINER AB {cfg}: {json.dumps(res)}")
-    _refiner_switch("base")
+    restore()  # a51: back to the session's switches (was _refiner_switch("base"))
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "refiner_ab.json"), "w") as f:
@@ -1773,6 +1799,7 @@ def test_refiner_op_times(mesh_device):
     targets += [(ttnn.transformer, "sparse_ring_sdpa")]
     targets = [(m, n) for m, n in targets if hasattr(m, n)]
 
+    restore = _refiner_state()
     for cfg in re.split(r"[,:]", spec):
         _refiner_switch(cfg, model)
         try:
@@ -1814,7 +1841,7 @@ def test_refiner_op_times(mesh_device):
         table = sorted(((n, round(1000 * v[0], 1), v[1]) for n, v in acc.items()), key=lambda r: -r[1])
         logger.info(f"OP TIMES {cfg}: layer {1000 * plain:.1f} ms (synchronized per op: {1000 * synced:.1f} ms); "
                     f"per op name [name, ms, calls]: {table}")  # fmt: skip
-    _refiner_switch("base")
+    restore()
 
 
 @MESH_R
@@ -1886,6 +1913,7 @@ def test_refiner_layer_profile(mesh_device):
         ttnn.deallocate(out)
         return ms
 
+    restore = _refiner_state()
     for cfg in re.split(r"[,:]", spec):
         _refiner_switch(cfg, model)
         try:
@@ -1897,7 +1925,7 @@ def test_refiner_layer_profile(mesh_device):
         time.sleep(1.0)
         prof = [call(i, f"{cfg}_rlayer{i}") for i in order]
         logger.info(f"PROFILED refiner {cfg} layers {order}: {[round(t, 1) for t in prof]} ms (synchronized)")
-    _refiner_switch("base")
+    restore()
 
 
 @MESH
