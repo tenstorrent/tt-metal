@@ -254,10 +254,19 @@ def run(args):
                     times = []
                     agree = []
                     flips = [0, 0]  # router near-tie flips accepted / mismatches rejected
+                    # --idle: only row 0 decodes; rows 1.. are idle slots (NaN stream, QSA pos -1): row 0 must match the
+                    # golden (same gates), and an idle slot's GDN state must survive the step
+                    act = 1 if args.idle else B
+                    s0 = None
+                    if args.idle and st is not None:
+                        s0 = [st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1] for c in range(4)]
                     tag = f"L{L} {gname} B={B}"
                     for t in range(args.steps):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
-                        stream.set(rep(gold["stream_in"]))
+                        xin = rep(gold["stream_in"]).clone()
+                        if args.idle:
+                            xin[1:] = float("nan")
+                        stream.set(xin)
                         if h.ple is not None:
                             p_ = P + t
                             ple["state"].set(HS.DecodeState.rows([tok_ids[p_]] * B, [p_] * B,
@@ -265,7 +274,7 @@ def run(args):
                                                                  [0.0] * B, [32] * B, [1.0] * B))  # fmt: skip
                         if qsa:
                             pos = torch.full((1, 32), -1, dtype=torch.int32)
-                            pos[0, :B] = npos + t
+                            pos[0, :act] = npos + t
                             qst.write(qt, "pos", [pos] * 4)
                         if getattr(h, "pre", None) is not None:
                             h.pre.run()
@@ -273,13 +282,14 @@ def run(args):
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)
                         ids_d, _, _ = topk_result(h.moe, B, 0)
-                        sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:B], fm)
+                        sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:act], fm)
+                        out = out[:act]
                         flips[0] += n_acc
                         flips[1] += n_rej
                         mo = acc("stream_out", metrics(out, sref))
-                        dm = max((stream.get(c) - out).abs().max().item() for c in range(1, 4))
-                        a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(B))
-                        agree.append(a / (8 * B))
+                        dm = max((stream.get(c)[:act] - out).abs().max().item() for c in range(1, 4))
+                        a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(act))
+                        agree.append(a / (8 * act))
                         times.append(stage_times(h))
                         print(f"{tag} t={t}: {fmt('stream_out', mo)} | top8 agree {agree[-1]:.3f} | chips differ "
                               f"{dm:.3g}", flush=True)  # fmt: skip
@@ -321,6 +331,11 @@ def run(args):
                     for k, v in worst.items():
                         print(f"{tag} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
                     good = worst["stream_out"][1] > 0.9999 and ("state" not in worst or worst["state"][1] > 0.999)
+                    if s0 is not None:  # idle slots' GDN state must be unchanged (bitwise)
+                        kept = all(torch.equal(st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1][1:], s0[c][1:])
+                                   for c in range(4))  # fmt: skip
+                        print(f"{tag} idle slots' GDN state {'kept' if kept else 'CHANGED'}", flush=True)
+                        good &= kept
                     good &= flips[1] == 0
                     print(f"{tag} router top-8 flips: {flips[0]} accepted near-ties, {flips[1]} rejected", flush=True)
                     ok &= good
@@ -360,6 +375,7 @@ def main():
     p.add_argument("--xp-wdtype", default="bf8")
     p.add_argument("--json", default=None)
     p.add_argument("--tiny", action="store_true", help="tiny activation tiles (TR = batch rounded up to 2^k)")
+    p.add_argument("--idle", action="store_true", help="only row 0 active; rows 1.. idle slots (NaN stream, pos -1)")
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
