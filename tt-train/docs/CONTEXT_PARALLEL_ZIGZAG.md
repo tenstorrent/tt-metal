@@ -111,13 +111,10 @@ balance gain (see §4).
 
 ## 4. When it wins
 
-One attention layer fw+bw on a BH Galaxy (8 q / 2 kv heads per device, head dim 128, forward K/V kept for the
-backward):
-
-- From about 2k tokens per device, zig-zag is faster, and the gain grows with the local sequence. At CP8: 1.29x at
-  16k, 1.52x at 32k, 1.69x at 64k, 1.76x at 128k, against a ceiling of 1.88x.
-- With 1k tokens per device (CP8, 8k), contiguous is faster: each step is too short to hide the extra dispatches (§3).
-- A Llama-8B training step at CP8 x TP4 takes 21% less time at 16k and 38% less at 64k, and is slower at 8k.
+- From about 2k tokens per device, zig-zag is faster, and the gain grows with the local sequence toward the
+  (2N - 1) / N ceiling (§2.1).
+- With 1k tokens per device, contiguous is faster: each step is too short to hide the extra dispatches (§3).
+- A full training step follows the attention layer: faster from about 2k tokens per device, slower at 1k.
 
 ## 5. Limits
 
