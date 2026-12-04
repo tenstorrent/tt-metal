@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Whole decode layers as ONE fused program per chip (MkBuilder over the 1x4 mesh), assembled from the stage modules:
+
+  GDN layer:  attn GR read -> in_proj -> GDN -> out_proj (FarMatvec) -> all-reduce -> attn GR write
+              -> mlp GR read -> MoE (router -> top-k -> experts + shared -> all-reduce) -> mlp GR write
+
+    lw = GdnLayerWeights.load(ck, L)                     # host tensors (per-chip slices)
+    st = GdnLayerState.from_cache(mesh, gdn, cache, B)    # device-resident conv / recurrent state
+    h = build_gdn_layer(mesh, lw, B, stream, st)          # -> h.prog (MkProgram), handles of the stages
+
+The residual stream (GrStream) is persistent L1 on the glue cores and shared by every layer program of a step.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from . import gdn_ref as R
+from .builder import TILE, MkBuilder
+from .far_stage import DEFAULT_LANES, ArOut, FabricAllReduceStage, FarMatvec
+from .gdn_stage import GdnMk, GdnStage
+from .gr_stage import GrStream, GrWeights, add_gr_read, add_gr_write
+from .matvec import Matvec, OutL1, XFeed
+from .moe_stage import MoeWeights, add_moe
+
+PRODUCER = (4, 4)  # the GDN in/out buffers and the o feed
+PROJ_FID = "hifi4"
+
+
+def free_cores(b: MkBuilder, exclude=()):
+    """worker cores not in the reader rectangles, any role, or exclude (column-major: x then y)"""
+    used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs} | {tuple(c) for c in exclude}
+    gx, gy = b.grid
+    return [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in used]
+
+
+def gdn_chip_channels(c: int) -> torch.Tensor:
+    """conv channels (q | k | v) of chip c in the 8192-channel conv state"""
+    return torch.cat([torch.arange(512 * c, 512 * c + 512), torch.arange(2048 + 512 * c, 2048 + 512 * c + 512),
+                      torch.arange(4096 + 1024 * c, 4096 + 1024 * c + 1024)])  # fmt: skip
+
+
+@dataclass
+class GdnLayerWeights:
+    L: int
+    w_in: list  # per chip [2048, 3088]
+    w_out: list  # per chip [1024, 2048]
+    params: list  # per chip gdn_ref.chip_slice
+    gr_attn: GrWeights
+    gr_mlp: GrWeights
+    moe: MoeWeights
+
+    @staticmethod
+    def load(ck, L: int) -> "GdnLayerWeights":
+        p = f"layers.{L}.linear_attn."
+        qkv, z = ck.text(p + "in_proj_qkv.weight"), ck.text(p + "in_proj_z.weight")
+        a, bb, o = ck.text(p + "in_proj_a.weight"), ck.text(p + "in_proj_b.weight"), ck.text(p + "out_proj.weight")
+        w_in, w_out = [], []
+        for c in range(4):
+            rows = torch.cat([qkv[512 * c : 512 * c + 512], qkv[2048 + 512 * c : 2048 + 512 * c + 512],
+                              qkv[4096 + 1024 * c : 4096 + 1024 * c + 1024], z[1024 * c : 1024 * c + 1024],
+                              a[8 * c : 8 * c + 8], bb[8 * c : 8 * c + 8]])  # fmt: skip
+            w_in.append(rows.T.contiguous())
+            w_out.append(o[:, 1024 * c : 1024 * c + 1024].T.contiguous())
+        layer = {n: ck.text(p + n) for n in ("conv1d.weight", "A_log", "dt_bias", "norm.weight")}
+        return GdnLayerWeights(L, w_in, w_out, [R.chip_slice(layer, c) for c in range(4)],
+                               GrWeights.from_checkpoint(ck, f"layers.{L}.attn_hyper_connection."),
+                               GrWeights.from_checkpoint(ck, f"layers.{L}.mlp_hyper_connection."),
+                               MoeWeights.from_checkpoint(ck, L))  # fmt: skip
+
+
+@dataclass
+class GdnLayerState:
+    gdn: GdnStage
+    rec_t: object
+    s_t: object
+
+    @staticmethod
+    def from_cache(mesh, params, cache: dict, B: int) -> "GdnLayerState":
+        """cache: cache_after_prefill layer dict (gdn.conv_state [8192, 4], gdn.rec_state [32, 128, 128]) of one user,
+        replicated to B users"""
+        gdn = GdnStage(mesh, params)
+        conv = torch.stack([cache["gdn.conv_state"][gdn_chip_channels(c), 1:4] for c in range(4)])
+        S = torch.stack([cache["gdn.rec_state"][8 * c : 8 * c + 8] for c in range(4)])
+        rec_t, s_t = gdn.make_state(conv[:, None].expand(-1, B, -1, -1).contiguous(),
+                                    S[:, None].expand(-1, B, -1, -1, -1).contiguous())  # fmt: skip
+        return GdnLayerState(gdn, rec_t, s_t)
+
+
+class LayerHandle:
+    """the built program and its stages / buffers"""
+
+
+def gr_cores(b: MkBuilder, B: int):
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    return free_cores(b, [PRODUCER] + lanes)
+
+
+def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
+                    xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
+                    n_router: int = 8) -> LayerHandle:  # fmt: skip
+    """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
+    the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256)."""
+    h = LayerHandle()
+    b = MkBuilder(mesh, batch=B, probe=probe)
+    tr = b.tr
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    brows = B if B <= 16 else 32
+    vbytes = 64 * brows if brows < 32 else 2048
+    # ---- attention half
+    rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)
+    in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
+    out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
+    o_in = OutL1([PRODUCER], in_buf, "gdn_in")
+    h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out=o_in, fidelity=PROJ_FID))
+    avail = free_cores(b, [PRODUCER] + lanes)
+    if gdn_cores is not None:
+        avail = avail[:gdn_cores]
+    h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
+                        in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out"))  # fmt: skip
+    xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
+    h.ybuf_a = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
+    h.ar_a = FabricAllReduceStage("ar_attn", ArOut(list(stream.cores), h.ybuf_a, sem_key="gr_y_attn"))
+    h.mv_out = b.add(FarMatvec("out_proj", lw.w_out, xo, h.ar_a, wdtype=wdtype, fidelity=PROJ_FID))
+    b.add(h.ar_a)
+    h.wr_a = add_gr_write(b, rd_a, ar_out=h.ar_a.out)
+    # ---- MoE half
+    rd_m = add_gr_read(b, "mlp", stream, lw.gr_mlp, fidelity=PROJ_FID)
+    rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
+    h.ybuf_m = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
+    h.moe = add_moe(b, lw.moe, rd_m.xfeed, ArOut(list(stream.cores), h.ybuf_m, sem_key="gr_y_mlp"),
+                    router_cores=rcores, xp_wdtype=xp_wdtype, ids_stored=moe_ids)  # fmt: skip
+    h.wr_m = add_gr_write(b, rd_m, ar_out=h.moe.ar.out)
+    h.rd_a, h.rd_m, h.in_buf, h.out_buf, h.b = rd_a, rd_m, in_buf, out_buf, b
+    h.prog = b.build()
+    return h
