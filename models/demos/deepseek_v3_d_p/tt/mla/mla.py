@@ -1703,9 +1703,7 @@ class ttMLA:
         prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]. The all-to-all, head split and
         wkv_b1 are one all_to_all_matmul call on layers that use it (uses_all_to_all_matmul)."""
         if self._use_a2amm:
-            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(
-                tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args
-            )
+            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args)
             ttnn.deallocate(tt_q)
         else:
             # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
@@ -3238,9 +3236,7 @@ class ttMLA:
         if transpose_head_to_seq:
             if self._use_a2amm:
                 # wkv_b2 on this chip's rows for every head, then each chip's heads to it: one converse call.
-                v = ttnn.experimental.all_to_all_matmul(
-                    ret, self.wkv_b2_weight, **self._a2amm_wkv_b2_args
-                )
+                v = ttnn.experimental.all_to_all_matmul(ret, self.wkv_b2_weight, **self._a2amm_wkv_b2_args)
                 ttnn.deallocate(ret)
                 return v
             # Invert the redistribution so the result matches the head-sharded
