@@ -3322,3 +3322,100 @@ def test_a42_kernels(mesh_device):
     for name, r in results.items():  # postv3* (rejected, off): reported only
         if isinstance(r, dict) and not name.startswith("postv3"):
             assert r["bitwise"], (name, r)
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_a72_bf8_streams(mesh_device):
+    """a72 (low-precision configuration, MAGI2_LP_S8): the mHC kernels on bfloat8_b streams. Bitwise: each kernel on
+    bf8 streams equals the same kernel on their exact bf16 copy (pre mix mode 4, presk, post mix pair mode + stats
+    with bf8 output); the bf8 post mix vs the bf16 one within bf8 rounding; the statistics of the bf8 output vs torch
+    (fp64) from the output's values. Traced times bf16 vs bf8 (ms per call) at 928 / 3648 rows per device."""
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(72)
+    results, bad = {}, []
+    n4, c = 4, tm.HIDDEN
+    bf8 = ttnn.bfloat8_b
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        return ttnn.from_torch(a.reshape([1, 1] + list(a.shape)), dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                               device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(t):
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).double().reshape(t.shape[-2], -1)
+
+    def check(name, fn):
+        try:
+            r = fn()
+        except Exception as e:  # noqa: BLE001 - recorded, the others still run
+            r = dict(ok=False, error=f"{type(e).__name__}: {str(e)[:400]}")
+        results[name] = r
+        logger.info(f"A72 {name}: {r}")
+        if not r.get("ok", False):
+            bad.append(name)
+
+    for rows in (928, 3648):
+        xh = torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2)
+        yh = torch.randn(rows, c, generator=gen) * 4
+        xh[-21:], yh[-21:] = 0.0, 0.0  # padding rows
+        res_h = torch.rand(rows, 16, generator=gen) ** 3 - 0.1
+        hps_h = torch.rand(rows, 24, generator=gen) * 2
+        xs, ys, res4, hps = dev(xh), dev(yh), dev(res_h), dev(hps_h)
+        x8 = ttnn.typecast(xs, bf8)
+        x8c = ttnn.typecast(x8, ttnn.bfloat16)  # the bf8 values exactly, in bf16
+        hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+        check(f"pre_m4[{rows}]", lambda: dict(ok=a36k.bitwise(mix_mod.mhc_mix(x8, hpre, n4, mode=4, n_out=1),
+                                                               mix_mod.mhc_mix(x8c, hpre, n4, mode=4, n_out=1))))  # fmt: skip
+        sk = MHCSinkhorn(mesh_device, 1.3, torch.randn(16, generator=gen) * 0.5, 1.0 / math.sqrt(n4 * c))
+        hr_h = torch.zeros(rows, 32)
+        hr_h[:, :16] = torch.randn(rows, 16, generator=gen) * 3
+        hr = dev(hr_h, ttnn.float32)
+
+        def presk(x):
+            mx = ttnn.max(hr, dim=-1, keepdim=True)
+            return mix_mod.mhc_mix_sk(x, hpre, n4, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, 16, 40,
+                                      half=True, mode=4)  # fmt: skip
+
+        check(f"presk[{rows}]", lambda: dict(ok=all(a36k.bitwise(a, b) for a, b in zip(presk(x8), presk(x8c)))))
+        phi_h = torch.randn(n4 * c, 24, generator=gen) / 100
+        phi = dev(phi_h, ttnn.float32)
+
+        def post(x, **kw):
+            return mhc_post_stats(x, res4, ys, hps, phi, post_off=n4, n=n4, pair=True, rbatch=True, **kw)
+
+        def post_bitwise():
+            a, b = post(x8, out_dtype=bf8), post(x8c, out_dtype=bf8)
+            return dict(ok=all(a36k.bitwise(u, v) for u, v in zip(a, b)))
+
+        check(f"post8_vs_copy[{rows}]", post_bitwise)
+
+        def post_close():
+            s8, ss8, p8 = post(xs, out_dtype=bf8)
+            s16, _, _ = post(xs)
+            a, b = host(s8), host(s16)
+            # bf8: 7 mantissa bits, one exponent per 16 values: error within 2^-7 of each 16-value block's max
+            blk = b.reshape(rows, -1, 16).abs().amax(-1, keepdim=True).expand(-1, -1, 16).reshape(rows, -1)
+            rel = float(((a - b).abs() / blk.clamp(min=1e-30)).max())
+            ss_ref = (a * a).sum(-1)
+            p_ref = a @ phi_h.double()
+            ss_err = float(((host(ss8)[:, 0] - ss_ref).abs() / ss_ref.clamp(min=1e-30)).max())
+            p_err = float((host(p8)[:, :24] - p_ref).abs().max() / p_ref.abs().max())
+            pcc = float(torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1])
+            # (p: the kernel's matmul reads phi as tf32: ~1e-3 relative)
+            return dict(ok=rel <= 2**-6 and ss_err < 1e-4 and p_err < 3e-3 and pcc > 0.9999, block_rel=rel,
+                        ss_rel=ss_err, p_rel=p_err, pcc=pcc)
+
+        check(f"post8_close[{rows}]", post_close)
+        results[f"ms[{rows}]"] = dict(
+            pre16=_traced_ms(mesh_device, lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=4, n_out=1)),
+            pre8=_traced_ms(mesh_device, lambda: mix_mod.mhc_mix(x8, hpre, n4, mode=4, n_out=1)),
+            post16=_traced_ms(mesh_device, lambda: post(xs)),
+            post16to8=_traced_ms(mesh_device, lambda: post(xs, out_dtype=bf8)),
+            post8=_traced_ms(mesh_device, lambda: post(x8, out_dtype=bf8)))  # fmt: skip
+        logger.info(f"A72 ms[{rows}]: {results[f'ms[{rows}]']}")
+    assert not bad, (bad, results)

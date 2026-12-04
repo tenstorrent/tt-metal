@@ -144,8 +144,10 @@ R2 = {"on": os.environ.get("MAGI2_MOE_R2", "1") == "1", "balance": os.environ.ge
 # kernel turns them back into bf16 rows), MAGI2_LP_XAG8; "rs": ring2's combine packs bf8 and the SP reduce-scatter of
 # the expert sums runs on bf8 (typecast back to bf16 on the local rows), MAGI2_LP_RS8; "tprs": on the row-split
 # residual the MoE output matmul (K-concat) writes bf8 partials and the TP reduce-scatter along the rows runs on bf8,
-# MAGI2_LP_TPRS8. A failure switches that item off (the bf16 path from then on).
-LP8 = {"xag": False, "rs": False, "tprs": False}
+# MAGI2_LP_TPRS8. "s8": on the row-split residual the mHC streams are kept in bfloat8_b (the post mix packs bf8, the
+# pre / post mixes read bf8; the post mix in a36's pair mode, the pre mix in mode 4), MAGI2_LP_S8.
+# A failure switches that item off (the bf16 path from then on).
+LP8 = {"xag": False, "rs": False, "tprs": False, "s8": False}
 
 
 # Diagnostic (a35): MAGI2_CANARY=1 allocates zero-filled canary tensors (1 MB and 6 MB per device) at points of the
@@ -2429,6 +2431,8 @@ class PreviewLayer(Module):
                     return got
                 ss, p = ss.finish()
         else:
+            if s.dtype == ttnn.bfloat8_b:  # a72 LP bf8 streams without the post mix's statistics: from a bf16 copy
+                s = ttnn.typecast(s, ttnn.bfloat16)
             if LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
                 try:
                     if local and COLSPLIT["fin"]:  # summed over TP inside (one small all-gather)
@@ -2640,6 +2644,18 @@ class PreviewLayer(Module):
 
     def _pre(self, s: ttnn.Tensor, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """Sublayer input sum_n h_pre_n * s_n (h_pre rounded to bf16 as the reference), bf16."""
+        if s.dtype == ttnn.bfloat8_b:  # a72 LP bf8 streams: presk or the mode 4 mix (no bitwise checks: lossy)
+            try:
+                hp = self._hp(h, where)
+                out = self._pre_sk(s, h, hp, where) if a36k.A36["presk"] else None
+                if out is None:
+                    out = mhc_mix(s, hp, MHC_STREAMS, mode=4, n_out=1)
+                self._hp_cache = (where, h, hp)
+                return out
+            except Exception as e:  # noqa: BLE001 - bf16 streams from then on
+                LP8["s8"] = False
+                logger.warning(f"a72 LP bf8 pre mix failed, bf16 streams from then on: {type(e).__name__}: {e}")
+                s = ttnn.typecast(s, ttnn.bfloat16)
         if self.fused_mix and MHC_COEF["on"]:
             try:
                 hp = self._hp(h, where)
@@ -2688,13 +2704,15 @@ class PreviewLayer(Module):
             mx = ttnn.max(hr, dim=-1, keepdim=True)
             out, h_res = mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
                                     PRESK_CORES, half=bool(a36k.A36["skq"]),
-                                    mode=4 if a36k.A36["prev3"] else 0)  # fmt: skip
+                                    mode=4 if a36k.A36["prev3"] or s.dtype == ttnn.bfloat8_b else 0)  # fmt: skip
         except Exception as e:  # noqa: BLE001 - the separate ops from then on
+            if s.dtype == ttnn.bfloat8_b:  # (a72 LP bf8 streams: the caller turns them off)
+                raise
             a36k.A36["presk"] = False
             logger.warning(f"a42 presk failed, using mhc_mix + the Sinkhorn op: {type(e).__name__}: {e}")
             return None
         ck = ("presk_mix", tuple(s.padded_shape))
-        if ck not in a36k.CHECKED:  # the mix output bitwise as mhc_mix (h_res is checked in _post)
+        if s.dtype != ttnn.bfloat8_b and ck not in a36k.CHECKED:  # the mix output bitwise as mhc_mix (h_res: _post)
             ref = mhc_mix(s, hp, n, n_out=1)
             same = a36k.bitwise(out, ref)
             a36k.CHECKED[ck] = same
@@ -2776,6 +2794,11 @@ class PreviewLayer(Module):
                 out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
             y = to_bf16(out)
             target = self._stats_target(where)
+            # a72 LP bf8 streams: the post mix writes bf8 (a36 pair mode; lossy, no bitwise self-checks); the last
+            # post mix of the block (no next statistics) and the other paths take bf16 streams
+            s8 = LP8["s8"] and n == 4 and target is not None and LAYERFUSE["post"] and not local
+            if s.dtype == ttnn.bfloat8_b and not s8:
+                s = ttnn.typecast(s, ttnn.bfloat16)
             if target is not None and LAYERFUSE["post"]:
                 layer, phi = target
                 fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
@@ -2788,6 +2811,8 @@ class PreviewLayer(Module):
                 elif (n == 4 and a36k.A36["postpair"]
                       and _POST_CHECKED.get((tuple(s.padded_shape), fma, "pair"), True)):  # fmt: skip
                     pair = True
+                if s8:  # a36's pair mode (bit-identical to mode 0 in bf16), with srcA reconfigured for bf8
+                    pair, deep = True, False
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
                     defer = (bool(a36k.A36["fincoef"]) and layer.mhc_norm.num_modality == 1 and phi.data.shape[-1] <= 32
@@ -2797,12 +2822,18 @@ class PreviewLayer(Module):
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
                                                   direct=COLSPLIT["direct"], pair=pair, defer=defer,
-                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]),
+                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]) and not s8,
                                                   rbatch=bool(a36k.A36["postrb"]) and not a36k.A36["postrm"],
-                                                  rmajor=bool(a36k.A36["postrm"]),
-                                                  rot=bool(a36k.A36["postrot"]))  # fmt: skip
+                                                  rmajor=bool(a36k.A36["postrm"]) and not s8,
+                                                  rot=bool(a36k.A36["postrot"]) and not s8,
+                                                  out_dtype=ttnn.bfloat8_b if s8 else ttnn.bfloat16)  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
+                    if s8:
+                        if local and not fin:
+                            ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
+                        layer._stats = (s_new, phi, ss, p)
+                        return s_new
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
                         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
@@ -2838,6 +2869,12 @@ class PreviewLayer(Module):
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
+                    if s8:  # a72: bf16 streams from then on (the other variants untouched)
+                        LP8["s8"] = False
+                        logger.warning(f"a72 LP bf8 post mix failed, bf16 streams from then on: {type(e).__name__}: {e}")
+                        if s.dtype == ttnn.bfloat8_b:
+                            s = ttnn.typecast(s, ttnn.bfloat16)
+                        return mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
                     if a36k.A36["postrm"]:  # a42: the row-major deal off first
                         a36k.A36["postrm"] = False
                     elif a36k.A36["postrb"]:  # a42: the batched data movement off first
@@ -3083,7 +3120,7 @@ class PreviewBlock(Module):
                 x = lay0.rows_local(s)
                 for layer in layers:
                     x = layer(x, rope, masks, logical_n, lmasks=lmasks)
-                return lay0.rows_full(x)
+                return lay0.rows_full(to_bf16(x))  # (a72 LP bf8 streams: the last post mix already writes bf16)
             except Exception as e:  # noqa: BLE001 - any rejection: the other layouts from then on (rerun)
                 ROWSPLIT["on"] = False
                 lay0.rs_only = lay0.rs_rows = False
@@ -3541,7 +3578,8 @@ class Magi2PreviewTransformer(Module):
                     sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
                     bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
                     # a72: bf8 MoE transfers (LP8 above)
-                    xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1")  # fmt: skip
+                    xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
+                    s8=get("S8", "0") == "1")  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
@@ -3549,7 +3587,8 @@ class Magi2PreviewTransformer(Module):
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
                           expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
-                          bf4_linears=(), xag8: bool = False, rs8: bool = False, tprs8: bool = False) -> None:  # fmt: skip
+                          bf4_linears=(), xag8: bool = False, rs8: bool = False, tprs8: bool = False,
+                          s8: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3598,7 +3637,7 @@ class Magi2PreviewTransformer(Module):
         from . import layers_magi2 as lm
 
         lm.MM_BF8["on"] = mm_bf8
-        LP8.update(xag=xag8, rs=rs8, tprs=tprs8)
+        LP8.update(xag=xag8, rs=rs8, tprs=tprs8, s8=s8)
 
         def walk(m, name=""):
             yield name, m
@@ -3648,7 +3687,7 @@ class Magi2PreviewTransformer(Module):
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
                               "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act,
                               "sdpa_approx": sdpa_approx, "bf4_linears": list(bf4_linears),
-                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8}  # fmt: skip
+                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8, "s8": s8}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:

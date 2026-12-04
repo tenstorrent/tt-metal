@@ -161,10 +161,17 @@ void kernel_main() {
             cby.wait_front(1);
             for (uint32_t h = 0; h < 2; ++h) {
                 tile_regs_acquire();
+#if MHC_X8
+                // a72 (low precision): CB_X may be bfloat8_b, CB_Y / CB_COL bf16: srcA reconfigured between them
+                reconfig_data_format_srca(CB_COL, CB_X);
+#endif
                 copy_init(CB_X);
                 for (uint32_t i = 0; i < N; ++i) {
                     copy_tile(CB_X, i, i);
                 }
+#if MHC_X8
+                reconfig_data_format_srca(CB_X, CB_Y);
+#endif
                 copy_tile(CB_Y, 0, N);
                 for (uint32_t m = 0; m < 3; ++m) {
                     copy_tile(CB_COL, 3 * h + m, N + 1 + m);
@@ -239,6 +246,10 @@ void kernel_main() {
             cur_r = r;
 #endif
             cbcol.wait_front(N_COEF);
+#if MHC_X8
+            pack_reconfig_data_format(CB_OUT, CB_BCAST);  // a72: CB_OUT may be bfloat8_b, the broadcasts bf16
+            reconfig_data_format(CB_COL, CB_COL);         // (srcA may hold CB_X's bf8 format from the startup)
+#endif
             unary_bcast_init<BroadcastType::COL>(CB_COL);
             for (uint32_t k = 0; k < N_COEF; ++k) {
                 tile_regs_acquire();
@@ -251,6 +262,9 @@ void kernel_main() {
                 tile_regs_release();
             }
             unary_bcast_uninit<BroadcastType::COL>(CB_COL);
+#if MHC_X8
+            pack_reconfig_data_format(CB_BCAST, CB_OUT);
+#endif
             cbcol.pop_front(N_COEF);
             cbb.wait_front(N_COEF);
         }
@@ -264,9 +278,16 @@ void kernel_main() {
             // once per pair instead of once per output; each output as mode 3 (bit-identical to mode 0)
             for (uint32_t o0 = 0; o0 < N; o0 += 2) {
                 tile_regs_acquire();
+#if MHC_X8
+                // a72 (low precision): CB_X may be bfloat8_b, CB_Y / CB_BCAST bf16: srcA reconfigured between them
+                reconfig_data_format_srca(CB_COL, CB_X);
+#endif
                 for (uint32_t i = 0; i < N; ++i) {
                     copy_tile(CB_X, i, P_X + i);
                 }
+#if MHC_X8
+                reconfig_data_format_srca(CB_X, CB_Y);
+#endif
                 copy_tile(CB_Y, 0, P_Y);
                 for (uint32_t oo = 0; oo < 2; ++oo) {
                     const uint32_t o = o0 + oo, acc = P_ACC + oo;
@@ -331,6 +352,9 @@ void kernel_main() {
         cbsn.wait_front(KC);
         cbp.reserve_back(1 + WT);
         pack_reconfig_data_format(CB_OUT, CB_PART);
+#if MHC_X8
+        reconfig_data_format_srca(CB_COL, CB_SN);  // (the mix's last copies were bf16 coefficient tiles)
+#endif
         tile_regs_acquire();
 #if MHC_V3SS
         // a42: the sum of squares as SFPI passes over 7 + 7 + 2 tiles in dest (same order and roundings)
@@ -372,6 +396,9 @@ void kernel_main() {
         pack_tile<true>(D_ACC, CB_PART, 0);
         tile_regs_release();
         reconfig_data_format_srca(CB_SN, CB_PHI);
+#if MHC_X8
+        reconfig_data_format_srcb(CB_COL, CB_SN);  // matmul in0 (srcB): the new stream tiles (out dtype)
+#endif
         tile_regs_acquire();
         matmul_init(CB_SN, CB_PHI);
         for (uint32_t k = 0; k < ((MHC_DIAG & 2) ? 0 : KC); ++k) {
@@ -385,7 +412,12 @@ void kernel_main() {
             pack_tile<true>(w, CB_PART, 1 + w);
         }
         tile_regs_release();
+#if MHC_X8
+        reconfig_data_format_srcb(CB_SN, CB_COL);
+        reconfig_data_format_srca(CB_PHI, CB_COL);  // (the next unit's mix starts with reconfig CB_COL -> CB_X)
+#else
         reconfig_data_format_srca(CB_PHI, CB_X);
+#endif
         pack_reconfig_data_format(CB_PART, CB_OUT);
         cbp.push_back(1 + WT);
         cbsn.pop_front(KC);

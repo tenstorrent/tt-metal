@@ -126,10 +126,17 @@ FORCE_INLINE void output_o(uint32_t o) {
 // dest (full sync, 8 slots), one SFPI pass (magi_pre_v3_sfpu.hpp, mode 0's order), mode 0's typecast
 static_assert(N == 4 && N_OUT == 1 && !HAS_Y, "MHC_MODE 4: the 4-stream pre mix only");
 FORCE_INLINE void output_o(uint32_t) {
+#if MHC_X8
+    // a72 (low precision): bfloat8_b stream tiles, the bf16 coefficient tile: srcA reconfigured between the two
+    reconfig_data_format_srca(CB_COL, CB_X);
+#endif
     copy_init(CB_X);
     for (uint32_t i = 0; i < N; ++i) {
         copy_tile(CB_X, i, i);
     }
+#if MHC_X8
+    reconfig_data_format_srca(CB_X, CB_COL);
+#endif
     copy_tile(CB_COL, 0, N);
     MATH((SFPU_UNARY_INIT(unused)));
     MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_pre_v3_mix, 0, VectorMode::RC_custom)));
