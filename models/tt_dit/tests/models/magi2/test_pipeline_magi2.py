@@ -1103,6 +1103,10 @@ def test_moe_r2_step_time(mesh_device):
         from models.tt_dit.models.transformers.magi2 import ring_x as rxmod
 
         rxmod.RING["on"] = "ring" in name
+        # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
+        from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
+
+        rsmod.RS["on"] = name.endswith("rs")
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
@@ -1149,6 +1153,8 @@ def test_moe_r2_step_time(mesh_device):
         if name.startswith("r2") and name not in ("r2", "r2nb") and "r2" in outs:  # a67: bit-identical to r2 expected
             res[f"maxdiff_{name}_vs_r2"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["r2"])
                                             for a, b in zip(o1, o2)]  # fmt: skip
+            res[f"pcc_{name}_vs_r2"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["r2"])
+                                        for a, b in zip(o1, o2)]  # fmt: skip
         if name != "off" and "off" in outs and not name.startswith("lp"):
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
                                          for a, b in zip(o1, o2)]  # fmt: skip
