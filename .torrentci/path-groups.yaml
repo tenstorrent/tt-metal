@@ -20,8 +20,9 @@
 # Supersets of the GHA gate (TorrentCI runs more, never less):
 # - `image`: inputs of the ci-build chain image. The script ignores them;
 #   every member on that image runs when they change.
-# - llk-smoke n150 runs on llk-perf even beside llk-blackhole (the
-#   allowlist picks p150b only there; a condition cannot negate).
+# - llk-smoke n150 and llk-sfpu-ulp-n150 run on llk-perf even beside
+#   llk-blackhole (the allowlist picks p150b only there; a condition
+#   cannot negate).
 # - build-docs runs on docs-only changes (GHA skips it with asan-build).
 # - Any .gitmodules change is a submodule change.
 #

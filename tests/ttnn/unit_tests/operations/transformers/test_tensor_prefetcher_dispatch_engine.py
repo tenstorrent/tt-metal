@@ -11,9 +11,14 @@ mask, ``signal_tensor_prefetcher`` follows it, and ``queue_tensor_prefetcher_wai
 the request that reads it. A long copy ahead of the write holds it back, so a prefetcher that ignored the wait
 would read the previous mask.
 
+With mode INDEX_LIST the selector is instead a list of expert ids, streamed in list order. ttnn.topk's indices for
+one token are such a list as they are -- a [.., 1, k] TILE row whose first face row holds the ids -- and with
+``prefetcher_signal_id`` topk raises the op signal itself once they land, so the MoE decode routing needs no
+untilize, scatter or separate signaling op between the router and the prefetcher.
+
 ``ttnn.sparse_matmul`` over PrefetcherPipes is not brought up on Quasar, so the PrefetcherPipe validator consumes
-the groups instead. It compares every delivered block against the weight in DRAM and hangs on a mismatch, so a
-stale mask hangs the test rather than failing it; run with ``--timeout``.
+the groups instead, in delivery order. It compares every delivered block against the weight in DRAM and hangs on a
+mismatch, so a stale mask or list hangs the test rather than failing it; run with ``--timeout``.
 
 Run on the Quasar ttsim with fast dispatch (the CQs move to DRAM on their own). ttsim needs the dispatch engines
 in its SoC descriptor -- copy tt_metal/soc_descriptors/quasar_32_arch.yaml, not quasar_32_arch_ttsim.yaml, to
@@ -50,6 +55,9 @@ _DELAY_COPY_ROWS = 1024
 _SELECTIONS = [(0, 1, 6), (2, 3, 4), (1, 5, 7), (0, 1, 6)]
 # What the selector holds before the first write: none of the selections.
 _INITIAL_SELECTION = (3, 5, 7)
+# Top-3 expert lists in descending-score order: unsorted, and each differs from the one before it.
+_TOPK_SELECTIONS = [(6, 0, 3), (2, 7, 1), (5, 4, 0), (6, 0, 3)]
+_INDEX_LIST = ttnn.experimental.TensorPrefetcherSelectorMode.INDEX_LIST
 # Every copy reads L1 and writes DRAM: ttnn.copy between tensors of one memory config takes a factory not brought
 # up on Quasar.
 _COPY_SOURCE_AND_TARGET = (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)
@@ -127,16 +135,18 @@ class _GroupedWeightCase:
         # request reads it.
         ttnn.synchronize_device(device)
 
-    def queue_request(self, selector, capture_into_trace=False):
+    def queue_request(self, selector, mode=None, capture_into_trace=False):
+        """Queue one request for the weight, selected by ``selector``: a mask, or with ``mode`` INDEX_LIST a list."""
+        item = (self.weight, self.block_count, [], selector) + (() if mode is None else (mode,))
         ttnn.experimental.queue_tensor_prefetcher_request(
             self.device,
-            [(self.weight, self.block_count, [], selector)],
+            [item],
             prefetcher_pipes=self.pipes,
             capture_into_trace=capture_into_trace,
         )
 
-    def validate(self, active):
-        """Consume one request's delivery: the ``active`` groups, ascending. Hangs on a wrong block."""
+    def validate(self, groups):
+        """Consume one request's delivery: ``groups``, in delivery order. Hangs on a wrong block."""
         ttnn.experimental.test_tensor_prefetcher_pipe_validator(
             self.device,
             self.weight,
@@ -144,7 +154,7 @@ class _GroupedWeightCase:
             0,
             prefetcher_pipes=self.pipes,
             bank_to_receivers=self.bank_to_receivers,
-            groups=sorted(active),
+            groups=list(groups),
         )
 
 
@@ -183,7 +193,7 @@ def test_tensor_prefetcher_dispatch_engine_reads_mask_after_op_signal(device):
     try:
         for mask_source, active in zip(sources, _SELECTIONS):
             _route(case, mask_source, selector, capture_into_trace=False)
-            case.validate(active)
+            case.validate(sorted(active))
     finally:
         ttnn.experimental.stop_tensor_prefetcher(device)
         ttnn.synchronize_device(device)
@@ -203,7 +213,7 @@ def test_tensor_prefetcher_dispatch_engine_reads_mask_written_in_trace(device):
     try:
         # Warmup compiles and caches the programs the trace captures.
         _route(case, mask_source, selector, capture_into_trace=True)
-        case.validate(_SELECTIONS[0])
+        case.validate(sorted(_SELECTIONS[0]))
 
         trace_id = ttnn.begin_trace_capture(device, cq_id=0)
         _route(case, mask_source, selector, capture_into_trace=True)
@@ -212,7 +222,117 @@ def test_tensor_prefetcher_dispatch_engine_reads_mask_written_in_trace(device):
         for active in _SELECTIONS[1:]:
             ttnn.copy_host_to_device_tensor(_host_mask(active), mask_source)
             ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
-            case.validate(active)
+            case.validate(sorted(active))
+
+        ttnn.release_trace(device, trace_id)
+    finally:
+        ttnn.experimental.stop_tensor_prefetcher(device)
+        ttnn.synchronize_device(device)
+
+
+def _router_logits(ids):
+    """[1, 1, 1, G] router logits whose top-k experts are `ids`, in that (descending score) order."""
+    logits = torch.linspace(-4.0, -1.0, _NUM_GROUPS)
+    for rank_in_topk, e in enumerate(ids):
+        logits[e] = 4.0 - rank_in_topk
+    return logits.reshape(1, 1, 1, _NUM_GROUPS)
+
+
+def _host_logits(ids):
+    return ttnn.from_torch(_router_logits(ids), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+
+@pytest.mark.parametrize(
+    "layout, memory_config",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    ],
+    ids=["rm_dram", "tile_dram", "rm_l1", "tile_l1"],
+)
+def test_tensor_prefetcher_dispatch_engine_streams_index_list_in_order(device, layout, memory_config):
+    """Host-written lists, unsorted and with a repeated id: each request delivers exactly the listed groups in list
+    order, whether the list is ROW_MAJOR or TILE, in DRAM or L1 interleaved."""
+    case = _GroupedWeightCase(device)
+    lists = [(5, 0, 3), (2, 2), (7,)]
+    tensors = [
+        ttnn.from_torch(
+            torch.tensor([[[list(ids)]]], dtype=torch.int32),
+            device=device,
+            dtype=ttnn.uint16,
+            layout=layout,
+            memory_config=memory_config,
+        )
+        for ids in lists
+    ]
+    ttnn.synchronize_device(device)
+
+    ttnn.experimental.start_tensor_prefetcher(device)
+    try:
+        # The lists were written through the command queue, which the prefetcher does not follow on its own.
+        ttnn.experimental.wait_for_cq_on_tensor_prefetcher(device)
+        for tensor, ids in zip(tensors, lists):
+            case.queue_request(tensor, mode=_INDEX_LIST)
+            case.validate(ids)
+    finally:
+        ttnn.experimental.stop_tensor_prefetcher(device)
+        ttnn.synchronize_device(device)
+
+
+def _route_topk(case, logits, capture_into_trace):
+    """MoE decode routing: topk -- held back by a long copy ahead of it -- writes the expert ids and raises the op
+    signal itself, and the wait queued ahead of the request holds the prefetcher until it has."""
+    device = case.device
+    ttnn.copy(case.delay_source, case.delay_target)
+    _values, ids = ttnn.topk(logits, k=3, dim=-1, prefetcher_signal_id=_SIGNAL_ID)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _SIGNAL_ID, capture_into_trace=capture_into_trace)
+    case.queue_request(ids, mode=_INDEX_LIST, capture_into_trace=capture_into_trace)
+    return ids
+
+
+def test_tensor_prefetcher_dispatch_engine_reads_topk_ids_after_topk_signal(device):
+    """Each request is sent at once, while topk still waits behind the long copy; every request delivers its own
+    topk's experts, in topk order, only if the prefetcher held at the wait until topk's own signal."""
+    case = _GroupedWeightCase(device)
+    logits = [
+        ttnn.to_device(_host_logits(ids), device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for ids in _TOPK_SELECTIONS
+    ]
+    ttnn.synchronize_device(device)
+
+    ttnn.experimental.start_tensor_prefetcher(device)
+    try:
+        for tt_logits, ids in zip(logits, _TOPK_SELECTIONS):
+            tt_ids = _route_topk(case, tt_logits, capture_into_trace=False)
+            case.validate(ids)
+            assert ttnn.to_torch(tt_ids).flatten().tolist() == list(ids)
+    finally:
+        ttnn.experimental.stop_tensor_prefetcher(device)
+        ttnn.synchronize_device(device)
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 4 << 20}], indirect=True)
+def test_tensor_prefetcher_dispatch_engine_reads_topk_ids_in_trace(device):
+    """The same routing captured into a trace, with new logits between replays: every replay's topk signals once
+    its ids land, so the prefetcher streams that replay's experts, never the previous replay's."""
+    case = _GroupedWeightCase(device)
+    logits = ttnn.to_device(_host_logits(_TOPK_SELECTIONS[0]), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.synchronize_device(device)
+
+    ttnn.experimental.start_tensor_prefetcher(device)
+    try:
+        _route_topk(case, logits, capture_into_trace=True)
+        case.validate(_TOPK_SELECTIONS[0])
+
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        _route_topk(case, logits, capture_into_trace=True)
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+
+        for ids in _TOPK_SELECTIONS[1:]:
+            ttnn.copy_host_to_device_tensor(_host_logits(ids), logits)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+            case.validate(ids)
 
         ttnn.release_trace(device, trace_id)
     finally:
