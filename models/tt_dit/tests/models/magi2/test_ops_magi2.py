@@ -306,7 +306,7 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     grid = mesh_device.compute_with_storage_grid_size()
     env = os.environ.get("MAGI2_SDPA", "")
     # a59 MAGI2_SDPA_EXTRA=1 (with auto): also the CCL row's cores the all-gather leaves free
-    extra = (grid.x - 2 * NUM_LINKS) if env.startswith("auto") and os.environ.get("MAGI2_SDPA_EXTRA") == "1" else 0
+    extra = (grid.x - 2 * NUM_LINKS) if env.startswith("auto") and os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1" else 0
     if env.startswith("auto"):  # what the model's auto mode picks for these rows
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_auto_chunks
 

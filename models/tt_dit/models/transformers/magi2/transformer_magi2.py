@@ -86,8 +86,9 @@ FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + Ro
 # -4.4 % full size; more accurate vs fp32 at 58k tokens). MAGI2_SDPA= (empty) for the old 128,256.
 SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
 # a59: with auto, the ring SDPA also runs on the reserved CCL row's cores the all-gather leaves free (116 instead of 108
-# workers on the 12 x 10 grid: q chunk 192, 2 per core, busiest core 12 Q tiles instead of 14).
-SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "0") == "1"
+# workers on the 12 x 10 grid: q chunk 192, 2 per core, busiest core 12 Q tiles instead of 14). Default on: -55 to -60 ms
+# per full-size step at 160 W (255166); MAGI2_SDPA_EXTRA=0 for the 108-core config.
+SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1"
 # a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
 # time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
 SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
