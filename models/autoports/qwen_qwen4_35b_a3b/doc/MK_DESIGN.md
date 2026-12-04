@@ -322,25 +322,31 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   addresses to agree inside each role and generic_op io without per-core tensors). The y stub (128 KB) is test-only
   (layers use ArOut). The weight rings take what is left (builder _fit_rings).
 - OutL1 outputs use the builder's compact OutL1.dests (W_down absolute ranges, W_up relative; commit b4de6fb6911).
-- Branch-sharded GR (design, next item). Today every chip runs the whole GR on the replicated r [B, 8192]: bf16
-  W_down [8192, 260] + W_up [256, 8192] = 8.4 MB per read per chip = 16.4 us of DRAM floor, x 80 reads = 1.31 ms
-  per step. Sharded: chip c holds branch c, r_c [B, 2048] fp32 (persistent, 1/4 of today's). Per read:
-  (1) norm per branch (S per (branch, row): already per 2048 group) -> local n_c; (2) W_down K-split by branch: the
-  chip's rows [2048 c, 2048 c + 2048) -> partial d_c [B, 260] fp32; (3) AR1: d = sum_c d_c (fp32, tiny: B x 1 KB;
-  an all-gather of the 4 partials + a fixed-order local sum, so d is bit-identical on every chip); (4) h =
-  silu(d / 4), c = 2 sigmoid(inj / 4) locally (replicated, as now); (5) W_up: only branch c's 2048 output columns
-  [256, 2048] -> u_c; (6) local x_c = sigmoid(u_c) n_c; (7) AR2: x = 1/4 sum_c x_c [B, 2048] (bf16 like the o_proj
-  all-reduce; the sum is rounded once more, inside the x pcc bar) -> x replicated for the block; (8) write: r_c +=
-  c_c y (local). Weights per chip 2.1 MB (floor 4.1 us), x_land 2048 wide with no x_local, glue work / 4 (the norm
-  / x glue on 8 cores instead of 16-32). Expected per GR read (tiny; today 22.4 / 35.7 / ~70 at B 1 / 8 / 32):
-  norm 2.5, n feed 1.0, W_down 2.5-3, AR1 ~3, mid + h 2.1, W_up 2.5, x glue 1, AR2 ~3, x feed 1.6 -> B 1 ~19-20 us
-  (latency: the two ARs eat most of the weight saving), B 8 ~25, B 32 ~40; the step's GR DRAM floor 1.31 ->
-  0.33 ms. AR2 can move into the next block's x feed (the AR lanes multicast x straight to the reader rectangles,
-  -1.6 us). Needs: AR stages fed by the glue cores (AR2: a [B, 2048] bf16 partial from 8 glue cores; AR1: a small
-  fp32 all-gather-sum fed by the W_down OutL1) - fabric AR owner; the persistent r layout per chip (DeviceState,
-  integration); the head's final mixer (a GR read without inject: same AR2) and PLE's r update (r_c += its
-  branch-c slice) on the sharded layout (head / PLE agent). API: add_gr_read / add_gr_write unchanged; GrStream(
-  sharded=True) selects it.
+- Branch-sharded GR (built: d5262f6a7cd, 79d2c6a9c00; opt-in GrStream(mesh, B, cores, sharded=True), mesh from
+  tt/mk/mesh.py; tiny tiles required). Chip c holds branch c (r_c [B, 2048] fp32). Per read: norm of branch c (glue
+  NBR = 1: gr_sfpu loops take an NBR template arg) -> n feed 2048 wide -> W_down rows [2048 c, 2048 c + 2048) of
+  [W_down | W_inj] -> partial d_c at dland -> AR1: glue core s < 9 writes landing tile s into the lanes (far fp32
+  mode: own CBs "far32_*", [32, 32] fp32 pages unpacked to DST, fp32 sum ((p0 + p1) + (p2 + p3)), no rounding; d
+  padded to 10 (mcast) / 16 (rs) tiles), the lanes multicast the sum back over the glue cores' rectangles (rects_of)
+  -> mid (h, c for all 4 branches) -> W_up columns of branch c (natural order) -> x_c = sigmoid(u_c) n_c / 4 bf16 ->
+  AR2 (bf16, producers = the glue cores, packed rows = the tiny landing tile) whose lanes multicast x straight into
+  the readers' x landing and inc the glue leader's feed semaphore; the leader sets the x epoch -> write r_c += c_c y
+  (c_c picked by a one-hot branch selector in the chip's mask page, planes 8..11). Every all-reduce of a program uses
+  one schedule (far_mk sets the fabric routes up once per launch; checked). Weights per chip: W_down / W_up slices,
+  batch-independent; (1 + w) (both paths) one batch-independent DRAM layout: pages of one chunk in the flat layout of
+  rbw = min(RB, 4) rows, cached on GrWeights (gr_stage.w_dram; gr2_apply maps r planes to w planes).
+  Measured (tests/test_mk_gr.py --sharded --tiny --chain 2, chip 0, steady read; all PASS, x bitwise equal on the 4
+  chips): GR read 24.2 / 28.8 / 39.0 / 54 / 67.0 us at B 1 / 4 / 8 / 16 / 32 vs replicated 23.0 / ~29 / 36.4 / 47.7
+  / 88. The two all-reduces eat the weight saving below B 32: AR1 (tiny fp32) 4.5 / 10 / 13 us at B 1 / 8 / 32, AR2
+  6 / 15 / 24 us (of which x delivery into the reader rectangles ~1.4 / 7 us at B 1 / 8; the rest is the rs
+  schedule's two fabric rounds + reduce, as tests/test_mk_far.py: 1.4 / 6.6 / 13.4 us). DRAM per GR read 8.4 -> 2.1
+  MB per chip; the weight rings run ahead into in_proj / router during the glue and all-reduces (builder), so the
+  freed DRAM time shows up as an earlier in_proj only where the read is DRAM-bound. Verdict: use at B 32 (-21 us per
+  read, x 80 reads); at B <= 16 the latency is equal or worse. Next: AR1 on the mcast schedule (one fabric round:
+  needs far_mk to set up both route sets), AR2 delivery split by NoC direction (lane BRISC east / NCRISC west, as the
+  glue leader does), fewer producer hops (W_down OutL1 straight into the lanes). Integration needs (when adopted):
+  DeviceState r per chip = its branch (GrStream.set / get take / return [B, 8192]), the head's final mixer and PLE's
+  r update on the sharded layout.
 - Hours (GR speed task): estimated 4, actual ~5.5 so far (v2 design + bring-up 2, feed diagnosis + gather 2, mid,
   tiny, wait hook, sweeps 1.5). B = 32 L1 task: estimated 2, actual ~3 (diagnosis 1.5, DRAM w / host tilize /
   x_local GR side 1.5). GDN speed so far: estimated 3 for in_perm + design, actual ~1.5.
