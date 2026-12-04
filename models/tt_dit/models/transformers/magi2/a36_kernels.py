@@ -311,7 +311,8 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
 # gseg: gate_mul_g reading the SDPA's per-segment outputs (no concat, no nlp_concat_heads).
 # MAGI2_A68=0 turns both off, MAGI2_A68_QKH / MAGI2_A68_GSEG each.
 _A68 = os.environ.get("MAGI2_A68", "1") == "1"
-for _k in ("qkh", "gseg"):
+# rtw1: route()'s tail after top-k (route_probs, ttnn.sum, clamp, route_divide) as one op (route_weights mode 3)
+for _k in ("qkh", "gseg", "rtw1"):
     A36[_k] = os.environ.get(f"MAGI2_A68_{_k.upper()}", "1" if _A68 else "0") == "1"
 QK_V = 8
 
@@ -462,7 +463,8 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
     / clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
     tilize, multiply, sum, clamp, divide, multiply. The row sum is exact fp32 adds (ttnn.sum's reduce rounds the
     terms otherwise): close, not bit-identical (and the pass's routing then diverges: use modes 1 + 2).
-    mode 1: route_probs; mode 2: route_divide (indices = the denominator)."""
+    mode 1: route_probs; mode 2: route_divide (indices = the denominator); mode 3 (a68 "rtw1"): mode 0 with the
+    row sum as ttnn.sum's own SFPU path (running tile sum + sfpu_reduce ROW): bit-identical to modes 1 + 2."""
     import numpy as np
 
     assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)

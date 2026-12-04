@@ -1796,6 +1796,11 @@ class CoreMultiHeadMoE(Module):
                 denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
                 return a36k.route_divide(probs, denom, self.route_scale)
 
+            if a36k.A36["rtw1"]:  # a68: the 4 ops as one (mode 3), checked bitwise against them
+                got = a36k.checked("rtw1", tuple(scores.padded_shape), lambda: a36k.route_weights(
+                    scores, indices, self.top_k, self.route_scale, mode=3), fast)  # fmt: skip
+                if got is not None:
+                    return got
             got = a36k.checked("rtw", tuple(scores.padded_shape), fast, lambda: self._route_tail(scores, indices))
             if got is not None:
                 return got

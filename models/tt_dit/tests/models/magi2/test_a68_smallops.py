@@ -103,6 +103,33 @@ def test_a68_kernels(mesh_device):
         a36k.gate_mul_g(ttnn.experimental.nlp_concat_heads(outs[0]), ttnn.slice(g, [0, 0, 0, 0], [1, 1, r0, 32]), D // 32))
     res["gseg_ref_ms"] = _time(mesh_device, gref)
     res["gseg_ms"] = _time(mesh_device, gfast)
+
+    # rtw1: route()'s tail after top-k as one op vs route_probs + ttnn.sum + clamp + route_divide
+    s_rows = r  # rows per head
+    logits = torch.randn(1, HL, s_rows, 256, generator=gen) * 2
+    scores = dev(torch.sigmoid(logits), ttnn.float32)
+    bias = dev(torch.randn(1, HL, 1, 256, generator=gen) * 0.1, ttnn.float32)
+    _, idx = ttnn.topk(ttnn.add(scores, bias), k=6, dim=-1, sorted=True)
+    scale = 2.5
+
+    def rref():
+        probs = a36k.route_probs(scores, idx, 6)
+        denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
+        return a36k.route_divide(probs, denom, scale)
+
+    def rfast():
+        return a36k.route_weights(scores, idx, 6, scale, mode=3)
+
+    def f32_equal(a, b):
+        for x, y in zip(ttnn.get_device_tensors(a), ttnn.get_device_tensors(b)):
+            x, y = ttnn.to_torch(x), ttnn.to_torch(y)
+            if not torch.equal(x.contiguous().view(torch.int32), y.contiguous().view(torch.int32)):
+                return False
+        return True
+
+    res["rtw1_bitwise"] = f32_equal(rfast(), rref())
+    res["rtw1_ref_ms"] = _time(mesh_device, rref)
+    res["rtw1_ms"] = _time(mesh_device, rfast)
     logger.info(f"A68 KERNELS {json.dumps(res)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
@@ -110,6 +137,7 @@ def test_a68_kernels(mesh_device):
         json.dump(res, f, indent=1)
     assert all(res["qkh_bitwise"]) and all(res["qkh_one_segment_bitwise"]), res
     assert res["gseg_bitwise"] and res["gseg_one_segment_bitwise"], res
+    assert res["rtw1_bitwise"], res
 
 
 @MESH
@@ -117,7 +145,7 @@ def test_a68_kernels(mesh_device):
 def test_full_size_a68_ab(mesh_device):
     """One CFG step at full size (test_full_size_step_time's inputs, untraced), a68 off / on alternated
     MAGI2_AB_REPS times (default 3) after a warm-up of each; outputs on vs off compared (expected bit-identical).
-    MAGI2_A68_AB_KEYS: the a36k.A36 keys toggled (default qkh,gseg). Writes a68_ab.json."""
+    MAGI2_A68_AB_KEYS: the a36k.A36 keys toggled (default qkh,gseg,rtw1). Writes a68_ab.json."""
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
     from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
     from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Pipeline
@@ -125,7 +153,7 @@ def test_full_size_a68_ab(mesh_device):
 
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
-    keys = [k for k in os.environ.get("MAGI2_A68_AB_KEYS", "qkh:gseg").replace(",", ":").split(":") if k]
+    keys = [k for k in os.environ.get("MAGI2_A68_AB_KEYS", "qkh:gseg:rtw1").replace(",", ":").split(":") if k]
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
