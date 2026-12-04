@@ -322,7 +322,11 @@ def run(args):
                                 y = ar.unpack(w, B)
                                 print(f"   {fmt(nm, metrics(y, rep(gold[gk])))}", flush=True)
                         if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
-                            ib = ttnn.to_torch(ttnn.get_device_tensors(h.in_buf)[0]).float().reshape(-1, 97 * 32)[:B]
+                            ib_ = ttnn.to_torch(
+                                ttnn.get_device_tensors(h.in_buf)[0]
+                            ).float()  # holders' shards side by side
+                            tr_ = int(h.in_buf.memory_config().shard_spec.shape[0])
+                            ib = ib_.reshape(-1, tr_, ib_.shape[-1]).permute(1, 0, 2).reshape(tr_, -1)[:B]
                             iref = rep(gold["attn_gr.x"]) @ lw.w_in[0]
                             print(f"   {fmt('in_proj (in_buf)', metrics(ib[:, :3088], iref))}", flush=True)
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.out_buf)[0]).float().reshape(-1, 1024)[:B]

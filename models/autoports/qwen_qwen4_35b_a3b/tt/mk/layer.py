@@ -25,7 +25,7 @@ from . import gdn_ref as R
 from .builder import TILE, Call, MkBuilder, Stage
 from .far_stage import DEFAULT_LANES, ArOut, FabricAllReduceStage, FarMatvec
 from .gdn_layout import in_proj_perm
-from .gdn_stage import GdnMk, GdnStage
+from .gdn_stage import GdnMk, GdnStage, gdn_input
 from .gr_stage import GrStream, GrWeights, add_gr_read, add_gr_write
 from .matvec import Matvec, OutL1, XFeed
 from .moe_stage import MoeWeights, add_moe
@@ -318,11 +318,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
     in_dt = "fp32"  # in_perm: fp32 rows, columns permuted (GdnLayerWeights.load), DMA'd straight into the VEC tile
-    in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
-    o_in = OutL1([PRODUCER], in_buf, "gdn_in")
-    h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
-                           fidelity=PROJ_FID))  # fmt: skip
     # GDN also takes the reader rectangles' idle cores (no role yet: B 8 GDN 53.7 -> 37.0 us, one item per core).
     # pos_t (int32 [1, 32], DeviceState.shared_pos): slots at -1 keep their GDN state (idle slots)
     # the MoE router's cores reserved first (as guest roles on GDN cores the router's output is wrong: moe y inf,
@@ -332,9 +328,25 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     avail = free_cores(b, [PRODUCER] + lanes + rcores) + b.rect_idle_cores([PRODUCER] + lanes + rcores)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
-    h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
-                        in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
+    # the in_proj output split over the first H GDN cores (GdnMk IN_MODE 2, c28db01adf2): no single-holder read hotspot
+    # (B 1: GDN end 17.5 -> 10.8 us after in_proj), 13-tile shards instead of 97 tiles on PRODUCER (L1 at B 8: 99 KB
+    # lockstep -> 13 KB). QMK_GDN_HOLDERS = 0: the PRODUCER in_buf
+    nh = int(os.environ.get("QMK_GDN_HOLDERS", 8))
+    if nh > 0:
+        in_buf, o_in = gdn_input(b, avail[:nh], in_dt)
+        hold = list(o_in.cores)
+        in_core, in_target = hold, o_in.targets[hold[0]]
+    else:
+        in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
+        o_in = OutL1([PRODUCER], in_buf, "gdn_in")
+        in_core, in_target = PRODUCER, o_in.targets[PRODUCER]
+    h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
+                           fidelity=PROJ_FID))  # fmt: skip
+    h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=in_core, in_key="gdn_in",
+                        in_target=in_target, out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
                         in_perm=True, pos_t=pos_t))  # fmt: skip
+    if nh > 0:
+        assert set(hold) <= {tuple(int(v) for v in c) for c in h.gdn.cores}, "the GDN input holders must be GDN cores"
     if guest:
         rcores = [c for c in h.gdn.cores if c != PRODUCER][:n_router]
         for c in rcores:
