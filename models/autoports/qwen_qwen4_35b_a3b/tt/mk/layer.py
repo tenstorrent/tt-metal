@@ -238,10 +238,14 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
         wait = (h.ple.done_key, h.ple.done_target)
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
-    in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
+    # in_proj rows: the GDN reader DMAs 64-B chunks of a face row; at TR 1 a bf16 face row is 32 B and face 1 shares
+    # face 0's chunk (the reader would read face 0 twice): fp32 rows (64 B) there
+    in_dt = "fp32" if tr < 2 else "bf16"
+    in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
-    h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out=o_in, fidelity=PROJ_FID))
+    h.mv_in = b.add(Matvec("in_proj", lw.w_in, rd_a.xfeed, wdtype=wdtype, out_dtype=in_dt, out=o_in,
+                           fidelity=PROJ_FID))  # fmt: skip
     avail = free_cores(b, [PRODUCER] + lanes)
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
