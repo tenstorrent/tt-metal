@@ -70,7 +70,8 @@ REUSE_DEST_FORMATS = input_output_formats(
 #: measurement is from the emulator, not a card, and one representable step is
 #: the width at which the two are most likely to disagree, on a tie or a flush.
 #: Treat a LoFi failure here as a question for silicon before it is a bug, and
-#: widen this set only once the same sweep has run on hardware.
+#: widen this set only once the same sweep has run on hardware. No CI job runs
+#: this test against a device, so nothing re-takes the measurement for you.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
 
 # 32x32 is the pre-existing shape and the no-regression guard.

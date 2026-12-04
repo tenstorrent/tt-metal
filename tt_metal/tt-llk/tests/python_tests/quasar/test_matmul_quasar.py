@@ -279,6 +279,10 @@ def heavyweight_golden_applies(
     ``_MODELLED_ON`` table is a weaker claim, that the pipeline is modelled and
     host tests check it, so it does not narrow to this. Anything outside stays
     on the existing golden, which serves the whole sweep.
+
+    That hardware comparison was run by hand. The only CI job that selects
+    ``quasar`` compiles these tests and never executes them, so this set records
+    a past measurement rather than something CI keeps honest.
     """
     return (
         rt_dim == ct_dim == kt_dim == 1
