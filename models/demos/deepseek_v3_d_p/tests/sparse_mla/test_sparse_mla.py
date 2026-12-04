@@ -24,6 +24,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     model_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
+    torus_y_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import KVPE_MIN_TOKENS_PER_CHIP, detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import (
@@ -452,6 +453,7 @@ def run_sparse_mla_chunked_case(
     ds_repo,
     ds_input,
     sp_axis=0,
+    topology=ttnn.Topology.Linear,
 ):
     """Sparse chunked prefill on nonzero user slot: compare ttMLA against MLACPU sparse chunked truth."""
     # Anchor mesh (TP>=2) and seq/SP validity are guaranteed by _sparse_cases (no runtime skips).
@@ -500,6 +502,7 @@ def run_sparse_mla_chunked_case(
         seq_len=seq_len,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
+        topology=topology,
         is_chunked=True,
         active_seq_len=chunk,
         slot_num=num_users,
@@ -1439,6 +1442,75 @@ def test_sparse_mla_sp_axis_1(
         )
     else:
         run_sparse_mla_rotated_case(variant, config_only, mesh_device, [2560, 1600, 5120], seq_len, *ds, sp_axis=1)
+
+
+# The 4x4 stage under every 2D fabric it can open, with SP on either axis. A Galaxy tray half
+# (run_4x4_stage_tests.sh, [LINE, RING]) opens FABRIC_2D and TorusX; the [RING, RING] sub-torus
+# (run_subtorus_4x4_tests.sh, ids "4x4-subtorus") opens all four. Each fabric gives every axis Ring or Linear
+# (per_axis_topology), so these cover each topology the layer can pick on a 4x4. The stage's production chunk
+# (2,560 tokens: 640 rows per chip) at the model's fabric packet payload.
+SPARSE_4X4_FABRICS = {
+    "tray": {"fabric_2d": fabric2d_device_params, "torus_x": torus_x_device_params},
+    "subtorus": {
+        "fabric_2d": fabric2d_device_params,
+        "torus_x": torus_x_device_params,
+        "torus_y": torus_y_device_params,
+        "torus_xy": torus_xy_device_params,
+    },
+}
+SPARSE_4X4_FABRIC_CASES = [
+    pytest.param(
+        variant_name,
+        (4, 4),
+        make_params(worker_l1_size=_worker_l1_size(), fabric_payload_size=model_fabric_payload(variant_name)),
+        sp_axis,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id=f"{variant_name}-4x4-{carve}-{fabric}-sp{sp_axis}",
+    )
+    for carve, fabrics in SPARSE_4X4_FABRICS.items()
+    for fabric, make_params in fabrics.items()
+    for sp_axis in (0, 1)
+    for variant_name in SPARSE_VARIANTS
+]
+
+
+@pytest.mark.parametrize(
+    "variant, mesh_device, device_params, sp_axis",
+    SPARSE_4X4_FABRIC_CASES,
+    indirect=["variant", "mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
+@pytest.mark.parametrize("chunk", [2560], ids=["c2560"])
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
+@pytest.mark.timeout(0)
+def test_sparse_mla_chunked_4x4_fabrics(
+    mesh_device,
+    seq_len,
+    chunk,
+    device_params,
+    sp_axis,
+    variant,
+    config_only,
+    ds_layer,
+    ds_checkpoint,
+    ds_repo,
+    ds_input,
+):
+    assert ttnn.get_fabric_config(mesh_device) == device_params["fabric_config"]
+    run_sparse_mla_chunked_case(
+        variant,
+        config_only,
+        mesh_device,
+        seq_len,
+        chunk,
+        SPARSE_MAIN_KV_FORMAT[variant.name],
+        ds_layer,
+        ds_checkpoint,
+        ds_repo,
+        ds_input,
+        sp_axis=sp_axis,
+        topology=per_axis_topology(device_params["fabric_config"]),
+    )
 
 
 # Cache format is kept: it changes the page layout the clamp addresses.
