@@ -72,7 +72,16 @@ gated = pytest.mark.skipif(
 )
 # The cases that run without the gate (the CI subset): (B, Hq, pos, cfg) of the single-chip check, and the group split
 # (mesh, parts, axis, Hq, B, pos, cfg) of the 12B on the (1, 4) row
-CI_SUBSET = {(1, 4, 4095, "stock"), (1, 4, 4095, "fp32_dest"), (4, 4, 4095, "stock"), (4, 4, 4095, "fp32_dest")}
+CI_SUBSET = {
+    (1, 4, 4095, "stock"),
+    (1, 4, 4095, "fp32_dest"),
+    (4, 4, 4095, "stock"),
+    (4, 4, 4095, "fp32_dest"),
+    (4, 4, 4095, "fp32_dest+kfv"),
+}
+# K from V (``k_tiles``): the 31B global layers' rotated head-dim tiles (proportional RoPE over a quarter of 512 dims:
+# dims 0-63 and 256-319); K = V * s on every other dim, s the k_norm weight the caller folds into q
+K_TILES = (0, 1, 8, 9)
 GROUP_CI_SUBSET = {((1, 4), 4, 1, 16, 1, 32767, "fp32_dest")}
 
 
@@ -279,12 +288,88 @@ def _compute_config(mesh_device, name):
     )
 
 
+def _k_scale(seed, exact=True):
+    """A k_norm-like K-from-V scale ``s`` [D], 1 on K_TILES. ``exact``: a power of two constant over each 16-wide
+    bfloat8_b exponent group, so V * s, bfp8(V * s) = bfp8(V) * s and q * s round exactly and the K-from-V op must
+    equal the plain op bit for bit; else uniform in [0.5, 1.5) per dim (the two then round differently)."""
+    g = torch.Generator().manual_seed(seed)
+    if exact:
+        s = (2.0 ** torch.randint(-2, 2, (D // 16,), generator=g).float()).repeat_interleave(16)
+    else:
+        s = 0.5 + torch.rand(D, generator=g)
+    for t in K_TILES:
+        s[t * 32 : (t + 1) * 32] = 1.0
+    return s
+
+
+def _tie_k(k, v, s):
+    """``k`` on K_TILES and ``v * s`` on every other head-dim tile: a K=V-tied layer's K (V * w_k off the rotated
+    tiles)."""
+    tied = torch.ones(D, dtype=torch.bool)
+    for t in K_TILES:
+        tied[t * 32 : (t + 1) * 32] = False
+    out = k.clone()
+    out[..., tied] = (v.float() * s)[..., tied].to(out.dtype)
+    return out
+
+
+def _chips(t):
+    """Torch copies of every device's shard of ``t``."""
+    return (
+        [ttnn.to_torch(x) for x in ttnn.get_device_tensors(t)]
+        if t.device().get_num_devices() > 1
+        else [ttnn.to_torch(t)]
+    )
+
+
+def _assert_k_from_v_bits(q, k_host, v_host, v_cache, tt_pos, tt_tab, live, Hq, make_k, **op_kw):
+    """K from V against the plain op, bit for bit, in the call's dataflow mode (``op_kw``: pair_split, half_block, a
+    geometry override): the plain op with q on a K cache tied to V (``_tie_k`` with an exact ``_k_scale``, uploaded
+    by ``make_k``), and the K-from-V op (``k_tiles=K_TILES``) on the same caches with q * s multiplied on device as
+    ``pair_split_sdpa`` does (a [1, 1, 1, D] bf16 scale broadcast over the heads). O and the m / l statistics of
+    every chip's live rows: every tile index ``read_k_from_v`` writes, and the device q fold."""
+    s = _k_scale(5)
+    mesh = q.device()
+    rep = {"mesh_mapper": ttnn.ReplicateTensorToMesh(mesh)} if mesh.get_num_devices() > 1 else {}
+    scale = ttnn.from_torch(
+        s.reshape(1, 1, 1, D).to(torch.bfloat16),
+        device=mesh,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **rep,
+    )
+    q_s = ttnn.multiply(q, scale)
+    want_q = (_chips(q)[0].float() * s).to(torch.bfloat16)
+    assert all(torch.equal(c, want_q) for c in _chips(q_s)), "q * s on device differs from the host fold"
+    k_tied = make_k(_tie_k(k_host, v_host, s))
+    got = []
+    for qq, k_tiles in ((q, None), (q_s, K_TILES)):
+        out, stats = SdpaDecodeLse.op(
+            qq, k_tied, v_cache, tt_pos, tt_tab, memory_config=ttnn.DRAM_MEMORY_CONFIG, k_tiles=k_tiles, **op_kw
+        )
+        o = [c[0, live, :Hq].float() for c in _chips(out)]
+        st = [c[0, live, :Hq][..., [0, P.TILE]].float() for c in _chips(stats)]
+        got.append((o, st))
+        out.deallocate(True)
+        stats.deallocate(True)
+    for t in (scale, q_s, k_tied):
+        t.deallocate(True)
+    (o_plain, st_plain), (o_kfv, st_kfv) = got
+    for c, (a, b) in enumerate(zip(o_kfv, o_plain)):
+        assert torch.equal(a, b), f"chip {c}: K from V O differs from the plain op (max abs {(a - b).abs().max():.3e})"
+    for c, (a, b) in enumerate(zip(st_kfv, st_plain)):
+        assert torch.equal(a, b), f"chip {c}: K from V m / l differ from the plain op"
+    logger.info(f"K from V == the plain op bit for bit on {len(o_plain)} chip(s), {op_kw.keys() - {'scale'}}")
+
+
 class _Case:
     """A paged bfloat8_b K / V cache holding ``B`` rows of ``ceil((max_pos + 1) / BLOCK)`` blocks each (a random
     permutation of the physical blocks), its torch mirror (what the device reads, after the bfp8 rounding) and Q.
-    On a multi-chip mesh every input is replicated and the host copies are device 0's."""
+    On a multi-chip mesh every input is replicated and the host copies are device 0's. ``k_from_v`` ("exact" /
+    "rand", ``_k_scale``): K = V * s off K_TILES, and ``tt_q_kfv`` = q * s."""
 
-    def __init__(self, mesh_device, B, Hq, max_pos, seed=0):
+    def __init__(self, mesh_device, B, Hq, max_pos, seed=0, k_from_v=False):
         torch.manual_seed(seed)
         self.device, self.B, self.Hq = mesh_device, B, Hq
         self.n_dev = mesh_device.get_num_devices()
@@ -293,8 +378,12 @@ class _Case:
         self.width = math.ceil((max_pos + 1) / BLOCK)
         self.num_blocks = B * self.width
         shape = (self.num_blocks, 1, BLOCK, D)
+        k, v = torch.randn(shape, dtype=torch.bfloat16), torch.randn(shape, dtype=torch.bfloat16)
+        if k_from_v:  # K = V * s off K_TILES, independent keys on K_TILES
+            self.k_scale = _k_scale(seed + 2, exact=k_from_v == "exact")
+            k = _tie_k(k, v, self.k_scale)
         self.k_cache = ttnn.from_torch(
-            torch.randn(shape, dtype=torch.bfloat16),
+            k,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat8_b,
@@ -302,7 +391,7 @@ class _Case:
             **rep,
         )
         self.v_cache = ttnn.from_torch(
-            torch.randn(shape, dtype=torch.bfloat16),
+            v,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat8_b,
@@ -318,6 +407,15 @@ class _Case:
             self.table[B - 1] = self.table[0]
             self.q[:, B - 1] = self.q[:, 0]
         self.tt_q = ttnn.from_torch(self.q, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, **rep)
+        if k_from_v:  # q * s multiplied on device: what pair_split_sdpa hands the op with k_tiles
+            self.tt_s = ttnn.from_torch(
+                self.k_scale.reshape(1, 1, 1, D).to(torch.bfloat16),
+                device=mesh_device,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat16,
+                **rep,
+            )
+            self.tt_q_kfv = ttnn.multiply(self.tt_q, self.tt_s)
 
     def host(self, t):
         """A torch copy of a device tensor (device 0's on a multi-chip mesh)."""
@@ -330,10 +428,10 @@ class _Case:
         tt_tab = ttnn.from_torch(table, device=self.device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.int32, **self.rep)
         return tt_pos, tt_tab
 
-    def run(self, cur_pos, table, program_config, compute_kernel_config, owned=False):
+    def run(self, cur_pos, table, program_config, compute_kernel_config, owned=False, k_tiles=None):
         tt_pos, tt_tab = self.tensors(cur_pos, table)
         out, stats = SdpaDecodeLse.op(
-            self.tt_q,
+            self.tt_q if k_tiles is None else self.tt_q_kfv,
             self.k_cache,
             self.v_cache,
             tt_pos,
@@ -343,6 +441,7 @@ class _Case:
             compute_kernel_config=compute_kernel_config,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             owned=owned,
+            k_tiles=k_tiles,
         )
         o = self.host(out)[0, :, : self.Hq].float()
         lse = SdpaDecodeLse.lse_from_stats(self.host(stats), self.Hq, SCALE)[0]
@@ -406,13 +505,19 @@ def _cases():
     # the packed verify's prefix call (GEMMA4_SPEC_VERIFY_PREFIX_LSE): H * P q rows of several record rows, a half
     # tile at 16 rows, a partial full tile at 24
     keys += [(B, Hq, 4095, "stock") for B, Hq in ((5, 16), (5, 24), (16, 16))]
+    # K from V: K's masked tiles from the K cache, the rest from V (q carries the scale): an exact scale ("+kfv",
+    # the stock op's bits) and a per-dim one ("+kfv_rand", the rounding differs)
+    keys += [(1, 4, 100, "stock+kfv"), (4, 4, 4095, "fp32_dest+kfv"), (4, 4, 65536, "fp32_dest+kfv_rand")]
+    keys += [(4, 32, 4095, "stock+kfv_rand")]
     return [pytest.param(*k, id=f"B{k[0]}-Hq{k[1]}-pos{k[2]}-{k[3]}", marks=_subset_marks(k, CI_SUBSET)) for k in keys]
 
 
 @pytest.mark.parametrize("B, Hq, pos, cfg", _cases())
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=True)
 def test_sdpa_decode_lse_matches_stock_and_torch(mesh_device, device_params, B, Hq, pos, cfg, reset_seeds):
-    case = _Case(mesh_device, B, Hq, pos)
+    cfg, _, kfv = cfg.partition("+")  # K from V: the op reads only K_TILES of K, q * s against V elsewhere
+    k_tiles = K_TILES if kfv else None
+    case = _Case(mesh_device, B, Hq, pos, k_from_v={"kfv": "exact", "kfv_rand": "rand"}.get(kfv))
     pc, ckc = _program_config(mesh_device), _compute_config(mesh_device, cfg)
     cur_pos = _positions(B, pos)
     live = [b for b in range(B) if cur_pos[b] >= 0]
@@ -424,15 +529,23 @@ def test_sdpa_decode_lse_matches_stock_and_torch(mesh_device, device_params, B, 
     tt_pos.deallocate(True)
     tt_tab.deallocate(True)
 
-    out, lse, stats = case.run(cur_pos, case.table, pc, ckc)
+    out, lse, stats = case.run(cur_pos, case.table, pc, ckc, k_tiles=k_tiles)
     ref_out, ref_lse = case.golden(cur_pos, case.table)
     stock = case.stock(cur_pos, case.table, pc, ckc)
 
-    # O: the stock kernels on the stock core assignment -> the same bits as the stock op
+    # O: the stock kernels on the stock core assignment -> the same bits as the stock op. K from V with an exact s:
+    # (q * s) . V = q . (V * s) product for product -> the same bits too. With a per-dim s the op reads bfp8(V) where
+    # the stock op reads bfp8(V * s), and q * s rounds on device: measured 2.1e-4 below the stock op's pcc(O, torch)
+    # at fp32_dest (64K keys), 0.9e-4 at the stock config (32 heads), so 5e-4 of slack
     diff = (out[live] - stock[live]).abs().max().item()
     pcc = _pcc(out[live], ref_out[live])
-    logger.info(f"B={B} Hq={Hq} pos={pos} {cfg}: max |O - stock| {diff:.3e}, pcc(O, torch) {pcc:.6f}")
-    assert torch.equal(out[live], stock[live]), f"O differs from the stock op (max abs {diff:.3e})"
+    logger.info(f"B={B} Hq={Hq} pos={pos} {cfg} kfv={kfv}: max |O - stock| {diff:.3e}, pcc(O, torch) {pcc:.6f}")
+    if kfv == "kfv_rand":
+        pcc_stock = _pcc(stock[live], ref_out[live])
+        logger.info(f"B={B} Hq={Hq} pos={pos} {cfg} kfv: the stock op's pcc(O, torch) {pcc_stock:.6f}")
+        assert pcc >= pcc_stock - 5e-4, f"pcc(O, torch) {pcc:.5f}, the stock op's {pcc_stock:.5f}"
+    else:
+        assert torch.equal(out[live], stock[live]), f"O differs from the stock op (max abs {diff:.3e})"
     if cfg == "fp32_dest":  # stock: no torch floor -- the bf16-dest stock op itself measures 0.9974-0.9986 here
         assert pcc > PCC_MIN, f"pcc(O, torch) {pcc:.5f}"
 
@@ -448,7 +561,7 @@ def test_sdpa_decode_lse_matches_stock_and_torch(mesh_device, device_params, B, 
     assert torch.all(err <= tol), f"lse off by {err.max().item():.4f}"
 
     # the program-cache repeat (fresh output buffers): the same bits
-    out2, lse2, _ = case.run(cur_pos, case.table, pc, ckc)
+    out2, lse2, _ = case.run(cur_pos, case.table, pc, ckc, k_tiles=k_tiles)
     assert torch.equal(out2[live], out[live]) and torch.equal(lse2[live], lse[live])
 
 
@@ -564,6 +677,23 @@ def test_sdpa_decode_lse_pair_merge_matches_full(mesh_device, device_params, B, 
         )
         outs.append(case.host(out)[0, :, : case.Hq].float())
         lses.append(SdpaDecodeLse.lse_from_stats(case.host(stats), case.Hq, SCALE)[0])
+        # K from V in the half-block mode (the 31B Galaxy's pair-sharded global KV)
+        _assert_k_from_v_bits(
+            case.tt_q,
+            kh,
+            vh,
+            tv,
+            tt_pos,
+            tt_tab,
+            live,
+            Hq,
+            lambda k, put=put: ttnn.from_torch(k.to(torch.bfloat16), **put),
+            scale=SCALE,
+            program_config=pc,
+            compute_kernel_config=ckc,
+            half_block=True,
+            half=h,
+        )
         # the pair-split prefill (attention.prefill.pair_split_prefill_attention) reads this half the same way:
         # the prefill queries over the half's BLOCK-token pages of the row's complete logical blocks, unmasked,
         # merged over the splits with statistics
@@ -708,6 +838,11 @@ def test_sdpa_decode_lse_refuses_out_of_contract(mesh_device, device_params, res
         *args, program_config=pc, half_block=True, half=0, cache_position_modulo=1024
     )
     assert SdpaDecodeLse.unsupported_reason(*args, program_config=pc, cache_position_modulo=1024) is None
+    # K from V: k_tiles names some but not all of the head-dim tiles, as ints (else a wrong mask from duplicates, a
+    # degenerate one from all tiles, a JIT failure from none or an index past the head, a host error otherwise)
+    assert SdpaDecodeLse.unsupported_reason(*args, program_config=pc, k_tiles=K_TILES) is None
+    for bad in ((), (0, 0), (D // 32,), (-1,), (0.5,), tuple(range(D // 32))):
+        assert "k_tiles" in SdpaDecodeLse.unsupported_reason(*args, program_config=pc, k_tiles=bad), bad
     assert "sliding window" in SdpaDecodeLse.unsupported_reason(*args, sliding_window=128, program_config=pc)
     assert "one KV head" in SdpaDecodeLse.unsupported_reason(
         *args, num_kv_heads=2, block_size=BLOCK // 2, program_config=pc
@@ -752,7 +887,8 @@ def test_sdpa_decode_lse_shared_view_matches_stock(mesh_device, device_params, r
     """The 31B's global layers under vLLM's hybrid kv-cache groups: their K / V live in the sliding layers' view
     [blocks, 2, 64, 256] and are read as one 512-wide KV head of block 64 through the geometry override
     (GEMMA4_SPEC_VERIFY_PREFIX_LSE passes num_kv_heads=1, block_size=64, as pair_split_sdpa does). O equals the stock
-    op's with the same override bit for bit, and O and the LSE match torch over the layer's own view of the keys."""
+    op's with the same override bit for bit, and O and the LSE match torch over the layer's own view of the keys.
+    K from V reads the view the same way (bit for bit against the plain op on a V-tied K)."""
     torch.manual_seed(11)
     block, width = 64, 64  # 4096 keys per row
     blocks = B * width + 1
@@ -809,6 +945,25 @@ def test_sdpa_decode_lse_shared_view_matches_stock(mesh_device, device_params, r
     assert pcc > 0.99, f"pcc(O, torch over the own view) {pcc:.5f}"
     assert torch.all(err <= 0.05 + 0.01 * ref_lse[0].abs()), f"lse off by {err.max().item():.4f}"
     assert torch.equal(o[B - 1], o[0]), "the padding row differs from row 0"
+    _assert_k_from_v_bits(
+        tt_q,
+        k_own,
+        v_own,
+        v_cache,
+        tt_pos,
+        tt_tab,
+        list(range(B)),
+        Hq,
+        lambda k: ttnn.from_torch(
+            _shared_view(k.reshape(blocks, block, D).to(torch.bfloat16)),
+            device=mesh_device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=dtype,
+        ),
+        scale=SCALE,
+        program_config=pc,
+        **view,
+    )
     for t in (out, stats, stock, tt_q, tt_pos, tt_tab, k_cache, v_cache):
         t.deallocate(True)
 
@@ -933,7 +1088,45 @@ def test_sdpa_decode_lse_pair_split_on_two_chips(mesh_device, device_params, B, 
     pcc_dev = _pcc((terms[0] + terms[1])[live], full[live])
     logger.info(f"B={B} Hq={Hq} pos={pos} {cfg}: device pair_merge summed vs full pcc {pcc_dev:.6f}")
     assert pcc_dev >= PCC_MIN, f"device pair_merge vs full pcc {pcc_dev:.6f}"
-    for t in (w_out, selector):
+
+    # the model's call with K from V (decode.pair_split_sdpa): the q scale built from a k_norm tile as the pair view
+    # builds it (weights.k_from_v_q_scale_tensor, w_k's rotated tiles replaced by 1), on a V-tied K -> each chip's
+    # merged share equals the plain call's bit for bit
+    from types import SimpleNamespace
+
+    from models.demos.gemma4.tt.attention.decode import pair_split_sdpa
+    from models.demos.gemma4.tt.attention.weights import k_from_v_q_scale_tensor
+
+    s = _k_scale(5)
+    w_k = s.clone()
+    for t in K_TILES:
+        w_k[t * 32 : (t + 1) * 32] = 4.0  # the k_norm weight on the rotated tiles: the scale must hold 1 there
+    k_norm = ttnn.from_torch(w_k.to(torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, **case.rep)
+    k_norm_tile = ttnn.to_layout(ttnn.reshape(k_norm, (1, 1, 1, D)), ttnn.TILE_LAYOUT)  # as weights' _norm_tile
+    k_tied = ttnn.from_torch(
+        _tie_k(case.k_ref, case.v_ref, s).to(torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat8_b,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **case.rep,
+    )
+    layer = SimpleNamespace(head_dim=D, cache_position_modulo=None)
+    q_scale = k_from_v_q_scale_tensor(k_norm_tile, K_TILES, D, mesh_device)
+    views = (
+        SimpleNamespace(k_tiles=None, pair_selector=selector),
+        SimpleNamespace(k_tiles=K_TILES, k_from_v_q_scale=q_scale, pair_selector=selector),
+    )
+    ccl = CCLManager(mesh_device, num_links=1)
+    shares = []
+    for view in views:
+        share = pair_split_sdpa(case.tt_q, k_tied, case.v_cache, tt_pos, tt_tab, layer, view, pc, mesh_config, ccl)
+        assert share is not None, "pair_split_sdpa refused the call"
+        shares.append([c[0, live, :Hq].float() for c in _chips(share)])
+        share.deallocate(True)
+    for c in range(2):
+        assert torch.equal(shares[1][c], shares[0][c]), f"chip {c}: pair_split_sdpa with K from V differs"
+    for t in (w_out, selector, q_scale, k_norm_tile, k_norm, k_tied):
         t.deallocate(True)
 
     # the program-cache repeat (fresh output buffers): the same bits on both chips
@@ -942,6 +1135,22 @@ def test_sdpa_decode_lse_pair_split_on_two_chips(mesh_device, device_params, B, 
         assert torch.equal(halves2[h][live], halves[h][live]), f"half {h}: O differs on the repeat"
         ml = [0, P.TILE]  # m and l (the other stats columns are unspecified)
         assert torch.equal(stats2[h][0, live, :Hq][..., ml], stats[h][0, live, :Hq][..., ml]), f"half {h}: stats differ"
+
+    # K from V in the pair-split mode, the q fold on device on both chips
+    put = dict(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG, **case.rep)
+    _assert_k_from_v_bits(
+        case.tt_q,
+        case.k_ref,
+        case.v_ref,
+        case.v_cache,
+        tt_pos,
+        tt_tab,
+        live,
+        Hq,
+        lambda k: ttnn.from_torch(k.to(torch.bfloat16), device=mesh_device, **put),
+        pair_split=True,
+        **kw,
+    )
     tt_pos.deallocate(True)
     tt_tab.deallocate(True)
 
