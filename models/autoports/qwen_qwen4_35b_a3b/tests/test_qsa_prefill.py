@@ -1,0 +1,263 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""QSA prefill (tt/qsa_prefill.py) on the 1x4 mesh vs the goldens / the fp32 oracle.
+
+Run only through the board lock:
+  tools/devjob.sh qsa_pf 1200 python models/autoports/qwen_qwen4_35b_a3b/tests/test_qsa_prefill.py [--layer 3]
+      [--golden] [--chunked] [--time 4096 32768]
+--golden: prefill_S4096 layer L one-shot (slot 0): o_proj sum over chips vs qsa.y, attention (pre-gate) vs
+  qsa.attn_out; selection: (a) EXACT vs the top-512 of the device's own scores (stable sort, lower index on ties), (b)
+  vs the golden selection: every differing group's golden score within tol of the golden 512th score, tol = 2 x the
+  largest |device - golden| score error seen on that row (the score error comes from the bf16 x and bf16 kc);
+  caches: kv / kc / tail rows vs qsa_ref.prefill_user on the device's own raw projections: placement + every value
+  within 1 bf16 ulp (the fraction of bit-identical values is printed), tail exact (fp32 copy).
+--chunked: the same 4096 tokens prefilled into slot 1 in chunks 1022 / 1026 / 1024 / 1024 (a group straddles the
+  first boundary): output rows, selection and caches equal to the one-shot slot 0 run.
+--time S..: random weights / x, one-shot prefill of S tokens, per-section device time (synchronized) vs floors.
+"""
+
+import argparse
+import math
+import sys
+import time
+
+import torch
+
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def ulp_bf16(x):
+    """the bf16 ulp at |x| (fp32 tensor)"""
+    e = torch.floor(torch.log2(x.abs().clamp_min(1e-30)))
+    return torch.pow(2.0, e - 7)
+
+
+def chips(ttnn, t):
+    return [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
+
+
+def top512_stable(s, cg):
+    return set(s[:cg].sort(descending=True, stable=True).indices[: R.TOPK_G].tolist())
+
+
+def dev_selection(ttnn, qp, S):
+    """per row: (sparse, cg, selected group set) from the debug words + device scores (chip 0)"""
+    rows = []
+    for ci, (seld, sc) in enumerate(zip(qp.dbg["sel"], qp.dbg["scores"])):
+        sw = chips(ttnn, seld)[0].reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+        scf = chips(ttnn, sc)[0].float().reshape(sw.shape[0], -1) if sc is not None else None
+        for i in range(sw.shape[0]):
+            tau, gcut, cg, sp = (int(v) for v in sw[i, :4])
+            if not sp:
+                rows.append((0, cg, None, None))
+                continue
+            keys = scf[i, :cg].contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+            keys = torch.where(keys >= 0x80000000, torch.zeros_like(keys), keys)
+            g = torch.arange(cg)
+            sel = (keys > tau) | ((keys == tau) & (g <= gcut))
+            rows.append((1, cg, set(torch.nonzero(sel).flatten().tolist()), scf[i, :cg]))
+    return rows[:S]
+
+
+def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
+    """device caches of `slot` (tokens 0 .. pos_end-1) vs prefill_user on the device's raw projections"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K, C_V
+
+    bt = qp.state.bt[slot].long()
+    kvd = chips(ttnn, st["kv"])
+    kcd = chips(ttnn, st["kc"])
+    tld = chips(ttnn, st["tail"])
+    ok = True
+    for c in range(len(kvd)):
+        xr = raw_xw[c]
+        uc = R.prefill_user(xr[:, C_K:C_V], xr[:, C_V:C_IQ], xr[:, C_IK:C_END], w)
+        t = torch.arange(pos_end)
+        page = bt[t // 128] * 32 + (t % 128) // 4
+        dkv = kvd[c].float().reshape(-1, 4, 512)[page, t % 4]
+        g = torch.arange(pos_end // 4)
+        dkc = kcd[c].float()[bt[g // 32] * 32 + g % 32]
+        dtl = tld[c].float().reshape(32, 4, 128)[slot, : pos_end % 4]
+        r = {}
+        for name, d, o in (("kv", dkv, uc.kv), ("kc", dkc, uc.kc)):
+            err = (d - o).abs()
+            within = (err <= ulp_bf16(o)).all().item()
+            exact = (err == 0).float().mean().item()
+            r[name] = (within, exact, err.max().item())
+            ok &= within
+        tl_ok = torch.equal(dtl, uc.tail[: pos_end % 4])
+        ok &= tl_ok
+        print(f"  [{label}] chip {c}: kv within 1 ulp {r['kv'][0]} (bit-exact {r['kv'][1]:.5f}, max|d| "
+              f"{r['kv'][2]:.3g}); kc within 1 ulp {r['kc'][0]} (bit-exact {r['kc'][1]:.5f}, max|d| {r['kc'][2]:.3g}); "
+              f"tail exact {tl_ok}")  # fmt: skip
+    return ok
+
+
+def run_golden(ttnn, mesh, args):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, host_weights
+
+    L = args.layer
+    hw = host_weights(L)
+    w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
+    st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
+    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True)
+    gd = torch.load(f"{GOLD}/layer_{L:02d}.pt", map_location="cpu", mmap=True)
+    S = 4096
+    x = gd["attn_gr.x"].float()
+    xd = ttnn.to_device(ttnn.from_torch(x.reshape(1, 1, S, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+    t0 = time.time()
+    y = qp(L, xd, slot=0, pos0=0, S=S)
+    ttnn.synchronize_device(mesh)
+    print(f"one-shot S={S}: {time.time() - t0:.2f} s (incl. compile)")
+    ys = chips(ttnn, y)
+    ysum = sum(t.float().reshape(S, 2048) for t in ys)
+    gy = gd["qsa.y"].float()
+    ok = True
+    p_y = pcc(ysum, gy)
+    att_c = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1) for c in range(4)]
+    att_all = torch.cat([a.permute(1, 0, 2).reshape(S, 1024) for a in att_c], 1)
+    p_a = pcc(att_all, gd["qsa.attn_out"].float())
+    print(f"y pcc {p_y:.6f} max|err| {(ysum - gy).abs().max().item():.4g} (|y| max {gy.abs().max().item():.3g}); "
+          f"attn_out pcc {p_a:.6f}")  # fmt: skip
+    ok &= p_y > 0.995 and p_a > 0.995
+    # selection
+    rows = dev_selection(ttnn, qp, S)
+    gsel = gd["qsa.selected"]
+    iq_g = gd["qsa.idx_q"].float()  # [S, 4, 128]
+    kc_g = gd["qsa.idx_ckeys_new"].float()  # [1024, 128]
+    n_sp = n_exact_self = n_eq_gold = 0
+    worst = 0.0
+    bad = 0
+    for i, (sp, cg, sel, sdev) in enumerate(rows):
+        if not sp:
+            continue
+        n_sp += 1
+        n_exact_self += sel == top512_stable(sdev, cg)
+        sg = torch.relu(iq_g[i] @ kc_g[:cg].T).sum(0) / math.sqrt(R.IXD)
+        gs = gsel[i]
+        gs = gs[(gs >= 0) & (gs < 4 * cg)]
+        gold = set((gs // 4).unique().tolist())
+        if sel == gold:
+            n_eq_gold += 1
+            continue
+        thr = sg.sort(descending=True).values[R.TOPK_G - 1].item()
+        tol = 2 * (sdev - sg).abs().max().item()
+        diff = sel ^ gold
+        dmax = max(abs(sg[g].item() - thr) for g in diff)
+        worst = max(worst, dmax / tol)
+        if dmax > tol:
+            bad += 1
+            if bad <= 5:
+                print(f"  row {i}: {len(diff)} groups differ, max |s - s512| {dmax:.4g} > tol {tol:.4g}")
+    ok &= n_exact_self == n_sp and bad == 0
+    print(
+        f"selection: {n_sp} sparse rows; device == exact top-512 of its own scores: {n_exact_self}/{n_sp}; "
+        f"== golden: {n_eq_gold}/{n_sp}; rows with an unexplained flip: {bad} (worst flip at {worst:.2f} x tol)"
+    )
+    raw_xw = [t.float().reshape(S, -1) for t in chips(ttnn, qp.dbg["xw"])]
+    ok &= check_caches(ttnn, qp, st.qsa[L], 0, raw_xw, S, w, "one-shot")
+    # golden cache values (fp32 reference from fp32 x): pcc only (bf16 x)
+    kvd0 = chips(ttnn, st.qsa[L]["kv"])[0].float().reshape(-1, 4, 512)
+    t = torch.arange(S)
+    print(
+        f"  kv k vs golden k_new pcc {pcc(kvd0[st.bt[0, t // 128].long() * 32 + (t % 128) // 4, t % 4][:, :256], gd['qsa.k_new'][:, 0]):.6f}"
+    )
+    if args.chunked:
+        qp.dbg.clear()
+        outs, sels, xws = [], [], []
+        p0 = 0
+        for n in (1022, 1026, 1024, 1024):
+            Sp = (n + 31) // 32 * 32
+            xc = torch.zeros(Sp, 2048)
+            xc[:n] = x[p0 : p0 + n]
+            xcd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16,
+                                                 layout=ttnn.TILE_LAYOUT,
+                                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+            qp.dbg.clear()
+            yc = qp(L, xcd, slot=1, pos0=p0, S=n)
+            outs.append(sum(t.float().reshape(Sp, 2048) for t in chips(ttnn, yc))[:n])
+            sels += dev_selection(ttnn, qp, n)
+            xws.append([t.float().reshape(Sp, -1)[:n] for t in chips(ttnn, qp.dbg["xw"])])
+            p0 += n
+        yc = torch.cat(outs)
+        dsel = sum(1 for a, b in zip(sels, rows) if a[0] != b[0] or a[2] != b[2])
+        raw_c = [torch.cat([xw[c] for xw in xws]) for c in range(4)]
+        same_raw = all(torch.equal(raw_c[c], raw_xw[c][:S]) for c in range(4))
+        print(f"chunked: y pcc vs one-shot {pcc(yc, ysum):.7f} max|d| {(yc - ysum).abs().max().item():.4g}; "
+              f"selection rows differing {dsel}; raw projections identical {same_raw}")  # fmt: skip
+        ok &= dsel == 0 and pcc(yc, ysum) > 0.99999
+        ok &= check_caches(ttnn, qp, st.qsa[L], 1, raw_c, S, w, "chunked")
+        bt = st.bt.long()
+        kv = chips(ttnn, st.qsa[L]["kv"])[0].reshape(-1, 4, 512)
+        tt_ = torch.arange(S)
+        a0 = kv[bt[0, tt_ // 128] * 32 + (tt_ % 128) // 4, tt_ % 4]
+        a1 = kv[bt[1, tt_ // 128] * 32 + (tt_ % 128) // 4, tt_ % 4]
+        kc = chips(ttnn, st.qsa[L]["kc"])[0]
+        g = torch.arange(S // 4)
+        c0_ = kc[bt[0, g // 32] * 32 + g % 32]
+        c1_ = kc[bt[1, g // 32] * 32 + g % 32]
+        print(f"chunked caches == one-shot caches: kv {torch.equal(a0, a1)} kc {torch.equal(c0_, c1_)}")
+        ok &= torch.equal(a0, a1) and torch.equal(c0_, c1_)
+    return ok
+
+
+def run_time(ttnn, mesh, args):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, random_host_weights
+
+    for S in args.time:
+        hw = random_host_weights(0)
+        w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
+        st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
+        qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw})
+        g = torch.Generator().manual_seed(1)
+        x = torch.randn(1, 1, S, 2048, generator=g)
+        xd = ttnn.to_device(ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+        for it in range(2):
+            qp.prof = {} if it == 1 else None
+            ttnn.synchronize_device(mesh)
+            t0 = time.time()
+            qp(3, xd, slot=0, pos0=0, S=S)
+            ttnn.synchronize_device(mesh)
+            dt = time.time() - t0
+        print(f"S={S}: {dt * 1e3:.1f} ms per QSA layer (2nd run)")
+        for k, v in (qp.prof or {}).items():
+            print(f"   {k:28s} {v * 1e3:9.2f} ms")
+        del qp, st
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--layer", type=int, default=3)
+    ap.add_argument("--golden", action="store_true")
+    ap.add_argument("--chunked", action="store_true")
+    ap.add_argument("--time", type=int, nargs="*", default=[])
+    args = ap.parse_args()
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+    mesh = open_mesh()
+    import ttnn
+
+    ok = True
+    try:
+        if args.golden or args.chunked:
+            ok &= run_golden(ttnn, mesh, args)
+        if args.time:
+            run_time(ttnn, mesh, args)
+    finally:
+        close_mesh(mesh)
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

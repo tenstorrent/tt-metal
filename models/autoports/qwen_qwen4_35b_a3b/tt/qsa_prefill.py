@@ -1,0 +1,394 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""QSA (Qwen sparse attention) PREFILL of one user's chunk, per chip (TP=4), on the 1x4 mesh.
+
+Owner: QSA prefill agent. Caller: tt/prefill.py (prefill pipeline), one call per QSA layer per chunk.
+
+API
+  qp = QsaPrefill(mesh, state)                    # state: tt/device_state.DeviceState (caches, block table)
+  y  = qp(L, x, slot=u, pos0=p0, S=S)             # x [1, 1, Sp, 2048] bf16 TILE replicated (attn GR output of
+                                                  # tokens p0 .. p0 + S - 1; Sp = S rounded up to 32)
+  -> y [1, 1, Sp, 2048] bf16 TILE per chip = this chip's o_proj partial (heads 4c..4c+3, gate applied); the caller
+     all-reduces. Rows >= S are padding (finite, ignore).
+  Side effect: user `slot`'s caches of layer L (state.qsa[L]: kv, kc, tail; decode layouts of tt/mk/qsa_stage.py) hold
+  tokens 0 .. p0 + S - 1 afterwards (qsa_ref.prefill_user contract); tokens < p0 must already be there (earlier chunks
+  / prefix reuse: the tail group of the previous chunk completes inside this one).
+
+Math (qsa_ref.py / reference/model.py qsa): per chip x @ W [2048, 3200] -> q (4 x 256) | gate (4 x 256) | k | v |
+q_idx (4 x 128) | k_idx (128) (columns of this file's weight layout); q, k, q_idx RMSNorm(1 + w) + partial RoPE (dims
+0..63, theta 1e7); kv rows = k | v (bf16); compressed keys = RoPE_{4g}(RMSNorm(1 + w)(mean of the 4 raw k_idx)) of the
+groups completed in this chunk (the previous chunk's tail rows are read back); new tail = the incomplete group's raw
+k_idx (fp32). Per query p: cg = (p + 1) // 4; cg > 512: scores s_g = sum_h relu(q_idx_h . kc_g) / sqrt(128) (fp32),
+top-512 groups (ties -> lower index) + the tail tokens 4 cg .. p; else causal. Attention (scale 1/16, GQA 4 q heads on
+the chip's KV head), * sigmoid(gate), o_proj slice.
+
+Device program per call (version 1, "ttnn + 2 custom DM kernels"):
+  projections (ttnn.linear) -> norms / RoPE (ttnn eltwise fp32) -> kv / kc / tail cache writes (kernels/prefill/
+  qsa_pf_copy.cpp, list-driven page copies through the block table) -> gather of the user's K/V (0 .. T-1) and kc rows
+  from the paged caches (same kernel) -> per query chunk: indexer scores (ttnn.matmul fp32, relu, head sum) ->
+  qsa_pf_sel.cpp (exact top-512 per row, writes the row's additive mask) -> ttnn SDPA with the mask (+ a block map
+  that skips causally invisible blocks) -> * sigmoid(gate) -> o_proj.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill_weights import (  # noqa: F401
+    C_END,
+    C_G,
+    C_IK,
+    C_IQ,
+    C_K,
+    C_Q,
+    C_V,
+    DEFAULT_CACHE,
+    NCHIP,
+    host_weights,
+    random_host_weights,
+)
+
+MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
+QSA_LAYERS = tuple(range(3, 40, 4))
+BLOCK_TOK = 128
+FP32, BF16 = ttnn.float32, ttnn.bfloat16
+COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp)
+
+
+def rup(a, b):
+    return (a + b - 1) // b * b
+
+
+# ------------------------------------------------------------------------------------------------------- module
+class QsaPrefill:
+    def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
+                 q_chunk: int = 2048, debug: bool = False):  # fmt: skip
+        """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
+        self.mesh, self.state = mesh, state
+        self.ndev = int(mesh.get_num_devices())
+        self.q_chunk = q_chunk
+        self.debug = debug
+        self.dbg = {}
+        g = mesh.compute_with_storage_grid_size()
+        self.gx, self.gy = int(g.x), int(g.y)
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.gx)]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        self.w = {}
+        for L in layers:
+            hw = host_w[L] if host_w is not None else host_weights(L, cache_dir=cache_dir)
+            self.w[L] = self._upload_weights(hw)
+        self.ck_mm = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                            math_approx_mode=False, fp32_dest_acc_en=True,
+                                                            packer_l1_acc=True)  # fmt: skip
+        self.ck_sdpa = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                              math_approx_mode=False, fp32_dest_acc_en=True,
+                                                              packer_l1_acc=False)  # fmt: skip
+        self._plan_key = None
+        self.prof = None  # {} -> per-section device time (synchronizes between sections: timing runs only)
+
+    def _mark(self, name):
+        if self.prof is None:
+            return
+        import time
+
+        ttnn.synchronize_device(self.mesh)
+        now = time.time()
+        if name is not None:
+            self.prof[name] = self.prof.get(name, 0.0) + now - self._t
+        self._t = now
+
+    # -------------------------------------------------------------------------------------------- uploads
+    def _rep(self, t, dtype, layout=ttnn.TILE_LAYOUT):
+        h = ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        return ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _shard(self, t, dtype, layout=ttnn.TILE_LAYOUT):
+        """t [ndev, ...] -> per-chip t[c]"""
+        h = ttnn.from_torch(t.reshape(-1, *t.shape[2:]), dtype=dtype, layout=layout,
+                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
+        return ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _upload_weights(self, hw):
+        n = lambda v: self._rep((1.0 + v.float()).reshape(1, 1, 1, -1), FP32)  # noqa: E731
+        return dict(
+            proj=self._shard(hw["proj"], BF16),
+            o=self._shard(hw["o"], BF16),
+            qn=n(hw["q_norm"]),
+            kn=n(hw["k_norm"]),
+            iqn=n(hw["iq_norm"]),
+            ikn=n(hw["ik_norm"]),
+        )
+
+    def _table(self, ent: torch.Tensor):
+        """entries [n, 4] int -> DRAM u32 [npages, 256] (64 entries per 1 KiB page), replicated"""
+        n = ent.shape[0]
+        npg = max(1, (n + 63) // 64)
+        t = torch.zeros(npg * 64, 4, dtype=torch.int64)
+        t[:n] = ent
+        return self._rep(t.reshape(npg, 256).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), n
+
+    # -------------------------------------------------------------------------------------------- kernels
+    def _dm_program(self, src, args_fn, scr_bytes):
+        """one DM kernel source on BRISC and NCRISC of every core; args_fn(core_index, risc) -> runtime args;
+        CB 0 = scratch of 2 x scr_bytes (one half per RISC)"""
+        rts = []
+        for risc in range(2):
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                rt[c.x][c.y] = args_fn(i, risc)
+            rts.append(rt)
+        cb = ttnn.CBDescriptor(total_size=2 * scr_bytes, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=2 * scr_bytes)])  # fmt: skip
+        kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        return ttnn.ProgramDescriptor(
+            kernels=[
+                kd(rts[0], dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
+                kd(rts[1], dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+            ],
+            semaphores=[],
+            cbs=[cb],
+        )
+
+    def _copy(self, src, dst, tbl, unit, src_page, dst_page):
+        """dst pages <- src pages per the table (tbl = (device table, n entries))"""
+        tdev, n = tbl
+        if n == 0:
+            return
+        assert unit <= 4096 and unit % 16 == 0
+        nr = 2 * len(self.cores)
+        per = (n + nr - 1) // nr
+
+        def args(i, risc):
+            r = 2 * i + risc
+            e0, e1 = min(n, r * per), min(n, (r + 1) * per)
+            return [src.buffer_address(), src_page, dst.buffer_address(), dst_page, unit, tdev.buffer_address(),
+                    e0, e1, risc * COPY_SCR]  # fmt: skip
+
+        ttnn.generic_op([src, tdev, dst], self._dm_program("qsa_pf_copy.cpp", args, COPY_SCR))
+
+    def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
+        nr = 2 * len(self.cores)
+        scr = gmax * 4 + 8192 + Tp * 2 + 64
+        scr = rup(scr, 64)
+        assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC: context too long for the mask path"
+        sca = scores.buffer_address() if scores is not None else 0
+
+        def args(i, risc):
+            return [sca, gmax * 4, mask.buffer_address(), Tp * 2, dbg.buffer_address() if dbg is not None else 0,
+                    p0, nvalid, nrows, Tp, 2 * i + risc, nr, risc * scr, gmax]  # fmt: skip
+
+        io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
+        ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
+
+    # -------------------------------------------------------------------------------------------- plan
+    def _plan(self, slot, pos0, S):
+        """host-side geometry of one chunk (shared by the QSA layers of the call): rope tables, copy tables"""
+        bt = self.state.bt[slot].long()
+        key = (slot, pos0, S, hash(bt.numpy().tobytes()))
+        if self._plan_key == key:
+            return self._planv
+        Sp = rup(S, 32)
+        T = pos0 + S
+        P = {}
+        P["Sp"], P["T"] = Sp, T
+        P["Tp"] = Tp = rup(T, 128)
+        # rope of the chunk's positions
+        c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp))
+        P["cos"] = self._rep(c.reshape(1, 1, Sp, 32), FP32)
+        P["sin"] = self._rep(s.reshape(1, 1, Sp, 32), FP32)
+        # kv writes: chunk row i (token pos0 + i) -> page bt[t // 128] * 32 + (t % 128) // 4, offset (t % 4) * 1024
+        t = torch.arange(pos0, T)
+        kvpage = bt[t // BLOCK_TOK] * 32 + (t % BLOCK_TOK) // 4
+        P["kv_w"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), kvpage,
+                                             (t % 4) * 1024], 1))  # fmt: skip
+        # kv gather: tokens 0 .. T-1 -> dense rows
+        ta = torch.arange(T)
+        pa = bt[ta // BLOCK_TOK] * 32 + (ta % BLOCK_TOK) // 4
+        P["kv_g"] = self._table(torch.stack([pa, (ta % 4) * 1024, ta, torch.zeros(T, dtype=torch.long)], 1))
+        # indexer raw rows: r = pos0 % 4 tail rows (from the tail slot), then the chunk's S rows
+        r = pos0 % 4
+        P["r"] = r
+        P["Rp"] = Rp = rup(r + S, 128)
+        P["tail_r"] = self._table(
+            torch.tensor([[slot, 512 * j, j, 0] for j in range(r)], dtype=torch.long).reshape(-1, 4)
+        )
+        P["ik_r"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), torch.arange(S) + r,
+                                             torch.zeros(S, dtype=torch.long)], 1))  # fmt: skip
+        ng = (r + S) // 4  # groups completed in this chunk
+        g0 = (pos0 - r) // 4  # first of them
+        P["ng"], P["g0"] = ng, g0
+        nt = (r + S) % 4  # new tail rows
+        P["tail_w"] = self._table(torch.tensor([[4 * ng + j, 0, slot, 512 * j] for j in range(nt)],
+                                               dtype=torch.long).reshape(-1, 4))  # fmt: skip
+        if ng:
+            gc, gs = R.rope_cos_sin(torch.arange(g0, g0 + Rp // 4) * 4)
+            P["gcos"] = self._rep(gc.reshape(1, 1, Rp // 4, 32), FP32)
+            P["gsin"] = self._rep(gs.reshape(1, 1, Rp // 4, 32), FP32)
+            e0 = g0 % 32
+            P["e0"] = e0
+            tr0 = g0 // 32
+            ntr = (e0 + ng + 31) // 32
+            P["kc_ntr"] = ntr
+            # existing first tile row (rows < e0 keep their values) -> temp tiles 0..3
+            P["kc_old"] = self._table(torch.tensor([[4 * int(bt[tr0]) + d, 0, d, 0] for d in range(4)],
+                                                   dtype=torch.long))  # fmt: skip
+            P["kc_w"] = self._table(torch.tensor([[4 * j + d, 0, 4 * int(bt[tr0 + j]) + d, 0] for j in range(ntr)
+                                                  for d in range(4)], dtype=torch.long))  # fmt: skip
+        # kc gather for scoring: complete groups 0 .. T//4 - 1, tile rows
+        G = T // 4
+        P["G"] = G
+        P["Gp"] = Gp = max(32, rup(G, 32))
+        P["kc_g"] = self._table(torch.tensor([[4 * int(bt[j]) + d, 0, 4 * j + d, 0] for j in range(Gp // 32)
+                                              for d in range(4)], dtype=torch.long))  # fmt: skip
+        self._plan_key, self._planv = key, P
+        return P
+
+    # -------------------------------------------------------------------------------------------- math helpers
+    @staticmethod
+    def _rms(x, w):
+        ms = ttnn.mean(ttnn.mul(x, x), dim=-1, keepdim=True)
+        return ttnn.mul(ttnn.mul(x, ttnn.rsqrt(ttnn.add(ms, R.EPS))), w)
+
+    @staticmethod
+    def _rope(x, c, s):
+        D = x.shape[-1]
+        b, h, n = x.shape[0], x.shape[1], x.shape[2]
+        x1 = ttnn.slice(x, (0, 0, 0, 0), (b, h, n, 32))
+        x2 = ttnn.slice(x, (0, 0, 0, 32), (b, h, n, 64))
+        o1 = ttnn.sub(ttnn.mul(x1, c), ttnn.mul(x2, s))
+        o2 = ttnn.add(ttnn.mul(x2, c), ttnn.mul(x1, s))
+        parts = [o1, o2]
+        if D > 64:
+            parts.append(ttnn.slice(x, (0, 0, 0, 64), (b, h, n, D)))
+        return ttnn.concat(parts, dim=3)
+
+    @staticmethod
+    def _heads(xw, c0, nh, d, Sp):
+        return ttnn.concat([ttnn.slice(xw, (0, 0, 0, c0 + d * h), (1, 1, Sp, c0 + d * h + d)) for h in range(nh)],
+                           dim=1)  # fmt: skip
+
+    def _zeros(self, shape, dtype, layout):
+        return ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=self.mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+    # -------------------------------------------------------------------------------------------- call
+    def __call__(self, L, x, *, slot: int, pos0: int, S: int):
+        P = self._plan(slot, pos0, S)
+        W = self.w[L]
+        st = self.state.qsa[L]
+        Sp, T, Tp, G, Gp = P["Sp"], P["T"], P["Tp"], P["G"], P["Gp"]
+        assert tuple(x.shape)[-2:] == (Sp, 2048), (x.shape, Sp)
+        dbg = self.dbg if self.debug else None
+        self._mark(None)
+        # ---- projections, norms, RoPE (fp32)
+        xw = ttnn.linear(x, W["proj"], dtype=FP32, compute_kernel_config=self.ck_mm)  # [1, 1, Sp, 3200]
+        if dbg is not None:
+            dbg["xw"] = xw
+        q = self._rope(self._rms(self._heads(xw, C_Q, 4, 256, Sp), W["qn"]), P["cos"], P["sin"])
+        k = self._rope(self._rms(ttnn.slice(xw, (0, 0, 0, C_K), (1, 1, Sp, C_V)), W["kn"]), P["cos"], P["sin"])
+        v = ttnn.slice(xw, (0, 0, 0, C_V), (1, 1, Sp, C_IQ))
+        iq = self._rope(self._rms(self._heads(xw, C_IQ, 4, 128, Sp), W["iqn"]), P["cos"], P["sin"])
+        ik = ttnn.slice(xw, (0, 0, 0, C_IK), (1, 1, Sp, C_END))
+        self._mark("proj+norm+rope")
+        # ---- kv cache rows (k | v bf16)
+        kvrow = ttnn.to_layout(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16), ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
+        # ---- indexer raw rows -> compressed keys of the completed groups, new tail
+        raw = self._zeros((1, 1, P["Rp"], 128), FP32, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["tail"], raw, P["tail_r"], 512, 2048, 512)
+        ik_rm = ttnn.to_layout(ik, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(ik_rm, raw, P["ik_r"], 512, 512, 512)
+        self._copy(raw, st["tail"], P["tail_w"], 512, 512, 2048)
+        if P["ng"]:
+            Rq = P["Rp"] // 4
+            raw4 = ttnn.to_layout(ttnn.reshape(raw, (1, 1, Rq, 512)), ttnn.TILE_LAYOUT)
+            sl = [ttnn.slice(raw4, (0, 0, 0, 128 * j), (1, 1, Rq, 128 * j + 128)) for j in range(4)]
+            mean = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(sl[0], sl[1]), sl[2]), sl[3]), 0.25)
+            kcn = self._rope(self._rms(mean, W["ikn"]), P["gcos"], P["gsin"])  # [1, 1, Rq, 128] fp32
+            kcn = ttnn.to_layout(ttnn.typecast(kcn, BF16), ttnn.ROW_MAJOR_LAYOUT)
+            kcn = ttnn.slice(kcn, (0, 0, 0, 0), (1, 1, P["ng"], 128))
+            e0 = P["e0"]
+            if e0:
+                old = self._zeros((1, 1, 32, 128), BF16, ttnn.TILE_LAYOUT)
+                self._copy(st["kc"], old, P["kc_old"], 2048, 2048, 2048)
+                old = ttnn.slice(ttnn.to_layout(old, ttnn.ROW_MAJOR_LAYOUT), (0, 0, 0, 0), (1, 1, e0, 128))
+                kcn = ttnn.concat([old, kcn], dim=2)
+            n = e0 + P["ng"]
+            if n % 32:
+                kcn = ttnn.pad(kcn, [(0, 0), (0, 0), (0, rup(n, 32) - n), (0, 0)], 0.0)
+            kct = ttnn.to_layout(kcn, ttnn.TILE_LAYOUT)
+            self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
+        self._mark("cache writes (kv, kc, tail)")
+        # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
+        kvd = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["kv"], kvd, P["kv_g"], 1024, 4096, 1024)
+        kvd = ttnn.to_layout(kvd, ttnn.TILE_LAYOUT)
+        K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
+        V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+        any_sparse = (T // 4) > R.TOPK_G
+        if any_sparse:
+            kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
+            self._copy(st["kc"], kcd, P["kc_g"], 2048, 2048, 2048)
+            kcT = ttnn.transpose(kcd, 2, 3)  # [1, 1, 128, Gp]
+        self._mark("gathers (K/V, kc)")
+        # ---- attention per query chunk
+        q16 = ttnn.typecast(q, BF16)
+        gate = ttnn.sigmoid(self._heads(xw, C_G, 4, 256, Sp))
+        outs = []
+        Cq = min(self.q_chunk, Sp)
+        for c0 in range(0, Sp, Cq):
+            n = min(Cq, Sp - c0)
+            p_last = pos0 + c0 + n - 1
+            sparse = (p_last + 1) // 4 > R.TOPK_G
+            scores = None
+            if sparse:
+                iqc = ttnn.slice(iq, (0, 0, c0, 0), (1, 4, c0 + n, 128))
+                sc = ttnn.relu(ttnn.matmul(iqc, kcT, dtype=FP32, compute_kernel_config=self.ck_mm))  # [1,4,n,Gp]
+                hs = [ttnn.slice(sc, (0, h, 0, 0), (1, h + 1, n, Gp)) for h in range(4)]
+                ssum = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(hs[0], hs[1]), hs[2]), hs[3]), 1.0 / math.sqrt(R.IXD))
+                scores = ttnn.to_layout(ssum, ttnn.ROW_MAJOR_LAYOUT)
+            self._mark("indexer scores")
+            mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
+            seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
+            self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
+            if dbg is not None:
+                dbg.setdefault("sel", []).append(seld)
+                dbg.setdefault("scores", []).append(scores)
+            mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
+            self._mark("select + mask")
+            qc, kc_ = 128 if n % 128 == 0 else 32, 128
+            nq, nk = n // qc, Tp // kc_
+            bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
+            for i in range(nq):
+                pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
+                bm[0, 0, i, : pm // kc_ + 1] = 1
+            pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
+                                        q_chunk_size=qc, k_chunk_size=kc_, exp_approx_mode=False)  # fmt: skip
+            qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
+            o = ttnn.transformer.scaled_dot_product_attention(
+                qq, K, V, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                compute_kernel_config=self.ck_sdpa,
+                attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            self._mark("sdpa")
+            if dbg is not None:
+                dbg.setdefault("attn", []).append(o)
+            o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
+            o = ttnn.transformer.concatenate_heads(ttnn.typecast(o, BF16))  # [1, 1, n, 1024]
+            outs.append(ttnn.linear(o, W["o"], dtype=BF16, compute_kernel_config=self.ck_mm))
+            self._mark("gate + o_proj")
+        return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+
+
+def qsa_prefill(L, x, *, slot, pos0, S, state, weights: QsaPrefill):
+    """the prefill pipeline's call signature (weights = the QsaPrefill object)"""
+    assert weights.state is state
+    return weights(L, x, slot=slot, pos0=pos0, S=S)
