@@ -52,8 +52,8 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
+| `weekly` | every step; last `nd:noc-integrity-eth` and `nd:noc-integrity-tensix` (NOC data integrity, `test_noc_integrity.py`, `vf_sweep` only: it sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
 
 ### Results
 
@@ -110,7 +110,7 @@ Gap: `throttle` on a pytest step gives one verdict for the whole mesh; only the 
 
 #### weekly and install: throttle and VF-sweep fallbacks
 
-weekly and install (the same file) run every pytest step on the full galaxy, the load that causes droop, and every
+weekly and install (the same file; the NOC integrity screens have `vf_sweep` only) run every pytest step on the full galaxy, the load that causes droop, and every
 fallback keeps that load: a chip alone often does not reproduce what it did in the mesh. daily keeps `throttle` +
 `pin_core`.
 

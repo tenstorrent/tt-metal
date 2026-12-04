@@ -8,6 +8,9 @@
 
 #include <tt_stl/reflection.hpp>
 
+#include <cstdlib>
+#include <variant>
+
 namespace ttnn::operations::generic {
 
 using namespace tt::tt_metal;
@@ -27,9 +30,27 @@ void verify_no_duplicate_mesh_coord_ranges(
     }
 }
 
+// Fast dispatch refuses kernels on active Ethernet cores and does not launch them on idle ones, so an Ethernet kernel
+// would return as if it ran. Fail instead.
+void verify_ethernet_kernels_in_slow_dispatch(
+    const tt::tt_metal::experimental::MeshProgramDescriptor::MeshPrograms& mesh_programs) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        return;
+    }
+    for (const auto& [range, program] : mesh_programs) {
+        for (const auto& kernel : program.kernels) {
+            TT_FATAL(
+                !std::holds_alternative<EthernetConfigDescriptor>(kernel.config),
+                "generic_op: Ethernet kernel {} needs slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)",
+                kernel.kernel_source);
+        }
+    }
+}
+
 void GenericOpDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& /*tensor_args*/) {
     verify_no_duplicate_mesh_coord_ranges(attributes.mesh_programs);
+    verify_ethernet_kernels_in_slow_dispatch(attributes.mesh_programs);
 }
 
 void GenericOpDeviceOperation::validate_on_program_cache_hit(

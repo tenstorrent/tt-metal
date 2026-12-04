@@ -47,6 +47,7 @@ from .devices import (
     run_to_run_devices,
     triage_hang_devices,
 )
+from .noc_hang import noc_hang_devices, noc_hang_reason
 from .status import Attempt, StepState, write
 
 REPO = Path(__file__).resolve().parents[3]
@@ -528,8 +529,8 @@ class Runner:
     def classify_chips(
         self, step: StepCfg, rcs: dict[int, int], d: Path, log: Path, chips: dict[int, Chip], n_ids: int
     ):
-        """Each chip on its own: a non-empty triage CSV is a hang, else the child's pytest result and ND lines. The
-        step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
+        """Each chip on its own: a non-empty triage CSV or a NOC hang line is a hang, else the child's pytest result
+        and ND lines. The step is HANG when any chip hung, else FAIL when any failed. log gets one line per chip."""
         devices, warnings, whys, lines = [], [], {}, []
         hung, failed = [], []
         for dev, rc in sorted(rcs.items()):
@@ -561,14 +562,18 @@ class Runner:
     def classify_chip(
         self, dev: int, rc: int, out: Path, chips: dict[int, Chip], n_ids: int, timeout: float | None
     ) -> "ChipResult":
-        """One chip's process of an each_chip-style run: a non-empty triage CSV is a hang, else its pytest result and
-        ND lines, joined on dev (the child calls itself device 0)."""
+        """One chip's process of an each_chip-style run: a non-empty triage CSV or the NOC integrity test's wedged-chip
+        lines are a hang, else its pytest result and ND lines, joined on dev (the child calls itself device 0)."""
         csv, chip_log = out / "crash_triage.csv", out / "pytest.log"
         if csv.is_file() and csv.stat().st_size > 0:
             found, warn = triage_hang_devices(csv.read_text(errors="replace"), chips, dev_override=dev)
             devices = found or [{**identity(dev, chips), "hung": True}]
             return ChipResult(Status.HANG, f"triage {csv}", devices, warn, f"chip {dev} HANG triage {csv}")
         text = read_tail(chip_log) if chip_log.is_file() else ""
+        hung, warn = noc_hang_devices(text, chips, dev_override=dev)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            why = noc_hang_reason(hung)
+            return ChipResult(Status.HANG, why, hung, warn, f"chip {dev} HANG {why} {chip_log}")
         timed_out = rc == TIMEOUT_RC
         if not timed_out and classify_pytest(text, n_ids).status == Status.PASS:
             return ChipResult(Status.PASS, "passed", [], [], f"chip {dev} PASS")
@@ -613,9 +618,12 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
+        text = read_tail(log) if log.is_file() else ""
+        hung, warnings = noc_hang_devices(text, chips)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
-        text = read_tail(log) if log.is_file() else ""
         r = classify_pytest(text, n_ids)
         if step.check == "core_sweep" and r.status == Status.PASS:
             skipped = sweep_skipped_windows(text)

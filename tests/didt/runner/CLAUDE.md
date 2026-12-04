@@ -38,7 +38,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 | Every fallback whose `on` names the first attempt's status runs, in config order, own folder `<dir>_<name>` | each factor gets its own result; nothing overwritten |
 | Exact node ids; no `-k`, no `-m` | substring ids pick wrong params (`iter2` matches `iter25`) |
 | Every id passes the collect gate before device work | a stale id fails in seconds, not hours |
-| HANG only from a non-empty triage CSV | FAIL and HANG must stay apart |
+| HANG only from a non-empty triage CSV, or the NOC integrity test's own wedged-chip lines (slow dispatch, no triage) | FAIL and HANG must stay apart |
 | A chip is never reported by number alone | `dev` is run-local; `bdf tray asic asic_id kmd` name hardware |
 | Missing data is omitted, never guessed | a wrong chip is worse than none |
 | `runner/` imports without ttnn | unit tests run anywhere, with `--noconftest` |
@@ -77,7 +77,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 
 | `devices[]` field | from |
 |---|---|
-| `dev bdf tray asic asic_id kmd` | `chips[]` joined on `dev`; if the log's `Chip map` BDF differs, keep the log's + a `details` warning |
+| `dev bdf tray asic asic_id kmd` | `chips[]` joined on `dev`; if the log's `Chip map` (or NOC hang line) BDF differs, keep the log's + a `details` warning |
 | `hung` | always |
 | `failed_checks checks pattern` | `nd_report` (`ND summary device N` line) |
 | `op core_count` | HANG: triage CSV `dump_running_operations.py` (`each_chip`: the chip's own CSV) |
@@ -116,7 +116,14 @@ Read by the tests the runner launches, never imported by `runner/`:
 ## Fallbacks and step two
 
 - Today: daily `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core`; weekly and install `throttle` on a hang,
-  then `vf_sweep` on every pytest step; `throttle_hang` on `each_chip` steps.
+  then `vf_sweep` on every pytest step; `throttle_hang` on `each_chip` steps. install = weekly (a test keeps the files
+  equal). Both end with the NOC integrity steps (`nd:noc-integrity-eth`, `nd:noc-integrity-tensix`), `vf_sweep`
+  only: throttle does not slow a NOC test. In the weekly health check `vf_sweep` sweeps their ND (tensix); a hang
+  (eth) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so `runner/noc_hang.py` reads the
+  test's own lines (`NOC integrity: chip N (...) timed out|failed pass`, `wedged chips: chip N (...)`), joins each
+  named chip on the BDF in its parenthesis (else its metal id) as a `hung` device, reason `NOC hang on chip N (<bdf>)`.
+  `vf_sweep` then skips it (no device with ND). NOC mismatch lines alone stay ND/FAIL. The deployment suite runs
+  them the same way (install config, no `--skip`).
 - `pin_core`: each failing device of the first attempt (hung, or with ND data) reruns alone via the step's `pin_id`
   with `DIDT_DEVICE_ID=<dev>`, at twice the iterations and at least the original attempt's loop time
   (`DIDT_MIN_LOOP_SECONDS`, honoured by `op_test_base.run_op_test`; read from the original log's iteration debug

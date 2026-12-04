@@ -1564,9 +1564,11 @@ void py_module(nb::module_& mod) {
            const CoreCoord& logical_core,
            uint32_t address,
            uint32_t size,
-           const std::optional<MeshCoordinate>& coord) {
+           const std::optional<MeshCoordinate>& coord,
+           tt::CoreType core_type) {
             std::vector<uint32_t> data;
-            tt::tt_metal::detail::ReadFromDeviceL1(device_at(device, coord), logical_core, address, size, data);
+            tt::tt_metal::detail::ReadFromDeviceL1(
+                device_at(device, coord), logical_core, address, size, data, core_type);
             return data;
         },
         nb::arg("mesh_device"),
@@ -1574,6 +1576,7 @@ void py_module(nb::module_& mod) {
         nb::arg("address"),
         nb::arg("size"),
         nb::arg("coord") = nb::none(),
+        nb::arg("core_type") = tt::CoreType::WORKER,
         R"doc(
                 Read raw L1 words from one core.
 
@@ -1587,6 +1590,9 @@ void py_module(nb::module_& mod) {
                     logical_core (CoreCoord): Core whose L1 to read.
                     address (int): Byte address in L1.
                     size (int): Bytes to read; must be a multiple of 4.
+                    coord (MeshCoordinate, optional): Which device of the mesh; the first when omitted.
+                    core_type (CoreType, optional): WORKER (default) for a Tensix core, ETH for an Ethernet core
+                        (logical Ethernet coordinate).
 
                 Returns:
                     List[int]: The words read.
@@ -1597,14 +1603,16 @@ void py_module(nb::module_& mod) {
            const CoreCoord& logical_core,
            uint32_t address,
            std::vector<uint32_t> words,
-           const std::optional<MeshCoordinate>& coord) {
-            tt::tt_metal::detail::WriteToDeviceL1(device_at(device, coord), logical_core, address, words);
+           const std::optional<MeshCoordinate>& coord,
+           tt::CoreType core_type) {
+            tt::tt_metal::detail::WriteToDeviceL1(device_at(device, coord), logical_core, address, words, core_type);
         },
         nb::arg("mesh_device"),
         nb::arg("logical_core"),
         nb::arg("address"),
         nb::arg("words"),
         nb::arg("coord") = nb::none(),
+        nb::arg("core_type") = tt::CoreType::WORKER,
         R"doc(
                 Write raw L1 words to one core.
 
@@ -1619,6 +1627,7 @@ void py_module(nb::module_& mod) {
                     address (int): Byte address in L1; 4-byte aligned.
                     words (List[int]): The words to write.
                     coord (MeshCoordinate, optional): Which device of the mesh; the first when omitted.
+                    core_type (CoreType, optional): WORKER (default) for a Tensix core, ETH for an Ethernet core.
             )doc");
     m_experimental.def(
         "capture_kernel_config",
