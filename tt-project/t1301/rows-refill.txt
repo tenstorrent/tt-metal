@@ -1,0 +1,3 @@
+ROW {"a": "t1297:refill/v1t-ref-1", "b": "t1297:seq/v1t-freshref-1", "crc_a": "25702f90", "crc_b": "25702f90", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:refill/v1t-taskback-1", "b": "t1297:refill/v1t-fresh-1", "crc_a": "e771c80c", "crc_b": "e771c80c", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
+ROW {"a": "t1297:refill/v1t-fresh-1", "b": "t1297:seq/v1t-fresh-1", "crc_a": "e771c80c", "crc_b": "e771c80c", "same_crc": true, "psnr_db": "inf", "pcc": 1.0, "max_abs_diff": 0}
