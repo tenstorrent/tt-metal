@@ -4,7 +4,10 @@ captured chunk freezes. Eager chunks of one size at AD_STARTS (default: chunk, 2
 every outermost ttnn call recorded (phase 'fwd': embed + layers). Pairs (starts[i], starts[i+1]) diffed -> PT_OUT/argdiff.json
 (full) + 'PONE_ARGDIFF {json}' summary lines (per caller site: value / address diff counts, sequence changes).
 Runs on the simulated Galaxy (AD_MODE=mock: device data meaningless, the arguments are not) or on the device.
-Env: AD_NLAYERS (21), AD_STARTS, PT_ART, BRINGUP_CHUNK, PONE_P_TRACE (0/1: the trace-safe forms on/off)."""
+Env: AD_NLAYERS (21), AD_STARTS, PT_ART, BRINGUP_CHUNK, PONE_P_TRACE (0/1: the trace-safe forms on/off).
+Trace B (audit_trace.md §15): AD_PREV=ring: each chunk follows a partial piece / a resume (no kept window tail: the window caches' rings
+hold [start - 128, start) by load_ring_device's bookkeeping, no data), so it reads its carry from the ring; AD_CAPTURE_PATH=1: the
+recorded forward runs with p_trace_set.capturing() on (the capture's carry path, not F-S10's eager fixed read; nothing is captured)."""
 
 from __future__ import annotations
 
@@ -57,6 +60,10 @@ def test_pone_argdiff(mesh_device, device_params):
         starts = [a for a, _ in runs_se]
     ends = {a: b for a, b in runs_se}
     last_arg = None if os.environ.get("AD_LAST", "false") == "none" else False
+    prev_ring = os.environ.get("AD_PREV", "whole") == "ring"
+    cap_path = os.environ.get("AD_CAPTURE_PATH", "0") == "1"
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
     paths = S.data.setdefault("paths", {})
     paths.pop("tt_cache_shared", None)
     if os.environ.get("PT_ART"):
@@ -77,24 +84,40 @@ def test_pone_argdiff(mesh_device, device_params):
             for start in starts:
                 state = model.new_state(max(starts) + chunk)  # (one size for every start: no shape diff from it)
                 tokens = torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64)
-                model.steady_state(start)
-                begin_chunk(model, tokens, start, last=last_arg)
+                if prev_ring:  # (after a partial piece / a resume: no kept tail, the ring holds the carry)
+                    model.steady_state(None)
+                    for wc in (getattr(state, "window", None) or {}).values():
+                        if getattr(wc, "ring", None) is not None:
+                            wc.load_ring_device(start, lambda ring_t: None)
+                else:
+                    model.steady_state(start)
+                if (
+                    start in ends
+                ):  # (the chunk's real end -> P's begin_chunk ``valid``: the chunk scalars' ctx end, as the served
+                    #  adapter passes it; without it every partial chunk's Ind forms saw end = start + chunk and fell back to host values)
+                    model.begin_chunk(tokens, start, last=last_arg, valid=int(ends[start]) - int(start))
+                else:
+                    begin_chunk(model, tokens, start, last=last_arg)
                 if hasattr(model, "wait_engram"):
                     model.wait_engram()
                 rec.phase, rec.on = "fwd", rnd == 1
                 gcap = rnd == 1 and os.environ.get("AD_GRAPH", "1") == "1"
                 if gcap:  # (the buffers the chunk leaves alive: Blocker 4's list)
                     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-                h = model.embed(tokens)
-                h0 = h
-                for i in layers:
-                    h2 = model.layer(i, h, start, state, end=ends.get(start))
-                    if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head
-                        model.free(h2) if hasattr(h2, "tensors") else None
-                        continue
-                    if h is not h0:
-                        model.free(h)
-                    h = h2
+                PTS.CAPTURING[0] = cap_path
+                try:
+                    h = model.embed(tokens)
+                    h0 = h
+                    for i in layers:
+                        h2 = model.layer(i, h, start, state, end=ends.get(start))
+                        if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head
+                            model.free(h2) if hasattr(h2, "tensors") else None
+                            continue
+                        if h is not h0:
+                            model.free(h)
+                        h = h2
+                finally:
+                    PTS.CAPTURING[0] = False
                 rec.on = False
                 graph = ttnn.graph.end_graph_capture() if gcap else None
                 ttnn.synchronize_device(md)

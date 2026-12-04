@@ -298,9 +298,9 @@ class FakeTail:
         self.log = []
         self.defer, self.store, self.pending = defer, store, []
 
-    def bind(self, user, n, want_logits=False):
+    def bind(self, user, n, want_logits=False, chunk=None):
         assert self.req is None, f"PTail: request {self.req} still bound"
-        self.req = dict(user=int(user), n=int(n), want_logits=bool(want_logits))
+        self.req = dict(user=int(user), n=int(n), want_logits=bool(want_logits), chunk=chunk)
         self.log.append(("bind", user, n))
 
     def unbind(self):
@@ -497,7 +497,11 @@ def test_compose_env_off_and_on(env):
     # Phase B (apc 12-03 23:19Z): the XROW=0 force is dropped, cross-row hits composed on with the catalog's bounds (an explicit value wins)
     e5 = {"DSV41_PONE": "1", "PONE_WIRE_RESUME": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
     PW.compose_env(e5, log=lambda s: None)
-    assert (e5["DSV41_APC_PAGED_XROW"], e5["DSV41_APC_PAGED_XROW_MIN"], e5["DSV41_APC_PAGED_XROW_MAX"]) == ("1", "2048", "1048576")
+    assert (e5["DSV41_APC_PAGED_XROW"], e5["DSV41_APC_PAGED_XROW_MIN"], e5["DSV41_APC_PAGED_XROW_MAX"]) == (
+        "1",
+        "2048",
+        "1048576",
+    )
     assert e5["DSV41_UNI_COPY_LAYERS"] == ""  # (the other Phase A force stays)
     e6 = {"DSV41_PONE": "1", "PONE_WIRE_RESUME": "1", "DSV41_APC_PAGED_XROW": "1", "DSV41_APC_PAGED_XROW_MAX": "65536"}
     PW.compose_env(e6, log=lambda s: None)
@@ -748,7 +752,8 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
 def test_carries_batched_through_final_carries(env, monkeypatch):
     """PONE_STORE_CARRY_BATCH=1 (composed, store 29223d90bac) and a store with carry_all: the request's final carries are ONE
     store_api.final_carries over P's layers in layer_ids order (block k = layer k), fc = the store's final_carry with this layer's
-    scratch batch (snapshot_n), the wire's _free_carry; no per-layer put_carry. Without carry_all: the per-layer loop."""
+    scratch batch (snapshot_n), the wire's _free_carry; no per-layer put_carry. Without carry_all: the per-layer loop.
+    """
     from models.demos.deepseek_v41_flash_d_p.tt import store_api as SA
 
     assert ("PONE_STORE_CARRY_BATCH", "1") in [(k, v) for k, v, _ in PW.composed_flags({})]
@@ -794,12 +799,18 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     wins = p.runtime.state(p.kv, 0).window
     calls, asked = [], []
     monkeypatch.setattr(
-        halo_tap, "rows", lambda w, at, layers: (asked.extend(("rows", at, L) for L in layers), {int(L): ("r", at) for L in layers})[1]
+        halo_tap,
+        "rows",
+        lambda w, at, layers: (asked.extend(("rows", at, L) for L in layers), {int(L): ("r", at) for L in layers})[1],
     )
     monkeypatch.setattr(
-        store_api, "select_carry", lambda wc, at, store: (asked.append(("select", at, wc, wc.ring.holds(at - 128, at))), ("s", at))[1]
+        store_api,
+        "select_carry",
+        lambda wc, at, store: (asked.append(("select", at, wc, wc.ring.holds(at - 128, at))), ("s", at))[1],
     )
-    monkeypatch.setattr(halo_tap, "free", lambda w, got: calls.append(("free", w is wins, sorted({v[1] for v in got.values()}))))
+    monkeypatch.setattr(
+        halo_tap, "free", lambda w, got: calls.append(("free", w is wins, sorted({v[1] for v in got.values()})))
+    )
     monkeypatch.setattr(halo_tap, "arm", lambda ws, at: (calls.append(("arm", ws == list(wins.values()), at)), True)[1])
     monkeypatch.setattr(halo_tap, "disarm", lambda ws: calls.append(("disarm", ws == list(wins.values()))))
     with expect_error(RuntimeError, "has no P slot"):
@@ -820,10 +831,14 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     be.warm(5, sizes=(n,))
     ends = [min(hi, n) for hi in PW.piece_ends(n, be.R, chunk=be.csize)]
     tip = n // 512 * 512
-    want_at = [hi for hi in ends if hi % 512 == 0] + [tip]  # (the APC asks only on the 512 grid: n itself is not asked, pb4)
+    want_at = [hi for hi in ends if hi % 512 == 0] + [
+        tip
+    ]  # (the APC asks only on the 512 grid: n itself is not asked, pb4)
     got_at = sorted({a[1] for a in asked})
     assert got_at == sorted(set(want_at)) and n not in got_at
-    for at in want_at:  # (every built layer once at each asked point: select where its ring holds the rows, else wc.carry)
+    for (
+        at
+    ) in want_at:  # (every built layer once at each asked point: select where its ring holds the rows, else wc.carry)
         layers = sorted(int(L) for L in p.runtime.layer_ids)
         rows_l = sorted(a[2] for a in asked if a[0] == "rows" and a[1] == at)
         sel_wc = [a[2] for a in asked if a[0] == "select" and a[1] == at]
@@ -832,7 +847,9 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     assert all(a[3] for a in asked if a[0] == "select")  # (select only where the ring held the rows at the call)
     assert any(a[0] == "select" for a in asked)  # (the chunk ends: the fixed-shape select)
     assert ("arm", True, tip) in calls and calls[-1] == ("disarm", True)
-    assert [c[2] for c in calls if c[0] == "free"] == [[at] for at in want_at]  # (each asked point's rows freed, in order)
+    assert [c[2] for c in calls if c[0] == "free"] == [
+        [at] for at in want_at
+    ]  # (each asked point's rows freed, in order)
     calls.clear()
     asked.clear()
     monkeypatch.setenv("DSV41_PONE_APC", "0")
@@ -886,7 +903,9 @@ def test_compose_env_installs_the_trace_overlap_logger(env, monkeypatch):
     PW.compose_env(log=lambda s: None)
     assert got == []
     monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
-    PW.compose_env({"DSV41_PONE": "1", "PONE_TRACE_OVERLAP": "log"}, log=lambda s: None)  # (an explicit dict: no install)
+    PW.compose_env(
+        {"DSV41_PONE": "1", "PONE_TRACE_OVERLAP": "log"}, log=lambda s: None
+    )  # (an explicit dict: no install)
     assert got == []
     PW.compose_env(log=lambda s: None)
     assert got == ["install"]
@@ -960,7 +979,8 @@ def test_park_through_the_apc_for_an_image_holder(env, monkeypatch, expect_error
     """rr integration (coordinator 12-04, apc e3554cfdba6): ApcBackend registers itself (set_apc); an image request holding the one P slot
     (the switch halos cannot carry it) parks through apc.park(user), called while its request is still bound (P's carry at c in its
     window), and unparks through apc.unpark(user) after the store's bind at c with the request bound again (the record's carry -> put_carry
-    + carry_restored(rows=)); a text holder still parks through the switch halos; an APC refusal makes the new request's begin a PBusy"""
+    + carry_restored(rows=)); a text holder still parks through the switch halos; an APC refusal makes the new request's begin a PBusy
+    """
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
     ft, m, p, st, tl, be = mk()
     st.resume_ok = lambda: True
@@ -977,7 +997,9 @@ def test_park_through_the_apc_for_an_image_holder(env, monkeypatch, expect_error
             return self.refuse
 
         def unpark(self, u):
-            calls.append(("unpark", u, u in be.req, st.binding.user if st.binding is not None else None, st.binding.write_from))
+            calls.append(
+                ("unpark", u, u in be.req, st.binding.user if st.binding is not None else None, st.binding.write_from)
+            )
             return be.req[u].pos
 
     apc = Apc()
@@ -989,7 +1011,9 @@ def test_park_through_the_apc_for_an_image_holder(env, monkeypatch, expect_error
     be.req[1].img = True  # (an image request: no switch-halo park)
     pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)
     assert calls == [("park", 1, True, CH)] and be.parked[1].park_mode == "apc" and be.stats["parks_apc"] == 1
-    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)  # (unparks A through the APC, parks B through the halos)
+    pp.run(
+        [(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False
+    )  # (unparks A through the APC, parks B through the halos)
     assert calls[1] == ("unpark", 1, True, 1, CH) and be.parked[2].park_mode == "halo" and be.stats["parks_halo"] == 1
     assert be.req[1].pos == 2 * CH
     # an APC refusal: no holder can park -> PBusy for the newcomer
@@ -1006,7 +1030,8 @@ def test_rr_schedule_simulation_completes_every_request(env, monkeypatch):
     """rr end to end on the CPU fakes (coordinator 12-04): a plugin-like rr scheduler (one piece a step, round robin over the live requests)
     drives PPrefill over one P slot with 3 text requests and 1 image-like request (unparkable: no APC registered). Text holders park /
     unpark through the switch halos; a newcomer that meets the unparkable holder is handed back (retry hook: back of the queue, restarted
-    from 0 as the plugin's preempt does without an APC hit); every request ends with its own first token and nothing is left bound"""
+    from 0 as the plugin's preempt does without an APC hit); every request ends with its own first token and nothing is left bound
+    """
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
     ft, m, p, st, tl, be = mk()
     st.resume_ok = lambda: True
@@ -1016,7 +1041,10 @@ def test_rr_schedule_simulation_completes_every_request(env, monkeypatch):
     retried = []
     cap = PD.PCapacity(step_tokens=CH, sizes=(CH,), step_users=1, inflight=2)
     pp = PD.PPrefill(be, cap, release_user=None, log=lambda s: None, retry=retried.append)
-    reqs = {u: dict(rid=f"r{u}", t=toks(10 + u, n), n=n, lo=0, img=(u == 1)) for u, n in ((1, 2 * CH + 900), (2, 3 * CH + 100), (3, CH + 700), (4, 2 * CH + 50))}
+    reqs = {
+        u: dict(rid=f"r{u}", t=toks(10 + u, n), n=n, lo=0, img=(u == 1))
+        for u, n in ((1, 2 * CH + 900), (2, 3 * CH + 100), (3, CH + 700), (4, 2 * CH + 50))
+    }
     plans = {u: [min(e, r["n"]) for e in PW.piece_ends(r["n"], be.R, chunk=CH)] for u, r in reqs.items()}
     queue, done, steps = [1, 2, 3, 4], {}, 0
     while queue and steps < 200:
@@ -1069,7 +1097,9 @@ def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
 
     st.put_carry = put_carry
     p.seed_history = lambda slot, tokens, h, *a: calls.append(("seed", slot, int(h)))
-    p.carry_restored = lambda store, slot, part, h, layers, rows=None: calls.append(("load", slot, part, int(h), list(layers), rows))
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: calls.append(
+        ("load", slot, part, int(h), list(layers), rows)
+    )
     p.runtime.ptraces = "pt"
     part_a = [L for L in part_layers()["A"] if L in p.runtime.layer_ids]
     pp = pp_of(be)
@@ -1091,9 +1121,15 @@ def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     assert out[1][0] == 1000 + nA % 997 and out[2][0] == 1000 + nB % 997
     assert be.stats["parks"] >= 2 and be.stats["unparks"] >= 2 and be.parked == {} and be.free_slots == [0]
     a1 = plan[1][0]  # (A parked at its first piece end, by B's begin)
-    assert [(u, L, e) for u, L, e in puts if u == 1 and e == a1] == [(1, L, a1) for L in part_a]  # (part A only at the park)
+    assert [(u, L, e) for u, L, e in puts if u == 1 and e == a1] == [
+        (1, L, a1) for L in part_a
+    ]  # (part A only at the park)
     assert ("seed", 0, a1) in calls and ("load", 0, "A", a1, part_a, None) in calls
-    assert (1, 0, "A") in st.tags and (1, a1, "A") in st.tags  # (store fa884eed7fc: the request id as the halo tag on every bind)
+    assert (1, 0, "A") in st.tags and (
+        1,
+        a1,
+        "A",
+    ) in st.tags  # (store fa884eed7fc: the request id as the halo tag on every bind)
     assert be.stats["resume_eager_chunks"] >= 2 * 2
     assert not any(k[0] in (1, 2) for k in sh.held)  # (released: their halos gone)
     # an abort of a parked request: its halos go, its parked state goes
@@ -1323,7 +1359,11 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     PW.compose_env(e, log=lambda s: None)
     assert (e["DS41_HISTORY_SRC"], e["DS41_INDEX_K_SOURCE"], e["PONE_STORE_RESUME"], e["PONE_STORE_SWITCH_HALO"], e["PONE_TAIL_RESUME_B"]) == (
         "view", "store", "1", "1", "1")  # fmt: skip
-    assert (e["PONE_STORE_CARRY_BATCH"], e["PONE_STORE_LOAD_BATCH"], e["PONE_STORE_REBUILD_BATCH"]) == ("1", "1", "1")  # (store 17:00Z)
+    assert (e["PONE_STORE_CARRY_BATCH"], e["PONE_STORE_LOAD_BATCH"], e["PONE_STORE_REBUILD_BATCH"]) == (
+        "1",
+        "1",
+        "1",
+    )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
     assert PW.check_env(e)
@@ -1463,7 +1503,13 @@ def test_apc_wrapper_order_and_no_hits(env):
     assert out[2][0] == 1000 + n % 997
     assert apc.calls == [
         ("begin", 2, 0),
-        ("commit", 2, 0, 5120, False),  # (P's carry offered at every chunk end: PoneBackend.halo_rows, apc A-9 row 1, pb3)
+        (
+            "commit",
+            2,
+            0,
+            5120,
+            False,
+        ),  # (P's carry offered at every chunk end: PoneBackend.halo_rows, apc A-9 row 1, pb3)
         ("commit", 2, 5120, 10240, False),
         ("commit", 2, 10240, n, False),
     ]
@@ -1537,3 +1583,124 @@ def test_attach_vision_only_with_p_vision_and_a_tower(env):
     p.runtime.vision = type("VP", (), {"attach_tower": lambda self, v: got.append(v)})()
     m.ccl = "ccl"
     assert PW.attach_vision(gen, log=lambda s: None) is True and got == [gen.vision]
+
+
+# ---------------------------------------------------------------------------------------------------------------- trace B in the served path
+def test_trace_b_composition_is_opt_in_and_ordered():
+    """DSV41_PONE_TRACE_B=1 composes perf-trace's trace B flags + tail's PONE_TAIL_TRACE in their order; without it none of them"""
+    names = [
+        "PONE_P_TRACE_B",
+        "PONE_P_TRACE_ZONE_IX",
+        "PONE_P_TRACE_END_MASK",
+        "PONE_P_TRACE_RING_CARRY",
+        "PONE_TAIL_TRACE",
+    ]
+    off = {"DSV41_PONE": "1"}
+    PW.compose_env(off, log=lambda s: None)
+    assert not any(k in off for k in names)
+    on = {"DSV41_PONE": "1", "DSV41_PONE_TRACE_B": "1"}
+    PW.compose_env(on, log=lambda s: None)
+    assert all(on[k] == "1" for k in names)
+    order = [n for n, _, _ in PW.composed_flags({"DSV41_PONE": "1", "DSV41_PONE_TRACE_B": "1"}) if n in names]
+    assert order == names
+    explicit = {
+        "DSV41_PONE": "1",
+        "DSV41_PONE_TRACE_B": "1",
+        "PONE_P_TRACE_RING_CARRY": "0",
+    }  # (an explicit value wins)
+    PW.compose_env(explicit, log=lambda s: None)
+    assert explicit["PONE_P_TRACE_RING_CARRY"] == "0" and explicit["PONE_TAIL_TRACE"] == "1"
+
+
+def _trace_b_backend(ft):
+    import dataclasses as _dc
+
+    @_dc.dataclass(frozen=True)
+    class Key:
+        chunk: int
+        kind: str
+
+    class Rec:
+        def __init__(self, out):
+            self.out = out
+
+    class TS:
+        def __init__(self):
+            self.traces, self.frozen, self.log = {}, False, []
+
+        def capture(self, key, prepare, device_half, graph_check=False):
+            assert key not in self.traces and not self.frozen
+            self.traces[key] = Rec(device_half())
+            self.log.append(("capture", key.kind))
+
+        def run(self, key, prepare):
+            self.log.append(("run", key.kind))
+            return key in self.traces
+
+    return Key, TS
+
+
+def test_traced_final_chunk_finish_trace_and_last_out_ownership(env):
+    """trace B: after a REPLAYED final chunk (rt.last_out_traced, last_out = that key's kept output) the wire never frees last_out; the
+    tail's finish is its own trace per final key, captured in the capture pass right after the key, replayed afterwards (finish_host with
+    own=False); after the freeze a final key without a finish trace takes PTail.finish (which never frees last_out); an eager final chunk
+    is freed as before"""
+    ft, m, p, st, tl, be = mk()
+    Key, TS = _trace_b_backend(ft)
+    rt = p.runtime
+    ts = rt.ptraces = TS()
+    rt.ptrace_capture = False
+    kept = {}
+    tl.trace = True
+    calls = []
+    tl.finish_check = lambda lo: calls.append(("check", lo))
+
+    def finish_device(out):
+        assert out.is_allocated()
+        calls.append(("device",))
+        return (ft.from_torch(torch.tensor([[7]]), device=_MD()), ft.from_torch(torch.zeros(1, 8), device=_MD()))
+
+    def finish_host(tok_t, logits, own=True):
+        assert not own, "a replayed finish trace's outputs are the trace's"
+        r_ = tl.req
+        calls.append(("host", r_["n"]))
+        tl.req = None
+        return 2000 + r_["n"] % 997, None
+
+    tl.finish_device, tl.finish_host = finish_device, finish_host
+    orig_prefill = rt.prefill_chunk
+
+    def prefill(*a, **k):  # (the final chunk replayed: last_out is the key's kept output, trace-owned)
+        orig_prefill(*a, **k)
+        rt.last_out_traced = False
+        if rt.keep_last_out:
+            key = Key(CH, "zone_p+out")
+            if key not in ts.traces:
+                ts.traces[key] = type("R", (), {})()
+                ts.traces[key].out = rt.last_out
+                kept["out"] = rt.last_out
+            else:
+                ft.deallocate(rt.last_out)  # (the fake made a new one: the trace's kept output stands for it)
+            rt.last_out, rt.last_out_traced = ts.traces[key].out, True
+
+    rt.prefill_chunk = prefill
+    pp = pp_of(be)
+    rt.ptrace_capture = True  # (the boot capture pass: the finish trace captured right after the final key)
+    out = serve(pp, 2, "c1", toks(1, 6000))
+    assert out[2][0] == 2000 + 6000 % 997
+    assert ("capture", "zone_p+out+fin") in ts.log and ("run", "zone_p+out+fin") in ts.log
+    assert kept["out"].is_allocated(), "a trace-owned last_out was freed"
+    assert rt.last_out is None and not rt.last_out_traced
+    rt.ptrace_capture, ts.frozen = False, True
+    ts.log.clear()
+    calls.clear()
+    out = serve(pp, 3, "c2", toks(2, 6000))
+    assert out[3][0] == 2000 + 6000 % 997 and ts.log == [("run", "zone_p+out+fin")]
+    assert [c[0] for c in calls] == ["check", "host"], "a replay runs no device-half Python"
+    assert kept["out"].is_allocated() and be.stats["finish_traced"] == 2
+    # a final key with no finish trace after the freeze: PTail.finish (eager), last_out still the trace's
+    del ts.traces[Key(CH, "zone_p+out+fin")]
+    tl.log.clear()
+    out = serve(pp, 4, "c3", toks(3, 6000))
+    assert out[4][0] == 1000 + 6000 % 997 and tl.log[-1][0] == "finish" and be.stats["finish_eager"] == 1
+    assert kept["out"].is_allocated()

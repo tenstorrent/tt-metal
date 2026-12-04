@@ -119,7 +119,10 @@ def test_ring_carry_fixed_one_program_set(monkeypatch):
     wc = object.__new__(A.TtWindowCache)
     wc.geo = types.SimpleNamespace(tp=8, sp=4)
     wc.mesh = None
-    wc.tables = types.SimpleNamespace(carry_ids=T((1, WINDOW), 1), carry_zero=T((32, 512), 2), carry_ids_cur=None)
+    # (a real WindowTables shell: _ring_carry_fixed writes its ids through WindowTables.write_carry_ids since trace B step 3, 16117e7962e)
+    wc.tables = object.__new__(A.WindowTables)
+    wc.tables.mesh, wc.tables.carry_ids, wc.tables.carry_zero = None, T((1, WINDOW), 1), T((32, 512), 2)
+    wc.tables.carry_ids_cur = None
     wc._gather_all = lambda t: (rec("gather", t.shape), new([1, 1, chips * t.shape[2], t.shape[3]]))[1]
     sigs = set()
     g = torch.Generator().manual_seed(1)

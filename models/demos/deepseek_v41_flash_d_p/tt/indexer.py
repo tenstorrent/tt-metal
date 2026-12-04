@@ -195,6 +195,19 @@ def _upload(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, dims=None):
     )
 
 
+def zone_ix_trace_on() -> bool:
+    """pone perf-trace trace B (audit_trace.md §15.1 step 1; PONE_P_TRACE_ZONE_IX=1, default off until its device check): the candidate
+    source (layer 20) and re-index (24-36) indexers, which run on zone chunks only, take the trace-safe metadata form too (score start /
+    kv_len and the top-k valid lengths as chunk scalars), on their INDEXER_GLUE=on path (the only one without kv_len-shaped ops).
+    """
+    return os.environ.get("PONE_P_TRACE_ZONE_IX", "0") == "1"
+
+
+def _zone_cs(mesh, glue: bool):
+    """the chunk scalars for a candidate / re-index indexer (``zone_ix_trace_on`` and INDEXER_GLUE=on), else None (host scalars)"""
+    return chunk_scalars.instance(mesh) if glue and zone_ix_trace_on() else None
+
+
 class TtIndexer:
     """indexer step of one index-source layer that owns its index keys (enc_source). ``setup(cache)`` once per
     served index-key cache capacity (load time), then ``__call__(x, qr, start, cache)`` per chunk: attn_norm
@@ -277,7 +290,8 @@ class TtIndexer:
             self._ag_fixed = [ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)]
         # pone perf-trace Blocker 2 (PONE_P_TRACE=1): the score's start / kv_len and the top-k's valid length as device
         # scalars (tt/chunk_scalars.py, declared per capacity in ``setup``: load time). Plain TtIndexer only (the
-        # source layers 2 / 8 / 14 of trace A); the candidate / re-index subclasses (the tail) keep the host values.
+        # source layers 2 / 8 / 14 of trace A); the candidate / re-index subclasses (the tail) keep the host values unless
+        # PONE_P_TRACE_ZONE_IX=1 (trace B, their glue path: _zone_cs in their __init__).
         self._cs = chunk_scalars.instance(mesh) if type(self) is TtIndexer else None
         self._vl = None  # (the call's kv_len tensor, its block count tensor or None): scores -> topk_of
         self.topology = ttnn.Topology.Linear  # FABRIC_2D: no wrap assumed on the SP axis (every box)
@@ -759,6 +773,9 @@ class TtCandidateIndexer(TtIndexer):
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
         assert ratio == 1, "the candidate pool is over key positions (the candidate source is ratio 1)"
+        self._cs = _zone_cs(
+            mesh, self.glue
+        )  # (trace B §15.1: the zone class's metadata form; None = host scalars as before)
         self.block, self.ctopk = cfg.cand_block, cfg.cand_topk_blocks
         assert 16 <= self.ctopk <= 2048 and self.ctopk % 16 == 0, self.ctopk  # topk_large_indices' k range
         assert 32 % self.block == 0, self.block  # kv_len (a multiple of 32) holds whole blocks
@@ -777,6 +794,11 @@ class TtCandidateIndexer(TtIndexer):
         t = self._capacity(cache)
         nb = -(-(t // self.block) // 32) * 32
         if self.glue:
+            if self._cs is not None:  # (trace B: the candidate top-k's valid block count kv_len / block, load time)
+                self._cs.declare(
+                    ("ix_nblk", self.ratio, t, self.chunk, self.block),
+                    chunk_scalars.ix_bsel_blocks(self.ratio, t, self.chunk, self.block),
+                )
             if t not in self._bmax:  # written by every call's score op (block_max_out), read by the top blocks
                 self._bmax[t] = ttnn.allocate_tensor_on_device(
                     ttnn.Shape([1, 1, self.sq, nb]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
@@ -831,11 +853,24 @@ class TtCandidateIndexer(TtIndexer):
         in bf16: the same selection) -> bf16 (exact) -> top ctopk blocks of the first kv_len / 8."""
         nbv = kv_len // self.block
         bm = self._bmax[t]
+        # (trace B §15.1: with the metadata form on (scores set ``_vl``), the valid block count is the chunk scalar kv_len / block)
+        nbt = self._cs.scalar(("ix_nblk", self.ratio, t, self.chunk, self.block)) if self._vl is not None else None
         if nbv >= self.ctopk or self._short_fixed(bm):
             rm = cores.typecast(bm, ttnn.bfloat16, memory_config=DRAM)
-            out = topk_large_indices(rm, k=self.ctopk, valid_length=nbv)
+            if nbt is not None:
+                out = topk_large_indices(rm, k=self.ctopk, valid_length_tensor=nbt)
+            else:
+                out = topk_large_indices(rm, k=self.ctopk, valid_length=nbv)
             dealloc(rm)
-            if nbv < self.ctopk and TtCandidateIndexer._SHORT_OK[0] is None and not self._check_short(bm, nbv, out):
+            from .p_trace_set import capturing
+
+            # (the one-time check reads the device: never inside a capture; the eager chunks before it ran it)
+            if (
+                nbv < self.ctopk
+                and TtCandidateIndexer._SHORT_OK[0] is None
+                and not capturing()
+                and not self._check_short(bm, nbv, out)
+            ):
                 dealloc(out)
                 return self._candidates_padded(bm, nbv)
             return out
@@ -963,6 +998,9 @@ class TtReindexer(TtIndexer):
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
         assert ratio == 1, "the re-index layers score the candidate source's key positions (ratio 1)"
+        self._cs = _zone_cs(
+            mesh, self.glue
+        )  # (trace B §15.1: the zone class's metadata form; None = host scalars as before)
         self.block, self.ctopk = cfg.cand_block, cfg.cand_topk_blocks
         assert 32 % self.block == 0, self.block  # kv_len (a multiple of 32) holds whole blocks
         self.src = _upload(mesh, torch.zeros(1, 1, self.sq, self.ctopk), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)

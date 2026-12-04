@@ -250,6 +250,25 @@ def fake_page_copy(tt):
     return pc
 
 
+def fake_page_copy_ind(tt, tail):
+    """trace mode's indirect page copy on the fake: every Ind evaluated on the words of PTail's own table (replicated), then the
+    direct copy; the signature records the Ind specs (the program's static slots), never their values"""
+    from models.demos.deepseek_v41_flash_d_p.tt.indirect import Ind
+
+    base = fake_page_copy(tt)
+
+    def pci(src, dst, s0, d0, n):
+        words = [int(v) for v in tail.ttab.d[(0, 0)].reshape(-1).tolist()]
+        spec = tuple((v.word, v.shift, v.mul, v.add) if isinstance(v, Ind) else int(v) for v in (s0, d0, n))
+        tt.sig.append(("page_copy_ind", src.dtype, src.layout, dst.layout, spec))
+        val = lambda v: v.value(words) if isinstance(v, Ind) else int(v)  # noqa: E731
+        sig_before = len(tt.sig)
+        base(src, dst, val(s0), val(d0), val(n))
+        del tt.sig[sig_before:]  # (the direct copy's own record: not this program's)
+
+    return pci
+
+
 class FakeCC:
     """the mesh collectives on the fake: gather over an axis (concat in axis order), allsum over every chip"""
 
@@ -695,8 +714,188 @@ class _Head:
     ],
 )
 def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
+    _ptail_e2e(chunk, n, split, defer, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "chunk,n,split,sizes",
+    [
+        (5120, 5120 * 2 + 77, False, None),
+        (5120, 12017, True, None),  # (T-stair step 0: a short non-zone chunk before the zone)
+        (1024, 1024 * 3 + 64, False, None),  # (a zone of 3 chunks: two hold no tap row / not n - 1)
+        (1024, 1717, False, (5120, 1024)),  # (the 1024 lane of a multi-size sink)
+        (5120, 100, False, (5120, 1024)),
+    ],
+)
+def test_ptail_trace_mode_end_to_end(chunk, n, split, sizes, monkeypatch):
+    """PONE_TAIL_TRACE=1 (pone trace B): the per-chunk host half in begin_chunk (select ids, PTail's row words, bookkeeping), the
+    in-chunk hooks device-only (taps always in a zone chunk, the projection row by indirect copies), the head row by the same
+    words: the same taps / first token / prev_cs as the direct path"""
+    _ptail_e2e(chunk, n, split, False, monkeypatch, sizes=sizes, warm_first=True, trace=True)
+
+
+def test_ptail_trace_mode_hooks_are_device_only_and_position_independent(monkeypatch):
+    """trace mode: no host write inside layer_in / proj_rows, and every zone chunk's hook ops (with or without tap rows, holding n - 1
+    or not, at any start) are the same program sequence: one trace serves them all; an unprepared zone chunk is refused
+    """
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    writes = []
+    real_w = tt.copy_host_to_device_tensor
+    tt.copy_host_to_device_tensor = lambda h, d: (writes.append(1), real_w(h, d))[1]
+    sigs = []
+    for n in (1024 * 3 + 64, 2900):
+        plan = PT.zone_plan(n, 1024, R=3072)
+        tail.bind(5, n)
+        for lo, hi, last in plan:
+            tail.begin_chunk(lo, 1024, last)
+            w0, s0 = len(writes), len(tt.sig)
+            for L in (2, 8, 14):
+                p = _sp_rows(tt, torch.randn(1024, 1024), 1024)
+                tail.proj_rows(L, p, lo)
+                tt.deallocate(p)
+            for L in PT.TAP_LAYERS:
+                if last is None:
+                    h = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), None)
+                    tail.layer_in(L, h, lo, hi)
+                    tt.deallocate(h.streams)
+            assert len(writes) == w0, f"a host write inside the chunk at {lo}"
+            if last is None:
+                sigs.append(tuple(tt.sig[s0:]))
+            else:
+                assert len(tt.sig) == s0, "a non-zone chunk runs tail ops (trace A's graph would change)"
+        tail.unbind()
+    assert len(sigs) >= 4 and all(x == sigs[0] for x in sigs), "zone chunks differ in their tail ops"
+    tail.bind(5, 1500)
+    h = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), None)
+    with pytest.raises(RuntimeError, match="not prepared"):  # allow-pytest.raises: host error, G0
+        tail.layer_in(37, h, 1024, 1500)
+    tail.unbind()
+
+
+@pytest.mark.parametrize(
+    "chunk,n,split,warm_first",
+    [
+        (1024, 1717, False, True),  # (the 1024 lane: a cold request <= 2048, the taps across its two chunks)
+        (1024, 1024 + 64, False, False),
+        (1024, 600, False, True),  # (one partial chunk)
+        (5120, 12017, True, True),  # (the main size of the same multi-size sink)
+    ],
+)
+def test_ptail_multi_size(chunk, n, split, warm_first, monkeypatch):
+    """pone M1, the 1024 lane: ONE sink built for sizes (5120, 1024) (PONE_P_SIZES) serves a request at either size, bound with
+    bind(chunk=): the same taps / first token / prev_cs as a sink built for that size alone; warm builds both geometries first
+    """
+    _ptail_e2e(chunk, n, split, False, monkeypatch, sizes=(5120, 1024), warm_first=warm_first)
+
+
+def test_ptail_multi_size_refusals():
+    """a size not built is refused at bind; a chunk of another size than the bound one is refused at the tap hook (its own rows would be
+    read as the bound geometry's); the geometry returns to the main size after a request"""
+    tt = FakeTT()
+    m, D = _tap_model(tt), 1024
+    tail = PT.PTail(m, 5120, tt=tt, cc=FakeCC(tt), d_model=D, sizes=(1024,))
+    assert tail.sizes == (5120, 1024) and tail.chunk == 5120 and tail.B == 160
+    with pytest.raises(ValueError, match="not built"):  # allow-pytest.raises: host error, G0
+        tail.bind(5, 2000, chunk=2048)
+    assert tail.req is None
+    tail.bind(5, 1717, chunk=1024)
+    assert (tail.chunk, tail.B) == (1024, 32)
+    wrong = _H(_own(tt, _bf(torch.randn(5120, 4 * D)), 5120, "bf16"), None)  # (a 5120 chunk's own rows: 160 a chip)
+    with pytest.raises(RuntimeError, match="own rows"):  # allow-pytest.raises: host error, G0
+        tail.layer_in(37, wrong, 1024, 1717)
+    tail.unbind()
+    assert (tail.chunk, tail.B, tail.req) == (5120, 160, None)
+
+
+def test_ptail_trace_mode_finish_device_is_request_independent(monkeypatch):
+    """trace mode, part 4: finish_device (taps scatter, head row, sample, prev_cs) makes no host write and runs the same op sequence for
+    requests of different users, lengths and final-chunk starts (its inputs are device data written at bind / begin_chunk): one finish
+    trace per final-chunk key serves every request; finish_host reads after it"""
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+
+    def scatter(stash, src, ids, base_offset=0):
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.scatter = scatter
+    tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    writes = []
+    real_w = tt.copy_host_to_device_tensor
+    tt.copy_host_to_device_tensor = lambda h, d: (writes.append(1), real_w(h, d))[1]
+    sigs, toks = [], []
+    for user, n in ((5, 1717), (2, 700), (7, 3100)):
+        plan = PT.zone_plan(n, 1024, R=3072)
+        tail.bind(user, n)
+        for lo, hi, last in plan:
+            tail.begin_chunk(lo, 1024, last)
+            for L in (2, 8, 14):
+                p = _sp_rows(tt, torch.randn(1024, 1024), 1024)
+                tail.proj_rows(L, p, lo)
+                tt.deallocate(p)
+        lo = plan[-1][0]
+        out = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
+        w0, s0 = len(writes), len(tt.sig)
+        tok_t, logits = tail.finish_device(out)
+        assert len(writes) == w0, "a host write inside finish_device"
+        sigs.append(tuple(tt.sig[s0:]))
+        tok, row = tail.finish_host(tok_t, logits)
+        toks.append(tok)
+        assert m.tap_n[user] == n and tail.req is None
+        tt.deallocate(out.streams)
+        tt.deallocate(out.pre)
+    assert all(x == sigs[0] for x in sigs), "finish_device's ops differ between requests"
+
+
+def _tap_model(tt, D=1024, U=2):
+    pieces = D // PT.ROW_W
+    S10 = U * 128 * pieces
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=U, tap_n={}, mc=None, ccl=None)
+    m.sink = types.SimpleNamespace(
+        taps=types.SimpleNamespace(
+            Ud=U,
+            S10=S10,
+            stash=tt.from_torch(
+                torch.zeros(ROWS, 1, 3 * S10, PT.ROW_W),
+                dtype="bf16",
+                layout="rm",
+                device=1,
+                mesh_mapper=("shard", (0, None)),
+            ),
+        )
+    )
+    m.attns = {
+        L: types.SimpleNamespace(
+            prev_cs=tt.from_torch(
+                torch.zeros(1, 1, ROWS * U, 1024),
+                dtype="f32",
+                layout="tile",
+                device=1,
+                mesh_mapper=("shard", (2, None)),
+            )
+        )
+        for L in (2, 8, 14)
+    }
+    m.head = _Head(tt, D)
+    return m
+
+
+def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False, trace=False):
     # (defer: DSV41_PONE_DEFER_READ=1, pone wire: the first token / logits read non-blocking, resolved by PendingFirst.result())
     monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1" if defer else "0")
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1" if trace else "0")
     torch.manual_seed(1)
     tt = FakeTT()
     if defer:  # (the fake's data is in place at once: the read hands the tensor itself, the event is a no-op)
@@ -730,7 +929,11 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
     }
     m.attns[20] = types.SimpleNamespace()
     m.head = _Head(tt, D)
-    tail = PT.PTail(m, chunk, tt=tt, cc=cc, d_model=D)
+    if sizes:  # (one sink for every size: the main is the largest, this request binds its own)
+        tail = PT.PTail(m, max(sizes), tt=tt, cc=cc, d_model=D, sizes=sizes)
+        assert chunk in tail.sizes
+    else:
+        tail = PT.PTail(m, chunk, tt=tt, cc=cc, d_model=D)
 
     def scatter(stash, src, ids, base_offset=0):
         tt._need(stash, src, ids)
@@ -741,6 +944,8 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
 
     tail.scatter = scatter
     tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    assert tail.trace == trace
     persistent = set(tt.live)
     # the request's natural-order data
     S = -(-n // chunk) * chunk + chunk  # (a split grid's chunks start off the chunk grid: rows to lo + chunk)
@@ -750,9 +955,16 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
     proj = {L: torch.randn(S, 1024) for L in (2, 8, 14)}
     plan = PT.zone_plan(n, chunk, R=3072, split=split)
     assert not split or sum(1 for *_, last in plan if last is None) == 1
-    tail.bind(user, n, want_logits=defer)
+    if warm_first:  # (every size's programs before the request, as before rel7's first capture)
+        tail.warm(pre_w=24)
+        assert set(tt.live) == persistent, "warm left temporaries"
+        assert (tail.chunk, tail.req) == (tail.main, None)
+        assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf) and m.tap_n == {}
+    tail.bind(user, n, want_logits=defer, chunk=chunk if sizes else None)
+    assert (tail.chunk, tail.B) == (chunk, chunk // (ROWS * COLS))
     out = None
     for lo, hi, last in plan:
+        tail.begin_chunk(lo, chunk, last)  # (P's begin_chunk hook: a no-op on the direct path)
         for L in (2, 8, 14):
             p = _sp_rows(tt, proj[L][lo : lo + chunk], chunk)
             tail.proj_rows(L, p, lo)
@@ -811,6 +1023,7 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
             assert torch.equal(v[0, 0], ref), (L, k)
     # ---- the buffers are zero again for the next request
     assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf)
+    assert tail.chunk == tail.main and tail.req is None  # (back at the main geometry)
 
 
 def test_ptail_refuses_missing_prev_cs_row():
@@ -882,8 +1095,9 @@ class _Sink:
     def __init__(self):
         self.calls = []
 
-    def bind(self, user, n, want_logits, dry=False):
+    def bind(self, user, n, want_logits, dry=False, chunk=None):
         self.calls.append(("bind", user, n, want_logits))
+        self.bound_chunk = chunk  # (run_request binds at the model's chunk size: a PONE_P_SIZES sibling's own geometry)
 
     def layer_in(self, i, h, lo, end):
         if i in PT.TAP_LAYERS:
@@ -914,6 +1128,7 @@ def test_run_request(chunk, n):
     assert tok == 7 and row is None and plan == PT.zone_plan(n, chunk)
     assert p.begins == [(lo, last) for lo, _, last in plan] and st.notes == [(lo, hi) for lo, hi, _ in plan]
     assert sink.calls[0] == ("bind", 3, n, True)
+    assert sink.bound_chunk == chunk  # (bound at the model's own size)
     fin = sink.calls[-1]
     assert fin[0] == "finish" and fin[2] == plan[-1][0] and fin[1][1:3] == (plan[-1][0], 39), fin
     # the tap layers' inputs were offered on every chunk (the sink filters), in layer order

@@ -165,10 +165,15 @@ class _HostBook:
     WindowRing.plan (ring and pin: the blocks' positions / owners), TtWindowCache.skip / computed / _after_ring_write,
     with every position argument made relative to the chunk; the positional assignments rtail_end / snap_cap (their
     values relative to the chunk); the compress caches' version bumps (deltas). Positions shift by the replay's start
-    minus the capture's: exact for whole chunks (every position the chunk writes moves with it)."""
+    minus the capture's: exact for whole chunks (every position the chunk writes moves with it).
+    ``partial`` (trace B, audit_trace.md §15.3: a chunk ending before start + chunk): the ring / pin plan calls, _after_ring_write and
+    the snapshot state depend on the end; apply() recomputes them from the replay's (start, end) (TtWindowCache.book_own_write /
+    book_snapshot) instead of shifting the capture's, and stop() checks that those recompute exactly what the capture recorded
+    (``ok`` False otherwise: the key is not replayed)."""
 
-    def __init__(self, st, layers, start: int, end: int):
+    def __init__(self, st, layers, start: int, end: int, partial: bool = False):
         self.s0, self.e0 = int(start), int(end)
+        self.partial, self.ok, self.why = bool(partial), True, None
         self.calls = []  # (layer, ring attr or None, method, args)
         self.assign = {}  # (layer, attr) -> value relative to s0, or None
         self.versions = {}  # (src, cache attr) -> delta
@@ -238,13 +243,48 @@ class _HostBook:
                     self.tails[(i, a)] = (int(v[0]) - self.s0, v[1])
                 else:  # (a chunk-allocated tail: never re-keyed; the next chunk reads its carry from the cache)
                     self.tails[(i, a)] = None
+        if self.partial:
+            self._check_partial(st)
         self._st = None
+
+    def _check_partial(self, st) -> None:
+        """trace B: the recompute (book_own_write / book_snapshot, idempotent at the capture's own (start, end)) must give exactly the
+        plan calls and snapshot state the capture recorded; else not replayable"""
+        self.booked = sorted({i for i, rn, name, _ in self.calls if name in ("plan", "_after_ring_write")})
+        self.snapped = sorted(i for (i, a), v in self.assign.items() if a == "snap_cap" and v is not None)
+        for i in self.booked:
+            c = st.window[i]
+            rec = [(rn, tuple(args)) for j, rn, name, args in self.calls if j == i and name == "plan"]
+            got = [(rn, tuple(args)) for rn, args in c.book_own_write(self.s0, self.e0)]
+            if rec != got:
+                self.ok, self.why = (
+                    False,
+                    f"layer {i}: the capture's plan calls {rec[:3]} != book_own_write's {got[:3]}",
+                )
+                return
+        for i in self.snapped:
+            c = st.window[i]
+            before = (c.snap_cap, c.snap_missing)
+            c.book_snapshot(self.e0)
+            if (c.snap_cap, c.snap_missing) != before:
+                self.ok, self.why = (
+                    False,
+                    f"layer {i}: snapshot state {before} != book_snapshot's {(c.snap_cap, c.snap_missing)}",
+                )
+                return
 
     _POS = {"plan": (1, 3), "skip": (0, 1), "computed": (0, 1), "_after_ring_write": (0,)}
 
     def apply(self, model, st, start: int, end: int) -> None:
         d = int(start) - self.s0
+        booked = set(self.booked) if self.partial else set()
+        for i in sorted(
+            booked
+        ):  # (trace B: a partial chunk's end-dependent ring / pin bookkeeping at this replay's end)
+            st.window[i].book_own_write(int(start), int(end))
         for i, rn, name, args in self.calls:
+            if i in booked and name in ("plan", "_after_ring_write"):
+                continue
             c = st.window[i]
             obj = getattr(c, rn) if rn else c
             a = list(args)
@@ -253,6 +293,9 @@ class _HostBook:
                     a[k] = int(a[k]) + d
             getattr(obj, name)(*a)
         for (i, a), v in self.assign.items():
+            if self.partial and a == "snap_cap" and v is not None:
+                st.window[i].book_snapshot(int(end))  # (trace B: the cap and the missing rows follow this replay's end)
+                continue
             setattr(st.window[i], a, None if v is None else v + int(start))
         for (src, a), dv in self.versions.items():
             x = getattr(st.compress[src], a)
@@ -309,10 +352,36 @@ def _ring_carry_blocked() -> bool:
     """pone perf-trace §14.2: since F-S10 (59f320e77d7) an eager carry read takes the fixed path (_ring_carry_fixed) and a
     capture the page-copy / slice path, whose programs no eager chunk builds: a capture of a chunk that reads its carry from
     the ring stops with 'Cannot load new binaries during trace capture' [M .46 ra_dev 12-04 00:32Z]. Such a chunk is not
-    captured (eager) while DS41_RING_CARRY_FIXED=1 (default); PONE_P_TRACE_RING_CARRY=1: TEST ONLY, captured anyway."""
-    if os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1":
+    captured (eager) while DS41_RING_CARRY_FIXED=1 (default), unless PONE_P_TRACE_RING_CARRY=1 (trace B step 3, §15.4: the capture
+    takes the fixed read too, its carry ids written before each capture / replay: _ring_carry_traced)."""
+    if _ring_carry_traced():
         return False
     return os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"  # (= attention.ring_carry_fixed_on)
+
+
+def _ring_carry_traced() -> bool:
+    """trace B step 3: PONE_P_TRACE_RING_CARRY=1 with F-S10's fixed read on (= attention.ring_carry_trace_on and ring_carry_fixed_on)"""
+    return os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1" and os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"
+
+
+def _prewrite_carry_ids(st, start: int, reads) -> str | None:
+    """trace B step 3 (PONE_P_TRACE_RING_CARRY=1): before a traced chunk that reads its window carry from the ring (``reads``: the
+    layers, _ring_reads), F-S10's carry id table(s) <- the ids of this start (TtWindowCache.carry_ids_at), so the captured fixed read
+    needs no h2d inside the trace and a replay reads this chunk's rows. -> None, or why not (layers sharing a table with other ids:
+    the eager path rewrites the table between them, a trace cannot)."""
+    import torch
+
+    by_tables = {}
+    for i in reads:
+        c = st.window[i]
+        ids = c.carry_ids_at(int(start))
+        hit = by_tables.get(id(c.tables))
+        if hit is not None and not torch.equal(hit[1], ids):
+            return f"carry ids differ across layers sharing a table (layer {i})"
+        by_tables[id(c.tables)] = (c.tables, ids)
+    for tb, ids in by_tables.values():
+        tb.write_carry_ids(ids)
+    return None
 
 
 def _bsel_at(model, st, start: int) -> bool:
@@ -369,6 +438,9 @@ class DS41PrefillRuntime:
         # pone perf-trace (relpf/pone/audit_trace.md §9.5): P's chunk traces, off unless enable_ptraces() is called
         self.ptraces = None  # tt/p_trace_set.PTraceSet
         self.ptrace_capture = False  # True: an eligible chunk whose key has no trace yet is captured (then replayed)
+        self.last_out_traced = (
+            False  # (trace B §15.5: last_out is a final-chunk trace's kept output: read it, never free it)
+        )
         self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
         self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
         self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
@@ -516,9 +588,20 @@ class DS41PrefillRuntime:
             self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
             return False
         book = self._ptrace_books.get(key)
+        if book is not None and not book.ok:  # (trace B: its host bookkeeping cannot be recomputed at another end)
+            self.ptrace_why["host book not replayable"] = self.ptrace_why.get("host book not replayable", 0) + 1
+            return False
         if book is not None and book.slot_state is not st:  # (a capture bakes its slot's slab / window buffers: §11)
             self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
+        if (
+            _ring_carry_traced()
+        ):  # (trace B step 3: a ring-carry chunk's carry ids, written before its capture / replay)
+            reads = _ring_reads(st, start)
+            why = _prewrite_carry_ids(st, start, reads) if reads else None
+            if why is not None:
+                self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
+                return False
         host = ttnn.from_torch(
             ids.reshape(-1).long().clamp(0, model.vocab - 1).to(torch.int32).reshape(model.sp, model.chunk // model.sp),
             dtype=ttnn.uint32,
@@ -531,6 +614,9 @@ class DS41PrefillRuntime:
         if hasattr(model, "wait_engram"):  # (ENGRAM_ASYNC: the rows' h2d copy runs on a worker thread; it must land
             model.wait_engram()  # before the capture / replay: no write may happen during a capture)
         buf, layers = self._ptrace_ids, list(self.layer_ids)
+        # (trace B, §15.5: a final-chunk key with keep_last_out keeps the last layer's output as the trace's kept output; after every
+        #  replay ``last_out`` is that same DevH, trace-owned: the caller reads it (tail.finish) and must not free it)
+        keep = str(key.kind).endswith("+out")
 
         def device_half():
             h = model.embed(None, start, dev_ids=buf)
@@ -538,22 +624,30 @@ class DS41PrefillRuntime:
                 h2 = model.layer(i, h, start, st, end=run_end)
                 model.free(h)
                 h = h2
-            model.free(h)
-            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it, inside the trace)
-            return None
+            if not keep:
+                model.free(h)
+            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it but the kept output, inside the trace)
+            return h if keep else None
+
+        def kept_out(ok):
+            if ok and keep:
+                self.last_out, self.last_out_traced = ts.traces[key].out, True
+            return ok
 
         if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
-            book = _HostBook(st, layers, start, run_end)
+            book = _HostBook(st, layers, start, run_end, partial=int(run_end) < int(start) + int(key.chunk))
             try:
                 ts.capture(key, lambda: None, device_half, graph_check=getattr(ts, "graph_check", False))
             finally:
                 book.stop()
             self._ptrace_books[key] = book
-            return ts.run(key, lambda: None)
+            if not book.ok:
+                print(f"PONE_PTRACE {key}: host book not replayable ({book.why}); the key runs eager", flush=True)
+            return kept_out(ts.run(key, lambda: None))
         ok = ts.run(key, lambda: None)
         if ok:  # (a replay runs no Python: the chunk's host bookkeeping, as its capture recorded it, at this start)
             self._ptrace_books[key].apply(model, st, start, run_end)
-        return ok
+        return kept_out(ok)
 
     # ------------------------------------------------------------------ engine hooks
     def set_layer_completion_sink(self, sink) -> None:
@@ -699,7 +793,7 @@ class DS41PrefillRuntime:
         if getattr(
             self, "keep_last_out", False
         ):  # (P1D T1: the caller takes the last layer's output, DevH, and frees it)
-            self.last_out = h
+            self.last_out, self.last_out_traced = h, False
         else:
             model.free(h)
         if V is not None:

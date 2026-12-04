@@ -502,6 +502,29 @@ def row_site(pos: int, start: int, chunk: int, sp: int, tp: int, own: bool = Tru
     return q, l, l // 32 * 32
 
 
+def trace_mode() -> bool:
+    """PONE_TAIL_TRACE=1 (pone trace B, default off): the sink's in-chunk work is device-only and position-independent (its host
+    writes and bookkeeping in ``begin_chunk``, P's chunk host half), so a zone / final chunk with the sink bound can be captured
+    """
+    return os.environ.get("PONE_TAIL_TRACE", "0") == "1"
+
+
+ROW_WORDS = 7  # PTail's own table: the row words of o = the chunk-local offset of the request's last row (row_words)
+
+
+def row_words(o: int, chunk: int, sp: int, tp: int) -> list:
+    """trace mode: the page-copy offsets of chunk-local row ``o`` as words of PTail's own table (Ind(word, mul=pages a tile row)):
+    own rows (block B = chunk / (sp tp)): [l // 32, q % tp, q // tp, l % 32] (q = o // B, l = o % B); the SP row layout (block
+    b = chunk / sp): [l' // 32, q', l' % 32] (q' = o // b, l' = o % b). The same values ``row_site`` gives the direct path.
+    """
+    o, chunk = int(o), int(chunk)
+    assert 0 <= o < chunk, (o, chunk)
+    B, b = own_block(chunk, sp, tp), chunk // sp
+    q, l = o // B, o % B
+    q2, l2 = o // b, o % b
+    return [l // 32, q % tp, q // tp, l % 32, l2 // 32, q2, l2 % 32]
+
+
 def prev_cs_mask(user: int, U: int, rows: int) -> torch.Tensor:
     """[1, 1, rows U, 1] fp32: 1 at the decode user (prev_cs rows are sharded over the mesh rows, U a row), else 0."""
     m = torch.zeros(1, 1, rows * U, 1)
@@ -561,16 +584,33 @@ class PTail:
 
     ``chunk``: P's chunk size (its own-rows block B = chunk / 32 on 4x8). ``tt`` / ``cc``: ttnn and the collectives (PCollectives; fakes in
     the CPU test). ``tap_layers`` / ``cs_layers``: what P's model runs (taps need 37-39, prev_cs the ratio-2 sources).
+    ``sizes`` (pone M1, the 1024 lane: PONE_P_SIZES=5120,1024): every chunk size P serves; ``chunk`` is the main one. One sink for all of
+    them: the load-time buffers (tap rows, select ids, prev_cs rows, the zero row) do not depend on the chunk, the geometry does (own-rows
+    block B, the tap select ids, the row sites): ``bind(..., chunk=)`` picks the request's size, ``warm`` builds every size's programs.
     """
 
-    def __init__(self, m, chunk: int, tt=None, cc=None, d_model: int = 5120, hc: int = 4, cs_width: int = 2 * HEAD_DIM):
+    def __init__(
+        self,
+        m,
+        chunk: int,
+        tt=None,
+        cc=None,
+        d_model: int = 5120,
+        hc: int = 4,
+        cs_width: int = 2 * HEAD_DIM,
+        sizes=None,
+    ):
         if tt is None:
             import ttnn as tt
         self.tt, self.m, self.md = tt, m, m.md
         self.rows, self.cols = tuple(self.md.shape)  # = P's (SP, TP) on the same mesh
         self.cc = cc if cc is not None else PCollectives(self.md)
-        self.chunk, self.D, self.hc, self.cs_w = int(chunk), int(d_model), int(hc), int(cs_width)
-        self.B = own_block(self.chunk, self.rows, self.cols)
+        self.D, self.hc, self.cs_w = int(d_model), int(hc), int(cs_width)
+        self.main = int(chunk)
+        self.sizes = tuple(sorted({int(c) for c in (sizes or ())} | {self.main}, reverse=True))
+        for c in self.sizes:
+            own_block(c, self.rows, self.cols)  # (every size a whole number of tile rows a chip)
+        self._geom(self.main)
         self.U = int(m.U)
         self.taps = getattr(
             getattr(m, "sink", None), "taps", None
@@ -601,6 +641,42 @@ class PTail:
             mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, 1), mesh_shape=(self.rows, self.cols)),
         )
         self.cs_buf = {L: zeros([1, 1, 1, self.cs_w], tt.float32, tt.TILE_LAYOUT) for L in self.cs_layers}
+        # trace mode (PONE_TAIL_TRACE=1): PTail's own scalar table (uint32 [1, 64], one page, replicated; the row words of the bound
+        # request's last row in the current chunk, written by begin_chunk) read by its indirect page copies (P's PageCopy with this
+        # table: P's ChunkScalars words stay untouched)
+        self.trace = trace_mode()
+        self.ttab = None
+        if self.trace:
+            self.ttab = tt.from_torch(
+                torch.zeros(1, 64, dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=rep,
+            )
+        # (trace mode, part 4: the finish's per-request inputs as device data, written at bind: the taps' stash ids, the prev_cs mask)
+        self.stash_ids = self.cs_mask = None
+        if self.trace and self.tap_buf:
+            self.stash_ids = tt.from_torch(
+                torch.full((self.rows, TAP_ROWS * (self.D // ROW_W)), -1, dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+        if self.trace and self.cs_layers:
+            self.cs_mask = tt.from_torch(
+                torch.zeros(1, 1, self.rows * self.U, 1),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
+        self._pcis = {}  # (trace mode) source / destination geometry -> PageCopy with self.ttab
+        self.page_copy_ind = None  # (the CPU test's fake of the indirect page copy)
         self.req = None
         self.stats = {}
         # (pone wire, DSV41_PONE_DEFER_READ=1, composed under DSV41_PONE: ``finish`` enqueues the first token / logits reads non-blocking right behind
@@ -610,18 +686,31 @@ class PTail:
         self.page_copy = None  # (P's tt/page_copy.page_copy; the CPU test's fake)
         self.probe = None  # (a test's hook: probe(label, [spec of the step's caller tensors]) after each sink step: program-cache tracking)
 
+    def _geom(self, chunk: int) -> None:
+        """The geometry the sink works on now: the bound request's chunk size (bind), else the main one."""
+        self.chunk = int(chunk)
+        self.B = own_block(self.chunk, self.rows, self.cols)
+
     def _probe(self, label: str, *ts) -> None:
         if self.probe is not None:
             self.probe(label, [spec_of(t) for t in ts])
 
     # ---- host
-    def bind(self, user: int, n: int, want_logits: bool = False, dry: bool = False) -> None:
+    def bind(self, user: int, n: int, want_logits: bool = False, dry: bool = False, chunk: int | None = None) -> None:
         """Before the request's first chunk: decode user ``user`` (mesh row user // U), prompt length ``n`` (the first token is
         sampled from position n - 1). ``dry``: every op of a real request runs on P's real tensors but nothing is written (stash ids all
         SKIP, the prev_cs mask all zero, tap_n untouched): the warm-up request before rel7's first capture builds every sink program with
-        the real tensors' specs (wire F-W2 / store F-S10; the integration's junk warm request)."""
+        the real tensors' specs (wire F-W2 / store F-S10; the integration's junk warm request). ``chunk``: the P chunk size every chunk
+        of this request runs at (one of ``sizes``; None: the main one)."""
         assert self.req is None, f"PTail: request {self.req} still bound"
+        c = self.main if chunk is None else int(chunk)
+        if c not in self.sizes:
+            raise ValueError(f"PTail: chunk size {c} not built (sizes {list(self.sizes)}: PTail(..., sizes=) at load)")
+        self._geom(c)
+        if self.trace:  # (part 4: the finish's per-request inputs, device data before any chunk of the request)
+            self._write_finish_inputs(int(user), int(n), bool(dry))
         self.req = dict(
+            chunk=c,
             user=int(user),
             n=int(n),
             want_logits=bool(want_logits),
@@ -638,6 +727,7 @@ class PTail:
         if self.req is not None:
             self._zero_taps()
         self.req = None
+        self._geom(self.main)
 
     def _zero_taps(self):
         for b in self.tap_buf:
@@ -647,7 +737,13 @@ class PTail:
         """Free each tensor once, never one that shares a buffer with ``keep`` (the caller's tensors, the load-time buffers): a full-range
         slice and a reshape may be views of their input."""
         kept = {k.buffer_address() for k in keep if k is not None and k.is_allocated()}
-        kept |= {b.buffer_address() for b in self.tap_buf + list(self.cs_buf.values()) + [self.zero_row, self.sel_ids]}
+        kept |= {
+            b.buffer_address()
+            for b in self.tap_buf
+            + list(self.cs_buf.values())
+            + [self.zero_row, self.sel_ids]
+            + [x for x in (self.ttab, self.stash_ids, self.cs_mask) if x is not None]
+        }
         seen = set()
         for t in ts:
             if t is None or not t.is_allocated():
@@ -659,11 +755,97 @@ class PTail:
             self.tt.deallocate(t)
 
     # ---- P's hooks (tail_api)
+    def begin_chunk(self, start: int, chunk: int, last) -> None:
+        """trace mode: the chunk's host half (P's begin_chunk, eager and before a replay). In a zone chunk (``last`` None): the tap
+        select ids of the chunk's tap rows (all the zero row when it holds none), the row words of its last row
+        o = min(start + chunk, n) - 1 - start in PTail's table, and the bookkeeping the in-chunk hooks do on the direct path
+        (taps chunks / rows, which chunk holds n - 1 for prev_cs). Off / no request bound / a non-zone chunk: nothing written.
+        """
+        r = self.req
+        if not self.trace or r is None:
+            return
+        start, c = int(start), int(chunk)
+        if c != self.chunk:
+            raise RuntimeError(f"PTail: request bound at chunk {self.chunk}, P's chunk at {start} is {c}")
+        zone = last is None
+        r["zone"], r["prep"] = zone, start
+        if not zone:
+            return
+        n = r["n"]
+        end = min(start + c, n)
+        tt = self.tt
+        if self.tap_buf:
+            ids = tap_select_ids(n, start, end, c, self.rows, self.cols)
+            if ids is None:
+                ids = torch.full((self.rows, self.cols, TAP_ROWS), self.B, dtype=torch.int64)
+            else:
+                r["tap_chunks"] += 1
+                self.stats["tap_rows"] += int((ids < self.B).sum())
+            host = tt.from_torch(
+                ids.reshape(self.rows, self.cols * TAP_ROWS).to(torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(0, 1), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.sel_ids)
+            r["sel"], r["sel_any"] = start, True
+        self._write_words(end - 1 - start)
+        if start <= n - 1 < start + c:  # (the final chunk: its projection rows are the prev_cs rows)
+            for L in self.cs_layers:
+                r["cs"][L] = start
+            self.stats["cs_rows"] += len(self.cs_layers)
+
+    def _write_finish_inputs(self, user: int, n: int, dry: bool) -> None:
+        tt = self.tt
+        if self.stash_ids is not None:
+            ids = tap_stash_ids(n, user, self.taps.Ud, self.rows, self.D)
+            if dry:
+                ids = torch.full_like(ids, SKIP)
+            host = tt.from_torch(
+                ids.to(torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.stash_ids)
+        if self.cs_mask is not None:
+            host = tt.from_torch(
+                prev_cs_mask(user, self.U, self.rows) * (0.0 if dry else 1.0),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.cs_mask)
+
+    def _write_words(self, o: int) -> None:
+        tt = self.tt
+        w = torch.zeros(1, 64, dtype=torch.int32)
+        w[0, :ROW_WORDS] = torch.tensor(row_words(o, self.chunk, self.rows, self.cols), dtype=torch.int32)
+        host = tt.from_torch(
+            w, dtype=tt.uint32, layout=tt.ROW_MAJOR_LAYOUT, mesh_mapper=tt.ReplicateTensorToMesh(self.md)
+        )
+        tt.copy_host_to_device_tensor(host, self.ttab)
+
     def layer_in(self, layer: int, h, start: int, end) -> None:
         r = self.req
         if r is None or not self.tap_buf or layer not in TAP_LAYERS or not hasattr(h, "streams"):
             return
         n, li = r["n"], TAP_LAYERS.index(layer)
+        rows = int(h.streams.shape[-2])
+        if (
+            rows != self.B
+        ):  # (a chunk of another size than the request was bound at: its rows would be read as this geometry's)
+            raise RuntimeError(
+                f"PTail: request bound at chunk {self.chunk} (own rows {self.B}) but layer {layer}'s chunk at {start} has {rows} own rows"
+            )
+        if self.trace:  # (device only: begin_chunk wrote the select ids; every zone chunk runs the same ops)
+            if r.get("prep") != int(start) or not r.get("zone"):
+                raise RuntimeError(
+                    f"PTail trace mode: the zone chunk at {start} was not prepared (tail_api.begin_chunk)"
+                )
+            self._tap_rows(TAP_LAYERS.index(layer), h.streams)
+            self._probe("tap_rows", h.streams)
+            return
         end = start + self.chunk if end is None else int(end)
         if (
             r["sel"] != start
@@ -711,6 +893,16 @@ class PTail:
         r = self.req
         if r is None or layer not in self.cs_buf:
             return
+        if (
+            self.trace
+        ):  # (device only, every zone chunk: row o of the chunk by PTail's words; the final chunk's write is the last)
+            if not r.get("zone") or r.get("prep") != int(start):
+                return
+            row = self._row(p, None, start, own=False, ind=True)
+            self.tt.copy(row, self.cs_buf[layer])
+            self._probe("proj_row", p)
+            self._free(row, keep=(p,))
+            return
         pos = r["n"] - 1
         if not (start <= pos < start + self.chunk):
             return
@@ -721,43 +913,76 @@ class PTail:
         r["cs"][layer] = start
         self.stats["cs_rows"] += 1
 
-    def _row(self, t, pos: int, start: int, own: bool):
+    def _row(self, t, pos: int, start: int, own: bool, ind: bool = False):
         """Row ``pos`` of a chunk tensor [1, 1, rows, W] TILE (own: P's own-rows layout; else the SP row's block, replicated over TP) -> a
         new [1, 1, 1, W] TILE on every chip. POSITION-INDEPENDENT (wire F-W2 / store F-S10: no program built after rel7's first capture):
         every op has fixed shapes; the position enters only as page-copy offsets, runtime values of one prepared program per geometry
         (P's tt/page_copy.page_copy): the tile row holding the row (same local rows on every chip) -> gathered (TP then SP for own rows,
         SP only else; data moves) with the holder's tile row picked in between -> untilized -> the row's page. Exact for any dtype.
         """
-        tt, pc = self.tt, self._pc()
-        q, l, l0 = row_site(pos, start, self.chunk, self.rows, self.cols, own)
+        tt = self.tt
         W = int(t.shape[-1])
         wt = -(-W // 32)  # (tile pages a tile row)
         dram = tt.DRAM_MEMORY_CONFIG
+        if (
+            ind
+        ):  # (trace mode: the offsets are words of PTail's table, the row the chunk's last: same pages, read on the device)
+            from models.demos.deepseek_v41_flash_d_p.tt.indirect import Ind
+
+            pc = self._pc_ind()
+            if own:
+                s_tile, s_col, s_blk, s_row = Ind(0, mul=wt), Ind(1, mul=wt), Ind(2, mul=wt), Ind(3)
+            else:
+                s_tile, s_col, s_blk, s_row = Ind(4, mul=wt), None, Ind(5, mul=wt), Ind(6)
+        else:
+            pc = self._pc()
+            q, l, l0 = row_site(pos, start, self.chunk, self.rows, self.cols, own)
+            s_tile, s_col, s_blk, s_row = (
+                (l0 // 32) * wt,
+                (q % self.cols) * wt,
+                (q // self.cols if own else q) * wt,
+                l - l0,
+            )
 
         def tile_rows(shape_rows):
             return tt.allocate_tensor_on_device(tt.Shape([1, 1, shape_rows, W]), t.dtype, tt.TILE_LAYOUT, self.md, dram)
 
         tile = tile_rows(32)
-        pc(t, tile, (l0 // 32) * wt, 0, wt)
+        pc(t, tile, s_tile, 0, wt)
         if own:
             gt = self.cc.gather(tile, 2, self.cc.TP)  # [1, 1, 32 TP, W]: column c's tile row at c
             one = tile_rows(32)
-            pc(gt, one, (q % self.cols) * wt, 0, wt)
+            pc(gt, one, s_col, 0, wt)
             gs = self.cc.gather(one, 2, self.cc.SP)  # [1, 1, 32 SP, W]
             self._free(tile, one, gt)
-            rr = q // self.cols
         else:
             gs = self.cc.gather(tile, 2, self.cc.SP)
             self._free(tile)
-            rr = q
         blk = tile_rows(32)
-        pc(gs, blk, rr * wt, 0, wt)
+        pc(gs, blk, s_blk, 0, wt)
         rm = tt.to_layout(blk, tt.ROW_MAJOR_LAYOUT)  # [1, 1, 32, W]: one page a row
         one_rm = tt.allocate_tensor_on_device(tt.Shape([1, 1, 1, W]), t.dtype, tt.ROW_MAJOR_LAYOUT, self.md, dram)
-        pc(rm, one_rm, l - l0, 0, 1)
+        pc(rm, one_rm, s_row, 0, 1)
         out = tt.to_layout(one_rm, tt.TILE_LAYOUT)
         self._free(gs, blk, rm, one_rm, keep=(out,))
         return out
+
+    def _pc_ind(self):
+        """trace mode: P's PageCopy in its indirect form on PTail's own table (every offset an Ind of a PTail word, read on the device;
+        one prepared program a source / destination geometry, made before rel7's first capture by warm)"""
+        if self.page_copy_ind is not None:
+            return self.page_copy_ind
+
+        def pci(src, dst, s0, d0, n):
+            from models.demos.deepseek_v41_flash_d_p.tt import page_copy as PCM
+
+            key = (PCM._geo(src), PCM._geo(dst))
+            hit = self._pcis.get(key)
+            if hit is None:
+                hit = self._pcis[key] = PCM.PageCopy(self.md, src, dst, 0, table=self.ttab)
+            hit(src, dst, s0, d0, n)
+
+        return pci
 
     def _pc(self):
         """P's position-independent page copy (tt/page_copy.page_copy: src pages [s0, s0 + n) -> dst pages [d0, ..), runtime offsets)."""
@@ -777,7 +1002,20 @@ class PTail:
     ) -> None:
         """Build every program of the sink before rel7's first capture (store F-S10): one finish-like pass on load-time-shaped dummies with
         nothing written (tap select ids all the zero row, stash ids all SKIP, prev_cs mask all zero: prev_cs * 1 + new * 0 = prev_cs),
-        tap_n untouched. Allocates and frees its dummies."""
+        tap_n untouched. Allocates and frees its dummies. Every size of ``sizes`` (its own geometry's programs); ``like`` (P's real
+        tensors) applies to the size whose own rows match its streams, the others get default-spec dummies."""
+        assert self.req is None, f"PTail.warm: request {self.req} bound"
+        try:
+            for c in self.sizes:
+                self._geom(c)
+                lk = like
+                if like and "streams" in like and int(like["streams"].shape[-2]) != self.B:
+                    lk = None
+                self._warm_one(d_model, hc, pre_w, cs_rows if c == self.main else None, lk)
+        finally:
+            self._geom(self.main)
+
+    def _warm_one(self, d_model, hc, pre_w, cs_rows, like) -> None:
         tt, md = self.tt, self.md
         D, hc = self.D, self.hc
         dram, rep = tt.DRAM_MEMORY_CONFIG, tt.ReplicateTensorToMesh(md)
@@ -802,6 +1040,9 @@ class PTail:
 
         streams = dev([1, 1, self.B, hc * D], tt.bfloat16, "streams")
         pre = dev([1, 1, self.B, pre_w], tt.float32, "pre")
+        ind = self.trace
+        if ind:  # (trace mode: the indirect copies' programs, on the table words of row 0)
+            self._write_words(0)
         if self.tap_buf:
             host = tt.from_torch(
                 torch.full((self.rows, self.cols * TAP_ROWS), self.B, dtype=torch.int32),
@@ -829,8 +1070,8 @@ class PTail:
             scatter(self.taps.stash, rm, idd, base_offset=0)  # (all SKIP: nothing written)
             self._free(rmt, rm, idd)
             self._zero_taps()  # (finish's in-place multiply by 0: the one program G2a's tracker saw built late, 12-03 g2a_c / g2a_d)
-        st = self._row(streams, 0, 0, own=True)
-        pr = self._row(pre, 0, 0, own=True)
+        st = self._row(streams, 0, 0, own=True, ind=ind)
+        pr = self._row(pre, 0, 0, own=True, ind=ind)
         st32 = tt.typecast(st, tt.float32)
         s4 = tt.reshape(st32, [1, 1, hc, D])
         p4 = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
@@ -839,7 +1080,7 @@ class PTail:
         self._free(st, pr, st32, s4, p4, logits, tok)
         if self.cs_buf:
             p = dev([1, 1, cs_rows or self.chunk // self.rows, self.cs_w], tt.float32, "p")
-            row = self._row(p, 0, 0, own=False)
+            row = self._row(p, 0, 0, own=False, ind=ind)
             L0 = self.cs_layers[0]
             tt.copy(row, self.cs_buf[L0])
             mk = tt.from_torch(
@@ -867,6 +1108,10 @@ class PTail:
         """
         r = self.req
         assert r is not None, "PTail.finish: no request bound"
+        if self.trace:  # (part 4: the device half, capturable as its own trace, then the host half)
+            self.finish_check(last_start)
+            tok_t, logits = self.finish_device(last_out)
+            return self.finish_host(tok_t, logits)
         tt, m = self.tt, self.m
         n, user = r["n"], r["user"]
         mrow = user // self.U
@@ -948,7 +1193,102 @@ class PTail:
             self._free(keep, mk)
         self._probe("prev_cs")
         self.req = None
+        self._geom(self.main)
         return pend if self.defer_read else (tok, row)
+
+
+def _ptail_finish_check(self, last_start: int) -> None:
+    """trace mode: finish_device's preconditions on the host (the caller that REPLAYS the finish trace checks them too: a replay runs no
+    Python): the request's final chunk was the last one prepared (PTail's row words are its), and its projection rows were taken.
+    """
+    r = self.req
+    assert r is not None, "PTail.finish: no request bound"
+    if r.get("prep") != int(last_start):
+        raise RuntimeError(f"PTail trace mode: finish at {last_start}, but the last prepared chunk is {r.get('prep')}")
+    missing = [L for L in self.cs_layers if L not in r["cs"]]
+    if missing:
+        raise RuntimeError(f"PTail.finish: no projection row of layers {missing} at position {r['n'] - 1}")
+
+
+def _ptail_finish_device(self, last_out):
+    """trace mode (part 4): finish's DEVICE half, position- and request-independent (its inputs are device data: PTail's row words of the
+    final chunk, the stash ids and the prev_cs mask written at bind), so one trace per final-chunk key serves every request: the taps into
+    rel7's stash (+ the buffers zeroed), the head on row n - 1 (indirect copies), the global sample, the masked prev_cs update. -> (token
+    tensor, logits): the outputs a capture keeps; nothing else of it outlives the call. last_out is the caller's (never freed).
+    """
+    tt, m = self.tt, self.m
+    D, hc = self.D, self.hc
+    if self.tap_buf:
+        scatter = self.scatter
+        if scatter is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as PO
+
+            scatter = PO.paged_scatter_rows
+        for li, b in enumerate(self.tap_buf):
+            rmt = tt.to_layout(b, tt.ROW_MAJOR_LAYOUT)
+            rm = tt.reshape(rmt, [1, 1, TAP_ROWS * (D // ROW_W), ROW_W])
+            scatter(self.taps.stash, rm, self.stash_ids, base_offset=li * self.taps.S10)
+            self._free(rmt, rm)
+        self._zero_taps()
+        self._probe("taps_scatter")
+    st = self._row(last_out.streams, None, None, own=True, ind=True)  # [1, 1, 1, hc D]
+    self._probe("row_streams", last_out.streams)
+    pr = self._row(last_out.pre, None, None, own=True, ind=True)
+    self._probe("row_pre", last_out.pre)
+    st32 = tt.typecast(st, tt.float32) if st.dtype != tt.float32 else st
+    streams = tt.reshape(st32, [1, 1, hc, D])
+    pre = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
+    logits = m.head.forward(streams, pre)
+    self._probe("head", streams, pre)
+    tok_t = m.head.sample_global(logits, m.mc, m.ccl)
+    self._probe("sample", logits)
+    self._free(st, st32, streams, pr, pre, keep=(last_out.streams, last_out.pre, logits, tok_t))
+    if self.cs_buf:
+        mk = self.cs_mask
+        neg = tt.neg(mk)
+        keep = tt.add(neg, 1.0)
+        self._free(neg)
+        for L in self.cs_layers:
+            pc = m.attns[L].prev_cs
+            new = tt.repeat(self.cs_buf[L], [1, 1, self.U, 1])
+            a, b = tt.multiply(pc, keep), tt.multiply(new, mk)
+            upd = tt.add(a, b)
+            tt.copy(upd, pc)
+            self._free(new, a, b, upd, keep=(pc,))
+        self._free(keep)
+    self._probe("prev_cs")
+    return tok_t, logits
+
+
+def _ptail_finish_host(self, tok_t, logits, own: bool = True):
+    """trace mode (part 4): finish's HOST half after its device half (eager or replayed): tap_n, the first token / logits read (blocking,
+    or a PendingFirst under DSV41_PONE_DEFER_READ), the binding dropped. ``own`` (eager: True) frees the token / logits after the read; a
+    replayed finish trace's outputs are the trace's (own=False: read, never freed, by this or a PendingFirst)."""
+    r = self.req
+    tt, m = self.tt, self.m
+    n, user = r["n"], r["user"]
+    mrow = user // self.U
+    if self.tap_buf and not r.get("dry", False):
+        m.tap_n[user] = n
+    if self.defer_read:
+        res = PendingFirst(self, tok_t, logits, mrow, r["want_logits"])
+        if not own:
+            res.dev = []
+    else:
+        devs = tt.get_device_tensors(tok_t)
+        tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
+        row = m.head.gather_logits(logits)[mrow].clone() if r["want_logits"] else None
+        if own:
+            self._free(logits, tok_t)
+        res = (tok, row)
+    self.req = None
+    self._geom(self.main)
+    return res
+
+
+PTail.finish_check = _ptail_finish_check
+PTail.finish_device = _ptail_finish_device
+PTail.finish_host = _ptail_finish_host
 
 
 class PendingFirst:
@@ -1024,7 +1364,8 @@ def run_request(
     carry_from: int | None = None,
 ):
     """One request through P's model directly (the harness path; the server path is PInProc): DECODER_SKIP=exact with the tail zone
-    (zone_plan), the tail sink bound (taps / prev_cs during the chunks, the first token at the end). ``store``: the PagedPStore (bound by
+    (zone_plan), the tail sink bound at the model's chunk size (taps / prev_cs during the chunks, the first token at the end;
+    ``p_model``: a main model or a PONE_P_SIZES sibling, build_size). ``store``: the PagedPStore (bound by
     the caller) gets each chunk's ids. Returns (token, logits row | None, plan); without ``tail`` returns (None, None, plan) and leaves the
     last output to ``on_chunk``."""
     from models.demos.deepseek_v41_flash_d_p.tt import tail_api
@@ -1037,7 +1378,9 @@ def run_request(
     )
     prev = tail_api.install(tail) if tail is not None else None
     if tail is not None:
-        tail.bind(user, n, want_logits, dry=dry)
+        tail.bind(
+            user, n, want_logits, dry=dry, chunk=C
+        )  # (the model's size: a PONE_P_SIZES sibling binds its own geometry)
     try:
         out, last_lo = None, plan[-1][0]
         for lo, hi, last in plan:

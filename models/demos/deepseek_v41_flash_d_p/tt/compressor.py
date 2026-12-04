@@ -1120,8 +1120,15 @@ class TtCompressor:
                     sub_core_grids=sub_cores(self.tables.iota),
                 )
             )
+            vt = chunk_scalars.valid_rows_f32(
+                self.mesh, self.ratio, valid
+            )  # (trace B: device threshold; None: host float)
             keep = ttnn.lt(  # (FIX.36: capped, rule 18)
-                iota, float(valid), dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(iota)
+                iota,
+                float(valid) if vt is None else vt,
+                dtype=ttnn.bfloat16,
+                memory_config=DRAM,
+                sub_core_grids=sub_cores(iota),
             )
             if not full:
                 dealloc(iota)
@@ -1248,8 +1255,13 @@ class TtCompressor:
                 sub_core_grids=sub_cores(self.tables.iota),
             )
         )
+        vt = chunk_scalars.valid_rows_f32(self.mesh, self.ratio, valid)  # (trace B: device threshold; None: host float)
         keep = ttnn.lt(  # (FIX.36: capped, rule 18)
-            iota, float(valid), dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(iota)
+            iota,
+            float(valid) if vt is None else vt,
+            dtype=ttnn.bfloat16,
+            memory_config=DRAM,
+            sub_core_grids=sub_cores(iota),
         )
         if not full:
             dealloc(iota)

@@ -249,6 +249,35 @@ def _caps(env):
     return PD.plugin_capabilities(512, PD.PCapacity(step_tokens=C, sizes=SIZES_A))
 
 
+def test_composed_under_dsv41_pone(env):
+    """ON in the pone composition after its device check [M .46 ra_dev 12-04 00:58Z]: unset PONE_RESUME_ALIGN takes the composed value"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as PW
+
+    assert ("PONE_RESUME_ALIGN", "1") in [(k, v) for k, v, _ in PW.composed_flags({})]
+    assert not PD.resume_align_on()  # (DSV41_PONE unset: off)
+    env.setenv("DSV41_PONE", "1")
+    assert PD.resume_align_on()
+    assert _caps(env)["prefill_zone_cut"].get("align") == 1
+    env.setenv("PONE_RESUME_ALIGN", "0")  # (the environment wins)
+    assert not PD.resume_align_on()
+
+
+def test_capability_left_out_for_an_old_plugin(env):
+    """a plugin without get_tt_prefill_zone_align (before 776324b) refuses the key at boot: the capability leaves it out"""
+    import sys
+    import types
+
+    env.setenv("PONE_RESUME_ALIGN", "1")
+    old = types.ModuleType("vllm_tt_plugin.config")
+    pkg = types.ModuleType("vllm_tt_plugin")
+    pkg.config = old
+    env.setitem(sys.modules, "vllm_tt_plugin", pkg)
+    env.setitem(sys.modules, "vllm_tt_plugin.config", old)
+    assert "align" not in _caps(env)["prefill_zone_cut"]
+    old.get_tt_prefill_zone_align = lambda cfg: True
+    assert _caps(env)["prefill_zone_cut"]["align"] == 1
+
+
 def test_capability(env):
     assert _caps(env)["prefill_zone_cut"] == {"rows": R, "unit": C, "grid": G}  # (off: the key set is unchanged)
     env.setenv("PONE_RESUME_ALIGN", "1")

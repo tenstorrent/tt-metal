@@ -274,8 +274,10 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                     lo % chunk == 0
                     and hi - lo == chunk
                     and hi < n
-                    and i > 0
-                    and plan[i - 1][1] - plan[i - 1][0] == chunk
+                    and (
+                        os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1"  # (§15.4: ring-carry chunks replay too)
+                        or (i > 0 and plan[i - 1][1] - plan[i - 1][0] == chunk)
+                    )
                     for i, (lo, hi) in enumerate(plan)
                 ),
                 eager_b_ms=eb,

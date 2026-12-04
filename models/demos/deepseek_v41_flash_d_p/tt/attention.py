@@ -408,13 +408,42 @@ class WindowTables:
             out[cls] = _upload(self.mesh, ids.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, 1))
         return out
 
+    def write_carry_ids(self, ids: torch.Tensor) -> bool:
+        """F-S10's persistent carry id table <- ``ids`` (int64 [WINDOW], ring_carry_ids) when it holds others (h2d); -> whether it wrote.
+        Never inside a P trace capture (the host half of a traced chunk writes them before it: trace B step 3)."""
+        key = tuple(int(v) for v in ids)
+        if key == self.carry_ids_cur:
+            return False
+        # (tail, trace B step 3: a capture would bake this h2d; the traced chunk's host half must have written them)
+        if _capturing():
+            raise RuntimeError(
+                "F-S10 carry ids not prepared: a P trace capture needs other ring-carry ids than the table holds (the host half of a "
+                "traced ring-carry chunk writes them before the capture / replay: runners/adapter._prewrite_carry_ids)"
+            )
+        host = from_torch(
+            ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )  # fmt: skip
+        ttnn.copy_host_to_device_tensor(host, self.carry_ids)
+        self.carry_ids_cur = key
+        return True
+
     def mask_chip(self, t: ttnn.Tensor, valid: int) -> ttnn.Tensor:
         """WINDOW_KV_FORMAT=bfp8_tiles: t [1, 1, q_rows, w] bf16 TILE, the chip's own rows: rows at or past chunk
         offset ``valid`` zeroed (exact). Returns ``t`` when every row is valid."""
         if valid >= self.geo.chunk:
             return t
+        from . import chunk_scalars
+
+        vt = chunk_scalars.valid_rows_f32(
+            self.mesh, 1, valid
+        )  # (trace B: the threshold as device data; None: the host float)
         keep = ttnn.lt(
-            self._chip_iota, float(valid), dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(t)
+            self._chip_iota,
+            float(valid) if vt is None else vt,
+            dtype=ttnn.bfloat16,
+            memory_config=DRAM,
+            sub_core_grids=sub_cores(t),
         )  # (FIX.36: capped, rule 18)
         out = ttnn.multiply(t, keep, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(t))
         dealloc(keep)
@@ -539,6 +568,14 @@ def _capturing() -> bool:
     from .p_trace_set import capturing
 
     return capturing()
+
+
+def ring_carry_trace_on() -> bool:
+    """pone perf-trace trace B step 3 (audit_trace.md §15.4; PONE_P_TRACE_RING_CARRY=1, default off until its device check): a P trace
+    capture of a chunk that reads its window carry from the ring takes F-S10's fixed-shape read too (its programs exist: every eager
+    carry read builds them); its only per-chunk value, the carry ids, is device data the host half writes before each capture / replay
+    (runners/adapter: TtWindowCache.carry_ids_at + WindowTables.write_carry_ids)"""
+    return os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1"
 
 
 def ring_carry_fixed_on() -> bool:
@@ -1152,6 +1189,46 @@ class TtWindowCache:
         self._after_ring_write(end)
         return pieces if defer else None
 
+    # ---- pone perf-trace trace B (audit_trace.md §15.3): a partial chunk's host bookkeeping, recomputed at a replay's own end
+    def book_own_write(self, start: int, end: int) -> list:
+        """write_own's host bookkeeping for a chunk [start, end), no device work: the ring's plan calls and the pin's (as _pin_put
+        makes them, row0 0), then _after_ring_write(end). Idempotent for the same (start, end). -> the plan calls made
+        [(ring attr, args)] (runners/adapter._HostBook compares them with the ones its capture recorded)."""
+        g = self.geo
+        lo, hi = self._ring_span(start, end)
+        calls = []
+        for q in range(g.n):
+            a, b = max(lo - start, q * g.q_rows), min(hi - start, (q + 1) * g.q_rows)
+            if a < b:
+                args = (a - q * g.q_rows, start + a, b - a, end, q)
+                self.ring.plan(*args)
+                calls.append(("ring", args))
+            if self.pin is not None:
+                p0 = start + q * g.q_rows
+                pa = max(p0, self.pin_at - WINDOW, 0)
+                pb = min(p0 + g.q_rows, self.pin_at, -(-int(end) // 32) * 32)
+                if pa < pb:
+                    args = (pa - p0, pa, pb - pa, end, q)
+                    self.pin.plan(*args)
+                    calls.append(("pin", args))
+        self._after_ring_write(end)
+        return calls
+
+    def carry_ids_at(self, start: int) -> torch.Tensor:
+        """trace B step 3: the carry ids F-S10's fixed read takes for a chunk at ``start`` (ring_carry_ids of the ring the carry comes
+        from, lo 0): what the host half writes before a traced ring-carry chunk"""
+        g = self.geo
+        return ring_carry_ids(self._carry_ring(start), start, 0, int(g.tp) * int(g.sp))
+
+    def book_snapshot(self, end: int) -> None:
+        """write_snapshot's host state (snap_missing, snap_cap) after a chunk ending at ``end`` (src = this cache), no device work"""
+        cap = snapshot_cap(end)
+        lo = cap
+        while lo > max(0, cap - SNAP) and self.history and self.ring.holds(lo - 32, lo):
+            lo -= 32
+        self.snap_missing = (max(0, cap - SNAP), lo) if lo > max(0, cap - SNAP) else None
+        self.snap_cap = cap
+
     def _pin_put(self, src: ttnn.Tensor, row0: int, p0: int, n: int, valid: int, owner: int | None) -> None:
         """snapshot128: rows [row0, row0 + n) of ``src`` are positions [p0, p0 + n) (valid below ``valid``); the part in
         [pin_at - 128, pin_at) (and below ceil32(valid)) into the pin, held by ``owner``."""
@@ -1242,7 +1319,7 @@ class TtWindowCache:
                 f"{[p for p in ring.pos if p is not None]}, last write ending at {ring.end}); begin_chunk truncates the "
                 "window at such a start under DECODER_SKIP=exact / replay128 and refuses it under off"
             )
-        if ring_carry_fixed_on() and not _capturing():
+        if ring_carry_fixed_on() and (not _capturing() or ring_carry_trace_on()):
             # (pone F-S10: every carry read outside a P trace capture takes the fixed-shape path: the direct read AND the gather-run
             #  path behind the page copies (sched g4b_b8_44f: its owner-run slices / concat at an eager resume chunk's write_own and at
             #  APC's halo taps). A capture keeps the path below: its offsets are baked into the trace per key.)
@@ -1328,14 +1405,9 @@ class TtWindowCache:
         g, tb = self.geo, self.tables
         chips = int(g.tp) * int(g.sp)
         ids = torch.zeros(WINDOW, dtype=torch.long) if warm else ring_carry_ids(ring, start, lo, chips)
-        key = tuple(int(v) for v in ids)
-        if key != tb.carry_ids_cur:
-            host = from_torch(
-                ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )  # fmt: skip
-            ttnn.copy_host_to_device_tensor(host, tb.carry_ids)
-            tb.carry_ids_cur = key
+        tb.write_carry_ids(
+            ids
+        )  # (h2d only when they change; a traced chunk's were written before its capture / replay)
         tl = ttnn.to_layout(ring.t, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(ring.t))
         gat = self._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
         rm = to_rm(gat, memory_config=DRAM)

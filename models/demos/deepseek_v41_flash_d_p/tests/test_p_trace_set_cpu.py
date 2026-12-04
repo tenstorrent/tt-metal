@@ -327,3 +327,187 @@ def test_host_book_rekeys_kept_tails():
     book.apply(model, st2, 20480, 25600)
     assert st2.window[0]._tail_blocks == (25600, tb) and st2.window[0]._tail == (25600, kb)
     assert st2.window[1]._tail is None and st2.window[1]._tail_blocks is None
+
+
+def test_trace_b_zone_keys(monkeypatch):
+    """§15.3: PONE_P_TRACE_B=1 keys zone / final chunks at chunk-aligned starts (full "zone", partial "zone_p", "_cold" at 0); off-grid
+    starts and flag off stay eager; non-last chunks keep trace A's keys"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.delenv("PONE_P_TRACE_B", raising=False)
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=None) is None
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=False).kind == "cont"
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=None).kind == "zone"
+    assert PT.key_of(5120, 8520, 5120, 32, False, last=True).kind == "zone_p"
+    assert PT.key_of(0, 724, 1024, 32, False, last=None).kind == "zone_p_cold"
+    assert PT.key_of(0, 1024, 1024, 32, False, last=None).kind == "zone_cold"
+    assert PT.key_of(5632, 9032, 5120, 32, False, last=None) is None  # (off the grid: step 4)
+    assert PT.key_of(5120, 8520, 5120, 32, False, last=False) is None  # (a partial non-last chunk: eager as before)
+    a, b = PT.key_of(5120, 8520, 5120, 32, False, last=None), PT.key_of(10240, 13900, 5120, 32, False, last=None)
+    assert a == b  # (one trace for every end of the class)
+
+
+class _Ring:
+    def __init__(self):
+        self.planned = {}
+
+    def plan(self, row0, p0, n, valid, owner):
+        for q in range(p0, p0 + n, 32):
+            self.planned[(q // 32) % 6] = (q, min(q + 32, valid), owner)
+        return []
+
+
+class _Win:
+    """a window cache stand-in: book_own_write plans [max(start, ceil32(end) - 192), ceil32(end)) on owner 0, as the real one does for
+    a one-chip geometry; book_snapshot: cap = end // 64 * 64"""
+
+    def __init__(self):
+        self.ring, self.pin = _Ring(), None
+        self.end = self.snap_cap = self.snap_missing = self.rtail_end = None
+        self._tail_blocks = self._tail = None
+
+    def skip(self, a, b):
+        pass
+
+    def computed(self, a, b):
+        self.done = (a, b)
+
+    def _after_ring_write(self, end):
+        self.end = end
+
+    def book_own_write(self, start, end):
+        b = -(-end // 32) * 32
+        lo = max(start, b - 192)
+        args = (lo - start, lo, b - lo, end, 0)
+        self.ring.plan(*args)
+        self._after_ring_write(end)
+        return [("ring", args)]
+
+    def book_snapshot(self, end):
+        self.snap_cap, self.snap_missing = end // 64 * 64, None
+
+    def eager(self, start, end):  # (what a chunk's Python does)
+        b = -(-end // 32) * 32
+        lo = max(start, b - 192)
+        self.ring.plan(lo - start, lo, b - lo, end, 0)
+        self._after_ring_write(end)
+        self.computed(start, start + 5120)
+        self.snap_cap = end // 64 * 64
+
+
+def test_host_book_partial_recomputes_at_the_replay_end():
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    w = _Win()
+    st = types.SimpleNamespace(window={0: w}, compress={})
+    book = AD._HostBook(st, [0], 10240, 13640, partial=True)
+    w.eager(10240, 13640)  # (the capture runs the Python once)
+    book.stop()
+    assert book.ok and book.booked == [0] and book.snapped == [0]
+    ref = _Win()
+    ref.eager(20480, 24100)  # (an eager chunk at another start and end)
+    w2 = _Win()
+    book.apply(types.SimpleNamespace(_kpf_start=1), types.SimpleNamespace(window={0: w2}, compress={}), 20480, 24100)
+    assert w2.ring.planned == ref.ring.planned and w2.end == ref.end == 24100
+    assert w2.snap_cap == ref.snap_cap and w2.done == ref.done
+
+
+def test_host_book_partial_refuses_a_recompute_mismatch():
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    w = _Win()
+    st = types.SimpleNamespace(window={0: w}, compress={})
+    book = AD._HostBook(st, [0], 10240, 13640, partial=True)
+    w.ring.plan(0, 13440, 64, 13640, 1)  # (a plan call the recompute does not make: another owner)
+    w._after_ring_write(13640)
+    book.stop()
+    assert not book.ok and "plan calls" in book.why
+
+
+def test_ring_carry_ids_prewritten_before_a_traced_chunk(monkeypatch):
+    """§15.4 (trace B step 3, PONE_P_TRACE_RING_CARRY=1): a ring-carry chunk's carry ids go to F-S10's table(s) before its capture /
+    replay (one write per table); layers sharing a table with other ids refuse (the eager path rewrites the table between them)
+    """
+    import torch
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    class Tb:
+        def __init__(self):
+            self.wrote = []
+
+        def write_carry_ids(self, ids):
+            self.wrote.append(tuple(ids.tolist()))
+
+    t1, t2 = Tb(), Tb()
+
+    def cache(tb, ids):
+        return types.SimpleNamespace(tables=tb, carry_ids_at=lambda s, v=ids: torch.tensor(v))
+
+    st = types.SimpleNamespace(window={0: cache(t1, [1, 2]), 1: cache(t1, [1, 2]), 2: cache(t2, [7, 8])})
+    assert AD._prewrite_carry_ids(st, 15360, (0, 1, 2)) is None
+    assert t1.wrote == [(1, 2)] and t2.wrote == [(7, 8)]
+    st.window[1] = cache(t1, [1, 3])
+    assert "differ" in AD._prewrite_carry_ids(st, 15360, (0, 1))
+    for k in ("PONE_P_TRACE_RING_CARRY", "DS41_RING_CARRY_FIXED"):
+        monkeypatch.delenv(k, raising=False)
+    assert not AD._ring_carry_traced() and AD._ring_carry_blocked()
+    monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")
+    assert AD._ring_carry_traced() and not AD._ring_carry_blocked()
+    monkeypatch.setenv(
+        "DS41_RING_CARRY_FIXED", "0"
+    )  # (no fixed read: the capture path is the eager one, nothing to pre-write)
+    assert not AD._ring_carry_traced() and not AD._ring_carry_blocked()
+
+
+def test_trace_b_final_chunk_keeps_its_last_output(monkeypatch):
+    """§15.5: under PONE_P_TRACE_B a final / zone chunk with keep_last_out is traceable on its own key (kind "+out": the capture keeps
+    the last layer's output); a non-last chunk with keep_last_out and the flag off stay refused"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+    )
+    monkeypatch.delenv("PONE_P_TRACE_B", raising=False)
+    key, why = PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert key is None and why.startswith("keep_last_out")
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    key, why = PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert why is None and key.kind == "zone_p+out"
+    assert (
+        PT.chunk_key(5120, 32, 10240, 13640, None, False, keep_last_out=False, win_sig=((), (0,)), **ok)[0].kind
+        == "zone_p"
+    )
+    key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, keep_last_out=True, win_sig=((), (0,)), **ok)
+    assert key is None and why.startswith("keep_last_out")  # (a non-last chunk: the caller never takes its output)
+
+
+def test_start_class_keys(monkeypatch):
+    """§15.6: PONE_P_TRACE_START_CLASS=1 (with PONE_P_TRACE_B) keys off-grid starts on the 512 grid per (start mod chunk, start mod 192);
+    without it, or off the 512 grid, they stay eager; on-grid keys are unchanged"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.delenv("PONE_P_TRACE_START_CLASS", raising=False)
+    assert PT.key_of(1536, 2236, 1024, 32, False, last=None) is None
+    monkeypatch.setenv("PONE_P_TRACE_START_CLASS", "1")
+    a = PT.key_of(1536, 2236, 1024, 32, False, last=None)
+    assert a.kind == "zone_p@512" and a.ring == 1536 % 192
+    b = PT.key_of(
+        1536 + 3 * 1024, 1536 + 3 * 1024 + 300, 1024, 32, False, last=None
+    )  # (+3072: same class, same mod 192)
+    assert b == a
+    c = PT.key_of(2560, 3000, 1024, 32, False, last=None)  # (same class, another ring bucket)
+    assert c.kind == a.kind and c.ring != a.ring and c != a
+    assert PT.key_of(1536, 2560, 1024, 32, False, last=False).kind == "cont@512"
+    assert PT.key_of(1600, 2300, 1024, 32, False, last=None) is None  # (off the 512 grid)
+    on = PT.key_of(5120, 10240, 5120, 32, False, last=False)
+    assert on.kind == "cont" and on.ring == -1  # (on the grid: as before)
