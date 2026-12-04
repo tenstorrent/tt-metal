@@ -339,8 +339,9 @@ class Prefill:
                         memory_config=DRAM)  # fmt: skip
         if rec is not None:
             rec["core_out"] = o
-            rec["z"] = z
-            rec["g"], rec["beta"] = g, beta
+            cat = lambda t, n: torch.cat([u.float().reshape(-1, n) for u in chips(t)], 1)[:S]  # noqa: E731
+            rec["z"], rec["g"], rec["beta"] = cat(z, 1024), cat(g, 8), cat(beta, 8)
+            rec["qkv_conv"] = torch.cat([cat(q, 512), cat(k, 512), cat(v, 1024)], 1)
         for t in (proj, q, k, v, a, b, ab, gated, n, qkv_rm):
             ttnn.deallocate(t)
         if L in carry.gdn:
@@ -537,6 +538,8 @@ class Prefill:
             ysum = sum(t.float().reshape(-1, H) for t in chips(yp))[:S]
             rr["blk.y"] = ysum
             if L not in QSA_LAYERS:
+                for k_ in ("z", "g", "beta", "qkv_conv"):
+                    rr["gdn." + k_] = sub[k_]
                 o = sub["core_out"]  # [8, Sp, 128] per chip -> [S, 4096] (head-major chips)
                 rr["gdn.core_out"] = torch.cat([t.float().permute(1, 0, 2).reshape(t.shape[1], -1) for t in chips(o)],
                                                1)[:S]  # fmt: skip

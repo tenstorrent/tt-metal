@@ -47,7 +47,8 @@ def compare(L, rec, g, S, sub):
     pairs = {"attn_gr.x": "attn_gr.x", "attn_gr.c": "attn_gr.c", "mlp_gr.x": "mlp_gr.x", "mlp_gr.c": "mlp_gr.c",
              "blk.y": f"{blk}.y", "stream_mid": "stream_mid", "moe.y": "moe.y", "stream_out": "stream_out",
              "gdn.core_out": "gdn.core_out", "stream_after_ple": "stream_after_ple", "moe.router_logits":
-             "moe.router_logits"}  # fmt: skip
+             "moe.router_logits", "gdn.z": "gdn.z", "gdn.g": "gdn.g", "gdn.beta": "gdn.beta",
+             "gdn.qkv_conv": "gdn.qkv_conv", "moe.routed": "moe.routed", "moe.shared": "moe.shared"}  # fmt: skip
     for k, gk in pairs.items():
         if k not in rec:
             continue
@@ -70,6 +71,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0 = S): tests chunked continuation")
     ap.add_argument("--qsa", default="torch", choices=["torch", "device"])
     ap.add_argument("--out", default="")
+    ap.add_argument("--dense-fid", default="hifi2")
+    ap.add_argument("--gr-fid", default="hifi4")
     a = ap.parse_args()
     idx = json.load(open(os.path.join(GOLD, "index.json")))
     sub = idx["positions_subset"]
@@ -88,7 +91,7 @@ def main():
 
                 st = DeviceState(mesh, B=1, max_ctx=max(4096, a.S), layers=[L])
                 qsa = QsaPrefill(mesh, st, layers=[L])
-            pf = PF.Prefill(mesh, layers=[L], head=False, qsa=qsa)
+            pf = PF.Prefill(mesh, layers=[L], head=False, qsa=qsa, opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid))
             load_s = time.time() - t0
             rec = {}
             carry, _ = pf.run(
