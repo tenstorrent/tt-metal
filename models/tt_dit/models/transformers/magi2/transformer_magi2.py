@@ -1803,7 +1803,8 @@ class CoreMultiHeadMoE(Module):
             from . import ring2
 
             if (pack_ok and a36k.A36["rtw1"] and a36k.A36["rtp"] and ring2.PACK["one"] and ring2.PACK["kernel"]
-                    and ring2.PACK["round"] == 1 and 2 * self.top_k <= 16):  # fmt: skip
+                    and ring2.PACK["round"] == 1 and 2 * self.top_k <= 16
+                    and not ring2.PACK.get("check")):  # fmt: skip  (test_moe_r2's pack check needs pack_routing)
                 # a68 rtp: the 4 ops + ring2's pack as one, checked bitwise against rtw1 + pack_kernel
                 got = a36k.checked("rtp", tuple(scores.padded_shape), lambda: a36k.route_weights(
                     scores, indices, self.top_k, self.route_scale, mode=3, pack=True), lambda: ring2.pack_kernel(
