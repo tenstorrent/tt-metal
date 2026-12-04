@@ -655,3 +655,31 @@
   -0.5..-0.7 / -0.6..-1.0 / -1.0..-1.7 ms (mostly the packs: one program spreads every segment's bands over the
   grid); host write_lanes 4.8 -> 3.4 ms (4 x 2k), 8.1 -> 4.9 ms (8 x 1k); walls lower in all 18 cells (-0.1..-3.0 ms).
   Report: results/PF.4_report.md. Accuracy: fast tier, deep sweep (484 segments), no_rebuild all PASS on the final code.
+
+## PK.2 (investigation, OWNER 2026-12-03, PK.1 fix 5): exposure of the packed owned history / key sends at short histories
+
+- Needs the held 21-layer model, because the sends, regions and plans exist only inside a real packed chunk. One load,
+  three probe passes on the resident runner (0 extra device opens after the first; 0 program builds in every cell).
+- Probe: tests/perf/test_pk2_send_exposure.py, using GE.1 / GZ.1's gather_hide stamps.
+  - Each region gather is named by the sends it enqueued: owned_range -> hist:s, owned_tails_send -> tail:s,
+    Keys._send -> keys:s, matched by device-operation ids.
+  - Serial windows stamped around: Hide.flush, Hide.before_keys, Keys.finish, and their sends inside.
+  - Region switch: a stamp before load_sub_device_manager and after the clear.
+  - Optional call-time sides: PACKED_GATHER_HIDE=off.
+  - Tables: tests/perf/pk2_tables.py.
+- Gotcha (DS41-489): Split.region logs a gather's "ids" before its "after" stamp, so the stall measured around gather
+  j's launch is the column still busy with gather j-1. Pass 1 charged it to j; pk2_tables remaps old json
+  (meta.blame absent). The probe now writes meta.blame = "previous".
+- Results (results/PK.2_report.md):
+  - Exposed sends 0.53-0.60 / 0.80-1.00 / 1.08-1.82 ms at 51k / 131k / 262k, plus 0.24-0.49 ms of region switches.
+    Equal for 2x4k..8x1k (one send a source for every segment).
+  - Hide off: +1.4..+21 ms device.
+  - The rt chunk_program delta (+1.0..+3.3) is K-83 booking.
+  - Named: serial key tails 0.35-0.50 (source 2's send 0.20-0.28, DS41-491). hist:8 behind / before keys:2 in attn 1
+    at 131k: 0.37-0.48 (DS41-490). place_joint over-fill at 262k: 0.64-1.35 (DS41-490).
+  - Per-segment growth is mostly inherent decodes, layer_send fan-out, glue and host launches, not the owned sends.
+- Ranked fixes in the report: snapshot fan-out (PK.1 #3); the 262k cover / latest-fit; the 131k tie-break / keys
+  phase; source 2's key tail / tails-region send; the switches' host gaps; glued-path launches.
+- Per-chunk values (rule 20): no model change. The probe reads only. The proposed fixes move existing native sends
+  between regions of the same kinds (runtime args), with the plan made from the chunk header's segment starts as today.
+- Re-run: see results/PK.2_report.md "Re-run" (raw json under /scratch/$USER/pk2/).

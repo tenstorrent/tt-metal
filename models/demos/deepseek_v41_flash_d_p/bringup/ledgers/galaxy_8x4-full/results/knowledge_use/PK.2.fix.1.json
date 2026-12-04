@@ -1,0 +1,88 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "the sends' rt chunk_program delta treated as booking, exposure judged by device-clock stamps; Table 4 shows rt-booked vs stamped side by side",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-432",
+   "how": "gather_hide stamps (not rt sections) as the measure of exposed gathers, worst chip a run, median of 10",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-433",
+   "how": "attributed region exposure to the gathers placed together (history + key pieces in one phase), the GH.1 mechanism, now found at 131k / 262k in another form (DS41-490)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-480",
+   "how": "the 8x1k / multi-segment column-11 sends are owned sends (chunk_program), not high_bw_all_gather: named by wrapping owned_range / owned_tails_send / Keys._send",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-452",
+   "how": "index-key decodes / packs classed inherent (n histories) in the per-segment split",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-442",
+   "how": "the switch fix (5) flagged: host work moved before layer 0 lands on the wall; measure walls",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "Split.region logs a gather's op ids before its 'after' stamp, so a launch stall belongs to the previous gather (now in DS41-489)",
+  "how much of the owned sends is exposed at short histories, and that they are one send a source for every segment (now DS41-489)",
+  "the PB.3H plan's string tie-break and place_joint's 1M-tuned cover misplace sends at 131k / 262k (now DS41-490)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: a tests/perf probe and offline tables; no kernel, fork, weight or padding touched"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "results/PK.2_report.md: every table carries 8x1k next to 4x2k and 4x1792s (plus 2x4k and the 1x8k baseline)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every cell measured steady AND resumed (write_start = start + 128) at 51,200 / 131,072 / 262,144; both in every table"
+  }
+ ],
+ "cited_only": [
+  "DS41-489",
+  "DS41-490",
+  "DS41-491"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PK.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T03:18:47",
+  "head": "a1cacb77cb3",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PK.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/pk2_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pk2_send_exposure.py"
+  ]
+ }
+}
