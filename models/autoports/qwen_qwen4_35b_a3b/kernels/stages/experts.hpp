@@ -543,14 +543,6 @@ FORCE_INLINE void xp_compute() {
             }
             qmk::mark(20);  // phase marks (probe): last GU block done
         }
-        if (owner && s >= C::L1 && s - C::L1 < nb) {
-            for (uint32_t el = 0; el < bsize(s - C::L1); ++el) {
-                if ((el & SH) == h) {
-                    qmkx::red<C>();
-                }
-            }
-            qmk::mark(21);  // last RED block done
-        }
         if (s >= C::L2) {
             const uint32_t i = s - C::L2;
             const uint32_t mb = bsize(i);
@@ -564,6 +556,16 @@ FORCE_INLINE void xp_compute() {
             }
             cb_pop_front(C::CB_ACT, 4 * mb);
             qmk::mark(22);  // last D block done
+        }
+        // D before RED within a step: D(s - L2) needs only the earlier block's activations, while RED(s - L1) waits
+        // for the partner's partial of the block just computed: D hides that wait
+        if (owner && s >= C::L1 && s - C::L1 < nb) {
+            for (uint32_t el = 0; el < bsize(s - C::L1); ++el) {
+                if ((el & SH) == h) {
+                    qmkx::red<C>();
+                }
+            }
+            qmk::mark(21);  // last RED block done
         }
     }
     if (C::X_POP) {
