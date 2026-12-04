@@ -64,13 +64,46 @@ inline void _calculate_sigmoid_sfp_rows_() {
     TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_7, 0, 0);  // store from lreg[0] into dest register
 }
 
+// Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same per-element ops as _calculate_sigmoid_regs_.
+template <int N>
+inline void _calculate_sigmoid_group_() {
+    static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPLOAD(2 * j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, j * ckernel::math::SFP_ROWS);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPMOV(2 * j, 2 * j + 1, 1);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(2 * j + 1, 2 * j, p_sfpnonlinear::EXP_MODE);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPADD(p_sfpu::LCONST_1, 2 * j, p_sfpu::LCONST_1, 2 * j + 1, 0);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(2 * j + 1, 2 * j, p_sfpnonlinear::RECIP_MODE);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPSTORE(2 * j, 0, ADDR_MOD_7, 0, j * ckernel::math::SFP_ROWS);
+    }
+    ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
+}
+
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_sigmoid_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+    constexpr int GROUP = 4;
+#pragma GCC unroll 2
+    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+        _calculate_sigmoid_group_<GROUP>();
+    }
+    if constexpr (ITERATIONS % GROUP != 0) {
+        _calculate_sigmoid_group_<(ITERATIONS % GROUP == 0 ? 1 : ITERATIONS % GROUP)>();
     }
 }
 
