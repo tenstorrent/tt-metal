@@ -443,7 +443,9 @@ def serve(pp, u, rid, t, start=0, stop_after=None, want_logits=False):
 
 
 # ============================================================================================================ tests
-def test_compose_env_off_and_on(env):
+def test_compose_env_off_and_on(env, monkeypatch):
+    for g_ in ("DSV41_PONE_TRACE_B", "DSV41_PONE_LANE"):  # (c7 turns these on: this test pins the off composition)
+        monkeypatch.setitem(PW.GATES, g_, False)
     e = {}
     assert PW.compose_env(e, log=lambda s: None) == {} and e == {}
     e = {
@@ -1976,8 +1978,9 @@ def test_attach_vision_only_with_p_vision_and_a_tower(env):
 
 
 # ---------------------------------------------------------------------------------------------------------------- trace B in the served path
-def test_trace_b_composition_is_opt_in_and_ordered():
+def test_trace_b_composition_is_opt_in_and_ordered(monkeypatch):
     """DSV41_PONE_TRACE_B=1 composes perf-trace's trace B flags + tail's PONE_TAIL_TRACE in their order; without it none of them"""
+    monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", False)  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
     names = [
         "PONE_P_TRACE_B",
         "PONE_P_TRACE_ZONE_IX",
@@ -2181,7 +2184,9 @@ def pp_lane(be):
     return PD.PPrefill(be, cap, release_user=None, log=lambda s: None)
 
 
-def test_lane_composition(env):
+def test_lane_composition(env, monkeypatch):
+    monkeypatch.setitem(PW.GATES, "DSV41_PONE_LANE", False)  # (c7 composes it ON by its gate: the opt-in is tested with the line off)
+    monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", False)
     e = {"DSV41_PONE": "1"}
     PW.compose_env(e, log=lambda s: None)
     assert (

@@ -1020,7 +1020,7 @@ class PoneBackend:
         sp = self._sp(u)
         if sp is not None:
             ms = lambda a, b: round(1e3 * (b - a), 2)  # noqa: E731
-            ch = dict(lo=lo, hi=hi, zone=last is None, eager=pt_off or getattr(rt, "ptraces", None) is None
+            ch = dict(lo=lo, hi=hi, size=int(size), final=bool(final), zone=last is None, eager=pt_off or getattr(rt, "ptraces", None) is None
                       or sum(getattr(rt, "ptrace_why", {}).values()) > why0,
                       ids=ms(t0, t_ids), pre=ms(t_ids, t_pre), store_chunk=ms(t_pre, t_sc), input=ms(t_sc, t_in),
                       prefill=ms(t_in, t_pc), engram=ms(t_pc, t_en), prepack=ms(t_en, t_pp))  # fmt: skip
@@ -1034,6 +1034,7 @@ class PoneBackend:
         r.img = r.img or vis is not None
         self.stats["chunks"] += 1
         self.stats["zone_chunks"] += last is None
+        self.stats[f"chunks_{int(size)}"] = self.stats.get(f"chunks_{int(size)}", 0) + 1  # (sched: the lane's chunk count)
         ev = tt.record_event(self.md, 0)
         self.stats["host_ms_chunk"] += 1e3 * (time.perf_counter() - t0)
         if final:
@@ -1160,6 +1161,7 @@ class PoneBackend:
             self._drop_last_out()
         self._sp_flush(u, "final")
         self._release(u, r)
+        self._stats_line()
         self.stats["host_ms_final"] += 1e3 * (time.perf_counter() - t0)
         self.last = dict(user=u, rid=r.rid, total=r.total, chunks=r.chunks, zone_lo=r.zone_lo, store=sstats,
                          s=round(time.perf_counter() - r.t0, 4))  # fmt: skip
@@ -1325,6 +1327,22 @@ class PoneBackend:
             # (the 1024 lane: a store with a block key cache per P size (store d0dfc6b0afc) writes the request's keys into its size's)
             kw["size"] = int(size)
         return self.store.bind(u, None, int(h), int(total), True, **kw)
+
+    def _stats_line(self):
+        """sched's c7 report: one 'pone wire stats:' line every PONE_WIRE_STATS_EVERY finished requests (default 50): finish traced / eager,
+        halo rows refused (wire) / halo refused (APC), chunks per P size, tap-eager / resume-eager chunks"""
+        self._n_final = getattr(self, "_n_final", 0) + 1
+        every = int(os.environ.get("PONE_WIRE_STATS_EVERY", "50"))
+        if every <= 0 or self._n_final % every:
+            return
+        st = self.stats
+        apc = getattr(getattr(self, "_apc", None), "apc", None)
+        keys = ("finish_traced", "finish_eager", "halo_rows_refused", "tap_eager_chunks", "resume_eager_chunks", "parks", "unparks")
+        d = {k: st.get(k, 0) for k in keys}
+        d.update({k: v for k, v in st.items() if str(k).startswith("chunks_")})
+        if apc is not None:
+            d["apc_halo_refused"] = (getattr(apc, "stats", {}) or {}).get("halo_refused", 0)
+        self.log(f"pone wire stats: requests {self._n_final}: {d}")
 
     def _bind_line(self, what, u, rid, h, total):
         """one log line per resume bind / unpark (sched's rr report counts them): the store's rebuild of this bind, kv_from / keys_from ==
@@ -1518,8 +1536,20 @@ class PoneBackend:
     # ---- P's chunk traces (perf-trace, ssinghal/pone-trace; PONE_P_TRACE_RUN=1, composed) ----------------------------------------------
     TRACE_REQUEST = None  # (None: 3 full chunks + half of one = cold [0, c) and continued [c, 2c) non-zone chunks; the zone / final eager)
     TRACE_B_REQUESTS = (
-        None  # (PONE_P_TRACE_B: the extra junk request lengths of the capture pass; None: (4 c, c / 2, c + c / 4))
+        None  # (PONE_P_TRACE_B: the extra junk request lengths of the capture pass; None: _trace_b_requests())
     )
+    # (perf-trace's c7 served list (state/pone_trace_to_wire.md 09:05Z), c = 5120: 3c + 4000 -> zone_p+out+pin (tip 18944 inside the on-grid
+    #  final), 3c + 3584 -> zone_p+out (tip = n), 2c -> zone+out, c / 2 + 40 -> zone_p_cold+out+pin (tip 2560), c / 2 -> zone_p_cold+out,
+    #  c -> zone_cold+out; each final key's +fin right after it. The 1024 lane (requests the driver sizes 1024, cold n <= 2048): 1000 ->
+    #  zone_p_cold+out+pin, 512 -> zone_p_cold+out, 1024 -> zone_cold+out, 1800 -> zone_cold r0 + zone_p+out+pin r64, 1536 -> zone_cold r0 +
+    #  zone_p+out r64, 2048 -> zone_cold r0 + zone+out r64. The same lengths run in the boot warm before rel7's captures (F-S10: the pin's /
+    #  ring_rep's programs built there))
+    LANE_TRACE_REQUESTS = (1000, 512, 1024, 1800, 1536, 2048)
+
+    def _trace_b_requests(self):
+        c = self.csize
+        five = (3 * c + 4000, 3 * c + 3584, 2 * c, c // 2 + 40, c // 2, c)
+        return tuple(self.TRACE_B_REQUESTS or five) + (tuple(self.LANE_TRACE_REQUESTS) if self._lane_requests() else ())
     # (the 1024 lane: requests the lane runs (pone_driver.request_size) in the boot warm and, under trace B, in the capture pass: a cold full
     #  lane chunk (zone, the whole request), a cold partial one with its served snapshot inside it (zone_p_cold; trace B's chunk key refuses a
     #  partial chunk whose snapshot starts before it) and a short one (eager under trace B: its snapshot starts before the chunk). Under trace
@@ -1585,8 +1615,7 @@ class PoneBackend:
             #  FULL zone chunk at a continued start, a cold partial zone request (zone_p_cold, the whole request in one chunk), and a cold full
             #  zone chunk followed by a continued partial final; one zone_p trace serves every end (END_MASK). The tail's finish traces are
             #  captured right after each final key's capture (_tail_finish).)
-            c = self.csize
-            sizes += self.TRACE_B_REQUESTS or (4 * c, c // 2, c + c // 4)
+            sizes += self._trace_b_requests()  # (perf-trace's c7 list: the 5120 finals incl. +pin, the lane's r0 / r64 keys)
             sizes += self._lane_requests()  # (the 1024 lane's zone / zone_p_cold keys, each request one lane chunk)
         rt.ptrace_capture = True
         p0 = self.stats.get("parks", 0)
@@ -1608,6 +1637,8 @@ class PoneBackend:
             self.log(
                 f"pone wire: WARNING: the trace capture built {out['new_programs']} device programs after rel7's captures (F-S10)"
             )
+        if hasattr(self.m, "mem_report"):  # (perf-trace c7: the trace region after P's traces (~14 MiB/bank [E] for trace B + the lane))
+            self.m.mem_report(f"pone wire: after P's chunk traces ({len(out['traces'])} keys)")
         return out
 
     # ---- the resume hooks (store ST-3 / apc's contract rows 4, 5, 6, 8: forwards to PInProc; ssinghal/pone-store 9577e30bce6) ------------
@@ -1753,6 +1784,8 @@ class PoneBackend:
             # (PONE_TAIL_STAIR=split: + a request whose cut chunk is a partial non-zone chunk, programs no other grid builds; tail 12:43Z)
             sizes = self.WARM_REQUESTS + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
             sizes += self._lane_requests()
+            if os.environ.get("PONE_P_TRACE_B", "0") == "1":  # (the capture pass's lengths, eager here: their programs before rel7's captures)
+                sizes += self._trace_b_requests()
         eng = self.engram
         self.engram = False
         halos = os.environ.get("DSV41_PONE_APC", "0") == "1"  # (the APC's halo hooks run only under it)
