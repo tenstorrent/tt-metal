@@ -478,7 +478,8 @@ class RefinerWindowLayout:
         nwin = g.n_windows
         wwork = torch.tensor([float(len(g.neighbours(w))) for w in range(nwin)])
         bw = torch.where(window_of_block >= 0, wwork[window_of_block.clamp(min=0)], torch.zeros(1))
-        run = int(g.grid[2])  # one row of windows (blocks; one block per window at block 128)
+        # one row of windows (blocks; one block per window at block 128); a73: one band of rows with the band order
+        run = int(g.grid[2]) * max(1, getattr(self, "band", 0))
         n_runs = bps // run
         moved = torch.zeros(sp, n_runs, dtype=torch.bool)
 
