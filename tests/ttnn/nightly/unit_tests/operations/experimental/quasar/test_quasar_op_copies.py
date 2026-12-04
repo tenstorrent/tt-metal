@@ -306,3 +306,19 @@ def test_quasar_indexer_score(device, flavour):
     masked = expected == float("-inf")
     assert torch.equal(actual <= torch.finfo(torch.bfloat16).min, masked)
     assert_with_pcc(expected[~masked], actual[~masked], 0.999)
+
+
+@_BLACKHOLE_ONLY
+def test_quasar_topk_large_indices(device):
+    """Distinct bf16 values, so the top-k indices are unique. The shapes run back to back share one cached program
+    (the hash leaves out the shape)."""
+    for k, num_rows, n in [(512, 2, 1024), (256, 2, 513), (2048, 2, 4096)]:
+        hi16 = 0x3F80 + torch.arange(num_rows * n, dtype=torch.int32).reshape(num_rows, n)
+        torch_input = (hi16 << 16).view(torch.float32).to(torch.bfloat16)
+        torch_input = torch_input[:, torch.randperm(n, generator=torch.Generator().manual_seed(n))]
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        tt_indices = ttnn.experimental.quasar.topk_large_indices(tt_input, k=k)
+
+        assert tt_indices.dtype == ttnn.uint32 and list(tt_indices.shape) == [num_rows, k]
+        expected = torch.topk(torch_input.float(), k, dim=-1, largest=True, sorted=True).indices
+        assert torch.equal(ttnn.to_torch(tt_indices, dtype=torch.uint32).to(torch.int64), expected)
