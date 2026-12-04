@@ -21,14 +21,6 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/sliding_window_work_plan.hpp"
 #include "../ring_joint_ksplit.hpp"  // relative, so its chunked_prefill_utils.hpp is the same file this kernel includes
 
-// Diagnostics (host env TT_SDPA_RING_ZONES=2 with the device profiler): K / V chain receive and forward waits.
-#if defined(SDPA_RING_ZONES) && defined(PROFILE_KERNEL)
-#include "api/debug/kernel_profiler.hpp"
-#define RING_READER_ZONE(name) DeviceZoneScopedN(name)
-#else
-#define RING_READER_ZONE(name)
-#endif
-
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
 template <bool has_joint_inputs, bool has_gathered_joint_k, uint32_t joint_tensor_args_offset>
@@ -1300,15 +1292,11 @@ void kernel_main() {
                 }();
                 // Padded slots push like real ones, so a multicast always targets this core's write pointer.
                 CircularBuffer cb_k(cb_k_in);
-                {
-                    RING_READER_ZONE("a59-wk");  // waiting for compute to free a K slot
-                    cb_k.reserve_back(k_chunk_tiles);
-                }
+                cb_k.reserve_back(k_chunk_tiles);
                 uint32_t cb_k_start_address = cb_k.get_write_ptr();
                 bool received_k_from_chain = false;
                 if constexpr (!has_sliding_window) {
                     if (k_chain.should_receive(k_chain_head)) {
-                        RING_READER_ZONE("a59-rk");
                         k_chain.receive(noc);
                         received_k_from_chain = true;
                     }
@@ -1384,7 +1372,6 @@ void kernel_main() {
                 // Forward K chunk via chain (uses K's data size explicitly)
                 if constexpr (!has_sliding_window) {
                     if (k_chain.should_forward(k_chain_head, q_iter_local)) {
-                        RING_READER_ZONE("a59-fk");
                         k_chain.forward(noc, cb_k, k_chunk_tiles, k_tile_bytes);
                     }
                 }
@@ -1496,21 +1483,16 @@ void kernel_main() {
                     const Slice v_slice(
                         k_slice.d0, nv, k_slice.d2_start, k_slice.d2_end, v_col_offset_t, v_col_offset_t + vDHt);
                     CircularBuffer cb_v(cb_v_in);
-                    {
-                        RING_READER_ZONE("a59-wv");  // waiting for compute to free a V slot
-                        cb_v.reserve_back(v_cb_entry_tiles);
-                    }
+                    cb_v.reserve_back(v_cb_entry_tiles);
                     uint32_t cb_v_start_address = cb_v.get_write_ptr();
                     bool received_v_from_chain = false;
                     if constexpr (!has_sliding_window) {
                         if (v_chain.should_receive(nv)) {
-                            RING_READER_ZONE("a59-rv");
                             v_chain.receive(noc);
                             received_v_from_chain = true;
                         }
                     }
                     if (!received_v_from_chain) {
-                        RING_READER_ZONE("a59-dv");  // DRAM read (injector)
                         const auto fetch_v = [&](const auto& v_gen) {
                             fetch_block(
                                 v_gen,
@@ -1538,7 +1520,6 @@ void kernel_main() {
                     // popping the buffer while the mcast is still reading from it.
                     if constexpr (!has_sliding_window) {
                         if (v_chain.should_forward(nv, q_iter_local)) {
-                            RING_READER_ZONE("a59-fv");
                             v_chain.forward(noc, cb_v);
                         }
                     }

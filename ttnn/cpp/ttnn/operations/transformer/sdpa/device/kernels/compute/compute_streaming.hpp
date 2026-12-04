@@ -225,8 +225,10 @@ void blocked_matmul_and_pack(
     if (!skip_pack_configure) {
         configure_row_pack_width(out_cb, subblock_w);
     }
-    pack_contiguous_rows_nocfg(
-        out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
+    if constexpr (!(kSdpaAblate & (transpose ? 128u : 256u))) {
+        pack_contiguous_rows_nocfg(
+            out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
+    }
     tile_regs_release();
 }
 
@@ -436,7 +438,8 @@ void sub_exp_block_bcast_cols(
         // In Phase 1, the caller pre-configures (cb_qkt_im, actual_sbw) before the kt loop
         // and blocked_matmul_and_pack restores it after each sub_exp. Skip the redundant
         // reconfigure here when the caller guarantees the state.
-        if (skip_pack_configure) {
+        if constexpr (kSdpaAblate & 512u) {
+        } else if (skip_pack_configure) {
             pack_contiguous_rows_nocfg(
                 inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         } else {
@@ -1628,7 +1631,7 @@ static void sdpa_inner_loop_step(
         // prev.out is consumed row-by-row: always read from CB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
             PACK((llk_pack_reconfig_l1_acc(1)));
-            {
+            if constexpr (!(kSdpaAblate & 1024u)) {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and cb_exp_max_diff are popped row-by-row (read from front).
                 // sum_q_subblock=salad_row: prev.sum uses cumulative indexing (not popped per-row).
