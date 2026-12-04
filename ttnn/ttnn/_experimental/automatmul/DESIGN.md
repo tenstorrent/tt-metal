@@ -4942,6 +4942,15 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     aggregate L1 write cap stays. Priced vs measured (p04t01): g31_qkv_full c1 33.22 / 32.78, l8_o c1 10.98 / 10.96, c2
     10.76 / 10.83, q27_lmh c2 96.75 / 95.76, c3 96.29 / 95.34: picks l8_o c2 and q27_lmh c3 (round 2 priced q27_lmh c2
     95.34 < c3 95.56 and measured 100.97 / 96.09).
+- **q27_gateup_p4k vs b87056f (round 3, item 5): no difference; the round-2 +3.5 % was the 10-call window locking.**
+  The two trees run the same 2D program (prefill, interleaved weight). Interleaved A B B A over 8 passes, one fresh process
+  per run (`fp_model/isr/isr_abba.sh`, `abba_stats.py`, data `fp_model/isr/out/abba/abba_gateup`, QB2 p04t01): 40-call
+  sustained in place 1283.9 (ISR) vs 1282.1 us (b87056f), paired difference -0.14 % (95 % CI -0.58 / +0.30 %, sign-flip
+  permutation p 0.50). The 10-call windows land on discrete periods (996.7 us = 2 x 498.35, 1328.9, 1439.5: the TDP
+  limiter locks a traced op's period to a few discrete values near its power limit; the stamped AICLK of the runs is
+  0.84-0.92 GHz either way), 5 of 16 ISR runs and 1 of 16 b87056f runs at 996.7; P = (40 x
+  sust40 - 10 x sust) / 30 then reads 1360-1393 instead of ~1290. Round 2's single pair compared such a P. Compare
+  prefill cases near the limiter on the 40-call sustained time, over interleaved passes.
 - **Rejected (measured, not landed): the request VC map and a shallower ring for the in-place stream.** g31_qkv_sl
   P1c1k1 loses to tt (29.40 vs 27.86 us): bank 0's readers (door (0,11)) end 3-4 us after the other banks' (profile
   `fp_model/isr/out/prof_p.jsonl.z`); their row-11 requests pass door 4's router on the same VC (bank & 3 = 0), the
