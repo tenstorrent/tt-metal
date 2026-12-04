@@ -89,7 +89,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     // ---- Run 1: TINY matmul on independent pre-tilized operands (verbatim) ----
-    run                                         = 1;
+    run = 1;
+
     const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(params.in0_tile_r_dim, params.in0_tile_c_dim);
     const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(params.in1_tile_r_dim, params.in1_tile_c_dim);
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
@@ -98,7 +99,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].unpack_A_dst,
         formats_array[run].unpack_B_dst,
         in1_tensor_shape,
-        in0_tensor_shape, // in0
+        in0_tensor_shape,
         params.TILE_SIZE_UNPACK_B,
         params.TILE_SIZE_UNPACK_A);
     _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();

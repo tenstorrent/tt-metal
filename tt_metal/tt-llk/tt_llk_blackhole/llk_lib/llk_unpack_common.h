@@ -88,11 +88,7 @@ inline void _llk_unpack_hw_configure_(
 }
 
 /**
- * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_hw_configure_, kept for the experimental/2_0
- *        callers until they move to TensorShape.
- *
- * Only face_r_dim and the total face count are programmed, so the 1x2 grid picked for num_faces == 2 gives the
- * same registers as the real CB shape.
+ * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_hw_configure_, kept for experimental/2_0 callers.
  */
 template <bool is_fp32_dest_acc_en>
 inline void _llk_unpack_hw_configure_(
@@ -364,11 +360,7 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
 }
 
 /**
- * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srca_impl_, kept for the
- *        experimental/2_0 callers until they move to TensorShape.
- *
- * Only face_r_dim and the total face count are programmed, so the 1x2 grid picked for num_faces == 2 gives the
- * same registers as the real CB shape.
+ * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srca_impl_, kept for experimental/2_0 callers.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srca_impl_(
@@ -383,8 +375,7 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
 }
 
 /**
- * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srcb_impl_, kept for the
- *        experimental/2_0 callers until they move to TensorShape.
+ * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srcb_impl_, kept for experimental/2_0 callers.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srcb_impl_(
