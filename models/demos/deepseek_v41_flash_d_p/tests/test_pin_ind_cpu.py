@@ -202,3 +202,22 @@ def test_host_book_refuses_a_direct_pin_copy(monkeypatch):
     w.eager(10240, 15360, direct=True)
     book.stop()
     assert not book.ok and "direct path" in book.why
+
+
+@pytest.mark.parametrize("chunk", sorted(GEOS))
+def test_words_never_raise_and_fill_the_used_layout(chunk):
+    """[M .46 tbr1024]: words() raised in begin_chunk at 1024 (the owned layout, which 1024 never uses, needed 4 pieces): only the layout
+    the geometry writes through is filled, and a layout that does not fit stays zeros"""
+    q_rows, n, owned = GEOS[chunk]
+    for k in (0, 1, 2, 3):
+        start = k * chunk
+        for tip in range(max(128, start - 256), start + chunk + 257, 64):
+            for end in (start + chunk, start + 300, start + chunk - 64):
+                if not start < end <= start + chunk:
+                    continue
+                w = PI.words(start, end, tip, q_rows, n)  # (no raise)
+                base = PI.OWN_BASE if owned else PI.REP_BASE
+                other = PI.REP_BASE if owned else PI.OWN_BASE
+                assert w[base : base + 3 * PI.PIECES] == PI.flat(PI.pieces(start, end, tip, q_rows, n, owned))
+                if not owned:
+                    assert w[other : other + 3 * PI.PIECES] == [0] * (3 * PI.PIECES)

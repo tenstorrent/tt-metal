@@ -85,16 +85,18 @@ def pieces(start: int, end: int, pin_at, q_rows: int, n: int, owned: bool) -> li
 
 
 def words(start: int, end: int, pin_at, q_rows: int, n: int) -> list:
-    """the table's TABLE_WORDS words for a chunk: the owned pieces at OWN_BASE, the replicated ones at REP_BASE (each PIECES x 3, zero
-    padded: rows 0), the pin position at PIN_AT_WORD. Raises when a piece list does not fit (a geometry this module does not model).
+    """the table's TABLE_WORDS words for a chunk: the owned pieces at OWN_BASE (only where write_own runs: q_rows >= 128 a chip), the
+    replicated ones at REP_BASE (each PIECES x 3, zero padded: rows 0), the pin position at PIN_AT_WORD. A layout whose pieces do not fit
+    stays zeros (never raises: this runs in every chunk's host half); its write path then finds the table not its own (_pin_ind_ready),
+    copies directly, and a capture of it is refused (_pin_direct) [M .46 tbr1024: 1024's owned layout needs 4 pieces, 4 chips of 32].
     """
     w = [0] * TABLE_WORDS
     for base, owned in ((OWN_BASE, True), (REP_BASE, False)):
+        if owned and int(q_rows) < WINDOW:
+            continue
         ps = pieces(start, end, pin_at, q_rows, n, owned)
         if len(ps) > PIECES:
-            raise ValueError(
-                f"pin pieces: {len(ps)} > {PIECES} ({start}, {end}, pin_at {pin_at}, q_rows {q_rows}, n {n}, owned {owned})"
-            )
+            continue
         for i, (r, slot, take) in enumerate(ps):
             w[base + 3 * i : base + 3 * i + 3] = [int(r), int(slot), int(take)]
     w[PIN_AT_WORD] = 0 if pin_at is None else int(pin_at)
