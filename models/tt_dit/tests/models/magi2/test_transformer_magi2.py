@@ -430,9 +430,10 @@ def test_moe_r2(mesh_device):
         outs_rs = []
         workers0 = ring_rs.RS["workers"]
         # (a70 s22: RS_WORKERS=2, a second sender core on a link and direction, hung: 256903; not tested here)
-        for ring_on, tile in ((False, 0), (True, 0), (True, 1), (True, 1)):
+        for ring_on, tile in ((False, 0), (True, 0), (True, 1), (True, 1), (True, 3)):
             ring_x.RING["on"], ring_rs.RS["tile"] = ring_on, min(tile, 1)
-            ring_rs.RS["workers"] = 2 if tile == 2 else 1  # (last: two sender cores per link and direction)
+            ring_rs.RS["workers"] = 1
+            ring_rs.RS["split"] = int(tile == 3)  # (last: a70 s22 split sender, reads on the other RISC)
             calls = ring_rs.RS["calls"]
             out_rs = tok.to_host(moe(tok.to_device(x), tok.masks))
             assert ring_rs.RS["calls"] > calls, "ring_rs path not engaged"
@@ -445,6 +446,7 @@ def test_moe_r2(mesh_device):
         logger.info(f"a70 ring_rs tile output bitwise equal to row-major: {torch.equal(outs_rs[2], outs_rs[1])}")
         assert all(torch.equal(o, outs_rs[0]) for o in outs_rs[1:]), "ring_rs variants differ"
         ring_rs.RS["parts"], ring_rs.RS["tile"], ring_rs.RS["workers"] = parts0, tile0, workers0
+        ring_rs.RS["split"] = 0
         assert not getattr(ring_x, "TEST_FAILS", []), ring_x.TEST_FAILS
     finally:
         from models.tt_dit.models.transformers.magi2 import ring_rs, ring_x

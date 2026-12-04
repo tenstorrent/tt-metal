@@ -62,6 +62,50 @@ void kernel_main() {
     fabric.open_finish();
     auto& link = fabric.has_forward_connection() ? fabric.get_forward_connection() : fabric.get_backward_connection();
 
+#ifndef RS_SPLIT
+#define RS_SPLIT 0
+#endif
+#if RS_SPLIT
+    // a70 split sender: ring_rs_read.cpp (the core's other RISC) waits for the items and reads the pages into CB 0
+    {
+        const uint32_t cb_lim = get_local_cb_interface(0).fifo_limit, cb_size = get_local_cb_interface(0).fifo_size;
+        (void)l1;
+        (void)done;
+        for (uint32_t i = 0; i < S * 2 * RC_C; ++i) {
+            const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);
+            if (it.k == S - 1 || (it.p < RC_C ? 0u : 1u) != dir) {
+                continue;
+            }
+            const uint32_t n = it.m > l ? (it.m - l + L - 1) / L : 0;
+            for (uint32_t j0 = 0; j0 < n; j0 += K) {
+                const uint32_t nb = n - j0 < K ? n - j0 : K;
+                cbs.wait_front(nb);
+                const uint32_t src0 = cbs.get_read_ptr();
+                for (uint32_t q = 0; q < nb; ++q) {
+                    uint32_t src = src0 + q * PAGE;
+                    if (src >= cb_lim) {
+                        src -= cb_size;
+                    }
+                    const uint32_t tt = ring_rs::token_tile<IX_T, RC_TS>(it, l + (j0 + q) * L);
+                    for (uint32_t c = 0; c < NCH; ++c) {
+                        const uint64_t dst = tt::tt_fabric::linear::addrgen_detail::get_noc_address(buf, tt, c * CH);
+                        fabric_unicast_noc_unicast_write(&link, hdr_of(q * NCH + c), src + c * CH, CH,
+                                                         tt::tt_fabric::NocUnicastCommandHeader{dst}, 1);
+                    }
+                }
+                noc.async_writes_flushed();
+                cbs.pop_front(nb);
+            }
+            const uint32_t sl = (it.s * 2 * RC_C + it.p) * L + l;
+            const uint64_t slot_noc = safe_get_noc_addr(gate_x, gate_y, slot_base + 4 * sl, 0);
+            fabric_unicast_noc_unicast_atomic_inc(&link, hdr_inc,
+                                                  tt::tt_fabric::NocUnicastAtomicIncCommandHeader{slot_noc, 1}, 1);
+            noc.async_writes_flushed();
+        }
+        fabric.close();
+        return;
+    }
+#endif
     uint32_t idx = 0;
     for (uint32_t i = 0; i < S * 2 * RC_C; ++i) {
         const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);

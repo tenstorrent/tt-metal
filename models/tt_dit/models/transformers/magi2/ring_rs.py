@@ -32,7 +32,10 @@ RS = {"on": os.environ.get("MAGI2_R2_RS", "0") == "1", "calls": 0, "parts": int(
       # 1: the last step packs tiles straight into a TILE output (no row-major output + tilize)
       "tile": int(os.environ.get("MAGI2_R2_RS_TILE", "0")),
       # sender cores per link and direction (each its own fabric connection; ttnn's CCLs use several workers per link)
-      "workers": int(os.environ.get("MAGI2_R2_RS_WORKERS", "1"))}  # fmt: skip
+      "workers": int(os.environ.get("MAGI2_R2_RS_WORKERS", "1")),
+      # a70 s22 split: the sender core's other RISC waits for the items and reads the pages (ring_rs_read.cpp); the
+      # gate on its own core (one work core fewer). (workers > 1 hung: 256903)
+      "split": int(os.environ.get("MAGI2_R2_RS_SPLIT", "0"))}  # fmt: skip
 READY_SEM, DONE_SEM = 0, 1
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
 BF16_TILE, F32_TILE = TILE * TILE * 2, TILE * TILE * 4
@@ -66,13 +69,13 @@ def _slots(mesh_device, gate: ttnn.CoreCoord, words: int) -> ttnn.Tensor:
     return t
 
 
-def _done(mesh_device, grid, nsend: int) -> ttnn.Tensor:
+def _done(mesh_device, grid, nsend: int, split: int = 0) -> ttnn.Tensor:
     """Per-item done counters: [nsend, 32] uint32 in L1, one shard (row) per sender core (same address on each)."""
-    key = ("done", id(mesh_device), nsend)
+    key = ("done", id(mesh_device), nsend, split)
     t = _STATE.get(key)
     if t is None:
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(grid.x - 1, grid.y - nsend),
-                                                  ttnn.CoreCoord(grid.x - 1, grid.y - 1))])  # fmt: skip
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(grid.x - 1, grid.y - nsend - split),
+                                                  ttnn.CoreCoord(grid.x - 1, grid.y - 1 - split))])  # fmt: skip
         t = _STATE[key] = ttnn.from_torch(
             torch.zeros(nsend, 32, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
@@ -115,7 +118,8 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     rc, w = RS["parts"], RS["workers"]
     slots = _slots(mesh, gate, s_ring * 2 * rc * links * w)
     buf = _buf(mesh, hl * n, d)
-    done = _done(mesh, grid, 2 * links * w)
+    split = int(bool(RS["split"]))
+    done = _done(mesh, grid, 2 * links * w, split)
     tile = int(bool(RS["tile"]))
     if tile:
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, r_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
@@ -124,11 +128,11 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([hl * r_rows, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, buf, slots, done, out]
-    key = ("r2rs", id(mesh), y.shape[0], d, hl, n, p_chunks, top_k, rc, RS["send_k"], pack1, tile, w,
+    key = ("r2rs", id(mesh), y.shape[0], d, hl, n, p_chunks, top_k, rc, RS["send_k"], pack1, tile, w, split,
            repr([str(t.memory_config()) for t in io]))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
-        hit = _PROGS[key] = _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile, w)
+        hit = _PROGS[key] = _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile, w, split)
     mesh_prog, per_prog = hit
     a = [t.buffer_address() for t in io]
     for (_, prog), r in zip(mesh_prog, per_prog):
@@ -139,6 +143,8 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
         sk.common_runtime_args = [a[5], *sk.common_runtime_args[1:3], a[6], r, a[7]]
         gk = prog.kernels[4]
         gk.common_runtime_args = [a[6], *gk.common_runtime_args[1:]]
+        if split:
+            prog.kernels[5].common_runtime_args = list(sk.common_runtime_args)
     RS["calls"] += 1
     res = ttnn.generic_op(io, mesh_prog)
     if tile:
@@ -148,7 +154,7 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     return tiled
 
 
-def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
+def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1, split=0):
     from . import ring2
 
     mesh = layout.mesh_device
@@ -158,12 +164,12 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
     gx, gy = grid.x, grid.y
     lw = links * w  # sender shares per direction: w workers per link
     nsend = 2 * lw
-    ncores = gx * gy - nsend
+    ncores = gx * gy - nsend - split  # split: the gate (last core) on its own, the senders below it
     work = ttnn.CoreRangeSet([
         ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
-        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - 1)),
+        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - split - 1)),
     ])  # fmt: skip
-    senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
+    senders = [ttnn.CoreCoord(gx - 1, gy - nsend - split + i) for i in range(nsend)]
     send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
     gate_cores = ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)])
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
@@ -197,6 +203,7 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
         cb(CC_SCR, 1, ttnn.uint32, (scr + 63) // 64 * 64),
         cb(CC_X, slots_k * dt, ttnn.bfloat16, BF16_TILE),
         cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
+        cb(0, 2 * send_k, ttnn.bfloat16, page, cores=send_cores) if split else
         cb(0, 1, ttnn.bfloat16, 2 * send_k * page, cores=send_cores),
         cb(1, 1, ttnn.uint32, 192 * (2 * send_k * (page // ch) + 1), cores=send_cores),  # packet headers
     ]
@@ -223,10 +230,10 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
     semaphores = [ttnn.SemaphoreDescriptor(id=READY_SEM, core_ranges=all_cores, initial_value=0),
                   ttnn.SemaphoreDescriptor(id=DONE_SEM, core_ranges=all_cores, initial_value=0)]  # fmt: skip
 
-    def kd(src, cores, ct, common, config, rt=None):
+    def kd(src, cores, ct, common, config, rt=None, extra=()):
         return ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, src), core_ranges=cores,
                                      compile_time_args=ct, runtime_args=rt if rt is not None else ttnn.RuntimeArgs(),
-                                     common_runtime_args=common, config=config, defines=defines)  # fmt: skip
+                                     common_runtime_args=common, config=config, defines=defines + list(extra))  # fmt: skip
 
     rows, cols = tuple(mesh.shape)
     per_prog = []
@@ -235,18 +242,22 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1, tile=0, w=1):
         for j in range(cols):
             coord = ttnn.MeshCoordinate(i, j)
             r = coord[sp_axis]
-            send_rt = ttnn.RuntimeArgs()
+            send_rt, read_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for k, core in enumerate(senders):
                 send_rt[core.x][core.y] = [k // 2, k % 2]
+                read_rt[core.x][core.y] = [k // 2, k % 2]
             kernels = [
                 kd("reader_r2rs.cpp", work, reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor()),
                 kd("writer_r2rs.cpp", work, writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor()),
                 kd("compute_r2rs.cpp", work, compute_ct, [], compute_cfg),
                 kd("ring_rs_send.cpp", send_cores, send_ct, [0, gate_noc.x, gate_noc.y, 0, r, 0],
-                   ttnn.WriterConfigDescriptor(), rt=send_rt),
+                   ttnn.WriterConfigDescriptor(), rt=send_rt, extra=[("RS_SPLIT", str(split))]),
                 kd("ring_rs_gate.cpp", gate_cores, gate_ct, [0, r, *corners, gate_noc.x, gate_noc.y],
                    ttnn.ReaderConfigDescriptor()),
             ]  # fmt: skip
+            if split:
+                kernels.append(kd("ring_rs_read.cpp", send_cores, send_ct, [0, gate_noc.x, gate_noc.y, 0, r, 0],
+                                  ttnn.ReaderConfigDescriptor(), rt=read_rt))
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
             src = mesh.get_fabric_node_id(coord)
             for k, core in enumerate(senders):

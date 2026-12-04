@@ -1116,19 +1116,21 @@ def test_moe_r2_step_time(mesh_device):
         rxmod.SEND["workers"] = int(_mn.group(1)) if _mn else 1
         _mq = _re.search(r"ring\w*?q(\d+)", name)  # a70: "...q<k>" = ring_x sender pages per bank (default 4)
         rxmod.SEND["k"] = int(_mq.group(1)) if _mq else 4
-        rxmod.SEND["split"] = int(bool(_re.search(r"ring\w*?v", name)))  # a70: "...v" = split x sender
+        # a70: "ring[options]v" = split x sender (v right after the ring options; "rsv" is ring_rs's)
+        rxmod.SEND["split"] = int(bool(_re.search(r"ring(?:[gflqn]\d+|w0)*v", name)))
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 
         import re
 
-        mrs = re.search(r"rs(t?)(?:p(\d+))?(?:k(\d+))?(?:w(\d+))?$", name) if "ring" in name or name.startswith("r2rs") else None
+        mrs = re.search(r"rs(t?)(v?)(?:p(\d+))?(?:k(\d+))?(?:w(\d+))?$", name) if "ring" in name or name.startswith("r2rs") else None
         rsmod.RS["on"] = mrs is not None  # "...rs[t][p<parts>][k<send_k>]": t = tile output, parts per direction
         if mrs:
             rsmod.RS["tile"] = 1 if mrs.group(1) else 0
-            rsmod.RS["parts"] = int(mrs.group(2)) if mrs.group(2) else 4
-            rsmod.RS["send_k"] = int(mrs.group(3)) if mrs.group(3) else 2
-            rsmod.RS["workers"] = int(mrs.group(4)) if mrs.group(4) else 1
+            rsmod.RS["split"] = 1 if mrs.group(2) else 0  # a70 s22: "...rsv" = split rs sender
+            rsmod.RS["parts"] = int(mrs.group(3)) if mrs.group(3) else 4
+            rsmod.RS["send_k"] = int(mrs.group(4)) if mrs.group(4) else 2
+            rsmod.RS["workers"] = int(mrs.group(5)) if mrs.group(5) else 1
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
