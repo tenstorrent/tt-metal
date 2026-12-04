@@ -23,8 +23,7 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* local_message = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_addr);
     *local_message = message;
-    // The NoC can read L1 before an earlier store to it is processed. Reading the message back and waiting for that
-    // load holds the NoC write until the store is in L1, as in the BRISC halt handler.
+    // Read back and fence so the message store reaches L1 before the NoC reads it.
     (void)*local_message;
     asm volatile("fence" ::: "memory");
 
