@@ -60,8 +60,14 @@ def _pieces(h, n, align, R=R, split=True, chunk=C):
 
 
 def _replays(pieces, n, chunk=C):
-    """pieces P replays: chunk-aligned start, one full chunk, not final (a final / partial chunk runs eager)"""
-    return sum(1 for lo, hi in pieces if lo % chunk == 0 and hi - lo == chunk and hi < n)
+    """pieces P replays (``pieces`` from the request's start h): chunk-aligned start, one full chunk, not final (a final / partial chunk
+    runs eager), and a whole chunk before it (§14.2: after a partial piece, or at h itself, the window carry comes from the ring, which P
+    does not capture: runners/adapter._ring_carry_blocked)"""
+    return sum(
+        1
+        for i, (lo, hi) in enumerate(pieces)
+        if lo % chunk == 0 and hi - lo == chunk and hi < n and i > 0 and pieces[i - 1][1] - pieces[i - 1][0] == chunk
+    )
 
 
 def _cost(pieces, n, x_ms=0):
@@ -115,8 +121,10 @@ def test_rule_examples(env):
     # the gain test: h 11776, n 21504 -> aligned [11776, 15360) [15360, 18432) [18432, 21504) (three eager pieces: the zone cut makes the
     # aligned chunk partial) vs [11776, 16896) [16896, 21504): no replay gained, one piece added -> unchanged
     assert PT.align_gain(11776, 21504, C, R=R, split=True) == (0, 1) and pe(11776, 16896, 21504) == 16896
-    # n 23552: one replay [15360, 20480) for no added piece -> aligned
-    assert PT.align_gain(11776, 23552, C, R=R, split=True) == (1, 0) and pe(11776, 16896, 23552) == 15360
+    # n 23552: [15360, 20480) is full but follows the partial [11776, 15360) (its carry from the ring: eager, §14.2) -> no gain, unchanged
+    assert PT.align_gain(11776, 23552, C, R=R, split=True) == (0, 0) and pe(11776, 16896, 23552) == 16896
+    # n 28672: [20480, 25600) replays, same number of pieces -> aligned
+    assert PT.align_gain(11776, 28672, C, R=R, split=True) == (1, 0) and pe(11776, 16896, 28672) == 15360
 
 
 def test_every_512_grid_hit_aligns_to_the_next_chunk_boundary(env):
@@ -195,13 +203,13 @@ def test_served_plan_against_the_flag_off(env):
 
 
 def test_long_suffix_gain(env):
-    """a resume at 11776 of a 65536-token request (53760 to go): 9 chunks replay instead of 0, same number of pieces (738 ms saved per
+    """a resume at 11776 of a 65536-token request (53760 to go): 8 chunks replay instead of 0, same number of pieces (656 ms saved per
     request in the cost model [C])"""
     env.setenv("PONE_RESUME_ALIGN", "1")
     n = 65536
     on, off = _pieces(11776, n, align=True), _pieces(11776, n, align=False)
-    assert _replays(off, n) == 0 and _replays(on, n) == 9 and len(on) == len(off)
-    assert _cost(off, n) - _cost(on, n) == 9 * (E_MS - T_MS)
+    assert _replays(off, n) == 0 and _replays(on, n) == 8 and len(on) == len(off)
+    assert _cost(off, n) - _cost(on, n) == 8 * (E_MS - T_MS)
 
 
 # ---- plan_chunks -----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -260,7 +268,7 @@ def test_plugin_rule_equals_p_tail(env):
     if rule is None or "align" not in inspect.signature(rule).parameters:
         pytest.skip("this vllm_tt_plugin's zone_cut_piece_end has no align (the perf-trace §14 hunk)")
     n_al = 0
-    for total in list(range(C + 1, 8 * C + 2, 211)) + [21504, 23552, 65536, 1_044_480]:
+    for total in list(range(C + 1, 8 * C + 2, 211)) + [21504, 23552, 28672, 65536, 1_044_480]:
         for pos in range(0, total, 512):
             for budget in (C, 4096):
                 end = min(pos + budget, total)

@@ -167,17 +167,21 @@ def align_gain(
     of pos + chunk, every later piece taking one chunk: ``replays`` full chunk-aligned non-final pieces the aligned plan gains (the plan from
     pos has none), ``extra`` pieces it adds (0 or 1). With b - pos = r, total - b = q * chunk + s: one more piece when 0 < s <= chunk - r;
     the final piece never replays (s == 0: the last full chunk is final); with ``split`` the zone cut of the piece at b + (q - 1) * chunk
-    (``piece_end``) makes that chunk partial when the cut lies inside it."""
+    (``piece_end``) makes that chunk partial when the cut lies inside it. The chunk at b does not replay either (§14.2): [pos, b) is
+    partial, so it keeps no window tail and the chunk at b reads its carry from the ring, which P does not capture
+    (runners/adapter._ring_carry_blocked); a replay needs a whole chunk before it."""
     pos, total, chunk = int(pos), int(total), int(chunk)
     R = zone_rows() if R is None else int(R)
     b = -(-pos // chunk) * chunk
     q, s = divmod(total - b, chunk)
     extra = int(0 < s <= chunk - (b - pos))
     if s == 0:
-        return q - 1, extra
-    cut = max(int(start), max(int(start), total - R) // 512 * 512)
-    eats = split and q >= 1 and b + (q - 1) * chunk < cut < total - s and total - cut <= chunk
-    return q - int(eats), extra
+        full = q - 1
+    else:
+        cut = max(int(start), max(int(start), total - R) // 512 * 512)
+        eats = split and q >= 1 and b + (q - 1) * chunk < cut < total - s and total - cut <= chunk
+        full = q - int(eats)
+    return max(0, full - 1), extra
 
 
 def align_end(
@@ -187,9 +191,8 @@ def align_end(
     land on the 512 grid) ends at the next chunk boundary b = ceil(pos / chunk) * chunk when b lies inside it, the rest of the request does
     not fit one chunk, and the aligned plan gains more replayed chunks than the pieces it adds (``align_gain``: replays > extra), so every
     later piece starts on the grid (P replays chunk-aligned starts only; off the grid every later chunk ran eager [M wire pb8]). No hit
-    token is lost. Otherwise ``end``. (Without the gain test, at 5120 / R 3072 / split, suffixes of 1-2 chunks lost ~28 ms per request
-    on average and 39 % of 2-3 chunk suffixes lost up to 95 ms [C cost model: eager 95 ms, replay 13 ms per chunk, 512-grid h and
-    suffix sweep]: the added piece is eager.)"""
+    token is lost. Otherwise ``end``. (Without the gain test short suffixes lose time [C cost model: eager 95 ms, replay 13 ms per
+    chunk]: the added piece and the chunk at b are eager.)"""
     pos, end, total, chunk = int(pos), int(end), int(total), int(chunk)
     if pos % chunk == 0 or total - pos <= chunk:
         return end

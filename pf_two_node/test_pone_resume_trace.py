@@ -270,7 +270,14 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
             plan = plans[mode]
             rec["modes"][mode] = dict(
                 plan=plan,
-                b_replays_want=sum(lo % chunk == 0 and hi - lo == chunk and hi < n for lo, hi in plan),
+                b_replays_want=sum(  # (on the grid, full, not last, a whole chunk before it: §14.2, a ring-carry chunk is eager)
+                    lo % chunk == 0
+                    and hi - lo == chunk
+                    and hi < n
+                    and i > 0
+                    and plan[i - 1][1] - plan[i - 1][0] == chunk
+                    for i, (lo, hi) in enumerate(plan)
+                ),
                 eager_b_ms=eb,
                 eager_b_req_ms=er,
                 eager_deterministic=diff(e1, e2s[mode]),
@@ -320,6 +327,11 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
 
         rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
         print("PONE_RTRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
+        # (the Python frames alone: a TT_FATAL's message carries a C++ backtrace that pushes them out of the tail above)
+        print(
+            "PONE_RTRACE pyframes\n" + "".join(traceback.format_list(traceback.extract_tb(e.__traceback__)[-25:])),
+            flush=True,
+        )
     print(f"PONE_RTRACE {json.dumps(rec)}", flush=True)
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "pone_rtrace.json"), "w") as f:

@@ -189,6 +189,52 @@ def test_window_carry_pattern_in_the_key():
     assert key is None and why == "window cache state unknown"
 
 
+def test_ring_carry_chunk_not_captured(monkeypatch):
+    """§14.2 [M .46 ra_dev 12-04]: a chunk whose window carry comes from the ring (not masked, not a kept tail; e.g. the full chunk
+    after a partial non-final one, or the chunk at a resume h) is eager while F-S10's fixed eager read is on: the capture's
+    page-copy path has no built programs ('Cannot load new binaries during trace capture')"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    def cache(masked, kept, ring=True):
+        return types.SimpleNamespace(
+            carry_masked=lambda s: masked, _kept=lambda s: kept, ring=object() if ring else None
+        )
+
+    after_whole = types.SimpleNamespace(window={0: cache(False, True), 20: cache(True, False)})
+    after_partial = types.SimpleNamespace(
+        window={0: cache(False, False), 1: cache(False, True), 20: cache(True, False)}
+    )
+    no_ring = types.SimpleNamespace(window={0: cache(False, False, ring=False)})
+    assert AD._ring_reads(after_whole, 15360) == () and AD._ring_reads(after_partial, 15360) == (0,)
+    assert AD._ring_reads(after_partial, 0) == () and AD._ring_reads(no_ring, 15360) == ()
+    assert AD._ring_reads(types.SimpleNamespace(window={0: types.SimpleNamespace(ring=1)}), 15360) == ()
+    for k in ("PONE_P_TRACE_RING_CARRY", "DS41_RING_CARRY_FIXED"):
+        monkeypatch.delenv(k, raising=False)
+    assert AD._ring_carry_blocked()
+    monkeypatch.setenv("DS41_RING_CARRY_FIXED", "0")  # (eager reads take the capture's path: its programs exist)
+    assert not AD._ring_carry_blocked()
+    monkeypatch.setenv("DS41_RING_CARRY_FIXED", "1")
+    monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")  # (TEST ONLY)
+    assert not AD._ring_carry_blocked()
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        keep_last_out=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+    )
+    key, why = PT.chunk_key(5120, 32, 15360, 20480, False, False, win_sig=((), ()), ring_carry=True, **ok)
+    assert key is None and why.startswith("window carry read from the ring")
+    assert PT.chunk_key(5120, 32, 15360, 20480, False, False, win_sig=((), (0,)), ring_carry=False, **ok)[0] is not None
+
+
 def test_runtime_size_lanes_swap_and_restore(expect_error):
     """pone M1: DS41PrefillRuntime.as_size swaps the per-size members (model, geometry, run params, gap feed, slot states, the
     pinned ids input) for the body and restores the main ones; what the body made (a slot state) stays the lane's; the main

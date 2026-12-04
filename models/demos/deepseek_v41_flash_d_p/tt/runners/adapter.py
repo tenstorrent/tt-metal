@@ -54,6 +54,7 @@ Import-light: all device / model imports happen inside the methods.
 from __future__ import annotations
 
 import json
+import os
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -285,6 +286,35 @@ def _win_sig(st, start: int):
     return (tuple(masked), tuple(kept))
 
 
+def _ring_reads(st, start: int) -> tuple:
+    """pone perf-trace (audit_trace.md §14.2): the window layers whose chunk at ``start`` reads its carry from the ring
+    (start > 0, the carry neither masked nor a kept tail: TtWindowCache._before_ring_write's case), e.g. the full chunk after
+    a partial non-final one (a kept tail needs a whole chunk) or the chunk at a resume h (load_ring_device drops the tails).
+    """
+    if int(start) <= 0:
+        return ()
+    out = []
+    for i, c in sorted((getattr(st, "window", None) or {}).items()):
+        if getattr(c, "ring", None) is None:
+            continue
+        try:
+            if not c.carry_masked(int(start)) and not c._kept(int(start)):
+                out.append(int(i))
+        except AttributeError:  # (_win_sig is None for such a cache: not traceable anyway)
+            return ()
+    return tuple(out)
+
+
+def _ring_carry_blocked() -> bool:
+    """pone perf-trace §14.2: since F-S10 (59f320e77d7) an eager carry read takes the fixed path (_ring_carry_fixed) and a
+    capture the page-copy / slice path, whose programs no eager chunk builds: a capture of a chunk that reads its carry from
+    the ring stops with 'Cannot load new binaries during trace capture' [M .46 ra_dev 12-04 00:32Z]. Such a chunk is not
+    captured (eager) while DS41_RING_CARRY_FIXED=1 (default); PONE_P_TRACE_RING_CARRY=1: TEST ONLY, captured anyway."""
+    if os.environ.get("PONE_P_TRACE_RING_CARRY", "0") == "1":
+        return False
+    return os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"  # (= attention.ring_carry_fixed_on)
+
+
 def _bsel_at(model, st, start: int) -> bool:
     """pone perf-trace: whether any index-source layer's indexer takes the block-select path for a chunk at ``start`` (a
     graph change: part of the trace key), decided as TtIndexer.__call__ decides it (tt/indexer.use_block_select)."""
@@ -469,6 +499,7 @@ class DS41PrefillRuntime:
             ),
             store_plan=store_api.chunk_plan(start),
             win_sig=_win_sig(st, start),
+            ring_carry=_ring_carry_blocked() and bool(_ring_reads(st, start)),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
