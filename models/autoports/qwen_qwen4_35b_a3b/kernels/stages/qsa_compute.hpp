@@ -41,6 +41,10 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
+// size-optimized (the stage's kernels share the 70 KB kernel config buffer with the data-movement kernels)
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+
 namespace qsa {
 
 constexpr uint32_t F_EPS = 0x358637BDu;         // 1e-6f
@@ -83,7 +87,7 @@ ALWI void sfsub(uint32_t a, uint32_t b, uint32_t o) {
 }
 
 // rows of cbx (nt tiles): x * rsqrt(mean(x^2) + eps) * w  -> nt tiles of out (reserved / pushed here)
-__attribute__((noinline)) void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint32_t out) {
+ALWI void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint32_t out) {
     cb_wait_front(cbx, nt);
     cb_wait_front(cbw, nt);
     cb_reserve_back(CB_TMP2, 1);
@@ -127,7 +131,7 @@ __attribute__((noinline)) void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, 
 }
 
 // tile d of the normalized block (front of CB_TMP) -> DST 0 (RoPE for d < 2 with cos / sin tiles ci, si of CB_ROPE)
-__attribute__((noinline)) void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
+ALWI void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
     if (d >= 2) {
         load(CB_TMP, d, 0);
         return;
@@ -587,3 +591,5 @@ ALWI void qsa_trisc() {
 }
 
 }  // namespace qsa
+
+#pragma GCC pop_options
