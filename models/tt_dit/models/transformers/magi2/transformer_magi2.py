@@ -101,7 +101,7 @@ SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
 # rescale; the exp runs on the Q@K^T output in DEST. Same exp and matmul fidelity. Layers whose bound exceeds `limit`
 # keep the online softmax (terms below exp(c - 88) of the bound underflow, as terms below the row max do today).
 SDPA_FIXMAX = {
-    "on": os.environ.get("MAGI2_SDPA_FIXMAX", "0") == "1",
+    "on": os.environ.get("MAGI2_SDPA_FIXMAX", "1") == "1",  # default on since session 23 (MAGI2_SDPA_FIXMAX=0: online)
     "limit": float(os.environ.get("MAGI2_SDPA_FIXMAX_LIMIT", "60")),
 }
 
