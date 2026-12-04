@@ -130,6 +130,36 @@ class ArenaView:
             return tile_bytes(self.qdtype, self.tile_rows or TILE)
         return -(-self.shard_shape[1] * 4 // 16) * 16  # u32 rows
 
+    def shard_bytes(self) -> int:
+        if self.layout == ttnn.TILE_LAYOUT:
+            return self.page_bytes() * (self.shard_shape[0] // (self.tile_rows or TILE)) * (self.shard_shape[1] // TILE)
+        return self.page_bytes() * self.shard_shape[0]
+
+    def materialize(self):
+        """a real sharded L1 tensor of this view's spec holding a copy of its bytes (debug / test readback:
+        ttnn.get_device_tensors / ttnn.to_torch of an ArenaView go through it)"""
+        from .builder import DTYPES
+
+        mesh = self.arena.mesh
+        kw = {}
+        if self.layout == ttnn.TILE_LAYOUT and self.tile_rows is not None:
+            kw["tile"] = ttnn.Tile([self.tile_rows, TILE])
+        host = torch.zeros([len(self.cores) * self.shard_shape[0], self.shard_shape[1]],
+                           dtype=torch.int32 if self.qdtype == "u32" else torch.float32)  # fmt: skip
+        h = ttnn.from_torch(host, dtype=DTYPES[self.qdtype], layout=self.layout,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kw)  # fmt: skip
+        real = ttnn.to_device(h, mesh, memory_config=self.memory_config())
+        xp = ttnn._ttnn.multi_device.experimental
+        src, dst, n = self.buffer_address(), int(real.buffer_address()), self.shard_bytes()
+        rows, cols = int(mesh.shape[0]), int(mesh.shape[1])
+        for r in range(rows):
+            for c in range(cols):
+                coord = ttnn.MeshCoordinate(r, c)
+                for x, y in self.cores:
+                    words = xp.read_core_l1(mesh, ttnn.CoreCoord(x, y), src, n, coord)
+                    xp.write_core_l1(mesh, ttnn.CoreCoord(x, y), dst, list(words), coord)
+        return real
+
     def __getattr__(self, name):
         raise AttributeError(f"ArenaView (an L1 arena slice, QMK_ARENA) has no {name!r}: not a full ttnn tensor")
 
@@ -210,11 +240,7 @@ def _cb_descriptor_from_sharded_tensor(cb_index, tensor, *args, **kw):
     from .builder import crs
 
     a = tensor.arena
-    nbytes = tensor.page_bytes() * (
-        (tensor.shard_shape[0] // (tensor.tile_rows or TILE)) * (tensor.shard_shape[1] // TILE)
-        if tensor.layout == ttnn.TILE_LAYOUT
-        else tensor.shard_shape[0]
-    )
+    nbytes = tensor.shard_bytes()
     if a.t is not None:  # pass 2: the slice
         d = _ORIG_CBD(cb_index, a.t, address_offset=tensor.off, total_size=nbytes, core_ranges=crs(tensor.cores))
     else:  # pass 1 (never run): the placeholder, whole
@@ -227,6 +253,18 @@ def _cb_descriptor_from_sharded_tensor(cb_index, tensor, *args, **kw):
 
 
 ttnn.cb_descriptor_from_sharded_tensor = _cb_descriptor_from_sharded_tensor
+_ORIG_GDT, _ORIG_TO_TORCH = ttnn.get_device_tensors, ttnn.to_torch
+
+
+def _get_device_tensors(t, *a, **kw):
+    return _ORIG_GDT(t.materialize() if isinstance(t, ArenaView) else t, *a, **kw)
+
+
+def _to_torch(t, *a, **kw):
+    return _ORIG_TO_TORCH(t.materialize() if isinstance(t, ArenaView) else t, *a, **kw)
+
+
+ttnn.get_device_tensors, ttnn.to_torch = _get_device_tensors, _to_torch  # readback of an ArenaView (debug / tests)
 
 
 def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
