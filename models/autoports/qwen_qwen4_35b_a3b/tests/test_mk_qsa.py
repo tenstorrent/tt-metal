@@ -4,7 +4,7 @@
 
 Run only through the board lock:
   tools/devjob.sh qsa_test 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_qsa.py
-      [--B 1 8] [--ctx 100 3000 33000] [--steps 6] [--tie] [--time] [--time-only] [--builder [--builder-l1]]
+      [--B 1 8] [--ctx 100 3000 33000] [--steps 6] [--tie] [--time] [--time-only] [--builder [--builder-l1] [--builder-tiny]]
 Per (B, ctx): users at different positions (ctx + 3 u), caches prefilled by the oracle's prefill writer
 (qsa_ref.prefill_user) under a random block table; `steps` consecutive decode steps (crossing a group boundary), caches
 carried on device and in the oracle independently. Per step: output max|err|, PCC, least-squares gain; the device
@@ -105,7 +105,7 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import XL1, QsaMk
 
-    b = MkBuilder(mesh, batch=B)
+    b = MkBuilder(mesh, batch=B, tiny=args.builder_tiny)
     gx, gy = b.grid
     cores = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in set(b.rect_cores)][: args.builder_cores]
     tr = b.tr
@@ -354,6 +354,9 @@ def main():
     ap.add_argument("--builder", action="store_true", help="run the stage inside an MkBuilder program")
     ap.add_argument("--builder-l1", action="store_true", help="builder: x / out as L1 tiles on the stage's core 0")
     ap.add_argument("--builder-cores", type=int, default=48)
+    ap.add_argument(
+        "--builder-tiny", action="store_true", help="builder: MkBuilder(tiny=True) (x / out tiles of < 16 rows)"
+    )
     args = ap.parse_args()
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import QsaStage
