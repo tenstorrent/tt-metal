@@ -152,17 +152,49 @@ std::vector<tt::tt_metal::TensorTopology> ScatterToDenseDeviceOperation::compute
     ttsl::SmallVector<Placement> placements(mesh_shape.dims(), Replicate{});
     const auto& ref_topo =
         tensor_args.values.has_value() ? tensor_args.values->tensor_topology() : ids.tensor_topology();
+    auto map_input_shard = [&](const Shard& s) -> std::optional<Placement> {
+        // ids is [N, S * k] (rank 2), values is [N, 1, S, k] (rank 4), output is [N, 1, S, local_V] (rank 4).
+        if (s.dim == 0) {
+            return Shard{0};
+        }
+        if (tensor_args.values.has_value() && s.dim == 2) {
+            return Shard{2};
+        }
+        if (!tensor_args.values.has_value() && ids.logical_shape().rank() == 2U && s.dim == 1) {
+            return Shard{2};
+        }
+        return std::nullopt;
+    };
     if (ref_topo.distribution_shape() == mesh_shape && ref_topo.placements().size() == mesh_shape.dims()) {
         for (size_t m = 0; m < mesh_shape.dims(); ++m) {
             if (m == axis) {
                 continue;
             }
-            const auto& p = ref_topo.placements()[m];
-            if (const auto* s = std::get_if<Shard>(&p); s != nullptr) {
-                // ids is [N, S * k], values is [N, 1, S, k], output is [N, 1, S, local_V].
-                // Batch (dim 0) and, for values, sequence (dim 2) preserve their sharding; dim 3 is local_V.
-                if (s->dim == 0 || (tensor_args.values.has_value() && s->dim == 2)) {
-                    placements[m] = *s;
+            if (const auto* s = std::get_if<Shard>(&ref_topo.placements()[m]); s != nullptr) {
+                if (auto mapped = map_input_shard(*s); mapped.has_value()) {
+                    placements[m] = *mapped;
+                }
+            }
+        }
+    } else if (
+        ref_topo.placements().size() == 1U && ref_topo.distribution_shape().mesh_size() == mesh_shape.mesh_size()) {
+        // Collapsed 1D topology (e.g. shard_tensor_to_mesh_mapper without cluster_axis): preserve shard if the mesh
+        // has a single non-trivial axis outside `axis`.
+        std::optional<size_t> non_trivial_axis;
+        bool multiple = false;
+        for (size_t m = 0; m < mesh_shape.dims(); ++m) {
+            if (mesh_shape[m] > 1U) {
+                if (non_trivial_axis.has_value()) {
+                    multiple = true;
+                } else {
+                    non_trivial_axis = m;
+                }
+            }
+        }
+        if (!multiple && non_trivial_axis.has_value() && *non_trivial_axis != axis) {
+            if (const auto* s = std::get_if<Shard>(&ref_topo.placements()[0]); s != nullptr) {
+                if (auto mapped = map_input_shard(*s); mapped.has_value()) {
+                    placements[*non_trivial_axis] = *mapped;
                 }
             }
         }
