@@ -19,12 +19,16 @@
 
 class LinearOpTest : public ::testing::Test {
 protected:
-    void SetUp() override {
+    static void SetUpTestSuite() {
         ttml::autograd::ctx().open_device();
     }
 
-    void TearDown() override {
+    static void TearDownTestSuite() {
         ttml::autograd::ctx().close_device();
+    }
+
+    void TearDown() override {
+        ttml::autograd::ctx().reset_graph();
     }
 };
 
