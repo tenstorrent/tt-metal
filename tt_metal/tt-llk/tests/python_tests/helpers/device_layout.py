@@ -7,9 +7,8 @@ import ast
 import operator
 import re
 from functools import cache
-from pathlib import Path
 
-_INCLUDE_DIR = Path(__file__).resolve().parents[2] / "helpers" / "include"
+from .harness_files import harness_files_root
 
 # `#define NAME <expr>` and `constexpr <type> NAME = <expr>;`, with integer literals, names and + - * <<.
 _DEFINE = re.compile(r"^[ \t]*#define[ \t]+(\w+)[ \t]+([^\n]*)", re.M)
@@ -50,9 +49,11 @@ def evaluate(name: str, table: dict[str, str]) -> int:
 
 @cache
 def _device_table() -> dict[str, str]:
+    # The harness's own headers, as counters.py reads them: an installed harness has no checkout around it.
+    include_dir = harness_files_root() / "tests" / "helpers" / "include"
     table: dict[str, str] = {}
     for header in ("perf.h", "counters.h"):
-        table |= parse_constants((_INCLUDE_DIR / header).read_text())
+        table |= parse_constants((include_dir / header).read_text())
     return table
 
 
