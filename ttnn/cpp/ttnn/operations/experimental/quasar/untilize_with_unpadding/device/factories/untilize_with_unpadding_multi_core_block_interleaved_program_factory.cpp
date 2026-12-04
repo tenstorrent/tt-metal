@@ -93,44 +93,32 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
     }
 
     // ---- Resource names ----
-    const DFBSpecName IN_FULL{"in_full"};  // legacy c_0 / c_16, one pair per block width
-    const DFBSpecName OUT_FULL{"out_full"};
-    const DFBSpecName IN_CLIFFROW{"in_cliffrow"};
-    const DFBSpecName OUT_CLIFFROW{"out_cliffrow"};
+    const DFBSpecName IN_DFB{"in"};    // legacy c_0
+    const DFBSpecName OUT_DFB{"out"};  // legacy c_16
+    const DFBSpecName IN_DFB_CLIFF_ROW{"in_cliff_row"};
+    const DFBSpecName OUT_DFB_CLIFF_ROW{"out_cliff_row"};
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
-    const KernelSpecName READER_FULL{"reader_full"};
-    const KernelSpecName WRITER_FULL{"writer_full"};
-    const KernelSpecName READER_CLIFFROW{"reader_cliffrow"};
-    const KernelSpecName WRITER_CLIFFROW{"writer_cliffrow"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName READER_CLIFF_ROW{"reader_cliff_row"};
+    const KernelSpecName WRITER_CLIFF_ROW{"writer_cliff_row"};
     const KernelSpecName COMPUTE_FULL{"compute_full"};
     const KernelSpecName COMPUTE_CLIFF_COL_ROW{"compute_cliff_col_row"};
     const KernelSpecName COMPUTE_CLIFF_ROW{"compute_cliff_row"};
     const KernelSpecName COMPUTE_CLIFF_COL{"compute_cliff_col"};
 
     // ------------------------------------------------------------------------
-    // Dataflow buffers (formerly CB c_0 / c_16). pack_untilize_block reads/writes block_width_tiles
-    // CONTIGUOUS tiles from the FIFO pointer with no wrap mid-block, so each buffer's capacity must be a
-    // multiple of the block width of every core it lives on. The work split hands out exactly two block
-    // widths on disjoint cores -- single_sub_block_size (full + cliff_col) and single_block_size_cliff_row
-    // (cliff_row + cliff_col_row) -- so one buffer pair per width, each sized to exactly that width,
-    // keeps every core within the L1 budget the split was computed against.
+    // Dataflow buffers (formerly CB c_0 / c_16). pack_untilize_block reads/writes block_width_tiles CONTIGUOUS tiles
+    // from the FIFO pointer (no wrap mid-block), so each DFB must be a multiple of the block width of every core it
+    // serves. As in the data_movement factory, each of the split's two block widths gets its own pair, sized to it:
+    // the full and cliff-col cores (single_sub_block_size) and the cliff-row and corner cores
+    // (single_block_size_cliff_row). One pair shared by both widths would need their LCM, which can outgrow the L1
+    // limit the split was sized to.
     // ------------------------------------------------------------------------
-    CoreRangeSet full_cores = core_range;
-    if (has_cliff_col) {
-        full_cores = full_cores.merge(cliff_col_core_range);
-    }
-    CoreRangeSet cliffrow_cores;
-    if (has_cliff_row) {
-        cliffrow_cores = cliff_row_core_range;
-        if (has_cliff_col) {
-            cliffrow_cores = cliffrow_cores.merge(cliff_col_row_core_range);
-        }
-    }
-
+    const bool has_full_set = !core_range.empty() || has_cliff_col;
     Group<DataflowBufferSpec> dataflow_buffers;
-    auto push_buffer_pair = [&](uint32_t block_tiles, const DFBSpecName& in_name, const DFBSpecName& out_name) {
-        TT_FATAL(block_tiles > 0, "untilize_with_unpadding: zero block width for a non-empty buffer set");
+    auto push_dfb_pair = [&](const DFBSpecName& in_name, const DFBSpecName& out_name, uint32_t block_tiles) {
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = in_name,
             .entry_size = input_single_tile_size,
@@ -144,11 +132,11 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
             .data_format_metadata = output_cb_data_format,
         });
     };
-    if (!full_cores.empty()) {
-        push_buffer_pair(single_sub_block_size, IN_FULL, OUT_FULL);
+    if (has_full_set) {
+        push_dfb_pair(IN_DFB, OUT_DFB, single_sub_block_size);
     }
-    if (!cliffrow_cores.empty()) {
-        push_buffer_pair(single_block_size_cliff_row, IN_CLIFFROW, OUT_CLIFFROW);
+    if (has_cliff_row) {
+        push_dfb_pair(IN_DFB_CLIFF_ROW, OUT_DFB_CLIFF_ROW, single_block_size_cliff_row);
     }
 
     // ---- Tensor parameters ----
@@ -168,9 +156,8 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
     uint32_t total_num_rows = output.logical_shape()[-2];
 
     // ------------------------------------------------------------------------
-    // Kernels. One reader/writer pair per buffer set (bound to that set's buffers); compute is one
-    // KernelSpec per non-empty sub-region (preserving the legacy per-region CTA multiplicity), each in
-    // its own WorkUnitSpec bound to the buffer set matching its block width.
+    // Kernels. One reader/writer pair per DFB pair, over that pair's cores; compute is one KernelSpec per non-empty
+    // sub-region (preserving the legacy per-region CTA multiplicity), each in its own WorkUnitSpec.
     // ------------------------------------------------------------------------
     auto make_reader = [&](const KernelSpecName& id, const DFBSpecName& in_name) {
         return KernelSpec{
@@ -261,49 +248,48 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
     };
 
     Group<KernelSpec> kernels;
-    if (!full_cores.empty()) {
-        kernels.push_back(make_reader(READER_FULL, IN_FULL));
-        kernels.push_back(make_writer(WRITER_FULL, OUT_FULL));
+    if (has_full_set) {
+        kernels.push_back(make_reader(READER, IN_DFB));
+        kernels.push_back(make_writer(WRITER, OUT_DFB));
     }
-    if (!cliffrow_cores.empty()) {
-        kernels.push_back(make_reader(READER_CLIFFROW, IN_CLIFFROW));
-        kernels.push_back(make_writer(WRITER_CLIFFROW, OUT_CLIFFROW));
+    if (has_cliff_row) {
+        kernels.push_back(make_reader(READER_CLIFF_ROW, IN_DFB_CLIFF_ROW));
+        kernels.push_back(make_writer(WRITER_CLIFF_ROW, OUT_DFB_CLIFF_ROW));
     }
     Group<WorkUnitSpec> work_units;
     if (!core_range.empty()) {
-        kernels.push_back(
-            make_compute(COMPUTE_FULL, IN_FULL, OUT_FULL, single_sub_block_size_wh, single_sub_block_size));
+        kernels.push_back(make_compute(COMPUTE_FULL, IN_DFB, OUT_DFB, single_sub_block_size_wh, single_sub_block_size));
         work_units.push_back(WorkUnitSpec{
             .name = "untilize_with_unpadding_block_full",
-            .kernels = {READER_FULL, WRITER_FULL, COMPUTE_FULL},
+            .kernels = {READER, WRITER, COMPUTE_FULL},
             .target_nodes = core_range});
     }
     if (has_cliff_col && has_cliff_row) {
         kernels.push_back(make_compute(
             COMPUTE_CLIFF_COL_ROW,
-            IN_CLIFFROW,
-            OUT_CLIFFROW,
+            IN_DFB_CLIFF_ROW,
+            OUT_DFB_CLIFF_ROW,
             single_block_size_cliff_col,
             single_block_size_cliff_row));
         work_units.push_back(WorkUnitSpec{
             .name = "untilize_with_unpadding_block_cliff_col_row",
-            .kernels = {READER_CLIFFROW, WRITER_CLIFFROW, COMPUTE_CLIFF_COL_ROW},
+            .kernels = {READER_CLIFF_ROW, WRITER_CLIFF_ROW, COMPUTE_CLIFF_COL_ROW},
             .target_nodes = cliff_col_row_core_range});
     }
     if (has_cliff_row) {
-        kernels.push_back(
-            make_compute(COMPUTE_CLIFF_ROW, IN_CLIFFROW, OUT_CLIFFROW, single_block_size, single_block_size_cliff_row));
+        kernels.push_back(make_compute(
+            COMPUTE_CLIFF_ROW, IN_DFB_CLIFF_ROW, OUT_DFB_CLIFF_ROW, single_block_size, single_block_size_cliff_row));
         work_units.push_back(WorkUnitSpec{
             .name = "untilize_with_unpadding_block_cliff_row",
-            .kernels = {READER_CLIFFROW, WRITER_CLIFFROW, COMPUTE_CLIFF_ROW},
+            .kernels = {READER_CLIFF_ROW, WRITER_CLIFF_ROW, COMPUTE_CLIFF_ROW},
             .target_nodes = cliff_row_core_range});
     }
     if (has_cliff_col) {
         kernels.push_back(make_compute(
-            COMPUTE_CLIFF_COL, IN_FULL, OUT_FULL, single_sub_block_size_cliff_col_wh, single_sub_block_size));
+            COMPUTE_CLIFF_COL, IN_DFB, OUT_DFB, single_sub_block_size_cliff_col_wh, single_sub_block_size));
         work_units.push_back(WorkUnitSpec{
             .name = "untilize_with_unpadding_block_cliff_col",
-            .kernels = {READER_FULL, WRITER_FULL, COMPUTE_CLIFF_COL},
+            .kernels = {READER, WRITER, COMPUTE_CLIFF_COL},
             .target_nodes = cliff_col_core_range});
     }
 
@@ -311,10 +297,10 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
     // Per-node runtime args. Replicates the legacy per-core work-distribution loop verbatim; the
     // src/dst buffer-address RTAs are dropped (carried by the TensorAccessor bindings).
     // ------------------------------------------------------------------------
-    KernelRunArgs::RuntimeArgValues full_reader_node_args;
-    KernelRunArgs::RuntimeArgValues full_writer_node_args;
-    KernelRunArgs::RuntimeArgValues cliffrow_reader_node_args;
-    KernelRunArgs::RuntimeArgValues cliffrow_writer_node_args;
+    KernelRunArgs::RuntimeArgValues reader_node_args;
+    KernelRunArgs::RuntimeArgValues writer_node_args;
+    KernelRunArgs::RuntimeArgValues reader_cliff_row_node_args;
+    KernelRunArgs::RuntimeArgValues writer_cliff_row_node_args;
 
     const auto& cores = corerange_to_cores(available_grid);
     uint32_t start_row_id = 0;
@@ -337,35 +323,32 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
         // writer pops a different tile count than compute pushes and the compute/writer stall (CWFW).
         // Membership is exact.
         const CoreCoord core = cores[i];
-        bool is_cliff_row_core = true;
+        bool in_cliff_row_set = false;
         if (has_cliff_col && has_cliff_row && cliff_col_row_core_range.contains(core)) {
             single_block_size_row_arg = single_block_size_cliff_row;
             single_block_size_col_arg = single_block_size_cliff_col;
             single_sub_block_size_row_arg = single_block_size_cliff_row;
+            in_cliff_row_set = true;
 
         } else if (has_cliff_row && cliff_row_core_range.contains(core)) {
             single_block_size_row_arg = single_block_size_cliff_row;
             single_block_size_col_arg = single_block_size;
             single_sub_block_size_row_arg = single_block_size_cliff_row;
+            in_cliff_row_set = true;
 
         } else if (has_cliff_col && cliff_col_core_range.contains(core)) {
             single_block_size_row_arg = single_block_size;
             single_block_size_col_arg = single_block_size_cliff_col;
             single_sub_block_size_row_arg = single_sub_block_size;
-            is_cliff_row_core = false;
 
         } else {
             single_block_size_row_arg = single_block_size;
             single_block_size_col_arg = single_block_size;
             single_sub_block_size_row_arg = single_sub_block_size;
-            is_cliff_row_core = false;
         }
 
-        auto& reader_node_args = is_cliff_row_core ? cliffrow_reader_node_args : full_reader_node_args;
-        auto& writer_node_args = is_cliff_row_core ? cliffrow_writer_node_args : full_writer_node_args;
-
         AddRuntimeArgsForNode(
-            reader_node_args,
+            in_cliff_row_set ? reader_cliff_row_node_args : reader_node_args,
             node,
             {
                 {"start_id", tile_start_id},
@@ -374,7 +357,7 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
             });
 
         AddRuntimeArgsForNode(
-            writer_node_args,
+            in_cliff_row_set ? writer_cliff_row_node_args : writer_node_args,
             node,
             {
                 {"width_size", TILE_WIDTH * el_size * single_block_size_row_arg},
@@ -411,17 +394,17 @@ UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory::create_program_art
 
     // ---- ProgramRunArgs ----
     ProgramRunArgs run_args;
-    if (!full_cores.empty()) {
+    if (has_full_set) {
         run_args.kernel_run_args.push_back(
-            KernelRunArgs{.kernel = READER_FULL, .runtime_arg_values = std::move(full_reader_node_args)});
+            KernelRunArgs{.kernel = READER, .runtime_arg_values = std::move(reader_node_args)});
         run_args.kernel_run_args.push_back(
-            KernelRunArgs{.kernel = WRITER_FULL, .runtime_arg_values = std::move(full_writer_node_args)});
+            KernelRunArgs{.kernel = WRITER, .runtime_arg_values = std::move(writer_node_args)});
     }
-    if (!cliffrow_cores.empty()) {
+    if (has_cliff_row) {
         run_args.kernel_run_args.push_back(
-            KernelRunArgs{.kernel = READER_CLIFFROW, .runtime_arg_values = std::move(cliffrow_reader_node_args)});
+            KernelRunArgs{.kernel = READER_CLIFF_ROW, .runtime_arg_values = std::move(reader_cliff_row_node_args)});
         run_args.kernel_run_args.push_back(
-            KernelRunArgs{.kernel = WRITER_CLIFFROW, .runtime_arg_values = std::move(cliffrow_writer_node_args)});
+            KernelRunArgs{.kernel = WRITER_CLIFF_ROW, .runtime_arg_values = std::move(writer_cliff_row_node_args)});
     }
     run_args.tensor_args = {{INPUT, input_mesh_tensor}, {OUTPUT, output_mesh_tensor}};
 
