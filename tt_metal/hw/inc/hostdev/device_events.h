@@ -6,8 +6,8 @@
 
 #include <cstdint>
 
-// Blackhole device events: ARC appends them to an event ring in host memory, which the host reads through KMD and
-// UMD. Each event has a 16-bit type and a 16-bit source. Shared by host and firmware.
+// Blackhole device events: ARC appends them to an event ring in its CSM and rings an MSI doorbell; KMD copies them to
+// the host, where UMD reads them. Each event has a 16-bit type and a 16-bit source. Shared by host and firmware.
 //
 // These values are a contract with tt-system-firmware lib/tenstorrent/bh_arc/device_events.h (EVENT_TYPE_*,
 // EVENT_SOURCE_*) and device_events.c (TILE_RECORD_MAGIC, PMM_*), and the source layout with tt-umd

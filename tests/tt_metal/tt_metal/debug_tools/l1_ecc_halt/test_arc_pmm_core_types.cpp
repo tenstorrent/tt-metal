@@ -412,7 +412,7 @@ protected:
         return senders;
     }
 
-    // One DRISC per DRAM bank, skipping each bank's NOC0 endpoint: syseng firmware owns it and keeps it in reset.
+    // One DRISC per DRAM bank, skipping each bank's NOC0 endpoint, which runs the syseng (MRISC) firmware.
     std::vector<Sender> drisc_senders() const {
         const auto& hal = MetalContext::instance().hal();
         const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(chip_);
