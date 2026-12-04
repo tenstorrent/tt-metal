@@ -267,6 +267,9 @@ def _plan(input_tensor, output_tensor=None, sub_core_grids=None):
         convert=convert,
         cores=sub_core_grids,
         bank_affine=_both_dram_interleaved(input_tensor, out_memory_config),
+        l1_staged=any(
+            mc.buffer_type == ttnn.BufferType.L1 for mc in (input_tensor.memory_config(), out_memory_config)
+        ),
     )
 
 

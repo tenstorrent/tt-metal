@@ -61,6 +61,13 @@ BLOCKS_PER_CORE_KNOB = 1
 # bf16->f32 5861 / 4758 / 4884 / 8372, stock 7013; f32->bf16 [8,12,128,128] (1536 tiles) 23943 / 21149 /
 # 21381 / 35118, stock 23041.
 CONVERT_BLOCKS_PER_CORE_KNOB = 2
+# Blocks per core when either tensor is in L1 (the staging CB is then a fraction of the range and the reader and writer overlap).
+# One block per core makes a core read its whole range, wait, then write it: right where DRAM bandwidth binds (the DRAM
+# regimes keep BLOCKS_PER_CORE_KNOB), 2.7x behind ttnn.clone on an L1 bf16 [1,128,256,256] and a clash with L1 tensors
+# through its ~150 KB of staging. Measured on bh-qb-15 (us, ttnn.clone / 1 block / 8 blocks): L1->L1 bf16 27.6 / 74.4 / 25.3,
+# DRAM->L1 bf16 44.5 / 47.0 / 43.3, L1->DRAM bf16 63.2 / 102.0 / 57.0, L1->L1 fp32 14.7 / 30.5 / 13.9; 16 blocks is the
+# same within 2 %, DRAM -> DRAM is best at 1 block (headline fp32 [16,12,128,128]: 50.7 against 53.9 at 8).
+L1_BLOCKS_PER_CORE_KNOB = 8
 
 # Transfer-shape knob of logical_rows_partial_tile: two logical pieces of a page whose gap is at
 # most this many bytes move as one span through the gap, trading padding bytes for one fewer
@@ -429,6 +436,7 @@ def compute_plan(
     convert: bool = False,
     cores: ttnn.CoreRangeSet | None = None,
     bank_affine: bool = True,
+    l1_staged: bool = False,
 ) -> dict:
     """Work split, block knobs and regime for one (grid, page count, page size, tile geometry, DRAM
     bank count) of the page-copy regimes.
@@ -510,7 +518,9 @@ def compute_plan(
         raise RuntimeError(f"g6_clone: {regime} split does not cover pages 0..{tensor_pages - 1} exactly once")
     core_pages_max = max(count for _, _, _, count in roles)
 
-    blocks_per_core = CONVERT_BLOCKS_PER_CORE_KNOB if convert else BLOCKS_PER_CORE_KNOB
+    blocks_per_core = (
+        CONVERT_BLOCKS_PER_CORE_KNOB if convert else (L1_BLOCKS_PER_CORE_KNOB if l1_staged else BLOCKS_PER_CORE_KNOB)
+    )
     block_pages = min(-(-core_pages_max // blocks_per_core), block_pages_l1_cap)
     num_blocks_max = -(-core_pages_max // block_pages)
     cb_depth_blocks = min(CB_DEPTH_KNOB, num_blocks_max)
