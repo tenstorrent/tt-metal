@@ -72,4 +72,6 @@ pcc 0.999999, gain 1.0001 on every chip.
 | attempt | est h | actual h |
 |---|---|---|
 | reading + design + interface | 1.5 | 1.5 |
-| v0 weight cache + pipeline + tests (first draft) | 4 | (running) |
+| v0 weight cache + pipeline + tests, first correct layer, full 40 layers vs goldens | 4 | 5.5 |
+| routed-experts kernel on the decode bank layout (v1 tiles, v2 L1-resident expert) + relayout gather | 2.5 | 2.5 |
+| MoE scatter writer + fp32 combine kernel, pipeline wiring, sub-passes | 1.5 | (running) |

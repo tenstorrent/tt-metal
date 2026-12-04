@@ -17,8 +17,9 @@ import types
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source  # noqa: E402
 
-KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
+KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")  # sources inlined: snapshot-safe
 H = 2048
 MAX_ITEMS = 96  # work items per core per call (runtime args 5 + 3 x 96 words)
 WDT = {"bf8": (ttnn.bfloat8_b, 1088), "bf16": (ttnn.bfloat16, 2048)}
@@ -109,7 +110,7 @@ class PfExperts:
             [("PFXP_SCATTER", "1")] if dst is not None else []
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
@@ -156,7 +157,7 @@ class PfCombine:
                 ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
 
         kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,

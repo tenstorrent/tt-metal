@@ -15,8 +15,9 @@ import numpy as np
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source  # noqa: E402
 
-KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
+KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")  # sources inlined: snapshot-safe
 NBANKS = 8
 BATCH = 16
 
@@ -54,7 +55,7 @@ class Gather:
         cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
         kd = ttnn.KernelDescriptor(
-            kernel_source=os.path.join(KDIR, "pf_gather.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=inline_source(os.path.join(KDIR, "pf_gather.cpp")), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
                                                      noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
