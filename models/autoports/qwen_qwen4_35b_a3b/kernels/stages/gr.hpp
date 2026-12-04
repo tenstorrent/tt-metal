@@ -16,8 +16,8 @@
 //             -> S vectors; n = r (1 + w) S (fp32 kept: CB_NF; bf16: CB_NB) -> multicast straight into the readers'
 //             x landing buffer (tiles b 64 + s T + t); the leader (core 0) sets the x epoch once all NG are in (SEM_F)
 //   [Matvec W_down | W_inj (8192 -> 256 + 4) -> core 0: d tiles 0..8; every other core: tile 8 (same offset)]
-//   gr_mid    every core: c = 2 sigmoid(inj / 4) as S vectors (CB_C, kept for the write); core 0 (has_h):
-//             h = silu(d[:, :256] / 4) bf16 -> multicast into x landing tiles 0..7 + epoch
+//   gr_mid    every core: c = 2 sigmoid(inj / 4) as S vectors (CB_C, kept for the write); cores s < 8 (has_h):
+//             h chunk s = silu(d[:, 32 s : 32 s + 32] / 4) bf16 -> gathered on the leader -> x landing tiles 0..7
 //   [Matvec W_up (256 -> 8192, columns core-major) -> core s gets its 4 T tiles, SEM_U]
 //   gr_x      x = mean_b sigmoid(u_b) n_b -> multicast into x landing tiles s T + t; leader sets the epoch
 //   gr_write  r_b += c_b * y (y: the all-reduce's packed result on this core: tile n at n V, B face-0 rows then B
@@ -197,16 +197,18 @@ FORCE_INLINE void gr_norm_nc() {
     qmk::mark(C::MARK);
 }
 
-// h feed (core 0: gather tiles 0..7 + its west half). C: CB_HB, CB_G, RB, TRB, NH, X_LAND, X_SEM, SEM_F, TGT_F,
-// VAL_SEM, EPOCH, NRECT, NG
+// h feed (cores s < 8: chunk s -> gather tile s; the leader: its west half). C: CB_HB, CB_G, RB, TRB, NH, X_LAND,
+// X_SEM, SEM_F, TGT_F, VAL_SEM, EPOCH, NRECT, NG
 template <class C>
 FORCE_INLINE void gr_mid_nc() {
     using namespace gr;
     if (arg<C>(1)) {
         cb_wait_front(C::CB_HB, C::NH);
-        gather<C>(get_read_ptr(C::CB_HB), 0, 8);
+        gather<C>(get_read_ptr(C::CB_HB), arg<C>(0), 1);
         gather_done<C>();
         cb_pop_front(C::CB_HB, C::NH);
+    }
+    if (arg<C>(0) == 0) {
         leader_bcast<C>(8, C::VAL_SEM);
     }
     qmk::mark(C::MARK);
@@ -244,7 +246,8 @@ FORCE_INLINE void gr_feed_br() {
     qmk::mark(C::MARK);
 }
 
-// d (OutL1 of W_down | W_inj: [TRB, 32] fp32 tiles at D_LAND; core 0 tiles 0..8, others tile 8 at the same offset)
+// d (OutL1 of W_down | W_inj: [TRB, 32] fp32 tiles at D_LAND; tile n at D_LAND + n TB; core s < 8 gets tiles s..8, the
+// others tile 8)
 // -> CB_DIN (flat). C: CB_DIN, RB, TRB, ND, SEM_D, TGT_D, D_LAND
 template <class C>
 FORCE_INLINE void gr_mid_br() {
@@ -253,9 +256,10 @@ FORCE_INLINE void gr_mid_br() {
     cb_reserve_back(C::CB_DIN, C::ND);
     const uint32_t w = get_write_ptr(C::CB_DIN);
     constexpr uint32_t TB = 32 * C::TRB * 4, CH = 32 * C::RB * 4;
-    if (arg<C>(1)) {
-        to_flat<C::TRB, C::RB, 4>(w, C::D_LAND, 9);
-    } else {
+    if (arg<C>(1)) {  // h core (s < 8): d chunk s (tile s of the landing) -> DIN chunk 0
+        to_flat<C::TRB, C::RB, 4>(w, C::D_LAND + arg<C>(0) * TB, 1);
+    }
+    if constexpr (C::INJECT) {
         to_flat<C::TRB, C::RB, 4>(w + 8 * CH, C::D_LAND + 8 * TB, 1);
     }
     noc_async_read_barrier();
@@ -444,7 +448,7 @@ FORCE_INLINE void gr_mid_tr() {
         GR_SFPU(gr2_c, (C::RB, 6, 7));
     }
     if (has_h) {
-        GR_SFPU(gr2_h, (8 * C::RB));
+        GR_SFPU(gr2_h, (C::RB));
     }
     tile_regs_commit();
     tile_regs_wait();

@@ -240,11 +240,11 @@ class _Glue(Stage):
                 a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
                 n = (x1 - x0 + 1) * (y1 - y0 + 1)
                 rects += [a[0], a[1], c[0], c[1], n, int(a[0] <= px)]  # 1: NCRISC / NOC 1 (west), 0: BRISC (east)
-            return [s, int(s == 0), lx, ly] + nocs + rects
+            return [s, int(s < 8), lx, ly] + nocs + rects
 
         def rt2(chip, core):  # the calls that only read args 0, 1 (TRISC, the BRISC landing copies)
             s = rank[tuple(core)]
-            return [s, int(s == 0)]
+            return [s, int(s < 8)]
 
         cb = rd.cbs
         land = b.state["x"]["land"].buffer_address()
@@ -325,7 +325,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     RB, NQ, NG = lay.RB, lay.NQ, lay.NG
     rd.ni = max(1, NG * 256 // 4096)
     rd.nd = -(-9 * 32 * RB // 1024)  # d: 9 chunks
-    rd.nh = -(-8 * 32 * RB // 1024)  # h: 8 chunks
+    rd.nh = 1  # h: one chunk per core s < 8
     f = "fp32"
 
     def cb(key, dtype, pages, fp32_dest=False):
@@ -376,11 +376,14 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
         wd = torch.cat([wd, w.inject.float().T], 1)  # [8192, 260]
     od = OutL1(list(cores), rd.dland, f"gr_d_{name}")
     tb = 32 * tr * 4
-    dests = [(0, 0, 9)] + [(8 * tb, 8, 9)] * (NG - 1)  # core 0: all 9 tiles; others: tile 8 (inj) at the same offset
+    nd = wd.shape[1] // 32 + (wd.shape[1] % 32 > 0)  # 9 (8 h chunks + inj) or 8
+    # core s < 8: tiles s .. nd-1 (its h chunk s .. the inj tile, contiguous); the others: tile 8 (inj) or tile 0 (no
+    # inj: unused); tile n always lands at dland + n tb
+    dests = [(s * tb, s, nd) for s in range(8)] + [((nd - 1) * tb, nd - 1, nd)] * (NG - 8)
     rd.mv_down = b.add(_SplitOutMatvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32",
                                        out=od, fidelity=fidelity, dests=dests))  # fmt: skip
     rd.sem_d, rd.tgt_d = b.sem(od.sem_key, cores), od.targets[cores[0]]
-    rd.feeds["h"] = feed("h", 256, 1)
+    rd.feeds["h"] = feed("h", 256, 8)
     b.add(_Glue(rd, "mid"))
     ou = OutL1(list(cores), rd.uland, f"gr_u_{name}")
     wu = w.up.float().T[:, _up_perm(NG, lay.T)]  # [256, 8192] core-major: core s takes tiles s NT .. s NT + NT - 1
