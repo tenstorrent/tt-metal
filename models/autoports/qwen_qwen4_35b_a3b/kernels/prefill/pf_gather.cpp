@@ -4,8 +4,8 @@
 // width-sharded banks: Matvec / Experts) and standard interleaved TILE tensors, through L1, no compute.
 // A table of entries (src word, dst word); a word = tensor id (bits 31-28) | index (bits 27-0). Tensor t (runtime
 // args): address, kind (0: interleaved, index = page; 1: bank-sharded, index = bank * shard_pages + pos), shard_pages.
-// Runtime args: table address (DRAM interleaved page 0, one buffer), first entry, entry count, page bytes, then 4 x 3
-// tensor words. CB 0: scratch of BATCH pages + the table chunk.
+// Runtime args: table address (DRAM interleaved, pages of 8 entries = 64 B), first entry (multiple of 8), entry count,
+// page bytes, then 4 x 3 tensor words. CB 0: scratch of BATCH pages + the table chunk.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -34,11 +34,16 @@ void kernel_main() {
     };
     for (uint32_t b = 0; b < ne; b += BATCH) {
         const uint32_t n = ne - b < BATCH ? ne - b : BATCH;
-        // table entries [e0 + b, + n): 8 bytes each; read a 64-B aligned window
-        const uint32_t byte0 = (e0 + b) * 8, al = byte0 & ~63u;
-        noc_async_read(get_noc_addr_from_bank_id<true>(0, tab + al), tl1, ((byte0 - al) + n * 8 + 63) & ~63u);
+        // table entries [e0 + b, + n): interleaved pages of 8 entries (64 B); e0 and b are multiples of 8
+        const uint32_t p0 = (e0 + b) / 8;
+        for (uint32_t p = 0; p < (n + 7) / 8; p++) {
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>((p0 + p) % NUM_DRAM_BANKS, tab + ((p0 + p) / NUM_DRAM_BANKS) * 64),
+                tl1 + p * 64,
+                64);
+        }
         noc_async_read_barrier();
-        volatile tt_l1_ptr uint32_t* te = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tl1 + (byte0 - al));
+        volatile tt_l1_ptr uint32_t* te = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tl1);
         for (uint32_t i = 0; i < n; i++) {
             noc_async_read(loc(te[2 * i]), scr + i * pb, pb);
         }

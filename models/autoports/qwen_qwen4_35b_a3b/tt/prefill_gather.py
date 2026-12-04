@@ -27,7 +27,8 @@ def word(t, i):
 
 def upload_table(mesh, src_words, dst_words):
     e = np.stack([np.asarray(src_words, np.int64), np.asarray(dst_words, np.int64)], 1).reshape(-1)
-    t = torch.from_numpy(e.astype(np.uint32).view(np.int32)).reshape(1, -1)
+    e = np.concatenate([e, np.zeros((-len(e)) % 16, np.int64)])
+    t = torch.from_numpy(e.astype(np.uint32).view(np.int32)).reshape(-1, 16)
     return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
 
@@ -48,7 +49,7 @@ class Gather:
         nc = len(self.cores)
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
-            e0, e1 = i * n_entries // nc, (i + 1) * n_entries // nc
+            e0, e1 = (i * n_entries // nc) // 8 * 8, ((i + 1) * n_entries // nc) // 8 * 8 if i + 1 < nc else n_entries
             rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
         cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
