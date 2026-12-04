@@ -602,22 +602,22 @@ In-tree tests are unchanged: `conftest.py` still re-exports the arch skip marker
 
 ### Installing the harness as a wheel
 
-An external suite does not need a tt-llk checkout on `sys.path`: the harness is also released as a wheel, `tt_llk_harness-<version>-py3-none-any.whl`. Releases are on PyPI, as the public project `tt-llk-harness`, one per version.
+An external suite does not need a tt-llk checkout on `sys.path`: the harness is also released as a wheel, `tt_llk_test_harness-<version>-py3-none-any.whl`. Releases are on TestPyPI (test.pypi.org), as the public project `tt-llk-test-harness`, one per version; the package it installs is `tt_llk_harness`.
 
 The steps below install the harness itself; the LLK trees and the toolchain it builds with come in step 4.
 
 1. Download a release into the current directory, and take the constraints file out of it:
    ```bash
-   pip download --no-deps tt-llk-harness==0.0.1
-   unzip -p tt_llk_harness-0.0.1-py3-none-any.whl tt_llk_harness/requirements.txt > requirements.txt
+   pip download --no-deps --index-url https://test.pypi.org/simple/ tt-llk-test-harness==0.0.3
+   unzip -p tt_llk_test_harness-0.0.3-py3-none-any.whl tt_llk_harness/requirements.txt > requirements.txt
    ```
-   A suite names the version it was written against. `pip index versions tt-llk-harness`, or the project's page on PyPI, lists the versions there are.
+   A suite names the version it was written against. `pip index versions --index-url https://test.pypi.org/simple/ tt-llk-test-harness`, or the project's page on TestPyPI, lists the versions there are.
 
 2. Install it into the suite's environment:
    ```bash
-   pip install -c requirements.txt tt_llk_harness-*.whl
+   pip install -c requirements.txt tt_llk_test_harness-*.whl
    ```
-   The wheel requires what the harness needs (torch, tt-exalens, pytest, pytest-xdist, ...), unpinned. `requirements.txt` is tt-llk's own test environment, the versions the harness is tested with; as constraints (`-c`) it pins what the wheel pulls in and installs nothing else of that environment. It also names the package index the CPU build of torch comes from. `pip install tt-llk-harness==0.0.1` on its own works too, but takes the newest of every requirement and the default (CUDA) build of torch, which is not what the harness is tested with.
+   The wheel requires what the harness needs (torch, tt-exalens, pytest, pytest-xdist, ...), unpinned. `requirements.txt` is tt-llk's own test environment, the versions the harness is tested with; as constraints (`-c`) it pins what the wheel pulls in and installs nothing else of that environment. It also names the package index the CPU build of torch comes from. `pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ tt-llk-test-harness==0.0.3` on its own works too (what the wheel requires is on PyPI), but takes the newest of every requirement and the default (CUDA) build of torch, which is not what the harness is tested with.
 
 3. In the suite's rootdir `conftest.py`, load the plugin and state the API the suite was written against:
    ```python
@@ -633,24 +633,24 @@ The steps below install the harness itself; the LLK trees and the toolchain it b
    LLK_HOME=<tree with the LLKs> LLK_SFPI_ROOT=<SFPI root> pytest --compile-consumer .
    ```
 
-To build a wheel from a checkout instead, run `tests/harness_wheel/make_wheel.py --out-dir dist` in tt-llk (it needs only git and the Python standard library); `tests/requirements.txt` is the constraints file to install it with. Such a build is not a release and says so in its version, `X.Y.Z+<commit time>.g<commit>`: it orders after the release `X.Y.Z` and names the commit it was built from (`pip show tt-llk-harness`). `tests/harness_wheel/verify_wheel.sh <wheel>` checks a wheel the way the release does.
+To build a wheel from a checkout instead, run `tests/harness_wheel/make_wheel.py --out-dir dist` in tt-llk (it needs only git and the Python standard library); `tests/requirements.txt` is the constraints file to install it with. Such a build is not a release and says so in its version, `X.Y.Z+<commit time>.g<commit>`: it orders after the release `X.Y.Z` and names the commit it was built from (`pip show tt-llk-test-harness`). `tests/harness_wheel/verify_wheel.sh <wheel>` checks a wheel the way the release does.
 
 #### Versions
 
 There are two numbers, and they move apart.
 
-- The **wheel version**, `MAJOR.MINOR.PATCH`, is in `tests/python_tests/tt_llk_harness/VERSION` and is `tt_llk_harness.__version__`. It names a release: it is what a suite pins when it downloads, and raising it is what publishes. The first release is `0.0.1`.
+- The **wheel version**, `MAJOR.MINOR.PATCH`, is in `tests/python_tests/tt_llk_harness/VERSION` and is `tt_llk_harness.__version__`. It names a release: it is what a suite pins when it downloads, and raising it is what publishes. TestPyPI already has `0.0.1` and `0.0.2`, so the first release of the workflow is `0.0.3`.
 - The **API version**, `HARNESS_API_VERSION` in `tt_llk_harness/__init__.py`, is what `require_version` checks. It moves only when `__all__` does, as described under [The supported surface](#the-supported-surface), and `tests/out_of_tree/` pins the exported surface per API version. It was 1.0 before there was a wheel, which is why it is not the wheel's number.
 
 A release that changes the API version says so in its pull request; a suite pins the wheel version and keeps `require_version(MAJOR, MINOR)` in its conftest.
 
 #### Releasing the harness
 
-A release is a pull request that raises the number in `VERSION`. When it merges, the **LLK harness release** workflow (`.github/workflows/llk-harness-release.yaml`) builds the wheel of that commit, named by the number alone, verifies it (`verify_wheel.sh`: a new environment with only what the wheel requires, then the `tests/out_of_tree/` fixture on the installed copy for Wormhole and Blackhole) and publishes it to PyPI under that version.
+A release is a pull request that raises the number in `VERSION`. When it merges, the **LLK harness release** workflow (`.github/workflows/llk-harness-release.yaml`) builds the wheel of that commit, named by the number alone, verifies it (`verify_wheel.sh`: a new environment with only what the wheel requires, then the `tests/out_of_tree/` fixture on the installed copy for Wormhole and Blackhole) and publishes it to TestPyPI under that version.
 
 - Not every change to the harness is a release. `helpers` changes with the LLKs most days; raise the version when a suite outside this repository needs what changed.
-- A version is published once. The workflow refuses a number that is not greater than every release on PyPI, however the run was started, and PyPI never replaces a version it has, so a suite that pins a version keeps getting the same bytes.
-- A release is public and permanent: a version on PyPI cannot be replaced, and its number cannot be used again after it is deleted.
+- A version is published once. The workflow refuses a number that is not greater than every release on TestPyPI, however the run was started, and TestPyPI never replaces a version it has, so a suite that pins a version keeps getting the same bytes.
+- A release is public and permanent: a version on TestPyPI cannot be replaced, and its number cannot be used again after it is deleted.
 - What gates a release is the pull request's own checks and the verification above, not the nightly e2e tests on silicon.
 
 The workflow can also be run by hand (Actions, **LLK harness release**, "Run workflow", or `gh workflow run llk-harness-release.yaml --ref <branch> [-f publish=true]`):
@@ -661,7 +661,7 @@ The workflow can also be run by hand (Actions, **LLK harness release**, "Run wor
 | `main`, `publish` on | the release of the number `VERSION` has on `main`, exactly as the merge would have made it. This is how a release that failed after the merge is run again once the cause is fixed: an upload that fails publishes nothing, so no version number is spent. A number that is published already is still refused. |
 | another branch, `publish` on | the same as with `publish` off: only `main` publishes. A wheel of a branch is built from its checkout, as [above](#installing-the-harness-as-a-wheel). |
 
-Two things are set up once, outside the repository. In the PyPI project `tt-llk-harness`, a trusted publisher for this repository, the workflow file `llk-harness-release.yaml` and the environment `llk-harness-release`: the publish job authenticates with it (OIDC), and no PyPI password or token is stored. Before the first release there is no project yet, so its owner adds the same three as a pending publisher, which creates the project on the first upload. And the `llk-harness-release` environment in this repository, set by an admin to deployments from `main` only: PyPI's publisher does not look at the branch, so this rule is what keeps a run from any other branch from publishing. Required reviewers there make every release wait for an approval.
+Two things are set up once, outside the repository. In the TestPyPI project `tt-llk-test-harness`, a trusted publisher for this repository, the workflow file `llk-harness-release.yaml` and the environment `llk-harness-release`: the publish job authenticates with it (OIDC), and no TestPyPI password or token is stored. And the `llk-harness-release` environment in this repository, set by an admin to deployments from `main` only: TestPyPI's publisher does not look at the branch, so this rule is what keeps a run from any other branch from publishing. Required reviewers there make every release wait for an approval.
 
 #### What the wheel holds
 
