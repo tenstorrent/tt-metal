@@ -67,7 +67,7 @@ void kernel_main() {
         auto shard_pages = dst_accessor.shard_pages(shard_id);
         for (auto page_iter = shard_pages.begin(); page_iter != shard_pages.end(); ++page_iter) {
             uint32_t page_id = page_iter->page_id();
-            noc.async_write(dfb, dst_accessor, dst_accessor.get_aligned_page_size(), {}, {.page_id = page_id});
+            noc.async_write(dfb, dst_accessor, page_size, {}, {.page_id = page_id});
         }
     }
 
