@@ -1759,9 +1759,11 @@ def compute_phase1_cache_fingerprint_full(
     if factory_system_descriptor is not None:
         h.update(b"\0fsd\0")
         h.update(factory_system_descriptor.read_bytes())
-    # The rankfile lists each rank's cores without the excluded CPUs.
+    # The rankfile lists each rank's cores out of those Phase 1 may use, without the excluded CPUs. Only this host's
+    # CPU set is known here, so a change on another host needs --force-rediscovery.
     h.update(b"\0rankfile cores\0")
     h.update((cpu_exclude or "").encode())
+    h.update(b"\0" + ",".join(map(str, sorted(os.sched_getaffinity(0)))).encode())
     return h.hexdigest()
 
 
