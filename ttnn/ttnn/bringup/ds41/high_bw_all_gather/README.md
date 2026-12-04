@@ -19,12 +19,18 @@ the NoC route matters (`send_noc=0`). With `send_noc=1` it is the stock op.
 ## Options
 - `send_noc` (default 1): 1 = senders and local-copy writers on NoC1, readers on NoC0, placement by NoC1 hops (stock);
   0 = senders and writers on NoC0, readers on NoC1, placement by NoC0 hops. Hashed. The output is the same either way.
+- `output_rank_stride` (default None = the input's length along dim, stock): rank r's slot starts at r x stride
+  along dim of the output; the output must hold num_devices x stride along dim (it may be longer; bytes outside the
+  ranks' prefixes are left alone). A runtime value (not hashed): one program for every stride. Not with the trace-safe
+  prefix metadata. deepseek_v41_flash_d_p PF.2: the gathered history's owner slots of R + 256 rows (SDPA_HIST_READ).
 - Every other argument is the stock op's, limited to the ones deepseek_v41_flash_d_p passes (cluster_axis,
   subdevice_id, sub_core_grids, num_links, input_batch_index, gathered_dim_size, ready_semaphore,
   data_valid_semaphore).
 
 ## Measured
-Op level: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py (8x4 Galaxy, the gather sub-device = grid
+output_rank_stride: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py (byte for byte); the reason
+for it: tests/perf/test_pf2_sdpa_capacity.py (sparse_sdpa 0.70 -> 0.557 ms a layer at 51,200 with owner slots of
+16384 + 256 rows). Op level: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py (8x4 Galaxy, the gather sub-device = grid
 column 11, both NoCs; see BREADCRUMBS NB.1). Model level: results/NB.1_report.md (the orchestrator's A/B).
 
 ## Limits
@@ -42,7 +48,8 @@ models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py.
 
 ## Used by
 deepseek_v41_flash_d_p (NB.1): every high_bw_all_gather of the model (tt/ccl.hbag); `send_noc` only on the gather-hide
-sub-device calls, per HBAG_SEND_NOC.
+sub-device calls, per HBAG_SEND_NOC; `output_rank_stride` (PF.2) on every gather into a history buffer
+(tt/history_gather._gather_full).
 
 ## History
 CHANGELOG.md

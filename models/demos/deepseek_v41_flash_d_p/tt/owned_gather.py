@@ -117,7 +117,8 @@ class OwnedSend:
         return native_plan(self.mesh, K_OWNED, ct, ports, self.sem_addr)
 
     def __call__(self, out: ttnn.Tensor, R: int, axis: int, entries: list, dest: list, page: int | None = None) -> None:
-        """``out`` [1, 1, owners R, page] uint8 ROW_MAJOR DRAM interleaved (the source's history buffer);
+        """``out`` [1, 1, >= owners R, page] uint8 ROW_MAJOR DRAM interleaved (the source's history buffer; R: its owner
+        slots' stride, tt/history_gather.stride);
         ``entries`` [(record buffer [1, 1, R, page], lo, hi)] (<= NS; rows [lo, hi) of every owner); ``dest`` per chip
         (chip-linear): the entry index it receives, or None. ``axis`` 0: the group is the whole mesh, 1: a column.
         PB.KR ``page`` (bytes): the buffers' DRAM page instead of a ROW_MAJOR row (a TILE tensor: one tile a page;
@@ -126,7 +127,8 @@ class OwnedSend:
         loc0 = next(t for t, _, _ in entries if t is not None)
         if page is None:
             page = int(out.shape[-1])
-            assert page % 64 == 0 and int(loc0.shape[-1]) == page and int(loc0.shape[-2]) == R, (out.shape, loc0.shape)
+            # (PF.2: R is the owner slots' stride, R + OWNER_SKEW under SDPA_HIST_READ=history: >= the record rows)
+            assert page % 64 == 0 and int(loc0.shape[-1]) == page and int(loc0.shape[-2]) <= R, (out.shape, loc0.shape)
         else:
             page = int(page)
             assert page % 64 == 0, page

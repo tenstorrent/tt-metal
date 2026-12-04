@@ -1051,7 +1051,9 @@ class Hide:
             if g is not None:
                 j = next(t for t, it in enumerate(self.items) if it[0] == s)
                 buf = history_gather._buffer(g.mesh, g.history_key)
-                R, axis, page = int(g.slab.rows), history_gather._owned_axis(g.ckvs[0]), int(buf.tensor.shape[-1])
+                # (PF.2: R = the owner slots' stride of this call, history_gather.stride)
+                R = history_gather.stride(buf, int(g.slab.rows))
+                axis, page = history_gather._owned_axis(g.ckvs[0]), int(buf.tensor.shape[-1])
                 hs = [(int(st) // chunk) * (ckv.stripe // ckv.ratio) for ckv, st in zip(g.ckvs, g.starts)]
                 if max(hs) > 0:
                     ents = [(loc.tensor, 0, h) for loc, h in zip(self._locs(g, ("item", j)), hs)]

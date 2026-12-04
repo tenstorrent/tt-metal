@@ -68,6 +68,12 @@ from .settings import settings
 WIDTH = 512  # a compressed row (bf16)
 REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ds41.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
 PACK_BUCKET = 2048  # P.77: a whole-history pack covers [0, L) rounded up to this (few prepared programs, ~R / 2048)
+# PF.2 (SDPA_HIST_READ=history): owner q's slot starts at q (R + OWNER_SKEW) instead of q R. At R = 16384 (a 1M slot on
+# the 8x4, 32 owners) the 32 owner bands of a short history sit a power-of-two stride apart and alias onto the same
+# DRAM banks: sparse_sdpa's 320 B row reads queue there (layer 2 at 51,200: 0.70 ms a call vs 0.57 with the rows
+# compact). Owner stride sweep, the same rows and ids (tests/perf/test_pf2_sdpa_capacity.py): R 16384 0.702 ms, +8
+# 0.720, +64 0.666, +256 0.557, +512 0.559, +1024 0.575, +2048 0.560; R 8192 0.614, 4096 0.567, 1024 0.575.
+OWNER_SKEW = 256
 
 
 def bfp4_on() -> bool:
@@ -79,12 +85,20 @@ class HistoryBuffer:
     """One persistent gather output of one mesh: [1, 1, rows, WIDTH] bf16 ROW_MAJOR DRAM interleaved (``bfp4``, P.77:
     [1, 1, rows, REC] uint8 row records); ``users``: the caches that acquired it."""
 
-    def __init__(self, mesh, rows: int, owners: int | None = None, bfp4: bool = False):
+    def __init__(self, mesh, rows: int, owners: int | None = None, bfp4: bool = False, hist_owners: int | None = None):
         self.mesh, self.rows, self.users = mesh, int(rows), 0
         self.bfp4 = bool(bfp4)
         self.width = REC if self.bfp4 else WIDTH
+        # PF.2: a gathered history buffer (``hist_owners``: its owners) has room for owner slots of R + OWNER_SKEW
+        # rows (``stride``: R or R + OWNER_SKEW per SDPA_HIST_READ, read per call); ``rows`` stays the logical size
+        self.R = self.rows // int(hist_owners) if hist_owners else None
+        self.hist_owners = int(hist_owners) if hist_owners else None
+        if hist_owners:
+            assert self.rows % int(hist_owners) == 0, (self.rows, hist_owners)
+        alloc = self.hist_owners * (self.R + OWNER_SKEW) if hist_owners else self.rows
+        self.alloc_rows = alloc
         self.tensor = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, self.rows, self.width]),
+            ttnn.Shape([1, 1, alloc, self.width]),
             ttnn.uint8 if self.bfp4 else ttnn.bfloat16,
             ttnn.ROW_MAJOR_LAYOUT,
             mesh,
@@ -97,14 +111,38 @@ class HistoryBuffer:
         # PB.HG (PACKED_HIST_OWNED=on): id(cache) -> (kind "pre" | "ready", start, version, rows) of every segment's
         # cache whose rows this buffer holds on that segment's chips (one buffer a source for every segment)
         self.own: dict = {}
-        if owners is not None:
-            assert self.rows % owners == 0, (self.rows, owners)
-            self.view = ttnn.reshape(self.tensor, [1, owners, self.rows // owners, self.width])
+        if owners is not None:  # (PF.2: a history buffer's view has the skewed slots, R + OWNER_SKEW rows)
+            assert alloc % owners == 0, (alloc, owners)
+            self.view = ttnn.reshape(self.tensor, [1, owners, alloc // owners, self.width])
             assert self.view.buffer_address() == self.tensor.buffer_address(), "P.75: the 4-D view must not copy"
 
     def free(self) -> None:
         if self.tensor.is_allocated():
             ttnn.deallocate(self.tensor)
+
+
+def stride(buf: HistoryBuffer, R: int | None = None) -> int:
+    """PF.2: the rows between two owners' slots of ``buf`` for this call: R + OWNER_SKEW (SDPA_HIST_READ=history) or R
+    (capacity, the layout before PF.2). A buffer that is not a gathered history (no owners): ``R``."""
+    if buf.hist_owners is None:
+        assert R is not None, "PF.2: the stride of a buffer that is not a gathered history"
+        return int(R)
+    assert R is None or int(R) == buf.R, ("PF.2: a history buffer of another slab size", R, buf.R)
+    return buf.R + (OWNER_SKEW if settings.get("SDPA_HIST_READ") == "history" else 0)
+
+
+def _write_owner_rows(src: ttnn.Tensor, buf: HistoryBuffer, h: int, local_rows: int, owners: int) -> None:
+    """src [1, owners, local_rows - h, width] -> rows [q S + h, q S + local_rows) of ``buf`` (S = ``stride``): the
+    slice_write of the 4-D view when it has S rows an owner (SDPA_HIST_READ=history: the view's slots), else one
+    strided page copy (capacity on a skewed buffer: owner blocks at q R)."""
+    st = stride(buf)
+    if buf.view is not None and int(buf.view.shape[-2]) == st:
+        slice_write(src, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
+        return
+    from .page_copy import page_copy
+
+    m = int(local_rows) - int(h)
+    page_copy(src, buf.tensor, 0, int(h), m, int(owners), m, st)
 
 
 class Held:
@@ -142,10 +180,10 @@ def acquire(mesh, rows: int, key=None, owners: int | None = None, tails: tuple =
         hit = _BUF[id(mesh)] = (mesh, {})
     key = int(rows) if key is None else key
     bfp4 = bfp4_on() if bfp4 is None else bfp4
-    for k, n, own, b4 in _wanted(key, rows, owners, tails, bfp4):
+    for k, n, own, b4, ho in _wanted(key, rows, owners, tails, bfp4):
         b = hit[1].get(k)
         if b is None or not b.tensor.is_allocated():
-            b = hit[1][k] = HistoryBuffer(mesh, n, own, b4)
+            b = hit[1][k] = HistoryBuffer(mesh, n, own, b4, ho)
         assert b.bfp4 == b4, ("P.77: a history buffer of the other HISTORY_FORMAT is still held", k, b.bfp4)
         b.users += 1
     for axis in (None, SP_AXIS):  # (one semaphore pair a ring geometry, DS41-216; made at load, agent rule 5)
@@ -154,12 +192,14 @@ def acquire(mesh, rows: int, key=None, owners: int | None = None, tails: tuple =
 
 
 def _wanted(key, rows: int, owners: int | None, tails: tuple, bfp4: bool) -> list:
-    """(key, rows, owners of the 4-D view or None, bfp4) of every buffer a cache holds."""
-    want = [(key, int(rows), owners if tails else None, bfp4)]
-    want += [(("tail", owners * m) + (("bfp4",) if bfp4 else ()), owners * m, owners, bfp4) for m in tails]
+    """(key, rows, owners of the 4-D view or None, bfp4, the history's owners (PF.2: skewed slots) or None) of every
+    buffer a cache holds."""
+    hist = owners if owners is not None and int(owners) > 1 else None
+    want = [(key, int(rows), owners if tails else None, bfp4, hist)]
+    want += [(("tail", owners * m) + (("bfp4",) if bfp4 else ()), owners * m, owners, bfp4, None) for m in tails]
     if bfp4:
         assert owners is not None and int(rows) % owners == 0, ("P.77: the local record buffer's size", rows, owners)
-        want.append((("loc", int(rows) // owners), int(rows) // owners, None, True))
+        want.append((("loc", int(rows) // owners), int(rows) // owners, None, True, None))
     return want
 
 
@@ -171,7 +211,7 @@ def release(mesh, rows: int, key=None, owners: int | None = None, tails: tuple =
         return
     key = int(rows) if key is None else key
     bfp4 = bfp4_on() if bfp4 is None else bfp4
-    for k, _, _, _ in _wanted(key, rows, owners, tails, bfp4):
+    for k, _, _, _, _ in _wanted(key, rows, owners, tails, bfp4):
         b = hit[1].get(k)
         if b is None:
             continue
@@ -244,7 +284,8 @@ def _topology(ckv_cache) -> ttnn.TensorTopology:
 
 def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     """The first ``local_rows`` compressed rows of every owner of ``ckv_cache`` (tt/compressor.TtServedRows) ->
-    the persistent buffer of its size (owner q at row q R), returns (the buffer [1, 1, owners R, WIDTH], R)."""
+    the persistent buffer of its size (owner q at row q S), returns (the buffer [1, 1, owners (R + OWNER_SKEW),
+    WIDTH], S); S = ``stride`` (PF.2: R + OWNER_SKEW, or R under SDPA_HIST_READ=capacity)."""
     slab = ckv_cache.slab
     mesh = ckv_cache.mesh
     owners, axis = owners_and_axis(mesh, ckv_cache.tp_axis is not None)
@@ -263,7 +304,7 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     )
     if owned_active(ckv_cache):  # PB.HG: this segment's rows on its own chips only
         _owned_complete(ckv_cache, buf, local_rows, start)
-        return buf.tensor, R
+        return buf.tensor, stride(buf, R)
     from . import single_gather
 
     single_gather.before_read(ckv_cache)  # GS.1: the gather engine's deadline of this source (its rows [0, h) in)
@@ -272,7 +313,7 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
         buf.pre = None  # PB.3H: completed ahead (tail_finish: the same rows as the tail path below)
         buf.owner = (id(ckv_cache), start, ckv_cache.version)
         STATS["ready"] += 1
-        return buf.tensor, R
+        return buf.tensor, stride(buf, R)
     pre, buf.pre = buf.pre, None
     if (
         pre is not None
@@ -286,7 +327,7 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
         _full(ckv_cache, buf, local_rows, owners, axis)
         STATS["full"] += 1
     buf.owner = (id(ckv_cache), start, ckv_cache.version)
-    return buf.tensor, R  # (the kept tensor, not the op's new wrapper: DS41-149)
+    return buf.tensor, stride(buf, R)  # (the kept tensor, not the op's new wrapper: DS41-149; PF.2: the call's stride)
 
 
 def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> None:
@@ -306,6 +347,8 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
     slab = ckv_cache.slab
     s0, s1 = ccl._sems(buf.mesh, axis)
     kw = dict(sub or {})
+    if buf.hist_owners is not None:  # PF.2: owner q's rows at q S (the fork's output_rank_stride, a runtime value)
+        kw["output_rank_stride"] = stride(buf)
     with _Traced("gather", ckv_cache):
         if src is not None:
             ccl.hbag(
@@ -400,7 +443,7 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
         part = _tail_part(ckv_cache, buf, h, local_rows)
     _tail_gather(ckv_cache, buf, part, small, axis)
     with _Traced("write", ckv_cache):
-        slice_write(small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
+        _write_owner_rows(small.view, buf, h, local_rows, owners)
 
 
 def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: HistoryBuffer | None = None):
@@ -576,7 +619,7 @@ def tail_finish(plan, small: HistoryBuffer) -> None:
     """The tail's slice_write into the source buffer; ``gather(ckv_cache, local_rows, start)`` then finds it ready."""
     ckv_cache, buf, part, h, local_rows, owners, axis, start = plan
     with _Traced("write", ckv_cache):
-        slice_write(small.view, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
+        _write_owner_rows(small.view, buf, h, local_rows, owners)
     buf.pre = None
     buf.ready = (id(ckv_cache), start, ckv_cache.version, local_rows)
     STATS["tail"] += 1
@@ -682,7 +725,7 @@ def tails_finish(plans: list, small: HistoryBuffer) -> None:
                     memory_config=DRAM,
                     sub_core_grids=sub_cores(),
                 )
-            slice_write(sl, buf.view, [0, 0, h, 0], [1, owners, local_rows, buf.width], [1, 1, 1, 1])
+            _write_owner_rows(sl, buf, h, local_rows, owners)
             if sl is not small.view:
                 dealloc(sl)
         o += m
@@ -845,7 +888,7 @@ def owned_range(plan: OwnedPlan, a: int, b: int | None = None, sub: dict | None 
     """Rows [a, b) of every entry's history (clipped to its own [0, h)) to its segment's chips: ONE program."""
     b = plan.h if b is None else b
     ents = [(loc, min(a, h), min(b, h)) for ckv, loc, h, st in plan.entries]
-    R = int(plan.group.slab.rows)
+    R = stride(plan.buf, int(plan.group.slab.rows))  # (PF.2: the owner slots' stride)
     _owned_send(plan.buf, R, plan.group.ckvs[0], ents, plan.group.dest, sub)
 
 
@@ -884,7 +927,7 @@ def owned_tails_prepare(group: OwnedGroup, chunk: int, locs: list):
 def owned_tails_send(plan, sub: dict | None = None) -> None:
     """Every entry's rows [h, local rows) to its chips (ONE program), then its markers ready."""
     group, buf, ents = plan
-    R = int(group.slab.rows)
+    R = stride(buf, int(group.slab.rows))  # (PF.2: the owner slots' stride)
     _owned_send(buf, R, group.ckvs[0], [(loc, h, lr) for ckv, loc, h, lr, st in ents], group.dest, sub)
     for ckv, loc, h, lr, st in ents:
         buf.own[id(ckv)] = ("ready", st, ckv.version, lr)
@@ -903,7 +946,7 @@ def _owned_one(ckv, buf: HistoryBuffer, lo: int, hi: int) -> None:
         _pack(ckv, lo, hi, loc)
     dest = [e if d == e else None for d in group.dest]
     ents = [(loc, lo, hi) if i == e else (None, 0, 0) for i in range(len(group.ckvs))]
-    _owned_send(buf, R, ckv, ents, dest)
+    _owned_send(buf, stride(buf, R), ckv, ents, dest)  # (PF.2: the owner slots' stride; R: the local records')
 
 
 def _owned_prefetch_one(ckv, buf: HistoryBuffer, start: int, chunk: int) -> bool:

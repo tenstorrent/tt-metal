@@ -1,0 +1,75 @@
+{
+ "used": [
+  {
+   "id": "DS41-484",
+   "how": "named the cause (trivial packed chunk skips every engine); routed it through single_gather.begin(packed=True); entry's Fix updated",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-442",
+   "how": "kept GS.1's begin at the engram wait and its SINGLE_GATHER_ENGINE_MIN_HIST threshold (host cost below 896k) for the packed route",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-440",
+   "how": "relied on GS.1's region stall group (compute sub-device) for the engram worker's uploads inside the idle region",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "judged by walls and noted rt device sums mis-book two sub-devices",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that P.75's serial history gathers on a packed chunk overlap the engram host wait, so moving them off the device critical path does not shorten the wall (now DS41-485)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; route change only"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "measure --part test ran 1x8k, 4x2k, 4x1792s and 8x1k ladders; report table lists all four"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "probe cells steady and resumed (p1024000 / p1024000r, p524288 / r); report gives both for every case"
+  }
+ ],
+ "cited_only": [
+  "DS41-485"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PF.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T22:22:01",
+  "head": "ac163347951",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PF.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
+  ]
+ }
+}

@@ -1,0 +1,102 @@
+{
+ "used": [
+  {
+   "id": "DS41-482",
+   "how": "the starting symptom (+100-230 us a compressed layer with the slot's buffer); its proposed op probe was built first (tests/perf/test_pf2_sdpa_capacity.py) and isolated the cause; entry updated to point at DS41-485",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-378",
+   "how": "its finding that a 32k vs 1M random-id table costs the same told me the size alone is not the cost; the probe then varied only the owner layout",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-248",
+   "how": "timed the isolated op as 20 back-to-back calls with no sync between, so the device stays ahead of dispatch",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "probe hooks patch ttnn.bringup.ds41.sparse_sdpa and model.layer at call time instead of holding module-level references across the runner's reloads",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-314",
+   "how": "the new switch is refreshed in hooks.batch_call_apply's snapshot like POS_DYNAMIC, never via settings.refresh() on the held model",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "kept slice_write only on the default side, where the 4-D view's owner slot matches the stride; the capacity side writes the tail with a strided page_copy (no 4-D view of the old stride exists in a skewed buffer)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "DRAM bank aliasing of interleaved buffers: a power-of-two row stride between hot bands (here 32 owner bands at q x 16384 rows of 320 B) concentrates reads on a few banks; no entry said that a buffer's internal layout, not its size, can cost ~20 % on scattered row reads (now DS41-485)",
+  "a generator-based switch context manager (packed_common.switch) cannot be entered twice: a probe must build one per entry"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "the fix pads nothing into the work: owner slots get 256 more rows of address space (a layout offset, +2.6 MiB a buffer), no extra rows are moved, read or computed; the gather op was extended (output_rank_stride) instead of padding data to fit it"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "the op-level device times in results/PF.2_report.md cover 4x2k, 4x1792s and 8x1k next to the single slot and 1x8k; the orchestrator's A/B runs the gate's walls for all three packed cases"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "the report's op tables give steady and resumed for every case and position; stateless untouched"
+  }
+ ],
+ "cited_only": [
+  "DS41-485"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PF.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T23:33:53",
+  "head": "349fc599dae",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PF.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PF.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pf2_sdpa_capacity.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/README.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_fabric_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_chunk_walk.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_common.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather_nanobind.cpp"
+  ]
+ }
+}

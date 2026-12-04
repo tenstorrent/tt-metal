@@ -33,3 +33,25 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Files: device/high_bw_all_gather_device_operation_types.hpp, device/high_bw_all_gather_device_operation.{hpp,cpp},
   device/high_bw_all_gather_fabric_factory.cpp (placement NoC, kernel NoCs), high_bw_all_gather.{hpp,cpp},
   high_bw_all_gather_nanobind.cpp
+
+### output_rank_stride: rank r's slot at r x stride in the output
+- What: option `output_rank_stride` (default None = the input's length along dim, the stock layout). Rank r's pages
+  start at r x output_rank_stride along dim; the output's length along dim must hold num_devices x stride (it may be
+  longer; rows outside the ranks' prefixes keep their bytes). The stride is a runtime value: a ninth word of the chip
+  shard geometry block of the common args (output pages per (outer slice, rank)), patched on every call like the
+  other geometry words, not hashed, so one cached program serves every stride. Kernels: `output_page_index` uses the
+  new `output_pages_per_rank` instead of `pages_per_outer_slice` (the same value without the option). Not with the
+  trace-safe gathered prefix metadata (refused).
+- Why: OWNER 2026-12-03 (deepseek_v41_flash_d_p PF.2, PK.1 fix 6). The model's gathered compressed history puts owner
+  q at q R, R = the slot's slab rows (16384 at 1M on the 8x4): a power-of-two stride whose 32 short owner bands at
+  short history alias onto the same DRAM banks, and sparse_sdpa's 320 B row reads from them cost +100-130 us a layer
+  (0.70 vs 0.57 ms at 51,200). Owner slots of R + 256 rows remove it (tests/perf/test_pf2_sdpa_capacity.py).
+- Needed by: deepseek_v41_flash_d_p PF.2 (setting SDPA_HIST_READ, tt/history_gather._gather_full)
+- Files: device/high_bw_all_gather_device_operation_types.hpp (param), device/high_bw_all_gather_device_operation.{hpp,cpp}
+  (plumbing, validate_output_rank_stride on cache miss and hit), device/high_bw_all_gather_fabric_factory.cpp
+  (output_pages_per_rank, geometry word 8), device/kernels/fabric/fabric_all_gather_chunk_walk.hpp and
+  fabric_all_gather_common.hpp (the word, output_page_index), high_bw_all_gather.{hpp,cpp},
+  high_bw_all_gather_nanobind.cpp
+- Tested: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py (8x4, mesh only: records over the whole
+  mesh and bf16 rows over SP, strides R + 256 and R in an owners x (R + 256) output, with and without a prefix, full
+  grid and gather sub-device, byte for byte incl. the untouched rows).

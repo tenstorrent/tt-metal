@@ -28,6 +28,7 @@ Tensor high_bw_all_gather(
     std::optional<uint32_t> gathered_dim_size = std::nullopt,
     const std::optional<GlobalSemaphore>& ready_semaphore = std::nullopt,
     const std::optional<GlobalSemaphore>& data_valid_semaphore = std::nullopt,
-    uint32_t send_noc = 1);
+    uint32_t send_noc = 1,
+    std::optional<uint32_t> output_rank_stride = std::nullopt);
 
 }  // namespace ttnn::operations::bringup::ds41::high_bw_all_gather

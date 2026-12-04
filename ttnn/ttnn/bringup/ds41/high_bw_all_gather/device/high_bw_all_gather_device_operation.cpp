@@ -80,6 +80,41 @@ tt::tt_metal::TensorTopology derive_output_topology(
         input_topology.distribution_shape(), std::move(output_placements), input_topology.mesh_coords());
 }
 
+// ds41 PF.2: output_rank_stride (rank r's pages at r x stride along dim) needs a stride of at least the input's length
+// along dim, whole pages, and an output whose length along dim holds num_devices x stride; not with the trace-safe
+// prefix metadata (its extent is derived from the stock layout).
+void validate_output_rank_stride(
+    const HighBwAllGatherParams& args,
+    const ttnn::Shape& input_padded_shape,
+    const ttnn::Shape& output_shape,
+    const HighBwAllGatherInputs& tensor_args) {
+    const uint32_t stride = *args.output_rank_stride;
+    const uint32_t local = input_padded_shape[args.dim];
+    TT_FATAL(
+        !tensor_args.has_gathered_prefix_metadata(),
+        "high_bw_all_gather output_rank_stride cannot be used with the gathered prefix metadata");
+    TT_FATAL(
+        stride >= local, "high_bw_all_gather output_rank_stride {} must be >= the input's {} along dim", stride, local);
+    const auto& input = tensor_args.input_tensor;
+    const int32_t rank = static_cast<int32_t>(input_padded_shape.rank());
+    if (input.layout() == Layout::TILE && args.dim >= rank - 2) {
+        const auto tile = input.tensor_spec().tile();
+        const uint32_t per_page = args.dim == rank - 1 ? tile.get_width() : tile.get_height();
+        TT_FATAL(
+            stride % per_page == 0,
+            "high_bw_all_gather output_rank_stride {} must be a multiple of the {} elements a page spans",
+            stride,
+            per_page);
+    }
+    TT_FATAL(
+        static_cast<uint64_t>(stride) * args.num_devices <= output_shape[args.dim],
+        "high_bw_all_gather output_rank_stride {} x {} devices exceeds the output's {} along dim {}",
+        stride,
+        args.num_devices,
+        output_shape[args.dim],
+        args.dim);
+}
+
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 
 using namespace CMAKE_UNIQUE_NAMESPACE;
@@ -377,6 +412,10 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
             }
             expected_output_shape[0] = 1;
         }
+        if (args.output_rank_stride.has_value()) {  // ds41 PF.2: rank r at r x stride (the output may be longer)
+            validate_output_rank_stride(args, input_padded_shape, output_shape, tensor_args);
+            expected_output_shape[args.dim] = output_shape[args.dim];
+        }
         TT_FATAL(
             output_shape == expected_output_shape,
             "Output tensor shape must be the worst-case gathered shape {}, got {}",
@@ -440,6 +479,9 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
             args.batch_slot_num_layers,
             input_shape[0]);
     }
+    if (args.output_rank_stride.has_value()) {
+        validate_output_rank_stride(args, input_shape, output_tensor.padded_shape(), tensor_args);
+    }
     if (args.gathered_dim_size.has_value()) {
         const uint32_t max_gathered = input_shape[args.dim] * args.num_devices;
         TT_FATAL(
@@ -496,7 +538,8 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
     uint32_t full_mesh_outer_axis,
-    uint32_t send_noc) {
+    uint32_t send_noc,
+    std::optional<uint32_t> output_rank_stride) {
     TT_FATAL(send_noc < 2, "high_bw_all_gather send_noc must be 0 or 1, got {}", send_noc);
     // Query the machine and Fabric setup info.
     // This info is also effectively part of CCL args and hence should be in the program-cache hash,
@@ -604,7 +647,8 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
             .gathered_dim_size = gathered_dim_size,
             .batch_slot_num_layers = batch_slot_num_layers,
             .batch_slot_layer_idx = batch_slot_layer_idx,
-            .gathered_slab_global = gathered_slab_global},
+            .gathered_slab_global = gathered_slab_global,
+            .output_rank_stride = output_rank_stride},
         HighBwAllGatherInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
@@ -634,7 +678,8 @@ Tensor high_bw_all_gather(
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
     uint32_t full_mesh_outer_axis,
-    uint32_t send_noc) {
+    uint32_t send_noc,
+    std::optional<uint32_t> output_rank_stride) {
     auto [params, inputs] =
         ttnn::operations::bringup::ds41::high_bw_all_gather::high_bw_all_gather_build_operation_args(
             input_tensor,
@@ -654,7 +699,8 @@ Tensor high_bw_all_gather(
             ready_semaphore,
             data_valid_semaphore,
             full_mesh_outer_axis,
-            send_noc);
+            send_noc,
+            output_rank_stride);
     return ttnn::device_operation::launch<
         ttnn::operations::bringup::ds41::high_bw_all_gather::HighBwAllGatherDeviceOperation>(params, inputs);
 }

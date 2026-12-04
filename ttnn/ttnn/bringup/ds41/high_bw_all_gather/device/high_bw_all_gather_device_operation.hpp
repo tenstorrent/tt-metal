@@ -54,7 +54,8 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
     uint32_t full_mesh_outer_axis,
-    uint32_t send_noc);
+    uint32_t send_noc,
+    std::optional<uint32_t> output_rank_stride);
 
 }  // namespace ttnn::operations::bringup::ds41::high_bw_all_gather
 
@@ -86,6 +87,8 @@ Tensor high_bw_all_gather(
     // are laid out SP-major passes its sp_axis.
     uint32_t full_mesh_outer_axis = 0,
     // NoC of the senders and local-copy writers (0 or 1); the readers take the other. 1: the stock op.
-    uint32_t send_noc = 1);
+    uint32_t send_noc = 1,
+    // ds41 PF.2: rank r at r x output_rank_stride along dim in the output (default: the input's length, stock).
+    std::optional<uint32_t> output_rank_stride = std::nullopt);
 
 }  // namespace ttnn::prim::bringup::ds41

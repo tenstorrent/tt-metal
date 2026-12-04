@@ -85,6 +85,11 @@ struct HighBwAllGatherParams {
     // `gathered_slab_global` is the block-cyclic slab width in gathered-dim elements (chunk_local * sp).
     // It is structural -- identical for every chunk and every layer -- so it is hashed.
     uint32_t gathered_slab_global = 0;
+
+    // ds41 PF.2: rank r's pages start at r x output_rank_stride along dim in the output (default: the input's length
+    // along dim, the stock layout). A runtime value (a common arg; not hashed), so one program serves every stride. The
+    // output's length along dim must hold num_devices x output_rank_stride.
+    std::optional<uint32_t> output_rank_stride;
 };
 
 struct HighBwAllGatherInputs {

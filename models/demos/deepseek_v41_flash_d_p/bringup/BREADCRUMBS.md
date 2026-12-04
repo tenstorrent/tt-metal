@@ -2632,3 +2632,45 @@
 - Per-chunk values (rule 20): none changed. The test passes the chunk start, end and global_write_start to
   prefill_chunk as the engine does.
 - Re-run: `gate PF.0 --check` (the spec above), or the gate env with SKIP_ENTRY=served|private|both.
+
+## PF.2 (perf, OWNER 2026-12-03, PK.1 fix 6): sparse_sdpa over a slot's history buffer
+
+- Expected (written late: after the op probe and the code change, before any model-level measurement of it): device -1.3..-2.3 ms a chunk at 51,200 on both
+  serving paths (the brief's range; probe: -0.13 ms a call on layer 2 x 18 compressed layers ~ -2.3 ms), ~0 at 1M
+  with real history (wide owner bands cover every bank already); host 0 (no op added on the default path).
+- Iteration on a piece: the op probe (tests/perf/test_pf2_sdpa_capacity.py) captures ONE layer's sparse_sdpa inputs
+  from a held-model chunk and times the op alone (seconds); the full gate measure only once at the end. "Needs the
+  held 21-layer model because the inputs are the real slot / private tables and ids at 51,200."
+- Finding (DS41-485, closes DS41-482's open cause): the buffer's capacity is not the cost, its owner stride is.
+  Layer 2 at 51,200, the op alone, 20 calls: private 0.574 ms, slot 0.684-0.705, the private ids in a 524288-row
+  buffer 0.574, the slot rows compacted to the private layout 0.571. Stride sweep (same rows and ids): 1024 0.575,
+  2048 0.560, 4096 0.567, 8192 0.614, 16384 0.702, +8 0.720, +64 0.666, +256 0.557, +512 0.559, +1024 0.575,
+  +2048 0.560. 32 owner bands of ~460 rows at a power-of-two stride alias onto the same DRAM banks; the reader, the
+  top-k range and the buffer size play no part (the reader's work is index-driven: nothing scales with T).
+- So the fix is in the gathered history's layout, not in sparse_sdpa (the brief: "if the cost is elsewhere, fix it
+  there under the same switch"): SDPA_HIST_READ=history (default) puts owner q at q (R + 256); capacity = q R (today).
+  - tt/history_gather.HistoryBuffer: a history buffer (owners > 1) is allocated once with owners x (R + 256) rows
+    (+2.6 MiB a bfp4 buffer); `stride(buf)` gives R + OWNER_SKEW or R per SDPA_HIST_READ, read per call; every writer
+    and reader takes it: the full / prefetch gathers (high_bw_all_gather output_rank_stride), the tails (the 4-D view
+    has R + 256 rows an owner: slice_write as before on the default side; capacity: one strided page_copy), the owned
+    sends and both gather engines (eng.piece / OwnedSend R = the stride; their record buffers keep R rows), and the
+    table rows (gather() returns the stride: _topk_rows, packed lane strides).
+  - Fork ds41/high_bw_all_gather: `output_rank_stride` (a ninth common geometry word, runtime, not hashed; one program
+    for both strides). CHANGELOG / README / INDEX updated. Test: tests/test_hbag_rank_stride.py (mesh only).
+  - Bits: the same rows and ids under either stride: attention bit-identical (the probe compares every layer's
+    sparse_sdpa output, history vs capacity).
+- Per-chunk values touched (rule 20): the owner stride is a per-buffer constant chosen per call from a setting (not a
+  per-chunk value): the gather's stride is a common arg (runtime), the tail page_copy's offsets runtime args, the
+  engines' R a table word; the index arithmetic's stride scalar as before. No allocation or program per history.
+- Re-run the probe: the gate's packed env + `PF2_POS=51200,1024000 PF2_SIDES=history,capacity` (optional
+  `PF2_STRIDES=...`) through the resident runner, scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_pf2_sdpa_capacity.py.
+- Measured (PK.1 probe, one load, capacity then history; results/PF.2_report.md): sparse_sdpa -1.4..-3.6 ms a chunk
+  and device -1.2..-4.4 ms in every case (single slot, 1x8k, 4x2k, 4x1792s, 8x1k), kind (steady, resumed) and
+  position (51,200 / 262,144 / 1,024,000; the ladder's unwritten history); walls -0.5..-7 ms. Served slot path: every
+  layer's sparse_sdpa output bit-identical between the sides.
+- `measure --task PF.2 --part test` then `measure --task PF.2`: the change-on side's frozen walls, no_rebuild and
+  skip_positions all rc 0, no failed check.
+- Gotchas: tests/packed/packed_common.switch is a generator context manager (enter it once: build one per run);
+  PK1_SIDES keys are setting names without the DS41_ prefix (the probe adds it); a probe hook that clones / reads back
+  inside a gather-hide region (1M) is refused (sub-device manager loaded): skip those calls.

@@ -416,6 +416,19 @@ TABLE = {
         "(the serial gathers on the full grid) keeps noc1. Bit-identical (data moves on another route). Read per call "
         "(tt/ccl.hbag; a held model takes the run's value through hooks.batch_call_apply)",
     ),
+    "SDPA_HIST_READ": Setting(
+        "history",
+        ("history", "capacity"),
+        "PF.2 (OWNER 2026-12-03, PK.1 fix 6): the owner stride of the gathered compressed-history buffers "
+        "(tt/history_gather.py, HISTORY_GATHER=rows) that sparse_sdpa reads its top-k rows from. capacity = today's "
+        "layout: owner q's rows at q R (R = the slab's rows: the slot capacity / owners, 16384 at 1M on the 8x4), a "
+        "power-of-two stride whose 32 short owner bands at short history alias onto the same DRAM banks (layer 2 at "
+        "51,200: 0.70 ms a call vs 0.57 with compact rows, tests/perf/test_pf2_sdpa_capacity.py). history = owner q at "
+        "q (R + OWNER_SKEW) (256 rows: 0.557 ms), every buffer allocated once with that room (+owners x 256 rows). The "
+        "same rows and ids either way (bit-identical attention). Read per call (every writer and reader of a buffer "
+        "takes its stride from tt/history_gather.stride; a held model takes the run's value through "
+        "hooks.batch_call_apply)",
+    ),
     "FFN_FEED_PORTS": Setting(
         "beyond",
         ("beyond", "grid"),

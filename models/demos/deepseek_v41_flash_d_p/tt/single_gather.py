@@ -142,7 +142,8 @@ class SingleEngine:
             bit = 1 + k
             dest = [0] * eng.n
             mc = want_mc and eng.mcast_ok(axis, dest)
-            pieces.append(eng.piece(buf.tensor, R, axis, page, [(loc.tensor, 0, h)], dest, bit, k, q_us, mcast=mc))
+            S = history_gather.stride(buf, R)  # (PF.2: the owner slots' stride of this call; R: the local records')
+            pieces.append(eng.piece(buf.tensor, S, axis, page, [(loc.tensor, 0, h)], dest, bit, k, q_us, mcast=mc))
             G = eng.n if axis == 0 else eng.R_mesh
             ms = (G - 1) * h * page / (gather_engine.MCAST_BYTES_US * 1e3 if mc else ENGINE_BYTES_MS)
             est += ms

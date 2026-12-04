@@ -30,7 +30,8 @@
 //   outer slice       A chip shard is num_outer_slices outer slices of pages_per_outer_slice pages: the dims before the
 //                     gather dim index the outer slice, the gather dim and the dims after it index the page within it.
 //                     The output interleaves ranks per outer slice: output page of (rank, outer_slice, page_in_slice) =
-//                     (outer_slice * num_ranks + rank) * pages_per_outer_slice + page_in_slice. A gather along the tile
+//                     (outer_slice * num_ranks + rank) * output_pages_per_rank + page_in_slice (output_pages_per_rank:
+//                     pages_per_outer_slice, or more with the ds41 fork's output_rank_stride). A gather along the tile
 //                     width has one outer slice per tile row; most gathers (the KV cache) have one.
 //   valid prefix      The first valid_pages_per_outer_slice pages of every outer slice: the part a partial gather moves
 //                     (gathered_dim_size, or the prefix tensor). The gather dim is the slowest index within an outer
@@ -89,11 +90,12 @@ struct ChipShardGeometry {
     uint32_t valid_pages_per_outer_slice;
     uint32_t pages_per_outer_slice;
     uint32_t num_ranks;
+    uint32_t output_pages_per_rank;  // ds41 PF.2: the rank stride in the output (stock: pages_per_outer_slice)
 };
 
 inline uint32_t output_page_index(
     const ChipShardGeometry& geometry, uint32_t rank, uint32_t outer_slice, uint32_t page_in_slice) {
-    return (outer_slice * geometry.num_ranks + rank) * geometry.pages_per_outer_slice + page_in_slice;
+    return (outer_slice * geometry.num_ranks + rank) * geometry.output_pages_per_rank + page_in_slice;
 }
 
 // Chunk numbers per outer slice. Every row block but the last is whole (num_dram_banks chunks); the last one has a

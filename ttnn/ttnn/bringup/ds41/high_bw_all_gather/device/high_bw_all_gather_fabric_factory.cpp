@@ -766,6 +766,20 @@ uint32_t host_valid_pages_per_outer_slice(const HighBwAllGatherParams& args, con
     return static_cast<uint32_t>(pages / geometry.local_gather_dim_length);
 }
 
+// ds41 PF.2: the output pages between two ranks' slots of an outer slice (output_rank_stride along dim; the stock
+// layout: the input's pages per outer slice).
+uint32_t output_pages_per_rank(const HighBwAllGatherParams& args, const ChipShardPageGeometry& geometry) {
+    if (!args.output_rank_stride.has_value()) {
+        return geometry.pages_per_outer_slice;
+    }
+    const uint64_t pages = static_cast<uint64_t>(*args.output_rank_stride) * geometry.pages_per_outer_slice;
+    TT_FATAL(
+        pages % geometry.local_gather_dim_length == 0,
+        "high_bw_all_gather output_rank_stride {} does not cover whole pages",
+        *args.output_rank_stride);
+    return static_cast<uint32_t>(pages / geometry.local_gather_dim_length);
+}
+
 uint32_t host_cache_slot_first_page(const HighBwAllGatherParams& args, const ChipShardPageGeometry& geometry) {
     return args.input_batch_index.value_or(0) * geometry.pages_per_cache_slot;
 }
@@ -795,8 +809,9 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
     std::vector<uint32_t> sender{
         output.mesh_buffer().address(), shards_arrived_counter_address, downstream_started_counter_address};
     // the chip shard geometry: [0] prefix tensor address [1] valid pages per outer slice (host) [2] outer slices [3]
-    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab
-    const std::array<uint32_t, 8> geometry_block{
+    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab [8] output pages per
+    // (outer slice, rank): the rank stride in the output (ds41 PF.2 output_rank_stride; default [3], the stock layout)
+    const std::array<uint32_t, 9> geometry_block{
         tensor_args.has_gathered_prefix_metadata() ? tensor_args.gathered_prefix_tensor->mesh_buffer().address() : 0u,
         host_valid_pages_per_outer_slice(args, geometry),
         geometry.num_outer_slices,
@@ -804,7 +819,8 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
         geometry.num_ranks,
         args.gathered_slab_global,
         tensor_args.input_tensor.padded_shape()[args.dim] * args.num_devices,
-        geometry.pages_per_kv_slab};
+        geometry.pages_per_kv_slab,
+        output_pages_per_rank(args, geometry)};
     reader.insert(reader.end(), geometry_block.begin(), geometry_block.end());
     sender.insert(sender.end(), geometry_block.begin(), geometry_block.end());
     return {std::move(reader), std::move(sender)};

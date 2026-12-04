@@ -20,7 +20,8 @@ Tensor high_bw_all_gather(
     std::optional<uint32_t> gathered_dim_size,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
-    uint32_t send_noc) {
+    uint32_t send_noc,
+    std::optional<uint32_t> output_rank_stride) {
     return ttnn::prim::bringup::ds41::high_bw_all_gather(
         input_tensor,
         output_tensor,
@@ -39,7 +40,8 @@ Tensor high_bw_all_gather(
         ready_semaphore,
         data_valid_semaphore,
         /*full_mesh_outer_axis=*/0,
-        send_noc);
+        send_noc,
+        output_rank_stride);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::high_bw_all_gather

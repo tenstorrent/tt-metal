@@ -82,6 +82,12 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                 send_noc: NoC of the senders and local-copy writers, ``1`` (default, the stock op) or
                     ``0``; the readers use the other one, and the link workers are placed by hops on the
                     senders' NoC to their Ethernet core. A data move on another route: the output is the same.
+                output_rank_stride: Optional length along ``dim`` between two ranks' slots in the output
+                    (``None``: the input's length along ``dim``, the stock layout): rank r's pages start
+                    at r x output_rank_stride. Must be at least the input's length; the output's length
+                    along ``dim`` must hold num_devices x output_rank_stride. A runtime value: one cached
+                    program serves every stride (deepseek_v41_flash_d_p PF.2: owner slots skewed off a
+                    DRAM-bank-aliasing power-of-two stride).
         )doc",
         &high_bw_all_gather,
         nb::arg("input_tensor").noconvert(),
@@ -96,7 +102,8 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
         nb::arg("gathered_dim_size") = nb::none(),
         nb::arg("ready_semaphore") = nb::none(),
         nb::arg("data_valid_semaphore") = nb::none(),
-        nb::arg("send_noc") = 1);
+        nb::arg("send_noc") = 1,
+        nb::arg("output_rank_stride") = nb::none());
 }
 
 }  // namespace ttnn::operations::bringup::ds41::high_bw_all_gather::detail
