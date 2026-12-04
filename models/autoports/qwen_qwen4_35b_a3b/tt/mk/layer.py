@@ -375,7 +375,13 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     # ---- MoE half
     rd_m = add_gr_read(b, "mlp", stream, lw.gr_mlp, fidelity=PROJ_FID)
     rcores = router_cores if router_cores is not None else free_cores(b, [PRODUCER] + lanes)[:n_router]
-    h.ybuf_m = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
+    # the MoE all-reduce result lands in the attention one's buffer (QMK_SPLIT_YBUF=1: its own): the lanes write the
+    # REDUCED result, which needs this chip's own MoE partial, so it cannot land before this chip's attention GR write
+    # has read ybuf_a (the same reuse as layer L+1's attention result over layer L's, via the L1 pool); B 32: -128 KB
+    if os.environ.get("QMK_SPLIT_YBUF"):
+        h.ybuf_m = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
+    else:
+        h.ybuf_m = h.ybuf_a
     # both all-reduces count on one glue-core semaphore (cumulative targets: the attention write waits for L, the MLP
     # write for 2 L): the glue cores are short of semaphore ids (layer 1: + the PLE glue)
     h.moe = add_moe(b, lw.moe, rd_m.xfeed, ArOut(list(stream.cores), h.ybuf_m, sem_key="gr_y"),
