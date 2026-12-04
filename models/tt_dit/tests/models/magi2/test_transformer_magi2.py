@@ -646,6 +646,29 @@ def test_ring_experts(mesh_device):
         res["max_diff_second_call"] = float((on2.float() - off.float()).abs().max())
         res["finite"] = bool(torch.isfinite(on1.float()).all())
         logger.info(f"RING EXPERTS rows {rows}: {res}")
+        if os.environ.get("MAGI2_RING_COMBINE_TEST", "1") == "1":  # v2: combine + reduce-scatter as a ring program
+            ring_experts.COMBINE["on"] = True
+            calls = ring_experts.COMBINE["calls"]
+            try:
+                c1 = tensor.to_torch(run(True), mesh_axes=axes).float()
+                c2 = tensor.to_torch(run(True), mesh_axes=axes).float()
+                res["combine_engaged"] = ring_experts.COMBINE["calls"] > calls and ring_experts.COMBINE["on"]
+                a, b = c1.flatten(), off.float().flatten()
+                res["combine_max_diff"] = float((a - b).abs().max())
+                res["combine_pcc"] = round(torch.corrcoef(torch.stack([a, b]))[0, 1].item(), 8)
+                res["combine_rel_rmse"] = round(((a - b).pow(2).mean().sqrt() / b.std()).item(), 6)
+                res["combine_repeat_equal"] = bool(torch.equal(c1, c2))
+                if timing:
+                    for rep in range(2):
+                        res[f"dev_ms_combine_{rep}"] = _traced_ms(mesh_device, lambda: run(True))
+                        res[f"dev_ms_on_nocombine_{rep}"] = None
+                        ring_experts.COMBINE["on"] = False
+                        res[f"dev_ms_on_nocombine_{rep}"] = _traced_ms(mesh_device, lambda: run(True))
+                        ring_experts.COMBINE["on"] = True
+            except Exception as ex:  # noqa: BLE001 - recorded (v2 is opt-in)
+                res["combine_error"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+            ring_experts.COMBINE["on"] = False
+            logger.info(f"RING EXPERTS rows {rows} combine: {res}")
         if timing:
             for rep in range(2):
                 for on in (False, True):

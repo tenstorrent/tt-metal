@@ -1614,6 +1614,17 @@ class CoreMultiHeadMoE(Module):
             sec.mark("fused_experts")
         for t in (x_row_index, counts, x_local):
             ttnn.deallocate(t)
+        if ring_experts.combine_supported(lay, wl, tables):  # v2: combine + reduce-scatter as one ring program
+            try:
+                out = ring_experts.combine_ring(lay, y, wl, tables, min(self.top_k, self.local_experts))
+                for t in (y, tables[0], tables[1], *tables[3:]):
+                    ttnn.deallocate(t)
+                if sec:
+                    sec.mark("reduce_scatter")
+                return out
+            except Exception as e:  # noqa: BLE001 - any rejection: combine_idx + reduce-scatter from then on
+                ring_experts.COMBINE["on"] = False
+                logger.warning(f"ring combine failed, using combine + reduce-scatter: {type(e).__name__}: {e}")
         combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, self.local_experts))
         for t in (y, tables[0], tables[1], *tables[3:]):
             ttnn.deallocate(t)
