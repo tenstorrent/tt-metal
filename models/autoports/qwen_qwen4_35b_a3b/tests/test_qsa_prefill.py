@@ -183,8 +183,10 @@ def run_golden(ttnn, mesh, args):
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
     qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype,
-                    prologue_kernel=args.kpath[0] == "1", mask_tiles=args.kpath[1] == "1")  # fmt: skip
-    print(f"golden L{L}: weights {args.wdtype}, prologue kernel {args.kpath[0]}, mask tiles {args.kpath[1]}")
+                    prologue_kernel=args.kpath[0] == "1", mask_tiles=args.kpath[1] == "1",
+                    mask_bf8=args.kpath[2:] != "0")  # fmt: skip
+    print(f"golden L{L}: weights {args.wdtype}, prologue kernel {args.kpath[0]}, mask tiles {args.kpath[1]}, "
+          f"bf8 mask {args.kpath[2:] != '0'}")  # fmt: skip
     gd = torch.load(f"{GOLD}/layer_{L:02d}.pt", map_location="cpu", mmap=True)
     S = 4096
     x = gd["attn_gr.x"].float()
@@ -337,11 +339,12 @@ def run_rand(ttnn, mesh, args):
         checks.append((p0, rows, [dsel[i] for i in rows], [a[:, rows].permute(1, 0, 2) for a in att]))
         p0 += n
     raw = [torch.cat(r) for r in raw]
-    worst_p, n_sel, n_self, n_eq, bad = 1.0, 0, 0, 0, 0
+    worst_p, worst_r, n_sel, n_self, n_eq, bad = 1.0, 0.0, 0, 0, 0, 0
     for p0, rows, dsel, att in checks:
         for c in range(4):
             o, sels, scs = oracle_rows(raw[c], w, rows, p0)
             worst_p = min(worst_p, pcc(att[c], o))
+            worst_r = max(worst_r, ((att[c] - o).norm() / o.norm()).item())
             if c:
                 continue
             for (sp, cg, sel, sdev), osel, sc in zip(dsel, sels, scs):
@@ -356,9 +359,11 @@ def run_rand(ttnn, mesh, args):
                 tol = 2 * (sdev - sc).abs().max().item()
                 if max(abs(sc[gg].item() - thr) for gg in sel ^ osel) > tol:
                     bad += 1
-    print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}; selection rows {n_sel}: "
+    print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}, rel err {worst_r:.2e}; selection rows {n_sel}: "
           f"exact vs own scores {n_self}, == oracle {n_eq}, unexplained flips {bad}")  # fmt: skip
-    ok &= worst_p > 0.999 and n_self == n_sel and bad == 0
+    # tie case: x periodic -> every query averages near-identical value rows, the output barely varies across rows
+    # and pcc measures bf16 noise only; there the bound is on the relative error (bf16 q / k / v: ~0.4 %)
+    ok &= (worst_r < 1e-2 if args.tie else worst_p > 0.999) and n_self == n_sel and bad == 0
     ok &= check_caches(ttnn, qp, st.qsa[3], 0, raw, S, w, "rand")
     return ok
 
@@ -379,7 +384,8 @@ def run_time(ttnn, mesh, args):
                                                                    prologue_kernel=False)),
                     ("ttnn prologue + score kernel + RM mask", dict(score_kernel=True, mask_tiles=False,
                                                                     prologue_kernel=False)),
-                    ("all kernels (prologue, score, tile mask)", dict())]  # fmt: skip
+                    ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
+                    ("all kernels (prologue, score, bf8 tile mask)", dict())]  # fmt: skip
         if S > 8192:
             variants = variants[1:]
         for name, kw in variants:
@@ -413,7 +419,7 @@ def main():
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
-                    help="golden case per kernel path: digits prologue kernel, mask tiles (11 = all kernels)")  # fmt: skip
+                    help="golden case per kernel path: digits prologue kernel, mask tiles[, bf8 tile mask] (11 = all kernels)")  # fmt: skip
     ap.add_argument(
         "--rand-mask-tiles",
         type=int,
@@ -438,7 +444,9 @@ def main():
 
     try:
         if args.rand:
-            ok &= part(run_rand)
+            tie = args.tie
+            for args.tie in [False] + ([True] if tie else []):  # --tie: the exact-tie case after the plain one
+                ok &= part(run_rand)
         if args.time:
             part(run_time)
         if args.golden or args.chunked:

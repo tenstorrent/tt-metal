@@ -71,13 +71,15 @@ def rup(a, b):
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
-                 mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16"):  # fmt: skip
+                 mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
+                 mask_bf8: bool = True):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
         self.mask_tiles = mask_tiles
+        self.mask_dtype = ttnn.bfloat8_b if mask_bf8 else BF16  # tile mask format (0 / -2^99 exact in bfp8_b)
         self.prologue_kernel = prologue_kernel
         self.debug = debug
         self.dbg = {}
@@ -253,13 +255,13 @@ class QsaPrefill:
         """selection + the additive mask as bf16 TILES (qsa_pf_selt.cpp)"""
         nr = 2 * len(self.cores)
         assert gmax < 65536 and gmax % 32 == 0
-        scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048, 64)
+        scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
         sca = scores.buffer_address() if scores is not None else 0
 
         def args(i, risc):
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
-                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, qc, kc]  # fmt: skip
+                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b)]  # fmt: skip
 
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
@@ -499,7 +501,7 @@ class QsaPrefill:
             seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
             qc, kc_ = 128 if n % 128 == 0 else 32, 128
             if self.mask_tiles:
-                mask = ttnn.empty([1, 1, n, Tp], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+                mask = ttnn.empty([1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_)
             else:
                 mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)

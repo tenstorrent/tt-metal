@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 // QSA prefill: per query row the exact top-512 group selection (fp32 scores, ties -> lower group index) and the
-// additive attention mask written directly as bf16 TILES [nrows, Tp] (0 = attend, NEG = masked). tt/qsa_prefill.py.
+// additive attention mask written directly as bf16 or bfp8_b TILES [nrows, Tp] (0 = attend, NEG = masked).
+// tt/qsa_prefill.py.
 // Work unit: one tile-row (32 query rows) per RISC turn (tile-rows rid, rid + nr, ...). Row i (0 <= i < nrows) is the
 // query at position p = p0 + i (rows i >= nvalid are padding: they attend key 0 only); cg = (p + 1) / 4.
 //   cg > 512: radix select over scores[i, 0 .. cg) (16-bit digit histogram, then 8 + 8 bits among the threshold
 //   bin's candidates, then the tie scan: the `need` lowest-index groups equal to the threshold) -> selection bits;
 //   attend t: (t < 4 cg and group t / 4 selected) or 4 cg <= t <= p.   cg <= 512: attend t <= p.
-// Tiles written per tile-row: all Tp / 32 key tiles (SDPA reads every block when it ignores the block map).
+// Tiles written per tile-row: all Tp / 32 key tiles (SDPA reads every block when it ignores the block map); tiles
+// past every row's position are copies of one constant all-masked tile.
 // Runtime args: sc_addr, sc_page (Gp * 4), mask_addr, dbg_addr (0 = off; [nrows, 16] u32: tau, gcut, cg, sparse), p0,
-// nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, qc, kc.
+// nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, bf8 (mask tile format).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -19,6 +21,11 @@ constexpr uint32_t TOPK = 512;
 constexpr uint32_t NEG = 0xF149u;  // bf16 -1.0e30
 constexpr uint32_t NEG2 = 0xF149F149u;
 constexpr uint32_t NTB = 8;  // tile buffers
+// bfp8_b tiles: 64 shared-exponent bytes (one per face row, faces in order), then 1024 sign | 7-bit magnitude bytes
+// (face f row r at 64 + 256 f + 16 r). Every exponent 0xE2 (as bf16 -1e30); masked = 0xC0 (-1.0 x 2^99), attended 0.
+constexpr uint32_t EXP4 = 0xE2E2E2E2u;
+constexpr uint32_t NEG8 = 0xC0u;
+constexpr uint32_t NEG8x4 = 0xC0C0C0C0u;
 
 FORCE_INLINE uint64_t pg(uint32_t addr, uint32_t page, uint32_t p, uint32_t off) {
     return get_noc_addr_from_bank_id<true>(p % NUM_DRAM_BANKS, addr + (p / NUM_DRAM_BANKS) * page + off);
@@ -47,10 +54,8 @@ void kernel_main() {
     const uint32_t nr = get_arg_val<uint32_t>(9);
     const uint32_t scr = get_write_ptr(0) + get_arg_val<uint32_t>(10);
     const uint32_t gmax = get_arg_val<uint32_t>(11);
-    const uint32_t qc = get_arg_val<uint32_t>(12);
-    const uint32_t kc = get_arg_val<uint32_t>(13);
-    (void)qc;  // block-map chunk sizes: no longer used (every tile is written)
-    (void)kc;
+    const uint32_t bf8 = get_arg_val<uint32_t>(12);  // 1: mask tiles bfp8_b (1088 B), 0: bf16 (2048 B)
+    const uint32_t tsz = bf8 ? 1088 : 2048;
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
     const uint32_t keys_a = scr;
@@ -60,6 +65,7 @@ void kernel_main() {
     const uint32_t bits_a = h8_a + 2048;
     const uint32_t tb_a = bits_a + 32 * bw * 4;
     const uint32_t dbg_a = tb_a + NTB * 2048;  // 32 rows x 64 B
+    const uint32_t neg_a = dbg_a + 2048;       // constant all-masked tile
     volatile tt_l1_ptr uint32_t* keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(keys_a);
     volatile tt_l1_ptr uint32_t* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cand_a);
     volatile tt_l1_ptr uint16_t* h16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(h16_a);
@@ -70,6 +76,21 @@ void kernel_main() {
         h16[b] = 0;
     }
     const uint32_t ntc = Tp / 32;  // key tiles per tile-row
+    {
+        volatile tt_l1_ptr uint32_t* nw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a);
+        if (bf8) {
+            for (uint32_t w = 0; w < 16; w++) {
+                nw[w] = EXP4;
+            }
+            for (uint32_t w = 16; w < 272; w++) {
+                nw[w] = NEG8x4;
+            }
+        } else {
+            for (uint32_t w = 0; w < 512; w++) {
+                nw[w] = NEG2;
+            }
+        }
+    }
     uint32_t tb = 0;               // next tile buffer
 
     for (uint32_t k = rid; k < nrows / 32; k += nr) {
@@ -160,41 +181,60 @@ void kernel_main() {
                 noc_async_write(dbg_a + 64 * r, pg(dbg_addr, 64, i, 0), 64);
             }
         }
-        // mask tiles: all key tiles of the tile-row
-        // SDPA ignores the block map (streams every block) when its K/V chains win (< ~40 % of the blocks masked,
-        // e.g. a later query chunk against the whole context): every tile must hold the true mask.
-        const uint32_t jend = ntc;
-        for (uint32_t j = 0; j < jend; j++) {
+        // mask tiles: all key tiles of the tile-row (SDPA ignores the block map, streaming every block, when its
+        // K/V chains win: < ~40 % of the blocks masked, e.g. a later query chunk against the whole context)
+        uint32_t pmax = 0;
+        for (uint32_t r = 0; r < 32; r++) {
+            pmax = pr[r] > pmax ? pr[r] : pmax;
+        }
+        for (uint32_t j = 0; j < ntc; j++) {
+            const uint64_t dst = pg(mask_addr, tsz, k * ntc + j, 0);
+            if (32 * j > pmax) {  // every key of the tile is after every row's position
+                noc_async_write(neg_a, dst, tsz);
+                continue;
+            }
             if (tb == 0) {
-                noc_async_write_barrier();  // the ring of tile buffers is free again
+                noc_async_write_barrier();  // the ring of tile buffers (and the constant tile's reads) is free again
             }
             const uint32_t t_a = tb_a + tb * 2048;
             volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(t_a);
+            if (bf8) {
+                for (uint32_t w = 0; w < 16; w++) {
+                    tw[w] = EXP4;
+                }
+            }
             for (uint32_t r = 0; r < 32; r++) {
                 const uint32_t p = pr[r];
                 const uint32_t cg = cgr[r];
                 const uint32_t sb = spr[r] ? bits[r * bw + j / 4] >> (8 * (j % 4)) : 0xFFu;  // 8 groups of this tile
-                // face row words: face (r / 16) * 2 + h, row r % 16, 8 words (16 tokens) per face row
                 for (uint32_t h = 0; h < 2; h++) {
-                    volatile tt_l1_ptr uint32_t* fw = tw + (((r / 16) * 2 + h) * 512 + (r % 16) * 32) / 4;
+                    const uint32_t f = (r / 16) * 2 + h;
+                    // bf16: face row = 8 words (2 per group); bf8: face row = 4 words (1 per group)
+                    volatile tt_l1_ptr uint32_t* fw =
+                        bf8 ? tw + (64 + f * 256 + (r % 16) * 16) / 4 : tw + (f * 512 + (r % 16) * 32) / 4;
                     for (uint32_t q = 0; q < 4; q++) {  // groups 4 h + q of the tile
                         const uint32_t g = 8 * j + 4 * h + q;
                         const uint32_t t = 4 * g;
-                        uint32_t w0, w1;
+                        uint32_t m;  // bit e set: token t + e masked
                         if (t + 3 <= p && (g >= cg || ((sb >> (4 * h + q)) & 1))) {
-                            w0 = w1 = 0;  // whole group attended (selected / dense / tail)
+                            m = 0;  // whole group attended (selected / dense)
                         } else if (g < cg) {
-                            w0 = w1 = NEG2;  // complete group, not selected
-                        } else {             // tail group partly past p
-                            w0 = (t <= p ? 0u : NEG) | ((t + 1 <= p ? 0u : NEG) << 16);
-                            w1 = (t + 2 <= p ? 0u : NEG) | ((t + 3 <= p ? 0u : NEG) << 16);
+                            m = 0xF;  // complete group, not selected
+                        } else {      // tail group partly past p
+                            m = (t <= p ? 0u : 1u) | (t + 1 <= p ? 0u : 2u) | (t + 2 <= p ? 0u : 4u) |
+                                (t + 3 <= p ? 0u : 8u);
                         }
-                        fw[2 * q] = w0;
-                        fw[2 * q + 1] = w1;
+                        if (bf8) {
+                            fw[q] = (m & 1 ? NEG8 : 0u) | (m & 2 ? NEG8 << 8 : 0u) | (m & 4 ? NEG8 << 16 : 0u) |
+                                    (m & 8 ? NEG8 << 24 : 0u);
+                        } else {
+                            fw[2 * q] = (m & 1 ? NEG : 0u) | (m & 2 ? NEG << 16 : 0u);
+                            fw[2 * q + 1] = (m & 4 ? NEG : 0u) | (m & 8 ? NEG << 16 : 0u);
+                        }
                     }
                 }
             }
-            noc_async_write(t_a, pg(mask_addr, 2048, k * ntc + j, 0), 2048);
+            noc_async_write(t_a, dst, tsz);
             tb = (tb + 1) % NTB;
         }
     }
