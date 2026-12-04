@@ -22,7 +22,6 @@ void kernel_main() {
         return;
     }
 
-    const uint32_t signal_semaphore_addr = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     const size_t out_ready_sem_bank_addr =
         get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
     const uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);

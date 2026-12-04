@@ -5,6 +5,9 @@
 #pragma once
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
 #include "api/buffer_types.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "cpp/ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
@@ -89,6 +92,42 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
     }
 
     noc_async_writes_flushed();
+
+    l1_read_addr += payload_size_bytes;
+}
+
+FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
+    const Noc& noc,
+    uint64_t noc0_dest_noc_addr,
+    volatile PACKET_HEADER_TYPE* pkt_hdr_forward,
+    volatile PACKET_HEADER_TYPE* pkt_hdr_backward,
+    FabricConnectionManager& fabric_connection,
+    size_t& l1_read_addr,
+    uint32_t payload_size_bytes) {
+    const auto [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
+    const size_t payload_l1_address = l1_read_addr;
+
+    noc.async_write(
+        CoreLocalMem<uint32_t>(static_cast<uint32_t>(payload_l1_address)),
+        PrecomposedUnicastEndpoint{},
+        payload_size_bytes,
+        {},
+        {.noc_addr = safe_get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr)});
+    if (fabric_connection.has_forward_connection()) {
+        pkt_hdr_forward->to_noc_unicast_write(
+            tt::tt_fabric::NocUnicastCommandHeader{noc0_dest_noc_addr}, payload_size_bytes);
+        perform_payload_send(
+            fabric_connection.get_forward_connection(), l1_read_addr, payload_size_bytes, pkt_hdr_forward);
+    }
+
+    if (fabric_connection.has_backward_connection()) {
+        pkt_hdr_backward->to_noc_unicast_write(
+            tt::tt_fabric::NocUnicastCommandHeader{noc0_dest_noc_addr}, payload_size_bytes);
+        perform_payload_send(
+            fabric_connection.get_backward_connection(), l1_read_addr, payload_size_bytes, pkt_hdr_backward);
+    }
+
+    noc.async_writes_flushed();
 
     l1_read_addr += payload_size_bytes;
 }
@@ -247,6 +286,45 @@ FORCE_INLINE void fused_write_atomic_and_advance_local_read_address_for_fabric_w
     const size_t payload_l1_address = l1_read_addr;
 
     noc_async_write(payload_l1_address, safe_get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr), payload_size_bytes);
+    if (fabric_connection.has_forward_connection()) {
+        pkt_hdr_forward->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{noc0_dest_noc_addr, semaphore_noc_addr, val, flush},
+            payload_size_bytes);
+        perform_payload_send(
+            fabric_connection.get_forward_connection(), l1_read_addr, payload_size_bytes, pkt_hdr_forward);
+    }
+
+    if (fabric_connection.has_backward_connection()) {
+        pkt_hdr_backward->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{noc0_dest_noc_addr, semaphore_noc_addr, val, flush},
+            payload_size_bytes);
+        perform_payload_send(
+            fabric_connection.get_backward_connection(), l1_read_addr, payload_size_bytes, pkt_hdr_backward);
+    }
+
+    l1_read_addr += payload_size_bytes;
+}
+
+FORCE_INLINE void fused_write_atomic_and_advance_local_read_address_for_fabric_write(
+    const Noc& noc,
+    uint64_t noc0_dest_noc_addr,
+    volatile PACKET_HEADER_TYPE* pkt_hdr_forward,
+    volatile PACKET_HEADER_TYPE* pkt_hdr_backward,
+    FabricConnectionManager& fabric_connection,
+    size_t& l1_read_addr,
+    uint32_t payload_size_bytes,
+    uint64_t semaphore_noc_addr,
+    const uint32_t val,
+    const bool flush) {
+    const auto [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
+    const size_t payload_l1_address = l1_read_addr;
+
+    noc.async_write(
+        CoreLocalMem<uint32_t>(static_cast<uint32_t>(payload_l1_address)),
+        PrecomposedUnicastEndpoint{},
+        payload_size_bytes,
+        {},
+        {.noc_addr = safe_get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr)});
     if (fabric_connection.has_forward_connection()) {
         pkt_hdr_forward->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{noc0_dest_noc_addr, semaphore_noc_addr, val, flush},
