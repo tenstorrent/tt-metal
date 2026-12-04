@@ -817,3 +817,28 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     Measured: barrier 2 -> gathers 8.8 -> 6.2 | 8.4 -> 6.1; phases 69.7 -> 66.1 | 91.4 -> 88.5 (-3.6 | -2.9);
     plain build 65.5 -> 62.2 | 88.8 -> 89.0 (run-to-run noise ~2 µs on the plain numbers). B=32 4K 356 (W4 is off
     there). Exact selection incl. --tie, B=1/8 at 100 / 3000 / 33000.
+  - W4 race (found by the layer test, fixed 57b5fc732ca): the Q prefetch read the q core's CB_Q32 before the q
+    core had produced it (prologue part 2a overlaps the score). It is hidden when every attention core also scores
+    (>= ~48 QSA cores). With the layer's 23 cores, attention cores 12..21 score nothing and reach the prefetch
+    right after barrier 1, so B=1 sparse output pcc was 0.6 (layer-cfg tiny B=1 ctx 3000 / 33000; the
+    standalone 23-core builder too). Fix: the q core sets a Q-ready word (SCR_QRDY) on the attention cores after
+    its own SEM_NC (nc_pro2 has seen CB_Q32 pushed), and the prefetch waits for it. Regression: `--builder
+    --builder-cores 23|16 --B 1`, `--layer-cfg --builder-tiny --B 1 8` (all pass, incl. --tie). After the fix,
+    plain build W4 on / off: 4K 65.0, 66.1 / 66.6, 68.1; 32K 89.1, 88.7 / 84.2, 92.5 (noise ~3 µs at 32K). Kept ON.
+  - W2a (QSA_W2, default 0): exp of <= 3 chunks in one DST acquire. Expected -1 (the exp part of W2's -3).
+    Exact (B=1/8 at 100 / 3000 / 33000). Measured plain W2 on / off, two runs each: 4K 66.8, 63.5 / 60.3, 64.9;
+    32K 89.9, 88.3 / 87.7, 90.2. No gain above the noise, and +1.8 KB TRISC text (needs the 96 KB kernel config
+    window). Kept OFF. The rest of W2 (fewer, larger partials: 4 stacks instead of 8, expected -2 | -2) is not
+    built: on the TRISC marks the combine is ~9.4 µs, but the partial count also sets the attention spread, and the
+    bound was within run-to-run noise.
+  - W1 (warm-start top-k): not built. The bound is -3 | -3 on a hit and +3 on a miss, ~3 h, and it needs
+    per-(user, layer) state. W3 showed that the top-k sync rounds are bounded by the owner's round trips, not
+    by traffic. The noise on the plain numbers (~2-3 µs) is as large as the expected gain.
+- L1 fit inside the QSA layer program (the layer's lockstep L1 tensors sit below the CB region; ~1.02 MB of QSA
+  CBs per core):
+  - QsaMk(kc_pages=None): the CB_KC ring is 32 pages at B=1 and 16 at B>1 (-32 KB per QSA core;
+    d1345900c56). The tiny B=8 layer was 4 KB short; it now fits and passes P200 / P3000.
+  - x split (XL1(..., ncores=K), 100 % K == 0; 6d77b607dea): the fp32 x [TR, 3200] lands width-split on QSA
+    cores 0..K-1 (OutL1 dests [(k tpc, (k+1) tpc)]), so it costs 200/K KB at TR16 instead of 200 KB. The kernel
+    maps x tile j to core j / tpc. TR16 needed ~208 KB: K=10 frees 180 KB, plus KC16's 32 KB.
+    Test: `--layer-cfg --x-split K`.
