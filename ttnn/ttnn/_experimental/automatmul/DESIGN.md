@@ -4942,6 +4942,14 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     aggregate L1 write cap stays. Priced vs measured (p04t01): g31_qkv_full c1 33.22 / 32.78, l8_o c1 10.98 / 10.96, c2
     10.76 / 10.83, q27_lmh c2 96.75 / 95.76, c3 96.29 / 95.34: picks l8_o c2 and q27_lmh c3 (round 2 priced q27_lmh c2
     95.34 < c3 95.56 and measured 100.97 / 96.09).
+- **l70_ff1_p2k (round 3, item 3): an uneven DRAM-sharded weight read in place; no 2D change.** tt-metal accepts N 3584
+  in shards of 480 (the last shard 224 wide) and keeps every shard [Kt, Wb] tiles with holes past N, so the strip reader
+  reads it as is (`wrap_weight` / `_wrap_dram_sharded` now ask 8 shards covering N; test `test_raw_dram_sharded_uneven`).
+  Galaxy bh-glx-120-d09u02 chip 0 (130 W, fw 19.17.1.0): in place 117.42 us P vs tt 117.25 (tie). Forced 2D chunks in
+  one interleaved run (`fp_model/isr/isr_2dprobe.py`): the planner's pick 115.24, its two M chunks forced 113.22, the
+  single 120-core chunk (pcm 7, pcn 10) 115.15, (pcm 8, pcn 10, 1 x 4) 115.58; an earlier run read 117.35 / 114.71 for
+  the pick / the 120-core chunk. The 120-core chunk runs at 1.145 GHz against 1.20-1.23 for the 96-core ones; the
+  differences are within the ±1-2 % run-to-run spread on this die, so the 2D planner is unchanged.
 - **q27_gateup_p4k vs b87056f (round 3, item 5): no difference; the round-2 +3.5 % was the 10-call window locking.**
   The two trees run the same 2D program (prefill, interleaved weight). Interleaved A B B A over 8 passes, one fresh process
   per run (`fp_model/isr/isr_abba.sh`, `abba_stats.py`, data `fp_model/isr/out/abba/abba_gateup`, QB2 p04t01): 40-call
