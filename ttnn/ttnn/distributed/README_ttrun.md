@@ -226,6 +226,29 @@ tt-run \
   --test_config path/to/test_config.yaml
 ```
 
+### Transport between hosts
+
+`tt-run --transport auto|roce|tcp` (default `auto`) picks how the ranks talk. tt-run puts the choice on the launch
+line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says so);
+`--mpi-args` still wins.
+
+| `--transport` | Launch line | Each rank gets |
+|---|---|---|
+| `tcp` | `--mca pml ob1 --mca btl self,tcp` and the TCP interface (`--tcp-interface`, else the site's, else all but `docker0,lo`) | |
+| `roce` | `--mca pml ucx` | `UCX_TLS=rc,sm,self` |
+| `auto` | `roce` when this host can carry it (below); otherwise `tcp`, and the log says why | |
+
+`auto` takes RoCE when this host has an ACTIVE RDMA port with its verbs device (`/dev/infiniband`); `roce` leaves every
+host to its rank. Both need the UCX PML in the Open MPI, and no ULFM or `--on-peer-exit notify`, else the job runs over
+TCP with a WARNING. Each rank's tt-run-rank checks its own host before its program runs and compares every rank's result
+(`README_tt_run_rank.md`); a host without RDMA or UCX reports code 1xx (RoCE), no program starts, and tt-run, reading the
+reports from its guard, warns naming the host and runs the whole job again over TCP, since RoCE and TCP ranks cannot
+share a job. Under RoCE tt-run does not add `--mca mpi_ft_enable 1` (ULFM crashes the UCX
+PML), and `--mpi-args "--with-ft ulfm"` keeps `auto` on TCP. The UCX PML comes from the installed Open MPI when it was
+built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate install: `--roce-home <dir>` (or
+`TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the job and whose libraries
+come first for every rank. `--bare` adds none of this.
+
 ---
 
 ## Additional Options

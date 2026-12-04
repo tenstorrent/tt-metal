@@ -16,6 +16,7 @@
 #       bh-subtorus, bh-subtorus-sc16, bh-subtorus-sc20, bh-fsd-reliability, bh-sp4-glx, bh-blitz-decode, bh-pod-pipeline, bh-ring-stress, bh-heterogeneous, pipeline-placement, bh-misc, fabric-builder,
 #       teardown-sanity-mpi
 #       teardown-sanity-ttmetal
+#       mpi-transport
 #   Parallel (all groups at once):
 #     ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --parallel
 #     Runs all groups in parallel via self-invocation. Each group's output is
@@ -319,7 +320,7 @@ done
 
 CURRENT_GROUP="$GROUP"
 
-VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder teardown-sanity-mpi teardown-sanity-ttmetal"
+VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder teardown-sanity-mpi teardown-sanity-ttmetal mpi-transport"
 if ! echo "$VALID_GROUPS" | tr ' ' '\n' | grep -qx "$GROUP"; then
   echo "Invalid --group value '$GROUP'. Valid groups: $VALID_GROUPS" >&2; exit 1
 fi
@@ -332,7 +333,7 @@ if [[ "$GROUP" == "all" && "$PARALLEL" -eq 1 ]]; then
     unit phys-grouping control-plane t3k wh-galaxy
     bh-6u bh-single-galaxy bh-dual-galaxy
     bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder
-    teardown-sanity-mpi teardown-sanity-ttmetal )
+    teardown-sanity-mpi teardown-sanity-ttmetal mpi-transport )
   tmpdir=$(mktemp -d)
   trap 'rm -rf "$tmpdir"' EXIT
   pids=()
@@ -1241,7 +1242,7 @@ if run_group "teardown-sanity-mpi"; then
 # the user's signals) and, with the C probe, OpenMPI and PRRTE alone (TT_SANITY_MPI_PREFIX picks another MPI
 # install); rows that fail today are xfail(strict) with the error id of the plan, so a fix flips them. Each row
 # kills what it left; the outer cap only guards the whole directory. See the README next to it.
-TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
 
 # tt-run in isolation, the whole file: its CLI and launch lines, and (group C of the README) the clock, signal
 # forwarding, leftover sweep, exit-code pass-through and the pre-launch /dev/shm sweep. Pure Python, no device.
@@ -1254,9 +1255,22 @@ fi # teardown-sanity-mpi
 ######################################
 if run_group "teardown-sanity-ttmetal"; then
 
-TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=540s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
+
+######################################
+# MPI transport: does data arrive over each transport? Layer 1 is MPI alone (mpirun runs the test), layer 2 is
+# tt-metal's DistributedContext under tt-run --transport. roce needs RDMA, which this lane lacks (SC4 entry).
+# See tests/tt_metal/multihost/mpi_transport/README.md.
+######################################
+if run_group "mpi-transport"; then
+
+# This host alone: raw MPI over tcp and ucx (shared memory), tt-run over tcp, and roce, which on this lane (no RDMA)
+# checks that each rank reports E101 and tt-run falls back to TCP
+TT_FABRIC_TEST_TIMEOUT=300s run_test bash tests/scripts/multihost/run_mpi_transport_tests.sh
+
+fi # mpi-transport
 
 # Fabric builder: routers built (kernels compiled) on a QuietBox 2 mock, graph builder and stock
 ######################################

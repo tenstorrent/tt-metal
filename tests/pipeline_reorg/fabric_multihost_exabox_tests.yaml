@@ -511,7 +511,34 @@
       | tee "${PIPELINE_DIR}/teardown_multihost.log"
   skus:
     bh_sc4:
-      timeout: 15  # 6 cross-host cases (one in Phase 1); ~2 min of work plus SC4 setup/network overhead
+      timeout: 12
+  owner_id: U08RRAU5E15 # Ridvan Song
+  team: scaleout
+  budget_type: e2e
+  sp_config: sc4
+  release_ready: false
+
+# ============================================================================
+# MPI transport, multi-host: does data arrive between hosts over each transport (tcp, roce)? Layer 1 is raw mpirun
+# with the C++ probe, layer 2 is tt-run --transport with tt-metal ranks on the mock galaxy. roce is skipped (and says
+# why) on hosts without an RDMA device or without a UCX-capable Open MPI.
+# ============================================================================
+- name: "SC4 MPI transport tests"
+  cmd: |
+    set -o pipefail
+    HOSTFILE=/etc/ttop/hostfile
+    RESOLVED_HOSTS=$(awk 'NF {print $1}' "${HOSTFILE}" 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
+    if [ -z "$RESOLVED_HOSTS" ]; then
+      echo "::error::could not resolve the hosts from ${HOSTFILE}"; exit 1
+    fi
+    echo "hosts: $RESOLVED_HOSTS"
+    export MPI_TRANSPORT_REMOTE_USER=user
+    export MPI_TRANSPORT_TTRUN="python3 ${TTRUN_PY}"
+    ./tests/scripts/multihost/run_mpi_transport_tests.sh --hosts "$RESOLVED_HOSTS" 2>&1 \
+      | tee "${PIPELINE_DIR}/mpi_transport_multihost.log"
+  skus:
+    bh_sc4:
+      timeout: 10
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e
