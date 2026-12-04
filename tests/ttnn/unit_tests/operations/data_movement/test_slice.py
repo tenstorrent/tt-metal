@@ -17,6 +17,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_dram_sharded_on_banks,
     assert_exact,
     block_shards,
     contiguous_1d_shards,
@@ -3217,3 +3218,22 @@ def test_slice_block_sharded_non_square_grid_default_memory_config(
     assert tt_output.memory_config().shard_spec.orientation == orientation
     expected = torch_input[:, :, : slice_end[2], : slice_end[3]]
     assert_exact(expected, ttnn.to_torch(tt_output))
+
+
+# A specless DRAM-sharded slice output synthesizes its shard grid via generate_transpose_shard_spec;
+# it must land on DRAM banks (row 0), not compute cores.
+def test_slice_rm_into_specless_dram_height_shards(device):
+    shape = [1, 1, 256, 64]
+    x = ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    out = ttnn.slice(
+        t,
+        [0, 0, 0, 0],
+        shape,
+        [1, 1, 1, 1],
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM),
+    )
+
+    assert_dram_sharded_on_banks(out, device)
+    assert_exact(x, ttnn.to_torch(out))

@@ -72,10 +72,11 @@ MemoryConfig derive_effective_output_memory_config(
     }
     const auto& input_tensor = tensor_args.input;
     const auto output_padded_shape = transposed_shapes(input_tensor, operation_attributes.dim).padded;
-    // adjust_shard_spec_to_shape preserves the sharding style — only reuse input geometry when
-    // requested output layout matches input's; otherwise generate_transpose_shard_spec builds fresh.
+    // Reuse input geometry only when layout and buffer type both match; a buffer-type change (e.g.
+    // L1 input → DRAM output) must synthesize fresh so shards land on the output's grid.
     if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+        input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
         auto adjusted = adjust_shard_spec_to_shape(
             input_tensor.shard_spec().value(), input_tensor.padded_shape(), output_padded_shape);
         if (adjusted.has_value()) {
@@ -94,12 +95,7 @@ MemoryConfig derive_effective_output_memory_config(
     // Device-op fallback: use tile-inflated synth so the downstream interleaved factory sees a
     // tensor-width-divisor shard (RM synth can produce a shard_w that doesn't divide tensor_w).
     auto shard_spec = generate_transpose_shard_spec(
-        input_tensor,
-        output_padded_shape,
-        output_mem_config.memory_layout(),
-        std::nullopt,
-        OutputTiling::Default,
-        output_mem_config.buffer_type());
+        input_tensor, output_padded_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
     return MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), shard_spec);
 }
 

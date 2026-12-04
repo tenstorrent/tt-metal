@@ -28,8 +28,8 @@ tt::tt_metal::ShardSpec generate_transpose_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     tt::tt_metal::TensorMemoryLayout memory_layout,
+    tt::tt_metal::BufferType buffer_type,
     std::optional<tt::tt_metal::ShardOrientation> orientation_hint = std::nullopt,
-    OutputTiling output_tiling = OutputTiling::Default,
-    tt::tt_metal::BufferType buffer_type = tt::tt_metal::BufferType::L1);
+    OutputTiling output_tiling = OutputTiling::Default);
 
 }  // namespace ttnn::operations::experimental::quasar::transpose_op
