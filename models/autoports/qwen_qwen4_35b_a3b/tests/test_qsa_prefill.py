@@ -510,6 +510,10 @@ def run_time(ttnn, mesh, args):
                     ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
                     ("all kernels (prologue, score, bf8 tile mask)", dict())]  # fmt: skip
         variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
+        if args.decode_w:
+            variants += [("all kernels, own bf8 weights", dict(wdtype="bf8")),
+                         ("all kernels, weights gathered from the decode bf8 Matvecs",
+                          dict(dense_src={3: decode_matvecs(ttnn, mesh, hw)}))]  # fmt: skip
         if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
             variants = variants[3:]
         for name, kw in variants:
