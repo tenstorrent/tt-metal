@@ -206,7 +206,8 @@ def timing(b, prog, m, sink, mhz):
 
 
 def gold(layer):
-    return torch.load(f"{GOLD}/layer_{layer:02d}.pt", map_location="cpu")["decode"]
+    d = torch.load(f"{GOLD}/layer_{layer:02d}.pt", map_location="cpu")
+    return d.get("decode", d)
 
 
 def run(mesh, layer, batches, *, wdtype, mhz, iters):
