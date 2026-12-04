@@ -167,7 +167,8 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
                         if (*p >= a.wait_target) {
                             break;
                         }
-                        for (volatile uint32_t d = 0; d < 32; d++) {
+                        for (volatile uint32_t d = 0; d < C::POLL;
+                             d++) {  // poll back-off (the holder serves every GDN core)
                         }
                     }
                     noc_async_read_set_trid(2);
