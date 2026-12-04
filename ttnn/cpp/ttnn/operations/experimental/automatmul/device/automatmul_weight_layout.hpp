@@ -54,6 +54,8 @@ struct WeightLayout {
     // NAT round 3: a batched weight [1, B, K, N] (per head / per expert; il): B independent [K, N] matrices, batch b's
     // tile (k, n) at page (b Kt + k) Nt + n; the batched mode only
     uint32_t batch = 1;
+    // NAT-14: a batched weight DRAM HEIGHT_SHARDED with whole batches per bank: bpb batches in each bank (0: interleaved)
+    uint32_t bpb = 0;
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
     std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major

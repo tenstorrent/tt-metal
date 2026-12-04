@@ -187,6 +187,12 @@ Entry plan_entry(
             if (const auto g = prim::l1s::shard_geom(a.memory_config(), (M + th - 1) / th, w.Kt, th)) {
                 in_mh = g->mh;
                 in_kw = g->kw;
+            } else if (w.batch > 1 && a.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+                       a.memory_config().shard_spec().has_value()) {
+                // NAT-14: a batched activation height-sharded over its batches: the shard's tile rows (the batched
+                // price's in0 serving term)
+                in_mh = a.memory_config().shard_spec()->shape[0] / th;
+                in_kw = w.Kt;
             }
         }
         e.l1s_choice = cost::l1s_choice(w, epi, e.cb_room, M, th, in_l1, out_l1, in_sh, out_sh,

@@ -653,6 +653,34 @@ def test_io_batched_weight(device, B, M, K, N, trb):
           if trb else a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
 
 
+@pytest.mark.parametrize("B, M, K, N", [(16, 32, 128, 512), (16, 32, 512, 128)])
+def test_io_batched_dram_sharded_io(device, B, M, K, N):
+    """NAT-13 / 14: tt-metal's batched DRAM-sharded I/O (DeepSeek's wkv_b): the weight DRAM height-sharded by batch
+    over the 8 banks, the activation and the output L1 height-sharded on the bank workers; all three read / written in
+    place by the batched mode (the activation through its TensorAccessor), nothing converted."""
+    TM, BT = ttnn.TensorMemoryLayout, ttnn.BufferType
+    nb = 8
+    bpc = -(-B // nb)
+    opt = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in opt])
+    wmc = ttnn.MemoryConfig(TM.HEIGHT_SHARDED, BT.DRAM, ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nb - 1, 0))}), [bpc * K, N],
+        ttnn.ShardOrientation.ROW_MAJOR))
+    amc = ttnn.MemoryConfig(TM.HEIGHT_SHARDED, BT.L1, ttnn.ShardSpec(cores, [bpc * M, K], ttnn.ShardOrientation.ROW_MAJOR))
+    omc = ttnn.MemoryConfig(TM.HEIGHT_SHARDED, BT.L1, ttnn.ShardSpec(cores, [bpc * M, N], ttnn.ShardOrientation.ROW_MAJOR))
+    torch.manual_seed(0)
+    w_t = torch.randn(1, B, K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=wmc)
+    a_t = torch.randn(1, B, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=amc)
+    a_q = ttnn.to_torch(a).float()
+    y = amm.matmul(a, t, memory_config=omc)
+    w = amm._raw_weight(t, None)
+    assert w.layout.batch == B and w.layout.bpb == bpc and w.last_info["io"] == [], w.last_info
+    assert y.memory_config().memory_layout == TM.HEIGHT_SHARDED and y.memory_config().buffer_type == BT.L1
+    check(f"batched_dsio:B{B}:M{M}:K{K}:N{N}", w, y, a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
+
+
 # ---------------------------------------------------------------------------------------------- refusals
 def test_io_refusals(device):
     """what stays refused, each with a ValueError before anything runs"""

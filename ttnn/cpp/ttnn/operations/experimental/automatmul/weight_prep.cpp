@@ -258,6 +258,13 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         w->il = true;
         w->trb = transposed;
         w->batch = batch;
+        if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+            const uint32_t sh = mc.shard_spec().has_value() ? mc.shard_spec()->shape[0] : 0;
+            if (sh == 0 || sh % K) {
+                refuse("a batched weight DRAM HEIGHT_SHARDED needs whole batches per bank (shard height a multiple of K)");
+            }
+            w->bpb = sh / K;  // NAT-14: batches per bank
+        }
         w->out_perm = 0;
         probe_geometry(t.device(), *w);
         return w;

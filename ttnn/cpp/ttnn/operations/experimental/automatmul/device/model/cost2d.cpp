@@ -1434,12 +1434,13 @@ namespace ttnn::experimental::prim::automatmul::cost2d {
 
 // NAT round 3: the batched mode (a weight [B, K, N]: per-head / per-expert). Every core is its own in0 and in1 sender
 // (no multicast): core (x, g) computes output columns [x pcn, (x + 1) pcn) of batches [g q, (g + 1) q), q = B / G,
-// reading its activation rows (tt in0 sender, Mt x ibw pages per K block) and its weight tiles (one request per tile,
-// ibw x pcn per block) itself, the K blocks double-buffered. Priced from the 2D model's own constants: per block the
-// slowest of the in1 requests (C_REQ1_ALONE each, or the core link's bytes), the in0 pages (C_ISS0_BLK + C_PG_L1 each,
-// or the link) and the compute (pair_cycles per tile pair, c_blk per block); the cores together against the DRAM
-// channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one block's latency (L_PAGE_DRAM / L_RD_IN1) and
-// the last batch's output writes as fill / tail; period() for the launch.
+// reading its activation rows (automatmul's in0 sender, Mt x ibw pages per K block) and its weight tiles (one request
+// per tile, ibw x pcn per block) itself, both one block ahead in three slots (NAT-15). Priced from the 2D model's own
+// constants: per block the slowest of the in1 reader (its issue, its response stream at C_REQ1_ALONE per request, its
+// link), the in0 pages (C_ISS0_BLK + C_PG_L1 each, or the link) and the compute (pair_cycles per tile pair, c_blk per
+// block); per batch the last block's compute, the activation and the output write; the cores together against the
+// DRAM channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one first read latency per core
+// (L_PAGE_DRAM / L_RD_IN1); period() for the launch.
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
@@ -1468,7 +1469,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     continue;
                 }
                 const int64_t nb = Kt / ibw;
-                const int64_t s0 = nb > 1 ? 2 : 1;
+                const int64_t s0 = nb * q > 1 ? 3 : 1;  // mm2d_program batched_slots: both readers one block ahead
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
                         continue;
@@ -1487,8 +1488,13 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     if (cb > double(budget)) {
                         continue;
                     }
-                    const double in1_us = std::max(C::C_ISS1_BLK + double(ibw * pcn) * C::C_REQ1_ALONE,
-                                                   double(ibw * pcn * w_tb) / C::LINK_B_CLK) / fk;
+                    // NAT-15: both readers run one block ahead (AMM_IN1_PIPE, the in0 sender's prefetch), so a block
+                    // costs each reader its own work, not a read latency: in1 the block's issue and its requests
+                    // (C_ISS1_BLK + C_REQ1_ALONE per request: the 2D model's in1 block, measured) or its link; in0 its
+                    // issue and pages (or link)
+                    const double nreq1 = double(ibw * pcn);
+                    const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE,
+                                                   nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
@@ -1497,18 +1503,31 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
-                    // the in1 sender also writes the output (one RISC): batch j + 1's first read waits for batch j's
-                    // output, so the batches run back to back: each pays its first block's read latency, the last
-                    // block's compute after its read, the activation and the output write
-                    const double tail = comp_us + act_us + out_us + (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) + C::L_RD_IN1;
-                    const double per_batch = double(nb) * blk + tail;
-                    const double core = double(q) * per_batch;
-                    const double dram_b = double(B) * Kt * Nt * w_tb + (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
+                    // per batch: its blocks, then the last block's compute, the activation and the output write (the
+                    // in1 RISC writes it; the next batch's first block is already in flight); once per core the first
+                    // block's read latency (in0 page or in1 block, whichever lands later)
+                    const double tail = comp_us + act_us + out_us;
+                    const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
+                    const double core = lat0 + double(q) * (double(nb) * blk + tail);
+                    const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
-                    const double dram_us = dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
-                    // a core issues no weight reads during a batch's tail, so with the channels the limit the q tails
-                    // of the busiest core add to the channels' time
-                    const double t = period(std::max(core, dram_us + double(q) * tail), uint32_t(cores));
+                    // the weight: interleaved over the 8 channels; height-sharded by batch (NAT-14) a batch lives in
+                    // one bank and a group reads its batches one after the other, so min(8, G, banks holding data)
+                    // channels serve it at once
+                    const double w_b = double(B) * Kt * Nt * w_tb;
+                    const double nbw = kw.bpb ? double(std::min<int64_t>({8, G, (int64_t(B) + kw.bpb - 1) / kw.bpb})) : 8.0;
+                    const double dram_us = w_b / (nbw * C::CH_PG_GBPS * 1e3) + dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
+                    // with the channels the limit: every core keeps a block in flight, so they stream until the last
+                    // block, then the first latency and the last batch's tail
+                    // NAT-14: an activation L1-sharded over a few cores (tt-metal's batched DRAM-sharded I/O: whole
+                    // batches per shard on the 8 bank workers): each shard core serves its in_mh x Kt pages to all s
+                    // column cores of its batches, one read at a time: the L1 target service (noc::T_SVC_L1) then the
+                    // response's flits on its port (_noc's lone-read decomposition, MEAS_dm s10.6)
+                    const double serve_pg = double(noc::T_SVC_L1) + double(noc::flits(atb));
+                    const double serve_us = (!io.din && io.in_mh) ? double(io.in_mh) * Kt * double(s) * serve_pg / fk
+                                                                  : 0.0;
+                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_us + lat0 + tail}),
+                                            uint32_t(cores));
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);

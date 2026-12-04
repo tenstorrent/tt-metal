@@ -76,6 +76,7 @@ struct CandKw {
     bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
     bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
     uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
+    uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
 };
 
 std::vector<Cfg> candidates(

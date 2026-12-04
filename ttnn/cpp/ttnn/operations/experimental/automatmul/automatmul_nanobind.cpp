@@ -309,6 +309,7 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("il", &prim::WeightLayout::il)
         .def_ro("trb", &prim::WeightLayout::trb)
         .def_ro("batch", &prim::WeightLayout::batch)
+        .def_ro("bpb", &prim::WeightLayout::bpb)
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)

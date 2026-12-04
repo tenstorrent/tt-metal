@@ -99,6 +99,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
         kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
         kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+        kw.bpb = w_.bpb;  // NAT-14
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)

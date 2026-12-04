@@ -74,9 +74,12 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
 
 // NAT round 3: the batched mode (a weight [B, K, N]). Core i = g s + x (row-major over the grid; s = Nt / pcn column
 // parts, g < bg batch groups) computes output columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq): its own in0
-// sender (tt-metal's, SKIP_MCAST: Mt x ibw pages per K block through the activation's TensorAccessor, MtKt per batch)
-// and its own in1 sender-writer (SKIP_MCAST, the stock tile-by-tile read: KtNt per batch, bcast_B 0; the output MtNt
-// per batch), mm2d_compute's phase loop over the bq batches (XRS_NPH). No multicast, no semaphore traffic.
+// sender (automatmul's mm2d_in0_sender, SKIP_MCAST: Mt x ibw pages per K block, Mt Kt per batch, one block ahead with
+// three slots) and its own in1 sender-writer (SKIP_MCAST, the tile-by-tile read one block ahead, AMM_IN1_PIPE: KtNt
+// per batch, bcast_B 0; the output MtNt per batch), mm2d_compute's phase loop over the bq batches (XRS_NPH). No
+// multicast, no semaphore traffic.
+static uint32_t batched_slots(uint32_t nb, uint32_t q) { return nb * q > 1 ? 3 : 1; }
+
 Mm2dProgram build_batched_program(
     const WeightLayout& w, const Epilogue& epi, const CallIo& io, const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul2DChunk& c) {
@@ -86,7 +89,10 @@ Mm2dProgram build_batched_program(
     TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && q * G == w.batch,
              "automatmul batched: inconsistent blocking");
     TT_FATAL(s * G <= w.gx * w.gy, "automatmul batched: {} cores > the grid", s * G);
-    const uint32_t nb = Kt / ibw, dbuf = nb > 1 ? 2 : 1, pcm = Mt;
+    const uint32_t nb = Kt / ibw, pcm = Mt;
+    // NAT-15: both readers one block ahead (three slots) whenever a core has more than one block (K blocks x batches):
+    // in0 through the sender's IN0_NSLOT prefetch, in1 through AMM_IN1_PIPE (the next batch's block 0 included)
+    const uint32_t dbuf = batched_slots(nb, q);
     const bool l1acc_en = c.l1acc && nb > 2;
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
     const uint32_t nsw = pcn / sw;
@@ -96,12 +102,14 @@ Mm2dProgram build_batched_program(
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
-    // it walks interleaved banks, so a sharded activation is converted by matmul_io (tt-metal's sender, which reads
-    // shards through its TensorAccessor, is not yet readable by GRD's launch check with SKIP_MCAST: NAT-13)
-    TT_FATAL(!io.in_sharded, "automatmul batched: an interleaved activation");
+    // interleaved pages by bank, a sharded activation through its TensorAccessor (AMM_IN0_ACC, NAT-13)
     std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
                                  0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
     in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
+    if (io.in_sharded) {
+        TT_FATAL(!io.a_accessor_ct.empty(), "automatmul batched: a sharded activation needs its accessor args");
+        in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    }
     std::vector<uint32_t> in1_ct{1,         NF,        ibw * NF, pcn,      pcn, ibw, pcn * ibw, nb,       1, 1,
                                  SEM_IN1_S, SEM_IN1_R, 0,        0,        Kt * NF, q, 0,  0,         0,  1,
                                  NF,        sw,        sh * NF,  pcn,      pcm * NF, sw, sh, sw * sh, Mt * NF,
@@ -152,6 +160,9 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_NOB", std::to_string(q));  // one M block per batch
             k.defines.emplace_back("AMM_NOBW", "1");
         }
+        if (io.in_sharded) {
+            k.defines.emplace_back("AMM_IN0_ACC", "1");
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
@@ -165,6 +176,10 @@ Mm2dProgram build_batched_program(
         k.defines = {{"SKIP_MCAST", "1"}};
         if (w.trb) {
             k.defines.emplace_back("AMM_IN1_COLREAD", "1");
+        }
+        if (dbuf > 2) {
+            k.defines.emplace_back("AMM_IN1_PIPE", "1");
+            k.defines.emplace_back("IN1_NSLOT", std::to_string(dbuf));
         }
         k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
         k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
