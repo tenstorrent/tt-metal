@@ -2307,3 +2307,98 @@ def test_lane_resume_hooks_use_the_requests_size(env):
         kv = p._lane["kv"] if want == LANE else p.kv
         assert seen[-2:] == [("seed", kv, want, h), ("carry", kv, want, h)], seen[-2:]
         be.drop(u)
+
+
+# ---- the lane's APC hits traced (PONE_P_TRACE_LANE_RESUME; coordinator 12-04, perf-trace's key list)
+def _hooks(p):
+    """PInProc's resume hooks on the lane fake: each records the size P is at (as_size) when called"""
+    p.hooks = []
+    p.seed_history = lambda slot, tokens, h, *a: p.hooks.append(("seed", p.chunk, int(h)))
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: p.hooks.append(
+        (f"carry{part}", p.chunk, int(h), len(layers))
+    )
+
+
+def test_lane_hits_list_and_eager_left(env):
+    env.setenv("DSV41_PONE_LANE", "1")
+    env.setenv("PONE_TAIL_RESUME_B", "1")
+    env.setenv("PONE_TAIL", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    assert be._lane_hits() == []  # (Phase A: no resumes)
+    env.setenv("PONE_WIRE_RESUME", "1")
+    assert be._lane_hits() == []  # (flag off)
+    env.setenv("PONE_P_TRACE_LANE_RESUME", "1")
+    env.delenv("PONE_TAIL_RESUME_B")
+    assert be._lane_hits() == []  # (no restored decoder carry: a zone at h is refused, no lane hit can run)
+    env.setenv("PONE_TAIL_RESUME_B", "1")
+    env.setenv("PONE_TAIL", "1")
+    hits = be._lane_hits()
+    assert hits == [(h, h + s) for h in (1024, 1536, 2048, 2560, 3072, 3584) for s in (700, 512)]
+    assert {(h % 1024, h % 192) for h, _ in hits} == {(q, r) for q in (0, 512) for r in (0, 64, 128)}  # (the 6 classes)
+    env.setenv("DSV41_PONE_LANE_MAX", "2048")
+    assert len(be._lane_hits()) == 24
+    env.delenv("DSV41_PONE_LANE_MAX")
+    _hooks(p)
+    be.begin(1, "a", 2048, 2748, False)  # (a lane hit: its chunks replay their resumed keys)
+    assert be.req[1].size == LANE and be.req[1].eager_left == 0
+    be.drop(1)
+    be.begin(1, "b", 2048, 9000, False)  # (a 5120 hit: unchanged)
+    assert be.req[1].size == CH and be.req[1].eager_left == int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
+    be.drop(1)
+    env.delenv("PONE_P_TRACE_LANE_RESUME")
+    be.begin(1, "c", 2048, 2748, False)  # (flag off: a lane hit runs eager as before)
+    assert be.req[1].eager_left == 2
+    be.drop(1)
+
+
+def test_lane_hit_warm_runs_apc_style_hits(env):
+    """the boot warm under the flag: each hit's prefix [0, h) cold (5120 above 1024, the lane at 1024), then a request begun AT h on the lane: the
+    store bound at h with size 1024, Engram history + parts A / B restored at h at the lane size, its lane chunk [h, n) final; released
+    """
+    env.setenv("DSV41_PONE_LANE", "1")
+    env.setenv("PONE_WIRE_RESUME", "1")
+    env.setenv("PONE_P_TRACE_LANE_RESUME", "1")
+    env.setenv("PONE_TAIL_RESUME_B", "1")
+    env.setenv("PONE_TAIL", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    _hooks(p)
+    be.WARM_REQUESTS = ()
+    be.LANE_REQUESTS = ()
+    be.warm(0)
+    calls = [(c["lo"], c["hi"], c["size"]) for c in p.runtime.calls]
+    for h, n in be._lane_hits():
+        pre = LANE if h <= 1024 else CH
+        assert (0, h, pre) in calls and (h, n, LANE) in calls, (h, n)
+        assert (
+            ("seed", LANE, h) in p.hooks and ("carryA", LANE, h, 20) in p.hooks and ("carryB", LANE, h, 20) in p.hooks
+        )
+        assert ("size", 0, LANE) in st.log
+    assert be.stats["lane_hits"]["requests"] == 12 and not be.req and be.free_slots == [0]
+    # the hit chunks are zone chunks begun at h (carry_from = h, part B restored)
+    hit_calls = [c for c in p.runtime.calls if c["lo"] > 0 and c["size"] == LANE]
+    assert len(hit_calls) == 12 and all(c["last"] is None and c["keep"] for c in hit_calls)
+
+
+def test_lane_hit_captures_in_the_capture_pass(env):
+    env.setenv("DSV41_PONE_LANE", "1")
+    env.setenv("PONE_WIRE_RESUME", "1")
+    env.setenv("PONE_P_TRACE_LANE_RESUME", "1")
+    env.setenv("PONE_TAIL_RESUME_B", "1")
+    env.setenv("PONE_TAIL", "1")
+    ft, m, p, st, tl, be = mk_lane()
+    _hooks(p)
+    rt = p.runtime
+    rt.ptraces, rt.ptrace_capture, rt.ptrace_why = FakeTraceSet(), False, {}
+    seen = []
+    orig = rt.prefill_chunk
+
+    def chunk(*a, **k):
+        seen.append((k["actual_start"], k["actual_end"], rt.cur, rt.ptrace_capture))
+        return orig(*a, **k)
+
+    rt.prefill_chunk = chunk
+    be.TRACE_REQUEST = 5120 + 2560
+    be.capture_traces(7)
+    hits = [(lo, hi) for lo, hi, size, cap in seen if lo > 0 and size == LANE]
+    assert hits == [(h, n) for h, n in be._lane_hits()] and all(cap for *_, cap in seen)
+    assert rt.ptraces.frozen and "trace_mib_bank" in be.stats

@@ -821,6 +821,10 @@ class PoneBackend:
             }
         self.req[u] = _Req(rid, slot, total, nocommit, start=h)
         self.req[u].size = size
+        if h > 0 and lane_resume_on() and size != self.csize:
+            self.req[
+                u
+            ].eager_left = 0  # (PONE_P_TRACE_LANE_RESUME: a lane hit's chunks replay their resumed keys, captured in capture_traces)
         self.last_size[u] = size
         self.last_slot[
             u
@@ -1556,6 +1560,112 @@ class PoneBackend:
     #  B the partial one also declares P's ring_rep words (PONE_P_TRACE_RING_REP) before the freeze.)
     LANE_REQUESTS = (1024, 724, 100)
 
+    def _warm_pieces(self, user, ids, start, n, want_logits, halos, park_warm=False):
+        """a junk request's chunks [start, n) at its ONE size (begun by the caller): the APC's halo path as ApcBackend._one runs it (a tap armed
+        at the tip inside the final chunk, the carry rows at every 512-grid chunk end and at the tap, freed), the park / unpark warm once.
+        -> park_warm left"""
+        cs = int(self.req[int(user)].size or self.csize)  # (the request's ONE size: the 1024 lane's for a short one)
+        lo = int(start)
+        ends = piece_ends(n, self.R, start=lo, chunk=cs) if self.decoder else range(lo + cs, n + cs, cs)
+        for hi in ends:
+            hi = min(hi, n)
+            # (the APC's halo path as ApcBackend._one runs it: a tap armed at the tip inside the final chunk, the carry rows at every chunk end
+            # and at the tap, freed; builds those programs before rel7's captures, F-S10)
+            tip = n // 512 * 512
+            tap = tip if (halos and hi == n and lo < tip < hi and tip - WINDOW >= lo) else None
+            armed = tap is not None and bool(self.tap_arm(user, tap))
+            try:
+                self.chunk(user, ids, lo, hi, cs, hi == n, None, want_logits)
+                # (only where the APC asks: a chunk end on the 512 grid (p_apc.block_ends), the armed tip; pb4 [M .32]: the rows at a warm
+                # request's end 6000 are not kept under snapshot128 and the APC never asks for them)
+                for at in [x for x in (hi, tap if armed else None) if x is not None and x % 512 == 0] if halos else ():
+                    self.free_rows(user, self.halo_rows(user, at, list(self.p.runtime.layer_ids)))
+            finally:
+                if armed:
+                    self.tap_disarm(user)
+            if park_warm and hi < n and self.can_park(user) is None:
+                self.park(user)  # (the next chunk unparks it: bind at hi, the halos' load, Engram seed)
+                park_warm = False
+            lo = hi
+        return park_warm
+
+    # ---- the 1024 lane's APC hits traced (PONE_P_TRACE_LANE_RESUME, default off; coordinator 12-04, perf-trace's key list) ------------------
+    # (the 6 classes of a lane hit's chunk at h: h mod 1024 in {0, 512} (START_CLASS "@512") x h mod 192 in {0, 64, 128} (ring); suffix 700: a
+    # tap at the tip h + 512 inside the final chunk (zone_p+out+pin), 512: the tip at the end (no tap); 1700 / 1536: two-chunk lane hits,
+    # only when DSV41_PONE_LANE_MAX > 1024 (a request runs one size: the rule decides)
+    LANE_HIT_H = (1024, 1536, 2048, 2560, 3072, 3584)
+    LANE_HIT_SUFFIX = (700, 512)
+    LANE_HIT_SUFFIX_2 = (1700, 1536)
+
+    def _lane_hits(self):
+        """[(h, n)] of the lane APC-hit junk requests: PONE_P_TRACE_LANE_RESUME=1, the lane on, a resumable store (Phase B); [] otherwise. Only
+        pairs the size rule puts on the lane (pone_driver.request_size)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+
+        # (a lane hit's zone starts at h: tail's zone_flag needs the decoder carry restored there (PONE_TAIL_RESUME_B, part B = the APC's
+        #  PONE_TAIL layers; both composed in Phase B); without them no lane hit can run at all)
+        resume_b = not self.decoder or (PT.resume_b_on() and bool(part_layers()["B"]))
+        if not (lane_resume_on() and len(self.sizes) > 1 and PD.lane_on() and self.resume_ok() and resume_b):
+            return []
+        sfx = self.LANE_HIT_SUFFIX + (self.LANE_HIT_SUFFIX_2 if PD.lane_max() > 1024 else ())
+        maxp = int(self.p.runtime.config.max_seq_len)
+        return [
+            (h, h + s)
+            for h in self.LANE_HIT_H
+            for s in sfx
+            if h + s <= maxp and self._request_size(h, h + s) == self.sizes[0]
+        ]
+
+    def _warm_lane_hits(self, user, halos):
+        """each lane APC-hit junk request (_lane_hits): its prefix [0, h) cold (its pool pages stay; its final carries put rel7's rings at h),
+        then a request begun AT h as an APC hit begins it (Phase B: the store bound at h, the views rebuilt from the pool, the lane's key cache by
+        bind(size=)), the Engram history and parts A / B carried at h (seed_history, carry_restored from the rings: the APC's restore; the same
+        host state as its halo rows), its lane chunk(s) [h, n) with the tap as tap_at; released. In the boot warm: every program; in
+        capture_traces: the resumed lane keys (+ their +fin). -> requests run"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+
+        hits = self._lane_hits()
+        if not hits:
+            return 0
+        m = self.m
+        built = [int(L) for L in self.p.runtime.layer_ids]
+        part_b = [L for L in built if L in set(part_layers()["B"])] if self.decoder else []
+        mib0 = self._trace_mib()
+        for k, (h, n) in enumerate(hits):
+            ids = torch.full((n,), 300 + k, dtype=torch.long)
+            self.begin(user, f"pone-wire-hit-{k}-prefix", 0, h, True)
+            self._warm_pieces(user, ids, 0, h, False, halos)
+            self.first([user], False)  # (the prefix's pages stay: the hit's bind at h rebuilds the views from them)
+            got = self.begin(user, f"pone-wire-hit-{k}", h, n, True)
+            if got != h:
+                raise RuntimeError(
+                    f"pone wire: lane hit junk request at {h} began at {got} (resume_ok {self.resume_ok()})"
+                )
+            self.seed_history(user, ids, h)
+            self.carry_restored(user, "A", h, self._part_a())
+            if part_b:
+                self.carry_restored(user, "B", h, part_b)  # (a lane hit's zone starts at h: zone_flag needs carry_from)
+            self._warm_pieces(user, ids, h, n, k % 2 == 1, halos)
+            self.first([user], False)
+            m.release_user(user)
+            getattr(m, "tap_n", {}).pop(int(user), None)
+        mib1 = self._trace_mib()
+        self.stats["lane_hits"] = dict(requests=len(hits), trace_mib_bank=(mib0, mib1))
+        self.log(
+            f"pone wire: lane APC-hit requests {len(hits)} (h x n {hits}); trace region {mib0:.1f} -> {mib1:.1f} MiB/bank"
+        )
+        return len(hits)
+
+    def _trace_mib(self):
+        """the trace region's allocated MiB a DRAM bank (ttnn's TRACE memory view; nan where it cannot be read)"""
+        try:
+            tt = self.tt
+            return float(tt.get_memory_view(self.md, tt.BufferType.TRACE).total_bytes_allocated_per_bank) / 2**20
+        except Exception:  # noqa: BLE001
+            return float("nan")
+
     def _lane_requests(self):
         """the 1024 lane's junk request lengths (LANE_REQUESTS) when P serves a lane and the lane is on; () otherwise"""
         from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
@@ -1622,11 +1732,20 @@ class PoneBackend:
         # (PONE_WIRE_CAPTURE_RESUME=1, default off until its device check: the capture's junk request parks / unparks so the resumed class
         # is captured too)
         cap_resume = os.environ.get("PONE_WIRE_CAPTURE_RESUME", "0") == "1"
+        mib0 = self._trace_mib()
         try:
             self.warm(user, sizes=sizes, park=cap_resume)
+            if self._lane_hits():  # (PONE_P_TRACE_LANE_RESUME: the resumed lane keys, captured on the same pass)
+                eng, self.engram = self.engram, False
+                try:
+                    self._warm_lane_hits(user, os.environ.get("DSV41_PONE_APC", "0") == "1")
+                    self._drop_halos(user)  # (the junk requests' halos: never loaded by a real request of this user)
+                finally:
+                    self.engram = eng
         finally:
             rt.ptrace_capture = False
             pt.freeze()
+        self.stats["trace_mib_bank"] = (mib0, self._trace_mib())
         c1 = int(self.md.num_program_cache_entries()) if c0 is not None else None
         out = dict(traces=[str(k) for k in getattr(pt, "traces", {})], why=dict(getattr(rt, "ptrace_why", {}) or {}),
                    new_programs=None if c0 is None else c1 - c0, s=round(time.perf_counter() - t0, 2),
@@ -1778,6 +1897,7 @@ class PoneBackend:
         # those programs before rel7's captures; capture_traces (park=True) captures the resumed chunk's own class, so a chunk at an APC
         # hit's h or an unpark's c replays too (perf-trace 6197ba9da92's recipe: a resumed junk request in the capture pass))
         park_warm = (sizes is None) if park is None else bool(park)
+        sizes_default = sizes is None
         if sizes is None:
             from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
@@ -1797,35 +1917,14 @@ class PoneBackend:
                 self.begin(
                     user, f"pone-wire-warm-{k}", 0, n, True
                 )  # (a request id: the store's halo tag, the park / unpark warm)
-                cs = int(
-                    self.req[int(user)].size or self.csize
-                )  # (the request's ONE size: the 1024 lane's for a short one)
-                lo = 0
-                for hi in piece_ends(n, self.R, chunk=cs) if self.decoder else range(cs, n + cs, cs):
-                    hi = min(hi, n)
-                    # (the APC's halo path as ApcBackend._one runs it: a tap armed at the tip inside the final chunk, the carry rows
-                    # at every chunk end and at the tap, freed; builds those programs before rel7's captures, F-S10)
-                    tip = n // 512 * 512
-                    tap = tip if (halos and hi == n and lo < tip < hi and tip - WINDOW >= lo) else None
-                    armed = tap is not None and bool(self.tap_arm(user, tap))
-                    try:
-                        self.chunk(user, ids, lo, hi, cs, hi == n, None, k % 2 == 1)
-                        # (only where the APC asks: a chunk end on the 512 grid (p_apc.block_ends), the armed tip; pb4 [M .32]: the rows
-                        # at a warm request's end 6000 are not kept under snapshot128 and the APC never asks for them)
-                        for at in (
-                            [x for x in (hi, tap if armed else None) if x is not None and x % 512 == 0] if halos else ()
-                        ):
-                            self.free_rows(user, self.halo_rows(user, at, list(self.p.runtime.layer_ids)))
-                    finally:
-                        if armed:
-                            self.tap_disarm(user)
-                    if park_warm and hi < n and self.can_park(user) is None:
-                        self.park(user)  # (the next chunk unparks it: bind at hi, the halos' load, Engram seed)
-                        park_warm = False
-                    lo = hi
+                park_warm = self._warm_pieces(user, ids, 0, n, k % 2 == 1, halos, park_warm)
                 self.first([user], False)
                 m.release_user(user)
                 getattr(m, "tap_n", {}).pop(int(user), None)
+            if sizes_default:
+                self._warm_lane_hits(
+                    user, halos
+                )  # (PONE_P_TRACE_LANE_RESUME: the lane APC-hit requests' programs, before rel7's captures)
             self.stats["snapshot_n_warm"] = self._warm_snapshot_n()
             self._drop_halos(
                 user
@@ -1834,6 +1933,15 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+def lane_resume_on(environ=None) -> bool:
+    """PONE_P_TRACE_LANE_RESUME=1 (default off; coordinator 12-04, rel8 candidate): the 1024 lane's APC hits traced. 91 / 92 lane-sized AgentX
+    requests are hits [M sched g4g]; without it their chunks run eager (PONE_WIRE_RESUME_EAGER_CHUNKS). On: capture_traces captures resumed
+    lane chunks at h (perf-trace's 6 classes x tap / no tap, + their +fin), the boot warm builds their programs, a lane hit runs eager_left 0
+    """
+    env = os.environ if environ is None else environ
+    return env.get("PONE_P_TRACE_LANE_RESUME", "0") == "1"
 
 
 def _no_snapshot(*a, **k):
