@@ -150,7 +150,7 @@ def pcc(a, b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--B", type=int, default=4)
+    ap.add_argument("--B", type=int, default=8)  # a supported decode bucket (1 / 8 / 16 / 32)
     ap.add_argument("--prompt-len", type=int, default=2600)
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--nvb", type=int, default=64)
@@ -242,6 +242,10 @@ def main():
         if "solo" in cases or "batched" in cases:
             out, step_s = decode_run(gen, B, {0: (r0, first, P)}, a.steps)
             res["solo"] = [first] + out[0]
+            if gold_next is not None:  # the golden's continuation (fp32 reference, teacher-forced T tokens)
+                g = idx["token_ids"][a.prompt_len : a.prompt_len + int(idx["T"])]
+                m = next((i for i, (u, v) in enumerate(zip(res["solo"], g)) if u != v), min(len(g), len(res["solo"])))
+                print(f"[gen_e2e] solo vs golden continuation: first {m} of {len(g)} tokens match; golden {g}")
             print(f"[gen_e2e] solo: {res['solo']} ({1e3 * step_s:.1f} ms/step at B={B})")
             if tok is not None:
                 print(f"[gen_e2e] solo text: {tok.decode(res['solo'])!r}")
