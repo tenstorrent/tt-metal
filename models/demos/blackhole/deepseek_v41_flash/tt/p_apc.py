@@ -1630,23 +1630,20 @@ class ApcBackend:
         return src
 
     def _view_keys(self, u, rid, total, h, tokens, keys=None):
-        """(PONE_STORE_VIEW_PREFIX) the keys the store compares with its views' contents: the caller's ``keys`` (wire: token ids; safe, the
-        store keeps m <= h and a valid src makes [0, min(h, end)) exact whatever the keys), else the key tokens from ``tokens`` (cached
-        for commit, which reuses them for the same tokens object) or the plugin hook's key-token cache of (rid, total); None when none of
-        them has them or they are shorter than h (the store then tracks nothing: full rebuilds, exact)"""
-        k = keys
-        if k is not None:
-            pass
-        elif tokens is not None:
-            t = tokens if isinstance(tokens, torch.Tensor) else torch.as_tensor(np.asarray(tokens))
-            k = self.apc._key_array(u, t.reshape(-1))
-            self.apc.ktok[u] = (tokens, k)
-        elif rid is not None:
-            cache = getattr(self.apc.hook, "__dict__", {}).get("_kt_cache") or {}
-            for key in reversed(list(cache.keys())):
-                if key[0] == rid and int(key[1]) == int(total) and cache[key] is not None:
-                    k = cache[key]
-                    break
+        """(PONE_STORE_VIEW_PREFIX) the keys the store compares with its views' contents, in ONE form for every bind: APC key tokens (image
+        spans as identifier values; text = the token ids). First the plugin hook's key-token cache of (rid, total) (plan_hit's, also for
+        a pre-bind that has no tokens); else the caller's ``keys`` (wire's token ids) or ``tokens`` through ``_key_array`` (the request's
+        image spans from set_info). Mixed forms would never LCP-match across an image span (safe, a longer rebuild). Keys only shorten
+        the kept prefix: with a valid src the views' [0, min(h, end)) are the hit's pool rows whatever the keys. None when nothing has
+        them or they are shorter than h (the store then tracks nothing: full rebuilds, exact). ``view_keys(user)`` returns them.
+        """
+        k = self._hook_keys(rid, total)
+        if k is None and (keys is not None or tokens is not None):
+            raw = keys if keys is not None else tokens
+            t = raw if isinstance(raw, torch.Tensor) else torch.as_tensor(np.asarray(raw))
+            k = self.apc._key_array(u, t.reshape(-1).long())
+            if keys is None:
+                self.apc.ktok[u] = (tokens, k)  # (commit reuses them for the same tokens object)
         if k is not None and int(np.shape(k)[0]) < int(h):
             k = None
         if k is None:
@@ -1654,6 +1651,23 @@ class ApcBackend:
         else:
             self.vkeys[u] = k
         return k
+
+    def _hook_keys(self, rid, total):
+        """the hook's cached key tokens of request ``rid`` at ``total`` tokens (ApcPagedHook._key_tokens_cached; the scheduler thread
+        writes the cache: a snapshot of its items, a race only loses the lookup)"""
+        if rid is None:
+            return None
+        cache = getattr(self.apc.hook, "__dict__", {}).get("_kt_cache")
+        if not cache:
+            return None
+        try:
+            items = list(cache.items())
+        except RuntimeError:
+            return None
+        for key, kt in reversed(items):
+            if key[0] == rid and int(key[1]) == int(total) and kt is not None:
+                return kt
+        return None
 
     def view_keys(self, user):
         """the keys ``user``'s request was bound with (PONE_STORE_VIEW_PREFIX; None: none): wire's unpark passes the same keys"""

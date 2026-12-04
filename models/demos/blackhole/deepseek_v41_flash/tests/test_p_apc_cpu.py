@@ -2126,8 +2126,40 @@ def test_view_keys_from_the_hook_cache_and_kw_forwarding(fk, monkeypatch):
     h3, u3 = _vp_hit(pa, "a3", t3)
     ids = torch.as_tensor(t3)
     _vp_request(be, m, u3, "a3", t3, h3, tokens=False, keys=ids)
-    assert p.binds[-1]["keys"] is ids and p.binds[-1]["src"] == "a2" and p.ms[-1] == ("a3", h3, h3) and p.mismatch == []
+    k3 = p.binds[-1]["keys"]
+    assert (
+        np.array_equal(np.asarray(k3), t3)
+        and p.binds[-1]["src"] == "a2"
+        and p.ms[-1] == ("a3", h3, h3)
+        and p.mismatch == []
+    )
     _abort(be, m, u3)
+    _all_refs_zero(pa)
+
+
+def test_view_keys_one_form_across_image_spans(fk, monkeypatch):
+    """DSV41_APC_IMG_KEYS: PPrefill's token ids become APC key tokens (the image span as identifier values) and a pre-bind with no tokens
+    takes the hook's cached APC key tokens: both bindings key the views the same way, so the next turn keeps its whole hit across the
+    image span (token ids against APC key tokens would stop the LCP at the span: 512-floored 512 here)"""
+    monkeypatch.setenv("DSV41_APC_IMG_KEYS", "1")
+    m, pa, p, be = _mk_vp(fk, monkeypatch)
+    t1 = _toks(187, 9000)
+    mm = [(1000, 600, "imgV")]
+    _set_img(pa, 0, mm, b"", "iv1")
+    _vp_request(be, m, 0, "iv1", t1, 0, tokens=False, keys=torch.as_tensor(t1))
+    k1 = np.asarray(p.binds[-1]["keys"])
+    assert np.array_equal(k1[:1000], t1[:1000]) and np.array_equal(k1[1600:], t1[1600:]) and not np.array_equal(k1, t1)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(188, 600)])
+    h2, _ = pa.hook.plan_hit("iv2", t2, len(t2), mm=mm)
+    assert h2 == 8704
+    u2 = pa.idx.reservation("iv2").user
+    _set_img(pa, u2, mm, b"", "iv2")
+    _vp_request(be, m, u2, "iv2", t2, h2, tokens=False)  # (a pre-bind: no tokens, no keys)
+    k2 = np.asarray(p.binds[-1]["keys"])
+    assert np.array_equal(k2[:9000], k1) and p.binds[-1]["src"] == "iv1"
+    assert p.ms[-1] == ("iv2", 8704, 8704) and p.mismatch == []
+    _abort(be, m, u2)
     _all_refs_zero(pa)
 
 
