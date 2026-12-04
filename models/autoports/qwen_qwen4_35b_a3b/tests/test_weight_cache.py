@@ -182,7 +182,7 @@ def main():
         from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
         ck = Checkpoint()
-        targets = list(a.layers) + (["head"] if a.head else [])
+        targets = ([] if a.stack else list(a.layers)) + (["head"] if a.head else [])
         for L in targets:
             t = time.time()
             lw = WC.load_layer(mesh, a.out, L, batch=a.batch)
