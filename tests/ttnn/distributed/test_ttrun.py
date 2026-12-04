@@ -3245,7 +3245,7 @@ class TestRoceTransport:
         assert m.RankReport.from_stop_line(plain).category is m.Category.PROGRAM
 
     def test_a_host_that_cannot_carry_roce_ends_the_launch_with_unusable(self, monkeypatch, expect_error):
-        """A rank stopped a RoCE job on nodeB (code 101): run_launcher hands it to Transport.run as Unusable."""
+        """A rank stopped a RoCE job on nodeB (code 101): run_launcher hands it to run_flow as Unusable."""
         from ttnn.distributed import ttrun as m
 
         monkeypatch.setattr(m, "TRANSPORT", m.RoceTransport())
@@ -3255,10 +3255,10 @@ class TestRoceTransport:
         monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())  # not a RoCE job: an ordinary rank failure
         assert m.run_launcher(["bash", "-c", script], cwd=Path.cwd()) == 1
 
-    def test_transport_run_reruns_the_whole_flow_over_tcp_with_a_warning(self, monkeypatch):
+    def test_run_flow_reruns_the_whole_flow_over_tcp_with_a_warning(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "TRANSPORT", m.RoceTransport())
+        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
         ran = []
 
         def flow():
@@ -3266,7 +3266,7 @@ class TestRoceTransport:
             if isinstance(m.TRANSPORT, m.RoceTransport):
                 raise m.RoceTransport.Unusable("nodeB: no ACTIVE RDMA port")
 
-        _, warned = self._warned(lambda: m.Transport.run(flow))
+        _, warned = self._warned(lambda: m.run_flow(flow, m.RoceTransport()))
         assert ran == [m.RoceTransport(), m.TcpTransport()] and m.TRANSPORT == m.TcpTransport(), ran
         assert "WHOLE job runs over TCP" in warned and "nodeB: no ACTIVE RDMA port" in warned, warned
 

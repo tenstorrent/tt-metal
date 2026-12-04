@@ -1225,7 +1225,7 @@ def run_launcher(
     elapsed, origin = time.monotonic() - job.t0, ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
     roce = [r for r in job.reports if r.category is Category.ROCE]
-    if roce and not job.forwarded and isinstance(TRANSPORT, RoceTransport):  # Transport.run backs out to TCP
+    if roce and not job.forwarded and isinstance(TRANSPORT, RoceTransport):  # run_flow backs out to TCP
         raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
     if job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
         rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
@@ -2549,9 +2549,10 @@ def _log_once(log, message: str) -> None:
 
 @dataclass(frozen=True)
 class Transport:
-    """The MPI transport between the ranks (tt-run --transport), chosen once by main() into TRANSPORT. Each kind owns
-    what it needs: the launch line's MCA arguments, each rank's environment, the launcher and its libraries, and whether
-    ULFM runs over it. The choice goes on the launch line, where the environment cannot change it (launch_env)."""
+    """The MPI transport between the ranks (tt-run --transport), chosen once by main() and made TRANSPORT by run_flow.
+    Each kind owns what it needs: the launch line's MCA arguments, each rank's environment, the launcher and its
+    libraries, and whether ULFM runs over it. The choice goes on the launch line, where the environment cannot change
+    it (launch_env)."""
 
     pml = ""
     ulfm = True  # --mca mpi_ft_enable 1 runs over it
@@ -2572,19 +2573,6 @@ class Transport:
         """tt-run's own options that choose this transport again (a printed re-run line)."""
         return []
 
-    @staticmethod
-    def run(flow: Callable[[], None]) -> None:
-        """Run a launch flow (Phase 1 and the job) on TRANSPORT. When a host turns out unable to carry RoCE (its rank's
-        tt-run-rank stops the job before the program starts: RoceTransport.Unusable), the whole flow runs again over
-        TCP, with a warning; RoCE and TCP ranks cannot share a job."""
-        global TRANSPORT
-        try:
-            flow()
-        except RoceTransport.Unusable as unusable:
-            RoceTransport.warn_fallback(str(unusable))
-            TRANSPORT = TcpTransport()
-            flow()
-
     def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
         """The MCA arguments for the launch line, before --mpi-args (user), which wins."""
         return [] if has_mca_param(user, "pml") else ["--mca", "pml", self.pml]
@@ -2592,7 +2580,7 @@ class Transport:
     @staticmethod
     def resolve(choice: str, roce_home: Optional[Path] = None, mpi_args: Optional[List[str]] = None) -> "Transport":
         """--transport auto|roce|tcp: RoCE when it can run, else TCP, never an error. auto checks this host's RDMA port
-        and says at INFO when it takes TCP; an explicit roce leaves the hosts to their ranks' checks (Transport.run) and
+        and says at INFO when it takes TCP; an explicit roce leaves the hosts to their ranks' checks (run_flow) and
         warns when the job cannot run it (ULFM, notify, no UCX PML)."""
         if choice == "tcp":
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
@@ -4556,6 +4544,20 @@ def new_mode_flow(
     )
 
 
+def run_flow(flow: Callable[[], None], transport: Transport) -> None:
+    """Run a launch flow (Phase 1 and the job) on transport, which becomes TRANSPORT. When a host turns out unable to
+    carry RoCE (its rank reports a RoCE code before any program starts: RoceTransport.Unusable), TRANSPORT becomes TCP
+    and the whole flow runs again, with a warning; RoCE and TCP ranks cannot share a job."""
+    global TRANSPORT
+    TRANSPORT = transport
+    try:
+        flow()
+    except RoceTransport.Unusable as unusable:
+        RoceTransport.warn_fallback(str(unusable))
+        TRANSPORT = TcpTransport()
+        flow()
+
+
 @click.command(
     context_settings=dict(
         ignore_unknown_options=True,
@@ -4790,8 +4792,7 @@ def main(
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
-    global TRANSPORT
-    TRANSPORT = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args)
+    chosen = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args)
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")
@@ -4844,7 +4845,7 @@ def main(
             logger.warning(
                 f"{TT_RUN_PREFIX} --hosts is ignored in legacy mode (--rank-binding). " "Use -m/-M to enable new mode."
             )
-        Transport.run(
+        run_flow(
             lambda: legacy_flow(
                 ctx,
                 rank_binding=rank_binding,
@@ -4862,7 +4863,8 @@ def main(
                 tracy_args=tracy_args,
                 factory_system_descriptor=factory_system_descriptor,
                 job_timeout=job_timeout,
-            )
+            ),
+            chosen,
         )
         return
 
@@ -4880,7 +4882,7 @@ def main(
                 "provided."
             )
 
-        Transport.run(
+        run_flow(
             lambda: new_mode_flow(
                 ctx,
                 mesh_input,
@@ -4901,7 +4903,8 @@ def main(
                 factory_system_descriptor=factory_system_descriptor,
                 offline=offline,
                 job_timeout=job_timeout,
-            )
+            ),
+            chosen,
         )
         return
 
