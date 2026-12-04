@@ -91,6 +91,8 @@ def test_ring_sdpa_variants(mesh_device):
                                       ccl_cores=2 * links)  # fmt: skip
         if os.environ.get("A59_PACK"):
             pc.min_blocked_pack_tiles = int(os.environ["A59_PACK"])
+        if os.environ.get("A59_MMFID"):  # a65 diagnostic: matmul fidelity override (LoFi / HiFi2 / HiFi4)
+            pc.matmul_math_fidelity = getattr(ttnn.MathFidelity, os.environ["A59_MMFID"])
         return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} pack{pc.min_blocked_pack_tiles} links{links}"
 
     ccl = None

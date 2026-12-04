@@ -229,6 +229,13 @@ inline void materialize_v_prefix_from_k(Noc noc, uint32_t kt_base_addr, uint32_t
     cb_v.push_back(v_cb_entry_tiles);
 }
 
+// Diagnostics (host env TT_SDPA_RING_READER_ABLATE, outputs wrong; a62): 1 no K / V DRAM reads, 2 no K / V chain
+// transfers (every core then reads its own K / V unless 1 is also set).
+#ifndef SDPA_RING_READER_ABLATE
+#define SDPA_RING_READER_ABLATE 0
+#endif
+constexpr uint32_t kReaderAblate = SDPA_RING_READER_ABLATE;
+
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
@@ -1296,7 +1303,7 @@ void kernel_main() {
                 uint32_t cb_k_start_address = cb_k.get_write_ptr();
                 bool received_k_from_chain = false;
                 if constexpr (!has_sliding_window) {
-                    if (k_chain.should_receive(k_chain_head)) {
+                    if (!(kReaderAblate & 2u) && k_chain.should_receive(k_chain_head)) {
                         k_chain.receive(noc);
                         received_k_from_chain = true;
                     }
@@ -1341,7 +1348,7 @@ void kernel_main() {
                         dst_row += rows;
                     }
                     noc.async_read_barrier();
-                } else if (!received_k_from_chain) {
+                } else if (!received_k_from_chain && !(kReaderAblate & 1u)) {
                     // Injector or non-participant: read K from DRAM. Dispatch directly so
                     // local and gathered tensors may use different accessor types.
                     const auto fetch_k = [&](const auto& k_gen) {
@@ -1371,7 +1378,7 @@ void kernel_main() {
 
                 // Forward K chunk via chain (uses K's data size explicitly)
                 if constexpr (!has_sliding_window) {
-                    if (k_chain.should_forward(k_chain_head, q_iter_local)) {
+                    if (!(kReaderAblate & 2u) && k_chain.should_forward(k_chain_head, q_iter_local)) {
                         k_chain.forward(noc, cb_k, k_chunk_tiles, k_tile_bytes);
                     }
                 }
@@ -1487,12 +1494,12 @@ void kernel_main() {
                     uint32_t cb_v_start_address = cb_v.get_write_ptr();
                     bool received_v_from_chain = false;
                     if constexpr (!has_sliding_window) {
-                        if (v_chain.should_receive(nv)) {
+                        if (!(kReaderAblate & 2u) && v_chain.should_receive(nv)) {
                             v_chain.receive(noc);
                             received_v_from_chain = true;
                         }
                     }
-                    if (!received_v_from_chain) {
+                    if (!received_v_from_chain && !(kReaderAblate & 1u)) {
                         const auto fetch_v = [&](const auto& v_gen) {
                             fetch_block(
                                 v_gen,
@@ -1519,7 +1526,7 @@ void kernel_main() {
                     // Forward V to next core(s) before push_back — prevents compute from
                     // popping the buffer while the mcast is still reading from it.
                     if constexpr (!has_sliding_window) {
-                        if (v_chain.should_forward(nv, q_iter_local)) {
+                        if (!(kReaderAblate & 2u) && v_chain.should_forward(nv, q_iter_local)) {
                             v_chain.forward(noc, cb_v);
                         }
                     }
