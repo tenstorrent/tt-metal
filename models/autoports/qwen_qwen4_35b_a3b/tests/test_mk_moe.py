@@ -217,6 +217,7 @@ def gold(layer):
 
 
 def run(mesh, layer, batches, *, wdtype, mhz, iters):
+    import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
 
@@ -247,12 +248,11 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters):
         for tag, gr, rf, x in refs:
             set_x(x)
             ts = []
-            for it in range(iters):
+            for it in range(iters + 1):  # the first launch of a program is a warm-up (chips start far apart)
                 prog.run()
-                import ttnn
-
                 ttnn.synchronize_device(mesh)
-                ts.append(timing(b, prog, m, sink, mhz))
+                if it:
+                    ts.append(timing(b, prog, m, sink, mhz))
             dev = readback(m, res, B)
             same = all(torch.equal(dev[0][k], dev[c][k]) for c in (1, 2, 3) for k in ("ids", "wts", "sg", "y"))
             err = compare(dev[0], gr if gr is not None else rf)  # vs the goldens (B 1 / 8) or the fp32 reference
@@ -263,7 +263,11 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters):
             err["y_pcc_vs_devmodel"] = pcc(dev[0]["y"], model)
             if gr is not None:
                 err["y_pcc_vs_fp32ref"] = compare(dev[0], rf)["y_pcc"]
+            # per stage: median over launches and chips; the all-reduce on the LAST chip to finish its experts (the
+            # others wait for it: their own experts-end -> result includes the launch skew between chips)
             med = {k: statistics.median(t[c][k] for t in ts for c in range(4)) for k in ts[0][0]}
+            med["ar"] = statistics.median(min(t[c]["ar"] for c in range(4)) for t in ts)
+            med["x_to_out"] = statistics.median(min(t[c]["x_to_out"] for c in range(4)) for t in ts)
             per.append(dict(tag=tag, chips_identical=same, n_union=n_union, err=err, us=med))
             print(f"L{layer} B{B} {tag}: identical {same} union {n_union} | " +
                   " ".join(f"{k} {v:.5f}" if isinstance(v, float) else f"{k} {v}" for k, v in err.items()) +
