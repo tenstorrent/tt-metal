@@ -207,11 +207,6 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
         for (const auto& p : open_ports) {
             routed.emplace(p.node, *p.direction, p.plane);
-            TT_FATAL(
-                !p.relay_plane || !fabric_context.get_builder_context().get_intermesh_vc_config().requires_vc1,
-                "fabric graph: {} plane {} is down and would relay, which a fabric with VC1 can't (#67139)",
-                p.node,
-                p.plane);
         }
         ports.insert(ports.end(), open_ports.begin(), open_ports.end());
         std::vector<internal::InterDomainPort> api_ports;

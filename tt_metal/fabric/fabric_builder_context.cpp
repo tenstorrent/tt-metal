@@ -168,9 +168,8 @@ void FabricBuilderContext::compute_max_channel_counts() {
 
     // An inter-domain router that takes a relay (a down link on its side) has one more VC0 sender, its relay sender.
     // This is the fabric's capacity only: each router is laid out from its own channels (the graph's counts), so a
-    // router without a relay sender has no slots for one. Not with VC1: the sender names would run out (the graph
-    // builder rejects a relay there).
-    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() && !intermesh_vc_config_.requires_vc1 &&
+    // router without a relay sender has no slots for one.
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
         is_2D_topology(fabric_context_.get_fabric_topology())) {
         max_sender_channels_per_vc_[0] =
             std::max(max_sender_channels_per_vc_[0], builder_config::num_sender_channels_2d_vc0_inter_domain);
