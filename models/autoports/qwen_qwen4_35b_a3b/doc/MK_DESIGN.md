@@ -812,6 +812,20 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - Where the time goes: GDN 30 x 87 us over its floor = 2.6 ms of the 4.3 ms over the floor; QSA 1.6 ms at 4K, 2.3
     ms at 32K (its duration grows 67 us from 4K to 32K at 0.9 MB more DRAM: the top-k / attention compute, not bytes).
     Head and PLE are within 50 us of their floors combined with the gaps.
+  - Caveat (found 22:10Z): --time-pos only moves the decode rows; the QSA caches hold the P200 prefill, positions past
+    it are empty (zeros): every compressed key scores the same -> the all-tie top-k worst case. In-stack QsaMk phases
+    (QMK_QSA_TS, layer 39): score issued -> top-k done 24.0 us at 4K, 87.5 at 32K (+63.5: every histogram round
+    grows), everything else unchanged. The QSA rows above are that worst case; --fill (random keys at the prefill's
+    per-dim statistics) re-times them.
+  - GDN input over 8 holder cores (gdn_input, f03e0853ce1): GDN layer 146.5 -> 123 us (B 1), 225 -> 205 (B 8); stack
+    6360 -> 6182 us/step at 4K.
+- L1 at B = 8 / 32 (22:30Z): tt-metal checks every program's static CB end against the device's LOWEST occupied L1
+  address (the sharded allocations are lockstep over the banks), not against the tensors on the program's cores. The
+  binding program is QSA (QsaMk CB end 1074240 B at B = 8, 200 KB window); the floor is 1548288 - every live
+  lockstep tensor (pools + state). B = 8 was 158 KB short after the holder split (window 96 KB: 48 short, 136: 90).
+  Cuts: GR x_local W_down from RB >= 8 (x_land 8192 -> 2048 wide, -96 KB; weight cache v6 keyed (NG, HV, XL)), PLE
+  glue weights from DRAM (-48 KB), PLE gate debug off (-4 KB), head TRISC lists in a static CB (-24.6 KB).
+  B = 32: the NG 32 glue leaves 7 free cores; QsaMk also takes the reader rectangles' idle cores (up to 23).
 - B=1 restructure, results (expected -> measured, phase deltas at 4K | 32K from the --phases marks; 2026-12-04):
   - D1 histogram reducers (8 cores, owner pulls coarse + threshold block): round 1 expected -3 | -12, measured
     -2.4 | -9.5; but the owner's two dependent pulls added +6.5 | +6.5 to round 2 (not expected), net +5 | -1:
