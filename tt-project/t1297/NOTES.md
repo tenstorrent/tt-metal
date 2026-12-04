@@ -26,6 +26,15 @@ State at 01:27 PST 12-04 (run 4723):
   `ttp note --reply c3dc6e4911d72e1d`), refill rows when job 609 ends:
   `rows1297.py t1297:refill/v1t-ref-1 t1297:seq/v1t-freshref-1 t1297:refill/v1t-taskback-1 t1297:refill/v1t-fresh-1`.
 
+State at 01:40 PST 12-04 (run 4723, hand-off done):
+- Landed: origin/ltx-rt = 915bba64fe7aa8ecbfde35b57b81a3bbc74fa57b, `ttp push` exit 0 at 01:27 PST 12-04. Landed note sent,
+  receipt on o490 (milestone task-switch-fix-pushed), reply to sulphur's c3dc6e4911d72e1d filed as 23000da0c35551d8.
+- Left running: go1297.sh's last chain (blx04 job 609, plan refill) and `ttp detach refill-report`
+  (tt-project/t1297/refill-report.sh, rc file state/runs/4723/refill-report.rc): when go1297.done appears it makes the
+  refill rows (data/t1297/out/refill/rows-refill.txt), sends sulphur a second reply and writes refill-report.sent; it
+  exits 1 when the rows are missing or differ, or the reply is refused (text kept in out/refill/refill-report.txt).
+  A wake for that: read the last 20 lines and first error line of /var/log/tt-device-broker/*_609.log before naming a cause.
+
 One line (TS-L): a module with no entry gets one because the table is filled again from the pipeline's current
 modules by the build's rules: a new module (the ref2v video encoder, an audio encoder built later) gets a new
 entry, a replacement (an assigned transformer, a rebuilt vision tower) takes the place of the one it replaces; no
