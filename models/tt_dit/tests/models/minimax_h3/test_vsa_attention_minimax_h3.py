@@ -54,6 +54,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
 )
+from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry, vsa_min_padded_len
 from ....utils.tensor import bf16_tensor_2dshard, from_torch
 from .common import (
@@ -70,7 +71,14 @@ from .common import (
 )
 from .test_performance_minimax_h3 import _REF2VA_L1_SMALL
 from .test_transformer_minimax_h3 import logical_length_tensor
-from .vsa_campaign import HISTORICAL_LAYOUTS, LOGGED_LAYOUTS, campaign_layout, campaign_request_rejection
+from .vsa_campaign import (
+    CAMPAIGN_CASES,
+    HISTORICAL_LAYOUTS,
+    LOGGED_LAYOUTS,
+    CampaignCase,
+    campaign_layout,
+    campaign_request_rejection,
+)
 from .vsa_oracle import VSA_INDEX_SENTINEL, coarse_output, coarse_scores, fine_attention_batched, select_index_rows
 
 MIN_PCC_GIVEN_MASK = 0.999
@@ -602,6 +610,9 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
         pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
         pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
         pytest.param((39, 0, 1206), (107, 24, 42), 120320, id="15s-1344x768"),
+        # The FastH3-Omni campaign: every H3 benchmark request at 5 / 10 / 15 s, its layout rebuilt from the request's
+        # input files (vsa_campaign.campaign_layout) and each arm padded as the pipeline pads it.
+        *[pytest.param(case, None, None, id=f"{case.name.lower()}-{case.seconds}s") for case in CAMPAIGN_CASES],
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
@@ -627,8 +638,30 @@ def test_vsa_attention(
     vsa = attention == "vsa"
     sp = tuple(mesh_device.shape)[sp_axis]
     tp = tuple(mesh_device.shape)[tp_axis]
-    assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    if isinstance(prefix_segments, CampaignCase):
+        case = prefix_segments
+        if not perf_only:
+            pytest.skip("campaign cases are perf only; test_vsa_fine_attention checks correctness at these lengths")
+        assets, weights = os.environ.get("H3BENCH_ASSETS"), os.environ.get("MINIMAX_H3_MODEL_PATH")
+        if assets and weights:
+            if (rejection := campaign_request_rejection(case.name, assets=assets, weights=weights)) is not None:
+                pytest.skip(f"the pipeline rejects {case.name}: {rejection}")
+            prefix_segments, grid = campaign_layout(case.name, case.seconds, assets=assets, weights=weights)
+        elif case.name in HISTORICAL_LAYOUTS:
+            pytest.skip(
+                f"set H3BENCH_ASSETS and MINIMAX_H3_MODEL_PATH to rebuild {case.name}: {HISTORICAL_LAYOUTS[case.name]}"
+            )
+        else:
+            prefix_segments, grid = LOGGED_LAYOUTS[(case.name, case.seconds)]
     seq_len = sum(prefix_segments) + math.prod(grid)
+    if rung is None:  # campaign case: the pipeline pads VSA to its tiles' minimum, dense to the packed length
+        rung = padded_sequence_length(vsa_min_padded_len(prefix_segments, grid, sp) if vsa else seq_len, sp)
+    else:
+        assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    logger.info(
+        f"case: {seq_len} rows, {sum(prefix_segments)} prefix ({100 * sum(prefix_segments) / seq_len:.1f} %), "
+        f"{attention} padded to {rung}"
+    )
 
     torch.manual_seed(0)
     torch_model = TorchMiniMaxH3Attention(
@@ -742,6 +775,17 @@ def test_vsa_attention(
     tt_out = run_attention()
     host_ms["warm run"] = (time.perf_counter() - t0) * 1e3
     signpost("stop")
+    if repeats := int(os.environ.get("VSA_ATTENTION_REPEATS", "0")):  # N more warm runs for a median / min / max
+        times = []
+        for _ in range(repeats):
+            ttnn.deallocate(tt_out)
+            t0 = time.perf_counter()
+            tt_out = run_attention()
+            times.append((time.perf_counter() - t0) * 1e3)
+        logger.info(
+            f"{attention} warm runs: n={repeats} median={statistics.median(times):.3f} ms "
+            f"min={min(times):.3f} max={max(times):.3f}"
+        )
     logger.info(f"{attention} host times:\n" + format_host_times(host_ms))
     if perf_only:
         return

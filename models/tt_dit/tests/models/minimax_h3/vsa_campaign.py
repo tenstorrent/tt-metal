@@ -24,6 +24,7 @@ import json
 import math
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 from ....models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3VaeConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_AUDIO_LATENTS_PER_SECOND
@@ -33,6 +34,16 @@ from .test_pdd_bench_samples_minimax_h3 import CASES as BENCH_CASES
 from .test_pdd_bench_samples_minimax_h3 import FRAMES, HEIGHT, WIDTH, _references
 
 BENCH_SECONDS = (5, 10, 15)
+
+
+class CampaignCase(NamedTuple):
+    """One H3 benchmark request at one duration: a ``test_vsa_attention`` case resolved to its layout at run time."""
+
+    name: str
+    seconds: int
+
+
+CAMPAIGN_CASES = [CampaignCase(name, seconds) for name in BENCH_CASES for seconds in BENCH_SECONDS]
 
 # (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8 (main of
 # 2026-11-30). The REF2VA-M entries are historical (both video soundtracks; see the module docstring).
