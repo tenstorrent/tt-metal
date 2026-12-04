@@ -4,6 +4,8 @@
 
 """Tests for ttml.core.distributed.borrowed_shards_to_device and borrowed_shards_host."""
 
+import gc
+
 import ml_dtypes
 import numpy as np
 import pytest
@@ -53,8 +55,23 @@ def test_borrowed_shards_host_is_zero_copy():
 
 
 @pytest.mark.requires_device
+def test_borrowed_shards_host_pins_backing_array():
+    """The returned host tensor pins its backing numpy array so dropping the Python reference is safe."""
+    u16, want = _bf16_u16((1, 1, 32, 64), seed=23)
+    host = ttml.core.distributed.borrowed_shards_host([u16])
+    del u16
+    gc.collect()
+
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    dst = ttnn.empty((1, 1, 32, 64), dtype=ttnn.DataType.BFLOAT16, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    ttnn.copy_host_to_device_tensor(host, dst)
+    ttnn.synchronize_device(device)
+    np.testing.assert_array_equal(_to_f32(dst), want)
+
+
+@pytest.mark.requires_device
 def test_borrowed_shards_rejects_bad_inputs(expect_error):
-    """Empty list, wrong shard count, and 0-D shards raise ValueError."""
+    """Empty list, wrong shard count, 0-D scalars, and zero-element arrays raise ValueError."""
     u16, _ = _bf16_u16((1, 1, 32, 32), seed=1)
     with expect_error(ValueError, "must not be empty"):
         ttml.core.distributed.borrowed_shards_to_device([])
@@ -65,6 +82,9 @@ def test_borrowed_shards_rejects_bad_inputs(expect_error):
     scalar = np.array(0x3F80, dtype=np.uint16)
     with expect_error(ValueError, "rank >= 1"):
         ttml.core.distributed.borrowed_shards_host([scalar])
+    empty = np.zeros((1, 1, 0, 32), dtype=np.uint16)
+    with expect_error(ValueError, "zero elements"):
+        ttml.core.distributed.borrowed_shards_host([empty])
 
 
 @pytest.mark.requires_device
@@ -78,6 +98,16 @@ def test_borrowed_shards_per_device_on_mesh(tp_mesh, expect_error):
     assert len(shards) == 2
     np.testing.assert_array_equal(shards[0], want0)
     np.testing.assert_array_equal(shards[1], want1)
+
+    # borrowed_shards_host + copy_host_to_device_tensor on the 1x2 mesh.
+    host = ttml.core.distributed.borrowed_shards_host([u0, u1])
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    dst = ttnn.empty((1, 1, 32, 64), dtype=ttnn.DataType.BFLOAT16, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    ttnn.copy_host_to_device_tensor(host, dst)
+    ttnn.synchronize_device(device)
+    dst_shards = [_to_f32(s) for s in ttnn.get_device_tensors(dst.cpu())]
+    np.testing.assert_array_equal(dst_shards[0], want0)
+    np.testing.assert_array_equal(dst_shards[1], want1)
 
     # Same element count (64) but different per-dimension shapes must still be rejected.
     a, _ = _bf16_u16((1, 1, 2, 32), seed=33)
