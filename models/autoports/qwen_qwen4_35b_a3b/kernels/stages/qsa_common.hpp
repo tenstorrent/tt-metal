@@ -84,8 +84,9 @@ struct UserPlan {
 
 struct Plan {
     uint32_t B, NC, TR, CH, q, qt, any_sparse;
-    uint32_t hlp;  // helpers (B <= NC / 4): core NC - 1 - u runs user u's prologue part 2 (q, k | v row, gates) and
-                   // scores nothing (the score cores are [0, NC - B)); else the owner does (and all cores score)
+    uint32_t hlp;  // helpers per user: 2 (B <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
+                   // core NC - 1 - B - u part 2b (v row, gates); 1 (B <= NC / 4): core NC - 1 - u both; 0: the owner
+                   // does. Helpers score nothing (the score cores are [0, NC - hlp B))
     UserPlan u[BMAX];
 
     void make(const volatile int32_t* pos, uint32_t B_, uint32_t NC_) {
@@ -108,18 +109,30 @@ struct Plan {
             CH += p.nch;
             any_sparse |= p.sparse;
         }
-        hlp = 4 * B <= NC ? 1 : 0;
-        const uint32_t NS = hlp ? NC - B : NC;
+        hlp = 8 * B <= NC ? 2 : (4 * B <= NC ? 1 : 0);
+        const uint32_t NS = NC - hlp * B;
         qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
         q = (CH + NC - 1) / NC;
         if (q < MINCH) {
             q = MINCH;
         }
     }
-    // the core holding user u's q (prologue part 2), and the user whose part 2 core c runs (or B)
+    // the cores holding user u's q (part 2a) and gates (part 2b); the user whose part 2 core c runs (or B) and which
+    // parts (mask: 1 = q / k, 2 = v / gates)
     uint32_t qcore(uint32_t u) const { return hlp ? NC - 1 - u : u; }
-    uint32_t p2_user(uint32_t c) const {
-        const uint32_t v = hlp ? (c + B >= NC ? NC - 1 - c : B) : (c < B ? c : B);
+    uint32_t gcore(uint32_t u) const { return hlp == 2 ? NC - 1 - B - u : qcore(u); }
+    uint32_t p2_user(uint32_t c, uint32_t& mask) const {
+        uint32_t v = B;
+        mask = 3;
+        if (hlp == 0) {
+            v = c < B ? c : B;
+        } else if (c + B >= NC) {
+            v = NC - 1 - c;
+            mask = hlp == 2 ? 1 : 3;
+        } else if (hlp == 2 && c + 2 * B >= NC) {
+            v = NC - 1 - B - c;
+            mask = 2;
+        }
         return (v < B && u[v].active) ? v : B;
     }
     // score range of core c: [tr_lo(c), tr_lo(c + 1))

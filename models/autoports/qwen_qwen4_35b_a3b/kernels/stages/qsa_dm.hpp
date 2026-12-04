@@ -375,7 +375,11 @@ FORCE_INLINE void br_score(Ctx& x) {
         push_cmd(OP_SCORE, n);
         // the user's indexer q from its owner
         ocb_reserve_back(CB_QIS, 4);
-        rd(x.core(u, cb_base(CB_QI)), get_write_ptr(CB_QIS), 4 * T32);
+        for (uint32_t d = 0; d < 4; ++d) {  // rows 0-3 only (rows 4-31 of CB_QIS are zero: the column sums)
+            for (uint32_t h = 0; h < 2; ++h) {
+                rd(x.core(u, cb_base(CB_QI) + d * T32 + 1024 * h), get_write_ptr(CB_QIS) + d * T32 + 1024 * h, 256);
+            }
+        }
         noc_async_read_barrier();
         ocb_push_back(CB_QIS, 4);
         // the remaining compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
@@ -420,7 +424,8 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
         msg[1] = a1;
         msg[2] = fin;
         msg[3] = r + 1;
-        if (x.a.mc[0] != 0) {  // every core's mailbox slot (u, r): one multicast per rectangle
+        if (x.a.mc[0] != 0 && nc >= 16) {  // many contributors: every core's mailbox slot (u, r), one multicast per
+                                           // rectangle (at large B, concurrent multicasts of all owners cost more)
             x.mcast_all(x.scr + SCR_MSG, x.scr + SCR_MBOX + (u * 4 + r) * 16, 16, false);
         } else {
             for (uint32_t k = 0; k < nc; ++k) {
@@ -500,7 +505,13 @@ FORCE_INLINE void br_attend(Ctx& x) {
         const bool masked = (k1 == up.nch) && vlast < 32;
         push_cmd(OP_ATT, nch, masked ? 1 : 0);
         ocb_reserve_back(CB_QA, 8);
-        rd(x.core(p.qcore(u), cb_base(CB_Q32)), get_write_ptr(CB_QA), 8 * T32);
+        for (uint32_t d = 0; d < 8; ++d) {  // rows 0-3 only (the q heads; other rows never reach an output row)
+            for (uint32_t h = 0; h < 2; ++h) {
+                rd(x.core(p.qcore(u), cb_base(CB_Q32) + d * T32 + 1024 * h),
+                   get_write_ptr(CB_QA) + d * T32 + 1024 * h,
+                   256);  // fmt: skip
+            }
+        }
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
         const uint32_t nsel = (up.sparse && ks1 > k0) ? ks1 - k0 : 0;
         if (nsel > 0) {
@@ -575,12 +586,13 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         x.load_plan(SCR_POS_BR, SCR_PLAN_BR);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
-        const bool p2 = p.p2_user(x.a.me) < p.B;  // this core runs a user's prologue part 2
+        uint32_t m2;
+        const bool p2 = p.p2_user(x.a.me, m2) < p.B;  // this core runs (parts m2 of) a user's prologue part 2
         if (own) {
             push_cmd(OP_PIX, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0, p.hlp);
         }
         if (p2 && (p.hlp || !p.any_sparse)) {
-            push_cmd(OP_PREST, 0);
+            push_cmd(OP_PREST, m2);
         }
         if (p.any_sparse) {
             br_prefetch(x);
@@ -594,7 +606,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         if (p.any_sparse) {
             br_score(x);
             if (p2 && !p.hlp) {
-                push_cmd(OP_PREST, 0);
+                push_cmd(OP_PREST, m2);
             }
             ts_mark(x, 0, 4);
             if (own && p.u[x.a.me].sparse) {
@@ -652,16 +664,21 @@ __attribute__((noinline)) void copy_words(uint32_t dst, uint32_t src, uint32_t n
 // prologue part 2 inputs of user u (the owner, or the helper core: then also CB_ROPE); the page of the new token
 // (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked / unused rows never
 // reach an output row)
-__attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope) {
+__attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope, uint32_t mask) {
     const uint32_t pos = x.pl->u[u].n - 1;
-    ocb_reserve_back(CB_XQK, 8);
-    ocb_reserve_back(CB_XG, 8);
-    ocb_reserve_back(CB_XV, 8);
-    ocb_reserve_back(CB_WQK, 8);
-    ocb_reserve_back(CB_M4, 1);
+    const bool qk = mask & 1, vg = mask & 2;
+    if (qk) {
+        ocb_reserve_back(CB_XQK, 8);
+        ocb_reserve_back(CB_WQK, 8);
+        ocb_reserve_back(CB_M4, 1);
+    }
+    if (vg) {
+        ocb_reserve_back(CB_XG, 8);
+        ocb_reserve_back(CB_XV, 8);
+    }
     const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
     uint32_t ro = 0;
-    if (rope) {
+    if (rope && qk) {
         ocb_reserve_back(CB_ROPE, 4);
         ro = get_write_ptr(CB_ROPE);
         x.zero_fill(ro, 4 * T32);
@@ -670,22 +687,36 @@ __attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope) {
     }
     for (uint32_t d = 0; d < 8; ++d) {
         for (uint32_t h = 0; h < 4; ++h) {
-            xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
-            xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
+            if (qk) {
+                xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
+            }
+            if (vg) {
+                xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
+            }
         }
-        xrow(x, X_K + d, u, xqk + d * T32, 4);
-        xrow(x, X_V + d, u, xv + d * T32, 0);
-        rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+        if (qk) {
+            xrow(x, X_K + d, u, xqk + d * T32, 4);
+            rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+        }
+        if (vg) {
+            xrow(x, X_V + d, u, xv + d * T32, 0);
+        }
     }
-    rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    if (qk) {
+        rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    }
     x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the inputs)
-    ocb_push_back(CB_XQK, 8);
-    ocb_push_back(CB_XG, 8);
-    ocb_push_back(CB_XV, 8);
-    ocb_push_back(CB_WQK, 8);
-    ocb_push_back(CB_M4, 1);
-    if (rope) {
-        ocb_push_back(CB_ROPE, 4);
+    if (qk) {
+        ocb_push_back(CB_XQK, 8);
+        ocb_push_back(CB_WQK, 8);
+        ocb_push_back(CB_M4, 1);
+        if (rope) {
+            ocb_push_back(CB_ROPE, 4);
+        }
+    }
+    if (vg) {
+        ocb_push_back(CB_XG, 8);
+        ocb_push_back(CB_XV, 8);
     }
 }
 
@@ -749,13 +780,14 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
     x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
     x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
     x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
+    x.zero_fill(cb_base(CB_QIS), 4 * T32);
     if (comp) {
         ocb_push_back(CB_XCM, 4);
         ocb_push_back(CB_WKC, 4);
     }
     ts_mark(x, 1, 8);
     if (!x.pl->hlp) {
-        nc_in2(x, u, false);
+        nc_in2(x, u, false, 3);
     }
     // tail slot write (raw fp32 key)
     wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
@@ -790,27 +822,29 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
 
 // owner prologue part 2: the k | v cache row; returns when q and the gates are packed (read by the attention cores /
 // the combine)
-FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u) {
+FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
     const uint32_t pos = x.pl->u[u].n - 1;
     ts_mark(x, 1, 10);
-    // cache row: k = row 4 of QK16, v = row 0 of V16 (bf16)
-    ocb_wait_front(CB_QK16, 8);
-    ocb_wait_front(CB_V16, 8);
-    const uint32_t qk16 = get_read_ptr(CB_QK16), v16 = get_read_ptr(CB_V16);
-    for (uint32_t d = 0; d < 8; ++d) {  // 32-B local NoC copies
-        for (uint32_t h = 0; h < 2; ++h) {
-            rd(get_noc_addr(qk16 + d * T16 + row_off16(4, h)), x.scr + SCR_KROW + d * 64 + 32 * h, 32);
-            rd(get_noc_addr(v16 + d * T16 + row_off16(0, h)), x.scr + SCR_KROW + 512 + d * 64 + 32 * h, 32);
+    // cache row halves: k = row 4 of QK16 (part 2a), v = row 0 of V16 (part 2b) (bf16; 32-B local NoC copies)
+    for (uint32_t part = 0; part < 2; ++part) {
+        if (!(mask & (1 << part))) {
+            continue;
         }
+        const uint32_t cb = part ? CB_V16 : CB_QK16, row = part ? 0 : 4;
+        ocb_wait_front(cb, 8);
+        const uint32_t src = get_read_ptr(cb), dst = x.scr + SCR_KROW + 512 * part;
+        for (uint32_t d = 0; d < 8; ++d) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                rd(get_noc_addr(src + d * T16 + row_off16(row, h)), dst + d * 64 + 32 * h, 32);
+            }
+        }
+        noc_async_read_barrier();
+        ocb_pop_front(cb, 8);
+        wr(dst,
+           x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW + 512 * part),
+           512);  // fmt: skip
+        ocb_wait_front(part ? CB_G : CB_Q32, 8);
     }
-    noc_async_read_barrier();
-    ocb_pop_front(CB_QK16, 8);
-    ocb_pop_front(CB_V16, 8);
-    wr(x.scr + SCR_KROW,
-       x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW),
-       ROW);  // fmt: skip
-    ocb_wait_front(CB_Q32, 8);
-    ocb_wait_front(CB_G, 8);
     noc_async_write_barrier();
     noc_async_read_barrier();  // the stack initialization (issued after part 1)
     ts_mark(x, 1, 11);
@@ -1042,7 +1076,7 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     const uint32_t P = p.nparts(u);
     if (p.hlp) {  // the gates from the helper core
         ocb_reserve_back(CB_G, 8);
-        rd(x.core(p.qcore(u), cb_base(CB_G)), get_write_ptr(CB_G), 8 * T32);
+        rd(x.core(p.gcore(u), cb_base(CB_G)), get_write_ptr(CB_G), 8 * T32);
         noc_async_read_barrier();
         ocb_push_back(CB_G, 8);
     }
@@ -1115,7 +1149,8 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         x.load_plan(SCR_POS_NC, SCR_PLAN_NC);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
-        const uint32_t u2 = p.p2_user(x.a.me);  // the user whose prologue part 2 runs here (or B)
+        uint32_t m2;
+        const uint32_t u2 = p.p2_user(x.a.me, m2);  // the user whose prologue part 2 (parts m2) runs here (or B)
         const bool p2 = u2 < p.B;
         // per-step zeroing: this core's mailbox and histogram (the owner: in nc_pro1, behind its input reads, with its
         // histograms; the stacks: init_stacks)
@@ -1130,6 +1165,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         } else {
             x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
             x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
+            x.zero_fill(cb_base(CB_QIS), 4 * T32);
             noc_async_read_barrier();
         }
         if (x.a.xw_target != 0) {  // builder mode: x produced in this program (core 0 holds the producer's signal)
@@ -1139,6 +1175,9 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
                     noc_semaphore_inc(x.core(c, get_semaphore(SEM_X)), 1);
                     if (p.hlp) {
                         noc_semaphore_inc(x.core(p.qcore(c), get_semaphore(SEM_X)), 1);
+                    }
+                    if (p.hlp == 2) {
+                        noc_semaphore_inc(x.core(p.gcore(c), get_semaphore(SEM_X)), 1);
                     }
                 }
                 noc_async_atomic_barrier();
@@ -1154,11 +1193,11 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             init_stacks(x, nst);
         }
         if (p2 && p.hlp) {
-            nc_in2(x, u2, true);
+            nc_in2(x, u2, true, m2);
         }
         if (!p.any_sparse) {
             if (p2) {
-                nc_pro2(x, u2);
+                nc_pro2(x, u2, m2);
             }
             noc_async_read_barrier();  // dense: the stacks initialized before the attention partials arrive
         }
@@ -1170,7 +1209,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             nc_score(x);
             ts_mark(x, 1, 4);
             if (p2) {
-                nc_pro2(x, u2);
+                nc_pro2(x, u2, m2);
             }
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
@@ -1183,11 +1222,11 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             ts_mark(x, 1, 7);
             ocb_pop_front(CB_QI, 4);
         }
-        if (p2) {
+        if (p2 && (m2 & 1)) {
             ocb_pop_front(CB_Q32, 8);
-            if (p.hlp) {  // the owner copied the gates
-                ocb_pop_front(CB_G, 8);
-            }
+        }
+        if (p2 && p.hlp && (m2 & 2)) {  // the owner copied the gates
+            ocb_pop_front(CB_G, 8);
         }
         if (x.a.osrc != 0 && x.a.me < p.B) {  // builder mode: every owner slot signals (inactive users too)
             noc_semaphore_inc(get_noc_addr(x.a.osrc >> 16, x.a.osrc & 0xFFFF, get_semaphore(x.a.o_sem)), 1);
