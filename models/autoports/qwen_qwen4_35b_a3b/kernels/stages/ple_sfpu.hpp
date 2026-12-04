@@ -276,6 +276,10 @@ inline void plg_part() {
                     }
                 }
                 acc = plg_rowsum8(acc);
+                // the rotation sums differ in order per lane: take lane 0's (exact broadcast of it, then lane v % 8)
+                // for every vector, so every batch row gets the same bits
+                const sfpi::vFloat m0 = sfpi::dst_reg[128];
+                acc = plg_rowsum8(acc * m0);
                 const sfpi::vFloat m = sfpi::dst_reg[128 + v % 8];
                 const int o = 192 + qn * NP + v / 8;
                 const sfpi::vFloat t = sfpi::dst_reg[o];
