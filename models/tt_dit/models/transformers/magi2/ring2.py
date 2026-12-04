@@ -236,16 +236,18 @@ def rm4_tiles(x: ttnn.Tensor) -> ttnn.Tensor:
         grid = device.compute_with_storage_grid_size()
         _, cores = _plan(total, grid)
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
-        kern = ttnn.KernelDescriptor(
+        kern = [ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_a67_rm4.cpp"), core_ranges=cores,
             compile_time_args=[0, dt] + acc(x) + acc(out), runtime_args=ttnn.RuntimeArgs(),
-            common_runtime_args=[0] * 2, config=ttnn.ReaderConfigDescriptor(),
-            defines=_work_defines(total, grid) + [("EX_FENCE", "1")])  # fmt: skip
-        cbs = [_cb(cores, 0, 3 * dt * BF16_TILE)]
+            common_runtime_args=[0] * 2, config=cfg(),
+            defines=_work_defines(total, grid) + [("EX_FENCE", "1"), ("A67_RISC", str(i))])
+            for i, cfg in enumerate((ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor))]  # fmt: skip
+        cbs = [_cb(cores, 0, 6 * dt * BF16_TILE)]
         hit = _PROGRAMS[key] = (kern, cbs, zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686335 << 32))
     kern, cbs, phash = hit
-    kern.common_runtime_args = [x.buffer_address(), out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    for k in kern:
+        k.common_runtime_args = [x.buffer_address(), out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kern, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
 

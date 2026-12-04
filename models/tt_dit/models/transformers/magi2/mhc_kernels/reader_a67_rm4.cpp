@@ -32,15 +32,19 @@ void kernel_main() {
         return;
     }
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+    const uint32_t ccount = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t cstart = core_i * BASE + (core_i < REM ? core_i : REM);
+    // two RISCs per core (A67_RISC 0: reader config, 1: writer config): the first / second half of the core's
+    // tile-rows each, each its own half of the CB
+    const uint32_t half0 = (ccount + 1) / 2;
+    const uint32_t count = A67_RISC == 0 ? half0 : ccount - half0;
+    const uint32_t start = cstart + (A67_RISC == 0 ? 0 : half0);
 
     const auto x_acc = TensorAccessor(x_args, x_addr, TB);
     const auto out_acc = TensorAccessor(out_args, out_addr, TB);
     Noc noc;
     CircularBuffer cb(cb_buf);
-    cb.reserve_back(1);
-    const uint32_t in_l1 = cb.get_write_ptr();       // 2 x IN_BYTES
+    const uint32_t in_l1 = cb.get_write_ptr() + A67_RISC * 3 * IN_BYTES;  // 2 x IN_BYTES
     const uint32_t rm_l1 = in_l1 + 2 * IN_BYTES;     // IN_BYTES: 8 row-major pages
 
     const auto issue = [&](uint32_t t, uint32_t b) {
