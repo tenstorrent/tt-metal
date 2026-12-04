@@ -141,7 +141,7 @@ def _wait_exit(proc: subprocess.Popen) -> int:
 
 
 @pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
-def test_exits_nonzero_when_simulator_dies(sim_dir, sig):
+def test_exits_with_simulator_exited_code_when_simulator_dies(sim_dir, sig):
     fake_pkg, simulator = sim_dir
     _write_run_sh(simulator)
     proc = _start(fake_pkg, simulator)
@@ -149,7 +149,7 @@ def test_exits_nonzero_when_simulator_dies(sim_dir, sig):
         child_pid = int((simulator / "child.pid").read_text())
         os.killpg(child_pid, sig)
         returncode = _wait_exit(proc)
-        assert returncode != 0
+        assert returncode == 3
         assert "Simulator process exited" in proc.stderr.read().decode()
     finally:
         _cleanup(proc, simulator)
