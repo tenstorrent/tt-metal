@@ -14,10 +14,13 @@
 //  2. The reference runs next: for each case the piece is run normally on a freshly uploaded input, whose bytes are
 //     read back as the case's input, and its output is read back as the expected output. So the program cache is
 //     warm when recording starts, and what the factories allocated for themselves (the halo's config tensors, say)
-//     is already in place.
+//     is already in place. The list keeps that state allocated and no manifest lists it: there is no API to
+//     enumerate it (test_ladder_ttnn.cpp, T5b). Which rungs hold such state, and how much, has not been measured.
 //  3. The input of the recorded run is uploaded, and anything in front of the piece is run normally to make it. Only
-//     then does the record scope open, around the piece and nothing else. A piece run with prepared weights launches
-//     device programs and does no other device work, so the recording misses nothing.
+//     then does the record scope open, around the piece and nothing else. A piece run with prepared weights is
+//     meant to launch device programs and do no other device work, so that the recording misses nothing. No test
+//     checks that: an op that uploaded a tensor from the host inside the record scope and freed it would leave stale
+//     bytes that every transport here still finds (seam.cpp, scrub_and_restore).
 //  4. The record scope closes and nothing is allocated afterwards: a tensor allocated then could land on memory the
 //     list writes, or be written over an input the list still has to read.
 //

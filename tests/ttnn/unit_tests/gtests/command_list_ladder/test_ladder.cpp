@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The command-list ladder: rungs from one Metal program up to ResNet50 recorded through TTNN ops. Test names start
-// with the rung id, so gtest lists and runs them in ladder order.
+// with the rung id, so --gtest_filter selects a rung. The names do not order the run: gtest runs tests in the order
+// they are registered, which within a source file is the order they are written in, and across the source files of
+// this binary is the order their static initialisers run.
 
 #include <gtest/gtest.h>
 
@@ -97,12 +99,17 @@ TEST_P(CommandListLadder, M7_DistinctPrograms_80) {
     replay_M7(session);
 }
 
+// Checks the suite's own allocate_like(), not the command list: see replay_metal.hpp.
 TEST_P(CommandListLadder, M8_PatchedTensorKeepsOffFreedIntermediate) {
     ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam());
     replay_M8(session);
 }
 
 // Disabled: today the checked replay accepts the aliased input with a warning, and the output is silently wrong.
+// TODO: needs a hardware run. Nothing reports this hazard closing while the test is disabled. Enable it as a pin of
+// today's behaviour, as M3_BystanderOnFreedIntermediate is: expect enqueue() not to throw and the output to differ
+// from the expected one, and fail with "hazard closed" otherwise; make its landing precondition a failure too. Not
+// done unrun, because it rests on the wrong output being wrong on every run.
 TEST_P(CommandListLadder, DISABLED_M8_PatchedTensorOnFreedIntermediate) {
     ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam());
     replay_M8_aliased(session);

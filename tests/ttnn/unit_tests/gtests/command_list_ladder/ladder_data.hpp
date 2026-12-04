@@ -19,7 +19,10 @@ namespace command_list_ladder {
 // The packed contents of a device tensor, exactly as the device stores them.
 using Bytes = std::vector<std::byte>;
 
-// Every expected output of the abs rungs has its sign bits clear, so no bfloat16 made of this byte matches one.
+// What an output slot holds before a replay. An expected output of the abs rungs has its sign bits clear, so no
+// bfloat16 made of this byte matches one. Other rungs (add, bfloat8_b, row-major outputs) have no such guarantee, so
+// both replay_case() helpers and replay_T2() assert that the expected output is not the sentinel. replay_M1 (abs)
+// rests on the sign bits, and replay_M4_unlisted compares its output with the sentinel directly.
 inline constexpr std::byte kSentinel{0xA5};
 
 // num_bytes of bfloat16 values in [-8, 8), about half of them negative. A different seed gives different data.

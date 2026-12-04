@@ -32,6 +32,8 @@ protected:
     explicit CommandListLadder(const Config& config) : MeshDeviceFixtureBase(config) {}
 
     void SetUp() override {
+        // The second place, with cross_seam(), that the Disk transport touches: remove this skip when cross_seam() can
+        // save and load. It is here, not in cross_seam(), so that a skipped test does not open the device and record.
         if (GetParam() == Transport::Disk) {
             GTEST_SKIP() << "Known gap: there is no API yet to save a command list to disk and load it back";
         }
@@ -39,6 +41,8 @@ protected:
         if (IsSkipped()) {
             return;
         }
+        // Only a Wormhole n150 has been run. The hazard rungs (M3 bystander, M8) fail, and do not skip, if the
+        // allocator does not hand out the freed intermediate first; whether it does on Blackhole is not known.
         const auto arch = mesh_device_->arch();
         if (arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) {
             GTEST_SKIP() << "The command-list ladder requires Wormhole B0 or Blackhole hardware";

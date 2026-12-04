@@ -98,6 +98,8 @@ TEST_P(CommandListLadder, T6_TilizeAbsUntilize) {
 
 // ttnn::untilize sends an interleaved bfloat16 tensor to its codegen program, which is built from a ProgramDescriptor.
 // Recording takes ProgramSpec programs only.
+// TODO: needs an n150 log. The substring names no op, so any op of this chain that failed to record would read as
+// this gap. Put the op's name in front, copied from the skip message of a run.
 TEST_P(CommandListLadder, T6_UntilizeDefaultRouteIsNotRecordable) {
     expect_known_gap("cannot be recorded into a command list", [&] {
         ReplaySession session = cross_seam(record_T6_untilize_default_route(*mesh_device_), GetParam());

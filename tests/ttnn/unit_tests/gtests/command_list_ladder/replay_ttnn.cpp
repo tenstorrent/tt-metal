@@ -68,6 +68,7 @@ void replay_T2(ReplaySession& session) {
         const Case& test_case = session.cases[i];
         ASSERT_TRUE(test_case.expected.at("output") != test_case.inputs.at("input"))
             << "case " << i << " cannot tell the chain from a copy";
+        ASSERT_TRUE(test_case.expected.at("output") != sentinel) << "case " << i << " expects the sentinel";
         session.write(input, test_case.inputs.at("input"));
         session.write(output, sentinel);
         session.enqueue();
@@ -81,6 +82,7 @@ void replay_T2(ReplaySession& session) {
     session.patch("output", output_spare);
 
     const Case& test_case = session.cases[2];
+    ASSERT_TRUE(test_case.expected.at("output") != sentinel) << "case 2 expects the sentinel";
     session.write(input, session.cases[0].inputs.at("input"));
     session.write(input_spare, test_case.inputs.at("input"));
     session.write(output, sentinel);

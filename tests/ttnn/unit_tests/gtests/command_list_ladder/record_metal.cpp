@@ -84,6 +84,10 @@ void add_cases(Recording& recording, distributed::MeshCommandQueue& cq, const st
     }
 }
 
+// TODO: manifest.footprint_known is set by hand where each Recording below is made, and taken back for M4's control.
+// Set it in one place instead, where the recording is finished: a finish_metal(recording, list, footprint_known)
+// around make_metal_list(), with record_stage passing !stage.add_weights || list_weights. Not done uncompiled.
+
 // Records one stage from slot "input" to slot "output", both patchable if `patchable`. A stage that adds weights
 // reads them from a tensor of fixed random data, which is slot "weights" of manifest.persistent if `list_weights`.
 Recording record_stage(
@@ -98,6 +102,8 @@ Recording record_stage(
     auto output = allocate(device, tensor_spec);
 
     Recording recording;
+    // Every tensor the list touches is allocated in this function and is in the manifest.
+    recording.manifest.footprint_known = true;
     recording.manifest.inputs = {slot_of("input", *input)};
     recording.manifest.outputs = {slot_of("output", *output)};
     recording.owners = {input, output};
@@ -110,6 +116,9 @@ Recording record_stage(
         recording.owners.push_back(weights);
         if (list_weights) {
             recording.manifest.persistent = {slot};
+        } else {
+            // M4's control: the list reads a tensor the manifest leaves out.
+            recording.manifest.footprint_known = false;
         }
     }
     const StageTensors tensors{*input, *output, weights.get()};
@@ -146,6 +155,8 @@ Recording record_chain(distributed::MeshDevice& device, const std::string& name,
     const TensorSpec tensor_spec = dram_tile_spec(16);
 
     Recording recording;
+    // Every tensor the list touches is allocated in this function and is in the manifest.
+    recording.manifest.footprint_known = true;
     std::vector<std::shared_ptr<MeshTensor>> intermediates;
     for (uint32_t i = 0; i + 1 < num_programs; ++i) {
         intermediates.push_back(allocate(device, tensor_spec));
@@ -201,6 +212,8 @@ Recording record_chain(distributed::MeshDevice& device, const std::string& name,
 
 }  // namespace
 
+// Written out in full on purpose, although record_stage() and add_cases() could build it: this is the first rung, and
+// it shows every step of a record half in one place.
 Recording record_M1(distributed::MeshDevice& device) {
     auto& cq = device.mesh_command_queue(0);
     // Four tiles.
@@ -214,6 +227,8 @@ Recording record_M1(distributed::MeshDevice& device) {
     auto output = std::make_shared<MeshTensor>(MeshTensor::allocate_on_device(device, tensor_spec));
 
     Recording recording;
+    // Every tensor the list touches is allocated in this function and is in the manifest.
+    recording.manifest.footprint_known = true;
     recording.manifest.inputs = {slot_of("input", *input)};
     recording.manifest.outputs = {slot_of("output", *output)};
     recording.owners = {input, output};
@@ -280,6 +295,8 @@ Recording record_M5(distributed::MeshDevice& device) {
     auto output1 = allocate(device, tensor_spec);
 
     Recording recording;
+    // Every tensor the list touches is allocated in this function and is in the manifest.
+    recording.manifest.footprint_known = true;
     recording.manifest.inputs = {slot_of("input0", *input0), slot_of("input1", *input1)};
     recording.manifest.outputs = {slot_of("output0", *output0), slot_of("output1", *output1)};
     recording.owners = {input0, output0, input1, output1};

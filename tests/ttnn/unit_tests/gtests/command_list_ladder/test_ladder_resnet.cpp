@@ -17,16 +17,31 @@
 // only, because the gap is in the record half and the transports do not reach it. Its skip message starts with the
 // op that could not be recorded.
 //
-// Hangs. Each test sets an operation timeout on its device, unless TT_METAL_OPERATION_TIMEOUT_SECONDS already set
-// one.
+// What a pass means. Bit-exact replay under each transport. Not that the manifest is enough to replay the list from
+// disk: the lists keep op-owned device state that no manifest lists, and ScrubRestore overwrites only the listed
+// weights (seam.hpp, Transport).
+//
+// Hangs. Each test sets an operation timeout unless one is already set. The timeout is a runtime option of the
+// MetalEnv, not of the device, so it stays set for later tests for as long as they share that MetalEnv; the tests in
+// front of the first ResNet test in a whole-binary run (M1 to M8, T1 to T6) run without one unless
+// TT_METAL_OPERATION_TIMEOUT_SECONDS is set.
+// TODO: needs a hardware run. Set it in CommandListLadder::SetUp instead, so the Metal rungs' hand-written kernels are
+// covered too.
+//
+// Quasar convolutions. The Quasar conv2d reads TT_METAL_QSR_CONV_SPLIT_PROGRAM from the environment: unset, a
+// convolution is one fused program; set, it is split into two. These tests leave it as they find it, so with it set
+// the Quasar rungs from T13 up record a different set of programs. The n150 results reported for this suite did not
+// note the variable and are taken to be the unset case. Each test now records which it saw as the property
+// "qsr_conv_split_program".
 //
 // Cost on an n150 with the kernels already compiled: T7 to T16 (layer 1) were measured at 1 to 5 s a test. The
-// later layers and the model body have not been measured; they prepare more weights on the host first. ScrubRestore
-// adds a read, an overwrite and a write of the weights the piece reads, about 100 MB for the model body.
+// later layers and the model body ran and passed, but were not timed; they prepare more weights on the host first.
+// ScrubRestore adds a read, an overwrite and a write of the weights the piece reads, about 100 MB for the model body.
 
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -48,7 +63,10 @@ using resnet50::OpSet;
 // A program that makes no dispatch progress for this long is taken to have hung.
 constexpr std::chrono::seconds kHangTimeout{300};
 
-// The first op of a piece that cannot be recorded, as the error names it.
+// The first op of a piece that cannot be recorded, as the error names it. The error is "<op> cannot be recorded into
+// a command list: <cause>", and these match up to the colon.
+// TODO: needs an n150 log. Match the cause too, so that an op that starts failing for another reason is not read as
+// the same gap. The causes have to be copied from the skip messages of a run, not guessed.
 constexpr std::string_view kAddGap = "BinaryNgDeviceOperation cannot be recorded into a command list";
 // Stable: every convolution that is not a 1x1 stride-1 matmul, the max pool and the average pool start with a halo.
 constexpr std::string_view kHaloGap = "HaloDeviceOperation cannot be recorded into a command list";
@@ -78,6 +96,9 @@ protected:
             GTEST_SKIP() << "The ResNet50 port needs the 8x8 worker grid of a Wormhole n150, got " << grid.x << "x"
                          << grid.y;
         }
+        RecordProperty(
+            "qsr_conv_split_program",
+            std::string(std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr ? "set" : "unset"));
         if (tt::tt_metal::experimental::GetOperationTimeout(*mesh_device_).count() == 0.0f) {
             tt::tt_metal::experimental::SetOperationTimeout(*mesh_device_, kHangTimeout);
         }
