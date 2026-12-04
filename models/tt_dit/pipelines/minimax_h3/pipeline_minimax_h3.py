@@ -2081,6 +2081,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return self._transformer
 
     @property
+    def _transformer(self) -> MiniMaxH3Transformer3DModel:
+        try:
+            return self.__dict__["_transformer"]
+        except KeyError:
+            raise AttributeError("_transformer") from None
+
+    @_transformer.setter
+    def _transformer(self, transformer: MiniMaxH3Transformer3DModel) -> None:
+        # A transformer assigned after the build (a serving weights switch builds one, places its weights and assigns
+        # it) takes the old one's place in `residency`: the table is filled again from the pipeline's current
+        # modules, so the new one has an entry with its own file's cache leaf and no entry names the old one.
+        self.__dict__["_transformer"] = transformer
+        if self.__dict__.pop("residency", None) is not None:
+            self._register_residency()
+
+    @property
     def patch_size(self) -> tuple[int, int, int]:
         return tuple(self.transformer_config["patch_size"])
 
