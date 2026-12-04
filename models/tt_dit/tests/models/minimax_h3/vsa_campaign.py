@@ -10,8 +10,10 @@ log, ``campaign_layout`` rebuilds them from the request -- prompt file, referenc
 benchmark asset pack (``H3BENCH_ASSETS``) and the checkpoint's tokenizer / processor / VAE configs
 (``MINIMAX_H3_MODEL_PATH``); no device and no weights beyond those configs.
 
-``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02); they are the fallback when
-the assets are absent and the reference the regeneration is checked against.
+``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02, main of 2026-11-30); they
+are the fallback when the assets are absent and the reference the regeneration is checked against. A request the
+current pipeline refuses (``campaign_request_rejection``) is not measured; its logged layout stays as a historical record.
+REF2VA-M is one: its two videos carry soundtracks, which the reference limits count as audio since #67999 (4 > 3).
 """
 
 from __future__ import annotations
@@ -24,12 +26,14 @@ from pathlib import Path
 from ....models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3VaeConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_AUDIO_LATENTS_PER_SECOND
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import ref2va_layout_from_inputs
+from ....pipelines.minimax_h3.references import check_references
 from .test_pdd_bench_samples_minimax_h3 import CASES as BENCH_CASES
 from .test_pdd_bench_samples_minimax_h3 import FRAMES, HEIGHT, WIDTH, _references
 
 BENCH_SECONDS = (5, 10, 15)
 
-# (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8.
+# (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8 (main of
+# 2026-11-30). The REF2VA-M entries are historical: the current pipeline rejects that request (see the module docstring).
 LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int]]] = {
     ("REF2VA-L", 5): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 574), (37, 24, 42)),
     ("REF2VA-L", 10): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 970), (72, 24, 42)),
@@ -67,6 +71,15 @@ def _geometry_config(weights: str) -> dict:
         audio_sampling_rate=math.prod(audio["decoder_rates"]) * MINIMAX_H3_AUDIO_LATENTS_PER_SECOND,
         audio_latent_channels=audio["latent_channels"],
     )
+
+
+def campaign_request_rejection(case: str, *, assets: str, weights: str) -> str | None:
+    """Why the current pipeline refuses H3 benchmark ``case`` (its reference-limit checks), or None when it accepts it."""
+    try:
+        check_references(_references(Path(assets), BENCH_CASES[case]), _geometry_config(weights)["audio_sampling_rate"])
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 @lru_cache(maxsize=None)
