@@ -221,14 +221,12 @@ void kernel_main() {
     // W·D scratch lives in tw_odd_r/i (base SPL, empty after butterfly loop).
 
     // ── Wait on lifetime-persistent CBs ONCE (preloaded by reader/writer) ──
-    // NOTE: OUTER_TW_R/I are single-entry CBs whose ONE entry holds
-    // NUM_TILES tiles worth of data (entry_size = NUM_TILES * kTileBytesFp32).
-    // The writer does reserve_back(1) ... push_back(1) after DMAing all
-    // NUM_TILES tiles into that one entry.  So compute must wait_front(1)
-    // — not wait_front(NUM_TILES) which would deadlock forever.
+    // CONST_HALF: one tile.  OUTER_TW: HALF_TILES single-tile entries
+    // (see spec notes — tile-level visibility matters for copy_tile with
+    // tile_idx > 0 at HALF_TILES >= 2).
     cb_const_half.wait_front(1);
-    cb_outer_tw_r.wait_front(1);
-    cb_outer_tw_i.wait_front(1);
+    cb_outer_tw_r.wait_front(HALF_TILES);
+    cb_outer_tw_i.wait_front(HALF_TILES);
 
     for (uint32_t row = 0; row < batch_per_core; ++row) {
         // ─────────────────────────────────────────────────────────────
@@ -271,26 +269,30 @@ void kernel_main() {
         // PASS B — SFPU unscramble.  Writer has built Z_K/Z_MK from the
         //          STATE tile(s) via integer memcpy; it blocks us on them.
         //
-        // Z_K/Z_MK/UNSCR CBs hold ONE entry of HALF_TILES tiles per row
-        // (see spec: entry_size = half_tiles * kTileBytesFp32).  So we
-        // wait_front(1) for ONE multi-tile entry — NOT wait_front(HALF_TILES)
-        // which would deadlock for HALF_TILES > 1.
+        // Z_K/Z_MK/UNSCR CBs are HALF_TILES single-tile entries (see spec
+        // notes).  So reserve/wait/push/pop all use HALF_TILES as the
+        // count — unambiguously in LLK-tile units, so `copy_tile(cb, t,
+        // dst)` and sequential `pack_tile(0, cb)` (with auto-advance)
+        // land on the right slot.
         // ─────────────────────────────────────────────────────────────
-        cb_z_k_r.wait_front(1);
-        cb_z_k_i.wait_front(1);
-        cb_z_mk_r.wait_front(1);
-        cb_z_mk_i.wait_front(1);
+        cb_z_k_r.wait_front(HALF_TILES);
+        cb_z_k_i.wait_front(HALF_TILES);
+        cb_z_mk_r.wait_front(HALF_TILES);
+        cb_z_mk_i.wait_front(HALF_TILES);
 
-        // Reserve ONE multi-tile entry on each UNSCR CB.  We pack tiles
-        // 0..HALF_TILES-1 into it inside the loop via pack_tile(..., oi).
+        // Reserve HALF_TILES tiles on each UNSCR CB.  Default pack_tile
+        // (out_of_order_output=false) packs sequentially starting at slot
+        // 0 and auto-advances by 1 per call — which lines up perfectly
+        // with our t = 0..HALF_TILES-1 loop below (one combine_and_scale
+        // pack per iteration into each UNSCR_K/MK CB).
         DataflowBuffer unscr_k_r_reserve(dfb::unscr_k_r);
         DataflowBuffer unscr_k_i_reserve(dfb::unscr_k_i);
         DataflowBuffer unscr_mk_r_reserve(dfb::unscr_mk_r);
         DataflowBuffer unscr_mk_i_reserve(dfb::unscr_mk_i);
-        unscr_k_r_reserve.reserve_back(1);
-        unscr_k_i_reserve.reserve_back(1);
-        unscr_mk_r_reserve.reserve_back(1);
-        unscr_mk_i_reserve.reserve_back(1);
+        unscr_k_r_reserve.reserve_back(HALF_TILES);
+        unscr_k_i_reserve.reserve_back(HALF_TILES);
+        unscr_mk_r_reserve.reserve_back(HALF_TILES);
+        unscr_mk_i_reserve.reserve_back(HALF_TILES);
 
         // Phase 2c-2: HALF_TILES ∈ {1, 2}.  The sfpu_binop_push_at /
         // cmul_at / combine_and_scale_pack_at primitives above are
@@ -349,17 +351,17 @@ void kernel_main() {
             cb_tw_odd_i.pop_front(1);
         }
 
-        // Commit the HALF_TILES-tile UNSCR entries; writer waits on them.
-        unscr_k_r_reserve.push_back(1);
-        unscr_k_i_reserve.push_back(1);
-        unscr_mk_r_reserve.push_back(1);
-        unscr_mk_i_reserve.push_back(1);
+        // Commit the HALF_TILES UNSCR tiles; writer waits on them.
+        unscr_k_r_reserve.push_back(HALF_TILES);
+        unscr_k_i_reserve.push_back(HALF_TILES);
+        unscr_mk_r_reserve.push_back(HALF_TILES);
+        unscr_mk_i_reserve.push_back(HALF_TILES);
 
         // Done with Z_K / Z_MK for this row.
-        cb_z_k_r.pop_front(1);
-        cb_z_k_i.pop_front(1);
-        cb_z_mk_r.pop_front(1);
-        cb_z_mk_i.pop_front(1);
+        cb_z_k_r.pop_front(HALF_TILES);
+        cb_z_k_i.pop_front(HALF_TILES);
+        cb_z_mk_r.pop_front(HALF_TILES);
+        cb_z_mk_i.pop_front(HALF_TILES);
     }
 
     // CONST_HALF / OUTER_TW intentionally never popped —

@@ -155,9 +155,10 @@ inline const DFBSpecName INT_D_I{"rfft_int_d_i"};
 //   N_logical = 4096 → N_inner = 2048 → num_tiles = 2
 //   N_logical = 8192 → N_inner = 4096 → num_tiles = 4
 //
-// Phase 2c-1 scope: ONLY N_logical = 4096 (num_tiles = 2, half_tiles = 1).
-// The 2c additions (Z_K/Z_MK, UNSCR, INT scratch) are all sized for
-// half_tiles = num_tiles / 2 tiles each.  For N_logical=4096: 1 tile.
+// Phase 2c-2: Z_K/Z_MK/UNSCR CBs are sized as HALF_TILES single-tile
+// entries (NOT 1 multi-tile entry), so reserve_back / wait_front /
+// push_back / pop_front all operate unambiguously at the tile level —
+// matches what LLK pack_tile / copy_tile expect for multi-tile I/O.
 inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     // Start with the full SPL set (reusing all shared CBs unchanged).
     auto buffers = spl_spec::make_dataflow_buffers(num_tiles);
@@ -181,29 +182,44 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
             .data_format_metadata = tt::DataFormat::Float32};
     };
     const uint32_t raw_row_bytes = 2u * num_tiles * kTileBytesFp32;
-    const uint32_t outer_tw_bytes = num_tiles * kTileBytesFp32;
 
-    // Phase 2c-1 sizing: half_tiles always == num_tiles / 2.  The CBs
-    // sized to half_tiles tiles hold HALF_TILES tiles per entry.
-    const uint32_t half_tiles = num_tiles / 2u;  // 1 for N_logical=4096
-    const uint32_t half_bytes = half_tiles * kTileBytesFp32;
+    // Phase 2c-2 sizing: half_tiles always == num_tiles / 2.
+    const uint32_t half_tiles = num_tiles / 2u;  // 1 for N=4096, 2 for N=8192
 
     // Append rfft-specific CBs.
     buffers.push_back(fp32(STAGING_RFFT, 1, raw_row_bytes));
-    buffers.push_back(fp32(OUTER_TW_R_CB, 1, outer_tw_bytes));
-    buffers.push_back(fp32(OUTER_TW_I_CB, 1, outer_tw_bytes));
+    // OUTER_TW is loaded ONCE at kernel startup by the writer and read with
+    // copy_tile(outer_tw_r, t, dst) for t ∈ [0, HALF_TILES-1] by compute
+    // across many batch rows.  Same tile-level reasoning as Z_K/UNSCR: make
+    // it HALF_TILES single-tile entries so all tiles are LLK-visible after
+    // push_back.  (The outer-twiddle tensor on host has num_tiles_inner
+    // pages; we only DMA the first HALF_TILES.  Tiles HALF..NUM_TILES-1 are
+    // never used by the rfft formula.)
+    buffers.push_back(fp32(OUTER_TW_R_CB, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(OUTER_TW_I_CB, half_tiles, kTileBytesFp32));
 
-    // Phase 2c compute-input tiles (half_tiles sized).
-    buffers.push_back(fp32(Z_K_R, 1, half_bytes));
-    buffers.push_back(fp32(Z_K_I, 1, half_bytes));
-    buffers.push_back(fp32(Z_MK_R, 1, half_bytes));
-    buffers.push_back(fp32(Z_MK_I, 1, half_bytes));
+    // Phase 2c compute-input tiles: HALF_TILES single-tile entries.
+    //
+    // Why not "1 entry of HALF_TILES tiles"?  Metal 2.0 → LLK bridge is
+    // inconsistent about whether reserve_back(1)/push_back(1) advances
+    // by 1 entry or 1 LLK-tile on multi-tile-entry CBs.  DMA-driven CBs
+    // (STATE) work via raw get_write_ptr() + byte-level fills and don't
+    // care; but pack_tile / copy_tile go through the LLK tile-counter
+    // path and need per-tile reserve/push.  Making the entry = 1 tile
+    // sidesteps the ambiguity entirely.  The writer still does one big
+    // DMA for Z_K (HALF_TILES tiles are contiguous across entries in L1)
+    // and one scalar loop for Z_MK; just wrapped in reserve_back(HALF_TILES)
+    // + push_back(HALF_TILES).
+    buffers.push_back(fp32(Z_K_R, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(Z_K_I, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(Z_MK_R, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(Z_MK_I, half_tiles, kTileBytesFp32));
 
-    // Phase 2c compute-output tiles.
-    buffers.push_back(fp32(UNSCR_K_R, 1, half_bytes));
-    buffers.push_back(fp32(UNSCR_K_I, 1, half_bytes));
-    buffers.push_back(fp32(UNSCR_MK_R, 1, half_bytes));
-    buffers.push_back(fp32(UNSCR_MK_I, 1, half_bytes));
+    // Phase 2c compute-output tiles: HALF_TILES single-tile entries.
+    buffers.push_back(fp32(UNSCR_K_R, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(UNSCR_K_I, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(UNSCR_MK_R, half_tiles, kTileBytesFp32));
+    buffers.push_back(fp32(UNSCR_MK_I, half_tiles, kTileBytesFp32));
 
     // Phase 2c constant tiles (1 tile each, persistent).
     buffers.push_back(fp32(CONST_HALF, 1, kTileBytesFp32));

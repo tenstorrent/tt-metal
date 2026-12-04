@@ -93,17 +93,19 @@ void kernel_main() {
     DataflowBuffer cb_unscr_mk_i(dfb::unscr_mk_i);
 
     // ── Preload OUTER_TW ONCE (persistent for kernel lifetime) ──────
-    cb_outer_tw_r.reserve_back(1);
-    cb_outer_tw_i.reserve_back(1);
-    for (uint32_t t = 0; t < NUM_TILES; ++t) {
+    // OUTER_TW CBs are HALF_TILES single-tile entries.  Only tiles
+    // 0..HALF_TILES-1 are used by the unscramble (W^k for k ∈ [0, HALF)).
+    cb_outer_tw_r.reserve_back(HALF_TILES);
+    cb_outer_tw_i.reserve_back(HALF_TILES);
+    for (uint32_t t = 0; t < HALF_TILES; ++t) {
         noc.async_read(outer_tw_r_gen, cb_outer_tw_r, kTileBytes,
                        {.page_id = t}, {.offset_bytes = t * kTileBytes});
         noc.async_read(outer_tw_i_gen, cb_outer_tw_i, kTileBytes,
                        {.page_id = t}, {.offset_bytes = t * kTileBytes});
     }
     noc.async_read_barrier();
-    cb_outer_tw_r.push_back(1);
-    cb_outer_tw_i.push_back(1);
+    cb_outer_tw_r.push_back(HALF_TILES);
+    cb_outer_tw_i.push_back(HALF_TILES);
 
     for (uint32_t b = 0; b < batch_per_core; ++b) {
         const uint32_t row = base_row_idx + b;
@@ -119,12 +121,14 @@ void kernel_main() {
         volatile tt_l1_ptr float* const Zi =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
-        // ── Build Z_K (= state tile 0 direct) via L1→L1 DMA ──
-        cb_z_k_r.reserve_back(1);
-        cb_z_k_i.reserve_back(1);
+        // ── Build Z_K (= state[0..HALF-1] direct) via L1→L1 DMA ──
+        // Z_K_R/I are HALF_TILES single-tile entries in L1; those entries are
+        // contiguous (num_entries × entry_size layout), so a single DMA of
+        // HALF_BYTES bytes fills all HALF_TILES tiles in order.
+        cb_z_k_r.reserve_back(HALF_TILES);
+        cb_z_k_i.reserve_back(HALF_TILES);
         const uint32_t z_k_r_l1 = cb_z_k_r.get_write_ptr();
         const uint32_t z_k_i_l1 = cb_z_k_i.get_write_ptr();
-        // State tile 0 is at offset 0; HALF_BYTES = 4096 for HALF_TILES = 1.
         async_local_memcpy(noc, state_r_l1, z_k_r_l1, HALF_BYTES, my_noc_x, my_noc_y);
         async_local_memcpy(noc, state_i_l1, z_k_i_l1, HALF_BYTES, my_noc_x, my_noc_y);
 
@@ -136,8 +140,8 @@ void kernel_main() {
         // contiguous in L1) so this loop is correct for any HALF_TILES:
         //   HALF_TILES = 1 (N=4096): HALF = 1024, N_INNER = 2048
         //   HALF_TILES = 2 (N=8192): HALF = 2048, N_INNER = 4096
-        cb_z_mk_r.reserve_back(1);
-        cb_z_mk_i.reserve_back(1);
+        cb_z_mk_r.reserve_back(HALF_TILES);
+        cb_z_mk_i.reserve_back(HALF_TILES);
         const uint32_t z_mk_r_l1 = cb_z_mk_r.get_write_ptr();
         const uint32_t z_mk_i_l1 = cb_z_mk_i.get_write_ptr();
         volatile tt_l1_ptr uint32_t* const z_mk_r_u32 =
@@ -157,10 +161,10 @@ void kernel_main() {
 
         // Make sure Z_K DMA has landed before compute reads it.
         noc.async_write_barrier();
-        cb_z_k_r.push_back(1);
-        cb_z_k_i.push_back(1);
-        cb_z_mk_r.push_back(1);
-        cb_z_mk_i.push_back(1);
+        cb_z_k_r.push_back(HALF_TILES);
+        cb_z_k_i.push_back(HALF_TILES);
+        cb_z_mk_r.push_back(HALF_TILES);
+        cb_z_mk_i.push_back(HALF_TILES);
 
         // ── Capture special-case scalars from STATE before popping ──
         // We need Z[0], Z[HALF] for the DC/Nyquist/HALF patches, and we
@@ -174,10 +178,12 @@ void kernel_main() {
         cb_state_i.pop_front(1);
 
         // ── Wait for compute to deliver UNSCR_K / UNSCR_MK ──
-        cb_unscr_k_r.wait_front(1);
-        cb_unscr_k_i.wait_front(1);
-        cb_unscr_mk_r.wait_front(1);
-        cb_unscr_mk_i.wait_front(1);
+        // Each CB is HALF_TILES single-tile entries; compute pushes them
+        // back-to-back at the end of the Pass B loop.
+        cb_unscr_k_r.wait_front(HALF_TILES);
+        cb_unscr_k_i.wait_front(HALF_TILES);
+        cb_unscr_mk_r.wait_front(HALF_TILES);
+        cb_unscr_mk_i.wait_front(HALF_TILES);
         const uint32_t unscr_k_r_l1 = cb_unscr_k_r.get_read_ptr();
         const uint32_t unscr_k_i_l1 = cb_unscr_k_i.get_read_ptr();
         const uint32_t unscr_mk_r_l1 = cb_unscr_mk_r.get_read_ptr();
@@ -263,10 +269,10 @@ void kernel_main() {
                         {.offset_bytes = 0}, {.page_id = row, .offset_bytes = HALF_BYTES});
         noc.async_write_barrier();
 
-        cb_unscr_k_r.pop_front(1);
-        cb_unscr_k_i.pop_front(1);
-        cb_unscr_mk_r.pop_front(1);
-        cb_unscr_mk_i.pop_front(1);
+        cb_unscr_k_r.pop_front(HALF_TILES);
+        cb_unscr_k_i.pop_front(HALF_TILES);
+        cb_unscr_mk_r.pop_front(HALF_TILES);
+        cb_unscr_mk_i.pop_front(HALF_TILES);
     }
     // OUTER_TW intentionally never popped — persistent for kernel lifetime.
 }
