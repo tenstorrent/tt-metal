@@ -782,7 +782,6 @@ def build_ref2va_presentation_inputs(tokenizer, image_processor, video_processor
     )
 
 
-
 def ref2va_layout_from_inputs(
     prompt: str,
     references: Sequence,
@@ -856,6 +855,7 @@ def ref2va_layout_from_inputs(
     p_t, p_h, p_w = patch_size
     video_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
     return layout, video_grid, prefix_segments_from_layout(layout, video_grid)
+
 
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""

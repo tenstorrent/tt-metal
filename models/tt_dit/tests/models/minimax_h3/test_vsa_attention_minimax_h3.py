@@ -791,7 +791,11 @@ def test_campaign_layout_from_inputs(case, seconds) -> None:
     assert grid == want_grid, (grid, want_grid)
     if case in HISTORICAL_LAYOUTS:
         # A different request from the logged one: it builds, and only the prefix changed.
-        logger.info(f"{case} {seconds}s: {sum(segments)} prefix rows vs {sum(want_segments)} logged ({HISTORICAL_LAYOUTS[case]})")
+        logger.info(
+            f"{case} {seconds}s: {sum(segments)} prefix rows vs {sum(want_segments)} logged ({HISTORICAL_LAYOUTS[case]})"
+        )
         assert sum(segments) < sum(want_segments), (sum(segments), sum(want_segments))
         return
-    assert segments == want_segments, f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"
+    assert (
+        segments == want_segments
+    ), f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"

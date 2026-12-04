@@ -81,7 +81,9 @@ CASES = {
 def _references(assets: Path, case: dict) -> list[MiniMaxH3Reference]:
     references = [MiniMaxH3Reference(image=Image.open(assets / name).convert("RGB")) for name in case["images"]]
     with_audio = case.get("video_audio", [True] * len(case["videos"]))
-    references += [reference_from_video_file(assets / name, with_audio=a) for name, a in zip(case["videos"], with_audio)]
+    references += [
+        reference_from_video_file(assets / name, with_audio=a) for name, a in zip(case["videos"], with_audio)
+    ]
     for name in case["audios"]:
         waveform, sample_rate = decode_reference_audio(assets / name)
         references.append(MiniMaxH3Reference(audio=waveform, sample_rate=sample_rate))
