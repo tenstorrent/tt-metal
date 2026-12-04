@@ -363,6 +363,49 @@ def _assert_k_from_v_bits(q, k_host, v_host, v_cache, tt_pos, tt_tab, live, Hq, 
     logger.info(f"K from V == the plain op bit for bit on {len(o_plain)} chip(s), {op_kw.keys() - {'scale'}}")
 
 
+def _assert_model_call_k_from_v(case, tt_pos, tt_tab, live, Hq, program_config, mesh_config, ccl, group=False, **view):
+    """The model's call with K from V (``decode.pair_split_sdpa``; ``group`` the group split, ``view`` the view's merge
+    fields: ``pair_selector`` for two parts, else ``group_mask``; the group split adds ``split_parts`` /
+    ``split_axis``): the q scale built from a k_norm tile as the pair / group view builds it
+    (``weights.k_from_v_q_scale_tensor``, w_k's rotated tiles replaced by 1),
+    on a V-tied K -> each chip's merged share equals the plain call's bit for bit."""
+    from types import SimpleNamespace
+
+    from models.demos.gemma4.tt.attention.decode import pair_split_sdpa
+    from models.demos.gemma4.tt.attention.weights import k_from_v_q_scale_tensor
+
+    mesh_device = case.device
+    s = _k_scale(5)
+    w_k = s.clone()
+    for t in K_TILES:
+        w_k[t * 32 : (t + 1) * 32] = 4.0  # the k_norm weight on the rotated tiles: the scale must hold 1 there
+    k_norm = ttnn.from_torch(w_k.to(torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, **case.rep)
+    k_norm_tile = ttnn.to_layout(ttnn.reshape(k_norm, (1, 1, 1, D)), ttnn.TILE_LAYOUT)  # as weights' _norm_tile
+    k_tied = ttnn.from_torch(
+        _tie_k(case.k_ref, case.v_ref, s).to(torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat8_b,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **case.rep,
+    )
+    layer = SimpleNamespace(head_dim=D, cache_position_modulo=None)
+    q_scale = k_from_v_q_scale_tensor(k_norm_tile, K_TILES, D, mesh_device)
+    shares = []
+    for k_tiles, scale in ((None, None), (K_TILES, q_scale)):
+        weights = SimpleNamespace(k_tiles=k_tiles, k_from_v_q_scale=scale, **view)
+        share = pair_split_sdpa(
+            case.tt_q, k_tied, case.v_cache, tt_pos, tt_tab, layer, weights, program_config, mesh_config, ccl, group
+        )
+        assert share is not None, "pair_split_sdpa refused the call"
+        shares.append([c[0, live, :Hq].float() for c in _chips(share)])
+        share.deallocate(True)
+    for c, (a, b) in enumerate(zip(shares[1], shares[0])):
+        assert torch.equal(a, b), f"chip {c}: pair_split_sdpa with K from V differs from the plain call"
+    for t in (q_scale, k_norm_tile, k_norm, k_tied):
+        t.deallocate(True)
+
+
 class _Case:
     """A paged bfloat8_b K / V cache holding ``B`` rows of ``ceil((max_pos + 1) / BLOCK)`` blocks each (a random
     permutation of the physical blocks), its torch mirror (what the device reads, after the bfp8 rounding) and Q.
@@ -1089,44 +1132,11 @@ def test_sdpa_decode_lse_pair_split_on_two_chips(mesh_device, device_params, B, 
     logger.info(f"B={B} Hq={Hq} pos={pos} {cfg}: device pair_merge summed vs full pcc {pcc_dev:.6f}")
     assert pcc_dev >= PCC_MIN, f"device pair_merge vs full pcc {pcc_dev:.6f}"
 
-    # the model's call with K from V (decode.pair_split_sdpa): the q scale built from a k_norm tile as the pair view
-    # builds it (weights.k_from_v_q_scale_tensor, w_k's rotated tiles replaced by 1), on a V-tied K -> each chip's
-    # merged share equals the plain call's bit for bit
-    from types import SimpleNamespace
-
-    from models.demos.gemma4.tt.attention.decode import pair_split_sdpa
-    from models.demos.gemma4.tt.attention.weights import k_from_v_q_scale_tensor
-
-    s = _k_scale(5)
-    w_k = s.clone()
-    for t in K_TILES:
-        w_k[t * 32 : (t + 1) * 32] = 4.0  # the k_norm weight on the rotated tiles: the scale must hold 1 there
-    k_norm = ttnn.from_torch(w_k.to(torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, **case.rep)
-    k_norm_tile = ttnn.to_layout(ttnn.reshape(k_norm, (1, 1, 1, D)), ttnn.TILE_LAYOUT)  # as weights' _norm_tile
-    k_tied = ttnn.from_torch(
-        _tie_k(case.k_ref, case.v_ref, s).to(torch.bfloat16),
-        device=mesh_device,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        **case.rep,
+    # the model's call with K from V
+    _assert_model_call_k_from_v(
+        case, tt_pos, tt_tab, live, Hq, pc, mesh_config, CCLManager(mesh_device, num_links=1), pair_selector=selector
     )
-    layer = SimpleNamespace(head_dim=D, cache_position_modulo=None)
-    q_scale = k_from_v_q_scale_tensor(k_norm_tile, K_TILES, D, mesh_device)
-    views = (
-        SimpleNamespace(k_tiles=None, pair_selector=selector),
-        SimpleNamespace(k_tiles=K_TILES, k_from_v_q_scale=q_scale, pair_selector=selector),
-    )
-    ccl = CCLManager(mesh_device, num_links=1)
-    shares = []
-    for view in views:
-        share = pair_split_sdpa(case.tt_q, k_tied, case.v_cache, tt_pos, tt_tab, layer, view, pc, mesh_config, ccl)
-        assert share is not None, "pair_split_sdpa refused the call"
-        shares.append([c[0, live, :Hq].float() for c in _chips(share)])
-        share.deallocate(True)
-    for c in range(2):
-        assert torch.equal(shares[1][c], shares[0][c]), f"chip {c}: pair_split_sdpa with K from V differs"
-    for t in (w_out, selector, q_scale, k_norm_tile, k_norm, k_tied):
+    for t in (w_out, selector):
         t.deallocate(True)
 
     # the program-cache repeat (fresh output buffers): the same bits on both chips
@@ -1196,7 +1206,8 @@ def test_sdpa_decode_lse_group_split_on_four_chips(
     with ``parts``). Each part's O and LSE match torch over its keys and an empty part holds the sentinel; the parts
     of each group merged (``merge_torch`` folded) match torch (PCC >= 0.999 with fp32 dest) and the single full call;
     the model's device merge over the TP axis (``group_merge`` for G > 2, ``pair_merge`` for G = 2) gives each chip
-    its host term, and each group's terms sum to the full call; the program-cache repeat gives the same bits."""
+    its host term, and each group's terms sum to the full call; K from V equals the plain op and the plain model call
+    bit for bit; the program-cache repeat gives the same bits."""
     from models.demos.gemma4.config import MeshConfig, ModeConfig
     from models.demos.gemma4.tt.attention.decode import group_merge, pair_merge
     from models.demos.gemma4.tt.ccl import CCLManager
@@ -1317,6 +1328,44 @@ def test_sdpa_decode_lse_group_split_on_four_chips(
         assert pcc_dev >= PCC_MIN, f"group {g}: device merge vs full pcc {pcc_dev:.6f}"
         if cfg == "fp32_dest":
             assert pcc_dev_ref >= PCC_MIN, f"group {g}: device merge vs torch pcc {pcc_dev_ref:.6f}"
+
+    # K from V in the group split (GEMMA4_SDPA_GROUP_SPLIT: the 12B / 26B-A4B Galaxy engines): the op on every chip,
+    # then the model's call with the q scale built as the group view builds it
+    _assert_k_from_v_bits(
+        case.tt_q,
+        case.k_ref,
+        case.v_ref,
+        case.v_cache,
+        tt_pos,
+        tt_tab,
+        live,
+        Hq,
+        lambda k: ttnn.from_torch(
+            k.to(torch.bfloat16),
+            device=mesh_device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat8_b,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **case.rep,
+        ),
+        **split,
+        **kw,
+    )
+    _assert_model_call_k_from_v(
+        case,
+        tt_pos,
+        tt_tab,
+        live,
+        Hq,
+        pc,
+        mesh_config,
+        ccl,
+        group=True,
+        split_parts=parts,
+        split_axis=axis,
+        pair_selector=selector if parts == 2 else None,
+        group_mask=None if parts == 2 else selector,
+    )
     w_out.deallocate(True)
     if selector is not None:
         selector.deallocate(True)

@@ -188,11 +188,12 @@ SDPA_SPLITFREE_ENV = "GEMMA4_SDPA_DECODE_SPLITFREE"
 # line), off in every other profile; it is read at the weight build (the pair QKV / o_proj copies) and at the decode
 # call, both through decode_flag.
 SDPA_PAIR_SPLIT_ENV = "GEMMA4_SDPA_PAIR_SPLIT"
-# GEMMA4_SDPA_K_FROM_V: the pair split's decode attention reads only the K tiles RoPE rotates and takes K = V * w_k
-# (w_k the k_norm weight, folded into q) on the other head dims of the K=V-tied global layers
+# GEMMA4_SDPA_K_FROM_V: the pair / group split's decode attention reads only the K tiles RoPE rotates and takes
+# K = V * w_k (w_k the k_norm weight, folded into q) on the other head dims of the K=V-tied global layers
 # (custom_ops/sdpa_decode_lse/kernels/k_from_v.hpp), in every pair_split_sdpa call: the decode step's and the vision
 # rows' prefill recompute (attention/prefill.py). On in GALAXY_LINE_PAIR_ON with the pair split, off in every other
-# profile; read at the pair weight build.
+# profile (the group-split engines take it from their catalog env, as they take GEMMA4_SDPA_GROUP_SPLIT); read at the
+# pair / group weight build.
 SDPA_K_FROM_V_ENV = "GEMMA4_SDPA_K_FROM_V"
 # GEMMA4_SDPA_GROUP_SPLIT: the same split over the G = TP / Hkv chips holding each global KV head on a 4-chip line
 # (tt/sdpa_pair_split.py: the 12B's one KV head on all 4 chips of the (1,4) row, G = 4; the 26B-A4B's two on the chip

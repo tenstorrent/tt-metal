@@ -74,7 +74,8 @@ def pair_split_enabled() -> bool:
 
 
 def k_from_v_enabled() -> bool:
-    """The knob: ``GEMMA4_SDPA_K_FROM_V=1`` (``decode_flag``; on in the pair split's line profile)."""
+    """The knob: ``GEMMA4_SDPA_K_FROM_V=1`` (``decode_flag``; on in the pair split's line profile, from the env for
+    the group split)."""
     return decode_flag(SDPA_K_FROM_V_ENV) == "1"
 
 

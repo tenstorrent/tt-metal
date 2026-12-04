@@ -421,7 +421,7 @@ def pair_split_sdpa(
     )
     half_block = kv_pair_shard_enabled() and not group
     # GEMMA4_SDPA_K_FROM_V: K's rotated tiles from the K cache, V * w_k elsewhere (w_k folded into q below)
-    k_tiles = weights.k_tiles  # K from V (set on the pair view only, weights._load_pair_weights)
+    k_tiles = weights.k_tiles  # K from V (set on the pair / group view, weights._load_pair_weights)
     # pair_split=True: the half-block mode runs on the pair split's meshes too (one program per column parity)
     reason = SdpaDecodeLse.unsupported_reason(
         tt_q,
@@ -1720,7 +1720,7 @@ def _prefix_lse_verify_rows(
         )
         if reason is not None:
             raise ValueError(f"packed verify: sdpa_decode_lse refuses the prefix call ({plan.describe()}): {reason}")
-        # no k_tiles: K from V (GEMMA4_SDPA_K_FROM_V) is measured on the pair split's decode call only
+        # no k_tiles: K from V (GEMMA4_SDPA_K_FROM_V) is measured on the pair / group split's decode call only
         out1, stats = SdpaDecodeLse.op(
             q_t,
             k_cache,
