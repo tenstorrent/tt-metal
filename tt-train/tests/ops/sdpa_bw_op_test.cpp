@@ -1608,14 +1608,6 @@ TEST_F(SDPABackwardTest, UnequalQueryAndKeySeqLenMatchesComposite) {
 
     for (const auto& c : cases) {
         SCOPED_TRACE(fmt::format("Sq={} Sk={}", c.Sq, c.Sk));
-        const auto q_data = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -0.5F, 0.5F, 11U + c.Sq);
-        const auto k_data = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -0.5F, 0.5F, 22U + c.Sk);
-        const auto v_data = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -0.5F, 0.5F, 33U + c.Sk);
-        const auto dout_data = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -0.5F, 0.5F, 44U + c.Sq);
 
         // Non-trivial mask: each query row attends at least the first 16 keys and a row-varying prefix.
         xt::xarray<float> mask_data = xt::zeros<float>({1U, 1U, c.Sq, c.Sk});
@@ -1626,30 +1618,56 @@ TEST_F(SDPABackwardTest, UnequalQueryAndKeySeqLenMatchesComposite) {
             }
         }
 
-        auto run = [&](bool fused) {
-            auto q = autograd::create_tensor(core::from_xtensor(q_data, device), /*requires_grad=*/true);
-            auto k = autograd::create_tensor(core::from_xtensor(k_data, device), /*requires_grad=*/true);
-            auto v = autograd::create_tensor(core::from_xtensor(v_data, device), /*requires_grad=*/true);
-            auto mask = autograd::create_tensor(core::from_xtensor(mask_data, device), /*requires_grad=*/false);
-            auto out = fused ? ops::scaled_dot_product_attention(q, k, v, mask)
-                             : ops::scaled_dot_product_attention_composite(q, k, v, mask);
-            out->set_grad(core::from_xtensor(dout_data, device));
-            out->backward();
-            auto res = std::array{
-                core::to_xtensor(out->get_value()),
-                core::to_xtensor(q->get_grad()),
-                core::to_xtensor(k->get_grad()),
-                core::to_xtensor(v->get_grad())};
-            autograd::ctx().reset_graph();
-            return res;
-        };
+        // Run two calls with simultaneously live distinct buffers so override_runtime_arguments() is exercised on a
+        // program cache hit for both Sq < Sk and Sq > Sk.
+        std::vector<autograd::TensorPtr> keep_alive;
+        for (uint32_t pass = 0U; pass < 2U; ++pass) {
+            SCOPED_TRACE(fmt::format("pass={}", pass));
+            const uint32_t seed_off = pass * 100U;
+            const auto q_data = ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -1.0F, 1.0F, 11U + c.Sq + seed_off);
+            const auto k_data = ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -1.0F, 1.0F, 22U + c.Sk + seed_off);
+            const auto v_data = ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{c.B, c.kvH, c.Sk, c.D}, -1.0F, 1.0F, 33U + c.Sk + seed_off);
+            const auto dout_data = ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{c.B, c.qH, c.Sq, c.D}, -4.0F, 4.0F, 44U + c.Sq + seed_off);
 
-        const auto fused = run(/*fused=*/true);
-        const auto ref = run(/*fused=*/false);
-        EXPECT_TRUE(xt::allclose(fused[0], ref[0], 3e-2F, 3e-2F));
-        EXPECT_TRUE(xt::allclose(fused[1], ref[1], 5e-2F, 5e-2F));
-        EXPECT_TRUE(xt::allclose(fused[2], ref[2], 5e-2F, 5e-2F));
-        EXPECT_TRUE(xt::allclose(fused[3], ref[3], 5e-2F, 5e-2F));
+            auto run = [&](bool fused) {
+                auto q = autograd::create_tensor(core::from_xtensor(q_data, device), /*requires_grad=*/true);
+                auto k = autograd::create_tensor(core::from_xtensor(k_data, device), /*requires_grad=*/true);
+                auto v = autograd::create_tensor(core::from_xtensor(v_data, device), /*requires_grad=*/true);
+                auto mask = autograd::create_tensor(core::from_xtensor(mask_data, device), /*requires_grad=*/false);
+                auto out = fused ? ops::scaled_dot_product_attention(q, k, v, mask)
+                                 : ops::scaled_dot_product_attention_composite(q, k, v, mask);
+                out->set_grad(core::from_xtensor(dout_data, device));
+                out->backward();
+                auto res = std::array{
+                    core::to_xtensor(out->get_value()),
+                    core::to_xtensor(q->get_grad()),
+                    core::to_xtensor(k->get_grad()),
+                    core::to_xtensor(v->get_grad())};
+                if (fused) {
+                    keep_alive.push_back(q);
+                    keep_alive.push_back(k);
+                    keep_alive.push_back(v);
+                    keep_alive.push_back(out);
+                }
+                autograd::ctx().reset_graph();
+                return res;
+            };
+
+            const auto fused = run(/*fused=*/true);
+            const auto ref = run(/*fused=*/false);
+            // Ensure gradients are well above the comparison tolerance so zeroed gradients cannot pass.
+            EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref[1].shape()), ref[1], 5e-2F, 5e-2F));
+            EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref[2].shape()), ref[2], 5e-2F, 5e-2F));
+            EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref[3].shape()), ref[3], 5e-2F, 5e-2F));
+            EXPECT_TRUE(xt::allclose(fused[0], ref[0], 3e-2F, 3e-2F));
+            EXPECT_TRUE(xt::allclose(fused[1], ref[1], 5e-2F, 5e-2F));
+            EXPECT_TRUE(xt::allclose(fused[2], ref[2], 5e-2F, 5e-2F));
+            EXPECT_TRUE(xt::allclose(fused[3], ref[3], 5e-2F, 5e-2F));
+        }
     }
 }
 
