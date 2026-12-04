@@ -110,12 +110,13 @@ def fused_const_tiles(mesh, C=32):
 
 
 def route_host(logits, top_k=TOPK, norm=True):
-    """reference moe() routing on fp32 logits [S, 256] -> ids [S, 8], w [S, 8]"""
-    probs = torch.softmax(logits.float(), dim=-1)
-    v, i = torch.topk(probs, top_k, dim=-1)
+    """reference moe() routing on fp32 logits [S, 256] -> ids [S, 8], w [S, 8]. softmax is monotonic and the
+    renormalised top-k weights are softmax over the top-k logits alone (the partition function cancels), so the top-k
+    runs on the logits (same ids; weights within 3e-7 of softmax-then-renormalise; 8.5 vs 11.7 ms at 32K)"""
+    v, i = torch.topk(logits.float(), top_k, dim=-1)
     if norm:
-        v = v / v.sum(-1, keepdim=True)
-    return i, v
+        return i, torch.softmax(v, dim=-1)
+    return i, torch.softmax(logits.float(), dim=-1).gather(-1, i)
 
 
 def expert_plan(ids, S, Sp):
