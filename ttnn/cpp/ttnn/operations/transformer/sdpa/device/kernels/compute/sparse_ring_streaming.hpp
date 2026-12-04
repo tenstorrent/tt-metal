@@ -1170,8 +1170,14 @@ void sdpa_ring_resident(
         }
     };
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
+    // The K/V segment key of resident chunk i: its q head, or (a51, gqa_share > 1: units in (kv head, Q block,
+    // q head) order) its kv head, as the reader groups the streamed pieces.
+    constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
     const auto res_head = [&](uint32_t i) -> uint32_t {
-        if constexpr (unit_table_on) {
+        if constexpr (kGqaShare > 1) {
+            static_assert(!unit_table_on, "GQA sharing without load balancing");
+            return ((global_q_start + i) / (num_q_chunks * kGqaShare)) % (NH / kGqaShare);
+        } else if constexpr (unit_table_on) {
             return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
         } else {
             return ((global_q_start + i) / num_q_chunks) % NH;

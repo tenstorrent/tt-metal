@@ -1380,6 +1380,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
         rm.RF["hpc"] = 8
     rm.RF["bs"] = 128 if "bs128" in toks else 64
     rm.RF["spread"] = "spread" in toks
+    rm.RF["share"] = "share" in toks
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1583,7 +1584,7 @@ def test_refiner_attn_bench(mesh_device):
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
         os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
-        try:
+        os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)        try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
             kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))

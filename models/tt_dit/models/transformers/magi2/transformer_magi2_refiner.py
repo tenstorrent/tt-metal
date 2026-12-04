@@ -104,8 +104,14 @@ RF["bs"] = int(os.environ.get("MAGI2_RF_BS", str(SPARSE_BLOCK)))
 RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", "0") == "1"
 
 
+# a51 "share": with gqa, the op streams each kept K/V piece once for the 4 q heads of its kv head
+# (TT_SPARSE_RING_GQA_SHARE=1: units in (kv head, Q block, q head) order; load balancing off)
+RF["share"] = os.environ.get("MAGI2_RF_SHARE", "0") == "1"
+
+
 def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
+    os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
 
 
 # a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)

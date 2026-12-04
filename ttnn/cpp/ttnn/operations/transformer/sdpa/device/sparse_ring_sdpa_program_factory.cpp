@@ -318,6 +318,10 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     c.cost_words = sparse_balance::cost_words_per_core(max_q);
     c.swappable = q_tiles / args.block_tiles();
     const auto core = choose_balance_core(args, tensor_args);
+    // a51: GQA sharing needs the static (kv head, Q block, q head) unit order on every core.
+    if (sparse_ring_gqa_share(tensor_args.input_q.logical_shape()[1], tensor_args.gathered_k.logical_shape()[1]) > 1) {
+        return c;
+    }
     // Limits: 15-bit unit indices, kMaxCoreUnits per table, a core's costs (64-byte aligned) in one reader plan page,
     // the balance kernel's local scratch budget, a head's bins in a byte.
     const uint32_t plan_page_bytes = 64 + mask_row_bytes;
@@ -439,6 +443,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint32_t NH = q_shape[1];
     const uint32_t NHK = k_shape[1];
     const uint32_t NHV = input_tensor_v.logical_shape()[1];
+    const uint32_t gqa_share = sparse_ring_gqa_share(NH, NHK);  // a51 (balance is off with it: make_balance_config)
+    TT_FATAL(gqa_share == 1 || !balancing.on, "SparseRingSDPA: GQA sharing with load balancing");
     const uint32_t DH = q_shape[3];
     const uint32_t vDH = input_tensor_v.logical_shape()[3];
     const uint32_t q_local_padded_N = q_shape[2];
@@ -1514,6 +1520,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"group_mcast", group_mcast ? 1u : 0u},
         // Head-group K/V chains (sparse_ring_kv_chains_enabled).
         {"kv_chains", use_head_chain ? 1u : 0u},
+        // a51: GQA K/V sharing group (1 = off; sparse_ring_gqa_share).
+        {"gqa_share", gqa_share},
         // The one-page plan's record base word (0 = a page per block); see plan_rec_base above.
         {"plan_rec_base", plan_rec_base},
         {"mask_nb", mask_nb},
