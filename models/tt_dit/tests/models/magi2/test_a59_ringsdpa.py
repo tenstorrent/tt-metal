@@ -14,6 +14,7 @@ import math
 import os
 import time
 
+import pytest
 import torch
 import ttnn
 from loguru import logger
@@ -153,3 +154,85 @@ def test_ring_sdpa_variants(mesh_device):
     bad = [n for n, r in res.items() if isinstance(r, str)]
     assert not bad, f"variants failed: {bad}"
     assert not any(math.isnan(r["ms_mean"]) for r in res.values())
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_step_ab_sdpa_extra(mesh_device):
+    """Same-job A/B of MAGI2_SDPA_EXTRA (the ring SDPA also on the CCL row's free cores) on the full-size preview CFG
+    step (the fullstep test's inputs: real weights, random text features), lossless, untraced and traced, off / on /
+    off / on. Outputs on vs off: PCC and max diff. Writes a59_step_ab.json."""
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Pipeline
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
+        FULL_SECONDS,
+        HEIGHT,
+        SEED,
+        TEXT_TOKENS,
+        WIDTH,
+        _ckpt,
+        _pcc,
+    )
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    traced_too = os.environ.get("MAGI2_FULL_TRACE", "1") == "1"
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    attns = [layer.attention for layer in model.block.layers]
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+    def set_extra(on):
+        for a in attns:
+            a.sdpa_extra, a._sdpa_configs = on, {}
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    res = {"tokens": [s.n for s in seqs], "off": {"untraced": [], "traced": []}, "on": {"untraced": [], "traced": []}}
+    outs = {}
+    for on in (False, True, False, True):
+        set_extra(on)
+        model.trace = False
+        model.release_trace()
+        step()  # compile, plans
+        key = "on" if on else "off"
+        res[key]["untraced"] += [step()[0] for _ in range(2)]
+        outs.setdefault(on, [tuple(t.clone() for t in o) for o in step()[1]])
+        if traced_too:
+            try:
+                model.trace = True
+                step()  # capture
+                res[key]["traced"] += [step()[0] for _ in range(2)]
+            except Exception as e:  # noqa: BLE001 - recorded
+                res[key]["trace_error"] = f"{type(e).__name__}: {e}"
+            model.trace = False
+            model.release_trace()
+        if on:
+            res["configs"] = {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.sub_core_grids)]
+                              for r, (pc, _) in attns[0]._sdpa_configs.items()}  # fmt: skip
+        logger.info(f"A59 STEP AB partial {json.dumps(res, default=str)}")
+    set_extra(False)
+    res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False]) for a, b in zip(o1, o2)]
+    res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                 for a, b in zip(o1, o2)]  # fmt: skip
+    for key in ("off", "on"):
+        for kind in ("untraced", "traced"):
+            if res[key][kind]:
+                res[key][f"{kind}_min_s"] = min(res[key][kind])
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "a59_step_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+    logger.info(f"A59 STEP AB {json.dumps(res, default=str)}")
