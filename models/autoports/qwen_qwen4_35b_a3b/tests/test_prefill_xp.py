@@ -67,7 +67,7 @@ def main():
     g = torch.Generator().manual_seed(0)
     gus = [(torch.randn(E, H, 2 * I, generator=g) * 0.03).bfloat16() for _ in range(4)]
     dns = [(torch.randn(E, I, H, generator=g) * 0.05).bfloat16() for _ in range(4)]
-    mesh = open_mesh()
+    mesh = open_mesh(trace_region_size=64 << 20)
     res = dict(S=a.S, mb=a.mb, fid=a.fid)
     ok = True
     try:
@@ -259,6 +259,42 @@ def main():
                            ("xrm_no_w_y", probe("PFXP_PROBE_NOW,PFXP_PROBE_NOY"))):  # fmt: skip
                 fn.mesh = mesh
                 tm[nm] = timed(fn, a.reps) * 1e3
+            # host vs device: enqueue-only time of the eager call (python plan + program dispatch), the host item
+            # schedule alone, and the device time of a traced replay (items from DRAM, written before the replay)
+            t0 = time.time()
+            for _ in range(a.reps):
+                f_xrm()
+            enq = (time.time() - t0) / a.reps * 1e3
+            ttnn.synchronize_device(mesh)
+            t0 = time.time()
+            for _ in range(a.reps):
+                xp.items(plan)
+            tm["host_items"] = (time.time() - t0) / a.reps * 1e3
+            tm["enqueue"] = enq
+            itb = xpd.items_buffer()
+            for nm, defs in (("trace", ""), ("trace_no_w_y", "PFXP_PROBE_NOW,PFXP_PROBE_NOY")):
+                os.environ["PFXP_PROBE"] = defs
+                try:
+                    xpd.write_items(plan, itb)
+                    xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)  # compile
+                    ttnn.synchronize_device(mesh)
+                    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                    xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)
+                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                    t0 = time.time()
+                    for _ in range(a.reps):
+                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    tm[nm] = (time.time() - t0) / a.reps * 1e3
+                    ttnn.release_trace(mesh, tid)
+                finally:
+                    os.environ.pop("PFXP_PROBE", None)
+            ttnn.deallocate(itb)
+            print(
+                f"S {S}: rm_xrm eager {tm['rm_xrm']:.3f} ms = enqueue {enq:.3f} (host item schedule "
+                f"{tm['host_items']:.3f}); traced replay (device) {tm['trace']:.3f}, no_w_y {tm['trace_no_w_y']:.3f}"
+            )
             rt = npad // 32
             cyc = {"lofi": 16, "hifi2": 32, "hifi3": 48, "hifi4": 64}[a.fid]
             fpu = rt * (64 * 8 + 4 * 64) * cyc / (110 * 1350e6) * 1e3
