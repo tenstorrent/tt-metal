@@ -1613,8 +1613,8 @@ class ChunkedPrefillPageTableGuardMixin:
         is_single_request_call = isinstance(_gid, int) or isinstance(kwargs.get("user_id"), int)
         if req_key is not None and is_single_request_call:
             # Each owner keeps a generation; a start offset other than the owner's expected continuation begins a
-            # new one. Under prefix caching, requests sharing a first block share an owner: they replace each
-            # other's tail, and the resumed chunk rebuilds it from the paged cache.
+            # new one. The page key is unique per live request only because bounded rings refuse prefix caching
+            # (generator_vllm.py); requests sharing a first block would share an owner and could bind each other's tail.
             _owner = int(_gid if isinstance(_gid, int) else req_key)
             _start = int(num_cached_tokens or 0)
             _gens = getattr(self, "_g4_tail_gen_by_owner", None)
