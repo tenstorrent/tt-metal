@@ -323,7 +323,9 @@ class Prefill:
         return ttnn.all_gather(x, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM)
 
     def rscatter(self, y):
-        return ttnn.reduce_scatter(y, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM)
+        return ttnn.reduce_scatter(
+            y, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM, use_l1_small_for_semaphores=True
+        )  # fmt: skip  (persistent semaphores out of the parked L1 range)
 
     # ---- GDN (heads 8c..8c+7), x replicated [1, 1, Sp, 2048] bf16
     def gdn(self, L, x, S, carry: Carry, rec=None, persist=False):
