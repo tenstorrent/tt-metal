@@ -76,13 +76,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 
     // num_faces 4 is 32x32, 2 is face_r_dim x 32 (32x16 if narrow), 1 is 16x16.
-    const ckernel::TensorShape tensor_shape =
-        narrow_tile ? ckernel::make_tensor_shape(face_r_dim, FACE_C_DIM, 2, 1) : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile);
     const std::uint32_t block_ct_dim        = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
 
-    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /* ct_dim */, tensor_shape);
+    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /*ct_dim*/, tensor_shape);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_A[0]), 0 /* tile_index */, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, block_ct_dim, tensor_shape);
+        L1_ADDRESS(params.buffer_A[0]), 0 /*tile_index*/, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, block_ct_dim, tensor_shape);
 
     // Wait until the packer has written the tilized tile to the scratch buffer.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);
@@ -97,7 +96,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // ---- Run 1: plain datacopy of the tilized tile (same format, no reconfig) ----
     run = 1;
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-        0, 0, tensor_shape, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
+        0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
     _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         L1_ADDRESS(buffer_A_tilized), formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst);
 }

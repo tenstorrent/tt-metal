@@ -121,7 +121,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 j,
                                 formats.unpack_A_src,
                                 formats.unpack_A_dst,
-                                0 /* block_ct_dim */,
+                                0 /*block_ct_dim*/,
                                 tilize_tensor_shape(num_faces));
                         }
                     }

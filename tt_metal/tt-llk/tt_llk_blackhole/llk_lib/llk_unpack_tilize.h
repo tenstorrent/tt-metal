@@ -186,7 +186,8 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
  * @param unpack_dst_format: Destination data format the operand is converted to.
  * @param ct_dim: Number of column tiles in the block, used to size the column dimension.
  * @param tensor_shape: Tile geometry. Supported: 32x32, 16x32, 1/2/4/8x32 and 32x16 (narrow: one column of two
- *        16x16 faces; not on the 8-bit path, asserted). 16x16 is asserted (num_faces == 1).
+ *        16x16 faces; not on the 8-bit path, asserted).
+ * @note Asserts 2 or 4 faces (16x16 is not implemented) and face_r_dim < 16 only on 1/2/4/8x32.
  * @note Call @ref _llk_unpack_tilize_uninit_ to restore the modified tile-descriptor state.
  * @ref _llk_unpack_tilize_ is the matching execute call.
  * @ref _llk_math_eltwise_unary_datacopy_init_ (A2D, PackMode::Tilize) is the matching init on the math thread.
@@ -198,10 +199,7 @@ inline void _llk_unpack_tilize_init_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     LLK_ASSERT(tensor_shape.face_r_dim == FACE_R_DIM || tensor_shape.num_faces_r_dim == 1, "tilize supports face_r_dim < 16 only on 1/2/4/8x32 tiles");
-    LLK_ASSERT(
-        tensor_shape.face_r_dim == 1 || tensor_shape.face_r_dim == 2 || tensor_shape.face_r_dim == 4 || tensor_shape.face_r_dim == 8 ||
-            tensor_shape.face_r_dim == 16,
-        "face_r_dim must be 1, 2, 4, 8, or 16 for tilize");
+    LLK_ASSERT(ckernel::is_valid_face_r_dim(tensor_shape.face_r_dim), "face_r_dim must be 1, 2, 4, 8, or 16 for tilize");
     LLK_ASSERT(tensor_shape.total_num_faces() == 2 || tensor_shape.total_num_faces() == 4, "num_faces must be 2 or 4 for tilize");
     LLK_ASSERT(tensor_shape.num_faces_c_dim == 2 || tensor_shape.total_num_faces() == 2, "A narrow tilize tile has exactly two vertically stacked faces");
     LLK_ASSERT(tensor_shape.num_faces_c_dim == 2 || tensor_shape.face_r_dim == FACE_R_DIM, "A narrow tilize tile (32x16) has full 16-row faces");
@@ -612,7 +610,6 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const ckernel::TensorShape tensor_
     // (operand A min(kh*kw,16)x32, operand B a 1x32 scalar CB) that no tt-llk test exercises.
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    // The num_faces == 1 arm is dead: the 32-wide assert in init rejects one-face tiles.
     _llk_unpack_tilize_rowwise_mop_config_();
 }
 
@@ -633,6 +630,7 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const ckernel::TensorShape tensor_
  * @param tensor_shape_a: Operand A tile geometry. Supported: 32x32, 16x32 and 1/2/4/8x32. Tiles one
  *        face wide (32x16, 16x16) give wrong results and are asserted.
  * @param tensor_shape_b: Operand B tile geometry; only its face_r_dim is used.
+ * @note Asserts a 32-wide operand A and face_r_dim < 16 only on 1/2/4/8x32.
  * @note Call @ref _llk_unpack_tilizeA_B_uninit_ to revert the config it writes; it re-asserts the canonical SrcA Y stride.
  * @ref _llk_unpack_tilizeA_B_ is the matching execute call.
  */
@@ -708,14 +706,14 @@ inline void _llk_unpack_tilizeA_B_(
     std::uint32_t block_ct_dim,
     const ckernel::TensorShape tensor_shape_a = ckernel::DEFAULT_TENSOR_SHAPE)
 {
-    const std::uint32_t face_r_dim = tensor_shape_a.face_r_dim;
-    const std::uint32_t num_faces  = tensor_shape_a.total_num_faces();
-    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    // The num_faces == 1 arm is dead: the 32-wide assert in init rejects one-face tiles.
+    // Init asserts a 32-wide tile, so the tile has 2 or 4 faces.
+    LLK_ASSERT(tensor_shape_a.num_faces_c_dim == 2, "Blackhole tilizeA_B supports only 32-wide tiles");
+    const std::uint32_t face_r_dim       = tensor_shape_a.face_r_dim;
+    const std::uint32_t num_faces        = tensor_shape_a.num_faces_r_dim << 1;
     const std::uint32_t offset_address_a = SCALE_DATUM_SIZE(unpA_src_format, tile_index_a) << 1;
     const std::uint32_t address_a        = base_address_a + offset_address_a;
 
-    const std::uint32_t block_c_dim = block_ct_dim * ((num_faces == 1) ? FACE_C_DIM : TILE_C_DIM) * face_r_dim;
+    const std::uint32_t block_c_dim = block_ct_dim * TILE_C_DIM * face_r_dim;
     const bool run_r_dim_loop       = (face_r_dim > 1);
 
     namespace sync = hal::sync;
@@ -805,7 +803,7 @@ inline void _llk_unpack_tilizeA_B_(
  * reprogrammed by the next operation's init, so they are not restored here.
  *
  * @param unpack_dst_format: Destination data format to restore in the unpack config.
- * @param tensor_shape: Operand A tile geometry; unused on Blackhole, kept for parity with Wormhole, where it is checked.
+ * @param tensor_shape: Operand A tile geometry; unused on Blackhole (Wormhole restores Tile_x_dim from it).
  * @note Call @ref _llk_unpack_tilizeA_B_init_ before this function.
  */
 inline void _llk_unpack_tilizeA_B_uninit_(

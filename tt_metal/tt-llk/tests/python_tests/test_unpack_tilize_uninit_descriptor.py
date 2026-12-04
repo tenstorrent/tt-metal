@@ -19,6 +19,7 @@ from helpers.llk_params import DestAccumulation
 from helpers.param_config import input_output_formats, parametrize
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import NUM_FACES, TEST_FACE_DIMS
+from helpers.tile_constants import MAX_FACE_R_DIM
 
 pytestmark = skip_for_coverage
 
@@ -53,7 +54,7 @@ def test_unpack_tilize_uninit_descriptor(
 
     # face_r_dim < 16 is a tile shape only as face_r_dim x 32 (num_faces=2); with 1 or 4 faces it is
     # not a tile (e.g. 8x16, or 16x32 of 8-row faces), and tilize asserts it.
-    if face_r_dim < 16 and num_faces != 2:
+    if face_r_dim < MAX_FACE_R_DIM and num_faces != 2:
         pytest.skip(
             "Asserted: tilize supports face_r_dim < 16 only on 1/2/4/8x32 tiles; on BH the TensorShape coverage assert fires first"
         )
