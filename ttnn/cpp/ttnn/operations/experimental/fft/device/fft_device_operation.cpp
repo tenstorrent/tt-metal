@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fft_device_operation.hpp"
+
+#include <cstdlib>
+
 #include "ttnn/device_operation.hpp"
 #include "stockham_host.hpp"
 
@@ -72,6 +75,15 @@ FFTDeviceOperation::program_factory_t FFTDeviceOperation::select_program_factory
             "prim::fft: input_imag must match input_real in dtype/layout/shape.");
     }
     if (attrs.large_single_pass) {
+        // Phase 2e recon opt-in: TT_FFT_USE_R4=1 routes N=4096 through the
+        // radix-4 factory.  Only kicks in for N=4096 since the r4 scope is
+        // currently that single size; any other N falls through to the
+        // regular (radix-2) factory regardless of the env var.
+        if (N == 4096u) {
+            if (const char* env = std::getenv("TT_FFT_USE_R4"); env && env[0] == '1') {
+                return SinglePassLargeR4Factory{};
+            }
+        }
         return SinglePassLargeStockhamFactory{};
     }
     if (attrs.input_imag_provided) {

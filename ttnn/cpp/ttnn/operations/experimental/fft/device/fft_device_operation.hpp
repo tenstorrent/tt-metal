@@ -15,6 +15,7 @@
 #include "single_tile_stockham_factory.hpp"
 #include "batched_stockham_factory.hpp"
 #include "single_pass_large_stockham_factory.hpp"
+#include "single_pass_large_r4_factory.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -36,8 +37,14 @@ struct FFTDeviceOperation {
     //                                      N in [2, 1024]
     //   - SinglePassLargeStockhamFactory : forward FFT, large_single_pass=true,
     //                                      N in (1024, 8192] (WH budget)
-    using program_factory_t =
-        std::variant<SingleTileStockhamFactory, BatchedStockhamFactory, SinglePassLargeStockhamFactory>;
+    //   - SinglePassLargeR4Factory       : forward FFT, large_single_pass=true,
+    //                                      N == 4096, opt-in via env
+    //                                      TT_FFT_USE_R4=1 (Phase 2e recon)
+    using program_factory_t = std::variant<
+        SingleTileStockhamFactory,
+        BatchedStockhamFactory,
+        SinglePassLargeStockhamFactory,
+        SinglePassLargeR4Factory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
