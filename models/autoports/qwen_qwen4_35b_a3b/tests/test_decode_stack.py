@@ -65,7 +65,7 @@ def park_test(args, mesh, st, ds, gdir, B):
     ds.capture()
     outs = []
     times = {}
-    for parked in (False, True):
+    for parked in (False, False, True):  # the 2nd uninterrupted run is the control (replay determinism)
         reset()
         rec = []
         for t in range(args.steps):
@@ -83,10 +83,16 @@ def park_test(args, mesh, st, ds, gdir, B):
             rec.append((lg, st.decode.get(0)[:B].clone()))
         outs.append(rec)
     ds.release()
-    same = all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(*outs))
+    for name, o in (("control", outs[1]), ("parked", outs[2])):
+        for t, (a, b) in enumerate(zip(outs[0], o)):
+            if not (torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])):
+                print(f"  {name} step {t}: logits max|diff| {float((a[0] - b[0]).abs().nan_to_num(1e30).max()):.4g}, "
+                      f"rows equal {torch.equal(a[1], b[1])}", flush=True)  # fmt: skip
+    det = all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(outs[0], outs[1]))
+    same = det and all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(outs[0], outs[2]))
     print(f"park test: {args.steps} steps, park after {args.steps // 2}: park {times['park_s'] * 1e3:.0f} ms, restore "
           f"{times['restore_s'] * 1e3:.0f} ms, {len(ds.l1_tensors())} L1 tensors; parked run "
-          f"{'BITWISE IDENTICAL' if same else 'DIFFERS'} to the uninterrupted run", flush=True)  # fmt: skip
+          f"{'BITWISE IDENTICAL' if same else 'DIFFERS'} to the uninterrupted run (control rerun identical: {det})", flush=True)  # fmt: skip
     return same, times
 
 
