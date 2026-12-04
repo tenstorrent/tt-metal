@@ -205,9 +205,13 @@ R3's affinity cannot help, because every range has the same per-bank mix.
 - **Page walk.** The reader and writer share one page walk (`kernels/aten_typecast_page_walk.hpp`): two segments,
   each taking runs of `group` consecutive pages and skipping `nb − group`. `group` and `skip` are compile-time;
   `group = nb` (skip 0) compiles to R3's contiguous, bank-staggered walk exactly.
-- **Gate.** The grouped order applies only to DRAM input, and only when `tiles_per_core > group`, which is where a
-  contiguous range must span several groups. Every shape with ≤ 4 tiles per core (all golden and Qwen3 prefill cells)
-  keeps R3's split word for word.
+- **Gate (Perf 2).** The grouped order applies to DRAM input from `BANK_AFFINITY_MIN_TILES` (2) tiles per core. R5
+  gated it at `tiles_per_core > group`, on the belief that a shorter contiguous range sits inside one group; it does
+  not — a range of 2–4 pages straddles the DRAM columns whenever it crosses bank 3 → 4 or 7 → 0 (half the ranges at 3
+  tiles per core), and those pages go across the whole chip on NoC1. From 2 tiles per core: `(64, 4096)` f32 → f32
+  −11.5..−13.6%, bf16 → f32 −15.5%, every other cell flat. One carve-out, measured: at one tile per core (affinity off,
+  so the order only reshuffles pages over cores) grouping is +7.4% at `(3, 50, 200)` int32 → bf16 and +3.0% bf16 → f8,
+  so those cells keep contiguous pages.
 - **Rejected orders** (knobs kept):
   - `"bank"` (one bank per range) ties on write-heavy pairs but is +4–17% elsewhere: a bank's whole read stream turns
     into one or two columns.
@@ -281,7 +285,7 @@ Measured on BH p150b at (1, 1, 2048, 2048), device kernel µs (contiguous → co
 |-------|-------|
 | Work unit | a block: `block_tiles` consecutive tiles of the flattened `tile` axis |
 | Grid | `grid = device.compute_with_storage_grid_size()`, `grid_cores = grid.x * grid.y`; the core set is `ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True)`, iterated with `ttnn.corerange_to_cores(core_set, None, True)` |
-| Per-core work | range *k* is positions `[k * tiles_per_core, ...)` (`core_tiles = min(tiles_per_core, num_tiles - k * tiles_per_core)`) of the page order: contiguous pages, or (R5, multi-block regime, DRAM input) the pages grouped by DRAM column (`core_segments`, `range_group`); `affinity_cores` picks the core that runs it |
+| Per-core work | range *k* is positions `[k * tiles_per_core, ...)` (`core_tiles = min(tiles_per_core, num_tiles - k * tiles_per_core)`) of the page order: contiguous pages, or (R5 / Perf 2, DRAM input) the pages grouped by DRAM column from 2 tiles per core (`core_segments`, `range_group`; Perf 2); `affinity_cores` picks the core that runs it |
 | Remainder | only the last core may be short; `num_blocks_this_core = ceil(core_tiles / block_tiles)`, `last_block_extent = core_tiles - (num_blocks_this_core - 1) * block_tiles` |
 | Tile geometry | `num_tiles = x.buffer_num_pages()`, which equals `prod(shape[:-2]) * ceil(H/32) * ceil(W/32)` per image (rank-1 `(W,)`: `H = 1`). Assert `out.buffer_num_pages() == num_tiles`. Never `floor` and never `batch*H // 32` |
 | Kernel binaries | **one** reader, **one** compute and **one** writer kernel descriptor over the whole core set. Every per-core quantity (`start_tile`, `core_tiles`, `num_blocks_this_core`) is a runtime arg; `block_tiles` is a runtime arg with one value for all cores. Compile-time args are only those uniform across cores (CB indices, the recipe id, accessor args) |

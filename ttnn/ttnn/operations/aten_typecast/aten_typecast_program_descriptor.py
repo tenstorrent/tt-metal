@@ -18,7 +18,8 @@ count, block extent, CB page counts, read depth, loop trip counts, walk offsets)
   BANK_AFFINITY        run each range on a core of the (row-major) core set near its banks' DRAM column
                        (from BANK_AFFINITY_MIN_TILES tiles per core)
   RANGE_ORDER          cut the ranges from the pages ordered by bank group (one DRAM column's banks by default), so
-                       a core reads and writes the banks of one DRAM column only (multi-block regime, DRAM input)
+                       a core reads and writes the banks of one DRAM column only (DRAM input, from
+                       BANK_AFFINITY_MIN_TILES tiles per core)
   AFFINITY_ROWS        BANK_AFFINITY's cost model for grouped ranges (route length vs column distance)
 
 Pipeline (Refinement 3): the reader keeps read_depth blocks in flight, one NoC transaction id per block, and pushes
@@ -54,12 +55,15 @@ BANK_AFFINITY = True
 # (1.25x at (1, 128, 1024) bfloat16 -> float32).
 BANK_AFFINITY_MIN_TILES = 2
 # Page order the ranges are cut from (core_segments, range_group): "page" (contiguous pages), "dram_column" (a range
-# cycles over the banks of one DRAM column) or "bank" (one bank per range). A grouped order applies to DRAM input when
-# a contiguous range would span more than one group (tiles_per_core > group, the multi-block regime); below that a
-# contiguous range already sits inside one group and the split is Refinement 3's. "dram_column" at (1, 1, 2048, 2048)
-# vs "page": -16% bfloat16 -> float32 and -8 to -9% on every equal-page pair (no NoC1 write route crosses the chip
-# between the DRAM columns any more), even on the read-heavy pairs; "bank" ties it on write-heavy pairs but is +4 to
-# +17% on the others (a bank's whole read stream turns into one or two columns).
+# cycles over the banks of one DRAM column) or "bank" (one bank per range). A grouped order applies to DRAM input from
+# BANK_AFFINITY_MIN_TILES tiles per core (range_group). "dram_column" at (1, 1, 2048, 2048) vs "page": -16% bfloat16 ->
+# float32 and -8 to -9% on every equal-page pair (no NoC1 write route crosses the chip between the DRAM columns any
+# more), even on the read-heavy pairs; "bank" ties it on write-heavy pairs but is +4 to +17% on the others (a bank's
+# whole read stream turns into one or two columns). Perf 2 (write_stream) moved the gate down from "more than a DRAM
+# column's banks per core" to 2 tiles per core: a contiguous range of 2..4 pages DOES straddle the two DRAM columns
+# whenever its pages cross bank 3 -> 4 or 7 -> 0 (half the ranges at 3 tiles per core), and those pages are written
+# across the whole chip on NoC1; (64, 4096) float32 -> float32 (3 tiles per core) -11.5..-13.6%, bfloat16 -> float32
+# -15.5%, every other cell flat.
 RANGE_ORDER = "dram_column"
 # Affinity cost model for grouped ranges: route length of both streams (rows and columns, weighted by bytes) when
 # on; the eastward column distance only (Refinement 3's model, always used for contiguous ranges) when off. Off: the
@@ -354,11 +358,16 @@ def range_group(order: str, anchor_xs: tuple, num_tiles: int, tiles_per_core: in
 
     "dram_column" groups the banks the device places in one DRAM column: consecutive banks with the same nearest worker
     column (anchor_xs, from get_optimal_dram_bank_to_logical_worker_assignment), when every column holds the same
-    number of consecutive banks. A group applies only to DRAM input (page p on bank p % nb) and only when a contiguous
-    range would span more than one group (tiles_per_core > group).
+    number of consecutive banks. A group applies only to DRAM input (page p on bank p % nb) and every range must fit two
+    groups (see below).
+
+    One carve-out, measured (Perf 2): below BANK_AFFINITY_MIN_TILES tiles per core (one tile per core) the grouped
+    order only reshuffles which core reads which page — affinity is off there, so no range is moved next to its
+    column — and it measured +7.4% at (3, 50, 200) int32 -> bfloat16 and +3.0% bfloat16 -> float8_e4m3fn (median of 3,
+    perf_experiments/_coordinator/test_range_gate.py), so those cells keep contiguous pages.
     """
     nb = len(anchor_xs)
-    if order == "page" or not dram_input:
+    if order == "page" or not dram_input or tiles_per_core < BANK_AFFINITY_MIN_TILES:
         return nb
     if order == "bank":
         group = 1
@@ -370,7 +379,7 @@ def range_group(order: str, anchor_xs: tuple, num_tiles: int, tiles_per_core: in
         raise ValueError(f"aten_typecast: unknown RANGE_ORDER {order!r}")
     # A range may span at most two groups: every group must hold at least a range's worth of pages.
     base, rem = divmod(num_tiles, nb)
-    if tiles_per_core <= group or tiles_per_core > group * base:
+    if tiles_per_core > group * base:
         return nb
     return group
 
