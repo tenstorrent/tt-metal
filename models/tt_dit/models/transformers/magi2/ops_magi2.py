@@ -329,7 +329,8 @@ class RefinerWindowLayout:
     pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
-                 block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1):  # fmt: skip
+                 block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1,
+                 side: bool = False):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
         `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
         quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
@@ -417,14 +418,36 @@ class RefinerWindowLayout:
         adj[:, is_tail] = True
         adj[is_tail, :] = True
         adj &= real[:, None] & real[None, :]
+        # a63 "side": the tail (text) Q blocks attend every key; instead of one unit per (head, text block) on the text
+        # shard's device (~40x a window block, all on that device), every device computes them over its own shard's
+        # keys as sparse_ring_sdpa side blocks (one per text block, mask row bps + j of each shard: that shard's real
+        # blocks) and the partials are merged (refiner_window_attention). Their own mask rows are emptied here.
+        tail_blocks = torch.nonzero(is_tail).squeeze(1)
+        tail_blocks = tail_blocks[torch.argsort(start[tail_blocks])]  # text order
+        self.side = bool(side) and len(tail_blocks) > 0
+        self.side_local, self.side_shard = [], -1
+        if self.side:
+            shards = {int(b) // self.bps for b in tail_blocks}
+            assert len(shards) == 1, f"text blocks on several shards {shards}"
+            self.side_shard = shards.pop()
+            self.side_local = [int(b) % self.bps for b in tail_blocks]
+            adj[is_tail, :] = False
+        n_side = len(self.side_local)
 
-        # Columns s*nb_pad + b; rows per shard padded to nb_pad.
+        # Columns s*nb_pad + b; rows per shard padded to nb_pad (a63: then the side rows).
         col_of_block = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
         mask = torch.zeros(sp * self.bps, sp * self.nb_pad, dtype=torch.int32)
         mask[:, col_of_block] = adj.to(torch.int32)
         mask = mask.view(sp, self.bps, sp * self.nb_pad)
-        self.mask = torch.zeros(sp, 1, self.nb_pad, sp * self.nb_pad, dtype=torch.int32)
+        rows = max(self.nb_pad, TILE * math.ceil((self.bps + n_side) / TILE)) if n_side else self.nb_pad
+        self.mask = torch.zeros(sp, 1, rows, sp * self.nb_pad, dtype=torch.int32)
         self.mask[:, 0, : self.bps] = mask
+        for s in range(sp):
+            own = torch.zeros(sp * self.nb_pad, dtype=torch.int32)
+            blocks = torch.arange(s * self.bps, (s + 1) * self.bps)
+            own[col_of_block[blocks]] = real[blocks].to(torch.int32)
+            for j in range(n_side):
+                self.mask[s, 0, self.bps + j] = own
         self.counts = torch.zeros(1, 1, 1, sp * self.nb_pad, dtype=torch.int32)
         self.counts[0, 0, 0, col_of_block] = count.to(torch.int32)
 
@@ -455,7 +478,13 @@ class RefinerWindowLayout:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        return {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        out = {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        if self.side:
+            # a63: page table of the text blocks' local block offsets (paged_fill_cache of the merged text rows)
+            pt = torch.tensor([self.side_local], dtype=torch.int32)
+            out["side"] = {"local": list(self.side_local), "shard": self.side_shard, "block": self.block,
+                           "page_table": _replicated(pt, mesh_device, ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)}  # fmt: skip
+        return out
 
 
 # a45: the fused all-gather's K / V output buffers. The CCL manager's ping-pong pair is keyed by shape, so K and V
@@ -508,7 +537,11 @@ def refiner_window_attention(
     else:
         buf_k = ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype)
         buf_v = ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype)
-    return ttnn.transformer.sparse_ring_sdpa(
+    side = routing.get("side")
+    side_kw = {}
+    if side is not None:
+        side_kw = side_inputs(q, side, ccl_manager, sp_axis)
+    out = ttnn.transformer.sparse_ring_sdpa(
         q,
         k,
         v,
@@ -529,4 +562,167 @@ def refiner_window_attention(
         use_column_major_ccl=True,
         block_size=routing.get("_block", SPARSE_BLOCK),
         block_counts=routing["block_counts"],
+        **side_kw,
     )
+    if side is None:
+        return out
+    ttnn.deallocate(side_kw["side_q"])
+    scale = program_config_scale(q)
+    merged = side_merge(side_kw["side_out"], side_kw["side_stats"], ccl_manager, sp_axis, scale)
+    if SIDE_CFG["heads"]:
+        side_write_heads(out, merged, side, sp_axis)
+        ttnn.deallocate(merged)
+        return out
+    return out, merged
+
+
+def side_write_heads(out: ttnn.Tensor, merged: ttnn.Tensor, side: dict, sp_axis: int) -> None:
+    """a63: the merged text rows (merged [1, H, Ts, D]) into the attention output out [1, H, R, D] at the text blocks,
+    in place, on the text shard's devices only: one paged_fill_cache into the [H * R / B, 1, B, D] view of out (block
+    h * R / B + b is block b of head h), input = merged as [1, 1, H * Ts, D] (block h * n + j), page table entry
+    h * R / B + local block of text block j."""
+    B = side["block"]
+    H, r, d = out.shape[1], out.shape[2], out.shape[3]
+    n = len(side["local"])
+    dev = out.device()
+    key = ("heads", H, r)
+    if key not in side:
+        shape = tuple(dev.shape)
+        coords = {ttnn.MeshCoordinate(i, c) for i in range(shape[0]) for c in range(shape[1])
+                  if (i, c)[sp_axis] == side["shard"]}  # fmt: skip
+        pt = torch.tensor([[h * (r // B) + b for h in range(H) for b in side["local"]]], dtype=torch.int32)
+        side[key] = (_replicated(pt, dev, ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), coords)
+    pt, coords = side[key]
+    cache = ttnn.view(out, ttnn.Shape([H * (r // B), 1, B, d]))
+    src = ttnn.view(merged, ttnn.Shape([1, 1, H * n * B, d]))
+    ttnn.experimental.paged_fill_cache(cache, src, pt, batch_idx=0, mesh_coords=coords)
+
+
+def program_config_scale(q: ttnn.Tensor) -> float:
+    """The op's default scale, D ** -0.5."""
+    return q.shape[3] ** -0.5
+
+
+# a63: side-query buffers per (device, shape): side_out / side_stats are written by the op, then gathered.
+_SIDE_POOL: dict = {}
+# a63: the side gathers by ttnn.all_gather (own semaphores and output) or the CCL manager's async op
+# "heads": the merged rows written into the head-split attention output by refiner_window_attention itself (one
+# paged_fill_cache, no TP gather), else returned for side_write after the heads are concatenated
+SIDE_CFG = {"ag": os.environ.get("MAGI2_RF_SIDE_AG", "0") == "1",
+            "heads": os.environ.get("MAGI2_RF_SIDE_HEADS", "1") == "1"}  # fmt: skip
+
+
+def _side_gather(ccl_manager, x: ttnn.Tensor, dim: int, axis: int) -> ttnn.Tensor:
+    from .layers_magi2 import all_gather
+
+    if SIDE_CFG["ag"]:
+        return ttnn.all_gather(x, dim, cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               num_links=ccl_manager.num_links, topology=ccl_manager.topology)  # fmt: skip
+    return all_gather(ccl_manager, x, dim=dim, mesh_axis=axis)
+
+
+def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
+    """a63: sparse_ring_sdpa side arguments for the text blocks (RefinerWindowLayout side): side_q = the text shard's
+    text Q blocks [1, H, n * B, D] on every device (sliced at their local blocks, gathered over the sequence axis,
+    the text shard's part kept), and the side_out / side_stats buffers."""
+    H, D = q.shape[1], q.shape[3]
+    B, loc = side["block"], side["local"]
+    parts = [ttnn.slice(q, [0, 0, b * B, 0], [1, H, (b + 1) * B, D]) for b in loc]
+    sq = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+    if len(parts) > 1:
+        for t in parts:
+            ttnn.deallocate(t)
+    g = _side_gather(ccl_manager, sq, 1, sp_axis)  # [1, sp * H, Ts, D], shard-major
+    ttnn.deallocate(sq)
+    s = side["shard"]
+    ts = len(loc) * B
+    side_q = ttnn.slice(g, [0, s * H, 0, 0], [1, (s + 1) * H, ts, D])
+    ttnn.deallocate(g)
+    dev = q.device()
+    key = (id(dev), H, ts, D)
+    bufs = _SIDE_POOL.get(key)
+    if bufs is None:
+        mk = lambda w: ttnn.allocate_tensor_on_device(ttnn.Shape([1, H, ts, w]), ttnn.bfloat16, ttnn.TILE_LAYOUT,  # noqa: E731
+                                                      dev, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        bufs = _SIDE_POOL[key] = (mk(D), mk(2 * TILE))
+    return {"side_q": side_q, "side_out": bufs[0], "side_stats": bufs[1]}
+
+
+def side_merge(side_out: ttnn.Tensor, side_stats: ttnn.Tensor, ccl_manager, sp_axis: int, scale: float) -> ttnn.Tensor:
+    """a63: merge the per-device side partials (each device's text-query attention over its own shard's keys) into
+    the text queries' attention, [1, H, Ts, D] bf16 on every device: O = sum_s w_s O_s / sum_s w_s with
+    w_s = l_s exp(scale (m_s - max_s m_s)) (m: column 0 of side_stats, l: column 32), in fp32."""
+    H, ts, D = side_out.shape[1], side_out.shape[2], side_out.shape[3]
+    go = _side_gather(ccl_manager, side_out, 1, sp_axis)  # [1, sp * H, Ts, D]
+    gs = _side_gather(ccl_manager, side_stats, 1, sp_axis)  # [1, sp * H, Ts, 64]
+    sp = go.shape[1] // H
+    go = ttnn.reshape(go, [sp, H, ts, D])
+    gs = ttnn.typecast(ttnn.reshape(gs, [sp, H, ts, 2 * TILE]), ttnn.float32)
+    m = ttnn.slice(gs, [0, 0, 0, 0], [sp, H, ts, 1])
+    l = ttnn.slice(gs, [0, 0, 0, TILE], [sp, H, ts, TILE + 1])
+    ttnn.deallocate(gs)
+    # a partial with no kept key (l = 0) takes no part in the max
+    m = ttnn.where(ttnn.gtz(l), m, -1.0e30)
+    mx = ttnn.max(m, dim=0, keepdim=True)  # [1, H, Ts, 1]
+    w = ttnn.multiply(l, ttnn.exp(ttnn.multiply(ttnn.subtract(m, mx), scale)))  # [sp, H, Ts, 1]
+    num = ttnn.sum(ttnn.multiply(ttnn.typecast(go, ttnn.float32), w), dim=0, keepdim=True)  # [1, H, Ts, D]
+    den = ttnn.sum(w, dim=0, keepdim=True)
+    for t in (go, m, l, mx, w):
+        ttnn.deallocate(t)
+    res = ttnn.typecast(ttnn.multiply(num, ttnn.reciprocal(den)), ttnn.bfloat16)
+    ttnn.deallocate(num)
+    ttnn.deallocate(den)
+    return res
+
+
+def side_write(out_concat: ttnn.Tensor, merged: ttnn.Tensor, side: dict, layout, rows: bool = False) -> None:
+    """a63: write the merged text rows (merged [1, H, Ts, D] bf16, this device's heads) into the heads-concatenated
+    attention output out_concat at the text blocks, on the text shard's devices only, in place (paged_fill_cache into
+    the [rows / B, 1, B, width] view of out_concat; page table = local block offsets).
+    TP layout (rows=False): out_concat [1, 1, rows of the shard, H * D] on every device of the shard.
+    Row-split layout (rows=True): out_concat [1, 1, shard rows / tp, tp * H * D] after the all-to-all: text block j
+    (local block b_j) is on TP rank b_j // (bps / tp) at block b_j % (bps / tp); the merged heads are gathered over
+    TP first."""
+    B = side["block"]
+    r, w = out_concat.shape[2], out_concat.shape[3]
+    dev = out_concat.device()
+    shape = tuple(dev.shape)
+    sp_axis, tp_axis = layout.sp_axis, 1 - layout.sp_axis
+    if rows:
+        g = _side_gather(layout.ccl_manager, merged, 1, tp_axis)  # [1, tp * H, Ts, D]
+        m2 = ttnn.experimental.nlp_concat_heads(g)  # [1, 1, Ts, tp * H * D]
+        ttnn.deallocate(g)
+    else:
+        m2 = ttnn.experimental.nlp_concat_heads(merged)  # [1, 1, Ts, H * D]
+    assert m2.shape[3] == w, (m2.shape, out_concat.shape)
+    cache = ttnn.view(out_concat, ttnn.Shape([r // B, 1, B, w]))
+    tp = shape[tp_axis] if rows else 1
+    part = r // B  # blocks per device part of the shard
+    key = ("pt", rows, part)
+    if key not in side:
+        tables = []
+        groups: dict = {}
+        for j, b in enumerate(side["local"]):
+            t, off = divmod(b, part) if rows else (None, b)
+            groups.setdefault(t, []).append((j, off))
+        for t, items in groups.items():
+            coords = set()
+            for i in range(shape[0]):
+                for c in range(shape[1]):
+                    ij = (i, c)
+                    if ij[sp_axis] == side["shard"] and (t is None or ij[tp_axis] == t):
+                        coords.add(ttnn.MeshCoordinate(i, c))
+            pt = _replicated(torch.tensor([[off for _, off in items]], dtype=torch.int32), dev, ttnn.int32,
+                             layout=ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            tables.append(([j for j, _ in items], pt, coords))
+        side[key] = tables
+    for js, pt, coords in side[key]:
+        if js == list(range(js[0], js[0] + len(js))):
+            src = m2 if len(js) * B == m2.shape[2] else ttnn.slice(m2, [0, 0, js[0] * B, 0], [1, 1, (js[-1] + 1) * B, w])
+        else:
+            parts = [ttnn.slice(m2, [0, 0, j * B, 0], [1, 1, (j + 1) * B, w]) for j in js]
+            src = ttnn.concat(parts, dim=2)
+        ttnn.experimental.paged_fill_cache(cache, src, pt, batch_idx=0, mesh_coords=coords)
+        if src is not m2:
+            ttnn.deallocate(src)
+    ttnn.deallocate(m2)

@@ -25,6 +25,22 @@ inline void flush_stores(Ptr p, uint32_t i) {
     (void)p[i];
 }
 
+// a63: with GQA sharing (static unit order, no balancing) the side blocks (chunks side_first .. nqc - 1, each several
+// window blocks of work) are spread over a head's positions instead of ending it on one core: position
+// (2j + 1) nqc / (2 n_side) holds side chunk side_first + j, the other positions the local chunks in order.
+inline uint32_t side_spread_chunk(uint32_t pos, uint32_t nqc, uint32_t side_first) {
+    const uint32_t n_side = nqc - side_first;
+    uint32_t before = 0;
+    for (uint32_t j = 0; j < n_side; ++j) {
+        const uint32_t p = ((2 * j + 1) * nqc) / (2 * n_side);
+        if (p == pos) {
+            return side_first + j;
+        }
+        before += p < pos ? 1u : 0u;
+    }
+    return pos - before;
+}
+
 // A unit's cost: its kept blocks holding a real token plus kUnitCost, capped at kMaxUnitCost.
 constexpr uint32_t kUnitCost = 24;
 constexpr uint32_t kMaxUnitCost = 4095;

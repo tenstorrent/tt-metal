@@ -344,10 +344,18 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
         for t in (q_r, k_r, v_r):
             ttnn.deallocate(t)
     att_out = att.attend_heads(q_h, k_h, v_h, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+    side_rows = None
+    if isinstance(att_out, tuple):  # a63: (attention, merged text rows of this device's heads)
+        att_out, side_rows = att_out
     o_r = all_to_all(lay, att_out, in_dim=1, out_dim=2)
     ttnn.deallocate(att_out)
     out = ttnn.experimental.nlp_concat_heads(o_r)
     ttnn.deallocate(o_r)
+    if side_rows is not None:
+        from .ops_magi2 import side_write
+
+        side_write(out, side_rows, att._side, lay, rows=True)
+        ttnn.deallocate(side_rows)
     gate = ttnn.matmul(g, rw.expand, dtype=ttnn.float32, compute_kernel_config=rw.gate_compute)
     ttnn.deallocate(g)
     gated = att.gate_out(out, gate)

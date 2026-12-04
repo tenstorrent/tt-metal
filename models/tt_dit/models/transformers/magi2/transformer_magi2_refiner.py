@@ -119,6 +119,13 @@ RF["qkva2a"] = os.environ.get("MAGI2_RF_QKVA2A", "0") == "1"
 # are exact zeros), pad rows differ (ignored by the attention's block counts)
 # default on with MAGI2_REFINER_FAST (254749, functional node: 8.96 -> 8.34 s per CFG pass, velocity PCC 0.999993)
 RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
+# a63 "side": the text (tail) Q blocks as sparse_ring_sdpa side queries: every device computes them over its own
+# shard's keys (one partial per device, merged with the stored max / sum: lossless up to accumulation order) instead
+# of the text shard's device computing them over every key (~40x a window block each, on one device). Fixed when a
+# RefinerSequence is made. Default on with MAGI2_REFINER_FAST (255386, 160 W, alternated A/B: CFG pass 8.23 -> 7.51 s
+# lossless, 5.90 -> 5.23 s LP; velocity PCC vs off 0.999994; layer vs CPU unchanged; refined pipeline CLIP 33.09 vs
+# 33.20 on the same inputs, 255497).
+RF["side"] = os.environ.get("MAGI2_RF_SIDE", _d) == "1"
 
 
 def _set_chains() -> None:
@@ -242,8 +249,16 @@ class RefinerAttention(Module):
                                                                transpose_k_heads=False)  # fmt: skip
         ttnn.deallocate(qkv)
         att = self.attend_heads(q_h, k_h, v_h, rope, masks, routing, logical_n)
+        side_rows = None
+        if isinstance(att, tuple):  # a63: (attention, merged text rows)
+            att, side_rows = att
         out = ttnn.experimental.nlp_concat_heads(att)
         ttnn.deallocate(att)
+        if side_rows is not None:
+            from .ops_magi2 import side_write
+
+            side_write(out, side_rows, self._side, self.layout)
+            ttnn.deallocate(side_rows)
         gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         ttnn.deallocate(g)
         gated = self.gate_out(out, gate)
@@ -298,6 +313,9 @@ class RefinerAttention(Module):
             routing = by[hc]
         _set_chains()
         outs = []
+        side = routing.get("side")
+        assert side is None or hc == self.hq, "a63 side queries: one sparse_ring_sdpa call for every q head"
+        self._side = side
         for a in range(0, self.hq, hc):
             sl = (lambda t: ttnn.slice(t, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM])) if hc < self.hq else (lambda t: t)
             if gqa:
@@ -314,6 +332,8 @@ class RefinerAttention(Module):
             ttnn.synchronize_device(self.layout.mesh_device)
         for t in (q, k, v):
             ttnn.deallocate(t)
+        if side is not None:
+            return outs[0]  # (attention, merged text rows)
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
 
     @staticmethod
@@ -415,7 +435,8 @@ class RefinerSequence:
         natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=RF["spread"],
-                                        spread_parts=layout.tp if RF.get("mmsplit") else 1)  # fmt: skip
+                                        spread_parts=layout.tp if RF.get("mmsplit") else 1,
+                                        side=RF.get("side", False))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
