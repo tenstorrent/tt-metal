@@ -403,6 +403,11 @@ FORCE_INLINE void mmark(uint32_t i) {  // probe: MATH-thread wall clock (word 64
 #endif
 }
 
+template <VectorMode VM>
+FORCE_INLINE void silu_vm(uint32_t idst) {  // silu_tile with a vector mode (rows 0-15 only: half the SFPU passes)
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), idst, VM));
+}
+
 template <class C>
 FORCE_INLINE void red() {
     // SFPU work on the top 16 rows only when the fp32 tiles are [16, 32] (TR <= 16: rows >= 16 are junk)
@@ -421,7 +426,7 @@ FORCE_INLINE void red() {
         add_binary_tile(0, 1, 0, VM);
         add_binary_tile(2, 3, 2, VM);
         silu_tile_init();
-        silu_tile(0);
+        silu_vm<VM>(0);
         mmark(29);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0, VM);
@@ -442,7 +447,7 @@ FORCE_INLINE void red() {
             }
         }
         silu_tile_init();
-        silu_tile(0);
+        silu_vm<VM>(0);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0, VM);
         copy_init(C::CB_WT);
