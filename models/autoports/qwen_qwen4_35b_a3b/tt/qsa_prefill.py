@@ -109,6 +109,8 @@ class QsaPrefill:
                                                               math_approx_mode=False, fp32_dest_acc_en=True,
                                                               packer_l1_acc=False)  # fmt: skip
         self._plan_key = None
+        # allocated here (before any decode trace capture), not lazily inside a call: persistent tensors only
+        self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         self.prof = None  # {} -> per-section device time (synchronizes between sections: timing runs only)
 
     def _mark(self, name):
@@ -187,8 +189,6 @@ class QsaPrefill:
 
     def _dummy(self):
         """a small device tensor (generic_op wants >= 1 input besides the output)"""
-        if getattr(self, "_dummy_t", None) is None:
-            self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         return self._dummy_t
 
     def _table(self, ent: torch.Tensor):
