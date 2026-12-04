@@ -205,10 +205,28 @@ static bool is_same_activation(const UnaryWithParam& lhs, const UnaryWithParam& 
         case UnaryOpType::HARDTANH:
         case UnaryOpType::SELU:
         case UnaryOpType::SOFTPLUS: {
-            const auto lhs_kernel = utilities::get_activation_params(lhs);
-            const auto rhs_kernel = utilities::get_activation_params(rhs);
+            const auto kernel_params = [](const UnaryWithParam& activation) {
+                auto params = utilities::get_activation_params(activation);
+                // The kernel runs every sigmoid vector mode other than R and C as RC, including the 0 of a
+                // sigmoid given without parameters.
+                using ttnn::operations::unary::VecMode;
+                if (activation.op_type == UnaryOpType::SIGMOID && params.param0 != static_cast<uint32_t>(VecMode::R) &&
+                    params.param0 != static_cast<uint32_t>(VecMode::C)) {
+                    params.param0 = static_cast<uint32_t>(VecMode::RC);
+                }
+                return params;
+            };
+            const auto lhs_kernel = kernel_params(lhs);
+            const auto rhs_kernel = kernel_params(rhs);
             return lhs_kernel.type == rhs_kernel.type && lhs_kernel.param0 == rhs_kernel.param0 &&
                    lhs_kernel.param1 == rhs_kernel.param1 && lhs_kernel.param2 == rhs_kernel.param2;
+        }
+        case UnaryOpType::GELU_TANH: {
+            // Only the unified config fuses GELU_TANH, through the unary op's code: a first parameter that is missing
+            // or 0 is the accurate version, any other value the fast one.
+            const bool lhs_fast = !lhs.params.empty() && lhs.params.front() != 0.0f;
+            const bool rhs_fast = !rhs.params.empty() && rhs.params.front() != 0.0f;
+            return lhs_fast == rhs_fast;
         }
         default: return false;
     }

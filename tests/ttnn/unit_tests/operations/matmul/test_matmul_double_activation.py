@@ -88,12 +88,24 @@ def test_different_activations_in_both_is_an_error(device, op, expect_error):
         _run(op, a_t, b_t, program_config=_1d_config(SILU), activation="relu")
 
 
-def test_gelu_without_params_is_the_same_as_gelu_string(device):
-    """GELU with no parameters and "gelu" (GELU with 0) give the kernel the same parameters."""
+@pytest.mark.parametrize(
+    "op_type, activation, golden",
+    [
+        # "gelu" is GELU with 0: the exact version, as for GELU without parameters.
+        (ttnn.UnaryOpType.GELU, "gelu", torch.nn.functional.gelu),
+        # "gelu_tanh" has no parameters; GELU_TANH without parameters is the accurate version.
+        (ttnn.UnaryOpType.GELU_TANH, "gelu_tanh", lambda x: torch.nn.functional.gelu(x, approximate="tanh")),
+        # "sigmoid" is SIGMOID with vector mode RC, the mode the kernel runs a sigmoid without parameters in.
+        (ttnn.UnaryOpType.SIGMOID, "sigmoid", torch.sigmoid),
+    ],
+    ids=["gelu", "gelu_tanh", "sigmoid"],
+)
+def test_activation_without_params_is_the_same_as_its_string(device, op_type, activation, golden):
+    """An activation without parameters and its string, which gives parameters, run the same kernel."""
     a, b, a_t, b_t = _inputs(device)
-    config = _1d_config(ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU))
-    output = _run("linear", a_t, b_t, program_config=config, activation="gelu")
-    _assert_applied_once(output, a.float() @ b.float(), torch.nn.functional.gelu)
+    config = _1d_config(ttnn.UnaryWithParam(op_type))
+    output = _run("linear", a_t, b_t, program_config=config, activation=activation)
+    _assert_applied_once(output, a.float() @ b.float(), golden)
 
 
 def test_approximate_gelu_and_gelu_string_are_different(device, expect_error):
