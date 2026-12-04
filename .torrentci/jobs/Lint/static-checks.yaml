@@ -32,13 +32,10 @@ jobs:
       - id: check
         kind: shell
         shell:
+          shell: bash
           run:
-            # The script uses bash syntax and the step shell is /bin/sh, so it runs under bash -e.
             - |
-              cat > /tmp/check.sh <<'SCRIPT'
               if (( $(find tt_metal/kernels/ -type f | wc -l) > 8 )); then exit 1; fi
-              SCRIPT
-              bash -e /tmp/check.sh
   - id: check-forbidden-imports
     name: Check forbidden imports
     description: Check ttnn and tt_eager constructs are not used in tt_metal tests
@@ -63,15 +60,12 @@ jobs:
       - id: check
         kind: shell
         shell:
+          shell: bash
           run:
-            # The script uses bash syntax and the step shell is /bin/sh, so it runs under bash -e.
             - |
-              cat > /tmp/check.sh <<'SCRIPT'
               if (( $(grep -Rnw 'tests/tt_metal' -e 'ttnn' | wc -l ) > 32 )); then exit 1; fi
               if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_lib' | wc -l ) > 0 )); then exit 1; fi
               if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_eager' | wc -l ) > 10 )); then exit 1; fi
-              SCRIPT
-              bash -e /tmp/check.sh
   - id: check-symlinks-valid
     name: Check symlinks valid
     description: Check the tree's tracked symlinks are not broken
@@ -96,16 +90,14 @@ jobs:
       - id: check
         kind: shell
         shell:
+          shell: bash
           run:
             # TorrentCI checks out every submodule, so a `find -type l` walk would also
             # cover submodule trees (umd's compile_commands.json points into a build
             # tree). Only the superproject's tracked symlinks count, and a target inside a
             # submodule counts as broken, so the result does not depend on submodule
             # contents. Paths are NUL-separated so names with spaces work.
-            # The script uses bash syntax and the step shell is /bin/sh, so it runs under bash -e.
             - |
-              cat > /tmp/check.sh <<'SCRIPT'
-              set -euo pipefail
               top=$(pwd -P)
               subs=()
               while IFS= read -r -d '' rec; do subs+=("${rec#*$'\n'}"); done < <(git config -z -f .gitmodules --get-regexp '\.path$' || true)
@@ -120,8 +112,6 @@ jobs:
               done < <(git ls-files -s -z)
               if [ ${#broken[@]} -gt 0 ]; then echo "Broken symlinks found:"; printf '%s\n' "${broken[@]}"; exit 1; fi
               echo "All symlinks are valid."
-              SCRIPT
-              bash -e /tmp/check.sh
   - id: check-sweeps-workflow
     name: Check sweeps workflow
     description: Check the sweeps workflow option count against the sweep file count
@@ -146,14 +136,11 @@ jobs:
       - id: check
         kind: shell
         shell:
+          shell: bash
           run:
-            # The script uses bash syntax and the step shell is /bin/sh, so it runs under bash -e.
             - |
-              cat > /tmp/check.sh <<'SCRIPT'
               python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q pyyaml
               /tmp/venv/bin/python tests/sweep_framework/framework/sweeps_workflow_verification.py
-              SCRIPT
-              bash -e /tmp/check.sh
   - id: check-interleaved-addr-gen-usage
     name: Check InterleavedAddrGen usage
     description: Check changed C/C++ files add no InterleavedAddrGen usages against HEAD^
@@ -178,12 +165,10 @@ jobs:
       - id: check
         kind: shell
         shell:
+          shell: bash
           run:
             # On a merge-queue entry HEAD^ is the queue base, so the diff is the entry's own change.
-            # The script uses bash syntax and the step shell is /bin/sh, so it runs under bash -e.
             - |
-              cat > /tmp/check.sh <<'SCRIPT'
-              set -euo pipefail
               BASE_REF="HEAD^"
 
               declare -A OLD_FOR_NEW
@@ -240,5 +225,3 @@ jobs:
               else
                 echo "✅ No increase in InterleavedAddrGen usages found in changed files."
               fi
-              SCRIPT
-              bash -e /tmp/check.sh
