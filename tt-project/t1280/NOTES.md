@@ -49,7 +49,43 @@ Plan: `ex4s-10-f8-2p-s44-w,ex4s-10-f8-2p-s44,ex4s-10-f8-2e-s44,ex4s-10-f8-2p-s42
 No per-pass sampler switch exists in the tree (only MINIMAX_H3_SAMPLER, policy.py:311-322), so the optional mixed
 clip (LCM small pass, Euler full pass) is not rendered: it would need a code change.
 
+## Update 2 (16:50 PST 12-03): head and sound row
+
+- Head: jobs 542 and 543 were already in the line on ltx-rt 51a4e808fa4c, so no resubmit. The tip 68ead95632ea is one
+  commit on top (the learned upscaler pads frame counts that do not fill the mesh columns; a shape it cannot run
+  renders one pass with a log line). The 10 s 1344x768 shape fills the columns, so by the code the pair's clips take
+  the same path on both heads. Named in RULE-8P3.txt's addendum (16:53 PST, before any clip; first 4524 bytes still
+  2432f7da..., whole file now 76313271ce6e835ed7563afc332647caac54caa74b1fe1655c5027c5d675567e), in the table and
+  page header (k8p3.py HEADLINE) and to be named in each report.
+- Sound row: k8p3.py now prints per clip and sampler the samples at full scale (|x| >= 0.999, as
+  t1253/measure1253.py counts them) and the peak, and one line per cell saying whether Euler changes the count.
+
+## Detached jobs of run 4655
+
+- `pair-eros`, `pair-mystic`: the chains (rc files in state/runs/4655/).
+- `post-eros`, `post-mystic`: `waitpost8p3.sh <chain> <label>` waits for the chain's `.done`, then runs
+  `post8p3.sh <label> all` through fasth3-cpu. Logs `state/runs/4655/post-eros.log`, `post-mystic.log`; rows in
+  `/home/smarton/fasth3/private/stream-split/euler/web-8plus3/rows/rows-<label>.txt`.
+
 ## Next step
+
+When `state/runs/4655/post-eros.rc` exists: read `post-eros.log` and `web-8plus3/rows/rows-v1te.txt` (if the job
+failed: last 20 lines of `/home/smarton/fasth3/data/t1280/out/v1te/run.log` and its first error line), look at
+`web-8plus3/crops/eros-*-f6.png, -f12.png, -f24.png` and `-head.png`, write the look into
+`web-8plus3/rows/look-eros.txt`, rerun `k8p3.py table` and `k8p3.py page`, then report ErosMax: `ttp notify` in
+numbered parts under 2000 characters (verdict first, rows, crops folder, page, limits, head 51a4e808fa4c and the
+one-line difference, the sound line), `ttp note "pair: ..."`, on a PASS the keys there and in one
+`ttp note --to sulphur` (MINIMAX_H3_SAMPLER=euler per request, policy.py:311-322; the other five keys unchanged;
+Mystic keeps H3_SOL_DENSE_JOB=1; program_cache_misses of the first Euler clip; text jobs not tested). No seconds.
+Then the same for Mystic (`post-mystic.rc`, rows-v1tm025.txt, look-mystic.txt). Then VBench on
+`web-8plus3/clips/*.mp4` (fasth3-score --list, detached; rows/vbench.txt), then arm S (chains not named `pair*`,
+at most 3 jobs, cut ex2 first), and hand off waiting on arm S's first job with PAIR-V/K/H/X/B lines first.
+
+Arm S plan sketch (tokens as task 1271's job 518 ran them; per seed LCM warm-up is not needed, one warm-up per arm):
+`ex4fl-10-f4r2-2e-s44-w, ex4fl-10-f4-eu-s44-w`, then per seed `...-f4-eu-sN-c1, -c2, ...-f4r2-2e-sN-c1, -c2`
+for N = 44, 42, 43, 45, 46 on ex4fl and 44, 42 on ex2fl. Seconds by rule #866 (each arm's first clip dropped).
+
+## Old next step (before update 2)
 
 When `t1280/pair-eros.done` exists: `bash t1280/post8p3.sh v1te all`, look at the crops, report ErosMax
 (ttp notify in parts, `ttp note "pair: ..."`, on a pass one `ttp note --to sulphur`). The same for

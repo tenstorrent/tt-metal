@@ -49,3 +49,14 @@ and three cells); the rest of RULE-EULER.txt (arm S, the 4+2 stream confirm) sta
   flicker on the hedgehog cells (frames 24 to the end), one sound row per clip (loudness, clipping), the mean luma
   curve, and the VBench rows added later (a miss there is reported, never dropped).
   The rule is not rewritten after the result. Only start-picture jobs are rendered: text jobs are not tested.
+
+ADDENDUM (added 16:53 PST 12-03, before any clip of the pair existed; it changes no pass or miss line above; the
+text above this line is the first 4524 bytes of this file, sha256 2432f7da06e5409a0c15fc3a0217a4a1be26852b9cc993e5a3206a34e590aace)
+  Head: both jobs (blx04 jobs 542 and 543) render on ltx-rt commit 51a4e808fa4c. They were in the broker's line on it
+  before the order to use the ltx-rt tip 68ead95632ea came, and are not resubmitted. The tip adds one commit to that
+  head (68ead95632ea): the two-pass recipe's learned upscaler pads frame counts that do not fill the mesh columns, and
+  a shape it cannot run renders one pass with a log line. The 10 s 1344x768 shape fills the columns (it ran with the
+  learned upscaler before that commit), so by the code these clips add no padding frame and take the same path on both
+  heads; they are not re-rendered on the tip. Each report names the head 51a4e808fa4c.
+  Sound row (for information, as above): per clip and sampler the count of samples at full scale (|x| >= 0.999, as task
+  1253 counted them) and the peak, and whether Euler changes the count.

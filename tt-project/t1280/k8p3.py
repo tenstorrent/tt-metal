@@ -28,6 +28,12 @@ X = Path("/home/smarton/fasth3/private/stream-split/euler/web-8plus3")
 RO = Path("/home/smarton/fasth3/data/t1280")
 PIC = RO / "frames"
 COMMIT = "51a4e808fa4c"
+TIP = "68ead95632ea"
+HEADLINE = [f"Head: ltx-rt {COMMIT} (both jobs were in the broker's line on it before the order to use tip {TIP} came; not",
+            f"resubmitted). The tip adds one commit ({TIP}): the learned upscaler pads frame counts that do not fill the",
+            "mesh columns, and a shape it cannot run renders one pass with a log line. The 10 s 1344x768 shape fills the",
+            "columns (it ran before that commit), so by the code these clips add no padding frame and take the same path",
+            "on both heads; they were not re-rendered on the tip."]
 MODELS = {"v1te": ("ErosMax (v1t.safetensors)", "pair-eros", "eros"), "v1tm025": ("Mystic 0.25 (v1tm025.safetensors)", "pair-mystic", "mystic")}
 CELLS = [("ex4-s44", "ex4", 44, "hedgehog ex4, seed 44"), ("ex4-s42", "ex4", 42, "hedgehog ex4, seed 42"),
          ("ex2-s44", "ex2", 44, "ex2 (young man at the beach bar), seed 44")]
@@ -94,7 +100,8 @@ def sound(c):
     d = {"seconds": float(a.shape[0] / rate) if rate else None, "channels": int(a.shape[1]),
          "rms_dbfs": float(20 * math.log10(max(float(np.sqrt((a ** 2).mean())), 1e-9))),
          "peak_dbfs": float(20 * math.log10(max(float(np.abs(a).max()), 1e-9))),
-         "clipped_share": float((np.abs(a) >= 0.999).mean())}
+         "peak": float(np.abs(a).max()), "full_scale_samples": int((np.abs(a) >= 0.999).sum()),
+         "clipped_share": float((np.abs(a) >= 0.999).mean())}  # full scale as task 1253 counted it: |x| >= 0.999
     if c.mp4.exists():
         e = subprocess.run(["ffmpeg", "-nostats", "-i", str(c.mp4), "-map", "0:a:0", "-af", "ebur128", "-f", "null", "-"],
                            capture_output=True, text=True).stderr
@@ -255,8 +262,13 @@ def do_rows(L):
                 print(f"i {key} {arm:5s} sound: none kept")
                 continue
             lu = "no export yet" if "lufs" not in s else "not read" if s["lufs"] is None else f"{s['lufs']:.1f} LUFS"
-            print(f"i {key} {arm:5s} sound: loudness {lu}, RMS {s['rms_dbfs']:.1f} dBFS, peak {s['peak_dbfs']:.1f} dBFS, "
-                  f"clipped samples {100 * s['clipped_share']:.3f}%, {s['seconds']:.2f} s, {s['channels']} ch")
+            print(f"i {key} {arm:5s} sound: samples at full scale (|x| >= 0.999) {s['full_scale_samples']}, peak {s['peak']:.3f} "
+                  f"({s['peak_dbfs']:.1f} dBFS), loudness {lu}, RMS {s['rms_dbfs']:.1f} dBFS, {s['seconds']:.2f} s, {s['channels']} ch")
+        sl, se = r["LCM"]["sound"], r["Euler"]["sound"]
+        if not sl.get("missing") and not se.get("missing"):
+            nl, ne = sl["full_scale_samples"], se["full_scale_samples"]
+            say = "Euler does not change it" if nl == ne else "Euler has fewer" if ne < nl else "Euler has more"
+            print(f"i {key} sound, samples at full scale: LCM {nl}, Euler {ne} ({say}); peak LCM {sl['peak']:.3f}, Euler {se['peak']:.3f}")
         p = r["pair"]
         print(f"i {key} Euler against LCM, luma: PSNR mean {p['psnr_mean']:.2f} dB, min {p['psnr_min']:.2f}, frame 0 {p['psnr_f0']:.2f}; "
               f"PCC mean {p['pcc_mean']:.4f}, min {p['pcc_min']:.4f} (different samplers: not expected to match)")
@@ -353,7 +365,7 @@ def do_look(L):
 def do_table():
     out = ["TABLE-8P3: the served two-pass start-picture recipe (8 small + 3 full), LCM step (as served) against the Euler step",
            "Task 1280, order of user message id 2955. Rule: RULE-8P3.txt beside this file (sha256 in RULE-8P3.sha256), written",
-           "before any 8+3 Euler clip existed. Box blx04 (g15blx04) through its broker; tree = ltx-rt commit " + COMMIT + ".",
+           "before any 8+3 Euler clip existed. Box blx04 (g15blx04) through its broker.", *HEADLINE,
            "Arms differ in one request key only: MINIMAX_H3_SAMPLER=lcm | euler; same seed and noise per cell.",
            "Row letters: H head shift (px, dy > 0 is down), T texture, B brightness, i for information (never part of the verdict).",
            "No seconds are reported for this pair. Only start-picture jobs were rendered: text jobs are not tested.",
@@ -377,7 +389,7 @@ def do_page():
          "<style>body{font:14px sans-serif;margin:16px;max-width:1400px}video,img{max-width:100%;display:block;margin:4px 0}"
          "pre{background:#f4f4f4;padding:8px;overflow-x:auto;font-size:12px}h2{margin-top:32px}</style>",
          "<h1>Served two-pass start-picture recipe (8 small + 3 full): LCM step (as served) against the Euler step</h1>",
-         f"<p>Task 1280, order of user message id 2955. Box blx04 (g15blx04) through its broker, tree = ltx-rt commit {COMMIT}. "
+         f"<p>Task 1280, order of user message id 2955. Box blx04 (g15blx04) through its broker. {html.escape(' '.join(HEADLINE))} "
          "10 s (243 frames), 1344x768, 8 forwards, same noise per cell; the arms differ only in MINIMAX_H3_SAMPLER. "
          "Rule: <a href=RULE-8P3.txt>RULE-8P3.txt</a>, written before any clip. Table: <a href=TABLE-8P3.txt>TABLE-8P3.txt</a>. "
          "Measures are on the lossless frames; the videos are the served export recipe (x264 veryfast crf 17, no sharpen). "
