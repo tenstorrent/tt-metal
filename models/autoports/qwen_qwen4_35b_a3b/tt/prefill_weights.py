@@ -195,15 +195,16 @@ def build(layers, head: bool, root: str = ROOT, force: bool = False):
             print("head done", flush=True)
 
 
-def load(mesh, L, root: str = ROOT, names=None, pool=None):
-    """-> dict name -> mesh tensor (DRAM interleaved) + 'small' (torch dict). L: int or 'head'."""
+def load(mesh, L, root: str = ROOT, names=None, pool=None, skip=()):
+    """-> dict name -> mesh tensor (DRAM interleaved) + 'small' (torch dict). L: int or 'head'. skip: item names
+    not loaded (served: weights read from the decode copy)."""
     ttnn = _tt()
     ldir = os.path.join(root, L if isinstance(L, str) else f"layer_{L:02d}")
     man = json.load(open(os.path.join(ldir, "manifest.json")))
     assert man["version"] == VERSION, (ldir, man["version"])
     pool = pool or ThreadPoolExecutor(8)
     nd = mesh.get_num_devices()
-    want = {k: it for k, it in man["items"].items() if names is None or k in names}
+    want = {k: it for k, it in man["items"].items() if (names is None or k in names) and k not in skip}
     futs = {k: [pool.submit(ttnn.load_tensor, os.path.join(ldir, f)) for f in it["files"]] for k, it in want.items()}
     out = {}
     for k, fs in futs.items():

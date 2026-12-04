@@ -180,15 +180,20 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
-    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None):  # fmt: skip
+    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
         (reference) or None (loaded on first use). ple_dev: device n-gram table (served: the decode stage's
-        tt/mk/ple_stage.PleTable, one copy; tests: CompactPleTable) -> the lookup runs on device."""
+        tt/mk/ple_stage.PleTable, one copy; tests: CompactPleTable) -> the lookup runs on device. xp_banks: {L: the decode
+        Experts stage's bank tensor (tt/mk/experts.py, ks 2, expert e at slot e; served: one copy)} -> those layers'
+        expert weights are not loaded from the prefill cache."""
         self.mesh = mesh
         self.layers = list(layers)
         self.o = opts or Opts()
         t0 = time.time()
-        self.w = {L: PW.load(mesh, L, root) for L in self.layers}
+        xp_banks = xp_banks or {}
+        if xp_banks:
+            assert self.o.xp == "kernel", "decode expert banks need the experts kernel"
+        self.w = {L: PW.load(mesh, L, root, skip=("xp_gu", "xp_dn") if L in xp_banks else ()) for L in self.layers}
         if self.o.xp == "kernel":
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfCombineRM, PfExperts
@@ -197,7 +202,7 @@ class Prefill:
             conv = ExpertsToBank(mesh)
             for L in self.layers:
                 w = self.w[L]
-                w["xp_bank"] = conv(w.pop("xp_gu"), w.pop("xp_dn"))
+                w["xp_bank"] = xp_banks[L] if L in xp_banks else conv(w.pop("xp_gu"), w.pop("xp_dn"))
             ttnn.deallocate(conv.table)
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid)
             self.comb = PfCombine(mesh)

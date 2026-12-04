@@ -75,6 +75,12 @@ def main():
     ap.add_argument("--xp", default="kernel", choices=["kernel", "loop"])
     ap.add_argument("--gr-fid", default="hifi4")
     ap.add_argument("--router-fp32", action="store_true")
+    ap.add_argument(
+        "--xp-src",
+        default="cache",
+        choices=["cache", "decode"],
+        help="expert weights: prefill cache relaid on device, or a decode-built bank tensor (+ shared row)",
+    )
     ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
     idx = json.load(open(os.path.join(GOLD, "index.json")))
@@ -106,8 +112,21 @@ def main():
                 host_tab = Checkpoint().ngram_table()
                 rows_all = M.ngram_ids(cfg, ids, torch.full((2,), cfg.eos, dtype=torch.long), lw)
                 ple_dev = CompactPleTable(mesh, host_tab, rows_all)
+            xp_banks = None
+            if a.xp_src == "decode":  # the decode MoE stage's tensor: 256 routed experts + the shared one at slot 256
+                from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_weights import moe_chip
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import bank_tensor
+
+                lw = Checkpoint().layer(L)
+                ms = [moe_chip(lw, c) for c in range(4)]
+                gus = [torch.cat([m["xp_gu"].float(), m["sh_gu"][None]]) for m in ms]
+                dns = [torch.cat([m["xp_dn"].float(), m["sh_dn"][None]]) for m in ms]
+                xp_banks = {L: bank_tensor(mesh, gus, dns)}
+                del gus, dns, ms, lw
             pf = PF.Prefill(
                 mesh,
+                xp_banks=xp_banks,
                 layers=[L],
                 head=False,
                 qsa=qsa,
