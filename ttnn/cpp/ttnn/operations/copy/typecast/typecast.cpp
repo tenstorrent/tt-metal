@@ -40,14 +40,13 @@ Tensor typecast_on_device(
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const std::optional<Layout>& output_layout = std::nullopt,
-    const bool tile_padding_is_zero = false) {
+    const std::optional<Layout>& output_layout = std::nullopt) {
     const DataType input_dtype = input_tensor.dtype();
     // Zero the implicit tile padding before packing to a block-float format: the pack reads whole
     // 16-lane blocks, padding included. The fill writes in place, so it must run on a copy to keep
     // the caller's tensor untouched. Block-aligned widths take the direct path unchanged.
     Tensor typecast_input = input_tensor;
-    if (!tile_padding_is_zero && needs_zeroed_tile_padding(input_tensor, output_dtype)) {
+    if (needs_zeroed_tile_padding(input_tensor, output_dtype)) {
         typecast_input = ttnn::clone(input_tensor, std::nullopt, std::nullopt, std::nullopt, sub_core_grids);
         typecast_input = ttnn::fill_implicit_tile_padding(typecast_input, 0.0f, std::nullopt, sub_core_grids);
     }
@@ -108,9 +107,10 @@ Tensor typecast_device(
 }
 
 // Padded device tilize takes no 8-bit integers; they are widened first, which keeps every value.
-DataType tilizable_dtype(DataType dtype) {
+// Quasar rejects UINT16 as a typecast output, so UINT8 widens to INT32 there.
+DataType tilizable_dtype(DataType dtype, tt::ARCH arch) {
     if (dtype == DataType::UINT8) {
-        return DataType::UINT16;
+        return arch == tt::ARCH::QUASAR ? DataType::INT32 : DataType::UINT16;
     }
     if (dtype == DataType::INT8) {
         return DataType::INT32;
@@ -152,15 +152,14 @@ Tensor typecast_layout_change(
         input_tensor.tensor_spec(),
         output_spec);
     if (output_layout == Layout::TILE) {
-        const auto tilize_dtype = tilizable_dtype(input_tensor.dtype());
+        const auto tilize_dtype = tilizable_dtype(input_tensor.dtype(), input_tensor.device()->arch());
         const auto tilize_input =
             tilize_dtype == input_tensor.dtype()
                 ? input_tensor
                 : typecast_device(input_tensor, tilize_dtype, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, std::nullopt);
-        // to_layout pads with zeros, so the block-float padding fill is skipped.
+        // to_layout preserves existing row-major padding, so the typecast keeps its padding sanitization.
         const auto tiled = ttnn::to_layout(tilize_input, Layout::TILE, std::nullopt, ttnn::DRAM_MEMORY_CONFIG);
-        return typecast_on_device(
-            tiled, output_dtype, output_memory_config, optional_output_tensor, std::nullopt, std::nullopt, true);
+        return typecast_on_device(tiled, output_dtype, output_memory_config, optional_output_tensor, std::nullopt);
     }
     const auto cast = typecast_device(input_tensor, output_dtype, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, std::nullopt);
     if (output_dtype == DataType::INT8) {
@@ -170,9 +169,7 @@ Tensor typecast_layout_change(
         const auto untiled = ttnn::to_layout(widened, Layout::ROW_MAJOR, std::nullopt, ttnn::DRAM_MEMORY_CONFIG);
         return typecast_device(untiled, output_dtype, output_memory_config, optional_output_tensor, std::nullopt);
     }
-    if (!optional_output_tensor.has_value()) {
-        return ttnn::to_layout(cast, Layout::ROW_MAJOR, std::nullopt, output_memory_config);
-    }
+    // Untilize to interleaved DRAM first: untilize_with_unpadding would round a requested shard width.
     const auto untiled = ttnn::to_layout(cast, Layout::ROW_MAJOR, std::nullopt, ttnn::DRAM_MEMORY_CONFIG);
     return ttnn::to_memory_config(untiled, output_memory_config, std::nullopt, optional_output_tensor);
 }
