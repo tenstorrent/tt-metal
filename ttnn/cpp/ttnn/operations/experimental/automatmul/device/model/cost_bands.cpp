@@ -179,6 +179,26 @@ int east_anchor_of(const WeightLayout& w) {
 
 Geometry geometry(const WeightLayout& w) { return Geometry(east_anchor_of(w), w.gx, w.gy, w.co); }
 
+std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
+                                      int noc_w) {
+    const Geometry die = geometry(w);
+    const auto& ep = noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
+    std::vector<std::pair<XY, XY>> flows;
+    flows.reserve(readers.size());
+    for (const auto& [c, b] : readers) {
+        flows.emplace_back(die.ph(c), ep[b]);
+    }
+    const auto v = noc::assign_vcs(noc_w, flows);
+    std::map<uint32_t, uint32_t> out;
+    for (uint32_t b = 0; b < 8; ++b) {
+        auto it = v.find(ep[b]);
+        if (it != v.end()) {
+            out[b] = uint32_t(it->second);
+        }
+    }
+    return out;
+}
+
 std::string dtype_name(const WeightLayout& w) {
     return w.tb == 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
 }
@@ -278,6 +298,10 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             r.partners = partners;
             r.piece = piece;
             r.band = bi;
+            // ISR: the division-free row loop for a row-strided strip whose rows fit one packet and whose ring is not
+            // slot-padded (wstream fast_rows), else the generic piece loop
+            const bool padded = pl.wslot && sh.kb * st.w != pl.wslot && pl.Dw.at(st.w) < sh.NB;
+            r.iss = (split && st.w * w.tb <= C::PKT && !padded) ? C::C_ISS_ROW : C::C_ISS_PIECE;
             pl.readers.push_back(std::move(r));
         }
         for (uint32_t bi = 0; bi < g.cores.size(); ++bi) {
@@ -840,7 +864,8 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     std::array<double, 8> ch_b;
     ch_b.fill(ch);
-    const double eff16 = (C::PKT / C::REQ_B) / (C::REQ_A_CYC + C::PKT / C::REQ_B);
+    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;  // ISR: REQ_A_RD is the NoC0 measurement
+    const double eff16 = (C::PKT / C::REQ_B) / (ra + C::PKT / C::REQ_B);
     std::array<double, 8> mm{};
     if (!pl.readers.empty()) {  // CH_NOC: _noc.portfair over the weight responses' routes and the channels
         const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
@@ -862,20 +887,32 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     for (uint32_t b = 0; b < 8; ++b) {
         double tot = 0, occ = 0;
-        bool any = false;
+        int nrd = 0;
         for (const auto& r : pl.readers) {
             if (r.bank != b) {
                 continue;
             }
-            any = true;
+            ++nrd;
             const double bn = double(int64_t(r.blk) * r.nb);
             tot += bn;
-            occ += bn * (C::REQ_A_CYC / r.piece + 1.0 / C::REQ_B);
+            occ += bn * (ra / r.piece + 1.0 / C::REQ_B);
         }
-        if (!any) {
+        if (nrd == 0) {
             continue;
         }
         ch_b[b] = std::min(ch, mm[b]) * (tot / C::REQ_B) / occ / eff16;
+        if (nrd > noc::N_VC_RESP) {
+            // ISR: more readers than response VC numbers: each response holds the door for at least T_RESP_MIN AICLK
+            // cycles (its bytes at the channel rate when longer): the bank runs at the slower of the two
+            const double chc = ch_b[b] / f;  // B / AICLK
+            double door = 0;
+            for (const auto& r : pl.readers) {
+                if (r.bank == b) {
+                    door += double(int64_t(r.blk) * r.nb) / r.piece * std::max(r.piece / chc, C::T_RESP_MIN);
+                }
+            }
+            ch_b[b] = std::min(ch_b[b], tot / door * f);
+        }
     }
     double act_dram = 0.0;
     if (!pl.in_l1) {

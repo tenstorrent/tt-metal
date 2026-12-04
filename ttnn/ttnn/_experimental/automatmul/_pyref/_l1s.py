@@ -222,12 +222,15 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
     waddr = w.W.buffer_address()
     member_of = {}
     slots = []
+    from . import _cost_bands  # ISR: per-program request VC map (_cost_bands.door_vcs, as program5)
+    vcs = _cost_bands.door_vcs(w, [(rd, g["strip"].bank) for g in lay["groups"] for _bi, rd, _p in wstream_readers(g, ks)],
+                               1 if NOC_W == ttnn.NOC.NOC_1 else 0)
     for g in lay["groups"]:
         st = g["strip"]
         rows = [st.w * w.tb, st.row_stride] if st.row_stride else [0, 0]
         wb = kb * st.w * w.tb
         Gw = chunk_blocks(NB, Dw[st.w], wb, 49152)
-        vc = st.bank & 3
+        vc = vcs[st.bank]
         for bi, rd, partners in wstream_readers(g, ks):
             assert len(partners) <= WSTREAM_PARTNER_SLOTS
             row_b = st.row_stride or st.w * w.tb

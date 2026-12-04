@@ -367,9 +367,33 @@ class Consts:
     WR_CHAN_PRICE: bool = False    # R2: ... and that delay enters the BANDS end. Off until the 1D / 2D models price
                                    #     their own output writes against their weight streams (section 4 R2-1): alone
                                    #     it moves qkv4k M=128 / ff2_70b_tp8 M=64 DRAM from BANDS to 1D on BANDS' term only
-    REQ_A_CYC: float = 5.0         # [M] per-request channel occupancy 4-10 cycles at ~47 B/clk (MEAS_dm s2)
+    REQ_A_CYC: float = 5.0         # [M] per-request channel occupancy 4-10 cycles at ~47 B/clk (MEAS_dm s2): writes
+                                   #     (out_tail); weight reads use REQ_A_RD (ISR)
+    REQ_A_RD: float = 0.5          # [M] ISR: a weight read's channel occupancy beyond its bytes, endpoint-row readers:
+                                   #     MEAS_dm s10.6 2-16 KB at 46.4-46.8 of 46.9 B/clk (0.4-1.5 cycles per request;
+                                   #     its 1 KB 43.5 was the lab kernel's 91-cycle issue: 4 x 1024 / 91 = 45). In situ
+                                   #     (ISR, p03t08, division-free wstream): 1-2 KB in-place rows at 44.7-45.5 B/clk
+                                   #     per bank (l8_qkv, ttt8_qkv, q27_qkvg). REQ_A_CYC's 5 was s2 run A's
+                                   #     placement-blind affine fit (link sharing in the intercept). NoC0 only: NoC1
+                                   #     weight readers keep REQ_A_CYC (no NoC1 measurement; s2's NoC1 is path-bound)
     REQ_B: float = 47.0
-    RD_REQ_CYC: float = 50.0       # [M] a reader issues at most one 1-2 KB request per ~50 cycles (MEAS_dm s2 run B)
+    C_ISS_ROW: float = 32.0        # ISR: wstream's row-strided issue loop (division-free fast path, one request per
+                                   #     strip row): 14 instructions incl. the CMD_CTRL and per-trid outstanding polls
+                                   #     (NoC register loads >= 7 cycles each, consumed by the next branch) = the poll
+                                   #     floor _noc.C_ISS_FLOOR (disassembly isr/ws_new.dis, loop 0x6990-0x69c4)
+    C_ISS_PIECE: float = 238.0     # [M] ISR: wstream's generic piece loop (contiguous 16 KB pieces, slot-padded rings,
+                                   #     rows > 16 KB): piece_end twice + src_off + l1_of = 6-7 divu / remu (6-33 cycles
+                                   #     each, ISA BabyRISCV EX1) per piece; in situ 175-262 cycles per row request on
+                                   #     the pre-ISR kernel (l8_qkv / q27_qkvg / g31_qkv_sl / q27_inproj: 235-247 at
+                                   #     128-168 K rows; kv512_bf4 576 B: 175-181). Binds only below ~16 KB pieces
+    T_RESP_MIN: float = 32.0       # [M] ISR: a DRAM door with more readers than response VC numbers (_noc.N_VC_RESP
+                                   #     = 4) holds each response for at least this many AICLK cycles (its bytes at the
+                                   #     channel rate when longer). ISR probes (p03t08, kernel fast_rows, P): 6-8 readers
+                                   #     per bank at 1088-1152 B 31.0-34.0 cycles per request (l8_qkv c2 / c3, q27_qkvg
+                                   #     c2, g31_qkv_sl c2), 1152 / 1728 B 35.4 (q27_o c2, priced 34.4), 1728 / 2304 B
+                                   #     45.0 (l8_gateup c2, 43.0), 2304 / 2880 B 55.5 (q27_gateup c2, 55.3); 12
+                                   #     readers at mostly 576 B 25.8 (q27_qkvg c3, priced 32). <= 4 readers: none (1-2
+                                   #     KB rows at the channel rate, l8_qkv c1; MEAS_dm s10.6 1 KB 23.5 cycles)
     CH_BLIND_B: float = 99.0       # NoC0 placement-blind median not applied (BANDS readers sit in nearest slots;
                                    # link sharing is priced by the link bound); 42 applies MEAS_dm s2's median
     CH_BLIND_NOC1_B: float = 22.0  # [M] NoC1 readers outside the endpoint row: 19-26 B/clk per channel (MEAS_dm s2)
@@ -576,11 +600,17 @@ def build(w, M, P, th=None, cs=1, ks=1, in_l1=False, out_l1=False, swap=False, a
             row_b = st.row_stride or st.w * w.tb
             # a row-strided strip (column split, DRAM-sharded weight) is read one strip row per request: st.w tiles
             # (wstream.cpp row_bytes = st.w * tb), not the parent row stride [W6: was row_b, 2-5x too big at cs 2-3]
-            piece = min(C.PKT, st.w * w.tb) if (cs > 1 or st.row_stride) else C.PKT
-            if wslot and kb * st.w < wslot and not (cs > 1 or st.row_stride):
+            strided = cs > 1 or bool(st.row_stride)
+            piece = min(C.PKT, st.w * w.tb) if strided else C.PKT
+            if wslot and kb * st.w < wslot and not strided:
                 piece = wb / -(-wb // C.PKT)  # wstream: no piece crosses a padded block's end (mean piece)
+            # ISR: the RISC cycles per request of the wstream loop this reader runs: the division-free row loop for a
+            # row-strided strip whose rows fit one packet and whose ring is not slot-padded (wstream fast_rows), else
+            # the generic piece loop
+            padded = bool(wslot) and kb * st.w != wslot and Dw[st.w] < NB
+            iss = C.C_ISS_ROW if (strided and st.w * w.tb <= C.PKT and not padded) else C.C_ISS_PIECE
             readers.append(dict(core=rd, bank=st.bank, w=st.w, blk=wb, nb=NB, Gw=Gw, D=Dw[st.w],
-                                partners=partners, piece=piece, band=bi))
+                                partners=partners, piece=piece, band=bi, iss=iss))
         for bi, c in enumerate(g["cores"]):
             member_of[c] = (g, bi)
     # activation chunks and groups, as program5
@@ -897,8 +927,8 @@ def port_share(act, rate, caps, piece):
         R -= sum(over.values())
 
 
-REQ_VC = lambda b: b & 3  # wstream's static request VC per bank as _bands.program5 builds it; None = door_vcs (the
-                          # per-plan colouring, measured mixed: exabox 234476, DESIGN §2.18 N9)
+REQ_VC = lambda b: b & 3  # the 1D model's strip VC map (_mode1d strip_vcmap) and the N9 req_hol trial; the BANDS
+                          # programs set their weight readers' VCs with door_vcs since ISR (DESIGN 2.24)
 
 
 def door_vcs(w, readers, noc_w):
@@ -1150,7 +1180,8 @@ def channel_rates(w, pl, f, c=C):
         px, py = die.phys[r["core"]]
         return py == ey and (1 <= px <= 8 if ex == 0 else px >= 10)
 
-    eff16 = (c.PKT / c.REQ_B) / (c.REQ_A_CYC + c.PKT / c.REQ_B)
+    ra = c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC  # ISR: REQ_A_RD is the NoC0 endpoint-row measurement
+    eff16 = (c.PKT / c.REQ_B) / (ra + c.PKT / c.REQ_B)
     link_banks = {}
     if pl["noc_w"] == 0:
         for r in pl["readers"]:
@@ -1187,8 +1218,14 @@ def channel_rates(w, pl, f, c=C):
             continue
         if mm is not None:
             tot = sum(r["blk"] * r["nb"] for r in rs)
-            occ = sum(r["blk"] * r["nb"] * (c.REQ_A_CYC / r["piece"] + 1.0 / c.REQ_B) for r in rs)
+            occ = sum(r["blk"] * r["nb"] * (ra / r["piece"] + 1.0 / c.REQ_B) for r in rs)
             ch_b[b] = min(ch, mm[b]) * (tot / c.REQ_B) / occ / eff16
+            if len(rs) > _c2._noc.N_VC_RESP:
+                # ISR: more readers than response VC numbers: each response holds the door for at least T_RESP_MIN
+                # AICLK cycles (its bytes at the channel rate when longer): the bank runs at the slower of the two
+                chc = ch_b[b] / f  # B / AICLK
+                door = sum(r["blk"] * r["nb"] / r["piece"] * max(r["piece"] / chc, c.T_RESP_MIN) for r in rs)
+                ch_b[b] = min(ch_b[b], tot / door * f)  # B / cycle x GHz = GB/s
             continue
         if pl["noc_w"] == 0:
             shared = any(len(link_banks.get(l, ())) > 1 for r in rs for l in die.path0(eps[b], die.phys[r["core"]]))
@@ -1198,7 +1235,7 @@ def channel_rates(w, pl, f, c=C):
         base = ch if ok else min(ch, (c.CH_BLIND_B if pl["noc_w"] == 0 else c.CH_BLIND_NOC1_B) * f)
         # channel occupancy summed over the bank's requests (REQ_A per request + bytes / REQ_B), against 16 KB requests
         tot = sum(r["blk"] * r["nb"] for r in rs)
-        occ = sum(r["blk"] * r["nb"] * (c.REQ_A_CYC / r["piece"] + 1.0 / c.REQ_B) for r in rs)
+        occ = sum(r["blk"] * r["nb"] * (ra / r["piece"] + 1.0 / c.REQ_B) for r in rs)
         eff = (tot / c.REQ_B) / occ / eff16
         ch_b[b] = base * eff
     act_dram = 0.0 if pl["in_l1"] else sum(g["m_valid"] * pl["kb"] * pl["NB"] * pl["act_tb"] for g in pl["agroups"])
@@ -1307,32 +1344,36 @@ def simulate(w, pl, f, c=C, fid=None):
             member_grp[m] = gi
     busy = 0.0
     rstate = []
-    caps = {i: r["piece"] / c.RD_REQ_CYC * fk for i, r in enumerate(pl["readers"])}
+    caps = {i: r["piece"] / r["iss"] * fk for i, r in enumerate(pl["readers"])}  # ISR: the issue loop's cycles
     phases = port_phases(w, pl, ch_b, bank_eff, stretch, c, caps, f) if c.BANK_PORT_RR else {}
     nrd_bank = {}
+    pcs_bank = {}  # ISR: the request each reader of a bank has queued at its door (one piece, at most one block)
     for r in pl["readers"]:
         nrd_bank[r["bank"]] = nrd_bank.get(r["bank"], 0) + 1
+        pcs_bank[r["bank"]] = pcs_bank.get(r["bank"], 0.0) + min(r["piece"], r["blk"])
     ub = pl.get("_ub", {})
 
     def l_first(r, start=False):
         """N2: a weight block's first response, from mechanisms (replaces L_DRAM_US 1.3, DRM-13's saturated-stream
         figure): the lone read of its first piece (_noc.lat_read: issue, request / response hops between the reader and
         its bank's door on noc_w, DRAM service, the piece's flits) plus the wait at the door behind the other readers of
-        that bank (one response streams at a time per door, readers in turn, W9 / N1 P3): (k - 1) pieces at the channel
-        rate, times the bank's busy fraction (from the previous clock iteration's end; 1 on the first)"""
+        that bank (one response streams at a time per door, readers in turn, W9 / N1 P3): the k - 1 other readers'
+        pieces (ISR: their own piece sizes) at the channel rate, times the bank's busy fraction (from the previous clock iteration's end; 1 on the first)"""
         N_ = _c2._noc
         ep = (N_.EP_NOC0 if pl["noc_w"] == 0 else N_.EP_NOC1)[r["bank"]]
         pc = min(r["piece"], r["blk"])
         lat = N_.lat_read(pl["noc_w"], tuple(die.phys[r["core"]]), ep, pc, dram=True, c_iss=N_.C_ISS["wstream"])
         chb = ch_b[r["bank"]] * 1e3 / fk  # B / AICLK
         u = 1.0 if start else ub.get(r["bank"], 1.0)  # GLX WLAT_START: the launch burst saturates the door
-        wait = (nrd_bank[r["bank"]] - 1) * u * (c.REQ_A_CYC + c.PKT / chb)
+        # ISR: each other reader's queued request is its own piece (a strip row when row-strided), not a 16 KB packet
+        ra = c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC
+        wait = u * ((nrd_bank[r["bank"]] - 1) * ra + (pcs_bank[r["bank"]] - pc) / chb)
         return us(lat + wait)
 
     for i, r in enumerate(pl["readers"]):
         rate = ch_b[r["bank"]] * 1e3 * (r["blk"] * r["nb"]) / max(bank_eff[r["bank"]], 1) / stretch  # bytes / us
-        rate = min(rate, r["piece"] / c.RD_REQ_CYC * fk)
-        cap = r["piece"] / c.RD_REQ_CYC * fk
+        rate = min(rate, r["piece"] / r["iss"] * fk)
+        cap = r["piece"] / r["iss"] * fk
         ph = tuple((t, min(v, cap)) for t, v in phases[i]) if i in phases else None
         rstate.append(dict(r=r, rate=rate, ph=ph, issue=[None] * NB, done=[None] * NB, fwd_end=0.0,
                            L1st=l_first(r) if c.WLAT_NOC else c.L_DRAM_US,
@@ -1460,7 +1501,8 @@ def simulate(w, pl, f, c=C, fid=None):
                 pcs = [(r["piece"] if (r["D"] >= r["nb"] or r["D"] > c.DEPTH) else min(r["piece"], r["blk"]))
                        for r in pl["readers"] if r["bank"] == b]
                 if pcs:
-                    Tb.append(ub.get(b, 1.0) * (c.REQ_A_CYC + max(pcs) / (ch_b[b] * 1e3 / fk)))
+                    Tb.append(ub.get(b, 1.0) * ((c.REQ_A_RD if pl["noc_w"] == 0 else c.REQ_A_CYC)
+                                                + max(pcs) / (ch_b[b] * 1e3 / fk)))
             if Tb:
                 Tb.sort()
                 step = cpg

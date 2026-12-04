@@ -50,6 +50,10 @@ struct Geometry {
 std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std::array<uint32_t, 4>>& co);
 int east_anchor_of(const WeightLayout& w);
 Geometry geometry(const WeightLayout& w);
+// ISR: the static request VC of each bank's weight readers for one program (_cost_bands.door_vcs): noc::assign_vcs
+// over the program's (logical reader core, bank) request routes on noc_w. -> bank -> vc
+std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
+                                      int noc_w);
 
 // The call's epilogue as the cost model reads it from the weight (w.act, w.odt, w.half32).
 struct CostEpi {
@@ -64,6 +68,7 @@ struct Reader {
     std::vector<Core> partners;
     double piece = 0;
     uint32_t band = 0;
+    double iss = 0;  // ISR: RISC cycles per request of the wstream loop this reader runs (C_ISS_ROW / C_ISS_PIECE)
 };
 
 struct AGroup {
