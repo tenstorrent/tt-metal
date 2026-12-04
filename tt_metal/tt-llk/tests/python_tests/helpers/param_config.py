@@ -601,6 +601,12 @@ class QuasarSfpuVariant:
     def uses_fpu(self) -> bool:
         return not self.unpack_to_dest
 
+    @property
+    def unpacks_fp32_into_16bit_dest(self) -> bool:
+        """fp32 unpacked straight into a 16-bit Dest: a legal pair that ttsim does not implement
+        and no kernel outside the test harness takes."""
+        return self.formats.input_format.is_32_bit() and not self.sfpu_src.is_32_bit()
+
     def apply_formats(self, formats_config: List[FormatConfig]) -> None:
         """Apply the resolved Dest-facing formats after generic inference."""
         for config in formats_config:
@@ -669,7 +675,14 @@ def _resolve_quasar_typecast_variant(
     ):
         return None
 
-    if output_format.is_integer():
+    if (
+        output_format in (DataFormat.Int8, DataFormat.UInt8)
+        and dest_acc == DestAccumulation.Yes
+    ):
+        # The SFPU leaves an 8-bit result as a whole word in a 32-bit Dest, and the packer narrows it.
+        # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
+        pack_src = DataFormat.Int32
+    elif output_format.is_integer():
         pack_src = _quasar_sfpu_hardware_format(output_format)
     elif dest_acc == DestAccumulation.Yes:
         pack_src = DataFormat.Float32
@@ -1010,6 +1023,10 @@ def generate_reduced_input_dimensions(
     return [
         [rows * num_tile_rows, columns * num_tile_cols] for rows, columns in tile_counts
     ]
+
+
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
 
 
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.
