@@ -140,7 +140,11 @@ void kernel_main() {
         const bool newrow = r != cur_r;
         const uint32_t phi_off = s * KC * WT;
 #else
+#if MHC_PHILATE
+    bool phi_ready = false;  // a42 "postpl": phi waited for only before the first unit's statistics
+#else
     cbphi.wait_front(KC * WT);
+#endif
     for (uint32_t r = j; r < RT; r += J) {
         constexpr bool newrow = true;
         constexpr uint32_t phi_off = 0;
@@ -299,7 +303,12 @@ void kernel_main() {
                 cbo.reserve_back(1);
                 pack_tile(D_ACC, CB_OUT);
                 cbo.push_back(1);
+#if MHC_ROT
+                // a42 "postrot": position cl of this unit is column (cl + q / 2) % CC (reader_mhc_post_stats.cpp)
+                pack_tile<true>(D_ACC, CB_SN, o * CC + (cl + ((core_i / J) >> 1)) % CC);
+#else
                 pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
+#endif
                 tile_regs_release();
             }
 #endif
@@ -313,6 +322,12 @@ void kernel_main() {
 #endif
 
         // statistics of the unit's new tiles (compute_mhc_stats.cpp)
+#if MHC_PHILATE && !MHC_RMAJOR
+        if (!phi_ready) {
+            cbphi.wait_front(KC * WT);
+            phi_ready = true;
+        }
+#endif
         cbsn.wait_front(KC);
         cbp.reserve_back(1 + WT);
         pack_reconfig_data_format(CB_OUT, CB_PART);
@@ -381,6 +396,11 @@ void kernel_main() {
     }
     cbphi.pop_front(ucount * KC * WT);
 #else
+#if MHC_PHILATE
+    if (!phi_ready) {
+        cbphi.wait_front(KC * WT);
+    }
+#endif
     cbphi.pop_front(KC * WT);
 #endif
 }
