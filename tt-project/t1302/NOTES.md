@@ -48,3 +48,17 @@ Times PST, 2026-12-04.
    edit to a shape list; one note to sulphur (commit + row, under 4,000 chars, [Authored by AI]).
 4. Hand-off: SC-P, SC-C, SC-T, SC-D, SC-M, SC-N, SC-X, SC-H lines; cells: cleanup, host-tests, device-job,
    mystic-10s-row, landed, note-sulphur; message = the deliverable for the user's chat. tp-commit --check clean.
+
+## Run 4732 (after job 615), all done
+- Job 615: began 02:31:25, ended 02:34:11, 167 s, exit 0, 4 clips, no error. One pass 16.88 s, two-pass 14.663 s a clip.
+- Landed: ttp push pushed f08d45a1ebf1 to origin/ltx-rt at 03:07 (push marker state/pushes/t1302-20261204-110557-1106018.json);
+  landed note sent. `ttp task FastH3 superseded 1253 68ead95632ea` refused: "not recorded: 68ead95632 is already in branch
+  ttp/t1253-..., so it predates the work" (not forced; in the hand-off).
+- Row: appended at 03:18 as lines 626-723 of /home/smarton/fasth3/private/two-pass-shapes/TABLE-SHAPES.txt (first 625 lines
+  unchanged, sha256 40f0a271f430 for them; file now 61ccca248690). Verdict: runs two-pass, picture better, (ii) c not met by
+  its letter (2 sound samples at full scale before export), so it does not hold the rule; off the list; proposal only.
+  Script's flicker "worse" line does not stand (windows not still in both clips). Open: last two two-pass frames nearly still.
+- New files: tools1302.py (t1253's look/still/move/crop on this pair), clips/...-pair-labelled-left-one-pass-right-two-pass.mp4,
+  crops/...-run-*.png, sound/mystic-10s-1344x768-{one,two}-pass-f8-s44-raw-before-export-1s.wav.
+- Note to sulphur: 5736208bc4debf6b (text in run 4732's out/note-sulphur.txt).
+- Left: nothing but the hand-off (result.json in run 4732).
