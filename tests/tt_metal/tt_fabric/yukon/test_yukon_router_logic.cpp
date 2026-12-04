@@ -16,6 +16,7 @@
 #include "fabric/hw/inc/yukon/address_patcher.hpp"
 #include "fabric/hw/inc/yukon/request_expander.hpp"
 #include "fabric/hw/inc/yukon/inflight_tracker.hpp"
+#include "fabric/hw/inc/yukon/descriptor_pool.hpp"
 #include "fabric/hw/inc/yukon/router_core.hpp"
 #include "fabric/hw/inc/yukon/soft_dma_interface.hpp"
 #include <algorithm>
@@ -897,28 +898,34 @@ struct Submission {
     yukon::FWWriteDMADescriptor desc;
 };
 
-// Fake DMA backend: each queue accepts up to `capacity[q]` descriptors that have not yet been completed. Tests
-// complete descriptors explicitly with complete(); poll_completion() then reports them in order.
+// Fake DMA backend modelling engine backpressure: a queue holds up to kDmaQueueDepth descriptors not yet completed,
+// plus the shared common pool (when enabled). submit() never refuses (real hardware stalls); a submit while the engine
+// is full is recorded in `stalls` and accepted. A correctly configured router never causes one. Tests complete
+// descriptors explicitly with complete(); poll_completion() then reports them in order.
 struct FakeBackend {
-    std::array<uint32_t, yukon::kNumDmaQueues> capacity;
+    bool common_enabled;
     std::array<uint32_t, yukon::kNumDmaQueues> unacked{};
     std::array<std::deque<bool>, yukon::kNumDmaQueues> completions;  // scripted error flags
-    std::array<uint32_t, yukon::kNumDmaQueues> refuse{};  // refuse the next refuse[q] submits (momentarily full)
     std::vector<Submission> log;
+    uint32_t stalls = 0;
 
-    FakeBackend() { capacity.fill(1000); }
+    explicit FakeBackend(bool common = false) : common_enabled(common) {}
 
-    bool try_submit(uint8_t queue, const yukon::FWWriteDMADescriptor& d) {
-        if (refuse[queue] > 0) {
-            refuse[queue]--;
-            return false;
+    uint32_t spilled() const {
+        uint32_t n = 0;
+        for (uint32_t u : unacked) {
+            n += u > yukon::kDmaQueueDepth ? u - yukon::kDmaQueueDepth : 0;
         }
-        if (unacked[queue] >= capacity[queue]) {
-            return false;
+        return n;
+    }
+    void submit(uint8_t queue, const yukon::FWWriteDMADescriptor& d) {
+        const bool full = unacked[queue] >= yukon::kDmaQueueDepth &&
+                          (!common_enabled || spilled() >= yukon::kCommonQueueDepth);
+        if (full) {
+            stalls++;
         }
         unacked[queue]++;
         log.push_back({queue, d});
-        return true;
     }
     bool poll_completion(uint8_t queue, bool& error) {
         if (completions[queue].empty()) {
@@ -977,7 +984,11 @@ struct FakeInbound {
 
 struct FakeCredits {
     std::vector<std::pair<uint8_t, uint8_t>> decrements;  // (worker, txn)
-    void decrement(uint8_t worker, uint8_t txn) { decrements.emplace_back(worker, txn); }
+    void decrement(uint8_t worker, uint8_t txn) {
+        if (txn != 0xEE) {  // 0xEE: RouterFixture::kFillerTxn
+            decrements.emplace_back(worker, txn);
+        }
+    }
 };
 
 struct FakeStatus {
@@ -1014,6 +1025,7 @@ yukon::RouterConfig MakeConfig(uint8_t num_workers, uint8_t slots_per_worker) {
 template <uint32_t MaxInboundSlots = 32>
 struct RouterFixture {
     yukon::AddressTable table = MakeFullTable();
+    yukon::DescriptorPoolStorage pool_storage{};
     FakeBackend backend;
     FakeInbound inbound;
     FakeCredits credits;
@@ -1021,11 +1033,37 @@ struct RouterFixture {
     // Source core of each inbound channel (worker). Distinct by default; tests that model several sender DMs on one
     // core give their channels the same coordinates.
     std::array<uint8_t, 4> src_x{kSrcX, kSrcX + 1, kSrcX + 2, kSrcX + 3};
+    static constexpr uint8_t kFillerSrcX = kSrcX + 8;
+    static constexpr uint8_t kFillerTxn = 0xEE;
+    static constexpr uint32_t kFillerTag = 0x100000;
     yukon::RouterCore<FakeBackend, FakeInbound, FakeCredits, FakeStatus, MaxInboundSlots> core;
 
     explicit RouterFixture(bool common_queue = false) : RouterFixture(MakeConfig(common_queue)) {}
     explicit RouterFixture(const yukon::RouterConfig& config) :
-        core(config, table, TestClusterOfNoc, DecodeNoc, backend, inbound, credits, status) {}
+        backend(config.common_queue_enabled),
+        core(config, table, TestClusterOfNoc, DecodeNoc, backend, inbound, credits, status, pool_storage) {}
+
+    // Saturates `queue` the way real traffic does: `n` filler descriptors from a core of their own (one multi-chunk
+    // request on `worker`'s channel) that stay in flight until free_queue(). Fillers owe no credit to tests (FakeCredits
+    // drops them) and are hidden from tags_on(). Call before queueing the traffic under test.
+    void saturate(uint8_t queue, uint32_t n = yukon::kDmaQueueDepth, uint8_t worker = 3) {
+        auto& h = inbound.push(worker);
+        MakeWrite(h, static_cast<uint16_t>(n * yukon::kMaxChunkBytes), 1u << queue);
+        h.src_noc_x = kFillerSrcX;
+        h.command_fields.unicast_write.noc_address = EncodeNoc(kDstX, kDstY, kFillerTag);
+        h.transaction_id = kFillerTxn;
+        // Four steps (a multiple of every worker count used here) leave the intake round-robin where it started, so
+        // arrival order of the traffic under test is unaffected by the filler step.
+        EXPECT_TRUE(steps(4));
+        EXPECT_GE(backend.unacked[queue], n) << "filler worker " << int(worker) << " not staged";
+        fillers[queue] = n;
+    }
+    // Completes the fillers of `queue` (they are the oldest in flight), freeing that capacity.
+    void free_queue(uint8_t queue) {
+        backend.complete(queue, false, fillers[queue]);
+        fillers[queue] = 0;
+    }
+    std::array<uint32_t, yukon::kNumDmaQueues> fillers{};
 
     // Each request is tagged by its destination L1 address so tests can identify its descriptors.
     void write(uint8_t worker, uint32_t mask, uint32_t tag, uint8_t txn, uint16_t size = 64) {
@@ -1053,7 +1091,10 @@ struct RouterFixture {
     std::vector<uint32_t> tags_on(uint8_t queue) const {
         std::vector<uint32_t> out;
         for (const auto& d : backend.on_queue(queue)) {
-            out.push_back(tag_of(queue, d));
+            const uint32_t tag = tag_of(queue, d);
+            if (tag < kFillerTag) {
+                out.push_back(tag);
+            }
         }
         return out;
     }
@@ -1102,28 +1143,28 @@ TEST(RouterCore, MulticastCreditsPerDestination) {
 
 TEST(RouterCore, FullQueueDoesNotBlockOtherDestinations) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     f.write(0, 1u << 2, 0x100, 1);
     f.write(0, 1u << 3, 0x200, 2);
     f.write(0, 1u << 2, 0x300, 3);
     EXPECT_TRUE(f.steps(4));
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x200}));
     EXPECT_TRUE(f.tags_on(2).empty());
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x300}));
 }
 
 TEST(RouterCore, AtomicNeverOvertakesParkedWrite) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     f.write(0, 1u << 2, 0x100, 1);
     f.atomic(0, 1u << 2, 0x200);
     f.write(0, 1u << 3, 0x300, 3);
     EXPECT_TRUE(f.steps(4));
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x300}));
     EXPECT_TRUE(f.tags_on(2).empty());
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200}));
     // The atomic is header-only: it consumes no transaction id and owes no decrement.
@@ -1138,7 +1179,7 @@ TEST(RouterCore, AtomicNeverOvertakesParkedWrite) {
 // wait; a later same-core request to a destination the multicast has finished proceeds, as does another core's request.
 TEST(RouterCore, ParkedMulticastHoldsLaterSameWorkerRequests) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // dest 3 completes, dest 2 is parked
     f.write(1, 1u << 2, 0x400, 4);                // another core: arrives second, ordered only by queue 2's FIFO
     f.atomic(0, 1u << 3, 0x200);                  // dest 3 already finished by the multicast: proceeds
@@ -1146,14 +1187,14 @@ TEST(RouterCore, ParkedMulticastHoldsLaterSameWorkerRequests) {
     EXPECT_TRUE(f.steps(3));
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x100, 0x200}));
     EXPECT_TRUE(f.tags_on(2).empty());
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x400, 0x300}));
 }
 
 TEST(RouterCore, MulticastDoesNotBlockOnSaturatedDest) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     f.write(0, (1u << 2) | (1u << 3), 0x100, 1, 8704);  // two chunks per destination
     f.write(0, 1u << 3, 0x9000, 2);
     EXPECT_TRUE(f.steps(3));
@@ -1165,7 +1206,7 @@ TEST(RouterCore, MulticastDoesNotBlockOnSaturatedDest) {
     EXPECT_EQ(
         f.credits.decrements,
         (std::vector<std::pair<uint8_t, uint8_t>>{{uint8_t{0}, uint8_t{1}}, {uint8_t{0}, uint8_t{2}}}));
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x100 + 4352}));
     f.backend.complete_all();
@@ -1176,7 +1217,7 @@ TEST(RouterCore, MulticastDoesNotBlockOnSaturatedDest) {
 
 TEST(RouterCore, LaterSameCoreRequestWaitsOnlyForSharedDest) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // A: dest 3 goes, dest 2 parked
     f.write(0, 1u << 2, 0x200, 2);                // B: shares dest 2 with A -> held
     f.write(0, 1u << 3, 0x300, 3);                // C: dest 3 is done by A -> proceeds
@@ -1185,7 +1226,7 @@ TEST(RouterCore, LaterSameCoreRequestWaitsOnlyForSharedDest) {
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x100, 0x300}));
     EXPECT_EQ(f.tags_on(4), std::vector<uint32_t>({0x400}));
     EXPECT_TRUE(f.tags_on(2).empty());
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x400}));
 }
@@ -1193,7 +1234,7 @@ TEST(RouterCore, LaterSameCoreRequestWaitsOnlyForSharedDest) {
 // Worker A's two inbound slots both hold requests parked on a full queue; that must not stop worker B's intake.
 TEST(RouterCore, StagingPerSlotNoCrossWorkerHol) {
     RouterFixture<4> f(MakeConfig(/*num_workers=*/2, /*slots_per_worker=*/2));
-    f.backend.capacity[2] = 0;
+    f.saturate(2, yukon::kDmaQueueDepth, /*worker=*/1);
     for (uint8_t i = 0; i < 4; i++) {
         f.write(0, 1u << 2, 0x100 * (i + 1), i);
     }
@@ -1202,9 +1243,9 @@ TEST(RouterCore, StagingPerSlotNoCrossWorkerHol) {
     }
     EXPECT_TRUE(f.steps(12));
     EXPECT_EQ(f.inbound.released[0], 2u);  // only as many as A has staging slots
-    EXPECT_EQ(f.inbound.released[1], 6u);
+    EXPECT_EQ(f.inbound.released[1], 7u);  // 6 requests plus the saturating filler
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x1000, 0x1100, 0x1200, 0x1300, 0x1400, 0x1500}));
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.steps(4));
     EXPECT_EQ(f.inbound.released[0], 4u);
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300, 0x400}));
@@ -1216,19 +1257,25 @@ TEST(RouterCore, StagingPerSlotNoCrossWorkerHol) {
 TEST(RouterCore, OrderingKeyedBySourceCore) {
     RouterFixture<> f;
     f.src_x[1] = f.src_x[0];
+    // Queue 2 has one free slot: core A's first request (channel 0) takes it, the other two park on a full queue. When
+    // completions free two slots the parked requests go in arrival order, so core A's channel-1 request cannot pass
+    // channel 0's. Freed capacity only appears at the start of a step now (a submit never fails mid-step), so a
+    // request parked on a full queue is always visited before later ones; the source-core gate is then redundant for
+    // capacity parking; it stays as a guard, so this test checks the resulting order rather than the gate itself.
+    f.saturate(2, yukon::kDmaQueueDepth - 1);
     f.write(0, 1u << 2, 0x100, 1);
     f.write(1, 1u << 2, 0x200, 2);
     f.write(2, 1u << 2, 0x300, 3);
-    f.backend.refuse[2] = 1;  // queue 2 refuses only the first attempt this step
     EXPECT_TRUE(f.core.step());
-    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x300}));
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100}));
+    f.backend.complete(2, false, 2);
     EXPECT_TRUE(f.core.step());
-    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x300, 0x100, 0x200}));
+    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300}));
 }
 
 TEST(RouterCore, PerWorkerOrderAcrossWorkers) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 1;
+    f.saturate(2, yukon::kDmaQueueDepth - 1);  // one free slot on queue 2
     f.write(0, 1u << 2, 0x100, 1);  // w1 (worker A)
     f.write(0, 1u << 2, 0x200, 2);  // w2 (worker A)
     f.write(1, 1u << 2, 0x300, 3);  // w3 (worker B)
@@ -1246,15 +1293,16 @@ TEST(RouterCore, PerWorkerOrderAcrossWorkers) {
 
 TEST(RouterCore, SlotReleasedOnRead) {
     RouterFixture<> f;
-    f.backend.capacity[2] = 0;  // nothing can even be submitted, let alone complete
+    f.saturate(2, yukon::kDmaQueueDepth, /*worker=*/2);  // queue 2 full: nothing more can be submitted
+    const size_t filler_log = f.backend.log.size();
     f.write(0, 1u << 2, 0x100, 1);
     f.write(3, 1u << 2, 0x200, 2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.inbound.released[0], 1u);
     EXPECT_EQ(f.inbound.released[3], 1u);
-    EXPECT_TRUE(f.backend.log.empty());
+    EXPECT_EQ(f.backend.log.size(), filler_log);
     // The released slots were scribbled over; the router works from its staged copies.
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     std::vector<uint32_t> tags = f.tags_on(2);
     std::sort(tags.begin(), tags.end());
@@ -1321,6 +1369,65 @@ TEST(RouterCore, SpuriousCompletionFailStops) {
     EXPECT_EQ(f.status.queue, 2u);
 }
 
+// With the engine modelled as stalling when full, a router that respects its in-flight counters never stalls it,
+// even driven to saturation on every queue.
+TEST(RouterCore, NeverStallsWithCorrectCapacity) {
+    RouterFixture<32> f;
+    for (uint8_t q = 0; q < yukon::kNumDmaQueues; q++) {
+        if (q == 0) {
+            continue;  // queue 0 is the local node in IdentityRoutes
+        }
+        for (uint8_t i = 0; i < 2 * yukon::kDmaQueueDepth; i++) {
+            f.write(q % 4, 1u << q, 0x100 * (i + 1), i);
+        }
+    }
+    for (uint32_t i = 0; i < 72; i++) {
+        EXPECT_TRUE(f.core.step());
+        for (uint8_t q = 0; q < yukon::kNumDmaQueues; q++) {
+            EXPECT_LE(f.backend.unacked[q], yukon::kDmaQueueDepth) << "queue " << int(q);
+        }
+        if (i % 18 == 17) {  // completions arrive rarely, so queues stay saturated
+            f.backend.complete_all();
+        }
+    }
+    uint32_t sent = 0;
+    for (const auto& s : f.backend.log) {
+        sent += s.queue != 0;
+    }
+    EXPECT_GT(sent, 7u * yukon::kDmaQueueDepth);  // every queue reached saturation at least once
+    EXPECT_EQ(f.backend.stalls, 0u);
+    EXPECT_EQ(f.status.fails, 0u);
+}
+
+TEST(RouterCore, SubmitsPoolSlotsWithStaticFieldsAndDynamicWrites) {
+    RouterFixture<> f;
+    f.write(0, 1u << 3, 0x800, 1, 100);
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.backend.log.size(), 1u);
+    const auto& d = f.backend.log[0].desc;
+    EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(3, d));
+    EXPECT_EQ(d.transfer_size, 100u);
+    EXPECT_EQ(d.dest_addr, Xlate(f.table, 3, kDstX, kDstY, 0x800, false));
+}
+
+// Queue 2 goes beyond kDmaQueueDepth in flight only when the common queue is enabled, and then without a stall.
+TEST(RouterCore, CommonPoolUsedWhenEnabled) {
+    for (const bool enabled : {false, true}) {
+        RouterFixture<> f(enabled);
+        f.saturate(2);
+        for (uint8_t i = 0; i < 4; i++) {
+            f.write(0, 1u << 2, 0x100 * (i + 1), i);
+        }
+        EXPECT_TRUE(f.steps(6));
+        EXPECT_EQ(f.backend.unacked[2], enabled ? yukon::kDmaQueueDepth + 4 : yukon::kDmaQueueDepth);
+        EXPECT_EQ(f.backend.stalls, 0u);
+        f.free_queue(2);
+        EXPECT_TRUE(f.steps(6));
+        EXPECT_EQ(f.tags_on(2).size(), 4u);  // everything is sent once capacity frees
+        EXPECT_EQ(f.backend.stalls, 0u);
+    }
+}
+
 TEST(RouterCore, CommonQueueKnob) {
     for (const bool knob : {false, true}) {
         RouterFixture<> f(knob);
@@ -1339,14 +1446,14 @@ TEST(RouterCore, CommonQueueKnob) {
 // A worker's next inbound slot is read only once its staging entry is free.
 TEST(RouterCore, StagingFullStopsIntake) {
     RouterFixture<> f(MakeConfig(/*num_workers=*/4, /*slots_per_worker=*/2));
-    f.backend.capacity[2] = 0;
+    f.saturate(2);
     for (uint8_t i = 0; i < 3; i++) {
         f.write(0, 1u << 2, 0x100 * (i + 1), i);
     }
     EXPECT_TRUE(f.steps(5));
     EXPECT_EQ(f.inbound.released[0], 2u);
     EXPECT_EQ(f.inbound.slots[0].size(), 1u);
-    f.backend.capacity[2] = 8;
+    f.free_queue(2);
     EXPECT_TRUE(f.steps(3));
     EXPECT_EQ(f.inbound.released[0], 3u);
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300}));
@@ -1361,6 +1468,95 @@ TEST(RouterCore, InboundSlotsBeyondCapacityFailStops) {
     EXPECT_EQ(f.inbound.peeks, 0u);
     EXPECT_TRUE(f.backend.log.empty());
     EXPECT_EQ(f.status.fails, 1u);
+}
+
+// ---- Descriptor pool ----
+
+TEST(DescriptorPool, StaticFieldsPreprogrammed) {
+    yukon::DescriptorPoolStorage storage{};
+    yukon::DescriptorPool pool(storage, /*common_queue_enabled=*/false);
+    for (uint8_t q = 0; q < yukon::kNumDmaQueues; q++) {
+        for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+            const auto& d = storage.queue[q][i];
+            EXPECT_EQ(d.cmd_idx, yukon::kCmdIdxStatic);
+            EXPECT_EQ(d.dma_types, yukon::kDmaTypesValue);
+            EXPECT_EQ(d.target, q);
+            EXPECT_EQ(d.completion_sw, yukon::kCompletionSwRouter);
+            EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(q, d));
+        }
+    }
+    // The expander's static fields must agree with the pool's.
+    yukon::FWWriteDMADescriptor e{};
+    e.dma_types = yukon::kDmaTypesValue;
+    e.completion_sw = yukon::kCompletionSwRouter;
+    e.target = 5;
+    EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(5, e));
+    EXPECT_FALSE(yukon::DescriptorPool::static_fields_match(4, e));
+}
+
+TEST(DescriptorPool, DynamicWriteKeepsStaticFields) {
+    yukon::DescriptorPoolStorage storage{};
+    yukon::DescriptorPool pool(storage, false);
+    uint16_t slot = 0;
+    ASSERT_TRUE(pool.acquire(3, slot));
+    pool.write_dynamic(3, slot, 0x1122334455667788ull, 0x99AABBCCDDEEFF00ull, 4352, false);
+    const auto& d = pool.slot_ref(3, slot);
+    EXPECT_EQ(d.src_addr, 0x1122334455667788ull);
+    EXPECT_EQ(d.dest_addr, 0x99AABBCCDDEEFF00ull);
+    EXPECT_EQ(d.transfer_size, 4352u);
+    EXPECT_EQ(d.end_data_in_desc, 0u);
+    EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(3, d));
+    pool.write_dynamic(3, slot, 7, 8, 4, true);
+    EXPECT_EQ(d.end_data_in_desc, 1u);
+    EXPECT_EQ(d.src_addr, 7u);
+    EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(3, d));
+}
+
+TEST(DescriptorPool, FifoReleaseOnCompletion) {
+    yukon::DescriptorPoolStorage storage{};
+    yukon::DescriptorPool pool(storage, false);
+    std::array<uint16_t, yukon::kDmaQueueDepth> slots{};
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+        ASSERT_TRUE(pool.acquire(2, slots[i]));
+        pool.write_dynamic(2, slots[i], i, 0, 64, false);
+    }
+    uint16_t extra = 0;
+    EXPECT_FALSE(pool.acquire(2, extra));  // own slots exhausted, common queue off
+    EXPECT_TRUE(pool.can_acquire(3));      // other queues are independent
+    // Out-of-order release is refused; the oldest slot frees first.
+    pool.release(2, slots[1]);
+    EXPECT_EQ(pool.outstanding(2), yukon::kDmaQueueDepth);
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+        EXPECT_EQ(pool.oldest(2), slots[i]);
+        pool.release(2, slots[i]);
+        EXPECT_EQ(pool.outstanding(2), yukon::kDmaQueueDepth - 1 - i);
+    }
+    ASSERT_TRUE(pool.acquire(2, extra));
+}
+
+TEST(DescriptorPool, CommonSlotsSharedAndReturnedOnRelease) {
+    yukon::DescriptorPoolStorage storage{};
+    yukon::DescriptorPool pool(storage, /*common_queue_enabled=*/true);
+    uint16_t slot = 0;
+    std::vector<uint16_t> q1;
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth + yukon::kCommonQueueDepth; i++) {
+        ASSERT_TRUE(pool.acquire(1, slot)) << i;
+        q1.push_back(slot);
+    }
+    EXPECT_EQ(pool.common_in_use(), yukon::kCommonQueueDepth);
+    EXPECT_FALSE(pool.can_acquire(1));
+    ASSERT_TRUE(pool.acquire(4, slot));  // queue 4 still has its own slots...
+    EXPECT_LT(slot, yukon::kDmaQueueDepth);
+    // ...a common slot is lent with the borrowing queue's target.
+    EXPECT_TRUE(yukon::DescriptorPool::static_fields_match(1, pool.slot_ref(1, q1.back())));
+    pool.release(1, q1[0]);  // an own slot: common stays exhausted
+    EXPECT_EQ(pool.common_in_use(), yukon::kCommonQueueDepth);
+    ASSERT_TRUE(pool.acquire(1, slot));  // reuses the freed own slot
+    EXPECT_EQ(slot, q1[0]);
+    for (uint32_t i = 1; i <= yukon::kDmaQueueDepth; i++) {
+        pool.release(1, q1[i]);
+    }
+    EXPECT_EQ(pool.common_in_use(), yukon::kCommonQueueDepth - 1u);  // q1[8] was the first common slot
 }
 
 // ---- Soft-DMA mock interface (host side: plain memory stands in for DE L1) ----
@@ -1382,11 +1578,11 @@ TEST(SoftDmaRing, FullAndEmpty) {
     yukon::FWWriteDMADescriptor out{};
     EXPECT_FALSE(yukon::soft_dma_pop(shared.q[3], out));
     for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
-        EXPECT_TRUE(backend.try_submit(3, make_desc(i, 0x1000 + i, 0x2000 + i))) << i;
+        EXPECT_TRUE(yukon::soft_dma_submit(shared.q[3], make_desc(i, 0x1000 + i, 0x2000 + i))) << i;
     }
-    EXPECT_FALSE(backend.try_submit(3, make_desc(99, 0, 0)));
+    EXPECT_FALSE(yukon::soft_dma_submit(shared.q[3], make_desc(99, 0, 0)));
     // Other queues are independent.
-    EXPECT_TRUE(backend.try_submit(4, make_desc(1, 0, 0)));
+    EXPECT_TRUE(yukon::soft_dma_submit(shared.q[4], make_desc(1, 0, 0)));
     // Descriptors come out in order and intact (including unaligned u64 fields).
     for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
         ASSERT_TRUE(yukon::soft_dma_pop(shared.q[3], out));
@@ -1395,15 +1591,25 @@ TEST(SoftDmaRing, FullAndEmpty) {
         EXPECT_EQ(out.dest_addr, 0x2000u + i);
         EXPECT_EQ(out.transfer_size, 64u);
         // Slot is consumed but not reusable until the completion is read back by the router.
-        EXPECT_FALSE(backend.try_submit(3, make_desc(0, 0, 0)));
+        EXPECT_FALSE(yukon::soft_dma_submit(shared.q[3], make_desc(0, 0, 0)));
         yukon::soft_dma_post_completion(shared.q[3], false);
     }
     EXPECT_FALSE(yukon::soft_dma_pop(shared.q[3], out));
     bool err = true;
     EXPECT_TRUE(backend.poll_completion(3, err));
     EXPECT_FALSE(err);
-    EXPECT_TRUE(backend.try_submit(3, make_desc(5, 0, 0)));  // one slot freed
-    EXPECT_FALSE(backend.try_submit(3, make_desc(6, 0, 0)));
+    EXPECT_TRUE(yukon::soft_dma_submit(shared.q[3], make_desc(5, 0, 0)));  // one slot freed
+    EXPECT_FALSE(yukon::soft_dma_submit(shared.q[3], make_desc(6, 0, 0)));
+}
+
+TEST(SoftDmaRing, BackendSubmitWritesRing) {
+    yukon::SoftDmaShared shared{};
+    yukon::SoftDmaBackend backend(&shared);
+    backend.submit(6, make_desc(9, 0x10, 0x20));  // room available: returns without spinning
+    yukon::FWWriteDMADescriptor out{};
+    ASSERT_TRUE(yukon::soft_dma_pop(shared.q[6], out));
+    EXPECT_EQ(out.cmd_idx, 9u);
+    EXPECT_EQ(out.dest_addr, 0x20u);
 }
 
 TEST(SoftDmaRing, CompletionInOrder) {
@@ -1412,7 +1618,7 @@ TEST(SoftDmaRing, CompletionInOrder) {
     bool err = false;
     EXPECT_FALSE(backend.poll_completion(1, err));
     for (uint32_t i = 0; i < 5; i++) {
-        ASSERT_TRUE(backend.try_submit(1, make_desc(i, 0, 0)));
+        ASSERT_TRUE(yukon::soft_dma_submit(shared.q[1], make_desc(i, 0, 0)));
     }
     yukon::FWWriteDMADescriptor d{};
     const bool errors[5] = {false, true, false, false, true};
@@ -1428,7 +1634,7 @@ TEST(SoftDmaRing, CompletionInOrder) {
     EXPECT_FALSE(backend.poll_completion(1, err));
     // Wrap-around: keep cycling past the ring depth.
     for (uint32_t i = 0; i < 3 * yukon::kDmaQueueDepth; i++) {
-        ASSERT_TRUE(backend.try_submit(1, make_desc(i, i, i)));
+        ASSERT_TRUE(yukon::soft_dma_submit(shared.q[1], make_desc(i, i, i)));
         ASSERT_TRUE(yukon::soft_dma_pop(shared.q[1], d));
         EXPECT_EQ(d.cmd_idx, i & 0xFF);
         yukon::soft_dma_post_completion(shared.q[1], i % 3 == 0);

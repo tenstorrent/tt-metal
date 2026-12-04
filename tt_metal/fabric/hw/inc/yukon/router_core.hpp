@@ -6,7 +6,7 @@
 
 // Device-agnostic core of the Yukon router main loop. Each step() polls DMA completions and returns worker credits,
 // copies new request headers from the inbound slots into staging (freeing each slot at once), then expands staged
-// requests into DMA descriptors and submits them to the destination node's queue under backpressure.
+// requests into DMA descriptors and submits them to the destination node's queue, never beyond the in-flight capacity.
 //
 // Staging: one entry per inbound slot, indexed worker * slots_per_worker + slot. Workers fill their slots in order,
 // so the router tracks each worker's next slot itself and reads it only once that slot's staging entry is free. A
@@ -15,9 +15,18 @@
 //
 // Destinations: each destination of a request is an independent stream. Descriptors for fabric node n go to DMA
 // queue routes.queue_of_node[n]; a descriptor is submitted only if the in-flight tracker has room on that queue (its
-// own depth, plus the shared common pool when enabled) and the backend accepts it. Otherwise only that destination is
-// parked for this step; the request's other destinations, and other requests, keep going. A refused descriptor is
-// not stored: the expander rebuilds the same descriptor on the next attempt (peek_for / advance_for).
+// own depth, plus the shared common pool when enabled) and the descriptor pool has a free slot. Otherwise only that
+// destination is parked for this step; the request's other destinations, and other requests, keep going. The DMA
+// engine applies backpressure by stalling a submit, never by refusing it, so the router tracks its own in-flight
+// descriptors and submits only when the engine has room; a correctly configured router therefore never stalls. A
+// parked destination stores nothing: the expander rebuilds the same descriptor on the next attempt (peek_for /
+// advance_for).
+//
+// Descriptors: the expander builds each descriptor; the router acquires a slot from the DescriptorPool (static fields
+// pre-programmed at init), asserts the expander's static fields agree with it, writes only the dynamic fields into
+// the slot and passes the slot to the backend, so pool slots are the only descriptor addresses the engine sees. The
+// tracker stays the authority for capacity and ordering; the pool additionally gates on slot supply, and their
+// per-queue occupancy is checked equal after every submit (mismatch fail-stops with BadConfig).
 //
 // Ordering: the descriptors of request R for destination queue q may submit only if no earlier-arrived staged
 // request from the same source core (src_noc_x, src_noc_y) still owes q a descriptor. A core may feed several inbound
@@ -29,7 +38,7 @@
 // and step() returns false. A config with more inbound slots than MaxInboundSlots fails at construction (BadConfig).
 //
 // Policies are template parameters so the core runs on host with fakes:
-//   Backend: bool try_submit(uint8_t queue, const FWWriteDMADescriptor&);
+//   Backend: void submit(uint8_t queue, const FWWriteDMADescriptor& slot)  (blocking: may stall until accepted)
 //            bool poll_completion(uint8_t queue, bool& error)
 //   Inbound: bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr); void release(uint8_t worker)
 //            (peek exposes the worker's next slot in fill order; the router derives the slot index itself)
@@ -46,6 +55,7 @@
 #include "fabric/hw/inc/yukon/address_patcher.hpp"
 #include "fabric/hw/inc/yukon/request_expander.hpp"
 #include "fabric/hw/inc/yukon/inflight_tracker.hpp"
+#include "fabric/hw/inc/yukon/descriptor_pool.hpp"
 
 namespace tt::tt_fabric::yukon {
 
@@ -68,7 +78,8 @@ public:
         Backend& backend,
         Inbound& inbound,
         Credits& credits,
-        Status& status) :
+        Status& status,
+        DescriptorPoolStorage& pool_storage) :
         config_(config),
         table_(table),
         cluster_of_noc_(cluster_of_noc),
@@ -78,6 +89,7 @@ public:
         credits_(credits),
         status_(status),
         tracker_(config.common_queue_enabled),
+        pool_(pool_storage, config.common_queue_enabled),
         max_chunk_bytes_(config.max_chunk_bytes != 0 ? config.max_chunk_bytes : kMaxChunkBytes) {
         const uint32_t inbound_slots = static_cast<uint32_t>(config.num_workers) * config.slots_per_worker;
         if (inbound_slots > MaxInboundSlots || (config.num_workers != 0 && config.slots_per_worker == 0)) {
@@ -140,6 +152,7 @@ private:
                     fail(err, q, q, kNoQueue, kNoQueue, 0);
                     return false;
                 }
+                pool_.release(q, pool_.oldest(q));
                 if (error) {
                     fail(RouterStatus::SwqError, q, q, popped.worker, popped.txn_id, 0);
                     return false;
@@ -237,7 +250,7 @@ private:
                 continue;
             }
             bool last = false;
-            while (!last && tracker_.can_push(queue)) {
+            while (!last && tracker_.can_push(queue) && pool_.can_acquire(queue)) {
                 FWWriteDMADescriptor d{};
                 uint8_t dest_queue = 0;
                 RouterStatus err = RouterStatus::Ok;
@@ -245,10 +258,21 @@ private:
                     fail(err, kNoQueue, kNoQueue, e.worker, h.transaction_id, h.peer_mask);
                     return false;
                 }
-                if (!backend_.try_submit(dest_queue, d)) {
-                    break;  // parked: the same descriptor is rebuilt next attempt
+                uint16_t slot = 0;
+                if (dest_queue != queue || !DescriptorPool::static_fields_match(dest_queue, d) ||
+                    !pool_.acquire(dest_queue, slot)) {
+                    // Unreachable when configured correctly: the expander and pool must agree on static fields and
+                    // the gate above guarantees a free slot.
+                    fail(RouterStatus::BadConfig, queue, dest_queue, e.worker, h.transaction_id, 0);
+                    return false;
                 }
+                pool_.write_dynamic(dest_queue, slot, d.src_addr, d.dest_addr, d.transfer_size, d.end_data_in_desc != 0);
+                backend_.submit(dest_queue, pool_.slot_ref(dest_queue, slot));
                 tracker_.push(dest_queue, {e.worker, h.transaction_id, last, e.counted});
+                if (pool_.outstanding(dest_queue) != tracker_.outstanding(dest_queue)) {
+                    fail(RouterStatus::BadConfig, queue, dest_queue, e.worker, h.transaction_id, 1);
+                    return false;
+                }
                 e.expander.advance_for(node);
             }
         }
@@ -272,6 +296,7 @@ private:
     Credits& credits_;
     Status& status_;
     InflightTracker tracker_;
+    DescriptorPool pool_;
     uint32_t max_chunk_bytes_;
 
     std::array<StagedEntry, MaxInboundSlots> entries_{};  // indexed worker * slots_per_worker + slot

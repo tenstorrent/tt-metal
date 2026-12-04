@@ -118,7 +118,11 @@ class SoftDmaBackend {
 public:
     explicit SoftDmaBackend(SoftDmaShared* shared) : shared_(shared) {}
 
-    bool try_submit(uint8_t queue, const FWWriteDMADescriptor& desc) { return soft_dma_submit(shared_->q[queue], desc); }
+    // Blocking, like the real engine: spins while the queue's ring is full.
+    void submit(uint8_t queue, const FWWriteDMADescriptor& desc) {
+        while (!soft_dma_submit(shared_->q[queue], desc)) {
+        }
+    }
 
     bool poll_completion(uint8_t queue, bool& error) { return soft_dma_poll(shared_->q[queue], error); }
 
