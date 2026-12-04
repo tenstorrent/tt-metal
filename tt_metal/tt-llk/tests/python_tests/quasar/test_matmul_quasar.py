@@ -495,6 +495,13 @@ def test_matmul(
                     operand_formats,
                     formats.output_format,
                     dest_acc=dest_acc == DestAccumulation.Yes,
+                    # A Float32 input does not name its own register family, so
+                    # a 16-bit Dest needs the format the harness configured.
+                    dest_format=(
+                        None
+                        if dest_acc == DestAccumulation.Yes
+                        else formats_config.unpack_A_dst
+                    ),
                 )
         else:
             generate_golden = get_golden_generator(MatmulGolden)
