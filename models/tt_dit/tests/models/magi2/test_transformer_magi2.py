@@ -389,8 +389,10 @@ def test_moe_r2(mesh_device):
         parts_mr0, fast_mr0 = moe_ring.MR["parts"], moe_ring.MR["fast"]
         moe_ring.MR["parts"] = max(1, min(parts_mr0, ts_mr // 2))
         outs_mr = []
-        for rep in range(3):
+        split_mr0 = moe_ring.MR["split"]
+        for rep in range(5):  # (rep 3, 4: split senders, a70 s23)
             moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
+            moe_ring.MR["split"] = int(rep >= 3)
             calls = moe_ring.MR["calls"]
             out_mr = tok.to_host(moe(tok.to_device(x), tok.masks))
             moe_ring.MR["on"] = False
@@ -398,14 +400,14 @@ def test_moe_r2(mesh_device):
             a, b = out_mr.flatten().float(), out_r2.flatten().float()
             pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
             rel = float(((a - b).pow(2).mean().sqrt() / b.std()).item())
-            logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}): max "
+            logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}, split {moe_ring.MR['split']}): max "
                         f"|mring - r2| {float((a - b).abs().max())}, PCC {pcc:.7f}, RMSE/std {rel:.5f}")  # fmt: skip
             check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             assert pcc >= 0.9999 and rel <= 0.01, (pcc, rel)
             outs_mr.append(out_mr)
         logger.info(f"a70 moe_ring calls bitwise equal: {[torch.equal(o, outs_mr[0]) for o in outs_mr[1:]]}")
         assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
-        moe_ring.MR["parts"], moe_ring.MR["fast"] = parts_mr0, fast_mr0
+        moe_ring.MR["parts"], moe_ring.MR["fast"], moe_ring.MR["split"] = parts_mr0, fast_mr0, split_mr0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine

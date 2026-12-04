@@ -12,8 +12,9 @@
 //   Y: the hub semaphore MR_YDONE (one increment per expert core and hop) reaches NE (k + 1) -> MR_YREADY += 1.
 // The slots live in a persistent L1 buffer on this core (a peer may write before this program starts) and are cleared
 // once counted (each is set once per call).
-// Compile-time args: 0 cores in rectangle A, 1 cores in rectangle B.
-// Common runtime args: 0 slot base, 1-4 rectangle A noc x0, y0, x1, y1, 5-8 rectangle B, 9-10 own noc x, y.
+// Compile-time args: 0 cores in rectangle A, 1 in B, 2 in C (0: none).
+// Common runtime args: 0 slot base, 1-4 rectangle A noc x0, y0, x1, y1, 5-8 rectangle B, 9-12 C, 13-14 own noc x, y,
+// 15 stamp tensor.
 
 #include <cstdint>
 
@@ -22,6 +23,7 @@
 void kernel_main() {
     constexpr uint32_t NA_ = get_compile_time_arg_val(0);
     constexpr uint32_t NB_ = get_compile_time_arg_val(1);
+    constexpr uint32_t NC_ = get_compile_time_arg_val(2);  // third rectangle (split senders: the sender cores)
     constexpr uint32_t S = MR_S, L = MR_L, RC = MR_RC, NE = MR_NE;
     constexpr uint32_t XW = 2 * S * L;
     constexpr uint32_t NAP = S * RC;  // parts per direction
@@ -33,7 +35,7 @@ void kernel_main() {
         const uint32_t x1 = get_common_arg_val<uint32_t>(base + 2), y1 = get_common_arg_val<uint32_t>(base + 3);
         return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr) : get_noc_multicast_addr(x1, y1, x0, y0, addr);
     };
-    const uint32_t own_x = get_common_arg_val<uint32_t>(9), own_y = get_common_arg_val<uint32_t>(10);
+    const uint32_t own_x = get_common_arg_val<uint32_t>(13), own_y = get_common_arg_val<uint32_t>(14);
     auto bump = [&](uint32_t sem) {
         const uint32_t addr = get_semaphore(sem);
         if constexpr (NA_ > 0) {
@@ -41,6 +43,9 @@ void kernel_main() {
         }
         if constexpr (NB_ > 0) {
             noc_semaphore_inc_multicast(rect(5, addr), 1, NB_);
+        }
+        if constexpr (NC_ > 0) {
+            noc_semaphore_inc_multicast(rect(9, addr), 1, NC_);
         }
         noc_semaphore_inc(get_noc_addr(own_x, own_y, addr), 1);
         noc_async_atomic_barrier();
@@ -109,7 +114,7 @@ void kernel_main() {
     }
 #if MR_STAMP
     MR_ST(127);
-    const uint32_t st_addr = get_common_arg_val<uint32_t>(11);
+    const uint32_t st_addr = get_common_arg_val<uint32_t>(15);
     const uint64_t dst = get_noc_addr_from_bank_id<true>(0, st_addr);  // page 0 of a one-page DRAM tensor (bank 0)
     noc_async_write(reinterpret_cast<uint32_t>(st), dst, 512);
     noc_async_write_barrier();

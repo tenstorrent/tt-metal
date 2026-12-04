@@ -1135,10 +1135,11 @@ def test_moe_r2_step_time(mesh_device):
         # combine columns, accumulator parts per direction, per-hop deals without a search, sender bank KB
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfb]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbs]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfb])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbs])(\d+)", _mm.group(1)))
+            mrmod.MR["split"] = _opts.get("s", 0)  # s1: split senders
             mrmod.MR["ccols"] = _opts.get("c", 2)
             mrmod.MR["parts"] = _opts.get("p", 2)
             mrmod.MR["fast"] = _opts.get("f", 0)

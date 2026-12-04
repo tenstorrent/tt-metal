@@ -12,12 +12,14 @@
 //      done word), to the same ring buffer page of the next device; at the last hop (k = S - 1) the next device is the
 //      owner and the page (8 bf16 tiles, packed as tiles by the combine) goes to its output [1, HL, R, d] TILE.
 //      Arrival slot A(d, k, pp, l) there.
-// Link l takes the item's pages q with q % L == l. Batches of up to BANK bytes, two banks: the next batch is read
-// while the current one is sent; each batch is taken from the A stream when it has a ready part (latency: it feeds the
-// next device's combine), else from the X stream (which runs ahead). The slot increment follows an item's last batch
-// on the same route (after its data).
+// Link l takes the item's pages q with q % L == l. Batches of up to BANK bytes; each batch is taken from the A stream
+// when it has a ready part (latency: it feeds the next device's combine), else from the X stream (which runs ahead).
+// The slot increment follows an item's last batch on the same route (after its data).
+// MR_ROLE 0: one RISC does both, two banks (the next batch is read while the current one is sent). MR_ROLE 1 / 2
+// (split, a70 s23): the reader RISC (1) chooses the batches and reads them into CB 0 (MR_SLOTS slots of BANK bytes)
+// with a descriptor in CB 3; the writer RISC (2) sends them over the fabric and frees the slots.
 // Common runtime args: 0 x_local, 1 x_all, 2 buf, 3 out, 4 gate noc x, 5 gate noc y, 6 slot base, 7 done base, 8 r.
-// Runtime args: 0 link l, 1 direction d, then the fabric connection.
+// Runtime args: 0 link l, 1 direction d, then (roles 0, 2) the fabric connection.
 
 #include <cstdint>
 
@@ -27,6 +29,10 @@
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
 #include "ring_rs_sched.hpp"
+#ifndef MR_ROLE
+#define MR_ROLE 0
+#endif
+#if MR_ROLE != 1
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
@@ -34,10 +40,11 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
 using namespace tt::tt_fabric::linear::experimental;
+#endif
 
 namespace {
 struct Batch {
-    uint32_t stream;  // 0 X, 1 A
+    uint32_t stream;  // 0 X, 1 A, 2 end (split descriptor)
     uint32_t item;    // X: hop j; A: index in the direction's parts (k RC + pp)
     uint32_t j0, nb;  // this link's pages j0 .. j0 + nb - 1 of the item
     uint32_t last;    // the item's last batch: the slot increment follows
@@ -60,12 +67,11 @@ void kernel_main() {
     constexpr uint32_t XW = 2 * S * L;  // the A slots follow the X slots
     constexpr uint32_t TB = 32 * 32 * 2;  // a bf16 tile (last hop: the page holds DT tiles)
     static_assert(XK >= 1 && AK >= 1 && AP % CH == 0, "bank sizes");
+    constexpr uint32_t CB_DATA = 0, CB_HDR = 1, CB_DESC = 3;
 
     size_t arg = 0;
     const uint32_t l = get_arg_val<uint32_t>(arg++);
     const uint32_t d = get_arg_val<uint32_t>(arg++);
-    auto fabric = FabricConnectionManager::build_from_args<
-        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
     const auto xl = TensorAccessor(xl_args, get_common_arg_val<uint32_t>(0), ROW);
     const auto xa = TensorAccessor(xa_args, get_common_arg_val<uint32_t>(1), XP);
     const auto buf = TensorAccessor(buf_args, get_common_arg_val<uint32_t>(2), AP);
@@ -75,6 +81,12 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(7));
     const uint32_t r = get_common_arg_val<uint32_t>(8);
     volatile tt_l1_ptr uint32_t* ready_x = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MR_READY_X));
+    (void)xl;
+    (void)done;
+    (void)ready_x;
+    (void)gate_x;
+    (void)gate_y;
+    (void)slot_base;
 
     // this direction's token half: pages q0 .. q0 + QH - 1 of every head
     const uint32_t QH = d == 0 ? QF : QS - QF;
@@ -85,22 +97,14 @@ void kernel_main() {
         const uint32_t k = ia / RC, pp = ia % RC;
         return ring_rs::item<S, RC, RC_TS, HL>(r, k * 2 * RC + d * RC + pp);
     };
-
-    constexpr uint32_t HDR_STRIDE = (PACKET_HEADER_MAX_SIZE + 31) & ~31u;
-    constexpr uint32_t HDRS = MR_HDRS;  // headers per bank (most packets of one batch)
-    Noc noc;
-    CircularBuffer cbs(0), cbh(1);
-    cbs.reserve_back(1);
-    cbh.reserve_back(1);
-    const uint32_t l1 = cbs.get_write_ptr();  // 2 banks of BANK bytes
-    const uint32_t hdr_l1 = cbh.get_write_ptr();  // 2 HDRS + 1 headers
-    auto hdr_of = [&](uint32_t slot) {
-        return reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(hdr_l1 + slot * HDR_STRIDE);
+    auto x_page = [&](uint32_t j) {  // page j of this link: h QS + qq
+        const uint32_t q = l + j * L;
+        const uint32_t h = q / QH;
+        return h * QS + q0 + (q - h * QH);
     };
-    volatile PACKET_HEADER_TYPE* hdr_inc = hdr_of(2 * HDRS);
-    fabric.open_finish();
-    auto& link = fabric.has_forward_connection() ? fabric.get_forward_connection() : fabric.get_backward_connection();
+    Noc noc;
 
+#if MR_ROLE != 2
     // stream cursors (advanced when a batch is chosen)
     uint32_t xi = 0, xj = 0, ai = 0, aj = 0, an = 0;
     bool a_open = false;
@@ -145,13 +149,7 @@ void kernel_main() {
         }
         return false;
     };
-    auto x_page = [&](uint32_t j) {  // page j of this link: (head, page in the shard)
-        const uint32_t q = l + j * L;
-        const uint32_t h = q / QH;
-        return h * QS + q0 + (q - h * QH);  // h QS + qq
-    };
-    auto issue_read = [&](const Batch& b, uint32_t bank) {
-        const uint32_t dst0 = l1 + bank * BANK;
+    auto issue_read = [&](const Batch& b, uint32_t dst0) {
         if (b.stream == 0) {
             const uint32_t s = x_shard(b.item);
             for (uint32_t i = 0; i < b.nb; ++i) {
@@ -174,9 +172,23 @@ void kernel_main() {
             }
         }
     };
-    auto send = [&](const Batch& b, uint32_t bank) {
-        const uint32_t src0 = l1 + bank * BANK;
-        uint32_t hs = bank * HDRS;
+#endif
+
+#if MR_ROLE != 1
+    auto fabric = FabricConnectionManager::build_from_args<
+        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
+    constexpr uint32_t HDR_STRIDE = (PACKET_HEADER_MAX_SIZE + 31) & ~31u;
+    constexpr uint32_t HDRS = MR_HDRS;  // headers per bank (most packets of one batch)
+    CircularBuffer cbh(CB_HDR);
+    cbh.reserve_back(1);
+    const uint32_t hdr_l1 = cbh.get_write_ptr();  // 2 HDRS + 1 headers
+    auto hdr_of = [&](uint32_t slot) {
+        return reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(hdr_l1 + slot * HDR_STRIDE);
+    };
+    volatile PACKET_HEADER_TYPE* hdr_inc = hdr_of(2 * HDRS);
+    fabric.open_finish();
+    auto& link = fabric.has_forward_connection() ? fabric.get_forward_connection() : fabric.get_backward_connection();
+    auto send = [&](const Batch& b, uint32_t src0, uint32_t hs) {
         if (b.stream == 0) {
             const uint32_t s = x_shard(b.item);
             for (uint32_t i = 0; i < b.nb; ++i) {
@@ -222,7 +234,12 @@ void kernel_main() {
                                               1);
         noc.async_writes_flushed();  // (hdr_inc is reused)
     };
+#endif
 
+#if MR_ROLE == 0
+    CircularBuffer cbs(CB_DATA);
+    cbs.reserve_back(1);
+    const uint32_t l1 = cbs.get_write_ptr();  // 2 banks of BANK bytes
     Batch cur, nxt;
     bool have = false;
     uint32_t bank = 0;
@@ -235,15 +252,15 @@ void kernel_main() {
             if (!have) {
                 continue;
             }
-            issue_read(cur, bank);
+            issue_read(cur, l1 + bank * BANK);
         }
         noc.async_read_barrier();
         noc.async_writes_flushed();  // the other bank's packets left L1 before it is refilled
         const bool hn = choose(nxt);
         if (hn) {
-            issue_read(nxt, bank ^ 1);
+            issue_read(nxt, l1 + (bank ^ 1) * BANK);
         }
-        send(cur, bank);
+        send(cur, l1 + bank * BANK, bank * HDRS);
         if (cur.last) {
             send_inc(cur);
         }
@@ -254,4 +271,51 @@ void kernel_main() {
     noc.async_writes_flushed();
     noc.async_read_barrier();
     fabric.close();
+#elif MR_ROLE == 1
+    // reader RISC: batches into CB 0 slots, descriptors into CB 3; an end descriptor last
+    CircularBuffer cbs(CB_DATA), cbd(CB_DESC);
+    Batch b;
+    while (ai < NA || xi < NX) {
+        if (!choose(b)) {
+            continue;
+        }
+        cbs.reserve_back(1);
+        issue_read(b, cbs.get_write_ptr());
+        cbd.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* dp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbd.get_write_ptr());
+        dp[0] = b.stream;
+        dp[1] = b.item;
+        dp[2] = b.j0;
+        dp[3] = b.nb;
+        dp[4] = b.last;
+        noc.async_read_barrier();
+        cbs.push_back(1);
+        cbd.push_back(1);
+    }
+    cbd.reserve_back(1);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbd.get_write_ptr())[0] = 2;
+    cbd.push_back(1);
+#else
+    // writer RISC: send each batch, free its slot once its packets left L1
+    CircularBuffer cbs(CB_DATA), cbd(CB_DESC);
+    while (true) {
+        cbd.wait_front(1);
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* dp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbd.get_read_ptr());
+        const Batch b = {dp[0], dp[1], dp[2], dp[3], dp[4]};
+        cbd.pop_front(1);
+        if (b.stream == 2) {
+            break;
+        }
+        cbs.wait_front(1);
+        send(b, cbs.get_read_ptr(), 0);
+        noc.async_writes_flushed();
+        if (b.last) {
+            send_inc(b);
+        }
+        cbs.pop_front(1);
+    }
+    noc.async_writes_flushed();
+    fabric.close();
+#endif
 }
