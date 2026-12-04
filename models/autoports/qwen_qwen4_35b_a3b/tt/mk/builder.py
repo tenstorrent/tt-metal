@@ -422,6 +422,12 @@ class MkBuilder:
             cbs = self._cb_descriptors()
             sems = [ttnn.SemaphoreDescriptor(id=r["idx"], core_ranges=crs(r["cores"]), initial_value=0)
                     for r in self.sem_reqs.values()]  # fmt: skip
+            if chip == 0:  # launch cost drivers (tests/time_mk_boundary.py: ~2 us + ~0.075 us per kernel x core range)
+                self.dispatch_stats = dict(
+                    kernels=len(kernels),
+                    kernel_ranges=sum(len(k.core_ranges.ranges()) for k in kernels),
+                    cbs=len(cbs), cb_ranges=sum(len(c.core_ranges.ranges()) for c in cbs),
+                    sems=len(sems), cores=len(all_cores))  # fmt: skip
             progs.append(ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
         mpd = ttnn.MeshProgramDescriptor()
         for chip, p in enumerate(progs):
