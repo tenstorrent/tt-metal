@@ -46,12 +46,16 @@
 //
 // CB design notes:
 //   - The existing cmul() primitive uses dfb::tmp_r / tmp_i internally as
-//     scratch.  To avoid races we store A/D/WD in dedicated INT_* CBs
-//     instead of TMP_R/I.  tmp_r/i is only used as a single-tile scratch
-//     for the final combine-and-scale sequence, which is serial.
-//   - CONST_HALF / CONST_NEG_HALF / CONST_ZERO are 1-tile constant CBs
-//     preloaded by the reader ONCE at kernel start.  We wait_front them
-//     once and never pop.
+//     scratch.  To avoid races we store A/D in dedicated INT_A/D CBs.
+//     W·D goes into TW_ODD_R/I (already in base SPL, self-loop on compute,
+//     empty after butterfly loop finishes — reuse saves 2 DFB slots vs
+//     dedicated INT_WD CBs).
+//   - CONST_HALF is a 1-tile constant CB preloaded by the reader ONCE at
+//     kernel start.  Wait_front once, never pop.
+//   - CONST_NEG_HALF is intentionally absent — compute produces unsigned
+//     +0.5 · (A_i + WD_r) into UNSCR_MK_I; the writer flips the sign bit
+//     during its re-reversal pass (uint32 XOR, 1 cycle vs 100+ for a
+//     software-emulated FP mul).  Saves 1 DFB slot.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -166,17 +170,14 @@ void kernel_main() {
     DataflowBuffer cb_outer_tw_r(dfb::outer_tw_r);
     DataflowBuffer cb_outer_tw_i(dfb::outer_tw_i);
     DataflowBuffer cb_const_half(dfb::const_half);
-    DataflowBuffer cb_const_neg_half(dfb::const_neg_half);
     DataflowBuffer cb_int_a_r(dfb::int_a_r);
     DataflowBuffer cb_int_a_i(dfb::int_a_i);
     DataflowBuffer cb_int_d_r(dfb::int_d_r);
     DataflowBuffer cb_int_d_i(dfb::int_d_i);
-    DataflowBuffer cb_int_wd_r(dfb::int_wd_r);
-    DataflowBuffer cb_int_wd_i(dfb::int_wd_i);
+    // W·D scratch lives in tw_odd_r/i (base SPL, empty after butterfly loop).
 
     // ── Wait on lifetime-persistent CBs ONCE (preloaded by reader/writer) ──
     cb_const_half.wait_front(1);
-    cb_const_neg_half.wait_front(1);
     cb_outer_tw_r.wait_front(NUM_TILES);
     cb_outer_tw_i.wait_front(NUM_TILES);
 
@@ -253,35 +254,36 @@ void kernel_main() {
         cb_int_d_i.wait_front(1);
 
         // ── W·D double via cmul (uses TMP_R/I internally; safe because
-        //    no valid data lives in TMP_R/I at this point).
+        //    no valid data lives in TMP_R/I at this point).  Output to
+        //    TW_ODD_R/I (reused scratch, empty after butterfly loop).
         cmul(dfb::outer_tw_r, dfb::outer_tw_i,
              dfb::int_d_r, dfb::int_d_i,
-             dfb::int_wd_r, dfb::int_wd_i);
+             dfb::tw_odd_r, dfb::tw_odd_i);
 
         cb_int_d_r.pop_front(1);
         cb_int_d_i.pop_front(1);
 
         cb_int_a_r.wait_front(1);
         cb_int_a_i.wait_front(1);
-        cb_int_wd_r.wait_front(1);
-        cb_int_wd_i.wait_front(1);
+        cb_tw_odd_r.wait_front(1);  // WD_r_dbl
+        cb_tw_odd_i.wait_front(1);  // WD_i_dbl
 
         // ── Combine + scale → UNSCR ──
-        //   X_k_r   =  0.5 · (A_r_dbl + WD_i_dbl)
-        //   X_k_i   =  0.5 · (A_i_dbl - WD_r_dbl)
-        //   X_mk_r  =  0.5 · (A_r_dbl - WD_i_dbl)
-        //   X_mk_i  = -0.5 · (A_i_dbl + WD_r_dbl)
-        combine_and_scale<OP_ADD>(dfb::int_a_r, dfb::int_wd_i, dfb::const_half, dfb::unscr_k_r);
-        combine_and_scale<OP_SUB>(dfb::int_a_i, dfb::int_wd_r, dfb::const_half, dfb::unscr_k_i);
-        combine_and_scale<OP_SUB>(dfb::int_a_r, dfb::int_wd_i, dfb::const_half, dfb::unscr_mk_r);
-        combine_and_scale<OP_ADD>(dfb::int_a_i, dfb::int_wd_r, dfb::const_neg_half, dfb::unscr_mk_i);
+        //   X_k_r       =  0.5 · (A_r_dbl + WD_i_dbl)
+        //   X_k_i       =  0.5 · (A_i_dbl - WD_r_dbl)
+        //   X_mk_r      =  0.5 · (A_r_dbl - WD_i_dbl)
+        //   X_mk_i_abs  =  0.5 · (A_i_dbl + WD_r_dbl)   // writer negates sign bit
+        combine_and_scale<OP_ADD>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_k_r);
+        combine_and_scale<OP_SUB>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_k_i);
+        combine_and_scale<OP_SUB>(dfb::int_a_r, dfb::tw_odd_i, dfb::const_half, dfb::unscr_mk_r);
+        combine_and_scale<OP_ADD>(dfb::int_a_i, dfb::tw_odd_r, dfb::const_half, dfb::unscr_mk_i);
 
         cb_int_a_r.pop_front(1);
         cb_int_a_i.pop_front(1);
-        cb_int_wd_r.pop_front(1);
-        cb_int_wd_i.pop_front(1);
+        cb_tw_odd_r.pop_front(1);
+        cb_tw_odd_i.pop_front(1);
     }
 
-    // CONST_HALF / CONST_NEG_HALF / OUTER_TW intentionally never popped —
+    // CONST_HALF / OUTER_TW intentionally never popped —
     // their lifetime is the kernel.
 }

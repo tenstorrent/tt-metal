@@ -27,14 +27,23 @@
 //   UNSCR_MK_R/I         : compute writes X[mk] for mk ∈ [HALF+1, N-1],
 //                          in REVERSED layout (UNSCR_MK[i] = X[N-i]).
 //                          Writer re-reverses in-place before DMA.
-//   CONST_HALF, CONST_ZERO : scalar-filled tiles (0.5f / 0.0f) preloaded
-//                          by reader ONCE per kernel lifetime; compute
-//                          wait_front's but never pops.
-//   INT_A_R/I, INT_D_R/I, INT_WD_R/I : compute-only scratch CBs for the
-//                          A/D/W·D intermediates. These must NOT reuse
-//                          TMP_R/I because the existing `cmul()` primitive
-//                          clobbers TMP_R/I internally and we need to call
-//                          cmul() with D as an input.
+//   CONST_HALF           : all-0.5f tile, preloaded by reader ONCE per
+//                          kernel lifetime; compute wait_front's but
+//                          never pops.  Used for the 0.5× scale in the
+//                          final X_k / X_mk SFPU multiplies.
+//   INT_A_R/I, INT_D_R/I : compute-only scratch CBs for the A and D
+//                          intermediates. These must NOT reuse TMP_R/I
+//                          because the existing `cmul()` primitive
+//                          clobbers TMP_R/I internally and we need to
+//                          call cmul() with D as an input.  W·D goes
+//                          into TW_ODD_R/I (already in base SPL,
+//                          self-loop on compute, empty after the
+//                          butterfly loop — saves 2 DFB slots).
+//
+// Sign of X_mk_i: compute produces +0.5·(A_i + WD_r) into UNSCR_MK_I and
+// the writer flips the sign bit (uint32 XOR with 0x80000000) during the
+// re-reversal pass.  This saves a dedicated CONST_NEG_HALF tile and is
+// bit-exact for all finite IEEE-754 floats.
 //
 // Tensor parameter names:
 //   IN_REAL              : (B, N_logical) real fp32 ROW_MAJOR, user input
@@ -48,6 +57,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include <tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp>
@@ -121,8 +131,12 @@ inline const DFBSpecName UNSCR_MK_I{"rfft_unscr_mk_i"};
 // Phase 2c: compute-side constants preloaded by reader (1 tile each,
 // lifetime-persistent — wait_front but never pop_front).
 inline const DFBSpecName CONST_HALF{"rfft_const_half"};        // all-0.5f tile
-inline const DFBSpecName CONST_ZERO{"rfft_const_zero"};        // all-0.0f tile (reserved, not used yet)
-inline const DFBSpecName CONST_NEG_HALF{"rfft_const_neg_half"};  // all-(-0.5f) tile (for X_mk_i unary negate)
+// NOTE on dropped CBs (Gen1 32-slot limit — see commit history):
+//   CONST_ZERO / CONST_NEG_HALF were dropped.  X_mk_i sign flip is now
+//   done in the writer via uint32 sign-bit XOR during the re-reversal
+//   pass (same cycle cost as the swap itself).
+//   INT_WD_R/I were dropped — compute reuses TW_ODD_R/I (self-loop, empty
+//   after the butterfly loop finishes) as scratch for the W·D product.
 
 // Phase 2c: compute-only scratch (self-loop: compute is both PRODUCER and
 // CONSUMER).  These avoid the TMP_R/I race inside cmul().
@@ -130,8 +144,7 @@ inline const DFBSpecName INT_A_R{"rfft_int_a_r"};
 inline const DFBSpecName INT_A_I{"rfft_int_a_i"};
 inline const DFBSpecName INT_D_R{"rfft_int_d_r"};
 inline const DFBSpecName INT_D_I{"rfft_int_d_i"};
-inline const DFBSpecName INT_WD_R{"rfft_int_wd_r"};
-inline const DFBSpecName INT_WD_I{"rfft_int_wd_i"};
+// INT_WD_R/I intentionally absent — compute reuses TW_ODD_R/I as scratch.
 
 // STAGING holds the full raw real row (2 · N_inner · 4 B).  STATE still
 // holds N_inner tiles after pack.  OUTER_TW CBs hold one tile of outer
@@ -148,6 +161,17 @@ inline const DFBSpecName INT_WD_I{"rfft_int_wd_i"};
 inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     // Start with the full SPL set (reusing all shared CBs unchanged).
     auto buffers = spl_spec::make_dataflow_buffers(num_tiles);
+
+    // Filter out SYNC — the base SPL reader/writer use it for a start-of-row
+    // handshake, but the rfft reader/writer have their own handshake via the
+    // STATE/Z_K/UNSCR chain and don't reference dfb::sync.  Dropping it buys
+    // back one of the 32 Gen1 slot limit.
+    buffers.erase(
+        std::remove_if(
+            buffers.begin(),
+            buffers.end(),
+            [](const DataflowBufferSpec& s) { return s.unique_id == SYNC; }),
+        buffers.end());
 
     const auto fp32 = [](const DFBSpecName& name, uint32_t entries, uint32_t bytes) {
         return DataflowBufferSpec{
@@ -183,23 +207,20 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
 
     // Phase 2c constant tiles (1 tile each, persistent).
     buffers.push_back(fp32(CONST_HALF, 1, kTileBytesFp32));
-    buffers.push_back(fp32(CONST_ZERO, 1, kTileBytesFp32));
-    buffers.push_back(fp32(CONST_NEG_HALF, 1, kTileBytesFp32));
 
     // Phase 2c scratch CBs (single-tile, compute self-loop).
+    // WD_R/I live in TW_ODD_R/I (already in base SPL, empty after butterfly).
     buffers.push_back(fp32(INT_A_R, 1, kTileBytesFp32));
     buffers.push_back(fp32(INT_A_I, 1, kTileBytesFp32));
     buffers.push_back(fp32(INT_D_R, 1, kTileBytesFp32));
     buffers.push_back(fp32(INT_D_I, 1, kTileBytesFp32));
-    buffers.push_back(fp32(INT_WD_R, 1, kTileBytesFp32));
-    buffers.push_back(fp32(INT_WD_I, 1, kTileBytesFp32));
 
     return buffers;
 }
 
-// Reader bindings — producer of STATE, STAGING, CONST_HALF, CONST_ZERO;
-// consumer of OUT0/1 (unchanged from SPL except: no IN_I tensor,
-// STAGING + CONST_HALF + CONST_ZERO are new).
+// Reader bindings — producer of STATE, STAGING, CONST_HALF; consumer of
+// OUT0/1 (unchanged from SPL except: no IN_I tensor, STAGING + CONST_HALF
+// are new, SYNC is dropped).
 inline Group<DFBBinding> reader_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::PRODUCER},
@@ -216,11 +237,11 @@ inline Group<DFBBinding> reader_bindings() {
         {.dfb_spec_name = OUT1_I, .accessor_name = "out1_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = TWIDDLE_R, .accessor_name = "tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = TWIDDLE_I, .accessor_name = "tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
-        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::PRODUCER},
-        // Phase 2c: reader preloads CONST_HALF/CONST_ZERO once (persistent).
+        // SYNC not bound — rfft reader doesn't use it (handshake flows
+        // through STATE/Z_K/UNSCR CBs instead), and dropping it frees one
+        // of the 32 Gen1 slots.
+        // Phase 2c: reader preloads CONST_HALF once (persistent).
         {.dfb_spec_name = CONST_HALF, .accessor_name = "const_half", .endpoint_type = DFBEndpointType::PRODUCER},
-        {.dfb_spec_name = CONST_ZERO, .accessor_name = "const_zero", .endpoint_type = DFBEndpointType::PRODUCER},
-        {.dfb_spec_name = CONST_NEG_HALF, .accessor_name = "const_neg_half", .endpoint_type = DFBEndpointType::PRODUCER},
     };
 }
 
@@ -237,7 +258,7 @@ inline Group<DFBBinding> writer_bindings() {
         {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
-        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::CONSUMER},
+        // SYNC not bound — see rfft reader_bindings for explanation.
         // Phase 2c: writer → compute input tiles.
         {.dfb_spec_name = Z_K_R, .accessor_name = "z_k_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = Z_K_I, .accessor_name = "z_k_i", .endpoint_type = DFBEndpointType::PRODUCER},
@@ -252,10 +273,12 @@ inline Group<DFBBinding> writer_bindings() {
 }
 
 // Compute bindings — base SPL (EVEN/ODD/TW/OUT/TW_ODD/TMP) plus Phase 2c:
-//   - CONSUMER of Z_K_R/I, Z_MK_R/I, OUTER_TW_R/I, CONST_HALF, CONST_ZERO
+//   - CONSUMER of Z_K_R/I, Z_MK_R/I, OUTER_TW_R/I, CONST_HALF
 //   - PRODUCER of UNSCR_K_R/I, UNSCR_MK_R/I
-//   - self (both PRODUCER + CONSUMER) of INT_A_R/I, INT_D_R/I, INT_WD_R/I
+//   - self (both PRODUCER + CONSUMER) of INT_A_R/I, INT_D_R/I
 //     — same pattern as TW_ODD / TMP in spl_spec::compute_bindings().
+//   - TW_ODD_R/I (from base SPL self-loop) is REUSED as scratch for the
+//     W·D complex-mul output during the unscramble pass.
 inline Group<DFBBinding> compute_bindings() {
     Group<DFBBinding> b = spl_spec::compute_bindings();
 
@@ -267,8 +290,6 @@ inline Group<DFBBinding> compute_bindings() {
     b.push_back({.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::CONSUMER});
     b.push_back({.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::CONSUMER});
     b.push_back({.dfb_spec_name = CONST_HALF, .accessor_name = "const_half", .endpoint_type = DFBEndpointType::CONSUMER});
-    b.push_back({.dfb_spec_name = CONST_ZERO, .accessor_name = "const_zero", .endpoint_type = DFBEndpointType::CONSUMER});
-    b.push_back({.dfb_spec_name = CONST_NEG_HALF, .accessor_name = "const_neg_half", .endpoint_type = DFBEndpointType::CONSUMER});
 
     // Phase 2c compute-output CBs.
     b.push_back({.dfb_spec_name = UNSCR_K_R, .accessor_name = "unscr_k_r", .endpoint_type = DFBEndpointType::PRODUCER});
@@ -278,9 +299,10 @@ inline Group<DFBBinding> compute_bindings() {
 
     // Phase 2c scratch CBs — self-loop (PRODUCER + CONSUMER on the same
     // compute kernel).  Same pattern as TW_ODD_R/I and TMP_R/I in SPL.
-    const DFBSpecName int_names[] = {INT_A_R, INT_A_I, INT_D_R, INT_D_I, INT_WD_R, INT_WD_I};
-    const char* int_accessors[] = {"int_a_r", "int_a_i", "int_d_r", "int_d_i", "int_wd_r", "int_wd_i"};
-    for (size_t i = 0; i < 6; ++i) {
+    // WD_R/I live in TW_ODD_R/I (already bound self-loop in base SPL).
+    const DFBSpecName int_names[] = {INT_A_R, INT_A_I, INT_D_R, INT_D_I};
+    const char* int_accessors[] = {"int_a_r", "int_a_i", "int_d_r", "int_d_i"};
+    for (size_t i = 0; i < 4; ++i) {
         b.push_back({.dfb_spec_name = int_names[i], .accessor_name = int_accessors[i], .endpoint_type = DFBEndpointType::PRODUCER});
         b.push_back({.dfb_spec_name = int_names[i], .accessor_name = int_accessors[i], .endpoint_type = DFBEndpointType::CONSUMER});
     }
@@ -306,8 +328,8 @@ inline KernelSpec make_compute(uint32_t log2_N_inner, uint32_t num_tiles_inner) 
     // Phase 2c compute-input CBs (read via copy_tile in sfpu_binop_push).
     for (const auto& name : {Z_K_R, Z_K_I, Z_MK_R, Z_MK_I,
                              OUTER_TW_R_CB, OUTER_TW_I_CB,
-                             CONST_HALF, CONST_ZERO, CONST_NEG_HALF,
-                             INT_A_R, INT_A_I, INT_D_R, INT_D_I, INT_WD_R, INT_WD_I}) {
+                             CONST_HALF,
+                             INT_A_R, INT_A_I, INT_D_R, INT_D_I}) {
         gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
     }
     ComputeHardwareConfig compute_hw = std::move(gen1);

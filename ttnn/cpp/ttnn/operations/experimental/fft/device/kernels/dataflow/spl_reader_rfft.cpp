@@ -92,32 +92,19 @@ void kernel_main() {
     DataflowBuffer cb_tw_r(dfb::tw_r);
     DataflowBuffer cb_tw_i(dfb::tw_i);
 
-    // ── Phase 2c: preload constant tiles ONCE (lifetime-persistent) ──
-    // Compute kernel wait_front's these at startup and never pops.
-    // Each tile is kTileElems = 1024 fp32 values; scalar fill is a
-    // one-shot cost of ~3 × 1024 stores ≈ 2 us total per core.
+    // ── Phase 2c: preload CONST_HALF ONCE (lifetime-persistent) ──
+    // Compute kernel wait_front's it at startup and never pops.
+    // One-shot cost of 1024 scalar FP stores ≈ 500 ns per core.
     DataflowBuffer cb_const_half(dfb::const_half);
-    DataflowBuffer cb_const_zero(dfb::const_zero);
-    DataflowBuffer cb_const_neg_half(dfb::const_neg_half);
     cb_const_half.reserve_back(1);
-    cb_const_zero.reserve_back(1);
-    cb_const_neg_half.reserve_back(1);
     {
         volatile tt_l1_ptr float* const half_tile =
             reinterpret_cast<volatile tt_l1_ptr float*>(cb_const_half.get_write_ptr());
-        volatile tt_l1_ptr float* const zero_tile =
-            reinterpret_cast<volatile tt_l1_ptr float*>(cb_const_zero.get_write_ptr());
-        volatile tt_l1_ptr float* const neg_half_tile =
-            reinterpret_cast<volatile tt_l1_ptr float*>(cb_const_neg_half.get_write_ptr());
         for (uint32_t i = 0; i < kTileElems; ++i) {
             half_tile[i] = 0.5f;
-            zero_tile[i] = 0.0f;
-            neg_half_tile[i] = -0.5f;
         }
     }
     cb_const_half.push_back(1);
-    cb_const_zero.push_back(1);
-    cb_const_neg_half.push_back(1);
 
     for (uint32_t b = 0; b < batch_per_core; ++b) {
         const uint32_t row = base_row_idx + b;

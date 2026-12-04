@@ -205,6 +205,15 @@ void kernel_main() {
         //   maps to slot j ∈ [HALF/2+1, HALF-1].  We need out[j] = X[HALF + j] for all j.
         //   For j = HALF - i: X[N_INNER - i] = X[HALF + (HALF - i)] = X[HALF + j]  ✓
         // So one swap pass suffices.  UNSCR_MK[HALF/2] stays put (self-swap).
+        // UNSCR_MK_I also needs a UNARY NEGATE — compute produces
+        //   UNSCR_MK_I[i] = +0.5·(A_i_dbl + WD_r_dbl)
+        // but the correct value is −0.5·(...).  We flip the sign bit
+        // (uint32 XOR with 0x80000000) during the swap, which costs the
+        // same single cycle as the swap itself.  This is exact for all
+        // finite IEEE-754 floats and NaNs don't appear in FFT outputs
+        // for sane inputs.  (Writer-side negate saves one DFB slot that
+        // would otherwise go to CONST_NEG_HALF — see spec.)
+        constexpr uint32_t kSignBit = 0x80000000u;
         volatile tt_l1_ptr uint32_t* const Xmkr_u32 =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(unscr_mk_r_l1);
         volatile tt_l1_ptr uint32_t* const Xmki_u32 =
@@ -212,8 +221,13 @@ void kernel_main() {
         for (uint32_t i = 1; i < HALF / 2u; ++i) {
             const uint32_t j = HALF - i;
             const uint32_t tr = Xmkr_u32[i]; Xmkr_u32[i] = Xmkr_u32[j]; Xmkr_u32[j] = tr;
-            const uint32_t ti = Xmki_u32[i]; Xmki_u32[i] = Xmki_u32[j]; Xmki_u32[j] = ti;
+            const uint32_t ti = Xmki_u32[i] ^ kSignBit;
+            const uint32_t tj = Xmki_u32[j] ^ kSignBit;
+            Xmki_u32[i] = tj;
+            Xmki_u32[j] = ti;
         }
+        // Self-swap element at i = HALF/2 doesn't enter the loop; negate here.
+        Xmki_u32[HALF / 2u] ^= kSignBit;
 
         // ── Patch slot 0 of UNSCR_MK with X[HALF] = (Re(Z[HALF]), -Im(Z[HALF])) ──
         // Derivation: at k = HALF, mk = N_INNER - HALF = HALF (self-mirror).
