@@ -46,6 +46,8 @@ CAPTURE_TOOL = Path(__file__).with_name("capture_board_snapshot.py")
 # --assert=plain: a failed assert on the mock's zeros does not build a difflib report (test_to_list took 30 s each).
 WARM_ARGS = [
     *("-p", "tests.plugins.mock_warm_driver", "-p", "tests.plugins.mock_warm", "-p", "no:cacheprovider"),
+    # [DO NOT MERGE] A/B: the experimental data-free warm (random inputs and tensor conversion without data).
+    *("-p", "tests.plugins.mock_warm_datafree"),
     *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
 ]
 OPEN_FILES = 65536

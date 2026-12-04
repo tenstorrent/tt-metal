@@ -369,6 +369,9 @@ jobs:
         if: ${{ !startsWith(matrix.test-group.sku, 'sim_') }}
         timeout-minutes: ${{ inputs.timeout-minutes-override > 0 && inputs.timeout-minutes-override || matrix.test-group.timeout }}
         uses: ./docker-job/.github/actions/run-with-log
+        # [DO NOT MERGE] A/B: the warm pass limits its warm to a third of this (--mock-warm-job-timeout).
+        env:
+          MOCK_WARM_JOB_TIMEOUT_MIN: ${{ matrix.test-group.timeout }}
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
           run: |
@@ -452,6 +455,9 @@ jobs:
         if: ${{ startsWith(matrix.test-group.sku, 'sim_') }}
         timeout-minutes: ${{ inputs.timeout-minutes-override > 0 && inputs.timeout-minutes-override || matrix.test-group.timeout }}
         uses: ./docker-job/.github/actions/run-with-log
+        # [DO NOT MERGE] A/B: the warm pass limits its warm to a third of this (--mock-warm-job-timeout).
+        env:
+          MOCK_WARM_JOB_TIMEOUT_MIN: ${{ matrix.test-group.timeout }}
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
           run: |
