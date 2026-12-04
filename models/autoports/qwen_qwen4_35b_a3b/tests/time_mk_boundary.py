@@ -31,10 +31,13 @@ class Noop(Stage):
     def setup(self, b):
         gx, gy = b.grid
         rest = [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in set(b.rect_cores)]
-        self.roles = ["readers"]
+        self.roles = ["readers"] if self.use_readers else []
+        if self.ncores is not None:
+            rest = rest[: self.ncores]
         if self.all:
-            b.role("wk", rest)
-            self.roles.append("wk")
+            for r in range(self.nroles):  # distinct kernels per role
+                b.role(f"wk{r}", rest[r :: self.nroles])
+                self.roles.append(f"wk{r}")
         else:
             self.roles = ["wk"]
             b.role("wk", rest[:1])
@@ -77,7 +80,14 @@ VARIANTS = {
     "all_3risc_cb16": dict(ncb=16),
     "all_3risc_cb32": dict(ncb=32),
     "all_3risc_pad2k": dict(pad=2000),
-    "all_3risc_pad6k": dict(pad=6000),
+    "all_3risc_pad4k": dict(pad=4000),
+    "wk8_3risc": dict(readers=False, ncores=8),
+    "wk32_3risc": dict(readers=False, ncores=32),
+    "wk64_3risc": dict(readers=False, ncores=64),
+    "all_3risc_roles4": dict(nroles=4),
+    "all_3risc_roles16": dict(nroles=16),
+    "all_3risc_k4": dict(kernels=4),
+    "all_3risc_rt64_roles16": dict(nrt=64, nroles=16),
 }
 
 
@@ -105,7 +115,10 @@ def main(names):
     mesh = open_mesh(trace_region_size=64 << 20)
     try:
         for nm in names or list(VARIANTS):
-            print(f"BOUNDARY {nm}: {time_variant(mesh, VARIANTS[nm]):.1f} us/program", flush=True)
+            try:
+                print(f"BOUNDARY {nm}: {time_variant(mesh, VARIANTS[nm]):.1f} us/program", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"BOUNDARY {nm}: failed {str(e).splitlines()[0][:120]}", flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 
