@@ -38,17 +38,20 @@ def rows(label, rec, mp4, w, h):
     pics = [p.get("latent") for p in (rec.get("packed") or {}).get("pictures", [])]
     shape = rec.get("latent_shape") or [None]
     vrows = shape[0] - geo[3] if shape[0] and geo[3] is not None else None  # the latent's rows without the pictures' rows
+    refs = rec.get("references") or []  # main's driver records one line of text here, ltx-rt's a list
+    size = rec.get("size")
+    size = "x".join(str(v) for v in size) if isinstance(size, list) else size
     return {
-        "label": label, "name": rec.get("name"), "job": rec.get("job"), "commit": rec.get("commit"), "size": rec.get("size"),
+        "label": label, "name": rec.get("name"), "job": rec.get("job"), "commit": rec.get("commit") or rec.get("tree"), "size": size,
         "frames": len(y), "pick": pick, "five": [round(v, 1) for v in five], "mean_of_five": round(m5, 1), "clip_mean": round(mean, 1),
         "side_frames": SIDE, "side": [round(y[i], 1) for i in SIDE if i < len(y)],
         "lowest": [round(min(y), 1), int(np.argmin(y))], "holds_level_rule2": m5 >= 103.0, "above_126": m5 > 126.0,
         "video_sigmas": rec.get("video_sigmas"), "audio_sigmas": rec.get("audio_sigmas"), "video_shift": rec.get("video_shift"),
-        "audio_shift": rec.get("audio_shift"), "noise": (rec.get("noise_sha256") or [{}])[0], "pattern_ran": rec.get("pattern_ran"),
+        "audio_shift": rec.get("audio_shift"), "noise": (rec.get("noise_sha256") or [rec.get("noise") or {}])[0], "pattern_ran": rec.get("pattern_ran"),
         "forwards": rec.get("forwards"), "warnings": rec.get("warnings"), "latent_sha256": rec.get("latent_sha256"),
         "latent_shape": rec.get("latent_shape"), "decode_geometry": geo, "latent_frames": geo[0], "video_rows": vrows,
         "rows_of_full": round(vrows / FULL_ROWS, 3) if vrows else None, "picture_latents": pics,
-        "references": [[os.path.basename(r.get("file", "")), r.get("size")] for r in rec.get("references") or []],
+        "references": [[os.path.basename(r.get("file", "")), r.get("size")] for r in refs] if isinstance(refs, list) else refs,
         "dynamic_length": rec.get("dynamic_length"), "arm_env": rec.get("arm_env"),
     }
 

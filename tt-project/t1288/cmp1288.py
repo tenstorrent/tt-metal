@@ -127,10 +127,10 @@ def main(out):
     sa_, sb_ = ra.get("stages") or {}, rb.get("stages") or {}
     res["records"] = {
         "a": {k: ra.get(k) for k in ("job", "commit", "noise_sha256", "latent_sha256", "video_sigmas", "video_shift", "audio_shift", "forwards", "warnings")},
-        "b": {k: rb.get(k) for k in ("job", "commit", "noise", "noise_same_as_ltx_rt", "latent_sha256", "video_sigmas", "frames_sha256")},
+        "b": {k: rb.get(k) for k in ("job", "commit", "tree", "noise", "noise_same_as_ltx_rt", "latent_sha256", "video_sigmas", "frames_sha256")},
         "counts": [sa_.get("counts"), sb_.get("counts")], "errors": [sa_.get("errors"), sb_.get("errors")],
     }
-    T.append(f"a = ltx-rt set like main (blx04 job {ra.get('job')}, commit {str(ra.get('commit'))[:12]}); b = tt-metal main (blx04 job {rb.get('job')}, commit {str(rb.get('commit'))[:12]}); limit 1/128 = {LIM:.4f}")
+    T.append(f"a = ltx-rt set like main (blx04 job {ra.get('job')}, commit {str(ra.get('commit'))[:12]}); b = tt-metal main (blx04 job {rb.get('job')}, commit {str(rb.get('commit') or rb.get('tree'))[:12]}); limit 1/128 = {LIM:.4f}")
     T.append(f"saved counts a {sa_.get('counts')}, b {sb_.get('counts')}; save errors a {sa_.get('errors') or 'none'}, b {sb_.get('errors') or 'none'}")
     ca, cb = (sa_.get("counts") or {}).get("cond"), (sb_.get("counts") or {}).get("cond")
     first, unclear = None, None
@@ -210,14 +210,17 @@ def main(out):
 
     # 4. decode
     res["decode"] = ycmp(A + ".yuv", B + ".yuv")
-    T.append("VAE decode, Y plane of the lossless frames: " + yfmt(res["decode"]))
     f4 = res["forwards"][4]["word"]
+    res["decode_judged"] = f4 in ("bit-equal", "differs within one rounding step")
+    dline = yfmt(res["decode"])
+    if not res["decode_judged"] and dline.startswith("parted: "):  # the rule judges the decode only if forward 4 has not parted
+        dline = "not judged by the rule (forward 4 has parted); numbers only: " + dline[len("parted: "):]
+    T.append("VAE decode, Y plane of the lossless frames: " + dline)
     if first is None and unclear is None:
         if res["decode"]["word"] == "parted":
             first = "the VAE decode"
         elif res["decode"]["word"] == "not saved":
             unclear = "the VAE decode (frames not saved)"
-    res["decode_judged"] = f4 in ("bit-equal", "differs within one rounding step")
 
     # repeat check: each tree's new run beside its old one (jobs 540 and 514)
     res["repeat"] = {}

@@ -152,6 +152,11 @@ def main():
         p(x)
     if not st:
         p("no stage compare yet (stages.txt is not there)")
+    stw = lines(Path(__file__).resolve().parent / "STW.txt") if st else []
+    if stw:
+        p()
+        for x in stw:
+            p(x)
     p()
     p("MODEL CARD beside what each clip runs (sources read by task 1275, table in tt-project/t1275/NOTES.md lines 14-23; the copies sit under /home/smarton/fasth3/data/t1275/card-*):")
     p("- Authors' Ref2VA ComfyUI workflow video_minimax_h3_ref2v_lightx2v_turbo.json (it loads the v0.1 adapter): 1344x768 x 124 frames, reference resize 'match',")

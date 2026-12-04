@@ -244,3 +244,12 @@ Table and page: /home/smarton/fasth3/private/lx-ref-dark/shift/TABLE.txt (31 lin
 - Chore of the 15:27 PST digest: done at 18:10 PST, both commands exit 0 (the reply was already in Quad's inbox).
 - Full-size CPU reference (not asked, for the follow-up only): 1344x768 x 158 is about 53,200 rows against 4,782
   at 448x256 x 124 (11.1x): 4 forwards 16 h (linear) to 176 h (quadratic) on 4 threads, 11 GB a head attention map.
+
+## Correction from task 1288 (2026-12-03 19:24 PST)
+
+The line above 'so the blocks ran balanced as on main. No recorded key explains the pixel difference' is wrong for
+this request. On ltx-rt MINIMAX_H3_AGMM_MODE=balanced takes bucketed AGMM pins for ff1 and to_qkv with fp32 dest
+accumulation off even with dynamic length off (agmm_config.py:141-155, :254-257; the twin's record has
+applied.agmm_pins True); main takes no pins with dynamic length off (attention_minimax_h3.py:250,
+transformer_block_minimax_h3.py:170) and has no balanced pins for Blackhole. Task 1288's stage compare found the
+twin and main bit-equal up to forward 1 and parted after it (relative L2 0.01083). Details: tt-project/t1288/STW.txt.

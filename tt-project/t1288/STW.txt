@@ -1,0 +1,19 @@
+WHAT FEEDS FORWARD 1 DIFFERENTLY (code read of both trees after the compare; a candidate, not proven by a run: no job was left)
+Trees: ltx-rt /home/smarton/fasth3/data/t1275/tree-51a4e808fa4c, main /home/smarton/fasth3/data/t1257/tree-main-ef845e9eb28a; files under
+models/tt_dit/models/transformers/minimax_h3/. Everything that enters forward 1 and was saved is bit-equal, so the difference is made inside the blocks.
+- Found: the all-gather matmul (AGMM) pins of every block's feed-forward (ff1) and to_qkv. The twin ran with MINIMAX_H3_AGMM_MODE=balanced,
+  chosen in task 1275 to mirror main's recorded "AgmmMode.BALANCED". The same word does different things in the two trees on Blackhole:
+  ltx-rt: balanced takes 'bucketed' pins although dynamic length is off: agmm_config.py:141-155 (to_qkv (8, 7, 12), ff1 (8, 6, 16), worker grid
+    transposed, subblock (4, 2), fp32 dest accumulation off), picked at agmm_config.py:254-257, wired at transformer_block_minimax_h3.py:205-212 (ff1)
+    and attention_minimax_h3.py:272-284 (to_qkv). The twin's own record shows the ff1 pins were set (applied.agmm_pins True); to_qkv follows from the code.
+  main: no pins on this request: attention_minimax_h3.py:250 and transformer_block_minimax_h3.py:170 take pins only with dynamic length on (it is off),
+    so ff1, to_qkv and to_out run the length-keyed table with HiFi2 and fp32 dest accumulation on (attention_minimax_h3.py:242-247); main's
+    agmm_config.py:123-129 lists no balanced pins for Blackhole at all.
+  So 'balanced' did not set ltx-rt like main: it changed the blocking and turned fp32 dest accumulation off in two matmuls of every block.
+  ltx-rt's own default for this checkpoint is accurate (agmm_config.py:103-114), which takes no bucketed pin, like main.
+  This corrects task 1275's note (tt-project/t1275/NOTES.md:232-233, 'the blocks ran balanced as on main').
+- Read and set aside for this request: SOL attention (off on the twin), the three fidelity keys (hifi2, main's built-in value), the SDPA kernel
+  settings (equal), the pruned-checkpoint paths (not this base checkpoint), the reference encode and the noise draw (their saves are bit-equal).
+- Not read: the op sources under ttnn/ (61 files differ between the trees in sdpa, minimal_matmul and ccl) and transformer_minimax_h3.py line by line.
+  The text embeddings were not saved by either job (a save error in the driver), so the prompt encode is not ruled in or out by the arrays.
+- Whatever the cause, it is not what makes the clip dark: both trees' clips are dark (lossless clip mean luma 79.7 and 80.2).
