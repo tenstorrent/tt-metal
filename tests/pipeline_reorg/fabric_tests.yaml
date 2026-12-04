@@ -237,14 +237,15 @@
     # Rev C (110-series) wiring has a different routing-plane count per domain direction, which VC2 doesn't support yet
     BH_REV=$(./build/tools/scaleout/detect_bh_galaxy_revision | tail -n 1)
     if [[ $BH_REV != BH_GALAXY_REV_AB ]]; then echo "skipped on $BH_REV: inter-domain needs a rev A/B Galaxy"; exit 0; fi
-    export TIMEOUT=240 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
+    # per shape, cold kernel cache included
+    export TIMEOUT=420 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
     ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_galaxy.sh \
       tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_2x4_domain.textproto \
       tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/quad_1x4_domain.textproto \
       tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/mixed_2x4_1x4_1x4_domain.textproto
   skus:
     bh_galaxy:
-      timeout: 15
+      timeout: 25
   team: scaleout
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar
