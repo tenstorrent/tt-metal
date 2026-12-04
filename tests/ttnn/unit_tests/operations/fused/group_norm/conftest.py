@@ -38,12 +38,6 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.slow)
 
 
-@pytest.fixture(autouse=True)
-def default_group_norm(monkeypatch):
-    """Leaves TTNN_GROUP_NORM_IMPL unset so tests exercise the default implementation."""
-    monkeypatch.delenv("TTNN_GROUP_NORM_IMPL", raising=False)
-
-
 def plan_regime(plan):
     """Regime names for a planner result: residency (full / partial / stream) plus "multi" when a core runs several
     statistic units back to back (cpi = 1 and U > P)."""

@@ -29,6 +29,9 @@ ttnn::Tensor create_group_norm_input_mask(
 // per group. Multiplying the input mask by this gives the variant used on the final row-tile.
 // Replicated across dim 1 so the multiply is plain elementwise and stays in the mask's dtype.
 // Only the fallback for a mask not built with create_group_norm_input_mask's rows_in_last_tile.
+[[deprecated(
+    "create_group_norm_row_mask served the native group_norm, which ttnn.group_norm no longer runs; "
+    "it will be removed after the deprecation period. TODO(#<removal issue>)")]]
 ttnn::Tensor create_group_norm_row_mask(
     int64_t rows_valid,
     int64_t num_groups,
