@@ -141,7 +141,8 @@ class _TopkMerge(Stage):
     def calls(self, b):
         hd = self.hd
         mxy = [v for c in hd.merge for v in b.noc_xy(c)]
-        rank = {c: i for i, c in enumerate(hd.cores)}
+        rank = {c: i for i, c in enumerate(hd.tk)}
+        mrank = {c: i for i, c in enumerate(hd.cores)}
         lb, ib, cb = hd.lbuf.buffer_address(), hd.inbox.buffer_address(), hd.cbuf.buffer_address()
         px, py = b.noc_xy(hd.producer)
 
@@ -151,13 +152,14 @@ class _TopkMerge(Stage):
             return [r, n0, n1 - n0, lb, ib] + mxy
 
         def rt_m(chip, core):
-            return [rank[core], ib, cb, px, py]
+            return [mrank[core], ib, cb, px, py]
 
         tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, LTB=b.tr * TILE * 4, L_SEM=hd.l_sem,
-                  L_TARGET=hd.l_out.targets[hd.cores[0]], IN_SEM=hd.in_sem, SCR=hd.scr)  # fmt: skip
+                  L_TARGET=hd.l_out.targets[hd.tk[0]], IN_SEM=hd.in_sem, SCR=hd.scr)  # fmt: skip
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
-        return [Call("hd", "br", "hd_topk", tc, rt=rt_t), Call("hd", "nc", "hd_topk", tc, rt=rt_t),
-                Call("hd", "br", "hd_merge", mc, rt=rt_m)]  # fmt: skip
+        roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
+        cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ("br", "nc")]
+        return cl + [Call("hd", "br", "hd_merge", mc, rt=rt_m)]
 
 
 class _Sample(Stage):
@@ -204,14 +206,19 @@ def placement_weights() -> list:
 
 
 def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores, state: DecodeState, emb,
-             *, wdtype: str = "bf8", m: int | None = None, gr_wdtype: str = "bf16") -> Head:  # fmt: skip
+             *, wdtype: str = "bf8", m: int | None = None, gr_wdtype: str = "bf16",
+             topk_on_glue: bool = True) -> Head:  # fmt: skip
     """mixer -> LM head -> top-k -> exchange -> sample -> next input. cores: the "hd" cores (disjoint from the stream's
-    glue cores, the producer and the all-reduce lanes); lm_head: HF [VOCAB, 2048]"""
+    glue cores, the producer and the all-reduce lanes); lm_head: HF [VOCAB, 2048]. topk_on_glue: the LM head output
+    and the local top-k also go to the stream's glue cores ("gr" role, idle once the mixer's x is out): the top-k scan
+    is bound by the DM RISCs' L1 loads, so it scales with the core count"""
     hd = Head()
     hd.stream, hd.producer, hd.state, hd.emb = stream, tuple(producer), state, emb
     hd.cores = [tuple(c) for c in cores]
-    hd.nt = len(hd.cores)
-    hd.m = m or min(b.batch, hd.nt, 16)
+    hd.topk_on_glue = topk_on_glue
+    hd.tk = ([tuple(c) for c in stream.cores] if topk_on_glue else []) + hd.cores  # top-k cores (rank order)
+    hd.nt = len(hd.tk)
+    hd.m = m or min(b.batch, len(hd.cores), 16)
     hd.merge = hd.cores[: hd.m]
     tr = b.tr
     hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
@@ -220,16 +227,16 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.ranges = [(r * nt_v // hd.nt, (r + 1) * nt_v // hd.nt) for r in range(hd.nt)]
     wmax = max(n1 - n0 for n0, n1 in hd.ranges)
     b.role("hd", hd.cores)
-    hd.lbuf = b.l1_sharded(hd.cores, [tr, wmax * TILE], "fp32", tile_rows=tr)
-    hd.l_out = OutL1(list(hd.cores), hd.lbuf, "hd_l")
+    hd.lbuf = b.l1_sharded(hd.tk, [tr, wmax * TILE], "fp32", tile_rows=tr)
+    hd.l_out = OutL1(list(hd.tk), hd.lbuf, "hd_l")
     ws = [lm_head[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
     hd.lm = b.add(SplitOutMatvec("lm_head", ws, hd.rd.xfeed, wdtype=wdtype, out_dtype="fp32", out=hd.l_out,
                                   ranges=hd.ranges))  # fmt: skip
     del ws
-    hd.l_sem = b.sem("hd_l", hd.cores)
+    hd.l_sem = b.sem("hd_l", hd.tk)
     hd.in_sem = b.sem("hd_in", hd.cores)
     hd.res_sem = b.sem("hd_res", hd.cores)
-    hd.scr = b.cb("hd_scr", hd.cores, "u32", 1, page_bytes=SCR_BYTES)
+    hd.scr = b.cb("hd_scr", hd.tk, "u32", 1, page_bytes=SCR_BYTES)
     nu = -(-b.batch // hd.m)
     hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * 2 * KC], "u32")
     hd.cbuf = b.l1_sharded([hd.producer], [tr, 512], "bf16", tile_rows=tr)
