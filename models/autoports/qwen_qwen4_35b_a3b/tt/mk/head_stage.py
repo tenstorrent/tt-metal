@@ -196,7 +196,7 @@ class _TopkMerge(Stage):
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
         ks = ("br", "nc") + (("tr",) if hd.nr == 5 else ())
         cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ks]
-        return cl + [Call(r, "br", "hd_merge", mc, rt=rt_m) for r in hd.mroles]
+        return cl + [Call(r, k, "hd_merge", mc, rt=rt_m) for r in hd.mroles for k in ("br", "nc")]
 
 
 class _Sample(Stage):
@@ -284,6 +284,8 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.mcores = hd.cores + ([tuple(c) for c in stream.cores] if topk_on_glue else [])
     hd.m = m or min(b.batch, len(hd.mcores), 16)
     hd.merge = hd.mcores[: hd.m]
+    # hd_merge: a merge core's users j = 0, 1, .. alternate BRISC / NCRISC; each RISC with users +1 on HD_C
+    hd.c_incs = sum(min(2, -(-(b.batch - m_) // hd.m)) for m_ in range(hd.m))
     hd.mroles = ["hd"] + (["gr"] if any(c in hd.merge for c in map(tuple, stream.cores)) else [])
     tr = b.tr
     hd.rd = add_gr_read(b, "mix", stream, mixer, wdtype=gr_wdtype)
@@ -316,7 +318,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.c_sem = b.sem("hd_c", [hd.producer])
     b.add(_TopkMerge(hd))
     xc = b.add(XFeed("hd_cand", hd.producer, 512, buf=hd.cbuf, in_key="hd_c",
-                     in_target=b.sem_add("hd_c", hd.producer, hd.m)))  # fmt: skip
+                     in_target=b.sem_add("hd_c", hd.producer, hd.c_incs)))  # fmt: skip
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 2048 if brows >= 32 else 64 * brows
     hd.abuf = b.l1_sharded(hd.mcores, [1, 64 * vbytes // 4], "u32")

@@ -469,12 +469,18 @@ FORCE_INLINE void hd_topk() {
 }
 
 // C: B, TR, NT, M, IN_SEM, C_SEM (producer), SCR, RT. runtime args at RT: m (merge index; >= M: idle), inbox, cbuf
-// (candidate x buffer on the producer), producer noc x, y
-#if defined(COMPILE_FOR_BRISC)
+// (candidate x buffer on the producer), producer noc x, y. Users j = R, R + 2, .. of the merge core on RISC R (BRISC
+// 0, NCRISC 1: B > M splits a merge core's users over both); every RISC with users +1 on C_SEM.
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 template <class C>
 FORCE_INLINE void hd_merge() {
+#if defined(COMPILE_FOR_BRISC)
+    constexpr uint32_t R = 0;
+#else
+    constexpr uint32_t R = 1;
+#endif
     const uint32_t m = get_arg_val<uint32_t>(C::RT + 0);
-    if (m >= C::M) {
+    if (m >= C::M || (C::B - m + C::M - 1) / C::M <= R) {
         return;
     }
     const uint32_t inbox = get_arg_val<uint32_t>(C::RT + 1);
@@ -485,11 +491,13 @@ FORCE_INLINE void hd_merge() {
     constexpr uint32_t XTB = C::TR * 32 * 2;  // [TR, 32] bf16 tile bytes
     qmk::sem_wait_ge(C::IN_SEM, SLOTS * nu);
     invalidate_l1_cache();
-    hd::stamp(108, hd::now());
-    const uint32_t enc = get_write_ptr(C::SCR) + hd::SCR_ENC;  // 192 bf16 (12 runs of 16)
+    if constexpr (R == 0) {
+        hd::stamp(108, hd::now());
+    }
+    const uint32_t enc = get_write_ptr(C::SCR) + hd::SCR_ENC + R * 512;  // 192 bf16 (12 runs of 16)
     // tournament: a max-heap (best at the root) of the list heads, entry = (key, id, list, position)
     uint32_t hk[SLOTS], hi[SLOTS], hl[SLOTS], hp[SLOTS];
-    for (uint32_t j = 0; j < nu; ++j) {
+    for (uint32_t j = R; j < nu; j += 2) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();
         // K-way merge of the sorted lists: the 32 best heads in order (2 loads per taken candidate)
@@ -555,7 +563,9 @@ FORCE_INLINE void hd_merge() {
     }
     qmk::sem_inc(px, py, C::C_SEM);
     noc_async_write_barrier();
-    hd::stamp(109, hd::now());
+    if constexpr (R == 0) {
+        hd::stamp(109, hd::now());
+    }
     qmk::mark(C::MARK);
 }
 #endif
@@ -586,7 +596,7 @@ FORCE_INLINE void hd_sample() {
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
     invalidate_l1_cache();
     hd::TopK t;
-    for (uint32_t j = 0; j < nu; ++j) {
+    for (uint32_t j = R; j < nu; j += 2) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();  // the previous user's state row and staging left the scratch
         noc_async_read_page(u, st, st_a);
