@@ -42,6 +42,7 @@ def main():
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
     ap.add_argument("--gr-tail", action="store_true", help="(default now)")
+    ap.add_argument("--route-dev", action="store_true", help="top-8 routing on device (ttnn.topk fp32)")
     ap.add_argument(
         "--no-inject-kernel", action="store_true", help="inject as ttnn slices + mul + add (default: pf_inj kernel)"
     )
@@ -83,7 +84,7 @@ def main():
             head=a.layers == 40,
             qsa=qsa,
             ple_dev=ple_dev,
-            opts=PF.Opts(xp_xrm=not a.no_xrm, inject_kernel=not a.no_inject_kernel),
+            opts=PF.Opts(xp_xrm=not a.no_xrm, inject_kernel=not a.no_inject_kernel, route_dev=a.route_dev),
         )
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles

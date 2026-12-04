@@ -72,6 +72,10 @@ class Opts:
         self.gr_tail = True  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
         self.xp_items_dram = True  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
+        self.route_dev = (
+            False  # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values +
+        )
+        # 8 ids per token instead of the 256 logits (host: softmax of the 8)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -121,6 +125,17 @@ def route_host(logits, top_k=TOPK, norm=True):
     if norm:
         return i, torch.softmax(v, dim=-1)
     return i, torch.softmax(logits.float(), dim=-1).gather(-1, i)
+
+
+def route_dev(logits, S, top_k=TOPK):
+    """route_host on device: fp32 top-k of the token-split router logits [1, 1, Sl, 256] (ttnn.topk, fp32 values,
+    uint32 ids, stable ties) -> host ids [S, 8], weights = softmax of the 8 logits (fp32)"""
+    v, i = ttnn.topk(logits, top_k, dim=-1, largest=True, sorted=True, stable=True)
+    vh = rows_of(v, S)[:, :top_k]
+    ih = torch.cat([x.reshape(-1, x.shape[-1])[:, :top_k].long() for x in chips(i)])[:S]
+    ttnn.deallocate(v)
+    ttnn.deallocate(i)
+    return ih, torch.softmax(vh, dim=-1)
 
 
 def expert_plan(ids, S, Sp):
@@ -428,9 +443,13 @@ class Prefill:
         xr = x if self.o.router_fp32_x else x16
         logits = ttnn.matmul(xr, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
                              memory_config=DRAM)  # fmt: skip
-        lg = rows_of(logits, S)
+        if self.o.route_dev:
+            ids, wts = route_dev(logits, S)
+            lg = rows_of(logits, S) if rec is not None else None
+        else:
+            lg = rows_of(logits, S)
+            ids, wts = route_host(lg)
         ttnn.deallocate(logits)
-        ids, wts = route_host(lg)
         self.mark("moe.route")
         xa = self.gather(x16)  # [1,1,Sp,2048] bf16 replicated
         ttnn.deallocate(x16)
