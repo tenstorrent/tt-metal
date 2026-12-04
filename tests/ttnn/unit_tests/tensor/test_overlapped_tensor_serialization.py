@@ -118,6 +118,11 @@ def _view(
     )
 
 
+def _assert_shared_fused_buffer(loaded):
+    addresses = {view.fused_tensor.buffer_address() for view in loaded.values()}
+    assert len(addresses) == 1, f"loaded views use {len(addresses)} fused buffers"
+
+
 def _assert_device_reload(original, loaded, crs):
     assert loaded.is_allocated()
     assert loaded.is_sharded()
@@ -256,6 +261,7 @@ def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
     file_name = str(tmp_path / "tp_4x2.overlappedtensorbin")
     ttnn._ttnn.tensor.dump_overlapped_tensors(file_name, views)
     loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name, device=submesh)
+    _assert_shared_fused_buffer(loaded)
     for name in views:
         _assert_overlapped_metadata_eq(views[name], loaded[name], name)
     loaded_fused = loaded["t1"].fused_tensor
@@ -277,3 +283,26 @@ def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
             ), f"Replicated row {row} column {col} drifted"
 
     ttnn.close_mesh_device(submesh)
+
+
+def test_overlapped_tensor_shared_fused_buffer(tmp_path, device):
+    """Loaded views of one dump share a fused buffer, and a mixed dump is rejected."""
+    crs = _cores(3, 3)
+    dtype = ttnn.bfloat16
+    fused = _fused_tensor(device, 3, _fused_shape(crs), dtype, _height_sharded(crs))
+    views = {
+        "t1": _view(fused, (256, 512), (256, 32), crs, dtype, byte_offset=0, total_size=2048),
+        "t2": _view(fused, (128, 512), (128, 32), crs, dtype, byte_offset=2048, total_size=1024),
+    }
+    file_name = str(tmp_path / "shared.overlappedtensorbin")
+    ttnn._ttnn.tensor.dump_overlapped_tensors(file_name, views)
+    loaded = ttnn._ttnn.tensor.load_overlapped_tensors(file_name, device=device)
+    _assert_shared_fused_buffer(loaded)
+
+    other = _fused_tensor(device, 4, _fused_shape(crs), dtype, _height_sharded(crs))
+    mixed = {
+        "t1": views["t1"],
+        "other": _view(other, (256, 512), (256, 32), crs, dtype, byte_offset=0, total_size=2048),
+    }
+    with pytest.raises(RuntimeError, match="same fused tensor"):  # allow-pytest.raises: host-side dump check
+        ttnn._ttnn.tensor.dump_overlapped_tensors(str(tmp_path / "mixed.overlappedtensorbin"), mixed)

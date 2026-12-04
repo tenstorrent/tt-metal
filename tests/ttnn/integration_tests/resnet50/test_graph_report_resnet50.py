@@ -5,17 +5,12 @@
 """ResNet50 end-to-end graph capture. Lives with integration tests because it runs the resnet demo."""
 
 import sqlite3
-import sys
 from pathlib import Path
 
 import pytest
 
-_local_ttnn_path = str(Path(__file__).resolve().parents[4] / "ttnn" / "ttnn")
-sys.path.insert(0, _local_ttnn_path)
-
-import graph_report
-
 import ttnn
+import ttnn.graph_report as graph_report
 from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 
 

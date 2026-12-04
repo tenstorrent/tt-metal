@@ -25,8 +25,8 @@ binary to DRAM (incompatible with trace capture); subsequent calls with
 the same args reuse the cached workload and skip that write — so the
 warmup call outside the trace is what makes capture-then-replay legal.
 
-For the worker-core path the GCB sender/receiver mapping comes from the
-production prefetcher_config.yaml, and a sub-device pins the consumer to
+For the worker-core path the GCB sender/receiver mapping comes from
+prefetcher_bh_mapping.py, and a sub-device pins the consumer to
 the receivers so it doesn't collide with dispatch cores.
 
 Page size matches what each path pushes per receiver per ring-block:
@@ -400,8 +400,8 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     page_size = _per_receiver_page_size_bytes()
     pages_per_layer = _RING_SIZE  # one page per ring position per layer per tensor
 
-    # Production sender/receiver layout (cols 0/7 senders, scattered receivers) from the
-    # YAML config. The naive row-major grid collides with dispatch cores on this hardware.
+    # Production sender/receiver layout (cols 0/7 senders, scattered receivers) from
+    # prefetcher_bh_mapping.py. The naive row-major grid collides with dispatch cores on this hardware.
     from tests.ttnn.unit_tests.operations.transformers.prefetcher_bh_mapping import (
         generate_sender_receiver_mapping,
         ARCH_CONFIG,

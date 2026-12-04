@@ -3,19 +3,12 @@
 
 """Blackhole prefetcher sender/receiver map for unit tests. Source: models/ttt_compat/tt/prefetcher.py and models/ttt_compat/tt/prefetcher/prefetcher_config.yaml."""
 
-ARCH_CONFIG = {
-    "blackhole": {
-        "dram_banks": [1, 3, 2, 0, 5, 7, 6, 4],
-        "legal_receiver_cores": [1, 2, 3, 8, 10],
-        "bank_ordered_y_coords": {"left": [9, 1, 7, 3], "right": [0, 2, 6, 4]},
-        "sender_cols": {"left": 0, "right": 7},
-        "sender_rows": {
-            "left": {"active": [0, 3, 7, 9], "inactive": [1, 2, 4, 5, 6, 8]},
-            "right": {"active": [1, 4, 6, 9], "inactive": [0, 2, 3, 5, 7, 8]},
-        },
-        "receiver_cols": {"left": [1, 7], "right": [8, 11]},
-    }
-}
+from pathlib import Path
+
+import yaml
+
+_CONFIG_PATH = Path(__file__).resolve().parents[5] / "models/ttt_compat/tt/prefetcher/prefetcher_config.yaml"
+ARCH_CONFIG = yaml.safe_load(_CONFIG_PATH.read_text())
 
 
 def generate_sender_receiver_mapping(num_receivers_per_sender: int = 8) -> dict:

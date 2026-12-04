@@ -10,7 +10,7 @@ from loguru import logger
 import ttnn
 
 # Per-axis CCL topology, indexed by mesh axis: dim 0 = rows = "Y", dim 1 = cols = "X". SP and TP can sit on
-# either axis, so callers pick their entry with [sp_axis] / [tp_axis] (see resolve_per_axis_topology).
+# either axis, so callers pick their entry with [sp_axis] / [tp_axis] (see per_axis_topology).
 # A torus fabric physically wraps a given axis; Ring is only valid on a wrapped axis (otherwise the
 # collective hangs forever on a wrap link the fabric does not service — get_usable_topology() keeps
 # Ring because the coords span the axis). Reading the *active* fabric config keeps the returned

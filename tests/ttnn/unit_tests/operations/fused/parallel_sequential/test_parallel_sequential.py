@@ -1672,6 +1672,7 @@ class TestDocExample:
 
 
 def _sharded_rms_program_config(sharded_activation_memory_config):
+    # Mirrors _get_pc in models/demos/deepseek_v3/tt/rms_norm/rms_norm_base.py.
     if (
         sharded_activation_memory_config.shard_spec is None
         or sharded_activation_memory_config.buffer_type != ttnn.BufferType.L1

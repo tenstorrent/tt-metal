@@ -65,6 +65,11 @@ _COPIES = (
         "models/demos/stable_diffusion_xl_base/tests/sdxl_group_norm.py",
         ("run_sdxl_base_group_norm_test", "run_sdxl_base_group_norm", "run_sdxl_base_group_norm_negative_mask"),
     ),
+    (
+        "tests/ttnn/unit_tests/operations/experimental/test_attn_res_determinism.py",
+        "models/demos/deepseek_v3_d_p/tt/attn_res/attn_res.py",
+        ("STATS_FIDELITY",),
+    ),
 )
 
 
@@ -108,9 +113,7 @@ def test_copied_helper_matches_source(copy_rel, source_rel, names):
 def test_prefetcher_blackhole_mapping_matches_yaml():
     copy = _REPO / "tests/ttnn/unit_tests/operations/transformers/prefetcher_bh_mapping.py"
     loaded = yaml.safe_load((_REPO / "models/ttt_compat/tt/prefetcher/prefetcher_config.yaml").read_text())
-    arch_config = _load_value(copy, "ARCH_CONFIG")
-    assert arch_config["blackhole"] == loaded["blackhole"]
-    copy_mapping = _load_value(copy, "generate_sender_receiver_mapping", {"ARCH_CONFIG": arch_config})
+    copy_mapping = _load_value(copy, "generate_sender_receiver_mapping", {"ARCH_CONFIG": loaded})
     model_mapping = _load_value(
         _REPO / "models/ttt_compat/tt/prefetcher.py",
         "generate_sender_receiver_mapping",
