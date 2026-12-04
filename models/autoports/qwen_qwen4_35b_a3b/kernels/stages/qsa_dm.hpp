@@ -238,16 +238,6 @@ struct Ctx {
     }
 };
 
-// rows 4-31 of the 4 CB_QIS tiles = 0 (the score's column sums; rows 0-3 = q_idx, written by the score read or the
-// owner's multicast)
-__attribute__((noinline)) void zero_qis_tail(const Ctx& x) {
-    for (uint32_t t = 0; t < 4; ++t) {
-        const uint32_t b = cb_base(CB_QIS) + t * T32;
-        x.zero_fill(b + 256, 768);
-        x.zero_fill(b + 1280, T32 - 1280);
-    }
-}
-
 // debug timestamps (risc 0 = BRISC, 1 = NCRISC); compiled in only with QSA_DEBUG_TS (kernel text budget)
 #if defined(QSA_DEBUG_TS)
 // this RISC's 32 timestamp words in the scratch (always written in a QSA_DEBUG_TS build, flushed only if ts_addr)
@@ -401,16 +391,12 @@ __attribute__((noinline)) void br_score(Ctx& x) {
         push_cmd(OP_SCORE, n);
         // the user's indexer q from its owner
         ocb_reserve_back(CB_QIS, 4);
-        if (!(p.red() && x.a.mc[0] != 0)) {     // (one user: the owner multicast q_idx before barrier 1)
-            for (uint32_t d = 0; d < 4; ++d) {  // rows 0-3 only (rows 4-31 of CB_QIS are zero: the column sums)
-                for (uint32_t h = 0; h < 2; ++h) {
-                    rd(x.core(u, cb_base(CB_QI) + d * T32 + 1024 * h),
-                       get_write_ptr(CB_QIS) + d * T32 + 1024 * h,
-                       256);  // fmt: skip
-                }
+        for (uint32_t d = 0; d < 4; ++d) {  // rows 0-3 only (rows 4-31 of CB_QIS are zero: the column sums)
+            for (uint32_t h = 0; h < 2; ++h) {
+                rd(x.core(u, cb_base(CB_QI) + d * T32 + 1024 * h), get_write_ptr(CB_QIS) + d * T32 + 1024 * h, 256);
             }
-            noc_async_read_barrier();
         }
+        noc_async_read_barrier();
         ocb_push_back(CB_QIS, 4);
         // the remaining compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
         uint32_t i = trl < x.npre ? (x.npre - trl < n ? x.npre - trl : n) : 0;
@@ -443,9 +429,9 @@ __attribute__((noinline)) void br_score(Ctx& x) {
 
 // top-k coordinator of the owner's user (exact radix select: 10 + 10 + 11 bits, then the tie quotas in core order)
 // owner, reducer mode: own[off, off + n) = the sum of the NRED reducers' words [off, off + n) (n <= 64)
-__attribute__((noinline)) void red_pull(const Ctx& x, uint32_t off, uint32_t n) {
+QSA_HOT void red_pull(const Ctx& x, uint32_t off, uint32_t n) {
     volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
-    volatile tt_l1_ptr uint32_t* rb = w32(x.kvb + KV_RED);
+    const uint32_t* rb = reinterpret_cast<const uint32_t*>(x.kvb + KV_RED);  // read after the barrier + invalidate
     for (uint32_t k = 0; k < NRED; ++k) {
         rd(x.core(1 + k, x.kvb + KV_OWN + 4 * off), x.kvb + KV_RED + 256 * k, 4 * n);
     }
@@ -489,7 +475,7 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     for (uint32_t r = 0; r < 3; ++r) {
         ts_mark(8 + r);
         const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
-        if (p.red()) {  // the coarse bins, then the fine bins of the threshold's coarse bin
+        if (p.red() && r == 0) {  // round 1: the coarse bins, then the fine bins of the threshold's coarse bin
             const uint32_t ncw = r == 2 ? 64 : 32;
             red_pull(x, hcw, ncw);
             uint32_t cum = 0, cb = ncw - 1;
@@ -839,7 +825,7 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
     x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
     x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
     x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
-    zero_qis_tail(x);
+    x.zero_fill(cb_base(CB_QIS), 4 * T32);
     if (comp) {
         ocb_push_back(CB_XCM, 4);
         ocb_push_back(CB_WKC, 4);
@@ -874,13 +860,6 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
         ocb_pop_front(CB_KC16, 4);
     }
     ocb_wait_front(CB_QI, 4);
-    if (x.pl->red() && x.a.mc[0] != 0) {  // one user: q_idx rows 0-3 to every core's CB_QIS (no read after barrier 1)
-        for (uint32_t d = 0; d < 4; ++d) {
-            for (uint32_t h = 0; h < 2; ++h) {
-                x.mcast_all(get_read_ptr(CB_QI) + d * T32 + 1024 * h, cb_base(CB_QIS) + d * T32 + 1024 * h, 256, false);
-            }
-        }
-    }
     noc_async_write_barrier();
     noc_async_read_barrier();
     ts_mark(9);
@@ -933,7 +912,8 @@ struct Seg {
 // send the touched bins of the local histogram (fine digits tl[0, nt); coarse = digit / 32) to the owner's at
 // (fine_w, coarse_w) with NoC atomic increments, clearing them (the histogram is all zero between rounds)
 QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
-    const uint32_t dst = x.pl->red() ? 1 + x.a.me % NRED : owner;  // reducer mode (Plan::red)
+    // reducer mode (Plan::red), round 1 only (its counts pile on few bins; later rounds: the pulls cost more)
+    const uint32_t dst = (x.pl->red() && fine_w == H1F) ? 1 + x.a.me % NRED : owner;
     uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
     uint32_t* hc = h + 2048;
     const uint16_t* tl = reinterpret_cast<const uint16_t*>(x.scr + SCR_TL);
@@ -1236,7 +1216,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         } else {
             x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
             x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
-            zero_qis_tail(x);
+            x.zero_fill(cb_base(CB_QIS), 4 * T32);
             if (p.red() && x.a.me >= 1 && x.a.me <= NRED) {  // a histogram reducer
                 x.zero_fill(x.kvb + KV_OWN, HREP * 4);
             }
