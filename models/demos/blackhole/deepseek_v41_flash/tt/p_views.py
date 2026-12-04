@@ -665,6 +665,11 @@ class KVCache:
         """rebuild_all under PONE_STORE_REBUILD_TRACE=1: the same packing into pieces of the captured P rows; a piece = its pool-row ids
         and its runs (two h2d into the persistent tables) + one replay. The same view bytes as the eager rebuild_all (G0).
         """
+        return sum(1 for _ in self.rebuild_iter(h, start))
+
+    def rebuild_iter(self, h, start=0):
+        """the traced rebuild a piece at a time (lever 4: the scheduler interleaves the pieces with D's replays): each next() enqueues
+        one piece (two h2d + one replay)"""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, runs_table
 
         ttnn, st, tr = self.ttnn, self.store, self._tr
@@ -695,7 +700,7 @@ class KVCache:
             ttnn.copy_host_to_device_tensor(st._host(runs_table(runs), dims=(None, None)), tr["runs"])
             ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
             pieces += 1
-        return pieces
+            yield pieces
 
     def free_trace(self):
         if self._tr is None:
@@ -1258,6 +1263,10 @@ class BlockKeyCache:
         """rebuild_all under PONE_STORE_REBUILD_TRACE=1: a group's sel table of the bind's mesh row uploaded once, then a piece = its
         slab page ids + its copy table (two h2d into the persistent tables) + one replay. The same cache rows < h / r as the eager
         rebuild_all (G0)."""
+        return sum(1 for _ in self.rebuild_iter(h, start))
+
+    def rebuild_iter(self, h, start=0):
+        """the traced rebuild a piece at a time (lever 4): each next() enqueues one group piece (its sel first when the group starts)"""
         ttnn, st = self.ttnn, self.store
         b = st._bound()
         u, mrow = b.user % st.U, b.row
@@ -1279,7 +1288,7 @@ class BlockKeyCache:
                 ttnn.copy_host_to_device_tensor(st._host(self._cid_host(Ls, c0, P), dims=(None, None)), tr["cid"])
                 ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
                 pieces += 1
-        return pieces
+                yield pieces
 
     def free_trace(self):
         st = self.store

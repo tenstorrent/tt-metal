@@ -539,6 +539,10 @@ class PagedPStore(Store):
         self.ring_loader = None  # (ST-3: attach_ring_loader)
         # (PONE_STORE_VIEW_PREFIX: the binding's keys / src, its views' contents, the chunk whose writes are not yet committed)
         self._vkeys, self._vsrc, self._vcont, self._vpend = None, None, [], None
+        self._rb_iter, self._rb_done = (
+            None,
+            lambda: None,
+        )  # (rebuild lever 4: a deferred rebuild's pieces, its completion)
         self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.carry_layers, self.carry_all, self._zrow = None, None, None  # (PONE_STORE_CARRY_BATCH: attach_carry_batch)
         self.load_nl = None  # (PONE_STORE_LOAD_BATCH: attach_load_batch)
@@ -647,13 +651,28 @@ class PagedPStore(Store):
             self.ttnn.deallocate(t)
 
     # ---- protocol
-    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None, size=None, keys=None, src=None):
+    def bind(
+        self,
+        user,
+        row=None,
+        write_from=0,
+        total=0,
+        in_zone=False,
+        tag=None,
+        size=None,
+        keys=None,
+        src=None,
+        defer_rebuild=False,
+    ):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
         before P writes; rel7's decode reads the same table). ``size``: the request's P chunk grid (5120, 1024: P_SIZES lanes); with
         BlockKeyCaches of several grids attached it picks the request's (its appends, its rebuild at h, key_block_view): a request runs
         one size (M1); required then. ``keys`` / ``src`` (PONE_STORE_VIEW_PREFIX, wire 12-03): the request's key tokens (int64 [total]:
         prefix and new suffix, image spans as APC key tokens) and the request whose pool rows its [0, write_from) bytes are (an APC
         hit: the entry's creator; an unpark / a cold request: its own rid); a resume then rebuilds each view past the prefix it keeps.
+        ``defer_rebuild`` (rebuild lever 4; needs PONE_STORE_REBUILD_TRACE=1 + REBUILD_BATCH and both views' traces): the rebuild at
+        h is only planned here; the caller enqueues it a piece at a time with rebuild_step (between D's replays), and the store's
+        first chunk() (or finish()) drains whatever is left before P reads the views.
         """
         t0 = time.perf_counter()
         user = int(user)
@@ -684,7 +703,7 @@ class PagedPStore(Store):
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
         if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
             try:
-                self.rebuild_views(int(write_from))
+                self.rebuild_views(int(write_from), defer=bool(defer_rebuild))
             except BaseException:  # (dry run 9bb990f18f3: a failed rebuild left the store bound; the next bind failed)
                 self.finish()
                 raise
@@ -729,11 +748,33 @@ class PagedPStore(Store):
                 c.end = max(c.end, min(int(hi), int(c.keys.shape[0])))
 
     def abort(self):
-        """finish() for a request whose last chunk failed: that chunk is not committed to the views' contents"""
+        """finish() for a request whose last chunk failed: that chunk is not committed to the views' contents; a deferred rebuild still
+        pending is dropped (its views' contents stay void)"""
         self._vpend = None
+        self._rb_iter, self._rb_done = None, lambda: None
         return self.finish()
 
-    def rebuild_views(self, h):
+    def rebuild_step(self, n=1):
+        """lever 4: enqueue up to ``n`` more pieces of a deferred rebuild (bind(defer_rebuild=True)); -> True while pieces remain"""
+        it = self._rb_iter
+        if it is None:
+            return False
+        for _ in range(int(n)):
+            if next(it, None) is None:
+                self._rb_done()
+                return False
+        return True
+
+    def rebuild_pending(self):
+        return self._rb_iter is not None
+
+    def _rb_drain(self, where):
+        if self._rb_iter is not None:
+            self.stats[f"rebuild_drained_in_{where}"] = self.stats.get(f"rebuild_drained_in_{where}", 0) + 1
+            while self.rebuild_step(64):
+                pass
+
+    def rebuild_views(self, h, defer=False):
         """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
         (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
         shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
@@ -747,6 +788,46 @@ class PagedPStore(Store):
             v.content = None
             k = 0 if c is None else c.prefix(self._vkeys, h, self._vsrc, mode)
             m[id(v)] = k // v.prefix_unit() * v.prefix_unit() if k else 0
+        if defer:
+            from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_trace_on
+
+            views = [v for v in (self.kv_cache, self.key_block) if v is not None]
+            traced = (
+                rebuild_trace_on()
+                and rebuild_batch_on()
+                and all(getattr(v, "_tr", None) or getattr(v, "_trs", None) for v in views)
+            )
+            assert (
+                traced
+            ), "bind(defer_rebuild=True): needs PONE_STORE_REBUILD_TRACE=1 + PONE_STORE_REBUILD_BATCH=1 and both views' traces"
+            assert (
+                self.key_cache is None
+            ), "bind(defer_rebuild=True): the natural-order KeyCache (a test view) is not deferred"
+            self.stats["rebuild_kv_from"] = m.get(id(self.kv_cache), 0) if self.kv_cache is not None else 0
+            self.stats["rebuild_keys_from"] = m.get(id(self.key_block), 0) if self.key_block is not None else 0
+
+            def plan():
+                for v, key in ((self.kv_cache, "rebuild_kv_pieces"), (self.key_block, "rebuild_key_pieces")):
+                    if v is None or m.get(id(v), 0) >= h:
+                        continue
+                    for _ in v.rebuild_iter(h, m.get(id(v), 0)):
+                        self.stats[key] = self.stats.get(key, 0) + 1
+                        yield True
+
+            def done():
+                self._rb_iter, self._rb_done = None, lambda: None
+                self.stats["rebuild_h"] = int(h)
+                if (
+                    mode is not None and self._vkeys is not None
+                ):  # (complete: the views hold this binding's rows of [0, h))
+                    for v in self._prefix_views():
+                        v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                        self._vcont.append(v.content)
+                self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
+
+            self._rb_iter, self._rb_done = plan(), done
+            self.stats["rebuild_deferred"] = 1
+            return
         t0 = time.perf_counter()
         if self.kv_cache is not None:
             s = m.get(id(self.kv_cache), 0)
@@ -803,6 +884,7 @@ class PagedPStore(Store):
 
     def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
+        self._rb_drain("chunk")  # (lever 4: P never reads a view a deferred rebuild has not finished)
         Store.chunk(self, lo, hi, chunk_size)
         self._commit_views()  # (PONE_STORE_VIEW_PREFIX: the previous chunk ran; this one is committed at the next chunk / finish)
         if self._vcont:
@@ -1398,6 +1480,7 @@ class PagedPStore(Store):
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
 
     def finish(self):
+        self._rb_drain("finish")
         self._commit_views()
         self._vkeys, self._vsrc, self._vcont = None, None, []
         out = super().finish()

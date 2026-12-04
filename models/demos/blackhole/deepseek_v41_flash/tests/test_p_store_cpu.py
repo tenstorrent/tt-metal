@@ -2290,6 +2290,100 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
             assert torch.equal(a[rows], bb[rows]), (L, k)
 
 
+def test_deferred_rebuild_steps(fk, monkeypatch):
+    """lever 4 (bind(defer_rebuild=True), traced views): the bind at h enqueues nothing; rebuild_step(n) enqueues n more pieces (KV first,
+    then the key groups) until it returns False; the views then equal an eager rebuild; PONE_STORE_VIEW_PREFIX contents appear only
+    when it completes; a chunk() (or finish()) with pieces left drains them first; abort drops them (contents stay void); a deferred
+    bind without the traces raises"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
+    monkeypatch.setenv("PONE_STORE_REBUILD_TRACE_PIECE", "1024")
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    tst, rec = _trace_emu(fk, monkeypatch)
+    monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_runs", rec(PS.copy_runs))
+    monkeypatch.setattr(PS, "copy_multi", rec(PS.copy_multi))
+    for nm in ("typecast", "to_layout", "reshape", "embedding"):
+        monkeypatch.setattr(fk, nm, rec(getattr(fk, nm)))
+    g_tp, g_sp = (lambda t: all_gather(t, 2, 1)), _fake_bcast_sp(fk)
+    U, b, S, n_tok, h = 2, 5, 1024, 8 * 1024, 6144 + 512
+    K = _keys(n_tok, 1)
+
+    def build(trace):
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", trace)
+        d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+        st = PS.PagedPStore(d, chunk_sizes=(S,))
+        kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, S, 8192)
+        kvc.set_broadcast(g_sp)
+        kb.set_gathers(g_tp, g_sp)
+        for v in (kvc, kb):
+            v.warm()
+            v.warm_rebuild_all()
+        if trace == "1":
+            kvc.set_broadcast_out(rec(_into(fk, g_sp)))
+            kvc.warm_rebuild_trace()
+            kb.set_gathers_out(rec(_into(fk, g_tp)), rec(_into(fk, g_sp)))
+            kb.warm_rebuild_trace()
+        st.attach_kv_cache(kvc)
+        st.attach_key_block(kb)
+        _vp_request(fk, st, b, K, 0, n_tok, S, "x", "x")
+        for v in (kvc, kb):
+            for L in v.buf:
+                for k in v.view(L).d:
+                    v.view(L).d[k].fill_(SENT)
+        return st, kvc, kb
+
+    st0, kv0, kb0 = build("0")
+    st0.bind(b, None, h, n_tok)  # (the eager reference: no keys -> full rebuild)
+    st0.finish()
+    ref = _vp_views(st0, kv0, kb0, h)
+    st, kvc, kb = build("1")
+    n0 = len(tst["replays"])
+    st.bind(b, None, h, n_tok, tag="y", keys=K, src="y", defer_rebuild=True)
+    assert len(tst["replays"]) == n0 and st.rebuild_pending() and kvc.content is None
+    steps = 0
+    while st.rebuild_step(1):
+        steps += 1
+        assert len(tst["replays"]) == n0 + steps
+    assert not st.rebuild_pending() and kvc.content is not None and kvc.content.end == h and kb.content.end == h
+    sf = st.finish()
+    assert len(tst["replays"]) - n0 == sf["rebuild_kv_pieces"] + sf["rebuild_key_pieces"] == steps, (steps, sf)
+    assert not _vp_differ(_vp_views(st, kvc, kb, h), ref)
+    # (a chunk with pieces left drains them first)
+    for v in (kvc, kb):
+        for L in v.buf:
+            for k in v.view(L).d:
+                v.view(L).d[k].fill_(SENT)
+    store_api.install(st)
+    st.bind(b, None, h, n_tok, defer_rebuild=True)  # (no keys: a full rebuild, deferred)
+    assert st.rebuild_step(2) is True
+    st.chunk(h, h + S, S)
+    sf = st.finish()
+    assert sf.get("rebuild_drained_in_chunk") == 1 and not st.rebuild_pending(), sf
+    assert not _vp_differ(_vp_views(st, kvc, kb, h), ref)
+    # (abort drops what is left: contents void)
+    st.bind(b, None, h, n_tok, tag="z", keys=K, src="z", defer_rebuild=True)
+    st.rebuild_step(1)
+    st.abort()
+    assert not st.rebuild_pending() and kvc.content is None and kb.content is None
+    store_api.install(None)
+    # (deferred without the traces: refused)
+    monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", "0")
+    with pytest.raises(AssertionError, match="defer_rebuild"):
+        st0.bind(b, None, h, n_tok, defer_rebuild=True)
+    assert st0.binding is None
+
+
 def _two_size_store(fk, monkeypatch, sizes, both=True):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
