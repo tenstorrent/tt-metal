@@ -723,6 +723,12 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                             .processor = DataMovementProcessor::RISCV_0,
                             .noc = reader_noc,
                         },
+                    // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+                    // opt their DFBs out of implicit sync (ignored on WH/BH).
+                    .config_2xx =
+                        DataMovementHardwareConfig::DataMovement2XXConfig{
+                            .disable_dfb_implicit_sync_for_all = true,
+                        },
                 },
         };
         // The no-mcast variant has a single semaphore; under SINGLE_REDUCE_SEMAPHORE the reader's
@@ -841,6 +847,12 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                         DataMovementHardwareConfig::DataMovement1XXConfig{
                             .processor = DataMovementProcessor::RISCV_1,
                             .noc = writer_noc,
+                        },
+                    // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+                    // opt their DFBs out of implicit sync (ignored on WH/BH).
+                    .config_2xx =
+                        DataMovementHardwareConfig::DataMovement2XXConfig{
+                            .disable_dfb_implicit_sync_for_all = true,
                         },
                 },
         };

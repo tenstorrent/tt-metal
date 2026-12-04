@@ -473,6 +473,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     }
     // how many cores in a mcast group
     uint32_t num_cores_per_mcast_group = mcast_groups[0].size();
+    // Non-Welford with one core per mcast group: compute/groupnorm_sharded_v2.cpp reads ex_partial back as
+    // ex_global, so compute both fills and drains ex_partial and the reader must not be bound to it.
+    const bool compute_owns_ex_partial = !use_welford && num_cores_per_mcast_group == 1;
 
     // ---- Build ProgramSpec ----
     const KernelSpecName READER_SENDER{"reader_sender"};
@@ -532,6 +535,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     if (reader_repack_output) {
         reader_defines["READER_REPACK"] = "1";
     }
+    if (compute_owns_ex_partial) {
+        reader_defines["COMPUTE_OWNS_EX_PARTIAL"] = "1";
+    }
     if (tilize_in) {
         reader_defines["TILIZE_IN"] = "1";
     }
@@ -587,6 +593,12 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             DataMovementHardwareConfig::DataMovement1XXConfig{
                 .processor = DataMovementProcessor::RISCV_0,
                 .noc = reader_noc,
+            },
+        // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+        // opt their DFBs out of implicit sync (ignored on WH/BH).
+        .config_2xx =
+            DataMovementHardwareConfig::DataMovement2XXConfig{
+                .disable_dfb_implicit_sync_for_all = true,
             },
     };
 
@@ -750,6 +762,12 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                     DataMovementHardwareConfig::DataMovement1XXConfig{
                         .processor = DataMovementProcessor::RISCV_1,
                         .noc = writer_noc,
+                    },
+                // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+                // opt their DFBs out of implicit sync (ignored on WH/BH).
+                .config_2xx =
+                    DataMovementHardwareConfig::DataMovement2XXConfig{
+                        .disable_dfb_implicit_sync_for_all = true,
                     },
             },
     };
@@ -1080,8 +1098,14 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
 
     // ex_partial: compute packs the partial statistics, the readers read them.
     add_dfb(DFB_EX_PARTIAL, static_cb.ex_partial_CB_size, single_tile_size, dfb_data_format);
-    bind_computes(DFB_EX_PARTIAL, PRODUCER, "ex_partial");
-    bind_readers(DFB_EX_PARTIAL, CONSUMER);
+    if (compute_owns_ex_partial) {
+        // One core per mcast group (non-Welford): compute reads its partial statistics back as the global
+        // ones and the reader never touches them.
+        self_loop_computes(DFB_EX_PARTIAL, "ex_partial");
+    } else {
+        bind_computes(DFB_EX_PARTIAL, PRODUCER, "ex_partial");
+        bind_readers(DFB_EX_PARTIAL, CONSUMER);
+    }
 
     // ex_external: Not used by Welford. The sender reader gathers every core's partial into it.
     if (!use_welford) {
