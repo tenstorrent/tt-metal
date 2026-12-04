@@ -21,6 +21,9 @@ reference).
 
 from __future__ import annotations
 
+import os
+import time
+
 import torch
 
 import ttnn
@@ -40,6 +43,11 @@ def rs_axes(layout) -> list:
     return axes
 
 
+# "rm": host <-> device transfers of the row-split inputs / outputs in row-major layout, tilized / untilized on device
+# (the host tilize of [P, C] over 32 devices is slow); data movement only
+IO = {"rm": os.environ.get("MAGI2_RF_RMIO", "1") == "1"}
+
+
 def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
     """host [P, C] in device row order (P = sp * rows per shard) -> device [1, 1, P / (sp * tp), C]: device (t, s)
     holds rows s * P / sp + t * P / (sp * tp) ..."""
@@ -47,11 +55,18 @@ def rs_upload(layout, host: torch.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
     p, c = host.shape
     rq = p // (sp * tp)
     x = host.reshape(sp, tp, rq, c).permute(1, 0, 2, 3).reshape(tp, 1, sp * rq, c).contiguous()
+    if IO["rm"]:
+        t = tensor.from_torch(x.to(torch.float32 if dtype == ttnn.float32 else torch.bfloat16),
+                              device=layout.mesh_device, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT,
+                              mesh_axes=rs_axes(layout))  # fmt: skip
+        return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
     return tensor.from_torch(x, device=layout.mesh_device, dtype=dtype, mesh_axes=rs_axes(layout))
 
 
 def rs_download(layout, t: ttnn.Tensor) -> torch.Tensor:
     sp, tp = layout.sp, layout.tp
+    if IO["rm"] and t.layout == ttnn.TILE_LAYOUT:
+        t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
     y = tensor.to_torch(t, mesh_axes=rs_axes(layout))  # [tp, 1, sp * rq, C]
     rq, c = y.shape[2] // sp, y.shape[-1]
     return y.reshape(tp, sp, rq, c).permute(1, 0, 2, 3).reshape(sp * tp * rq, c)
@@ -247,14 +262,36 @@ def model_forward_rows(model, seq, text_rows: ttnn.Tensor, video_tokens: torch.T
         xt[seq.n_video :, : feat.shape[-1]] = feat.float()
         out = model.pre_adapter.text_embedder(rseq.upload(xt), dtype=ttnn.float32)
         rseq.text[key] = ttnn.multiply(out, rseq.masks[2])
+    timing = os.environ.get("MAGI2_RF_TIMING") == "1"  # synchronized host timing of the forward's parts (logged)
+    marks = []
+
+    def mark(name):
+        if timing:
+            ttnn.synchronize_device(seq.layout.mesh_device)
+            marks.append((name, time.time()))
+
+    mark("start")
     nv = seq.n_video
     x = torch.zeros(seq.n, model.pre_adapter.channels[0])
     x[:nv, : video_tokens.shape[-1]] = video_tokens.float()[seq.video_order]
-    v = model.pre_adapter.video_embedder(rseq.upload(x), dtype=ttnn.float32)
+    xd = rseq.upload(x)
+    mark("upload")
+    v = model.pre_adapter.video_embedder(xd, dtype=ttnn.float32)
     h = to_bf16(ttnn.add(ttnn.multiply(v, rseq.masks[0]), rseq.text[key]))
+    mark("pre_adapter")
     for layer in model.layers:
         h = layer_forward_rows(layer, h, seq, rseq, rf)
-    out = rseq.download(model.post_adapter(h, rseq.masks))
+    mark("layers")
+    y = model.post_adapter(h, rseq.masks)
+    mark("post_adapter")
+    out = rseq.download(y)
+    mark("download")
     video = torch.empty(nv, 48)
     video[seq.video_order] = out[:nv, :48]
+    mark("host_reorder")
+    if timing:
+        from loguru import logger
+
+        logger.info("REFINER FORWARD TIMING " + ", ".join(
+            f"{b[0]} {1000 * (b[1] - a[1]):.0f} ms" for a, b in zip(marks, marks[1:])))  # fmt: skip
     return video

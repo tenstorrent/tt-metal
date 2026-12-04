@@ -1294,6 +1294,13 @@ def _refiner_switch(cfg: str, model=None) -> None:
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
+    from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
+
+    rr.IO["rm"] = "tileio" not in toks
+    if "timing" in toks:
+        os.environ["MAGI2_RF_TIMING"] = "1"
+    else:
+        os.environ.pop("MAGI2_RF_TIMING", None)
     rm.RF["kc"] = next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0)
     g = next((t[4:] for t in toks if t.startswith("grid")), "")  # grid10x10
     rm.RF["grid"] = tuple(int(v) for v in g.split("x")) if g else None
