@@ -63,3 +63,23 @@ on this basis. Weight-only quantization to bf8 leaves activations in fp32 here, 
 row (not near 0.02). Caveats: three 512-token texts, high per-text variance (route-flip cascades), v1 is weights-only
 bf8 and native is activations-only bf16, so the two rows are separate noise sources, not nested configs; the combined
 bf8-weights + bf16-activations case was not measured.
+
+## PLE table bf8: rejected (top-1)
+
+Variants `ple_tab8` (only the PLE n-gram table rows rounded to bf8: 16 consecutive values of the 128-dim share an
+exponent, 7-bit mantissa) and `v1_ple_tab8` (the same on top of v1). Purpose: halve the 10.24 GB/chip table (already
+head-sharded, chip c = heads 4c..4c+3) to grow the KV pool ~+440K tokens. Gate (coordinator): vs v1, KL mean +0.01 at
+most and top-1 -0.5 pt at most. n=512, KL over positions 16..511.
+
+| text | variant | KL mean | KL p95 | top-1 |
+|---|---|---|---|---|
+| golden | v1 | 0.2187 | 0.81 | 89.31% |
+| golden | v1 + PLE table bf8 | 0.2217 | 1.06 | 87.50% |
+| golden | PLE table bf8 alone | 0.1098 | 0.54 | 91.53% |
+| reasoning | v1 | 0.1090 | 0.52 | 92.34% |
+| reasoning | v1 + PLE table bf8 | 0.1046 | 0.45 | 91.33% |
+| reasoning | PLE table bf8 alone | 0.0915 | 0.38 | 92.54% |
+
+KL passes, top-1 fails on both texts (-1.8 and -1.0 pt, same sign): rejected, table stays bf16. No outlier-row
+fallback: on 400K random rows the bf8 relative row error is uniform (median 0.0076, p99 0.0093, p99.9 0.0100; crest
+factor p99 3.85), i.e. it is the mantissa width, not a few rows. Run time: 4 streams, 570 s per text.
