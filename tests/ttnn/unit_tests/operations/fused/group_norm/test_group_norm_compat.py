@@ -22,8 +22,10 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     TOLERANCES,
     block_shard_memory_config,
     check_output,
+    compute_metrics,
     create_ttnn_input_tensor,
     group_norm_plan,
+    shard_config,
     torch_group_norm,
 )
 
@@ -559,6 +561,53 @@ def test_dram_grid_from_helper_accepted(device, helper_warnings):
         expected_layout=TILE,
         tolerance=TOLERANCES[BF16],
     )
+
+
+@pytest.mark.parametrize("grid_x, grid_y", [(1, 1), (8, 8)], ids=["1_core", "8x8_cores"])
+@pytest.mark.parametrize("rows_per_core", [32, 64, 96])
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+def test_negative_mask_short_shards(device, grid_x, grid_y, rows_per_core, fp32_dest_acc_en):
+    """Native's sharded negative-mask path returned reference + input on cores holding 1-2 tile rows. That output
+    still has PCC > 0.999, so max abs error is checked too."""
+    g = device.compute_with_storage_grid_size()
+    if g.x < grid_x or g.y < grid_y:
+        pytest.skip(f"needs a {grid_x}x{grid_y} grid")
+    torch.manual_seed(0)
+    C, G = 128, 8
+    num_cores = grid_x * grid_y
+    HW = rows_per_core * num_cores
+    x = torch.rand((1, 1, HW, C), dtype=torch.bfloat16)
+    mem = shard_config(
+        (rows_per_core, C),
+        (grid_x, grid_y),
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        layout=RM,
+        dtype=BF16,
+        device=device,
+    )
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, 1, ttnn.bfloat8_b), device)
+    negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, ttnn.bfloat8_b), device)
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+    )
+
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=G,
+        epsilon=EPS,
+        input_mask=input_mask,
+        negative_mask=negative_mask,
+        memory_config=mem,
+        core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+        inplace=False,
+        compute_kernel_config=compute_config,
+    )
+
+    expected = torch_group_norm(x, G, eps=EPS)
+    check_output(out, expected, shape=[1, 1, HW, C], dtype=BF16, expected_layout=RM, tolerance=TOLERANCES[BF16])
+    m = compute_metrics(ttnn.to_torch(out), expected)
+    assert m["max_abs"] <= 0.05, m
 
 
 def test_negative_mask_is_complement_of_input_mask():
