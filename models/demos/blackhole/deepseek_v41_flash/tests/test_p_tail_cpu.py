@@ -734,6 +734,77 @@ def test_ptail_trace_mode_end_to_end(chunk, n, split, sizes, monkeypatch):
     _ptail_e2e(chunk, n, split, False, monkeypatch, sizes=sizes, warm_first=True, trace=True)
 
 
+@pytest.mark.parametrize(
+    "chunk,n,start,sizes",
+    [
+        (5120, 12017, 11264, None),  # (one zone chunk at an off-grid start: 11264 = 2 x 5120 + 1024)
+        (5120, 20000, 13312, None),  # (13312 = 2 x 5120 + 3072: a full off-grid zone chunk, then the final partial one)
+        (
+            5120,
+            26624 + 700,
+            26624,
+            None,
+        ),  # (26624 = 11264 + 15360: the same start class as 11264, lcm(5120, 192) = 15360)
+        (1024, 2600, 1536, (5120, 1024)),  # (the 1024 lane: 1536 = 1024 + 512, then a partial final chunk)
+        (1024, 5300, 4608, (5120, 1024)),  # (4608 = 1536 + 3072: 1536's class, lcm(1024, 192) = 3072)
+    ],
+)
+def test_ptail_trace_mode_off_grid_resume(chunk, n, start, sizes, monkeypatch):
+    """trace B step 4 (tail's half): a request resumed at an off-grid start (on the 512 grid, start % chunk != 0) in trace mode: begin_chunk's
+    tap select ids / row words of every chunk from ``start``, the device-only hooks, finish's two halves: the direct path's taps / first token
+    / prev_cs (the taps' 128 rows all after ``start``)"""
+    assert start % 512 == 0 and start % chunk and n - start >= 128
+    _ptail_e2e(chunk, n, False, False, monkeypatch, sizes=sizes, warm_first=True, trace=True, start=start)
+
+
+def test_ptail_trace_mode_off_grid_zone_chunks_run_the_same_ops(monkeypatch):
+    """trace B step 4: the tail's ops of a zone chunk (hooks + finish_device) are the same program sequence at an on-grid start, at off-grid
+    starts of any class and at a resume's first chunk: no tail op keys the start class (perf-trace's start-class keys come from P's layers)
+    """
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+
+    def scatter(stash, src, ids, base_offset=0):
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.scatter = scatter
+    tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    hook_sigs, fin_sigs = set(), set()
+    for n, start in ((3136, 0), (2600, 1536), (4700, 4608), (5000, 2560), (3500, 512)):
+        plan = PT.zone_plan(n, 1024, R=3072, start=start, carry_from=start or None)
+        tail.bind(5, n)
+        for lo, hi, last in plan:
+            tail.begin_chunk(lo, 1024, last)
+            s0 = len(tt.sig)
+            for L in (2, 8, 14):
+                p = _sp_rows(tt, torch.randn(1024, 1024), 1024)
+                tail.proj_rows(L, p, lo)
+                tt.deallocate(p)
+            if last is None:
+                for L in PT.TAP_LAYERS:
+                    h = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), None)
+                    tail.layer_in(L, h, lo, hi)
+                    tt.deallocate(h.streams)
+                hook_sigs.add(tuple(tt.sig[s0:]))
+        out = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
+        s0 = len(tt.sig)
+        tok_t, logits = tail.finish_device(out)
+        fin_sigs.add(tuple(tt.sig[s0:]))
+        tail.finish_host(tok_t, logits)
+        tt.deallocate(out.streams)
+        tt.deallocate(out.pre)
+    assert len(hook_sigs) == 1, f"{len(hook_sigs)} different zone-chunk tail op sequences"
+    assert len(fin_sigs) == 1, f"{len(fin_sigs)} different finish_device op sequences"
+
+
 def test_ptail_trace_mode_hooks_are_device_only_and_position_independent(monkeypatch):
     """trace mode: no host write inside layer_in / proj_rows, and every zone chunk's hook ops (with or without tap rows, holding n - 1
     or not, at any start) are the same program sequence: one trace serves them all; an unprepared zone chunk is refused
@@ -892,7 +963,7 @@ def _tap_model(tt, D=1024, U=2):
     return m
 
 
-def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False, trace=False):
+def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False, trace=False, start=0):
     # (defer: DSV41_PONE_DEFER_READ=1, pone wire: the first token / logits read non-blocking, resolved by PendingFirst.result())
     monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1" if defer else "0")
     monkeypatch.setenv("PONE_TAIL_TRACE", "1" if trace else "0")
@@ -953,7 +1024,12 @@ def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False
     last_streams = _bf(torch.randn(S, 4 * D))
     pre = torch.randn(S, 24)
     proj = {L: torch.randn(S, 1024) for L in (2, 8, 14)}
-    plan = PT.zone_plan(n, chunk, R=3072, split=split)
+    if (
+        start
+    ):  # (a request resumed at ``start`` with its decoder carry restored: apc's resume contract row 6, trace B step 4's off-grid case)
+        monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    plan = PT.zone_plan(n, chunk, R=3072, split=split, start=start, carry_from=start or None)
+    assert plan[0][0] == start
     assert not split or sum(1 for *_, last in plan if last is None) == 1
     if warm_first:  # (every size's programs before the request, as before rel7's first capture)
         tail.warm(pre_w=24)

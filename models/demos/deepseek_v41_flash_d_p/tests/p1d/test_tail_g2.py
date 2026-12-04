@@ -62,6 +62,15 @@ a resume h whose prefix ended partial, n 12017 h 11264 at 5120 and, with the lan
           chunk's host half (runners/adapter._prewrite_carry_ids; a capture needing a write raises "carry ids not prepared")
 Gate: fixed and traced bit-equal to old (first token, logits, taps, prev_cs, tap_n, P's window rings of layers 0 / 20 / 39 after the request),
 the ring-read chunks seen, no capture error, no prewrite refusal.
+
+TAILG2_CLASS_AB=1 (pone trace B step 4, tail's half: off-grid starts; the run sets PONE_TAIL_TRACE=1, PONE_P_TRACE_B / START_CLASS as wanted):
+a resumed request at an off-grid h1 CAPTURES its chunks (each ONE full-chunk trace: embed from a pinned ids buffer + every layer + end_chunk,
+the final chunk's last output kept, the sink bound; the host bookkeeping recorded by runners/adapter._HostBook; the finish's device half its
+own trace), and a second request of the same start class h2 = h1 + lcm(chunk, 192) (15360 at 5120, 3072 at 1024) on the SAME slot state
+REPLAYS them at its own host half (begin_chunk: chunk scalars, Engram, the sink's tap ids / row words; the carry ids; _HostBook.apply).
+Gate: bit-equal to request 2 run eager on a fresh state (first token, logits, taps, prev_cs, tap_n, P's rings L0 / 20 / 39); the same bsel
+bucket at h1 and h2 (else the key would differ); every host book replayable; no prewrite refusal. Cases: 5120 h 1024 -> 16384 (a full
+off-grid zone chunk + a partial final), 5120 h 11264 -> 26624 (one partial zone chunk), the 1024 lane h 1536 -> 4608.
 """
 
 from __future__ import annotations
@@ -119,6 +128,7 @@ PROF_STEPS = [int(v) for v in os.environ.get("TAILG2_PROF_STEPS", "10,20,30").sp
 PROF_TRACE = os.environ.get("TAILG2_PROF_TRACE", "1") == "1"
 TRACE_AB = os.environ.get("TAILG2_TRACE_AB", "0") == "1"
 CARRY_AB = os.environ.get("TAILG2_CARRY_AB", "0") == "1"
+CLASS_AB = os.environ.get("TAILG2_CLASS_AB", "0") == "1"
 FINISH_TRACE = (
     os.environ.get("TAILG2_FINISH_TRACE", "1") == "1"
 )  # (TRACE_AB's traced arm: the finish's device half traced too, part 4)
@@ -408,6 +418,15 @@ def test_tail_g2(mesh_device, monkeypatch):
         logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         assert good, res["resume"]
+        return
+    if CLASS_AB:
+        good = _class_ab(
+            PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, mesh_device, monkeypatch
+        )
+        res.update(ok=good, result="PASS" if good else "FAIL")
+        logger.info(f"TAILG2_RESULT {rid}: {res['result']} class AB")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        assert good, res.get("class_ab")
         return
     if CARRY_AB:
         good = _carry_ab(
@@ -785,6 +804,199 @@ def _prof_trace(pm, tokens, n, seq, md, groups_of, med):
         capture_errors=errs,
         capture_ms_median=med(list(cap_ms.values())),
     )
+
+
+def _class_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, md, monkeypatch):
+    """TAILG2_CLASS_AB: see the module docstring"""
+    import ttnn
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import (
+        _bsel_at,
+        _HostBook,
+        _prewrite_carry_ids,
+        _ring_reads,
+    )
+
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    monkeypatch.setenv("PONE_P_TRACE_RING_CARRY", "1")
+    seq = int(S.data["target"]["seq"])
+    cases = [(model, 1024, 1024 + 15360, 5820), (model, 11264, 11264 + 15360, 1100)]
+    if lane_model is not None:
+        cases.append((lane_model, 1536, 1536 + 3072, 1100))
+    out, good = {}, True
+
+    def rows(tok, row, n, st):
+        t = stash_rows(n)
+        rg = {}
+        for i in (0, 20, 39):
+            r_ = getattr(st.window.get(i), "ring", None)
+            if r_ is not None and getattr(r_, "t", None) is not None:
+                rg[i] = torch.cat([ttnn.to_torch(d).reshape(-1) for d in ttnn.get_device_tensors(r_.t)]).clone()
+        return dict(
+            tok=tok,
+            row=row.clone(),
+            taps=[x.clone() for x in t],
+            cs={L: v.clone() for L, v in cs_rows().items()},
+            tap_n=m.tap_n.get(USER),
+            rings=rg,
+        )
+
+    def reset_cs():
+        for a in attns.values():
+            ttnn.copy(cs_tensor(), a.prev_cs)
+
+    def resume(pm, st, toks, n, h, buf, traces, capture):
+        """the request [h, n) resumed on ``st`` (its prefix [0, h) ran eager on st), every chunk ONE full-chunk trace (embed from the pinned ids
+        buffer + every layer + end_chunk, the final chunk's last output kept) with the sink bound: ``capture`` records them (+ the host
+        bookkeeping, _HostBook, + the finish's device half), else replays the recorded ones at this request's own host half
+        """
+        plan = PT.zone_plan(n, pm.chunk, start=h, exact_rows=pm.exact_rows() if pm.decoder else 2668, carry_from=h)
+        layers = list(pm.layers)
+        prev = tail_api.install(tail)
+        tail.bind(USER, n, True, chunk=pm.chunk)
+        info = dict(plan=[tuple(p) for p in plan], prewrite_refused=[], ring_reads={})
+        try:
+            last_out, last_lo = None, plan[-1][0]
+            for k, (lo, hi, last) in enumerate(plan):
+                ids = torch.full((pm.chunk,), 0xFFFFFFFF, dtype=torch.int64)
+                ids[: hi - lo] = toks[lo:hi]
+                st.note_tokens(ids, lo, hi)
+                pm.begin_chunk(ids, lo, last=last)  # (P's host half: chunk scalars, Engram, the sink's begin_chunk)
+                if hasattr(pm, "wait_engram"):
+                    pm.wait_engram()
+                reads = _ring_reads(st, lo)
+                if reads:
+                    info["ring_reads"][lo] = len(reads)
+                    why = _prewrite_carry_ids(st, lo, reads)
+                    if why is not None:
+                        info["prewrite_refused"].append((lo, why))
+                host = ttnn.from_torch(
+                    ids.reshape(-1).clamp(0, pm.vocab - 1).to(torch.int32).reshape(pm.sp, pm.chunk // pm.sp),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(md, mesh_shape=tuple(md.shape), dims=(0, None)),
+                )
+                ttnn.copy_host_to_device_tensor(host, buf)
+                final = k == len(plan) - 1
+                if capture:
+
+                    def device_half(lo=lo, hi=hi, final=final):
+                        h_ = pm.embed(None, lo, dev_ids=buf)
+                        for i in layers:
+                            h2 = pm.layer(i, h_, lo, st, end=hi)
+                            pm.free(h_)
+                            h_ = h2
+                        if not final:
+                            pm.free(h_)
+                        pm.end_chunk(st)
+                        return h_ if final else None
+
+                    book = _HostBook(st, layers, lo, hi, partial=int(hi) < int(lo) + pm.chunk)
+                    tid = ttnn.begin_trace_capture(md, cq_id=0)
+                    try:
+                        o = device_half()
+                    finally:
+                        ttnn.end_trace_capture(md, tid, cq_id=0)
+                        book.stop()
+                    traces[k] = (tid, o, book)
+                    info.setdefault("books_ok", []).append(bool(book.ok))
+                    ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
+                else:
+                    tid, o, book = traces[k]
+                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    book.apply(pm, st, lo, hi)
+                if final:
+                    last_out = o
+            if capture:
+                ftid = ttnn.begin_trace_capture(md, cq_id=0)
+                try:
+                    fo = tail.finish_device(last_out)
+                finally:
+                    ttnn.end_trace_capture(md, ftid, cq_id=0)
+                traces["fin"] = (ftid, fo)
+                ttnn.execute_trace(md, ftid, cq_id=0, blocking=True)
+            else:
+                tail.finish_check(last_lo)
+                ttnn.execute_trace(md, traces["fin"][0], cq_id=0, blocking=False)
+            tok, row = tail.finish_host(*traces["fin"][1], own=False)
+        except BaseException:
+            tail.unbind()
+            raise
+        finally:
+            tail_api.install(prev)
+        pm.sync()
+        return tok, row, info
+
+    for pm, h1, h2, sfx in cases:
+        n1, n2 = h1 + sfx, h2 + sfx
+        key = f"{pm.chunk}/h{h1}->h{h2}/sfx{sfx}"
+        t1 = torch.randint(100, 120000, (n1,), generator=torch.Generator().manual_seed(7000 + n1), dtype=torch.int64)
+        t2 = torch.randint(100, 120000, (n2,), generator=torch.Generator().manual_seed(7000 + n2), dtype=torch.int64)
+        rec = {}
+        # the reference: request 2 eager (its prefix, then the resume at h2), on a fresh slot state
+        reset_cs()
+        st_r = pm.new_state(seq)
+        try:
+            PT.run_request(pm, st_r, t2, h2, tail, user=USER, want_logits=False)
+            reset_cs()
+            tok, row, plan = PT.run_request(
+                pm, st_r, t2, n2, tail, user=USER, want_logits=True, start=h2, carry_from=h2
+            )
+            pm.sync()
+            ref = rows(tok, row, n2, st_r)
+            rec["bsel_ref"] = bool(_bsel_at(pm, st_r, h2))
+        finally:
+            st_r.free()
+        # ONE slot state for both requests (as P's served slot): request 1 captures at h1, request 2 replays at h2
+        st = pm.new_state(seq)
+        buf = pm._host_emb_ids(torch.zeros(pm.chunk, dtype=torch.int64))
+        PCCL.pin(md, buf)
+        traces = {}
+        try:
+            reset_cs()
+            PT.run_request(pm, st, t1, h1, tail, user=USER, want_logits=False)
+            rec["bsel_h1"] = bool(_bsel_at(pm, st, h1))
+            reset_cs()
+            _, _, info1 = resume(pm, st, t1, n1, h1, buf, traces, capture=True)
+            reset_cs()
+            PT.run_request(pm, st, t2, h2, tail, user=USER, want_logits=False)
+            rec["bsel_h2"] = bool(_bsel_at(pm, st, h2))
+            reset_cs()
+            tok2, row2, info2 = resume(pm, st, t2, n2, h2, buf, traces, capture=False)
+            got = rows(tok2, row2, n2, st)
+        finally:
+            for k, v in traces.items():
+                try:
+                    ttnn.release_trace(md, v[0])
+                except Exception:  # noqa: BLE001
+                    pass
+            st.free()
+        eq = dict(
+            plan=[(lo - h1, hi - h1, last) for lo, hi, last in info1["plan"]]
+            == [(lo - h2, hi - h2, last) for lo, hi, last in info2["plan"]],
+            tok=got["tok"] == ref["tok"],
+            logits=bool(torch.equal(got["row"], ref["row"])),
+            taps=all(torch.equal(a, b) for a, b in zip(got["taps"], ref["taps"])),
+            prev_cs=all(torch.equal(got["cs"][L], ref["cs"][L]) for L in ref["cs"]),
+            tap_n=got["tap_n"] == ref["tap_n"] == n2,
+            rings=set(got["rings"]) == set(ref["rings"])
+            and all(torch.equal(got["rings"][i], ref["rings"][i]) for i in ref["rings"]),
+        )
+        same_class = rec["bsel_h1"] == rec["bsel_h2"]
+        ok = (
+            same_class
+            and all(eq.values())
+            and all(info1.get("books_ok", []))
+            and not info1["prewrite_refused"]
+            and not info2["prewrite_refused"]
+        )
+        rec.update(equal=eq, same_bsel=same_class, capture=info1, replay=info2, ok=ok, tok=ref["tok"])
+        good &= ok
+        out[key] = rec
+        logger.info(f"TAILG2 {rid} class_ab {key}: {json.dumps(rec, default=str)}")
+    res["class_ab"] = out
+    return good
 
 
 def _carry_ab(PT, model, lane_model, tail, stash_rows, cs_rows, m, attns, cs_tensor, res, rid, md, monkeypatch):
