@@ -82,6 +82,7 @@ def main():
         help="GDN in/out, router, shared expert (+ experts) from decode-built tensors via the gather",
     )
     ap.add_argument("--gr-tail", action="store_true", help="GR tail as one kernel (pf_grx)")
+    ap.add_argument("--gr-norm-w", action="store_true", help="GR norms with the scale as the rms_norm weight")
     ap.add_argument("--route-host", action="store_true", help="top-8 routing on host (default: device ttnn.topk fp32)")
     ap.add_argument(
         "--no-inject-kernel", action="store_true", help="inject as ttnn slices + mul + add (default: pf_inj kernel)"
@@ -154,6 +155,7 @@ def main():
                     xp=a.xp,
                     inject_kernel=not a.no_inject_kernel,
                     route_dev=not a.route_host,
+                    gr_norm_w=a.gr_norm_w,
                 ),
             )
             load_s = time.time() - t0

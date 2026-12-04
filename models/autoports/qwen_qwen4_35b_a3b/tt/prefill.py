@@ -75,6 +75,7 @@ class Opts:
         # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values + 8 ids per token
         # instead of the 256 logits (host: softmax of the 8)
         self.route_dev = True
+        self.gr_norm_w = False  # GR head: rms_norm with the fp32 (1 + hcw) weight (else rms_norm then multiply)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -301,6 +302,10 @@ class Prefill:
         Sl = r[0].shape[-2]
         ns = []
         for b in range(4):
+            if self.o.gr_norm_w:  # the (1 + hcw) scale as the norm's weight (one op per branch)
+                ns.append(ttnn.rms_norm(r[b], weight=self.sd[key][b], epsilon=EPS, compute_kernel_config=cfg["hifi4"],
+                                        memory_config=DRAM))  # fmt: skip
+                continue
             n = ttnn.rms_norm(r[b], epsilon=EPS, compute_kernel_config=cfg["hifi4"], memory_config=DRAM)
             ns.append(ttnn.multiply(n, self.sd[key][b], memory_config=DRAM))
         n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
