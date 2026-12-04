@@ -29,8 +29,12 @@ from loguru import logger
 
 import ttnn
 
+# Default on (a60, lossless: only the fp32 summation order differs). 160 W full-size CFG step 2.1765 -> 2.0632 s
+# same job (255189, alternated x3); real activations (pipeline, 393k head-token rows) max error vs fp64 7.0e-8 - 1.0e-7
+# of sum |x g| vs the SFPU kernel's 1.1e-7 - 1.45e-7, top-6 vs fp64 changed 0 / 0; pipeline CLIP 33.20, frames clean.
+# MAGI2_ROUTER_FPU=0: the exact SFPU kernel (router_kernel.py).
 FPU = {
-    "on": os.environ.get("MAGI2_ROUTER_FPU", "0") == "1",
+    "on": os.environ.get("MAGI2_ROUTER_FPU", "1") == "1",
     "wx": int(os.environ.get("MAGI2_ROUTER_FPU_WX", "7")),
     "wg": int(os.environ.get("MAGI2_ROUTER_FPU_WG", "5")),
     # 30 (19 pairs): error vs fp64 max 6.7e-8 / mean 4.7e-9 of sum |x g| (SFPU kernel 3.4e-7 / 1.0e-8), job 255173;

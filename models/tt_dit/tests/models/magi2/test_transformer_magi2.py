@@ -1015,6 +1015,9 @@ def test_moe_router_logits(mesh_device):
     routing weights as by comparisons. Logs each configuration's time."""
     import time
 
+    from models.tt_dit.models.transformers.magi2 import router_fpu as rf
+
+    rf.FPU["on"] = False  # this test covers the SFPU kernel and the lanes ops (test_router_fpu: the FPU route)
     layout = _layout(mesh_device)
     gen = torch.Generator().manual_seed(31)
     moe = tm.CoreMultiHeadMoE(layout)
@@ -1088,6 +1091,7 @@ def test_moe_router_logits(mesh_device):
                 f"max |diff| {(weights[False] - weights[True]).abs().max().item():.3g}")  # fmt: skip
     moe.scatter_mask = True
     moe.router_lanes, moe.router_kernel = tm.CoreMultiHeadMoE.ROUTER_LANES, True
+    rf.FPU["on"] = os.environ.get("MAGI2_ROUTER_FPU", "1") == "1"
     assert same
     for mode, r in results.items():
         assert r["max_rel"] <= 1e-6 and r["top6_vs_fp64"] >= 0.9999, (mode, r)
@@ -1270,6 +1274,7 @@ def test_router_fpu(mesh_device):
 
     from models.tt_dit.models.transformers.magi2 import router_fpu as rf
 
+    rf.FPU["on"] = False  # "kernel" below = the SFPU kernel
     layout = _layout(mesh_device)
     gen = torch.Generator().manual_seed(61)
     moe = tm.CoreMultiHeadMoE(layout)
@@ -1380,7 +1385,7 @@ def test_router_fpu(mesh_device):
     except Exception as err:  # noqa: BLE001 - log and go on
         logger.info(f"ROUTER FPU epilogue / route: failed {err}")
     finally:
-        rf.FPU["on"] = False
+        rf.FPU["on"] = os.environ.get("MAGI2_ROUTER_FPU", "1") == "1"
     logger.info(f"ROUTER FPU results: {res}")
 
 
@@ -1394,6 +1399,7 @@ def test_router_fpu_time(mesh_device):
 
     from models.tt_dit.models.transformers.magi2 import router_fpu as rf
 
+    rf.FPU["on"] = False  # "kernel" below = the SFPU kernel
     layout = _layout(mesh_device)
     gen = torch.Generator().manual_seed(62)
     moe = tm.CoreMultiHeadMoE(layout)
@@ -1441,7 +1447,7 @@ def test_router_fpu_time(mesh_device):
     try:
         res["route_fpu"] = timed(lambda: moe.route(x_dev))
     finally:
-        rf.FPU["on"] = False
+        rf.FPU["on"] = os.environ.get("MAGI2_ROUTER_FPU", "1") == "1"
     logger.info(f"ROUTER FPU TIME {res}")
 
 

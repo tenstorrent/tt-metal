@@ -1085,7 +1085,7 @@ def test_full_size_router_ab(mesh_device):
             dt, outs[on] = step(on)
             res["on" if on else "off"].append(round(dt, 4))
             logger.info(f"ROUTER AB fpu={on}: {dt:.4f} s")
-    rf.FPU["on"] = False
+    rf.FPU["on"] = os.environ.get("MAGI2_ROUTER_FPU", "1") == "1"
     cmp = []
     for o1, o2 in zip(outs[False], outs[True]):
         for a, b in zip(o1, o2):
