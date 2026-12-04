@@ -90,7 +90,8 @@ SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
 SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "0") == "1"
 # a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
 # time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
-SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
+SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
+QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
 # MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
 # different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
 MOE_SUM_AR = {"on": os.environ.get("MAGI2_MOE_SUM_AR", "1") != "0"}
