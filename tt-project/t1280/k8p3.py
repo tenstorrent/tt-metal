@@ -475,6 +475,9 @@ def do_page():
         tf = X / "rows" / f"rows-{L}.txt"
         if tf.exists():
             h.append(f"<pre>{e(tf.read_text())}</pre>")
+    vf = X / "rows" / "vbench.txt"
+    if vf.exists():
+        h.append(f"<h2>VBench, LCM | Euler (added row, for information)</h2><pre>{e(vf.read_text())}</pre>")
     tmp = X / "index.tmp"
     tmp.write_text("\n".join(h) + "\n")
     tmp.replace(X / "index.html")
