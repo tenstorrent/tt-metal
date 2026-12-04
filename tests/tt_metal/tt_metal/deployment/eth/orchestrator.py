@@ -436,7 +436,7 @@ def prepare_test_runner(dbpath: str, mergeid: str, runid: str) -> Iterator[int]:
             transport.close()
 
     def dbcontext():
-        with closing(sqlite3.connect(f"file:{dbpath}?mode=rw")) as conn:
+        with closing(sqlite3.connect(f"file:{dbpath}?mode=rw", uri=True)) as conn:
             try:
                 batch_worker(conn, mergeid, runid, q)
             except Exception as e:
@@ -564,7 +564,7 @@ def prepare_dist_test_runner(dbpath: str, mergeid: str, runid: str, linkspec: st
             transport.close()
 
     def dbcontext():
-        with closing(sqlite3.connect(f"file:{dbpath}?mode=rw")) as conn:
+        with closing(sqlite3.connect(f"file:{dbpath}?mode=rw", uri=True)) as conn:
             try:
                 dist_batch_worker(conn, mergeid, runid, linkspec, q1, q2)
             except Exception as e:
@@ -665,7 +665,7 @@ def main() -> int:
         return 0
 
     dbpath = opts.d if opts.d else "cluster.db"
-    db: sqlite3.Connection = sqlite3.connect(f"file:{dbpath}?mode=rw")
+    db: sqlite3.Connection = sqlite3.connect(f"file:{dbpath}?mode=rw", uri=True)
 
     links = opts.l
 
