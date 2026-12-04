@@ -47,15 +47,11 @@ void sort_and_remove_duplicates(std::vector<T>& values, Key key = {}) {
     values.erase(std::unique(values.begin(), values.end()), values.end());
 }
 
-PlannedRouter collect_planned_router(const manifest::Chip& chip, const manifest::Router& router) {
+PlannedRouter collect_planned_router(FabricNodeId node, const manifest::Router& router) {
     PlannedRouter planned{
-        .path = manifest::router_path({.node = chip.fabric_node_id, .key = router.identity.key}),
-        .eth_chan = router.identity.eth_chan,
-        .virtual_core =
-            {
-                .x = static_cast<uint32_t>(router.identity.virtual_core.x),
-                .y = static_cast<uint32_t>(router.identity.virtual_core.y),
-            },
+        .path = manifest::router_path({.node = node, .key = router.key.value}),
+        .eth_chan = router.placement.eth_chan,
+        .virtual_core = {.x = router.placement.virtual_core.x, .y = router.placement.virtual_core.y},
     };
     // A region several ERISCs' fields name comes once per ERISC, so both lists are deduplicated below.
     manifest::for_each_router_region(
@@ -89,20 +85,21 @@ std::vector<MultiSampledRegion> collect_multi_sampled_arch_areas(const manifest:
     return sampled;
 }
 
-// The chips this rank owns: the ones with a physical chip id. The reader gives each of them an asic_id.
+// The chips this rank owns: the local ones, which the manifest gives an asic_id.
 std::vector<PlannedChip> collect_planned_chips(const manifest::ManifestFacts& facts) {
     std::vector<PlannedChip> chips;
     for (const manifest::Mesh& mesh : facts.meshes) {
         for (const manifest::Chip& chip : mesh.chips) {
-            if (!chip.physical_chip_id.has_value()) {
+            if (!chip.local.has_value()) {
                 continue;
             }
+            const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
             PlannedChip planned_chip{
-                .path = manifest::chip_path(chip.fabric_node_id),
-                .asic_id = chip.asic_id.value(),
+                .path = manifest::chip_path(node),
+                .asic_id = chip.local->asic_id.value,
             };
-            for (const manifest::Router& router : chip.routers) {
-                planned_chip.routers.push_back(collect_planned_router(chip, router));
+            for (const manifest::Router& router : chip.local->routers) {
+                planned_chip.routers.push_back(collect_planned_router(node, router));
             }
             chips.push_back(std::move(planned_chip));
         }
@@ -110,13 +107,14 @@ std::vector<PlannedChip> collect_planned_chips(const manifest::ManifestFacts& fa
     return chips;
 }
 
+// The core registers, in the order they're read: reading the low wall clock word latches the high one, so the low word
+// comes first.
 std::vector<CoreRegister> collect_core_registers(const manifest::CoreRegisters& registers) {
-    std::vector<CoreRegister> out;
-    out.reserve(manifest::k_core_registers.size());
-    for (const auto& [name, address] : manifest::k_core_registers) {
-        out.push_back(CoreRegister{.name = std::string(name), .address = registers.*address});
-    }
-    return out;
+    return {
+        {.name = "soft_reset", .address = registers.soft_reset.address},
+        {.name = "wall_clock_low", .address = registers.wall_clock_low.address},
+        {.name = "wall_clock_high", .address = registers.wall_clock_high.address},
+    };
 }
 
 }  // namespace
@@ -154,7 +152,7 @@ ManifestIdentity collect_manifest_identity(const ManifestFile& manifest_file) {
 
 CapturePlan collect_capture_plan(const manifest::ManifestFacts& facts) {
     return CapturePlan{
-        .arch = facts.arch.arch,
+        .arch = facts.arch.name,
         .l1_address = facts.arch.l1.address,
         .l1_size_bytes = facts.arch.l1.size_bytes,
         .multi_sampled_arch_areas = collect_multi_sampled_arch_areas(facts.arch),

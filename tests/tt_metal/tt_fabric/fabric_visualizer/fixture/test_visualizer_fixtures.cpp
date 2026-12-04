@@ -12,13 +12,19 @@
 
 #include "visualizer_fixture.hpp"
 
+#include "../capture/device/capture_live_checks.hpp"
 #include "../manifest/device/manifest_live_checks.hpp"
 
 namespace tt::tt_fabric::visualizer_tests {
 namespace {
 
 // Every check each fixture runs, component by component.
-std::vector<FixtureCheck> every_fixture_check() { return manifest_fixture_checks(); }
+std::vector<FixtureCheck> every_fixture_check() {
+    std::vector<FixtureCheck> checks = manifest_fixture_checks();
+    const std::vector<FixtureCheck> capture_checks = capture_fixture_checks();
+    checks.insert(checks.end(), capture_checks.begin(), capture_checks.end());
+    return checks;
+}
 
 }  // namespace
 
