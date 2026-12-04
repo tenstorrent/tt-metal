@@ -83,6 +83,8 @@ struct UserPlan {
 
 struct Plan {
     uint32_t B, NC, TR, CH, q, qt, any_sparse;
+    uint32_t hlp;  // helpers (B <= NC / 4): core NC - 1 - u runs user u's prologue part 2 (q, k | v row, gates) and
+                   // scores nothing (the score cores are [0, NC - B)); else the owner does (and all cores score)
     UserPlan u[BMAX];
 
     void make(const volatile int32_t* pos, uint32_t B_, uint32_t NC_) {
@@ -105,11 +107,19 @@ struct Plan {
             CH += p.nch;
             any_sparse |= p.sparse;
         }
-        qt = (TR + NC - 1) / NC;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
+        hlp = 4 * B <= NC ? 1 : 0;
+        const uint32_t NS = hlp ? NC - B : NC;
+        qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
         q = (CH + NC - 1) / NC;
         if (q < MINCH) {
             q = MINCH;
         }
+    }
+    // the core holding user u's q (prologue part 2), and the user whose part 2 core c runs (or B)
+    uint32_t qcore(uint32_t u) const { return hlp ? NC - 1 - u : u; }
+    uint32_t p2_user(uint32_t c) const {
+        const uint32_t v = hlp ? (c + B >= NC ? NC - 1 - c : B) : (c < B ? c : B);
+        return (v < B && u[v].active) ? v : B;
     }
     // score range of core c: [tr_lo(c), tr_lo(c + 1))
     uint32_t tr_lo(uint32_t c) const {
@@ -121,7 +131,7 @@ struct Plan {
         return v < CH ? v : CH;
     }
     // contributors (score cores) of user i: [first, first + count)
-    void contributors(uint32_t i, uint32_t& first, uint32_t& count) const {
+    __attribute__((noinline)) void contributors(uint32_t i, uint32_t& first, uint32_t& count) const {
         first = 0;
         count = 0;
         const uint32_t a = u[i].tr0, b = u[i].tr0 + u[i].ntr;
@@ -136,7 +146,7 @@ struct Plan {
         }
     }
     // partials of user i: number, and the index of the first partial of core c (count of partials on cores < c)
-    uint32_t parts_before(uint32_t i, uint32_t c_end) const {
+    __attribute__((noinline)) uint32_t parts_before(uint32_t i, uint32_t c_end) const {
         const uint32_t a = u[i].ch0, b = u[i].ch0 + u[i].nch;
         uint32_t n = 0;
         for (uint32_t c = 0; c < c_end; ++c) {
@@ -150,7 +160,7 @@ struct Plan {
     }
     uint32_t nparts(uint32_t i) const { return parts_before(i, NC); }
     // user owning flattened tile row t / chunk k
-    uint32_t user_of_tr(uint32_t t) const {
+    __attribute__((noinline)) uint32_t user_of_tr(uint32_t t) const {
         for (uint32_t i = 0; i < B; ++i) {
             if (t < u[i].tr0 + u[i].ntr) {
                 return i;
@@ -158,7 +168,7 @@ struct Plan {
         }
         return B;
     }
-    uint32_t user_of_ch(uint32_t k) const {
+    __attribute__((noinline)) uint32_t user_of_ch(uint32_t k) const {
         for (uint32_t i = 0; i < B; ++i) {
             if (k < u[i].ch0 + u[i].nch) {
                 return i;

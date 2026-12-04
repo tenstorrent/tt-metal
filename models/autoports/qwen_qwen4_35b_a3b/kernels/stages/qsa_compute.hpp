@@ -147,7 +147,7 @@ ALWI void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
 
 // prologue part 1 (on the critical path to the score): indexer q (-> CB_QI) and, on a group completion, the
 // compressed key (-> CB_KC16). Leaves CB_ROPE (rows 0-4: cos / sin at pos) for part 2.
-ALWI void op_pix(bool completing) {
+ALWI void op_pix(bool completing, bool pop_rope) {
     tc_rewind(CB_TMP);
     cb_wait_front(CB_ROPE, 4);
     rmsnorm(CB_XIX, CB_WIX, 4, F_INV128, CB_TMP);
@@ -198,6 +198,9 @@ ALWI void op_pix(bool completing) {
         cb_push_back(CB_KC16, 4);
         cb_pop_front(CB_TMP, 4);
         cb_pop_front(CB_WKC, 4);
+    }
+    if (pop_rope) {  // part 2 runs on a helper core (its own CB_ROPE)
+        cb_pop_front(CB_ROPE, 4);
     }
 }
 
@@ -568,7 +571,7 @@ ALWI void qsa_trisc_loop() {
         if (op == OP_END) {
             break;
         } else if (op == OP_PIX) {
-            op_pix(a0 != 0);
+            op_pix(a0 != 0, a1 != 0);
         } else if (op == OP_PREST) {
             op_prest();
         } else if (op == OP_SCORE) {

@@ -151,7 +151,7 @@ struct Ctx {
         cst = dram(a.cst_addr, T32);
         out = dram(a.out_addr, 2048);
     }
-    uint64_t core(uint32_t c, uint32_t addr) const {
+    __attribute__((noinline)) uint64_t core(uint32_t c, uint32_t addr) const {
         // three cores per word, 10 bits each: x << 5 | y
         const uint32_t v = (get_arg_val<uint32_t>(a.xy_arg0 + c / 3) >> (10 * (c % 3))) & 0x3FF;
         return get_noc_addr(v >> 5, v & 31, addr);
@@ -179,7 +179,7 @@ struct Ctx {
         pl->make(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr + slot), a.B, a.NC);
     }
     // page-table entry bt[u][blk] (DRAM read of its 64-B aligned word block into slot)
-    uint32_t bt_entry(uint32_t u, uint32_t blk, uint32_t slot) const {
+    __attribute__((noinline)) uint32_t bt_entry(uint32_t u, uint32_t blk, uint32_t slot) const {
         const uint32_t off = blk * 4;
         rd(bt.get_noc_addr(u, off & ~63u), scr + slot, 64);
         noc_async_read_barrier();
@@ -220,11 +220,11 @@ FORCE_INLINE void ts_flush(const Ctx&, uint32_t) {}
 FORCE_INLINE volatile tt_l1_ptr uint32_t* sem(uint32_t id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
 }
-FORCE_INLINE void sem_inc_local(uint32_t id) {
+__attribute__((noinline)) void sem_inc_local(uint32_t id) {
     noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
     noc_async_atomic_barrier();
 }
-FORCE_INLINE void sem_wait_ge(uint32_t id, uint32_t v) {
+__attribute__((noinline)) void sem_wait_ge(uint32_t id, uint32_t v) {
     noc_semaphore_wait_min(sem(id), v);
     invalidate_l1_cache();
 }
@@ -257,7 +257,7 @@ radix_pick(volatile tt_l1_ptr uint32_t* fine, volatile tt_l1_ptr uint32_t* coars
 
 #if defined(COMPILE_FOR_BRISC)
 // ------------------------------------------------------------------------------------------------------------- BRISC
-FORCE_INLINE void push_cmd(uint32_t op, uint32_t a0, uint32_t a1 = 0, uint32_t a2 = 0) {
+__attribute__((noinline)) void push_cmd(uint32_t op, uint32_t a0, uint32_t a1 = 0, uint32_t a2 = 0) {
     cb_reserve_back(CB_CMD, 1);
     volatile tt_l1_ptr uint32_t* p = w32(get_write_ptr(CB_CMD));
     p[0] = op;
@@ -475,7 +475,7 @@ FORCE_INLINE void br_attend(Ctx& x) {
         const bool masked = (k1 == up.nch) && vlast < 32;
         push_cmd(OP_ATT, nch, masked ? 1 : 0);
         cb_reserve_back(CB_QA, 8);
-        rd(x.core(u, cb_base(CB_Q32)), get_write_ptr(CB_QA), 8 * T32);
+        rd(x.core(p.qcore(u), cb_base(CB_Q32)), get_write_ptr(CB_QA), 8 * T32);
         const uint32_t ks1 = k1 < 64 ? k1 : 64;
         const uint32_t nsel = (up.sparse && ks1 > k0) ? ks1 - k0 : 0;
         if (nsel > 0) {
@@ -541,11 +541,12 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         x.load_plan(SCR_POS_BR, SCR_PLAN_BR);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
+        const bool p2 = p.p2_user(x.a.me) < p.B;  // this core runs a user's prologue part 2
         if (own) {
-            push_cmd(OP_PIX, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0);
-            if (!p.any_sparse) {
-                push_cmd(OP_PREST, 0);
-            }
+            push_cmd(OP_PIX, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0, p.hlp);
+        }
+        if (p2 && (p.hlp || !p.any_sparse)) {
+            push_cmd(OP_PREST, 0);
         }
         if (p.any_sparse) {
             br_prefetch(x);
@@ -558,7 +559,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         ts_mark(x, 0, 3);
         if (p.any_sparse) {
             br_score(x);
-            if (own) {
+            if (p2 && !p.hlp) {
                 push_cmd(OP_PREST, 0);
             }
             ts_mark(x, 0, 4);
@@ -611,6 +612,46 @@ __attribute__((noinline)) void copy_words(uint32_t dst, uint32_t src, uint32_t n
     volatile tt_l1_ptr uint32_t* s = w32(src);
     for (uint32_t i = 0; i < n; ++i) {
         d[i] = s[i];
+    }
+}
+
+// prologue part 2 inputs of user u (the owner, or the helper core: then also CB_ROPE); the page of the new token
+// (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked / unused rows never
+// reach an output row)
+__attribute__((noinline)) void nc_in2(Ctx& x, uint32_t u, bool rope) {
+    const uint32_t pos = x.pl->u[u].n - 1;
+    cb_reserve_back(CB_XQK, 8);
+    cb_reserve_back(CB_XG, 8);
+    cb_reserve_back(CB_XV, 8);
+    cb_reserve_back(CB_WQK, 8);
+    cb_reserve_back(CB_M4, 1);
+    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
+    uint32_t ro = 0;
+    if (rope) {
+        cb_reserve_back(CB_ROPE, 4);
+        ro = get_write_ptr(CB_ROPE);
+        x.zero_fill(ro, 4 * T32);
+        noc_async_read_barrier();
+        rope_rows(x, pos, ro, ro + T32, 0, 5);
+    }
+    for (uint32_t d = 0; d < 8; ++d) {
+        for (uint32_t h = 0; h < 4; ++h) {
+            xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
+            xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
+        }
+        xrow(x, X_K + d, u, xqk + d * T32, 4);
+        xrow(x, X_V + d, u, xv + d * T32, 0);
+        rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+    }
+    rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the inputs)
+    cb_push_back(CB_XQK, 8);
+    cb_push_back(CB_XG, 8);
+    cb_push_back(CB_XV, 8);
+    cb_push_back(CB_WQK, 8);
+    cb_push_back(CB_M4, 1);
+    if (rope) {
+        cb_push_back(CB_ROPE, 4);
     }
 }
 
@@ -675,35 +716,14 @@ FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
         cb_push_back(CB_WKC, 4);
     }
     ts_mark(x, 1, 8);
-    // part-2 inputs (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked
-    // / unused rows never reach an output row)
-    cb_reserve_back(CB_XQK, 8);
-    cb_reserve_back(CB_XG, 8);
-    cb_reserve_back(CB_XV, 8);
-    cb_reserve_back(CB_WQK, 8);
-    cb_reserve_back(CB_M4, 1);
-    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
-    for (uint32_t d = 0; d < 8; ++d) {
-        for (uint32_t h = 0; h < 4; ++h) {
-            xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
-            xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
-        }
-        xrow(x, X_K + d, u, xqk + d * T32, 4);
-        xrow(x, X_V + d, u, xv + d * T32, 0);
-        rd(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
+    if (!x.pl->hlp) {
+        nc_in2(x, u, false);
     }
-    rd(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
-    // tail slot write (raw fp32 key); the page of the new token
+    // tail slot write (raw fp32 key)
     wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
-    x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the part-2 inputs)
-    cb_push_back(CB_XQK, 8);
-    cb_push_back(CB_XG, 8);
-    cb_push_back(CB_XV, 8);
-    cb_push_back(CB_WQK, 8);
-    cb_push_back(CB_M4, 1);
     if (comp) {
         // compressed key of group g = pos / 4 -> row g % 32 of tile row R (read-modify-write of 64-B blocks)
-        const uint32_t R = x.R_own;
+        const uint32_t R = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);
         cb_wait_front(CB_KC16, 4);
         const uint32_t kc16 = get_read_ptr(CB_KC16);
         const uint32_t r = (pos / 4) % 32;
@@ -794,7 +814,7 @@ __attribute__((noinline)) void send_hist(
     noc_semaphore_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
 }
 
-FORCE_INLINE uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
+__attribute__((noinline)) uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
     volatile tt_l1_ptr uint32_t* m = w32(x.scr + SCR_MBOX + (u * 4 + r) * 16);
     do {
         invalidate_l1_cache();
@@ -981,6 +1001,12 @@ FORCE_INLINE void nc_attend(Ctx& x) {
 FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     const uint32_t P = p.nparts(u);
+    if (p.hlp) {  // the gates from the helper core
+        cb_reserve_back(CB_G, 8);
+        rd(x.core(p.qcore(u), cb_base(CB_G)), get_write_ptr(CB_G), 8 * T32);
+        noc_async_read_barrier();
+        cb_push_back(CB_G, 8);
+    }
     sem_wait_ge(SEM_PART, P);
     ts_mark(x, 1, 12);
     volatile tt_l1_ptr uint32_t* mst = w32(cb_base(CB_MST));
@@ -1050,6 +1076,8 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         x.load_plan(SCR_POS_NC, SCR_PLAN_NC);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
+        const uint32_t u2 = p.p2_user(x.a.me);  // the user whose prologue part 2 runs here (or B)
+        const bool p2 = u2 < p.B;
         // per-step zeroing: this core's mailbox and histogram; the owner's histograms (the stacks: init_stacks)
         x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
         x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
@@ -1069,10 +1097,13 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
                 sem_wait_ge(x.a.xw_sem, x.a.xw_target);
                 for (uint32_t c = 0; c < p.B; ++c) {
                     noc_semaphore_inc(x.core(c, get_semaphore(SEM_X)), 1);
+                    if (p.hlp) {
+                        noc_semaphore_inc(x.core(p.qcore(c), get_semaphore(SEM_X)), 1);
+                    }
                 }
                 noc_async_atomic_barrier();
             }
-            if (own) {
+            if (own || p2) {
                 sem_wait_ge(SEM_X, it + 1);
             }
         }
@@ -1081,9 +1112,14 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             cb_push_back(CB_W01, 1);
             nc_pro1(x, x.a.me);
             init_stacks(x, nst);
-            if (!p.any_sparse) {
-                nc_pro2(x, x.a.me);
-            }
+        }
+        if (p2 && p.hlp) {
+            nc_in2(x, u2, true);
+        }
+        if (p2 && !p.any_sparse) {
+            nc_pro2(x, u2);
+        } else if (own) {
+            noc_async_read_barrier();  // dense: the stacks initialized before the attention partials arrive
         }
         ts_mark(x, 1, 2);
         sem_inc_local(SEM_NC);
@@ -1092,8 +1128,8 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         if (p.any_sparse) {
             nc_score(x);
             ts_mark(x, 1, 4);
-            if (own) {
-                nc_pro2(x, x.a.me);
+            if (p2) {
+                nc_pro2(x, u2);
             }
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
@@ -1104,8 +1140,13 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         if (own) {
             nc_combine(x, x.a.me);
             ts_mark(x, 1, 7);
-            cb_pop_front(CB_Q32, 8);
             cb_pop_front(CB_QI, 4);
+        }
+        if (p2) {
+            cb_pop_front(CB_Q32, 8);
+            if (p.hlp) {  // the owner copied the gates
+                cb_pop_front(CB_G, 8);
+            }
         }
         if (x.a.osrc != 0 && x.a.me < p.B) {  // builder mode: every owner slot signals (inactive users too)
             noc_semaphore_inc(get_noc_addr(x.a.osrc >> 16, x.a.osrc & 0xFFFF, get_semaphore(x.a.o_sem)), 1);
