@@ -211,7 +211,13 @@ def test_step_ab_sdpa_extra(mesh_device):
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
 
+    ab_env = os.environ.get("A59_AB_ENV")  # a65: A/B an op env switch (e.g. TT_SDPA_RING_REORDER) instead of extra
+
     def set_extra(on):
+        if ab_env:
+            os.environ[ab_env] = "1" if on else "0"
+            mesh_device.clear_program_cache()  # the switch is a kernel define outside the program hash
+            return
         for a in attns:
             a.sdpa_extra, a._sdpa_configs = on, {}
 
@@ -224,9 +230,9 @@ def test_step_ab_sdpa_extra(mesh_device):
     res = {"tokens": [s.n for s in seqs], "off": {"untraced": [], "traced": []}, "on": {"untraced": [], "traced": []}}
     outs = {}
     for on in (False, True, False, True):
-        set_extra(on)
         model.trace = False
         model.release_trace()
+        set_extra(on)
         step()  # compile, plans
         key = "on" if on else "off"
         res[key]["untraced"] += [step()[0] for _ in range(2)]
