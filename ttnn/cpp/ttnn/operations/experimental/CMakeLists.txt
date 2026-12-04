@@ -35,7 +35,7 @@ add_subdirectory(high_bw_all_gather)
 add_subdirectory(indexer_score)
 add_subdirectory(indexer_fused)
 add_subdirectory(kda)
-add_subdirectory(sparse_kv_push)
+add_subdirectory(sparse_kv_dispatch)
 add_subdirectory(topk_large_indices)
 
 # metallium-maintainers-llama-models
@@ -106,7 +106,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::IndexerScore
         TTNN::Ops::Experimental::IndexerFused
         TTNN::Ops::Experimental::KDA
-        TTNN::Ops::Experimental::SparseKvPush
+        TTNN::Ops::Experimental::SparseKvDispatch
         TTNN::Ops::Experimental::TopkLargeIndices
         TTNN::Ops::Experimental::Gemma4
         TTNN::Ops::Experimental::IndexedPageCache
@@ -165,7 +165,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::HighBwAllGather>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerScore>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
-        $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvPush>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>

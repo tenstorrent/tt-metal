@@ -199,7 +199,10 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
         writer_kernel_args[addr_offset] = num_read_per_barrier;
         writer_kernel_args.insert(writer_kernel_args.end(), id_per_dim.begin(), id_per_dim.end());
 
-        ReaderKernelArgs reader_kernel_args = {num_sticks_per_core};
+        // The writer pops whole batches of num_read_per_barrier sticks until it has written num_sticks_this_core.
+        // Push exactly that many: on Quasar a producer waits at kernel end until every pushed entry is popped, so
+        // pushing the full shard hangs on a core whose last rows fall past the slice end.
+        ReaderKernelArgs reader_kernel_args = {tt::round_up(num_sticks_this_core, num_read_per_barrier)};
         ret_val[core_index] = {reader_kernel_args, writer_kernel_args};
         core_index++;
     }
@@ -313,7 +316,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
     KernelRunArgs writer_run{.kernel = SW_WRITER};
     uint32_t i = 0;
     for (const auto& core : iter_cores) {
-        const auto& r = per_core[i].first;   // {num_sticks_per_core}
+        const auto& r = per_core[i].first;   // {sticks the writer pops}
         const auto& w = per_core[i].second;  // writer args
         KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
         KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;

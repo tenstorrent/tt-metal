@@ -120,7 +120,8 @@ def convertible_input(shape, input_dtype, output_dtype, seed=0):
     A block-float output gets +-(1 + k / 2**bits): values that share one exponent and fit its fraction bits. A
     block-float input gets standard normal values, so its blocks have different shared exponents and most values sit
     below their block's largest; once quantized to the input dtype, each one is exact in BFLOAT16 and FLOAT32.
-    Otherwise the values are BFLOAT16 ``full_range_input`` values without NaN, which FLOAT32 also holds.
+    Otherwise the values are BFLOAT16 ``full_range_input`` values without NaN or -0.0, which FLOAT32 also
+    holds.
     """
     if output_dtype in _BLOCK_FLOAT_FRACTION_BITS:
         bits = min(
@@ -132,7 +133,7 @@ def convertible_input(shape, input_dtype, output_dtype, seed=0):
     if input_dtype in _BLOCK_FLOAT_FRACTION_BITS:
         return full_range_input(shape, input_dtype, seed=seed)
     assert {input_dtype, output_dtype} <= {ttnn.bfloat16, ttnn.float32}, f"no convertible input for {input_dtype}"
-    return full_range_input(shape, ttnn.bfloat16, seed=seed, nan=False).float()
+    return full_range_input(shape, ttnn.bfloat16, seed=seed, nan=False, negative_zero=False).float()
 
 
 def int8_with_min_value(shape, seed=0):
