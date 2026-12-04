@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <numbers>
@@ -911,25 +912,43 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
 // ---------------------------------------------------------------------------
 
 // Positional calls against the native op's signature (as tt-mlir's runtime, op model and EmitC emit them) still
-// bind to ttnn::group_norm with every argument in its native slot.
-static_assert(std::is_invocable_r_v<
-              ttnn::Tensor,
-              decltype(&ttnn::group_norm),
-              const ttnn::Tensor&,                             // input_tensor
-              int,                                             // num_groups
-              float,                                           // epsilon
-              std::optional<ttnn::Tensor>,                     // input_mask
-              std::optional<ttnn::Tensor>,                     // weight
-              std::optional<ttnn::Tensor>,                     // bias
-              std::optional<ttnn::MemoryConfig>,               // memory_config
-              std::optional<DataType>,                         // dtype
-              std::optional<ttnn::CoreGrid>,                   // core_grid
-              std::optional<bool>,                             // inplace
-              std::optional<Layout>,                           // output_layout
-              std::optional<int>,                              // num_out_blocks
-              std::optional<ttnn::DeviceComputeKernelConfig>,  // compute_kernel_config
-              std::optional<ttnn::Tensor>,                     // negative_mask
-              bool>);                                          // use_welford
+// bind to ttnn::group_norm with every argument in its native slot. A requires-expression rather than
+// std::is_invocable on &ttnn::group_norm, because a function pointer drops the default for output_tensor.
+static_assert(requires(
+    const ttnn::Tensor& input_tensor,
+    int num_groups,
+    float epsilon,
+    std::optional<ttnn::Tensor> input_mask,
+    std::optional<ttnn::Tensor> weight,
+    std::optional<ttnn::Tensor> bias,
+    std::optional<ttnn::MemoryConfig> memory_config,
+    std::optional<DataType> dtype,
+    std::optional<ttnn::CoreGrid> core_grid,
+    std::optional<bool> inplace,
+    std::optional<Layout> output_layout,
+    std::optional<int> num_out_blocks,
+    std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
+    std::optional<ttnn::Tensor> negative_mask,
+    bool use_welford) {
+    {
+        ttnn::group_norm(
+            input_tensor,
+            num_groups,
+            epsilon,
+            input_mask,
+            weight,
+            bias,
+            memory_config,
+            dtype,
+            core_grid,
+            inplace,
+            output_layout,
+            num_out_blocks,
+            compute_kernel_config,
+            negative_mask,
+            use_welford)
+    } -> std::same_as<ttnn::Tensor>;
+});
 [[maybe_unused]] static ttnn::Tensor group_norm_native_positional_call(
     const ttnn::Tensor& input, const ttnn::Tensor& mask, const ttnn::Tensor& weight, const ttnn::Tensor& bias) {
     return ttnn::group_norm(
