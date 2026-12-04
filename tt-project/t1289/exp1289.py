@@ -715,17 +715,29 @@ def stage_page():
     same = all((v if isinstance(v, bool) else v.get("same", False)) for v in md5.values())
 
     X = {}
+    import re
+
+    wc = {}  # whole-clip export rows of the two device clips, as the table prints them
+    for ln in body.split("\n"):
+        m = re.match(r"\s*whole-clip export rows (old|fixed)\(dev\)", ln)
+        if m:
+            for w, r17, p3, stp, fd, rst in re.findall(
+                    r"(leaves|grid|text): R17 ([\d.]+) ph3 ([\d.]+) step ([\d.]+) fade ([\d.]+) rest ([\d.]+)", ln):
+                wc[(m.group(1), w)] = dict(R17=float(r17), P3=float(p3), step=float(stp), fade=float(fd))
+    assert len(wc) == 6, wc
+    wd = lambda c: [wc[("fixed", w)][c] - wc[("old", w)][c] for w in WIN]
     X["V"] = (
-        "EXP-V (a read): three things add up to the "
-        f"{d551:+.3f}, and only the smallest is the fix: (1) the measure is a ratio, step frames over the other "
-        f"frames, of two readings x264 has cut to about 0.2 grey levels, so {st_n - st_f:.3f} grey levels (step frames "
-        f"{st_n:.3f} against {st_f:.3f}) reads as {d551:+.2f}; (2) it compares exports of different sources (a device "
-        "clip against a CPU decode) on one frame plan of the encoder, and the old join's "
-        f"{round(d366, 3) + 0.0:+.3f} was that plan's coincidence: encoded from a start 1 to 7 frames later the old join reads "
-        f"{rg(later_o)} and the fixed join {rg(later_n)}; (3) the fix spreads the fade's one-level pixel flips from "
-        "frame 17k+3 onto frames 17k+1 to 17k+5, and 17k+1 is a step frame, which adds "
-        f"{min(stepx):+.3f} to {max(stepx):+.3f} grey levels a frame on the step frames in the export (13 joins of the "
-        f"10 s clip; {min(stepl):+.3f} to {max(stepl):+.3f} in the lossless frames)."
+        "EXP-V (a read): part of it is the fix, most of it is how the number was read. The fix moves the fade's "
+        "one-level pixel flips from frame 17k+3 onto frames 17k+1 to 17k+5, and 17k+1 is one of the two step frames, "
+        "so the step row rises a little by design: in the lossless frames too (leaves R17 "
+        f"{e('leaves', 'O', 'lossless', 'R17'):.3f} to {e('leaves', 'N', 'lossless', 'R17'):.3f}), and in the export by "
+        + ", ".join(f"{v:+.3f}" for v in wd("step")) + " grey levels (leaves, grid, sign text; the whole 10 s clip, 13 "
+        "joins), which is " + ", ".join(f"{v:+.2f}" for v in wd("R17")) + " in the ratio. The rest of the "
+        f"+0.093 (here {d551:+.4f}) comes from reading a ratio of two values near 0.2 grey levels (step frames {st_n:.3f} "
+        f"against {st_f:.3f}) on the first three joins only, between exports of different sources (a device clip against "
+        f"a CPU decode): there the old join's {round(d366, 3) + 0.0:+.3f} is a coincidence of where x264's frame types "
+        f"fall, and encoded from a start 1 to 7 frames later it reads {rg(later_o)}, the fixed join {rg(later_n)}. "
+        "x264 gives every export the same frame types, and a second encode repeats the files byte for byte."
     )
     rows = ["EXP-R (grey levels, export | lossless; step = frames 17k and 17k+1, fade = frame 17k+3, "
             "R17 = step over the other frames, a ratio; float, old and fixed are the same saved decodes joined three "

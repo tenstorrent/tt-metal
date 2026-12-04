@@ -25,7 +25,7 @@ task 1284 are read only.
 
 ## State
 
-Done 12-03 19:20 PST (run 4680). All five cells done; nothing is running; no device job, nothing pushed (no_push).
+Done 12-03 19:20 PST (run 4680; hand-off in its result.json). All five cells done; nothing is running; no device job, nothing pushed (no_push).
 
 Outputs:
 - /home/smarton/fasth3/private/flicker-17/join-fix/export/TABLE-EXPORT.txt (the read on top, then E1-E4 in full)
@@ -38,16 +38,18 @@ Outputs:
 Sources: F float join = t1254/L/cpu.yuv, O old 8-bit join = t1254/L/join.yuv, N fixed join = t1284/L/join-new.yuv
 (the same saved CPU decodes joined three ways); Od = job 366's device clip (old join), Nd = job 551's (fixed join).
 
-What the hand-off says (the lines come from exp-lines.json, made by the page stage from summary.json):
+What the hand-off says (the lines come from exp-lines.json, made by the page stage from summary.json and the
+table; the table and the page carry the same lines):
 
-EXP-V (a read): three things add up to the +0.094, and only the smallest is the fix: (1) the measure is a ratio,
-  step frames over the other frames, of two readings x264 has cut to about 0.2 grey levels, so 0.025 grey levels
-  (step frames 0.229 against 0.204) reads as +0.09; (2) it compares exports of different sources (a device clip
-  against a CPU decode) on one frame plan of the encoder, and the old join's +0.000 was that plan's coincidence:
-  encoded from a start 1 to 7 frames later the old join reads +0.04 to +0.18 and the fixed join +0.06 to +0.13; (3)
-  the fix spreads the fade's one-level pixel flips from frame 17k+3 onto frames 17k+1 to 17k+5, and 17k+1 is a step
-  frame, which adds +0.004 to +0.009 grey levels a frame on the step frames in the export (13 joins of the 10 s
-  clip; +0.010 to +0.015 in the lossless frames).
+EXP-V (a read): part of it is the fix, most of it is how the number was read. The fix moves the fade's one-level
+  pixel flips from frame 17k+3 onto frames 17k+1 to 17k+5, and 17k+1 is one of the two step frames, so the step row
+  rises a little by design: in the lossless frames too (leaves R17 1.691 to 1.725), and in the export by +0.009,
+  +0.007, +0.004 grey levels (leaves, grid, sign text; the whole 10 s clip, 13 joins), which is +0.06, +0.06, +0.03
+  in the ratio. The rest of the +0.093 (here +0.0936) comes from reading a ratio of two values near 0.2 grey levels
+  (step frames 0.229 against 0.204) on the first three joins only, between exports of different sources (a device
+  clip against a CPU decode): there the old join's +0.000 is a coincidence of where x264's frame types fall, and
+  encoded from a start 1 to 7 frames later it reads +0.04 to +0.18, the fixed join +0.06 to +0.13. x264 gives every
+  export the same frame types, and a second encode repeats the files byte for byte.
 
 EXP-N: around a join (the sum over frames 17k-2 to 17k+6, 13 joins of the 10 s clip, the two device clips) the
   export with the fix is level with the old join's export in the leaves window (+0.013 +-0.021 grey levels over the
