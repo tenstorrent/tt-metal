@@ -173,6 +173,9 @@ FPU["kernel"] = os.environ.get("MAGI2_ROUTER_FPU_KERNEL", "1") == "1"  # the fus
 FPU["eg"] = int(os.environ.get("MAGI2_ROUTER_FPU_EG", "4"))  # expert tiles per unit (gate pieces resident per core)
 FPU["epi"] = os.environ.get("MAGI2_ROUTER_FPU_EPI", "1") == "1"  # sigmoid + bias in the kernel (route())
 FPU["gr"] = int(os.environ.get("MAGI2_ROUTER_FPU_GR", "1"))  # row tiles per unit (gr * eg <= 8, with bias <= 4)
+# K_0 (the rows' grids) in the kernel: |x| max on the SFPU, row max by an FPU reduce, exponent bits on the SFPU (0: by
+# row_k's ttnn ops, 0.95 ms at 14592 rows per device, job 255197)
+FPU["kin"] = os.environ.get("MAGI2_ROUTER_FPU_KIN", "1") == "1"
 
 
 def order(prs: list[tuple[int, int]], wx: int, wg: int) -> list[tuple[int, int]]:
@@ -239,15 +242,19 @@ def router_logits_fk(x_heads: ttnn.Tensor, gate: ttnn.Tensor, bias: ttnn.Tensor 
     assert et % eg == 0 and (bias is None or eg <= 4), (et, eg)
     neg = et // eg
     gk = gate_kernel_tensor(gate, wg, ng, group)
-    if kt is None:
+    kin = kt is None and FPU["kin"]  # K_0 in the kernel (no row_k ops)
+    if kt is None and not kin:
         kt = row_k(x_heads, wx)
+    if kin:
+        kt = x_heads  # (an accessor placeholder: not read)
     device = x_heads.device()
     mk = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,  # noqa: E731
                                                 ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     out = mk()
     out2 = mk() if bias is not None else None
-    io = [x_heads, kt, gk] + ([bias] if bias is not None else []) + [out] + ([out2] if bias is not None else [])
-    key = (id(device), h, rp, d, e, wx, wg, depth, group, eg, gr, bias is not None)
+    io = [x_heads] + ([] if kin else [kt]) + [gk] + ([bias] if bias is not None else []) + [out] + (
+        [out2] if bias is not None else [])
+    key = (id(device), h, rp, d, e, wx, wg, depth, group, eg, gr, bias is not None, kin)
     hit = _KPROG.get(key)
     if hit is None:
         total = h * neg * (rt // gr)
@@ -283,6 +290,9 @@ def router_logits_fk(x_heads: ttnn.Tensor, gate: ttnn.Tensor, bias: ttnn.Tensor 
                cb(O_CB, 2 * gr * eg, ttnn.float32, f32)]  # fmt: skip
         if epi:
             cbs += [cb(B_CB, eg, ttnn.float32, f32), cb(O2_CB, 2 * gr * eg, ttnn.float32, f32)]
+        if kin:
+            cbs += [cb(5, 2, ttnn.bfloat16, b16), cb(6, 1, ttnn.bfloat16, b16)]  # |x| maxima, reduce scaler
+            wd.append(("RF_KIN", "1"))
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
         cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
         modes = [ttnn.UnpackToDestMode.Default] * 64

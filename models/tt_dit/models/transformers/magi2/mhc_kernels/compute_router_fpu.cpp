@@ -23,8 +23,12 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reduce.h"
 #include "api/dataflow/circular_buffer.h"
 #include "dest_zero.hpp"
+#ifndef RF_KIN
+#define RF_KIN 0
+#endif
 
 #ifdef TRISC_MATH
 #include "sfpi.h"
@@ -50,11 +54,38 @@ inline void rfpu_split_t() {
     }
 }
 inline void rfpu_split() { rfpu_split_t<RF_NX, RF_WX>(); }
+
+// RF_KIN: slots 0..7 = the row tile's 8 x tiles; slot 0 <- max over them of |x| (per element)
+inline void rfpu_absmax() {
+#pragma GCC unroll 1
+    for (int p = 0; p < 32; ++p) {  // (dst_reg++: one plane)
+        sfpi::vFloat m = sfpi::abs(sfpi::dst_reg[0]);
+#pragma GCC unroll 8
+        for (int s = 1; s < RF_DT; ++s) {
+            const sfpi::vFloat a = sfpi::abs(sfpi::dst_reg[s * 32]);
+            v_if(a > m) { m = a; }
+            v_endif;
+        }
+        sfpi::dst_reg[0] = m;
+        sfpi::dst_reg++;
+    }
+}
+
+// RF_KIN: slot 0 column 0 = the row max of |x| -> K_0 = 2^floor(log2 max) * 1.5 * 2^(25 - WX) (rows of zeros: 0)
+inline void rfpu_k() {
+    const sfpi::vFloat kmul = 1.5f * float(1u << (25 - RF_WX));
+#pragma GCC unroll 1
+    for (int p = 0; p < 32; ++p) {
+        const sfpi::vInt bits = sfpi::reinterpret<sfpi::vInt>(sfpi::vFloat(sfpi::dst_reg[0])) & 0x7F800000;
+        sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(bits) * kmul;
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
 namespace {
-constexpr uint32_t CB_X = 0, CB_K = 1, CB_G = 2, CB_XP = 3, CB_BIAS = 4, CB_OUT = 16, CB_OUT2 = 17;
+constexpr uint32_t CB_X = 0, CB_K = 1, CB_G = 2, CB_XP = 3, CB_BIAS = 4, CB_M = 5, CB_S = 6, CB_OUT = 16, CB_OUT2 = 17;
 constexpr uint32_t DT = RF_DT, EG = RF_EG, NG = RF_NG, NX = RF_NX, RT = RF_RT;
 constexpr uint32_t NGT = NG * DT * EG;
 constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // row tiles per unit (RF_EPI: GR * EG <= 4)
@@ -71,6 +102,10 @@ void kernel_main() {
     const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
 
     CircularBuffer cbx(CB_X), cbk(CB_K), cbg(CB_G), cbxp(CB_XP), cbo(CB_OUT);
+#if RF_KIN
+    CircularBuffer cbm(CB_M), cbs(CB_S);
+    cbs.wait_front(1);  // the reduce scaler (1.0), written once by the reader
+#endif
 #if RF_EPI
     CircularBuffer cbb(CB_BIAS), cbo2(CB_OUT2);
 #endif
@@ -92,6 +127,43 @@ void kernel_main() {
         }
         // 1. split (piece i of row tile ri, k tile c -> CB_XP page (ri * NX + i) * DT + c)
         cbx.wait_front(GR * DT);
+#if RF_KIN
+        // 0. K_0 per row in the kernel: max over the k tiles of |x| (SFPU) -> CB_M (bf16, exact), its row max (FPU
+        //    reduce, scaler 1.0) -> the exponent bits times 1.5 * 2^(25 - WX) (SFPU) -> CB_K (fp32)
+        for (uint32_t ri = 0; ri < GR; ++ri) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(CB_X);
+            copy_init(CB_X);
+            for (uint32_t c = 0; c < DT; ++c) {
+                copy_tile(CB_X, ri * DT + c, c);
+            }
+            MATH((SFPU_UNARY_INIT(unused)));
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, rfpu_absmax, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            tile_regs_wait();
+            cbm.reserve_back(1);
+            pack_reconfig_data_format(CB_M);
+            pack_tile(0, CB_M);
+            cbm.push_back(1);
+            tile_regs_release();
+            cbm.wait_front(1);
+            tile_regs_acquire();
+            reconfig_data_format(CB_M, CB_S);
+            reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(CB_M, CB_S, CB_K);
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(CB_M, CB_S, 0, 0, 0);
+            reduce_uninit();
+            MATH((SFPU_UNARY_INIT(unused)));
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, rfpu_k, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            tile_regs_wait();
+            cbk.reserve_back(1);
+            pack_reconfig_data_format(CB_K);
+            pack_tile(0, CB_K);
+            cbk.push_back(1);
+            tile_regs_release();
+            cbm.pop_front(1);
+        }
+#endif
         cbk.wait_front(GR);
         cbxp.reserve_back(GR * NX * DT);
         pack_reconfig_data_format(CB_XP);

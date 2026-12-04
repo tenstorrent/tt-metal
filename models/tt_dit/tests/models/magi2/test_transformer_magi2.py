@@ -1427,7 +1427,13 @@ def test_router_fpu_time(mesh_device):
         except Exception as err:  # noqa: BLE001 - log and go on
             res[f"fk_gr{gr}_eg{eg}"] = f"failed {err}"
         logger.info(f"ROUTER FPU TIME fk gr={gr} eg={eg}: {res[f'fk_gr{gr}_eg{eg}']}")
+    # K_0 in the kernel (no row_k ops): same grids, so bitwise equal to the row_k path
+    kin = back(rf.router_logits_fk(x_dev, moe.gate.data, gr=1, eg=4))
+    res["fk_kin"] = (timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, gr=1, eg=4)), bool(torch.equal(kin, base)),
+                     (kin - base).abs().max().item())  # fmt: skip
+    logger.info(f"ROUTER FPU TIME fk kin: {res['fk_kin']}")
     bias_dev = ttnn.reshape(moe.expert_bias.data, [1, h // layout.tp, 1, e])
+    res["fk_kin_epi"] = timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, bias_dev))
     for gr, eg in ((1, 4), (2, 2)):
         res[f"fk_epi_gr{gr}_eg{eg}"] = timed(lambda: rf.router_logits_fk(x_dev, moe.gate.data, bias_dev, gr=gr, eg=eg,
                                                                          kt=kt))  # fmt: skip

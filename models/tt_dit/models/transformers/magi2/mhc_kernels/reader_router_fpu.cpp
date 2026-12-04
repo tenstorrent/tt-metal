@@ -46,6 +46,17 @@ void kernel_main() {
 #endif
     Noc noc;
     CircularBuffer cbx(CB_X), cbk(CB_K), cbg(CB_G);
+#if RF_KIN
+    {  // the compute kernel's reduce scaler: one bf16 tile of 1.0 (CB 6)
+        CircularBuffer cbs(6);
+        cbs.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbs.get_write_ptr());
+        for (uint32_t i = 0; i < 512; ++i) {
+            p[i] = 0x3F803F80u;
+        }
+        cbs.push_back(1);
+    }
+#endif
     uint32_t gcur = 0xFFFFFFFFu;
     constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // RF_GR row tiles per unit
     for (uint32_t u = start; u < start + count; ++u) {
@@ -78,16 +89,22 @@ void kernel_main() {
             gcur = key;
         }
         cbx.reserve_back(GR * DT);
+#if !RF_KIN
         cbk.reserve_back(GR);
+#endif
         for (uint32_t ri = 0; ri < GR; ++ri) {
             for (uint32_t c = 0; c < DT; ++c) {
                 noc.async_read(s_x, cbx, xpage, {.page_id = (h * RT + r0 + ri) * DT + c},
                                {.offset_bytes = (ri * DT + c) * xpage});
             }
+#if !RF_KIN
             noc.async_read(s_k, cbk, kpage, {.page_id = h * RT + r0 + ri}, {.offset_bytes = ri * kpage});
+#endif
         }
         noc.async_read_barrier();
         cbx.push_back(GR * DT);
+#if !RF_KIN
         cbk.push_back(GR);
+#endif
     }
 }
