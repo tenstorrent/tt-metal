@@ -1697,6 +1697,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k_
 
     a36k_.A36["qkrmg"] = "qkrmg" in toks  # a73: qk_norm_rope row-tile-major with GQA k (cos / sin read once)
+    a36k_.A36["gexpc"] = "gexpc" in toks  # a73: gate_mul_g's gate tile copied in L1 per head (with gexp)
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
     om.SIDE_CFG["fuse"] = "sidefuse" in toks  # a66: side stats inline + one merge kernel

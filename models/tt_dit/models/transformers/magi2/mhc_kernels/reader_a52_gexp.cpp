@@ -38,6 +38,9 @@ void kernel_main() {
     const uint32_t gl1 = get_write_ptr(cb_g);
     volatile tt_l1_ptr uint16_t* gt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(gl1);
     uint32_t cur_r = 0xFFFFFFFFu;
+    // a73: the previous position's gate tile (same row tile and head) is copied by a local NoC read instead of
+    // rebuilt with 1024 scalar stores (the head's HT column tiles share it)
+    uint32_t prev_r = 0xFFFFFFFFu, prev_h = 0xFFFFFFFFu, prev_b = 0;
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / CT;
         const uint32_t c = p - r * CT;
@@ -45,12 +48,27 @@ void kernel_main() {
         cba.reserve_back(1);
         cbb.reserve_back(1);
         noc.async_read(s_a, cba, BP, {.page_id = p}, {.offset_bytes = 0});
+#ifndef GEXP_COPY
+#define GEXP_COPY 0
+#endif
+        const uint32_t b_l1 = get_write_ptr(cb_b);
+        if (GEXP_COPY && r == prev_r && h == prev_h) {
+            noc_async_read(get_noc_addr(prev_b), b_l1, 2 * BP);  // the fp32 tile (4 KB)
+            noc.async_read_barrier();
+            prev_b = b_l1;
+            cba.push_back(1);
+            cbb.push_back(1);
+            continue;
+        }
         if (r != cur_r) {
             noc.async_read(s_g, cbg, BP, {.page_id = r}, {.offset_bytes = 0});
             cur_r = r;
         }
         noc.async_read_barrier();
-        volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_b));
+        prev_r = r;
+        prev_h = h;
+        prev_b = b_l1;
+        volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(b_l1);
         for (uint32_t t = 0; t < 32; ++t) {
             const uint32_t v = static_cast<uint32_t>(gt[((t >> 4) * 2 + (h >> 4)) * 256 + (t & 15) * 16 + (h & 15)]) << 16;
             volatile tt_l1_ptr uint32_t* row = b + (t >> 4) * 512 + (t & 15) * 16;  // face (t/16, 0), row t%16

@@ -72,6 +72,9 @@ A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
 # a73 "qkrmg": qkrm also with GQA k (the refiner's 8 q + 2 kv heads; qk_norm_rope). Opt-in until measured.
 A36["qkrmg"] = os.environ.get("MAGI2_A36_QKRMG", "0") == "1"
+# a73 "gexpc": gate_mul_g's reader builds a head's fp32 gate tile once and copies it in L1 for the head's other column
+# tiles (1024 scalar stores per tile before). Opt-in until measured; with the refiner's gexp (MAGI2_RF_GEXP).
+A36["gexpc"] = os.environ.get("MAGI2_A36_GEXPC", "0") == "1"
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
 # compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)
@@ -198,13 +201,14 @@ def gate_mul_g(out: ttnn.Tensor, g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor
     rt = _rows(out) // TILE
     res = ttnn.allocate_tensor_on_device(out.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out.memory_config())
     io = [out, g, res]
-    key = ("gexp", id(device), rt, ct, head_tiles) + tuple(t.memory_config().buffer_type for t in io)
+    gcopy = bool(A36.get("gexpc", False))  # a73: a head's gate tile copied in L1 for its other column tiles
+    key = ("gexp", id(device), rt, ct, head_tiles, gcopy) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = rt * ct
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("GEXP_COPY", "1")] if gcopy else [])
         cbs = [_cb(cores, EW_A, 2, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_B, 2, ttnn.float32, F32_TILE),
                _cb(cores, EW_G, 1, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles]
