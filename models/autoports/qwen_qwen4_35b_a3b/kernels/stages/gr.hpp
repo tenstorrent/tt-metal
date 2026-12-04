@@ -233,6 +233,7 @@ FORCE_INLINE void gr_write_br() {
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/gr_sfpu.hpp"
 namespace gr {
 ALWI void copy(uint32_t cb, uint32_t i, uint32_t d) {
+    reconfig_data_format_srca(cb);  // copy_init does not set the unpacker format (CB_YIN is bf16, the rest fp32)
     copy_init(cb);
     copy_tile(cb, i, d);
 }

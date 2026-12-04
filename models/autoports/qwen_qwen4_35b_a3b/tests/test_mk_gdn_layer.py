@@ -9,6 +9,7 @@ carried on device over the 8 steps. B users = the golden user replicated. Per st
 """
 
 import argparse
+import gc
 import sys
 
 import torch
@@ -139,7 +140,11 @@ def run(args):
 
                 def acc(k, mtr):
                     w = worst.setdefault(k, [0.0, 1.0, 0.0])
-                    w[0], w[1], w[2] = max(w[0], mtr[0]), min(w[1], mtr[1]), max(w[2], abs(mtr[2] - 1))
+                    w[0], w[1], w[2] = (
+                        max(w[0], mtr[0]),
+                        min(w[1], mtr[1] if mtr[1] == mtr[1] else -1.0),
+                        max(w[2], abs(mtr[2] - 1)),
+                    )
                     return mtr
 
                 for t in range(args.steps):
@@ -171,7 +176,8 @@ def run(args):
                 ok &= good
                 spans(prog, T, B)
                 print(f"FLOOR B={B}: GDN state {floor_us(B)['dram_us']:.2f} us", flush=True)
-                T["ar"].release() if hasattr(T["ar"], "release") else None
+                del prog, T, stream, rd
+                gc.collect()
     finally:
         close_mesh(mesh)
     return ok
