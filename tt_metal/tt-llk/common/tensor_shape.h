@@ -319,7 +319,6 @@ constexpr bool is_tensor_shape_2x1_face_grid(const TensorShape& tensor_shape)
  * @brief Whether the WH unpack A ROW broadcast with acc_to_dest supports a tile shape.
  *
  * Its MOP unpacks SrcB faces 0, 1, 0, 1, so on a 2x1 face grid (32x16) the bottom face takes the wrong row.
- * Kept here so a host-only test can check it.
  *
  * @param row_broadcast: BType == BroadcastType::ROW.
  * @param acc_to_dest: The acc_to_dest template argument of unpack A.

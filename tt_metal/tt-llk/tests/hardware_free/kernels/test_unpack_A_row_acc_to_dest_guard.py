@@ -1,17 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-WH unpack A asserts on ROW broadcast with acc_to_dest on 32x16, the one shape its MOP gets wrong
-(checked on a WH n150). No device test can cover an assert, so this compiles the predicate the
-assert uses against every shape, and checks that WH unpack A init still asserts it.
-"""
+"""Check is_unpack_A_row_acc_to_dest_supported over every shape, and that WH unpack A init asserts it."""
 
 import re
 import subprocess
 from pathlib import Path
 
 import pytest
+from helpers.golden_generators import FACE_DIM
 
 _TESTS_ROOT = Path(__file__).resolve().parents[2]
 _LLK = _TESTS_ROOT.parent
@@ -19,27 +16,27 @@ _COMPILER = _TESTS_ROOT / "sfpi/compiler/bin/riscv-tt-elf-g++"
 
 # (face_r_dim, num_faces_r_dim, num_faces_c_dim) -> supported with ROW + acc_to_dest.
 _CASES = {
-    **{(r, 1, 1): True for r in (1, 2, 4, 8, 16)},  # 1..16 x 16
-    **{(r, 1, 2): True for r in (1, 2, 4, 8, 16)},  # 1..16 x 32
-    (16, 2, 1): False,  # 32x16
-    (16, 2, 2): True,  # 32x32
+    **{(r, 1, 1): True for r in (1, 2, 4, 8, FACE_DIM)},  # 1..16 x 16
+    **{(r, 1, 2): True for r in (1, 2, 4, 8, FACE_DIM)},  # 1..16 x 32
+    (FACE_DIM, 2, 1): False,  # 32x16
+    (FACE_DIM, 2, 2): True,  # 32x32
 }
 
 
 def _probe_source() -> str:
     lines = ['#include "tensor_shape.h"', "using namespace ckernel;"]
     for (r, fr, fc), supported in _CASES.items():
-        shape = f"TensorShape{{{r}, 16, {fr}, {fc}}}"
+        shape = f"TensorShape{{{r}, {FACE_DIM}, {fr}, {fc}}}"
         expect = "" if supported else "!"
         lines.append(
-            f"static_assert({expect}is_unpack_A_row_acc_to_dest_supported(true, true, {shape}));"
+            f"static_assert({expect}is_unpack_A_row_acc_to_dest_supported(true /*row_broadcast*/, true /*acc_to_dest*/, {shape}));"
         )
         # Only ROW with acc_to_dest is limited.
         lines.append(
-            f"static_assert(is_unpack_A_row_acc_to_dest_supported(false, true, {shape}));"
+            f"static_assert(is_unpack_A_row_acc_to_dest_supported(false /*row_broadcast*/, true /*acc_to_dest*/, {shape}));"
         )
         lines.append(
-            f"static_assert(is_unpack_A_row_acc_to_dest_supported(true, false, {shape}));"
+            f"static_assert(is_unpack_A_row_acc_to_dest_supported(true /*row_broadcast*/, false /*acc_to_dest*/, {shape}));"
         )
     return "\n".join(lines) + "\n"
 
