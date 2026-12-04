@@ -1220,7 +1220,8 @@ void sdpa_ring_resident(
     [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
     [[maybe_unused]] const auto res_qchunk = [&](uint32_t i) -> uint32_t {
         if constexpr (kGqaShare > 1) {
-            return (((global_q_start + i) % (NH * num_q_chunks)) % (kGqaShare * num_q_chunks)) / kGqaShare;
+            const uint32_t pos = (((global_q_start + i) % (NH * num_q_chunks)) % (kGqaShare * num_q_chunks)) / kGqaShare;
+            return side_on ? sparse_balance::side_spread_chunk(pos, num_q_chunks, side_first) : pos;
         } else if constexpr (unit_table_on) {
             return sparse_balance::unit_of(unit_table[global_q_start + i]) % num_q_chunks;
         } else {

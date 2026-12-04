@@ -212,9 +212,12 @@ void kernel_main() {
                 n_exported += exported ? 1u : 0u;
                 // a51: GQA sharing's (kv head, Q block, q head) unit order (gqa_share > 1)
                 constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
-                const auto decoded_q =
+                auto decoded_q =
                     kGqaShare > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, kGqaShare)
                                   : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                if constexpr (kGqaShare > 1 && side_on) {  // a63: as the reader
+                    decoded_q.q_chunk = sparse_balance::side_spread_chunk(decoded_q.q_chunk, num_q_chunks, side_first);
+                }
                 if (side_on && decoded_q.q_chunk >= side_first) {
                     const uint32_t qc = decoded_q.q_chunk - side_first;
                     write_block_row_grouped_trid<false>(

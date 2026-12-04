@@ -574,7 +574,9 @@ void kernel_main() {
                         : decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
                 res_nb[i] = d.nb;
                 res_nq[i] = d.nq;
-                res_qc[i] = d.q_chunk;
+                // a63: side blocks spread over the static (GQA sharing) order
+                res_qc[i] = (kGqaShare > 1 && side_on) ? sparse_balance::side_spread_chunk(d.q_chunk, num_q_chunks, side_first)
+                                                       : d.q_chunk;
                 if constexpr (balance_remote) {
                     res_imported |= swapped_in(pass_q_start + i) ? 1u << i : 0u;
                 }
