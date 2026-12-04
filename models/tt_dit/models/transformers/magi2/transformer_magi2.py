@@ -46,6 +46,7 @@ from .layers_magi2 import (
     padded_len,
     rope_head_perm,
     sdpa_auto_chunks,
+    sdpa_auto_chunks_extra,
     sdpa_setup,
     select_rows,
     split_heads,
@@ -538,9 +539,9 @@ class PreviewAttention(Module):
             ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager
             ccl_cores = 2 * ccl.num_links
             extra = max(g.x - ccl_cores, 0) if self.sdpa_extra else 0
-            q_chunk, width = sdpa_auto_chunks(rows, heads, g.x, g.y - 1, self.sdpa_auto_k, extra=extra)
+            q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, heads, g.x, g.y - 1, self.sdpa_auto_k, extra)
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=self.sdpa_auto_k, reserve="row",
-                                       worker=(width, g.y - 1) if width else None, extra=bool(extra),
+                                       worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores, interleave_pv=self.sdpa_interleave)  # fmt: skip
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]

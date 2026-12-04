@@ -1223,6 +1223,22 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
     return -neg_qt * TILE, width
 
 
+def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int, extra: int):
+    """sdpa_auto_chunks with the reserved row's extra cores as an option (full width only): (q chunk rows, width or
+    None, use the extra cores). Same cost model; the extra cores win when they cut the busiest core's Q chunks."""
+    cost = lambda qt, per_core: per_core * (qt + 1 / 3)  # noqa: E731
+    q0, w0 = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk)
+    t = math.ceil(rows / TILE)
+    qt0 = q0 // TILE
+    c0 = qt0 + 1 / 3 - 1 if w0 else cost(qt0, math.ceil(heads * math.ceil(t / qt0) / (grid_x * grid_y)))
+    if extra <= 0:
+        return q0, w0, False
+    q1, _ = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk, extra=extra)
+    qt1 = q1 // TILE
+    c1 = cost(qt1, math.ceil(heads * math.ceil(t / qt1) / (grid_x * grid_y + extra)))
+    return (q1, None, True) if c1 < c0 else (q0, w0, False)
+
+
 # a50 (row-split residual, transformer_magi2.ROWSPLIT): sequences padded so each SP device's rows split into whole
 # tiles over the TP devices too (pad rows are padding as before). 1 = the old padding (multiple of 32 * sp).
 ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI2_ROWSPLIT", "1") == "1" else "1")),
