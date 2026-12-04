@@ -101,7 +101,9 @@ class TapStream:
 
 
 # One frame per chunk and stage: this header, then the real rows [n_taps, rows, hidden_cols] bf16 bits.
-FRAME = struct.Struct("<4sIIIIIIIQI")  # magic, stage, slot, pos_start, pos_end, n_taps, rows, hidden_cols, nbytes, crc32
+FRAME = struct.Struct(
+    "<4sIIIIIIIQI"
+)  # magic, stage, slot, pos_start, pos_end, n_taps, rows, hidden_cols, nbytes, crc32
 FRAME_MAGIC = b"DFT1"
 
 
@@ -133,8 +135,9 @@ class TapSender:
         t0 = time.perf_counter()
         crc = zlib.crc32(buf) if self.checksum else 0
         t1 = time.perf_counter()
-        hdr = FRAME.pack(FRAME_MAGIC, self.stage, slot, start, end, rows.shape[0], rows.shape[1], rows.shape[2],
-                         buf.nbytes, crc)
+        hdr = FRAME.pack(
+            FRAME_MAGIC, self.stage, slot, start, end, rows.shape[0], rows.shape[1], rows.shape[2], buf.nbytes, crc
+        )
         self.sock.sendall(hdr)
         self.sock.sendall(buf)
         t2 = time.perf_counter()
@@ -163,7 +166,9 @@ def drain(sid: str, a, spec) -> None:
         (slot, start, end), taps = s.read()
         t1 = time.perf_counter()
         if s.drained <= warm:
-            print(f"[tap-reader] {sid} dropped warm-up transfer {s.drained}/{warm} ({slot}, {start}, {end})", flush=True)
+            print(
+                f"[tap-reader] {sid} dropped warm-up transfer {s.drained}/{warm} ({slot}, {start}, {end})", flush=True
+            )
             continue
         n += 1
         t_first = t_first or t0
@@ -173,8 +178,12 @@ def drain(sid: str, a, spec) -> None:
             if s.full:
                 np.save(os.path.join(dump_dir, f"s{slot}_{start}_{end}.npy"), rows)
             else:
-                np.savez(os.path.join(dump_dir, f"s{slot}_{start}_{end}.npz"), taps=rows, positions=positions,
-                         hidden_cols=s.hidden_cols)
+                np.savez(
+                    os.path.join(dump_dir, f"s{slot}_{start}_{end}.npz"),
+                    taps=rows,
+                    positions=positions,
+                    hidden_cols=s.hidden_cols,
+                )
             dumped.add((slot, start, end))
         if sender is not None:
             positions, rows = s.real_rows(taps, start, end)
