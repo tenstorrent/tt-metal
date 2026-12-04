@@ -69,9 +69,11 @@ def test_short_check_never_inside_a_capture(monkeypatch):
     c, calls = _cand(monkeypatch, vl=("kvl", "nb"))
     checked = []
     c._check_short = lambda bm, nbv, out: checked.append(nbv) or True
-    monkeypatch.setitem(PTS.CAPTURING, 0, True)
-    c._candidates_glue(1024, 40960)  # (nbv 128 < ctopk: a short history)
+    PTS.CAPTURING[0] = True
+    try:
+        c._candidates_glue(1024, 40960)  # (nbv 128 < ctopk: a short history)
+    finally:
+        PTS.CAPTURING[0] = False
     assert checked == []
-    monkeypatch.setitem(PTS.CAPTURING, 0, False)
     c._candidates_glue(1024, 40960)
     assert checked == [128]
