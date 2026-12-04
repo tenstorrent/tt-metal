@@ -419,13 +419,10 @@ class Prefill:
         M = self._M()
         cfg = _cfg()
         sm = self.w[PLE_LAYER]["small"]
-        W = {"ple." + k[4:]: v for k, v in sm.items() if k.startswith("ple.")}
-        W = {k.replace("ple.ple_embedding.", "ple.ple_embedding."): v for k, v in W.items()}
         Sl = r[0].shape[-2]
         Sp = Sl * NCHIP
         ctx = carry.ple_ctx if carry.ple_ctx is not None else torch.full((2,), self.cfg.eos, dtype=torch.long)
-        Wm = {k[4:]: v for k, v in W.items()}  # ngram_ids reads "ple.ple_embedding.*"
-        rows = M.ngram_ids(self.cfg, ids, ctx, Wm)  # [S, 16]
+        rows = M.ngram_ids(self.cfg, ids, ctx, sm)  # [S, 16]
         carry.ple_ctx = torch.cat([ctx, ids.long()])[-2:].clone()
         if self.ple_table is None:
             from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
@@ -519,7 +516,6 @@ class Prefill:
         else:
             yp = self.gdn(L, xa, S, carry, sub)
         if rr is not None:
-            rr["blk.y"] = chip(yp, 0).float().reshape(-1, H)[:S] * 0  # placeholder (partials differ per chip)
             ysum = sum(t.float().reshape(-1, H) for t in chips(yp))[:S]
             rr["blk.y"] = ysum
             if L not in QSA_LAYERS:
@@ -527,6 +523,8 @@ class Prefill:
                 rr["gdn.core_out"] = torch.cat([t.float().permute(1, 0, 2).reshape(t.shape[1], -1) for t in chips(o)],
                                                1)[:S]  # fmt: skip
         ttnn.deallocate(xa)
+        if yp.dtype != ttnn.float32:
+            yp = ttnn.typecast(yp, ttnn.float32)
         y = self.rscatter(yp)
         ttnn.deallocate(yp)
         r = self.inject(r, y, c)
@@ -550,7 +548,7 @@ class Prefill:
         ttnn.deallocate(c)
         if rr is not None:
             rr["stream_out"] = self.stream_rows(r, S)
-            rec[L] = rr
+            rec.setdefault(L, []).append(rr)  # one dict per chunk
         return r
 
     def stream_rows(self, r, S):

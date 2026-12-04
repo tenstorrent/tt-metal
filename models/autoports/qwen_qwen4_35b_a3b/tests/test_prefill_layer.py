@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill layers (tt/prefill.py) vs the fp32 per-layer goldens prefill_S4096: per layer, the golden stream_in of the
+first S tokens is fed (layer-local check: no error carried from earlier layers) and every recorded stage is compared
+(pcc, relative error, gain = <dev, ref> / <ref, ref>); MoE top-k sets vs the golden; with S = 4096 the final GDN
+state vs gdn.rec_after. Bars (doc/PREFILL.md): stream_out pcc >= 0.9999, block outputs >= 0.999.
+
+  tools/devjob.sh pf_layer 900 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_layer.py --layers 0 1 3 --S 1024
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")))
+
+import ttnn  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
+BARS = {"stream_out": 0.9999, "stream_mid": 0.9999, "attn_gr.x": 0.999, "mlp_gr.x": 0.999, "gdn.y": 0.999,
+        "qsa.y": 0.999, "moe.y": 0.99}  # fmt: skip
+
+
+def stats(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    m = torch.isfinite(a) & torch.isfinite(b)
+    a, b = a[m], b[m]
+    pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item() if a.numel() > 1 else 1.0
+    rel = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+    gain = ((a * b).sum() / (b * b).sum().clamp_min(1e-30)).item()
+    return dict(pcc=pcc, rel=rel, gain=gain)
+
+
+def compare(L, rec, g, S, sub):
+    """rec: prefill.layer() record of layer L; g: golden layer dict -> {key: stats}"""
+    out = {}
+    subs = [i for i, p in enumerate(sub) if p < S]
+    pos = torch.tensor([sub[i] for i in subs])
+
+    def ref(k):
+        if k in g:
+            return g[k][:S], None
+        if k + "@subset" in g:
+            return g[k + "@subset"][subs], pos
+        return None, None
+
+    blk = "qsa" if L in PF.QSA_LAYERS else "gdn"
+    pairs = {"attn_gr.x": "attn_gr.x", "attn_gr.c": "attn_gr.c", "mlp_gr.x": "mlp_gr.x", "mlp_gr.c": "mlp_gr.c",
+             "blk.y": f"{blk}.y", "stream_mid": "stream_mid", "moe.y": "moe.y", "stream_out": "stream_out",
+             "gdn.core_out": "gdn.core_out", "stream_after_ple": "stream_after_ple", "moe.router_logits":
+             "moe.router_logits"}  # fmt: skip
+    for k, gk in pairs.items():
+        if k not in rec:
+            continue
+        r, p = ref(gk)
+        if r is None:
+            continue
+        d = rec[k] if p is None else rec[k][p]
+        out[gk] = stats(d, r)
+    if "moe.topk_ids" in rec:
+        a = torch.sort(rec["moe.topk_ids"], -1).values
+        b = torch.sort(g["moe.topk_ids"][:S], -1).values
+        out["moe.topk_set_match"] = (a == b).all(-1).float().mean().item()
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--layers", type=int, nargs="+", default=[0])
+    ap.add_argument("--S", type=int, default=1024)
+    ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0 = S): tests chunked continuation")
+    ap.add_argument("--qsa", default="torch", choices=["torch", "device"])
+    ap.add_argument("--out", default="")
+    a = ap.parse_args()
+    idx = json.load(open(os.path.join(GOLD, "index.json")))
+    sub = idx["positions_subset"]
+    ids = torch.tensor(idx["token_ids"][: a.S])
+    mesh = open_mesh()
+    res = {}
+    ok = True
+    try:
+        for L in a.layers:
+            g = torch.load(os.path.join(GOLD, f"layer_{L:02d}.pt"))
+            t0 = time.time()
+            qsa = None
+            if a.qsa == "device" and L in PF.QSA_LAYERS:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+                from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+                st = DeviceState(mesh, B=1, max_ctx=max(4096, a.S), layers=[L])
+                qsa = QsaPrefill(mesh, st, layers=[L])
+            pf = PF.Prefill(mesh, layers=[L], head=False, qsa=qsa)
+            load_s = time.time() - t0
+            rec = {}
+            carry, _ = pf.run(
+                ids, chunk=a.chunk or (a.S + 127) // 128 * 128, rec=None, stream=g["stream_in"][: a.S], logits=False
+            )  # fmt: skip  (warm-up / compile, timing)
+            t_run = pf.timing["chunks"][-1][1]
+            carry, _ = pf.run(ids, chunk=a.chunk or (a.S + 127) // 128 * 128, rec=rec, stream=g["stream_in"][: a.S],
+                              logits=False)  # fmt: skip
+            r = compare(L, _merge(rec, L), g, a.S, sub)
+            if L not in PF.QSA_LAYERS and a.S == 4096:
+                st = pf.export_state(carry)[L]
+                r["gdn.rec_after"] = stats(st["gdn.rec_state"], g["gdn.rec_after"])
+                r["gdn.conv_state_after"] = stats(st["gdn.conv_state"][:, 1:], g["gdn.conv_state_after"][:, 1:])
+            r["time_s"] = t_run
+            r["load_s"] = load_s
+            res[L] = r
+            print(f"layer {L}: run {t_run:.3f}s (warm), load {load_s:.1f}s")
+            for k, v in r.items():
+                if isinstance(v, dict):
+                    bar = BARS.get(k)
+                    flag = "" if bar is None or v["pcc"] >= bar else "  <-- BELOW BAR"
+                    if flag:
+                        ok = False
+                    print(f"  {k:24s} pcc {v['pcc']:.6f} rel {v['rel']:.2e} gain {v['gain']:.5f}{flag}")
+                else:
+                    print(f"  {k:24s} {v}")
+            del pf
+    finally:
+        close_mesh(mesh)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+    print("PASS" if ok else "FAIL")
+
+
+def _merge(rec, L):
+    """per-chunk record dicts -> one dict (tensors concatenated over tokens)"""
+    parts = rec[L]
+    out = {}
+    for k in parts[0]:
+        v = [p[k] for p in parts if k in p]
+        out[k] = torch.cat(v) if isinstance(v[0], torch.Tensor) and v[0].dim() > 0 else v[-1]
+    return out
+
+
+if __name__ == "__main__":
+    main()
