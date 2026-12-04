@@ -90,6 +90,11 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
             within = (err <= ulp_bf16(o)).all().item()
             exact = (err == 0).float().mean().item()
             r[name] = (within, exact, err.max().item())
+            if not within:  # diagnostics only: where the values past 1 ulp are
+                bad = torch.nonzero(err > ulp_bf16(o))
+                for e in bad[:4].tolist():
+                    print(f"  [{label}] chip {c} {name} {e}: device {d[tuple(e)].item():.6g} oracle "
+                          f"{o[tuple(e)].item():.6g} ulp {ulp_bf16(o[tuple(e)]).item():.3g} ({len(bad)} such)")  # fmt: skip
             ok &= within
         tl_ok = torch.equal(dtl, uc.tail[: pos_end % 4])
         ok &= tl_ok
