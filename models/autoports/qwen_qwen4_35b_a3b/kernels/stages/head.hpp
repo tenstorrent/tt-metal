@@ -29,7 +29,9 @@ constexpr uint32_t KC = 32;  // candidates per list
 constexpr uint32_t S_TOK = 0, S_POS = 1, S_CTX0 = 2, S_CTX1 = 3, S_SEED_LO = 4, S_SEED_HI = 5, S_TEMP = 6, S_TOPK = 7,
                    S_TOPP = 8, S_LAST = 9, S_NKEEP = 10, S_RNG = 11, S_WORDS = 16;
 
-FORCE_INLINE uint32_t key_of(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
+FORCE_INLINE uint32_t key_of(uint32_t bits) {  // branchless: negative -> ~bits, else bits | sign
+    return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+}
 FORCE_INLINE uint32_t bits_of(uint32_t key) { return (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key; }
 FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { return k > k2 || (k == k2 && i < i2); }
 
@@ -206,16 +208,19 @@ FORCE_INLINE void hd_topk() {
     hd::TopK t;
     for (uint32_t u = 0; u < C::B; ++u) {
         t.init();
+        uint32_t tk = t.tk;                                         // the threshold in a register (push can raise it)
         const uint32_t row = ((u >> 4) * 2) * 256 + (u & 15) * 16;  // face (u / 16) * 2, row u % 16 (words)
         for (uint32_t i = t0; i < t1; ++i) {
             const uint32_t base = (n0 + i) * 32;
             for (uint32_t f = 0; f < 2; ++f) {
                 const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + i * C::LTB + (row + f * 256) * 4);
                 const uint32_t b0 = base + f * 16;
+#pragma GCC unroll 16
                 for (uint32_t c = 0; c < 16; ++c) {
                     const uint32_t k = hd::key_of(p[c]);
-                    if (k >= t.tk) {
+                    if (__builtin_expect(k >= tk, 0)) {
                         t.push(k, b0 + c);
+                        tk = t.tk;
                     }
                 }
             }
