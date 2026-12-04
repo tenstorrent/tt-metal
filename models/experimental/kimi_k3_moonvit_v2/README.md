@@ -2,7 +2,10 @@
 
 The vision path of [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3): patch embedding (14x14 px
 patches), 27 encoder blocks, the final norm, the 2x2 patch merger and the projector to the language
-model's width (7168). One still image per call; no packing, no video.
+model's width (7168). One still image, or one video chunk of up to 4 frames, per call; no packing. For a chunk,
+each frame's position embeddings get the fixed time embedding, RoPE repeats per frame, attention runs over
+every frame together, and the merger averages each window over the frames (`tt/patch_merger.py`). The video
+processor (sampling, per-frame resize, chunking) and the service's video path are not there yet.
 
 Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`);
 on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge

@@ -90,6 +90,15 @@ GRIDS = {
     "native_table": [(1, 64, 64)],
 }
 
+# Video chunks (t frames of one grid) for the CPU checks of the host prep and the merger: every t of a
+# chunk from 2 to 4, non-square, and the native table size.
+VIDEO_GRIDS = {
+    "2x8x8": [(2, 8, 8)],
+    "3x6x20": [(3, 6, 20)],
+    "4x20x6": [(4, 20, 6)],
+    "4x64x64": [(4, 64, 64)],
+}
+
 # Device grids for attention, the block and the full model. Their CPU golden builds L x L scores per
 # head, which rules out the full padded length here.
 ATTENTION_GRIDS = pytest.mark.parametrize("grid", [[(1, 64, 64)], [(1, 40, 100)]], ids=["64x64", "40x100"])
@@ -517,7 +526,7 @@ def check_ring_layer(
     tt.load_torch_state_dict(state)
 
     grid_thws = torch.tensor(grid)
-    h, w = check_grid(grid_thws, config)
+    _, h, w = check_grid(grid_thws, config)
     kernel = config.merge_kernel_size
     x = random_tensor(h * w, config.hidden_size)
     cu_seqlens, max_seqlen, rope_freqs_cis = reference_rope(reference, grid_thws)

@@ -51,9 +51,14 @@ MERGE_KERNEL_SIZE = (2, 2)
 # Ring attention's Q and K chunk sizes, in rows (`vision_attention.py`).
 Q_CHUNK_SIZE = 192
 K_CHUNK_SIZE = 512
-# Each chip's share of the padded length is a whole number of 32-row tiles after the 2x2 merge (what
-# `resolve_parallel` checks) and of both attention chunks.
-RING_ROW_MULTIPLE = RING_SIZE * math.lcm(MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32, Q_CHUNK_SIZE, K_CHUNK_SIZE)
+# Each chip's share of the padded length is a whole number of 32-row tiles after the merge of t frames
+# of 2x2 windows, for every t of a chunk (what `resolve_parallel` checks for one frame, and
+# `TT_Patch_Merger` for t), and of both attention chunks.
+RING_ROW_MULTIPLE = RING_SIZE * math.lcm(
+    *(MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32 * t for t in range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1)),
+    Q_CHUNK_SIZE,
+    K_CHUNK_SIZE,
+)
 RING_MAX_PATCHES = -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // RING_ROW_MULTIPLE) * RING_ROW_MULTIPLE  # 73,728
 ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
 
@@ -71,6 +76,9 @@ class MoonViTConfig:
     attn_bias: bool = False
     linear_bias: bool = False
     patch_embed_proj_bias: bool = False
+    # `init_pos_emb_time`: the frames of the fixed sin-cos time embedding, and so the most frames one grid
+    # (a video chunk) can have.
+    pos_emb_time: int = 4
     rope_theta: float = 10000.0
     # Upstream norms use nn.RMSNorm(eps=None), i.e. finfo(bf16).eps for bf16 activations.
     norm_eps: float = 2.0**-7
@@ -164,29 +172,33 @@ class MoonViTConfig:
             attn_bias=vc.get("attn_bias", d.attn_bias),
             linear_bias=vc.get("linear_bias", d.linear_bias),
             patch_embed_proj_bias=vc.get("patch_embed_proj_bias", d.patch_embed_proj_bias),
+            pos_emb_time=vc.get("init_pos_emb_time", d.pos_emb_time),
             merge_kernel_size=tuple(vc.get("merge_kernel_size", d.merge_kernel_size)),
             text_hidden_size=vc.get("text_hidden_size", d.text_hidden_size),
             projector_norm_eps=vc.get("projector_ln_eps", d.projector_norm_eps),
         )
 
 
-def check_grid(grid_thws: torch.Tensor, config: MoonViTConfig) -> tuple[int, int]:
-    """Validate a `grid_thws` of one still image and return its (h, w) in patches.
+def check_grid(grid_thws: torch.Tensor, config: MoonViTConfig) -> tuple[int, int, int]:
+    """Validate a `grid_thws` of one still image (t = 1) or one video chunk of t frames and return its
+    (t, h, w), h and w in patches.
 
-    One image per call; no packing and no video. The processor pads images to a multiple of
-    `merge_kernel_size * patch_size` (28 px), so h and w are multiples of the merge kernel.
+    One grid per call; no packing. A chunk has at most `pos_emb_time` frames, all the same size. The
+    processor pads images and frames to a multiple of `merge_kernel_size * patch_size` (28 px), so h and w
+    are multiples of the merge kernel.
     """
     if tuple(grid_thws.shape) != (1, 3):
-        raise ValueError(f"one image per call, got grid_thws {grid_thws.tolist()}")
+        raise ValueError(f"one grid per call, got grid_thws {grid_thws.tolist()}")
     t, h, w = grid_thws[0].tolist()
-    if t != 1:
-        raise ValueError(f"video is not supported, got t={t}")
+    if not 1 <= t <= config.pos_emb_time:
+        raise ValueError(f"t={t} frames: a grid has 1 to {config.pos_emb_time}")
     kh, kw = config.merge_kernel_size
     if h < kh or w < kw or h % kh or w % kw:
         raise ValueError(f"grid {h}x{w} is not a positive multiple of the {kh}x{kw} merge kernel")
-    if h > config.max_side_patches or w > config.max_side_patches or h * w > config.max_patches:
-        raise ValueError(f"grid {h}x{w} exceeds {config.max_side_patches} per side or {config.max_patches} patches")
-    return h, w
+    if h > config.max_side_patches or w > config.max_side_patches or t * h * w > config.max_patches:
+        grid = f"{h}x{w}" if t == 1 else f"{t}x{h}x{w}"
+        raise ValueError(f"grid {grid} exceeds {config.max_side_patches} per side or {config.max_patches} patches")
+    return t, h, w
 
 
 class VisionParallel(NamedTuple):
