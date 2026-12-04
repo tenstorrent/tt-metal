@@ -129,7 +129,6 @@ struct Plan {
             p.ntr = p.sparse ? (p.cg + 31) / 32 : 0;
             p.nch = !p.active ? 0 : (p.sparse ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
             p.tr0 = TR;
-            p.ch0 = CH;
             TR += p.ntr;
             CH += p.nch;
             any_sparse |= p.sparse;
@@ -138,10 +137,36 @@ struct Plan {
         hlp = (8 * Bh <= NC && NC >= 2 * Bh + B) ? 2 : ((4 * Bh <= NC && NC >= Bh + B) ? 1 : 0);
         const uint32_t NS = NC - hlp * Bh;
         qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
+        // attention: q chunks per core; every user's chunk span starts at a multiple of q (padded), so each core
+        // range lies inside one user and every user's partials have the same chunk split and combine order whatever
+        // its slot (batch invariance: identical rows give bit-identical outputs)
         q = (CH + NC - 1) / NC;
         if (q < MINCH) {
             q = MINCH;
         }
+        for (;; ++q) {
+            uint32_t ch = 0;
+            for (uint32_t i = 0; i < B; ++i) {
+                ch += (u[i].nch + q - 1) / q * q;
+            }
+            if (ch <= q * NC) {
+                break;
+            }
+        }
+        CH = 0;
+        for (uint32_t i = 0; i < B; ++i) {
+            u[i].ch0 = CH;
+            CH += (u[i].nch + q - 1) / q * q;
+        }
+    }
+    // core c holds attention chunks (not only padding)
+    bool has_ch(uint32_t c) const {
+        const uint32_t k = ch_lo(c), hi = ch_lo(c + 1);
+        if (k >= hi) {
+            return false;
+        }
+        const uint32_t i = user_of_ch(k);
+        return i < B && (k > u[i].ch0 ? k : u[i].ch0) < hi;
     }
     // the cores holding user u's q (part 2a) and gates (part 2b); the user whose part 2 core c runs (or B) and which
     // parts (mask: 1 = q / k, 2 = v / gates)

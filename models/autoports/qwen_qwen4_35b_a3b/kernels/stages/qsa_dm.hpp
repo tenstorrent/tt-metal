@@ -662,7 +662,13 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
     };
     while (k < hi) {
         const uint32_t u = p.user_of_ch(k);
+        if (u >= p.B || p.u[u].ch0 >= hi) {  // only padding left (users' spans are aligned to q)
+            break;
+        }
         const UserPlan& up = p.u[u];
+        if (k < up.ch0) {
+            k = up.ch0;
+        }
         const uint32_t k0 = k - up.ch0;
         uint32_t k1 = (hi < up.ch0 + up.nch ? hi : up.ch0 + up.nch) - up.ch0;
         if (k1 - k0 > CHMAX) {
@@ -800,12 +806,15 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
             if (p.w4() && x.a.me == p.qcore(0)) {  // Q (prologue part 2, overlapping the score) is final: tell
                 volatile tt_l1_ptr uint32_t* one = w32(x.scr + SCR_QRDY + 16);  // the attention cores
                 one[0] = 1;
-                for (uint32_t c = 0; c < p.NC && p.ch_lo(c) < p.ch_lo(c + 1); ++c) {
+                for (uint32_t c = 0; c < p.NC; ++c) {
+                    if (!p.has_ch(c)) {
+                        continue;
+                    }
                     wr(x.scr + SCR_QRDY + 16, x.core(c, x.scr + SCR_QRDY), 4);
                 }
                 noc_async_writes_flushed();
             }
-            if (p.w4() && p.ch_lo(x.a.me) < p.ch_lo(x.a.me + 1)) {
+            if (p.w4() && p.has_ch(x.a.me)) {
                 volatile tt_l1_ptr uint32_t* rdy = w32(x.scr + SCR_QRDY);
                 while (rdy[0] == 0) {
                     invalidate_l1_cache();
@@ -1204,7 +1213,13 @@ __attribute__((noinline)) void nc_attend(Ctx& x) {
     uint32_t last_u = 0xFFFFFFFF, pidx = 0;
     while (k < hi) {
         const uint32_t u = p.user_of_ch(k);
+        if (u >= p.B || p.u[u].ch0 >= hi) {  // only padding left (users' spans are aligned to q)
+            break;
+        }
         const UserPlan& up = p.u[u];
+        if (k < up.ch0) {
+            k = up.ch0;
+        }
         const uint32_t k0 = k - up.ch0;
         uint32_t k1 = (hi < up.ch0 + up.nch ? hi : up.ch0 + up.nch) - up.ch0;
         if (k1 - k0 > CHMAX) {
