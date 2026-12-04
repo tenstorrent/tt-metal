@@ -17,14 +17,30 @@
 //   gate  g = D rsqrt(A/H + eps) rsqrt(Q/H + eps) / sqrt(H), signed sqrt (|g| clamped >= 1e-6), s = sigmoid(g),
 //         a = s rsqrt(s^2 V/H + eps): S vectors (plane v; lane group g = batch row 4 k + g)
 //   o2    gn = v (1 + wc) a; cv = cv0 + w3 gn; r += v s + silu(cv) (in place); gn -> the ring slot (DRAM)
-// Weights (one tensor-backed CB, 6 x NWP pages, order wkq, 1 + wc, w0, w1, w2, w3) are flat with RW = min(RB, 4)
-// replicated rows: for RB >= 4 a plane pair of data (4 rows of one (chunk, face)) maps to one weight plane pair.
+// Buffers: one pool CB (page offsets: plg::Pool) sharing its region with the GR's gather buffer, token CBs for the
+// hand-offs between RISCs. Weights (one tensor-backed CB, 6 x NWP pages, order wkq, 1 + wc, w0, w1, w2, w3) are flat
+// with RW = min(RB, 4) replicated rows: for RB >= 4 a plane pair of data (4 rows of one (chunk, face)) maps to one
+// weight plane pair.
 #pragma once
 
 #include <cstdint>
 
 namespace plg {
 constexpr uint32_t P32 = 4096;
+// pages of the pool CB (CB_P, one region shared with the GR's gather buffer: builder alias "glue_scratch"; PLE is done
+// with it before the GR's first gather write lands, see ple_stage.py)
+template <class C>
+struct Pool {
+    static constexpr uint32_t NR = C::HV * C::NQ;
+    static constexpr uint32_t H = 0;                     // taps: 2 x 3 pages (double-buffered)
+    static constexpr uint32_t K = H + 6;                 // key, flat: NR
+    static constexpr uint32_t V = K + NR;                // value, flat: HV
+    static constexpr uint32_t CV = V + C::HV;            // cv0: NR
+    static constexpr uint32_t PT = CV + NR;              // packed partials (message): HV
+    static constexpr uint32_t INB = PT + C::HV;          // inbox: HV NI
+    static constexpr uint32_t GN = INB + C::HV * C::NI;  // gn: 2 (double-buffered)
+    static constexpr uint32_t N = GN + 2;
+};
 }  // namespace plg
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
@@ -49,12 +65,13 @@ FORCE_INLINE void to_flat(uint32_t dst, uint32_t src, uint32_t n) {
 #endif
 
 #if defined(COMPILE_FOR_BRISC)
-// ring taps, landing tiles -> flat, gn -> ring, r final -> DONE_SEM, step counter. C: CB_H, CB_K, CB_V, CB_GN, NG, T,
-// RB, NQ, HV, TR, K_SEM, V_SEM, DONE_SEM, CT (ring accessor). Runtime args at RT: s, ring, kland, vland, step word
-// address, K target, V target
+// ring taps, landing tiles -> flat, gn -> ring, r final -> DONE_SEM, step counter. C: CB_P (pool), token CBs T_H, T_K,
+// T_V, T_GN, NG, T, RB, NQ, HV, NI, TR, K_SEM, V_SEM, DONE_SEM, CT (ring accessor). Runtime args at RT: s, ring,
+// kland, vland, step word address, K target, V target
 template <class C>
 FORCE_INLINE void ple2_br() {
     using namespace plg;
+    using PP = Pool<C>;
     const uint32_t s = get_arg_val<uint32_t>(C::RT + 0);
     constexpr uint32_t ROW = C::HV * C::NQ * P32;  // one (slot, core) ring page
     constexpr auto rargs = TensorAccessorArgs<C::CT>();
@@ -63,68 +80,66 @@ FORCE_INLINE void ple2_br() {
     volatile tt_l1_ptr uint32_t* step =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(C::RT + 4));
     const uint32_t c = step[0] % 9;
-    // taps h[t-9], h[t-6], h[t-3] = slots c, c + 3, c + 6
-    // streamed per flat page (3 pages: the TRISC's o1 consumes them as they come)
-    for (uint32_t pg = 0; pg < C::HV * C::NQ; pg++) {
-        cb_reserve_back(C::CB_H, 3);
-        const uint32_t h = get_write_ptr(C::CB_H);
+    const uint32_t pool = cb_base(C::CB_P);
+    // taps h[t-9], h[t-6], h[t-3] = slots c, c + 3, c + 6, one flat page at a time (3 pages, 2 buffers)
+    for (uint32_t pg = 0; pg < PP::NR; pg++) {
+        cb_reserve_back(C::T_H, 1);
+        const uint32_t h = pool + (PP::H + 3 * (pg % 2)) * P32;
         for (uint32_t i = 0; i < 3; i++) {
             noc_async_read(ring.get_noc_addr(((c + 3 * i) % 9) * C::NG + s, pg * P32), h + i * P32, P32);
         }
         noc_async_read_barrier();
-        cb_push_back(C::CB_H, 3);
+        cb_push_back(C::T_H, 1);
     }
     // key / value landing tiles ([TR, 32] fp32; half v = rows 16 v .. = faces 2 v, 2 v + 1) -> flat
     constexpr uint32_t TRB = C::HV == 1 ? C::TR : 16, STRIDE = 32 * C::TR * 4, HOFF = 16 * 32 * 4;
     qmk::sem_wait_ge(C::K_SEM, get_arg_val<uint32_t>(C::RT + 5));
-    cb_reserve_back(C::CB_K, C::HV * C::NQ);
-    const uint32_t kd = get_write_ptr(C::CB_K);
     for (uint32_t v = 0; v < C::HV; v++) {
-        to_flat<TRB, C::RB, STRIDE>(kd + v * C::NQ * P32, kland + v * HOFF, 4 * C::T);
+        to_flat<TRB, C::RB, STRIDE>(pool + (PP::K + v * C::NQ) * P32, kland + v * HOFF, 4 * C::T);
     }
     noc_async_read_barrier();
-    cb_push_back(C::CB_K, C::HV * C::NQ);
+    cb_reserve_back(C::T_K, 1);
+    cb_push_back(C::T_K, 1);
     if constexpr (C::SUB) {
         qmk::mark(20);
     }
     qmk::sem_wait_ge(C::V_SEM, get_arg_val<uint32_t>(C::RT + 6));
-    cb_reserve_back(C::CB_V, C::HV);
-    const uint32_t vd = get_write_ptr(C::CB_V);
     for (uint32_t v = 0; v < C::HV; v++) {
-        to_flat<TRB, C::RB, STRIDE>(vd + v * P32, vland + v * HOFF, C::T);
+        to_flat<TRB, C::RB, STRIDE>(pool + (PP::V + v) * P32, vland + v * HOFF, C::T);
     }
     noc_async_read_barrier();
-    cb_push_back(C::CB_V, C::HV);
-    // gn pages (each pushed after its r page): the last one -> r is final -> DONE; each -> ring slot c
-    for (uint32_t pg = 0; pg < C::HV * C::NQ; pg++) {
-        cb_wait_front(C::CB_GN, 1);
-        if (pg + 1 == C::HV * C::NQ) {
-            noc_semaphore_inc(get_noc_addr(get_semaphore(C::DONE_SEM)), 1);
-            if constexpr (C::SUB) {
-                qmk::mark(21);
-            }
-        }
-        noc_async_write(get_read_ptr(C::CB_GN), ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
+    cb_reserve_back(C::T_V, 1);
+    cb_push_back(C::T_V, 1);
+    // gn pages (each pushed after its r page) -> ring slot c; after the last: r is final and the pool is free -> DONE
+    for (uint32_t pg = 0; pg < PP::NR; pg++) {
+        cb_wait_front(C::T_GN, 1);
+        noc_async_write(pool + (PP::GN + pg % 2) * P32, ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
         noc_async_writes_flushed();
-        cb_pop_front(C::CB_GN, 1);
+        cb_pop_front(C::T_GN, 1);
     }
     noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(get_semaphore(C::DONE_SEM)), 1);
+    if constexpr (C::SUB) {
+        qmk::mark(21);
+    }
     step[0] = (c + 1) % 9;
     qmk::mark(C::MARK);
 }
 #endif
 
 #if defined(COMPILE_FOR_NCRISC)
-// partials all-gather. C: CB_PT, CB_INB, NG, NI, MP, HV, SEM_P. Runtime args at RT: s, then NG x (noc x, y)
+// partials all-gather. C: CB_P, T_PT, T_INB, NG, NI, MP, HV, NQ, SEM_P. Runtime args at RT: s, then NG x (noc x, y)
 template <class C>
 FORCE_INLINE void ple2_nc() {
     using namespace plg;
+    using PP = Pool<C>;
     const uint32_t s = get_arg_val<uint32_t>(C::RT + 0);
     constexpr uint32_t XY = C::RT + 1, MSG = C::MP * 128;
+    const uint32_t pool = cb_base(C::CB_P);
     for (uint32_t v = 0; v < C::HV; v++) {
-        cb_wait_front(C::CB_PT, 1);
-        const uint32_t src = get_read_ptr(C::CB_PT);
-        const uint32_t inb = cb_base(C::CB_INB) + v * C::NI * P32 + s * MSG;
+        cb_wait_front(C::T_PT, 1);
+        const uint32_t src = pool + (PP::PT + v) * P32;
+        const uint32_t inb = pool + (PP::INB + v * C::NI) * P32 + s * MSG;
         for (uint32_t i = 0; i < C::NG; i++) {
             noc_async_write(
                 src, get_noc_addr(get_arg_val<uint32_t>(XY + 2 * i), get_arg_val<uint32_t>(XY + 2 * i + 1), inb), MSG);
@@ -133,15 +148,15 @@ FORCE_INLINE void ple2_nc() {
         for (uint32_t i = 0; i < C::NG; i++) {
             qmk::sem_inc(get_arg_val<uint32_t>(XY + 2 * i), get_arg_val<uint32_t>(XY + 2 * i + 1), C::SEM_P);
         }
-        cb_pop_front(C::CB_PT, 1);
+        cb_pop_front(C::T_PT, 1);
     }
     if constexpr (C::SUB) {
         qmk::mark(21);
     }
     for (uint32_t v = 0; v < C::HV; v++) {
         qmk::sem_wait_ge(C::SEM_P, (v + 1) * C::NG);
-        cb_reserve_back(C::CB_INB, C::NI);
-        cb_push_back(C::CB_INB, C::NI);
+        cb_reserve_back(C::T_INB, 1);
+        cb_push_back(C::T_INB, 1);
     }
     qmk::mark(C::MARK);
 }
@@ -421,6 +436,11 @@ ALWI void pack_to(uint32_t cb, uint32_t d) {
     pack_reconfig_data_format(cb);
     pack_tile(d, cb);
 }
+// into pool page i (the pool's write pointer sits at its base: reserved and pushed whole once)
+ALWI void pack_at(uint32_t cb, uint32_t d, uint32_t i) {
+    pack_reconfig_data_format(cb);
+    pack_tile<true>(d, cb, i);
+}
 template <int RB>
 constexpr uint32_t wpage(uint32_t q) {
     return RB >= 4 ? 4 * q / RB : q;
@@ -432,36 +452,37 @@ namespace plg {
 template <class C, int Q>
 ALWI void o1_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
+        using PP = Pool<C>;
         constexpr uint32_t WP = wpage<C::RB>(Q);
+        const uint32_t pg = v * C::NQ + Q, h = PP::H + 3 * (pg % 2);
         tile_regs_acquire();
-        cb_wait_front(C::CB_H, 3);
-        copy_first(C::CB_H, 0, 0);
-        copy_more(C::CB_H, 1, 1);
-        copy_more(C::CB_H, 2, 2);
+        cb_wait_front(C::T_H, 1);
+        copy_first(C::CB_P, h, 0);
+        copy_more(C::CB_P, h + 1, 1);
+        copy_more(C::CB_P, h + 2, 2);
         copy_more(C::CB_W, 2 * C::NWP + WP, 3);
         copy_more(C::CB_W, 3 * C::NWP + WP, 4);
         copy_more(C::CB_W, 4 * C::NWP + WP, 5);
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_o1, (C::RB, C::T, Q));
         tile_regs_commit();
-        cb_pop_front(C::CB_H, 3);
-        cb_reserve_back(C::CB_CV, 1);
+        cb_pop_front(C::T_H, 1);
         tile_regs_wait();
-        pack_to(C::CB_CV, 0);
+        pack_at(C::CB_P, 0, PP::CV + pg);
         tile_regs_release();
-        cb_push_back(C::CB_CV, 1);
         o1_pages<C, Q + 1>(v);
     }
 }
 template <class C, int Q>
 ALWI void part_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
+        using PP = Pool<C>;
         constexpr uint32_t WP = wpage<C::RB>(Q);
         tile_regs_acquire();
         copy_first(C::CB_R, v * C::NQ + Q, 0);
-        copy_more(C::CB_K, v * C::NQ + Q, 1);
+        copy_more(C::CB_P, PP::K + v * C::NQ + Q, 1);
         copy_more(C::CB_W, WP, 2);
-        copy_more(C::CB_V, v, 3);
+        copy_more(C::CB_P, PP::V + v, 3);
         copy_more(C::CB_MM, 0, 4);
         if constexpr (Q > 0) {
             cb_wait_front(C::CB_PA, 1);
@@ -471,29 +492,37 @@ ALWI void part_pages(uint32_t v) {
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_part, (C::RB, C::T, Q, (Q > 0 ? 1 : 0)));
         tile_regs_commit();
-        constexpr uint32_t out = Q + 1 == C::NQ ? C::CB_PT : C::CB_PA;
-        cb_reserve_back(out, 1);
-        tile_regs_wait();
-        pack_to(out, 6);
-        tile_regs_release();
-        cb_push_back(out, 1);
+        if constexpr (Q + 1 == C::NQ) {  // the message -> pool PT + v, token to the NCRISC
+            cb_reserve_back(C::T_PT, 1);
+            tile_regs_wait();
+            pack_at(C::CB_P, 6, PP::PT + v);
+            tile_regs_release();
+            cb_push_back(C::T_PT, 1);
+        } else {
+            cb_reserve_back(C::CB_PA, 1);
+            tile_regs_wait();
+            pack_to(C::CB_PA, 6);
+            tile_regs_release();
+            cb_push_back(C::CB_PA, 1);
+        }
         part_pages<C, Q + 1>(v);
     }
 }
 // inbox batches of 4 pages (cores C0 ..): the last one goes on to the gate
 template <class C, int P0>
-ALWI void gate_batches() {
+ALWI void gate_batches(uint32_t v) {
+    using PP = Pool<C>;
     constexpr int NB = C::NI - P0 < 4 ? C::NI - P0 : 4, CPP = 32 / C::MP;
     constexpr bool LAST = P0 + NB == C::NI;
     tile_regs_acquire();
-    reconfig_data_format_srca(C::CB_INB);
-    copy_init(C::CB_INB);
+    reconfig_data_format_srca(C::CB_P);
+    copy_init(C::CB_P);
     for (int i = 0; i < NB; i++) {
-        copy_tile(C::CB_INB, P0 + i, i);
+        copy_tile(C::CB_P, PP::INB + v * C::NI + P0 + i, i);
     }
     if constexpr (P0 > 0) {
         cb_wait_front(C::CB_TT, 1);
-        copy(C::CB_TT, 0, 4);
+        copy_tile(C::CB_TT, 0, 4);
         cb_pop_front(C::CB_TT, 1);
     }
     MATH((SFPU_UNARY_INIT(unused)));
@@ -518,54 +547,60 @@ ALWI void gate_batches() {
         pack_to(C::CB_TT, 5);
         tile_regs_release();
         cb_push_back(C::CB_TT, 1);
-        gate_batches<C, P0 + 4>();
+        gate_batches<C, P0 + 4>(v);
     }
 }
 template <class C, int Q>
 ALWI void o2_pages(uint32_t v) {
     if constexpr (Q < C::NQ) {
+        using PP = Pool<C>;
         constexpr uint32_t WP = wpage<C::RB>(Q);
+        const uint32_t pg = v * C::NQ + Q;
         tile_regs_acquire();
         copy_first(C::CB_R, 0, 0);
-        copy_more(C::CB_V, v, 1);
+        copy_more(C::CB_P, PP::V + v, 1);
         copy_more(C::CB_S, 0, 2);
-        copy_more(C::CB_CV, 0, 3);
+        copy_more(C::CB_P, PP::CV + pg, 3);
         copy_more(C::CB_W, C::NWP + WP, 4);
         copy_more(C::CB_W, 5 * C::NWP + WP, 5);
         sigmoid_tile_init();
         PLG_SFPU(plg_o2, (C::RB, C::T, Q, C::SIGF));
         tile_regs_commit();
         cb_pop_front(C::CB_R, 1);
-        cb_pop_front(C::CB_CV, 1);
         cb_reserve_back(C::CB_R, 1);
-        cb_reserve_back(C::CB_GN, 1);
+        cb_reserve_back(C::T_GN, 1);  // the gn slot pg % 2 is free once the BRISC popped its token
         tile_regs_wait();
         pack_to(C::CB_R, 0);
-        pack_to(C::CB_GN, 6);
+        pack_at(C::CB_P, 6, PP::GN + pg % 2);
         tile_regs_release();
         cb_push_back(C::CB_R, 1);
-        cb_push_back(C::CB_GN, 1);
+        cb_push_back(C::T_GN, 1);
         o2_pages<C, Q + 1>(v);
     }
 }
 }  // namespace plg
 
-// C: CB_R, CB_W, CB_MM, CB_H, CB_K, CB_V, CB_CV, CB_PA, CB_PT, CB_INB, CB_TT, CB_S, CB_GD, CB_GN, RB, T, NQ, HV, NWP,
-// NI, MP, INV_H, EPS_BITS
+// C: CB_R, CB_W, CB_MM, CB_P (pool, PCAP pages), CB_PA, CB_TT, CB_S, CB_GD, tokens T_H, T_K, T_V, T_PT, T_INB, T_GN,
+// RB, T, NQ, HV, NWP, NI, MP, INV_H, EPS_BITS, SIGF, SUB
 template <class C>
 FORCE_INLINE void ple2_tr() {
     using namespace plg;
     constexpr uint32_t NR = C::HV * C::NQ;
-    // the persistent CBs (r in place: this stage's own index on stream.r; GR's index keeps its own counters)
+    static_assert(Pool<C>::N <= C::PCAP, "pool");
+    // the persistent CBs (r in place: this stage's own index on stream.r; GR's index keeps its own counters) and the
+    // pool (addressed by page: its pointers stay at its base)
     cb_reserve_back(C::CB_R, NR);
     cb_push_back(C::CB_R, NR);
     cb_reserve_back(C::CB_W, 6 * C::NWP);
     cb_push_back(C::CB_W, 6 * C::NWP);
     cb_reserve_back(C::CB_MM, 1);
     cb_push_back(C::CB_MM, 1);
+    cb_reserve_back(C::CB_P, C::PCAP);
+    cb_push_back(C::CB_P, C::PCAP);
     cb_wait_front(C::CB_R, NR);
     cb_wait_front(C::CB_W, 6 * C::NWP);
     cb_wait_front(C::CB_MM, 1);
+    cb_wait_front(C::CB_P, C::PCAP);
     // cv0 from the taps (before the projections land)
     for (uint32_t v = 0; v < C::HV; v++) {
         o1_pages<C, 0>(v);
@@ -573,31 +608,30 @@ FORCE_INLINE void ple2_tr() {
     if constexpr (C::SUB) {
         qmk::mark(20);
     }
-    // partials -> CB_PT (one page per half; the NCRISC all-gathers them)
-    cb_wait_front(C::CB_K, NR);
-    cb_wait_front(C::CB_V, C::HV);
+    // partials -> pool PT (one page per half; the NCRISC all-gathers them)
+    cb_wait_front(C::T_K, 1);
+    cb_wait_front(C::T_V, 1);
     for (uint32_t v = 0; v < C::HV; v++) {
         part_pages<C, 0>(v);
     }
-    cb_pop_front(C::CB_K, NR);
+    cb_pop_front(C::T_K, 1);
     if constexpr (C::SUB) {
         qmk::mark(21);
     }
     for (uint32_t v = 0; v < C::HV; v++) {
-        cb_wait_front(C::CB_INB, C::NI);
-        gate_batches<C, 0>();
-        cb_pop_front(C::CB_INB, C::NI);
+        cb_wait_front(C::T_INB, 1);
+        gate_batches<C, 0>(v);
+        cb_pop_front(C::T_INB, 1);
         if constexpr (C::SUB) {
             qmk::mark(22);
         }
-        cb_wait_front(C::CB_CV, C::NQ);
         o2_pages<C, 0>(v);
         cb_pop_front(C::CB_S, 1);
         if constexpr (C::SUB) {
             qmk::mark(23);
         }
     }
-    cb_pop_front(C::CB_V, C::HV);
+    cb_pop_front(C::T_V, 1);
     qmk::mark(C::MARK);
 }
 #endif  // TRISC

@@ -163,12 +163,14 @@ class _Glue2(Stage):
         rank = {c: i for i, c in enumerate(cores)}
         xy = [v for c in cores for v in b.noc_xy(c)]
         cb = pl.cbs
-        c = dict(CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_H=cb["H"], CB_K=cb["K"], CB_V=cb["V"],
-                 CB_CV=cb["CV"], CB_PA=cb["PA"], CB_PT=cb["PT"], CB_INB=cb["INB"], CB_TT=cb["TT"], CB_S=cb["S"],
-                 CB_GD=cb["GD"], CB_GN=cb["GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
+        groups = b._alias_groups()
+        pcap = b._alias_size(groups[("glue_scratch",)]) // 4096  # the pool's capacity: the shared region
+        c = dict(CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_P=cb["P"], PCAP=pcap, CB_PA=cb["PA"], CB_TT=cb["TT"],
+                 CB_S=cb["S"], CB_GD=cb["GD"], T_H=cb["T_H"], T_K=cb["T_K"], T_V=cb["T_V"], T_PT=cb["T_PT"],
+                 T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
                  K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 0)),
-                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
+                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"])  # fmt: skip
         ct = list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args())
         a = [pl.ring.buffer_address(), pl.kland.buffer_address(), pl.vland.buffer_address(), pl.step.buffer_address()]
 
@@ -409,11 +411,21 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     def cb(key, pages, alias=None):
         return b.cb(("ple", key), cores, "fp32", pages, tile_rows=32, fp32_dest=True, alias=alias)
 
+    def token(key, n):
+        return b.cb(("ple", key), cores, "u32", n, page_bytes=16)
+
     NR = HV * NQ
-    # taps streamed 3 pages at a time (double-buffered), gn 2 pages; PA / TT / S live one after the other (one page)
-    sm = ("ple", "small")
-    pl.cbs = dict(H=cb("H", 6), K=cb("K", NR), V=cb("V", HV), CV=cb("CV", NR), PA=cb("PA", 1, sm), PT=cb("PT", HV),
-                  INB=cb("INB", HV * pl.ni), TT=cb("TT", 1, sm), S=cb("S", 1, sm), GN=cb("GN", 2))  # fmt: skip
+    # the pool (kernels: plg::Pool): taps 2 x 3, key NR, value HV, cv0 NR, message HV, inbox HV NI, gn 2 pages; one
+    # region with the GR's gather buffer G (gr_stage: alias b.state["gr_g_alias"]): G is written only on the GR
+    # leader, by the n gathers that follow the norm partial all-gather, i.e. after every core's PLE (the BRISC incs
+    # DONE after its last pool read; the norm waits for DONE)
+    pl.pool_pages = 6 + NR + HV + NR + HV + HV * pl.ni + 2
+    b.state["gr_g_alias"] = ("glue_scratch",)
+    pl.cbs = dict(P=cb("P", pl.pool_pages, ("glue_scratch",)))
+    sm = ("ple", "small")  # PA / TT / S live one after the other (one page)
+    pl.cbs.update(PA=cb("PA", 1, sm), TT=cb("TT", 1, sm), S=cb("S", 1, sm))
+    pl.cbs.update(T_H=token("T_H", 2), T_K=token("T_K", 1), T_V=token("T_V", 1), T_PT=token("T_PT", HV),
+                  T_INB=token("T_INB", HV), T_GN=token("T_GN", 2))  # fmt: skip
     for key, t in (("R", stream.r), ("MM", stream.mm), ("W", pl.wt), ("GD", pl.gdbg)):
         pl.cbs[key] = b.cb_tensor(("ple", key), cores, "fp32", tile_rows=32, fp32_dest=True)
         b.bind_cb(("ple", key), t)
