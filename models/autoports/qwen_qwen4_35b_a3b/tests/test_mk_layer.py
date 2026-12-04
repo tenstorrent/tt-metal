@@ -29,6 +29,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     GdnLayerState,
     GdnLayerWeights,
     build_gdn_layer,
+    build_ple_program,
     free_cores,
 )
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -155,8 +156,11 @@ def run(args):
                                 print(f"PLE table upload {sum(table.upload_s):.0f} s", flush=True)
                             ple = dict(table=table, state=HS.DecodeState(mesh), w=PS.PleWeights(ck))
                         h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
-                                            moe_ids=ids, tiny=args.tiny, ple=ple)  # fmt: skip
+                                            moe_ids=ids, tiny=args.tiny)  # fmt: skip
+                        h.ple = None
                         if ple is not None:
+                            hp = build_ple_program(mesh, B, stream, ple, tiny=args.tiny)
+                            h.ple, h.pre = hp.ple, hp.prog
                             P = json.load(open(f"{gdir}/index.json"))["P"]
                             tok_ids = json.load(open(f"{gdir}/index.json"))["token_ids"]
                             PS.set_ring(h.ple, [PS.ring_rows(cache["ple.conv_state"], P)] * B)
@@ -173,7 +177,7 @@ def run(args):
                     for t in range(args.steps):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
                         stream.set(rep(gold["stream_in"]))
-                        if h.__dict__.get("ple") is not None:
+                        if h.ple is not None:
                             p_ = P + t
                             ple["state"].set(HS.DecodeState.rows([tok_ids[p_]] * B, [p_] * B,
                                                                  [(tok_ids[p_ - 2], tok_ids[p_ - 1])] * B, [0] * B,
@@ -182,6 +186,8 @@ def run(args):
                             pos = torch.full((1, 32), -1, dtype=torch.int32)
                             pos[0, :B] = npos + t
                             qst.write(qt, "pos", [pos] * 4)
+                        if getattr(h, "pre", None) is not None:
+                            h.pre.run()
                         h.prog.run()
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)

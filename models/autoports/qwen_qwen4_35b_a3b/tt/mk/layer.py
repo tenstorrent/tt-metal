@@ -139,10 +139,39 @@ def dense_marks(b: MkBuilder) -> dict:
 class LayerHandle:
     """the built program and its stages / buffers"""
 
+    ple = None  # layer 1: the add_ple handle
+    pre = None  # layer 1: the PLE program (runs before prog)
+
 
 def gr_cores(b: MkBuilder, B: int):
     lanes = [tuple(l) for l in DEFAULT_LANES]
     return free_cores(b, [PRODUCER] + lanes)
+
+
+def _add_ple(b: MkBuilder, stream: GrStream, ple: dict):
+    from .ple_stage import add_ple
+
+    lanes = [tuple(l) for l in DEFAULT_LANES]
+    nw, nc = ple.get("nw", 32), ple.get("ncores", 4)
+    wk = free_cores(b, [PRODUCER] + lanes)
+    assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"
+    return add_ple(b, ple["table"], ple["state"], PRODUCER, wk[nw : nw + nc], wk[:nw], stream, ple["w"],
+                   wdtype=ple.get("wdtype", "bf8"))  # fmt: skip
+
+
+def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, tiny: bool = False,
+                      l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
+    """layer 1's PLE (r += PLE out) as its own program, run right before the layer-1 GDN program: in one program
+    with the layer the reader cores' kernel text (every matvec instance of the layer + the 3 PLE matvecs) exceeds
+    the kernel config buffer (+7.5 KB). ple: as build_gdn_layer. h.ple = the add_ple handle."""
+    h = LayerHandle()
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
+    use_l1_pool(b, l1_pool)
+    h.ple = _add_ple(b, stream, ple)
+    h.b = b
+    h.mark_slot = dense_marks(b)
+    h.prog = b.build()
+    return h
 
 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
@@ -152,7 +181,8 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
     the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256). ple (layer 1): dict(table=
     PleTable, state=DecodeState, w=PleWeights[, nw=32, ncores=4]): the PLE stage first (r += PLE out), the attention
-    GR read waits for it; h.ple = the add_ple handle (DeviceState.apply_ple(h.ple) loads its conv ring)."""
+    GR read waits for it; h.ple = the add_ple handle (DeviceState.apply_ple(h.ple) loads its conv ring). NOTE: does not
+    fit the kernel config buffer today (reader text); use build_ple_program + build_gdn_layer(ple=None)."""
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     use_l1_pool(b, l1_pool)
@@ -161,13 +191,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     wait = None
     h.ple = None
     if ple is not None:
-        from .ple_stage import add_ple
-
-        nw, nc = ple.get("nw", 32), ple.get("ncores", 4)
-        wk = free_cores(b, [PRODUCER] + lanes)
-        assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"
-        h.ple = add_ple(b, ple["table"], ple["state"], PRODUCER, wk[nw : nw + nc], wk[:nw], stream, ple["w"],
-                        wdtype=ple.get("wdtype", "bf8"))  # fmt: skip
+        h.ple = _add_ple(b, stream, ple)
         wait = (h.ple.done_key, h.ple.done_target)
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
