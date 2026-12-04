@@ -99,7 +99,7 @@ inline void llk_pack_untilize(
     const std::uint32_t output_id = get_output_id(output);
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
     const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
-    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    const std::uint32_t num_faces = get_output_num_faces(output_id);
     std::uint32_t pack_tile_addr =
         get_local_cb_interface(output_id).fifo_wr_ptr - 1 +
         SCALE_DATUM_SIZE(

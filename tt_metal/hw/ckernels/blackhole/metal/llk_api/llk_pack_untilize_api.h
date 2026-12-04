@@ -106,13 +106,13 @@ inline void llk_pack_untilize_impl(
     }
 }
 
+// Kept for the experimental and 2_0 callers that pass a flat (face_r_dim, num_faces) pair.
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false>
-// Kept for the experimental and 2_0 callers that pass a flat (face_r_dim, num_faces) pair.
 inline void llk_pack_untilize_init_impl(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -122,6 +122,7 @@ inline void llk_pack_untilize_init_impl(
         pack_src_format, pack_dst_format, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 }
 
+// Kept for the experimental and 2_0 callers that pass a flat (face_r_dim, num_faces) pair.
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
@@ -129,7 +130,6 @@ template <
     std::uint32_t row_num_datums = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense = false>
-// Kept for the experimental and 2_0 callers that pass a flat (face_r_dim, num_faces) pair.
 inline void llk_pack_untilize_impl(
     const std::uint32_t block_rt_dim,
     const std::uint32_t base_addr,
