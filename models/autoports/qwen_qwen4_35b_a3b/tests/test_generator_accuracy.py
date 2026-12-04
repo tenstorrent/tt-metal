@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Accuracy vs the fp32 reference on the generator path (accuracy skill): tt/generator.py (device prefill + traced
+decode, host-sampling mode so the full-vocabulary logits are read back), teacher-forced over the reference texts
+(/home/ubuntu/bringup/ref/accuracy/<case>.pt, reference/accuracy/make_reference.py).
+
+Per case and row: the prompt = the text up to its first model-written (assistant) token (--p0 assistant) or its first
+N tokens (--p0 N: the system / user text after it is decoded and scored too), or for `long` the 32768-token prompt, prefilled as served (1024-token chunks, each resuming from the GDN state block the previous one wrote; the
+final chunk's last-token logits = the first scored position); then every later text token is fed by a traced decode
+step (reload_inputs each step: the text token, not the sampled one) and the step's logits recorded. Output per case
+<out>/<case>_B<B>.pt in the scorer's TT format (positions, logits fp16, token_ids); score with
+  python -m models.autoports.qwen_qwen4_35b_a3b.reference.accuracy.score REF.pt TT.pt --json out.json
+
+--B 1: one row per case, cases one after another (slot 0). --B > 1 (mixed lengths): row i runs case
+cases[i % len(cases)] with its prompt extended by 37 * (i // len(cases)) text tokens, all rows decoded together;
+rows finish at different steps (idle rows: position -1); rows of the same case are scored together (positions
+de-duplicated: the first row's logits are kept, the others (every 16th position + their prefill's last position) go to
+<case>_B<B>_rows.pt for the batched == solo check).
+
+Run: SNAPSHOT=1 tools/devjob.sh gen_acc 7200 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_accuracy \
+       --B 1 --cases reasoning,code,agentic,long
+"""
+
+import argparse
+import os
+import time
+
+import torch
+
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import Alloc, mstate, specs
+from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+REF = "/home/ubuntu/bringup/ref/accuracy"
+MAXB = 64  # page-table width (vLLM blocks per request): 65536 tokens
+
+
+class Row:
+    def __init__(self, case, ids, positions, p0, alloc, sub=1):
+        self.case, self.ids, self.p0, self.sub = case, ids, p0, sub
+        self.want = set(positions)  # reference positions to record
+        self.blocks = alloc.take(-(-(len(ids) + 64) // GC.VB))
+        self.pt = torch.zeros(1, MAXB, dtype=torch.int32)
+        self.pt[0, : len(self.blocks)] = torch.tensor(self.blocks)
+        self.wins = [alloc.take(3), alloc.take(3)]  # two GDN state window sets, alternating per chunk
+        self.state = [0, 0, 0]
+        self.pos, self.logits = [], []
+
+    def record(self, p, lg):
+        if p in self.want and (self.sub == 1 or p % self.sub == 0 or p == self.p0 - 1):
+            self.pos.append(p)
+            self.logits.append(lg.to(torch.float16))
+
+
+def load_ref(case, p0_mode="assistant"):
+    r = torch.load(f"{REF}/{case}.pt", mmap=True)
+    ids = r["token_ids"].tolist()
+    cats = r["categories"]
+    pos = r["positions"].tolist()
+    if case == "long":
+        p0 = 32768  # the 32768-token prompt; the 300 response positions are decoded
+    elif p0_mode == "assistant":
+        p0 = int((cats == 2).nonzero()[0])  # first model-written token
+    else:
+        p0 = int(p0_mode)  # system / user tokens after it are decoded (and scored) too
+    return ids, pos, p0
+
+
+def prefill_row(gen, B, row, slot, end):
+    cuts = list(range(0, end, GC.VB)) + [end]
+    lg = None
+    for k, (s0, e) in enumerate(zip(cuts[:-1], cuts[1:])):
+        final = e == end
+        win = row.wins[k % 2]
+        ms = mstate(B, {0: (row.state if s0 > 0 else [0, 0, 0], win, None)})
+        ms.intermediate_prefill_mask = torch.tensor([not final])
+        toks = torch.tensor(row.ids[:e]).reshape(1, -1)
+        out = gen.prefill(toks, [s0], [e], row.pt, [slot], ms, None, [not final])
+        row.state = win
+        lg = out[0]
+    return lg
+
+
+def run_batch(gen, B, rows):
+    """rows: {slot: Row} -> teacher-forced decode until every row reaches its text end"""
+    t0 = time.time()
+    for s, r in rows.items():
+        lg = prefill_row(gen, B, r, s, r.p0)
+        r.record(r.p0 - 1, lg.float().reshape(-1))
+    tp = time.time() - t0
+    pt = torch.zeros(B, MAXB, dtype=torch.int32)
+    for s, r in rows.items():
+        pt[s] = r.pt[0]
+    sp = None  # host sampling: logits read back every step
+    cur = {s: r.p0 for s, r in rows.items()}  # position of the token fed next
+    steps, t1 = 0, time.time()
+    while True:
+        live = {s: p for s, p in cur.items() if p < len(rows[s].ids) - 1}
+        if not live:
+            break
+        tok = torch.zeros(B, 1, dtype=torch.int64)
+        pos = torch.full((B,), -1, dtype=torch.int64)
+        for s, p in live.items():
+            tok[s, 0], pos[s] = rows[s].ids[p], p
+        h = gen.decode(tok, pos, pt, sp, reload_inputs=True, reload_page_table=steps == 0,
+                       reload_sampling_params=False, reset_sampling_state=False)  # fmt: skip
+        lg = h["logits"]
+        for s, p in live.items():
+            rows[s].record(p, lg[s].float())
+            cur[s] = p + 1
+        steps += 1
+        if steps % 500 == 0:
+            print(f"[gen_acc] step {steps}: {(time.time() - t1) / steps * 1e3:.1f} ms/step (incl. logits read)",
+                  flush=True)  # fmt: skip
+    print(f"[gen_acc] B={B}: prefill {tp:.1f} s, {steps} decode steps {time.time() - t1:.1f} s", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--B", type=int, default=1)
+    ap.add_argument("--cases", default="reasoning,code,agentic,long")
+    ap.add_argument("--nvb", type=int, default=0, help="vLLM blocks in the pool (default: from the rows)")
+    ap.add_argument("--out", default="/home/ubuntu/bringup/ref/accuracy_tt")
+    ap.add_argument(
+        "--p0",
+        default="assistant",
+        help="short cases: prompt = text before the first assistant token "
+        "(assistant) or the first N tokens (N: the system / user text after it is decoded and scored)",
+    )
+    ap.add_argument("--stride", type=int, default=37, help="--B > 1: prompt extension per extra row of a case")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    cases = a.cases.split(",")
+    refs = {c: load_ref(c, a.p0) for c in cases}
+    maxlen = max(len(v[0]) for v in refs.values())
+    B = a.B
+    if B == 1:
+        need = max(-(-(len(v[0]) + 64) // GC.VB) + 6 for v in refs.values())
+    else:
+        need = sum(-(-(len(refs[cases[i % len(cases)]][0]) + 64) // GC.VB) + 6 for i in range(B))
+    nvb = a.nvb or need + 2
+    mesh = open_mesh("torus", trace_region_size=256 << 20)
+    try:
+        t0 = time.time()
+        gen = Qwen4Generator(mesh, max_batch_size=B, max_seq_len=-(-(maxlen + 64) // GC.VB) * GC.VB)
+        gen.allocate(specs(nvb), lambda e: isinstance(e[0][0], (tuple, list)))
+        gen.capture()
+        print(f"[gen_acc] generator B={B} ready in {time.time() - t0:.0f} s (pool {nvb} blocks)", flush=True)
+        if B == 1:
+            batches = [[c] for c in cases]
+        else:
+            batches = [[cases[i % len(cases)] for i in range(B)]]
+        for bcases in batches:
+            alloc = Alloc(nvb)
+            rows = {}
+            for i, c in enumerate(bcases):
+                ids, pos, p0 = refs[c]
+                ext = (i // len(cases)) * a.stride if B > 1 else 0
+                # host RAM: the first row of a case records every position, the others every 16th (+ their prefill's)
+                rows[i] = Row(c, ids, pos, min(p0 + ext, len(ids) - 2), alloc, sub=1 if i < len(cases) else 16)
+            run_batch(gen, B, rows)
+            for c in dict.fromkeys(bcases):
+                rs = [r for r in rows.values() if r.case == c]
+                seen, P, L = set(), [], []
+                extra = []
+                for k, r in enumerate(rs):
+                    for p, lg in zip(r.pos, r.logits):
+                        if p in seen:
+                            extra.append((k, p, lg))
+                            continue
+                        seen.add(p)
+                        P.append(p)
+                        L.append(lg)
+                f = f"{a.out}/{c}_B{B}.pt"
+                torch.save(dict(positions=torch.tensor(P), logits=torch.stack(L),
+                                token_ids=torch.tensor(refs[c][0])), f)  # fmt: skip
+                print(f"[gen_acc] wrote {f}: {len(P)} positions", flush=True)
+                if extra:
+                    torch.save(dict(row=torch.tensor([e[0] for e in extra]), positions=torch.tensor([e[1] for e in extra]),
+                                    logits=torch.stack([e[2] for e in extra])), f"{a.out}/{c}_B{B}_rows.pt")  # fmt: skip
+        print(f"[gen_acc] timing {gen.timing}", flush=True)
+    finally:
+        try:
+            gen.release()
+        except Exception:  # noqa: BLE001
+            pass
+        close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()
