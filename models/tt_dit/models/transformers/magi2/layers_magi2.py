@@ -99,7 +99,7 @@ MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096
 # MAGI2_A52_TUNE=0: off.
 A52 = {"remap": os.environ.get("MAGI2_A52_REMAP", "1") != "0", "tune": os.environ.get("MAGI2_A52_TUNE", "1") != "0",
        # tail = the row-tiles holding audio / text rows only, not the padding after them (tail_of); opt-in
-       "tailreal": os.environ.get("MAGI2_A52_TAILREAL", "0") == "1"}
+       "tailreal": os.environ.get("MAGI2_A52_TAILREAL", "1") == "1"}
 # a46: the low-precision configuration's fused pre-norms only below this many rows per device; above it the exact
 # norms (norm_apply), which lets the column-split residual run in LP too (job 254290, full size: LP CFG step 2.317 ->
 # 2.141 s, PCC 0.9995 vs the fused norms). MAGI2_LP_NORM_ROWS=0: fused at every size (as before).
