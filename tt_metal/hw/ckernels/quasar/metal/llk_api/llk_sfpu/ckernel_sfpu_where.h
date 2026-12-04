@@ -20,7 +20,8 @@ namespace ckernel {
 namespace sfpu {
 
 // 6-instruction recorded body: 3 loads (false, cond, true) + SFPSETCC + SFPENCC + SFPSTORE.
-constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
+constexpr std::uint32_t WHERE_REPLAY_START = 0;
+constexpr std::uint32_t WHERE_REPLAY_LEN   = 6;
 
 /**
  * @brief Per-lane ternary select: @c out = (cond == 0) ? false_val : true_val.
@@ -66,7 +67,7 @@ inline void calculate_where(
 
     // 6-slot body recorded once per call and replayed per row pair. SFPLOAD is CC-predicated, so the false
     // operand is loaded before SFPSETCC (otherwise cond==0 lanes would never receive it).
-    TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 1);
+    TTI_REPLAY(WHERE_REPLAY_START, WHERE_REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
     TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_false);
     TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_cond);
     TTI_SFPSETCC(0 /* imm12 */, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_NE0);
@@ -74,7 +75,7 @@ inline void calculate_where(
     TTI_SFPENCC(0 /* imm12 */, 0 /* mod1: clear CC */);
     TT_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, off_out);
 
-    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, 0, WHERE_REPLAY_LEN>(vector_mode);
+    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, WHERE_REPLAY_START, WHERE_REPLAY_LEN>(vector_mode);
 }
 
 }  // namespace sfpu
