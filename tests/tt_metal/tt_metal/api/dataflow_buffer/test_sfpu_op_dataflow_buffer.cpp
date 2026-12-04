@@ -111,15 +111,20 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     const bool is_float = is_bf16 || test_case.data == SfpuOpData::Float32;
     const bool is_int8 = test_case.data == SfpuOpData::Int8ToInt32;
     // Int8 tile = 1024 B, bf16 tile = 2048 B, Float32 and Int32 tile = 4096 B
-    const uint32_t in_entry_size = (is_int8 ? 1 : is_bf16 ? 2 : 4) * elements_per_tile;
+    uint32_t in_element_size = 4;
+    tt::DataFormat in_format = tt::DataFormat::Int32;
+    tt::DataFormat out_format = tt::DataFormat::Int32;
+    if (is_bf16) {
+        in_element_size = 2;
+        in_format = out_format = tt::DataFormat::Float16_b;
+    } else if (is_int8) {
+        in_element_size = 1;
+        in_format = tt::DataFormat::Int8;
+    } else if (is_float) {
+        in_format = out_format = tt::DataFormat::Float32;
+    }
+    const uint32_t in_entry_size = in_element_size * elements_per_tile;
     const uint32_t out_entry_size = (is_bf16 ? 2 : 4) * elements_per_tile;
-    const tt::DataFormat in_format = is_bf16    ? tt::DataFormat::Float16_b
-                                     : is_int8  ? tt::DataFormat::Int8
-                                     : is_float ? tt::DataFormat::Float32
-                                                : tt::DataFormat::Int32;
-    const tt::DataFormat out_format = is_bf16    ? tt::DataFormat::Float16_b
-                                      : is_float ? tt::DataFormat::Float32
-                                                 : tt::DataFormat::Int32;
     const uint32_t total_entries = test_case.total_entries;
     // One DM producer engine per compute engine; 1, 1 or 2 DM consumer engines for 1, 2 or 4. A node has 6 DM cores
     // for kernels, so a route with two producers runs on at most 2 engines.

@@ -90,6 +90,8 @@ struct SfpuDestOpBase<Op, 1> : SfpuDestOpCommon<Op> {
     static void run(const std::uint32_t dst_index, const VectorMode vector_mode = VectorMode::RC) {
         _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index, vector_mode);
         _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(Op::calculate, dst_index, vector_mode);
+        // Section base back to the start of the section: a SrcS op with a Dest input addresses its tile from there.
+        trisc::_set_dest_section_base_<TRISC_ID>(trisc::_get_dest_buffer_base_());
     }
 };
 

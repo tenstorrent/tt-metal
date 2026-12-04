@@ -184,8 +184,6 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         static_assert(inputs == 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
 #endif
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode)));
-        // Section base back to the start of the section: a SrcS op with a Dest input addresses its tile from there.
-        SFPU((trisc::_set_dest_section_base_<TRISC_ID>(trisc::_get_dest_buffer_base_())));
     }
 
     // clang-format off

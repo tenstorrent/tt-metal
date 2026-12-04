@@ -20,6 +20,7 @@
 // chain in DST, the other from L1 through SrcS.
 
 #include <cstdint>
+#include <type_traits>
 
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
@@ -116,6 +117,8 @@ using SfpuBinary = SfpuOp<BINARY_SFPU_OP_TAG, SfpuReg::SrcS, Unpack<dfb_bin_lhs_
 constexpr uint32_t dfb_mixed_dst_id = dfb_bin_lhs_id;
 constexpr uint32_t dfb_mixed_l1_id = dfb_bin_rhs_id;
 #else
+// b is input 0 of the op here, so the op must not depend on the operand order.
+static_assert(std::is_same_v<BINARY_SFPU_OP_TAG, op::Add<>>, "a chain on b swaps the operands: add only");
 #define MIXED_DST_OPERAND RHS
 constexpr uint32_t dfb_mixed_dst_id = dfb_bin_rhs_id;
 constexpr uint32_t dfb_mixed_l1_id = dfb_bin_lhs_id;
@@ -178,7 +181,7 @@ FORCE_INLINE void process_sfpu_tiles(
 #endif
     dfb_dst.wait_front(n);
     // kernel_main holds a VALUE operand's entry.
-    if (!l1_one_entry) {
+    if constexpr (!l1_one_entry) {
         dfb_l1.wait_front(n);
     }
     dfb_out.reserve_back(n);
@@ -201,7 +204,7 @@ FORCE_INLINE void process_sfpu_tiles(
         SfpuBinary::unpack(dfb_l1);
         SfpuBinary::pack(dfb_out);
         SfpuBinary::tile(i);
-        if (!l1_one_entry) {
+        if constexpr (!l1_one_entry) {
             dfb_l1.pop_front(1);
         }
         dfb_out.push_back(1);
@@ -286,7 +289,7 @@ FORCE_INLINE void process_sfpu_tiles(
 #if HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST)
         SfpuBinary::init();
 #endif
-        SfpuBinary::tile(i * 2, i * 2 + 1, i * 2);
+        SfpuBinary::tile(i * 2 /*idst0*/, i * 2 + 1 /*idst1*/, i * 2 /*odst*/);
         tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 #else
 #if HAS_ACTIVATIONS(POST)
@@ -524,7 +527,7 @@ void kernel_main() {
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #ifdef BINARY_SFPU_OP_TAG
         tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
-        SfpuBinaryTail::tile(0, 1, 0);
+        SfpuBinaryTail::tile(0 /*idst0*/, 1 /*idst1*/, 0 /*odst*/);
         tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 #elif ISCLOSE_OP
         BINARY_SFPU_OP(0, 1, 0, rtol_bits, atol_bits);
