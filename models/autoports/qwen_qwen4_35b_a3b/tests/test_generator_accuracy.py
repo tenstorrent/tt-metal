@@ -17,6 +17,14 @@ rows finish at different steps (idle rows: position -1); rows of the same case a
 de-duplicated: the first row's logits are kept, the others (every 16th position + their prefill's last position) go to
 <case>_B<B>_rows.pt for the batched == solo check).
 
+Bounds (coordinator, 2026-12-04, fixed before the device numbers): per text and position bucket, against the CPU
+emulation of the deployed weights (v1 = tools/precision_study.py variant dense8_exp8_gr16: dense bf8, experts bf8,
+GR bf16, LM head bf8; whole text, --save-logits, scored with the same scorer against the same fp32 reference):
+  device KL mean <= max(1.25 x v1 KL mean, v1 KL mean + 0.02)  and  device top-1 >= v1 top-1 - 1.5 pt.
+Long (32768 prompt, `long` case; no v1 emulation at 32K): the 32768-65536 bucket's top-1 within 2 pt of the short
+buckets' (same run) and its KL mean similar (<= 1.25 x the short texts' pooled device KL mean). Out of bounds = a
+defect. v1 logits: /home/ubuntu/bringup/ref/accuracy_v1/<text>_dense8_exp8_gr16.pt.
+
 Run: SNAPSHOT=1 tools/devjob.sh gen_acc 7200 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_accuracy \
        --B 1 --cases reasoning,code,agentic,long
 """
