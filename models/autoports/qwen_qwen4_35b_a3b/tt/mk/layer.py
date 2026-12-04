@@ -23,6 +23,7 @@ import ttnn
 from . import gdn_ref as R
 from .builder import TILE, MkBuilder
 from .far_stage import DEFAULT_LANES, ArOut, FabricAllReduceStage, FarMatvec
+from .gdn_layout import in_proj_perm
 from .gdn_stage import GdnMk, GdnStage
 from .gr_stage import GrStream, GrWeights, add_gr_read, add_gr_write
 from .matvec import Matvec, OutL1, XFeed
@@ -65,7 +66,9 @@ class GdnLayerWeights:
             rows = torch.cat([qkv[512 * c : 512 * c + 512], qkv[2048 + 512 * c : 2048 + 512 * c + 512],
                               qkv[4096 + 1024 * c : 4096 + 1024 * c + 1024], z[1024 * c : 1024 * c + 1024],
                               a[8 * c : 8 * c + 8], bb[8 * c : 8 * c + 8]])  # fmt: skip
-            w_in.append(rows.T.contiguous())
+            # columns permuted (gdn_layout.in_proj_perm): the GDN reader DMAs the fp32 in_proj rows straight into
+            # its VEC tile (GdnMk in_perm, no scatter)
+            w_in.append(rows.T[:, in_proj_perm()].contiguous())
             w_out.append(o[:, 1024 * c : 1024 * c + 1024].T.contiguous())
         layer = {n: ck.text(p + n) for n in ("conv1d.weight", "A_log", "dt_bias", "norm.weight")}
         return GdnLayerWeights(L, w_in, w_out, [R.chip_slice(layer, c) for c in range(4)],
@@ -238,7 +241,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
         wait = (h.ple.done_key, h.ple.done_target)
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
-    in_dt = "bf16"  # TR 1 (32-B face rows): the GDN reader handles both faces in one 64-B chunk (521c5f9ae13)
+    in_dt = "fp32"  # in_perm: fp32 rows, columns permuted (GdnLayerWeights.load), DMA'd straight into the VEC tile
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
@@ -248,7 +251,8 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
-                        in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out"))  # fmt: skip
+                        in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
+                        in_perm=True))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=h.gdn.out_target))
     h.in_buf, h.out_buf = in_buf, out_buf
     _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
