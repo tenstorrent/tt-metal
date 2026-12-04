@@ -306,7 +306,7 @@ def test_packed_weight_too_short_for_shards_refused(device, expect_error):
     tt_x, _ = _sdxl_block_sharded_input(
         device, torch.rand((1, C, 32, 32), dtype=torch.bfloat16), ttnn.CoreGrid(y=8, x=8)
     )
-    with expect_error(ValueError, r"(?i)weight .*packed .*8 shard columns of 80 needs K >= 24"):
+    with expect_error(ValueError, r"(?i)weight .*packed .*8 shard columns of 80 needs K = 24"):
         ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=tt_w)
 
 

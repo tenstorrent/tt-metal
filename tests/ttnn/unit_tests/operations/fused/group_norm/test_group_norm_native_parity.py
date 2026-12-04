@@ -11,7 +11,6 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
     a different grid but returned wrong values, and refused block sharding in the other orientation.
   * a sharded memory_config on an interleaved input: the result is computed interleaved and moved there.
   * epsilon <= 0.
-  * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
   * zero-volume input: cloned to memory_config whatever inplace says, after the rank and num_groups checks native ran
     first.
   * bias without weight, plain or in native's packed layout, interleaved and sharded.
@@ -272,48 +271,30 @@ def test_zero_epsilon_constant_group(device):
     assert m["pcc"] >= pcc_min and m["rms"] <= rms_max and not (m["has_inf"] or m["has_nan"]), m
 
 
-# --- packed weight / bias with spare rows -------------------------------------------------------------------------
+# --- packed weight / bias row count -------------------------------------------------------------------------------
 
 
-def test_packed_affine_with_padding_rows(device):
-    """(1, 1, 3, 32) for C = 64: rows 0-1 are the 64 channels, row 2 is padding native never read."""
-    torch.manual_seed(0)
-    shape, G, C = (1, 1, 64, 64), 8, 64
-    x = torch.randn(shape).to(torch.bfloat16)
-    w = torch.randn(C).to(torch.bfloat16)
-    b = torch.randn(C).to(torch.bfloat16)
-    pad = torch.zeros(32, dtype=torch.bfloat16)
-    packed_w = _rm_weight(torch.cat([w, pad]).reshape(1, 1, 3, 32), device)
-    packed_b = _rm_weight(torch.cat([b, pad]).reshape(1, 1, 3, 32), device)
-    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
-
-    out = ttnn.group_norm(tt_x, G, weight=packed_w, bias=packed_b, epsilon=EPS, inplace=False)
-
-    plain = ttnn.group_norm(
-        tt_x,
-        G,
-        weight=_rm_weight(w.reshape(1, 1, 1, C), device),
-        bias=_rm_weight(b.reshape(1, 1, 1, C), device),
-        epsilon=EPS,
-        inplace=False,
-    )
-    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(plain))
-    check_output(
-        out,
-        torch_group_norm(x, G, gamma=w, beta=b, eps=EPS),
-        shape=list(shape),
-        dtype=BF16,
-        expected_layout=TILE,
-        tolerance=TOLERANCES[BF16],
-    )
-
-
-def test_packed_affine_too_few_rows_refused(device, expect_error):
-    """(1, 1, 1, 32) for C = 64: native read two rows, past the end of the tensor."""
-    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 64)), device, dtype=BF16, layout=TILE)
-    w = _rm_weight(torch.randn((1, 1, 1, 32)), device)
-    with expect_error(ValueError, r"(?i)weight .*packed .*needs K >= 2"):
-        ttnn.group_norm(tt_x, 8, weight=w, epsilon=EPS, inplace=False)
+@pytest.mark.parametrize("affine", ["weight", "bias"])
+@pytest.mark.parametrize("num_rows", [2, 6], ids=["narrower", "wider"])
+@pytest.mark.parametrize("placement", ["interleaved", "height_sharded", "block_sharded"])
+def test_packed_affine_row_count_mismatch_refused(device, expect_error, placement, num_rows, affine):
+    """(1, 1, K, 32) for C = 128 must have K = 4 on every placement here (4x4 block shards are 32 channels wide).
+    Native refuses any other K; so does the op."""
+    g = device.compute_with_storage_grid_size()
+    if g.x < 4 or g.y < 4:
+        pytest.skip("needs a 4x4 grid")
+    shape, G = (1, 1, 1024, 128), 4
+    memory_config = {
+        "interleaved": DRAM,
+        "height_sharded": shard_config((64, 128), (4, 4), HEIGHT, layout=TILE, dtype=BF16, device=device),
+        "block_sharded": block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device),
+    }[placement]
+    tt_x = create_ttnn_input_tensor(torch.rand(shape), device, dtype=BF16, layout=TILE, memory_config=memory_config)
+    rows = {"weight": 4, "bias": 4, affine: num_rows}
+    affines = {name: _rm_weight(torch.rand((1, 1, rows[name], 32)), device) for name in ("weight", "bias")}
+    gamma_beta = {"weight": "gamma", "bias": "beta"}[affine]
+    with expect_error(ValueError, rf"(?i){affine} \({gamma_beta}\) .*packed .*needs K = 4"):
+        ttnn.group_norm(tt_x, G, epsilon=EPS, memory_config=memory_config, inplace=False, **affines)
 
 
 # --- zero volume --------------------------------------------------------------------------------------------------

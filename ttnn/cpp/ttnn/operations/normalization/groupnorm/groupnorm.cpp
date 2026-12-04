@@ -97,12 +97,12 @@ std::optional<Tensor> unpack_native_affine(std::string_view name, const std::opt
     }
     const uint32_t stride = tt::round_up(chunk, kRow);
     const uint32_t count = C / chunk;
-    // Rows past the ones native read are padding and are ignored. Fewer rows than native read is refused: native
-    // read past the end of the tensor there, so there are no values to reproduce.
+    // Any other row count is packed for a different channel count or shard width, so there are no values to
+    // reproduce; native refuses it too.
     const uint64_t needed = static_cast<uint64_t>(count) * stride;
-    if (static_cast<uint64_t>(K) * kRow < needed) {
+    if (static_cast<uint64_t>(K) * kRow != needed) {
         throw std::invalid_argument(fmt::format(
-            "group_norm: {} ({}) of shape {} is read in the packed (1, 1, K, 32) layout, which for C={}{} needs K >= "
+            "group_norm: {} ({}) of shape {} is read in the packed (1, 1, K, 32) layout, which for C={}{} needs K = "
             "{}; pass a plain (1, 1, 1, {}) tensor",
             name,
             name == "weight" ? "gamma" : "beta",
