@@ -298,3 +298,46 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   B >= 8: the experts stage's own open items). The router path (x -> top-k on the readers) is ~8.5 us at B = 1, during
   which DRAM is idle: the shared expert (known before the router) could be streamed then (not done: the experts
   streamer takes its list after the top-k).
+
+## QSA stage (tt/mk/qsa_stage.py, kernels/stages/qsa_*.hpp; owner: QSA stage)
+- One program, 64 cores (8x8). Phases per step: prologue (indexer q + compressed key = PIX on the owner; q/k, v,
+  gates = PREST) -> barrier 1 -> score of the compressed keys + radix top-k (10/10/11-bit rounds, histograms
+  as atomics on the owner, ties by contributor order) -> barrier 2 -> attention partials over the selected groups ->
+  owner combine. Exact selection vs the oracle (incl. the --tie case); all tests in tests/test_mk_qsa.py.
+- Small-batch speed work (2026-12-04), in order. Times: device µs/step from the looped program (test --time; up to
+  p11 a QSA_DEBUG_TS build, p12 the plain build), floor = DRAM bytes at 512 GB/s:
+
+  | run | change | B=1 4K | B=1 32K | B=32 4K | B=32 32K |
+  |---|---|---|---|---|---|
+  | start | (committed stage) | 125.0 | 149.7 | 380 | 658 |
+  | p1 | top-k histogram sends iterate the touched bins only | 116.8 | 142.3 | 370 | 663 |
+  | p10 | prologue split (PIX first, PREST overlapped with score + top-k), compressed-key prefetch before barrier 1, multicast barrier release + top-k digits, early final top-k round, combine folds 1/l into W, helper cores run PREST at B <= NC/4 | 90.0 | 108.3 | 340 | 629 |
+  | p11 | attention gathers pipelined with NoC transaction ids, multicast over 1-2 rectangles, zero fills behind the input reads | 81.6 | 104.7 | 440 | 666 |
+  | p12 | two helpers per user at B <= NC/8 (q/k part, v/gates part), q / q_idx reads of rows 0-3 only, digit multicast only for >= 16 contributors (fixes the p11 B=32 regression) | 80.7 | 96.2 | 353 | 655 |
+  | floor | | 4.6 | 8.2 | 148 | 262 |
+
+  Expected gains were stated in the working log before each run, not here; measured gains: touched bins -8 / -7;
+  the p10 batch -27 / -34; p11 -8 / -4 (and +100 at B=32 from every owner multicasting); p12 -1 / -9 (B=1 4K
+  phases were then dominated by the serial chain below, not by the parts p12 shortened).
+- B=1 4K phase budget (p11, TS build, µs from launch, latest core): plan/load 3.5, indexer inputs 4.3, PIX TRISC
+  + q_idx ready 18.8, barrier 1 21.1, score issued 26.9, top-k 4 rounds of ~3 to 39.7, barrier 2 45.9, gathers
+  59.1, partials 69.4, combine ~12. At B=1 it is a chain of ~8 dependent phases, each a few µs of DRAM / NoC latency
+  plus a sync; 25 µs needs fewer phases, not faster ones.
+- Kernel config buffer: program = RT args + semaphores + CBs + the 5 kernel texts must fit 70688 B (the device's
+  kernel config size, set globally by worker_l1_size at mesh open). The stage is at ~69.5 KB: DM helpers are
+  out of line (noinline: rd/wr, CB calls, plan lookups), NoC coordinates packed 3 per RT word; `noinline` on TRISC
+  code costs (+12 KB on rmsnorm/rope), `optimize("Os")` breaks TRISC (ttinsn immediates). The debug timestamp
+  build (QSA_DEBUG_TS, test --phases; TRISC marks only with env QSA_TRISC_TS=1) is ~500 B over since p12: trim marks
+  or raise worker_l1_size to use it. Any new feature needs text found first.
+- Open: B=1 target 25 µs (stretch 15) not reached (80.7 / 96.2); B=32 32K at 0.40 of floor (target 0.6: score
+  ~220 µs, top-k ~140 µs dominated by round 2's per-key loops, attention ~240 µs). Not done: 8-row Q tiles, hi/lo
+  bf16 split of q_idx, per-core histogram reduction at B=32, score/top-k overlap, one-user-on-all-cores at B=1,
+  TRISC init hoisting. |gain-1| up to 1.9e-3 (B=8 33K) after the W' = W * 1/l fold (double TF32 rounding), still
+  within the checks.
+- Next levers (estimates, not built): B=1 merge barrier 2 into the top-k final broadcast (owners already know the
+  selection: send it with the final digit) -5 µs; score directly from the prefetched keys while PIX runs (needs
+  q_idx first, so overlap only of the key reads) -3 µs; gathers straight into the partial cores' CBs from DRAM
+  without the KVRM staging -5 µs; combine on the partial cores via a reduction tree -6 µs. Together ~20 µs: still
+  ~60 µs at B=1 4K; the 25 µs target needs a different decomposition (one user's groups across all cores with
+  no per-user owner chain: one score+select pass, one attention pass, one combine).
+- Hours: estimate 2.5 h; actual ~2.4 h (14:42Z - ~17:05Z) for p1-p12 plus the timing/test fixes.

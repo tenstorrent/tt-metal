@@ -246,8 +246,9 @@ FORCE_INLINE void ts_flush(const Ctx&, uint32_t) {}
 FORCE_INLINE volatile tt_l1_ptr uint32_t* sem(uint32_t id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
 }
+__attribute__((noinline)) void sem_inc(uint64_t addr, uint32_t v) { noc_semaphore_inc(addr, v); }
 __attribute__((noinline)) void sem_inc_local(uint32_t id) {
-    noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
+    sem_inc(get_noc_addr(get_semaphore(id)), 1);
     noc_async_atomic_barrier();
 }
 __attribute__((noinline)) void sem_wait_ge(uint32_t id, uint32_t v) {
@@ -303,12 +304,12 @@ FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
             noc_async_write_barrier();
         } else {
             for (uint32_t c = 1; c < x.a.NC; ++c) {
-                noc_semaphore_inc(x.core(c, get_semaphore(SEM_REL)), 1);
+                sem_inc(x.core(c, get_semaphore(SEM_REL)), 1);
             }
             noc_async_atomic_barrier();
         }
     } else {
-        noc_semaphore_inc(x.core(0, get_semaphore(SEM_BAR)), 1);
+        sem_inc(x.core(0, get_semaphore(SEM_BAR)), 1);
         noc_async_atomic_barrier();
         sem_wait_ge(SEM_REL, k);
     }
@@ -875,17 +876,17 @@ __attribute__((noinline)) void send_hist(
     const uint32_t own = x.kvb + KV_OWN;
     for (uint32_t i = 0; i < nt; ++i) {
         const uint32_t d = tl[i];
-        noc_semaphore_inc(x.core(owner, own + 4 * (fine_w + d)), h[d]);
+        sem_inc(x.core(owner, own + 4 * (fine_w + d)), h[d]);
         h[d] = 0;
         const uint32_t c = d >> 5;
         const uint32_t vc = hc[c];
         if (vc) {
-            noc_semaphore_inc(x.core(owner, own + 4 * (coarse_w + c)), vc);
+            sem_inc(x.core(owner, own + 4 * (coarse_w + c)), vc);
             hc[c] = 0;
         }
     }
     noc_async_atomic_barrier();
-    noc_semaphore_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
+    sem_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
 }
 
 __attribute__((noinline)) uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
@@ -991,7 +992,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
                 rep[3] = 0;
                 wr(x.scr + SCR_MISC, x.core(s.u, x.kvb + KV_OWN + 4 * (HREP + 4 * (x.a.me - first))), 16);
                 noc_async_write_barrier();
-                noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
+                sem_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
                 s.done = 1;
             }
         }
@@ -1016,7 +1017,7 @@ FORCE_INLINE void nc_score(Ctx& x) {
             wr(st, x.core(s.u, dst), 4 * ntot);
             noc_async_write_barrier();
         }
-        noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
+        sem_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
     }
     noc_async_atomic_barrier();
 }
@@ -1061,7 +1062,7 @@ FORCE_INLINE void nc_attend(Ctx& x) {
             }
         }
         noc_async_write_barrier();
-        noc_semaphore_inc(x.core(u, get_semaphore(SEM_PART)), 1);
+        sem_inc(x.core(u, get_semaphore(SEM_PART)), 1);
         ocb_pop_front(CB_MX, 1);
         ocb_pop_front(CB_L, 1);
         ocb_pop_front(CB_O, 8);
@@ -1174,12 +1175,12 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             if (x.a.me == 0) {
                 sem_wait_ge(x.a.xw_sem, x.a.xw_target);
                 for (uint32_t c = 0; c < p.B; ++c) {
-                    noc_semaphore_inc(x.core(c, get_semaphore(SEM_X)), 1);
+                    sem_inc(x.core(c, get_semaphore(SEM_X)), 1);
                     if (p.hlp) {
-                        noc_semaphore_inc(x.core(p.qcore(c), get_semaphore(SEM_X)), 1);
+                        sem_inc(x.core(p.qcore(c), get_semaphore(SEM_X)), 1);
                     }
                     if (p.hlp == 2) {
-                        noc_semaphore_inc(x.core(p.gcore(c), get_semaphore(SEM_X)), 1);
+                        sem_inc(x.core(p.gcore(c), get_semaphore(SEM_X)), 1);
                     }
                 }
                 noc_async_atomic_barrier();
@@ -1231,7 +1232,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             ocb_pop_front(CB_G, 8);
         }
         if (x.a.osrc != 0 && x.a.me < p.B) {  // builder mode: every owner slot signals (inactive users too)
-            noc_semaphore_inc(get_noc_addr(x.a.osrc >> 16, x.a.osrc & 0xFFFF, get_semaphore(x.a.o_sem)), 1);
+            sem_inc(get_noc_addr(x.a.osrc >> 16, x.a.osrc & 0xFFFF, get_semaphore(x.a.o_sem)), 1);
             noc_async_atomic_barrier();
         }
         if (it + 1 < args.loops) {
