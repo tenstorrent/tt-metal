@@ -121,3 +121,32 @@ none — no capitulation, no change outside the op directory, no pybind surface 
 - **`unpack_modes` risk (pass 1 #4 again):** legacy sets UnpackToDestFp32 on `ex_global_fp32` / `ex2pe_fp32` whenever the Float32 Welford path is on, regardless of the intermediate format. A bf16 intermediate with Float32 input would now be rejected by the Gen1 validator instead of silently running. Not hit by the test set.
 - **Not ported (outside scope):** `cb`-named identifiers and comments remain in `groupnorm_program_utils.{hpp,cpp}` (shared host helpers, also used by the dit op) and `groupnorm_device_operation.cpp` (off-limits).
 - **Legacy quirks preserved:** the first/last mcast-rectangle blocks again swap the *mid* group's start/end under `NOC_1` (inert on WH/BH); the writer's `page_size` CTA and the Welford writer's last RTA are unread, as legacy.
+
+---
+
+# Adversarial review (after pass 2)
+
+Read-only review of all three factories and every kernel they bind, against `fd2f1209496`. No bug that changes results on WH/BH was found, so no code changed. Checked: every named CTA/RTA value, every define against the legacy CTA it replaces, DFB sizes / formats / order, alias groups (incl. the `ex` → `ex_global` multicast address match), per-node RTAs, semaphores, compute config and unpack modes, cache-hit behaviour, the four `_metal2` forks against their originals (binding swaps only), and the dit op (still builds against the untouched originals; `zero_whole_cb` has no caller left). The recipe's citation grep and legacy-guard diff are clean; pre-commit passes on all changed files.
+
+Items for reviewers, none acting on WH/BH today:
+- **`out0` roles under `READER_REPACK` + `UNTILIZE_OUT` (interleaved).** With gamma or beta, compute both writes `out0` and untilizes from it, but it is bound PRODUCER only; the readers are bound CONSUMER yet only take its write pointer as repack scratch (`groupnorm_mcast_program_factory.cpp:915-917`, the same branch in no-mcast). The faithful labelling (compute self-loop plus the readers) fails the self-loop rule, the same gap as pass 1 #1. The path is unreachable today (see the brief), so it was left as is.
+- **Nominal reader roles on borrowed buffers (sharded).** `in0` is bound PRODUCER on the readers, which only read it under repack; `out0` is bound CONSUMER on the readers, which only write it under repack. Same class as pass 1 #3.
+- **Equal mcast group sizes now enforced.** `noc_coord_x` / `noc_coord_y` are declared with length `mcast_groups[0].size()` and filled per sender with `group.size()`; a group of a different size would now fail at run-args validation. Legacy read a fixed `mcast_groups[0].size()` entries, so such a case was already wrong; the grid maths makes all groups equal today.
+- **Welford sharded drops `ones` (c_26).** One bf16 tile less L1, and the DFBs after it move down by that much. No Welford kernel names it (as already listed in pass 1 Gap 2); noted again because it is the one place the L1 layout differs.
+- **Repack in0 / out0 sizing (sharded).** Under repack, `num_entries = aligned_size_per_bank / page_size` rounds down, so when a row is not a multiple of the L1 alignment the DFB can end up as much as one row short of the legacy CB's total. The kernels address those rows by pointer and never wrap, so behaviour is unchanged.
+- **Ruled out:** Welford with a caller-supplied `negative_mask` and row-major output (the sharded `out_rm` DFB is skipped when a negative mask is present) cannot reach the factory: `groupnorm_device_operation.cpp:381` rejects `negative_mask` with `use_welford`.
+
+---
+
+# Rebase onto #67872 (reader fills `ex_global` on every core)
+
+#67872 moved the group statistics hand-off so the reader is the only kernel that fills `ex_global` / `ex2_global` on every core: the sender compute now writes `ex` / `ex2`, and the sender reader copies that into its own `ex_global` and multicasts it to the receivers. `ex` / `ex2` got their own one-tile allocations (non-Welford). This removes the mixed-role problem (pass 1 Gap 1, pass 2 Gap 3).
+
+Changes on rebase:
+- **Sharded and mcast:** `ex_global` / `ex2_global` are bound reader PRODUCER, compute CONSUMER, which now matches what the kernels do. `ex` / `ex2` are separate one-tile DFBs (compute PRODUCER, reader CONSUMER), no longer aliased with the global buffers. The sender PRODUCER binding is no longer a placeholder.
+- **One core per mcast group (always in no-mcast; also handled in mcast):** compute still fills and drains `ex_global` / `ex2_global` itself, so those stay a compute self-loop, and the reader must not be bound to them. The sender reader now names them only under a new `READER_FILLS_EX_GLOBAL` define, which the mcast factory sets when `num_cores_per_mcast_group > 1`. The kernel `static_assert`s that the define matches `num_mcast_cores`.
+- **Also picked up from main:** #67211 (sharded negative-mask pack/unpack race), ported into the `FUSE_NEGATIVE_MASK` branch of `groupnorm_sharded_v2.cpp`.
+
+Remaining nominal roles (no effect on WH/BH, unchanged from earlier passes): `ex` / `ex2` in no-mcast (named by both kernels, untouched at run time), and the borrowed `in0` / `out0` reader roles under repack.
+
+Verification (WH n150, `validate_program_args` on, watcher on): gtests 5/5 passed; the pass 2 pytest set 1369 passed, 53 skipped, 1 failed (the same stale `test_validate_dram_grid[invalid_grid_for_padded_channels]`). The pass count is higher than before because main added tests (including #67211's short-shard negative-mask test).
