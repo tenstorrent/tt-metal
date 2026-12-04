@@ -7,6 +7,7 @@ from models.experimental.retinanet.tt.utils import (
     Conv2dNormActivation,
     activation_memory_config,
     conv2d_with_level_weights,
+    conv_math_fidelity,
     cls_logits_slice_config,
     group_norm_grid,
     head_conv_config,
@@ -130,11 +131,14 @@ def ttnn_retinanet_classification_head(
 
     grid_size = group_norm_grid(device)
 
+    fp32_dest_acc_en = model_config.get("FP32_DEST_ACC_EN", True)
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=model_config.get("MATH_FIDELITY", ttnn.MathFidelity.HiFi4),
+        math_fidelity=conv_math_fidelity(
+            device, model_config.get("MATH_FIDELITY", ttnn.MathFidelity.HiFi4), fp32_dest_acc_en
+        ),
         math_approx_mode=model_config.get("MATH_APPROX_MODE", False),
-        fp32_dest_acc_en=model_config.get("FP32_DEST_ACC_EN", True),
+        fp32_dest_acc_en=fp32_dest_acc_en,
         packer_l1_acc=model_config.get("PACKER_L1_ACC", False),
     )
 

@@ -19,6 +19,14 @@ def reduced_grid(device):
     return grid.x * grid.y < FULL_PLAN_MIN_CORES
 
 
+def conv_math_fidelity(device, math_fidelity, fp32_dest_acc_en):
+    """``math_fidelity``, except HiFi3 for HiFi4 with fp32 accumulation on Wormhole, whose HiFi4 +
+    fp32 dest can give wrong results; conv2d's own default makes the same choice."""
+    if fp32_dest_acc_en and math_fidelity == ttnn.MathFidelity.HiFi4 and ttnn.device.is_wormhole_b0(device):
+        return ttnn.MathFidelity.HiFi3
+    return math_fidelity
+
+
 def activation_memory_config(device):
     """Where layer outputs live: L1 on the full grid, DRAM on a reduced one."""
     return ttnn.DRAM_MEMORY_CONFIG if reduced_grid(device) else ttnn.L1_MEMORY_CONFIG
@@ -32,6 +40,8 @@ def activation_memory_config(device):
 BBOX_REG_SLICE_CONFIG = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=4)
 # On a reduced grid the heads' final convs run in the height slices conv2d chooses.
 REDUCED_GRID_SLICE_CONFIG = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=0)
+# torchvision's head GroupNorm epsilon; ttnn.group_norm's default is smaller.
+GROUP_NORM_EPSILON = 1e-5
 
 
 def bbox_reg_slice_config(device):
@@ -291,7 +301,7 @@ class TTConv2D:
         )
         compute_config = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=self.model_config["MATH_FIDELITY"],
+            math_fidelity=conv_math_fidelity(device, self.model_config["MATH_FIDELITY"], self.fp32_dest_acc_en),
             fp32_dest_acc_en=self.fp32_dest_acc_en,
             packer_l1_acc=self.packer_l1_acc,
             math_approx_mode=self.math_approx_mode,
@@ -351,7 +361,11 @@ class TTConv2D:
         )
 
         if self.is_reshape:
-            output_tensor = ttnn.to_memory_config(output_tensor, activation_memory_config(device))
+            # The full grid keeps a DRAM output where conv2d left it and unshards an L1 one.
+            if reduced_grid(device):
+                output_tensor = ttnn.to_memory_config(output_tensor, ttnn.DRAM_MEMORY_CONFIG)
+            elif output_tensor.is_sharded():
+                output_tensor = ttnn.sharded_to_interleaved(output_tensor, ttnn.L1_MEMORY_CONFIG)
             output_tensor = ttnn.to_layout(output_tensor, ttnn.TILE_LAYOUT)
             output_tensor = ttnn.reshape(
                 output_tensor, (input_tensor.shape[0], _out_height, _out_width, output_tensor.shape[-1])
@@ -540,6 +554,7 @@ class Conv2dNormActivation:
         x_normalized = ttnn.group_norm(
             x_flat,
             num_groups=self.num_groups,
+            epsilon=GROUP_NORM_EPSILON,
             input_mask=self.input_mask,
             weight=self.norm_weight,
             bias=self.norm_bias,
