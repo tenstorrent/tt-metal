@@ -99,6 +99,46 @@ def test_qwen3_has_no_tensor_parallel(tmp_path, expect_error):
         check_hf(tmp_path, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR)
 
 
+def test_a_tensor_parallel_split_the_model_cannot_take_is_refused_without_a_device(tmp_path, expect_error):
+    _llama(tmp_path)  # 4 attention heads, 2 key/value heads
+    check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=2)
+    with expect_error(ValueError, "key/value heads must be divisible by TP size"):
+        check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=4)
+
+
+def test_a_quantized_checkpoint_is_refused_without_a_device(tmp_path, expect_error):
+    _llama(tmp_path)
+    tensors = {}
+    for path in tmp_path.glob("*.safetensors"):
+        tensors.update(safetensors_numpy.load_file(str(path)))
+        path.unlink()
+    name = "model.layers.0.mlp.down_proj.weight"
+    tensors[name] = tensors[name].astype(np.int8)  # the shape of the float weight, as some quantizations keep it
+    safetensors_numpy.save_file(tensors, str(tmp_path / "model.safetensors"))
+    with expect_error(RuntimeError, f"{name}: stored as I8"):
+        check_hf(tmp_path, max_sequence_length=64)
+
+    config = json.loads((tmp_path / "config.json").read_text())
+    config["quantization_config"] = {"quant_method": "fp8"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with expect_error(ValueError, r"quantized checkpoints \(fp8\) are not supported"):
+        check_hf(tmp_path, max_sequence_length=64)
+
+
+@pytest.mark.parametrize(
+    "settings,message",
+    [({"rank": 0}, "rank must be positive"), ({"alpha": 0}, "alpha must be positive"), ({"dropout": 1.0}, "dropout")],
+)
+def test_hf_lora_refuses_settings_no_adapter_has(expect_error, settings, message):
+    with expect_error(ValueError, message):
+        HfLora(("q_proj",), **settings)
+
+
+def test_the_collate_options_are_keyword_only(expect_error):
+    with expect_error(TypeError, "positional"):
+        sft_collate_fn([{"input_ids": [1, 2], "labels": [2, 3]}], 32, 0, None)
+
+
 # ── Device ──
 
 
@@ -131,6 +171,24 @@ def test_from_hf_builds_a_qwen3(tmp_path):
 
 
 @pytest.mark.requires_device
+def test_a_load_that_leaves_a_parameter_at_its_initial_value_is_refused(tmp_path, monkeypatch, expect_error):
+    """Qwen3's loader leaves a parameter its table doesn't map at its initial value (a LoRA adapter, say). The base
+    model from_hf loads has none, so one left at init is a weight the checkpoint lacks, and would train from noise."""
+    import ttml.models.qwen3.safetensors_loader as qwen3_loader
+
+    _qwen3(tmp_path, tied=True)
+    full = qwen3_loader.hf_layout
+
+    def short_one(config, parameter_names=None, root="Qwen3"):
+        layout = full(config, parameter_names, root)
+        return {name: layout[name] for name in sorted(layout)[1:]}
+
+    monkeypatch.setattr(qwen3_loader, "hf_layout", short_one)
+    with expect_error(RuntimeError, "has no tensor for 1 parameters of the model"):
+        from_hf(tmp_path, max_sequence_length=32)
+
+
+@pytest.mark.requires_device
 def test_a_short_batch_is_padded_with_masked_rows():
     examples = [{"input_ids": [1, 2, 3, 4], "labels": [-100, 3, 4, 5]} for _ in range(3)]
     batch = sft_collate_fn(examples, max_seq_len=32, pad_token_id=0, batch_size=4)
@@ -149,6 +207,8 @@ def test_pad_to_gives_every_batch_one_tile_aligned_length(expect_error):
     assert batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32)[0, 0, 3:].sum() == 0, "the padding takes no loss"
     with expect_error(ValueError, "shorter than"):
         sft_collate_fn([{"input_ids": list(range(40)), "labels": list(range(40))}], 64, 0, pad_to=32)
+    with expect_error(ValueError, "longer than max_seq_len"):
+        sft_collate_fn(examples, 32, 0, pad_to=64)
 
 
 @pytest.mark.requires_device
