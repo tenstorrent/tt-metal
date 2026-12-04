@@ -168,6 +168,10 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
         gx, gy = b.grid
         used = set(b.rect_cores) | {PRODUCER} | set(lanes)
         cores = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in used][: args.lcfg_cores]
+    if args.lcfg_rect_idle:  # the reader rectangles' idle cores (x_land only; GDN's guests) join the QSA role
+        extra = b.rect_idle_cores(exclude=cores)
+        cores = cores + extra[: 64 - len(cores)]
+        print(f"   layer-cfg: QSA on {len(cores)} cores ({len(extra)} idle rectangle cores available)")
     gen = torch.Generator().manual_seed(77 + B)
     nd = st.ndev
     w_in = [torch.randn(2048, R.XW, generator=gen) / 2048**0.5 for _ in range(nd)]
@@ -411,6 +415,7 @@ def main():
         help="the stage wired as in layer.py build_qsa_layer (1x4 mesh, qkv matvec -> x, out -> o feed)",
     )
     ap.add_argument("--lcfg-cores", type=int, default=0, help="--layer-cfg: QSA on the first N row-major cores instead")
+    ap.add_argument("--lcfg-rect-idle", action="store_true", help="--layer-cfg: + the rectangles' idle cores")
     ap.add_argument("--x-split", type=int, default=1, help="--layer-cfg: x over the first N QSA cores (XL1 ncores)")
     ap.add_argument(
         "--kc-pages", type=int, default=None, help="builder: QsaMk CB_KC ring pages (default 32 at B=1, else 16)"
