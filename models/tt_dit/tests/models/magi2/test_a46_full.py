@@ -26,6 +26,9 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     _ckpt,
     _pcc,
 )
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (  # noqa: F401 - collected here too (final numbers)
+    test_full_size_step_time,
+)
 
 
 def _full_inputs(pipe, model, seconds):
@@ -206,6 +209,7 @@ def _switches(model):
     sw["lpexactnorm"] = (lambda on: model.set_low_precision(**model.low_precision_env("FUSED_NORM=0" if on else "")),
                          lambda: [str(model.low_precision.get("fused_norm")) if model.low_precision else None,
                                   all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
+    sw["xrmag4"] = (lambda on: tm.XRMAG4.update(on=on), lambda: dict(tm.XRMAG4))
     group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
     sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
@@ -280,7 +284,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi", "lpexactnorm"))  # back to the default (a46's items: on; LP candidates: off)
+            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4"))  # back to the default (on, candidates off)
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")

@@ -105,6 +105,8 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
 # both kernels above. Bit-identical; 0.560-0.584 -> 0.508-0.510 s per CFG step (job 251657). MAGI2_EXPIDX=0 to turn off.
 EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
+# a46: the MoE x all-gather row-major with 4 rows per page (see CoreMultiHeadMoE.forward); opt-in MAGI2_XRMAG4=1
+XRMAG4 = {"on": os.environ.get("MAGI2_XRMAG4", "0") == "1"}
 # Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
 # of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
@@ -1592,7 +1594,23 @@ class CoreMultiHeadMoE(Module):
         from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
 
-        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        x_all = None
+        r_loc = x_heads.shape[2]
+        if (XRMAG4["on"] and self.fused_experts and EXPIDX["on"] and COMBINE_KERNEL["on"] and self._use_expk()
+                and self.lp_expk_fidelity is None and not NAN_WATCH["on"] and r_loc % 128 == 0):  # fmt: skip
+            # a46: this device's rows untilized (1/8 of x_all) and gathered row-major, 4 rows per 2 KB page (a
+            # free view), instead of the gathered tiles untilized in _fused_experts (bit-identical rows)
+            try:
+                xr = ttnn.reshape(ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT), [1, hl, r_loc // 4, 4 * d])
+                g = lm.all_gather(lay.ccl_manager, xr, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+                x_all = ttnn.reshape(g, [1, hl, g.shape[2] * 4, d])
+            except Exception as e:  # noqa: BLE001 - any rejection: the tiled all-gather from then on
+                XRMAG4["on"] = False
+                logger.warning(f"row-major MoE all-gather failed, gathering tiles: {type(e).__name__}: {e}")
+                x_all = None
+        if x_all is None:
+            x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis,
+                                  use_hyperparams=CCL_HYPER["on"])  # fmt: skip
         w_bf16 = to_bf16(weights)
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
@@ -1603,6 +1621,8 @@ class CoreMultiHeadMoE(Module):
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
         mask = ttnn.gtz(wl)
+        if x_all.layout != ttnn.TILE_LAYOUT and not expert_kernel.index_supported(wl):
+            x_all = ttnn.to_layout(x_all, ttnn.TILE_LAYOUT)  # (XRMAG4, but the routing-index path is not taken)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
             _canary("weights", wl.device())
             combined = self._fused_experts(x_all, wl, mask)
