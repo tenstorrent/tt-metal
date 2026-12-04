@@ -17,6 +17,11 @@ MARKER = "marker"
 # Zones that use bare ZONE_SCOPED (no entry rendezvous), exempt from the cross-thread ordering invariant.
 NON_RENDEZVOUS_MARKERS = frozenset({"UNINIT"})
 
+# A KERNEL zone that contains an UNINIT zone measures more than one that does not, so its rows get their own
+# marker and a baseline recorded without UNINIT cannot match them.
+KERNEL_MARKER = "KERNEL"
+KERNEL_WITH_UNINIT_MARKER = "KERNEL_WITH_UNINIT"
+
 FORMAT_HEADERS = (
     "formats.input_A",
     "formats.input_B",
