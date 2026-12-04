@@ -31,7 +31,10 @@ void kernel_main() {
     const auto buf_acc = TensorAccessor(buf_args, buf_addr, TROW_BYTES);
     const auto out_acc = TensorAccessor(out_args, out_addr, ROW_BYTES);
     const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
-    const uint32_t done = get_semaphore(RC_DONE_SEM);
+    // per-item done counters on the senders (persistent L1, same address on each sender core; the sender clears each
+    // after use): a core may run items ahead of others, so one running count would not say an item is complete
+    const uint32_t done = get_common_arg_val<uint32_t>(3 + 4 * L);
+    uint32_t idx[2] = {0, 0};
 
     Noc noc;
     CircularBuffer cbo(cb_out);
@@ -59,9 +62,10 @@ void kernel_main() {
             for (uint32_t l = 0; l < L; ++l) {
                 const uint32_t x = get_common_arg_val<uint32_t>(3 + 2 * (dir * L + l));
                 const uint32_t y = get_common_arg_val<uint32_t>(4 + 2 * (dir * L + l));
-                noc_semaphore_inc(get_noc_addr(x, y, done), 1);
+                noc_semaphore_inc(get_noc_addr(x, y, done + 4 * idx[dir]), 1);
             }
             noc_async_atomic_barrier();
+            ++idx[dir];
         }
     }
 }

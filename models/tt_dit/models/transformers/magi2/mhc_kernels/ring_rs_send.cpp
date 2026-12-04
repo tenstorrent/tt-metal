@@ -44,7 +44,9 @@ void kernel_main() {
     const uint32_t gate_x = get_common_arg_val<uint32_t>(1), gate_y = get_common_arg_val<uint32_t>(2);
     const uint32_t slot_base = get_common_arg_val<uint32_t>(3);
     const uint32_t r = get_common_arg_val<uint32_t>(4);
-    volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DONE_SEM));
+    // per-item done counters (persistent L1, common arg 5), cleared after use
+    volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(5));
+    (void)DONE_SEM;
 
     constexpr uint32_t HDR_STRIDE = (PACKET_HEADER_MAX_SIZE + 31) & ~31u;
     Noc noc;
@@ -66,10 +68,11 @@ void kernel_main() {
         if (it.k == S - 1 || (it.p < RC_C ? 0u : 1u) != dir) {
             continue;
         }
-        ++idx;
         do {
             invalidate_l1_cache();
-        } while (*done < idx * RC_NC);
+        } while (done[idx] < RC_NC);
+        done[idx] = 0;
+        ++idx;
         const uint32_t n = it.m > l ? (it.m - l + L - 1) / L : 0;  // this link's tiles: m = l + j L
         auto read_bank = [&](uint32_t b, uint32_t j0) {
             for (uint32_t q = 0; q < K && j0 + q < n; ++q) {

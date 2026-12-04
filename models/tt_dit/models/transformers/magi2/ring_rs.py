@@ -41,6 +41,8 @@ def supported(layout, n: int, d: int, pack1: int) -> bool:
     if layout.sp < 2 or layout.ccl_manager.topology != ttnn.Topology.Ring or not pack1 or d != 256:
         return False
     r = n // layout.sp
+    if RS["parts"] * (layout.sp - 1) > 32:  # per-direction done counters
+        return False
     grid = layout.mesh_device.compute_with_storage_grid_size()
     return r % TILE == 0 and (r // TILE) >= 2 * RS["parts"] and grid.y > 2 * layout.ccl_manager.num_links
 
@@ -56,6 +58,22 @@ def _slots(mesh_device, gate: ttnn.CoreCoord, words: int) -> ttnn.Tensor:
             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
                                             ttnn.ShardSpec(core, [1, words], ttnn.ShardOrientation.ROW_MAJOR)))  # fmt: skip
+        ttnn.synchronize_device(mesh_device)
+    return t
+
+
+def _done(mesh_device, grid, nsend: int) -> ttnn.Tensor:
+    """Per-item done counters: [nsend, 32] uint32 in L1, one shard (row) per sender core (same address on each)."""
+    key = ("done", id(mesh_device), nsend)
+    t = _STATE.get(key)
+    if t is None:
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(grid.x - 1, grid.y - nsend),
+                                                  ttnn.CoreCoord(grid.x - 1, grid.y - 1))])  # fmt: skip
+        t = _STATE[key] = ttnn.from_torch(
+            torch.zeros(nsend, 32, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                            ttnn.ShardSpec(cores, [1, 32], ttnn.ShardOrientation.ROW_MAJOR)))  # fmt: skip
         ttnn.synchronize_device(mesh_device)
     return t
 
@@ -93,9 +111,10 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     rc = RS["parts"]
     slots = _slots(mesh, gate, s_ring * 2 * rc * links)
     buf = _buf(mesh, hl * n, d)
+    done = _done(mesh, grid, 2 * links)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([hl * r_rows, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    io = [y, r2_all, cnt, ltab, info, buf, slots, out]
+    io = [y, r2_all, cnt, ltab, info, buf, slots, done, out]
     key = ("r2rs", id(mesh), y.shape[0], d, hl, n, p_chunks, top_k, rc, RS["send_k"], pack1,
            repr([str(t.memory_config()) for t in io]))  # fmt: skip
     hit = _PROGS.get(key)
@@ -106,9 +125,9 @@ def combine_rs(layout, y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.T
     for (_, prog), r in zip(mesh_prog, per_prog):
         prog.kernels[0].common_runtime_args = a[:6] + [r]
         wk = prog.kernels[1]
-        wk.common_runtime_args = [a[5], a[7], r, *wk.common_runtime_args[3:]]
+        wk.common_runtime_args = [a[5], a[8], r, *wk.common_runtime_args[3:-1], a[7]]
         sk = prog.kernels[3]
-        sk.common_runtime_args = [a[5], *sk.common_runtime_args[1:3], a[6], r]
+        sk.common_runtime_args = [a[5], *sk.common_runtime_args[1:3], a[6], r, a[7]]
         gk = prog.kernels[4]
         gk.common_runtime_args = [a[6], *gk.common_runtime_args[1:]]
     RS["calls"] += 1
@@ -123,7 +142,7 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1):
 
     mesh = layout.mesh_device
     s_ring, links, sp_axis = layout.sp, layout.ccl_manager.num_links, layout.sp_axis
-    y, r2_all, cnt, ltab, info, buf, slots, out = io
+    y, r2_all, cnt, ltab, info, buf, slots, done, out = io
     grid = mesh.compute_with_storage_grid_size()
     gx, gy = grid.x, grid.y
     nsend = 2 * links
@@ -209,9 +228,9 @@ def _build(layout, io, hl, n, d, p_chunks, top_k, rc, gate, pack1):
                 send_rt[core.x][core.y] = [k // 2, k % 2]
             kernels = [
                 kd("reader_r2rs.cpp", work, reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor()),
-                kd("writer_r2rs.cpp", work, writer_ct, [0, 0, r, *sender_noc], ttnn.WriterConfigDescriptor()),
+                kd("writer_r2rs.cpp", work, writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor()),
                 kd("compute_r2rs.cpp", work, compute_ct, [], compute_cfg),
-                kd("ring_rs_send.cpp", send_cores, send_ct, [0, gate_noc.x, gate_noc.y, 0, r],
+                kd("ring_rs_send.cpp", send_cores, send_ct, [0, gate_noc.x, gate_noc.y, 0, r, 0],
                    ttnn.WriterConfigDescriptor(), rt=send_rt),
                 kd("ring_rs_gate.cpp", gate_cores, gate_ct, [0, r, *corners, gate_noc.x, gate_noc.y],
                    ttnn.ReaderConfigDescriptor()),
