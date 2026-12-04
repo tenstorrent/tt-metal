@@ -44,18 +44,18 @@ tt_cxy_pair host_target(const metal_SocDescriptor& soc, ChipId chip, const tt::u
     return tt_cxy_pair(chip, t.x, t.y);
 }
 
-uint32_t read_reg(const metal_SocDescriptor& soc, ChipId chip, const tt::umd::CoreCoord& core, uint64_t addr) {
+uint32_t read_reg(const Cluster& cluster, ChipId chip, const tt::umd::CoreCoord& core, uint64_t addr) {
     const tt::umd::NocIdSwitcher noc0(tt::umd::NocId::NOC0);
     uint32_t value = 0;
-    MetalContext::instance().get_cluster().read_reg(&value, host_target(soc, chip, core), addr);
+    cluster.read_reg(&value, host_target(cluster.get_soc_desc(chip), chip, core), addr);
     return value;
 }
 
 std::vector<uint32_t> read_words(
-    const metal_SocDescriptor& soc, ChipId chip, const tt::umd::CoreCoord& core, uint64_t addr, uint32_t bytes) {
+    const Cluster& cluster, ChipId chip, const tt::umd::CoreCoord& core, uint64_t addr, uint32_t bytes) {
     const tt::umd::NocIdSwitcher noc0(tt::umd::NocId::NOC0);
     std::vector<uint32_t> words;
-    MetalContext::instance().get_cluster().read_core(words, bytes, host_target(soc, chip, core), addr);
+    cluster.read_core(words, bytes, host_target(cluster.get_soc_desc(chip), chip, core), addr);
     return words;
 }
 
@@ -83,7 +83,8 @@ std::vector<NocEndpoint> get_endpoints(
     const EndpointOptions& o) {
     TT_FATAL(mesh_device.impl().is_local(device_coord), "device {} is not local", device_coord);
     const ChipId chip = mesh_device.impl().get_device(device_coord)->id();
-    auto& context = MetalContext::instance();
+    // The MetalContext that owns mesh_device (not the default context, which may be another cluster).
+    auto& context = mesh_device.impl().metal_context();
     const auto& cluster = context.get_cluster();
     const auto& soc = cluster.get_soc_desc(chip);
     std::vector<NocEndpoint> out;
@@ -106,7 +107,7 @@ std::vector<NocEndpoint> get_endpoints(
             e.nocs = {!(preferred & 1), !(preferred & 3)};
             for (uint32_t noc = 0; noc < 2; noc++) {
                 if (e.nocs[noc]) {
-                    const uint32_t cfg = read_reg(soc, chip, core, NIU_CFG_0[noc]);
+                    const uint32_t cfg = read_reg(cluster, chip, core, NIU_CFG_0[noc]);
                     TT_FATAL(
                         (cfg >> NIU_CFG_0_AXI_SUBORDINATE_ENABLE) & 1,
                         "GDDR NIU at {} is still in stream mode from an earlier DRISC run: reset the chip",
@@ -152,13 +153,13 @@ std::vector<NocEndpoint> get_endpoints(
             refuse(o.arc, watcher_reason);
         } else {
             // Read 64 B-aligned words from inside the telemetry table's tag list.
-            const uint32_t table = read_reg(soc, chip, arcs.front(), ARC_TELEMETRY_TABLE_PTR);
-            const uint32_t entries = table ? read_words(soc, chip, arcs.front(), uint64_t(table) + 4, 4).at(0) : 0;
+            const uint32_t table = read_reg(cluster, chip, arcs.front(), ARC_TELEMETRY_TABLE_PTR);
+            const uint32_t entries = table ? read_words(cluster, chip, arcs.front(), uint64_t(table) + 4, 4).at(0) : 0;
             NocEndpoint e = endpoint(EndpointKind::ARC, soc, arcs.front());
             e.address = (table + READ_ONLY_BYTES - 1) / READ_ONLY_BYTES * READ_ONLY_BYTES;
             if (table && entries <= 4096 &&
                 uint64_t(e.address) + READ_ONLY_BYTES <= uint64_t(table) + 8 + 4ull * entries) {
-                e.expected = read_words(soc, chip, arcs.front(), e.address, READ_ONLY_BYTES);
+                e.expected = read_words(cluster, chip, arcs.front(), e.address, READ_ONLY_BYTES);
                 out.push_back(std::move(e));
             } else {
                 refuse(
@@ -176,7 +177,7 @@ std::vector<NocEndpoint> get_endpoints(
         } else if (o.packet_bytes % 64 != 0 || o.packet_bytes > 4096) {
             // Whole 64 B lines (LIM ECC), and no 16 KB writes, which can hang an L2CPU tile.
             refuse(o.l2cpu, "X280 destinations need NOC_TEST_PACKET_SIZE of at most 4096, in multiples of 64");
-        } else if (const uint32_t reset = arcs.empty() ? 0xFF : read_reg(soc, chip, arcs.front(), ARC_L2CPU_RESET);
+        } else if (const uint32_t reset = arcs.empty() ? 0xFF : read_reg(cluster, chip, arcs.front(), ARC_L2CPU_RESET);
                    (reset & 0xF0) != 0) {
             refuse(
                 o.l2cpu,
@@ -187,7 +188,7 @@ std::vector<NocEndpoint> get_endpoints(
                     reset));
         } else {
             for (size_t i = 0; i < l2cpus.size(); i++) {
-                const uint32_t ways = read_reg(soc, chip, l2cpus[i], L2CPU_L3_WAY_ENABLE) & 0xF;
+                const uint32_t ways = read_reg(cluster, chip, l2cpus[i], L2CPU_L3_WAY_ENABLE) & 0xF;
                 const uint32_t lim_end = L2CPU_LIM_BASE + (15 - ways) * 128 * 1024;
                 NocEndpoint e = endpoint(EndpointKind::L2CPU, soc, l2cpus[i]);
                 e.index = static_cast<int>(i);
