@@ -215,12 +215,24 @@ FORCE_INLINE void hd_topk() {
             for (uint32_t f = 0; f < 2; ++f) {
                 const uint32_t* p = reinterpret_cast<const uint32_t*>(lbuf + i * C::LTB + (row + f * 256) * 4);
                 const uint32_t b0 = base + f * 16;
+                // the 16 loads issue back to back (no store in between), then one compare per row of 16
+                uint32_t v[16];
 #pragma GCC unroll 16
                 for (uint32_t c = 0; c < 16; ++c) {
-                    const uint32_t k = hd::key_of(p[c]);
-                    if (__builtin_expect(k >= tk, 0)) {
-                        t.push(k, b0 + c);
-                        tk = t.tk;
+                    v[c] = p[c];
+                }
+                uint32_t mx = 0;
+#pragma GCC unroll 16
+                for (uint32_t c = 0; c < 16; ++c) {
+                    v[c] = hd::key_of(v[c]);
+                    mx = v[c] > mx ? v[c] : mx;
+                }
+                if (__builtin_expect(mx >= tk, 0)) {
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        if (v[c] >= tk) {
+                            t.push(v[c], b0 + c);
+                            tk = t.tk;
+                        }
                     }
                 }
             }
