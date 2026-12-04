@@ -211,3 +211,21 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
 - Run 4689 (light wake, 20:23 PST 12-03): the probe without an argument exits 0: ex4 20 of 20, ex2 8 of 8, the pair 12 of
   12 scored; lists ended 3 of 3. The wait is over. Handed off `waiting`, retry_after_s 0, wake_tier standard: the next
   run does steps 2-4 above (tables, pages, the pair's VBench row, the final hand-off). Nothing else changed.
+- Run 4690 (final run, 20:25-20:40 PST 12-03): steps 2-4 done.
+  - `ks1280.py table` and `page` rebuilt with the VBench rows. E11 holds on ex4 (10 of 10 pairs; arm minus base:
+    subject +0.0000, background +0.0007, imaging +0.0021, motion +0.0003) and on ex2 (4 of 4 pairs; +0.0039, -0.0015,
+    +0.0035, +0.0007). E11 cannot turn a MISS into a pass: ex4 MISS and ex2 MISS stand, no stream pick, no note to sulphur.
+  - The pair's VBench row: `web-8plus3/rows/vbench.txt` (12 of 12 clips), in `TABLE-8P3.txt` and on the pair's page
+    (`k8p3.py vbench`, commits 907fa48f30c0 and 02479a817570). For information only by RULE-8P3; the pair stays a MISS.
+  - Background rows of arm S (E10, ex4 and ex2) are on the sheet `/home/smarton/fasth3/private/background-stability/index.html`
+    as a marked section (`bgsheet1280.py`, commit c2d56104aeb3; a rerun replaces the section; the sheet as it was is
+    `euler/bg-sheet-before-t1280.html`).
+  - Final hand-off: `state/runs/4690/mkresult.py <notes commit>` (made by `mk_mkresult.py` from run 4673's script plus
+    `tail.py.txt`): status done, 65 message lines, first line says it is the task's final result.
+  - Order entry o379: a milestone receipt for this task's part (the shimmer itself is not fixed, the entry stays open).
+  - 4 of 5 blx04 jobs ended (542, 543, 553, 557; 16.6 of 50 box-minutes). No further device job. Exabox scoring jobs
+    254515, 254521, 254569 ended rc 0; nothing of this task runs there.
+
+## Next step (after run 4690)
+None: the task is done. A next check (where the 8+3 head dip enters under the Euler step) is a proposal in the
+hand-off's `followups`; it starts only if the coordinator finds an order that covers it.
