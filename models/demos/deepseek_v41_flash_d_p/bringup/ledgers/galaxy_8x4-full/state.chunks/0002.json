@@ -7534,6 +7534,39 @@
    "PL.5#test_packed_walls.6.0": "PASS"
   }
  },
+ "PL.5S": {
+  "attempts": 0,
+  "duration_s": 289.3,
+  "history": [
+   {
+    "reused": [
+     "PL.5S#test_determinism"
+    ],
+    "s": 289.3,
+    "status": "PASS",
+    "t": "2026-12-04T23:17:14"
+   }
+  ],
+  "last_run": "2026-12-04T23:17:11",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.5S.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "PL.5S#test_determinism"
+   ],
+   "units": {
+    "PL.5S": "7d2b3035900807ff",
+    "PL.5S#test_determinism": "59b83821e890930a"
+   }
+  },
+  "started": "2026-12-04T23:12:21",
+  "status": "PASS",
+  "units": {
+   "PL.5S": "PASS",
+   "PL.5S#test_determinism": "PASS"
+  }
+ },
  "PM.1": {
   "ab_pending": null,
   "agent": {

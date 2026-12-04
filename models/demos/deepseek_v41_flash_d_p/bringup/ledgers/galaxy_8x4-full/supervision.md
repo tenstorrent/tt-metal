@@ -233,3 +233,11 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - 22:4x GE.3 (one-segment history through the engine, on GE.2 + OP.1) REJECTED (overseer): device -0.6..-1.9 ms at 917k / 1M but walls +0.9..+1.9 ms (slower in 62-77 of 96 shuffled pairs, p 0.006..2e-9): fails its own condition; orchestrator single-wall A/B neutral (+-0.8k). Second attempt at this route; the 1x8k device gap at 1M (~1-2 ms, walls at parity) stays. Next: PL.5 / PL.5S / PL.6 (ladders), then pages + push. RAM 50 GB with the model held.
 - 22:5x GE.3 reverted (d40aa144adb); PL.5 running. OWNER asked why the engine tables are host-built: only the row count per source changes per chunk; the Python rebuild every chunk breaks the 'no per-chunk host derivation' serving rule. Pending DT.1 (device-derived engine table + packed gather plan values, GATHER_TABLE_SOURCE) after PL.6 (does not move the ladder numbers). Open owner question: engine always on (drop the 393k threshold, delete the short-history plan) ~2 agent-hours, < 1 ms: asked.
 - 23:0x OWNER: if the on-device table (DT.1) pays off, test the gather engine always on. Pending EA.1 (GATHER_ENGINE_ALWAYS; keep if walls within ~0.5 ms in every cell, then delete the short-history plan + thresholds), applied once DT.1 is accepted.
+- 23:08 PL.5 PASS -> e0cfb7a6127 (every 8192 packing, 7 positions, steady / resumed, layers 0-20). k tok/s steady / resumed at 50k 128k 136k 256k 512k 768k 1M:
+  1x8k: 92.0/88.3 88.0/87.4 90.9/87.3 85.2/82.1 82.4/81.0 75.0/71.9 72.0/70.0
+  2x4k: 89.4/86.6 88.4/85.4 88.1/86.1 84.5/81.6 80.4/78.0 73.5/70.6 70.6/69.3
+  4x2k: 87.5/82.8 87.8/82.8 85.7/81.9 83.8/78.9 79.2/74.0 72.6/69.1 70.7/66.0
+  4x1792s: 87.6/81.1 88.1/81.2 87.0/79.9 84.0/78.1 79.8/73.2 72.9/66.7 70.0/64.9
+  6x1k3: 86.2/78.2 87.4/79.6 86.3/78.8 84.0/76.4 78.6/71.5 71.7/65.4 69.0/62.8
+  8x1k: 85.7/74.0 86.7/75.6 86.5/75.8 83.0/72.8 77.9/68.8 70.6/61.8 67.1/58.9
+  vs PL.3 (12-03, before today's picks): 1x8k +1..+6 %, 2x4k +2..+8 %, 4x2k +4..+7 %, 4x1792s +6..+9 %, 6x1k3 +5..+9 %, 8x1k +6..+14 %.
