@@ -55,12 +55,12 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 |---|---|---|
 | DRAM interleaved, any N | native | **native**: ceil(N / 32) % 8 == 0 through strips (BANDS / GATHER / 2D / 1D); any other N tile by tile through the TensorAccessor (1D / 2D; NAT round 2) |
 | DRAM width-sharded (8 banks) | native (DS, 2D with IN1_DRAM_WIDTH_SHARDED, 1D gather) | **native** (incl. the uneven last shard) |
-| DRAM height-sharded (batched) / ND DRAM | native (2D batched, BHS / 2D) | **native** read in place by the batched mode (round 3), priced as interleaved (NAT-14); ND DRAM: refused |
+| DRAM height-sharded (batched) / ND DRAM | native (2D batched, BHS / 2D) | **native** read in place by the batched mode (round 3), its banks priced (NAT-14); ND DRAM: refused |
 | L1 interleaved / L1 width / height / block-sharded | native (various) [M round 3: L1 interleaved accepted on BH] | refused (prepare_weight converts once) |
 | bf16 / bf8_b / bf4_b | native | **native** |
 | fp32 weight | native [M round 3: accepted on BH] | refused (prepare_weight converts once) |
 | transpose_b | native in 1D / 2D / reuse | **native** on a DRAM-interleaved [N, K] weight: read in place tile by tile, tile indices swapped, each tile transposed in the unpacker (1D / 2D; NAT round 2); a prepare_weight(transpose_b=True) copy reads as strips |
-| batched weight [B, K, N], B > 1 | native (reuse, MC, 2D non-fused-batch, BHS) | **native** (round 3): the batched mode, every core its own in0 / in1 sender over a slice of batches and columns; DRAM interleaved or height-sharded by batch; a sharded activation is converted (NAT-13) |
+| batched weight [B, K, N], B > 1 | native (reuse, MC, 2D non-fused-batch, BHS) | **native** (round 3): the batched mode, every core its own in0 / in1 sender over a slice of batches and columns, both one block ahead (NAT-15); DRAM interleaved or height-sharded by batch; an L1-sharded activation read in place (NAT-13) |
 
 ### Output
 
@@ -119,20 +119,20 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (
 
 ### Batched weights (round 3): automatmul's batched mode against tt-metal
 
-`fp_model/nat/bmm_probe.py` (traced 10-call loop): tt-metal's default, MatmulMultiCoreReuseProgramConfig sweep (same interleaved I/O) and its batched DRAM-sharded config (weights height-sharded by batch, L1 height-sharded activation / output: another I/O) against automatmul on the interleaved tensors (its planner's pick).
+`fp_model/nat/bmm_probe.py` (traced 10-call loop): on the interleaved I/O, tt-metal's best of its default and a MatmulMultiCoreReuseProgramConfig sweep; on tt-metal's batched DRAM-sharded I/O (weights height-sharded by batch, L1 height-sharded activation / output; batches padded to the 8 banks), its MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig. automatmul runs its planner's pick on each I/O.
 
-| shape (B, M, K, N) | where | automatmul us | tt same I/O us (config) | ratio | tt batched-DRAM-sharded us |
-|---|---|---|---|---|---|
-| wkv_b1_tp8 (16, 32, 128, 512) | QB2 | 9.917 | 10.487 (reuse pcn16 ibw4) | 0.95 | 8.742 |
-| wkv_b2_tp8 (16, 32, 512, 128) | QB2 | 8.704 | 8.442 (reuse pcn4 ibw4) | 1.03 | 8.111 |
-| wkv_b2_all (128, 32, 512, 128) | QB2 | 43.515 | 41.809 (reuse pcn4 ibw4) | 1.04 | 55.742 |
-| experts4_gu (4, 32, 2880, 5760) | QB2 | 195.269 | 246.739 (default) | 0.79 | refused |
-| experts4_dn_p128 (4, 128, 2880, 2880) | QB2 | 156.578 | 291.601 (default) | 0.54 | refused |
-| wkv_b1_tp8 (16, 32, 128, 512) | GLX | 9.739 | 10.448 (reuse pcn16 ibw4) | 0.93 | 8.806 |
-| wkv_b2_tp8 (16, 32, 512, 128) | GLX | 8.818 | 8.462 (reuse pcn4 ibw4) | 1.04 | 8.176 |
-| wkv_b2_all (128, 32, 512, 128) | GLX | 43.197 | 42.031 (reuse pcn4 ibw4) | 1.03 | 55.833 |
-| experts4_gu (4, 32, 2880, 5760) | GLX | 194.664 | 247.499 (default) | 0.79 | refused |
-| experts4_dn_p128 (4, 128, 2880, 2880) | GLX | 157.253 | 291.363 (default) | 0.54 | refused |
+| shape (B, M, K, N) | where | amm us | tt same I/O us (config) | ratio | amm, batched-DS I/O | tt batched-DS | ratio |
+|---|---|---|---|---|---|---|---|
+| wkv_b1_tp8 (16, 32, 128, 512) | QB2 (final kernel) | 9.434 | 10.487 (reuse pcn16 ibw4) | 0.90 | 7.919 | 8.741 | 0.91 |
+| wkv_b2_tp8 (16, 32, 512, 128) | QB2 (final kernel) | 7.574 | 8.453 (reuse pcn4 ibw4) | 0.90 | 7.982 | 8.096 | 0.99 |
+| wkv_b2_all (128, 32, 512, 128) | QB2 (final kernel) | 38.027 | 41.81 (reuse pcn4 ibw4) | 0.91 | 33.828 | 55.741 | 0.61 |
+| experts4_gu (4, 32, 2880, 5760) | QB2 (final kernel) | 194.524 | 246.833 (default) | 0.79 | 669.759 | refused | - |
+| experts4_dn_p128 (4, 128, 2880, 2880) | QB2 (final kernel) | 161.024 | 291.629 (default) | 0.55 | - | refused | - |
+| wkv_b1_tp8 (16, 32, 128, 512) | GLX (pre-pipelining kernel, re-run owed) | 9.739 | 10.448 (reuse pcn16 ibw4) | 0.93 | 10.768 | 8.806 | 1.22 |
+| wkv_b2_tp8 (16, 32, 512, 128) | GLX (pre-pipelining kernel, re-run owed) | 8.818 | 8.462 (reuse pcn4 ibw4) | 1.04 | 10.561 | 8.176 | 1.29 |
+| wkv_b2_all (128, 32, 512, 128) | GLX (pre-pipelining kernel, re-run owed) | 43.197 | 42.031 (reuse pcn4 ibw4) | 1.03 | 50.199 | 55.833 | 0.90 |
+| experts4_gu (4, 32, 2880, 5760) | GLX (pre-pipelining kernel, re-run owed) | 194.664 | 247.499 (default) | 0.79 | 740.452 | refused | - |
+| experts4_dn_p128 (4, 128, 2880, 2880) | GLX (pre-pipelining kernel, re-run owed) | 157.253 | 291.363 (default) | 0.54 | - | refused | - |
 
 ## What the models use, and what changed (ranked by model rows)
 
@@ -151,7 +151,7 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (
 | DRAM interleaved weight with ceil(N/32) % 8 != 0 | 6 | refused in matmul | NAT: read in place tile by tile (1D / 2D) |
 | input dtype float32 | 4 | refused | NAT: native (unpacked as tf32, as tt-metal) |
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout); tt-metal's untilize_out returns wrong data on BH |
-| batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); measured vs tt: experts 0.54-0.79, DeepSeek wkv_b 0.93-0.95 / 1.03-1.04 (NAT-15: the pick, not the program) |
+| batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); QB2 vs tt on the same I/O: experts 0.55-0.79, DeepSeek wkv_b 0.90-0.91 interleaved, 0.61-0.99 on tt's batched DRAM-sharded I/O (Galaxy re-run owed) |
 | global_cb / sub_device_id (prefetcher) | ~12 | refused | refused; sub_device_id is tt-native on BH (NAT-7) |
 | fused collective matmuls (all_gather_matmul, matmul_reduce_scatter, llama_rs_matmul) | ~10 | other entry points | GCL agent (cells below) |
 
@@ -210,7 +210,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | ttnn DRAM interleaved, ceil(N/32) % 8 != 0 | **native** | read in place tile by tile through its TensorAccessor (NAT round 2: tt-metal's own read; natural column order) | 1D (M <= 512, also one row tile) / 2D (priced) | - | refused (same) | 6 | `test_automatmul_io.py::test_io_weight_tiles`, `::test_io_weight_kinds[dram_i_n1100]` |
 | ttnn weight in L1, ROW_MAJOR, float32, other tiles | **refused** | matmul: ValueError naming prepare_weight; prepare_weight converts once via the host | - | - | refused (prepare_weight refused too) | - | `test_automatmul_io.py::test_io_weight_kinds` |
 | transpose_b=True ([N, K] weight) | **native** | a plain DRAM-interleaved [N, K] ttnn weight is read in place (NAT round 2: tile indices swapped, each tile transposed in the unpacker); prepare_weight(device, w, transpose_b=True) makes a strip copy (BANDS) | 1D / 2D (in place); any (prepared) | see 'Costs' | refused (no argument) | 9 | `test_automatmul_io.py::test_io_transpose_b`, `::test_io_weight_tiles` |
-| batched weight [1, B, K, N], B > 1 (per head / per expert) | **native** | read in place by the batched mode (round 3): core (x, g) computes columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq), its own in0 sender (SKIP_MCAST) and in1 sender-writer (tile by tile, tt-metal's batch loop) | batched (a 2D chunk with bq / bg) | - | refused | 14 | `test_automatmul_io.py::test_io_batched_weight` |
+| batched weight [1, B, K, N], B > 1 (per head / per expert) | **native** | read in place by the batched mode (round 3): core (x, g) computes columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq), its own in0 sender (SKIP_MCAST) and in1 sender-writer (tile by tile, tt-metal's batch loop) | batched (a 2D chunk with bq / bg) | - | refused | 14 | `test_automatmul_io.py::test_io_batched_weight; test_io_batched_dram_sharded_io` |
 | bfloat16 / bfloat8_b / bfloat4_b | **native** | stored as given | any | - | native | 124 | `test_automatmul.py::test_automatmul_precisions` |
 | N not a multiple of 32 (1000, 2880) | **native** | columns padded to whole tiles at prepare | any | - | native | 6 | `test_automatmul_io.py::test_io_unaligned_mn` |
 

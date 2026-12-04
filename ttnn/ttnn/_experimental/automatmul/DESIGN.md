@@ -5014,8 +5014,9 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
 
 **Round 3 (NAT, 2026-12-04 evening; origin/tcheda/automatmul 139f12b160f, ISR, merged first).**
 - [N, K] reads column by column (NAT-11 closed): the convoy, not the compute.
-- Batched weights [B, K, N] read in place by a batched mode (NAT-3), sharded activations still converted (NAT-13),
-  height-sharded-by-batch weights read but mispriced (NAT-14), the planner's pick not always the measured best (NAT-15).
+- Batched weights [B, K, N] read in place by a batched mode (NAT-3); its readers one block ahead (NAT-15); tt-metal's
+  batched DRAM-sharded I/O (weight height-sharded by batch, activation / output L1 height-sharded) read and written in
+  place and priced (NAT-13 / 14). QB2: not slower than tt-metal on any surveyed batched shape, on either I/O.
 - Fused selu / softplus through tt-metal's own forms (NAT-6; measured cycles 1399 / 876 per tile).
 - What tt-metal main accepts on Blackhole, established on a BH Galaxy chip (`fp_model/nat/accept_probe.py`,
   `results/glx_acc`): transpose_a, an L1-interleaved weight, an fp32 weight, a bf8 activation in 16x32 tiles, fused
@@ -5307,26 +5308,28 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   DRAM height-sharded by batch) is read in place (WeightLayout batch, il); input batch b meets matrix b (matmul_io
   does not fold). Program (mm2d_program build_batched_program, an Automatmul2DChunk with bq / bg): core i = g s + x
   (s = Nt / pcn column parts, bg batch groups) computes columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq),
-  every core its own in0 sender (automatmul's, SKIP_MCAST, AMM_NOB = bq: batch j's rows j Mt Kt pages on) and its own
-  in1 sender-writer (the stock tile-by-tile read with tt-metal's batch loop: KtNt / MtNt per batch, bcast_B 0); compute
-  runs one phase per batch (XRS_NPH). No multicast. Priced (cost2d::plan_batched, C++ only): per K block the slowest
-  of the in1 requests (C_ISS1_BLK + C_REQ1_ALONE each), the in0 pages and the compute; the batches back to back on a
-  core, because its in1 sender also writes the output (each batch pays its first read latency, the last block's
-  compute, the activation and the write); the cores against the 8 DRAM channels; period() for the launch.
-  Measured (QB2, `fp_model/nat/bt_probe.py`, every configuration): meas / price 0.83-1.80, the priced pick within
-  0-13 % of the measured best. Against tt-metal (`fp_model/nat/bmm_probe.py`): NAT_HANDOVER §7.
-  Not native yet: a sharded activation (converted to interleaved: NAT-13); a weight height-sharded by batch is read
-  in place but priced as interleaved (its batches sit one bank each: NAT-14); a fused bias; SwiGLU.
-- **NAT-13: tt-metal's in0 sender with SKIP_MCAST is not readable by GRD's launch check.** The guard's
-  program_mcasts lists tt_mm2d_in0_sender.cpp as a broadcaster and skips SKIP_MCAST only for automatmul's own senders,
-  so a program running it on every core without multicast fails K7 at launch. The batched mode therefore uses
-  automatmul's in0 sender, which walks interleaved banks: a sharded activation (DeepSeek's L1 height-sharded wkv_b
-  input) is converted. Needs GRD's guard to skip tt_mm2d_in0_sender.cpp under SKIP_MCAST (its multicast is all under
-  #ifndef SKIP_MCAST); not changed here (the guard is GRD's).
-- **NAT-14: a weight height-sharded by batch** (tt-metal's batched DRAM-sharded layout: whole batches per bank) is
-  read in place but priced as interleaved. Its batches sit one bank each, so a group of cores reading one batch
-  shares one bank: experts4_gu (B 4, K 2880, N 5760) ran 1018 us against 196 interleaved. Price the bank loads from
-  the page map (as the [N, K] read) and give each group the batches of one bank.
+  every core its own in0 sender (automatmul's, SKIP_MCAST, AMM_NOB = bq: batch j's rows j Mt Kt pages on; a sharded
+  activation through its TensorAccessor, AMM_IN0_ACC) and its own in1 sender-writer (tile by tile with tt-metal's batch
+  loop: KtNt / MtNt per batch, bcast_B 0), both one block ahead in three slots (AMM_IN1_PIPE / IN0_NSLOT 3, NAT-15);
+  compute runs one phase per batch (XRS_NPH). No multicast. Priced (cost2d::plan_batched, C++ only): per K block the
+  slowest of the in1 block (C_ISS1_BLK + C_REQ1_ALONE per request), the in0 pages and the compute; per batch the last
+  block's compute, the activation and the output write; one first read latency per core; the cores against the DRAM
+  channels (a weight height-sharded by batch: the min(8, G) banks its groups read at once, NAT-14) and, for an
+  activation L1-sharded on a few cores, those cores' serving (NAT-14); period() for the launch.
+  Measured: NAT_HANDOVER §8 (`fp_model/nat/bt_probe.py`, `bhs_probe.py`, `bmm_probe.py`). Not native: a fused bias;
+  SwiGLU.
+- **NAT-13: a sharded activation in the batched mode: CLOSED (round 3).** tt-metal's in0 sender with SKIP_MCAST is
+  still not readable by GRD's launch check (program_mcasts skips SKIP_MCAST only for automatmul's own senders; the
+  guard is GRD's, unchanged here), so automatmul's own sender reads a sharded activation through its TensorAccessor
+  (AMM_IN0_ACC): DeepSeek's L1 height-sharded wkv_b input is read in place.
+- **NAT-14: tt-metal's batched DRAM-sharded I/O: CLOSED (round 3).** The weight height-sharded by batch (WeightLayout
+  bpb: whole batches per bank) and the L1 height-sharded activation / output are read and written in place. Two
+  mechanisms the interleaved price missed, both priced from existing constants: a batch lives in one bank and a group
+  reads its batches one after another, so min(8, G) channels serve the weight at once; and the activation's few shard
+  cores serve every column core's reads one at a time (noc::T_SVC_L1 + the response's flits per 2 KB page): with
+  s = Nt / pcn > 1 that serving, not DRAM, sets the time (128-head wkv_b2: pcn 1 measured 103 us, pcn 4 30 us).
+  The experts shape on this I/O (B 4 padded to 8 banks) stays bank-bound (one 17.6 MB batch per bank, ~670 us);
+  tt-metal refuses it.
 - **NAT-4: weights read in place, what is left.** DRAM interleaved with any N and [N, K] are read in place (round 2);
   L1-resident weights (the same TensorAccessor read works; the read is priced only for DRAM banks), fp32 weights (a
   WeightDtype and its unpack / compute cycles) and DRAM height-sharded / ND weights (batched, NAT-3) need prepare_weight.
@@ -5382,12 +5385,16 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   core for one-tile requests at 40-100 cores and price it; until then cost1d keeps the even bank spread for [K, N]
   (which picked 97 cores) and uses the page-map bank loads only for [N, K].
 
-- **NAT-15: the batched mode's pick.** Measured every configuration (bt_probe, QB2): the best beats tt-metal on every
-  surveyed shape (wkv_b1 8.23 us vs tt 10.49 same I/O / 8.74 its batched-DRAM-sharded I/O; wkv_b2 7.79 vs 8.44 / 8.12;
-  128-head wkv_b2 35.4 vs 41.8), but the price's split between the launch's fixed cost and the per-batch cost is off
-  (meas / price 0.83-1.80; more cores measured faster than period()'s per-core floor says, and ibw 4 faster than 2),
-  so the pick lands 3-13 % above the best: 1.03 / 1.04 of tt on the two wkv_b2 shapes. Measure the batched program's
-  launch cost per core and per kernel argument (as TRC did for 1D) and its per-batch chain; then re-price.
+- **NAT-15: the batched mode's pick: CLOSED (round 3).** Mechanism: the stock in1 read (and the in0 sender with two
+  slots) waited for each block's reads before issuing the next, one read latency per block (L_RD_IN1 / L_PAGE_DRAM),
+  during which the core had nothing at the channels; with every core on the same block schedule the channels idled
+  with it. Measured: per extra K block +0.23-0.34 us on wkv_b2 / 128-head wkv_b2 (ibw 2 vs 4, the old kernel), the
+  pick (smallest ibw, priced without that latency) 3-13 % above the best. Kernel fix: both readers one block ahead
+  in three slots, across batches too (AMM_IN1_PIPE, IN0_NSLOT 3); the price drops the per-batch latency (one per core).
+  QB2 after (`results/qb2_bt9`): wkv_b2 7.57 vs tt 8.45 (0.90), 128-head 38.0 vs 41.8 (0.91), wkv_b1 9.43 vs 10.49
+  (0.90). Residual: the price is flat across core counts where the measurement is not (wkv_b1: 64 cores 8.1 us, 16
+  cores 10.8, both priced ~6.8: the cores' own request streams and the channel time add rather than overlap there;
+  not derived), so the pick is within 0-16 % of the measured best, all below tt-metal.
 - **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
   ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
   (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).
