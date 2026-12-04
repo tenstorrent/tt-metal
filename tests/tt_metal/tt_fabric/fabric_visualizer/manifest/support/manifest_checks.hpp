@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Checks that need no device. The unit tests run them on hand-built facts, and every manifest fixture runs them on the
+// Checks that need no device. The unit tests run them on hand-built facts, and every device fixture runs them on the
 // manifest it wrote.
 
 #pragma once

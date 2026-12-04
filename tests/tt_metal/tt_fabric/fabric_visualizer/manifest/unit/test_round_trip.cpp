@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The format test: the writer and the reader agree on every part of the hand-built facts. The manifest fixtures run the
+// The format test: the writer and the reader agree on every part of the hand-built facts. The device fixtures run the
 // same check on what their fabric wrote.
 
 #include <gtest/gtest.h>

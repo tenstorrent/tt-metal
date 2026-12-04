@@ -1,4 +1,4 @@
-# A channel trimming profile for the T3K mock cluster, for run_fabric_manifest_tests.sh. It trims every router on
+# A channel trimming profile for the T3K mock cluster, for run_fabric_visualizer_tests.sh. It trims every router on
 # physical chip 4 (M0/C0) to sender channel 0, with no receiver forwarding, so the manifest has trimmed channels.
 channel_trimming_capture:
   chip_4:
