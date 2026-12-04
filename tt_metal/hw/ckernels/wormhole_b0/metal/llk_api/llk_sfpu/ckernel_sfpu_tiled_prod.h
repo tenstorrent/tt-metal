@@ -8,7 +8,6 @@
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
-#include "lltt.h"
 
 using namespace sfpi;
 
@@ -116,7 +115,7 @@ inline void calculate_tiled_prod() {
         vFloat v = dst_reg[0];
         vFloat result = vConstFloatPrgm0 * v;
         asm volatile("" ::: "memory");
-        lltt::record<lltt::Exec>(TILED_PROD_REPLAY_SLOT, TILED_PROD_THROTTLED_REPLAY_LEN);
+        TTI_REPLAY(TILED_PROD_REPLAY_SLOT, TILED_PROD_THROTTLED_REPLAY_LEN, 1, 1);
 #pragma GCC unroll TILED_PROD_THROTTLED_ELEMENTS_PER_REPLAY
         for (int k = 0; k < TILED_PROD_THROTTLED_ELEMENTS_PER_REPLAY; k++) {
             v = dst_reg[k + 1];
@@ -126,7 +125,7 @@ inline void calculate_tiled_prod() {
         dst_reg += TILED_PROD_THROTTLED_ELEMENTS_PER_REPLAY;
 #pragma GCC unroll TILED_PROD_THROTTLED_REPLAYS
         for (int i = 0; i < TILED_PROD_THROTTLED_REPLAYS; i++) {
-            lltt::replay(TILED_PROD_REPLAY_SLOT, TILED_PROD_THROTTLED_REPLAY_LEN);
+            TTI_REPLAY(TILED_PROD_REPLAY_SLOT, TILED_PROD_THROTTLED_REPLAY_LEN, 0, 0);
         }
         v = dst_reg[1];
         dst_reg[0] = result;
@@ -148,7 +147,7 @@ inline void calculate_tiled_prod() {
     // keeps every element's SFPMUL and costs no instruction per call.
     //
     // sfpi records repeated instruction sequences into the replay buffer on its own and treats
-    // lltt::record as one more instruction, so with back-to-back calls (an unrolled tile loop) it
+    // the recording TTI_REPLAY as one more instruction, so with back-to-back calls (an unrolled tile loop) it
     // can record a window that contains this kernel's record and nest one recording in another,
     // which hangs the core. The empty asm statements (no instruction is emitted) keep its windows
     // out of the head, the recorded body and the tail.
@@ -156,7 +155,7 @@ inline void calculate_tiled_prod() {
     vFloat v = dst_reg[0];
     vFloat result = vConstFloatPrgm0 * v;
     asm volatile("" ::: "memory");
-    lltt::record<lltt::Exec>(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN);
+    TTI_REPLAY(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN, 1, 1);
 #pragma GCC unroll TILED_PROD_ELEMENTS_PER_REPLAY
     for (int k = 0; k < TILED_PROD_ELEMENTS_PER_REPLAY; k++) {
         v = dst_reg[1];
@@ -166,7 +165,7 @@ inline void calculate_tiled_prod() {
     // The replays store the elements between the recording's and the tail's (TILED_PROD_TAIL_STORES).
 #pragma GCC unroll TILED_PROD_REPLAYS
     for (int i = 0; i < TILED_PROD_REPLAYS; i++) {
-        lltt::replay(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN);
+        TTI_REPLAY(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN, 0, 0);
     }
     v = dst_reg[1];
     dst_reg[0].mode(ADDR_MOD_2) = result;
