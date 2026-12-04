@@ -219,6 +219,11 @@ def composed_flags(environ=None):
                 "Phase B: a hit loads P's carry from the restored rows and skips the resume-time ring write (apc 57dd95318ef; the final "
                 "carries write the rings before decode reads them); rp_a [M .45]: resume / traced bit-exact, ~50-70 ms host a hit saved",
             ),
+            # (apc 8b6f0b0c662, halo A records behind resident blocks; g4c_b16_44 [M]: branch points inside long prompts had no record.
+            # CPU both ways + replay (no live-record evictions); the served lookup lines are their device check)
+            ("PONE_APC_DENSE_HEAD", "65536", "Phase B: a halo record at every chunk end in a request's first 64k tokens"),
+            ("PONE_APC_BRANCH_RECORD", "1", "Phase B: a lookup past its deepest record over resident blocks leaves a record there"),
+            ("PONE_APC_TOUCH_PATH", "1", "Phase B: a hit refreshes the records of its whole path (BlockIndex.touch_path)"),
             (
                 "PONE_WIRE_RESUME_EAGER_CHUNKS",
                 "0",
