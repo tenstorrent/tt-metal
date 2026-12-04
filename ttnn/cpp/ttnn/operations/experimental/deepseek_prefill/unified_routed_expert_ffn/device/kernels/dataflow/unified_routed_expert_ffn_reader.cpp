@@ -515,51 +515,48 @@ void kernel_main() {
     // == tile column. Phantom columns (col >= actual N) are zero-filled so the bias add cannot turn a phantom column
     // into Inf/NaN; those columns are discarded either way (gate/up by the down phase's K bound, down by the writer).
     auto issue_bias = [&](uint32_t eid) {
-            const uint32_t gbias_addr =
-                get_common_arg_val<uint32_t>(COMMON_BIAS + 0 * experts_per_chip + eid);
-            const uint32_t ubias_addr =
-                get_common_arg_val<uint32_t>(COMMON_BIAS + 1 * experts_per_chip + eid);
-            const uint32_t dbias_addr =
-                get_common_arg_val<uint32_t>(COMMON_BIAS + 2 * experts_per_chip + eid);
-            const auto gate_bias_acc = TensorAccessor(gate_bias_args, gbias_addr, get_tile_size(cb_gate_bias));
-            const auto up_bias_acc = TensorAccessor(up_bias_args, ubias_addr, get_tile_size(cb_up_bias));
-            const auto down_bias_acc = TensorAccessor(down_bias_args, dbias_addr, get_tile_size(cb_down_bias));
-            const uint32_t gbias_tb = get_tile_size(cb_gate_bias);
-            cb_gate_bias_obj.reserve_back(per_core_N_gu);
-            cb_up_bias_obj.reserve_back(per_core_N_gu);
-            uint32_t lg = cb_gate_bias_obj.get_write_ptr();
-            uint32_t lu = cb_up_bias_obj.get_write_ptr();
-            for (uint32_t n = 0; n < per_core_N_gu; ++n) {
-                const uint32_t col = my_nt_gu * per_core_N_gu + n;
-                if (col < N_gate_tiles_full) {
-                    noc_read.async_read(gate_bias_acc, CoreLocalMem<uint32_t>(lg), gbias_tb, {.page_id = col}, {});
-                    noc_read.async_read(up_bias_acc, CoreLocalMem<uint32_t>(lu), gbias_tb, {.page_id = col}, {});
-                } else {
-                    volatile tt_l1_ptr uint64_t* pg = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(lg);
-                    volatile tt_l1_ptr uint64_t* pu = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(lu);
-                    for (uint32_t i = 0; i < gbias_tb / 8; ++i) {
-                        pg[i] = 0;
-                        pu[i] = 0;
-                    }
+        const uint32_t gbias_addr = get_common_arg_val<uint32_t>(COMMON_BIAS + 0 * experts_per_chip + eid);
+        const uint32_t ubias_addr = get_common_arg_val<uint32_t>(COMMON_BIAS + 1 * experts_per_chip + eid);
+        const uint32_t dbias_addr = get_common_arg_val<uint32_t>(COMMON_BIAS + 2 * experts_per_chip + eid);
+        const auto gate_bias_acc = TensorAccessor(gate_bias_args, gbias_addr, get_tile_size(cb_gate_bias));
+        const auto up_bias_acc = TensorAccessor(up_bias_args, ubias_addr, get_tile_size(cb_up_bias));
+        const auto down_bias_acc = TensorAccessor(down_bias_args, dbias_addr, get_tile_size(cb_down_bias));
+        const uint32_t gbias_tb = get_tile_size(cb_gate_bias);
+        cb_gate_bias_obj.reserve_back(per_core_N_gu);
+        cb_up_bias_obj.reserve_back(per_core_N_gu);
+        uint32_t lg = cb_gate_bias_obj.get_write_ptr();
+        uint32_t lu = cb_up_bias_obj.get_write_ptr();
+        for (uint32_t n = 0; n < per_core_N_gu; ++n) {
+            const uint32_t col = my_nt_gu * per_core_N_gu + n;
+            if (col < N_gate_tiles_full) {
+                noc_read.async_read(gate_bias_acc, CoreLocalMem<uint32_t>(lg), gbias_tb, {.page_id = col}, {});
+                noc_read.async_read(up_bias_acc, CoreLocalMem<uint32_t>(lu), gbias_tb, {.page_id = col}, {});
+            } else {
+                volatile tt_l1_ptr uint64_t* pg = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(lg);
+                volatile tt_l1_ptr uint64_t* pu = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(lu);
+                for (uint32_t i = 0; i < gbias_tb / 8; ++i) {
+                    pg[i] = 0;
+                    pu[i] = 0;
                 }
-                lg += gbias_tb;
-                lu += gbias_tb;
             }
-            const uint32_t dbias_tb = get_tile_size(cb_down_bias);
-            cb_down_bias_obj.reserve_back(per_core_N_d);
-            uint32_t ld = cb_down_bias_obj.get_write_ptr();
-            for (uint32_t n = 0; n < per_core_N_d; ++n) {
-                const uint32_t col = my_nt_d * per_core_N_d + n;
-                if (col < N_down_tiles_full) {
-                    noc_read.async_read(down_bias_acc, CoreLocalMem<uint32_t>(ld), dbias_tb, {.page_id = col}, {});
-                } else {
-                    volatile tt_l1_ptr uint64_t* pd = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(ld);
-                    for (uint32_t i = 0; i < dbias_tb / 8; ++i) {
-                        pd[i] = 0;
-                    }
+            lg += gbias_tb;
+            lu += gbias_tb;
+        }
+        const uint32_t dbias_tb = get_tile_size(cb_down_bias);
+        cb_down_bias_obj.reserve_back(per_core_N_d);
+        uint32_t ld = cb_down_bias_obj.get_write_ptr();
+        for (uint32_t n = 0; n < per_core_N_d; ++n) {
+            const uint32_t col = my_nt_d * per_core_N_d + n;
+            if (col < N_down_tiles_full) {
+                noc_read.async_read(down_bias_acc, CoreLocalMem<uint32_t>(ld), dbias_tb, {.page_id = col}, {});
+            } else {
+                volatile tt_l1_ptr uint64_t* pd = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(ld);
+                for (uint32_t i = 0; i < dbias_tb / 8; ++i) {
+                    pd[i] = 0;
                 }
-                ld += dbias_tb;
             }
+            ld += dbias_tb;
+        }
     };
     // After the reads issue_bias started have landed (a read barrier).
     auto push_bias = [&]() {
@@ -570,68 +567,66 @@ void kernel_main() {
 #endif
     // x_indexed: this M-row's x-row ids of one chunk (see the chunk loop), read once and reused by every gate/up
     // K-block.
-    auto read_row_ids = [&](uint32_t count_tiles_c,
-                            uint32_t x_start_stick_c,
-                            uint32_t per_core_M_c,
-                            uint32_t first_row_c,
-                            bool wait) {
-        if constexpr (x_indexed) {
-            const uint32_t first_entry = x_start_stick_c + first_row_c * TILE_HEIGHT;
-            if (first_row_c < count_tiles_c && first_entry < x_row_index_len) {
-                const uint32_t remaining_tile_rows = count_tiles_c - first_row_c;
-                const uint32_t index_tile_rows = remaining_tile_rows < per_core_M_c ? remaining_tile_rows : per_core_M_c;
-                const uint32_t wanted_entries = index_tile_rows * TILE_HEIGHT;
-                const uint32_t left_entries = x_row_index_len - first_entry;
-                ASSERT(wanted_entries <= left_entries);
-                const uint32_t entries = wanted_entries < left_entries ? wanted_entries : left_entries;
-                read_x_row_idx<x_indexed, idx_rows_accessor_offset>(
-                    noc_read,
-                    get_common_arg_val<uint32_t>(COMMON_ROW_IDX),
-                    row_idx_l1,
-                    entries * static_cast<uint32_t>(sizeof(uint32_t)),
-                    first_entry * static_cast<uint32_t>(sizeof(uint32_t)),
-                    wait);
+    auto read_row_ids =
+        [&](uint32_t count_tiles_c, uint32_t x_start_stick_c, uint32_t per_core_M_c, uint32_t first_row_c, bool wait) {
+            if constexpr (x_indexed) {
+                const uint32_t first_entry = x_start_stick_c + first_row_c * TILE_HEIGHT;
+                if (first_row_c < count_tiles_c && first_entry < x_row_index_len) {
+                    const uint32_t remaining_tile_rows = count_tiles_c - first_row_c;
+                    const uint32_t index_tile_rows =
+                        remaining_tile_rows < per_core_M_c ? remaining_tile_rows : per_core_M_c;
+                    const uint32_t wanted_entries = index_tile_rows * TILE_HEIGHT;
+                    const uint32_t left_entries = x_row_index_len - first_entry;
+                    ASSERT(wanted_entries <= left_entries);
+                    const uint32_t entries = wanted_entries < left_entries ? wanted_entries : left_entries;
+                    read_x_row_idx<x_indexed, idx_rows_accessor_offset>(
+                        noc_read,
+                        get_common_arg_val<uint32_t>(COMMON_ROW_IDX),
+                        row_idx_l1,
+                        entries * static_cast<uint32_t>(sizeof(uint32_t)),
+                        first_entry * static_cast<uint32_t>(sizeof(uint32_t)),
+                        wait);
+                }
             }
-        }
-    };
+        };
 
     // tilize_once: gate/up K-block b's bf16 sticks of one chunk's rows into this core's cb_x_rm for its compute to
     // tilize (see issue_x_rm_block in the chunk loop); parameterized by the chunk so the previous expert's down
     // phase can issue the next expert's first blocks.
-    auto issue_x_rows = [&](uint32_t b, uint32_t first_row_c, uint32_t valid_rows_c, uint32_t count_value_c,
-                            uint32_t x_start_stick_c) {
-        constexpr uint32_t rm_kblock_bytes = in0_block_w_gu * TILE_HEIGHT * X_RM_ELEM_BYTES;
-        const uint32_t col_off_bytes = b * rm_kblock_bytes;
-        cb_x_rm_obj.reserve_back(g_in0_block_tiles_max);
-        uint32_t l1_x = cb_x_rm_obj.get_write_ptr();
-        for (uint32_t m = 0; m < valid_rows_c; ++m) {
-            const uint32_t row_base = (first_row_c + m) * TILE_HEIGHT;
-            const uint32_t real_r =
-                (row_base + TILE_HEIGHT <= count_value_c) ? TILE_HEIGHT : (count_value_c - row_base);
-            for (uint32_t r = 0; r < real_r; ++r) {
-                // x_start_stick_c offsets into this expert's region of the shared row-major buffer (0 when x is
-                // a standalone per-expert buffer). x_indexed: the row's x row comes from the chunk's index slice.
-                uint32_t stick;
-                if constexpr (x_indexed) {
-                    stick = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_idx_l1)[m * TILE_HEIGHT + r];
-                    // An index past x is a caller bug: leave the row stale rather than read past x.
-                    ASSERT(stick < x_rows);
-                } else {
-                    stick = x_start_stick_c + row_base + r;
+    auto issue_x_rows =
+        [&](uint32_t b, uint32_t first_row_c, uint32_t valid_rows_c, uint32_t count_value_c, uint32_t x_start_stick_c) {
+            constexpr uint32_t rm_kblock_bytes = in0_block_w_gu * TILE_HEIGHT * X_RM_ELEM_BYTES;
+            const uint32_t col_off_bytes = b * rm_kblock_bytes;
+            cb_x_rm_obj.reserve_back(g_in0_block_tiles_max);
+            uint32_t l1_x = cb_x_rm_obj.get_write_ptr();
+            for (uint32_t m = 0; m < valid_rows_c; ++m) {
+                const uint32_t row_base = (first_row_c + m) * TILE_HEIGHT;
+                const uint32_t real_r =
+                    (row_base + TILE_HEIGHT <= count_value_c) ? TILE_HEIGHT : (count_value_c - row_base);
+                for (uint32_t r = 0; r < real_r; ++r) {
+                    // x_start_stick_c offsets into this expert's region of the shared row-major buffer (0 when x is
+                    // a standalone per-expert buffer). x_indexed: the row's x row comes from the chunk's index slice.
+                    uint32_t stick;
+                    if constexpr (x_indexed) {
+                        stick = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_idx_l1)[m * TILE_HEIGHT + r];
+                        // An index past x is a caller bug: leave the row stale rather than read past x.
+                        ASSERT(stick < x_rows);
+                    } else {
+                        stick = x_start_stick_c + row_base + r;
+                    }
+                    if (!x_indexed || stick < x_rows) {
+                        noc_read.async_read(
+                            x_acc_rm,
+                            CoreLocalMem<uint32_t>(l1_x),
+                            rm_kblock_bytes,
+                            {.page_id = stick, .offset_bytes = col_off_bytes},
+                            {});
+                    }
+                    l1_x += rm_kblock_bytes;
                 }
-                if (!x_indexed || stick < x_rows) {
-                    noc_read.async_read(
-                        x_acc_rm,
-                        CoreLocalMem<uint32_t>(l1_x),
-                        rm_kblock_bytes,
-                        {.page_id = stick, .offset_bytes = col_off_bytes},
-                        {});
-                }
-                l1_x += rm_kblock_bytes;
+                l1_x += (TILE_HEIGHT - real_r) * rm_kblock_bytes;
             }
-            l1_x += (TILE_HEIGHT - real_r) * rm_kblock_bytes;
-        }
-    };
+        };
     // x tilize ownership depends only on the K-block and the M-row, the same for every expert and chunk.
     const uint32_t x_period_any = adaptive_chunk::x_owner_period(GRID_X_NOC, my_mt);
     auto owns_x_any = [&](uint32_t b) {
@@ -1176,7 +1171,8 @@ void kernel_main() {
                 uint32_t nc_tiles = count_tiles, nc_count = count_value, nc_stick = x_start_stick, nc_chunk = chunk + 1;
                 if (!same_expert) {
                     const uint32_t ne_global = idx_ptr[next_expert];
-                    nc_count = adaptive_chunk::count_in_band(counts_ptr[ne_global], min_active_tokens, max_active_tokens);
+                    nc_count =
+                        adaptive_chunk::count_in_band(counts_ptr[ne_global], min_active_tokens, max_active_tokens);
                     nc_tiles = adaptive_chunk::clamp_count_tiles(
                         (nc_count + TILE_HEIGHT - 1) / TILE_HEIGHT, chunk_M_max, num_chunks_max, M_tiles_full);
                     nc_stick = start_ptr[ne_global];
@@ -1403,10 +1399,10 @@ void kernel_main() {
             cb_in1_down_obj.push_back(d_in1_block_num_tiles);
 
             // Cross-expert prefetch, once per expert (at the end of the first down K-block, so the reads delay
-            // neither its weight nor its activated multicast): ISSUE the reads of the next expert's table row, biases and chunk-0 x-row ids (no
-            // barrier: the next expert's start waits for them and pushes the biases). They land during this expert's
-            // down phase instead of in front of the next expert's first K-block, where they cost ~10 us of every
-            // expert on gpt-oss-20b's tensor-parallel experts (32 per chip per layer).
+            // neither its weight nor its activated multicast): ISSUE the reads of the next expert's table row, biases
+            // and chunk-0 x-row ids (no barrier: the next expert's start waits for them and pushes the biases). They
+            // land during this expert's down phase instead of in front of the next expert's first K-block, where they
+            // cost ~10 us of every expert on gpt-oss-20b's tensor-parallel experts (32 per chip per layer).
             if (kOverlapReads && kb == 0 && chunk + 1 == effective_chunks && next_expert < experts_per_chip) {
                 const uint32_t ne = next_expert;
 #ifdef WEIGHT_PAGES

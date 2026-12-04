@@ -667,77 +667,77 @@ FORCE_INLINE void matmul_phase_fused_gu(
                 }
             }
         } else {
-        int in0_index_subblock_offset = 0;
-        uint32_t partials_slot_idx = 0;
-        for (uint32_t sb_m = 0; sb_m < EFF_M; ++sb_m) {
-            int in1_index_subblock_offset = 0;
-            for (uint32_t sb_n = 0; sb_n < in1_num_subblocks; ++sb_n) {
-                // Phantom-column subblocks (col >= N_gate_tiles_full): the reader/writer
-                // never fetched those weight tiles, so both matmuls would just multiply
-                // stale L1. Skip the MAC and the pack; the slot counters still advance so
-                // the surviving subblocks keep their absolute partials slots, and the
-                // pushed EFF_OUT stays full width for the activated mcast.
-                if (sb_n < n_subblocks) {
-                    // --- Gate matmul: x * gate -> partials_gu ---
-                    tile_regs_acquire();
-                    {
-                        uint32_t in0_index = in0_index_subblock_offset;
-                        uint32_t in1_index = in1_index_subblock_offset;
-                        for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
-                            matmul_block(
-                                x_cb_id,
-                                gate_cb_id,
-                                in0_index,
-                                in1_index,
-                                /*dst_index=*/0,
-                                /*transpose=*/kWeightsTranspose,
-                                out_subblock_w,
-                                out_subblock_h,
-                                in0_block_w);
-                            in0_index += 1;
-                            in1_index += in1_per_core_w;
+            int in0_index_subblock_offset = 0;
+            uint32_t partials_slot_idx = 0;
+            for (uint32_t sb_m = 0; sb_m < EFF_M; ++sb_m) {
+                int in1_index_subblock_offset = 0;
+                for (uint32_t sb_n = 0; sb_n < in1_num_subblocks; ++sb_n) {
+                    // Phantom-column subblocks (col >= N_gate_tiles_full): the reader/writer
+                    // never fetched those weight tiles, so both matmuls would just multiply
+                    // stale L1. Skip the MAC and the pack; the slot counters still advance so
+                    // the surviving subblocks keep their absolute partials slots, and the
+                    // pushed EFF_OUT stays full width for the activated mcast.
+                    if (sb_n < n_subblocks) {
+                        // --- Gate matmul: x * gate -> partials_gu ---
+                        tile_regs_acquire();
+                        {
+                            uint32_t in0_index = in0_index_subblock_offset;
+                            uint32_t in1_index = in1_index_subblock_offset;
+                            for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
+                                matmul_block(
+                                    x_cb_id,
+                                    gate_cb_id,
+                                    in0_index,
+                                    in1_index,
+                                    /*dst_index=*/0,
+                                    /*transpose=*/kWeightsTranspose,
+                                    out_subblock_w,
+                                    out_subblock_h,
+                                    in0_block_w);
+                                in0_index += 1;
+                                in1_index += in1_per_core_w;
+                            }
                         }
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
-                        pack_tile<true>(i, partials_gu_cb_id, partials_slot_idx + i);
-                    }
-                    tile_regs_release();
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
+                            pack_tile<true>(i, partials_gu_cb_id, partials_slot_idx + i);
+                        }
+                        tile_regs_release();
 
-                    // --- Up matmul: x * up -> partials_up (same x, different in1) ---
-                    tile_regs_acquire();
-                    {
-                        uint32_t in0_index = in0_index_subblock_offset;
-                        uint32_t in1_index = in1_index_subblock_offset;
-                        for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
-                            matmul_block(
-                                x_cb_id,
-                                up_cb_id,
-                                in0_index,
-                                in1_index,
-                                /*dst_index=*/0,
-                                /*transpose=*/kWeightsTranspose,
-                                out_subblock_w,
-                                out_subblock_h,
-                                in0_block_w);
-                            in0_index += 1;
-                            in1_index += in1_per_core_w;
+                        // --- Up matmul: x * up -> partials_up (same x, different in1) ---
+                        tile_regs_acquire();
+                        {
+                            uint32_t in0_index = in0_index_subblock_offset;
+                            uint32_t in1_index = in1_index_subblock_offset;
+                            for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
+                                matmul_block(
+                                    x_cb_id,
+                                    up_cb_id,
+                                    in0_index,
+                                    in1_index,
+                                    /*dst_index=*/0,
+                                    /*transpose=*/kWeightsTranspose,
+                                    out_subblock_w,
+                                    out_subblock_h,
+                                    in0_block_w);
+                                in0_index += 1;
+                                in1_index += in1_per_core_w;
+                            }
                         }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
+                            pack_tile<true>(i, partials_up_cb_id, partials_slot_idx + i);
+                        }
+                        tile_regs_release();
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
-                        pack_tile<true>(i, partials_up_cb_id, partials_slot_idx + i);
-                    }
-                    tile_regs_release();
+                    partials_slot_idx += out_subblock_num_tiles;
+
+                    in1_index_subblock_offset += out_subblock_w;
                 }
-                partials_slot_idx += out_subblock_num_tiles;
-
-                in1_index_subblock_offset += out_subblock_w;
+                in0_index_subblock_offset += in0_subblock_num_tiles;
             }
-            in0_index_subblock_offset += in0_subblock_num_tiles;
-        }
         }
 
 #ifdef PACKER_L1_ACC

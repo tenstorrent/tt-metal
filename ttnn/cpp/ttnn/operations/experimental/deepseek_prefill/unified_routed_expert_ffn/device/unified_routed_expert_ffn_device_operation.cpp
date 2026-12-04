@@ -637,8 +637,8 @@ ttnn::Tensor unified_routed_expert_moe(
         }
     }
     // Weights stored in transposed tiles (ttnn.Tile(..., transpose_tile=True)): the matmuls transpose each weight tile
-    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Table-addressed weights are byte buffers, so
-    // weights_tile describes them. The program hash holds only the setting, so every weight tensor's tile is checked
+    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Table-addressed weights are byte buffers,
+    // so weights_tile describes them. The program hash holds only the setting, so every weight tensor's tile is checked
     // here, on cache hits too: a cached program would otherwise transpose a weight stored in normal tiles (or the
     // reverse). All or nothing, and the whole tile (faces and within them).
     const bool weights_tile_transposed =
