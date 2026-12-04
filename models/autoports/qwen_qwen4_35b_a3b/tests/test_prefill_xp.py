@@ -124,7 +124,7 @@ def main():
         S = a.S - 24
         Sp = (S + 127) // 128 * 128
         ids, wts = routes(S, g), torch.rand(S, 8, generator=g)
-        idf, plan, idx, dst, wtile = scatter_tables(ids, wts, S, Sp)
+        idf, plan, idx, dst, wk = scatter_tables(ids, wts, S, Sp)
         xa = torch.randn(Sp, H, generator=g).bfloat16()
         ysh = torch.randn(Sp, H, generator=g) * 0.1
 
@@ -135,7 +135,7 @@ def main():
         npad = idx.numel()
         xg = rep(xa[idx].reshape(1, 1, npad, H), ttnn.bfloat16)
         dst_t = rep(dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        wt_t = rep(wtile.reshape(1, 1, 8 * Sp, 32), ttnn.float32)
+        wt_t = rep(wk, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
         ysh_t = rep(ysh.reshape(1, 1, Sp, H), ttnn.float32)
         slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
         xp.run(xg, plan, y=slabs, dst=dst_t)
@@ -159,13 +159,13 @@ def main():
             ttnn.deallocate(t)
         for S in a.time_S:
             Sp = S
-            idf, plan, idx, dst, wtile = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
+            idf, plan, idx, dst, wk = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
             npad = idx.numel()
             xg = ttnn.full([1, 1, npad, H], 0.01, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             y = ttnn.empty([1, 1, npad, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
             dst_t = rep(dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-            wt_t = rep(wtile.reshape(1, 1, 8 * Sp, 32), ttnn.float32)
+            wt_t = rep(wk, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
             ysh_t = ttnn.full([1, 1, Sp, H], 0.0, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                               memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)

@@ -10,5 +10,5 @@
 
 namespace pfcomb {
 constexpr uint32_t CB_W = 0, CB_Y = 1, CB_O = 2;
-constexpr uint32_t NT = 64, CG = 16, TB = 4096, K = 8;
+constexpr uint32_t NT = 64, CG = PFC_CG, TB = 4096, K = 8;
 }  // namespace pfcomb

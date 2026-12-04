@@ -129,9 +129,9 @@ class PfExperts:
 
 class PfCombine:
     """out [1, 1, Sp, 2048] fp32 = ysh + sum_k w_k * slab_k (kernels/prefill/pf_comb*): ys = the token-major slabs of
-    PfExperts.run(dst=...), wt = [1, 1, 8 Sp, 32] fp32 (row k Sp + t: w[t, k] in every column)"""
+    PfExperts.run(dst=...), wt = fp32 ROW_MAJOR [8 Sp / 32, 32] (k-major: w[t, k] at k Sp + t)"""
 
-    CG = 16
+    CG = 32  # column tiles per unit (the unit's 8 weight tiles are built once)
 
     def __init__(self, mesh):
         self.mesh = mesh
@@ -179,7 +179,7 @@ class PfCombine:
 
 def scatter_tables(ids, wts, S, Sp):
     """routes of S real tokens (padded tokens [S, Sp) get experts 0..7 with weight 0, so every slab row is written)
-    -> (ids_full [Sp, 8], plan, dst [npad] int64 slab row per sorted row, wtile [8 Sp, 32] fp32)"""
+    -> (ids_full [Sp, 8], plan, idx, dst [npad] int64 slab row per sorted row, wk [8 Sp / 32, 32] fp32 k-major)"""
     from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import expert_plan
 
     idf = torch.cat([ids.long(), torch.arange(8).repeat(Sp - S, 1)]) if Sp > S else ids.long()
@@ -190,5 +190,4 @@ def scatter_tables(ids, wts, S, Sp):
     k = torch.arange(8).repeat(Sp, 1)
     t = torch.arange(Sp)[:, None].expand(Sp, 8)
     dst[pos.reshape(-1)] = (k * Sp + t).reshape(-1)
-    wtile = wf.t().reshape(8 * Sp, 1).expand(8 * Sp, 32).contiguous()
-    return idf, plan, idx, dst, wtile
+    return idf, plan, idx, dst, wf.t().contiguous().reshape(8 * Sp // 32, 32)
