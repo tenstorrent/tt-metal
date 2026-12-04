@@ -1,7 +1,7 @@
-# Galaxy 4x4 validation of the fused indexer (PRs #67901 / #67936): instructions for the agent running it, run 3
+# Galaxy validation of the fused indexer (PRs #67901 / #67936): instructions for the agent running it, run 4
 
 You are on a node with a 32-chip Blackhole Galaxy. Run the tests below on branch
-`malimpic/indexer_fused_mla_layer_galaxy_4x4`, record the results in `indexer_fused_galaxy_4x4/run3/`, and push them
+`malimpic/indexer_fused_mla_layer_galaxy_4x4`, record the results in `indexer_fused_galaxy_4x4/run4/`, and push them
 back to the same branch. You test; you do not change the op, the layer or the tests.
 
 This branch is PR #67936's branch (`malimpic/indexer_fused_mla_layer`: the sparse MLA layer with the fused indexer
@@ -10,44 +10,48 @@ either PR branch.
 
 ## Context
 
-`ttnn.experimental.indexer_fused` replaces the sparse MLA indexer's stem. It moves data only along the TP axis, as a
-Ring or a Linear chain.
+`ttnn.experimental.indexer_fused` replaces the sparse MLA indexer's stem (7 programs on Kimi K3.1, 11 on GLM-5.3) with
+one program per mesh. It moves data only along the TP axis, as a Ring or a Linear chain. `DS_INDEXER_FUSED=1` makes the
+layer use it (`_fused_stem`); otherwise the layer runs main's ops (`_chain_stem`). Each indexer logs its choice once:
+`indexer stem: _fused_stem (layer slot 23, tp 4, key_only False, DS_INDEXER_FUSED=1)`.
 
-- Run 1 (`README.md`, `logs/`) and run 2 (`run2/`) ran the whole sparse MLA layer on the 4x4 carves. Run 2 passed all
-  24 cases with both stems.
-- Since run 2, the op refuses `topology=Ring` (TP group of 3 or more) unless the open fabric wraps the TP axis with
-  its closing link wired: a ValueError, `topology=Ring needs a fabric that wraps the TP axis`. The layer passes the
-  fabric's per-axis topology, so it never asks for such a Ring.
-- The op now has its own 4x4 test,
-  `tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/test_indexer_fused_galaxy_4x4_bh.py`, run
-  through `galaxy/run_galaxy_4x4.sh` in the same directory. Per layout it opens every fabric the layout allows and runs
-  both models (Kimi K3.1, GLM-5.3) at the stage chunk (640 rows per SP chip), SP on either axis:
-  - `test_galaxy_4x4`: Linear along TP, and Ring where the fabric wraps TP. Accuracy over a three-chunk schedule on
-    all 16 chips, then the device time of 10 back-to-back traced replays, logged as an `INDEXER-FUSED-PERF` line.
-  - `test_galaxy_4x4_ring_refused`: Ring along a TP axis the fabric does not wrap must be refused.
+Earlier runs:
+- 8x4, run 1 (branch `malimpic/indexer_fused_experimental_galaxy`, `indexer_fused_galaxy/README.md`): the layer, the
+  stem and the host cost at 640 rows per SP chip, fused vs chain.
+- 4x4, runs 1-3 (`README.md`, `run2/`, `run3/` here). Run 3 passed everything: the op's 4x4 test 13 + 13 + 22 and the
+  layer's 24 4x4 cases with the fused stem.
 
-| Layout | `--layouts` | Physical | Fabrics | `test_galaxy_4x4` | `test_galaxy_4x4_ring_refused` |
-|---|---|---|---|---|---|
-| Tray half | `tray` (with `--half top` or `bottom`) | [LINE, RING] | FABRIC_2D, TORUS_X | 10 | 3 |
-| Sub-torus | `subtorus` | [RING, RING] | TORUS_X, TORUS_Y, TORUS_XY | 20 | 2 |
-
-Case id: `<layout>-<fabric>-<model>-sp<sp_axis>-<linear|ring>`. The production 4x4 prefill stage is
-`tray-FABRIC_2D_TORUS_X-<model>-sp1-linear` (SP on the axis-1 ring, TP on the axis-0 line).
-
-This run has two goals: the op test's results and device times on real 4x4 carves (they become the 4x4 perf gate),
-and a fused-stem re-run of the layer's 24 4x4 cases to confirm the refusal changed nothing there.
+What changed since run 3 (commit `3fc93c1d5af`), and why this run:
+- **The op's exchange buffers are now circular buffers.** The send entries and landing zones were an L1 tensor the op
+  allocated per call; they are now the program's first circular buffers, at the same L1 address on every core of
+  every chip, written by the neighbouring chips over the fabric. This changes how data lands across chips, so it must
+  be re-checked on real Galaxy carves: run 3's results predate it.
+- **The resources (counters, mailboxes) go to L1_SMALL** when the mesh was opened with an L1_SMALL region that has
+  room, else L1 with the warning `Allocating semaphores in L1, which may fragment L1 ...`. The op tests open meshes
+  without L1_SMALL (warning expected); the layer tests open them as the models do (no warning expected if there is
+  room). Count that warning in each log.
+- New refusals (non-default tiles, a tensor not on every device of the mesh) and output placement labels. The tests
+  cover them; nothing to do here.
+- **Open question this run answers:** on a QuietBox 2 (4 chips) the fused stem saves little untraced, because host
+  dispatch to 4 chips is cheap and hides under device time. On the 8x4 (32 chips) run 1 measured large untraced
+  savings at 640 rows (stem host time 343 → 89 us Kimi K3.1, 572 → 98 us GLM-5.3). Steps 5 and 6 measure fused vs chain
+  on the 8x4 across chunk sizes (rows per SP chip 128, 256, 640, 1280, 2560 and each model's L1 limit), traced and
+  untraced.
 
 ## Rules
 
-- Use the runner scripts below, not `scripts/run_safe_pytest.sh`: that script holds one lock for the whole box and
-  resets the whole Galaxy, so two halves cannot run through it at once.
+- Do not use `scripts/run_safe_pytest.sh`: it resets the whole Galaxy after every run, and on a tt-sbatch Galaxy a
+  reset inside the job container leaves the node undiscoverable (found in 4x4 run 1). Use the commands below.
 - Always set `TT_METAL_OPERATION_TIMEOUT_SECONDS=60` and wrap each run in `timeout`, as written below.
-- On a tt-sbatch Galaxy (a reset inside the job container leaves the node undiscoverable, found in run 1), never run
-  `tt-smi -r`: after a hang, stop and record it. Elsewhere, reset only after a hang and only when no test process is
-  running (`pgrep -af pytest` prints nothing).
+- On a tt-sbatch Galaxy never run `tt-smi -r`: after a hang, stop that step, record it, and continue with the next step
+  only if `pgrep -af pytest` prints nothing and the next step's first test opens the device. Elsewhere, reset only
+  after a hang and only when no test process is running.
+- Never run two steps at once, except the two tray halves inside steps 1 and 3 as written.
 - Do not modify the op, the layer, the tests or the runner scripts to make a run pass. A failure is a result: record
   it and push it.
 - If console output stops for more than 10 minutes, suspect a hang.
+- Leave `TT_VISIBLE_DEVICES` and `TT_MESH_GRAPH_DESC_PATH` unset in your shell. The 4x4 runner scripts set them per
+  process; the 8x4 steps need the whole box.
 
 ## Setup
 
@@ -60,21 +64,23 @@ git submodule update --init --recursive
 [ -d python_env ] || ./create_venv.sh
 source python_env/bin/activate
 git rev-parse --short HEAD                       # record this: the SHA you tested
-git merge-base --is-ancestor 31fd00b510a HEAD && echo HAS_RUN3_CHANGES
+git merge-base --is-ancestor 3fc93c1d5af HEAD && echo HAS_RUN4_CHANGES   # must print HAS_RUN4_CHANGES
+python3 -c "import ttnn; assert not hasattr(ttnn.experimental, 'indexer_fused_scratch_tensor'); print('NEW_OP_LOADED')"
 rm -rf /tmp/glm_5_3_mla_ref_cache /tmp/kimi_k3_1_mla_ref_cache
 rm -rf galaxy_logs && mkdir -p galaxy_logs
 python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4   # tray-half device map, Galaxy idle
+export TT_METAL_OPERATION_TIMEOUT_SECONDS=60
 ```
 
-If the disk cannot hold a build with the profiler, build with `--disable-profiler`, say so in the report, and run
-anyway: `test_galaxy_4x4` then checks accuracy and fails at `Real-time profiler must be active` before timing. Record
-those cases as "accuracy passed, not timed".
+`NEW_OP_LOADED` must print: without it Python is importing a stale `_ttnn.so` (a build without the install step) and
+the run tests the old op. If the disk cannot hold a build with the profiler, build with `--disable-profiler`, say so
+in the report and run anyway: the 4x4 op test then checks accuracy and a replayed trace and logs "not measured", and
+step 5 is skipped.
 
-## Step 1: op test on both tray halves, in parallel
+## Step 1: op 4x4 test on both tray halves, in parallel
 
 ```bash
 OP=tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy/run_galaxy_4x4.sh
-export TT_METAL_OPERATION_TIMEOUT_SECONDS=60
 op() {  # op <half> <layout>
   timeout -k 1m 1800 $OP --half "$1" --layouts "$2" -- -v --timeout=600 -rs 2>&1 | tee "galaxy_logs/op_$2_$1.log"
   echo "op $2 $1 exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
@@ -86,7 +92,7 @@ wait
 
 Each log must end with 13 passed (10 `test_galaxy_4x4`, 3 `test_galaxy_4x4_ring_refused`).
 
-## Step 2: op test on the sub-torus (after step 1 has exited)
+## Step 2: op 4x4 test on the sub-torus
 
 ```bash
 pgrep -af pytest                                 # must print nothing
@@ -95,56 +101,157 @@ op top subtorus                                  # --half does not apply to the 
 
 The log must end with 22 passed (20 + 2).
 
-## Step 3: the layer's 4x4 cases with the fused stem
+Case id: `<layout>-<fabric>-<model>-sp<sp_axis>-<linear|ring>`; the production 4x4 stage is
+`tray-FABRIC_2D_TORUS_X-<model>-sp1-linear`. Expected device times (`grep INDEXER-FUSED-PERF`), as in run 3
+(`run3/README.md`, table 1): production stage Kimi K3.1 ≈34.7 us, GLM-5.3 ≈51.3-51.6 us; Kimi K3.1 Ring ≈30 us. A case
+more than 10 % slower than its run 3 median is a finding: list it.
 
-The same cases as run 2, fused stem only.
+## Step 3: the layer's 4x4 cases with the fused stem
 
 ```bash
 T=models/demos/deepseek_v3_d_p/tests
-export TT_METAL_OPERATION_TIMEOUT_SECONDS=60
 tray() {  # tray <half> <model>
   DS_INDEXER_FUSED=1 timeout -k 1m 3600 $T/run_4x4_stage_tests.sh --half "$1" -- \
     $T/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics \
-    -k "tray and $2" -vvv --tb=short -rs 2>&1 | tee "galaxy_logs/layer_tray_$1_$2_fused.log"
-  echo "layer tray $1 $2 fused exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
+    -k "tray and $2" -vvv --tb=short -rs 2>&1 | tee "galaxy_logs/layer4x4_tray_$1_$2_fused.log"
+  echo "layer4x4 tray $1 $2 fused exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
 }
+pgrep -af pytest                                 # must print nothing
 tray top kimi_k3_1 &
 tray bottom glm_5_3 &
 wait
 pgrep -af pytest                                 # must print nothing
 DS_INDEXER_FUSED=1 $T/run_subtorus_4x4_tests.sh --timeout-s 7200 --expect 16 \
   $T/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics -k 4x4_fabrics \
-  2>&1 | tee galaxy_logs/layer_subtorus_fused.log
-echo "layer subtorus fused exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
+  2>&1 | tee galaxy_logs/layer4x4_subtorus_fused.log
+echo "layer4x4 subtorus fused exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
 ```
 
-Each tray log: 4 passed. Sub-torus: 16 passed (the script fails on any skip).
+Each tray log: 4 passed. Sub-torus: 16 passed (the script fails on any skip). Per case, compare the index-cache and
+output PCC with run 3's (`run3/README.md`, table 3); identical or within 0.00001 is expected.
 
-## What to check and record
+## Step 4: the layer on the whole Galaxy (8x4), chain and fused
 
-- Op test: per case id, pass / fail, and the median / min / max from its `INDEXER-FUSED-PERF` line
-  (`grep INDEXER-FUSED-PERF`). Note the production stage case of each model. For reference, the same op on the QuietBox
-  2's 1x4 ring of 4: Kimi K3.1 29.3 us Ring, 32-33 us Linear; GLM-5.3 51 us either way.
-- Op refusals: every `test_galaxy_4x4_ring_refused` case passes (the ValueError was raised).
-- Layer: every `indexer stem:` line says `_fused_stem`; `grep -c "do not merge"` prints 0; per case, the index-cache
-  and output PCC, compared with run 2's fused column (`run2/README.md`).
+```bash
+T=models/demos/deepseek_v3_d_p/tests
+pt() {  # pt <log name> <timeout s> <pytest args...>: plain pytest on the whole box, no reset
+  local name=$1 secs=$2; shift 2
+  pgrep -af pytest && { echo "a pytest is still running: stop" | tee -a galaxy_logs/exit_codes.txt; return 1; }
+  timeout -k 1m "$secs" python3 -m pytest "$@" --timeout=1800 -rs 2>&1 | tee "galaxy_logs/$name.log"
+  echo "$name exit ${PIPESTATUS[0]}" | tee -a galaxy_logs/exit_codes.txt
+}
+pt layer8x4_chain 7200 $T/sparse_mla/test_sparse_mla.py -vvv --tb=short
+DS_INDEXER_FUSED=1 pt layer8x4_fused 7200 $T/sparse_mla/test_sparse_mla.py -vvv --tb=short
+```
+
+- Chain and fused must have the same passed / failed / skipped counts (8x4 run 1: 18 / 0 / 35 each; the 4x4 cases now
+  in the file skip on the whole box, so the skip count may be higher, but equal between the two).
+- In the fused log every `indexer stem:` line with `key_only False` says `_fused_stem`; `grep -c "do not merge"` prints
+  0 in both logs (a match means the op fell back to one program per chip).
+- Per case, the fused index-cache and output PCC are close to chain's (8x4 run 1: fused output PCC equal to or above
+  chain's in every case).
+
+## Step 5: stem device time on the 8x4, across chunk sizes (needs the profiler build)
+
+```bash
+B=$T/sparse_mla/test_indexer_fused_bench.py
+TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1 \
+TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1 INDEXER_BENCH_EXPERIMENTS=20 \
+INDEXER_BENCH_OUT=indexer_fused_galaxy_4x4/run4/results/stem \
+  pt stem8x4_profiler 10800 $B -k "test_indexer_stem and 8x4" -s
+```
+
+- 12 cases: `test_indexer_stem[...-8x4-<model>-<rows>]`, rows 128, 256, 640, 1280, 2560 and the model's L1 limit
+  (5120 Kimi K3.1, 4224 GLM-5.3). Each runs both stems on the same layer and inputs, checks that q, head weights and
+  the index cache agree and the same cache rows are written, then times both: traced (a trace of [spin, 5 calls]
+  replayed) and untraced.
+- At 128 rows main's chain refuses (`a balanced ring needs >= 2 matmul cores`): the JSON records `chain_refused`
+  and the fused stem is still timed. That is expected. At the largest sizes the chain may also fail (for example out
+  of memory): record the error line; the case passes when the fused stem ran and was checked.
+- Output: `run4/results/stem/stem_8x4_<model>_<rows>.json`. Record per case the slowest-chip traced device window
+  (median) of chain and fused, the PCC values printed on the `stem check:` line, and `chain_refused`.
+- Expected traced fused times, about as on the QuietBox 2 (the work per chip is the same): Kimi K3.1 / GLM-5.3 at 128
+  rows 24 / 35 us, 640 rows 30 / 52 us (8x4 run 1: 30.3 / 52.5; chain 103.8 / 133.8), 2560 rows 85 / 170 us, the
+  limit 159 / 292 us. Fused clearly above these at any size is a finding.
+
+## Step 6: untraced host cost on the 8x4, across chunk sizes (no profiler)
+
+The device profiler inflates host times, so these run without it. Two rounds, to show drift on the box.
+
+```bash
+for round in 1 2; do
+  INDEXER_BENCH_OUT=indexer_fused_galaxy_4x4/run4/results/host INDEXER_BENCH_LABEL="r${round}" \
+    pt "host8x4_r${round}" 7200 $T/sparse_mla/test_indexer_fused_host.py -k 8x4 -s
+done
+INDEXER_BENCH_OUT=indexer_fused_galaxy_4x4/run4/results/stem \
+  pt stem8x4_host 7200 $B -k "test_indexer_stem and 8x4" -s
+```
+
+- `test_indexer_fused_host.py` (12 cases, the same sizes): per stem, per call, median of 50:
+  - `ops`: per-op dispatch;
+  - `dispatch_sum_us`: time inside the ttnn op calls;
+  - `host_us`: the stem call, call to return;
+  - `e2e_us`: call to the end of `synchronize_device`;
+  - `burst_per_call_us`: 20 calls back to back, then one sync.
+
+  Output: `run4/results/host/host_8x4_<model>_<rows>_r<round>.json`.
+- `test_indexer_stem` without the profiler records only its untraced host times:
+  `run4/results/stem/stem_8x4_<model>_<rows>_host.json` (`untraced_host_pipelined_us_per_call`,
+  `untraced_host_single_call_synced_median_us`, `untraced_host_single_call_synced_min_us`).
+- Expected at 640 rows (8x4 run 1): `host_us` chain 331-343 us Kimi K3.1, 534-572 us GLM-5.3; fused 88-98 us;
+  `burst_per_call_us` chain 307-328 / 511-543 us, fused 83-90 us. The chain's host time should stay roughly the same
+  at every size (it is per-op dispatch), while its device time grows; the question is from which size the device time
+  hides the host cost. Report both numbers per size.
+
+## Step 7: the whole layer on the 8x4, traced and untraced, fused vs chain
+
+```bash
+INDEXER_BENCH_OUT=indexer_fused_galaxy_4x4/run4/results/layer \
+  pt layerbench8x4 7200 $B -k "test_indexer_layer and 8x4" -s
+```
+
+- 2 cases (640 rows per SP chip). Output: `run4/results/layer/layer_8x4_<model>.json`: host ms, untraced (fastest of
+  10) and traced (median of 20 replays) for each stem, and the output PCC fused vs chain.
+- Expected (8x4 run 1): fused saves about 260 us (Kimi K3.1) and 410-440 us (GLM-5.3) untraced per layer, and about
+  the stem's device saving traced; output PCC fused vs chain close to run 1's.
+
+## What to check in every log
+
+- `grep -c "do not merge"`: must print 0.
+- `grep -c "Allocating semaphores in L1"`: record the count (expected > 0 in the op tests, steps 1-2; in the layer and
+  bench logs it shows whether the resources fit the model's L1_SMALL).
 - A failure: the case id, the first error line, and the triage report if a hang wrote one
   (`generated/tt-triage/triage.txt`).
 
 ## Report
 
-Write `indexer_fused_galaxy_4x4/run3/README.md`:
+Write `indexer_fused_galaxy_4x4/run4/README.md`:
 
-- the SHA tested, the host, the date, and how the build was made;
-- table 1, the op test: one row per case id (tray top, tray bottom, sub-torus), result, median / min / max us;
+- the SHA tested, the host, the date, how the build was made (profiler or not), and the step 0 checks
+  (`HAS_RUN4_CHANGES`, `NEW_OP_LOADED`);
+- a summary table: step, expected, result;
+- table 1, the op 4x4 test: one row per case id (tray top, tray bottom, sub-torus), result, median / min / max us, and
+  the change against run 3's median;
 - table 2, the op refusals;
-- table 3, the layer: the 24 case ids, fused result and PCC, and the change against run 2;
+- table 3, the layer 4x4 cases: 24 case ids, result, PCC, change against run 3;
+- table 4, the layer on the 8x4: chain and fused counts, PCC per case;
+- table 5, the stem on the 8x4 by rows per SP chip and model: traced device time chain / fused / saving; untraced
+  `host_us`, `e2e_us` and `burst_per_call_us` chain / fused (both rounds, or their range); `chain_refused`;
+- table 6, the layer bench on the 8x4: traced and untraced ms per stem, the saving, the PCC;
+- the `Allocating semaphores in L1` counts per log;
 - every failure with its first error line, and anything you did to the box.
 
-Copy `galaxy_logs/` into `indexer_fused_galaxy_4x4/run3/logs/`. Then:
+Copy `galaxy_logs/` into `indexer_fused_galaxy_4x4/run4/logs/`. Each file must stay under 500 KB (a pre-commit hook
+rejects larger files); for a larger log commit `<name>.excerpt.log` instead, holding the `PASSED` / `FAILED` / `ERROR`
+lines and the summary line, every `indexer stem:`, `do not merge`, `stem check:`, `INDEXER-FUSED-PERF` and PCC line,
+the result lines the tests print, and the full traceback of each failure. Then:
 
 ```bash
+git status --short ttnn tests models    # must print nothing: you changed no code
 git add indexer_fused_galaxy_4x4
-git commit -m "indexer_fused: Galaxy 4x4 run 3, op 4x4 test and layer fused re-run (tested at <SHA>)"
+git commit -m "indexer_fused: Galaxy run 4, 4x4 op and layer re-run, 8x4 stem and host sweep (tested at <SHA>)"
+git pull --rebase origin malimpic/indexer_fused_mla_layer_galaxy_4x4
 git push origin malimpic/indexer_fused_mla_layer_galaxy_4x4
 ```
+
+Never force-push. Push results even when tests fail: a recorded failure is what this run is for.
