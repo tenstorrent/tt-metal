@@ -65,8 +65,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t num_value_heads,
     uint32_t value_dim,
     uint32_t num_tokens,
-    uint32_t grid_x,
-    uint32_t grid_y,
+    uint64_t grid_x,
+    uint64_t grid_y,
     const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
     TT_FATAL(
         batch_size >= 1 && num_value_heads >= 1 && num_tokens >= 1 && grid_x >= 1 && grid_y >= 1,
@@ -80,7 +80,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     TT_FATAL(value_dim >= 32 && value_dim % 32 == 0, "{}: V must be a non-zero multiple of 32, got {}", kOp, value_dim);
     constexpr uint64_t max32 = std::numeric_limits<uint32_t>::max();
     TT_FATAL(
-        uint64_t{batch_size} * num_value_heads <= max32 / 4 && uint64_t{grid_x} * grid_y <= max32,
+        uint64_t{batch_size} * num_value_heads <= max32 / 4 && grid_x <= max32 && grid_y <= max32 &&
+            grid_x * grid_y <= max32,
         "{}: B * HV * 4 and the grid's cores must fit 32 bits, got B {} HV {} grid {}x{}",
         kOp,
         batch_size,
@@ -88,7 +89,7 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         grid_x,
         grid_y);
     const uint32_t Vt = value_dim / 32;
-    const uint32_t grid_cores = grid_x * grid_y;
+    const uint32_t grid_cores = static_cast<uint32_t>(grid_x * grid_y);
     const uint32_t heads = batch_size * num_value_heads;
     const std::optional<uint32_t> num_slices = program_config ? program_config->num_slices : std::nullopt;
     const std::optional<uint32_t> units_per_core = program_config ? program_config->units_per_core : std::nullopt;
@@ -122,7 +123,7 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         .units_per_core = gdn_decode_units::busiest_core_units(N, C),
         .num_cores = C,
         .num_units = N,
-        .grid_y = grid_y,
+        .grid_y = static_cast<uint32_t>(grid_y),
         .num_value_heads = num_value_heads};
 }
 

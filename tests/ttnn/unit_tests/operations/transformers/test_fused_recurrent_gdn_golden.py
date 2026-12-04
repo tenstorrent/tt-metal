@@ -295,6 +295,7 @@ RULES = [
     ("batch", dict(batch_size=0), r"must be at least 1"),
     ("units past 32 bits", dict(batch_size=65536, num_value_heads=65536), r"must fit 32 bits"),
     ("grid past 32 bits", dict(grid_size=ttnn.CoreCoord(65536, 65536)), r"must fit 32 bits"),
+    ("grid coordinate past 32 bits", dict(grid_size=ttnn.CoreCoord(2**32 + 1, 1)), r"must fit 32 bits"),
 ]
 
 

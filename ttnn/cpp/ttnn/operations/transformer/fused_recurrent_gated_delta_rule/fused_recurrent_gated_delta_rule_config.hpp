@@ -36,14 +36,14 @@ struct FusedRecurrentGdnGeometry {
 };
 
 // Resolves the geometry and checks the program config, each rule on its own message. A field the config leaves out is
-// the op's pick.
+// the op's pick. The grid comes at CoreCoord's width, so its check sees the whole value.
 FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t batch_size,
     uint32_t num_value_heads,
     uint32_t value_dim,
     uint32_t num_tokens,
-    uint32_t grid_x,
-    uint32_t grid_y,
+    uint64_t grid_x,
+    uint64_t grid_y,
     const std::optional<FusedRecurrentGdnProgramConfig>& program_config = std::nullopt);
 
 // The per-token CBs and the ring layout are sized for at most this many tokens in one call.
