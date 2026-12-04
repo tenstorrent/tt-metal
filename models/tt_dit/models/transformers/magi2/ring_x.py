@@ -51,7 +51,9 @@ CB_WSOFF = 12
 CB_RSCR = 11
 READY_SEM = 0
 SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4")),  # sender: pages per bank (2 banks)
-        # a70 s22: sender cores per link and direction (each its own fabric connection; one core moved ~12 GB/s)
+        # a70 s22: sender cores per link and direction (each its own fabric connection; one core moved ~12 GB/s).
+        # Untested: ring_rs's equivalent (MAGI2_R2_RS_WORKERS=2) hung (256903), likely one worker connection per link
+        # and direction without the fabric mux; keep 1
         "workers": int(os.environ.get("MAGI2_R2_RING_WORKERS", "1"))}
 ROW_BYTES = 512  # one bf16 row of d = 256
 SLOTS = 64  # ring2 local slots per head
