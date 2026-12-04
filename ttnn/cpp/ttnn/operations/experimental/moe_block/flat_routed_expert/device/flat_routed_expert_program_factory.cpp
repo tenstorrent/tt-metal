@@ -16,7 +16,7 @@
 #include <map>
 #include <string>
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -195,7 +195,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
     // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp).
     // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
-    const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
+    const auto props = tt::tt_metal::experimental::get_device_properties(mesh_device);
+    const uint32_t l1_align = props.node_local_mem_alignment();
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
     // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
@@ -268,7 +269,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // ---- compile-time options (kernels/flat_options.hpp) ----
     // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
     const uint32_t meta_bytes = flat_schedule_page_bytes(E);
-    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E);
+    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E, props.dram_alignment());
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = PIN != 0;
     for (uint32_t d = 0; d < ND && dn_reg; ++d) {
