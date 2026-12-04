@@ -135,12 +135,13 @@ std::optional<TopologyPlacements> uncollapse_placements(
         // row-major order. A mapper whose mesh_shape_override does not fit distributes in row-major order over all
         // devices instead (DistributionMode::ROW_MAJOR), and per physical axis that layout has no placement.
         //
-        // The coordinates can only be consulted when they are the distribution's. A device tensor's label carries
-        // its storage's coordinates -- every device of the mesh, since an op output's buffer spans the mesh whatever
-        // block its input occupied (update_output_tensor_topologies keeps each output's own coordinates) -- so for a
+        // The coordinates can only be consulted when they are the distribution's. A device tensor's label can carry
+        // its storage's coordinates -- every device of the mesh, as an op output's buffer spans the mesh whatever
+        // block its input occupied, when update_output_tensor_topologies finds no input coordinates to take (none with
+        // the output's distribution shape and one coordinate per device, or several that disagree) -- so for a
         // sub-range distribution such as the (1, C) row that from_torch(ShardTensor2dMesh(mesh_shape=(1, C))) builds
-        // on a 2-D mesh the coordinate list says nothing about where the block lies. The shape alone decides then:
-        // a shape that fits the mesh per axis was mapped as a block (DistributionMode::SUBMESH, with or without an
+        // on a 2-D mesh the coordinate list says nothing about where the block lies. The shape alone decides then: a
+        // shape that fits the mesh per axis was mapped as a block (DistributionMode::SUBMESH, with or without an
         // offset), so its axes are the mesh's; one that does not fit was laid out row-major over the mesh.
         bool fits = true;
         for (size_t axis = 0; axis < mesh_dims; ++axis) {

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -55,6 +56,28 @@ compute_output_placements_and_shape(const std::vector<std::reference_wrapper<con
         topologies.emplace_back(tensor_ref.get().tensor_topology());
     }
     return compute_output_placements_and_shape(topologies);
+}
+
+std::optional<std::vector<MeshCoordinate>> compute_output_mesh_coords(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    const tt::tt_metal::distributed::MeshShape& distribution_shape) {
+    const std::vector<MeshCoordinate>* coords = nullptr;
+    for (const auto& tensor_ref : tensors) {
+        const auto& topology = tensor_ref.get().tensor_topology();
+        if (topology.distribution_shape() != distribution_shape ||
+            topology.mesh_coords().size() != distribution_shape.mesh_size()) {
+            continue;
+        }
+        if (coords == nullptr) {
+            coords = &topology.mesh_coords();
+        } else if (*coords != topology.mesh_coords()) {
+            return std::nullopt;
+        }
+    }
+    if (coords == nullptr) {
+        return std::nullopt;
+    }
+    return *coords;
 }
 
 std::pair<
