@@ -130,7 +130,7 @@ NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 # the same experts compute the same rows. MAGI2_MOE_R2=1; MAGI2_MOE_R2_BALANCE=0 keeps every pair on its owner (the
 # compact routing alone). "on" / "balance" are read at each call (A/B).
 R2 = {"on": os.environ.get("MAGI2_MOE_R2", "0") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
-      "calls": 0}
+      "calls": 0, "lp": os.environ.get("MAGI2_MOE_R2_LP", "1") == "1"}  # lp: also in the low-precision configuration
 
 
 # Diagnostic (a35): MAGI2_CANARY=1 allocates zero-filled canary tensors (1 MB and 6 MB per device) at points of the
@@ -903,6 +903,13 @@ class CoreMultiHeadMoE(Module):
         made once; the 32-expert copy is dropped (DRAM)."""
         from . import ring2
 
+        dtype = ttnn.bfloat8_b if self.bf8_experts else ttnn.bfloat16  # (low precision: as _expk_weights)
+        if self.bf8_experts and self.lp_expk_bf4:
+            dtype = ttnn.bfloat4_b
+        if self._r2_w is not None and self._r2_w[0].dtype != dtype:
+            for t in self._r2_w:
+                ttnn.deallocate(t)
+            self._r2_w = None
         if self._r2_w is None:
             for t in self._expk_w or ():
                 ttnn.deallocate(t)
@@ -913,7 +920,7 @@ class CoreMultiHeadMoE(Module):
                 prev = ring2.prev_group_weights(self.layout, w.data, hl, ec, d)
                 both.append(ttnn.concat([ttnn.reshape(w.data, [hl, ec * d, inter]), prev], dim=1))
                 ttnn.deallocate(prev)
-            self._r2_w = expert_kernel.prepare_weights(*both, hl * 2 * ec, d, inter)
+            self._r2_w = expert_kernel.prepare_weights(*both, hl * 2 * ec, d, inter, dtype=dtype)
             for t in both:
                 ttnn.deallocate(t)
         return self._r2_w
@@ -921,7 +928,7 @@ class CoreMultiHeadMoE(Module):
     def _use_r2(self, x_heads: ttnn.Tensor) -> bool:
         from . import ring2
 
-        return (R2["on"] and self.fused_experts and self._use_expk() and self.lp_expk_fidelity is None
+        return (R2["on"] and self.fused_experts and self._use_expk() and (self.lp_expk_fidelity is None or R2["lp"])
                 and not NAN_WATCH["on"] and not LOADSTATS["on"] and self.local_experts == 32
                 and getattr(self, "last_indices", None) is not None and x_heads.layout == ttnn.TILE_LAYOUT
                 and ring2.supported(x_heads.device(), self.local_heads, x_heads.shape[2] * self.layout.sp,
@@ -950,7 +957,8 @@ class CoreMultiHeadMoE(Module):
         ttnn.deallocate(x_all)
         gu, dn = self._r2_weights()
         y = expert_kernel.routed_experts(x_rm, xri, info, gu, dn, n, hl * ring2.SLOTS, info=info,
-                                         y_rows=ring2.y_rows(hl, n, self.top_k))  # fmt: skip
+                                         y_rows=ring2.y_rows(hl, n, self.top_k), fidelity=self.lp_expk_fidelity,
+                                         act=self.lp_expk_act)  # fmt: skip
         if sec:
             sec.mark("fused_experts")
         for t in (xri, x_rm):
@@ -3154,7 +3162,7 @@ class Magi2PreviewTransformer(Module):
         count = 0
         for module in self._all_modules():
             if isinstance(module, CoreMultiHeadMoE) and module._use_expk():
-                if R2["on"] and module.lp_expk_fidelity is None and module.layout.sp == 8:
+                if R2["on"] and (module.lp_expk_fidelity is None or R2["lp"]) and module.layout.sp == 8:
                     module._r2_weights()
                 else:
                     module._expk_weights()

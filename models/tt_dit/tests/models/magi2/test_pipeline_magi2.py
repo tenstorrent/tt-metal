@@ -1101,8 +1101,33 @@ def test_moe_r2_step_time(mesh_device):
         res[f"{name}_busiest_over_mean"] = [round(min(ratios), 3), round(sum(ratios) / len(ratios), 3), round(max(ratios), 3)]
         logger.info(f"R2 AB {name}: busiest / mean device pairs per MoE call min / mean / max {res[f'{name}_busiest_over_mean']}")
     tmod.R2["debug"] = False
+    if os.environ.get("MAGI2_R2_AB_LP", "0") == "1":  # the low-precision configuration: lp_off / lp_r2 alternated
+        model.set_low_precision(**model.low_precision_env())
+        tmod.R2["on"] = False
+        for m in model.moes():
+            m._drop_fused()
+        model.prepare_expert_weights()
+        for name in ("lp_off", "lp_r2") * 3:
+            on = name == "lp_r2"
+            if on != tmod.R2["on"]:
+                for m in model.moes():
+                    m._drop_fused()
+                tmod.R2["on"], tmod.R2["balance"] = on, True
+                model.prepare_expert_weights()
+            calls = tmod.R2["calls"]
+            _, out = step()
+            res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
+            res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
+            outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
+            logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+        res["pcc_lp_r2_vs_lp_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["lp_off"])
+                                      for a, b in zip(o1, o2)]  # fmt: skip
+        res["pcc_lp_off_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_off"], outs["off"])
+                                    for a, b in zip(o1, o2)]  # fmt: skip
+        res["pcc_lp_r2_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["off"])
+                                   for a, b in zip(o1, o2)]  # fmt: skip
     for name in outs:
-        if name != "off" and "off" in outs:
+        if name != "off" and "off" in outs and not name.startswith("lp"):
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
                                          for a, b in zip(o1, o2)]  # fmt: skip
             res[f"maxdiff_{name}_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["off"])
