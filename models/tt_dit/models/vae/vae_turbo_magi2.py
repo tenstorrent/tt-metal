@@ -182,6 +182,28 @@ def shard_frames_into(shard: torch.Tensor, out: torch.Tensor, r0: int, c0: int, 
     out[:, r0 * p : (r0 + rows) * p, c0 * p : (c0 + cols) * p].view(t, rows, p, cols, p, c).copy_(x)
 
 
+def _norm_rm_enabled() -> bool:
+    """MAGI2_VAE_NORM_RM=1: RMSNorm on the ROW_MAJOR activation (the layernorm op tilizes in its kernel and writes
+    ROW_MAJOR for a ROW_MAJOR interleaved input) instead of to_layout(TILE) -> norm -> to_layout(ROW_MAJOR)."""
+    return os.environ.get("MAGI2_VAE_NORM_RM", "0") == "1"
+
+
+def _norm_rm(norm: RMSNorm, x: ttnn.Tensor, compute_kernel_config, extra_activation=None) -> ttnn.Tensor:
+    """`norm` on a ROW_MAJOR x, flattened to (1, 1, rows, C); `extra_activation` (ReLU) replaces a None fused one."""
+    shape = list(x.shape)
+    x = ttnn.reshape(x, (1, 1, math.prod(shape[:-1]), shape[-1]))
+    saved = norm.fused_activation
+    if extra_activation is not None:
+        assert saved is None
+        norm.fused_activation = extra_activation
+    try:
+        x = norm(x, compute_kernel_config=compute_kernel_config)
+    finally:
+        norm.fused_activation = saved
+    assert x.layout == ttnn.ROW_MAJOR_LAYOUT, x.layout
+    return ttnn.reshape(x, shape)
+
+
 class TurboVAEDConv3d(LTXCausalConv3d):
     """`TurboVAEDCausalConv3d` (is_causal=False): (k_t - 1) / 2 replicated edge frames on each side, zero H/W pad."""
 
@@ -315,6 +337,8 @@ class TurboVAEDResnetBlock3D(Module):
         return self._norm_tiled(norm, x, relu)
 
     def _norm_tiled(self, norm: RMSNorm, x: ttnn.Tensor, relu: bool) -> ttnn.Tensor:
+        if _norm_rm_enabled():  # the norm reads / writes ROW_MAJOR itself (tilizes in its kernel)
+            return _norm_rm(norm, x, self.norm_compute_kernel_config, ttnn.UnaryOpType.RELU if relu else None)
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         if relu and os.environ.get("MAGI2_VAE_RELU_FUSE", "0") == "1":
             # the ReLU inside the norm kernel (as the SiLU of the other norms): one tensor pass less; relu commutes
@@ -586,6 +610,9 @@ class TurboVAEDDecoder(Module):
         for block in self.up_blocks:
             x, logical_h, logical_w = block(x, is_first_chunk, logical_h, logical_w)
 
+        if _norm_rm_enabled():
+            x = _norm_rm(self.norm_out, x, self.norm_compute_kernel_config)
+            return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
         shape = list(x.shape)
         flat = os.environ.get("MAGI2_VAE_NORM_FLAT", "0") == "1"  # as TurboVAEDResnetBlock3D._norm
         if flat:
