@@ -206,6 +206,8 @@ def run(args):
                     lw = (QsaLayerWeights if qsa else GdnLayerWeights).load(ck, L)
                     fm = ForcedMoe(ck, L)
                 ids = sorted(set(torch.topk(gold["moe.router_logits"], 12, -1).indices.reshape(-1).tolist()))
+                if args.all_experts:  # every routed expert stored (as the decode stack does)
+                    ids = None
                 for B in args.B:
                     probe = MkBuilder(mesh, batch=B)
                     glue = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])
@@ -394,6 +396,7 @@ def main():
     p.add_argument("--xp-wdtype", default="bf8")
     p.add_argument("--json", default=None)
     p.add_argument("--tiny", action="store_true", help="tiny activation tiles (TR = batch rounded up to 2^k)")
+    p.add_argument("--all-experts", action="store_true", help="store all 256 routed experts (default: the golden's)")
     p.add_argument(
         "--idle", action="store_true", help="only row 0 active; rows 1.. idle slots (garbage stream, pos -1)"
     )
