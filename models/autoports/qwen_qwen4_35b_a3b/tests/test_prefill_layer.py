@@ -75,6 +75,12 @@ def main():
     ap.add_argument("--xp", default="kernel", choices=["kernel", "loop"])
     ap.add_argument("--gr-fid", default="hifi4")
     ap.add_argument("--router-fp32", action="store_true")
+    ap.add_argument(
+        "--dense-src",
+        default="cache",
+        choices=["cache", "decode"],
+        help="GDN in/out, router, shared expert (+ experts) from decode-built tensors via the gather",
+    )
     ap.add_argument("--gr-tail", action="store_true", help="GR tail as one kernel (pf_grx)")
     ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
     ap.add_argument(
@@ -126,8 +132,12 @@ def main():
                 dns = [torch.cat([m["xp_dn"].float(), m["sh_dn"][None]]) for m in ms]
                 xp_banks = {L: bank_tensor(mesh, gus, dns)}
                 del gus, dns, ms, lw
+            dense_src = None
+            if a.dense_src == "decode" and L not in PF.QSA_LAYERS:
+                dense_src, xp_banks, keep = decode_sources(mesh, L)
             pf = PF.Prefill(
                 mesh,
+                dense_src=dense_src,
                 xp_banks=xp_banks,
                 layers=[L],
                 head=False,
@@ -175,6 +185,35 @@ def main():
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
     print("PASS" if ok else "FAIL")
+
+
+def decode_sources(mesh, L):
+    """decode-layout tensors of GDN layer L built the way the decode stack builds them (Matvec / bank layouts from
+    tt/mk/layer.GdnLayerWeights): -> (dense_src, xp_banks, keep-alive)"""
+    from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import GdnLayerWeights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, XFeed
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import bank_tensor
+
+    lw = GdnLayerWeights.load(Checkpoint(), L)
+    b = MkBuilder(mesh, batch=1, rpb=3)
+    xs = []
+
+    def xfeed(name, K):
+        xd = ttnn.from_torch(torch.zeros(1, 1, b.tr, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             tile=ttnn.Tile([b.tr, TILE]), device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        xs.append(xd)
+        return b.add(XFeed(name, (4, 4), K, x_dram=xd))
+
+    mv_in = b.add(Matvec("in_proj", lw.w_in, xfeed("xa", 2048), wdtype="bf8", out_dtype="bf16"))
+    mv_out = b.add(Matvec("out_proj", lw.w_out, xfeed("xo", 1024), wdtype="bf8", out_dtype="bf16"))
+    router = b.add(Matvec("router", lw.moe.wr, xfeed("xr", 2048), wdtype="bf16", out_dtype="fp32"))
+    b.build()
+    bank = bank_tensor(mesh, lw.moe.gu, lw.moe.dn)
+    src = {L: dict(mv_in=mv_in, mv_out=mv_out, router=router, bank=bank, bank_experts=int(lw.moe.gu[0].shape[0]))}
+    return src, {L: bank}, (b, xs)
 
 
 def _merge(rec, L):

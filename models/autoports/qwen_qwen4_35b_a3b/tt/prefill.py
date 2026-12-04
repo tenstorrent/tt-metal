@@ -184,12 +184,13 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
-    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None):  # fmt: skip
+    def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None, dense_src=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
         (reference) or None (loaded on first use). ple_dev: device n-gram table (served: the decode stage's
         tt/mk/ple_stage.PleTable, one copy; tests: CompactPleTable) -> the lookup runs on device. xp_banks: {L: the decode
         Experts stage's bank tensor (tt/mk/experts.py, ks 2, expert e at slot e; served: one copy)} -> those layers'
-        expert weights are not loaded from the prefill cache."""
+        expert weights are not loaded from the prefill cache. dense_src: {L: decode handles} (tt/prefill_dense.py):
+        those layers' GDN in/out, router and shared expert are gathered from the decode tensors per chunk."""
         self.mesh = mesh
         self.layers = list(layers)
         self.o = opts or Opts()
@@ -197,7 +198,15 @@ class Prefill:
         xp_banks = xp_banks or {}
         if xp_banks:
             assert self.o.xp == "kernel", "decode expert banks need the experts kernel"
-        self.w = {L: PW.load(mesh, L, root, skip=("xp_gu", "xp_dn") if L in xp_banks else ()) for L in self.layers}
+        self.dense = None
+        if dense_src:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_dense import DenseFromDecode
+
+            self.dense = DenseFromDecode(mesh, dense_src)
+        skip = lambda L: (("xp_gu", "xp_dn") if L in xp_banks else ()) + (  # noqa: E731
+            tuple(self.dense.names(L)) if self.dense else ()
+        )
+        self.w = {L: PW.load(mesh, L, root, skip=skip(L)) for L in self.layers}
         if self.o.xp == "kernel":
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfCombineRM, PfExperts
@@ -675,6 +684,7 @@ class Prefill:
 
     def layer(self, L, r, ids, S, pos0, carry: Carry, slot=0, rec=None):
         w = self.w[L]
+        dtmp = self.dense.fill(L, w) if self.dense is not None else []
         kind = "qsa" if L in QSA_LAYERS else "gdn"
         self.mark("other")
         rr = {} if rec is not None else None
@@ -748,6 +758,8 @@ class Prefill:
         if rr is not None:
             rr["stream_out"] = self.stream_rows(r, S)
             rec.setdefault(L, []).append(rr)  # one dict per chunk
+        for t in dtmp:
+            ttnn.deallocate(t)
         return r
 
     def stream_rows(self, r, S):
