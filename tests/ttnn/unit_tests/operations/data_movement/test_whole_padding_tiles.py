@@ -77,13 +77,42 @@ def test_copy_rejects_output_with_other_padded_shape(device, expect_error):
 
 
 def test_typecast_rejects_output_with_other_padded_shape(device, expect_error):
-    """Interleaved typecast copies pages in order, so a preallocated output needs the input's padded shape."""
+    """Interleaved TILE typecast copies tiles in order, so a preallocated output needs the input's padded shape."""
     torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
     row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
     plain = ttnn.from_torch(torch_input.float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error(RuntimeError, "an interleaved preallocated output needs the input's padded shape"):
+    with expect_error(RuntimeError, "an interleaved preallocated TILE output needs the input's padded shape"):
         ttnn.typecast(padded, ttnn.float32, output_tensor=plain)
+
+
+@pytest.mark.parametrize("preallocated", [False, True], ids=["default_output", "preallocated_output"])
+def test_typecast_row_major_padded_input_keeps_unpadded_output(device, preallocated):
+    """Row-major typecast maps logical rows to padded pages on both sides, so an untilize result with padded H goes
+    into an output with the logical shape."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([2, 1, 16, 32]).bfloat16()
+    height_sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+            [32, 32],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    tile = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=height_sharded)
+    row_major = ttnn.untilize(tile, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)
+    assert list(row_major.padded_shape) == [2, 1, 32, 32]
+
+    output = None
+    if preallocated:
+        output = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([2, 1, 16, 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+    result = ttnn.typecast(row_major, ttnn.float32, output_tensor=output)
+    assert list(result.padded_shape) == [2, 1, 16, 32]
+    assert_equal(torch_input.float(), ttnn.to_torch(result))
 
 
 def test_typecast_into_output_with_same_padded_shape(device):
