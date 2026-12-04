@@ -4900,6 +4900,14 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     deep the coupled backlog gets: g31_qkv_sl c1 31.9 on p04t01, 29.4 on the other two. Decoupled, it is 27.3-27.4 on all
     three. AICLK (1.35 GHz under load, stamped) and GDDR speed (16000, tt-smi) are equal on the three dies. The coupling
     test reads only rows and door columns, so the price needs no per-die harvest input once the map is coupling-free.
+- **Result, round 2 (merged with GRD, door_vcs; full CMP set, same protocol; b87056f re-run amm-only on the same
+  dies; `qwen38-mm-bw/fp_model/ISR_HANDOVER.md` round 2).** QB2 p04t01 L1-sharded decode in place / tt best same I/O
+  0.915 P / 0.906 10-call, 14 / 4 / 2 (P), 17 / 3 / 0 (10-call); Galaxy d05u08 0.875 / 0.867, 24 / 0 / 1 (P); every
+  Llama-70B / qwen36 TP8 / prefill case a win or tie. Left: g31_qkv_full 1.012 P on both (tie in 10-call; ISR-5),
+  l8_o 1.011 P on QB2 (ISR-5), q27_lmh vs b87056f +2.1 % QB2 / +0.7 % Galaxy (ISR-5 on its c2 pick), q27_gateup_p4k
+  vs b87056f +3.5 % (2D prefill, identical code: power-loop bimodality), l70_wo_p1k 10-call 1.036 (CMP F).
+  Validation: parity GREEN (cost 25662, call 540 / 350 / 24 both grids); QB2 suite 973 passed / 5 skipped, ccl 49 / 49,
+  trace 54 / 54; Galaxy 973 / 5 skipped, glxmesh 142 / 142 per case; kargs 7 / 7.
 - **Validation.** Parity (05f6f30964b): cost replay 25662 / 25662 bit-exact, call path 540 / 350 / 24 on the QB2 and
   Galaxy grids. QB2 suite (p04t01): 951 passed / 5 skipped, ccl 49 / 49, traced C++ vs Python 54 / 54 equal. Galaxy
   (d05u08 chip 0): 951 / 5 skipped, glxmesh 142 / 142 one process per case.
