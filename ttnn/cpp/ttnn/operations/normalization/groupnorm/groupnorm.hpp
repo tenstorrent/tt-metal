@@ -27,7 +27,8 @@ namespace ttnn {
 //   inplace                true: sharded input only, the result overwrites the input's shard and the input is
 //                          returned. false: out of place. nullopt: out of place, as native's C++ default; where the
 //                          op could run in place (default_in_place) it warns once that this default will change to
-//                          in place. ttnn.group_norm's Python default is python_group_norm's instead
+//                          in place. Python's explicit None means the same; leaving inplace out in Python runs
+//                          python_group_norm instead
 //   compute_kernel_config  accepted and not used: the kernels need fp32 Dest accumulation and pick their own math
 //                          fidelity; warns once per process
 //   output_tensor          preallocated output matching the spec the op would allocate (not the input)
@@ -70,9 +71,9 @@ void reset_deprecation_warnings();
 // Python default (true) ran in place on exactly these inputs wherever it ran at all.
 bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout);
 
-// ttnn.group_norm's Python entry: ttnn::group_norm, except that inplace=nullopt (Python's None, the default) runs in
-// place where default_in_place says so, as native's Python default (true) did, and out of place where native's
-// default refused (interleaved or TILE input, output_tensor, a layout change).
+// ttnn.group_norm with inplace left out in Python: ttnn::group_norm, except that inplace=nullopt runs in place where
+// default_in_place says so, as native's Python default (true) did, and out of place where that default refused
+// (interleaved or TILE input, output_tensor, a layout change).
 Tensor python_group_norm(
     const Tensor& input_tensor,
     int num_groups,

@@ -210,10 +210,11 @@ Tensor group_norm_impl(
         if (!in_place && first_warning("inplace default")) {
             log_warning(
                 tt::LogOp,
-                "ttnn::group_norm: inplace was not given for a sharded input, so the op runs out of place, as the "
-                "C++ default always has. The default will change to run in place here (the result overwrites the "
-                "input's buffer and is returned as the output). Pass inplace explicitly: false keeps this "
-                "behaviour, true opts in now. See {}.",
+                "ttnn.group_norm: inplace is unset (C++ std::nullopt, or None passed from Python) for a sharded "
+                "input, so the op runs out of place, as it always has. This default will change to run in place "
+                "here (the result overwrites the input's buffer and is returned as the output). Pass inplace "
+                "explicitly: false keeps this behaviour, true opts in now (in Python, leaving inplace out also runs "
+                "in place). See {}.",
                 kRemovalIssue);
         }
     }

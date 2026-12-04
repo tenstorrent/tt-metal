@@ -64,7 +64,7 @@ def _block_tile_input(device):
 
 
 @pytest.mark.parametrize("make_input", [_height_rm_input, _block_tile_input], ids=["height_rm", "block_tile"])
-@pytest.mark.parametrize("inplace", [None, True], ids=["inplace_default", "inplace_true"])
+@pytest.mark.parametrize("inplace", [{}, {"inplace": True}], ids=["inplace_default", "inplace_true"])
 @pytest.mark.parametrize("memory_config", [DRAM, L1], ids=["dram", "l1"])
 def test_in_place_ignores_memory_config(device, make_input, inplace, memory_config):
     torch.manual_seed(0)
@@ -73,7 +73,7 @@ def test_in_place_ignores_memory_config(device, make_input, inplace, memory_conf
     tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
     address = tt_x.buffer_address()
 
-    out = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=inplace, memory_config=memory_config)
+    out = ttnn.group_norm(tt_x, G, epsilon=EPS, memory_config=memory_config, **inplace)
 
     assert out.buffer_address() == address
     assert out.memory_config() == mem
