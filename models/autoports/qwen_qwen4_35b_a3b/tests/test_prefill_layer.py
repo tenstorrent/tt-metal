@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--xp", default="kernel", choices=["kernel", "loop"])
     ap.add_argument("--gr-fid", default="hifi4")
     ap.add_argument("--router-fp32", action="store_true")
+    ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
     ap.add_argument(
         "--xp-src",
         default="cache",
@@ -131,7 +132,9 @@ def main():
                 head=False,
                 qsa=qsa,
                 ple_dev=ple_dev,
-                opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32, xp=a.xp),
+                opts=PF.Opts(
+                    dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32, xp=a.xp, xp_xrm=a.xrm
+                ),
             )
             load_s = time.time() - t0
             rec = {}

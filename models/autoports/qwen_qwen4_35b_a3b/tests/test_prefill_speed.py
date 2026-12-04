@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
+    ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
     ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
     base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
@@ -71,7 +72,9 @@ def main():
             rows = torch.cat([M.ngram_ids(cfg, ids, eos, lw), M.ngram_ids(cfg, ids[a.ctx :], eos, lw)])
             ple_dev = CompactPleTable(mesh, ck.ngram_table(), rows)
         res["ple"] = a.ple
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa, ple_dev=ple_dev)
+        pf = PF.Prefill(
+            mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa, ple_dev=ple_dev, opts=PF.Opts(xp_xrm=a.xrm)
+        )
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles
             carry = None

@@ -103,11 +103,12 @@ class PfExperts:
                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(h, items)
 
-    def run(self, xg, plan, y=None, wt=None, dst=None, rm=False, items=None):
+    def run(self, xg, plan, y=None, wt=None, dst=None, rm=False, items=None, xrm=False):
         """dst: None -> y [Rp, 2048] in sorted-row order; else a uint32 ROW_MAJOR table of destination rows (pages of
         32 words; rm: 64 words = rows + routing-weight bits): y = the token-major slabs [8 Sp + 32, 2048] (scatter
         writer; fp32 TILE, or rm: weighted bf16 ROW_MAJOR)"""
         wt = wt if wt is not None else self.wt
+        assert not xrm or rm, "xrm (row-major x read in the kernel) needs the rm output path"
         npad = xg.shape[-2]
         if y is None:
             assert dst is None
@@ -150,6 +151,8 @@ class PfExperts:
                cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
         if self.items_dram:
             cbs += [cb(2, ttnn.uint32, self.IW * 4, 1), cb(8, ttnn.uint32, self.IW * 4, 1)]
+        if xrm:  # row-major x chunks (32 rows x 16 tiles) + the reader's token-index scratch
+            cbs += [cb(9, ttnn.bfloat16, 2048, 32), cb(10, ttnn.uint32, 128, 1)]
         if rm:
             cbs += [cb(5, ttnn.bfloat16, 2048, 8), cb(7, ttnn.float32, 4096, MB)]
         else:
@@ -158,6 +161,7 @@ class PfExperts:
             [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
             + ([("PFXP_SCATTER", "1")] if dst is not None else [])
             + ([("PFXP_RMOUT", "1")] if rm else [])
+            + ([("PFXP_XRM", "1")] if xrm else [])
             + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
@@ -306,10 +310,13 @@ class PfCombineRM:
         return out
 
 
-def rm_table(dst, wf_sorted):
-    """destination rows [npad] + routing weight per sorted row [npad] -> uint32 [npad / 32, 64] (PFXP_RMOUT table)"""
+def rm_table(dst, wf_sorted, idx=None):
+    """destination rows [npad] + routing weight per sorted row [npad] (+ idx: token per sorted row, PFXP_XRM) -> uint32
+    [npad / 32, 64 or 96] (PFXP_RMOUT table)"""
     npad = dst.numel()
-    t = torch.zeros(npad // 32, 64, dtype=torch.int32)
+    t = torch.zeros(npad // 32, 64 if idx is None else 96, dtype=torch.int32)
     t[:, :32] = dst.reshape(-1, 32).to(torch.int32)
-    t[:, 32:] = wf_sorted.float().contiguous().view(torch.int32).reshape(-1, 32)
+    t[:, 32:64] = wf_sorted.float().contiguous().view(torch.int32).reshape(-1, 32)
+    if idx is not None:
+        t[:, 64:] = idx.reshape(-1, 32).to(torch.int32)
     return t

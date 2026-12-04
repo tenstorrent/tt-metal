@@ -12,6 +12,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/tilize.h"
 #include "api/compute/reconfig_data_format.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_xp.hpp"
 
@@ -36,6 +37,22 @@ void kernel_main() {
         cb_reserve_back(CB_ACT, MB * 4);
         pack_reconfig_data_format(CB_ACT);
         for (uint32_t r = 0; r < mb; r++) {
+#if defined(PFXP_XRM)
+            // the row tile's 64 x tiles: tilize the 4 row-major K chunks first (tilize uses DST)
+            reconfig_data_format_srca(CB_W, CB_XRM);
+            pack_reconfig_data_format(CB_X);
+            tilize_init(CB_XRM, XC, CB_X);
+            for (uint32_t c = 0; c < KT / XC; c++) {
+                cb_wait_front(CB_XRM, XC);
+                cb_reserve_back(CB_X, XC);
+                tilize_block(CB_XRM, XC, CB_X);
+                cb_push_back(CB_X, XC);
+                cb_pop_front(CB_XRM, XC);
+            }
+            tilize_uninit(CB_XRM, CB_X);
+            reconfig_data_format_srca(CB_XRM, CB_W);
+            pack_reconfig_data_format(CB_ACT);
+#endif
             tile_regs_acquire();
             matmul_block_init(CB_X, CB_W, 0, 8, 1, XC);
             for (uint32_t c = 0; c < KT / XC; c++) {

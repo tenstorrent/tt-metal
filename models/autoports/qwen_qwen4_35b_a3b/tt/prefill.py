@@ -68,6 +68,7 @@ class Opts:
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
         self.xp_rm = True  # experts output: weighted bf16 row-major slabs (else fp32 tile slabs + fp32-weight combine)
         self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
+        self.xp_xrm = False  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -442,6 +443,19 @@ class Prefill:
             idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
             npad = idx.numel()
             xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
+            if self.o.xp_rm and self.o.xp_xrm:  # x rows read in the kernel: no gathered copy
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import rm_table
+
+                tab_t = up_rep(self.mesh, rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
+                self.mark("moe.xgather")
+                self.xpk.run(xrm, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True)
+                self.mark("moe.experts")
+                out = self.combr.run(slabs, ysh)
+                self.mark("moe.combine")
+                for t in (xrm, tab_t, slabs, ysh):
+                    ttnn.deallocate(t)
+                return out
             idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             xg = ttnn.reshape(ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), (1, 1, npad, H))
             ttnn.deallocate(xrm)

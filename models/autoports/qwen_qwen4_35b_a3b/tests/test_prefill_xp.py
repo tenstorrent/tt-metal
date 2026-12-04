@@ -182,7 +182,18 @@ def main():
         res["items_dram_equal"] = same
         print(f"items from DRAM == items in runtime args: {same}")
         ok &= same
-        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2, slr2, out3, items):
+        # x rows read in the kernel from the row-major activations (no gathered copy) == gathered x, bitwise
+        xa_t = rep(xa.reshape(Sp, H), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        tab3 = rep(rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        slr3 = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xp.run(xa_t, plan, y=slr3, dst=tab3, rm=True, xrm=True)
+        out4 = combr.run(slr3, ysh_t)
+        same = all(torch.equal(ttnn.to_torch(t).reshape(Sp, H), od2[c])
+                   for c, t in enumerate(ttnn.get_device_tensors(out4)))  # fmt: skip
+        res["xrm_equal"] = same
+        print(f"x rows read in-kernel (row-major) == gathered x: {same}")
+        ok &= same
+        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2, slr2, out3, items, xa_t, tab3, slr3, out4):
             ttnn.deallocate(t)
         for S in a.time_S:
             Sp = S
@@ -218,9 +229,22 @@ def main():
             def f_combr():
                 combr.run(slr, ysh_t, out=out)
 
+            xa_t = ttnn.full([Sp, H], 0.01, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            tab3 = rep(rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+
+            def f_xrm():
+                xp.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
+
+            def f_gather():  # what xrm replaces: the ttnn.embedding gather of the sorted x rows
+                ttnn.deallocate(ttnn.embedding(idx_t, xa_t, layout=ttnn.TILE_LAYOUT,
+                                               memory_config=ttnn.DRAM_MEMORY_CONFIG))  # fmt: skip
+
+            idx_t = rep(idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+
             tm = {}
             for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
-                           ("combine_rm", f_combr)):  # fmt: skip
+                           ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather)):  # fmt: skip
                 fn.mesh = mesh
                 tm[nm] = timed(fn, a.reps) * 1e3
             rt = npad // 32
@@ -232,9 +256,9 @@ def main():
             byt = npad * H * 2 + items * 768 * 1088 + npad * H * 4
             res[f"t{S}"] = dict(tm, fpu_ms=fpu, dram_ms=byt / 512e9 * 1e3, rows=npad, items=items, max_items=nmax)
             print(f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: sorted {tm['sorted']:.3f}, scatter "
-                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
+                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}, rm_xrm {tm['rm_xrm']:.3f}, x_gather {tm['x_gather']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
                   f"{byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms")  # fmt: skip
-            for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr):
+            for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, xa_t, tab3, idx_t):
                 ttnn.deallocate(t)
     finally:
         close_mesh(mesh)
