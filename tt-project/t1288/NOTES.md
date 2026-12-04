@@ -29,3 +29,11 @@ every 2 h, `ttp obligation receipt o413 "<evidence>"` once the deliverable is ch
   the page /home/smarton/fasth3/private/lx-ref-dark/size/index.html and TABLE-SIZE.txt; if a stage parts read both
   trees' code for what feeds it (file:line), then the hand-off (SZ-V, SZ-R, SZ-A, ST-V, ST-W, SZ-J, SZ-P, SZ-X)
   and `ttp obligation receipt o413`.
+
+## Job A rows (rowsA1288.sh, 2026-12-03 19:08 PST)
+
+Measure of RULE-SIZE.txt (i) (crf 17 export decoded back). Beside them: full size x 158 (job 477) 75.7/80.4/79.1/79.2/79.1, mean of five 78.7; 896x512 x 158 (job 533) 118.8; the pictures 125.05.
+- clip (a) (lxa-ap-d-s44, blx04 job 561, 1344x768 x 124): luma at frames 0/31/62/93/123 114.8/115.4/110.3/106.8/103.6, mean of the five 110.2: holds; luma at frames 0/8/24/120 114.8/115.5/115.1/103.9, clip mean 110.6, lowest 103.6 at frame 123; latent [39312, 96], decode geometry [37, 48, 84, 2016], video rows 37296 (0.787 of the full clip's 47376), picture latents [[48, 84], [48, 84]]; shifts 12.0 / 3.0, video sigmas [1.0, 0.97297, 0.92308, 0.8, 0.0]; forwards 4 (dddd); driver warnings: none
+- clip (b) (lxa-mp-d-s44, blx04 job 561, 1152x640 x 158): luma at frames 0/40/79/120/157 100.3/103.1/106.4/107.7/107.7, mean of the five 105.0: holds; luma at frames 0/8/24/120 100.3/101.5/102.5/107.7, clip mean 105.3, lowest 100.3 at frame 0; latent [35240, 96], decode geometry [47, 40, 72, 1400], video rows 33840 (0.714 of the full clip's 47376), picture latents [[40, 70], [40, 70]]; shifts 12.0 / 3.0, video sigmas [1.0, 0.97297, 0.92308, 0.8, 0.0]; forwards 4 (dddd); driver warnings: none
+
+size: (a) 1344x768 x 124 (blx04 job 561) five-frame mean 110.2 holds, frames 0/8/24/120 114.8/115.5/115.1/103.9; (b) 1152x640 x 158 (job 561) five-frame mean 105.0 holds, frames 0/8/24/120 100.3/101.5/102.5/107.7; pictures 125.05, full size x 158 was 78.7, 896x512 x 158 was 118.8; rows of the full clip: a 0.787, b 0.714; by the rule: falls with rows (both hold; the fall sits above about 0.78 of the full clip's rows); the authors' shape is not dark on our device
