@@ -1256,6 +1256,7 @@ class PoneApc(APM.PagedApc):
                     if part in self.hs.store and slot >= 0:
                         self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, carry_rows(self.hs.layers[part]))
                 self.stats["halo_records"] += 1
+                self.stats["park_saves"] = self.stats.get("park_saves", 0) + 1  # (the forced save: no record at c before the park)
             except Exception:
                 self.idx.abort_chunk(cp)
                 raise

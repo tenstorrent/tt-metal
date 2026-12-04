@@ -1577,7 +1577,7 @@ def test_park_unpark_exact(fk, monkeypatch):
 
     be.park = park
     got = _park_run(be, m, p, 0, "pk", t, park_at=5120, lose=lambda u: (lost.append(u), p.carry.pop(u)))
-    assert lost == [0] and pa.stats["snapshots"] == 1 and pa.stats["unparks"] == 1
+    assert lost == [0] and pa.stats["snapshots"] == 1 and pa.stats["unparks"] == 1 and pa.stats["park_saves"] == 1
     puts = [c for c in got if c[0] == "put_carry"]
     assert sorted(c[2] for c in puts) == sorted(pa.parts["A"]) and all(c[3] == 5120 for c in puts)
     for L in pa.parts["A"]:
