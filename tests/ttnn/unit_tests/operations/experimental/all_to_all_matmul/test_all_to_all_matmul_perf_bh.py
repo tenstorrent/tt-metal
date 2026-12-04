@@ -76,23 +76,26 @@ CONVERSE_CASES = {
 
 INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
 
-# Expected device time [ns] per (topology, pass, case, input buffer): medians of back-to-back traced replays, measured on a
-# QuietBox 2 by the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul, at the fabric payload ring_device_params opens);
-# the 2560-token ring cases from one CI run, the 512-token ring and 10240-token ring converse cases from run 46935477845,
-# the 10240-token ring q-stem and every line case from run 46944779850. Cases without an entry measure and skip.
+# Expected device time [ns] per (topology, pass, case, input buffer): medians of back-to-back traced replays on a QuietBox 2,
+# at the fabric payload ring_device_params opens. The ring q-stem cases: the mean of three runs on a local QuietBox 2 at
+# b9e71cc0e17 (Dec 4), the box as a straight 1x4 ring (bh_qb_1_4_ring_ring.textproto, antipode split over both directions).
+# The ring converse and line cases: from the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul; the ring on the default 2x2
+# view), the 2560-token ring converse from one CI run, the 512- and 10240-token ring converse from run 46935477845, every
+# line case from run 46944779850; local runs at b9e71cc0e17 stay within about 5% of them. Cases without an entry measure
+# and skip.
 EXPECTED_NS = {
-    ("ring", "qstem", "kimi_k31", "dram"): 77_700,
-    ("ring", "qstem", "glm_53", "dram"): 67_700,
+    ("ring", "qstem", "kimi_k31", "dram"): 76_000,
+    ("ring", "qstem", "glm_53", "dram"): 60_400,
     ("ring", "converse", "kimi_k31", "dram"): 67_200,
     ("ring", "converse", "glm_53", "dram"): 80_900,
-    ("ring", "qstem", "kimi_k31", "l1"): 75_800,
-    ("ring", "qstem", "glm_53", "l1"): 68_500,
+    ("ring", "qstem", "kimi_k31", "l1"): 71_000,
+    ("ring", "qstem", "glm_53", "l1"): 56_800,
     ("ring", "converse", "kimi_k31", "l1"): 69_400,
     ("ring", "converse", "glm_53", "l1"): 81_000,
-    ("ring", "qstem", "kimi_k31_512", "dram"): 36_600,
-    ("ring", "qstem", "kimi_k31_512", "l1"): 35_700,
-    ("ring", "qstem", "glm_53_512", "dram"): 35_500,
-    ("ring", "qstem", "glm_53_512", "l1"): 34_800,
+    ("ring", "qstem", "kimi_k31_512", "dram"): 38_000,
+    ("ring", "qstem", "kimi_k31_512", "l1"): 37_100,
+    ("ring", "qstem", "glm_53_512", "dram"): 36_200,
+    ("ring", "qstem", "glm_53_512", "l1"): 35_100,
     ("ring", "converse", "kimi_k31_512", "dram"): 31_400,
     ("ring", "converse", "kimi_k31_512", "l1"): 26_200,
     ("ring", "converse", "glm_53_512", "dram"): 35_100,
@@ -101,10 +104,10 @@ EXPECTED_NS = {
     ("ring", "converse", "kimi_k31_10k", "l1"): 240_400,
     ("ring", "converse", "glm_53_10k", "dram"): 308_900,
     ("ring", "converse", "glm_53_10k", "l1"): 308_200,
-    ("ring", "qstem", "glm_53_10k", "dram"): 245_900,
-    ("ring", "qstem", "glm_53_10k", "l1"): 269_100,
-    ("ring", "qstem", "kimi_k31_10k", "dram"): 331_300,
-    ("ring", "qstem", "kimi_k31_10k", "l1"): 313_100,
+    ("ring", "qstem", "glm_53_10k", "dram"): 231_300,
+    ("ring", "qstem", "glm_53_10k", "l1"): 261_700,
+    ("ring", "qstem", "kimi_k31_10k", "dram"): 361_400,
+    ("ring", "qstem", "kimi_k31_10k", "l1"): 339_400,
     ("line", "converse", "glm_53", "dram"): 141_100,
     ("line", "converse", "glm_53", "l1"): 133_000,
     ("line", "qstem", "glm_53", "dram"): 100_800,
