@@ -190,3 +190,61 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
             atol=atol,
             frobenius_threshold=frobenius_threshold,
         )
+
+
+def run_sdxl_vae_dram_group_norm(device, input_shape, num_groups=32, perf_test_mode=False):
+    """DRAM-interleaved TILE group_norm at an SDXL VAE shape, plain (1, 1, 1, C) gamma/beta."""
+    N, C, H, W = input_shape
+    torch.manual_seed(0)
+    if device.core_grid.y == 7:
+        pytest.skip()
+
+    torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+
+    if not perf_test_mode:
+        torch_output_tensor = torch.nn.functional.group_norm(
+            torch_input_tensor, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+        )
+        torch_output_tensor = torch_output_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
+
+    tt_input_tensor = ttnn.from_torch(
+        torch_input_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    gamma_t, beta_t = (
+        ttnn.from_torch(
+            t.reshape(1, 1, 1, C),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for t in (torch_weight, torch_bias)
+    )
+
+    tt_output_tensor = ttnn.group_norm(
+        tt_input_tensor,
+        num_groups=num_groups,
+        epsilon=1e-12,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        inplace=False,
+    )
+    ttnn.synchronize_device(device)
+
+    if not perf_test_mode:
+        tt_output_tensor = ttnn.to_torch(ttnn.from_device(tt_output_tensor))
+        assert_numeric_metrics(
+            torch_output_tensor,
+            tt_output_tensor,
+            pcc_threshold=0.999,
+            rtol=0.060,
+            atol=0.043,
+            frobenius_threshold=0.01,
+        )

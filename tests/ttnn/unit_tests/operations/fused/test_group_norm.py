@@ -20,6 +20,13 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, is_worm
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
+
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 statistics_backend_values, statistics_backend_ids = (True, False), ("two_pass", "tile_reduction")
 
 TEST_PADDING_VALUE = -42
