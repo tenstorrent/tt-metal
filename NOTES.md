@@ -246,3 +246,5 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - 16:13 PST: the times above and the stamps in TABLE-SHAPES.txt (lines 393, 614) and STAGE4.txt (line 1) were set to
   the files' real write times (they had been written from a guessed clock, 5 to 22 minutes ahead). No sent notice
   carried a time. Nothing else in those files changed.
+
+- 16:19 PST 12-03: the hand-off check sent the hand-off back once for the de-slop scan (models: magic +1). Answered, not fixed: the one new number literal of 68ead95632ea is the frame axis `dim=2` in the padding line of latent_upscaler_minimax_h3.py (51 to 52 literals in that file, the other two model files unchanged). It stays (landed, reviewed, the 15:40 PST update says land nothing more) and is in the code follow-up with the stale comment. result.json rewritten with that answer in summary and self_check.
