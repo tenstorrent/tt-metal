@@ -5,6 +5,8 @@
 #include "common/device_fixture.hpp"
 #include "context/metal_context.hpp"
 #include "device/device_manager.hpp"
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/dispatch/dispatch_core_manager.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/hal/generated/dev_msgs.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -24,6 +26,7 @@
 #include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -61,6 +64,12 @@ protected:
 
     void TearDown() override {
         const bool parked = cores_parked_;
+        if (parked && MetalContext::instance().quiesce_context_state() == MetalContext::QuiesceContextState::None) {
+            // Raw-L1 quiesce tests park dispatch/worker cores directly without calling quiesce_for_soft_reset();
+            // mark the context quiesced before close() so MeshDevice::close() skips sending FD terminate commands
+            // to already-parked dispatch cores.
+            MetalContext::instance().set_quiesce_context_state(MetalContext::QuiesceContextState::QuiescedForSoftReset);
+        }
         for (auto& [device_id, dev] : id_to_device_) {
             if (dev && dev->is_initialized()) {
                 dev->close();
@@ -80,6 +89,15 @@ protected:
     }
 
     ChipId chip_id() { return this->device().get_device_ids()[0]; }
+
+    CoreCoord prefetcher_virtual_core(uint8_t cq_id = 0) {
+        auto& ctx = MetalContext::instance();
+        const uint16_t channel = ctx.get_cluster().get_assigned_channel_for_device(chip_id());
+        const CoreType dispatch_core_type = ctx.get_dispatch_core_manager().get_dispatch_core_type();
+        const tt_cxy_pair logical_prefetch = ctx.get_dispatch_core_manager().prefetcher_core(chip_id(), channel, cq_id);
+        return ctx.get_cluster().get_virtual_coordinate_from_logical_coordinates(
+            chip_id(), CoreCoord(logical_prefetch.x, logical_prefetch.y), dispatch_core_type);
+    }
 
     HalProgrammableCoreType programmable_type_for_virtual_core(const CoreCoord& virtual_core) {
         return this->device().get_programmable_core_type(virtual_core);
@@ -177,6 +195,10 @@ protected:
     }
 
     void reset_and_reopen_device() {
+        if (cores_parked_ &&
+            MetalContext::instance().quiesce_context_state() == MetalContext::QuiesceContextState::None) {
+            MetalContext::instance().set_quiesce_context_state(MetalContext::QuiesceContextState::QuiescedForSoftReset);
+        }
         for (auto& [device_id, dev] : id_to_device_) {
             if (dev && dev->is_initialized()) {
                 dev->close();
@@ -185,9 +207,11 @@ protected:
         }
         id_to_device_.clear();
         devices_.clear();
+        MetalContext::instance().set_quiesce_context_state(MetalContext::QuiesceContextState::None);
         MetalContext::instance().teardown();
         cores_parked_ = false;
         this->create_devices();
+        init_max_dfbs();
     }
 
     bool cores_parked_ = false;
@@ -207,6 +231,27 @@ TEST_F(QuasarDeviceQuiesceFixture, BootInitializesQuiesceSlotRunning) {
             auto view = msg.view();
             EXPECT_EQ(view.status(), 0x51551001U) << "Worker (" << x << "," << y << ")";
             EXPECT_EQ(view.control(), 0U) << "Worker (" << x << "," << y << ")";
+            EXPECT_EQ(view.target_op_count()[0], 0U);
+            EXPECT_EQ(view.target_op_count()[1], 0U);
+            EXPECT_EQ(view.op_started_count()[0], 0U);
+            EXPECT_EQ(view.op_started_count()[1], 0U);
+        }
+    }
+
+    if (!this->IsSlowDispatch()) {
+        const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
+        ASSERT_FALSE(dispatch_cores.empty());
+        const bool uses_soc_dispatch_tiles =
+            !MetalContext::instance().rtoptions().get_use_quasar_tensix_dispatch_cores();
+        for (const CoreCoord& disp_core : dispatch_cores) {
+            if (uses_soc_dispatch_tiles) {
+                EXPECT_EQ(programmable_type_for_virtual_core(disp_core), HalProgrammableCoreType::DISPATCH)
+                    << "Dispatch core " << disp_core.str();
+            }
+            auto msg = read_quiesce_slot_virtual(disp_core);
+            auto view = msg.view();
+            EXPECT_EQ(view.status(), 0x51551001U) << "Dispatch core " << disp_core.str();
+            EXPECT_EQ(view.control(), 0U) << "Dispatch core " << disp_core.str();
             EXPECT_EQ(view.target_op_count()[0], 0U);
             EXPECT_EQ(view.target_op_count()[1], 0U);
             EXPECT_EQ(view.op_started_count()[0], 0U);
@@ -387,33 +432,43 @@ TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidStreamAtOpCountAndUnpoppedComp
     std::vector<uint32_t> zero_slots(kTotalEnqueuedOps * 4, 0U);
     slow_dispatch::WriteToL1(this->device(), worker0, base_l1, zero_slots);
 
-    // Preset QUIESCE_CTRL_AT_OP_COUNT with target_op_count[0] = 4 on the dispatch core(s) before streaming 10 ops.
+    // Preset QUIESCE_CTRL_AT_OP_COUNT with target_op_count[0] = 4 on cq_prefetch and QUIESCE_CTRL_NEXT_OP on
+    // downstream dispatch core(s) before streaming 10 ops.
     const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
     ASSERT_FALSE(dispatch_cores.empty());
+    const CoreCoord virtual_prefetch = prefetcher_virtual_core();
     for (const CoreCoord& disp_core : dispatch_cores) {
-        write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, kStopAtOpCount);
+        if (disp_core == virtual_prefetch) {
+            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, kStopAtOpCount);
+        } else {
+            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+        }
     }
 
-    // Also allocate a small L1 buffer and enqueue non-blocking reads so cq_dispatch exercises the
-    // un-popped completion-queue path while quiescing.
+    // Stop host completion-queue reader threads so completion queue pages remain un-popped while cq_dispatch
+    // executes ops 0..3 and exercises the D2H sink / un-popped completion-queue path during quiesce.
+    this->device().impl().stop_command_queue_readers_for_quiesce();
+
     distributed::DeviceLocalBufferConfig local_cfg{.page_size = 64, .buffer_type = BufferType::L1};
     distributed::ReplicatedBufferConfig repl_cfg{.size = 64};
     auto mesh_buf = distributed::MeshBuffer::create(repl_cfg, local_cfg, &this->device());
-    std::vector<uint32_t> host_sink(16, 0U);
+    std::vector<std::vector<uint32_t>> host_sinks(kTotalEnqueuedOps, std::vector<uint32_t>(16, 0U));
 
     auto& cq = this->device().mesh_command_queue();
     for (uint32_t op = 0; op < kTotalEnqueuedOps; ++op) {
         auto wl = make_simple_write_workload(
             worker0, base_l1 + op * 16U, 0xABCD0001U + op, "fd_stream_" + std::to_string(op));
         distributed::EnqueueMeshWorkload(cq, wl, /*blocking=*/false);
-        distributed::EnqueueReadMeshBuffer(cq, host_sink, mesh_buf, /*blocking=*/false);
+        distributed::ReadShard(cq, host_sinks[op], mesh_buf, distributed::MeshCoordinate{0, 0}, /*blocking=*/false);
     }
+    this->device().wait_for_thread_pool();
+    this->device().impl().stop_command_queue_readers_for_quiesce();
 
     // Phase 1: Wait for dispatch core(s) to stop at op 4, drain in-flight workers, and reach QUIESCED.
     for (const CoreCoord& disp_core : dispatch_cores) {
         wait_for_quiesced_virtual(disp_core);
-        EXPECT_EQ(read_quiesce_slot_virtual(disp_core).view().op_started_count()[0], 4U);
     }
+    EXPECT_EQ(read_quiesce_slot_virtual(virtual_prefetch).view().op_started_count()[0], kStopAtOpCount);
 
     // Phase 2: Park workers.
     write_worker_quiesce_control(worker0, dev_msgs::QUIESCE_CTRL_NEXT_OP);
@@ -461,16 +516,22 @@ TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidTraceExecBufQuiesce) {
     // Stop mid-trace right after the 2nd op of the trace replay (op_completed_count == 3 warmup + 2 trace = 5).
     const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
     ASSERT_FALSE(dispatch_cores.empty());
+    const CoreCoord virtual_prefetch = prefetcher_virtual_core();
     for (const CoreCoord& disp_core : dispatch_cores) {
-        write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, 5U);
+        if (disp_core == virtual_prefetch) {
+            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, 5U);
+        } else {
+            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+        }
     }
 
     this->device().replay_mesh_trace(cq, trace_id, /*blocking=*/false);
+    this->device().wait_for_thread_pool();
 
     for (const CoreCoord& disp_core : dispatch_cores) {
         wait_for_quiesced_virtual(disp_core);
-        EXPECT_EQ(read_quiesce_slot_virtual(disp_core).view().op_started_count()[0], 5U);
     }
+    EXPECT_EQ(read_quiesce_slot_virtual(virtual_prefetch).view().op_started_count()[0], 5U);
 
     write_worker_quiesce_control(worker0, dev_msgs::QUIESCE_CTRL_NEXT_OP);
     wait_for_worker_quiesced(worker0);
@@ -663,20 +724,42 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiTimesOutOnStuckKernelAndFailsSafely) {
         experimental::quiesce_for_soft_reset(this->device(), experimental::QuiesceOptions{.timeout = kShortTimeout});
     EXPECT_FALSE(res.ok());
     EXPECT_FALSE(static_cast<bool>(res));
-    EXPECT_EQ(res.status, experimental::QuiesceStatus::TimedOutInWorkers);
     EXPECT_GE(res.elapsed, kShortTimeout);
     ASSERT_FALSE(res.unquiesced_cores.empty());
 
-    bool found_stuck_worker = false;
-    for (const auto& diag : res.unquiesced_cores) {
-        if (diag.chip_id == cid && diag.virtual_core == src_virtual) {
-            found_stuck_worker = true;
-            EXPECT_EQ(diag.core_type, HalProgrammableCoreType::TENSIX);
-            EXPECT_EQ(diag.raw_status, dev_msgs::QUIESCE_STATUS_RUNNING);
-            EXPECT_EQ(diag.control, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    if (this->IsSlowDispatch()) {
+        EXPECT_EQ(res.status, experimental::QuiesceStatus::TimedOutInWorkers);
+        bool found_stuck_worker = false;
+        for (const auto& diag : res.unquiesced_cores) {
+            if (diag.chip_id == cid && diag.virtual_core == src_virtual) {
+                found_stuck_worker = true;
+                EXPECT_EQ(diag.core_type, HalProgrammableCoreType::TENSIX);
+                EXPECT_EQ(diag.raw_status, dev_msgs::QUIESCE_STATUS_RUNNING);
+                EXPECT_EQ(diag.control, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+            }
         }
+        EXPECT_TRUE(found_stuck_worker) << "Expected stuck worker core " << src_virtual.str() << " in unquiesced_cores";
+    } else {
+        // Under Fast Dispatch, Phase 1 waits for cq_dispatch to drain in-flight workers before parking, so a
+        // deadlocked worker causes Phase 1 to time out on the dispatcher core.
+        EXPECT_EQ(res.status, experimental::QuiesceStatus::TimedOutInDispatch);
+        const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(cid);
+        const HalProgrammableCoreType expected_dispatch_type =
+            MetalContext::instance().rtoptions().get_use_quasar_tensix_dispatch_cores()
+                ? HalProgrammableCoreType::TENSIX
+                : HalProgrammableCoreType::DISPATCH;
+        bool found_blocked_dispatcher = false;
+        for (const auto& diag : res.unquiesced_cores) {
+            if (diag.chip_id == cid &&
+                std::find(dispatch_cores.begin(), dispatch_cores.end(), diag.virtual_core) != dispatch_cores.end()) {
+                found_blocked_dispatcher = true;
+                EXPECT_EQ(diag.core_type, expected_dispatch_type);
+                EXPECT_EQ(diag.raw_status, dev_msgs::QUIESCE_STATUS_RUNNING);
+                EXPECT_EQ(diag.control, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+            }
+        }
+        EXPECT_TRUE(found_blocked_dispatcher) << "Expected blocked dispatch core in unquiesced_cores";
     }
-    EXPECT_TRUE(found_stuck_worker) << "Expected stuck worker core " << src_virtual.str() << " in unquiesced_cores";
 
     // On timeout, MeshDevice was not closed inline, yet closing it must not hang, and attempting to re-initialize
     // without an external SoC reset must fail fast.

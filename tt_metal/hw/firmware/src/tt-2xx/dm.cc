@@ -324,7 +324,7 @@ inline void init_quiesce_slot() {
     asm volatile("fence" ::: "memory");
 }
 
-[[noreturn]] inline void quiesce_and_park_worker_tile() {
+[[noreturn]] __attribute__((noinline, cold)) void quiesce_and_park_worker_tile() {
     constexpr uint32_t RUN_SYNC_MSG_ALL_PARK = 0x05050505U;
     static_assert(RUN_SYNC_MSG_PARK == 0x05U);
     WAYPOINT("QP");
@@ -492,7 +492,7 @@ extern "C" uint32_t _start1() {
                     // txn is not issued. dispatch_s only puts RUN_MSG_GO on the FDS wire, so this always uses NOC.
                     // The ack also frees the slot the reset arrived in, before the dispatcher sends the next go.
                     signal_dispatch_core_done(go_message, /*worker_completion_group=*/0);
-                } else if (quiesce_requested()) {
+                } else if (quiesce_park_ready()) {
                     quiesce_and_park_worker_tile();
                 }
             }

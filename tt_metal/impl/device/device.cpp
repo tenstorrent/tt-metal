@@ -1089,7 +1089,11 @@ std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignmen
 }
 
 HalProgrammableCoreType Device::get_programmable_core_type(CoreCoord virtual_core) const {
-    if (!MetalEnvAccessor(*env_).impl().get_cluster().is_ethernet_core(virtual_core, this->id_)) {
+    const auto& cluster = MetalEnvAccessor(*env_).impl().get_cluster();
+    if (!cluster.is_ethernet_core(virtual_core, this->id_)) {
+        if (cluster.is_dispatch_core(virtual_core, this->id_)) {
+            return HalProgrammableCoreType::DISPATCH;
+        }
         return HalProgrammableCoreType::TENSIX;
     }
 
@@ -1103,8 +1107,9 @@ HalProgrammableCoreType Device::get_programmable_core_type(CoreCoord virtual_cor
 }
 
 HalMemType Device::get_mem_type_of_core(CoreCoord virtual_core) const {
-    if (!MetalEnvAccessor(*env_).impl().get_cluster().is_ethernet_core(virtual_core, this->id_) &&
-        !MetalEnvAccessor(*env_).impl().get_cluster().is_worker_core(virtual_core, this->id_)) {
+    const auto& cluster = MetalEnvAccessor(*env_).impl().get_cluster();
+    if (!cluster.is_ethernet_core(virtual_core, this->id_) && !cluster.is_worker_core(virtual_core, this->id_) &&
+        !cluster.is_dispatch_core(virtual_core, this->id_)) {
         return HalMemType::DRAM;
     }
     return HalMemType::L1;
