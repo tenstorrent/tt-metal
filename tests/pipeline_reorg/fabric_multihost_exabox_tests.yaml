@@ -459,10 +459,9 @@
     # tt_run.py does NOT propagate the test binary's exit code (an mpirun SIGABRT
     # from a TT_THROW returns 0), so assert test_tt_fabric's own success marker
     # rather than trusting the shell exit status.
-    # The 4x2 meshes' ranks start their routers about 11-13 s before the 4x8
-    # meshes' ranks, which compile on hosts shared by 16 ranks. The default 10 s
-    # router sync wait can run out before the 4x8 peers on the inter-mesh links
-    # come up, so give it 30 s. tt-run passes TT_* variables to every rank.
+    # The meshes have different fabric configs, so their routers take different
+    # times to come up, and a mesh can wait on peers in a slower mesh for longer
+    # than the default router sync timeout. tt-run passes TT_* variables to every rank.
     export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=30000
     python3 "${TTRUN_PY}" \
       --skip-executable-check \
