@@ -156,7 +156,7 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
     T = args.steps
     g0 = torch.load(f"{gdir}/layer_00.pt")
     g0 = g0.get("decode", g0)
-    dev_ids, dev_logits = {}, []
+    dev_ids, dev_logits, dev_in = {}, [], {}
     for t in range(T):
         p_ = P + t
         st.decode.set(HS.DecodeState.rows([ids[p_]] * B + [0] * (32 - B), [p_] * B + [0] * (32 - B),
@@ -164,13 +164,17 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
                                           list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
         ds.stream.set(g0["stream_in"][t : t + 1].expand(B, -1))
         for (kind, L), prog in zip(ds.keys, ds.programs):
+            if kind == "ple" or (kind == "layer" and L != PLE_LAYER):  # the stream entering layer L (pre-PLE at L 1)
+                dev_in[(L, t)] = ds.stream.get(0)[0].clone()
             prog.run()
             ttnn.synchronize_device(mesh)
             if kind == "layer":
                 dev_ids[(L, t)] = torch.as_tensor(topk_result(ds.handles[L].moe, B, 0)[0]).long()
         dev_logits.append(torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1))
     out = args.tie_out
-    torch.save(dict(gdir=gdir, P=P, T=T, B=B, ids=dev_ids, logits=dev_logits, min_pcc=args.min_pcc), out)
+    torch.save(
+        dict(gdir=gdir, P=P, T=T, B=B, ids=dev_ids, logits=dev_logits, stream_in=dev_in, min_pcc=args.min_pcc), out
+    )
     rj = out + ".json"
     if os.path.exists(rj):
         os.remove(rj)
