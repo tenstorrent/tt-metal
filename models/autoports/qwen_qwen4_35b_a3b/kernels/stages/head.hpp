@@ -334,19 +334,34 @@ FORCE_INLINE void hd_topk() {
     for (uint32_t j = 0; j < NU; ++j) {
         const uint32_t u = 2 * j + R;
         hd::Heap& hp = h[j];
-        uint32_t k[hd::KC], id[hd::KC];
         const uint32_t n = hp.n;
-        for (uint32_t a = 0; a < n; ++a) {  // insertion sort, best first
-            const uint32_t kk = hp.key[a], ii = hp.id[a];
-            uint32_t b = a;
-            while (b > 0 && hd::better(kk, ii, k[b - 1], id[b - 1])) {
-                k[b] = k[b - 1];
-                id[b] = id[b - 1];
-                --b;
+        // heapsort in place: the root (worst kept) to the end, n times -> best first
+        for (uint32_t e = n; e > 1; --e) {
+            const uint32_t k = hp.key[e - 1], i = hp.id[e - 1];
+            hp.key[e - 1] = hp.key[0];
+            hp.id[e - 1] = hp.id[0];
+            uint32_t c = 0;
+            const uint32_t m2 = e - 1;
+            while (true) {
+                uint32_t l = 2 * c + 1;
+                if (l >= m2) {
+                    break;
+                }
+                if (l + 1 < m2 && hd::Heap::worse(hp.key[l + 1], hp.id[l + 1], hp.key[l], hp.id[l])) {
+                    ++l;
+                }
+                if (!hd::Heap::worse(hp.key[l], hp.id[l], k, i)) {
+                    break;
+                }
+                hp.key[c] = hp.key[l];
+                hp.id[c] = hp.id[l];
+                c = l;
             }
-            k[b] = kk;
-            id[b] = ii;
+            hp.key[c] = k;
+            hp.id[c] = static_cast<uint16_t>(i);
         }
+        const uint32_t* k = hp.key;
+        const uint16_t* id = hp.id;
         const uint32_t lsrc = scr + j * 2 * hd::KC * 4;
         volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(lsrc);
         for (uint32_t a = 0; a < hd::KC; ++a) {
@@ -389,33 +404,57 @@ FORCE_INLINE void hd_merge() {
     invalidate_l1_cache();
     hd::stamp(108, hd::now());
     const uint32_t enc = get_write_ptr(C::SCR) + hd::SCR_ENC;  // 192 bf16 (12 runs of 16)
-    uint32_t hk[SLOTS], hi[SLOTS], hp[SLOTS];
+    // tournament: a max-heap (best at the root) of the list heads, entry = (key, id, list, position)
+    uint32_t hk[SLOTS], hi[SLOTS], hl[SLOTS], hp[SLOTS];
     for (uint32_t j = 0; j < nu; ++j) {
         const uint32_t u = m + j * C::M;
         noc_async_writes_flushed();
         // K-way merge of the sorted lists: the 32 best heads in order (2 loads per taken candidate)
         const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox) + j * SLOTS * SLOT_W;
+        auto sift = [&](uint32_t c, uint32_t n) {
+            const uint32_t k = hk[c], i = hi[c], l = hl[c], p = hp[c];
+            while (true) {
+                uint32_t ch = 2 * c + 1;
+                if (ch >= n) {
+                    break;
+                }
+                if (ch + 1 < n && hd::better(hk[ch + 1], hi[ch + 1], hk[ch], hi[ch])) {
+                    ++ch;
+                }
+                if (!hd::better(hk[ch], hi[ch], k, i)) {
+                    break;
+                }
+                hk[c] = hk[ch];
+                hi[c] = hi[ch];
+                hl[c] = hl[ch];
+                hp[c] = hp[ch];
+                c = ch;
+            }
+            hk[c] = k;
+            hi[c] = i;
+            hl[c] = l;
+            hp[c] = p;
+        };
         for (uint32_t s = 0; s < SLOTS; ++s) {
             hk[s] = in[s * SLOT_W];
             hi[s] = in[s * SLOT_W + hd::KC];
+            hl[s] = s;
             hp[s] = 0;
+        }
+        for (uint32_t s = SLOTS / 2; s-- > 0;) {
+            sift(s, SLOTS);
         }
         volatile uint16_t* e = reinterpret_cast<volatile uint16_t*>(enc);
         for (uint32_t i = 0; i < hd::KC; ++i) {
-            uint32_t bs = 0;
-            for (uint32_t s = 1; s < SLOTS; ++s) {
-                if (hd::better(hk[s], hi[s], hk[bs], hi[bs])) {
-                    bs = s;
-                }
-            }
-            const uint32_t k = hk[bs], id = hi[bs];
-            if (++hp[bs] < hd::KC) {
-                hk[bs] = in[bs * SLOT_W + hp[bs]];
-                hi[bs] = in[bs * SLOT_W + hd::KC + hp[bs]];
+            const uint32_t k = hk[0], id = hi[0], l = hl[0];
+            if (++hp[0] < hd::KC) {
+                hk[0] = in[l * SLOT_W + hp[0]];
+                hi[0] = in[l * SLOT_W + hd::KC + hp[0]];
             } else {
-                hk[bs] = 0;
-                hi[bs] = 0xFFFFFFFFu;
+                hk[0] = 0;
+                hi[0] = 0xFFFFFFFFu;
             }
+            sift(0, SLOTS);
             e[6 * i + 0] = hd::byte_to_bf16(k & 0xFF);
             e[6 * i + 1] = hd::byte_to_bf16((k >> 8) & 0xFF);
             e[6 * i + 2] = hd::byte_to_bf16((k >> 16) & 0xFF);
