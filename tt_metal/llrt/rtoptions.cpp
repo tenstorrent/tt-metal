@@ -10,6 +10,7 @@
 #include <bit>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -987,9 +988,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->fabric_inter_domain_down_planes.clear();
             std::stringstream planes{std::string(value)};
             for (std::string plane; std::getline(planes, plane, ',');) {
-                if (!plane.empty()) {
-                    this->fabric_inter_domain_down_planes.insert(static_cast<uint32_t>(std::stoul(plane)));
+                if (plane.empty()) {
+                    continue;
                 }
+                // the whole token, as a plane index: a typo must not take down another plane
+                uint32_t index = 0;
+                const auto [end, error] = std::from_chars(plane.data(), plane.data() + plane.size(), index);
+                TT_FATAL(
+                    error == std::errc{} && end == plane.data() + plane.size(),
+                    "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES: '{}' is not a plane index (in '{}')",
+                    plane,
+                    value);
+                this->fabric_inter_domain_down_planes.insert(index);
             }
             break;
         }

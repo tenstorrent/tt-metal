@@ -83,8 +83,11 @@ static constexpr std::size_t num_max_sender_channels_without_vc2_forwarding =
     std::max({num_sender_channels_1d, num_sender_channels_2d_with_vc2});
 // A forwarding VC2's senders: one per other direction it turns from, Z included (inter-domain fabrics).
 static constexpr std::size_t num_sender_channels_vc2_forwarding = 4;
-// Absolute maximum -- used for host-side array sizing.
-static constexpr std::size_t num_max_sender_channels = num_sender_channels_2d + num_sender_channels_vc2_forwarding;
+// Absolute maximum -- used for host-side array sizing: the widest 2D family with an inter-domain router's relay sender
+// (VC0), and a forwarding VC2's senders.
+static constexpr std::size_t num_max_sender_channels =
+    num_sender_channels_2d + (num_sender_channels_2d_vc0_inter_domain - inter_domain_relay_sender_channel) +
+    num_sender_channels_vc2_forwarding;
 static constexpr std::size_t num_receiver_channels_1d = 1;
 // Without VC2 -- VC2 receiver is added dynamically.
 static constexpr std::size_t num_receiver_channels_2d = 2;  // VC0(1) + VC1(1)
