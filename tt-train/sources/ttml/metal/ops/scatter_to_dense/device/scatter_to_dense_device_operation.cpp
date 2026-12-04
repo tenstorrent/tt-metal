@@ -5,6 +5,8 @@
 #include "scatter_to_dense_device_operation.hpp"
 
 #include <limits>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 
 #include "metal/common/tensor_validation.hpp"
 #include "scatter_to_dense_program_factory.hpp"
@@ -50,6 +52,11 @@ void ScatterToDenseDeviceOperation::validate_on_program_cache_miss(
         "ScatterToDense: local_V must be a positive multiple of 32, got {}",
         args.local_V);
     const auto& shape = ids.logical_shape();
+    TT_FATAL(
+        ids.padded_shape() == shape,
+        "ScatterToDense: ids must not have padding; got logical={}, padded={}",
+        shape,
+        ids.padded_shape());
     const uint64_t volume = shape.volume();
     const uint32_t n = shape[0];
     TT_FATAL(
@@ -84,6 +91,9 @@ void ScatterToDenseDeviceOperation::validate_on_program_cache_miss(
             args.k,
             vs);
         check_tile_padding(values, "ScatterToDense", "values");
+        TT_FATAL(
+            values.tensor_spec().tile() == tt::tt_metal::Tile(),
+            "ScatterToDense: values must use standard 32x32 tiles");
     }
     uint32_t tp_size = 1U;
     if (args.cluster_axis.has_value()) {
@@ -118,6 +128,52 @@ ScatterToDenseDeviceOperation::spec_return_value_t ScatterToDenseDeviceOperation
 ScatterToDenseDeviceOperation::tensor_return_value_t ScatterToDenseDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     return ttnn::create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.ids.device());
+}
+
+std::vector<tt::tt_metal::TensorTopology> ScatterToDenseDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    if (!args.cluster_axis.has_value()) {
+        return {};
+    }
+    const auto& ids = tensor_args.ids;
+    auto* mesh_device = ids.device();
+    if (mesh_device == nullptr) {
+        return {};
+    }
+    const auto mesh_shape = mesh_device->shape();
+    const size_t axis = *args.cluster_axis;
+    if (axis >= mesh_shape.dims()) {
+        return {};
+    }
+    using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+
+    ttsl::SmallVector<Placement> placements(mesh_shape.dims(), Replicate{});
+    const auto& ref_topo =
+        tensor_args.values.has_value() ? tensor_args.values->tensor_topology() : ids.tensor_topology();
+    if (ref_topo.distribution_shape() == mesh_shape && ref_topo.placements().size() == mesh_shape.dims()) {
+        for (size_t m = 0; m < mesh_shape.dims(); ++m) {
+            if (m == axis) {
+                continue;
+            }
+            const auto& p = ref_topo.placements()[m];
+            if (const auto* s = std::get_if<Shard>(&p); s != nullptr) {
+                // ids is [N, S * k], values is [N, 1, S, k], output is [N, 1, S, local_V].
+                // Batch (dim 0) and, for values, sequence (dim 2) preserve their sharding; dim 3 is local_V.
+                if (s->dim == 0 || (tensor_args.values.has_value() && s->dim == 2)) {
+                    placements[m] = *s;
+                }
+            }
+        }
+    }
+    placements[axis] = Shard{3};
+    const auto storage_coords = ids.device_storage().get_coords();
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords =
+        ref_topo.mesh_coords().size() == mesh_shape.mesh_size()
+            ? ref_topo.mesh_coords()
+            : std::vector<tt::tt_metal::distributed::MeshCoordinate>(storage_coords.begin(), storage_coords.end());
+    return {tt::tt_metal::TensorTopology(mesh_shape, std::move(placements), std::move(coords))};
 }
 
 ttsl::hash::hash_t ScatterToDenseDeviceOperation::compute_program_hash(
