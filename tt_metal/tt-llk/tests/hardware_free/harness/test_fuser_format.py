@@ -87,13 +87,21 @@ def test_formatter_version_is_in_the_cache_key(tmp_path, monkeypatch):
     assert [out.splitlines()[0] for out in outputs] == ["// v1", "// v2"]
 
 
-def _cached_build(tmp_path, monkeypatch, artefacts, kernel):
+def _cached_build(tmp_path, monkeypatch, artefacts, kernel, debug=False):
     """Run FuserConfig's cached compile with the host g++ preprocessing in place of the device compile."""
     from fuser.fuser_config import FuserConfig
     from helpers.chip_architecture import ChipArchitecture
     from helpers.test_config import CoverageBuild, TestConfig
 
     def preprocess(self, name, command, source):
+        if debug:
+            subprocess.run(
+                command[:-2] + ["-g", "-c", "-o", command[-1]],
+                input=source,
+                text=True,
+                check=True,
+            )
+            return
         out = subprocess.run(
             command[:-2] + ["-E"],
             input=source,
@@ -118,7 +126,7 @@ def _cached_build(tmp_path, monkeypatch, artefacts, kernel):
     command = ["g++", f"-I{artefacts}", "-x", "c++", "-", "-o", str(out)]
     config._compile_kernel_part("math", command, '#include "driver.cpp"\n')
     keys = [p.name for p in (artefacts / "fused-kernels").iterdir()]
-    return keys, out.read_text()
+    return keys, out.read_bytes() if debug else out.read_text()
 
 
 def _code(preprocessed):
@@ -136,6 +144,22 @@ def test_cached_kernel_file_name_is_host_free(tmp_path, monkeypatch):
     # __FILE__ carries neither the build root nor the cache key.
     assert '"fused-kernels/kernel.cpp"' in out_a
     assert _code(out_a) == _code(out_b)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
+def test_cached_kernel_debug_info_is_host_free(tmp_path, monkeypatch):
+    kernel = "int f(int a) { return a + 1; }\n"
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    _, obj_a = _cached_build(
+        tmp_path, monkeypatch, tmp_path / "build_a", kernel, debug=True
+    )
+    _, obj_b = _cached_build(
+        tmp_path, monkeypatch, tmp_path / "build_b", kernel, debug=True
+    )
+    # Full objects with -g, DWARF included, carry neither build root.
+    assert obj_a == obj_b
+    for root in ("build_a", "build_b"):
+        assert str(tmp_path / root).encode() not in obj_a + obj_b
 
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")

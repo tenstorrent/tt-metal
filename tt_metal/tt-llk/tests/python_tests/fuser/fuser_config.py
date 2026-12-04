@@ -205,9 +205,9 @@ class FuserConfig(TestConfig):
         expanded_source = source.replace(source_include, kernel)
         key = sha256(repr((options, expanded_source)).encode()).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
-        # __FILE__ (profiler zone ids) must not carry the build root or the key, which hashes host paths.
+        # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
         file_maps = [
-            f"-fmacro-prefix-map={root}/=fused-kernels/"
+            f"-ffile-prefix-map={root}/=fused-kernels/"
             for root in sorted({str(cache_dir), str(cache_dir.resolve())})
         ]
         source_at = options.index("-x")
