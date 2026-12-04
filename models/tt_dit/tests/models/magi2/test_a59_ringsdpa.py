@@ -1,0 +1,132 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""a59 (stage 4): the preview's ring SDPA op alone at the full-size shape (one CFG sequence: 57,612 tokens, 24 heads x
+128, SP 8 x TP 4, random bf16 q / k / v, the checkpoint's sinks, HiFi2, the model's auto config), timed per variant.
+
+A59_VARIANTS: comma-separated variants, each "name" or "name:VAR=VAL;VAR=VAL" (environment variables the op reads when
+it builds its program, e.g. TT_SDPA_RING_ABLATE=1). The program cache is cleared between variants. Each variant's
+output is compared with the first variant's (PCC, RMSE/std on sampled rows) and, for A59_REF=1, with fp32 torch."""
+
+import json
+import math
+import os
+import time
+
+import torch
+import ttnn
+from loguru import logger
+
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH
+
+
+def _metrics(out: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    a, b = expected.flatten().double(), out.flatten().double()
+    cov = torch.cov(torch.stack([a, b]))
+    pcc = (cov[0, 1] / (cov[0, 0].sqrt() * cov[1, 1].sqrt())).item()
+    return pcc, (torch.nn.functional.mse_loss(a, b).sqrt() / cov[0, 0].sqrt()).item()
+
+
+def _variants() -> list[tuple[str, dict]]:
+    spec = os.environ.get("A59_VARIANTS", "base")
+    if os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1":  # the job's prof step
+        spec = os.environ.get("A59_PROF_VARIANTS", spec)
+    out = []
+    for item in [s for s in spec.split(",") if s]:
+        name, _, assigns = item.partition(":")
+        env = dict(a.split("=", 1) for a in assigns.split(";") if a)
+        out.append((name, env))
+    return out
+
+
+@MESH
+def test_ring_sdpa_variants(mesh_device):
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as ops
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_auto_chunks, sdpa_setup
+    from models.tt_dit.parallel.manager import CCLManager
+    from models.tt_dit.tests.models.magi2.test_ops_magi2 import CHECKPOINT_SINKS, NUM_LINKS, SP_AXIS, TP_AXIS
+    from models.tt_dit.utils import tensor
+
+    tokens, heads, d = int(os.environ.get("A59_TOKENS", "57612")), 24, 128
+    sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
+    padded = -(-tokens // (32 * sp)) * 32 * sp
+    scale = d**-0.5
+    gen = torch.Generator().manual_seed(7)
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    host = [torch.randn(1, heads, padded, d, generator=gen).bfloat16() for _ in range(3)]
+    for t in host:
+        t[:, :, tokens:] = 0
+    q, k, v = (tensor.from_torch(t, device=mesh_device, mesh_axes=axes) for t in host)
+    sink = ops.sink_tensor(CHECKPOINT_SINKS, scale, mesh_device, TP_AXIS)
+    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+    g = mesh_device.compute_with_storage_grid_size()
+    reps = int(os.environ.get("A59_REPS", "10"))
+    rows = torch.randperm(tokens, generator=gen)[:1024].sort().values
+    k_chunk = int(os.environ.get("A59_K", "512"))
+    qa, wa = sdpa_auto_chunks(padded // sp, heads // tp, g.x, g.y - 1, k_chunk)
+    qa = int(os.environ.get("A59_Q", qa))
+    pc, compute, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=k_chunk, reserve="row",
+                                  worker=(wa, g.y - 1) if wa else None)  # fmt: skip
+    logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, q {qa} k {k_chunk} w {wa}, reps {reps}")
+
+    def call():
+        return ops.ring_attention_with_sink(q, k, v, sink, ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=tokens,
+                                            scale=scale, program_config=pc, compute_kernel_config=compute,
+                                            ccl_core_grid_offset=off)  # fmt: skip
+
+    expected = None
+    if os.environ.get("A59_REF", "1") == "1":
+        outs = []
+        for h in range(heads):  # fp32, one head at a time (1024 x 57,612 scores)
+            qh, kh, vh = (t[0, h, :tokens].float() for t in host)
+            s = (qh[rows] @ kh.T) * scale
+            s = torch.cat([s, CHECKPOINT_SINKS[h].expand(len(rows), 1)], dim=-1)
+            outs.append(torch.softmax(s, dim=-1)[:, :tokens] @ vh)
+        expected = torch.stack(outs).unsqueeze(0)
+        del s, outs
+
+    res, first = {}, None
+    for name, env in _variants():
+        old = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        mesh_device.clear_program_cache()
+        try:
+            y = call()
+            ttnn.synchronize_device(mesh_device)
+            times = []
+            for _ in range(reps):
+                ttnn.deallocate(y)
+                t0 = time.perf_counter()
+                y = call()
+                ttnn.synchronize_device(mesh_device)
+                times.append((time.perf_counter() - t0) * 1000)
+            out = tensor.to_torch(y, mesh_axes=axes).float()[:, :heads, rows]
+            ttnn.deallocate(y)
+            entry = {"ms_mean": round(sum(times) / len(times), 3), "ms_min": round(min(times), 3)}
+            if first is None:
+                first = out
+            else:
+                entry["vs_first"] = [round(x, 7) for x in _metrics(out, first)]
+                entry["bit_identical_first"] = bool(torch.equal(out, first))
+            if expected is not None:
+                entry["vs_torch"] = [round(x, 7) for x in _metrics(out, expected)]
+            res[name] = entry
+        except Exception as e:  # noqa: BLE001 - recorded
+            res[name] = f"err {type(e).__name__}: {str(e)[:300]}"
+        for key, value in old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        logger.info(f"A59 VARIANT {name} {env}: {res[name]}")
+    mesh_device.clear_program_cache()
+    logger.info(f"A59 SUMMARY {json.dumps(res)}")
+    out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "a59_ringsdpa.json"), "w") as f:
+            json.dump(res, f, indent=1)
+    bad = [n for n, r in res.items() if isinstance(r, str)]
+    assert not bad, f"variants failed: {bad}"
+    assert not any(math.isnan(r["ms_mean"]) for r in res.values())

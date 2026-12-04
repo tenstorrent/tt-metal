@@ -47,6 +47,19 @@ constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 #endif
 ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width >= MIN_BLOCKED_PACK_TILES; }
 
+// Diagnostics (ring joint only, host env TT_SDPA_RING_ABLATE / TT_SDPA_RING_ZONES): drop one phase of the K step to
+// time it (outputs are wrong), or record the device-profiler zones. 0 / unset: the kernel as before.
+//   1 QK matmul  2 PV matmul  4 max reduce (+8)  8 no reduce trigger  16 sub max  32 exp  64 row-sum pack
+#ifndef SDPA_RING_ABLATE
+#define SDPA_RING_ABLATE 0
+#endif
+constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
+#ifdef SDPA_RING_ZONES
+constexpr bool kSdpaRingZones = true;
+#else
+constexpr bool kSdpaRingZones = false;
+#endif
+
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_streaming_common.hpp"
 
 // Set by ring joint SDPA; other kernels that include this header keep the one-segment capacity.
@@ -190,11 +203,13 @@ void blocked_matmul_and_pack(
     uint32_t dst_index = 0;
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-        sdpa_matmul_block_no_mop(
-            in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
-        in0_index++;
-        in1_index += in1_stride;
+    if constexpr (!(kSdpaAblate & (transpose ? 1u : 2u))) {
+        for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+            sdpa_matmul_block_no_mop(
+                in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
+            in0_index++;
+            in1_index += in1_stride;
+        }
     }
     tile_regs_commit();
 
@@ -291,6 +306,25 @@ void reduce_c_row_group(
 
     tile_regs_acquire();
 
+    if constexpr (kSdpaAblate & 4u) {
+        if (do_eltwise_max) {
+            CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
+        }
+        CircularBuffer(in0_cb).wait_front(cumulative_input_tiles);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < group_size; i++) {
+            pack_tile<false>(i, out_cb);
+        }
+        if (mirror_cb != INVALID_CB) {
+            for (uint32_t i = 0; i < group_size; i++) {
+                pack_tile<false>(i, mirror_cb);
+            }
+        }
+        tile_regs_release();
+        return;
+    }
+
     if (do_eltwise_max) {
         CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
         sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
@@ -364,7 +398,7 @@ void sub_exp_block_bcast_cols(
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "SUB");
         uint32_t dst_index = 0;
-        for (uint32_t i = 0; i < tiles_per_row; i++) {
+        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 16u); i++) {
             uint32_t in0_tile_index = (max_row_base + i) * cols_in_row + global_col_base;
             sub_tiles_bcast_cols_custom(
                 inout_cb, max_cb, in0_tile_index, max_row_base + i, dst_index, tiles_per_column);
@@ -380,7 +414,7 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
-        for (uint32_t i = 0; i < tiles_per_row; i++) {
+        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 32u); i++) {
             for (uint32_t j = 0; j < tiles_per_column; j++) {
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
             }
@@ -404,7 +438,7 @@ void sub_exp_block_bcast_cols(
         {
             uint32_t dst_index = 0;
 #pragma GCC unroll 1
-            for (uint32_t i = 0; i < tiles_per_row; i++) {
+            for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 64u); i++) {
                 if (global_col_base > 0) {
                     PACK((llk_pack_reconfig_l1_acc(1)));
                 } else {
@@ -2662,8 +2696,9 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
+            MaybeDeviceZoneScopedN(kSdpaRingZones, "KSTEP");
             sdpa_inner_loop_step<
-                false,  // profiling_enabled
+                kSdpaRingZones,  // profiling_enabled
                 Sq_chunk_t,
                 Sk_chunk_t,
                 Skt,
@@ -2708,7 +2743,7 @@ void sdpa_ring_v2(
                 apply_mask,
                 lw_partial_tile_idx,
                 active_Sk_param,
-                can_reduce_trigger && (active_Sk_param == Sk_chunk_t),
+                can_reduce_trigger && (active_Sk_param == Sk_chunk_t) && !(kSdpaAblate & 12u),
                 chunk_sbw,
                 step_save_out_cb,
                 step_save_max_cb,
