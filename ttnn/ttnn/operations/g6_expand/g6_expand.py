@@ -180,7 +180,7 @@ def g6_expand(input_tensor: ttnn.Tensor, sizes, *, memory_config=None) -> ttnn.T
         last_plan["regime"] = "view"
         if out_shape == in_shape:
             return input_tensor
-        return ttnn.view(input_tensor, ttnn.Shape(out_shape))
+        return _metadata_view(input_tensor, out_shape)
 
     device = input_tensor.device()
     output_tensor = ttnn.allocate_tensor_on_device(
@@ -200,3 +200,33 @@ def g6_expand(input_tensor: ttnn.Tensor, sizes, *, memory_config=None) -> ttnn.T
         program_descriptor, plan = get_generic_program(input_tensor, output_tensor)
     last_plan.update(plan)
     return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
+
+
+# --- metadata views, without a native ttnn op ---------------------------------------------------------------------------
+# tt::tt_metal::view, bound as ttnn._ttnn.tensor.experimental_tensor_view (the tt-metal change in this op's outside.patch):
+# the input's buffer and tensor topology under a new (logical, padded) spec, no device program. This is what ttnn.view
+# returns: the padded shape of a TILE tensor is the logical shape with its last two dims up to the tile, of a ROW_MAJOR
+# tensor the logical shape itself.
+_tensor_view = getattr(ttnn._ttnn.tensor, "experimental_tensor_view", None)
+
+
+def _metadata_view(input_tensor, out_shape, padded_shape=None):
+    out_shape = [int(d) for d in out_shape]
+    if padded_shape is None:
+        padded = list(out_shape)
+        if input_tensor.layout == ttnn.TILE_LAYOUT:
+            tile_h, tile_w = (int(d) for d in input_tensor.tile.tile_shape)
+            while len(padded) < 2:
+                padded.insert(0, 1)
+            padded[-2] = -(-padded[-2] // tile_h) * tile_h
+            padded[-1] = -(-padded[-1] // tile_w) * tile_w
+    else:
+        padded = [int(d) for d in padded_shape]
+    if out_shape == [int(d) for d in input_tensor.shape] and padded == [int(d) for d in input_tensor.padded_shape]:
+        return input_tensor
+    if _tensor_view is None:
+        raise RuntimeError(
+            "g6_expand: this ttnn build lacks ttnn._ttnn.tensor.experimental_tensor_view, the metadata view the op returns "
+            "where ttnn returns a view (ops/g6_expand/outside.patch; the library's setup applies it)"
+        )
+    return _tensor_view(input_tensor, ttnn.Shape(out_shape), ttnn.Shape(padded))

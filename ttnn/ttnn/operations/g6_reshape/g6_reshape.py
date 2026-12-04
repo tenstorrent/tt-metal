@@ -447,7 +447,13 @@ def _stock_view(input_tensor, out_shape):
         int(d) for d in input_tensor.padded_shape
     ):
         return input_tensor
-    return ttnn.view(input_tensor, ttnn.Shape(list(out_shape)))
+    if _tensor_view is None:
+        raise RuntimeError(
+            "g6_reshape: this ttnn build lacks ttnn._ttnn.tensor.experimental_tensor_view, the metadata view the op returns "
+            "where ttnn returns a view (ops/g6_reshape/outside.patch; the library's setup applies it)"
+        )
+    padded = _natural_padded(list(out_shape), input_tensor.layout)
+    return _tensor_view(input_tensor, ttnn.Shape(list(out_shape)), ttnn.Shape(list(padded)))
 
 
 def _empty_output(input_tensor, out_shape, memory_config):

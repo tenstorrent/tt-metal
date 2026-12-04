@@ -193,7 +193,7 @@ def g6_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None, 
         # Native returns the input's buffer: the input itself, or a view when reps adds dims.
         if len(out_shape) == len(input_tensor.shape):
             return input_tensor
-        return ttnn.view(input_tensor, ttnn.Shape(out_shape))
+        return _metadata_view(input_tensor, out_shape)
 
     if optional_output_tensor is not None:
         output_tensor = optional_output_tensor
@@ -219,3 +219,33 @@ def plan_report(input_tensor: ttnn.Tensor, reps, memory_config=None) -> dict:
         memory_config if memory_config is not None else input_tensor.memory_config(),
     )
     return _plan_report(input_tensor, output_tensor, shape, reps)
+
+
+# --- metadata views, without a native ttnn op ---------------------------------------------------------------------------
+# tt::tt_metal::view, bound as ttnn._ttnn.tensor.experimental_tensor_view (the tt-metal change in this op's outside.patch):
+# the input's buffer and tensor topology under a new (logical, padded) spec, no device program. This is what ttnn.view
+# returns: the padded shape of a TILE tensor is the logical shape with its last two dims up to the tile, of a ROW_MAJOR
+# tensor the logical shape itself.
+_tensor_view = getattr(ttnn._ttnn.tensor, "experimental_tensor_view", None)
+
+
+def _metadata_view(input_tensor, out_shape, padded_shape=None):
+    out_shape = [int(d) for d in out_shape]
+    if padded_shape is None:
+        padded = list(out_shape)
+        if input_tensor.layout == ttnn.TILE_LAYOUT:
+            tile_h, tile_w = (int(d) for d in input_tensor.tile.tile_shape)
+            while len(padded) < 2:
+                padded.insert(0, 1)
+            padded[-2] = -(-padded[-2] // tile_h) * tile_h
+            padded[-1] = -(-padded[-1] // tile_w) * tile_w
+    else:
+        padded = [int(d) for d in padded_shape]
+    if out_shape == [int(d) for d in input_tensor.shape] and padded == [int(d) for d in input_tensor.padded_shape]:
+        return input_tensor
+    if _tensor_view is None:
+        raise RuntimeError(
+            "g6_repeat: this ttnn build lacks ttnn._ttnn.tensor.experimental_tensor_view, the metadata view the op returns "
+            "where ttnn returns a view (ops/g6_repeat/outside.patch; the library's setup applies it)"
+        )
+    return _tensor_view(input_tensor, ttnn.Shape(out_shape), ttnn.Shape(padded))

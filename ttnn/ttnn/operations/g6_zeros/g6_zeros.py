@@ -14,6 +14,7 @@ tuple, torch.Size, ttnn.Shape) is accepted."""
 
 from __future__ import annotations
 
+import torch
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
@@ -196,7 +197,13 @@ def _host_write(shape, dtype, layout, device, memory_config):
     """Native's host path: the API ttnn.zeros is built on (ttnn.full with +0.0). Host fill (+ upload when a
     device is given), zero device programs; output identical to native (values, shape, padded shape, dtype,
     layout, memory config, topology). memory_config is passed as the caller gave it (None included)."""
-    return ttnn.full(list(shape), 0.0, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    return ttnn.from_torch(
+        torch.zeros([int(d) for d in shape], dtype=torch.float32),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
 
 
 def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=None):
