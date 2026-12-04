@@ -85,6 +85,15 @@ flush-to-zero, the Dest→Src feedback, tile indexing and the pack simultaneousl
 Bit-exactness is the bar worth holding: a golden that agrees within a tolerance
 only tells you the tolerance is wide enough.
 
+That measurement was taken by hand and no job re-runs it. CI has no Quasar
+device at all: the two hardware jobs run on Wormhole and Blackhole, and the one
+Quasar job compiles the tests under `--compile-producer` on a plain CPU runner
+and never executes them. Nothing in CI compares this golden against a device.
+The host tests under `tests/python_tests` check the model against its own
+documented behaviour, which is a different and weaker claim than the one above.
+Treat the number as a dated measurement rather than a standing guarantee, and
+re-take it when the model changes.
+
 ---
 
 ## Using it: write a test
