@@ -682,3 +682,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - Hours: estimate 5 h for D1-D5; actual ~1.6 h (16:45Z - 18:20Z, a deep device queue: ~20 min per run) for
     D1, D2a, D4a, D5, the Os experiment, and the text work for the layer program; D2b, D3 and the D1 rework
     remain.
+- Next B=1 ideas, bounded before building (2026-12-04 18:30Z; from the p15 / d8 marks, 4K | 32K):
+  - W1 warm-start top-k from the previous step's threshold T (per user and layer, fp32 key kept on device; no T
+    after prefill -> the full path). The query changes every step, so the scores move everywhere: the low digits
+    of T do not carry over, only the round-1 digit (bits 30..21: sign, exponent, 2 mantissa bits) is likely to.
+    Exact form: round 1' = guess b1 = digit(T): each core sends count(digit > b1) (one atomic) and the round-2
+    histogram of its keys with digit == b1; valid iff count_above < krem <= count_above + count_band, else
+    the full round 1 (one extra round on a miss). Saves one sync round, not its traffic: the band holds most keys
+    (the round-1 atomics pile on few bins because the scores share exponents), so round 1' costs about what round
+    1 costs now. Expected -3 | -3 µs (hit), +3 on a miss; widening the guess to bits 30..11 (skip rounds 1 and 2)
+    needs the threshold to stay within 2^-10 relative, unlikely with a new q. Cost: a per-(user, layer) state
+    tensor, a new round type on both DM RISCs and the owner, ~3 h. Low payoff: not first.
+  - W2 (D3) TRISC partial and combine (TRISC path 4K: tilize + S + max 4.2, exp + sum 3.2, P V 1.5; combine
+    partials -> 1/l 5.5, -> output 4.1, -> done 2.7). Init hoisting is worth little here (1-2 chunks per partial;
+    D4a measured -0.4). The lever is fewer, larger partials at B=1: 64 partials -> 8 stacks drive the combine
+    (8 exp/mul tiles, 8 l matmuls, 64 O matmuls); 32 attention cores -> 4 stacks halve that (-4) for +1 chunk on
+    half the cores (+2): expected -2 | -2. Cheaper exp (approx mode, 1-2 tiles) -1. Expected W2 total -3 | -3.
+  - W3 (larger, from the cost map) one-pull reducers for round 1 (D1 rework): -2 | -9 expected (round 1 gain
+    kept, the second pull removed); W4 selection pushed with the barrier-2 release (D2b): -3 | -3.
+  Order by payoff: W3 (32K), W4, W2, W1.
