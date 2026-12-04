@@ -114,3 +114,87 @@ Speed (40 layers, device QSA; tests/test_prefill_speed.py):
 | PLE on device (decode table, all-gather + row select), 9-row conv windows | 1 | 1 |
 | decode-weight reuse: experts bank (xp_banks), dense gather + exact column un-permute | 1.5 | 1.5 |
 | trace probe + DRAM item tables for the experts kernel | 1.5 | (running) |
+
+## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
+- Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
+  x [1, 1, Sp, 2048] bf16 TILE replicated -> this chip's o_proj partial [1, 1, Sp, 2048] bf16 (q heads 4c..4c+3, gate
+  applied; the caller sums the 4 partials). Writes user `slot`'s kv / kc / tail of layer L in the decode layouts
+  (qsa_stage.py; qsa_ref.prefill_user contract) through state.bt and reads tokens < pos0 from the same caches, so
+  chunked prefill and prefix reuse are the same call (the previous chunk's open group completes inside the call).
+- Weights: per-chip [2048, 3200] (q | gate | k | v of KV head c // 2 | indexer q | indexer k) + o [1024, 2048], bf16 or
+  bf8 (`wdtype`), own cache (qsa_prefill_weights.py). One-copy target: the decode Matvec weights through
+  tt/prefill_gather.py (pipeline agent) into a one-layer scratch tensor, with the column order mapped to the one above.
+- Program per call:
+  1. x @ W (ttnn.linear, fp32 out).
+  2. qsa_pf_pro (one program, tile-row per core): per-head RMSNorm(1 + w) + partial RoPE in fp32 SFPU; q -> bf16
+     [1, 4, Sp, 256], k | v -> bf16 cache rows, indexer q -> fp32 [1, 4, Sp, 128].
+  3. qsa_pf_copy (list-driven DRAM page copies): kv rows into the paged cache; old tail rows in, new tail out; the
+     compressed keys of the completed groups (ttnn mean / RMSNorm / RoPE over the raw indexer keys, fp32 -> bf16) as
+     whole kc tile rows, the partly filled first tile row read back first.
+  4. qsa_pf_copy gather of the user's K / V rows 0 .. T-1 into a dense [Tp, 512] bf16 tensor.
+  5. Per query chunk (rows with an additive mask <= 512 MB: 4096 at 4K, 8192 at 32K):
+     qsa_pf_score: indexer scores of the sparse tile-rows straight from the paged kc cache (4 heads x 4 K-tiles HiFi4
+     matmuls, relu, head sum, 1/sqrt(128) in fp32 DST), rows written ROW_MAJOR [n, Gp] fp32;
+     qsa_pf_selt: per row the exact top-512 (16-bit digit histogram, then 8 + 8 bits among the threshold bin's
+     candidates, then the tie scan: ties -> lower group index), then the additive mask written directly as bfp8_b tiles
+     (0 / -2^99; tiles past every row's position are one constant tile);
+     ttnn SDPA (q bf16, K / V bf16, scale 1/16, mask, block map, q 128 / k 128 chunks, HiFi2, fp32 acc);
+     * sigmoid(gate) -> o_proj.
+- SDPA trap: `attn_mask_block_map` is IGNORED (every block streamed) when SDPA's K/V chains win (< ~40 % of the blocks
+  masked, e.g. a later query chunk against the whole context). Mask tiles outside the map are then read: the mask must
+  be complete. (Cost us wrong chunked output until found.)
+- Why dense masked attention (not gathered sparse): the union of the selected groups over B consecutive queries is
+  (golden 4K, layers 3 / 19 / 39) 513 at B = 1, ~690 at 4, ~775 at 8, ~850 at 16, ~905 at 32 of ~1000 groups. A
+  gather per query block reads most of K / V anyway and a per-query gather is bandwidth-bound far above the floor.
+  The dense causal FLOPs at 32K (~7 ms ideal per layer) are ~8x the sparse floor (0.88 ms); that is the price of v1.
+- Range: tested to 32K. The scores / mask are per query chunk, selt's L1 scratch holds 2 x gmax x 4 B keys / candidates
+  (gmax = groups < 64K), so ~200K context fits the selection; the dense SDPA is O(T^2). 1M is NOT supported by this path:
+  it needs per-query-block gathers of the selected groups into L1 slabs + a sparse flash kernel, and an SFPU-prefiltered
+  selection (RISC radix alone ~4.7 s / layer at 1M). Estimate with those unbuilt kernels: 2-3 s per QSA layer at 1M vs a
+  0.145 s QSA floor.
+
+### Tests (tests/test_qsa_prefill.py, one board job)
+- Golden prefill_S4096 layer 3, one-shot (slot 0): y (sum of the 4 partials) and attn_out (pre-gate) vs the goldens;
+  q16 vs the oracle norm / RoPE on the device's own projections (<= 1 bf16 ulp); the mask vs the device's selection
+  (exact, whole rows); selection EXACT vs the stable top-512 of the device's own scores, vs the golden selection
+  within tol = 2 x the row's largest score error; score accuracy; caches vs qsa_ref.prefill_user on the device's raw
+  projections (kv / kc within 1 bf16 ulp + bit-exact fraction, tail exact).
+- Chunked: the same 4096 tokens in 1022 / 1026 / 1024 / 1024 into slot 1: y, selection, caches == one-shot.
+- Random weights 8192 tokens in chunks 3000 / 2190 / 3002 vs the fp32 oracle (sampled rows), and an exact-tie case
+  (indexer key RoPE dims zeroed by its norm weight, x periodic in 37 groups: equal scores, ties -> lower index).
+- Timing per section (synchronized), 4K and 32K, kernel-path variants.
+
+### Results
+- Golden prefill_S4096 layer 3 (bf16 weights): y pcc 0.999969, least-squares gain 0.99695; attn_out (pre-gate) pcc
+  0.999980; q16 within 1 bf16 ulp of the oracle; mask exact on all 4096 rows; selection exact vs the stable top-512
+  of the device's scores on 2045 / 2045 sparse rows, == golden on 1465 / 2045, every flip within tolerance (worst
+  0.53 x tol); kv within 1 ulp (bit-exact 0.99998), kc bit-exact, tail exact; k vs golden k_new pcc 0.999998.
+- bf8 weights (proj + o): y pcc 0.999893, gain 0.99679, attn_out pcc 0.999957; selection == golden 579 / 2045 (the bf8
+  indexer projection moves scores; all flips within tolerance, worst 0.43 x tol). KL needs the whole-model run.
+- Chunked 1022 / 1026 / 1024 / 1024 vs one-shot: y pcc 1.0000000 (max |d| 0.002, bf16 rounding of a differently
+  chunked o_proj), selection rows differing 0, kv / kc caches identical.
+- Random 8K in 3 chunks: attention pcc 0.9997 (worst chip / chunk), selection exact vs own scores, flips within tol;
+  exact-tie case: selection exact (ties -> lower index), 36 / 37 == oracle, the other within tol.
+- Time per QSA layer (busiest chip, synchronized sections, 2nd run): 4K 16.7 ms, 32K 192.9 ms (bf8 mask; bf16 mask
+  201 ms; the ttnn-only path 23.4 ms / > 1 s). Floor ~0.32 ms / ~3.2 ms: 52x / 60x off.
+
+### Op table (per QSA layer, busiest chip)
+| op | 4K ms | 32K ms | floor 4K / 32K ms | why not fused / next |
+|---|---|---|---|---|
+| x @ W [2048, 3200] + qsa_pf_pro (norms, RoPE, casts) | 1.2 | 8.2 | 0.18 / 1.42 | ttnn.linear then one prologue program; fusing the prologue into the matmul epilogue saves the fp32 [Sp, 3200] round trip (~2 ms at 32K) |
+| cache writes (kv, tail, kc pooling via ttnn) | 3.0 | 6.5 | ~0.01 / 0.1 (bytes) | ~15 small ttnn ops for the kc pooling: launch-bound; a pooling kernel would make it ~0.2 ms |
+| K / V gather to dense | 1.3 | 9.7 | 0.01 / 0.06 (bytes) | list copy + to_layout tilize: SDPA reading the paged cache directly (paged SDPA + mask) removes it |
+| indexer scores (qsa_pf_score) | 1.0 | 11.7 | 0.007 / 0.45 | RISC writer of 64-B row segments and one barrier per K tile; fp32 HiFi4; ~25x off |
+| top-512 select + mask (qsa_pf_selt) | 8.0 | 82 | (RISC work, no FPU floor) | RISC radix over cg scores per row + RISC mask tile build; SFPU prefilter of the candidates and a compute-kernel mask fill are the next steps |
+| SDPA dense masked (ttnn) | 2.6 | 68.7 | 0.084 / 0.88 (sparse) | dense causal FLOPs ~7 ms at 32K plus mask reads; sparse gather loses (union study above) |
+| sigmoid gate + o_proj | 0.6 | 5.1 | 0.06 / 0.44 | ttnn eltwise + linear |
+
+### Hours (estimated vs actual per attempt)
+| attempt | est h | actual h |
+|---|---|---|
+| reading, design, golden union study, interface | 1.5 | 2 |
+| v1 ttnn path + copy / select kernels + golden / chunked tests | 3 | 3 |
+| score kernel, tile-mask selection, prologue kernel | 2.5 | 2.5 |
+| debug: VectorMode::R rows 0-15, head concat, lost edits (stash races), SDPA block-map trap | 1 | 2.5 |
+| perf: zero-fill removal, query chunk, bf8 mask, constant tiles | 1 | 1 |
+| 1M design (sparse slab attention + SFPU selection) | 3 | not built |
