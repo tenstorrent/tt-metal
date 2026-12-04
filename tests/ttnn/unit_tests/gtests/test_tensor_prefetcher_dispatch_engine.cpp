@@ -439,7 +439,7 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAListNames) {
         {make_group_selector(device_, {1, 1}, l1, Layout::TILE), {1, 1}}};
     metal_exp::StartTensorPrefetcher(*device_, {});
     // The lists were written through the command queue, which the prefetcher does not follow on its own.
-    metal_exp::WaitForCqOnTensorPrefetcher(device_->mesh_command_queue(), std::nullopt);
+    metal_exp::WaitForCqOnTensorPrefetcher(device_->mesh_command_queue(0), std::nullopt);
 
     for (const auto& [list, groups] : selections) {
         const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
@@ -448,7 +448,7 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, DeliversTheGroupsAListNames) {
              .group_selector = metal_exp::TensorPrefetcherGroupSelector{
                  list.mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}}};
         metal_exp::QueueTensorPrefetcherRequest(
-            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue());
+            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue(0));
         validate_layers(device_, prefetch, /*num_layers=*/1, groups);
     }
     metal_exp::StopTensorPrefetcher(*device_);
@@ -484,7 +484,7 @@ TEST_F(DispatchEngineTensorPrefetcherFixture, RejectsMalformedIndexLists) {
              .group_selector = metal_exp::TensorPrefetcherGroupSelector{
                  list->mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}}};
         EXPECT_ANY_THROW(metal_exp::QueueTensorPrefetcherRequest(
-            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue()));
+            *device_, prefetch.pipe_refs(), std::nullopt, inputs, &device_->mesh_command_queue(0)));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }

@@ -1956,7 +1956,7 @@ TEST_F(SlowDispatchMeshBufferTest, WriteShardFromPinnedHostMemory) {
     constexpr size_t source_offset_words = 16;
     constexpr uint32_t pages = 8;
     const MeshCoordinate coord(0, 0);
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
 
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);

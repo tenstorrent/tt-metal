@@ -1621,8 +1621,8 @@ TEST_F(DispatchContextFixture, SDFDTransitionLaunchWorkload) {
             MeshCoordinateRange(
                 MeshCoordinate{0, 0}, MeshCoordinate{mesh_device_->num_rows() - 1, mesh_device_->num_cols() - 1}),
             std::move(program));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, true);
-        Finish(mesh_device_->mesh_command_queue());
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, true);
+        Finish(mesh_device_->mesh_command_queue(0));
     };
     // The default sub-device must span exactly the grid the current dispatch mode exposes.
     auto expect_sub_device_matches_grid = [&](const char* mode) {
@@ -1641,12 +1641,12 @@ TEST_F(DispatchContextFixture, SDFDTransitionLaunchWorkload) {
     auto fd_buf = MeshBuffer::create(fd_l1_global, fd_l1_config, mesh_device_.get());
     std::vector<uint32_t> fd_src_vec(num_tiles * single_tile_size / sizeof(uint32_t));
     std::iota(fd_src_vec.begin(), fd_src_vec.end(), 100);
-    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), fd_buf, fd_src_vec);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), fd_buf, fd_src_vec);
+    Finish(mesh_device_->mesh_command_queue(0));
 
     for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
         std::vector<uint32_t> dst;
-        ReadShard(mesh_device_->mesh_command_queue(), dst, fd_buf, coord);
+        ReadShard(mesh_device_->mesh_command_queue(0), dst, fd_buf, coord);
         EXPECT_EQ(dst, fd_src_vec) << ": sharded L1 readback failed in FD mode at " << coord;
     }
 
@@ -1654,7 +1654,7 @@ TEST_F(DispatchContextFixture, SDFDTransitionLaunchWorkload) {
 
     for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
         std::vector<uint32_t> dst;
-        ReadShard(mesh_device_->mesh_command_queue(), dst, fd_buf, coord);
+        ReadShard(mesh_device_->mesh_command_queue(0), dst, fd_buf, coord);
         EXPECT_EQ(dst, fd_src_vec) << ": FD buffer corrupted after running workloads at " << coord;
     }
 
@@ -1698,8 +1698,8 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
         mesh_device_.get());
     const uint32_t marker_addr = marker_buf->address();
     EnqueueWriteMeshBuffer(
-        mesh_device_->mesh_command_queue(), marker_buf, std::vector<uint32_t>(page_size / sizeof(uint32_t), 0));
-    Finish(mesh_device_->mesh_command_queue());
+        mesh_device_->mesh_command_queue(0), marker_buf, std::vector<uint32_t>(page_size / sizeof(uint32_t), 0));
+    Finish(mesh_device_->mesh_command_queue(0));
 
     constexpr uint32_t kDoneValue = 0xd0e0d0e0;
     // About a second on BH, longer than bringing up the dispatch firmware.
@@ -1716,7 +1716,7 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
     workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
 
     experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(mesh_device_.get());
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
     experimental::DispatchContext::get().initialize_fast_dispatch(mesh_device_.get());
 
     // Read straight from L1 so the check does not depend on the FD queues working.
@@ -1737,8 +1737,8 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
         MeshWorkload blank_workload;
         blank_workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(blank));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), blank_workload, true);
-        Finish(mesh_device_->mesh_command_queue());
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), blank_workload, true);
+        Finish(mesh_device_->mesh_command_queue(0));
     };
     run_blank_workload();
     experimental::DispatchContext::get().terminate_fast_dispatch(mesh_device_.get());
@@ -1785,8 +1785,8 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
         busy_mesh.get());
     const uint32_t marker_addr = marker_buf->address();
     EnqueueWriteMeshBuffer(
-        busy_mesh->mesh_command_queue(), marker_buf, std::vector<uint32_t>(page_size / sizeof(uint32_t), 0));
-    Finish(busy_mesh->mesh_command_queue());
+        busy_mesh->mesh_command_queue(0), marker_buf, std::vector<uint32_t>(page_size / sizeof(uint32_t), 0));
+    Finish(busy_mesh->mesh_command_queue(0));
 
     constexpr uint32_t kDoneValue = 0xd0e0d0e0;
     // About a second on BH, longer than bringing up the dispatch firmware.
@@ -1808,7 +1808,7 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
         {marker_addr, kDoneValue, kDelayCycles});
 
     experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(busy_mesh.get());
-    EnqueueMeshWorkload(busy_mesh->mesh_command_queue(), delayed, false);
+    EnqueueMeshWorkload(busy_mesh->mesh_command_queue(0), delayed, false);
     experimental::DispatchContext::get().initialize_fast_dispatch(session_mesh.get());
 
     // Read straight from L1, since B's queues are not the ones that were drained.
@@ -1819,10 +1819,10 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
     EXPECT_EQ(marker, kDoneValue) << "submesh B's SD workload was still running when FD came up from submesh A";
 
     experimental::DispatchContext::get().terminate_fast_dispatch(session_mesh.get());
-    Finish(busy_mesh->mesh_command_queue());
+    Finish(busy_mesh->mesh_command_queue(0));
     auto blank = make_workload("tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp", {});
-    EnqueueMeshWorkload(busy_mesh->mesh_command_queue(), blank, true);
-    Finish(busy_mesh->mesh_command_queue());
+    EnqueueMeshWorkload(busy_mesh->mesh_command_queue(0), blank, true);
+    Finish(busy_mesh->mesh_command_queue(0));
 }
 
 // A service core claimed on one chip of a multi-chip mesh shrinks only that chip's grid. Leaving fast dispatch must

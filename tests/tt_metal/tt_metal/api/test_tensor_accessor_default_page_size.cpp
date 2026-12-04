@@ -218,7 +218,7 @@ void verify_explicit_page_size(
     std::shared_ptr<distributed::MeshBuffer> input_buffer) {
     constexpr uint32_t slot_size = 256;
     static_assert(slot_size >= RM_PAGE_SIZE);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     std::vector<uint16_t> input(RM_NUM_ROWS * RM_NUM_COLS);
     for (uint32_t i = 0; i < input.size(); i++) {
