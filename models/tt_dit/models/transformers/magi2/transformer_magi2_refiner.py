@@ -90,12 +90,25 @@ if os.environ.get("MAGI2_REFINER_FAST", "1") == "1":
               kc=int(os.environ.get("MAGI2_RF_KC", "256")), grid=RF["grid"] or (10, 10))  # fmt: skip
 
 
+# a51 "gqa": the window attention on the 2 local kv heads as they are (sparse_ring_sdpa GQA, chains off): no
+# repeat_interleave of K / V to the q heads (4x less K / V to gather and read), q / k norm + RoPE on the unrepeated k.
+# With hpc 8 (MAGI2_RF_HPC, set by default here) one call over all 8 local q heads: no slices / concat.
+RF["gqa"] = os.environ.get("MAGI2_RF_GQA", "0") == "1"
+if RF["gqa"] and "MAGI2_RF_HPC" not in os.environ:
+    RF["hpc"] = 8
+# a51 "bs": the sparse block (= SDPA Q chunk) of the window layout, 64 (two blocks per 8x4x4 window) or 128 (one
+# block per window: twice the Q rows per step). Fixed when a RefinerSequence is made.
+RF["bs"] = int(os.environ.get("MAGI2_RF_BS", str(SPARSE_BLOCK)))
+
+
 def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
 
 
 # a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)
-RF["rows"] = os.environ.get("MAGI2_RF_ROWS", "0") == "1"
+# (a51: setdefault: this line used to run after the MAGI2_REFINER_FAST block and turned its rows=True off, so the
+# pipeline ran the TP layout unless MAGI2_RF_ROWS=1 was set)
+RF.setdefault("rows", os.environ.get("MAGI2_RF_ROWS", "0") == "1")
 # a45 "addss": id(h) -> (h, ss) of the residual add that made h (rf_kernels.add_sumsq), read by the next norm_bf16 of
 # h; at most one entry
 _SS: dict = {}
@@ -224,18 +237,22 @@ class RefinerAttention(Module):
 
         m = masks if self.num_modality > 1 else None
         group = self.hq // self.hkv
-        k_r = ttnn.repeat_interleave(k_h, group, dim=1) if group > 1 else k_h
-        v = ttnn.repeat_interleave(v_h, group, dim=1) if group > 1 else v_h
-        if group > 1:
-            ttnn.deallocate(k_h)
-            ttnn.deallocate(v_h)
+        gqa = RF.get("gqa", False) and group > 1
+        if gqa:  # a51: K / V stay at the kv heads (sparse_ring_sdpa GQA)
+            k_r, v = k_h, v_h
+        else:
+            k_r = ttnn.repeat_interleave(k_h, group, dim=1) if group > 1 else k_h
+            v = ttnn.repeat_interleave(v_h, group, dim=1) if group > 1 else v_h
+            if group > 1:
+                ttnn.deallocate(k_h)
+                ttnn.deallocate(v_h)
         q = k = None
         if (a36k.A36.get("rf_qk", True) and m is None and self.q_norm.eps == self.k_norm.eps
                 and getattr(rope, "half", 0) % 16 == 0):  # fmt: skip
             wq, wk = self.q_norm._weight_bcast(), self.k_norm._weight_bcast()
             ref = lambda: (rope.apply(self.q_norm.exact(q_h, None), dtype=ttnn.bfloat16),  # noqa: E731
                            rope.apply(self.k_norm.exact(k_r, None), dtype=ttnn.bfloat16))  # fmt: skip
-            got = a36k.checked("rf_qk", tuple(q_h.padded_shape), lambda: a36k.qk_norm_rope(
+            got = a36k.checked("rf_qk", tuple(q_h.padded_shape) + tuple(k_r.padded_shape), lambda: a36k.qk_norm_rope(
                 q_h, k_r, wq, wk, rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half), ref)  # fmt: skip
             if got is not None:
                 q, k = got
@@ -246,6 +263,8 @@ class RefinerAttention(Module):
         ttnn.deallocate(k_r)
         r = q.shape[2]
         hc = max(1, min(RF["hpc"], self.hq))
+        if gqa:
+            assert hc % group == 0, f"GQA: q heads per call {hc} must be a multiple of the group {group}"
         if "_by_heads" in routing:
             by = routing["_by_heads"]
             if hc not in by:
@@ -255,10 +274,15 @@ class RefinerAttention(Module):
         outs = []
         for a in range(0, self.hq, hc):
             sl = (lambda t: ttnn.slice(t, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM])) if hc < self.hq else (lambda t: t)
+            if gqa:
+                kvs = ((lambda t: ttnn.slice(t, [0, a // group, 0, 0], [1, (a + hc) // group, r, HEAD_DIM]))
+                       if hc < self.hq else (lambda t: t))  # fmt: skip
+            else:
+                kvs = sl
             outs.append(refiner_window_attention(
-                sl(q), sl(k), sl(v), routing, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis,
+                sl(q), kvs(k), kvs(v), routing, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis,
                 logical_n=logical_n, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
-                ccl_core_grid_offset=self.ccl_offset,
+                ccl_core_grid_offset=self.ccl_offset, gqa=gqa,
             ))  # fmt: skip
         if RF.get("syncattn"):  # diagnosis: a device sync after the attention calls (cross-device buffer hazards)
             ttnn.synchronize_device(self.layout.mesh_device)
@@ -361,8 +385,9 @@ class RefinerSequence:
         self.layout, self.video_thw, self.n_text = layout, tuple(video_thw), n_text
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
-        natural = RefinerWindowLayout(g, layout.sp).bps
-        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8))
+        bs = RF["bs"]  # a51: 64 or 128 tokens per sparse block
+        natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
+        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs)
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
@@ -457,17 +482,18 @@ class Magi2RefinerTransformer(Module):
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
         return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
 
-    def _set_k_chunk(self, k_chunk: int) -> None:
-        """The SDPA K chunk follows the rows per device (`vsa_k_chunk_size`)."""
+    def _set_k_chunk(self, k_chunk: int, block: int = SPARSE_BLOCK) -> None:
+        """The SDPA K chunk follows the rows per device (`vsa_k_chunk_size`); the Q chunk is the sequence's block."""
         grid = RF["grid"] or WORKER_GRID
-        if k_chunk == self.k_chunk and grid == getattr(self, "_grid", WORKER_GRID):
+        if (k_chunk == self.k_chunk and grid == getattr(self, "_grid", WORKER_GRID)
+                and block == getattr(self, "_block", SPARSE_BLOCK)):  # fmt: skip
             return
         for layer in self.layers:
             attn = layer.attention
             attn.program_config, _, attn.ccl_offset = sdpa_setup(  # sdpa_compute kept (low precision may set it)
-                self.layout.mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=grid
+                self.layout.mesh_device, q_chunk=block, k_chunk=k_chunk, reserve="column", worker=grid
             )
-        self.k_chunk, self._grid = k_chunk, grid
+        self.k_chunk, self._grid, self._block = k_chunk, grid, block
 
     def _groups(self) -> list[tuple[str, Module]]:
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
@@ -530,7 +556,7 @@ class Magi2RefinerTransformer(Module):
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
-        self._set_k_chunk(RF["kc"] or seq.k_chunk)
+        self._set_k_chunk(RF["kc"] or seq.k_chunk, seq.rows.block)
         if RF["rows"]:
             from .refiner_rows import model_forward_rows
 

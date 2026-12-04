@@ -1373,6 +1373,12 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["rows"] = "rows" in toks
     rm.RF["nochain"] = "nochain" in toks
     rm.RF["syncattn"] = "syncattn" in toks
+    # a51: gqa (sparse_ring_sdpa on the unrepeated kv heads; one call of 8 heads unless hpc<N>), bs128 (sparse block
+    # 128 = Q chunk 128; sequences are rebuilt by test_refiner_ab)
+    rm.RF["gqa"] = "gqa" in toks
+    if rm.RF["gqa"] and not any(t.startswith("hpc") for t in toks):
+        rm.RF["hpc"] = 8
+    rm.RF["bs"] = 128 if "bs128" in toks else 64
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1476,8 +1482,13 @@ def test_refiner_ab(mesh_device):
                 layer.forward = fwd
 
     results, ref_out = {}, None
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm_
+
     for cfg in configs:
         _refiner_switch(cfg, model)
+        if seqs[0].rows.block != rm_.RF["bs"]:  # a51: the block size fixes the row layout: new sequences
+            seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+            rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")
         try:
             first, outs = first_pass(cfg)
@@ -1535,14 +1546,21 @@ def test_refiner_attn_bench(mesh_device):
     thw = pipe.refiner_latent_shape(t_len)
     g = RefinerWindowGeometry(tuple(thw), BLOCK_SIZES, RADIUS, TEXT_TOKENS[0])
     spec = os.environ.get("MAGI2_ATTN_VARIANTS", "h=4,gx=8,gy=8,bm=8")
-    vf = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
-                      "workers", "a45-refiner", "attn_variants.txt")  # fmt: skip
-    if os.path.exists(vf):
-        spec = open(vf).read().strip() or spec
+    wdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
+                        "workers")  # fmt: skip
+    for who in (os.environ.get("MAGI2_ATTN_WORKER", "a51-refiner"), "a45-refiner"):
+        vf = os.path.join(wdir, who, "attn_variants.txt")
+        if os.path.exists(vf):
+            spec = open(vf).read().strip() or spec
+            break
     variants = [dict(kv.split("=") for kv in v.split(",")) for v in spec.split(";") if v.strip()]
     gen = torch.Generator().manual_seed(SEED)
     H = 8
-    q_t, k_t, v_t = (torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen) * s for s in (1.0, 1.0, 1.0))
+    # a51: k / v from 2 kv heads repeated x4 (the refiner's GQA): MHA variants take the repeated heads, GQA variants
+    # (kvh=2) the kv heads themselves, so every variant computes the same attention
+    q_t = torch.randn(H, g.n_tokens, HEAD_DIM_T, generator=gen)
+    k_kv, v_kv = (torch.randn(2, g.n_tokens, HEAD_DIM_T, generator=gen) for _ in range(2))
+    k_t, v_t = (t.repeat_interleave(H // 2, dim=0) for t in (k_kv, v_kv))
     ccl = lay.ccl_manager
     ref, results = None, []
     for var in variants:
@@ -1558,12 +1576,13 @@ def test_refiner_attn_bench(mesh_device):
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
+            kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))
+            assert kvh == h or h // kvh == H // 2, (h, kvh)  # GQA: the refiner's group of 4
             dev = []
-            for t in (q_t, k_t, v_t):
-                host = rows.to_rows(t[:h].to(torch.bfloat16))  # [sp, h, rps, D]
-                dev.append(tensor.from_torch(host.reshape(1, lay.sp * h, rows.rows_per_shard, HEAD_DIM_T)
-                                             .reshape(lay.sp, h, rows.rows_per_shard, HEAD_DIM_T), device=mesh_device,
-                                             dtype=ttnn.bfloat16, mesh_axes=[lay.sp_axis, None, None, None]))  # fmt: skip
+            for t, nh in ((q_t, h), (k_t if kvh == h else k_kv, kvh), (v_t if kvh == h else v_kv, kvh)):
+                host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]
+                dev.append(tensor.from_torch(host, device=mesh_device, dtype=ttnn.bfloat16,
+                                             mesh_axes=[lay.sp_axis, None, None, None]))  # fmt: skip
             kw = dict(persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(dev[1].shape, 2, lay.sp_axis,
                                                                               dtype=ttnn.bfloat16),
                       persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(dev[2].shape, 2, lay.sp_axis,

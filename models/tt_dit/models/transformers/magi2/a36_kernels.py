@@ -185,23 +185,28 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
     for t in (wq, wk, cos, sin_s):
         assert _ok(t, ttnn.float32), (t.dtype, t.layout)
     D = q.padded_shape[-1]
-    assert D == q.shape[-1] and D == 4 * TILE and list(k.padded_shape) == list(q.padded_shape), (q.shape, k.shape)
+    # a51: k may have fewer heads than q (GQA: kv heads not repeated); the kernels address k units from UT on
+    qp, kp = list(q.padded_shape), list(k.padded_shape)
+    assert D == q.shape[-1] and D == 4 * TILE and kp[0] == qp[0] and kp[2:] == qp[2:], (q.shape, k.shape)
     assert list(wq.padded_shape)[-2:] == [TILE, D] and list(wk.padded_shape)[-2:] == [TILE, D]
     assert half > 0 and half % 16 == 0 and 2 * half <= D, half
     assert cos.padded_shape[-1] == D and list(sin_s.padded_shape) == list(cos.padded_shape)
     ut = _rows(q) // TILE  # row tiles per tensor (heads x row tiles)
+    utk = _rows(k) // TILE
     rtm = _rows(cos) // TILE
-    assert ut % rtm == 0, (ut, rtm)
+    assert ut % rtm == 0 and utk % rtm == 0, (ut, utk, rtm)
     device = q.device()
-    alloc = lambda: ttnn.allocate_tensor_on_device(q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device,  # noqa: E731
-                                                   q.memory_config())  # fmt: skip
-    oq, ok = alloc(), alloc()
+    alloc = lambda t: ttnn.allocate_tensor_on_device(t.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device,  # noqa: E731
+                                                     t.memory_config())  # fmt: skip
+    oq, ok = alloc(q), alloc(k)
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
     key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    if utk != ut:
+        key = key + ("utk", utk)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        total = 2 * ut
+        total = ut + utk
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731

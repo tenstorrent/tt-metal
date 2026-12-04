@@ -458,11 +458,12 @@ def refiner_window_attention(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    gqa: bool = False,
 ) -> ttnn.Tensor:
-    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq
-    (sparse_ring_sdpa needs equal head counts)."""
+    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq, or
+    with `gqa` (a51) passed as they are (sparse_ring_sdpa GQA, needs TT_SPARSE_RING_KV_CHAINS=0)."""
     group = q.shape[1] // k.shape[1]
-    if group > 1:
+    if group > 1 and not gqa:
         k = ttnn.repeat_interleave(k, group, dim=1)
         v = ttnn.repeat_interleave(v, group, dim=1)
     mesh_device = q.device()
