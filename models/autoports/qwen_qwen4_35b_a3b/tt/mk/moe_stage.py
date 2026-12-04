@@ -221,7 +221,7 @@ class MoeExperts(Experts):
                 out.append(c)
                 continue
             gm = self.ar.geom
-            consts = dict(c.consts, SHARED=1, OUT_MODE=2, LANES=self.ar.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt,
+            consts = dict(c.consts, SHARED=1, OUT_MODE=2, LANES=self.ar.L, BROWS=gm.brows, FACE1=32 * min(b.tr, 16), V=gm.v, S=gm.s, QT=gm.qt,
                           ADDR_SEM=self.addr_sem)  # fmt: skip
 
             def rt(chip, core, base=c.rt):  # xp_io's args without its OutL1 dests (5 per lane), + shared, lanes

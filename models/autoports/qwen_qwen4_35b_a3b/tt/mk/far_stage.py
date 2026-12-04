@@ -100,7 +100,8 @@ class FabricAllReduceStage(Stage):
             sched = "rs" if b.batch >= 8 else "mcast"
         self.sched = {"mcast": 0, "rs": 1}[sched]
         self.geom = gm = Geometry(b.batch, self.L, self.sched)
-        if b.tr != (16 if gm.brows <= 16 else 32):
+        # full tiles (16 rows for B <= 16, 32 above) or tiny [TR, 32] tiles with TR >= B (faces [TR, 16])
+        if not (b.tr == (16 if gm.brows <= 16 else 32) or gm.brows <= b.tr <= 16):
             raise ValueError(f"tile rows {b.tr} vs batch {b.batch}")
         self.nbuf = self.nbuf_req or (1 if self.sched == 1 or gm.pt > 16 else 2)
         self.pkt = min(self.pkt_tiles, gm.qp)
@@ -269,7 +270,8 @@ class FarMatvec(Matvec):
                 out.append(c)
                 continue
             gm = self.ar.geom
-            consts = dict(c.consts, LANES=self.ar.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt, ADDR_SEM=self.addr_sem)
+            consts = dict(c.consts, LANES=self.ar.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt, ADDR_SEM=self.addr_sem,
+                          FACE1=32 * min(b.tr, 16))  # fmt: skip
 
             def rt(chip, core, base=c.rt):
                 return list(base(chip, core))[:7] + lane_xy

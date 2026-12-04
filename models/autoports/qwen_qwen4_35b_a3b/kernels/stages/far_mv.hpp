@@ -16,7 +16,8 @@
 #if defined(COMPILE_FOR_NCRISC)
 // C: as mv_io (X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CB_PART, CB_OUT, CB_INBOX, RED_SEM, PART_TB, OUT_TB, NC, KT,
 // DEST_SEM = the lanes' OWN_SEM) + LANES, BROWS (valid rows, 32 = whole tiles), V (packed bytes per tile), S (tiles
-// per segment), QT (tiles per lane per segment), ADDR_SEM. runtime args at RT: u0, u1, contributor (owner noc x, y,
+// per segment), QT (tiles per lane per segment), ADDR_SEM, FACE1 (byte offset of face 1 in a tile: 32 TR; 512 for a
+// 16-row tile, 32 TR for a tiny [TR, 32] tile). runtime args at RT: u0, u1, contributor (owner noc x, y,
 // slot), owner (inbox target, partials), then LANES x (lane noc x, lane noc y)
 template <class C>
 FORCE_INLINE void far_mv_io() {
@@ -75,7 +76,7 @@ FORCE_INLINE void far_mv_io() {
                     noc_async_write(t, dst, C::OUT_TB);
                 } else {
                     noc_async_write(t, dst, 32 * C::BROWS);
-                    noc_async_write(t + 512, dst + 32 * C::BROWS, 32 * C::BROWS);
+                    noc_async_write(t + C::FACE1, dst + 32 * C::BROWS, 32 * C::BROWS);
                 }
             }
             noc_async_writes_flushed();

@@ -56,7 +56,7 @@ LANE_WRITE = """if constexpr (C::OUT_MODE == 2) {  // MoE: packed rows into the 
                     noc_async_write(t, dst, C::OUT_TB);
                 } else {
                     noc_async_write(t, dst, 32 * C::BROWS);
-                    noc_async_write(t + 512, dst + 32 * C::BROWS, 32 * C::BROWS);
+                    noc_async_write(t + C::FACE1, dst + 32 * C::BROWS, 32 * C::BROWS);
                 }
             }
         } else if constexpr (C::OUT_MODE == 0) {"""
