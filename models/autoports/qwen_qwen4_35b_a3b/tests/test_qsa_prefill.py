@@ -247,7 +247,15 @@ def run_rand(ttnn, mesh, args):
     hw = random_host_weights(0)
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
-    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, debug=True, mask_tiles=args.rand_mask_tiles)
+    qp = QsaPrefill(
+        mesh,
+        st,
+        layers=[3],
+        host_w={3: hw},
+        debug=True,
+        mask_tiles=bool(args.rand_mask_tiles),
+        prologue_kernel=bool(args.rand_mask_tiles),
+    )
     g = torch.Generator().manual_seed(1)
     x = torch.randn(S, 2048, generator=g)
     p0 = 0
@@ -308,9 +316,11 @@ def run_time(ttnn, mesh, args):
         x = torch.randn(1, 1, S, 2048, generator=g)
         xd = ttnn.to_device(ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
-        variants = [("ttnn scores + RM mask", dict(score_kernel=False, mask_tiles=False)),
-                    ("score kernel + RM mask", dict(score_kernel=True, mask_tiles=False)),
-                    ("score kernel + tile mask", dict(score_kernel=True, mask_tiles=True))]  # fmt: skip
+        variants = [("ttnn prologue + ttnn scores + RM mask", dict(score_kernel=False, mask_tiles=False,
+                                                                   prologue_kernel=False)),
+                    ("ttnn prologue + score kernel + RM mask", dict(score_kernel=True, mask_tiles=False,
+                                                                    prologue_kernel=False)),
+                    ("all kernels (prologue, score, tile mask)", dict())]  # fmt: skip
         if S > 8192:
             variants = variants[1:]
         for name, kw in variants:
@@ -336,7 +346,12 @@ def main():
     ap.add_argument("--chunked", action="store_true")
     ap.add_argument("--time", type=int, nargs="*", default=[])
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
-    ap.add_argument("--rand-mask-tiles", type=int, default=0, help="random case on the tile-mask path (default: RM)")
+    ap.add_argument(
+        "--rand-mask-tiles",
+        type=int,
+        default=0,
+        help="random case on the kernel path (default: ttnn prologue + RM mask)",
+    )
     args = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 

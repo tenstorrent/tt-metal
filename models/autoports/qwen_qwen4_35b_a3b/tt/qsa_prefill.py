@@ -69,13 +69,14 @@ def rup(a, b):
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True,
-                 mask_tiles: bool = True):  # fmt: skip
+                 mask_tiles: bool = True, prologue_kernel: bool = True):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
         self.mask_tiles = mask_tiles
+        self.prologue_kernel = prologue_kernel
         self.debug = debug
         self.dbg = {}
         g = mesh.compute_with_storage_grid_size()
@@ -126,6 +127,12 @@ class QsaPrefill:
             kn=n(hw["k_norm"]),
             iqn=n(hw["iq_norm"]),
             ikn=n(hw["ik_norm"]),
+            wt=self._rep(
+                torch.cat([1.0 + hw[k].float() for k in ("q_norm", "k_norm", "iq_norm")])[None]
+                .expand(32, 640)
+                .contiguous(),
+                FP32,
+            ),  # norm weight tiles of the prologue kernel  # fmt: skip
         )
 
     def _table(self, ent: torch.Tensor):
@@ -248,6 +255,51 @@ class QsaPrefill:
         io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
 
+    def _prologue(self, xw, rope, wt, Sp):
+        """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
+        (k normed + roped | v), iq [1,4,Sp,128] fp32 (TILE)"""
+        q16 = ttnn.empty([1, 4, Sp, 256], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        kv = ttnn.empty([1, 1, Sp, 512], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        iq = ttnn.empty([1, 4, Sp, 128], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        NC = len(self.cores)
+        base = [NC, Sp // 32, xw.buffer_address(), rope.buffer_address(), wt.buffer_address(), q16.buffer_address(),
+                kv.buffer_address(), iq.buffer_address(), Sp // 32]  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [i] + base
+        cbd = lambda idx, dt, page, n: ttnn.CBDescriptor(
+            total_size=page * n,
+            core_ranges=self.crs,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
+        )  # noqa: E731 # fmt: skip
+        cbs = [cbd(0, FP32, 4096, 16), cbd(1, FP32, 4096, 20), cbd(2, FP32, 4096, 4), cbd(3, FP32, 4096, 8),
+               cbd(4, FP32, 4096, 1), cbd(5, BF16, 2048, 16), cbd(6, FP32, 4096, 8)]  # fmt: skip
+        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for k in (0, 1, 2, 3, 4):
+            modes[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd(
+                    "qsa_pf_pro_dm.cpp",
+                    dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+                    [("QPRO_READER", "1")],
+                ),  # fmt: skip
+                kd("qsa_pf_pro_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("qsa_pf_pro_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([xw, rope, wt, q16, kv, iq], prog)
+        return q16, kv, iq
+
     # -------------------------------------------------------------------------------------------- plan
     def _plan(self, slot, pos0, S):
         """host-side geometry of one chunk (shared by the QSA layers of the call): rope tables, copy tables"""
@@ -264,6 +316,7 @@ class QsaPrefill:
         c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp))
         P["cos"] = self._rep(c.reshape(1, 1, Sp, 32), FP32)
         P["sin"] = self._rep(s.reshape(1, 1, Sp, 32), FP32)
+        P["rope"] = self._rep(torch.cat([c, s], -1).reshape(1, 1, Sp, 64), FP32)
         # kv writes: chunk row i (token pos0 + i) -> page bt[t // 128] * 32 + (t % 128) // 4, offset (t % 4) * 1024
         t = torch.arange(pos0, T)
         kvpage = bt[t // BLOCK_TOK] * 32 + (t % BLOCK_TOK) // 4
@@ -356,14 +409,20 @@ class QsaPrefill:
         xw = ttnn.linear(x, W["proj"], dtype=FP32, compute_kernel_config=self.ck_mm)  # [1, 1, Sp, 3200]
         if dbg is not None:
             dbg["xw"] = xw
-        q = self._rope(self._rms(self._heads(xw, C_Q, 4, 256, Sp), W["qn"]), P["cos"], P["sin"])
-        k = self._rope(self._rms(ttnn.slice(xw, (0, 0, 0, C_K), (1, 1, Sp, C_V)), W["kn"]), P["cos"], P["sin"])
-        v = ttnn.slice(xw, (0, 0, 0, C_V), (1, 1, Sp, C_IQ))
-        iq = self._rope(self._rms(self._heads(xw, C_IQ, 4, 128, Sp), W["iqn"]), P["cos"], P["sin"])
         ik = ttnn.slice(xw, (0, 0, 0, C_IK), (1, 1, Sp, C_END))
-        self._mark("proj+norm+rope")
-        # ---- kv cache rows (k | v bf16)
-        kvrow = ttnn.to_layout(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16), ttnn.ROW_MAJOR_LAYOUT)
+        if self.prologue_kernel:
+            q16, kvt, iq = self._prologue(xw, P["rope"], W["wt"], Sp)
+            self._mark("proj+norm+rope")
+            kvrow = ttnn.to_layout(kvt, ttnn.ROW_MAJOR_LAYOUT)
+        else:
+            q = self._rope(self._rms(self._heads(xw, C_Q, 4, 256, Sp), W["qn"]), P["cos"], P["sin"])
+            k = self._rope(self._rms(ttnn.slice(xw, (0, 0, 0, C_K), (1, 1, Sp, C_V)), W["kn"]), P["cos"], P["sin"])
+            v = ttnn.slice(xw, (0, 0, 0, C_V), (1, 1, Sp, C_IQ))
+            iq = self._rope(self._rms(self._heads(xw, C_IQ, 4, 128, Sp), W["iqn"]), P["cos"], P["sin"])
+            q16 = ttnn.typecast(q, BF16)
+            self._mark("proj+norm+rope")
+            # ---- kv cache rows (k | v bf16)
+            kvrow = ttnn.to_layout(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16), ttnn.ROW_MAJOR_LAYOUT)
         self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
         # ---- indexer raw rows -> compressed keys of the completed groups, new tail
         raw = self._zeros((1, 1, P["Rp"], 128), FP32, ttnn.ROW_MAJOR_LAYOUT)
@@ -404,7 +463,6 @@ class QsaPrefill:
             kcT = ttnn.transpose(kcd, 2, 3)  # [1, 1, 128, Gp]
         self._mark("gathers (K/V, kc)")
         # ---- attention per query chunk
-        q16 = ttnn.typecast(q, BF16)
         gate = ttnn.sigmoid(self._heads(xw, C_G, 4, 256, Sp))
         outs = []
         Cq = min(self.q_chunk, Sp)
