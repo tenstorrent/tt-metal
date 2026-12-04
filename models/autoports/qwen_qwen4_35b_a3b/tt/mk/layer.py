@@ -326,6 +326,11 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     guest = bool(os.environ.get("QMK_GUEST_ROUTER"))  # debug: the router as guest roles on GDN cores
     rcores = [] if guest else free_cores(b, [PRODUCER] + lanes)[:n_router]
     avail = free_cores(b, [PRODUCER] + lanes + rcores) + b.rect_idle_cores([PRODUCER] + lanes + rcores)
+    # the QSA layer's cores (build_qsa_layer: the first free cores) last: the holders' L1 shards below must not sit on
+    # them (tt-metal checks each program's static CBs against the L1 buffers on ITS cores: QsaMk's CB region is ~1 MB)
+    fq = free_cores(b, [PRODUCER] + lanes)
+    qsa_set = set(fq[: min(64, len(fq) - n_router)])
+    avail = [c for c in avail if c not in qsa_set] + [c for c in avail if c in qsa_set]
     if gdn_cores is not None:
         avail = avail[:gdn_cores]
     # the in_proj output split over the first H GDN cores (GdnMk IN_MODE 2, c28db01adf2): no single-holder read hotspot
