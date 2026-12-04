@@ -38,6 +38,12 @@ Both branches are in tenstorrent/tt-metal. Each is your branch plus my commits o
 Tree 2's new Python modules find the kernel sources through `TT_METAL_HOME` (tree 1), as `ttnn.generic_op` does
 for any kernel path.
 
+Verified from a clean build (tt-galaxy-40, Dec 4): tree 1 at this branch's tip builds with `build_metal.sh`; the
+recommended configuration run from both branch checkouts, with no workaround flags set, scores an 8K single-chunk
+prompt at NLL 0.68449 (agreement 97.1%), identical to the tested tree; a 32K prompt in 8K chunks (standalone bench,
+7 runs each, after warm-up) took 2.60-2.74 s from the branches vs 2.52-2.60 s from the tested tree on the same
+machine (load average 24: the same within noise).
+
 Runtime-branch C++ changes (tree 1):
 
 | Commit | Change | Effect |
