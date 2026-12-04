@@ -118,7 +118,7 @@ class DecodeStack:
                     continue
                 seen.add(sig)
                 top = sorted(((b._cb_page(r) * r["pages"], k) for k, r in b.cb_reqs.items()
-                              if r["tensor"] is None and tuple(c) in r["cores"]), reverse=True)[:8]  # fmt: skip
+                              if r["tensor"] is None and tuple(c) in r["cores"]), key=lambda x: x[0], reverse=True)[:8]  # fmt: skip
                 print(f"[cbmap] {kind}{'' if L is None else L} core {c}: end {b._l1_base() + b.cb_bytes(c)} "
                       f"(base {b._l1_base()}); " + ", ".join(f"{k} {n}" for n, k in top), flush=True)  # fmt: skip
         if os.environ.get("QMK_L1_MAP"):
