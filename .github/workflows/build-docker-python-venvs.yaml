@@ -87,7 +87,7 @@ jobs:
           CI_TEST_VENV_TAG=$(echo "$PLATFORM_DATA" | jq -r '.ci_test_venv_tag')
           UBUNTU_VERSION=$(echo "$PLATFORM_DATA" | jq -r '.version')
 
-          if [ "$UBUNTU_VERSION" = "24.04" ]; then
+          if [ "$UBUNTU_VERSION" = "24.04" ] || [ "$UBUNTU_VERSION" = "26.04" ]; then
             PYTHON_VERSION="3.12"
           else
             PYTHON_VERSION="3.10"
