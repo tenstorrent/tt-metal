@@ -29,6 +29,7 @@ hang is triaged and reported (throttled rerun where the step has one), not swept
 
 Environment:
     DRAM_TEST_EDC_CHECK=1                   Read the GDDR EDC counters after the DRAM tests (default: on; 0 to skip)
+    PCIE_MIN_DEV_BW_GBPS=<GB/s>             Fail the PCIe tests if the slowest chip moves less than this (default: off)
 
 Optional:
     --output <logdir>                       Directory where the log file is written
@@ -221,7 +222,7 @@ run_benchmark() {
 	rm -f "$results"
 	"$@" --benchmark_out="$results" --benchmark_out_format=json || return $?
 	$PYTHON - "$results" << 'PY'
-import json, sys
+import json, os, sys
 
 try:
     with open(sys.argv[1]) as f:
@@ -235,6 +236,23 @@ if not benches:
     sys.exit("No benchmarks were run")
 if bad:
     sys.exit("Benchmarks errored or were skipped: " + ", ".join(bad))
+
+# The all-chip benchmarks report dev_bw (per device, aggregate) and the slowest device as min_dev_bw / min_dev_id.
+# PCIE_MIN_DEV_BW_GBPS, when set, is the floor the slowest chip must reach: a chip on a degraded link fails the step.
+floor = os.environ.get("PCIE_MIN_DEV_BW_GBPS")
+for b in benches:
+    if "min_dev_bw" not in b:
+        continue
+    gbps = b["min_dev_bw"] / 1e9
+    print(
+        f"PCIE_BW {b['name'].split('/')[0]}: dev_bw={b.get('dev_bw', 0) / 1e9:.2f} GB/s "
+        f"min_dev_bw={gbps:.2f} GB/s on device {int(b.get('min_dev_id', -1))} of {int(b.get('num_mmio_devices', 0))}"
+    )
+    if floor and gbps < float(floor):
+        sys.exit(
+            f"PCIe bandwidth floor: device {int(b.get('min_dev_id', -1))} moved {gbps:.2f} GB/s, "
+            f"below PCIE_MIN_DEV_BW_GBPS={floor}"
+        )
 PY
 }
 
