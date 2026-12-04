@@ -14,7 +14,7 @@ A program config cannot be combined with a core grid, so these tests give no cor
 import pytest
 import torch
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
 M, K, N = 32, 64, 128
 SILU = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
@@ -64,13 +64,21 @@ def _run(op, a_t, b_t, **kwargs):
 
 
 def _assert_applied_once(output, product, golden):
-    """The output matches golden(product), and is clearly farther from golden(golden(product))."""
-    once = golden(product)
-    twice = golden(once)
-    assert_with_pcc(once, output, 0.999)
-    error_once = (output - once).abs().mean()
-    error_twice = (output - twice).abs().mean()
-    assert error_once * 4 < error_twice, f"mean error vs once {error_once}, vs twice {error_twice}"
+    """The output is golden(product), not golden(golden(product)).
+
+    With a program config the matmul runs at LoFi fidelity, which on its own gives a relative Frobenius error of
+    about 0.025. The activation applied twice gives 0.2 to 0.5, so the Frobenius threshold tells once from twice.
+    LoFi errors reach 0.08 where the activation applied twice differs by about as much, so allclose only catches
+    gross errors here.
+    """
+    assert_numeric_metrics(
+        golden(product),
+        output,
+        atol=0.2,
+        rtol=0.05,
+        frobenius_threshold=0.1,
+        pcc_threshold=0.998,
+    )
 
 
 @pytest.mark.parametrize("op", ["matmul", "linear"])

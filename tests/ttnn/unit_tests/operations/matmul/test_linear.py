@@ -1748,7 +1748,14 @@ def test_linear_deferred_activation_arg_after_bias(device, op_type, golden):
     put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     config = _batched_2d_mcast_config(None)
     output = ttnn.linear(put(a), put(w), bias=put(bias), program_config=config, activation=ttnn.UnaryWithParam(op_type))
-    assert_with_pcc(golden(a @ w + bias), ttnn.to_torch(output).float(), 0.999)
+    assert_numeric_metrics(
+        golden(a @ w + bias),
+        ttnn.to_torch(output).float(),
+        atol=0.01,
+        rtol=0.02,
+        frobenius_threshold=0.02,
+        pcc_threshold=0.999,
+    )
 
 
 def test_linear_batched_reuse_fused_bias_program_cache(device):
