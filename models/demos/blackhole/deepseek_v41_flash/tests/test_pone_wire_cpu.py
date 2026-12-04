@@ -1447,6 +1447,8 @@ def test_gated_compositions_flip_with_one_line(env, monkeypatch):
     stay off until their line flips; flipped, REBUILD_TRACE joins Phase B only and trace B composes its flags in perf-trace's order; an
     explicit environment value wins either way"""
     base = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1"}
+    monkeypatch.setitem(PW.GATES, "PONE_STORE_REBUILD_TRACE", False)  # (both lines off: nothing gated is composed)
+    monkeypatch.setitem(PW.GATES, "DSV41_PONE_TRACE_B", False)
     e = dict(base)
     PW.compose_env(e, log=lambda s: None)
     assert e["PONE_STORE_REBUILD_SEL"] == "1" and "PONE_STORE_REBUILD_TRACE" not in e
@@ -1484,6 +1486,7 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     )  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
+    assert e["PONE_STORE_REBUILD_TRACE"] == "1" and e["PONE_STORE_REBUILD_SEL"] == "1"  # (lever 1 gate flipped: g1_rebuild_trace [M .45])
     assert (e["PONE_APC_DENSE_HEAD"], e["PONE_APC_BRANCH_RECORD"], e["PONE_APC_TOUCH_PATH"]) == ("65536", "1", "1")  # (apc 8b6f0b0c662)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
