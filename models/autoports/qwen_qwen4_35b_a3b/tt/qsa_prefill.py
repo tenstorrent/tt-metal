@@ -72,8 +72,11 @@ class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
                  mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
-                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 128)):  # fmt: skip
-        """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
+                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 128), dense_src: dict | None = None):  # fmt: skip
+        """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files).
+        dense_src: {L: {"qsa_in": decode qkv Matvec (h.mv_in), "qsa_out": decode o_proj Matvec (h.mv_out)}}: the
+        projection / o_proj weights are then gathered per call from the decode copy (tt/prefill_gather.py) into one
+        shared one-layer scratch (no prefill copy; only the norm weights come from host_w)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
@@ -90,9 +93,13 @@ class QsaPrefill:
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
         self.wdt = {"bf16": BF16, "bf8": ttnn.bfloat8_b}[wdtype]  # projection / o_proj weights
         self.w = {}
+        self.dsrc = {}
         for L in layers:
             hw = host_w[L] if host_w is not None else host_weights(L, cache_dir=cache_dir)
-            self.w[L] = self._upload_weights(hw)
+            src = (dense_src or {}).get(L)
+            self.w[L] = self._upload_weights(hw, own=src is None)
+            if src is not None:
+                self._decode_tables(L, src["qsa_in"], src["qsa_out"])
         self.ck_mm = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                             math_approx_mode=False, fp32_dest_acc_en=True,
                                                             packer_l1_acc=True)  # fmt: skip
@@ -124,11 +131,46 @@ class QsaPrefill:
                             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
         return ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def _upload_weights(self, hw):
+    def _decode_tables(self, L, mv_in, mv_out):
+        """gather tables decode Matvec -> standard TILE scratch. qkv: the decode columns are per head q | gate (16
+        tiles per head), k, v, indexer; ours are q heads | gates | k | v | indexer: whole-tile column moves only"""
+        import numpy as np
+
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather, upload_table, word
+
+        assert (mv_in.kt, mv_in.nt, mv_out.kt, mv_out.nt) == (64, 100, 32, 64), (mv_in.kt, mv_in.nt, mv_out.kt)
+        if not hasattr(self, "gather"):
+            self.gather = Gather(self.mesh)
+            dt = {"bf8": ttnn.bfloat8_b, "bf16": BF16}
+            self.scr_in = ttnn.empty([1, 1, 2048, C_END], dt[mv_in.wdtype], ttnn.TILE_LAYOUT, self.mesh,
+                                     ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            self.scr_out = ttnn.empty([1, 1, 1024, 2048], dt[mv_out.wdtype], ttnn.TILE_LAYOUT, self.mesh,
+                                      ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+        def col(n):  # decode tile column -> ours
+            h, r = n // 16, n % 16
+            return np.where(n >= 64, n, np.where(r < 8, 8 * h + r, 32 + 8 * h + r - 8))
+
+        tabs = []
+        for mv, remap in ((mv_in, col), (mv_out, lambda n: n)):
+            ts = np.asarray(mv.tile_src, dtype=np.int64)
+            flat = np.nonzero(ts >= 0)[0]
+            k, n = flat // mv.nt, flat % mv.nt
+            s, d = word(0, ts[flat]), word(1, k * mv.nt + remap(n))
+            tabs.append((upload_table(self.mesh, s, d), len(s), {"bf8": 1088, "bf16": 2048}[mv.wdtype], mv))
+        self.dsrc[L] = tabs
+
+    def _fill_from_decode(self, L):
+        (ti, ni, pi, mvi), (to, no, po, mvo) = self.dsrc[L]
+        self.gather.run(ti, ni, pi, [(mvi.wt, 1, mvi.shard_tiles), (self.scr_in, 0, 1)])
+        self.gather.run(to, no, po, [(mvo.wt, 1, mvo.shard_tiles), (self.scr_out, 0, 1)])
+        return self.scr_in, self.scr_out
+
+    def _upload_weights(self, hw, own=True):
         n = lambda v: self._rep((1.0 + v.float()).reshape(1, 1, 1, -1), FP32)  # noqa: E731
         return dict(
-            proj=self._shard(hw["proj"], self.wdt),
-            o=self._shard(hw["o"], self.wdt),
+            proj=self._shard(hw["proj"], self.wdt) if own else None,
+            o=self._shard(hw["o"], self.wdt) if own else None,
             qn=n(hw["q_norm"]),
             kn=n(hw["k_norm"]),
             iqn=n(hw["iq_norm"]),
@@ -422,7 +464,10 @@ class QsaPrefill:
         dbg = self.dbg if self.debug else None
         self._mark(None)
         # ---- projections, norms, RoPE (fp32)
-        xw = ttnn.linear(x, W["proj"], dtype=FP32, compute_kernel_config=self.ck_mm)  # [1, 1, Sp, 3200]
+        w_proj, w_o = self._fill_from_decode(L) if L in self.dsrc else (W["proj"], W["o"])
+        if L in self.dsrc:
+            self._mark("weight gather (decode copy)")
+        xw = ttnn.linear(x, w_proj, dtype=FP32, compute_kernel_config=self.ck_mm)  # [1, 1, Sp, 3200]
         if dbg is not None:
             dbg["xw"] = xw
         ik = ttnn.slice(xw, (0, 0, 0, C_IK), (1, 1, Sp, C_END))
@@ -537,7 +582,7 @@ class QsaPrefill:
             o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
             o = ttnn.typecast(o, BF16)
             o = ttnn.concat([ttnn.slice(o, (0, h, 0, 0), (1, h + 1, n, 256)) for h in range(4)], dim=3)  # [1,1,n,1024]
-            outs.append(ttnn.linear(o, W["o"], dtype=BF16, compute_kernel_config=self.ck_mm))
+            outs.append(ttnn.linear(o, w_o, dtype=BF16, compute_kernel_config=self.ck_mm))
             self._mark("gate + o_proj")
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 

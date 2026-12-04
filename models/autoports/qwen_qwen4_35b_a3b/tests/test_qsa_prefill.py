@@ -224,6 +224,61 @@ def check_q_mask(ttnn, qp, w, rows, pos0, S, label):
     return q_ok and m_bad == 0
 
 
+def decode_matvecs(ttnn, mesh, hw, wdtype="bf8"):
+    """decode Matvecs (tt/mk/matvec.py, MkBuilder) of a QSA layer's qkv / o_proj as the decode layer builds them
+    (layer.py QsaLayerWeights: per chip columns per head q | gate, then k, v, indexer) -> dense_src entry"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, XFeed
+
+    proj = hw["proj"].float()  # [4, 2048, 3200]: q heads | gates | k | v | indexer
+    w_in = []
+    for c in range(4):
+        cols = [proj[c, :, 256 * h : 256 * h + 256] for h in range(4)]
+        cols = sum(([proj[c, :, 256 * h : 256 * h + 256], proj[c, :, 1024 + 256 * h : 1280 + 256 * h]]
+                    for h in range(4)), [])  # fmt: skip
+        w_in.append(torch.cat(cols + [proj[c, :, 2048:]], 1))
+    w_out = [hw["o"][c].float() for c in range(4)]
+    out = {}
+    for name, w in (("qsa_in", w_in), ("qsa_out", w_out)):
+        b = MkBuilder(mesh, batch=1, rpb=3)
+        K = w[0].shape[0]
+        xd = ttnn.from_torch(torch.zeros(1, 1, b.tr, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             tile=ttnn.Tile([b.tr, TILE]), device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        xf = b.add(XFeed("x", (4, 4), K, x_dram=xd))
+        out[name] = b.add(Matvec(name, w, xf, wdtype=wdtype, out_dtype="bf16"))
+        b.build()
+        out[name + "_builder"] = b  # keeps the program's tensors alive
+    return out
+
+
+def decode_matvecs(ttnn, mesh, hw, wdtype="bf8"):
+    """decode Matvecs (tt/mk/matvec.py, MkBuilder) of a QSA layer's qkv / o_proj as the decode layer builds them
+    (layer.py QsaLayerWeights: per chip columns per head q | gate, then k, v, indexer) -> dense_src entry"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, XFeed
+
+    proj = hw["proj"].float()  # [4, 2048, 3200]: q heads | gates | k | v | indexer
+    w_in = []
+    for c in range(4):
+        cols = sum(([proj[c, :, 256 * h : 256 * h + 256], proj[c, :, 1024 + 256 * h : 1280 + 256 * h]]
+                    for h in range(4)), [])  # fmt: skip
+        w_in.append(torch.cat(cols + [proj[c, :, 2048:]], 1))
+    w_out = [hw["o"][c].float() for c in range(4)]
+    out = {}
+    for name, w in (("qsa_in", w_in), ("qsa_out", w_out)):
+        b = MkBuilder(mesh, batch=1, rpb=3)
+        K = w[0].shape[0]
+        xd = ttnn.from_torch(torch.zeros(1, 1, b.tr, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             tile=ttnn.Tile([b.tr, TILE]), device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        xf = b.add(XFeed("x", (4, 4), K, x_dram=xd))
+        out[name] = b.add(Matvec(name, w, xf, wdtype=wdtype, out_dtype="bf16"))
+        b.build()
+        out[name + "_builder"] = b  # keeps the program's tensors alive
+    return out
+
+
 def run_golden(ttnn, mesh, args):
     from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, host_weights
@@ -232,7 +287,11 @@ def run_golden(ttnn, mesh, args):
     hw = host_weights(L)
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
-    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype,
+    dsrc = None
+    if args.decode_w:
+        dsrc = {L: decode_matvecs(ttnn, mesh, hw)}
+        print(f"golden L{L}: projection / o_proj weights gathered from decode bf8 Matvecs (no prefill copy)")
+    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype, dense_src=dsrc,
                     prologue_kernel=args.kpath[0] == "1", mask_tiles=args.kpath[1] == "1",
                     mask_bf8=args.kpath[2:] != "0")  # fmt: skip
     print(f"golden L{L}: weights {args.wdtype}, prologue kernel {args.kpath[0]}, mask tiles {args.kpath[1]}, "
@@ -489,6 +548,7 @@ def main():
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     ap.add_argument("--sdpa-chunks", type=lambda v: tuple(int(t) for t in v.split(",")), nargs="*", default=[],
                     help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
+    ap.add_argument("--decode-w", action="store_true", help="golden: weights from decode Matvecs (dense_src)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
                     help="golden case per kernel path: digits prologue kernel, mask tiles[, bf8 tile mask] (11 = all kernels)")  # fmt: skip
