@@ -57,6 +57,7 @@ def build(
     if holders > 1:  # the in_proj output split over the first GDN cores (GdnMk IN_MODE 2)
         hold = workers[:holders]
         in_buf, o_in = gdn_input(b, hold, in_dt)
+        hold = list(o_in.cores)  # the holders gdn_input used
     else:
         hold = [PRODUCER]
         in_buf = b.l1_sharded([PRODUCER], [tr, nt_in * TILE], in_dt, tile_rows=tr)

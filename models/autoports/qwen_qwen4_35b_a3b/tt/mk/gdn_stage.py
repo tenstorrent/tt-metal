@@ -282,6 +282,7 @@ def gdn_input(b, holders, dtype: str, key="gdn_in"):
     holders = [tuple(int(v) for v in c) for c in holders]
     nt = -(-R.WIDTH // 32)
     P = -(-nt // len(holders))
+    holders = holders[: -(-nt // P)]  # no empty holder (e.g. 16 holders: P 7 -> 14 used)
     buf = b.l1_sharded(holders, [b.tr, P * 32], dtype, tile_rows=b.tr)
     dests = [(i * P, min((i + 1) * P, nt), False) for i in range(len(holders))]
     return buf, OutL1(holders, buf, key, dests=dests)
