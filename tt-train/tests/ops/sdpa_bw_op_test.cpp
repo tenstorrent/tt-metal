@@ -221,7 +221,10 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
                     attention_weights(b, h, i, j) = exp_val;
                     sum_exp += exp_val;
                 }
-                intermediates(b, h, i, 0) = max_val + std::log(sum_exp);
+                const float lse_val = max_val + std::log(sum_exp);
+                for (size_t col = 0; col < 32U; ++col) {
+                    intermediates(b, h, i, col) = lse_val;
+                }
 
                 // Normalize
                 for (size_t j = 0; j < S; ++j) {
@@ -1684,14 +1687,22 @@ TEST_F(SDPABackwardTest, FP32Precision_HighScoreMagnitudeAndFp32Output) {
     // 3. Large constant score offset (raw QK^T ~ 16,000, scaled LSE ~ 2,000): TF32 truncation of
     // LSE (10-bit mantissa -> ~2.0 error at 2,000) would corrupt exp(S - lse) by ~7x without full-FP32 LSE.
     {
-        const xt::xarray<float> q_hi = 16.0F + ttml::test_utils::make_uniform_xarray<float>(
-                                                   std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 201U);
-        const xt::xarray<float> k_hi = 16.0F + ttml::test_utils::make_uniform_xarray<float>(
-                                                   std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 202U);
-        const auto v_hi = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 203U);
-        const auto dout_hi = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 204U);
+        auto round_bf16 = [](xt::xarray<float> arr) {
+            for (auto& v : arr) {
+                v = static_cast<float>(bfloat16(v));
+            }
+            return arr;
+        };
+        const xt::xarray<float> q_hi = round_bf16(
+            16.0F + ttml::test_utils::make_uniform_xarray<float>(
+                        std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 201U));
+        const xt::xarray<float> k_hi = round_bf16(
+            16.0F + ttml::test_utils::make_uniform_xarray<float>(
+                        std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 202U));
+        const auto v_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 203U));
+        const auto dout_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 204U));
 
         // Compute FP64 CPU reference for causal SDPA forward + backward.
         constexpr uint32_t Sh = 64U;

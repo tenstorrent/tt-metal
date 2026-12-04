@@ -717,7 +717,6 @@ void finalize_grad_query_row(
     cb_push_back(cb_u_scaler_output, onetile);
 
     cb_wait_front(cb_grad_query_accum, tiles);
-    cb_wait_front(cb_pk_accum, tiles);
     cb_reserve_back(cb_grad_query, tiles);
     pack_reconfig_data_format(cb_grad_query);
     for (uint32_t t = 0; t < tiles; ++t) {
@@ -732,7 +731,6 @@ void finalize_grad_query_row(
     }
     cb_push_back(cb_grad_query, tiles);
     cb_pop_front(cb_grad_query_accum, tiles);
-    cb_pop_front(cb_pk_accum, tiles);
     return;
 #endif
     cb_reserve_back(cb_ds_default, onetile);

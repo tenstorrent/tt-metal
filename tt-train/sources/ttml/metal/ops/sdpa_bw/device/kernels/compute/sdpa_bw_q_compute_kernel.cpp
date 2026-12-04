@@ -205,15 +205,19 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_attention_weights, onetile);
-        cb_reserve_back(cb_p_mm, onetile);
         // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
         pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
         pack_tile(matmul_accum_reg, cb_attention_weights);
+#ifndef SKIP_DS_ROW_CORRECTION
+        cb_reserve_back(cb_p_mm, onetile);
         pack_reconfig_data_format(cb_attention_weights, cb_p_mm);
         pack_tile(matmul_accum_reg, cb_p_mm);
+#endif
         tile_regs_release();
         cb_push_back(cb_attention_weights, onetile);
+#ifndef SKIP_DS_ROW_CORRECTION
         cb_push_back(cb_p_mm, onetile);
+#endif
 
         compute_grad_attn_weights(
             cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
@@ -229,9 +233,11 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             block_size,
             /* do_accumulate */ (h > 0));
         cb_wait_front(cb_grad_query_accum, qk_tiles);
+#ifndef SKIP_DS_ROW_CORRECTION
         // sum_j P_j K_j, for finalize_grad_query_row's row-sum correction.
         update_grad_query(cb_p_mm, cb_key, cb_pk_accum, qk_tiles, block_size, /* do_accumulate */ (h > 0));
         cb_wait_front(cb_pk_accum, qk_tiles);
+#endif
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
