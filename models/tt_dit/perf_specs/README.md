@@ -1,0 +1,69 @@
+# tt-dit perf specs
+
+Each folder here is one perf spec, run by `models/tt_dit/model_perf.py` (the harness is in
+`models/tt_dit/perf/`). The design doc is "Perf specs: tt-dit perf and accuracy harness".
+
+```
+perf_specs/
+  machines.json                          # machine_spec by name
+  <model>/<case>/<machine>/
+    test_config.json                     # a ReferenceFreeModelPerfSpec
+    vs_<name>/reference_config.json      # optional: the reference side
+    vs_<name>/reference_perf_spec.json   # its comparison bounds
+```
+
+## Running
+
+From the repo root:
+
+```bash
+# reference-free
+python -m models.tt_dit.model_perf --test_config models/tt_dit/perf_specs/wan2_2/t2v_720p/wh-galaxy-4x8/test_config.json
+
+# against a reference (read from the cache; add --rerun_reference the first time)
+D=models/tt_dit/perf_specs/wan2_2/t2v_720p_dbcache/bh-galaxy-4x8
+python -m models.tt_dit.model_perf --test_config $D/test_config.json \
+    --reference_config $D/vs_uncached/reference_config.json --reference_perf_spec $D/vs_uncached/reference_perf_spec.json
+
+# every config for one model and machine, through pytest
+pytest models/tt_dit/tests/test_model_perf.py -k "wan2_2 and wh-galaxy-4x8"
+```
+
+Every run writes `result.json` (default `runs/<test id>/<timestamp>/`): each metric's value, bounds
+and status, the resolved accuracy mode, the machine, the commit and where the reference came from.
+Exit code 0 is pass, 1 fail, 2 error.
+
+`--generate_baseline` runs without gating and writes `proposed_perf_spec.json` (and
+`proposed_reference_perf_spec.json`) next to `result.json`. Copy the proposal into the config by
+hand, in the same PR as the change that moved the numbers; the tool never edits a config.
+
+Reference outputs are cached in `$TT_DIT_PERF_CACHE` (default `~/.cache/tt_dit_perf`).
+
+## Config fields
+
+| Field | Meaning |
+|---|---|
+| `model_name` | Model family, e.g. `wan2.2`. |
+| `model_component` | `{"name": "pipeline"}`, `{"name": "transformer_block"}`, ...; `overrides` are rejected until a model exposes them. |
+| `accuracy_mode` | A dict of the model's precision and speed settings, spelled out; `{}` is the model's defaults. An optional `name` labels it in ids. Each runner lists the keys it accepts. |
+| `machine_spec` | A name from `machines.json` (or an inline object). A Tenstorrent arch runs the tt model, any other arch the torch model. |
+| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. |
+| `output_spec` | `kind`, `metrics` (patterns such as `sanity.*`, `quality.vbench.*`), `timing` (`warmup_runs`, `timed_runs`), `save`. |
+| `perf_spec` | Metric name -> `{"low", "high", "baseline", "gate": "hard" or "report", "unit", "note"}`. |
+
+`note` is allowed at the top level and on any bound.
+
+## Metrics
+
+- `time.<section>_s` for every pipeline section, `time.total_s` for the whole call; always collected.
+- `sanity.shape_ok`, `sanity.std`, `sanity.mean_frame_delta`, `sanity.first_frame_pcc` (i2v).
+- `quality.clip`, `quality.vbench.<dimension>`, `quality.colorfulness`, `quality.lab_b`.
+- Comparison (reference-based only): `acc.pcc`, `acc.ccc`, `acc.rmse_rel` for tensors;
+  `quality.psnr`, `quality.pcc`, `quality.lab_b_delta`, `quality.colorfulness_delta` for video;
+  `time.speedup` and `time.speedup_<section>` when both sides ran on the same machine.
+
+## Adding a model
+
+Write `models/tt_dit/perf/runners/<model>.py` with a `Runner` subclass per component, registered with
+`@register("<model_name>", "<component>")`, and add the module to `MODEL_MODULES` in
+`models/tt_dit/perf/runners/__init__.py`. `runners/wan2_2.py` is the worked example.
