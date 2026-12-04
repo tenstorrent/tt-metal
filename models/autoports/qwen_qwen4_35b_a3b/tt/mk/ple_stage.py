@@ -29,8 +29,8 @@ import ttnn
 
 from .builder import Call, Stage
 from .far_stage import ArOut, FabricAllReduceStage, FarMatvec
-from .head_stage import placement_weights
-from .matvec import Matvec, OutDram, XFeed
+from .head_stage import SplitOutMatvec, placement_weights
+from .matvec import OutL1, XFeed
 
 CACHE = "/home/ubuntu/bringup/ple_cache"
 EOS = 248044
@@ -111,25 +111,93 @@ class _Unpack(Stage):
         return [Call(self.role, "br", "ple_unpack", c, rt=lambda chip, core: a)]
 
 
+class _Glue(Stage):
+    headers = ("stages/ple.hpp",)
+
+    def __init__(self, pl):
+        self.pl, self.name = pl, "ple_glue"
+
+    def tensors(self):
+        pl = self.pl
+        return [pl.wtab, pl.ring, pl.inbox, pl.res, pl.gdbg, pl.stream.r]
+
+    def calls(self, b):
+        pl = self.pl
+        lay = pl.stream.lay
+        rank = {c: i for i, c in enumerate(pl.workers)}
+        wxy = [v for c in pl.workers for v in b.noc_xy(c)]
+        rxy = [v for c in pl.stream.cores for v in b.noc_xy(c)]
+        ax, ay = b.noc_xy(pl.workers[0])
+        ct = list(ttnn.TensorAccessorArgs(pl.state.t).get_compile_time_args()) + list(
+            ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args()
+        )
+        a = [pl.kbuf.buffer_address(), pl.vbuf.buffer_address(), pl.wtab.buffer_address(),
+             pl.state.t.buffer_address(), pl.ring.buffer_address(), pl.stream.r.buffer_address(),
+             pl.inbox.buffer_address(), ax, ay, pl.res.buffer_address(), pl.gdbg.buffer_address()]  # fmt: skip
+
+        def rt(chip, core):
+            return [rank[core]] + a + wxy + rxy
+
+        c = dict(B=b.batch, TR=b.tr, RB=lay.RB, T=lay.T, KT=pl.kt, NW=len(pl.workers), H_INV=f32_bits(1.0 / 2048),
+                 EPS=f32_bits(1e-6), K_SEM=pl.k_sem, K_TARGET=pl.k_out.targets[pl.workers[0]], V_SEM=pl.v_sem,
+                 V_TARGET=pl.v_out.targets[pl.workers[0]], AGG_SEM=pl.agg_sem, AGG_TARGET=2 * len(pl.workers),
+                 RES_SEM=pl.res_sem_g, SCR=pl.gscr)  # fmt: skip
+        return [Call("pg", "br", "ple_glue", c, rt=rt, ct=ct), Call("pg", "nc", "ple_glue", c, rt=rt, ct=ct)]
+
+
 class Ple:
     """handle of the PLE stages in one program (built by add_ple)"""
 
 
-def kv_weights(key_proj: torch.Tensor, value_proj: torch.Tensor) -> torch.Tensor:
-    """HF key_proj [8192, 2048], value_proj [2048, 2048] -> W [2048, 10240] (key columns then value columns)"""
-    return torch.cat([key_proj.float().T, value_proj.float().T], 1).contiguous()
+def f32_bits(x: float) -> int:
+    import struct
+
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
 
 
-def add_ple(
-    b, table: PleTable, state, producer, cores, key_proj, value_proj, *, wdtype: str = "bf8", kv_out=None
-) -> Ple:
-    """ids + lookup -> all-gather -> key|value projection (output: kv_out, default a DRAM [TR, 10240] fp32 tensor)"""
+def _l1_rows(mesh, cores, host: torch.Tensor):
+    """per-core rows host [n, words] fp32 -> L1 height-sharded row-major tensor (one row per core), replicated"""
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
+    spec = ttnn.ShardSpec(grid, [1, host.shape[1]], ttnn.ShardOrientation.ROW_MAJOR)
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+    return ttnn.from_torch(host.float().contiguous(), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=mc, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+
+class PleWeights:
+    def __init__(self, ck):
+        g = lambda n: ck.text("layers.1.ple." + n)  # noqa: E731
+        self.key_proj, self.value_proj = g("key_proj.weight"), g("value_proj.weight")
+        self.norm_key, self.norm_query, self.norm_conv = (
+            g("norm_key.weight"),
+            g("norm_query.weight"),
+            g("norm_conv.weight"),
+        )
+        self.conv = g("conv1d.weight")[:, 0, :]  # [8192, 4]
+
+
+def ring_rows(conv_state: torch.Tensor, pos: int) -> torch.Tensor:
+    """reference conv state [8192, 9] (hist[k] = time pos - 9 + k, pos = the next token's position) -> ring [9, 8192]
+    (slot = time % 9)"""
+    out = torch.zeros(9, 8192)
+    for k in range(9):
+        out[(pos - 9 + k) % 9] = conv_state[:, k]
+    return out
+
+
+def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8") -> Ple:
+    """ids + lookup (cores) -> all-gather -> key / value projections -> glue (workers: 32) -> r (stream) += PLE out"""
     pl = Ple()
-    pl.table, pl.state, pl.producer = table, state, tuple(producer)
+    pl.table, pl.state, pl.producer, pl.stream = table, state, tuple(producer), stream
     pl.cores = [tuple(c) for c in cores]
+    pl.workers = [tuple(c) for c in workers]
+    NW = len(pl.workers)
+    assert NW in (16, 32, 64), "glue workers: 16 / 32 / 64 (a worker's key tiles stay inside one branch)"
+    pl.kt = 256 // NW
+    wpb = NW // 4
     tr = b.tr
     b.role("pl", pl.cores)
-    pl.scr = b.cb("pl_scr", pl.cores, "u32", 1, page_bytes=4096)
+    pl.scr = b.cb("pl_scr", pl.cores, "u32", 1, page_bytes=8192)
     pl.dbg = b.l1_sharded(pl.cores, [1, 128], "u32")
     pl.xl = b.l1_sharded([pl.producer], [tr, 512], "bf16", tile_rows=tr)
     pl.xe = b.l1_sharded([pl.producer], [tr, 2048], "bf16", tile_rows=tr)
@@ -148,9 +216,66 @@ def add_ple(
     b.add(_Unpack(pl))
     pl.xfeed = b.add(XFeed("pl_emb", pl.producer, 2048, buf=pl.xe, in_key="pl_e",
                            in_target=b.sem_add("pl_e", pl.producer, 1)))  # fmt: skip
-    pl.kv = b.add(Matvec("pl_kv", kv_weights(key_proj, value_proj), pl.xfeed, wdtype=wdtype, out_dtype="fp32",
-                         out=kv_out if kv_out is not None else OutDram()))  # fmt: skip
+    # key / value projections straight to the glue workers (worker w: key tiles [w KT, w KT + KT), value tiles of
+    # the same columns of its branch)
+    b.role("pg", pl.workers)
+    pl.kbuf = b.l1_sharded(pl.workers, [tr, pl.kt * 32], "fp32", tile_rows=tr)
+    pl.vbuf = b.l1_sharded(pl.workers, [tr, pl.kt * 32], "fp32", tile_rows=tr)
+    pl.k_out = OutL1(list(pl.workers), pl.kbuf, "pl_k")
+    pl.v_out = OutL1(list(pl.workers), pl.vbuf, "pl_v")
+    pl.key = b.add(SplitOutMatvec("pl_key", w.key_proj.float().T.contiguous(), pl.xfeed, wdtype=wdtype,
+                                  out_dtype="fp32", out=pl.k_out,
+                                  ranges=[(i * pl.kt, (i + 1) * pl.kt) for i in range(NW)]))  # fmt: skip
+    pl.val = b.add(SplitOutMatvec("pl_val", w.value_proj.float().T.contiguous(), pl.xfeed, wdtype=wdtype,
+                                  out_dtype="fp32", out=pl.v_out,
+                                  ranges=[((i % wpb) * pl.kt, (i % wpb + 1) * pl.kt) for i in range(NW)]))  # fmt: skip
+    pl.k_sem, pl.v_sem = b.sem("pl_k", pl.workers), b.sem("pl_v", pl.workers)
+    pl.agg_sem, pl.res_sem_g = b.sem("pl_agg", pl.workers), b.sem("pl_gres", pl.workers)
+    ch = pl.kt * 32
+    wt = torch.zeros(NW, 6 * ch)
+    wkq = (1 + w.norm_key.float()) * (1 + w.norm_query.float())
+    for i in range(NW):
+        sl = slice(i * ch, (i + 1) * ch)
+        wt[i, :ch] = wkq[sl]
+        wt[i, ch : 2 * ch] = 1 + w.norm_conv.float()[sl]
+        wt[i, 2 * ch :] = w.conv.float()[sl].reshape(-1)
+    pl.wtab = _l1_rows(b.mesh, pl.workers, wt)
+    pl.inbox = b.l1_sharded(pl.workers, [1, 2 * NW * b.batch * 4], "u32")
+    pl.res = b.l1_sharded(pl.workers, [1, 32 * 8], "u32")
+    pl.gdbg = b.l1_sharded(pl.workers, [1, 128], "u32")
+    per_risc = b.batch * ch // 2 * 4 + (-(-b.batch * 16 // 64) * 64) + 5 * ch // 2 * 4 + 64
+    pl.gscr = b.cb("pg_scr", pl.workers, "u32", 1, page_bytes=2 * per_risc + 64)
+    pl.ring = ttnn.from_torch(torch.zeros(32 * 9, 8192), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                              device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                              mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
+    b.add(_Glue(pl))
     return pl
+
+
+def set_ring(pl, rings: list):
+    """rings: per user [9, 8192] (ring_rows)"""
+    host = torch.zeros(32 * 9, 8192)
+    for u, r in enumerate(rings):
+        host[u * 9 : u * 9 + 9] = r
+    h = ttnn.from_torch(host, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(pl.state.mesh))  # fmt: skip
+    ttnn.copy_host_to_device_tensor(h, pl.ring)
+
+
+def read_kv(pl, B: int, chip: int):
+    """key [B, 8192], value [B, 2048] as the glue workers received them"""
+    nw = len(pl.workers)
+    k = ttnn.to_torch(ttnn.get_device_tensors(pl.kbuf)[chip]).float()
+    v = ttnn.to_torch(ttnn.get_device_tensors(pl.vbuf)[chip]).float()
+    rows = k.shape[0] // nw
+    key = torch.cat([k[i * rows : i * rows + B] for i in range(nw)], 1)
+    val = torch.cat([v[i * rows : i * rows + B] for i in range(nw // 4)], 1)
+    return key, val
+
+
+def read_gate(pl, B: int, chip: int) -> torch.Tensor:
+    d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int32)[0]
+    return d.contiguous().view(torch.float32)[: 4 * B].reshape(B, 4)
 
 
 def read_rows(pl, B: int, chip: int) -> torch.Tensor:

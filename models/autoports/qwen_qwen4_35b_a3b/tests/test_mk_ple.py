@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""PLE stage (layer 1), device part built so far (tt/mk/ple_stage.py): decode state -> n-gram rows (on device) ->
-table lookup in the head-sharded DRAM table -> all-gather of the embedding over the fabric -> key | value
-projection (bf8), vs the fp32 goldens (decode_P200_T8 layer_01.pt; user u <- decode step u % 8):
-  rows == golden ple.ngram_rows (exact), emb == golden ple.emb (exact, bf16 table), identical on all chips;
-  value vs golden ple.value (pcc), key vs emb @ key_proj.T in fp32 (pcc); stage end times.
+"""PLE stage (layer 1) as one program (tt/mk/ple_stage.py): decode state -> n-gram rows (on device) -> table lookup in
+the head-sharded DRAM table -> all-gather of the embedding over the fabric -> key / value projections (bf8) -> glue
+(norms, gate, dilated conv with the per-user ring, silu) -> r += PLE out, vs the fp32 goldens (decode_P200_T8
+layer_01.pt, 8 decode steps, conv ring from cache_after_prefill carried on device; B users = the golden user):
+  rows == golden ple.ngram_rows (exact), emb == golden ple.emb (exact, bf16 table), on all chips; value vs golden
+  ple.value, key vs emb @ key_proj.T (pcc); gate vs golden ple.gate; out = r_after - r_in vs golden ple.out (pcc,
+  gain); identical on all chips and users; stage end times.
   tools/devjob.sh ple 1800 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_ple.py --B 1 8
 """
 
@@ -22,6 +24,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
 GOLD = "/home/ubuntu/bringup/ref/goldens/decode_P200_T8"
@@ -36,19 +39,25 @@ def host_rows(tok, c0, c1):
     return m2, m3
 
 
+def gain(d, g):
+    return float((d.double() * g.double()).sum() / (g.double() ** 2).sum())
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--B", type=int, nargs="+", default=[1, 8])
     p.add_argument("--wdtype", default="bf8")
     p.add_argument("--ncores", type=int, default=4)
+    p.add_argument("--nw", type=int, default=32)
+    p.add_argument("--steps", type=int, default=8)
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/layer_01.pt")
+    cache = torch.load(f"{GOLD}/cache_after_prefill/layer_01.pt")
     ids = torch.load(f"{GOLD}/final.pt")["token_ids"]
-    wk, wv = ck.text("layers.1.ple.key_proj.weight"), ck.text("layers.1.ple.value_proj.weight")
+    w = PS.PleWeights(ck)
     sizes = ck.text("layers.1.ple.ple_embedding.ngram_heads_vocab_sizes", None).tolist()
     offs = ck.text("layers.1.ple.ple_embedding.ngram_heads_offsets", None).tolist()
-    # host check of the simplified rule vs the golden rows
     ok = True
     for t in range(8):
         tok, c0, c1 = int(ids[200 + t]), int(ids[198 + t]), int(ids[199 + t])
@@ -68,40 +77,53 @@ def main():
             b = MkBuilder(mesh, batch=B, probe=True)
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
+            stream = GrStream(mesh, B, workers[: Layout(B).NG])
             state = HS.DecodeState(mesh)
-            pl = PS.add_ple(b, table, state, PRODUCER, workers[: args.ncores], wk, wv, wdtype=args.wdtype)
+            pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
+                            stream, w, wdtype=args.wdtype)  # fmt: skip
             prog = b.build()
-            steps = [u % 8 for u in range(B)]
-            rows = HS.DecodeState.rows([ids[200 + t] for t in steps], [200 + t for t in steps],
-                                       [(ids[198 + t], ids[199 + t]) for t in steps], [0] * B, [0.0] * B, [32] * B,
-                                       [1.0] * B)  # fmt: skip
-            state.set(rows)
-            prog.run()
-            ttnn.synchronize_device(mesh)
-            g_rows = gold["ple.ngram_rows"][steps]
-            for c in range(4):
-                r = PS.read_rows(pl, B, c)
-                if not torch.equal(r, g_rows[:, 4 * c : 4 * c + 4]):
-                    print(f"  FAIL chip {c} rows {r[:2].tolist()} vs {g_rows[:2, 4 * c : 4 * c + 4].tolist()}")
-                    ok = False
-            g_emb = gold["ple.emb"][steps]
-            e0 = PS.read_emb(pl, B, 0)
-            for c in range(4):
-                e = PS.read_emb(pl, B, c)
-                if not torch.equal(e, g_emb):
-                    print(f"  FAIL chip {c} emb: max|err| {float((e - g_emb).abs().max())}")
-                    ok = False
-            kv = [pl.kv.result(c, B) for c in range(4)]
-            same = all(torch.equal(kv[0], k) for k in kv[1:])
-            key_ref = e0 @ wk.T
-            val = kv[0][:, 8192:]
-            key = kv[0][:, :8192]
-            pv = min(pcc(val[u], gold["ple.value"][steps[u]]) for u in range(B))
-            pk = min(pcc(key[u], key_ref[u]) for u in range(B))
-            print(f"B={B}: rows/emb {'ok' if ok else 'FAIL'}; kv identical on chips {same}; value pcc (min over users) "
-                  f"{pv:.6f}; key pcc {pk:.6f}", flush=True)  # fmt: skip
-            ok &= same and pv > 0.999 and pk > 0.999
-            for _ in range(5):
+            PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B)
+            worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
+            for t in range(args.steps):
+                rows = HS.DecodeState.rows([ids[200 + t]] * B, [200 + t] * B, [(ids[198 + t], ids[199 + t])] * B,
+                                           [0] * B, [0.0] * B, [32] * B, [1.0] * B)  # fmt: skip
+                state.set(rows)
+                r_in = gold["stream_in"][t]
+                stream.set(r_in.expand(B, -1))
+                prog.run()
+                ttnn.synchronize_device(mesh)
+                g_rows = gold["ple.ngram_rows"][t]
+                for c in range(4):
+                    r = PS.read_rows(pl, B, c)
+                    if not torch.equal(r, g_rows[4 * c : 4 * c + 4].expand(B, -1)):
+                        print(f"  FAIL t{t} chip {c} rows {r[0].tolist()} vs {g_rows[4 * c : 4 * c + 4].tolist()}")
+                        ok = False
+                    e = PS.read_emb(pl, B, c)
+                    if not torch.equal(e, gold["ple.emb"][t].expand(B, -1)):
+                        print(f"  FAIL t{t} chip {c} emb: max|err| {float((e - gold['ple.emb'][t]).abs().max())}")
+                        ok = False
+                key, val = PS.read_kv(pl, B, 0)
+                outs = []
+                for c in range(4):
+                    outs.append(stream.get(c) - r_in)
+                same = all(torch.equal(outs[0], o) for o in outs[1:])
+                gate = PS.read_gate(pl, B, 0)
+                out = outs[0]
+                go = gold["ple.out"][t]
+                po = min(pcc(out[u], go) for u in range(B))
+                ga = max(abs(gain(out[u], go) - 1) for u in range(B))
+                gm = float((gate - gold["ple.gate"][t]).abs().max())
+                pv = min(pcc(val[u], gold["ple.value"][t]) for u in range(B))
+                pk = min(pcc(key[u], gold["ple.emb"][t] @ w.key_proj.T) for u in range(B))
+                bsame = all(torch.equal(out[0], out[u]) for u in range(B))
+                print(f"B={B} t={t}: out pcc {po:.6f} |gain-1| {ga:.2e} max|err| {float((out - go).abs().max()):.2e}; "
+                      f"gate max|err| {gm:.2e}; value pcc {pv:.6f}; key pcc {pk:.6f}; chips equal {same}; users equal "
+                      f"{bsame}", flush=True)  # fmt: skip
+                ok &= same and bsame and po > 0.999 and pv > 0.999 and pk > 0.999
+                worst = dict(out_pcc=min(worst["out_pcc"], po), out_gain=max(worst["out_gain"], ga),
+                             gate=max(worst["gate"], gm), val=min(worst["val"], pv), key=min(worst["key"], pk))  # fmt: skip
+            print(f"B={B} worst over steps: {worst}", flush=True)
+            for _ in range(3):
                 prog.run()
             ttnn.synchronize_device(mesh)
             print(f"B={B} stage ends (µs):", " ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)
