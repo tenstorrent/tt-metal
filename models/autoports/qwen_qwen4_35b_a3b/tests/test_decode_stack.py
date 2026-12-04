@@ -106,7 +106,12 @@ def park_test(args, mesh, st, ds, gdir, B):
 
 def gaps(args, mesh, st, ds, B):
     """device timeline of one traced step (probes on; QMK_NO_POOL so every program has its own probe array): per
-    program the first kernel start, the last mark, and the gap to the next program's first kernel start (chip 0)"""
+    program the first kernel start, the last mark, and the gap to the next program's first kernel start (chip 0).
+    With the L1 pools on, programs of one kind share a probe array: each kind shows its last program (durations only)"""
+    if args.time_pos is not None:
+        tp = args.time_pos
+        st.decode.set(HS.DecodeState.rows([1] * B + [0] * (32 - B), [tp] * B + [0] * (32 - B), [(1, 1)] * B + [(0, 0)] * (32 - B),
+                                          list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
     ds.run()
     ttnn.synchronize_device(mesh)
     ds.capture()
