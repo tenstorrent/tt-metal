@@ -1500,13 +1500,15 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // the in1 sender also writes the output (one RISC): batch j + 1's first read waits for batch j's
                     // output, so the batches run back to back: each pays its first block's read latency, the last
                     // block's compute after its read, the activation and the output write
-                    const double per_batch = double(nb) * blk + comp_us + act_us + out_us +
-                                             (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) + C::L_RD_IN1;
+                    const double tail = comp_us + act_us + out_us + (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) + C::L_RD_IN1;
+                    const double per_batch = double(nb) * blk + tail;
                     const double core = double(q) * per_batch;
                     const double dram_b = double(B) * Kt * Nt * w_tb + (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                     const double dram_us = dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
-                    const double t = period(std::max(core, dram_us), uint32_t(cores));
+                    // a core issues no weight reads during a batch's tail, so with the channels the limit the q tails
+                    // of the busiest core add to the channels' time
+                    const double t = period(std::max(core, dram_us + double(q) * tail), uint32_t(cores));
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);
