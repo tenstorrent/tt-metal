@@ -1048,6 +1048,62 @@ def test_full_size_step_time(mesh_device):
 
 @MESH
 @pytest.mark.timeout(900)
+def test_moe_r2_step_time(mesh_device):
+    """a58: same-job A/B of the ring2 MoE block (transformer_magi2.R2) at the full clip length: one CFG step (cond +
+    uncond, untraced) per config in MAGI2_R2_AB (default "off,r2,r2nb,off,r2,r2nb": off = the tip's MoE path, r2 =
+    ring2 with the per-call balance, r2nb = ring2 without it), each after a warm-up step (weights made on a switch),
+    MAGI2_R2_AB_STEPS timed steps. Outputs vs off: PCC and max diff. Writes r2_ab.json."""
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tmod
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    n_steps = int(os.environ.get("MAGI2_R2_AB_STEPS", "2"))
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    res, outs = {"tokens": [s.n for s in seqs]}, {}
+    for name in os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb").split(","):
+        tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2"
+        calls = tmod.R2["calls"]
+        _, out = step()  # warm-up (compile, weights on a switch)
+        res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
+        res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
+        outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
+        logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+    for name in outs:
+        if name != "off" and "off" in outs:
+            res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
+                                         for a, b in zip(o1, o2)]  # fmt: skip
+            res[f"maxdiff_{name}_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["off"])
+                                             for a, b in zip(o1, o2)]  # fmt: skip
+    for name in list(res):
+        if isinstance(res[name], list) and res[name] and isinstance(res[name][0], float) and not name.startswith(("pcc", "max")):
+            res[f"{name}_min"] = min(res[name])
+    tmod.R2["on"] = False
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "r2_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+    logger.info(f"R2 AB SUMMARY {json.dumps(res, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
 def test_sdpa_ab_step_time(mesh_device):
     """Same-job A/B of the ring SDPA config: one CFG step (cond + uncond in one pass, untraced) at each clip length in
     MAGI2_AB_SECONDS (default "1,10": test and full size), real weights, random text features; the fixed config

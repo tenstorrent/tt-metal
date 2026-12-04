@@ -31,6 +31,17 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbo(cb_out), cbplan(cb_plan);
+#if EX_YBASE
+    // a58 ring2: expert g's y rows start at info[EX_YBASE_OFF + g] (dense, prefix of the counts) instead of g * n
+    constexpr auto info_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+    const auto info_acc = TensorAccessor(info_args, get_common_arg_val<uint32_t>(3), EX_YBASE_BYTES);
+    CircularBuffer cbinfo(EX_YBASE_CB);
+    cbinfo.reserve_back(1);
+    const uint32_t info_l1 = cbinfo.get_write_ptr();
+    noc.async_read(info_acc, CoreLocalMem<uint32_t>(info_l1), EX_YBASE_BYTES, {.page_id = 0}, {});
+    noc.async_read_barrier();
+    volatile tt_l1_ptr uint32_t* ybase = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info_l1) + EX_YBASE_OFF;
+#endif
     cbplan.wait_front(1);
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
@@ -128,7 +139,11 @@ void kernel_main() {
 #endif
             const uint32_t left = rows - m * 32;
             const uint32_t valid = left < 32 ? left : 32;
+#if EX_YBASE
+            const uint32_t base = ybase[g] + row0 + m * 32;
+#else
             const uint32_t base = g * EX_N + row0 + m * 32;
+#endif
             for (uint32_t r = 0; r < valid; ++r) {
                 noc.async_write(cbo, y_acc, ROW_BYTES, {.offset_bytes = r * ROW_BYTES}, {.page_id = base + r});
             }

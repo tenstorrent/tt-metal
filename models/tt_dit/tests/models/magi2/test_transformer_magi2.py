@@ -291,6 +291,26 @@ def test_preview_moe_layer(mesh_device):
     logger.info(f"expert kernel: max |expk - fused op| {float((out_expk - out_fused).abs().max())}, "
                 f"max |expk - tiered| {float((out_expk - out).abs().max())}")  # fmt: skip
     check("preview_moe_layer_expk", out_expk, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    if layout.sp == 8 and os.environ.get("MAGI2_R2_TEST", "1") == "1":
+        # a58 ring2 (compact routing, own + previous group, per-call split): without the split (balance off), the
+        # same pairs on the same devices (fp32 combine order of a token's pairs only); with it, pairs move to the next
+        # device (bf16 reduce-scatter order). Both at the bars.
+        r2_on, r2_bal = tm.R2["on"], tm.R2["balance"]
+        tm.EXPIDX["on"] = True
+        out_idx = tok.to_host(moe(tok.to_device(x), tok.masks))
+        for bal in (False, True):
+            tm.R2["on"], tm.R2["balance"] = True, bal
+            calls = tm.R2["calls"]
+            out_r2 = tok.to_host(moe(tok.to_device(x), tok.masks))
+            assert tm.R2["calls"] > calls, "ring2 path not engaged"
+            assert torch.equal(_device_topk(core, tok.n), dev_idx)
+            pcc_r2 = torch.corrcoef(torch.stack([out_r2.flatten().float(), out_idx.flatten().float()]))[0, 1].item()
+            logger.info(f"ring2 balance={bal}: max |r2 - expidx| {float((out_r2 - out_idx).abs().max())}, "
+                        f"PCC {pcc_r2:.7f}")  # fmt: skip
+            check(f"preview_moe_layer_r2{'_bal' if bal else ''}", out_r2, given, pcc=BF16_PCC, rmse=BF16_RMSE,
+                  tokens=tok.n, agreement=agreement)  # fmt: skip
+        tm.R2["on"], tm.R2["balance"] = r2_on, r2_bal
+        core._drop_fused()
     if os.environ.get("MAGI2_EXPIDX_TEST") == "1":  # routing index as kernels (a24): bit-identical to the index ops
         tm.EXPIDX["on"] = True
         calls = tm.EXPIDX.get("calls", 0)

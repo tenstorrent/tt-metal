@@ -114,6 +114,13 @@ NOMASK = {"on": os.environ.get("MAGI2_NOMASK", "1") != "0"}
 # Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
 # of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
 NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
+# a58 ring2 MoE block (ring2.py): the routing as a compact all-gathered table (top-k ids + bf16 weights) instead of
+# the dense weights' all-to-all, index / combine kernels on it, and each SP device also holding the previous device's
+# expert group so each group's pairs are split per call between its owner and the next device (balance). Lossless:
+# the same experts compute the same rows. MAGI2_MOE_R2=1; MAGI2_MOE_R2_BALANCE=0 keeps every pair on its owner (the
+# compact routing alone). "on" / "balance" are read at each call (A/B).
+R2 = {"on": os.environ.get("MAGI2_MOE_R2", "0") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
+      "calls": 0}
 
 
 # Diagnostic (a35): MAGI2_CANARY=1 allocates zero-filled canary tensors (1 MB and 6 MB per device) at points of the
@@ -778,6 +785,8 @@ class CoreMultiHeadMoE(Module):
         self.lp_expk_act = None  # low precision on the expert kernel: SwiGLU activation variant (2: approximate exp)
         self._fused_w: list[list[ttnn.Tensor]] | None = None
         self._expk_w: tuple[ttnn.Tensor, ttnn.Tensor] | None = None  # expert kernel weights (_expk_weights)
+        self._r2_w: tuple[ttnn.Tensor, ttnn.Tensor] | None = None  # ring2: own + previous group's (_r2_weights)
+        self._r2_dev: ttnn.Tensor | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -814,6 +823,9 @@ class CoreMultiHeadMoE(Module):
         for t in self._expk_w or ():
             ttnn.deallocate(t)
         self._expk_w = None
+        for t in self._r2_w or ():
+            ttnn.deallocate(t)
+        self._r2_w = None
 
     # ---- routed experts as one fused op (the default; MAGI2_FUSED_EXPERTS=0 for the tiered path)
     # `unified_routed_expert_moe` (deepseek_prefill) in its precise mode (HiFi4, fp32 DEST and partials, bf16 x and
@@ -856,10 +868,75 @@ class CoreMultiHeadMoE(Module):
                     ttnn.deallocate(t)
             self._fused_w = None
         if self._expk_w is None:
+            for t in self._r2_w or ():  # (ring2's copy: DRAM)
+                ttnn.deallocate(t)
+            self._r2_w = None
             hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
             self._expk_w = expert_kernel.prepare_weights(self.w_gate.data, self.w_up.data, self.w_down_t.data,
                                                          hl * ec, d, inter, dtype=dtype)  # fmt: skip
         return self._expk_w
+
+    def _r2_weights(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """ring2: the expert kernel's weights of 64 local experts per head (own group, then the previous SP device's),
+        made once; the 32-expert copy is dropped (DRAM)."""
+        from . import ring2
+
+        if self._r2_w is None:
+            for t in self._expk_w or ():
+                ttnn.deallocate(t)
+            self._expk_w = None
+            hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
+            both = []
+            for w in (self.w_gate, self.w_up, self.w_down_t):
+                prev = ring2.prev_group_weights(self.layout, w.data, hl, ec, d)
+                both.append(ttnn.concat([ttnn.reshape(w.data, [hl, ec * d, inter]), prev], dim=1))
+                ttnn.deallocate(prev)
+            self._r2_w = expert_kernel.prepare_weights(*both, hl * 2 * ec, d, inter)
+            for t in both:
+                ttnn.deallocate(t)
+        return self._r2_w
+
+    def _use_r2(self, x_heads: ttnn.Tensor) -> bool:
+        from . import ring2
+
+        return (R2["on"] and self.fused_experts and self._use_expk() and self.lp_expk_fidelity is None
+                and not NAN_WATCH["on"] and not LOADSTATS["on"] and self.local_experts == 32
+                and getattr(self, "last_indices", None) is not None and x_heads.layout == ttnn.TILE_LAYOUT
+                and ring2.supported(x_heads.device(), self.local_heads, x_heads.shape[2] * self.layout.sp,
+                                    self.layout.sp, self.top_k))  # fmt: skip
+
+    def _forward_r2(self, x_heads: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
+        """ring2.py: x_heads [1, hl, R, d] bf16, weights [1, hl, R, E] fp32 (route) -> combined [1, hl, n, d] bf16
+        (this device's pairs; the caller's reduce-scatter sums the devices)."""
+        from . import layers_magi2 as lm
+        from . import ring2
+        from .layers_magi2 import CCL_HYPER
+
+        lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
+        R2["calls"] += 1
+        if self._r2_dev is None:
+            self._r2_dev = ring2.device_info(lay)
+        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        packed = ring2.pack_routing(self.last_indices, weights)
+        r2_all = lm.all_gather(lay.ccl_manager, packed, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        ttnn.deallocate(packed)
+        if sec:
+            sec.mark("all_gather")
+        n = x_all.shape[2]
+        xri, info, tables = ring2.ring2_index(r2_all, self._r2_dev, self.top_k, lay.sp, balance=R2["balance"])
+        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(x_all)
+        gu, dn = self._r2_weights()
+        y = expert_kernel.routed_experts(x_rm, xri, info, gu, dn, n, hl * ring2.SLOTS, info=info,
+                                         y_rows=ring2.y_rows(hl, n, self.top_k))  # fmt: skip
+        if sec:
+            sec.mark("fused_experts")
+        for t in (xri, x_rm):
+            ttnn.deallocate(t)
+        combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
+        for t in (y, r2_all, info, tables[0], tables[1]):
+            ttnn.deallocate(t)
+        return ttnn.reshape(combined, [1, hl, n, d])
 
     def _use_expk(self) -> bool:
         """Routed experts on the expert kernel: lossless (precise, bf16), or the low-precision configuration with
@@ -1655,6 +1732,16 @@ class CoreMultiHeadMoE(Module):
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
         if sec:
             sec.mark("route_topk_weights")
+        if self._use_r2(x_heads):
+            from . import layers_magi2 as lm
+
+            combined = self._forward_r2(x_heads, weights)
+            if sec:
+                sec.mark("combine")
+            out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            if sec:
+                sec.mark("reduce_scatter")
+            return _heads(out, hl, d, False) if merge else out
         # Every row of the ring for this head group; then this device's experts on all of them.
         from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
@@ -3032,7 +3119,10 @@ class Magi2PreviewTransformer(Module):
         count = 0
         for module in self._all_modules():
             if isinstance(module, CoreMultiHeadMoE) and module._use_expk():
-                module._expk_weights()
+                if R2["on"] and module.lp_expk_fidelity is None and module.layout.sp == 8:
+                    module._r2_weights()
+                else:
+                    module._expk_weights()
                 count += 1
         if count:
             ttnn.synchronize_device(self.layout.mesh_device)
