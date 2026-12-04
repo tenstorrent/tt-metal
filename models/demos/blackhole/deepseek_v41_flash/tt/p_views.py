@@ -636,12 +636,14 @@ class KVCache:
         P, R = self._tr["P"], int(self.store.rows)
         return P * 4 + P * ROW_B * (1 + R) + (self._tr["runs"].shape[-1]) * 4
 
-    def warm_rebuild_trace(self, P=None):
+    def warm_rebuild_trace(self, P=None, capture=True):
         """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured rebuild piece of P rows (PONE_STORE_REBUILD_TRACE_PIECE, default 8192), its
         buffers persistent and allocated here (before rel7's first capture): the pool-row ids ([1, P] a chip, the user's row's; SKIP
         elsewhere), the staging, the mesh gather's output and copy_runs' device runs table. The piece runs eagerly once (every program
         built), then is captured; rebuild_all then fills the tables (two h2d) and replays it a piece. Size a chip: P x 512 B x
-        (1 + mesh rows) (P 8192, 4 rows: 21 MB)."""
+        (1 + mesh rows) (P 8192, 4 rows: 21 MB). ``capture=False`` (served boot, coordinator 12-04 g4e trackgate): buffers + the eager
+        warm only; capture_rebuild_trace() captures later, after rel7's LAST capture (no program may be built after a capture).
+        """
         import os
 
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR, RUNS_MAX, runs_table
@@ -668,11 +670,21 @@ class KVCache:
         ttnn.copy_host_to_device_tensor(st._host(runs_table([]), dims=(None, None)), tr["runs"])
         self._tr = tr
         self._tr_body()  # (eager: every program of the piece built; SKIP ids, no runs: nothing written to the views)
-        if rebuild_capture_on():
-            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-            self._tr_body()
-            ttnn.end_trace_capture(st.md, tid, cq_id=0)
-            tr["tid"] = tid
+        if capture:
+            self.capture_rebuild_trace()
+
+    def capture_rebuild_trace(self):
+        """the warmed piece captured (idempotent; nothing with PONE_STORE_REBUILD_CAPTURE=0). The served boot calls it after rel7's last
+        capture: the piece's programs were built by warm_rebuild_trace, so the capture builds none and allocates nothing (KV: no ttnn
+        op output). -> captures made"""
+        ttnn, st, tr = self.ttnn, self.store, self._tr
+        if tr is None or "tid" in tr or not rebuild_capture_on():
+            return 0
+        tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+        self._tr_body()
+        ttnn.end_trace_capture(st.md, tid, cq_id=0)
+        tr["tid"] = tid
+        return 1
 
     def _tr_body(self):
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
@@ -703,8 +715,9 @@ class KVCache:
             ttnn.copy_host_to_device_tensor(st._host_rep(runs_table(runs, RUNS_MAX)), tr["runs"])
             if "tid" in tr:
                 ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
-            else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly, on the same tables)
+            else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): the same ops eagerly)
                 self._tr_body()
+                st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
             pieces += 1
             yield pieces
 
@@ -1207,12 +1220,14 @@ class BlockKeyCache:
                 n += v * 2 if t.dtype == ttnn.bfloat16 else v * 4 if t.dtype == ttnn.uint32 else v * 1088 // 1024
         return n
 
-    def warm_rebuild_trace(self):
+    def warm_rebuild_trace(self, capture=True):
         """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured group piece per owner group of rebuild_all (a ratio's owners, cap'd groups)
         at P entries an owner (_trace_key_piece), its buffers persistent and allocated here (before rel7's first capture): the slab
         page ids (pids [1, K npg] a chip), the selection table (sel: the bind's mesh row's, h2d once a bind), copy_multi's table
         (cid), the staging and both gathers' outputs, and the captured ttnn ops' outputs (bf16 typecast, untilize, embedding, bfp8
-        typecast: kept for the trace's life). Each piece runs eagerly once (programs), then is captured."""
+        typecast: kept for the trace's life). Each piece runs eagerly once (programs), then is captured. ``capture=False`` (served
+        boot, coordinator 12-04 g4e trackgate): buffers + the eager warm only; capture_rebuild_trace() captures after rel7's LAST
+        capture (no program may be built after a capture)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
 
         ttnn, st = self.ttnn, self.store
@@ -1271,12 +1286,26 @@ class BlockKeyCache:
                     ttnn.copy_host_to_device_tensor(st._host(z, dims=(0, None)), tr["sel"])
                 # (eager: every program built; SKIP pages / page ids: nothing written to the caches)
                 st._free(self._tr_body(tr), keep=())
-                if rebuild_capture_on():
-                    tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-                    tr["keep"] = self._tr_body(tr)
-                    ttnn.end_trace_capture(st.md, tid, cq_id=0)
-                    tr["tid"] = tid
                 self._trs[Ls] = tr
+        if capture:
+            self.capture_rebuild_trace()
+
+    def capture_rebuild_trace(self):
+        """every warmed group piece captured (idempotent; nothing with PONE_STORE_REBUILD_CAPTURE=0). The served boot calls it after
+        rel7's last capture: the programs were built by warm_rebuild_trace, so the captures build none; their ttnn ops' outputs (kept
+        for the traces' life) are the only allocations. -> captures made"""
+        ttnn, st, n = self.ttnn, self.store, 0
+        if not rebuild_capture_on():
+            return 0
+        for tr in self._trs.values():
+            if "tid" in tr:
+                continue
+            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+            tr["keep"] = self._tr_body(tr)
+            ttnn.end_trace_capture(st.md, tid, cq_id=0)
+            tr["tid"] = tid
+            n += 1
+        return n
 
     def _tr_body(self, tr):
         """one group piece on the persistent buffers; -> the ttnn ops' new outputs (the caller frees them after the eager run and
@@ -1360,8 +1389,9 @@ class BlockKeyCache:
                 ttnn.copy_host_to_device_tensor(st._host_rep(cid.reshape(1, -1)), tr["cid"])
                 if "tid" in tr:
                     ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
-                else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly; their outputs freed)
+                else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): eagerly, freed)
                     st._free(self._tr_body(tr), keep=())
+                    st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
                 pieces += 1
                 yield pieces
 

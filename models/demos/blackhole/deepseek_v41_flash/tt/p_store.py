@@ -769,6 +769,19 @@ class PagedPStore(Store):
         self._rb_iter, self._rb_done = None, lambda: None
         return self.finish()
 
+    def capture_rebuild_traces(self):
+        """lever 1 in the served boot (coordinator 12-04, g4e trackgate F-S10): the attached views' rebuild pieces, warmed with
+        warm_rebuild_trace(capture=False) before rel7's first capture, captured NOW: call once after rel7's LAST capture (with P's chunk
+        captures), so no program is built after them. Every attached view: the KV cache, the bound block key cache and the per-size
+        ones. -> captures made"""
+        vs = [self.kv_cache, self.key_block, *self.key_blocks.values()]
+        seen, n = set(), 0
+        for v in vs:
+            if v is not None and id(v) not in seen and hasattr(v, "capture_rebuild_trace"):
+                seen.add(id(v))
+                n += v.capture_rebuild_trace()
+        return n
+
     def rebuild_step(self, n=1):
         """lever 4: enqueue up to ``n`` more pieces of a deferred rebuild (bind(defer_rebuild=True)); -> True while pieces remain"""
         it = self._rb_iter
