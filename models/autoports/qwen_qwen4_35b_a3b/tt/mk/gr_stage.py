@@ -225,7 +225,10 @@ class _Glue(Stage):
                 a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
                 n = (x1 - x0 + 1) * (y1 - y0 + 1)
                 rects += [a[0], a[1], c[0], c[1], n, int(a[0] <= px)]  # 1: NCRISC / NOC 1 (west), 0: BRISC (east)
-            return [s, int(s < 8), lx, ly] + nocs + rects
+            return [s, int(s < 8), lx, ly] + rects
+
+        def rt_n(chip, core):  # gr_norm_nc: + the glue NoC map (the partials all-gather)
+            return rt(chip, core) + nocs
 
         def rt2(chip, core):  # the calls that only read args 0, 1 (TRISC, the BRISC landing copies)
             s = rank[tuple(core)]
@@ -249,7 +252,7 @@ class _Glue(Stage):
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
             c.update(FEED_KIND=0, VAL_SEM_BR=f["val_br"])
-            return [Call("gr", "nc", "gr_norm_nc", c, rt=rt), Call("gr", "br", "gr_feed_br", c, rt=rt),
+            return [Call("gr", "nc", "gr_norm_nc", c, rt=rt_n), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "tr", "gr_norm_tr", c, rt=rt2)]  # fmt: skip
         if self.kind == "mid":
             f = rd.feeds["h"]

@@ -32,8 +32,9 @@ constexpr uint32_t P32 = 4096, P16 = 2048;  // [32, 32] fp32 / bf16 pages
 }  // namespace gr
 
 // ------------------------------------------------------------------------------------------------- data movement
-// Shared runtime args (every gr_* call, at C::RT): 0 s, 1 has_h, 2 leader x, 3 leader y, 4 .. 4 + 2 NG: the NG glue
-// cores' NoC (x, y), then NRECT x (x0, y0, x1, y1, cores, risc) of the reader rectangles (NoC coordinates; risc 1:
+// Runtime args (at C::RT): 0 s, 1 has_h, 2 leader x, 3 leader y, then NRECT x (x0, y0, x1, y1, cores, risc) of the
+// reader rectangles, then (gr_norm_nc only) the NG glue cores' NoC (x, y); the data-movement copies get args 0-1 only
+// (program runtime-arg budget). Rectangles: NoC coordinates; risc 1:
 // this core's NCRISC / NOC 1 multicasts to it (not east of the core), 0: BRISC / NOC 0 (east): each NoC's direct
 // direction, as matvec.Bcast "split" - a NOC 1 multicast to the east wraps the torus through the readers' traffic).
 // Feeds (gather to the leader): every glue core writes its rows of the feed (the RB valid rows of each landing
@@ -52,7 +53,7 @@ FORCE_INLINE uint32_t arg(uint32_t i) {
 }
 template <class C>
 FORCE_INLINE uint64_t core_addr(uint32_t i, uint32_t addr) {
-    return get_noc_addr(arg<C>(4 + 2 * i), arg<C>(5 + 2 * i), addr);
+    return get_noc_addr(arg<C>(4 + 6 * C::NRECT + 2 * i), arg<C>(5 + 6 * C::NRECT + 2 * i), addr);
 }
 template <class C>
 FORCE_INLINE uint64_t leader_addr(uint32_t addr) {
@@ -101,7 +102,7 @@ constexpr uint32_t MY_RISC = 0;
 // multicast [src, src + bytes) to the x landing buffer + off on the reader rectangles of this RISC's direction
 template <class C>
 FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
-    constexpr uint32_t R0 = 4 + 2 * C::NG;
+    constexpr uint32_t R0 = 4;
     for (uint32_t r = 0; r < C::NRECT; r++) {
         if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
             continue;
@@ -160,7 +161,7 @@ FORCE_INLINE void leader_bcast(uint32_t ntiles, uint32_t val_sem) {
 // source)
 template <class C>
 FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch) {
-    constexpr uint32_t R0 = 4 + 2 * C::NG;
+    constexpr uint32_t R0 = 4;
     *qmk::sem_ptr(val_sem) = epoch;
     for (uint32_t r = 0; r < C::NRECT; r++) {
         if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
