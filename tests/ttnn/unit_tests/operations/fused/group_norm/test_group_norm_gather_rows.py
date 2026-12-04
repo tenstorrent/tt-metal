@@ -4,11 +4,11 @@
 """The exact moment combine (hi / lo moments, plan exact_moments) and its L1 fallback.
 
 The collapse and the root's sender sum are matmuls whose fp32 operands reach the FPU as tf32. With a pilot k far from
-its group mean (a tail sample), var = Q2/n - mean'^2 cancels and amplifies that truncation. On a Float32 input each
-moment lane therefore crosses both matmuls as hi (tf32-exact) + lo, which takes 2 gathered rows per unit core (plan
+its group mean (a tail sample), var = Q2/n - mean'^2 cancels and amplifies that truncation. On every input dtype
+each moment lane therefore crosses both matmuls as hi (tf32-exact) + lo (a pilot tens of std from its group mean
+would leave even a bf16 output's variance off by whole percents), which takes 2 gathered rows per unit core (plan
 gather_rows = 2). Where the extra rows leave no feasible L1 plan the plan falls back to 1 row: lo folds back into the
-sums row and only the root's sender sum truncates. bf16 / bfloat8_b inputs keep the plain combine (1 row, no split:
-their own output rounding dominates).
+sums row and only the root's sender sum truncates.
 
 The plan is read through group_norm_plan (the planner ttnn.group_norm runs).
 
@@ -16,7 +16,7 @@ The plan is read through group_norm_plan (the planner ttnn.group_norm runs).
   bar per shape.
 - test_exact_paths: the exact combine on the Float32 input paths (DRAM / L1 interleaved, TILE / RM, one and many unit
   cores) at TOLERANCES[float32].
-- test_gather_rows_choice: Float32 -> exact, 2 rows; bf16 / bfloat8_b -> plain, 1 row.
+- test_gather_rows_choice: every input dtype -> exact, 2 rows where the pair fits.
 - test_gather_rows_fallback: a Float32 slice too wide for the hi / lo pair -> exact, 1 row.
 """
 
@@ -50,14 +50,16 @@ def _pcc(a, b):
 
 
 def _tail_pilot_input(shape, G, sigma=3.0):
-    """N(0, 1) with every group's pilot sample (image row 0, the group's first channel) at +sigma."""
-    N, _, _, C = shape
+    """N(0, 1) with every group's pilot sample (interleaved: row 0 of the image's middle tile row, the group's first
+    channel) at +sigma."""
+    N, _, HW, C = shape
     Cg = C // G
+    row = 32 * (-(-HW // 32) // 2)
     torch.manual_seed(1)
     x = torch.randn(shape)
     for n in range(N):
         for g in range(G):
-            x[n, 0, 0, g * Cg] = sigma
+            x[n, 0, row, g * Cg] = sigma
     return x
 
 
@@ -134,8 +136,9 @@ def test_gather_rows_choice(device):
     for shape, G in [((1, 1, 32, 128), 4), ((1, 1, 4096, 320), 32), ((2, 1, 1024, 640), 32)]:
         assert _plan_for(device, shape, G, F32, F32)[:2] == (True, 2), shape
     for shape, G, dtype in [((1, 1, 4096, 320), 32, BF16), ((2, 1, 1024, 2080), 4, B8)]:
-        assert _plan_for(device, shape, G, dtype, dtype)[:2] == (False, 1), shape
-    assert _plan_for(device, (2, 1, 4096, 2112), 1, B8, B8) == (False, 1, 66)
+        assert _plan_for(device, shape, G, dtype, dtype)[:2] == (True, 2), shape
+    exact, rows, w = _plan_for(device, (2, 1, 4096, 2112), 1, B8, B8)
+    assert exact and rows in (1, 2) and w == 66
 
 
 def test_gather_rows_fallback(device):

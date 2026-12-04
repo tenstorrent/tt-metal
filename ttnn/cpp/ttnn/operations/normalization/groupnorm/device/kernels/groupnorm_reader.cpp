@@ -10,9 +10,10 @@
 // GN_MAP_ALIASED (sharded): the group map is the start of the affine map ring, so the affine maps are built only after
 // compute pops the map (its one collapse) and the map's ones are zeroed again.
 // Per block (one unit = image n, channel slice s, rows [row_start, row_start + rows_core)):
-//   pilot : image row 0 of the slice -> staging -> cb_pilot_rows (row 0: -k, k the shift of each lane's group;
-//           pass 1 accumulates x + (-k)) and, on the unit root, cb_group_shift (lane g = +k of group g, row 0
-//           only, pushed at once); read together with chunk 0, built after a pass-1 credit push
+//   pilot : image row PILOT_ROW (interleaved; sharded: row 0) of the slice -> staging -> cb_pilot_rows (row 0:
+//           -k, k the shift of each lane's group; pass 1 accumulates x + (-k)) and, on the unit root,
+//           cb_group_shift (lane g = +k of group g, row 0 only, pushed at once); read together with chunk 0, built
+//           after a pass-1 credit push
 //   pass 1: chunks 0..B-1 -> the input ring (TILE: both views, lockstep) or cb_input_rm sticks (RM);
 //           compute keeps the last K chunks on the keep view
 //   affine: gamma / beta slices -> staging (read issued after the last pass-1 push, ahead of the map build) -> the
@@ -257,6 +258,10 @@ void kernel_main() {
     // k-filled in pass 1 (x - k = 0 and x * (x - k) = 0 add nothing to either moment); RM reads only the valid sticks.
     constexpr uint32_t HR = HW % 32;
     static_assert(HT * 32 == HW + (HR ? 32 - HR : 0), "HT = ceil(HW / 32)");
+    // Interleaved pilot row: row 0 of the image's middle tile row (a whole row, < HW). Image row 0 is a conv output's
+    // border, often tens of std from its group's mean; the pass-1 shift x + (-k) and the x * (x - k) product round
+    // by ~2^-11 * |x - k|, a bias that var = Q2/n - mean'^2 and mean' = S1'/n carry in proportion to |mean - k|.
+    constexpr uint32_t PILOT_ROW = 32 * (HT / 2);
     constexpr uint32_t FACE_ROW_BYTES = 16 * IN_ELEM;  // one face row of an input tile
     constexpr uint32_t SLICE_BYTES = W * TILE_SEGMENT_BYTES;
     // Per-tensor affine staging (host: affine_stage_bytes). RM: the slice's P channels from a 64 B-aligned start;
@@ -908,17 +913,19 @@ void kernel_main() {
             const uint32_t rows_valid = rows_left < CHUNK_HT ? rows_left : CHUNK_HT;
 
             if (step == 0) {
-                // Pilot source (image row 0 of the slice) -> staging; its barrier is the chunk's.
-                // TILE: row 0 of faces 0 / 1 of each tile (64 B reads: bf16 rows 0-1, Float32 row 0), staged 128 B
-                // per tile. RM: the slice of stick 0, staged contiguously.
+                // Pilot source (image row PILOT_ROW of the slice) -> staging; its barrier is the chunk's.
+                // TILE: row 0 of faces 0 / 1 of each tile of tile row PILOT_ROW / 32 (64 B reads: bf16 rows 0-1,
+                // Float32 row 0), staged 128 B per tile. RM: the slice of stick PILOT_ROW, staged contiguously.
                 if constexpr (IS_RM) {
-                    noc_async_read(in_acc.get_noc_addr(n * HW, wt0 * TILE_SEGMENT_BYTES), staging, vc * IN_ELEM);
+                    noc_async_read(
+                        in_acc.get_noc_addr(n * HW + PILOT_ROW, wt0 * TILE_SEGMENT_BYTES), staging, vc * IN_ELEM);
                 } else {
                     // Per tile (PILOT_TILE_STAGE): faces 0 / 1 at +0 / +64; bfloat8_b: the exponent section at +128.
                     for (uint32_t wt = 0; wt < w_blk; ++wt) {
                         for (uint32_t f = 0; f < (IN_BFP8 ? 3u : 2u); ++f) {
                             const uint32_t off = f < 2 ? IN_HDR_BYTES + f * IN_FACE_BYTES : 0;
-                            const uint64_t src = in_acc.get_noc_addr(n * HT * WT_TOTAL + wt0 + wt, off);
+                            const uint64_t src =
+                                in_acc.get_noc_addr((n * HT + PILOT_ROW / 32) * WT_TOTAL + wt0 + wt, off);
                             noc_async_read(src, staging + wt * PILOT_TILE_STAGE + f * ROW0_READ_BYTES, ROW0_READ_BYTES);
                         }
                     }

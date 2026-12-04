@@ -83,8 +83,7 @@ void kernel_main() {
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
     // Gathered rows per sender (CT 16; the plan's gather_rows, which sizes R). 2: each sender's
     // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows (an
-    // exact-moments plan, a Float32 input's default); 1: row 0 alone (bf16 / bfloat8_b, or an exact plan the pair
-    // would push off L1).
+    // exact-moments plan); 1: row 0 alone (a plan the pair would push off L1).
     constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(writer_ct::GATHER_ROWS_PER_CORE);
     static_assert(GATHER_ROWS_PER_CORE == 1 || GATHER_ROWS_PER_CORE == 2, "gather rows per sender: 1 or 2");
     constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();

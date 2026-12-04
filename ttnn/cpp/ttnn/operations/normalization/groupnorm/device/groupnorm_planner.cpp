@@ -713,10 +713,12 @@ bool map_alias_eligible(const PlanInputs& in) {
 }
 
 Plan solve_uncached(const PlanInputs& in) {
-    // The hi / lo moment combine runs for a Float32 input only; its gathered pair (2 rows per unit core) falls back
-    // to 1 row when the pair does not fit.
-    const bool exact = in.fmt.in_dtype == DataType::FLOAT32;
-    const std::vector<int64_t> choices = exact ? std::vector<int64_t>{2, 1} : std::vector<int64_t>{1};
+    // The hi / lo moment combine runs for every input dtype: var = Q2/n - mean'^2 cancels by (var + mean'^2) / var,
+    // and the pilot k is one sample, which can sit tens of std from its group's mean (conv outputs: image row 0 is
+    // the border), so a tf32 combine leaves a bf16 group's variance ~2^-10 * mean'^2 / var off, or negative. Its
+    // gathered pair (2 rows per unit core) falls back to 1 row when the pair does not fit.
+    const bool exact = true;
+    const std::vector<int64_t> choices{2, 1};
     // A TILE interleaved slice is never split below its span of whole groups, so a wide span (G = 2, C = 1760: one
     // 55-tile slice) can miss L1 at the minimum chunk with a double-buffered input stream. A single stream chunk
     // still runs: the ring is a FIFO the reader fills only as compute frees it, so it just stops overlapping the
@@ -729,7 +731,7 @@ Plan solve_uncached(const PlanInputs& in) {
     // every plan. The FPU shift is less accurate at a large mean, but refusing the shape would be worse. A sharded
     // Float32 input always takes the SFPU shift: the sharded kernels have no Float32 FPU-shift path.
     std::vector<bool> shifts{false};
-    if (exact) {
+    if (in.fmt.in_dtype == DataType::FLOAT32) {
         shifts = in.sharded ? std::vector<bool>{true} : std::vector<bool>{true, false};
     }
     // Last resort, after every choice above: the group map aliased onto cb_gamma_rows saves W bf16 tiles, at the cost

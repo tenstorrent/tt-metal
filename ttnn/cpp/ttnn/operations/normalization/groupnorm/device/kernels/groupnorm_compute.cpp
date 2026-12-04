@@ -8,9 +8,8 @@
 //   accumulate_moments  : [RM: tilize] -> per channel tile, elementwise fp32 DEST accumulators S += x - k and
 //                         Q += x*(x - k) over every tile row of the window, one SFPU column collapse at the end
 //                         (moments_rows, raw LLK), then the fp32 shift correction Q2 = Q + (-k)*S per lane
-//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs; EXACT_MOMENTS (Float32
-//                         input): each lane split into a tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no
-//                         matmul truncates it
+//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs; EXACT_MOMENTS: each lane
+//                         split into a tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no matmul truncates it
 //   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles; EXACT_MOMENTS: row 0 =
 //                         group lanes' hi, row PARTIAL_LO_ROW their lo, the post-compute re-splits row 0 and moves
 //                         lo to row 1 (GATHER_ROWS 2) or folds lo into row 0 (1)
@@ -28,15 +27,16 @@
 //                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
 //                         fires (|mean|*rstd > 4), centred y = (x - k)*a - b'' (centred_window); resident chunks
 //                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
-// Shift k: one sample per group, x[image row 0, first channel of the group], identical on every
-// core of a unit, so the shifted sums combine with no correction. With mean' = S1'/n and
-// Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
+// Shift k: one sample per group, x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), first
+// channel of the group], identical on every core of a unit, so the shifted sums combine with no correction. With
+// mean' = S1'/n and Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
 //   var = Q2/n - mean'^2,
 // whose operands carry no |k| factor (the form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), loses
 // 2^-11 * |k| * |mean - k| to the tf32 collapse). Q2 / n ~ var + mean'^2 still cancels
-// by (var + mean'^2) / var for a pilot far from its group mean, so on a Float32 input (EXACT_MOMENTS) the moments
-// cross both matmuls as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves;
-// a bf16 / bfloat8_b output's own rounding dominates that truncation (plain combine). The pilot (-k rows,
+// by (var + mean'^2) / var for a pilot far from its group mean, so the moments (EXACT_MOMENTS) cross both matmuls
+// as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A single-sample pilot can sit tens of std
+// from its group mean on any input dtype (a conv output's image row 0 is the border), where a 2^-10 combine leaves
+// even a bf16 output's variance tens of percent off, or negative. The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
 // Float32 input with SFPU_SHIFT: x never crosses srcA before the shift. It is copied to DEST as fp32 (cb_input_f32),
 // the SFPU forms x - k (pass 1: S, Q directly, no shift correction; pass 2: step A of the centred normalize, which
@@ -159,10 +159,9 @@ constexpr uint32_t VC_LAST = get_compile_time_arg_val(compute_ct::VC_LAST);
 // row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
 constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(compute_ct::GATHER_ROWS);
 static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
-// The exact moment combine (CT 17; plan.exact_moments, a Float32 input's default). 1: the
-// per-channel moments are split hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute
-// re-splits (GATHER_ROWS 2) or folds (1) its partial. 0 (bf16 / bfloat8_b): neither - both matmuls read the moments
-// as tf32, which a bf16 / bfloat8_b output's own rounding (2^-9 / 2^-7) dominates.
+// The exact moment combine (CT 17; plan.exact_moments, every input dtype). 1: the per-channel moments are split
+// hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute re-splits (GATHER_ROWS 2) or folds
+// (1) its partial. 0: neither - both matmuls read the moments as tf32.
 constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(compute_ct::EXACT_MOMENTS) != 0;
 static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
 // The SFPU shift (CT 18; plan.sfpu_shift, a Float32 input's default) keeps x off srcA until it is shifted
@@ -171,7 +170,6 @@ static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair need
 // Float32 pilot rows miss L1 (planner solve_uncached): the FPU shift then runs, with that floor.
 constexpr bool SFPU_SHIFT = get_compile_time_arg_val(compute_ct::SFPU_SHIFT) != 0;
 static_assert(!SFPU_SHIFT || EXACT_MOMENTS, "the SFPU shift runs on Float32 input, with the exact moments");
-static_assert(!SHARDED || !EXACT_MOMENTS || SFPU_SHIFT, "sharded Float32 input runs the SFPU shift");
 constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
 constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
