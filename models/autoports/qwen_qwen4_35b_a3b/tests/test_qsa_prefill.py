@@ -182,7 +182,9 @@ def run_golden(ttnn, mesh, args):
     hw = host_weights(L)
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=2, max_ctx=4096, layers=[L], qsa_weights={L: w})
-    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype)
+    qp = QsaPrefill(mesh, st, layers=[L], host_w={L: hw}, debug=True, wdtype=args.wdtype,
+                    prologue_kernel=args.kpath[0] == "1", mask_tiles=args.kpath[1] == "1")  # fmt: skip
+    print(f"golden L{L}: weights {args.wdtype}, prologue kernel {args.kpath[0]}, mask tiles {args.kpath[1]}")
     gd = torch.load(f"{GOLD}/layer_{L:02d}.pt", map_location="cpu", mmap=True)
     S = 4096
     x = gd["attn_gr.x"].float()
@@ -262,7 +264,9 @@ def run_golden(ttnn, mesh, args):
             qp.dbg.clear()
             yc = qp(L, xcd, slot=1, pos0=p0, S=n)
             outs.append(sum(t.float().reshape(Sp, 2048) for t in chips(ttnn, yc))[:n])
-            sels += dev_selection(ttnn, qp, n)
+            rc = dev_selection(ttnn, qp, n)
+            ok &= check_q_mask(ttnn, qp, w, rc, p0, n, f"chunk at {p0}")
+            sels += rc
             xws.append([t.float().reshape(Sp, -1)[:n] for t in chips(ttnn, qp.dbg["xw"])])
             p0 += n
         yc = torch.cat(outs)
@@ -408,6 +412,9 @@ def main():
     )
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
+    ap.add_argument("--kpaths", nargs="*", default=["11"],
+                    help="golden case per kernel path: digits prologue kernel, mask tiles (11 = all kernels)")  # fmt: skip
+    ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument(
         "--rand-mask-tiles",
         type=int,
@@ -438,8 +445,9 @@ def main():
         if args.golden or args.chunked:
             chunked = args.chunked
             for i, wd in enumerate(args.wdtypes):
-                args.wdtype, args.chunked = wd, chunked and i == 0
-                ok &= part(run_golden)
+                for j, kp in enumerate(args.kpaths):
+                    args.wdtype, args.kpath, args.chunked = wd, kp, chunked and i == 0 and j == 0
+                    ok &= part(run_golden)
     finally:
         close_mesh(mesh)
     print("PASS" if ok else "FAIL")
