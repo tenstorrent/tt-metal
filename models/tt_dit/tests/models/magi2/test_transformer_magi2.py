@@ -408,7 +408,7 @@ def test_moe_r2(mesh_device):
         # order of the SP sum (fp32 W @ Y + sum, one rounding per step), at the bars and PCC >= 0.9999 vs ring2
         from models.tt_dit.models.transformers.magi2 import ring_rs
 
-        ts = tok.n // layout.sp // 32
+        ts = tok.padded // layout.sp // 32
         parts0 = ring_rs.RS["parts"]
         ring_rs.RS["parts"] = max(1, min(parts0, ts // 2))
         ring_rs.RS["on"] = True
