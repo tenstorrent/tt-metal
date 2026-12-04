@@ -82,6 +82,7 @@ def main():
         help="GDN in/out, router, shared expert (+ experts) from decode-built tensors via the gather",
     )
     ap.add_argument("--gr-tail", action="store_true", help="GR tail as one kernel (pf_grx)")
+    ap.add_argument("--inject-kernel", action="store_true", help="inject as one in-place kernel (pf_inj)")
     ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
     ap.add_argument(
         "--xp-src",
@@ -149,7 +150,7 @@ def main():
                     router_fp32_x=a.router_fp32,
                     xp=a.xp,
                     xp_xrm=a.xrm,
-                    gr_tail=a.gr_tail,
+                    inject_kernel=a.inject_kernel,
                 ),
             )
             load_s = time.time() - t0

@@ -41,7 +41,8 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
-    ap.add_argument("--gr-tail", action="store_true", help="GR tail as one kernel (pf_grx)")
+    ap.add_argument("--gr-tail", action="store_true", help="(default now)")
+    ap.add_argument("--inject-kernel", action="store_true", help="inject as one in-place kernel (pf_inj)")
     ap.add_argument("--items-dram", action="store_true", help="experts kernel item lists from a DRAM table")
     ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
@@ -80,7 +81,7 @@ def main():
             head=a.layers == 40,
             qsa=qsa,
             ple_dev=ple_dev,
-            opts=PF.Opts(xp_xrm=not a.no_xrm, xp_items_dram=a.items_dram, gr_tail=a.gr_tail),
+            opts=PF.Opts(xp_xrm=not a.no_xrm, inject_kernel=a.inject_kernel),
         )
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles

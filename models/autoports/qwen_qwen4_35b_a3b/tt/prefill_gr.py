@@ -59,3 +59,52 @@ class PfGrTail:
         )  # fmt: skip
         ttnn.generic_op([u] + list(ns) + [out], prog)
         return out
+
+
+class PfInject:
+    """r_b += y * c[:, b] for the 4 branch tensors, in place (kernels/prefill/pf_inj*); y fp32 [Sl, 2048], c fp32
+    [Sl, 32] (columns 0..3)"""
+
+    CG = 16
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, r, y, c):
+        Sl = y.shape[-2]
+        nu = (Sl // 32) * (64 // self.CG)
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        base = [y.buffer_address(), c.buffer_address()] + [t.buffer_address() for t in r]
+        for i, cc_ in enumerate(self.cores):
+            u0, u1 = i * nu // nc, (i + 1) * nu // nc
+            rt[cc_.x][cc_.y] = base + [u0, u1 - u0]
+
+        def cb(idx, n):
+            return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
+
+        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=inline_source(os.path.join(KDIR, src)),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
+            runtime_args=rt, defines=list(extra), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[0] = modes[1] = modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd("pf_inj_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFI_READER", "1")]),
+                kd("pf_inj_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("pf_inj_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=[cb(0, 2), cb(1, 4), cb(2, 8), cb(3, 4), cb(4, 1)],
+        )  # fmt: skip
+        ttnn.generic_op([y, c] + list(r), prog)
+        return r
