@@ -93,6 +93,12 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   "x_land" CB is pushed/popped by whole capacity so its pointers return to the base). Different keys never share an
   index on overlapping cores. `b.cb_tensor(key, cores, ...)` + `b.bind_cb(key, tensor)`: a CB backed by an L1 sharded
   tensor (address known on the host: remote writers use it).
+- CB aliasing: `b.cb(key, cores, ..., alias=group)`: every CB with the same alias key (same core set, checked) shares
+  ONE L1 region (one CB descriptor carrying several indices). The stage guarantees the members' lifetimes do not
+  overlap on any RISC of the core (each user is done with the region before the next writes it). Region = the
+  largest member rounded up to a multiple of every member's page (lcm): a member's capacity is region / page >= its
+  request, so wrap logic must use counts, not fifo_size. `b.cb_bytes(core)` = static CB bytes (groups once).
+  Test: tests/test_mk_builder.py.
 - L1 budget (1.46 MB per core): the L1 tensor allocator is LOCKSTEP over all cores (a sharded tensor on one core takes
   its address range on every core), and each core's static CB region must end below the lowest L1 tensor address. So:
   per-core scratch = a program CB (`b.cb`, only that core pays), not `b.l1_sharded([core], ...)`; L1 tensors only for
