@@ -274,7 +274,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     // min_blocks_per_core_for_writer_threads blocks up; below that the later start costs more than the threads
     // save. WH/BH keep the single-hart writer, and so does runtime rows, whose writer derives its row range on
     // device and has no threaded form.
-    constexpr uint32_t min_blocks_per_core_for_writer_threads = 4;
+    constexpr uint32_t min_blocks_per_core_for_writer_threads = 3;
     const uint32_t blocks_on_busiest_core = std::max(num_input_blocks_per_full_core, num_input_blocks_per_cliff_core);
     const bool threaded_writer = device->arch() == tt::ARCH::QUASAR && !runtime_rows &&
                                  blocks_on_busiest_core >= min_blocks_per_core_for_writer_threads;
