@@ -547,3 +547,29 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   Expected after D1-D5: ~55 | ~60 µs (from 69.9 | 90.8). 25 µs is not reachable with this structure: it would
   also need the partial and combine TRISC paths at ~1/3 of their current op latency. Estimate 5 h for D1-D5;
   B=32 must stay within noise (D1 also helps B=32 round 2, D2-D5 are B-independent or B=1-only).
+
+## Layer programs and the decode stack (tt/mk/layer.py, tt/decode.py; owner: layer integration)
+- `build_gdn_layer` / `build_qsa_layer`: one program per layer and chip. Order: attn GR read -> projection (GDN: in_proj
+  -> GdnMk; QSA: qkv|indexer proj, fp32 out into the L1 of QSA core 0 -> QsaMk, x / out as XL1) -> o feed -> out_proj
+  (FarMatvec) -> all-reduce -> attn GR write -> mlp GR read -> MoE (add_moe) -> mlp GR write. Projections hifi4.
+  Layer 1: `build_ple_program` (PLE alone) runs right before the layer program: in one program the reader kernel text
+  (every matvec instance of the layer + 3 PLE matvecs) is 7.5 KB over the kernel config buffer.
+- Probe marks: a layer has > 32 stages and qmk::mark keeps 32 per RISC (i & 31): `dense_marks` renumbers MARK densely
+  over the stages with calls (h.mark_slot).
+- Both all-reduce results count on one glue semaphore ("gr_y", cumulative targets): layer 1 ran out of semaphore ids.
+- Kernel config buffer (70688 B, Tensix): runtime args are sized by the PROGRAM-WIDE largest per-core-group total
+  (dispatch.cpp finalize_rt_args), so the GR glue cores' args (two reads + writes) count on the QSA cores, whose kernel
+  text is ~68 KB. Fixed by compact OutL1 args (40ae85f2059) and GR NoC maps only where used (ac983306381).
+- L1: at TR 16 the lockstep L1 tensors of a QSA layer are ~680 KB (x_land 256 KB, the fp32 x 204 KB, ...), too many
+  for QsaMk's ~1 MB of CBs: the QSA layer runs with tiny tiles (MkBuilder(tiny=True), TR = B rounded up to 2^k;
+  far_mv_io / the MoE lane writes take FACE1 = 32 TR).
+- Decode stack (tt/decode.py DecodeStack): per layer weight_cache.load_layer + lw.inject() + the builders above over
+  DeviceState (tt/device_state.py); the programs run back to back over the persistent GrStream and are captured as
+  one ttnn trace. Layer programs share their L1 scratch tensors (`use_l1_pool`, one pool per layer kind): 40 programs'
+  lockstep L1 allocations would not fit otherwise.
+- Measured (decode_P200_T8, B = 1 unless noted; tests/test_mk_layer.py, tests/test_decode_stack.py, logs/layer_*.json,
+  logs/decode_*.json): GDN layer L0 / L2 PASS at B = 1 / 8 (stream_out pcc >= 0.999976, GDN state pcc >= 0.99998,
+  top-8 agreement 1.0); program 146.5 us at B = 1 (x of the attn GR read at 35, in_proj 47, gdn 66, out_proj 72, AR +
+  write 75, mlp GR x 107, router 111, top-k 116, experts 139, end 146.5), 225 us at B = 8 (gdn 55 us). Chain of layers
+  4-6 traced: pcc 0.99995, 503 us / 3 layers. 29 GDN layer programs traced back to back: 4313 us/step = 148.7 us per
+  layer (vs 146.5 us inside one program: the inter-program gap in a trace is ~2 us).
