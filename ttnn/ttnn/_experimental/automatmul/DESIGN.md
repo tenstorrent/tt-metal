@@ -5327,10 +5327,16 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   the binding term) and the writers of a grid row into one output shard core. Price both as a per-K-block (per output
   block) port-time term: the bytes one shard core serves (receives) per block over LINK_B_CLK x f, in the in0 (writer)
   critical path; then re-measure with the probe. tt-metal comparison for height-sharded outputs is not in the CMP yet.
-- **NAT-11: the [N, K] compute path's cycles.** AMM_IN1_TR runs matmul_block (no row loop) with the unpacker's tile
-  transpose; cost1d / cost2d price it with the row loop's pair cycles. Measured 2D M 1024 +10 % over price. Measure
-  matmul_block's cycles with the transpose (as pair_cycles') and price them for trb.
-
+- **NAT-11: the [N, K] read's bank convoy. CLOSED (round 3).** trb_n2k_m32 (M 32, K 2048, N 7168) ran 52.2 us against
+  43.2 priced (Galaxy). Not the compute: with the matmul dropped (AMM_DEBUG=SKIPMM=1) the old path ran the same, so it
+  was data movement. With Kt % 8 == 0, tile (k, n) of an [N, K] weight is page n Kt + k in bank k % 8: one K row of
+  every column sits in one bank, and the stock read walks the block row by row, so every sender sent its pcn requests
+  for row k to the same bank at the same time, then all moved to the next bank (tt-metal's 1D does the same). The
+  block is now read column by column (AMM_IN1_COLREAD: consecutive K rows, consecutive banks; same CB placement).
+  Measured on the Galaxy (`fp_model/nat/trb_probe.py`, `results/glx_trb`): 44.4 us at the planner's 1D ibw 8 / 45
+  cores (priced 43.2), 43.5 at ibw 16; tt-metal's best 1D on the same [N, K] weight 47.2 (ibw 16, 120 cores): 0.94.
+  trb_m32 (pcn 1, no convoy) 33.0 vs tt 33.3. The pricing (page-map bank loads per K block) was right once the order
+  was; the matmul_block path costs nothing visible at M 32.
 - **NAT-12: 1D's core count for a tile-by-tile read is a near tie the model does not resolve.** The 62080-column head
   (M 32, K 5120, il) priced 867.8 us at 97 cores and 867.0 at 47 (0.1 % apart: the 1D tie rule then prefers fewer
   slices); measured 878.8 vs 925.7 on the same Galaxy chip (5 %). More cores issue the tile requests in parallel; the
