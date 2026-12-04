@@ -56,16 +56,23 @@ PIDDIR="/tmp/teardown_ctx_$$"  # each rank writes its pid and phase markers on i
 
 FAIL=0
 LOG=""
-# run <name> <action> [KEY=VAL ...]: action is - (none), INT, TERM, INT+INT (tt-run) or rank1:TERM (the remote rank)
+# run <name> <action> [KEY=VAL ...] [-- <probe args> ...]
+# action is - (none), INT, TERM, INT+INT (tt-run) or rank1:TERM (the remote rank)
 run() {
   local name="$1" action="$2"; shift 2
+  local -a probe_env=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    probe_env+=("$1")
+    shift
+  done
+  if [ "$#" -gt 0 ]; then shift; fi
   LOG="$(mktemp)"
   remote_sh "$H0" "rm -rf $PIDDIR; mkdir -p $PIDDIR" >/dev/null 2>&1
   remote_sh "$H1" "rm -rf $PIDDIR; mkdir -p $PIDDIR" >/dev/null 2>&1
-  env PROBE_PIDDIR="$PIDDIR" "$@" timeout 240 "$TTRUN" --transport tcp \
+  env PROBE_PIDDIR="$PIDDIR" "${probe_env[@]}" timeout 240 "$TTRUN" --transport tcp \
     --rank-binding "$BINDING" --mock-cluster-rank-binding "$MAPPING" "${TCP_IF_ARGS[@]}" \
     --mpi-args "--allow-run-as-root --oversubscribe --rankfile $RANKFILE $FORWARD" \
-    "$PY" "$PROBE" >"$LOG" 2>&1 &
+    "$PY" "$PROBE" "$@" >"$LOG" 2>&1 &
   local tt=$!
   if [ "$action" != "-" ]; then
     for _ in $(seq 1 180); do  # both ranks past open
@@ -85,12 +92,22 @@ run() {
   sleep 2
 }
 
+leftover_pids() {
+  remote_sh "$1" "for file in $PIDDIR/rank_*.pid; do
+    [ -r \"\$file\" ] || continue
+    pid=\$(cat \"\$file\")
+    case \"\$pid\" in ''|*[!0-9]*) continue;; esac
+    if grep -aq 'mesh_prob[e]\.py' /proc/\"\$pid\"/cmdline 2>/dev/null; then
+      echo \"\$pid\"
+    fi
+  done"
+}
+
 leftovers() {
-  local n=0 c
+  local n=0 pids pid h
   for h in "$H0" "$H1"; do
-    c=$(remote_sh "$h" "pgrep -cf 'sanity_prob[e].py' || true" 2>/dev/null)
-    [[ "$c" =~ ^[0-9]+$ ]] || c=0
-    n=$((n + c))
+    pids=$(leftover_pids "$h") || return 1
+    for pid in $pids; do n=$((n + 1)); done
   done
   echo "$n"
 }
@@ -104,14 +121,22 @@ check() {
   done
   if [ -n "$stop" ] && ! grep -aqE "\[rank $stop\] .*stopping the job" "$LOG"; then why="${why:+$why; }no stop line 'rank $stop'"; fi
   if [ -n "$extra" ] && ! grep -aqE "$extra" "$LOG"; then why="${why:+$why; }log lacks /$extra/"; fi
-  left=$(leftovers)
-  [ "$left" -eq 0 ] || why="${why:+$why; }$left probe rank(s) left on the hosts"
+  if ! left=$(leftovers); then
+    why="${why:+$why; }could not check for leftover ranks on both hosts"
+  elif [ "$left" -ne 0 ]; then
+    why="${why:+$why; }$left probe rank(s) left on the hosts"
+  fi
   if [ -z "$why" ]; then
     echo "PASS  $name  (exit $RC; tore down: ${closed:-none}; nothing left)"
   else
     echo "::error::FAIL  $name  ($why)"; FAIL=1
     grep -aE "stopping the job|teardown initiated|\[tt-run\]|Error" "$LOG" | tail -20 | sed 's/^/    /'
-    for h in "$H0" "$H1"; do remote_sh "$h" "pkill -9 -f 'sanity_prob[e].py'" >/dev/null 2>&1 || true; done
+    local h pid
+    for h in "$H0" "$H1"; do
+      for pid in $(leftover_pids "$h"); do
+        remote_sh "$h" "kill -KILL $pid" >/dev/null 2>&1 || true
+      done
+    done
   fi
   grep -aE "stopping the job|job end:" "$LOG" | sed -E 's/^.*(\[rank [0-9]+\]|\[tt-run\] job end)/\1/' | sed 's/^/      /'
   rm -f "$LOG"
@@ -147,7 +172,7 @@ run stuck_remote INT+INT PROBE_SCENARIO=ignore_sigterm PROBE_COLL=barrier
 check "remote_rank_stuck_second_ctrl_c" 130 "0" "" "job forced down.*second SIGINT"
 
 # a peer hangs in a collective on the remote host: the operation timeout (P16) stops the job from rank 0
-run hang_remote - PROBE_COLL=allgather_skip TT_METAL_OPERATION_TIMEOUT_SECONDS=15
+run hang_remote - PROBE_COLL=allgather_skip -- --operation-timeout 15
 check "remote_rank_hangs_operation_timeout" 1 "0 1" "0 on $H0 .*all_gather did not complete"
 
 for h in "$H0" "$H1"; do remote_sh "$h" "rm -rf $PIDDIR" >/dev/null 2>&1 || true; done
