@@ -682,6 +682,13 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   DeviceState (tt/device_state.py); the programs run back to back over the persistent GrStream and are captured as
   one ttnn trace. Layer programs share their L1 scratch tensors (`use_l1_pool`, one pool per layer kind): 40 programs'
   lockstep L1 allocations would not fit otherwise.
+- Weight cache (tt/weight_cache.py, /home/ubuntu/bringup/cache/qwen4_weights_v1): 40 layers + head 38.5 GB. Full
+  rebuild after a recipe change (GDN in_perm, 5175aa01903): 175 s for all 40 layers (one devjob, head fresh and
+  skipped); the first build was 141 s. Any change to GdnLayerWeights / QsaLayerWeights.load or a stage's weight layout
+  makes load_layer raise StaleCache until rebuilt (`python -m ...tt.weight_cache build`).
+- GDN in the layer: in_perm (fp32 in_buf, w_in columns permuted: no reader scatter, ~4 us); GDN also on the reader
+  rectangles' idle cores (MkBuilder.rect_idle_cores; the MoE router's cores reserved first). Tiny tiles at B = 1
+  (TR 1): the GDN reader's 64-B chunks hold both bf16 face rows (fixed in f37c0c19428 / 76f19b7a1a5).
 - Measured (decode_P200_T8, B = 1 unless noted; tests/test_mk_layer.py, tests/test_decode_stack.py, logs/layer_*.json,
   logs/decode_*.json): GDN layer L0 / L2 PASS at B = 1 / 8 (stream_out pcc >= 0.999976, GDN state pcc >= 0.99998,
   top-8 agreement 1.0); program 146.5 us at B = 1 (x of the attn GR read at 35, in_proj 47, gdn 66, out_proj 72, AR +
