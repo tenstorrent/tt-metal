@@ -719,13 +719,6 @@ class MagiLinear(Module):
         assert self.num_modality == 1, "operands: several modalities need the K-concatenated layout"
         return x, self.weight.data
 
-    # a45: a switch dict ({"mm": bool}) the refiner sets on its linears: minimal_matmul blockings (`matmul(minimal)`);
-    # None (the preview's linears): unchanged
-    mm_opts: dict | None = None
-
-    def _minimal(self) -> bool:
-        return bool(self.mm_opts and self.mm_opts.get("mm"))
-
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16,
                 weight: ttnn.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
         """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own (fp32).
@@ -744,11 +737,11 @@ class MagiLinear(Module):
             if xc is None:
                 xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
             y = matmul_rf(xc, self._kcat_weight() if weight is None else weight, compute=self.compute, dtype=dtype,
-                          minimal=self._minimal())  # fmt: skip
+                          minimal=_minimal_of(self))  # fmt: skip
             ttnn.deallocate(xc)
             return y
         y = matmul_rf(x, self.weight.data if weight is None else weight,
-                      bias=self.bias.data if self.bias is not None else None, minimal=self._minimal(),
+                      bias=self.bias.data if self.bias is not None else None, minimal=_minimal_of(self),
                       compute=self.compute, dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
             return y
@@ -1023,3 +1016,10 @@ def matmul_rf(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tens
         if y is not None:
             return y
     return matmul(x, w, compute=compute, dtype=dtype, bias=bias)
+
+
+def _minimal_of(lin) -> bool:
+    """a45: `lin.mm_opts` ({"mm": bool}, set by the refiner on its linears) asks for minimal_matmul blockings; the
+    preview's linears have none."""
+    opts = getattr(lin, "mm_opts", None)
+    return bool(opts and opts.get("mm"))
