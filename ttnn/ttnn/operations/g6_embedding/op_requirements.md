@@ -118,3 +118,14 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 **Done when**: every test in `ttnn_unit_test_failures.txt` passes with the shim, or is listed in the changelog with the assertion and the cost that blocks it; the golden suite and unit tests of `g6_embedding` pass; no fallback and no call of `ttnn.embedding(`; the A/B against stock shows no slower case. A new test pins each forms you changed.
 
 **Outcome**: blocked by the one-dispatch rule, listed for the owner. `test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim={96,32}]`: the flatness check (`assert_program_cache_flat`) passes with the shim; the failing assertion is `assert device.num_program_cache_entries() == (2 if weights_layout == ttnn.TILE_LAYOUT else 1)` (got 1). One dispatch per call adds at most one entry, and every later call must hit, so 2 needs a second dispatch per call (an untilize). Cost: stock's untilize costs 43.3 µs (D=96) / 19.1 µs (D=32) of device time per call at the warm point, plus one extra host dispatch. g6's one program is 56.3 µs vs stock's 56.0 µs total (D=96, tie) and 21.3 µs vs 30.5 µs (D=32, 30 % faster). No op change.
+
+
+### [ ] Refinement 6 — g6_embedding: a TILE weight table compiles two programs (2 ttnn tests)
+
+**Type**: debug
+
+**Goal**: `test_embedding_fused_dynamic_table_rows_flat_cache[tile_table-hidden_embedding_dim=32|96]` asserts `device.num_program_cache_entries() == 2` for a TILE table (stock untilizes the table, then gathers). `g6_embedding` does both in one program (`1 == 2`). The owner decided that these tests must pass and lifted the one-native-dispatch rule for this form (this run is started with --disable-integrity).
+
+**Task**: for a TILE weight table only, and only if no production scenario of the models uses a TILE table (check the campaign's scenario files; if one does, stop and report it), run two of the op's OWN programs: an untilize of the table, then the gather. The cache must hold exactly those two entries and every later call (including new table row counts) must hit them. Row-major tables keep the single fused program. No call of native ops.
+
+**Done when**: those 2 tests pass with the shim; every other embedding test that passes today still passes; no production scenario gets slower; the changelog states the cost of the two-program form on the D=32 and D=96 cases.
