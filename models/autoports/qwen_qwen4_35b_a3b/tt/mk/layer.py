@@ -238,9 +238,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
         wait = (h.ple.done_key, h.ple.done_target)
     # ---- attention half
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
-    # in_proj rows: the GDN reader DMAs 64-B chunks of a face row; at TR 1 a bf16 face row is 32 B and face 1 shares
-    # face 0's chunk (the reader would read face 0 twice): fp32 rows (64 B) there
-    in_dt = "fp32" if tr < 2 else "bf16"
+    in_dt = "bf16"  # TR 1 (32-B face rows): the GDN reader handles both faces in one 64-B chunk (521c5f9ae13)
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], in_dt, tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")
