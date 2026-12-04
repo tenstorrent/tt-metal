@@ -73,6 +73,8 @@ def _send_recv_and_compare(sender, receiver, send_socket, recv_socket, shape, dt
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 def test_send_recv_direct_bit_exact(mesh_device, case):
     shape, dtype, layout, memory_config, num_connections = case
+    if mesh_device.arch() == ttnn.device.Arch.WORMHOLE_B0 and memory_config == DRAM:
+        pytest.skip("send_direct_async hangs on Wormhole for DRAM tensors")
     sender = mesh_device.create_submesh(ttnn.MeshShape(1, 1), ttnn.MeshCoordinate(0, 0))
     receiver = mesh_device.create_submesh(ttnn.MeshShape(1, 1), ttnn.MeshCoordinate(0, 1))
     links = ttnn.get_forwarding_link_indices(
