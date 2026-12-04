@@ -243,15 +243,28 @@ class SlotTable:
         return p
 
     def claim_least_context(
-        self, logical: int, ctx: dict, users_per_row: int, avoid=(), full_rows=(), new_len: int = 0, fit: bool = False
+        self,
+        logical: int,
+        ctx: dict,
+        users_per_row: int,
+        avoid=(),
+        full_rows=(),
+        new_len: int = 0,
+        fit: bool = False,
+        row_free: dict | None = None,
+        hold_users=(),
     ) -> int:
         """Prefill of a NEW request (pone, DSV41_PONE_PLACEMENT=ctx; audit-base's PLACEMENT rule 12-03): the free model user of the mesh row with the SMALLEST
         total live context (``ctx`` {physical user: tokens it holds or will hold}; a decode round runs at the busiest row: every row's users scan their whole
         context and the rows meet at each layer's CCL), among rows with a free user; ties: fewer live users, then the lower row, then the logical slot's own
         user, then the lowest user. ``fit`` (DSV41_PONE_PLACEMENT=fit): the row whose choice gives the smallest busiest row after the admission, ties to
         the HEAVIEST such row (best fit: a short prompt pairs with a long decoder and the light rows keep their free users for the next long prompt).
-        The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it). Free logical slots hold no state: the swap is
-        invisible to the plugin. Returns the physical user.
+        ``row_free`` {mesh row: free APC pages} (coordinator 12-04, apc's B=16 replay: 203 / 350 claims saw no live context and the lowest-row tie
+        sent every warm-up request to row 0): rows tied on the lead key go to the row with the MOST free APC pages (fewest resident blocks), then
+        the fewer live users, then the lower row. ``hold_users`` (coordinator 12-04 (c), apc's "ctxhome"): users whose request finished a few seconds
+        ago (that conversation's next turn hits only on their row without a cross-row copy): a new request without a hit takes one of them
+        only when no other free user is left. The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it).
+        Free logical slots hold no state: the swap is invisible to the plugin. Returns the physical user.
         """
         if not 0 <= logical < self.n_logical:
             raise ValueError(f"empty slot {logical} outside 0..{self.n_logical - 1}")
@@ -274,7 +287,8 @@ class SlotTable:
         def key(j):
             r = self.phys[j] // U
             lead = (after(r), -row_ctx.get(r, 0)) if fit else (row_ctx.get(r, 0),)
-            return (r in full_rows, *lead, live_row.get(r, 0), r, j != logical, self.phys[j])
+            free_ = -int(row_free.get(r, 0)) if row_free else 0
+            return (r in full_rows, self.phys[j] in hold_users, *lead, free_, live_row.get(r, 0), r, j != logical, self.phys[j])
 
         best = min(free, key=key)
         if best != logical:
