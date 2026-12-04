@@ -119,7 +119,7 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
         xin = XL1(cores[0], xbuf, tr)
         out = XL1(cores[0], obuf, tr, sem_key="qsa_out_test")
     stg = b.add(QsaMk("qsa", w, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores, x=xin,
-                      out=out, tensors=t))  # fmt: skip
+                      out=out, tensors=t, kc_pages=args.kc_pages))  # fmt: skip
     prog = b.build()
     print(
         f"builder: QSA on {len(cores)} cores, TR {tr}, x/out in {'L1' if args.builder_l1 else 'DRAM'}, "
@@ -182,7 +182,7 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     mv_in = b.add(Matvec("qkv_proj", w_in, xf, wdtype="bf8", out_dtype="fp32", out=o_in))
     stg = b.add(QsaMk("qsa", w, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
                       x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]]),
-                      out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=t))  # fmt: skip
+                      out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=t, kc_pages=args.kc_pages))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=stg.out_target))
     mv_out = b.add(Matvec("out_proj", w_out, xo))
     prog = b.build()
@@ -457,6 +457,9 @@ def main():
         help="the stage wired as in layer.py build_qsa_layer (1x4 mesh, qkv matvec -> x, out -> o feed)",
     )
     ap.add_argument("--lcfg-cores", type=int, default=0, help="--layer-cfg: QSA on the first N row-major cores instead")
+    ap.add_argument(
+        "--kc-pages", type=int, default=None, help="builder: QsaMk CB_KC ring pages (default 32 at B=1, else 16)"
+    )
     ap.add_argument("--mesh4", action="store_true", help="open the 1x4 mesh as the layer does (fabric, 96 KB window)")
     args = ap.parse_args()
     import ttnn
