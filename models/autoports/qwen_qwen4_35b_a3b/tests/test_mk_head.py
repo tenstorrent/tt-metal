@@ -233,6 +233,90 @@ def main():
     p.add_argument("--ring", type=int, nargs="+", default=[0], help="LM-head weight ring tiles (0: builder default)")
     p.add_argument("--nr", type=int, nargs="+", default=[5], help="top-k scanning RISCs (2 or 5)")
     p.add_argument("--tiny", type=int, nargs="+", default=[0], help="MkBuilder(tiny=...) cases")
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
+    p.add_argument(
+        "--r-in",
+        default=None,
+        help="a .pt residual stream [B or 1, 8192] (or a dict with key --r-key): run the "
+        "head on it only, device logits vs the fp32 host head (mixer + lm_head) on the same input",
+    )
+    p.add_argument("--r-key", default=None)
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/final.pt")
@@ -247,6 +331,14 @@ def main():
     print("host ref: logits pcc vs golden", pcc(x @ lm.T, gold["logits"][1]), flush=True)
     mesh = open_mesh()
     ok = True
+    if args.r_in:
+        try:
+            emb_t = HS.embedding_tensor(mesh, embed)
+            ok = check_r_in(mesh, args, ck, emb_t, lm, mixer, gold)
+        finally:
+            close_mesh(mesh)
+        print("ALL PASS" if ok else "SOME CHECKS FAILED")
+        sys.exit(0 if ok else 1)
     seed_tok = {}
     try:
         emb_t = HS.embedding_tensor(mesh, embed)
@@ -299,6 +391,42 @@ def main():
         ok &= inv
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     sys.exit(0 if ok else 1)
+
+
+def check_r_in(mesh, args, ck, emb_t, lm, mixer, gold):
+    """the head alone on a recorded residual stream: device logits vs the fp32 host head on the same r"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import gr_reference
+
+    obj = torch.load(args.r_in, map_location="cpu")
+    if isinstance(obj, dict):
+        obj = obj[args.r_key]
+    r = obj.float().reshape(-1, obj.shape[-1])
+    ok = True
+    for B in args.B:
+        for tiny in args.tiny:
+            rb = r[:B] if r.shape[0] >= B else r[:1].expand(B, -1)
+            prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype, None, 5, bool(tiny))
+            ids = gold["token_ids"]
+            rows = HS.DecodeState.rows([ids[200]] * B, [200] * B, [(ids[198], ids[199])] * B, [0] * B, [0.0] * B,
+                                       [32] * B, [1.0] * B)  # fmt: skip
+            stream.set(rb)
+            state.set(rows)
+            prog.run()
+            ttnn.synchronize_device(mesh)
+            dev = torch.cat([HS.read_logits(hd, B, c) for c in range(HS.NCHIP)], 1)
+            for u in range(min(B, r.shape[0])):
+                _, _, x, _ = gr_reference(rb[u : u + 1], mixer)
+                ref = (x.double() @ lm.double().T)[0]
+                d = dev[u].double()
+                g = float((d * ref).sum() / (ref * ref).sum())
+                top = len(set(torch.topk(d, 32).indices.tolist()) & set(torch.topk(ref, 32).indices.tolist()))
+                pc = pcc(d, ref)
+                print(f"r_in B={B} tiny={tiny} u{u}: logits pcc {pc:.6f} gain {g:.4f} top1 dev {int(d.argmax())} "
+                      f"ref {int(ref.argmax())} top32 overlap {top}/32", flush=True)  # fmt: skip
+                ok &= pc > 0.999 and int(d.argmax()) == int(ref.argmax())
+            del prog, hd, stream, state
+            gc.collect()
+    return ok
 
 
 def logits_fixed(prog, hd, stream, state, B, l39, base):
