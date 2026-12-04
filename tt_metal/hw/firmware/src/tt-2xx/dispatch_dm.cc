@@ -109,7 +109,7 @@ inline void init_quiesce_slot() {
     asm volatile("fence" ::: "memory");
 }
 
-[[noreturn]] inline void quiesce_and_park_dispatch_tile() {
+[[noreturn]] __attribute__((noinline, cold)) void quiesce_and_park_dispatch_tile() {
     WAYPOINT("QP");
     wait_subordinates();
     for (int i = 1; i < NUM_DM_CORES; i++) {
@@ -208,7 +208,7 @@ extern "C" uint32_t _start1() {
                         DEBUG_SANITIZE_NOC_ADDR(noc_index, dispatch_addr, 4);
                         notify_dispatch_core_done(dispatch_addr, noc_index);
                     }
-                } else if (quiesce_requested()) {
+                } else if (quiesce_park_ready()) {
                     quiesce_and_park_dispatch_tile();
                 }
             }
