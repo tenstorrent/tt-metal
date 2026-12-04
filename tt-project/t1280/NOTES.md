@@ -205,3 +205,6 @@ clip (LCM small pass, Euler full pass) is not rendered: it would need a code cha
    VBench rows), W, N, J, P, X. Its first line says it is the task's final result (coordinator, 18:50 PST 12-03);
    drop the 'interim' line and the 'Only the VBench rows are open' words, set status done, no retry_when.
    `tp-commit` NOTES.md; `tp-commit --check` clean; `ttp obligation receipt o379`.
+- Run 4685 (light wake, 19:57 PST 12-03): probe says ex4 20 of 20, ex2 8 of 8, the pair 11 of 12 scored; lists ended 2
+  of 3. Open: `v1te-ex4s-10-f8-2p-s42` (scoring on blx04 since about 19:46 PST, a pair clip takes about 38-41 min there).
+  Progress mark sent; next mark epoch 1796363163 (21:46 PST). Wait: `vbwait1280.sh 1796363163`. Steps 2-4 above unchanged.
