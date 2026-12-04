@@ -262,5 +262,5 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 249350 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips were scored on blx04) | t1105 scoring 16 clips |
 | 250323 | bh-glx-120-b04u02 | bh_wan_machines | cpu | never started | - | ended rc=0 | t8247 read tmp usage after failed health check |
 | 254515 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-03 18:48:45 PST | 12-03 19:08:06 PST | COMPLETED rc=0 | t1280 scoring 20 clips |
-| 254521 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-03 19:08:06 PST | - | RUNNING exit=0:0 | t1280 scoring 10 clips |
-| 254569 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | never started | - | PENDING exit=0:0 | t1280 scoring 8 clips |
+| 254521 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-03 19:08:06 PST | 12-03 19:34:53 PST | COMPLETED rc=0 | t1280 scoring 10 clips |
+| 254569 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-03 19:34:53 PST | 12-03 19:46:40 PST | COMPLETED rc=0 | t1280 scoring 8 clips |
