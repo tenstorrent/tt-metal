@@ -34,7 +34,8 @@ uint32_t buffer_address() {
 struct L2FlushTestConfig {
     uint32_t num_words;
     uint32_t value;
-    uint32_t test_mode;  // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line, 4=invalidate_fresh_read
+    uint32_t test_mode;  // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line, 4=invalidate_fresh_read,
+                         // 5=invalidate_dirty_line
 };
 
 bool run_l2_flush_test(distributed::MeshDevice& mesh_device, const L2FlushTestConfig& config) {
@@ -243,6 +244,17 @@ TEST_F(QuasarL2CacheOps, InvalidateFreshRead) {
         .num_words = 16,
         .value = 0xFE5A0000,
         .test_mode = 4  // invalidate fresh read
+    };
+    EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l2_flush_test(this->device(), config));
+}
+
+TEST_F(QuasarL2CacheOps, InvalidateDirtyLine) {
+    // Test that invalidating a dirty line writes it back instead of dropping it:
+    // Kernel writes via cacheable path, invalidates each line, host verifies new value
+    unit_tests::dm::quasar_cache::L2FlushTestConfig config = {
+        .num_words = 16,
+        .value = 0xD1270000,
+        .test_mode = 5  // invalidate dirty line
     };
     EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l2_flush_test(this->device(), config));
 }

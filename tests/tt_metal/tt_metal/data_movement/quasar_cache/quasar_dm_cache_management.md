@@ -247,7 +247,7 @@ L1 D$ size: 4 KB — per SiFive X280 documentation (?)
 | `flush_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.FlushLine` |
 | `flush_l2_cache_range(...)` | Yes | `QuasarL2CacheFlush.FlushRange` |
 | `flush_l2_cache_full()` | Yes | `QuasarL2CacheFlush.FlushFull` |
-| `invalidate_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.InvalidateLine` |
+| `invalidate_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.InvalidateLine`, `QuasarL2CacheOps.InvalidateDirtyLine` |
 | `invalidate_l2_cache(hartid)` | No | — (requires multi-core coordination) |
 
 ---

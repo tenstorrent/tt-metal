@@ -4,7 +4,7 @@
 
 // Kernel for testing L2 cache operations on Quasar DM cores.
 // Flush modes write values to cacheable memory and flush them; invalidate modes write values to TL1 through the
-// uncached alias and invalidate the cached copies.
+// uncached alias and invalidate the cached copies, except mode 5, which invalidates lines left dirty by cached writes.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/device_print.h"
@@ -14,7 +14,8 @@
 
 void kernel_main() {
     uint32_t base_addr = get_arg(args::base_addr);
-    // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line, 4=invalidate_fresh_read
+    // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line, 4=invalidate_fresh_read,
+    // 5=invalidate_dirty_line
     uint32_t test_mode = get_arg(args::test_mode);
 
     uint32_t value = get_arg(args::value);
@@ -24,7 +25,7 @@ void kernel_main() {
 
     volatile uint32_t* ptr = (volatile uint32_t*)(uintptr_t)base_addr;
     volatile uint32_t* uncached_ptr = (volatile uint32_t*)(uintptr_t)(base_addr + MEM_L1_UNCACHED_BASE);
-    if (test_mode <= 2) {
+    if (test_mode <= 2 || test_mode == 5) {
         // Write values to cacheable addresses
         for (uint32_t i = 0; i < num_words; i++) {
             ptr[i] = value + i;
@@ -91,6 +92,13 @@ void kernel_main() {
             // (they were written via uncached path, L2 was invalidated so no stale data)
             break;
         }
+
+        case 5:
+            // Invalidate lines that are dirty in L1 D$: the dirty data must be written back to TL1, not dropped
+            for (uint32_t i = 0; i < num_words; i++) {
+                invalidate_l2_cache_line(base_addr + i * sizeof(uint32_t));
+            }
+            break;
 
         default:
             ASSERT(false);
