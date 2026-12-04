@@ -236,6 +236,218 @@ void kernel_main() {
 """
 
 
+# jw: V41_MHC_TAIL_CHAIN=1 -- the same LLK sequence with each Sinkhorn matmul's row/column sum kept in DEST for its divide
+# (and the affine / E prologues chained), instead of a lossless fp32 pack + UnpackToDestFp32 round trip per step:
+# byte-identical pre / post / X (test_jw_tail.py), 76.5 -> 67-68 us per call.
+COMPUTE_CHAINED = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/matmul.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/clamp.h"
+#include "api/dataflow/circular_buffer.h"
+
+namespace {
+constexpr uint32_t F_MIX = 0, F_CS = 1, F_CM = 2, F_A = 3, F_AFF = 4, F_SIG = 5, F_XS = 6, F_XM = 7, F_RS = 8;
+constexpr uint32_t F_PRE = 16, F_POST = 17, F_XO = 18;
+constexpr uint32_t F_SV = 0, F_BV = 1, F_CMASK = 2, F_ONECOL = 3, F_EPSCOMB = 4, F_EPS = 5, F_TWO = 6;  // tiles in F_CS
+constexpr uint32_t F_RSOFT = 0, F_RAUG = 1, F_CAUG = 2;                                       // tiles in F_CM
+constexpr uint32_t N_CS = 7;
+constexpr uint32_t OP_ADD = 0, OP_MUL = 1, OP_DIV = 2;
+constexpr uint32_t U_SIG = 0, U_EXP = 1, U_CLAMP = 2;
+
+// pack dest[0] to cb (and to cb2 when cb2 != 0xFF)
+FORCE_INLINE void pack_out(uint32_t cb, uint32_t cb2) {
+    tile_regs_commit();
+    tile_regs_wait();
+    {
+        CircularBuffer c(cb);
+        c.reserve_back(1);
+        pack_tile(0, cb);
+        c.push_back(1);
+    }
+    if (cb2 != 0xFF) {
+        CircularBuffer c2(cb2);
+        c2.reserve_back(1);
+        pack_tile(0, cb2);
+        c2.push_back(1);
+    }
+    tile_regs_release();
+}
+
+// out = a (cba[ia]) OP b (cbb[ib]) as binary_ng's SFPU kernel: copy lhs to dest 0, rhs to dest 1, op(0, 1, 0).
+// pop_a / pop_b: pop the front tile of that CB after (resident const CBs are never popped).
+FORCE_INLINE void bin(uint32_t op, uint32_t cba, uint32_t ia, bool pop_a, uint32_t cbb, uint32_t ib, bool pop_b,
+                      uint32_t cbo, uint32_t cbo2) {
+    CircularBuffer ca(cba), cb(cbb);
+    ca.wait_front(ia + 1);
+    cb.wait_front(ib + 1);
+    tile_regs_acquire();
+    copy_init(cba);
+    copy_tile(cba, ia, 0);
+    reconfig_data_format_srca(cba, cbb);
+    copy_init(cbb);
+    copy_tile(cbb, ib, 1);
+    if (op == OP_ADD) {
+        add_binary_tile_init();
+        add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
+    } else if (op == OP_MUL) {
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
+    } else {
+        div_binary_tile_init();
+        div_binary_tile(0, 1, 0);
+    }
+    reconfig_data_format_srca(cbb, cba);
+    pack_out(cbo, cbo2);
+    if (pop_a) ca.pop_front(1);
+    if (pop_b) cb.pop_front(1);
+}
+
+// out = f(a) as the unary SFPU kernel: copy to dest 0, init + func
+FORCE_INLINE void un(uint32_t u, uint32_t cba, bool pop_a, uint32_t cbo) {
+    CircularBuffer ca(cba);
+    ca.wait_front(1);
+    tile_regs_acquire();
+    copy_init(cba);
+    copy_tile(cba, 0, 0);
+    if (u == U_SIG) {
+        sigmoid_tile_init<0u>();
+        sigmoid_tile<VectorMode::RC, 0u>(0);
+    } else if (u == U_EXP) {
+        exp_tile_init<0u>();
+        exp_tile<0u>(0);
+    } else {
+        clamp_tile_init();
+        clamp_tile(0, 3262119936u, 1114636288u);  // -60.0f, 60.0f
+    }
+    pack_out(cbo, 0xFF);
+    if (pop_a) ca.pop_front(1);
+}
+
+// F_RS = F_XM[0] @ F_CM[k] as the matmul kernel (1 x 1 x 1 block), F_XM popped
+FORCE_INLINE void mm(uint32_t k) {
+    CircularBuffer cx(F_XM), cm(F_CM);
+    cx.wait_front(1);
+    cm.wait_front(3);
+    reconfig_data_format(F_CM, F_XM);  // srcA <- in1, srcB <- in0
+    matmul_block_init(F_XM, F_CM, 0, 1, 1, 1);
+    tile_regs_acquire();
+    matmul_block(F_XM, F_CM, 0, k, 0, 0, 1, 1, 1);
+    pack_out(F_RS, 0xFF);
+    reconfig_data_format(F_XS, F_XS);
+    cx.pop_front(1);
+}
+// jw: out = X / (X @ F_CM[k]) in one DEST window -- the same matmul_block (into dst 1) and the same div_binary_tile(0, 1, 0)
+// as mm() + bin(OP_DIV), but the row/column sum never round-trips through F_RS (fp32 pack + UnpackToDestFp32 unpack is
+// lossless, so the bytes are the same).
+FORCE_INLINE void mm_div(uint32_t k, uint32_t cbo, uint32_t cbo2) {
+    CircularBuffer cx(F_XM), cm(F_CM), cs(F_XS);
+    cx.wait_front(1);
+    cm.wait_front(3);
+    cs.wait_front(1);
+    reconfig_data_format(F_CM, F_XM);  // srcA <- in1, srcB <- in0
+    matmul_block_init(F_XM, F_CM, 0, 1, 1, 1);
+    tile_regs_acquire();
+    matmul_block(F_XM, F_CM, 0, k, 1, 0, 1, 1, 1);
+    reconfig_data_format(F_XS, F_XS);
+    copy_init(F_XS);
+    copy_tile(F_XS, 0, 0);
+    div_binary_tile_init();
+    div_binary_tile(0, 1, 0);
+    pack_out(cbo, cbo2);
+    cx.pop_front(1);
+    cs.pop_front(1);
+}
+// jw: aff = mix * SV + BV in one DEST window (same copy / mul / add LLKs as two bin() calls; the product stays in fp32 dest
+// instead of a lossless fp32 pack + UnpackToDestFp32 round trip through F_A)
+FORCE_INLINE void affine_chain() {
+    CircularBuffer cm(F_MIX), cs(F_CS);
+    cm.wait_front(1);
+    cs.wait_front(N_CS);
+    tile_regs_acquire();
+    copy_init(F_MIX);
+    copy_tile(F_MIX, 0, 0);
+    reconfig_data_format_srca(F_MIX, F_CS);
+    copy_init(F_CS);
+    copy_tile(F_CS, F_SV, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    copy_init(F_CS);
+    copy_tile(F_CS, F_BV, 1);
+    add_binary_tile_init();
+    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
+    reconfig_data_format_srca(F_CS, F_MIX);
+    pack_out(F_AFF, 0xFF);
+    cm.pop_front(1);
+}
+
+// jw: E = exp(clamp(aff)) * COMB_MASK + ONE_COL in one DEST window (pops F_AFF, writes F_XS + F_XM)
+FORCE_INLINE void e_chain() {
+    CircularBuffer ca(F_AFF), cs(F_CS);
+    ca.wait_front(1);
+    cs.wait_front(N_CS);
+    tile_regs_acquire();
+    copy_init(F_AFF);
+    copy_tile(F_AFF, 0, 0);
+    clamp_tile_init();
+    clamp_tile(0, 3262119936u, 1114636288u);  // -60.0f, 60.0f
+    exp_tile_init<0u>();
+    exp_tile<0u>(0);
+    reconfig_data_format_srca(F_AFF, F_CS);
+    copy_init(F_CS);
+    copy_tile(F_CS, F_CMASK, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    copy_init(F_CS);
+    copy_tile(F_CS, F_ONECOL, 1);
+    add_binary_tile_init();
+    add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
+    reconfig_data_format_srca(F_CS, F_AFF);
+    pack_out(F_XS, F_XM);
+    ca.pop_front(1);
+}
+}  // namespace
+
+void kernel_main() {
+    constexpr uint32_t iters = get_compile_time_arg_val(0);
+    compute_kernel_hw_startup(F_MIX, F_PRE);
+    copy_init(F_MIX);
+    // aff = mix * F_SV + F_BV ; sig = sigmoid(aff) ; pre = sig + eps ; post = sig * 2
+    affine_chain();
+    un(U_SIG, F_AFF, false, F_SIG);
+    bin(OP_ADD, F_SIG, 0, false, F_CS, F_EPS, false, F_PRE, 0xFF);
+    bin(OP_MUL, F_SIG, 0, true, F_CS, F_TWO, false, F_POST, 0xFF);
+    // E = exp(clamp(aff)) * COMB_MASK + ONE_COL
+    e_chain();
+    // X = E / (E @ R_SOFT) ; X = X + EPS_COMB ; X = X / (X @ C_AUG)
+    mm_div(F_RSOFT, F_A, 0xFF);
+    bin(OP_ADD, F_A, 0, true, F_CS, F_EPSCOMB, false, F_XS, F_XM);
+    if (iters == 1) {
+        mm_div(F_CAUG, F_XO, 0xFF);
+    } else {
+        mm_div(F_CAUG, F_XS, F_XM);
+    }
+    for (uint32_t i = 0; i + 1 < iters; ++i) {
+        mm_div(F_RAUG, F_XS, F_XM);
+        if (i + 2 == iters) {
+            mm_div(F_CAUG, F_XO, 0xFF);
+        } else {
+            mm_div(F_CAUG, F_XS, F_XM);
+        }
+    }
+}
+"""
+if __import__("os").environ.get("V41_MHC_TAIL_CHAIN", "0") == "1":
+    COMPUTE = COMPUTE_CHAINED
+
 def _fbits(x: float) -> float:
     """x rounded to fp32 (the value a python float scalar becomes on device)."""
     return struct.unpack("<f", struct.pack("<f", float(x)))[0]

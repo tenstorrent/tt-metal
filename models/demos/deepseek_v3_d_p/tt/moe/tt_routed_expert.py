@@ -64,6 +64,7 @@ _FUSED_OP_ACTIVATIONS = (
     ttnn.RoutedExpertActivation.Silu,
     ttnn.RoutedExpertActivation.SituGlu,
     ttnn.RoutedExpertActivation.SwiGluOai,
+    ttnn.RoutedExpertActivation.SiluClamped,  # jw: SILU_CLAMPED variant added to moe_fused_swiglu
 )
 
 COMPUTE_KERNEL_CONFIG_LOFI = ttnn.WormholeComputeKernelConfig(
@@ -221,7 +222,15 @@ class TtRoutedExpert(LightweightModule):
 
         mode = "build-cache" if device is None else ("load-cache" if torch_weights is None else "convert")
         for local_expert_idx in tqdm(range(experts_per_chip), desc=f"Expert weights ({mode})"):
-            if torch_weights is not None:
+            # jw: a slot whose three cache files already exist is LOADED by as_tensor regardless of the host data, so skip
+            # the (expensive) host gather of 32 experts x 3 matrices for it and hand as_tensor empty placeholders
+            _jw_cached = False
+            if torch_weights is not None and cache_path is not None and cache_name_prefix is not None:
+                _jw_cached = all(
+                    any(Path(cache_path).glob(f"{cache_name_prefix}.local_{local_expert_idx}_{pp}_dtype_{weights_dtype.name}_*.tensorbin"))
+                    for pp in ("gate", "up", "down")
+                )
+            if torch_weights is not None and not _jw_cached:
                 gate_weights, up_weights, down_weights = ExpertMapping.gather_weights_for_mesh_distribution(
                     torch_weights, local_expert_idx, mesh_rows, mesh_cols, experts_per_chip
                 )
@@ -238,7 +247,8 @@ class TtRoutedExpert(LightweightModule):
                 in_f_down, out_f_down = stacked_down.shape[1], stacked_down.shape[2]
                 stacked_down = stacked_down.reshape(mesh_rows, mesh_cols, in_f_down, out_f_down)
             else:
-                assert emb_dim is not None and hidden_dim is not None
+                if emb_dim is None or hidden_dim is None:  # jw: cached slot in convert mode -- shapes from the experts
+                    hidden_dim, emb_dim = (int(x) for x in torch_weights[0]["gate_proj"].shape)
                 stacked_gate = torch.empty(mesh_rows, mesh_cols, emb_dim, hidden_dim)
                 stacked_up = torch.empty(mesh_rows, mesh_cols, emb_dim, hidden_dim)
                 stacked_down = torch.empty(mesh_rows, mesh_cols, hidden_dim, emb_dim)

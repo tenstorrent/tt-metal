@@ -15,6 +15,17 @@ from __future__ import annotations
 import torch
 
 import ttnn
+
+
+def _jw_prope_ok(t):
+    import os as _os
+
+    return (
+        _os.environ.get("V41_PARTIAL_ROPE", "0") == "1"
+        and t.dtype == ttnn.bfloat16
+        and t.layout == ttnn.TILE_LAYOUT
+        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtCompressorUtils
@@ -147,11 +158,17 @@ class TtV4AttentionBase(LightweightModule):
         Used to turn a too-thin head shard into a sequence shard for the duration of attention: each chip
         sends only its destination sequence slice and receives every head shard of it, so there is no
         replicated intermediate and no wasted traffic."""
+        links = self.ccl_num_links
+        if getattr(self, "_jw_eager", False):
+            # jw (JW_SWA_A2A_ALT, chunk-0 islands): an EAGER call gets its own cached all-to-all program (another link
+            # count), so it never shares the traced A2 islands' program -- eager and traced calls of one CCL program
+            # mixed in a chunk hang the next traced replay
+            links = 1 if links != 1 else 2
         return ttnn.experimental.all_to_all_async_generic(
             tensor,
             in_dim=in_dim,
             out_dim=out_dim,
-            num_links=self.ccl_num_links,
+            num_links=links,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             cluster_axis=self.tp_axis,
         )
@@ -439,6 +456,10 @@ class TtV4AttentionBase(LightweightModule):
         reused and the negation is one op on device instead of another host build."""
         batch, heads_local, seq_local, _ = attn.shape
         nope_dim = self.head_dim - self.rope_head_dim
+        if _jw_prope_ok(attn):  # jw: in-place un-RoPE on the rope tiles only (bit-identical: same neg(sin) + add)
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            return partial_rope_(attn, cos, ttnn.neg(sin), self.trans_mat)
         nope = ttnn.slice(attn, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
         rope = ttnn.slice(attn, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
         rope = ttnn.experimental.rotary_embedding_llama(rope, cos, ttnn.neg(sin), self.trans_mat, is_decode_mode=False)

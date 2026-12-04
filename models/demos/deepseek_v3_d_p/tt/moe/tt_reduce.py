@@ -18,6 +18,7 @@ This module produces TP-sharded output [seq_len, emb_dim / num_chips]
 ready for the next layer.
 """
 
+import os
 from typing import Optional
 
 from loguru import logger
@@ -43,6 +44,9 @@ def _weights_have_output_channel_dim(weights_shape: tuple[int, ...], combine_out
         weight_dim == 1 or weight_dim == output_dim
         for weight_dim, output_dim in zip(padded_weights_shape, combine_output_shape)
     )
+
+
+_JW_RS_BUFS = {}
 
 
 class TtReduceModule(LightweightModule):
@@ -128,13 +132,53 @@ class TtReduceModule(LightweightModule):
 
         # Reduce-scatter across chips (only if multiple devices in cluster_axis)
         # [seq_len, emb_dim] -> [seq_len, emb_dim / num_chips]
-        if self.mesh_device.shape[self.cluster_axis] > 1:
+        if __import__("os").environ.get("JW_RS_LOG") == "1" and not getattr(type(self), "_jw_logged_routed", False):
+            type(self)._jw_logged_routed = True
+            from loguru import logger as _jl
+            _jl.info(f"[JW-RS] routed input shape={tuple(summed.shape)} padded={tuple(summed.padded_shape)} dtype={summed.dtype} layout={summed.layout} mem={summed.memory_config()}")
+        if self.mesh_device.shape[self.cluster_axis] > 1 and os.environ.get("V41_MOE_RS_ASYNC", "0") == "1":
+            # jw: the same minimal-async reduce-scatter the shared expert uses (162 us vs ~430 us for ttnn.reduce_scatter
+            # on this [S_l, emb] bf16 tensor); own intermediate, not the shared expert's persistent one
+            from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+
+            ccl = get_tt_ccl(self.mesh_device)
+            topo = ttnn.Topology.Linear if os.environ.get("V41_MOE_RS_LINEAR", "0") == "1" else self.topology
+            # jw: own persistent intermediate (stable address), shaped like tt_ccl.get_shared_rs_intermediate's
+            key = (tuple(summed.shape), str(summed.dtype), str(summed.layout), str(topo))
+            buf = _JW_RS_BUFS.get(key)
+            if buf is None:
+                import torch
+
+                ishape = list(summed.shape)
+                if topo == ttnn.Topology.Linear:
+                    ishape = [2] + ishape
+                buf = _JW_RS_BUFS[key] = ttnn.from_torch(
+                    torch.zeros(ishape),
+                    device=self.mesh_device,
+                    layout=summed.layout,
+                    dtype=summed.dtype,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+                )
+            output = ttnn.experimental.reduce_scatter_minimal_async(
+                summed,
+                persistent_output_buffers=[buf],
+                dim=-1,
+                multi_device_global_semaphore=ccl.get_and_cycle_rs_semaphore_handles(cluster_axis=self.cluster_axis),
+                barrier_semaphore=ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.cluster_axis),
+                num_links=self.num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                intermediate_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=ttnn.Topology.Linear if os.environ.get("V41_MOE_RS_LINEAR", "0") == "1" else self.topology,
+                cluster_axis=self.cluster_axis,
+            )
+        elif self.mesh_device.shape[self.cluster_axis] > 1:
             output = ttnn.reduce_scatter(
                 summed,
                 dim=-1,
                 cluster_axis=self.cluster_axis,
                 num_links=self.num_links,
-                topology=self.topology,
+                topology=ttnn.Topology.Linear if os.environ.get("V41_MOE_RS_LINEAR", "0") == "1" else self.topology,
             )
         else:
             output = summed

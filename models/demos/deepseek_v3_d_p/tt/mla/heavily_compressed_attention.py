@@ -20,6 +20,17 @@ from pathlib import Path
 import torch
 
 import ttnn
+
+
+def _jw_prope_ok(t):
+    import os as _os
+
+    return (
+        _os.environ.get("V41_PARTIAL_ROPE", "0") == "1"
+        and t.dtype == ttnn.bfloat16
+        and t.layout == ttnn.TILE_LAYOUT
+        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
@@ -910,6 +921,7 @@ class TtHCA(_TtHCABase):
         seq_len = seq_local * self.sp_factor  # global query/main-key length
         num_heads_local = self.num_heads // self.tp_factor
 
+        local_kv = sliding_kv  # jw: this chip's own rows, before the gather (V41_SWA_NATIVE)
         # Per-chip SDPA needs every key on every chip; compressed_kv is already replicated.
         if self.sp_factor > 1:
             sliding_kv = ttnn.experimental.all_gather_async(
@@ -934,81 +946,133 @@ class TtHCA(_TtHCABase):
         start, end = self._carry_index[self._carry_key(real_len)]
         next_carry = ttnn.slice(sliding_kv, start, end, slice_dim=2, num_devices=seq_len // self.sliding_window)
 
-        # Pad Sk to a multiple of 32 by hand: SDPA would pad it with zeros, and the mask reads its own pad
-        # columns as "attend", which would pollute the softmax. The mask -infs the columns added here.
-        parts = [carry, sliding_kv]
-        live = compressed_kv is not None and int(compressed_kv.shape[2]) < self._mask.shape[3] - self._mask_col - (
-            0 if self._kv_pad is None else int(self._kv_pad.shape[2])
-        )
-        if compressed_kv is not None:
-            parts.append(compressed_kv)
-        if self._kv_pad is not None and not live:
-            parts.append(self._kv_pad)
-        kv = ttnn.concat(parts, dim=2)
-
-        # Only the compressed columns move between chunks, and always over the same column range, so the
-        # mask is built once and this overwrites that range in place. The offset is part of the program,
-        # but it never changes, so one program serves every chunk. LIVE EXTENT (DS4F-0252): when the caller
-        # passes fewer compressed rows than the capacity (a tile multiple, so no pad is needed), the mask is
-        # sliced to the same width -- one program per distinct width, compiled once, and the SDPA / masks cost
-        # what the position needs instead of what the max context would.
-        width = self._mask_col + int(compressed_kv.shape[2]) if live else int(self._mask.shape[3])
-        carry_cols = self._carry_cols[kv_actual == 0]
-        if mask_block is not None and os.environ.get("PREFILL_MASK_CONCAT", "1") == "1":
-            # DS41F-0064: compose [carry | static chunk columns | mask_block | static tail] in one concat. A TILE-interleaved
-            # slice_write converts its WHOLE output to ROW_MAJOR and back (slice_write.cpp), i.e. two full-mask layout round
-            # trips per chunk; at ~400k columns (V4.1 ratio 2, 782k positions) those programs no longer fit in L1. Every
-            # non-static column is rewritten each call (the block spans the whole compressed region), so the persistent
-            # mask stays static and the values are the in-place version's.
-            c, mc, bw = int(carry_cols.shape[3]), int(self._mask_col), int(mask_block.shape[3])
-            rows = int(self._mask.shape[2])
-            dram = ttnn.DRAM_MEMORY_CONFIG
-            static = []
-            parts = [carry_cols]
-            if mc > c:
-                static.append(ttnn.slice(self._mask, [0, 0, 0, c], [batch, 1, rows, mc], memory_config=dram))
-                parts.append(static[-1])
-            parts.append(mask_block)
-            if mc + bw < width:
-                static.append(ttnn.slice(self._mask, [0, 0, 0, mc + bw], [batch, 1, rows, width], memory_config=dram))
-                parts.append(static[-1])
-            mask = ttnn.concat(parts, dim=3, memory_config=dram)
-            for t in static:
-                ttnn.deallocate(t)
-        else:
-            mask = self._mask
-            if live:
-                mask = ttnn.slice(self._mask, [0, 0, 0, 0], [self._mask.shape[0], 1, self._mask.shape[2], width])
-            rows = mask.shape[2]
-            ttnn.experimental.slice_write(
-                carry_cols, mask, start=[0, 0, 0, 0], end=[batch, 1, rows, carry_cols.shape[3]], step=[1, 1, 1, 1]
-            )
-            if mask_block is not None:
-                ttnn.experimental.slice_write(
-                    mask_block,
-                    mask,
-                    start=[0, 0, 0, self._mask_col],
-                    end=[batch, 1, rows, self._mask_col + mask_block.shape[3]],
-                    step=[1, 1, 1, 1],
+        attn = None
+        if compressed_kv is None and kv_actual != 0 and os.environ.get("V41_SWA_NATIVE", "0") == "1":
+            # jw: sliding-only layer past chunk 0 -- each chip's 128-key halo + its own rows, native causal
+            # sliding-window SDPA (K loop bounded to the window) instead of every chunk key behind a band mask
+            sw = self.sliding_window
+            key = (int(seq_local), int(seq_len), int(num_heads_local))
+            if getattr(self, "_jw_swa", None) is None or self._jw_swa[0] != key:
+                starts = torch.tensor(
+                    [v for d in range(self.sp_factor) for v in (0, 0, d * seq_local, 0)], dtype=torch.int32
                 )
+                ends = torch.tensor(
+                    [v for d in range(self.sp_factor) for v in (1, 1, d * seq_local + sw, self.head_dim)],
+                    dtype=torch.int32,
+                )
+                mm = self._mesh_mapper(sp_dim=0)
+                hb = tuple(
+                    self._from_torch(t, mesh_mapper=mm, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    for t in (starts, ends)
+                )
+                zq = self._from_torch(torch.zeros(batch, num_heads_local, sw, self.head_dim), dtype=q.dtype)
+                self._jw_swa = (key, hb, zq)
+            _, (hs, he), zq = self._jw_swa
+            hist = ttnn.concat([carry, sliding_kv], dim=2)
+            halo = ttnn.slice(hist, hs, he, slice_dim=2, num_devices=(sw + seq_len) // sw)
+            ttnn.deallocate(hist)
+            kv_l = ttnn.concat([halo, local_kv], dim=2)
+            ttnn.deallocate(halo)
+            qp = ttnn.concat([zq, q], dim=2)
+            attn_p = ttnn.transformer.scaled_dot_product_attention(
+                qp,
+                kv_l,
+                kv_l,
+                is_causal=True,
+                sliding_window_size=sw,
+                scale=self.scaling,
+                attention_sink=self.sinks_sdpa,
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
+                    q_chunk_size=128,
+                    k_chunk_size=128,
+                    exp_approx_mode=False,
+                ),
+            )
+            ttnn.deallocate(qp)
+            ttnn.deallocate(kv_l)
+            attn = ttnn.slice(attn_p, [0, 0, sw, 0], [batch, num_heads_local, sw + seq_local, self.head_dim])
+            ttnn.deallocate(attn_p)
+        if attn is None:
+            # Pad Sk to a multiple of 32 by hand: SDPA would pad it with zeros, and the mask reads its own pad
+            # columns as "attend", which would pollute the softmax. The mask -infs the columns added here.
+            parts = [carry, sliding_kv]
+            live = compressed_kv is not None and int(compressed_kv.shape[2]) < self._mask.shape[3] - self._mask_col - (
+                0 if self._kv_pad is None else int(self._kv_pad.shape[2])
+            )
+            if compressed_kv is not None:
+                parts.append(compressed_kv)
+            if self._kv_pad is not None and not live:
+                parts.append(self._kv_pad)
+            kv = ttnn.concat(parts, dim=2)
 
-        attn = ttnn.transformer.scaled_dot_product_attention(
-            q,
-            kv,
-            kv,
-            attn_mask=mask,
-            is_causal=False,
-            scale=self.scaling,
-            attention_sink=self.sinks_sdpa,
-            program_config=ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
-                q_chunk_size=128,
-                k_chunk_size=128,
-                exp_approx_mode=False,
-            ),
-        )
+            # Only the compressed columns move between chunks, and always over the same column range, so the
+            # mask is built once and this overwrites that range in place. The offset is part of the program,
+            # but it never changes, so one program serves every chunk. LIVE EXTENT (DS4F-0252): when the caller
+            # passes fewer compressed rows than the capacity (a tile multiple, so no pad is needed), the mask is
+            # sliced to the same width -- one program per distinct width, compiled once, and the SDPA / masks cost
+            # what the position needs instead of what the max context would.
+            width = self._mask_col + int(compressed_kv.shape[2]) if live else int(self._mask.shape[3])
+            carry_cols = self._carry_cols[kv_actual == 0]
+            if mask_block is not None and os.environ.get("PREFILL_MASK_CONCAT", "1") == "1":
+                # DS41F-0064: compose [carry | static chunk columns | mask_block | static tail] in one concat. A TILE-interleaved
+                # slice_write converts its WHOLE output to ROW_MAJOR and back (slice_write.cpp), i.e. two full-mask layout round
+                # trips per chunk; at ~400k columns (V4.1 ratio 2, 782k positions) those programs no longer fit in L1. Every
+                # non-static column is rewritten each call (the block spans the whole compressed region), so the persistent
+                # mask stays static and the values are the in-place version's.
+                c, mc, bw = int(carry_cols.shape[3]), int(self._mask_col), int(mask_block.shape[3])
+                rows = int(self._mask.shape[2])
+                dram = ttnn.DRAM_MEMORY_CONFIG
+                static = []
+                parts = [carry_cols]
+                if mc > c:
+                    static.append(ttnn.slice(self._mask, [0, 0, 0, c], [batch, 1, rows, mc], memory_config=dram))
+                    parts.append(static[-1])
+                parts.append(mask_block)
+                if mc + bw < width:
+                    static.append(ttnn.slice(self._mask, [0, 0, 0, mc + bw], [batch, 1, rows, width], memory_config=dram))
+                    parts.append(static[-1])
+                mask = ttnn.concat(parts, dim=3, memory_config=dram)
+                for t in static:
+                    ttnn.deallocate(t)
+            else:
+                mask = self._mask
+                if live:
+                    mask = ttnn.slice(self._mask, [0, 0, 0, 0], [self._mask.shape[0], 1, self._mask.shape[2], width])
+                rows = mask.shape[2]
+                ttnn.experimental.slice_write(
+                    carry_cols, mask, start=[0, 0, 0, 0], end=[batch, 1, rows, carry_cols.shape[3]], step=[1, 1, 1, 1]
+                )
+                if mask_block is not None:
+                    ttnn.experimental.slice_write(
+                        mask_block,
+                        mask,
+                        start=[0, 0, 0, self._mask_col],
+                        end=[batch, 1, rows, self._mask_col + mask_block.shape[3]],
+                        step=[1, 1, 1, 1],
+                    )
+
+            attn = ttnn.transformer.scaled_dot_product_attention(
+                q,
+                kv,
+                kv,
+                attn_mask=mask,
+                is_causal=False,
+                scale=self.scaling,
+                attention_sink=self.sinks_sdpa,
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
+                    q_chunk_size=128,
+                    k_chunk_size=128,
+                    exp_approx_mode=False,
+                ),
+            )
 
         nope_dim = self.head_dim - self.rope_head_dim
+        if _jw_prope_ok(attn):  # jw: in-place un-RoPE on the rope tiles only (bit-identical)
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            return partial_rope_(attn, cos, ttnn.neg(sin), self.trans_mat), next_carry, sliding_kv
         nope = ttnn.slice(attn, [0, 0, 0, 0], [batch, num_heads_local, seq_local, nope_dim])
         rope = ttnn.slice(attn, [0, 0, 0, nope_dim], [batch, num_heads_local, seq_local, self.head_dim])
         # Undoing V's RoPE is the same rotation with the sign of sin flipped, so cos is reused and the

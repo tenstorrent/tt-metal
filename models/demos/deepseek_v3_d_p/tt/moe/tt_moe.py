@@ -234,6 +234,8 @@ class TtMoe(LightweightModule):
         hash_table: Optional[torch.Tensor] = None,
         activation=None,
         shared_expert_swiglu_limit: Optional[float] = None,
+        jw_gate_experts: Optional[int] = None,
+        jw_eplb=None,
     ):
         """
         Initialize TtMoe module.
@@ -352,6 +354,9 @@ class TtMoe(LightweightModule):
             self.row_topology, self.col_topology = topology
         else:
             self.row_topology = self.col_topology = topology
+        # JW: V41_MOE_ROW_LINKS=<n> overrides the row-axis (dispatch / combine) fabric links
+        if __import__("os").environ.get("V41_MOE_ROW_LINKS"):
+            self.row_num_links = int(__import__("os").environ["V41_MOE_ROW_LINKS"])
 
         self.overlap_shared_expert_with_dispatch = overlap_shared_expert_with_dispatch
         # Optional SubDeviceTraceController (capture phase): the shared-expert/dispatch overlap's
@@ -386,10 +391,12 @@ class TtMoe(LightweightModule):
         )
 
         # Build gate internally
+        self.jw_eplb = jw_eplb  # jw: static-replica EPLB id remap (tt/v41/jw_eplb.py), None = off
+        gate_e = int(jw_gate_experts) if jw_gate_experts else num_routed_experts  # jw: the gate scores the ORIGINAL experts
         gate_config = TtMoEGateConfig(
             dim=emb_dim,
             sp_dim=seq_len_per_chip,
-            n_routed_experts=num_routed_experts,
+            n_routed_experts=gate_e,
             n_activated_experts=num_experts_per_tok,
             n_expert_groups=n_expert_groups,
             n_limited_groups=n_limited_groups,
@@ -409,8 +416,8 @@ class TtMoe(LightweightModule):
             gate_bias = gate_weights["e_score_correction_bias"]
         else:
             # Dummy tensors for cache load (ignored when cache exists)
-            gate_weight = torch.empty(num_routed_experts, emb_dim)
-            gate_bias = torch.empty(num_routed_experts)
+            gate_weight = torch.empty(gate_e, emb_dim)
+            gate_bias = torch.empty(gate_e)
 
         self.gate = TtMoEGatePrefill(
             gate_config,
@@ -497,6 +504,11 @@ class TtMoe(LightweightModule):
             num_links=self.row_num_links,
             topology=self.row_topology,
             subdevice_id=self.dispatch_sd_id,
+            # JW: V41_MOE_FP8_DISPATCH=1 sends dispatched tokens as fp8_e4m3 (half the bf16 bytes; the routed experts
+            # cast their input to bfp8 anyway)
+            fp8_output=__import__("os").environ.get("V41_MOE_FP8_DISPATCH", "0") == "1",
+            # JW: V41_MOE_DISPATCH_WORKERS=<n> worker cores per dispatch sender (default 2)
+            num_workers_per_sender=int(__import__("os").environ.get("V41_MOE_DISPATCH_WORKERS", "2")),
         )
 
         # Initialize combine module (row axis: axis 0)
@@ -511,6 +523,8 @@ class TtMoe(LightweightModule):
             num_links=self.row_num_links,
             topology=self.row_topology,
             init_zeros=False,
+            # JW: V41_MOE_FP8_COMBINE=1 returns expert outputs as fp8_e4m3
+            fp8_output=__import__("os").environ.get("V41_MOE_FP8_COMBINE", "0") == "1",
         )
 
         # Build (group, chip, local_expert) -> global expert id table, sharded
@@ -825,6 +839,127 @@ class TtMoe(LightweightModule):
             input_ids=input_ids,
         )
 
+        if os.environ.get("JW_SYNTH_ROUTING", "0") == "1":
+            # jw TIMING-ONLY upper bound for expert load balance: perfectly uniform routing (token t's k-th expert
+            # = (6 t + k) mod E), same shape / dtype / layout / memory config as the gate's indices
+            key = (tuple(indices.shape), str(indices.dtype), str(indices.layout))
+            if getattr(self, "_jw_synth", None) is None or self._jw_synth[0] != key:
+                import torch
+
+                rows = int(self.mesh_device.shape[0])
+                S_l, K = int(indices.shape[-2]), int(indices.shape[-1])
+                t = torch.arange(rows * S_l).view(-1, 1)
+                k = torch.arange(K).view(1, -1)
+                ids = ((t * self.num_experts_per_tok + k) % self.num_routed_experts).to(torch.int32)
+                ids = ids.view(*([1] * (len(indices.shape) - 2)), rows * S_l, K)
+                dims = [None, None]
+                dims[0] = len(indices.shape) - 2
+                synth = ttnn.from_torch(
+                    ids,
+                    device=self.mesh_device,
+                    dtype=indices.dtype,
+                    layout=indices.layout,
+                    memory_config=indices.memory_config(),
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=dims),
+                )
+                self._jw_synth = (key, synth)
+            indices = self._jw_synth[1]
+        if os.environ.get("JW_REMAP_ROUTING"):
+            # jw TIMING-ONLY: relabel the real routing through a greedy per-layer placement (old id -> new id), i.e. what
+            # an expert re-placement would do to per-chip load; outputs are meaningless (weights not permuted)
+            import torch
+
+            if getattr(TtMoe, "_jw_perm", None) is None:
+                TtMoe._jw_perm = torch.load(os.environ["JW_REMAP_ROUTING"])
+            m = TtMoe._jw_perm.get(int(self.layer_idx))
+            if m is not None:
+                nd = len(indices.shape)
+                shape = tuple(self.mesh_device.shape)
+                K = int(indices.shape[-1])
+                host = ttnn.to_torch(
+                    indices,
+                    mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh_device, mesh_shape=shape, dims=(nd - 2, nd - 1)),
+                )
+                host = host[..., :K].long()  # the TP copies are identical; keep column group 0
+                ok = host < self.num_routed_experts
+                host[ok] = m[host[ok]]
+                dims = [None, None]
+                dims[0] = nd - 2
+                indices = ttnn.from_torch(
+                    host.to(torch.int32),
+                    device=self.mesh_device,
+                    dtype=indices.dtype,
+                    layout=indices.layout,
+                    memory_config=indices.memory_config(),
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=shape, dims=dims),
+                )
+        if os.environ.get("JW_SPLIT_ROUTING"):
+            # jw TIMING-ONLY upper bound for per-request hot-expert replication: chunk 0's routing picks the R hottest
+            # experts per layer and, for each, a cold "alias" expert on the least-loaded other chip; later chunks send
+            # the odd-position tokens of each hot expert to its alias (as a replica would). Outputs are meaningless.
+            import torch
+
+            R = int(os.environ["JW_SPLIT_ROUTING"])
+            nd = len(indices.shape)
+            shape = tuple(self.mesh_device.shape)
+            K = int(indices.shape[-1])
+            host = ttnn.to_torch(
+                indices,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh_device, mesh_shape=shape, dims=(nd - 2, nd - 1)),
+            )
+            host = host[..., :K].long()
+            flat = host.reshape(-1, K)
+            E = self.num_routed_experts
+            CH = int(shape[0]) * int(shape[1])
+            PER = E // CH
+            st = TtMoe.__dict__.get("_jw_split") or {}
+            TtMoe._jw_split = st
+            L = int(self.layer_idx)
+            ok = flat < E
+            if L == 0 and os.environ.get("JW_SPLIT_DEBUG", "0") == "1":  # jw debug: the hook's own view of the routing
+                c0 = torch.bincount(flat[ok], minlength=E)
+                logger.info(f"[jw split dbg] L0 tokens {flat.shape[0]} host shape {tuple(host.shape)} top8 "
+                            f"{torch.argsort(c0, descending=True)[:8].tolist()} counts {torch.sort(c0, descending=True)[0][:8].tolist()}")
+            if os.environ.get("JW_SPLIT_PLAN") and not st:  # static plan from another text (cross-text transfer test)
+                st.update(torch.load(os.environ["JW_SPLIT_PLAN"]))
+            if L not in st:  # V4.1 calls the MoE with actual_start=0 on every chunk: plan from the first real call
+                cnt = torch.bincount(flat[ok], minlength=E).float()
+                if int((cnt > 0).sum()) > 4 * K:  # skip a constant-id warm-up chunk
+                    load = cnt.view(CH, PER).sum(1).clone()
+                    used, alias = set(), {}
+                    for e in torch.argsort(cnt, descending=True)[:R].tolist():
+                        home = e // PER
+                        order = [k for k in torch.argsort(load).tolist() if k != home]
+                        tgt = order[0]
+                        cands = [x for x in range(tgt * PER, (tgt + 1) * PER) if x not in used and x not in alias]
+                        a = min(cands, key=lambda x: float(cnt[x]))
+                        alias[e] = a
+                        used.add(a)
+                        load[home] -= cnt[e] / 2
+                        load[tgt] += cnt[e] / 2
+                    st[L] = alias
+            else:
+                T = flat.shape[0]
+                before = flat.clone()
+                odd = (torch.arange(T) % 2 == 1).view(-1, 1)
+                for e, a in st[L].items():
+                    rowhas = (flat == a).any(1, keepdim=True)
+                    flat[(flat == e) & odd & ~rowhas] = a
+                if L == 0 or L == 10:
+                    logger.info(f"[jw split] layer {L}: moved {int((flat != before).sum())} of {int(ok.sum())} slots")
+                host = flat.view(host.shape)
+                dims = [None, None]
+                dims[0] = nd - 2
+                indices = ttnn.from_torch(
+                    host.to(torch.int32),
+                    device=self.mesh_device,
+                    dtype=indices.dtype,
+                    layout=indices.layout,
+                    memory_config=indices.memory_config(),
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=shape, dims=dims),
+                )
+        if self.jw_eplb is not None:
+            indices = self.jw_eplb(indices)  # jw: original ids -> replica-aware ids (home / replica by token parity)
         self._dump_routing(indices, scores, actual_start or 0, cache_user_id, metadata is not None)
 
         tt_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = self.routing_setup(

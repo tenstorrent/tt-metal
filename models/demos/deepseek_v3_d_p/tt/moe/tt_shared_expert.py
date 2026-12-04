@@ -637,6 +637,10 @@ class TtSharedExpert(LightweightModule):
             # its slot) AND fixes its DRAM address every iteration, so the op's fabric reduction order
             # is identical each iteration — giving bit-exact determinism. The op overwrites the
             # intermediate before reading it, so no per-iteration re-zeroing is needed.
+            if __import__("os").environ.get("JW_RS_LOG") == "1" and not getattr(type(self), "_jw_logged_shared", False):
+                type(self)._jw_logged_shared = True
+                from loguru import logger as _jl
+                _jl.info(f"[JW-RS] shared input shape={tuple(output_full.shape)} padded={tuple(output_full.padded_shape)} dtype={output_full.dtype} layout={output_full.layout} mem={output_full.memory_config()}")
             rs_intermediate = self.tt_ccl.get_shared_rs_intermediate(output_full, self.topology)
             output = ttnn.experimental.reduce_scatter_minimal_async(
                 output_full,

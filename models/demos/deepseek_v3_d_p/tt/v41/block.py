@@ -19,6 +19,8 @@ Streams: a LIST of 4 bf16 ``[1, 1, S_l, D_l]`` (SP on S, TP on D), as V4-Flash.
 from __future__ import annotations
 
 import os
+
+from loguru import logger  # jw
 from typing import Optional
 
 import torch
@@ -43,6 +45,11 @@ from . import hostprof as HP
 from .moe import build_v41_moe
 
 HC = M.HC
+_JW_BF16_STACK = (
+    os.environ.get("V41_MHC_BF16_STACK", "0") == "1"
+    and os.environ.get("V41_MHC_FUSED_MIX", "0") == "1"
+    and os.environ.get("V41_MHC_FUSED_COLLAPSE", "0") == "1"
+)
 
 
 class V41HyperConnection(TtHyperConnection):
@@ -137,18 +144,20 @@ class V41HyperConnection(TtHyperConnection):
         if key not in self._big_pcs:
             nb, mt, kt = int(a.shape[1]), int(a.shape[2]) // 32, int(a.shape[3]) // 32
             pc = None
-            if (int(a.shape[2]), int(a.shape[3])) == (512, 1280) and (nb * mt) % 4 == 0 and kt % 2 == 0:
+            pcm = int(os.environ.get("JW_MHC_PCM", "4"))  # jw: per_core_M (4 -> 16 cores; 1 -> 64 cores, same K loop)
+            ibw = int(os.environ.get("JW_MHC_IBW", "2"))
+            if (int(a.shape[2]), int(a.shape[3])) == (512, 1280) and (nb * mt) % pcm == 0 and kt % ibw == 0:
                 g = self.device.compute_with_storage_grid_size()
-                blocks = nb * mt // 4
+                blocks = nb * mt // pcm
                 gx = min(int(g.x), blocks)
                 gy = (blocks + gx - 1) // gx
                 if gy <= int(g.y):
                     pc = ttnn.MatmulMultiCoreReuseProgramConfig(
                         compute_with_storage_grid_size=(gx, gy),
-                        in0_block_w=2,
+                        in0_block_w=ibw,
                         out_subblock_h=1,
                         out_subblock_w=1,
-                        per_core_M=4,
+                        per_core_M=pcm,
                         per_core_N=1,
                     )
             self._big_pcs[key] = pc
@@ -179,6 +188,10 @@ class V41HyperConnection(TtHyperConnection):
         if self.l1 < 2:
             return super()._stack(streams)
         c = ttnn.concat(streams, dim=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if _JW_BF16_STACK:
+            # jw: the fused mix/collapse read the bf16 streams themselves, so the stack only feeds the row stats; bf16 ->
+            # fp32 is exact, so the matmuls / square take the bf16 stack directly (fp32 outputs)
+            return c
         out = ttnn.typecast(c, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(c)
         return out
@@ -187,7 +200,12 @@ class V41HyperConnection(TtHyperConnection):
         if not (self.mm_cfg or self.l1):
             return super()._mix_row_stacked(Xf)
         p = self._mm_big(Xf, self.FN_STACK)
-        sq = ttnn.multiply(Xf, Xf, memory_config=ttnn.L1_MEMORY_CONFIG if self.l1 else self.memory_config)
+        if Xf.dtype == ttnn.float32:
+            sq = ttnn.multiply(Xf, Xf, memory_config=ttnn.L1_MEMORY_CONFIG if self.l1 else self.memory_config)
+        else:  # jw bf16 stack: the square in fp32 (bf16 x bf16 is exact in fp32)
+            sq = ttnn.multiply(
+                Xf, Xf, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG if self.l1 else self.memory_config
+            )
         s_ = self._mm_big(sq, self.ONES_STACK) if self.ONES_STACK is not None else self._mm(sq, self.ONES)
         ttnn.deallocate(sq)
         part = ttnn.experimental.fast_reduce_nc(ttnn.add(p, s_), dims=[1], output=None, compute_kernel_config=self.fp32)
@@ -240,6 +258,16 @@ class V41HyperConnection(TtHyperConnection):
         return pre, post, X
 
     def collapse(self, streams: list, pre_row, Xf=None):
+        if os.environ.get("V41_MHC_FUSED_COLLAPSE", "0") == "1" and all(
+            x.dtype == ttnn.bfloat16 for x in streams
+        ):  # jw: one expansion matmul + one fused reader/FPU-mul/SFPU-add/writer program on the bf16 streams
+            from . import jw_mhc_bf as JWM
+
+            if getattr(self, "_jw_col_E", None) is None:
+                self._jw_col_E = self._const(JWM.collapse_expand())
+            return JWM.fused_wsum_bf(
+                self.device, list(streams), pre_row, self._jw_col_E, 1, streams[0].dtype, streams[0].memory_config(), self.fp32
+            )[0]
         if (
             Xf is not None
         ):  # WS2 V41_MHC_REUSE_STACK: the site's stack from ``mixes`` (same values; the caller frees it)
@@ -263,6 +291,23 @@ class V41HyperConnection(TtHyperConnection):
         """``Xf`` (WS2 V41_MHC_REUSE_X5): the site's stacked fp32 streams; the 5-slab stack of ``_mix_stacked`` is then
         concat([Xf, fp32(y)]) -- the same values as typecast(concat(streams + [y])), so the same sums. The caller frees Xf.
         """
+        if (
+            os.environ.get("V41_MHC_FUSED_MIX", "0") == "1"
+            and y.dtype == ttnn.bfloat16
+            and all(x.dtype == ttnn.bfloat16 for x in streams)
+        ):
+            # jw: one expansion matmul + one fused reader/SFPU/writer program (fp32 math, bf16 out)
+            from . import jw_mhc_bf as JWM
+
+            if getattr(self, "_jw_mix_E", None) is None:
+                self._jw_mix_E = self._const(JWM.mix_expand())
+            rows = ttnn.concat([comb_row, post_row], dim=3)
+            out = JWM.fused_wsum_bf(
+                self.device, list(streams) + [y], rows, self._jw_mix_E, HC, streams[0].dtype,
+                streams[0].memory_config(), self.fp32,
+            )
+            ttnn.deallocate(rows)
+            return out
         if Xf is None or not self.stacked:
             return super().mix(streams, y, post_row, comb_row)
         yf = ttnn.typecast(y, ttnn.float32)
@@ -641,9 +686,17 @@ class V41PrefillBlock(LightweightModule):
             ttnn.deallocate(pre_row)
         if HP.ON:
             HP.mark("blk.copy_in")
+        self._jw_a2a_probe("before blockA")
         h = A.replay()[3]  # (pre, post, comb, h[, the V41_MHC_REUSE_X5 stack])
+        self._jw_t("blockA")
         if HP.ON:
             HP.mark("blk.A")
+        _jw_kv0 = int(self.state.kv_actual) == 0
+        _hd = os.environ.get("JW_C0_HDUMP", "")
+        if _hd and _jw_kv0 and _hd.split(":")[0] == str(self.layer):
+            import torch as _t
+            _t.save([d.cpu().to_torch() for d in ttnn.get_device_tensors(h)], _hd.split(":", 1)[1])
+            logger.warning(f"[jw hdump] L{self.layer} chunk-0 attention input saved")
         traced = self._attn_islands_for(real_len)
         if traced is not None:
             y = self._attn_traced(h, real_len, *traced)  # A2's persistent output: copied, never freed
@@ -654,7 +707,14 @@ class V41PrefillBlock(LightweightModule):
             else:
                 copy_into(y_buf, y)
         else:
-            y = self.attn(h, seq_len_actual=real_len, state=self.state)
+            _alt = os.environ.get("JW_SWA_A2A_ALT", "0") == "1"
+            if _alt:
+                self.attn._jw_eager = True
+            try:
+                y = self.attn(h, seq_len_actual=real_len, state=self.state)
+            finally:
+                if _alt:
+                    self.attn._jw_eager = False
             if HP.ON:
                 HP.mark("attn.eager")
             if y.dtype != y_buf.dtype:
@@ -665,7 +725,15 @@ class V41PrefillBlock(LightweightModule):
             ttnn.deallocate(y)
         if HP.ON:
             HP.mark("blk.ycopy")
+        _yd = os.environ.get("JW_C0_YDUMP", "")
+        if _yd and _jw_kv0 and _yd.split(":")[0] == str(self.layer):
+            import torch as _t
+            _t.save([d.cpu().to_torch() for d in ttnn.get_device_tensors(y_buf)], _yd.split(":", 1)[1])
+            logger.warning(f"[jw ydump] L{self.layer} chunk-0 attention output saved to {_yd.split(':', 1)[1]}")
+        self._jw_a2a_probe("before blockB")
         outs = B.replay()
+        self._jw_t("blockB")
+        self._jw_a2a_probe("after blockB")
         if HP.ON:
             HP.mark("blk.B")
         return list(outs[:HC]), outs[HC]
@@ -689,6 +757,8 @@ class V41PrefillBlock(LightweightModule):
             if isinstance(attn, V41CSAConsumer)
             else "swa"
             if isinstance(attn, V41SWA)
+            else "rdx"  # jw: JW_A3_REINDEX
+            if isinstance(attn, V41CSAReindex)
             else None
         )
         if kind is None or not attn.traceable():
@@ -696,7 +766,7 @@ class V41PrefillBlock(LightweightModule):
         is_source = kind == "src"
         rate = attn.compressor.compress_rate if attn.compressor is not None else 1
         S_l = int(h.shape[2])
-        if is_source:
+        if is_source or kind == "rdx":
             attn._a3_states, attn._a3_out = {}, {}
         for slot, state in self.states.items():
             # warm + capture at a valid position just past chunk 0: the runtime captures after its warm-all, whose counters can
@@ -709,6 +779,8 @@ class V41PrefillBlock(LightweightModule):
             elif kind == "con":
                 src_state, src_out = attn.source._a3_states[slot], attn.source._a3_out[slot]
                 kw = dict(src_idx=src_out[1], src_state=src_state)
+            elif kind == "rdx":
+                kw = dict(src_state=attn.source._a3_states[slot])
             glue_kw = dict(src_state=kw["src_state"]) if "src_state" in kw else {}
             # eager warm (compiles every program, buckets included) BEFORE any capture of this phase
             attn.prepare_chunk(state, chunk_tokens)
@@ -726,10 +798,15 @@ class V41PrefillBlock(LightweightModule):
             c0_kw = dict(kw, chunk0=True)
             if is_source and buckets:
                 c0_kw["kv_bucket"] = buckets[0]
+            _alt = os.environ.get("JW_C0_ALT_TRACE", "0") == "1"
             if chunk0:
-                for dst, t in zip(a2_warm, attn.forward_attn(h, warm, state, chunk_tokens, **c0_kw)):
-                    copy_into(dst, t)
-                    ttnn.deallocate(t)
+                attn._jw_eager = _alt
+                try:
+                    for dst, t in zip(a2_warm, attn.forward_attn(h, warm, state, chunk_tokens, **c0_kw)):
+                        copy_into(dst, t)
+                        ttnn.deallocate(t)
+                finally:
+                    attn._jw_eager = False
             for t in a2_warm + list(warm):
                 if t is not None:  # the SWA phases carry None for entries / mask
                     ttnn.deallocate(t)
@@ -768,18 +845,34 @@ class V41PrefillBlock(LightweightModule):
                 # writes the FULL island's persistent outputs, as a bucket island does (the consumers' A2c0 read the
                 # source's chunk-0 top-k there)
 
-                def _c0_fn(_o=outs, _st=state, _kw=c0_kw, _dst=a2_out):
-                    for dst, t in zip(_dst, attn.forward_attn(h, _o, _st, chunk_tokens, **_kw)):
-                        copy_into(dst, t)
-                        ttnn.deallocate(t)
+                def _c0_fn(_o=outs, _st=state, _kw=c0_kw, _dst=a2_out, _a=_alt):
+                    attn._jw_eager = _a  # jw JW_C0_ALT_TRACE: the chunk-0 island on its own all-to-all programs
+                    try:
+                        for dst, t in zip(_dst, attn.forward_attn(h, _o, _st, chunk_tokens, **_kw)):
+                            copy_into(dst, t)
+                            ttnn.deallocate(t)
+                    finally:
+                        attn._jw_eager = False
                     return _dst
 
                 A2c0 = TraceIsland(self.mesh_device, _c0_fn, [], name=f"v41.L{self.layer}.A2c0.slot{slot}")
                 A2c0.capture()
                 self._a2c0[slot] = A2c0
+                if os.environ.get("JW_C0_TEST", "0") == "1":  # jw debug: replay the fresh A2c0 once at the capture state
+                    from loguru import logger as _jl
+                    ttnn.synchronize_device(self.mesh_device)
+                    _jl.info(f"[jw c0t] L{self.layer} capture-time: A2 replay ...")
+                    A2.replay()
+                    ttnn.synchronize_device(self.mesh_device)
+                    _jl.info(f"[jw c0t] L{self.layer} capture-time: A2 ok; A2c0 replay ...")
+                    A2c0.replay()
+                    ttnn.synchronize_device(self.mesh_device)
+                    _jl.info(f"[jw c0t] L{self.layer} capture-time: A2c0 ok")
             self._attn_islands[slot] = (A1, A2, kw)
             if is_source:
                 attn._a3_states[slot], attn._a3_out[slot] = state, a2_out
+            elif kind == "rdx":  # jw: its consumers read the source's state (slab) and THIS layer's top-k
+                attn._a3_states[slot], attn._a3_out[slot] = kw["src_state"], a2_out
             state.kv_actual, state.entry_count = saved[0], saved[1]
             if saved[2] is not None:
                 state.mask_zeroed_upto = saved[2]
@@ -807,6 +900,40 @@ class V41PrefillBlock(LightweightModule):
                 A3_RAGGED and int(real_len) % 128 == 0 and int(real_len) >= self.attn.sliding_window
             ):
                 return None
+            _types = [t for t in os.environ.get("JW_C0_EAGER_TYPES", "").split(",") if t]
+            if _types and type(self.attn).__name__ not in _types:
+                return None  # jw: this class runs chunk 0 on path B (bisecting the eager chunk-0 A2)
+            if int(self.layer) > int(os.environ.get("JW_C0_EAGER_MAXL", "999")):
+                return None  # jw: layers past this run chunk 0 on path B (16K chunks: the ratio-1 decoder sources mis-select)
+            if (
+                (os.environ.get("JW_C0_EAGER_A2", "0") == "1" or os.environ.get("JW_C0_ALT_TRACE", "0") == "1")
+                and getattr(self, "_jw_c0_single", False)
+                and os.environ.get("JW_C0_NOGUARD", "1") != "1"
+                and int(self.layer) > int(os.environ.get("JW_C0_SINGLE_MAXL", "23"))
+            ):
+                # jw: a single-chunk prompt runs chunk 0 on path B from the first Reindex layer (24) on: there the sparse
+                # chunk 0 mis-computes when chunk 0 is also the last chunk (cause unknown; layers 0-23 are accurate)
+                return None
+            if os.environ.get("JW_C0_EAGER_A2", "0") == "1":
+                # jw: the chunk-0 A2 eagerly (see _attn_traced); a source scores its smallest capacity bucket, as A2c0 does
+                c0_kw = dict(isl[slot][2], chunk0=True)
+                bks = self._a2_buckets.get(slot, ())
+                if bks and getattr(self.attn, "_a3_out", None) is not None and "src_state" not in c0_kw:
+                    c0_kw["kv_bucket"] = bks[0][0]
+                if (
+                    os.environ.get("JW_C0_RDX_BUCKET", "0") == "1"
+                    and type(self.attn).__name__ == "V41CSAReindex"
+                    and "src_state" in c0_kw
+                ):
+                    _src = self.attn.source
+                    _sb = _src.capacity_buckets(c0_kw["src_state"], int(self._island_chunk) // int(self.mesh_device.shape[0]))
+                    if _sb:
+                        c0_kw["kv_bucket"] = _sb[0]
+                if str(self.layer) in os.environ.get("JW_C0_IDXCHK", "").split(","):
+                    _st = c0_kw.get("src_state", self.state)
+                    logger.warning(f"[jw idxchk] L{self.layer} c0 kv_bucket {c0_kw.get('kv_bucket')} index_k "
+                                   f"{tuple(_st.index_k.shape) if getattr(_st, 'index_k', None) is not None else None}")
+                return isl[slot][0], ("EAGER", isl[slot][1], c0_kw), isl[slot][2]
             return isl[slot][0], c0, isl[slot][2]
         if not self.attn.trace_ready(self.state):
             return None
@@ -825,21 +952,182 @@ class V41PrefillBlock(LightweightModule):
                 break
         return A1, A2, kw
 
+    def _jw_t(self, step):
+        # jw debug (JW_C0_TRACE=1): drain the device after each traced step and log it -- the last line before a hang names it
+        if os.environ.get("JW_C0_TRACE", "0") == "1":
+            ttnn.synchronize_device(self.mesh_device)
+            logger.info(f"[jw c0t] L{self.layer} {type(self.attn).__name__} kv={int(self.state.kv_actual)} {step} done")
+
+    def _jw_a2a_probe(self, tag):
+        # jw debug (JW_C0_PROBE=1): a head->seq all-to-all of a fresh zeros tensor with the q island output's spec, synced
+        # and logged -- the last probe that completes brackets the step that breaks the collective at a real chunk 0
+        if os.environ.get("JW_C0_PROBE", "0") != "1":
+            return
+        # JW_C0_PROBE_KV=<n>: probe the chunk whose kv_actual == n (default 0 = chunk 0; e.g. 4096 = the first later chunk)
+        if os.environ.get("JW_C0_PROBE_ANY", "0") != "1" and int(self.state.kv_actual) != int(os.environ.get("JW_C0_PROBE_KV", "0")):
+            return
+        if type(self.attn).__name__ != "V41CSA" and os.environ.get("JW_C0_PROBE_ALL", "0") != "1":
+            return
+        # JW_C0_PROBE_FRESH=1: first a brand-new all-to-all program (a shape no island uses: D=256) -- if that hangs too, the
+        # fabric / device state is broken, not one cached program's semaphores
+        dims = ([256] if os.environ.get("JW_C0_PROBE_FRESH", "0") == "1" else []) + [512]
+        for d in dims:
+            z = ttnn.zeros([1, 16, int(self._island_chunk) // 8, d], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                           device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.synchronize_device(self.mesh_device)
+            logger.warning(f"[jw probe] L{self.layer} {tag}: a2a D={d} ...")
+            t = ttnn.experimental.all_to_all_async_generic(z, in_dim=1, out_dim=2, num_links=self.attn.ccl_num_links,
+                                                           memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=self.attn.tp_axis)
+            ttnn.synchronize_device(self.mesh_device)
+            logger.warning(f"[jw probe] L{self.layer} {tag}: a2a D={d} OK")
+            ttnn.deallocate(t)
+            ttnn.deallocate(z)
+
     def _attn_traced(self, h, real_len: int, A1, A2, kw):
         attn, state = self.attn, self.state
+        if (
+            os.environ.get("JW_C0_ZERO_IK", "0") == "1"
+            and int(state.kv_actual) == 0
+            and getattr(state, "index_k", None) is not None
+            and "src_state" not in kw
+        ):
+            _ik = state.index_k
+            _z = ttnn.zeros(list(_ik.shape), dtype=_ik.dtype, layout=_ik.layout, device=self.mesh_device,
+                            memory_config=_ik.memory_config())
+            ttnn.copy(_z, _ik)
+            ttnn.deallocate(_z)
+        self._jw_a2a_probe("before prepare")
         attn.prepare_chunk(state, real_len)
+        self._jw_a2a_probe("after prepare")
+        self._jw_t("prepare")
         if HP.ON:
             HP.mark("attn.prepare")
         outs = A1.replay()
+        self._jw_a2a_probe("after A1")
+        self._jw_t("A1")
         if HP.ON:
             HP.mark("attn.A1")
         attn.glue_chunk(state, outs, real_len, None, **(dict(src_state=kw["src_state"]) if "src_state" in kw else {}))
+        self._jw_a2a_probe("after glue")
+        self._jw_t("glue")
+        if os.environ.get("JW_C0_IDX", "0") == "1" and int(state.kv_actual) == 0 and type(attn).__name__ == "V41CSA":
+            from .attention import jw_c0_idx_debug
+
+            bk = attn.capacity_buckets(state, int(h.shape[2]))
+            jw_c0_idx_debug(attn, h, outs, state, bk[0] if bk else None)
+            if os.environ.get("JW_C0_A2A", "0") == "1":  # jw debug: the q all-to-all alone, on a fresh copy, then on q itself
+                from loguru import logger as _jl
+                qc = ttnn.clone(outs[0])
+                ttnn.synchronize_device(self.mesh_device)
+                _jl.warning(f"[jw c0idx] a2a test on a clone of q {tuple(qc.shape)} {qc.dtype} {qc.memory_config()} ...")
+                t = ttnn.experimental.all_to_all_async_generic(qc, in_dim=1, out_dim=2, num_links=attn.ccl_num_links,
+                                                               memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=attn.tp_axis)
+                ttnn.synchronize_device(self.mesh_device)
+                _jl.warning("[jw c0idx] a2a on the clone OK")
+            if os.environ.get("JW_C0_EAGER", "0") == "1":  # jw debug: the whole chunk-0 A2 eagerly on the real chunk-0 state
+                from loguru import logger as _jl
+                _jl.warning("[jw c0idx] eager chunk-0 forward_attn ...")
+                attn._jw_os_on = True
+                r = attn.forward_attn(h, outs, state, real_len, chunk0=True, kv_bucket=bk[0] if bk else None)
+                _jl.warning("[jw c0idx] eager chunk-0 forward_attn returned (o_proj issued)")
+                ttnn.synchronize_device(self.mesh_device)
+                _jl.warning(f"[jw c0idx] eager chunk-0 forward_attn OK ({len(r)} outputs)")
+            raise RuntimeError("jw c0 idx debug: stop before the chunk-0 A2 replay")
         if HP.ON:
             HP.mark("attn.glue")
-        a2 = A2.replay()
+        if isinstance(A2, tuple) and A2[0] == "EAGER":
+            # jw JW_C0_EAGER_A2: the chunk-0 A2 eagerly, on eager-only all-to-all programs, into the A2 island's persistent
+            # outputs (the consumers read the source's top-k there)
+            _isl, _kw0 = A2[1], A2[2]
+            if str(self.layer) in os.environ.get("JW_C0_IDXCHK", "").split(","):
+                import torch as _t
+                _st = _kw0.get("src_state", state)
+                _m = getattr(_st, "score_mask", None)
+                if _m is not None:
+                    _mv = ttnn.get_device_tensors(_m)[0].cpu().to_torch().float().reshape(-1, _m.shape[-1])
+                    _cap, _ch = _mv.shape[1], int(real_len)
+                    _msg = []
+                    for _row in (0, 1, 127, 255, 511):
+                        if _row < _mv.shape[0]:
+                            _f = _t.isfinite(_mv[_row])
+                            _msg.append(f"r{_row}:{int(_f[:_cap - _ch].sum())}/{int(_f[_cap - _ch:].sum())}")
+                    logger.warning(f"[jw maskchk] L{self.layer} mask {tuple(_m.shape)} id {id(_m)} zeroed_upto "
+                                   f"{getattr(_st, 'mask_zeroed_upto', None)} entry_count {getattr(_st, 'entry_count', None)} "
+                                   f"finite cache/chunk-cols {' '.join(_msg)}")
+            _ld = os.environ.get("JW_C0_LOGDUMP", "")
+            if _ld and _ld.split(":")[0] == str(self.layer):
+                attn.indexer._jw_dump = _ld.split(":", 1)[1]
+            attn._jw_eager = True
+            attn._jw_os_on = os.environ.get("JW_C0_OPSYNC", "0") == "1"
+            try:
+                res = list(attn.forward_attn(h, outs, state, real_len, **_kw0))
+            finally:
+                attn._jw_eager = False
+                attn._jw_os_on = False
+            _chk = [int(x) for x in os.environ.get("JW_C0_IDXCHK", "").split(",") if x.strip()]
+            if int(self.layer) in _chk and len(res) > 1 and res[1] is not None:
+                import torch as _t
+                _rate = int(attn.compressor.compress_rate)
+                _devs = ttnn.get_device_tensors(res[1])
+                _tp = int(attn.tp_factor)
+                _S_l = int(real_len) // int(self.mesh_device.shape[0])
+                for _d, _x in enumerate(_devs):
+                    _i, _j = _d // _tp, _d % _tp
+                    _v = _x.cpu().to_torch().to(_t.int64).reshape(-1, _x.shape[-1])
+                    _rows = _v.shape[0]
+                    _base = _i * _S_l + (_j * _rows if _rows * _tp == _S_l else 0)
+                    _r = _t.arange(_base, _base + _rows).view(-1, 1)
+                    _fin = (_v >= 0) & (_v < 1 << 30)
+                    _bad = _fin & (_rate * _v + _rate - 1 > _r)
+                    _sum = self.__dict__.setdefault("_jw_idxsum", [])
+                    _sum.append(f"sp{_i}tp{_j}:{int(_bad.sum())}/{int(_fin.sum())}")
+                    if _d == len(_devs) - 1:
+                        logger.warning(f"[jw idxall] L{self.layer} future/finite per chip: {chr(32).join(_sum)}")
+                        self._jw_idxsum = []
+                    if _j == 0 and os.environ.get("JW_C0_IDXCHK_V", "0") == "1":
+                        logger.warning(f"[jw idxchk] L{self.layer} rate {_rate} chip sp{_i}tp{_j} rows {_rows} base {_base} "
+                                       f"shape {tuple(_x.shape)} {_x.dtype} finite {int(_fin.sum())} future {int(_bad.sum())} "
+                                       f"max {int(_v[_fin].max()) if _fin.any() else -1} row0 {_v[0, :6].tolist()}")
+            _xd = os.environ.get("JW_C0_IDXDUMP", "")
+            if _xd and _xd.split(":")[0] == str(self.layer) and len(res) > 1 and res[1] is not None:
+                import torch as _t
+                _st = _kw0.get("src_state", state)
+                _t.save(
+                    dict(
+                        idx=[d.cpu().to_torch() for d in ttnn.get_device_tensors(res[1])],
+                        kv_bucket=_kw0.get("kv_bucket"),
+                        index_k=tuple(_st.index_k.shape) if getattr(_st, "index_k", None) is not None else None,
+                        score_mask=tuple(_st.score_mask.shape) if getattr(_st, "score_mask", None) is not None else None,
+                        entry_count=int(getattr(_st, "entry_count", -1)),
+                    ),
+                    _xd.split(":", 1)[1],
+                )
+                logger.warning(f"[jw idxdump] L{self.layer} kv_bucket {_kw0.get('kv_bucket')} saved")
+            a2 = list(_isl.outputs)
+            for dst, t in zip(a2, res):
+                if t is not None and dst is not None:
+                    copy_into(dst, t)
+                    ttnn.deallocate(t)
+        else:
+            a2 = A2.replay()
+        self._jw_t("A2")
+        self._jw_a2a_probe("after A2")
+        if os.environ.get("JW_C0_NANCHK", "0") == "1" and int(state.kv_actual) == 0:
+            # jw debug: the traced chunk-0 attention output (and its input h) on every chip -- non-finite count, max |x|
+            import torch as _t
+            for _nm, _x in (("h", h), ("y", a2[0])):
+                _bad, _mx = [], 0.0
+                for _d in ttnn.get_device_tensors(_x):
+                    _v = _d.cpu().to_torch().float()
+                    _bad.append(int((~_t.isfinite(_v)).sum()))
+                    _f = _v[_t.isfinite(_v)]
+                    _mx = max(_mx, float(_f.abs().max()) if _f.numel() else 0.0)
+                logger.warning(f"[jw nan] L{self.layer} {_nm} {tuple(_x.shape)} nonfinite/chip {_bad} max|x| {_mx:.3g}")
         if HP.ON:
             HP.mark("attn.A2")
         attn.epilogue_chunk(state, outs, a2, None, real_len)
+        self._jw_t("epilogue")
+        self._jw_a2a_probe("after epilogue")
         if HP.ON:
             HP.mark("attn.epilogue")
         return a2[0]

@@ -27,6 +27,23 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 
 
+_JW_STORE = [None, False]
+
+
+def _jw_gptq_store():
+    """JW: V41_PREFILL_GPTQ_STORE=<dir> (jw_gptq_store format, layer_L.pt) -> routed experts from GPTQ-rounded weights."""
+    d = os.environ.get("V41_PREFILL_GPTQ_STORE")
+    if not d:
+        return None
+    if not _JW_STORE[1]:
+        from . import jw_gptq_store as gs
+
+        st = gs.Store(d)
+        st.layers = lambda _d=d: {int(f.stem.split("_")[1]) for f in Path(_d).glob("layer_*.pt")}
+        _JW_STORE[0], _JW_STORE[1] = st, True
+    return _JW_STORE[0]
+
+
 class LazyExperts(Sequence):
     """``[expert e] -> {"gate_proj": w1, "up_proj": w3, "down_proj": w2}`` (bf16, ``[out, in]``), read from the checkpoint
     on access."""
@@ -43,7 +60,12 @@ class LazyExperts(Sequence):
             return [self[i] for i in range(*e.indices(self.n))]
         e = int(e)
         if self._last[0] != e:
-            w = self.ck.expert(self.layer, e)
+            store = _jw_gptq_store()
+            if store is not None and self.layer in store.layers():
+                # JW: GPTQ-rounded weights already on the BFP4 grid (16 outputs share an exponent, no gamma fold)
+                w = {pp: store.logical(self.layer, e, pp).t().contiguous() for pp in ("w1", "w2", "w3")}
+            else:
+                w = self.ck.expert(self.layer, e)
             self._last = (
                 e,
                 {"gate_proj": w["w1"].bfloat16(), "up_proj": w["w3"].bfloat16(), "down_proj": w["w2"].bfloat16()},
@@ -89,12 +111,35 @@ def build_v41_moe(
     # (PREFILL_FABRIC_MODE=2d_torus_y or 2d_torus_xy on an 8 x 4 Galaxy).
     if os.environ.get("V41_MOE_ROW_RING", "0") == "1" and not isinstance(topology, tuple):
         topology = (ttnn.Topology.Ring, topology)
+    # jw: V41_MOE_COL_RING=1 also runs the TP-axis (axis 1) collectives as Ring -- needs PREFILL_FABRIC_MODE=2d_torus_xy.
+    # Changes the TP reduction order (gate all-reduce, shared RS, routed RS), so it is not bit-identical by construction.
+    if os.environ.get("V41_MOE_COL_RING", "0") == "1" and isinstance(topology, tuple):
+        topology = (topology[0], ttnn.Topology.Ring)
     if routed_expert_weights_dtype is None:
         routed_expert_weights_dtype = (
             ttnn.bfloat4_b if os.environ.get("V41_PREFILL_EXPERT_DTYPE", "bfp8") == "bfp4" else ttnn.bfloat8_b
         )
+        # JW: V41_PREFILL_EXPERT_BFP8_LAYERS="15-19,3" keeps those layers' routed experts at BFP8 (precision by layer)
+        keep = set()
+        for part in os.environ.get("V41_PREFILL_EXPERT_BFP8_LAYERS", "").split(","):
+            if "-" in part:
+                a, b = part.split("-")
+                keep.update(range(int(a), int(b) + 1))
+            elif part.strip():
+                keep.add(int(part))
+        if int(layer) in keep:
+            routed_expert_weights_dtype = ttnn.bfloat8_b
     mesh_config = extract_mesh_config(mesh_device)
     n_experts = int(cfg.n_routed_experts)
+    from . import jw_eplb as _eplb  # jw
+
+    _jw_eplb_on = _eplb.enabled()
+    n_gate = n_experts
+    if _jw_eplb_on:  # jw: renumbered expert space with SPARE replica slots per chip
+        n_experts = mesh_device.get_num_devices() * _eplb.epc()
+        if weight_cache_path is not None:
+            weight_cache_path = Path(os.environ.get("JW_EPLB_CACHE", "/mnt/nvme0/jerrywang/sd/v41p_eplb")) / Path(weight_cache_path).name
+            Path(weight_cache_path).mkdir(parents=True, exist_ok=True)
     (
         experts_per_chip,
         metadata_len,
@@ -112,7 +157,9 @@ def build_v41_moe(
         load_routed_from_cache = _routed_cache_complete(
             Path(weight_cache_path), layer, experts_per_chip, routed_expert_weights_dtype
         )
-    routed = None if load_routed_from_cache else LazyExperts(ck, layer, n_experts)
+    routed = None if load_routed_from_cache else LazyExperts(ck, layer, n_gate)
+    if _jw_eplb_on and routed is not None:
+        routed = _eplb.ReplicaExperts(routed, layer, mesh_device.get_num_devices())
     shared = {
         "gate_proj": w["ffn.shared_experts.w1.weight"].float(),
         "up_proj": w["ffn.shared_experts.w3.weight"].float(),
@@ -127,7 +174,8 @@ def build_v41_moe(
         num_experts_per_tok=cfg.n_activated_experts,
         # main defaults Blackhole routed-expert weights to ND-sharded DRAM; keep the interleaved placement this prefill was
         # validated with (DRAM headroom at 1M, the measured TTFT table) until an A/B says otherwise
-        routed_expert_weights_dram_nd_sharded=False,
+        routed_expert_weights_dram_nd_sharded=os.environ.get("V41_EXPERT_ND_SHARDED", "0") == "1",  # jw A/B
+        routed_expert_hybrid_token_threshold=(int(os.environ["V41_HYBRID_T"]) if os.environ.get("V41_HYBRID_T") else None),  # jw
         metadata_len=metadata_len,
         max_dispatched_tokens_per_expert=max_dispatched_tokens_per_expert,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
@@ -146,11 +194,18 @@ def build_v41_moe(
         shared_expert_activations_dtype=ttnn.bfloat16,
         activation=getattr(ttnn.RoutedExpertActivation, "SiluClamped", ttnn.RoutedExpertActivation.Silu),
         shared_expert_swiglu_limit=float(cfg.swiglu_limit),
-        shared_expert_weights_dtype=ttnn.bfloat8_b,
+        # JW: V41_PREFILL_SHARED_DTYPE=bfp4 -> encoder layers' (L < 20) shared expert weights in BFP4
+        shared_expert_weights_dtype=(
+            ttnn.bfloat4_b
+            if os.environ.get("V41_PREFILL_SHARED_DTYPE") == "bfp4" and int(layer) < 20
+            else ttnn.bfloat8_b
+        ),
         gate_weights={"weight": w["ffn.gate.weight"].float(), "e_score_correction_bias": w["ffn.gate.bias"].float()},
         gate_fallback_mode=GateComputeMode.DEVICE_FP32,
         weight_cache_path=weight_cache_path,
         layer_idx=layer,
+        jw_gate_experts=n_gate if _jw_eplb_on else None,
+        jw_eplb=_eplb.Remap(mesh_device, layer) if _jw_eplb_on else None,
         overlap_shared_expert_with_dispatch=True,
         routing_use_l1_small_for_semaphores=True,
         rms_norm_eps=cfg.norm_eps,

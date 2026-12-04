@@ -142,10 +142,11 @@ class DevProf:
                 if k is None and fw is None:
                     continue
                 e = progs.setdefault(
-                    int(pr.program_execution_uid.runtime_id), [0, 0, None, None, 0, int(pr.core_count)]
+                    int(pr.program_execution_uid.runtime_id), [0, 0, None, None, 0, int(pr.core_count), None]
                 )
                 if k is not None:
                     e[0] = max(e[0], int(k.duration))
+                    e[6] = int(k.duration) if e[6] is None else min(e[6], int(k.duration))  # jw: fastest chip (skew)
                 if fw is not None:
                     e[1] = max(e[1], int(fw.duration))
                     if chip == chip0:
@@ -587,6 +588,10 @@ class V41Prefill:
         assert S <= self.max_seq_len
         if image_rows is not None:
             self.set_image_rows(image_rows)
+        # jw JW_C0_EAGER_A2: the sparse chunk-0 attention only when chunk 0 is not also the LAST chunk (a single-chunk prompt
+        # takes path B; measured: single-chunk prompts lose accuracy on the sparse chunk 0, multi-chunk prompts do not)
+        for blk in self.blocks:
+            blk._jw_c0_single = S <= self.chunk
         for c0 in range(0, S, self.chunk):
             part = ids[c0 : c0 + self.chunk]
             t0 = time.time()
@@ -603,6 +608,38 @@ class V41Prefill:
         for blk in self.blocks:
             if hasattr(blk.attn, "precreate_shared_masks"):
                 blk.attn.precreate_shared_masks(blk.state)
+        if os.environ.get("JW_PRECREATE_WQB", "1") == "1":
+            # jw: the indexers' full q_b weight (the QTP static scorer's) before ANY capture -- built lazily, a Reindex
+            # layer's first use can come after the captures (single-chunk prompts) and replays then overwrite it
+            _n = 0
+            for blk in self.blocks:
+                ix = getattr(blk.attn, "indexer", None)
+                if ix is not None and getattr(ix, "_wq_b_all", 0) is None and getattr(ix, "_host_q_b_proj_weight", None) is not None:
+                    ix._wq_b_all = ix._to_tt_linear_weight(ix._host_q_b_proj_weight, tp_shard_dim=None, cache_name="wq_b_all")
+                    _n += 1
+            logger.info(f"[jw wqb] precreated {_n} indexer q_b weights before capture")
+        from .attention import A3_CHUNK0 as _JW_C0, jw_precreate_chunk0
+
+        if _JW_C0:  # jw: the chunk-0 repack constants of every layer, before ANY capture (see jw_precreate_chunk0)
+            for blk in self.blocks:
+                if getattr(blk.attn, "supports_chunk0_island", False) and hasattr(blk.attn, "_chunk0_perm"):
+                    jw_precreate_chunk0(blk.attn, self.chunk // self.sp)
+            if os.environ.get("JW_C0_EAGER_A2", "0") == "1" or os.environ.get("JW_C0_ALT_TRACE", "0") == "1":
+                # jw: the eager chunk-0 A2's all-to-all programs (the other link count) built HERE, before any capture: a
+                # program built after the captures puts its global semaphores where an island's transient buffers were,
+                # and the next replay overwrites them (chunk 0 then hangs in the next all-to-all)
+                a0 = next(b.attn for b in self.blocks if getattr(b.attn, "supports_chunk0_island", False))
+                links = 1 if a0.ccl_num_links != 1 else 2
+                z = ttnn.zeros([1, a0.num_heads // a0.tp_factor, self.chunk // self.sp, a0.head_dim], dtype=ttnn.bfloat16,
+                               layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                t = ttnn.experimental.all_to_all_async_generic(z, in_dim=1, out_dim=2, num_links=links,
+                                                               memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=a0.tp_axis)
+                u = ttnn.experimental.all_to_all_async_generic(t, in_dim=2, out_dim=1, num_links=links,
+                                                               memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=a0.tp_axis)
+                ttnn.synchronize_device(self.mesh)
+                logger.info(f"[jw c0e] eager all-to-all programs precreated: {tuple(z.shape)} <-> {tuple(t.shape)}, links {links}")
+                for x in (z, t, u):
+                    ttnn.deallocate(x)
         streams = self._streams([0] * self.chunk)
         pre = identity_pre_row(self.mesh, self.chunk // self.sp, self.sp_axis)
         if PRE_CACHED:
@@ -794,9 +831,12 @@ class V41Prefill:
                 r = rows[L].result() if hasattr(rows[L], "result") else rows[L]
                 if HP.ON:
                     HP.mark("engram.wait")
-                rd = self.engrams[L].upload_rows(r, C)
-                copy_into(self.engrams[L]._isl_rows, rd)
-                ttnn.deallocate(rd)
+                if not isinstance(r, torch.Tensor):  # jw: RawRows -> dequantised straight into the island's rows buffer
+                    self.engrams[L].upload_rows(r, C, out=self.engrams[L]._isl_rows)
+                else:
+                    rd = self.engrams[L].upload_rows(r, C)
+                    copy_into(self.engrams[L]._isl_rows, rd)
+                    ttnn.deallocate(rd)
                 if HP.ON:
                     HP.mark("engram.upload")
             out = seg["island"].replay()
@@ -892,7 +932,7 @@ class V41Prefill:
         too, False the encoder + layer 20 KV-only."""
         kv_only20 = not self._run_decoder(decoder, start) and self.decoder_marked
         if self.islands:
-            return self._chunk_islands(part, start, engram_host, kv_only20=kv_only20)
+            return self._chunk_islands(part, start, engram_host, kv_only20=kv_only20, on_hidden=on_hidden)  # jw: on_hidden
         real_len = len(part)
         if DEVPROF and int(start) in DEVPROF_STARTS and len(set(part[:256])) > 1:  # not a warm-up chunk (constant ids)
             prof = DevProf(
@@ -937,7 +977,7 @@ class V41Prefill:
         if prof is not None:
             self.last_profile = prof.report(f"chunk [{start}, {start + real_len}) slot {self.slot}")
 
-    def _chunk_islands(self, part: list[int], start: int, engram_host, kv_only20: bool = False):
+    def _chunk_islands(self, part: list[int], start: int, engram_host, kv_only20: bool = False, on_hidden=None):
         """``_chunk`` on the captured islands: the embedding streams, the pre row and the Engram outputs are eager (owned,
         freed by the block after its copy-in); each block's outputs are its island's persistent buffers. ``kv_only20``:
         layer 20 replays only its island A, then KV-only (``V41PrefillBlock.kv_only_islands``); 21..39 are skipped."""
@@ -1015,20 +1055,33 @@ class V41Prefill:
                     HP.mark("other")
                 r = rows[L].result() if hasattr(rows[L], "result") else rows[L]
                 mark("engram.wait")
+                blk._jw_t("engram.wait")
+                blk._jw_a2a_probe("after engram wait")
                 if HP.ON:
                     HP.mark("engram.wait")
-                rd = self.engrams[L].upload_rows(r, self.chunk)
+                if os.environ.get("JW_ENGRAM_NOUPLOAD", "0") == "1" and getattr(self, "_jw_rd_keep", {}).get(L) is not None:
+                    # jw TIMING-ONLY: skip the per-chunk rows upload (reuse chunk 0's device rows; outputs meaningless)
+                    rd = ttnn.clone(self._jw_rd_keep[L])
+                elif not isinstance(r, torch.Tensor) and getattr(self.engrams[L], "_island", None) is not None:
+                    rd = self.engrams[L].upload_rows(r, self.chunk, out=self.engrams[L]._isl_rows)  # jw: RawRows
+                else:
+                    rd = self.engrams[L].upload_rows(r, self.chunk)
+                    if os.environ.get("JW_ENGRAM_NOUPLOAD", "0") == "1":
+                        self.__dict__.setdefault("_jw_rd_keep", {})[L] = ttnn.clone(rd)
                 if HP.ON:
                     HP.mark("engram.upload")
                 isl = getattr(self.engrams[L], "_island", None) is not None
                 # DS41F-0163 V41_PREFILL_ENGRAM_ISLAND: the island's outputs are persistent (not owned: never freed here)
                 new = self.engrams[L].forward_island(streams, rd) if isl else self.engrams[L](streams, rd)
-                ttnn.deallocate(rd)
+                if not (isl and rd is self.engrams[L]._isl_rows):
+                    ttnn.deallocate(rd)
                 if owned:
                     for t in streams:
                         ttnn.deallocate(t)
                 streams, owned = new, not isl
                 mark("engram.dev")
+                blk._jw_t("engram.forward")
+                blk._jw_a2a_probe("after engram forward")
                 if HP.ON:
                     HP.mark("engram.forward")
                 if HOST_IDS_AT != "last" or L == max(self.engrams):
@@ -1052,6 +1105,8 @@ class V41Prefill:
                 moe_drop=cone_drop if L > self.cfg.first_decoder_layer else 0,
             )
             owned = False
+            if on_hidden is not None:  # jw: the islands' persistent outputs, read after the replay (validation only)
+                on_hidden(f"{L}:out", streams, pre)
             mark(f"block.{type(blk.attn).__name__}")
         if self.kv_attn is not None:
             h = self.kv_norm(self.kv_hc.collapse(streams, pre))

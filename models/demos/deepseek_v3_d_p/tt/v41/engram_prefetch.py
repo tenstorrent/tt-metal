@@ -30,6 +30,7 @@ from loguru import logger
 VERIFY = os.environ.get("V41_PREFILL_HOST_IDS_VERIFY", "0") == "1"
 # the Engram layers whose rows are gathered early ("1": layer 1 only -- the one the chunk start waits for; layer 14's rows are
 # gathered at the chunk start as before, needed only at block 14); empty = all
+_JW_FP8UP = os.environ.get("V41_ENGRAM_FP8UP", "0") == "1"  # jw: raw fp8 rows, dequantised on device
 LAYERS = tuple(int(x) for x in os.environ.get("V41_PREFILL_HOST_IDS_LAYERS", "").split(",") if x.strip())
 _NEED = ("hash_ids", "_hash", "_gather", "_dead", "_layer_pool", "row_elems", "layer_ids", "layout", "vocab_size")
 
@@ -103,6 +104,10 @@ class EngramPrefetch:
             dead = e._dead(token_ids)
 
             def _rows(lid=lid, ix=ix, dead=dead):
+                if _JW_FP8UP:
+                    from .jw_fp8deq import rows_raw
+
+                    return rows_raw(e, lid, ix, dead)
                 r = e._gather(lid, ix.reshape(-1)).reshape(ix.shape[0], e.row_elems)
                 if dead is not None:
                     r[dead] = 0

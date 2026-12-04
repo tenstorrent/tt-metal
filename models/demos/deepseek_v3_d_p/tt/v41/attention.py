@@ -21,6 +21,17 @@ import os
 import torch
 
 import ttnn
+
+
+def _jw_prope_ok(t):
+    import os as _os
+
+    return (
+        _os.environ.get("V41_PARTIAL_ROPE", "0") == "1"
+        and t.dtype == ttnn.bfloat16
+        and t.layout == ttnn.TILE_LAYOUT
+        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
 from models.demos.deepseek_v3_d_p.tt.v4.attention.swa import TtSWA
 
 
@@ -116,6 +127,11 @@ class _V41QStem:
         )
         # (no per-head RMSNorm here: V4.1)
         nope_dim = self.head_dim - self.rope_head_dim
+        if _jw_prope_ok(q):  # jw: in-place RoPE on the rope tiles only (bit-identical); no nope slice needed
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            q = partial_rope_(q, cos, sin, self.trans_mat)
+            return (q, latent) if return_latent else q
         nope = ttnn.slice(q, [0, 0, 0, 0], [batch, num_heads_local, seq_len, nope_dim])
         rope = ttnn.slice(q, [0, 0, 0, nope_dim], [batch, num_heads_local, seq_len, self.head_dim])
         rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
@@ -308,6 +324,9 @@ class V41Compressor(TtHCACompressor):
         assert n_windows > 0, f"each chip needs a whole group ({seq_len} rows < ratio {rate})"
         if rate > 1:
             gate = self._tp_all_reduce(ttnn.linear(hidden_states, self.wgate, memory_config=self.memory_config))
+        if 1 < rate <= 8 and _JW_COMPRESS_FAST and batch == 1:
+            latent = _jw_pool_fast(gate, kv, rate, W, self.dtype)
+        elif rate > 1:
             gate = ttnn.typecast(ttnn.reshape(gate, [batch, n_windows, rate, W]), ttnn.float32)
             weights = ttnn.softmax(gate, dim=2, numeric_stable=True)
             kv = ttnn.typecast(ttnn.reshape(kv, [batch, n_windows, rate, W]), ttnn.float32)
@@ -317,13 +336,19 @@ class V41Compressor(TtHCACompressor):
             latent = kv
         latent = ttnn.rms_norm(latent, weight=self.kv_norm_weight, epsilon=self.rms_norm_eps)
         nope_dim = W - self.rope_head_dim
-        nope = ttnn.slice(latent, [0, 0, 0, 0], [batch, 1, n_windows, nope_dim])
-        rope = ttnn.slice(latent, [0, 0, 0, nope_dim], [batch, 1, n_windows, W])
         cos, sin = self._rope_gather(
             self._entry_rope, self._rope_index(self._entry_index, first_window_position // rate)
         )
-        rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
-        entries = self._sp_all_gather(ttnn.concat([nope, rope], dim=-1))
+        if _jw_prope_ok(latent):
+            # jw: latent stays pre-RoPE (last_latent); RoPE a clone in place on its rope tiles (bit-identical)
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            entries = self._sp_all_gather(partial_rope_(ttnn.clone(latent), cos, sin, self.trans_mat))
+        else:
+            nope = ttnn.slice(latent, [0, 0, 0, 0], [batch, 1, n_windows, nope_dim])
+            rope = ttnn.slice(latent, [0, 0, 0, nope_dim], [batch, 1, n_windows, W])
+            rope = ttnn.experimental.rotary_embedding_llama(rope, cos, sin, self.trans_mat, is_decode_mode=False)
+            entries = self._sp_all_gather(ttnn.concat([nope, rope], dim=-1))
         self.last_latent = self._sp_all_gather(latent)  # [1, 1, n, 512] pre-RoPE, replicated
         self.last_rope = (cos, sin)  # per-chip entry positions: the index keys reuse the rotation before their gather
         self._last_latent_local = latent
@@ -378,6 +403,34 @@ def fp4_act_fake_quant(x, block: int = 32):
         mag = step if mag is None else ttnn.add(mag, step)
     q = ttnn.multiply(ttnn.multiply(ttnn.sign(y), mag), ttnn.exp2(t))
     return ttnn.typecast(ttnn.reshape(q, [a0, a1, a2, D]), x.dtype)
+
+
+_JW_COMPRESS_FAST = os.environ.get("V41_COMPRESS_FAST", "0") == "1"
+
+
+def _jw_pool_fast(gate, kv, rate, W, dtype):
+    """jw: the compressor fp32 softmax pooling over groups of `rate` consecutive rows WITHOUT the [n, rate, W] reshape
+    (which pads each rate-row group to a 32-row tile, 8x the work at rate 4): a row-major view [n, rate * W] and
+    tile-aligned column slices, then max / exp / sum / weighted-sum / divide in fp32. 356 -> 166 us per call at S_l=512, and
+    closer to model.py: 0.0015% of outputs differ from the correctly rounded fp32 result vs 12% on the padded softmax path."""
+    S = int(gate.shape[2])
+    n = S // rate
+
+    def cols(x):
+        x = ttnn.to_layout(ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), [1, 1, n, rate * W]), ttnn.TILE_LAYOUT)
+        x = ttnn.typecast(x, ttnn.float32)
+        return [ttnn.slice(x, [0, 0, 0, r * W], [1, 1, n, (r + 1) * W]) for r in range(rate)]
+
+    g, k = cols(gate), cols(kv)
+    m = g[0]
+    for r in range(1, rate):
+        m = ttnn.maximum(m, g[r])
+    e = [ttnn.exp(ttnn.subtract(g[r], m)) for r in range(rate)]
+    den, num = e[0], ttnn.multiply(e[0], k[0])
+    for r in range(1, rate):
+        den = ttnn.add(den, e[r])
+        num = ttnn.add(num, ttnn.multiply(e[r], k[r]))
+    return ttnn.typecast(ttnn.divide(num, den), dtype)
 
 
 class V41IndexKeys:
@@ -611,7 +664,8 @@ def _a3_carry(attn, state, sliding_kv_g, next_carry, real_len: int) -> None:
 
 def _source_traceable(self) -> bool:
     # DS41F-0073: layer 20 as a full decoder source (ratio 1) runs its attention eagerly for now, so its consumers do too
-    return A3 and self.sparse_path and self.fused_indexer and self.compressor.compress_rate > 1
+    rate_ok = self.compressor.compress_rate > 1 or os.environ.get("JW_A3_RATE1", "0") == "1"  # jw: try the ratio-1 source
+    return A3 and self.sparse_path and self.fused_indexer and rate_ok
 
 
 def _source_prepare_chunk(self, state, real_len: int) -> None:
@@ -695,7 +749,22 @@ def _select_static_qtp(ix, q_latent, hidden_states, cos, sin, index_k, score_mas
     mask_rm = ttnn.to_layout(mask_p, ttnn.ROW_MAJOR_LAYOUT)
     if mask_p is not score_mask:
         ttnn.deallocate(mask_p)
+    _jd = getattr(ix, "_jw_dump", None)
+    if _jd:
+        import torch as _t
+        _raw = ttnn.get_device_tensors(logits)[0].cpu().to_torch().float()
+    if os.environ.get("JW_SCORE_CLAMP", "0") == "1":
+        logits = ttnn.clamp(logits, min=-3e4, max=3e4)
     logits = ttnn.add(logits, mask_rm)
+    if _jd:
+        _msk = ttnn.get_device_tensors(logits)[0].cpu().to_torch().float()
+        _sm = ttnn.get_device_tensors(score_mask)[0].cpu().to_torch().float()
+        _mr = ttnn.get_device_tensors(mask_rm)[0].cpu().to_torch().float()
+        _mp = _sm
+        _t.save(dict(raw=_raw.to(_t.bfloat16), masked=_msk.to(_t.bfloat16), score_mask=_sm.to(_t.bfloat16), mask_rm=_mr.to(_t.bfloat16),
+                     mask_p=_mp.to(_t.bfloat16), mask_p_is_score_mask=bool(mask_p is score_mask), kv_len=int(kv_len),
+                     chunk_start=int(kv_len - sp * S_l)), _jd)
+        ix._jw_dump = None
     return ttnn.experimental.topk_large_indices(logits, k=ix.topk, valid_length=kv_len)
 
 
@@ -804,6 +873,71 @@ def _window_indices_v41(self, seq_local: int):
     return dev
 
 
+def _jw_c0_parts(self, seq_local: int):
+    """jw (A3_CHUNK0 + INDEX_QTP): this chip's TP quarter of TtCSA's chunk-0 repack constants (permutation, sentinels)."""
+    parts = self.__dict__.setdefault("_jw_c0_part", {})
+    if seq_local not in parts:
+        parts[seq_local] = (
+            ttnn.mesh_partition(self._chunk0_perm(seq_local), dim=2, cluster_axis=self.tp_axis),
+            ttnn.mesh_partition(self._sentinel_block(seq_local), dim=2, cluster_axis=self.tp_axis),
+        )
+    return parts[seq_local]
+
+
+def jw_precreate_chunk0(self, seq_local: int) -> None:
+    """jw: every chunk-0 repack constant of this module, allocated BEFORE any trace capture (a persistent buffer allocated
+    after an earlier layer's capture can sit in that island's intermediates and be overwritten by its replay -> garbage
+    sparse indices -> the chunk-0 A2 replay hangs; DS4F-0262 class)."""
+    self._window_indices(seq_local)
+    self._chunk0_perm(seq_local)
+    self._sentinel_block(seq_local)
+    if (INDEX_QTP or INDEX_DEC_QTP) and self.tp_factor > 1:
+        _jw_c0_parts(self, seq_local)
+
+
+def jw_c0_idx_debug(self, h, outs, state, kv_bucket):
+    """jw debug (JW_C0_IDX): a source's chunk-0 top-k and packed sparse index rows, computed eagerly (no sparse_sdpa), checked
+    against the slab and the static per-row valid counts the repack assumes."""
+    import torch
+    from loguru import logger as _jl
+
+    q, q_latent, sliding_kv_g, _nc, entries, keys, cos, sin = outs[:8]
+    seq_len, seq_local = int(sliding_kv_g.shape[2]), int(q.shape[2])
+    idx = _select_static_qtp(self.indexer, q_latent, h, cos, sin, state.index_k, state.score_mask, kv_bucket=kv_bucket)
+    ent = ttnn.typecast(ttnn.add(ttnn.typecast(idx, ttnn.int32), seq_len), ttnn.uint32)
+    if ent.layout != ttnn.ROW_MAJOR_LAYOUT:
+        ent = ttnn.to_layout(ent, ttnn.ROW_MAJOR_LAYOUT)
+    self._window_indices(seq_local)
+    cat = ttnn.concat([self._window_idx_part[seq_local], ent], dim=3)
+    perm_p, sent_p = _jw_c0_parts(self, seq_local)
+    packed = ttnn.gather(ttnn.concat([cat, sent_p], dim=3), 3, index=perm_p)
+    U = lambda t: [ttnn.to_torch(x).to(torch.int64) & 0xFFFFFFFF for x in ttnn.get_device_tensors(t)]
+    raw, pk = U(idx), U(packed)
+    slab = int(state.slab_rm.shape[2])
+    W, K, rate, tp = self.sliding_window, self.indexer.topk, self.compressor.compress_rate, self.tp_factor
+    SENT = 0xFFFFFFFF
+    bad_rows, oob, worst = 0, 0, None
+    for i, (r_, p_) in enumerate(zip(raw, pk)):
+        sp_i, tp_i = i // tp, i % tp
+        rows = p_.reshape(-1, p_.shape[-1])
+        for lr in range(rows.shape[0]):
+            g = sp_i * seq_local + tp_i * (seq_local // tp) + lr
+            exp = min(W, g + 1) + min(K, (g + 1) // rate)
+            row = rows[lr]
+            nonsent = int((row != SENT).sum())
+            o = int(((row != SENT) & (row >= slab)).sum())
+            oob += o
+            if o or nonsent != exp:
+                bad_rows += 1
+                if worst is None:
+                    rr = r_.reshape(-1, r_.shape[-1])[lr]
+                    worst = (i, g, exp, nonsent, o, row[:8].tolist(), row[exp - 2:exp + 2].tolist(), rr[:6].tolist(),
+                             int((rr == SENT).sum()), int(rr[rr != SENT].max()) if bool((rr != SENT).any()) else -1)
+    _jl.warning(f"[jw c0idx] slab rows {slab} seq_len {seq_len} kv_bucket {kv_bucket} W {W} K {K} rate {rate} entry_count "
+                f"{state.entry_count}: rows with wrong valid count or out-of-slab {bad_rows}, out-of-slab entries {oob}; first "
+                f"(chip, grow, expected, nonsentinel, oob, head, around-exp, raw topk head, raw sentinels, raw max) {worst}")
+
+
 def _sparse_core_v41(self, q, topk_idx, cos, sin, slab_rm, *, seq_len: int, chunk0: bool = False):
     """TtCSA._sparse_core, taking an INDEX_QTP top-k (already this chip's TP quarter of the rows) as is: the window
     indices' matching quarter is concatenated and the TP partition of the index rows is skipped; the rest is unchanged.
@@ -813,8 +947,12 @@ def _sparse_core_v41(self, q, topk_idx, cos, sin, slab_rm, *, seq_len: int, chun
         (INDEX_QTP or INDEX_DEC_QTP) and self.tp_factor > 1 and int(topk_idx.shape[2]) * self.tp_factor == seq_local
     ):
         return _tt_csa_sparse_core(self, q, topk_idx, cos, sin, slab_rm, seq_len=seq_len, chunk0=chunk0)
-    assert not chunk0, "INDEX_QTP: chunk 0 stays on the full-row path"
     heads_local = self.num_heads // self.tp_factor
+    def _os(name):  # jw debug (JW_C0_OPSYNC=1, chunk 0): drain after each op, log it -- the last line names a hang
+        if chunk0 and os.environ.get("JW_C0_OPSYNC", "0") == "1" and self.__dict__.get("_jw_os_on", False):
+            from loguru import logger as _jl
+            ttnn.synchronize_device(q.device())
+            _jl.warning(f"[jw c0op] {type(self).__name__} {name} done")
     assert heads_local % ttnn.TILE_SIZE != 0, "INDEX_QTP assumes the head->seq transpose (V4.1: 16 heads a chip)"
     ent = ttnn.typecast(topk_idx, ttnn.int32)
     ent = ttnn.add(ent, seq_len)  # entries start at slab row S
@@ -823,15 +961,29 @@ def _sparse_core_v41(self, q, topk_idx, cos, sin, slab_rm, *, seq_len: int, chun
         ent = ttnn.to_layout(ent, ttnn.ROW_MAJOR_LAYOUT)
     self._window_indices(seq_local)
     idx = ttnn.concat([self._window_idx_part[seq_local], ent], dim=3)  # [1, 1, S_l / tp, 128 + topk]
+    if chunk0:
+        # jw (A3_CHUNK0 + INDEX_QTP): TtCSA's chunk-0 repack on this chip's TP quarter of the rows -- the same static
+        # permutation / sentinel constants, TP-partitioned like the window indices (built in the pre-capture warm-up)
+        perm_p, sent_p = _jw_c0_parts(self, seq_local)
+        cat = ttnn.concat([idx, sent_p], dim=3)
+        ttnn.deallocate(idx)
+        idx = ttnn.gather(cat, 3, index=perm_p)
+        ttnn.deallocate(cat)
+    _os("pack")
+    _links = self.ccl_num_links
+    if getattr(self, "_jw_eager", False):  # jw JW_C0_EAGER_A2: an eager-only all-to-all program (never in a trace)
+        _links = 1 if _links != 1 else 2
     q = ttnn.experimental.all_to_all_async_generic(
         q,
         in_dim=1,
         out_dim=2,
-        num_links=self.ccl_num_links,
+        num_links=_links,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=self.tp_axis,
     )
+    _os("a2a_q")
     q_rm = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
+    _os("q_rm")
     out = ttnn.transformer.sparse_sdpa(
         q_rm,
         slab_rm,
@@ -843,15 +995,17 @@ def _sparse_core_v41(self, q, topk_idx, cos, sin, slab_rm, *, seq_len: int, chun
         cache_batch_idx=0,
         attention_sink=self._sink_column(True),
     )
+    _os("sparse_sdpa")
     out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
     out = ttnn.experimental.all_to_all_async_generic(
         out,
         in_dim=2,
         out_dim=1,
-        num_links=self.ccl_num_links,
+        num_links=_links,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=self.tp_axis,
     )
+    _os("a2a_out")
     nope_dim = self.head_dim - self.rope_head_dim
     nope = ttnn.slice(out, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
     rope = ttnn.slice(out, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
@@ -867,7 +1021,7 @@ def _source_forward_attn(
     (A3_CHUNK0, DS41F-0073): the A2c0 variant -- the index rows repacked for chunk 0 (TtCSA._chunk0_pack)."""
     assert A3_CHUNK0 or not chunk0, "V4.1 runs chunk 0 eagerly (path B) unless PREFILL_V41_A3_CHUNK0"
     q, q_latent, sliding_kv_g, _nc, entries, keys, cos, sin = outs[:8]
-    select = _select_static_qtp if (INDEX_QTP and not chunk0 and self.tp_factor > 1) else None
+    select = _select_static_qtp if (INDEX_QTP and self.tp_factor > 1) else None  # jw: chunk 0 too (QTP-aware repack)
     if select is not None:
         idx = select(
             self.indexer, q_latent, hidden_states, cos, sin, state.index_k, state.score_mask, kv_bucket=kv_bucket
@@ -919,10 +1073,12 @@ def _swa_traceable(self) -> bool:
 
 
 def _swa_forward_attn(self, hidden_states, outs, state, real_len: int, chunk0: bool = False, **_kw):
-    assert not chunk0, "V4.1 runs chunk 0 eagerly"
+    # jw (A3_CHUNK0): chunk 0 on its own A2c0 island too -- _attention's kv_actual == 0 branch, the same ops the eager chunk-0
+    # path runs (the carry columns masked by the static _carry_cols block), so chunk 0 runs no eager attention at all
+    assert A3_CHUNK0 or not chunk0, "V4.1 runs chunk 0 eagerly unless PREFILL_V41_A3_CHUNK0"
     q, sliding_kv, _e, _m, cos, sin = outs
     attn, next_carry, sliding_kv_g = self._attention(
-        q, sliding_kv, None, None, cos, sin, carry=state.sliding_carry, kv_actual=1, real_len=real_len
+        q, sliding_kv, None, None, cos, sin, carry=state.sliding_carry, kv_actual=0 if chunk0 else 1, real_len=real_len
     )
     return self._o_proj(attn), next_carry, sliding_kv_g
 
@@ -936,7 +1092,7 @@ def _swa_epilogue_chunk(self, state, outs, a2, export, real_len: int) -> None:
 V41SWA.traceable = _swa_traceable
 V41SWA.forward_attn = _swa_forward_attn
 V41SWA.epilogue_chunk = _swa_epilogue_chunk
-V41SWA.supports_chunk0_island = False
+V41SWA.supports_chunk0_island = A3_CHUNK0  # jw
 V41SWA.capacity_buckets = lambda self, state, seq_local: []
 V41CSA.traceable = _source_traceable
 V41CSA.prepare_chunk = _source_prepare_chunk
@@ -1233,6 +1389,9 @@ class V41CSAReindex(_V41QStem, TtCSA):
         return state
 
     def traceable(self) -> bool:
+        # jw: JW_A3_REINDEX=1 -- consumer A1 + a source-style A2 (its own indexer over its source's keys / score mask)
+        if os.environ.get("JW_A3_REINDEX", "0") == "1":
+            return A3 and PATH_A and self.sparse_path and self.source.traceable()
         return False  # eager attention between the mHC / MoE islands (no A3 for the decoder yet)
 
     def precreate_shared_masks(self, state) -> None:
@@ -1562,3 +1721,77 @@ def _select_indices_fused_v41(
 
 TtCSAIndexer._chunk_cut_mask = _chunk_cut_mask_v41
 TtCSAIndexer.select_indices_fused = _select_indices_fused_v41
+
+
+# ---- jw: path A3 for the V4.1 Reindex layers (JW_A3_REINDEX=1) --------------------------------------------------------------
+# A Reindex layer's queries sit at the same positions as its source's (layer 20), so the source's score mask -- updated by the
+# source's own glue this chunk (zeros + the ratio-aware cut) -- is exactly the visibility its scorer needs. Hence: A1 = the
+# consumer's stems (+ the query latent the indexer needs), glue = the consumer's slab writes, A2 = the source's static scorer
+# with THIS layer's indexer over the source's index keys / mask, then the sparse core over the source's slab; the epilogue
+# publishes (state, top-k) like a source so the three consumers that follow read it.
+def _rdx_capacity_buckets(self, state, seq_local: int) -> list:
+    return []
+
+
+def _rdx_forward_pre(self, hidden_states, state, real_len: int, _t=None):
+    cos, sin = self._rope_gather(self._slab_rope, self._rope_index(self._slab_index, state.kv_actual))
+    q, q_latent = self._q_stem(hidden_states, cos, sin, return_latent=True)
+    sliding_kv = self._kv_stem(hidden_states, cos, sin)
+    if self.sp_factor > 1:
+        sliding_kv = ttnn.experimental.all_gather_async(
+            sliding_kv,
+            dim=2,
+            multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.sp_axis),
+            barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.sp_axis),
+            num_links=self.ccl_num_links,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=self.tp_ccl_topology,
+            cluster_axis=self.sp_axis,
+        )
+    seq_len = hidden_states.shape[2] * self.sp_factor
+    start, end = self._carry_index[self._carry_key(real_len)]
+    next_carry = ttnn.slice(sliding_kv, start, end, slice_dim=2, num_devices=seq_len // self.sliding_window)
+    kv_rm = self._rm_pieces(sliding_kv, int(sliding_kv.shape[2]), ttnn.bfloat16)[0]
+    carry_rm = self._rm_pieces(state.sliding_carry, self.sliding_window, ttnn.bfloat16)[0]
+    return q, sliding_kv, next_carry, cos, sin, kv_rm, carry_rm, q_latent
+
+
+def _rdx_glue_chunk(self, state, outs, real_len: int, export=None, src_state=None) -> None:
+    return V41CSAConsumer.glue_chunk(self, state, tuple(outs[:7]), real_len, export, src_state=src_state)
+
+
+def _rdx_forward_attn(self, hidden_states, outs, state, real_len: int, src_state=None, chunk0: bool = False, kv_bucket=None, **_kw):
+    q, sliding_kv_g, _nc, cos, sin = outs[:5]
+    q_latent = outs[7]
+    select = _select_static_qtp if (INDEX_QTP and self.tp_factor > 1) else None  # jw: chunk 0 too (QTP-aware repack)
+    if select is not None:
+        idx = select(self.indexer, q_latent, hidden_states, cos, sin, src_state.index_k, src_state.score_mask, kv_bucket=kv_bucket)
+    else:
+        idx = self.indexer.select_indices_static(
+            q_latent, hidden_states, cos, sin, src_state.index_k, src_state.score_mask, kv_bucket=kv_bucket
+        )
+    attn = self._sparse_core(q, idx, cos, sin, src_state.slab_rm, seq_len=sliding_kv_g.shape[2], chunk0=chunk0)
+    return self._o_proj(attn), idx
+
+
+def _rdx_epilogue_chunk(self, state, outs, a2, export, real_len: int) -> None:
+    assert export is None
+    sh = self.source.shared
+    assert sh.get("path") == "A3", (
+        f"a traced Reindex chunk needs its source's traced chunk first: source {type(self.source).__name__} "
+        f"path {sh.get('path')} keys {sorted(sh)} entry_count {sh.get('entry_count')} kv {state.kv_actual}"
+    )
+    state.kv_actual += int(real_len)
+    state.entry_count = sh["entry_count"]
+    _a3_carry(self, state, outs[1], outs[2], real_len)
+    self.shared = dict(path="A3", idx=a2[1], state=sh["state"], entry_count=sh["entry_count"])
+
+
+V41CSAReindex.capacity_buckets = _rdx_capacity_buckets
+V41CSAReindex.precreate_constants = V41CSAConsumer.precreate_constants
+V41CSAReindex.prepare_chunk = V41CSAConsumer.prepare_chunk
+V41CSAReindex.forward_pre = _rdx_forward_pre
+V41CSAReindex.glue_chunk = _rdx_glue_chunk
+V41CSAReindex.forward_attn = _rdx_forward_attn
+V41CSAReindex.epilogue_chunk = _rdx_epilogue_chunk
+V41CSAReindex.supports_chunk0_island = A3_CHUNK0  # jw: as the source / consumers (TtCSA defaults it on)

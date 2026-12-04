@@ -29,6 +29,17 @@ import torch
 
 import ttnn
 
+
+def _jw_prope_ok(t):
+    import os as _os
+
+    return (
+        _os.environ.get("V41_PARTIAL_ROPE", "0") == "1"
+        and t.dtype == ttnn.bfloat16
+        and t.layout == ttnn.TILE_LAYOUT
+        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
+
 _RAGGED_FULL_CUT = (
     os.environ.get("PREFILL_RAGGED_FULL_CUT", "1") == "1"
 )  # DS4F-0300: full-width cut on a ragged chunk (default on: bit-exact, v3)
@@ -570,7 +581,14 @@ class TtCSAIndexer(_TtHCABase):
         mask_rm = ttnn.to_layout(mask, ttnn.ROW_MAJOR_LAYOUT)
         if mask is not score_mask:
             ttnn.deallocate(mask)
-        logits = ttnn.add(logits, mask_rm)
+        try:
+            logits = ttnn.add(logits, mask_rm)
+        except Exception:  # jw debug
+            from loguru import logger as _lg
+            _lg.error(f"[jw c0dbg] add: logits {tuple(logits.shape)} {logits.layout} {logits.dtype} mask_rm {tuple(mask_rm.shape)} "
+                      f"{mask_rm.layout} score_mask {tuple(score_mask.shape)} index_k {tuple(index_k.shape)} kv_len {kv_len} "
+                      f"kv_bucket {kv_bucket} S_l {S_l} sp {sp} topk {self.topk} q {tuple(q.shape)}")
+            raise
         return ttnn.experimental.topk_large_indices(logits, k=self.topk, valid_length=kv_len)
 
     def _chunk_cut_mask_tile(self, seq_local: int, n_cols: int, cache: bool = True):
@@ -1372,7 +1390,7 @@ class TtCSA(TtHCA):
                 q,
                 in_dim=1,
                 out_dim=2,
-                num_links=self.ccl_num_links,
+                num_links=((1 if self.ccl_num_links != 1 else 2) if getattr(self, "_jw_eager", False) else self.ccl_num_links),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cluster_axis=self.tp_axis,
             )
@@ -1395,11 +1413,15 @@ class TtCSA(TtHCA):
                 out,
                 in_dim=2,
                 out_dim=1,
-                num_links=self.ccl_num_links,
+                num_links=((1 if self.ccl_num_links != 1 else 2) if getattr(self, "_jw_eager", False) else self.ccl_num_links),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cluster_axis=self.tp_axis,
             )
         nope_dim = self.head_dim - self.rope_head_dim
+        if _jw_prope_ok(out):  # jw: in-place un-RoPE on the rope tiles only (bit-identical)
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            return partial_rope_(out, cos, ttnn.neg(sin), self.trans_mat)
         nope = ttnn.slice(out, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
         rope = ttnn.slice(out, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
         rope = ttnn.experimental.rotary_embedding_llama(rope, cos, ttnn.neg(sin), self.trans_mat, is_decode_mode=False)
@@ -1516,7 +1538,7 @@ class TtCSA(TtHCA):
                 q,
                 in_dim=1,
                 out_dim=2,
-                num_links=self.ccl_num_links,
+                num_links=((1 if self.ccl_num_links != 1 else 2) if getattr(self, "_jw_eager", False) else self.ccl_num_links),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cluster_axis=self.tp_axis,
             )  # [1, H, S_l/tp, Dh]
@@ -1539,11 +1561,15 @@ class TtCSA(TtHCA):
                 out,
                 in_dim=2,
                 out_dim=1,
-                num_links=self.ccl_num_links,
+                num_links=((1 if self.ccl_num_links != 1 else 2) if getattr(self, "_jw_eager", False) else self.ccl_num_links),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cluster_axis=self.tp_axis,
             )  # back to [1, H_l, S_l, Dh]
         nope_dim = self.head_dim - self.rope_head_dim
+        if _jw_prope_ok(out):  # jw: in-place un-RoPE on the rope tiles only (bit-identical)
+            from models.demos.deepseek_v3_d_p.tt.v41.jw_prope import partial_rope_
+
+            return partial_rope_(out, cos, ttnn.neg(sin), self.trans_mat), next_carry, sliding_kv
         nope = ttnn.slice(out, [0, 0, 0, 0], [batch, heads_local, seq_local, nope_dim])
         rope = ttnn.slice(out, [0, 0, 0, nope_dim], [batch, heads_local, seq_local, self.head_dim])
         rope = ttnn.experimental.rotary_embedding_llama(rope, cos, ttnn.neg(sin), self.trans_mat, is_decode_mode=False)
