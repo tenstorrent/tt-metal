@@ -51,25 +51,37 @@ import pytest
 # Explicit opt-in is available before importing any device harness modules.
 _CODEGEN_HOST_ONLY = "--codegen-host-only" in sys.argv
 
-from helpers.chip_architecture import cli_flag_given
-from helpers.target_config import is_ttsim, simulator_path
-from ttsim_error import parse_ttsim_error
-
-# Gate on --run-simulator so a set simulator path doesn't force a ttsim init on silicon runs,
-# and skip --compile-producer (it only compiles ELFs and never talks to a device). xdist workers
-# inherit env vars but not the controller's argv, so trust the env var when PYTEST_XDIST_WORKER
-# is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
-_SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
-_SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
-    cli_flag_given("--run-simulator") and not cli_flag_given("--compile-producer")
-)
-if not _CODEGEN_HOST_ONLY and _SHOULD_RUN_SIMULATOR and is_ttsim(_SIMULATOR_PATH):
-    from ttexalens import tt_exalens_init as _tt_exalens_init
 
-    _tt_exalens_init.init_ttexalens(simulation_directory=_SIMULATOR_PATH)
+if _CODEGEN_HOST_ONLY:
+    # Host-only checks load this file by path from the test directory, where the
+    # harness modules below are not importable (an arch subdirectory such as
+    # quasar/), and they use no simulator.
+    _SIMULATOR_PATH = None
+    _SHOULD_RUN_SIMULATOR = False
+
+    def parse_ttsim_error(_text):
+        return None
+
+else:
+    from helpers.chip_architecture import cli_flag_given
+    from helpers.target_config import is_ttsim, simulator_path
+    from ttsim_error import parse_ttsim_error
+
+    # Gate on --run-simulator so a set simulator path doesn't force a ttsim init on silicon runs,
+    # and skip --compile-producer (it only compiles ELFs and never talks to a device). xdist workers
+    # inherit env vars but not the controller's argv, so trust the env var when PYTEST_XDIST_WORKER
+    # is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
+    _SIMULATOR_PATH = simulator_path() or None
+    _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
+        cli_flag_given("--run-simulator") and not cli_flag_given("--compile-producer")
+    )
+    if _SHOULD_RUN_SIMULATOR and is_ttsim(_SIMULATOR_PATH):
+        from ttexalens import tt_exalens_init as _tt_exalens_init
+
+        _tt_exalens_init.init_ttexalens(simulation_directory=_SIMULATOR_PATH)
 
 # tt_llk_perf lives in tools/python, outside the test tree, so it goes on sys.path before the helpers import it.
 # LLK_HOME wins when set, matching init_llk_home() further down.
