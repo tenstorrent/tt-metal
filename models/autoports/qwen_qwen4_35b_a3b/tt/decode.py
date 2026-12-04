@@ -98,6 +98,9 @@ class DecodeStack:
             fns.append(lambda ex: self._build("head", ex))
             keys.append(("head", None))
         # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
+        # pass 2 of build_programs shows each program only the L1 tensors of the programs built before it, but the pools
+        # of later program kinds (QSA, head) were allocated lower in pass 1: every program also sees every pool
+        fns = [lambda ex, f=f: f(lambda: ex() + self._pool_tensors()) for f in fns]
         hs = build_programs(fns)
         self.keys = keys  # (kind, L) per program, in run order
         for (kind, L), h in zip(keys, hs):
@@ -113,6 +116,12 @@ class DecodeStack:
                 set_ring(h.ple, state.ple_rings, pos=[int(p) for p in state.pos[0, : len(state.ple_rings)]])
             else:
                 self.handles[L] = h
+
+    def _pool_tensors(self) -> list:
+        """the pooled L1 tensors of every program kind"""
+        if isinstance(self.pools, _NoPool):
+            return []
+        return [t for pool in self.pools.values() for t in pool.values()]
 
     def _build(self, L, l1_extra, ple=False):
         mesh, B, state, tiny, probe = self.mesh, self.B, self.state, self.tiny, self.probe
