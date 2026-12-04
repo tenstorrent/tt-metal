@@ -43,6 +43,7 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from . import ops_magi2 as _om
 from .ops_magi2 import SPARSE_BLOCK, RefinerWindowLayout, refiner_window_attention
 from .reference_magi2 import RefinerWindowGeometry
 
@@ -167,6 +168,11 @@ if _FAST and os.environ.get("MAGI2_RF_A73", "1") == "1":
     RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "1") == "1"
     if not _g:
         RF["grid"] = (11, 10)
+# a73 "wsplit": sparse_ring_sdpa's cores get equal work (kept K blocks + unit cost) instead of equal unit counts
+# (ops_magi2.WSPLIT, RefinerWindowLayout.core_units, TT_SPARSE_RING_CORE_UNITS; GQA share only). The same units, each
+# computed alike on another core: bit-identical. MAGI2_RF_WSPLIT=1, MAGI2_RF_WSPLIT_CAP (units per core, default 42).
+_om.WSPLIT["on"] = os.environ.get("MAGI2_RF_WSPLIT", "0") == "1"
+_om.WSPLIT["cap"] = int(os.environ.get("MAGI2_RF_WSPLIT_CAP", "42"))
 
 
 def _set_chains() -> None:

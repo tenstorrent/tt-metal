@@ -317,6 +317,59 @@ class MultiHeadMoEDense:
 # ---------------------------------------------------------------- refiner block-window attention
 
 
+def core_unit_split(costs: list[int], cores: int, cap: int) -> list[int] | None:
+    """a73: unit counts per core (contiguous runs, each 1 ... cap units) with the least largest summed cost: binary
+    search on the bound, greedy fill; None if it cannot give every core a unit."""
+    if len(costs) < cores:
+        return None
+
+    def parts(t):
+        out, cur, k = [], 0, 0
+        for c in costs:
+            if k > 0 and (cur + c > t or k >= cap):
+                out.append(k)
+                cur, k = 0, 0
+            cur += c
+            k += 1
+        out.append(k)
+        return out
+
+    lo, hi = max(costs) - 1, sum(costs)
+    if len(parts(hi)) > cores:  # the cap alone needs more cores
+        return None
+    while hi - lo > 1:
+        m = (lo + hi) // 2
+        if len(parts(m)) <= cores:
+            hi = m
+        else:
+            lo = m
+    p = parts(hi)
+    while len(p) < cores:  # split the largest run until every core has one
+        i = max(range(len(p)), key=lambda j: p[j])
+        if p[i] < 2:
+            return None
+        p[i : i + 1] = [p[i] // 2, p[i] - p[i] // 2]
+    return p
+
+
+# a73 "wsplit": sparse_ring_sdpa cores get equal work instead of equal unit counts (TT_SPARSE_RING_CORE_UNITS from
+# RefinerWindowLayout.core_units; GQA share only). "cap": at most this many units per core (the even split's pass
+# count stays when cap <= passes x slots). Set by transformer_magi2_refiner (MAGI2_RF_WSPLIT, MAGI2_RF_WSPLIT_CAP).
+WSPLIT = {"on": False, "cap": 42}
+
+
+def _set_core_units(routing: dict, q, k, gqa: bool, program_config) -> None:
+    val = ""
+    lay = routing.get("_layout")
+    if WSPLIT["on"] and lay is not None and gqa and os.environ.get("TT_SPARSE_RING_GQA_SHARE", "0") == "1":
+        g = program_config.compute_with_storage_grid_size
+        key = ("_wsplit", q.shape[1], q.shape[1] // k.shape[1], g.x * g.y, WSPLIT["cap"])
+        if key not in routing:
+            routing[key] = lay.core_units(key[1], key[2], key[3], key[4]) or ""
+        val = routing[key]
+    os.environ["TT_SPARSE_RING_CORE_UNITS"] = val
+
+
 class RefinerWindowLayout:
     """Device row layout and block mask for the refiner's window attention on `sparse_ring_sdpa`.
 
@@ -513,6 +566,37 @@ class RefinerWindowLayout:
         self.shard_work = [round(float(w) / float(W.mean()), 3) for w in W]
         return start, count, window_of_block
 
+    def core_units(self, heads: int, share: int, cores: int, cap: int) -> str | None:
+        """a73 "wsplit": sparse_ring_sdpa's per-core unit counts for TT_SPARSE_RING_CORE_UNITS, one list per shard:
+        the op's flat units (GQA-share order, each side unit at its share_side_unit position) cut into `cores`
+        contiguous runs of at most `cap` units with the least largest work, a unit's work being its kept K blocks
+        (its mask row) plus the op's fixed unit cost (sparse_balance::kUnitCost = 24). None without GQA sharing."""
+        if share <= 1:
+            return None
+        n_side = len(self.side_local) if self.side else 0
+        nqc = self.bps + n_side
+        n = share * nqc
+        ns = share * n_side
+        pos = [((2 * j + 1) * n) // (2 * ns) for j in range(ns)]
+        side_at = {p: j for j, p in enumerate(pos)}
+        chunk_of = []  # q chunk of each position rg of a kv group (share_side_unit)
+        before = 0
+        for rg in range(n):
+            if rg in side_at:
+                chunk_of.append(self.bps + side_at[rg] // share)
+                before += 1
+            else:
+                chunk_of.append((rg - before) // share)
+        lists = []
+        for s in range(self.sp):
+            kept = self.mask[s, 0].sum(-1).tolist()  # per mask row (q chunk; side rows at bps + j)
+            costs = [int(kept[c]) + 24 for c in chunk_of] * (heads // share)
+            p = core_unit_split(costs, cores, cap)
+            if p is None:
+                return None
+            lists.append(",".join(str(k) for k in p))
+        return ";".join(lists)
+
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:
         """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""
         out = torch.zeros(x.shape[0], self.padded_len, x.shape[-1], dtype=x.dtype)
@@ -540,7 +624,7 @@ class RefinerWindowLayout:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        out = {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        out = {"block_mask": mask, "block_counts": counts, "_block": self.block, "_layout": self}
         if self.side:
             # a63: page table of the text blocks' local block offsets (paged_fill_cache of the merged text rows)
             pt = torch.tensor([self.side_local], dtype=torch.int32)
@@ -603,6 +687,7 @@ def refiner_window_attention(
     side_kw = {}
     if side is not None:
         side_kw = side_inputs(q, side, ccl_manager, sp_axis)
+    _set_core_units(routing, q, k, gqa, program_config)
     out = ttnn.transformer.sparse_ring_sdpa(
         q,
         k,
@@ -626,6 +711,7 @@ def refiner_window_attention(
         block_counts=routing["block_counts"],
         **side_kw,
     )
+    os.environ["TT_SPARSE_RING_CORE_UNITS"] = ""  # a73: wsplit for this call only
     if side is None:
         return out
     ttnn.deallocate(side_kw["side_q"])

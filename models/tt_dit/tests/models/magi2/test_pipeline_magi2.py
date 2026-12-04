@@ -1690,6 +1690,10 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["kv1"] = "kv1" in toks  # a73: K and V reads of a piece under one barrier
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
+    # a73: wsplit (cores get equal attention work, GQA share only), wcap<N> (at most N units per core)
+    om.WSPLIT["on"] = "wsplit" in toks
+    om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 42)
+
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
     om.SIDE_CFG["fuse"] = "sidefuse" in toks  # a66: side stats inline + one merge kernel
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
@@ -1950,6 +1954,12 @@ def test_refiner_attn_bench(mesh_device):
                                                               math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
             kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))
             assert kvh == h or h // kvh == H // 2, (h, kvh)  # GQA: the refiner's group of 4
+            # a73: ws=1 (cores get equal work, GQA share only), wcap (units per core at most)
+            cu = ""
+            if var.get("ws") == "1" and kvh < h and var.get("sh") == "1":
+                cu = rows.core_units(h, h // kvh, gx * gy, int(var.get("wcap", 42))) or ""
+                logger.info(f"ATTN BENCH wsplit {tag}: shard 0 units {cu.split(';')[0] if cu else 'none'}")
+            os.environ["TT_SPARSE_RING_CORE_UNITS"] = cu
             dev = []
             for t, nh in ((q_t, h), (k_t if kvh == h else k_kv, kvh), (v_t if kvh == h else v_kv, kvh)):
                 host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdlib>
+#include <string>
+#include <vector>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
@@ -62,6 +64,46 @@ inline uint32_t sparse_ring_diag() {
 inline bool sparse_ring_kv_onebar() {
     const char* e = std::getenv("TT_SPARSE_RING_KV_ONEBAR");
     return e != nullptr && e[0] == '1';
+}
+
+// a73 "wsplit": the cores' unit counts per sequence shard instead of the even split, so each core gets the same work
+// rather than the same number of units (window blocks at the frame edges keep fewer neighbours).
+// TT_SPARSE_RING_CORE_UNITS="n,n,...;n,n,...": one list per shard (the device's coordinate on the ring axis), one count
+// per worker core in flat order, each list summing to the device's units; anything else falls back to the even split.
+// Default unset; keyed in the program hash (the string).
+inline std::string sparse_ring_core_units_env() {
+    const char* e = std::getenv("TT_SPARSE_RING_CORE_UNITS");
+    return e != nullptr ? std::string(e) : std::string();
+}
+
+inline std::vector<std::vector<uint32_t>> sparse_ring_core_units() {
+    std::vector<std::vector<uint32_t>> lists;
+    const std::string s = sparse_ring_core_units_env();
+    if (s.empty()) {
+        return lists;
+    }
+    lists.emplace_back();
+    uint32_t v = 0;
+    bool any = false;
+    for (const char c : s) {
+        if (c >= '0' && c <= '9') {
+            v = v * 10 + static_cast<uint32_t>(c - '0');
+            any = true;
+        } else if (c == ',' || c == ';') {
+            if (any) {
+                lists.back().push_back(v);
+            }
+            v = 0;
+            any = false;
+            if (c == ';') {
+                lists.emplace_back();
+            }
+        }
+    }
+    if (any) {
+        lists.back().push_back(v);
+    }
+    return lists;
 }
 
 namespace detail {
