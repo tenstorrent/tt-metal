@@ -410,24 +410,58 @@ ALWI void op_attend(uint32_t nch, bool masked) {
     tts(3);
     cb_wait_front(CB_MX, 1);
     // P = exp(S - m)
-    for (uint32_t i = 0; i < nch; ++i) {
-        cb_reserve_back(CB_P, 1);
-        cb_reserve_back(CB_E, 1);
+#if QSA_W2
+    if (nch <= 3) {  // W2: all chunks in one DST acquire (m in DST 3): one init per op, one pack sync
+        cb_reserve_back(CB_P, nch);
+        cb_reserve_back(CB_E, nch);
         tile_regs_acquire();
-        load(CB_S, i, 0);
-        load(CB_MX, 0, 1);
+        reconfig_data_format_srca(CB_S);
+        copy_init(CB_S);
+        for (uint32_t i = 0; i < nch; ++i) {
+            copy_tile(CB_S, i, i);
+        }
+        load(CB_MX, 0, 3);
         sfpu_sub_bcast_col_init();
-        sfpu_sub_bcast_col(0, 1, VectorMode::R);
+        for (uint32_t i = 0; i < nch; ++i) {
+            sfpu_sub_bcast_col(i, 3, VectorMode::R);
+        }
         exp_tile_init();
-        exp_tile(0, VectorMode::R);
+        for (uint32_t i = 0; i < nch; ++i) {
+            exp_tile(i, VectorMode::R);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_P);
-        pack_to(0, CB_E);
+        pack_reconfig_data_format(CB_P);
+        for (uint32_t i = 0; i < nch; ++i) {
+            pack_tile(i, CB_P);
+        }
+        pack_reconfig_data_format(CB_E);
+        for (uint32_t i = 0; i < nch; ++i) {
+            pack_tile(i, CB_E);
+        }
         tile_regs_release();
-        cb_push_back(CB_P, 1);
-        cb_push_back(CB_E, 1);
-    }
+        cb_push_back(CB_P, nch);
+        cb_push_back(CB_E, nch);
+    } else
+#endif
+        for (uint32_t i = 0; i < nch; ++i) {
+            cb_reserve_back(CB_P, 1);
+            cb_reserve_back(CB_E, 1);
+            tile_regs_acquire();
+            load(CB_S, i, 0);
+            load(CB_MX, 0, 1);
+            sfpu_sub_bcast_col_init();
+            sfpu_sub_bcast_col(0, 1, VectorMode::R);
+            exp_tile_init();
+            exp_tile(0, VectorMode::R);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, CB_P);
+            pack_to(0, CB_E);
+            tile_regs_release();
+            cb_push_back(CB_P, 1);
+            cb_push_back(CB_E, 1);
+        }
     // l = rowsum P
     cb_wait_front(CB_E, nch);
     cb_reserve_back(CB_L, 1);

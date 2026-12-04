@@ -75,6 +75,7 @@ N_SEM = 7
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
 W4 = int(os.environ.get("QSA_W4", "0"))
+W2 = int(os.environ.get("QSA_W2", "0"))  # attention exp of <= 3 chunks in one DST acquire (qsa_compute.hpp)
 SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 
 # CB groups: the members of one group share an L1 region (lifetimes: prologue | score | attention / combine)
@@ -250,7 +251,7 @@ class QsaStage:
                 ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
                 for name, dt, page, _ in g]))  # fmt: skip
         defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
-        defines += [("QSA_RED_MODE", str(RED_MODE)), ("QSA_W4", str(W4))]
+        defines += [("QSA_RED_MODE", str(RED_MODE)), ("QSA_W4", str(W4)), ("QSA_W2", str(W2))]
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":
@@ -418,6 +419,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_KC_PAGES {KC_PAGES}")
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
+            lines.append(f"#define QSA_W2 {W2}")
             lines.append("#define QSA_ONE_STEP 1")
             if "sel" in self.t:  # the selection dump (tests): QsaStage.alloc(debug_sel=True)
                 lines.append("#define QSA_DEBUG_SEL 1")

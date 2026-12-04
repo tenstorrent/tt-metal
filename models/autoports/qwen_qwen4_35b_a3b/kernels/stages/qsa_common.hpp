@@ -83,6 +83,10 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 // contributors write the final page ids straight into the attention cores' SCR_SELL (not only the owner's list) and
 // the attention cores read their first partial's Q before barrier 2: no dependent reads between barrier 2 and the
 // gathers
+// W2 (define QSA_W2, env QSA_W2): the attention's P = exp(S - m) of <= 3 chunks in one DST acquire
+#ifndef QSA_W2
+#define QSA_W2 0
+#endif
 #ifndef QSA_W4
 #define QSA_W4 0
 #endif
