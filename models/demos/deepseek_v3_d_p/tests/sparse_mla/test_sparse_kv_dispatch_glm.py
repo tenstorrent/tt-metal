@@ -18,6 +18,7 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
     GLM_1M_START,
     glm_1m_topk,
@@ -25,7 +26,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 )
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 

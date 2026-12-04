@@ -23,7 +23,11 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload, moe_block_split_rows, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import (
+    moe_block_fabric_payload,
+    moe_block_split_rows,
+    moe_block_words_slab,
+)
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
