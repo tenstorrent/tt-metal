@@ -1,0 +1,230 @@
+---
+# Merge Gate LLK perf, blackhole measure legs: the L1_TO_L1 perf sweep in four
+# groups on one p150b each (llk_perf_merge_gate_tests.yaml). Each leg publishes
+# the measurements it wrote under perf_data/runs. The comparison against the
+# merge baseline is a separate slice; it needs tenstorrent/torrentci#5057.
+jobs:
+  - id: llk-perf-merge-gate-p150b-g1
+    name: LLK perf merge gate p150b (1/4)
+    description: "Measure group 1 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: blackhole
+      - name: SPEED_OF_LIGHT
+        value: 'false'
+      - name: LLK_PERF_RUN_TYPES
+        value: L1_TO_L1
+      - name: PIPELINE
+        value: merge_baseline
+      - name: TT_LLK_DISABLE_ASSERTS
+        value: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-1
+          path: perf-data.tar
+          content-type: application/x-tar
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        # Same limit as GitHub's leg, so a sweep over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - cd tt_metal/tt-llk && ./tests/run_llk_perf_blackhole.sh 1 4
+      - id: stage-data
+        kind: shell
+        shell:
+          run:
+            - tar -cf perf-data.tar -C tt_metal/tt-llk/perf_data/runs .
+  - id: llk-perf-merge-gate-p150b-g2
+    name: LLK perf merge gate p150b (2/4)
+    description: "Measure group 2 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: blackhole
+      - name: SPEED_OF_LIGHT
+        value: 'false'
+      - name: LLK_PERF_RUN_TYPES
+        value: L1_TO_L1
+      - name: PIPELINE
+        value: merge_baseline
+      - name: TT_LLK_DISABLE_ASSERTS
+        value: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-2
+          path: perf-data.tar
+          content-type: application/x-tar
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        # Same limit as GitHub's leg, so a sweep over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - cd tt_metal/tt-llk && ./tests/run_llk_perf_blackhole.sh 2 4
+      - id: stage-data
+        kind: shell
+        shell:
+          run:
+            - tar -cf perf-data.tar -C tt_metal/tt-llk/perf_data/runs .
+  - id: llk-perf-merge-gate-p150b-g3
+    name: LLK perf merge gate p150b (3/4)
+    description: "Measure group 3 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: blackhole
+      - name: SPEED_OF_LIGHT
+        value: 'false'
+      - name: LLK_PERF_RUN_TYPES
+        value: L1_TO_L1
+      - name: PIPELINE
+        value: merge_baseline
+      - name: TT_LLK_DISABLE_ASSERTS
+        value: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-3
+          path: perf-data.tar
+          content-type: application/x-tar
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        # Same limit as GitHub's leg, so a sweep over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - cd tt_metal/tt-llk && ./tests/run_llk_perf_blackhole.sh 3 4
+      - id: stage-data
+        kind: shell
+        shell:
+          run:
+            - tar -cf perf-data.tar -C tt_metal/tt-llk/perf_data/runs .
+  - id: llk-perf-merge-gate-p150b-g4
+    name: LLK perf merge gate p150b (4/4)
+    description: "Measure group 4 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: blackhole
+      - name: SPEED_OF_LIGHT
+        value: 'false'
+      - name: LLK_PERF_RUN_TYPES
+        value: L1_TO_L1
+      - name: PIPELINE
+        value: merge_baseline
+      - name: TT_LLK_DISABLE_ASSERTS
+        value: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-4
+          path: perf-data.tar
+          content-type: application/x-tar
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        # Same limit as GitHub's leg, so a sweep over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - cd tt_metal/tt-llk && ./tests/run_llk_perf_blackhole.sh 4 4
+      - id: stage-data
+        kind: shell
+        shell:
+          run:
+            - tar -cf perf-data.tar -C tt_metal/tt-llk/perf_data/runs .
