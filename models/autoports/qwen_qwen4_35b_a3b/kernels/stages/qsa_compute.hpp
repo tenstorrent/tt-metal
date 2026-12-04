@@ -83,7 +83,7 @@ ALWI void sfsub(uint32_t a, uint32_t b, uint32_t o) {
 }
 
 // rows of cbx (nt tiles): x * rsqrt(mean(x^2) + eps) * w  -> nt tiles of out (reserved / pushed here)
-ALWI void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint32_t out) {
+__attribute__((noinline)) void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint32_t out) {
     cb_wait_front(cbx, nt);
     cb_wait_front(cbw, nt);
     cb_reserve_back(CB_TMP2, 1);
@@ -127,7 +127,7 @@ ALWI void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint3
 }
 
 // tile d of the normalized block (front of CB_TMP) -> DST 0 (RoPE for d < 2 with cos / sin tiles ci, si of CB_ROPE)
-ALWI void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
+__attribute__((noinline)) void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
     if (d >= 2) {
         load(CB_TMP, d, 0);
         return;
