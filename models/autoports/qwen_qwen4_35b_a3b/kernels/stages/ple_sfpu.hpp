@@ -18,9 +18,9 @@
 //         a = s rsqrt(s^2 V/H + eps): S vectors (plane v; lane group g = batch row 4 k + g)
 //   o2    gn = v (1 + wc) a; cv = cv0 + w3 gn; r += v s + silu(cv) (in place); gn -> the ring slot (DRAM)
 // Buffers: one pool CB (page offsets: plg::Pool) sharing its region with the GR's gather buffer, token CBs for the
-// hand-offs between RISCs. Weights (one tensor-backed CB, 6 x NWP pages, order wkq, 1 + wc, w0, w1, w2, w3) are flat
-// with RW = min(RB, 4) replicated rows: for RB >= 4 a plane pair of data (4 rows of one (chunk, face)) maps to one
-// weight plane pair.
+// hand-offs between RISCs. Weights (6 x NWP pool pages read from a DRAM tile tensor at the start, order wkq, 1 + wc,
+// w0, w1, w2, w3; no lockstep L1 tensor) are flat with RW = min(RB, 4) replicated rows: for RB >= 4 a plane pair of
+// data (4 rows of one (chunk, face)) maps to one weight plane pair.
 #pragma once
 
 #include <cstdint>
@@ -39,7 +39,8 @@ struct Pool {
     static constexpr uint32_t PT = CV + NR;              // packed partials (message): HV
     static constexpr uint32_t INB = PT + C::HV;          // inbox: HV NI
     static constexpr uint32_t GN = INB + C::HV * C::NI;  // gn: 2 (double-buffered)
-    static constexpr uint32_t N = GN + 2;
+    static constexpr uint32_t W = GN + 2;                // weights: 6 NWP (read from DRAM by the BRISC first)
+    static constexpr uint32_t N = W + 6 * C::NWP;
 };
 }  // namespace plg
 
@@ -66,8 +67,9 @@ FORCE_INLINE void to_flat(uint32_t dst, uint32_t src, uint32_t n) {
 
 #if defined(COMPILE_FOR_BRISC)
 // ring taps, landing tiles -> flat, gn -> ring, r final -> DONE_SEM, step counter. C: CB_P (pool), token CBs T_H, T_K,
-// T_V, T_GN, NG, T, RB, NQ, HV, NI, TR, B, K_SEM, V_SEM, DONE_SEM, CT (ring accessor, then the decode state's).
-// Runtime args at RT: s, ring, kland, vland, step word address, K target, V target, decode state address.
+// T_V, T_GN, T_W, NG, T, RB, NQ, HV, NI, NWP, TR, B, K_SEM, V_SEM, DONE_SEM, CT (ring accessor, then the decode
+// state's, then the weights'). Runtime args at RT: s, ring, kland, vland, step word address, K target, V target,
+// decode state address, weights address (DRAM fp32 tiles: core s's 6 NWP pages at tiles s 6 NWP ..).
 // Inactive rows (state POS = 0xFFFFFFFF) keep their ring rows: the gn page is written row piece by row piece (64 B,
 // coalesced) for the active rows only (the host rotates an inactive row's ring by the skipped steps on resume)
 template <class C>
@@ -80,11 +82,17 @@ FORCE_INLINE void ple2_br() {
     const auto ring = TensorAccessor(rargs, get_arg_val<uint32_t>(C::RT + 1), ROW);
     constexpr auto sargs = TensorAccessorArgs<rargs.next_compile_time_args_offset()>();
     const auto state = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 7), 64);
+    constexpr auto wargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
+    const auto wts = TensorAccessor(wargs, get_arg_val<uint32_t>(C::RT + 8), P32);
     const uint32_t kland = get_arg_val<uint32_t>(C::RT + 2), vland = get_arg_val<uint32_t>(C::RT + 3);
     volatile tt_l1_ptr uint32_t* step =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(C::RT + 4));
     const uint32_t c = step[0] % 9;
     const uint32_t pool = cb_base(C::CB_P);
+    // the glue weights -> pool pages W.. (first: the TRISC's o1 needs them; same barrier as the state rows below)
+    for (uint32_t j = 0; j < 6 * C::NWP; j++) {
+        noc_async_read_page(s * 6 * C::NWP + j, wts, pool + (PP::W + j) * P32);
+    }
     // active rows: bit u (rows >= B count as active); the state rows land in the second gn page (unused until o2)
     uint32_t act = 0xFFFFFFFFu;
     {
@@ -93,6 +101,8 @@ FORCE_INLINE void ple2_br() {
             noc_async_read_page(u, state, sbuf + u * 64);
         }
         noc_async_read_barrier();
+        cb_reserve_back(C::T_W, 1);
+        cb_push_back(C::T_W, 1);
         invalidate_l1_cache();
         for (uint32_t u = 0; u < C::B; u++) {
             if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbuf + u * 64)[1] == 0xFFFFFFFFu) {
@@ -497,9 +507,9 @@ ALWI void o1_pages(uint32_t v) {
         copy_first(C::CB_P, h, 0);
         copy_more(C::CB_P, h + 1, 1);
         copy_more(C::CB_P, h + 2, 2);
-        copy_more(C::CB_W, 2 * C::NWP + WP, 3);
-        copy_more(C::CB_W, 3 * C::NWP + WP, 4);
-        copy_more(C::CB_W, 4 * C::NWP + WP, 5);
+        copy_more(C::CB_P, PP::W + 2 * C::NWP + WP, 3);
+        copy_more(C::CB_P, PP::W + 3 * C::NWP + WP, 4);
+        copy_more(C::CB_P, PP::W + 4 * C::NWP + WP, 5);
         MATH((SFPU_UNARY_INIT(unused)));
         PLG_SFPU(plg_o1, (C::RB, C::T, Q));
         tile_regs_commit();
@@ -518,7 +528,7 @@ ALWI void part_pages(uint32_t v) {
         tile_regs_acquire();
         copy_first(C::CB_R, v * C::NQ + Q, 0);
         copy_more(C::CB_P, PP::K + v * C::NQ + Q, 1);
-        copy_more(C::CB_W, WP, 2);
+        copy_more(C::CB_P, PP::W + WP, 2);
         copy_more(C::CB_P, PP::V + v, 3);
         copy_more(C::CB_MM, 0, 4);
         if constexpr (Q > 0) {
@@ -604,8 +614,8 @@ ALWI void o2_pages(uint32_t v) {
         copy_more(C::CB_P, PP::V + v, 1);
         copy_more(C::CB_S, 0, 2);
         copy_more(C::CB_P, PP::CV + pg, 3);
-        copy_more(C::CB_W, C::NWP + WP, 4);
-        copy_more(C::CB_W, 5 * C::NWP + WP, 5);
+        copy_more(C::CB_P, PP::W + C::NWP + WP, 4);
+        copy_more(C::CB_P, PP::W + 5 * C::NWP + WP, 5);
         sigmoid_tile_init();
         PLG_SFPU(plg_o2, (C::RB, C::T, Q, C::SIGF));
         tile_regs_commit();
@@ -623,8 +633,8 @@ ALWI void o2_pages(uint32_t v) {
 }
 }  // namespace plg
 
-// C: CB_R, CB_W, CB_MM, CB_P (pool, PCAP pages), CB_PA, CB_TT, CB_S, CB_GD (GD_ON: the gate debug tensor bound), tokens
-// T_H, T_K, T_V, T_PT, T_INB, T_GN, RB, T, NQ, HV, NWP, NI, MP, INV_H, EPS_BITS, SIGF, SUB
+// C: CB_R, CB_MM, CB_P (pool, PCAP pages), CB_PA, CB_TT, CB_S, CB_GD (GD_ON: the gate debug tensor bound), tokens
+// T_W, T_H, T_K, T_V, T_PT, T_INB, T_GN, RB, T, NQ, HV, NWP, NI, MP, INV_H, EPS_BITS, SIGF, SUB
 template <class C>
 FORCE_INLINE void ple2_tr() {
     using namespace plg;
@@ -634,17 +644,16 @@ FORCE_INLINE void ple2_tr() {
     // pool (addressed by page: its pointers stay at its base)
     cb_reserve_back(C::CB_R, NR);
     cb_push_back(C::CB_R, NR);
-    cb_reserve_back(C::CB_W, 6 * C::NWP);
-    cb_push_back(C::CB_W, 6 * C::NWP);
     cb_reserve_back(C::CB_MM, 1);
     cb_push_back(C::CB_MM, 1);
     cb_reserve_back(C::CB_P, C::PCAP);
     cb_push_back(C::CB_P, C::PCAP);
     cb_wait_front(C::CB_R, NR);
-    cb_wait_front(C::CB_W, 6 * C::NWP);
     cb_wait_front(C::CB_MM, 1);
     cb_wait_front(C::CB_P, C::PCAP);
-    // cv0 from the taps (before the projections land)
+    // cv0 from the taps (before the projections land); the weights are in the pool once T_W arrives
+    cb_wait_front(C::T_W, 1);
+    cb_pop_front(C::T_W, 1);
     for (uint32_t v = 0; v < C::HV; v++) {
         o1_pages<C, 0>(v);
     }
