@@ -131,7 +131,7 @@ TEST_F(L1EccHaltTest, EmulatedHaltIsReported) {
     auto& cq = devices_[0]->mesh_command_queue();
     distributed::EnqueueMeshWorkload(cq, workload, false);
     expect_halt_reported_by([&] { distributed::Finish(cq); });
-    EXPECT_TRUE(MetalContext::instance().l1_ecc_halt_detected());
+    EXPECT_TRUE(MetalContext::instance().device_error_detected());
     // A retry after the caught error must not return as if the work had completed.
     EXPECT_THROW(distributed::Finish(cq), std::runtime_error);
 }
@@ -143,7 +143,7 @@ TEST_F(L1EccHaltTest, HaltMessageNamesTheCause) {
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
     expect_check_reports("bank 5 row 10 (L1 0x1450)");
 
-    MetalContext::instance().set_l1_ecc_halt_detected(false);
+    MetalContext::instance().clear_device_error();
     record_.view().last_l1_error_banks_0_15() = 0x8000000A;  // valid [31], row 10
     record_.view().last_l1_error_banks_16_31() = 0x10000;    // bank 20 [16]
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
@@ -187,7 +187,7 @@ TEST_F(L1EccHaltTest, UnpopulatedRowErrorsAreIgnored) {
     // The DBEs raised IRQ 3, and only the handler's clear drops it.
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised: the handler did not run";
     EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 // After a power cycle, most cores log a false error at another word's address, a populated row, unless firmware flushes
@@ -274,7 +274,7 @@ TEST_F(L1EccHaltTest, MretWithAliasedBranchReturns) {
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler";
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised";
     EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 // A DBE in the word of the last logged SBE must interrupt (#63755). False errors from the unpopulated rows change type
@@ -326,7 +326,7 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
                                  << " DBEs in a row in the word of a logged SBE interrupted in " << result[1]
                                  << " loads";
     EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_FALSE(ctx.device_error_detected());
 }
 
 TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {

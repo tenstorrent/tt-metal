@@ -42,8 +42,9 @@ void clear_l1_ecc_halt_records(MetalContext& ctx, ChipId device_id);
 // Logs the halt record of every Tensix core that halted.
 void report_l1_ecc_at_close(MetalContext& ctx, ChipId device_id);
 
-// When ARC forwards a Tensix halt record, or events may have been lost, makes the next L1EccHaltWatch::poll() read the
-// halt records at once instead of after the wait's 10 s window. Returns std::nullopt where L1EccHaltWatch is off.
+// Reports each Tensix halt that ARC forwards as a device error, read from the core's halt record (or from the event if
+// that read fails), so every wait throws at its next check instead of after its 10 s window. Returns std::nullopt where
+// the halt records are not read.
 std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx);
 
 }  // namespace tt::tt_metal::internal
