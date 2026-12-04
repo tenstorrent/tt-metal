@@ -9,11 +9,37 @@
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/fpu.h"
+#include "hal/tensix_counters.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
 #include "tensor_shape.h"
 
 using namespace ckernel;
+
+namespace hal_lib::eltwise_binary_custom
+{
+namespace rwc = hal::counters::rwc;
+
+// TT_OP_ELW{MUL,SUB}(CLR_NONE, dest_accum, SRCB_BCAST_COL, addr_mod, 0)
+template <EltwiseBinaryType eltwise_binary_type, hal::AddressModifier addr_mod, hal::fpu::DestWriteMode dest_write = hal::fpu::DestWriteMode::Overwrite>
+inline constexpr hal::fpu::Eltwise bcast_col_op {
+    .operation        = eltwise_binary_type == EltwiseBinaryType::ELWMUL ? hal::fpu::EltwiseOperation::Multiply : hal::fpu::EltwiseOperation::Subtract,
+    .broadcast        = hal::fpu::SrcBBroadcast::Column,
+    .dest_write       = dest_write,
+    .address_modifier = addr_mod,
+    .dest_row_offset  = 0,
+    .release          = hal::fpu::SourceRelease::None};
+
+inline constexpr rwc::MathCounter SET_AB {.src_a = rwc::Set(0), .src_b = rwc::Set(0)};
+inline constexpr rwc::MathCounter CLR_A_SET_ABD_F {
+    .src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A, .clear_fidelity = true};
+inline constexpr rwc::MathCounter CLR_B_SET_AB {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = rwc::Src::B};
+inline constexpr rwc::MathCounter CLR_A_SET_ABD {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A};
+inline constexpr rwc::MathCounter CLR_B_SET_ABD {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B};
+
+} // namespace hal_lib::eltwise_binary_custom
 
 /**
  * @brief Initialize FPU to perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB
@@ -38,12 +64,12 @@ inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL),
         "eltwise_binary_type must be ELWADD, ELWSUB, or ELWMUL");
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+    hal_lib::enable_src_dvalid_clear();
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; the FPU op needs the operand-driven value.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 inline void _llk_math_eltwise_binary_uninit_custom_()
@@ -59,17 +85,10 @@ inline void _llk_math_eltwise_binary_uninit_custom_()
  * @tparam eltwise_binary_type: FPU op, values = <ELWSUB/ELWMUL>
  * @tparam addr_mod: addr-mod slot selecting the srcA/srcB/dest strides for this op.
  */
-template <EltwiseBinaryType eltwise_binary_type, std::uint8_t addr_mod>
+template <EltwiseBinaryType eltwise_binary_type, hal::AddressModifier addr_mod>
 inline void _bcast_cols_op_()
 {
-    if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL)
-    {
-        TTI_ELWMUL(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_BCAST_COL, addr_mod, 0);
-    }
-    else
-    {
-        TTI_ELWSUB(p_setrwc::CLR_NONE, 0, p_elwise::SRCB_BCAST_COL, addr_mod, 0);
-    }
+    hal::fpu::MatrixUnit.eltwise<hal_lib::eltwise_binary_custom::bcast_col_op<eltwise_binary_type, addr_mod>>();
 }
 
 /**
@@ -90,7 +109,7 @@ inline void _bcast_cols_op_()
  *
  * The MUL path honours math_fidelity like the canonical ELWMUL MOP: each tile is walked once per fidelity
  * phase, the last op of a non-final phase rewinds srcA/srcB/dest to the tile start and advances the
- * fidelity phase (ADDR_MOD_4), and the tile-end SETRWC resets the phase along with the counters. ELWMUL
+ * fidelity phase (hal::AddressModifier::AddrMod4), and the tile-end SETRWC resets the phase along with the counters. ELWMUL
  * accumulates into dest, so the phases sum in place exactly as in the canonical path.
  *
  * @tparam eltwise_binary_type: FPU op, values = <ELWSUB/ELWMUL>
@@ -126,26 +145,17 @@ inline void _llk_math_bcast_cols_reuse_custom_(
     // Two faces make up one face-row; a full tile has two of them, a tiny tile one.
     const std::uint32_t num_face_rows = tensor_shape.num_faces_r_dim;
 
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = 8},
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_1);
+    namespace eltwise_binary_custom = hal_lib::eltwise_binary_custom;
+    namespace addr_mod              = hal_lib::addr_mod;
 
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = 24},
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_2);
-
-    addr_mod_t {
-        .srca = {.incr = 8},
-        .srcb = {.incr = 0x3F & -8}, // decrement srcB by 8
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_5);
+    // Each op steps 8 rows of SrcA and Dest; SrcB steps with them, moves on to the next face row (8 -> 32), or steps
+    // back to re-read the same 8 rows (8 -> 0).
+    constexpr addr_mod::Math step_rows {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}};
+    constexpr addr_mod::Math step_rows_srcb_next_face_row {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}};
+    constexpr addr_mod::Math step_rows_srcb_back {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}};
+    addr_mod::set<hal::AddressModifier::AddrMod1, step_rows>();
+    addr_mod::set<hal::AddressModifier::AddrMod2, step_rows_srcb_next_face_row>();
+    addr_mod::set<hal::AddressModifier::AddrMod5, step_rows_srcb_back>();
 
     // Fidelity phases (ELWMUL only): one walk of the tile per phase. The number of phases is the
     // MathFidelity value (HiFi2 = 2 ... HiFi4 = 4); LoFi is a single walk.
@@ -153,16 +163,11 @@ inline void _llk_math_bcast_cols_reuse_custom_(
     if constexpr (num_phases > 1)
     {
         // Last op of a non-final phase: rewind srcA/srcB/dest to the tile start and step the fidelity phase.
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1},
-            .srcb     = {.incr = 0, .clr = 1},
-            .dest     = {.incr = 0, .clr = 1},
-            .fidelity = {.incr = 1},
-        }
-            .set(ADDR_MOD_4);
+        constexpr addr_mod::Math rewind_next_fidelity_phase {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.clr = 1}, .fidelity = {.incr = 1}};
+        addr_mod::set<hal::AddressModifier::AddrMod4, rewind_next_fidelity_phase>();
     }
 
-    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB); // reset both src counters to 0
+    hal::counters::rwc::set<eltwise_binary_custom::SET_AB>(); // reset both src counters to 0
 
     // Per tile: walk srcA/dest across 4 faces while srcB reuses one face per pair (F0/F1 -> srcB face
     // 0, F2/F3 -> srcB face 2). Comments are dest/srcA counter values. ADDR_MOD_5 rewinds srcB -8 so
@@ -175,42 +180,42 @@ inline void _llk_math_bcast_cols_reuse_custom_(
         // The ADDR_MOD dest increments below only advance 32 rows for a 16x32 tiny
         // tile (num_faces=2) and 64 rows for a full 32x32 tile (num_faces=4); the
         // per-slot base + counter reset makes both land on the right slot.
-        math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + i);
-        math::clear_dst_reg_addr();
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + i);
+        hal_lib::clear_dst_reg_addr();
 
         for (std::uint32_t phase = 0; phase < num_phases; phase++)
         {
             for (std::uint32_t face_row = 0; face_row < num_face_rows; face_row++)
             {
                 // Even face (F0 / F2): op then rewind srcB by one face (ADDR_MOD_5) so the odd face reads it.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_5>(); // srcB: 8 -> 0
+                _bcast_cols_op_<eltwise_binary_type, hal::AddressModifier::AddrMod1>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, hal::AddressModifier::AddrMod5>(); // srcB: 8 -> 0
 
                 // Odd face (F1 / F3): op then advance srcB +24 (ADDR_MOD_2) to the next face-row / tile,
                 // or, on the last face-row of a non-final fidelity phase, rewind to the tile start and
                 // step the phase (ADDR_MOD_4) so the next walk re-reads the same srcA/srcB block.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, hal::AddressModifier::AddrMod1>(); // srcB: 0 -> 8
                 if (num_phases > 1 && phase + 1 < num_phases && face_row + 1 == num_face_rows)
                 {
-                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_4>(); // srcA/srcB/dest -> 0, phase + 1
+                    _bcast_cols_op_<eltwise_binary_type, hal::AddressModifier::AddrMod4>(); // srcA/srcB/dest -> 0, phase + 1
                 }
                 else
                 {
-                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_2>(); // srcB: 8 -> 32 (next face-row)
+                    _bcast_cols_op_<eltwise_binary_type, hal::AddressModifier::AddrMod2>(); // srcB: 8 -> 32 (next face-row)
                 }
             }
         }
 
         // Rewind srcB to 0 for the next srcA tile (CLR_A clears srcA's dvalid); srcA keeps advancing.
         // SET_ABD_F also returns the fidelity phase to 0 after a HiFi walk (dest is re-based per tile).
-        TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+        hal::counters::rwc::set<eltwise_binary_custom::CLR_A_SET_ABD_F>();
     }
 
     // Clear srcB dvalid on the way out.
-    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_AB);
+    hal::counters::rwc::set<eltwise_binary_custom::CLR_B_SET_AB>();
 
     // Restore the dest base offset so the next op starts from tile slot 0.
-    math::clear_dst_reg_addr();
+    hal_lib::clear_dst_reg_addr();
 }
 
 /**
@@ -233,12 +238,17 @@ inline void _llk_math_sub_bcast_cols_reuse_custom_(
 /** @brief Initialises math state for cancellation-resistant column-broadcast subtraction. */
 inline void _llk_math_sub_bcast_cols_compensated_init_()
 {
-    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_3);
-    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}}.set(ADDR_MOD_5);
-    addr_mod_t {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}}.set(ADDR_MOD_2);
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_4);
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    namespace addr_mod = hal_lib::addr_mod;
+    constexpr addr_mod::Math step_rows {.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}};
+    constexpr addr_mod::Math step_rows_srcb_back {.srca = {.incr = 8}, .srcb = {.incr = 0x3F & -8}, .dest = {.incr = 8}};
+    constexpr addr_mod::Math step_rows_srcb_next_face_row {.srca = {.incr = 8}, .srcb = {.incr = 24}, .dest = {.incr = 8}};
+    constexpr addr_mod::Math hold {};
+    addr_mod::set<hal::AddressModifier::AddrMod3, step_rows>();
+    addr_mod::set<hal::AddressModifier::AddrMod5, step_rows_srcb_back>();
+    addr_mod::set<hal::AddressModifier::AddrMod2, step_rows_srcb_next_face_row>();
+    addr_mod::set<hal::AddressModifier::AddrMod4, hold>();
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f();
 }
 
 /**
@@ -250,10 +260,13 @@ inline void _compensated_move_broadcast_col_to_dest_(const std::uint32_t src_row
 {
     // Blackhole forces MOVB2D's effective SrcA format to TF32 when FP32 DEST accumulation is
     // enabled. The move therefore writes 32-bit DEST rows without relying on implied source formats.
-    TTI_MOVB2D(0, src_row + 0, ADDR_MOD_4, p_movb2d::MOV_4_ROWS_D0_BRCST, dst_row + 0);
-    TTI_MOVB2D(0, src_row + 4, ADDR_MOD_4, p_movb2d::MOV_4_ROWS_D0_BRCST, dst_row + 4);
-    TTI_MOVB2D(0, src_row + 8, ADDR_MOD_4, p_movb2d::MOV_4_ROWS_D0_BRCST, dst_row + 8);
-    TTI_MOVB2D(0, src_row + 12, ADDR_MOD_4, p_movb2d::MOV_4_ROWS_D0_BRCST, dst_row + 12);
+    // Sixteen SrcB rows into sixteen Dest rows, each row's column 0 broadcast across the row.
+    hal::fpu::MatrixUnit.transfer(hal::move::Span<hal::move::SrcB, hal::move::Dst> {
+        .from_row         = src_row,
+        .to_row           = dst_row,
+        .rows             = hal::move::rows::Face,
+        .broadcast        = hal::move::Broadcast::Column0,
+        .address_modifier = hal::AddressModifier::AddrMod4});
 }
 
 /**
@@ -269,11 +282,13 @@ inline void _llk_math_sub_bcast_cols_compensated_(
 {
     LLK_ASSERT(tensor_shape.total_num_faces() == 4, "compensated column broadcast requires 32x32 tiles");
 
-    math::_configure_preserve_zero_flag_state_();
+    namespace eltwise_binary_custom = hal_lib::eltwise_binary_custom;
+    namespace rwc                   = hal::counters::rwc;
+    ckernel::math::_configure_preserve_zero_flag_state_();
     for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
     {
-        math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + tile);
-        math::clear_dst_reg_addr();
+        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + tile);
+        hal_lib::clear_dst_reg_addr();
 
         // Seed DEST with anchor - mean. The split statistic tile stores the
         // upper and lower row halves in faces 1 and 3 respectively.
@@ -291,16 +306,20 @@ inline void _llk_math_sub_bcast_cols_compensated_(
         // Accumulate x - anchor into the correction already in DEST.
         for (std::uint32_t face_row = 0; face_row < tensor_shape.num_faces_r_dim; ++face_row)
         {
-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_5, 0);
-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
-            TTI_ELWSUB(p_setrwc::CLR_NONE, 1, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0);
+            hal::fpu::MatrixUnit
+                .eltwise<eltwise_binary_custom::bcast_col_op<EltwiseBinaryType::ELWSUB, hal::AddressModifier::AddrMod3, hal::fpu::DestWriteMode::Accumulate>>();
+            hal::fpu::MatrixUnit
+                .eltwise<eltwise_binary_custom::bcast_col_op<EltwiseBinaryType::ELWSUB, hal::AddressModifier::AddrMod5, hal::fpu::DestWriteMode::Accumulate>>();
+            hal::fpu::MatrixUnit
+                .eltwise<eltwise_binary_custom::bcast_col_op<EltwiseBinaryType::ELWSUB, hal::AddressModifier::AddrMod3, hal::fpu::DestWriteMode::Accumulate>>();
+            hal::fpu::MatrixUnit
+                .eltwise<eltwise_binary_custom::bcast_col_op<EltwiseBinaryType::ELWSUB, hal::AddressModifier::AddrMod2, hal::fpu::DestWriteMode::Accumulate>>();
         }
 
         // Publish SrcA for the next input tile while keeping the split mean resident.
-        TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD);
+        rwc::set<eltwise_binary_custom::CLR_A_SET_ABD>();
     }
-    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
-    math::_configure_default_zero_flag_state_();
-    math::clear_dst_reg_addr();
+    rwc::set<eltwise_binary_custom::CLR_B_SET_ABD>();
+    ckernel::math::_configure_default_zero_flag_state_();
+    hal_lib::clear_dst_reg_addr();
 }
