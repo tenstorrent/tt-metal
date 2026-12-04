@@ -1,4 +1,4 @@
-STATUS: item=B=8/32 L1 fit of the 40-layer stack (critical path for serving) + served B1 bring-up (trace-allocation fix: prefill buckets, freed prefill tensors) + GDN/QSA layer speed + generator-path accuracy | started=2026-12-04T22:21Z | next=served smoke B1 -> largest B, gpqa10, accuracy a1 | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step, all-tie worst case; random-key re-time pending); 4K 6.18 ms util 0.32
+STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70 s @35-token prompt, probe + served_check ALL PASS) -> gpqa10 at B1; B=8 batch-variance defect (bisect); B=32 L1 fit; generator-path accuracy | started=2026-12-04T23:20Z | next=gpqa10 result, B=8 served, accuracy a1, swe-short | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step, all-tie worst case; random-key re-time pending); 4K util 0.32
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
