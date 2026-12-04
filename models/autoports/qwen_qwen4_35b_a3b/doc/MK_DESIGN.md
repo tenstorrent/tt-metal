@@ -217,10 +217,15 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   2.8 -> 2.1). Not done: norm off the critical path (multicast r (1 + w) at once and apply the per-group s_g after
   W_down) needs W_down to emit 4 K-group partial outputs (one per 2048 branch) - a matvec feature (owner: matvec);
   expected -3 µs at B 1, -8 µs at B 16. Faster sigmoid in x / mid (B 16 x glue 6.3 µs: 128 sigmoid planes per core).
-- B > 16 (TR 32): plan: two 16-row halves on the same 32 glue cores (each glue function loops over 2 halves; a
-  half's flat chunk = faces 2-3 of the [32, 32] landing tile, so the gather writes it at +1 KB and the matvec
-  outputs are read from row 16 on). x_land [32, 8192] bf16 = 512 KB on every rectangle core (the open L1 problem):
-  the n feed must stay a broadcast (W_down needs all 8192 columns on every reader).
+- B 17..32 (TR 32; Layout.HV = 2): two 16-row halves on the same 32 glue cores (commit 7c25894b130): every glue
+  function loops over the halves (r / NF / C hold both, the other CBs cycle per half); a half's flat chunk = faces
+  2-3 of the [32, 32] landing tile (gather at +1 KB, to_flat from row 16 on), the exchange uses one inbox region
+  and NG semaphore incs per half. The n feed then gathers in 4 rounds of one branch (gather buffer 128 KB, not 512;
+  the leader frees it per round: GFREE / LDONE semaphores; forced at B 1 / 16 with QMK_GR_NRN=4: PASS, +4 µs).
+  Not runnable yet: test_mk_gr --B 32 --tiny --chain 1 allocates x_land [32, 8192] (512 KB lockstep) only at 188 KB
+  (897 KB of L1 already allocated above it), and the glue cores' static CBs (end 368 KB) clash with it. Needs the
+  TR 32 L1 budget (x_land + what holds the 897 KB) settled by the builder / integration; the GR side is ready.
+- OutL1 outputs use the builder's compact OutL1.dests (W_down absolute ranges, W_up relative; commit b4de6fb6911).
 - Hours (GR speed task): estimated 4, actual ~5.5 so far (v2 design + bring-up 2, feed diagnosis + gather 2, mid,
   tiny, wait hook, sweeps 1.5).
 - v1 numbers (for reference, test_mk_gdn_layer.py, non-tiny, B 1): n broadcast 7.5, mid 9.2, x glue 16.8, GR read
