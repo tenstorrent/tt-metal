@@ -306,7 +306,8 @@ class Mcast:
         self.vc, self.pr, self.ndst, self.what = vc, pr, ndst, what
 
     def __repr__(self):
-        return f"{self.what or 'mc'}[noc{self.noc} {self.src}->{self.rect} chain={self.chain}]"
+        g = lambda a, d=None: getattr(self, a, d)  # noqa: E731  (also while __init__ runs: traceback rendering)
+        return f"{g('what') or 'mc'}[noc{g('noc')} {g('src')}->{g('rect')} chain={g('chain')}]"
 
 
 def _shared(ta, tb):
