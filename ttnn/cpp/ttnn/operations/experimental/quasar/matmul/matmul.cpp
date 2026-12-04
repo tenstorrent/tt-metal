@@ -5,6 +5,7 @@
 #include "matmul.hpp"
 
 #include <numeric>
+#include <string>
 #include <variant>
 
 #include "device/config/matmul_program_config_types.hpp"
@@ -183,12 +184,86 @@ static bool get_post_process_bias(
     return post_process_bias;
 }
 
+// Whether two activations compute the same function. A parameter left out counts as equal to the
+// default the matmul kernel fills in for it, so GELU and GELU(0) are the same activation.
+static bool is_same_activation(const UnaryWithParam& lhs, const UnaryWithParam& rhs) {
+    using ttnn::operations::unary::UnaryOpType;
+    if (lhs.op_type != rhs.op_type) {
+        return false;
+    }
+    if (lhs.params == rhs.params) {
+        return true;
+    }
+    // The activations the kernel takes parameters for: compare what the kernel would be given.
+    switch (lhs.op_type) {
+        case UnaryOpType::GELU:
+        case UnaryOpType::TANH:
+        case UnaryOpType::SILU:
+        case UnaryOpType::RELU6:
+        case UnaryOpType::SIGMOID:
+        case UnaryOpType::HARDSIGMOID:
+        case UnaryOpType::HARDTANH:
+        case UnaryOpType::SELU:
+        case UnaryOpType::SOFTPLUS: {
+            const auto lhs_kernel = utilities::get_activation_params(lhs);
+            const auto rhs_kernel = utilities::get_activation_params(rhs);
+            return lhs_kernel.type == rhs_kernel.type && lhs_kernel.param0 == rhs_kernel.param0 &&
+                   lhs_kernel.param1 == rhs_kernel.param1 && lhs_kernel.param2 == rhs_kernel.param2;
+        }
+        default: return false;
+    }
+}
+
+// An activation as its type and parameters, such as "GELU(1)", for error messages.
+static std::string activation_to_string(const UnaryWithParam& activation) {
+    std::string params;
+    for (const float param : activation.params) {
+        params += params.empty() ? fmt::format("{}", param) : fmt::format(", {}", param);
+    }
+    return fmt::format("{}({})", activation.op_type, params);
+}
+
+// A program config's fused_activation and the activation argument each ask for an activation. When both are
+// given, the program config's fused_activation is the one that runs: the same activation in the activation
+// argument is dropped with a warning, and a different one is an error rather than running both.
+static void resolve_activation_conflict(ttnn::prim::qsr::MatmulParams& parameters) {
+    if (!parameters.user_fused_activation.has_value() || !parameters.program_config.has_value()) {
+        return;
+    }
+    const std::optional<UnaryWithParam> config_activation = std::visit(
+        [](const auto& config) -> std::optional<UnaryWithParam> {
+            if constexpr (requires { config.fused_activation; }) {
+                return config.fused_activation;
+            } else {
+                return std::nullopt;
+            }
+        },
+        parameters.program_config.value());
+    if (!config_activation.has_value()) {
+        return;
+    }
+    const UnaryWithParam& user_activation = parameters.user_fused_activation.value();
+    TT_FATAL(
+        is_same_activation(config_activation.value(), user_activation),
+        "ttnn.matmul / ttnn.linear: the program config's fused_activation {} and the activation argument {} are "
+        "different activations. Give the activation in one of them only.",
+        activation_to_string(config_activation.value()),
+        activation_to_string(user_activation));
+    log_warning(
+        tt::LogOp,
+        "ttnn.matmul / ttnn.linear: the activation argument ({}) repeats the program config's fused_activation; it "
+        "is applied once. Give the activation in one of them only.",
+        user_activation.op_type);
+    parameters.user_fused_activation = std::nullopt;
+}
+
 static ttnn::Tensor bound_matmul(
     const ttnn::Tensor& input_tensor_a,
     const ttnn::Tensor& input_tensor_b,
     const std::optional<const ttnn::Tensor>& bias,
     ttnn::prim::qsr::MatmulParams& parameters,
     std::optional<ttnn::Tensor>& optional_output_tensor) {
+    resolve_activation_conflict(parameters);
     if (input_tensor_a.logical_shape().rank() == 0 || input_tensor_b.logical_shape().rank() == 0) [[unlikely]] {
         TT_THROW(
             "ttnn.matmul: Both arguments to matmul need to be at least 1D, but got shapes {} and {}",
