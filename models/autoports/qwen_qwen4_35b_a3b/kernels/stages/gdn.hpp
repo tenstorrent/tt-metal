@@ -176,8 +176,12 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
                 const uint32_t page = seg_col[sg] / 32 + t;
                 for (uint32_t hf = 0; hf < 2; hf++) {
                     const uint32_t jc = t * 2 + hf;
-                    const uint32_t dst = C::IN_PERM ? vec_l1 + 4 * plane_off(SEG_PLANE[sg] + 2 * (jc / 4), 8 * (jc % 4))
-                                                    : scr + ((sg * 4 + t) * 2 + hf) * 64;
+                    // not IN_PERM: the half's values land at offset `sub` of its 64-B scratch slot. A bf16 [1, 32]
+                    // tile has 32-B face rows: half 1 sits 32 B into the same chunk -> shift the landing back by 32
+                    // (its first 32 B, face 0 data, fall into the previous slot's unused upper half)
+                    const uint32_t dst =
+                        C::IN_PERM ? vec_l1 + 4 * plane_off(SEG_PLANE[sg] + 2 * (jc / 4), 8 * (jc % 4))
+                                   : scr + ((sg * 4 + t) * 2 + hf) * 64 + sub - (row_off(C::IN_TR, E, b, hf) & 63);
                     noc_async_read(in_noc(page, row_off(C::IN_TR, E, b, hf) & ~63u), dst, 64);
                 }
             }
