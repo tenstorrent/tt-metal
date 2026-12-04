@@ -69,6 +69,7 @@ struct dfb_init_entry_hdr_t {
     uint8_t flags;
     uint8_t stride_size_tiles;
     uint8_t num_txn_ids;
+    uint8_t block_banks;  // byte 33: number of DRAM banks (1 = page order), or dfb::BLOCK_BANKS_ENTRY_TRANSFERS
     uint16_t num_entries_per_txn_id;
     uint16_t num_entries_per_txn_id_per_tc;
     uint8_t producer_signal_bit;  // bit position in dfb_signal[dfb_id]; 0xFF if consumer
@@ -79,11 +80,9 @@ struct dfb_init_entry_hdr_t {
     uint16_t block_size;          // bytes 28-29: how many tiles exist in one block
     uint8_t split_tc;             // byte 3: tiles are split across all tile counters (1) or not (0)
     uint8_t first_entry_in_block;  // byte 32: where in its block this hart's first slot is
-    uint8_t runs_per_block;        // byte 33: NoC transactions per block on this side
-    uint8_t block_banks;           // byte 34: amount of DRAM banks (1 = page order)
     uint16_t entries_to_jump;     // bytes 30-31: tiles to jump on each rotation of tile counters
 };
-static_assert(sizeof(dfb_init_entry_hdr_t) == 40, "dfb_init_entry_hdr_t must be 40B");
+static_assert(sizeof(dfb_init_entry_hdr_t) == 36, "dfb_init_entry_hdr_t must pack to 36B with no padding");
 static_assert(alignof(dfb_init_entry_hdr_t) == 4, "dfb_init_entry_hdr_t alignment should follow uint32_t");
 
 // Read the entire 36B dfb_hart_init_entry_t (__attribute__((packed))) as 9 u32s.
@@ -102,7 +101,7 @@ static_assert(alignof(dfb_init_entry_hdr_t) == 4, "dfb_init_entry_hdr_t alignmen
 // A DM entry reuses w3-w5 for its txn-id scalars (dfb_write_dm_scalar_pack_to_blob).
 //   w6 [15:0]=num_entries  [31:16]=capacity
 //   w7 [15:0]=block_size  [31:16]=entries_to_jump (u16)
-//   w8 [7:0]=first_entry_in_block  [15:8]=runs_per_block  [23:16]=block_banks
+//   w8 [7:0]=first_entry_in_block  [15:8]=block_banks
 
 // TRISC unpack: w3–w5 carry the blob's SoA byte layout.
 template <typename PtrT>
@@ -114,8 +113,7 @@ FORCE_INLINE dfb_init_entry_hdr_t dfb_unpack_entry_header(PtrT s) {
     h.flags = static_cast<uint8_t>(w0 >> 16);
     h.split_tc = static_cast<uint8_t>(w0 >> 24);
     h.first_entry_in_block = static_cast<uint8_t>(w8);
-    h.runs_per_block = static_cast<uint8_t>(w8 >> 8);
-    h.block_banks = static_cast<uint8_t>(w8 >> 16);
+    h.block_banks = static_cast<uint8_t>(w8 >> 8);
     h.entry_size = w1;
     h.stride_size_precomp = w2;
     h.stride_size_tiles = static_cast<uint8_t>(w3);
@@ -145,8 +143,7 @@ FORCE_INLINE dfb_init_entry_hdr_t dfb_unpack_entry_header_dm(PtrT s) {
     h.flags = static_cast<uint8_t>(w0 >> 16);
     h.split_tc = static_cast<uint8_t>(w0 >> 24);
     h.first_entry_in_block = static_cast<uint8_t>(w8);
-    h.runs_per_block = static_cast<uint8_t>(w8 >> 8);
-    h.block_banks = static_cast<uint8_t>(w8 >> 16);
+    h.block_banks = static_cast<uint8_t>(w8 >> 8);
     h.entry_size = w1;
     h.stride_size_precomp = w2;
     h.stride_size_tiles = 0;
@@ -187,7 +184,6 @@ FORCE_INLINE void dfb_write_dm_iface_scalars_from_hdr(LocalDFBInterface& iface, 
     iface.block_size = eh.block_size;
     iface.split_tc = eh.split_tc;
     iface.first_entry_in_block = eh.first_entry_in_block;
-    iface.runs_per_block = eh.runs_per_block;
     iface.block_banks = eh.block_banks;
     // The wire carries the jump in tiles; a DM cursor is a raw byte address.
     iface.jump = static_cast<uint32_t>(eh.entries_to_jump) * eh.entry_size;

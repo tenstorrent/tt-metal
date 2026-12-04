@@ -37,7 +37,9 @@ inline void llk_unpack_AB_reduce_block_max_row_init_runtime(
     const ckernel::TensorShape& tensor_shape) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
-    ASSERT(block_ct_dim == 1 || !dfb_block_is_permuted(get_local_dfb_interface(operandA_id)));
+    if (block_ct_dim != 1) {
+        dfb_require_page_order(get_local_dfb_interface(operandA_id));
+    }
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandA_id);
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
