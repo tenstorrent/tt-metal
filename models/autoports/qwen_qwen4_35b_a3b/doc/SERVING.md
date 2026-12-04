@@ -354,7 +354,7 @@ whichever path drew a token.
 **Decode.** One traced step = PLE + 40 layers + head (`DecodeStack(head=True)`), replayed non-blocking. Reload
 (`reload_inputs`): DecodeState rows from host tokens/positions (n-gram context: the fresh prefill's, else the device
 row's shifted context when its position matches), stream = embedding x 4 branches, block table; steady async steps
-touch nothing but the QSA position tensor (host mirror +1 per step; open item: the head should advance it on device).
+touch nothing on the host (PosSync, the step's first program, copies the head-advanced S_POS into the QSA / GDN position tensor; idle rows -1).
 After each replay the rows are copied into a ring of 4 output buffers, so step N's tokens are read after step N+1 was
 submitted. Host-sampled steps read the head's logits (read_logits, all chips). Buckets: one (= max_num_seqs) until
 decode stacks of several B share weights (`weight_cache.share_uploads`, done; GR W_up still has NG 16/32 variants).

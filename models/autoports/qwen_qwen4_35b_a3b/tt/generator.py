@@ -169,7 +169,7 @@ class Qwen4Generator:
 
         WC.share_uploads(True)  # one copy of every weight across the stack's two build passes (and future buckets)
         self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=range(40), tiny=True,
-                              probe=False, head=True, verbose=self.verbose)  # fmt: skip
+                              probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
         xp = None
@@ -196,6 +196,7 @@ class Qwen4Generator:
     def capture(self):
         """run every decode program once (all rows inactive) and capture the step as one trace"""
         t0 = time.time()
+        self._reset_slot_rows_after_warmup()  # every row idle (POS -1): the warmup step changes no slot's state
         self.ds.run()
         ttnn.synchronize_device(self.mesh)
         self.ds.capture()
@@ -472,7 +473,8 @@ class Qwen4Generator:
                 st.decode.set(rows)
         if sampling is None:  # host sampling: greedy on device (logits are read back), the row is reloaded next step
             pass
-        st.set_positions(self.pos)  # QSA / GDN position source (until the head advances it on device)
+        # positions: the stack's first program (PosSync) copies the rows' S_POS (advanced by the head, -1 = idle)
+        # into the QSA / GDN position tensor: no host write per step
         self.ds.replay(blocking=False)
         k = self.out_i % NOUT
         self.out_i += 1
