@@ -609,8 +609,9 @@ def test_tensor_prefetcher_trace_replay(device, replay_count):
 def test_tensor_prefetcher_command_list_moves_pipes(device):
     """A recorded request and linear replay, and update_args moves the linear to other pipes, taking the
     request with it."""
-    case = _TraceCase(device, seed_tag=b"command_list_moves_pipes")
+    case = _TraceCase(device, num_weight_values=2, seed_tag=b"command_list_moves_pipes")
     _moved_space, moved = _make_tensor_prefetcher_pipes(device, case.bank_to_receivers, case.pipe_ring_bytes)
+    assert moved[0].buffer_address() != case.pipes[0].buffer_address()
     with tensor_prefetcher_session(device):
         builder = ttnn.CommandListBuilder(device)
         with builder:
@@ -620,10 +621,19 @@ def test_tensor_prefetcher_command_list_moves_pipes(device):
         builder.deallocate()
         for target in (case.pipes, moved):
             command_list.update_args({"pipes": target})
+            if target is moved:
+                # Park weight 1 in the recorded pipes so a no-op update_args reads weight 1 instead of weight 0.
+                case.write_weight(1)
+                case.queue()
+                case.write_weight(0)
             for replay in range(2):
                 command_list.enqueue()
                 passing, msg = case.check(ttnn.to_torch(tt_out), 0)
                 assert passing, f"{'moved' if target is moved else 'recorded'} pipes, replay {replay}: {msg}"
+            if target is moved:
+                unmoved_out = case.linear()
+                passing, msg = case.check(ttnn.to_torch(unmoved_out), 1)
+                assert passing, f"recorded pipes did not keep weight 1 untouched: {msg}"
         command_list.deallocate()
 
 

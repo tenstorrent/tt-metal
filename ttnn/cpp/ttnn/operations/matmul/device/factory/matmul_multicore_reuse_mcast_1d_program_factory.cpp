@@ -6846,6 +6846,7 @@ ttnn::command_list::CmdListBindings MatmulMultiCoreReuseMcast1DProgramFactory::m
     const ProgramRunArgs& run_params) {
     ttnn::command_list::CmdListBinder binder{spec, run_params};
     std::vector<PrefetcherPipeParamName> pipe_names;
+    pipe_names.reserve(operation_attributes.prefetcher_pipes.size());
     for (size_t p = 0; p < operation_attributes.prefetcher_pipes.size(); ++p) {
         pipe_names.push_back(reuse_mcast_1d_optimized_helpers::in1_prefetcher_pipe_name(p));
     }
