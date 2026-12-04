@@ -31,6 +31,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
 FP32, BF16 = ttnn.float32, ttnn.bfloat16
@@ -198,8 +199,8 @@ class GdnStage:
 
         def k(name, cfg):
             return ttnn.KernelDescriptor(
-                kernel_source=os.path.join(KDIR, f"gdn_standalone_{name}.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=ranges,
+                kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "stages", f"gdn_standalone_{name}.cpp")),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=ranges,
                 compile_time_args=ct, runtime_args=rt, defines=defines, config=cfg,
             )  # fmt: skip
 

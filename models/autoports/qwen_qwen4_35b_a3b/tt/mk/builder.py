@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -652,11 +651,11 @@ _HDR_CACHE: dict = {}
 
 
 def _inline_header(name: str) -> str:
-    path = os.path.join(KDIR, name)
-    with open(path) as f:
-        text = f.read()
-    text = re.sub(r"^#pragma once\s*$", "", text, flags=re.M)
-    return f"// ---- inlined kernels/{name} ----\n" + text
+    """kernels/<name>, include-guarded, with its model-folder includes inlined recursively (tt/mk/ksrc.py): the
+    generated source never reaches the live tree through the JIT include path"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_header
+
+    return inline_header(os.path.join(KDIR, name))
 
 
 class MkProgram:
