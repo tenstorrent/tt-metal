@@ -475,3 +475,39 @@ off (e.g., 15+ ns/pt), suspect SFPU pipeline inefficiency or sync overhead.
 - `c2a252f498d`: diagnostic reverted, correctness restored.
 - Branch is PR-ready at the correct-but-slow state.
 - Next step: implement Phase 2c per this doc.
+
+---
+
+## Phase 2c-1 — LANDED (commit `4df7caabbf7`)
+
+Measured on WH (B=16, N_logical=4096, fp32, 100 iters):
+
+| Implementation                          | us/call | ns/pt | vs complex SPL |
+|-----------------------------------------|---------|-------|----------------|
+| torch.fft.rfft (CPU, multi-threaded)    | 767.6   | 11.71 | —              |
+| ttnn.experimental.fft (complex, SPL)    | 1502.1  | 22.92 | 1.00× baseline |
+| **ttnn.experimental.rfft (Phase 2c-1)** | **830.3** | **12.67** | **1.81×** |
+
+Compared to prior states:
+- Phase 2b-E (NCRISC scalar FP unscramble): 3364 us (51.3 ns/pt) — 0.45× (SLOWER than baseline!)
+- Diagnostic skip (theoretical ceiling):     757 us (11.6 ns/pt) — 1.98×
+- **Phase 2c-1 actual**:                     830 us (12.7 ns/pt) — **1.81×**
+
+The ~90 us gap between Phase 2c-1 and the skip-diagnostic ceiling is the
+actual SFPU unscramble cost — the 14-op sequence × 16 batches / 16 cores
+amortized.  Matches the design-doc estimate of ~540 cycles per output tile.
+
+### Commits that landed Phase 2c-1
+
+1. `96193cf3404` — full implementation (spec + compute + writer + reader + factory + tests)
+2. `38b93075d44` — drop 5 DFBs to fit Gen1 32-slot limit (CONST_ZERO, CONST_NEG_HALF,
+   SYNC, INT_WD_R, INT_WD_I → reuse TW_ODD + writer sign-flip)
+3. `4df7caabbf7` — fix OUTER_TW wait_front count mismatch (entries vs tiles)
+
+### What's NOT in Phase 2c-1
+
+- N_logical = 8192 (half_tiles = 2) — tracked as Phase 2c-2.
+  Needs a `sfpu_binop_push_atile<OP>(cb, tile_idx, cb_b, cb_out)` variant
+  so the unscramble loop can iterate over multiple output tiles.
+- 2D rfft (rfft of rows + full FFT of cols) for cryo-EM 4096² — tracked
+  separately.
