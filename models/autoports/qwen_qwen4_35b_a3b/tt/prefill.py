@@ -297,7 +297,8 @@ class Prefill:
         return ttnn.reduce_scatter(y, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM)
 
     # ---- GDN (heads 8c..8c+7), x replicated [1, 1, Sp, 2048] bf16
-    def gdn(self, L, x, S, carry: Carry, rec=None):
+    def gdn(self, L, x, S, carry: Carry, rec=None, persist=False):
+        """persist: the new state is copied into the carry's tensors (fixed addresses: trace capture)"""
         cfg = _cfg()
         w, sd = self.w[L], self.sd[(L, "gdn")]
         Sp = x.shape[-2]
@@ -365,6 +366,13 @@ class Prefill:
             rec["qkv_conv"] = torch.cat([cat(q, 512), cat(k, 512), cat(v, 1024)], 1)
         for t in (proj, q, k, v, a, b, ab, gated, n, qkv_rm):
             ttnn.deallocate(t)
+        if persist:
+            ttnn.copy(fs, cs["S"])
+            ttnn.copy(hist, cs["hist"])
+            ttnn.deallocate(fs)
+            ttnn.deallocate(hist)
+            carry.gdn[L] = cs
+            return y
         if L in carry.gdn:
             ttnn.deallocate(carry.gdn[L]["S"])
         carry.gdn[L] = dict(S=fs, hist=hist)
