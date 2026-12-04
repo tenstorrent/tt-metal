@@ -1960,8 +1960,8 @@ class MultiHeadMoELayer(Module):
                     except Exception as e:  # noqa: BLE001 - matmul, then the all-reduce
                         lm.MMRS["on"] = False
                         logger.warning(f"fused matmul + reduce-scatter failed: {type(e).__name__}: {e}")
-                if out is None:
-                    out = self.layout.all_reduce(matmul(xc, w, compute=cfg, dtype=ttnn.bfloat16))
+                if out is None:  # a61: matmul_sum = this, or the all-to-all + full-K matmul (TP_A2A)
+                    out = self.layout.matmul_sum(xc, w, cfg)
                 ttnn.deallocate(xc)
                 out = to_bf16(out)
                 if sec:
@@ -2615,7 +2615,14 @@ class PreviewLayer(Module):
             self._mark("mhc_pre")
             nrm = sub.pre_norm
             xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
-            x_full = lay.rows_full(xn)
+            # a61 TP_AGMM (attention, one modality): the rows all-gather fused into the qkv matmul, linear_g on the
+            # local rows + all-to-all (their outputs kept in the linears; x_full a stand-in only they read). The
+            # MoE side keeps rows_full (job 255299: the fused op is fabric-bound at N 768, no gain).
+            x_full = None
+            if sub is self.attention and not (GQKV["on"] or FUSED_QK or sub.lp_fused):
+                x_full = lay.rows_full_mm(xn, sub.linear_qkv, (sub.linear_g,))
+            if x_full is None:
+                x_full = lay.rows_full(xn)
             ttnn.deallocate(xn)
             lay.rs_only, lay.rs_rows = True, True
             try:
