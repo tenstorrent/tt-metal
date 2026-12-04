@@ -449,7 +449,20 @@ OpConfig::OpConfig(
 // that already used the SFPU is unaffected.
 constexpr auto kRneDstRoundingMode = "ckernel::DstRoundingMode::NearestEven";
 
-std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype) {
+const char* where_data_format(DataType dtype, bool fp32_dest_acc_en) {
+    // where_tile reads its operands in DEST's format: with fp32 DEST (e.g. a float32 output), bf16 inputs are
+    // held as Float32.
+    if (dtype == DataType::INT32) {
+        return "Int32";
+    }
+    if (dtype == DataType::UINT32) {
+        return "UInt32";
+    }
+    return (dtype == DataType::FLOAT32 || fp32_dest_acc_en) ? "Float32" : "Float16_b";
+}
+
+std::pair<std::string, std::string> get_sfpu_init_fn(
+    OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype, bool fp32_dest_acc_en) {
     using enum OpConfig::SfpuBinaryOp;
 
     std::optional<std::string> int_data_format;
@@ -609,13 +622,10 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                     fmt::format("ne_int_tile<DataFormat::{}>", *int_data_format)};
             }
             return {"ne_binary_tile_init();", "ne_binary_tile"};
-        case WHERE: {
-            const char* data_format = (dtype == DataType::INT32)     ? "Int32"
-                                      : (dtype == DataType::UINT32)  ? "UInt32"
-                                      : (dtype == DataType::FLOAT32) ? "Float32"
-                                                                     : "Float16_b";
-            return {"where_tile_init();", fmt::format("where_tile<DataFormat::{}>", data_format)};
-        }
+        case WHERE:
+            return {
+                "where_tile_init();",
+                fmt::format("where_tile<DataFormat::{}>", where_data_format(dtype, fp32_dest_acc_en))};
         case ISCLOSE: return {"isclose_binary_tile_init();", "isclose_binary_tile<(bool)ISCLOSE_EQUAL_NAN>"};
         case SITU_GLU: return {"situ_glu_tile_init();", "situ_glu_tile"};
         case GEGLU_TANH: return {"geglu_tanh_tile_init();", "geglu_tanh_tile"};
@@ -624,7 +634,7 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
     }
 }
 
-std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
+std::map<std::string, std::string> OpConfig::as_defines(DataType dtype, bool fp32_dest_acc_en) const {
     std::map<std::string, std::string> defines;
 
     if (!is_sfpu_op()) {
@@ -634,7 +644,7 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
         defines["BINARY_OP_TYPE"] = fmt::format("EltwiseBinaryType::ELW{}", binary_op_str);
         return defines;
     }
-    auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype);
+    auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype, fp32_dest_acc_en);
     defines["BINARY_SFPU_INIT"] = std::move(tile_init);
     defines["BINARY_SFPU_OP"] = std::move(tile_fn);
     // A fused activation's compute API is included through its split-include macro, so the binary SFPU
