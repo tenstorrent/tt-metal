@@ -1080,14 +1080,21 @@ def test_distributed_group_norm_sizes_one_program(
             {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
             id="mesh2x4_h1w0",
         ),
+        pytest.param(
+            (4, 8),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh4x8_h1w0",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
 def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h_axis: int) -> None:
     """An image extended with zeros to split over the devices gives the
     statistics of the real image with `padded_to_real_ratio`. On 1x8 only the
-    rows pad, and one merge covers them. On 2x4 the sizes pad the rows, the
-    columns or both, and the correction follows the second merge."""
+    rows pad, and one merge covers them. On 2x4 and 4x8 (a Galaxy, as FLUX.2
+    maps it) the sizes pad the rows, the columns or both, and the correction
+    follows the second merge."""
     torch.manual_seed(0)
     channels = 128
     w_axis = 1 - h_axis
@@ -1111,9 +1118,10 @@ def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h
         activation_fn="silu",
     )
 
-    # (real H, real W). On 1x8, 15% and 6% of the rows are padding; on 2x4,
-    # 6% of the rows, 6% of the columns, and both. A column of padding is a
-    # share well above the bfloat16 error only in a narrow image.
+    # (real H, real W). On 1x8, 15% and 6% of the rows are padding. On 2x4 the
+    # sizes pad 6% of the rows, 6% of the columns, and both; on 4x8, 15% of the
+    # rows, 6% of the columns, and both. A column of padding is a share well
+    # above the bfloat16 error only in a narrow image.
     sizes = [(34, 64), (60, 48)] if not two_axes else [(34, 64), (64, 15), (62, 15)]
     for h, w in sizes:
         padded_h, padded_w = -(-h // h_parts) * h_parts, -(-w // w_parts) * w_parts
