@@ -35,10 +35,18 @@
 // use — but with the VectorMode parameter exposed instead of hardcoded to RC.
 // Both the macro and the calculate_sfpu_binary* functions are already pulled
 // in by eltwise_binary_sfpu.h above (inside its TRISC_MATH guard).
+//
+// Toggle:
+//   0 = baseline (VectorMode::RC everywhere, identical to pre-Phase-2e)
+//   1 = recon path (VectorMode::R for in-tile stages, RC for cross-tile)
+// Changing this constant is sufficient; no host-library rebuild required —
+// JIT recompiles the kernel with the new hash.
+#ifndef USE_SUBTILE_SFPU
+#define USE_SUBTILE_SFPU 0
+#endif
 
 constexpr uint32_t LOG2_N = get_arg(args::log2_N);
 constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
-constexpr uint32_t USE_SUBTILE_SFPU = get_arg(args::use_subtile_sfpu);
 constexpr uint32_t kMaxInTileStages = 10u;
 constexpr uint32_t IN_TILE_STAGES =
     (LOG2_N < kMaxInTileStages) ? LOG2_N : kMaxInTileStages;
@@ -202,15 +210,15 @@ void kernel_main() {
     for (uint32_t b = 0; b < batch_per_core; ++b) {
         // In-tile butterflies (reader packs 512 valid pairs per CB in
         // positions 0..511 = face 0 + face 1).
-        if constexpr (USE_SUBTILE_SFPU == 1u) {
-            for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
-                one_butterfly<ckernel::VectorMode::R>();
-            }
-        } else {
-            for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
-                one_butterfly<ckernel::VectorMode::RC>();
-            }
+#if USE_SUBTILE_SFPU == 1
+        for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
+            one_butterfly<ckernel::VectorMode::R>();
         }
+#else
+        for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
+            one_butterfly<ckernel::VectorMode::RC>();
+        }
+#endif
         // Cross-tile butterflies (full 1024-element tiles).
         for (uint32_t k = 0; k < CROSS_TILE_PAIRS_PER_ROW; ++k) {
             one_butterfly<ckernel::VectorMode::RC>();

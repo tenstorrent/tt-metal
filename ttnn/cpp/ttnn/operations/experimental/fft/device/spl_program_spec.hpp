@@ -155,7 +155,7 @@ inline Group<DFBBinding> compute_bindings() {
     };
 }
 
-inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles, uint32_t use_subtile_sfpu = 0u) {
+inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles) {
     ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
     // Match batch_fft_compute: unpack the per-stage CBs to DEST for the SFPU.
     for (const auto& name : {EVEN_R, EVEN_I, ODD_R, ODD_I, TWIDDLE_R, TWIDDLE_I, TW_ODD_R, TW_ODD_I, TMP_R, TMP_I}) {
@@ -168,10 +168,7 @@ inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles, uint32_t use
             "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/compute/spl_compute.cpp",
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings = compute_bindings(),
-        .compile_time_args =
-            {{"log2_N", log2_N},
-             {"num_tiles_per_row", num_tiles},
-             {"use_subtile_sfpu", use_subtile_sfpu}},
+        .compile_time_args = {{"log2_N", log2_N}, {"num_tiles_per_row", num_tiles}},
         .runtime_arg_schema = {.runtime_arg_names = {"batch_per_core"}},
         .hw_config = std::move(compute_hw)};
 }
