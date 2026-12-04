@@ -330,6 +330,7 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         ct[args::compute_ct::GATHER_ROWS] = plan.gather_rows;
         ct[args::compute_ct::EXACT_MOMENTS] = plan.exact_moments ? 1 : 0;
         ct[args::compute_ct::SFPU_SHIFT] = plan.sfpu_shift ? 1 : 0;
+        ct[args::compute_ct::GATHERED_ROWS] = plan.gather_rows * plan.cpi;
         return ct;
     };
     auto writer_ct = [&](bool is_root) {

@@ -170,6 +170,9 @@ static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair need
 // Float32 pilot rows miss L1 (planner solve_uncached): the FPU shift then runs, with that floor.
 constexpr bool SFPU_SHIFT = get_compile_time_arg_val(compute_ct::SFPU_SHIFT) != 0;
 static_assert(!SFPU_SHIFT || EXACT_MOMENTS, "the SFPU shift runs on Float32 input, with the exact moments");
+// Gathered rows per image (CT 19; gather_rows x unit cores): the rows the root's sender sum reads.
+constexpr uint32_t GATHERED_ROWS = get_compile_time_arg_val(compute_ct::GATHERED_ROWS);
+static_assert(GATHERED_ROWS >= 1 && GATHERED_ROWS <= 32 * R, "gathered rows: 1 .. 32 per tile");
 constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
 constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
@@ -503,7 +506,8 @@ ALWI void moments_init(uint32_t x_cb) {
 // Lane (face F, column parity PAR, vector lane j) is tile column F*16 + 2*(j & 7) + PAR; its slice position is
 // (32c + column) mod P (sharded RM: k sticks of P channels per tile row), padding when >= vc. Only row-group 0 of
 // faces 0 / 1 (rows 0..3: row 0 holds the sums) is touched, in both tiles (S at DEST 0, Q at DEST 1).
-template <int F, int PAR>
+// LO: the moments are already split (shift_correct_split_vector), so the lo row-group (PARTIAL_LO_ROW) is cleared too.
+template <int F, int PAR, bool LO>
 sfpi_inline void col_mask_vector(const int base, const int vc) {
     const int b = base + F * 16 + PAR;
     sfpi::vInt pos = sfpi::vConstTileId & 14;
@@ -515,6 +519,10 @@ sfpi_inline void col_mask_vector(const int base, const int vc) {
     v_if(pos >= sfpi::vInt(vc)) {
         sfpi::dst_reg[8 * F + PAR] = 0.0f;
         sfpi::dst_reg[32 + 8 * F + PAR] = 0.0f;
+        if constexpr (LO) {
+            sfpi::dst_reg[8 * F + PAR + 2] = 0.0f;
+            sfpi::dst_reg[32 + 8 * F + PAR + 2] = 0.0f;
+        }
     }
     v_endif;
 }
@@ -543,11 +551,24 @@ sfpi_inline sfpi::vFloat tf32_hi(const sfpi::vFloat v) {
     return sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(v) & sfpi::vUInt(TF32_HI_MASK));
 }
 template <int I>
-sfpi_inline void split_hi_lo_vector() {
-    const sfpi::vFloat v = sfpi::dst_reg[I];
+sfpi_inline void split_hi_lo_store(const sfpi::vFloat v) {
     const sfpi::vFloat hi = tf32_hi(v);
     sfpi::dst_reg[I] = hi;
     sfpi::dst_reg[I + PARTIAL_LO_ROW / 2] = v - hi;  // sfpi index: 2 per row-group of 4 rows
+}
+template <int I>
+sfpi_inline void split_hi_lo_vector() {
+    split_hi_lo_store<I>(sfpi::dst_reg[I]);
+}
+// shift_correct_vector, then the split of S and Q2, with Q2 kept in an LREG (no DEST round trip).
+template <int F, int PAR>
+sfpi_inline void shift_correct_split_vector() {
+    constexpr int i = 8 * F + PAR;
+    const sfpi::vFloat nk = sfpi::dst_reg[96 + i];
+    const sfpi::vFloat s = sfpi::dst_reg[i];
+    const sfpi::vFloat q2 = sfpi::vFloat(sfpi::dst_reg[32 + i]) + nk * s;
+    split_hi_lo_store<i>(s);
+    split_hi_lo_store<32 + i>(q2);
 }
 // The row-group-0 vectors (faces 0 / 1, both column parities) of the tile at sfpi offset OFF.
 template <int OFF>
@@ -588,28 +609,38 @@ sfpi_inline void fold_partial_sfpu() {
     fold_lo_vector<9>();
 }
 
-// The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
-// also clears whatever the correction made of a padding lane's unspecified pilot value), then the hi / lo split of
-// both moments (EXACT_MOMENTS; a window with no rows holds zeros, whose split is zero: nothing to do).
-// SFPU_SHIFT accumulates Sigma (x - k)^2 directly (fp32_moments_sfpu): no correction.
+// The end of the last window: shift correction (when the window captured -k), the hi / lo split of both moments
+// (EXACT_MOMENTS; a window with no rows holds zeros, whose split is zero: nothing to do) and the COL_MASK lane mask,
+// which also clears whatever the correction made of a padding lane's unspecified pilot value. The FPU shift splits
+// before the mask, in the same pass as the correction, so the mask clears both halves (a masked lane splits to
+// hi = lo = 0 either way). SFPU_SHIFT accumulates Sigma (x - k)^2 directly (fp32_moments_sfpu): no correction, and
+// the split follows the mask.
+constexpr bool SPLIT_WITH_SHIFT = EXACT_MOMENTS && !SFPU_SHIFT;
 sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int vc) {
     if constexpr (!SFPU_SHIFT) {
         if (shift) {
-            shift_correct_vector<0, 0>();
-            shift_correct_vector<0, 1>();
-            shift_correct_vector<1, 0>();
-            shift_correct_vector<1, 1>();
+            if constexpr (SPLIT_WITH_SHIFT) {
+                shift_correct_split_vector<0, 0>();
+                shift_correct_split_vector<0, 1>();
+                shift_correct_split_vector<1, 0>();
+                shift_correct_split_vector<1, 1>();
+            } else {
+                shift_correct_vector<0, 0>();
+                shift_correct_vector<0, 1>();
+                shift_correct_vector<1, 0>();
+                shift_correct_vector<1, 1>();
+            }
         }
     }
     if constexpr (COL_MASK) {
         if (vc < static_cast<int>(P)) {
-            col_mask_vector<0, 0>(base, vc);
-            col_mask_vector<0, 1>(base, vc);
-            col_mask_vector<1, 0>(base, vc);
-            col_mask_vector<1, 1>(base, vc);
+            col_mask_vector<0, 0, SPLIT_WITH_SHIFT>(base, vc);
+            col_mask_vector<0, 1, SPLIT_WITH_SHIFT>(base, vc);
+            col_mask_vector<1, 0, SPLIT_WITH_SHIFT>(base, vc);
+            col_mask_vector<1, 1, SPLIT_WITH_SHIFT>(base, vc);
         }
     }
-    if constexpr (EXACT_MOMENTS) {
+    if constexpr (EXACT_MOMENTS && SFPU_SHIFT) {
         if (shift) {
             split_hi_lo_tile<0>();   // S at DEST 0
             split_hi_lo_tile<32>();  // Q at DEST 1
@@ -1400,14 +1431,16 @@ sfpi_inline void gn_finalize_sfpu(const uint32_t inv_n_bits, const uint32_t eps_
 // 1) or sender s's hi / lo on rows 2s / 2s + 1 (2); unused rows are zero. Lane row j of an SFPU vector is tile row
 // 4 * row_group + j, so adding the 8 vectors of one column parity in faces F and F + 2 collects the tile rows = j
 // (mod 4) on lane row j: hi rows on lane rows 0 / 2, lo rows on 1 / 3, summed apart until sender_sum_finalize_sfpu.
-template <int OFF>
+// RG: the row-groups (4 tile rows each, tile row 4 * j on lane row 0 of row-group j) to add; past the gathered rows
+// they are all zero, and adding zero changes no sum.
+template <int OFF, int RG = 8>
 sfpi_inline void sender_sum_lane_rows(sfpi::vFloat& a0, sfpi::vFloat& a1, sfpi::vFloat& a2, sfpi::vFloat& a3) {
     a0 = sfpi::dst_reg[OFF + 0];
     a1 = sfpi::dst_reg[OFF + 1];
     a2 = sfpi::dst_reg[OFF + 8];
     a3 = sfpi::dst_reg[OFF + 9];
 #pragma GCC unroll 7
-    for (int j = 1; j < 8; ++j) {
+    for (int j = 1; j < RG; ++j) {
         const int v = OFF + 16 * (j >> 2) + 2 * (j & 3);
         a0 = a0 + sfpi::vFloat(sfpi::dst_reg[v]);
         a1 = a1 + sfpi::vFloat(sfpi::dst_reg[v + 1]);
@@ -1441,11 +1474,13 @@ sfpi_inline void sender_sum_add_sfpu() {
         sfpi::vFloat(sfpi::dst_reg[OFF + 8]) + a2,
         sfpi::vFloat(sfpi::dst_reg[OFF + 9]) + a3);
 }
-// One moment's lane-row sums of tile OFF: from the whole gathered tile (FROM_TILES, R == 1), else the running sums.
+// One moment's lane-row sums of tile OFF: from the gathered tile's row-groups that hold rows (FROM_TILES, R == 1),
+// else the running sums.
+constexpr int SENDER_ROW_GROUPS = static_cast<int>(GATHERED_ROWS < 32 ? (GATHERED_ROWS + 3) / 4 : 8);
 template <bool FROM_TILES, int OFF>
 sfpi_inline void sender_sum_moment(sfpi::vFloat& a0, sfpi::vFloat& a1, sfpi::vFloat& a2, sfpi::vFloat& a3) {
     if constexpr (FROM_TILES) {
-        sender_sum_lane_rows<OFF>(a0, a1, a2, a3);
+        sender_sum_lane_rows<OFF, SENDER_ROW_GROUPS>(a0, a1, a2, a3);
     } else {
         a0 = sfpi::dst_reg[OFF + 0];
         a1 = sfpi::dst_reg[OFF + 1];

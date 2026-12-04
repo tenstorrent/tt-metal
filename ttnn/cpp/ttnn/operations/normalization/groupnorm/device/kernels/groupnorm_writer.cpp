@@ -144,7 +144,7 @@ void kernel_main() {
     if constexpr (IS_ROOT) {
         const uint32_t first_unused = (GATHER_ROWS_PER_CORE * cpi) % 32;
         if (first_unused != 0) {
-            // Zero rows first_unused..31 of both tiles of the last pair (the sender sum adds every row).
+            // Zero rows first_unused..31 of both tiles of the last pair (the sender sum adds whole 4-row groups).
             // Per face: faces 0/1 hold rows 0..15, faces 2/3 rows 16..31; zero that face's rows >= first_unused.
             DataflowBuffer gathered_dfb(cb_gathered_partials);
             for (uint32_t i = 0; i < n_img; ++i) {

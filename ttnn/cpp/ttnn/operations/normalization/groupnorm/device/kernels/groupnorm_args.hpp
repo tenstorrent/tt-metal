@@ -159,6 +159,7 @@ enum : uint32_t {
     GATHER_ROWS,
     EXACT_MOMENTS,
     SFPU_SHIFT,
+    GATHERED_ROWS,
     COUNT
 };
 }  // namespace compute_ct
