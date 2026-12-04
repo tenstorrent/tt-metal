@@ -63,13 +63,37 @@ no_push: notes, drivers and measurement only. Base H3 + LightX2V reference adapt
 - If the third job ends without the block outputs: no further job; the cause, its first error line and at most the
   last 40 lines of its log go back to the coordinator.
 
+## The submit (2026-12-04, 11:26 PST): launched, waiting behind sulphur's hold on blx04
+
+- All pre-submit work passed and is committed (266ec7dff9e1). Read-only gates at 11:24 PST: `fasth3-box-health blx04`
+  rc 0, `ttp occupancy blx04 --step test` free, `fasth3-blx04-disk` rc 0.
+- Launched 11:26 PST: `ttp detach chain1306b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1306/chain1306b.sh`
+  (run folder 4758: `chain1306b.log`, `chain1306b.rc`; task folder: `chain1306b.log`, `chain1306b.state`, later
+  `chain1306b.ran`, `chain1306b.results`, `chain1306b.done`, `spec-A3.txt`). Its input check passed
+  (`T1306 check ok ... driver sha256 e90620d3b00ed2de (host-checked)`).
+- **The job is not submitted yet.** `blx04-submit.sh` answers: `blx04: users first: sulphur holds the box
+  (/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold); no FastH3 job until it lifts the hold`.
+  The hold is sulphur's (its task 8627), set 11:12 PST, ends by 17:12 PST at the latest, earlier when its own gate
+  passes. It is not removed or worked around. The chain retries the submit each 60 s, up to 720 times (12 h), and
+  submits FIFO when the hold lifts; its `LINE:` note goes out at the submit. A refused submit uses nothing of the
+  one-job allowance (`chain1306b.ran` stays empty until a job ran).
+- Done markers (`chain1306b.done`): 0 saves in, 1 saves missing, 5 the job did not start, 12/13 submit or input,
+  99 device fault. If it ends 12 with no job run: nothing was consumed; hand off `waiting` on the hold, do not bypass.
+
 ## Next step
 
-1. When `cpu1306.rc` is there: read `cpu1306.log`'s last lines, the `READ1306` line and the state check; read task
-   #1296's final level row (step 0a) from `/home/smarton/fasth3/data/t1296/ref/ex4-158-s44/` and its notes.
-2. If one more blx04 job was allowed and its save is on disk: rerun `read1306.py` with `--dev
+1. When run folder 4758's `chain1306b.rc` is there: read `chain1306b.results`, `chain1306b.done`,
+   `/home/smarton/fasth3/data/t1306/post/post1306.json`, `note.txt`, `DEVICE-ONLY.txt` and
+   `blocks/dev/meta-job<id>.json`; check the `LINE:` note went out within 5 minutes of the submit; report the
+   bit-equal check against job 643 (state after forward 1); send the device-only rows in a `ttp note` marked as not
+   a comparison if the post step has not. If the job ended without the block outputs: no further job; the cause,
+   its first error line and at most the last 40 lines of its log go back.
+2. When `cpu1306.rc` (run folder 4751) is there: read `cpu1306.log`'s last lines, the `READ1306` line and the state
+   check; read task #1296's final level row (step 0a) from `/home/smarton/fasth3/data/t1296/ref/ex4-158-s44/` and
+   its notes.
+3. With both sides on disk: rerun `read1306.py` with `--cpu /home/smarton/fasth3/data/t1306/cpu/blocks --dev
    /home/smarton/fasth3/data/t1306/blocks/dev --table /home/smarton/fasth3/private/lx-ref-dark/blocks/TABLE-BLOCKS.txt
    --bit-equal <post1306.json's check>` (through fasth3-cpu, `python -I`), name the first parting point and the fix.
-3. Else report 'not placed by the rule: a miss' with the CPU-alone rows and the state check.
+4. Else report 'not placed by the rule: a miss' with the CPU-alone rows and the state check.
 
 Machine change #7277 covers `/home/smarton/fasth3/data/t1306` (undo `rm -rf` of it, ends 2026-12-11).
