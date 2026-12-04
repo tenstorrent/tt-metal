@@ -120,8 +120,8 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
 - An x epoch's users must be CONSECUTIVE reader stages (checked at build): the first pushes the whole x_land CB, the
   last pops it.
 - Every DM kernel ends with a write + atomic barrier (no semaphore increment of a launch may land in the next one).
-- Shared working tree: other agents' pre-commit hooks stash unstaged files; a device job that runs during that window
-  runs HEAD code. Commit before long device jobs.
+- Shared working tree: other agents' pre-commit hooks stash unstaged files (edits vanish for a while or are lost;
+  a device job in that window runs HEAD code). Commit small and often.
 
 ## Builder measurements (QB2, AICLK 1350, device wall clock; tests/probes/dram_probe.py, tests/test_mk_*.py speed)
 - DRAM read per chip, 8 banks, 16 KB transactions, 2 in flight per reader: NOC 0 "row" placement (reader (b, j) at
@@ -134,8 +134,14 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   After the first stage the stages run at their floors (2048x3088 11.5 us / 13.2 floor, 256x8192 4.5 / 4.4,
   2048x2048 8.0 / 8.7 at rpb 3); small stages cost ~1 us over floor (2048x256: 2.0-2.3 us / 1.1). The loss is the
   first 8192-wide x broadcast (256 KB at TR 16: ~11 us) while the ring (400 KB) fills and stalls.
+  B = 32 (x DRAM-staged through the producer: an L1 x buffer does not fit next to the 512 KB landing): 130-146 us,
+  bound by the 12 x broadcasts (2048-wide 128 KB, 8192-wide 512 KB at TR 32; feeds end at 128-144 us), not by the
+  matvecs (big stages at floor once x is there). In the fused layer x arrives from the previous stage in L1, but the
+  broadcast is on the critical path: x bytes at TR 32 are the next lever (multicast only the K range each reader
+  needs, or send B rows and expand locally).
 - Experts stage (bf8, rpb 3): B = 1, 8 experts (6.7 MB/chip, floor 13.1 us): device 41 us (rpb 4: 37 us); weights all
-  streamed by 17.7 us, the rest is the per-expert exchange tail. B = 32, 73 experts (61 MB, floor 119 us): ~490 us;
+  streamed by 17.7 us, the rest is the per-expert exchange tail (rpb 2 / 3 / 4: 46 / 41 / 37 us). B = 32, 73 experts
+  (61 MB, floor 119 us) rpb 2 / 3 / 4: 491 / ~440 / 274 us; 96 experts (80 MB, floor 157 us): 639 / 436 / 338 us;
   the stream is gated by the per-expert chain (GU -> 4 owners pull 8 partials each, SFPU reduce + silu*up -> 8
   readers pull the act tiles -> D), not by DRAM. Open: batch several experts per exchange, more owners, deeper lag.
 
