@@ -127,6 +127,8 @@ def main():
                 prog.run()
             ttnn.synchronize_device(mesh)
             print(f"B={B} stage ends (µs):", " ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)
+            print(f"B={B} glue profile worker 0 (µs; BRISC, NCRISC: r reads, p1 math, agg wait, ring reads, p3 math, "
+                  f"writes): {PS.read_glue_prof(pl)}", flush=True)  # fmt: skip
             del prog, pl
     finally:
         close_mesh(mesh)

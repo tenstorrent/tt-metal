@@ -267,6 +267,15 @@ FORCE_INLINE void ple_glue() {
     qmk::sem_wait_ge(C::K_SEM, C::K_TARGET);
     qmk::sem_wait_ge(C::V_SEM, C::V_TARGET);
     invalidate_l1_cache();
+    // profile (cycles, summed over users) -> dbg words 128 + 16 R + i: 0 r reads, 1 phase-1 math, 2 wait for the
+    // aggregate, 3 ring / state reads, 4 phase-3 math, 5 write issue + flush
+    uint32_t prof[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t tp = static_cast<uint32_t>(get_timestamp());
+    auto lap = [&](uint32_t i) {
+        const uint32_t now = static_cast<uint32_t>(get_timestamp());
+        prof[i] += now - tp;
+        tp = now;
+    };
     // ---- phase 1
     for (uint32_t u = 0; u < C::B; ++u) {
         uint32_t* rv = rsave + u * CH;
@@ -281,6 +290,7 @@ FORCE_INLINE void ple_glue() {
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
+        lap(0);
         int64_t A = 0, D = 0, Q = 0, V = 0;
         for (uint32_t j = 0; j < CH; ++j) {
             const uint32_t q = q0 + j / 32, c = j % 32;
@@ -296,6 +306,7 @@ FORCE_INLINE void ple_glue() {
         part[u * 4 + 1] = ple::f64q(D, 40);
         part[u * 4 + 2] = ple::f64q(Q, 40);
         part[u * 4 + 3] = b == 0 ? ple::f64q(V, 40) : 0;
+        lap(1);
     }
     const uint32_t slot = rank * 2 + R;
     noc_async_write(reinterpret_cast<uint32_t>(part), get_noc_addr(ax, ay, inbox + slot * C::B * 16), C::B * 16);
@@ -343,9 +354,11 @@ FORCE_INLINE void ple_glue() {
     }
     qmk::sem_wait_ge(C::RES_SEM, 1);
     invalidate_l1_cache();
+    lap(2);
     // ---- phase 3
     for (uint32_t u = 0; u < C::B; ++u) {
         noc_async_write_barrier();  // the previous user's r / ring writes left the scratch
+        lap(5);
         noc_async_read_page(u, st, srow_a);
         noc_async_read_barrier();
         invalidate_l1_cache();
@@ -357,6 +370,7 @@ FORCE_INLINE void ple_glue() {
         noc_async_read(ring.get_noc_addr(u * 9 + s6, off), reinterpret_cast<uint32_t>(taps + 2 * CH), CH * 4);
         noc_async_read_barrier();
         invalidate_l1_cache();
+        lap(3);
         const int32_t sg = res[(u * 4 + b) * 2 + 0], al = res[(u * 4 + b) * 2 + 1];
         const uint32_t* rv = rsave + u * CH;
         for (uint32_t j = 0; j < CH; ++j) {
@@ -386,6 +400,7 @@ FORCE_INLINE void ple_glue() {
             gvn[j] = gn;
             rn[j] = ple::f64q(ple::q64(rv[j], 40) + (static_cast<int64_t>(o) << 16), 40);
         }
+        lap(4);
         for (uint32_t q = 0; q < C::KT / 2; ++q) {
             const uint32_t ctb = (ct0 % 64) + q;
             const uint32_t s = ctb / C::T, t = ctb % C::T;
@@ -398,6 +413,13 @@ FORCE_INLINE void ple_glue() {
         noc_async_write(reinterpret_cast<uint32_t>(gvn), ring.get_noc_addr(u * 9 + s0, off), CH * 4);
     }
     noc_async_write_barrier();
+    lap(5);
+    if (rank == 0) {
+        volatile uint32_t* pw = reinterpret_cast<volatile uint32_t*>(dbg) + 128 + 16 * R;
+        for (uint32_t i = 0; i < 6; ++i) {
+            pw[i] = prof[i];
+        }
+    }
     qmk::mark(C::MARK);
 }
 #endif

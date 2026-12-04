@@ -252,7 +252,7 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
     pl.wtab = _l1_rows(b.mesh, pl.workers, _i32_as_f32(wt))
     pl.inbox = b.l1_sharded(pl.workers, [1, 2 * NW * b.batch * 4], "u32")
     pl.res = b.l1_sharded(pl.workers, [1, 32 * 8], "u32")
-    pl.gdbg = b.l1_sharded(pl.workers, [1, 128], "u32")
+    pl.gdbg = b.l1_sharded(pl.workers, [1, 256], "u32")
     per_risc = b.batch * ch // 2 * 4 + (-(-b.batch * 16 // 64) * 64) + 5 * ch // 2 * 4 + 64
     pl.gscr = b.cb("pg_scr", pl.workers, "u32", 1, page_bytes=2 * per_risc + 64)
     pl.ring = ttnn.from_torch(torch.zeros(32 * 9, 8192), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -286,6 +286,13 @@ def read_kv(pl, B: int, chip: int):
 def read_gate(pl, B: int, chip: int) -> torch.Tensor:
     d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int32)[0]
     return d.contiguous().view(torch.float32)[: 4 * B].reshape(B, 4)
+
+
+def read_glue_prof(pl, chip: int = 0) -> list:
+    """worker 0 glue profile, µs summed over users, per RISC: r reads, phase-1 math, aggregate wait, ring / state
+    reads, phase-3 math, writes"""
+    d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int64)[0] & 0xFFFFFFFF
+    return [[round(float(d[128 + 16 * r + i]) / 1350.0, 1) for i in range(6)] for r in range(2)]
 
 
 def read_rows(pl, B: int, chip: int) -> torch.Tensor:
