@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import shlex
 import asyncio
@@ -33,6 +34,11 @@ from testenums import TestCase, DistTestCase, prepare_filter, ALLTESTS
 
 from exceptiongroup import ExceptionGroup
 
+
+def eprint(*args, **kwargs):
+    return print(*args, **kwargs, file=sys.stderr)
+
+
 result_parser.print_logs = False
 
 Buffer: TypeAlias = bytes | bytearray | memoryview
@@ -53,6 +59,7 @@ class HostSettings:
     hostname: str = "INVALID$!#%"
     port: int = 22
     host_config: HostConfig = HostConfig()
+    p150: bool = False
 
     def prepare_config(self, hostname: str):
         self.hostname = hostname
@@ -469,7 +476,7 @@ def qiter(q: Queue[dict | str]):
             d = None
 
 
-def linkiter(ls: str) -> list[tuple[str, str]]:
+def linkiter(ls: str, both_directions: bool = False) -> list[tuple[str, str]]:
     r = [l.split(",") for l in ls.split(" ")]
     for l in r:
         assert len(l) == 2
@@ -589,6 +596,46 @@ def execute_many(hosts: list[HostSettings], argv: str, env: dict[str, str | int]
     return run_many(list(hosts), argv, env, None)
 
 
+def get_snapshot(hosts: list[HostSettings], outputpath: str):
+    if len(hosts) != 1:
+        raise Exception("Too many hosts provided")
+
+    host = hosts[0]
+
+    env: dict[str, str | int] = {
+        "SYSENG_DIR": host.syseng,
+        "METAL_DIR": host.workdir,
+    }
+
+    cmds = [
+        'cd "$SYSENG_DIR/src/t6ifc/t6py"',
+        ". venv/bin/activate",
+        "cd packages/tenstorrent/scripts/eth/cluster_debug",
+        (
+            f"python bh_glx_cluster_debug.py collect --out snap.jsonl"
+            + (" --p150-test" if host.p150 else " --use-ipmi")
+        ),  # TODO ipmi
+    ]
+
+    cmd = " && ".join(cmds)
+    cmd = f"sh -c {shlex.quote(cmd)}"
+    exitcodes = run_single(host, cmd, env)
+    if sum(exitcodes) > 0:
+        raise Exception(f"Couldn't run the cluster_debug tool: {', '.join(str(e) for e in exitcodes)}")
+
+    hostconfigs = [h.host_config for h in hosts]
+    hostname = [h.hostname for h in hosts]
+
+    client = ParallelSSHClient(hosts=hostname, host_config=hostconfigs, compress=True)
+
+    remote_file = f"{host.syseng}/src/t6ifc/t6py/packages/tenstorrent/scripts/eth/cluster_debug/snap.jsonl"
+    transfers = client.scp_recv(
+        remote_file, outputpath, copy_args=[{"remote_file": remote_file, "local_file": outputpath}]
+    )
+
+    joinall(transfers, raise_error=True)
+
+
 def main() -> int:
     parser = ArgumentParser()
     parser.add_argument("-d", type=str, help="Path to the sqlite3 db with hardware info")
@@ -599,13 +646,11 @@ def main() -> int:
     parser.add_argument("-t", type=str, help="Test to run")
     parser.add_argument("-e", type=str, help="Command to execute instead of tests")
     parser.add_argument("-m", type=str, help="Host or comma separated list of hosts to run the tests on")
+    parser.add_argument("-g", type=str, help="Collect hardware snapshot from the system in -m and output to argument")
     opts = parser.parse_args()
 
     hostsini = opts.c if opts.c else "hosts.ini"
     general, hosts = parse_config(hostsini)
-
-    dbpath = opts.d if opts.d else "cluster.db"
-    db: sqlite3.Connection = sqlite3.connect(f"file:{dbpath}?mode=rw")
 
     hostnames = opts.m.split(",")  # TODO validation
     hs = []
@@ -614,6 +659,13 @@ def main() -> int:
             if h == hc.hostname:
                 hs.append(hc)
                 break
+    if opts.g:
+        eprint("Collecting the harwdare snaphost, ignoring other options except -m")
+        get_snapshot(hs, opts.g)
+        return 0
+
+    dbpath = opts.d if opts.d else "cluster.db"
+    db: sqlite3.Connection = sqlite3.connect(f"file:{dbpath}?mode=rw")
 
     links = opts.l
 
