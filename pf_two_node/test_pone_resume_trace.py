@@ -21,7 +21,9 @@ set per arm; the gates are per mode (traced == eager of the same mode, bitwise);
 perf-trace §15.6 (start classes at the full chunk, PONE_P_TRACE_START_CLASS): RS_SHIFT (tokens, default 0 = off; a multiple of
 lcm(chunk, 192), 15360 at 5120): one more eager pass E3 and, per arm after T2, a frozen pass T3, both with A on [0, h + RS_SHIFT) and B
 resumed at h + RS_SHIFT up to n + RS_SHIFT: every chunk of B starts in the bucket (start mod chunk, start mod 192) of the chunk RS_SHIFT
-before it, so T3 replays T1's traces (the resume chunk at h included) at other positions of their classes; gate T3 == E3 bitwise."""
+before it, so T3 replays T1's traces (the resume chunk at h included) at other positions of their classes; gate T3 == E3 bitwise.
+RS_HIST (view | slab, default view): slab keeps P's own slab history and the served index keys (no DS41_HISTORY_SRC=view /
+DS41_INDEX_K_SOURCE=store switch), the reads of tail's CLASS_AB setup."""
 
 from __future__ import annotations
 
@@ -110,8 +112,11 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     # (the view reads switched on AFTER P's build: its compile warm-up runs under store_api.paused() with no store installed, and
     # INDEX_K_SOURCE=store's key read needs one [M g0m_rs]; store's own device test switches them after the build the same way.
     # Every view-path program is then built by E1, before any capture)
-    monkeypatch.setenv("DS41_HISTORY_SRC", "view")
-    monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
+    if os.environ.get("RS_HIST", "view") == "view":
+        monkeypatch.setenv("DS41_HISTORY_SRC", "view")
+        monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
+    else:  # (RS_HIST=slab, TEST ONLY: P's own slab history + served index keys, the pre-Phase-B reads (tail's CLASS_AB setup))
+        assert os.environ["RS_HIST"] == "slab", os.environ["RS_HIST"]
     settings.refresh()
     rt = P.runtime
     # (RS_SHIFT: the key owners' head slab covers n + RS_SHIFT, so the shifted chunks keep T1's store write plan (a chunk past the head
@@ -165,6 +170,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     )
     if SHIFT:
         hdr.update(shift=SHIFT, plans_shifted=plans_sh, head_pos=head_pos)
+    hdr["hist"] = os.environ.get("RS_HIST", "view")
     print(f"PONE_RTRACE build {json.dumps(hdr)}", flush=True)
     g = torch.Generator().manual_seed(31)
     ids = torch.randint(100, 120000, (n + SHIFT + 1,), generator=g, dtype=torch.int64).numpy()
