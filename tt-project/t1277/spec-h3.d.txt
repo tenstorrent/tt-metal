@@ -1,0 +1,7 @@
+ID=t1277-h3.d
+TASK=t1277
+CONFIG=t1277-h3.d
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1277
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1277/run1277.sh 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 h3.d 570 still-10-f49-d-s6

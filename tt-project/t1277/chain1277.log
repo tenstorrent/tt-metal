@@ -1,0 +1,21 @@
+T1143 check ok: h3.d on 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08, build e73131f2687c957020102f8e93ead747e17b0cb2, plan still-10-f49-d-s6, optional none, adapter none, file none, load switches MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 23:08:32 chain1277.1: submitted job 527
+[chain] 2026-12-03 23:38:08 chain1277.1: job 527 ended: status completed exit 0
+T1143 check ok: v1n.d on 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08, build e73131f2687c957020102f8e93ead747e17b0cb2, plan still-10-f49-d-s6, optional none, adapter none, file /home/sulphur/models/v1/v1n.safetensors, load switches MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 23:38:16 chain1277.2: submit refused (try 1): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (4 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:39:19 chain1277.2: submit refused (try 2): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (4 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:40:21 chain1277.2: submit refused (try 3): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (4 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:41:24 chain1277.2: submit refused (try 4): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (4 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:42:26 chain1277.2: submit refused (try 5): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (4 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:43:29 chain1277.2: submit refused (try 6): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:44:31 chain1277.2: submit refused (try 7): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:45:33 chain1277.2: submit refused (try 8): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:46:36 chain1277.2: submit refused (try 9): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:47:38 chain1277.2: submit refused (try 10): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:48:41 chain1277.2: submit refused (try 11): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:49:43 chain1277.2: submit refused (try 12): blx04: broker up, device not held blx04: a job of task 1253 is queued or running (2 lines): its jobs go first, no submit 
+[chain] 2026-12-03 23:51:02 chain1277.2: submitted job 534
+[chain] 2026-12-04 00:32:41 chain1277.2: job 534 ended: status completed exit 0
+T1143 check ok: v1nm025.d on 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08, build e73131f2687c957020102f8e93ead747e17b0cb2, plan still-10-f49-d-s6, optional none, adapter none, file /home/sulphur/models/v1/v1nm025.safetensors, load switches MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi2 MINIMAX_H3_QKV_MM_FIDELITY=HiFi2 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi2 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-04 00:33:03 chain1277.3: submitted job 541
+[chain] 2026-12-04 01:22:42 chain1277.3: job 541 ended: status completed exit 0

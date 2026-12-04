@@ -1,0 +1,21 @@
+{
+ "who": "an AI (the worker of task 1277), by eye on frame 120 of each arm's own export and on zoom crops of that frame; no other frame was looked at",
+ "h3": {
+  "plants": [128, 336, 192],
+  "wall": [800, 160, 192],
+  "face": [784, 416, 64],
+  "note": "plants: the proposal kept; the box sits on the leafy bush in the left pots, leaves cover more than half, the person (right of the door, x 790-850) is not in it. wall: the proposal kept, with a reservation: this frame has no 192-px square of bare wall. The box holds no plant, shutter, door, lantern, person or shadow edge, but it does hold fixed things: the corner between the end wall and the right house (x about 905), a small electric box (x 818-835, y 308-335), a cable, and two narrow window recesses of the right house (x 920-935 and x 970-988). The other candidate, the stained wall on the left (320,16), was not plainer (heavy stains, a corner, twig tips at its lower edge). Read h3's wall rows as a wall with fixed fixtures, not as bare plaster. face: head at about x 800-825, y 430-455."
+ },
+ "v1n": {
+  "plants": [336, 384, 192],
+  "wall": [1136, 256, 192],
+  "face": [576, 384, 64],
+  "note": "plants: the proposal kept; left bush, leaves cover more than half, the person (left of the door, x 570-665) is not in it. wall: moved by eye. The proposal (480,80) held the cast shadow of a wall bracket (a shadow edge), a sliver of the door and pipes. Moved to the right wall between the green shutter (ends left of x 1136) and the leaves below (start at y about 450). It is rough plaster and holds no plant, shutter, door, lantern, person; it does hold fixed things: the bottom tip of the hanging basket with its soft shadow (x 1161-1215, y 256-270), a dark hook (x 1271-1288, y 251-275) and a small hole in the plaster (x 1240-1255, y 290-310). face: head at about x 595-622, y 390-418."
+ },
+ "v1nm025": {
+  "plants": [272, 384, 192],
+  "wall": [1136, 256, 192],
+  "face": [576, 384, 64],
+  "note": "plants: the proposal kept; left bush, leaves cover more than half, the person (left of the door, x 570-680) is not in it. wall: moved by eye. The proposal (480,48) held a red pennant, a wooden plank, pipes and a dark wall fixture. Moved to the right wall between the dark shutter (ends left of x 1136) and the leaves below (start at y about 450), the same place as ErosMax full. It is rough plaster and holds no plant, shutter, door, lantern, person; it does hold fixed things: the bottom tip of the hanging basket (x 1165-1215, y 256-270), a dark hook (x 1266-1288, y 253-273) and a small hole in the plaster (x 1240-1255, y 290-312). face: head at about x 593-622, y 390-420."
+ }
+}

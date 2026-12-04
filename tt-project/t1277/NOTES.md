@@ -3,6 +3,31 @@
 Read this file alone after a compact. Times are PST.
 
 ## State (update at each step)
+- 2026-12-03 17:31 step 3, boxes frozen BEFORE any residual (rows.json does not exist yet):
+  /home/smarton/fasth3/private/full-steps/plants-still/BOXES-STILL.json
+  sha256 f2e3b7b17db4ff3b55d02fc24107692eccc1a0b0c96e4ad749bfed27e0034b3f
+  Placed by eye (an AI) on frame 120 of each arm's own export and zoom crops of it (boxcheck/zoom-*.png); no other
+  frame was looked at. tt-project/t1277/box-notes.json holds the reasons.
+  h3: plants [128,336] (proposal kept), wall [800,160] (proposal kept; holds fixed fixtures: house corner,
+  electric box, cable, two window recesses; no bare 192-px wall exists in this frame), face [784,416].
+  v1n: plants [336,384] (kept), wall MOVED to [1136,256] (proposal [480,80] held a bracket's cast shadow, a door
+  sliver, pipes), face [576,384]. v1nm025: plants [272,384] (kept), wall MOVED to [1136,256] (proposal [480,48]
+  held a pennant, a plank, pipes), face [576,384]. Both moved wall boxes hold the tip of a hanging basket, a hook
+  and a small hole in the plaster.
+  NEXT: measure -> look at sheets/sheet-<arm>.png, sheets/strip-<arm>.png, detail-crops.png -> look.json -> table
+  -> page -> hand-off.
+- 2026-12-03 17:27 step 3 started: export done for 3 arms (crc32 of the frames ok; clips.json equal_noise True,
+  equal_prompt True), proposals in boxes-proposed.json, check pictures boxcheck-<arm>.png.
+- 2026-12-03 17:22 step 2 done: the chain ended, 3 jobs, all three clips kept (chain1277.results):
+  job 527 h3.d clip kept 15:38 PST; job 534 v1n.d clip kept 16:32 PST (submitted 15:51 PST after 12 refused tries:
+  task-1253 jobs were queued or running); job 541 v1nm025.d clip kept 17:22 PST (submitted 16:33 PST).
+  Box-minutes (broker Runtime): 527 256.4 s, 534 202.6 s, 541 222.3 s = 681.3 s = 11.4 box-minutes, 3 of 4 jobs.
+  Broker logs: /var/log/tt-device-broker/2026-12-03_230831_527.log, 2026-12-03_235101_534.log,
+  2026-12-04_003302_541.log (names in UTC).
+  Records: seed 6, 50 steps, 49 forwards, 243 frames, 24 fps, noise_sha256 video 4e80fa05c9671667 / audio
+  fa2e445e20600562 in all three (equal), text_sha256 e191e4d6efb7 in all three, lowres_forwards 0, step_cache_log
+  empty, warnings none, video shift 12.0, audio shift 3.0. setup.jsonl: AGMM accurate, QKV / FF_UP HiFi2,
+  DYNAMIC_LENGTH 0, LTX_TRACED 1 for all three.
 - 2026-12-03 15:32 run 4640 handed off 'waiting' on the detached chain (check: ttp detach --check
   tt-project/state/runs/4640/chain1277.rc). Job 527 was first in the queue behind running job 526 (FastH3 t1261);
   task 1253's jobs 528, 529 were submitted after it and stand behind it (LINE note 15:31 PST). Nothing rendered yet.
@@ -63,13 +88,19 @@ shape (t1143's alley clips); the three records must be equal.
 - Files the chain writes in tt-project/t1277 (left untracked while it runs; commit them once chain1277.done
   exists): chain1277.state, .log, .ran, .results, .done, spec-<label>.txt.
 - Output: /home/smarton/fasth3/data/t1277/out/<label>/<model>-still-10-f49-d-s6.{yuv,json,aud.npy}, renders.jsonl,
-  done|stopped, run.log. cases.json sha256 e191e4d6efb73d504bdc4cd3d5dc0c8427d0210d57a2f4ef9104373bed7ee417.
+  done|stopped, run.log. Prompt text sha256 e191e4d6efb73d504bdc4cd3d5dc0c8427d0210d57a2f4ef9104373bed7ee417 (423 characters;
+  CORRECTED 17:31 PST: this line called it the cases.json hash; data/t1277/cases.json itself has sha256
+  33c5fcb706b20d0899565e4797951c87f3146d8ed1a6dfa671fbd010825a51df).
   Kernel cache: data/t1277/jit-tip (reflink copy of data/t1140/jit-tip). Ledger entry on blx04: #7237.
 - Before the submit (15:07 PST): fasth3-box-health blx04 ok (broker up, device not held), ttp occupancy blx04
   --step test free, change list read (no hold on FastH3 device jobs), no task-1253 job queued or running
   (its jobs 520 and 522 had completed).
 - job 527: h3.d (base H3 full), submitted 15:08 PST. LINE note posted 15:08:32 PST: ahead of it job 524 running
   (quad), job 525 queued (sulphur), job 526 queued (FastH3 t1261); no job of task 1253 queued or running.
+- job 527: completed, exit 0, Runtime 256.4 s (4.3 box-minutes), clip kept 15:38 PST.
+- job 534: v1n.d (ErosMax full), submitted 15:51 PST, completed, exit 0, Runtime 202.6 s (3.4 box-minutes).
+- job 541: v1nm025.d (ErosMax full + Mystic 0.25), submitted 16:33 PST, completed, exit 0, Runtime 222.3 s
+  (3.7 box-minutes). Total 3 jobs, 11.4 box-minutes (limit 4 jobs, 40 box-minutes). No fourth job is run.
 
 ## Post script (tt-project/t1277/post1277.py; reuses tt-project/t1273/plants1273.py unchanged)
 Run from the project root: tt-project/harness/bin/fasth3-cpu ./python_env/bin/python -I tt-project/t1277/post1277.py <step>

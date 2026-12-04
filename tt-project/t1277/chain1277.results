@@ -1,0 +1,4 @@
+chain1277.1 job=527 label=h3.d status=completed exit=0 rc=0 box=blx04: clip kept 15:38 PST
+chain1277.2 job=534 label=v1n.d status=completed exit=0 rc=0 box=blx04: clip kept 16:32 PST
+chain1277.3 job=541 label=v1nm025.d status=completed exit=0 rc=0 box=blx04: clip kept 17:22 PST
+chain done fail=0 jobs=3: all three clips kept 17:22 PST
