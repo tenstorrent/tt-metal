@@ -309,6 +309,27 @@ COLSPLIT_DEFAULTS = dict(COLSPLIT)
 ROWSPLIT = {"on": os.environ.get("MAGI2_ROWSPLIT", "1") == "1",
             # only from this many rows per device (the 1 s test size keeps the replicated residual, as COLSPLIT)
             "min_rows": int(os.environ.get("MAGI2_ROWSPLIT_ROWS", "4096"))}
+# a58: MAGI2_MOE_LOADSTATS=<path>: every MoE call's routed rows per (head, expert) read to the host (the routing index's
+# device counts; a host read per call: statistics runs only) and saved at exit as {"calls": [(layer, n, [H, E] int32)]}
+# (a41's format, workers/a58-moeblock/balance_sim.py reads it).
+_LOADSTATS_PATH = os.environ.get("MAGI2_MOE_LOADSTATS", "")
+LOADSTATS = {"on": bool(_LOADSTATS_PATH), "calls": []}
+
+
+def _save_loadstats() -> None:
+    if LOADSTATS["calls"]:
+        path = f"{_LOADSTATS_PATH}.{os.getpid()}.pt"  # one file per process (job steps share the environment)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        torch.save({"calls": LOADSTATS["calls"], "argv": list(__import__("sys").argv),
+                    "prompt_file": os.environ.get("MAGI2_PROMPT_FILE", "")}, path)  # fmt: skip
+        logger.info(f"MoE load statistics: {len(LOADSTATS['calls'])} calls saved to {path}")
+
+
+if LOADSTATS["on"]:
+    import atexit
+
+    atexit.register(_save_loadstats)
+
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -864,6 +885,8 @@ class CoreMultiHeadMoE(Module):
             # routing index as kernels (expert_kernel.routing_index / combine_idx): the same rows, bit-identical
             EXPIDX["calls"] = EXPIDX.get("calls", 0) + 1
             x_row_index, counts, tables = expert_kernel.routing_index(wl)
+            if LOADSTATS["on"]:
+                self._record_counts(counts, n)
             x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
             y = self._routed_rows(x_rm, x_row_index, counts, n)
             if self.sections:
@@ -894,6 +917,13 @@ class CoreMultiHeadMoE(Module):
         )  # [1, 1, hl * n, d]  # fmt: skip
         ttnn.deallocate(y)
         return ttnn.reshape(to_bf16(combined), [1, hl, n, d])
+
+    def _record_counts(self, counts: ttnn.Tensor, n: int) -> None:
+        """LOADSTATS: counts [1, hl * ec] uint32 per device (local expert g = head * ec + e) -> [H, E] on the host."""
+        lay, hl, ec = self.layout, self.local_heads, self.local_experts
+        c = tensor.to_torch(counts, mesh_axes=[lay.tp_axis, lay.sp_axis]).to(torch.int64)  # [tp, sp * hl * ec]
+        c = c.reshape(lay.tp, lay.sp, hl, ec).permute(0, 2, 1, 3).reshape(self.num_heads, self.num_experts)
+        LOADSTATS["calls"].append((getattr(self, "layer_idx", -1), n, c.to(torch.int32)))
 
     def _routed_rows(self, x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, n: int) -> ttnn.Tensor:
         """The routed expert rows [g_count * n, d] bf16 row-major (region g at g * n): the expert kernel, or the fused
@@ -1983,6 +2013,8 @@ class PreviewLayer(Module):
         self.attention = PreviewAttention(layout, num_modality=nm)
         self.mlp = MultiHeadMoELayer(layout, **moe_kwargs) if layer_idx in MOE_LAYERS else PreviewMLP(layout,
                                                                                                     num_modality=nm)  # fmt: skip
+        if layer_idx in MOE_LAYERS:
+            self.mlp.moe_mlp.layer_idx = layer_idx  # (LOADSTATS records)
         n, c = MHC_STREAMS, HIDDEN
         self.mhc_norm = MultiModalityRMSNorm(n * c, num_modality=nm, mesh_device=dev)
         self.mhc_phi_fused_attn = Parameter(total_shape=[n * c, 2 * n + n * n], device=dev, dtype=ttnn.float32)
