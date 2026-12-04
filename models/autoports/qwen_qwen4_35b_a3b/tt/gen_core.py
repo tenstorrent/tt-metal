@@ -302,7 +302,7 @@ def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_
     # QWEN4_PREFILL_XP_FROM_DECODE=1 prefill uses the decode bank tensors and keeps only ~0.5 GB/chip of its own
     xp_shared = os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1"
     pw = float(
-        os.environ.get("QWEN4_PREFILL_W_GB", "1.6" if xp_shared else "10.1")
+        os.environ.get("QWEN4_PREFILL_W_GB", "2.1" if xp_shared else "10.6")
     )  # GR 0.71, lm_head, QSA proj (v0 cache)
     pw = pw if prefill_weights_gb is None else prefill_weights_gb
     gdn = N_GDN * slots * GDN_SLOT_BYTES / 1e9
