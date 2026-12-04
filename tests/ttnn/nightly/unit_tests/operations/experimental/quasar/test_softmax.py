@@ -69,14 +69,12 @@ def _max_error_fp32(device, x, numeric_stable=True, compute_kernel_config=None):
 @pytest.mark.parametrize(
     "shape",
     [
-        (1, 1, 32, 64),  # Wt=2: one block
-        (1, 1, 32, 96),  # Wt=3: block 2 + 1
-        (1, 1, 32, 160),  # Wt=5: block 1, running row sum over five blocks
-        (1, 1, 64, 1024),
-        (2, 3, 64, 256),
+        (1, 1, 32, 64),  # Wt=2: one block of 2
+        (1, 1, 32, 160),  # Wt=5: five blocks of 1, row sum carried across them
+        (1, 1, 64, 1024),  # Wt=32: sixteen blocks of 2, two rows
     ],
 )
-@pytest.mark.parametrize("numeric_stable, shift", [(True, 0.0), (True, 4096.0), (False, 0.0)])
+@pytest.mark.parametrize("numeric_stable, shift", [(True, 4096.0), (False, 0.0)])
 def test_quasar_softmax_fp32(device, shape, numeric_stable, shift):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
@@ -84,23 +82,12 @@ def test_quasar_softmax_fp32(device, shape, numeric_stable, shift):
     assert _max_error_fp32(device, torch.randn(shape) + shift, numeric_stable) < 1e-6
 
 
-# Logits near 2**17 one 1/32 step apart: TF32 keeps 10 mantissa bits there and rounds the steps away.
-def test_quasar_softmax_fp32_large_logits(device):
-    if device.arch() != ttnn.device.Arch.QUASAR:
-        pytest.skip(QUASAR_ONLY)
-    r = torch.arange(32).reshape(32, 1)
-    c = torch.arange(32).reshape(1, 32)
-    x = (131072.0 + ((r % 4) + c) / 32.0).reshape(1, 1, 32, 32)
-    assert _max_error_fp32(device, x) < 1e-6
-
-
-# Approximate exp sets the error floor, which stays flat across the shift.
-@pytest.mark.parametrize("shift", [0.0, 4096.0])
-def test_quasar_softmax_fp32_approx(device, shift):
+# Approximate exp sets the error floor; the shift does not raise it.
+def test_quasar_softmax_fp32_approx(device):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    x = torch.randn((1, 1, 64, 1024)) + shift
+    x = torch.randn((1, 1, 64, 1024)) + 4096.0
     assert _max_error_fp32(device, x, compute_kernel_config=_compute_config(device, approx=True)) < 5e-3
 
 

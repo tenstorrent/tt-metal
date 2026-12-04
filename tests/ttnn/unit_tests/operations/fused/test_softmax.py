@@ -819,7 +819,12 @@ def _softmax_fp32(device, variant, x, compute_kernel_config, numeric_stable=True
     tm = ttnn.from_torch(mask, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, preserve_nan_values=True)
     if variant == "causal":
         out = ttnn.scale_mask_softmax_in_place(
-            tx, scale, tm, is_causal_mask=True, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
+            tx,
+            scale,
+            tm,
+            is_causal_mask=True,
+            numeric_stable=numeric_stable,
+            compute_kernel_config=compute_kernel_config,
         )
     else:
         out = ttnn.scale_mask_softmax(
@@ -895,6 +900,53 @@ def test_softmax_fp32_approx(device, shift):
     x = torch.randn(1, 1, 64, 1024) + shift
     out, ref = _softmax_fp32(device, "softmax", x, _fp32_config(device, approx=True))
     assert (out - ref).abs().max().item() < 5e-3
+
+
+# Without the max subtraction the shift stays small, as in test_softmax_fp32_not_numeric_stable.
+@pytest.mark.parametrize(
+    "numeric_stable, shift", [(True, 0.0), (True, 4096.0), (False, 0.0), (False, 64.0)], ids=lambda v: str(v)
+)
+@pytest.mark.parametrize("mask_kind", ["none", "row", "causal", "causal_sharded"])
+@pytest.mark.parametrize("W", [512, 1000])
+def test_softmax_sharded_fp32_shift_invariant(device, W, mask_kind, numeric_stable, shift):
+    torch.manual_seed(0)
+    H, Wp, scale = 64, (W + 31) // 32 * 32, 0.125
+    x = torch.randn(1, 1, H, W) + shift
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [H, Wp], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    kwargs = dict(
+        program_config=ttnn.SoftmaxShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(1, 1), subblock_w=1, block_h=H // 32, block_w=Wp // 32
+        ),
+        compute_kernel_config=_fp32_config(device),
+        numeric_stable=numeric_stable,
+    )
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config)
+    if mask_kind == "none":
+        out = ttnn.softmax_in_place(tx, **kwargs)
+        ref = torch.softmax(x.double(), dim=-1)
+    else:
+        if mask_kind == "row":
+            mask = torch.zeros(1, 1, 1, W)
+            mask[torch.rand_like(mask) < 0.2] = float("-inf")
+        else:
+            mask = torch.triu(torch.full((1, 1, H, W), float("-inf")), diagonal=1)
+        tm = ttnn.from_torch(
+            mask,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=shard_config if mask_kind == "causal_sharded" else ttnn.DRAM_MEMORY_CONFIG,
+            preserve_nan_values=True,
+        )
+        out = ttnn.scale_mask_softmax_in_place(tx, scale, tm, is_causal_mask=mask_kind != "row", **kwargs)
+        ref = torch.softmax(x.double() * scale + mask.double(), dim=-1)
+    out = ttnn.to_torch(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)).double()
+    assert (out - ref).abs().max().item() < 1e-6
 
 
 @pytest.mark.parametrize(
