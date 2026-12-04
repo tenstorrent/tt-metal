@@ -536,6 +536,31 @@ def test_reshape_tile_layout_only_change_shape(device):
 
 
 @pytest.mark.parametrize(
+    "shape, padded_shape, output_shape",
+    [
+        ((2, 3, 16, 64), (2, 3, 64, 64), (6, 16, 64)),
+        ((2, 3, 16, 64), (2, 3, 64, 64), (1, 6, 16, 64)),
+        ((2, 3, 16, 40), (2, 3, 32, 96), (3, 2, 16, 40)),
+    ],
+    ids=["rank_change", "leading_dims_merge", "width_over_padded"],
+)
+def test_reshape_view_of_over_padded_tile_input(shape, padded_shape, output_shape, device):
+    """ttnn.reshape that keeps the last two dims of a TILE tensor padded past the next multiple of 32, as
+    ttnn.tilize_with_val_padding gives: the output is a view that shares the input's buffer and holds its values."""
+    torch_input = full_range_input(shape, ttnn.bfloat16, nan=False, negative_zero=False)
+    row_major = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device)
+    input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0.0)
+    assert tuple(input_tensor.padded_shape) == padded_shape
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.reshape(input_tensor, output_shape)
+
+    assert tuple(output.shape) == output_shape
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
     "input_shape, output_shape",
     [
         ((1, 8, 8), (1, 16, 4)),
