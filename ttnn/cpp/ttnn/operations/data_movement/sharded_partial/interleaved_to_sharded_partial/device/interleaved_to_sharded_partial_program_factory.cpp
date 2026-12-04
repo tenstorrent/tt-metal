@@ -25,12 +25,13 @@ namespace ttnn::prim {
 namespace {
 
 // Spec and run-args names. The cache-hit override must address the same reader and tensor parameters
-// that create_program_artifacts declared, so the names live in one place.
-const KernelSpecName I2S_PARTIAL_READER{"reader"};
-const KernelSpecName I2S_PARTIAL_WRITER{"writer"};
-const KernelSpecName I2S_PARTIAL_COMPUTE{"compute"};
-const TensorParamName I2S_PARTIAL_INPUT{"input"};
-const TensorParamName I2S_PARTIAL_OUTPUT{"output"};
+// that create_program_artifacts declared, so the strings live in one place. They are plain constexpr
+// strings (no global with a destructor); each method builds its own typed names from them.
+constexpr char I2S_PARTIAL_READER[] = "reader";
+constexpr char I2S_PARTIAL_WRITER[] = "writer";
+constexpr char I2S_PARTIAL_COMPUTE[] = "compute";
+constexpr char I2S_PARTIAL_INPUT[] = "input";
+constexpr char I2S_PARTIAL_OUTPUT[] = "output";
 
 }  // namespace
 
@@ -124,11 +125,11 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFacto
     const DFBSpecName IN_DFB{"in"};               // interleaved pages streamed in; exists only when converting formats
     const DFBSpecName OUT_DFB{"out"};             // the output shard, in the output's data format
     const ScratchpadSpecName SCRATCH{"scratch"};  // DRAM->L1 alignment staging; row-major only
-    const auto& READER = I2S_PARTIAL_READER;
-    const auto& WRITER = I2S_PARTIAL_WRITER;
-    const auto& COMPUTE = I2S_PARTIAL_COMPUTE;
-    const auto& INPUT = I2S_PARTIAL_INPUT;
-    const auto& OUTPUT = I2S_PARTIAL_OUTPUT;
+    const KernelSpecName READER{I2S_PARTIAL_READER};
+    const KernelSpecName WRITER{I2S_PARTIAL_WRITER};
+    const KernelSpecName COMPUTE{I2S_PARTIAL_COMPUTE};
+    const TensorParamName INPUT{I2S_PARTIAL_INPUT};
+    const TensorParamName OUTPUT{I2S_PARTIAL_OUTPUT};
 
     Group<DataflowBufferSpec> dataflow_buffers;
     Group<ScratchpadSpec> scratchpads;
@@ -555,16 +556,20 @@ ProgramRunArgs InterleavedToShardedPartialProgramFactory::override_runtime_argum
     const bool rm_orientation = shard_spec.orientation == ShardOrientation::ROW_MAJOR;
     const auto cores = corerange_to_cores(shard_spec.grid, std::nullopt, rm_orientation);
 
+    const TensorParamName INPUT{I2S_PARTIAL_INPUT};
+    const TensorParamName OUTPUT{I2S_PARTIAL_OUTPUT};
+    const KernelSpecName READER{I2S_PARTIAL_READER};
+
     ProgramRunArgs run_args;
     run_args.tensor_args = {
-        {I2S_PARTIAL_INPUT, input_tensor.mesh_tensor()},
-        {I2S_PARTIAL_OUTPUT, output.mesh_tensor()},
+        {INPUT, input_tensor.mesh_tensor()},
+        {OUTPUT, output.mesh_tensor()},
     };
 
     // Only the tile reader has a start_id_base argument. The row-major path cannot be reached
     // (validate_on_program_cache_miss requires a TILE input), so there is nothing to refresh there.
     if (input_tensor.layout() == Layout::TILE) {
-        KernelRunArgs reader_run_args{.kernel = I2S_PARTIAL_READER};
+        KernelRunArgs reader_run_args{.kernel = READER};
         for (const auto& core : cores) {
             AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"start_id_base", starting_idx_h}});
         }
