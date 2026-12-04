@@ -126,16 +126,25 @@ def moe_block_enabled(model=None, moe_impl: Optional[str] = None) -> bool:
     return moe_impl_of(model, moe_impl) == BLOCK
 
 
-def moe_block_split_rows() -> bool:
-    """MOE_BLOCK_SPLIT_ROWS=1: the block's meshes open with half a row's payload, and the dispatch and the combine send
-    each row as two packets on its route (the combine's trailer with the second). Off by default. Perf (GLM-5.3 4x4
-    [RING,RING] 10240, 12-03): the combine +~240 us - its heavy ports' per-packet work doubles and becomes the bound."""
-    return os.environ.get("MOE_BLOCK_SPLIT_ROWS", "0") == "1"
+FABRIC_DEFAULT_PAYLOAD = 4352  # the fabric's default packet payload (4 x 1088 B)
+
+
+def moe_block_split_rows() -> int:
+    """MOE_BLOCK_SPLIT_ROWS: the block does not raise the meshes' fabric payload to a whole row; the dispatch and the
+    combine send a row above the payload as the fewest packets that fit, on its one route (the combine's trailer with
+    the last). 1: half a row's payload (GLM-5.3: 6208 B, 2 packets a row); 3: the fabric's default payload (4352 B, a
+    GLM-5.3 row in 3 packets). Off (0) by default. Perf (GLM-5.3 4x4 [RING,RING] 10240, traced): the combine 1378 us
+    whole rows | ~1400 at 2 packets | ~1470 at 3; moe_head +80 / +258 and moe_tail +17 / +63 at 6208 / 4352 B."""
+    v = os.environ.get("MOE_BLOCK_SPLIT_ROWS", "0")
+    return {"1": 1, "3": 3}.get(v, 0)
 
 
 def moe_block_fabric_payload(emb_dim: int) -> int:
     """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned - or half
-    a row plus the trailer with moe_block_split_rows, and never below one fp32 tile (the head's router logits packets)."""
+    a row plus the trailer with MOE_BLOCK_SPLIT_ROWS=1 (the fabric's default with 3), and never below one fp32 tile (the
+    head's router logits packets)."""
+    if moe_block_split_rows() == 3:
+        return FABRIC_DEFAULT_PAYLOAD
     row_bytes = emb_dim if moe_block_split_rows() else 2 * emb_dim
     return max(4096, (row_bytes + 32 + 63) // 64 * 64)
 
