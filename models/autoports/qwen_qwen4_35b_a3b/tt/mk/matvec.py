@@ -57,7 +57,9 @@ class OutL1:
     targets: dict = field(default_factory=dict)
     # optional per destination (n0, n1, absolute): tiles [n0, n1) to addr + (n - n0) tb, or addr + n tb if absolute;
     # or a list of such ranges for one core (e.g. kgroups partials [(g NT + s, g NT + s + 1, True) for g ...]); the core's
-    # semaphore still gets one increment per reader (compact runtime args only: OUT_MODE 3)
+    # semaphore still gets one increment per reader; or (kgroups matvec) a grouped dest (n0, n1, absolute, G) with
+    # G = kgroups for every entry: tiles [g NT + n0, g NT + n1) for all g < G, one word (absolute: at addr + tile tb;
+    # else packed group after group) (compact runtime args only: OUT_MODE 3)
     dests: list | None = None
 
 
@@ -427,19 +429,31 @@ class Matvec(Stage):
                         PTR=b.ptr, XG_NT=(1 << 16) if self.x_local else (self.xg_nt or self.nt))  # fmt: skip
         out = self.out
         if isinstance(out, OutDram):
+            gstride = 0
             mode, ndest, dsem = 0, 0, 0
             ct = list(ttnn.TensorAccessorArgs(out.tensor).get_compile_time_args())
             dargs = [out.tensor.buffer_address()]
         else:
+            gstride = 0
             ndest, dsem, ct = len(out.cores), self.dest_sem, []
             addr = out.addr.buffer_address() if hasattr(out.addr, "buffer_address") else int(out.addr)
             # compact (mode 3, one word per destination) unless a subclass patches the 5-word legacy args (mode 1)
             if self.compact_out and type(self).calls is Matvec.calls:
                 mode, dargs = 3, [addr]
                 dests = out.dests or [(out.n0, out.n1, False)] * len(out.cores)
+                flat = [e for d in dests for e in ([d] if isinstance(d, tuple) else d)]
+                grouped = [len(e) > 3 for e in flat]
+                if any(grouped) and not all(grouped):
+                    raise ValueError(f"{self.name}: OutL1.dests: grouped (4-tuple) and plain entries mixed")
+                gstride = self.xg_nt if all(grouped) and self.kgroups > 1 else 0
                 for c, d in zip(out.cores, dests):
                     x, y = b.noc_xy(c)
-                    for i, (n0, n1, ab) in enumerate([d] if isinstance(d, tuple) else list(d)):
+                    for i, dd in enumerate([d] if isinstance(d, tuple) else list(d)):
+                        n0, n1, ab = dd[:3]
+                        if len(dd) > 3 and dd[3] != (gstride and self.kgroups):
+                            raise ValueError(
+                                f"{self.name}: grouped dest {dd}: G must be kgroups {self.kgroups} for all"
+                            )
                         assert x < 32 and y < 32 and 0 <= n0 <= n1 < 1024, (x, y, n0, n1)
                         # bit 20: extra range of the same core (no semaphore increment: one per core and reader)
                         dargs.append((x << 27) | (y << 22) | (int(ab) << 21) | (int(i > 0) << 20) | (n0 << 10) | n1)
@@ -463,7 +477,7 @@ class Matvec(Stage):
         io_consts = dict(X_WAIT=int(self.x_wait), X_SEM=self.x_sem, X_EPOCH=self.xfeed.epoch, CB_X=self.cb_x,
                          XCAP=xcap, CB_PART=self.cb_part, CB_OUT=self.cb_out, CB_INBOX=self.cb_inbox,
                          RED_SEM=self.red_sem, PART_TB=ptb, OUT_TB=otb, NC=self.nc, KT=self.kt, OUT_MODE=mode,
-                         NDEST=ndest, DEST_SEM=dsem)  # fmt: skip
+                         NDEST=ndest, DEST_SEM=dsem, GSTRIDE=gstride)  # fmt: skip
         return [
             Call("readers", "br", "mv_stream", s_consts, rt=rt_stream),
             Call("readers", "tr", "mv_compute", c_consts, rt=rt_comp),

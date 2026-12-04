@@ -101,19 +101,23 @@ FORCE_INLINE void mv_io() {
                 }
             } else if constexpr (C::OUT_MODE == 3) {  // compact: one word per destination
                 const uint32_t a = get_arg_val<uint32_t>(D0);
+                // GSTRIDE > 0 (kgroups, grouped dests): a dest (n0, n1) means tiles [g GSTRIDE + n0, g GSTRIDE + n1) of
+                // every K group g; landing a + n tb (absolute) or packed a + (g (n1 - n0) + n % GSTRIDE - n0) tb
+                const uint32_t gq = C::GSTRIDE ? n_first / C::GSTRIDE : 0;  // a column group never straddles groups
+                const uint32_t nl_first = n_first - gq * C::GSTRIDE;
                 for (uint32_t d = 0; d < C::NDEST; ++d) {
                     const uint32_t w = get_arg_val<uint32_t>(D0 + 1 + d);
                     const uint32_t n0 = (w >> 10) & 1023, n1 = w & 1023;
-                    if (n_first + C::NC <= n0 || n_first >= n1) {
+                    if (nl_first + C::NC <= n0 || nl_first >= n1) {
                         continue;
                     }
                     const uint32_t x = w >> 27, y = (w >> 22) & 31;
-                    const uint32_t base = ((w >> 21) & 1) ? 0 : n0;  // absolute: tile n at a + n tb
+                    const bool ab = (w >> 21) & 1;
                     for (uint32_t c = 0; c < C::NC; ++c) {
-                        const uint32_t n = n_first + c;
-                        if (n >= n0 && n < n1) {
-                            noc_async_write(
-                                src + c * C::OUT_TB, get_noc_addr(x, y, a + (n - base) * C::OUT_TB), C::OUT_TB);
+                        const uint32_t nl = nl_first + c;
+                        if (nl >= n0 && nl < n1) {
+                            const uint32_t t = ab ? n_first + c : gq * (n1 - n0) + nl - n0;
+                            noc_async_write(src + c * C::OUT_TB, get_noc_addr(x, y, a + t * C::OUT_TB), C::OUT_TB);
                         }
                     }
                 }
