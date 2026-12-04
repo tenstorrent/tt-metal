@@ -338,8 +338,8 @@ def run_diag(
     output_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = output_dir / "logs"
 
-    # The tests name each failing chip's tray serial from this file. They would otherwise each ask the BMC, which
-    # takes tens of seconds a call, and a didt runner each_chip step starts one test per chip at once.
+    # The tests name each failing chip's tray serial from the same FRU text the report holds, so the two cannot
+    # disagree, and a test needs neither sudo nor the BMC.
     if fru_text and "TT_FRU_FILE" not in os.environ:
         logs_dir.mkdir(parents=True, exist_ok=True)
         fru_file = logs_dir / "fru_print.txt"

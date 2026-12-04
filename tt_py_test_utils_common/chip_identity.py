@@ -5,73 +5,25 @@
 
 Device ids renumber across boots and link changes, so a log that names only a device id cannot be tied back to a
 die. The tray serial and ASIC ID are what syseng needs to pull a part. Everything except the serials comes from the
-UMD cluster descriptor; the serials come from the BMC FRU, which needs root (`sudo -n ipmitool fru print`) or a
-saved copy named by TT_FRU_FILE. Without either, the tray and system serials are omitted and the rest is logged.
+UMD cluster descriptor; the serials come from the BMC FRU (see bmc_fru.read_fru). Without the FRU, the tray and
+system serials are omitted and the rest is logged.
 """
 
-import functools
-import os
 import socket
-import subprocess
 from pathlib import Path
 
 from loguru import logger
+
+from tt_py_test_utils_common.bmc_fru import fru_by_name, parse_fru_print, read_fru, system_serial, tray_serial
 
 # PCI bus high nibble -> UBB tray slot, as in UMD's ClusterDescriptor::get_tray_id.
 UBB_TRAY_BUS_IDS = {"ubb_wormhole": (0xC0, 0x80, 0x00, 0x40), "ubb_blackhole": (0x00, 0x40, 0xC0, 0x80)}
 UBB_TRAY_BUS_IDS["ubb_blackhole_cf"] = UBB_TRAY_BUS_IDS["ubb_blackhole"]
 
 
-def parse_fru(text):
-    """{FRU name: {field: value}} from `ipmitool fru print` output. ipmitool prints an empty field as ---."""
-    frus, cur = {}, None
-    for line in text.splitlines():
-        key, sep, val = line.partition(":")
-        if not sep:
-            continue
-        key, val = key.strip(), val.strip()
-        if key == "FRU Device Description":
-            cur = frus.setdefault(val.split(" (")[0], {})
-        elif cur is not None and val and val != "---":
-            cur.setdefault(key, val)
-    return frus
-
-
-@functools.cache
-def read_fru(query_bmc=True):
-    """(`ipmitool fru print` text, source). Cached: the BMC takes tens of seconds to answer."""
-    path = os.environ.get("TT_FRU_FILE")
-    if path and os.path.exists(path):
-        return Path(path).read_text(), path
-    if not query_bmc:
-        return "", "none (TT_FRU_FILE not set)"
-    cmd = ["ipmitool", "fru", "print"]
-    if os.geteuid() != 0:
-        # -n: fail at once instead of waiting on a password prompt.
-        cmd = ["sudo", "-n"] + cmd
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "", f"none ({type(e).__name__})"
-    # ipmitool exits non-zero when any one FRU is unreadable, so judge by the output.
-    if "FRU Device Description" in r.stdout:
-        return r.stdout, " ".join(cmd)
-    return "", f"none ({(r.stderr.strip().splitlines() or ['no output'])[-1]})"
-
-
-def system_serial(frus):
-    """The Galaxy's serial: front-panel FRU on Quanta Galaxies, else the builtin FRU."""
-    for name in ("FP_FRU", "Builtin FRU Device"):
-        fru = frus.get(name, {})
-        serial = fru.get("Product Serial") or fru.get("Chassis Serial")
-        if serial:
-            return serial
-    return None
-
-
-def chip_identities(chips, cluster_yaml=None, query_bmc=True):
+def chip_identities(chips, cluster_yaml=None):
     """({device id: identity dict}, host line). cluster_yaml: the UMD cluster descriptor text, read from ttnn when
-    None. query_bmc=False reads the FRU from TT_FRU_FILE only. Never raises; a chip it cannot place maps to {}."""
+    None. Never raises; a chip it cannot place maps to {}."""
     import yaml
 
     host = socket.gethostname()
@@ -84,8 +36,8 @@ def chip_identities(chips, cluster_yaml=None, query_bmc=True):
         desc = yaml.load(cluster_yaml, Loader=yaml.BaseLoader)
         if not isinstance(desc, dict):
             raise ValueError("empty cluster descriptor")
-        text, source = read_fru(query_bmc)
-        frus = parse_fru(text)
+        text, source = read_fru()
+        frus = fru_by_name(parse_fru_print(text))
         board_type = {}
         for board in desc.get("boards") or []:
             fields = {k: v for entry in board for k, v in entry.items()}
@@ -103,8 +55,7 @@ def chip_identities(chips, cluster_yaml=None, query_bmc=True):
             ids[c] = {
                 "ubb": ubb,
                 "asic_pos": int(pos) if pos is not None else (bus & 0x0F if bus is not None else None),
-                # BMC FRU UBB{k}_FRU describes tray UBB{k+1}.
-                "tray_serial": frus.get(f"UBB{ubb - 1}_FRU", {}).get("Board Serial") if ubb else None,
+                "tray_serial": tray_serial(frus, ubb) if ubb else None,
                 "bdf": (desc.get("chip_pci_bdfs") or {}).get(k),
                 "asic_id": f"{int(uid, 0):016X}" if uid is not None else None,
             }
