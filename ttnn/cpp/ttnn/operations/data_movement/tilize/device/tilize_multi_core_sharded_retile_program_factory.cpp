@@ -306,11 +306,14 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreShardedRetileProgramFact
     KernelRunArgs reader_ra{.kernel = READER};
     KernelRunArgs writer_ra{.kernel = WRITER};
     KernelRunArgs compute_ra{.kernel = COMPUTE};
+    // A core stops after the unit that writes its last real output tile-row: later units would only untilize the
+    // shard's padding. The reader marks the borrowed input shard ready once, so the input needn't be drained.
     auto add_compute_args = [&](const CoreCoord& core, uint32_t num_output_rows) {
+        const uint32_t units_with_output = shrink ? (num_output_rows + ratio - 1) / ratio : num_output_rows;
         AddRuntimeArgsForNode(
             compute_ra.runtime_arg_values,
             core,
-            {{"num_units", num_units_per_shard},
+            {{"num_units", std::min(num_units_per_shard, units_with_output)},
              {"first_unit_in_slice", 0u},
              {"units_per_slice", num_units_per_shard},
              {"slice_in_rows", num_input_tile_rows},
