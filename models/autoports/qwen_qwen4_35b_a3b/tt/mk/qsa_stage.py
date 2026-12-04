@@ -89,17 +89,15 @@ CB_GROUPS = [
     [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
     [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
     [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
-    [("QIS", FP32, 4096, 4)],
-    [("SR", FP32, 4096, 4)],
-    [("SC", FP32, 4096, 8)],
-    [("KC", BF16, 2048, KC_PAGES)],
+    [("QIS", FP32, 4096, 4), ("LST", FP32, 4096, MAXSTACK)],
+    # score-phase CBs share regions with the owner's combine stacks (init_stacks after the score at sparse steps)
+    [("SR", FP32, 4096, 4), ("MST", FP32, 4096, MAXSTACK)],
+    [("SC", FP32, 4096, 8), ("WS", FP32, 4096, 2 * MAXSTACK)],  # WS: W_s, then W_s / l
+    [("KC", BF16, 2048, KC_PAGES), ("OST", FP32, 4096, 8 * MAXSTACK)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
     [("XIX", FP32, 4096, 4)],
     [("XCM", FP32, 4096, 4)],
     [("ROPE", FP32, 4096, 4)],
-    [("MST", FP32, 4096, MAXSTACK)],  # owner stacks: initialized before barrier 1, written after it (no alias)
-    [("LST", FP32, 4096, MAXSTACK)],
-    [("WS", FP32, 4096, 2 * MAXSTACK)],  # W_s, then W_s / l
     [("WIX", FP32, 4096, 4)],
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2)],
@@ -117,7 +115,6 @@ CB_GROUPS = [
     [("W01", FP32, 4096, 1)],
     [("EW", FP32, 4096, 3)],  # combine: 3 stacks per DST acquire
     [("LINV", FP32, 4096, 1)],
-    [("OST", FP32, 4096, 8 * MAXSTACK)],
     [("ZERO", U32, 4096, 1)],
     [("SCR", U32, SCR_BYTES, 1)],
 ]
@@ -404,7 +401,7 @@ def _make_qsa_mk():
             if self.t is None:
                 self.t = self.st.alloc(self.w, debug_sel=False)
             if self.kc_pages is None:
-                self.kc_pages = KC_PAGES if b.batch == 1 else 16
+                self.kc_pages = KC_PAGES  # (KC aliases OST, 128 KB: fewer pages save nothing)
             assert self.kc_pages % 4 == 0 and 8 <= self.kc_pages <= KC_PAGES, self.kc_pages
             self.cb = {}
             for gi, g in enumerate(CB_GROUPS):

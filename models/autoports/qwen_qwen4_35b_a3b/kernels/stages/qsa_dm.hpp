@@ -971,12 +971,16 @@ __attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
 }
 
 // owner: the combine stacks of this step's nst stacks: m = -1e30 (unused partial slots), l = O = 0 (finite)
-FORCE_INLINE void init_stacks(const Ctx& x, uint32_t nst) {
+// (the stacks alias score-phase CBs, qsa_stage.py CB_GROUPS: at sparse steps this runs after the score, before
+// barrier 2. O rows of the full stacks are all written by the partials: only the last, partly used stack is zeroed)
+FORCE_INLINE void init_stacks(const Ctx& x, uint32_t nst, uint32_t nparts) {
     for (uint32_t s = 0; s < nst; ++s) {
         rd(x.cst.get_noc_addr(C_MASKV), cb_base(CB_MST) + s * T32, T32);  // all -1e30
     }
     x.zero_fill(cb_base(CB_LST), nst * T32);
-    x.zero_fill(cb_base(CB_OST), 8 * nst * T32);
+    if (nparts % 8 != 0) {
+        x.zero_fill(cb_base(CB_OST) + 8 * (nst - 1) * T32, 8 * T32);
+    }
 }
 
 // segment of this core's score range
@@ -1332,7 +1336,9 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         if (own) {
             nc_pro1(x, x.a.me);  // returns with the zero fills and W01 landed
             ocb_push_back(CB_W01, 1);
-            init_stacks(x, nst);
+            if (!p.any_sparse) {
+                init_stacks(x, nst, p.nparts(x.a.me));
+            }
         }
         if (p2 && p.hlp) {
             nc_in2(x, u2, true, m2);
@@ -1352,6 +1358,10 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             ts_mark(4);
             if (p2) {
                 nc_pro2(x, u2, m2);
+            }
+            if (own) {  // the score's CBs (KC, SC, SR, QIS) are dead: their regions become the stacks
+                init_stacks(x, nst, p.nparts(x.a.me));
+                noc_async_read_barrier();
             }
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
