@@ -229,10 +229,9 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
     *ecc_ctrl = l1_ecc_ctrl_armed;
 }
 
-// Announces the halt record to ARC with one PMM message, sent from the slot over BRISC's NOC, where NCRISC does not
-// use BRISC_WR_CMD_BUF unless the kernels share one dedicated NOC. ncrisc_noc_fast_write leaves the MID registers and
-// the source coordinate as they are, and the interrupted code may have changed them (a PCIe address in a MID); the core
-// halts next, so nothing else programs the buffer afterwards.
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF, which NCRISC uses only when both
+// kernels share one NOC. The interrupted code may have changed the MID registers and source coordinate, so they are
+// reprogrammed.
 inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
     const uint32_t noc = noc_index;
     constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
@@ -244,9 +243,7 @@ inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_hal
         (node_id >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK,
         arc_pmm_flag0,
         MEM_L1_ECC_HALT_BASE);
-    // The NoC can read L1 before an earlier store to it is processed. Reading the message back, behind its store and
-    // the record's on BRISC's L1 port, and waiting for that load holds the NIU stores until both are in L1. This relies
-    // on the load reaching L1, not the L0 data cache, which is off by default.
+    // Read back and fence so the record and message stores reach L1 before the NoC reads them.
     (void)slot->pmm_message;
     asm volatile("fence" ::: "memory");
     while (!noc_cmd_buf_ready(noc, cmd_buf));
