@@ -462,6 +462,48 @@ def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
         print(f"padded N={N} in {B}: y rows < N pcc vs unpadded {p_y:.7f} max|d| {(ys[0] - ys[1]).abs().max().item():.3g}; "
               f"selection rows differing {dsel}; caches (kv, kc, tail) of tokens < N equal {same}")  # fmt: skip
         ok &= same and dsel == 0 and p_y > 0.99999
+    # the generator's shape: 3000 tokens as 1024-row bucket chunks 1024 / 1024 / 952 (the last padded; context buckets
+    # 1024, 2048, 4096) into slot 1 vs one unpadded 3000-token call into slot 0
+    N, chunks = 3000, (1024, 1024, 952)
+    ys, sels = [], []
+    rows0 = (N + 31) // 32 * 32
+    xd = ttnn.from_torch(torch.cat([x[:N], torch.zeros(rows0 - N, 2048)]).reshape(1, 1, rows0, 2048),
+                         dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    y = qp(L, xd, slot=0, pos0=0, S=N)
+    ys.append(sum(t.float().reshape(rows0, 2048) for t in chips(ttnn, y))[:N])
+    sels.append(dev_selection(ttnn, qp, N))
+    yc, sc, p0 = [], [], 0
+    for n in chunks:
+        xc = torch.randn(1024, 2048, generator=g) * 3.0
+        xc[:n] = x[p0 : p0 + n]
+        xd = ttnn.from_torch(xc.reshape(1, 1, 1024, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        y = qp(L, xd, slot=1, pos0=p0, S=n)
+        yc.append(sum(t.float().reshape(1024, 2048) for t in chips(ttnn, y))[:n])
+        sc += dev_selection(ttnn, qp, n)
+        p0 += n
+    ys.append(torch.cat(yc))
+    sels.append(sc)
+    bt = st.bt.long()
+    t = torch.arange(N)
+    gg = torch.arange(N // 4)
+    same = True
+    for c, (kv, kc, tl) in enumerate(zip(chips(ttnn, st.qsa[L]["kv"]), chips(ttnn, st.qsa[L]["kc"]),
+                                         chips(ttnn, st.qsa[L]["tail"]))):  # fmt: skip
+        k4 = kv.reshape(-1, 4, 512)
+        same &= torch.equal(
+            k4[bt[0, t // 128] * 32 + (t % 128) // 4, t % 4], k4[bt[1, t // 128] * 32 + (t % 128) // 4, t % 4]
+        )
+        same &= torch.equal(kc[bt[0, gg // 32] * 32 + gg % 32], kc[bt[1, gg // 32] * 32 + gg % 32])
+        t3 = tl.float().reshape(32, 4, 128)
+        same &= torch.equal(t3[0, : N % 4], t3[1, : N % 4])
+    dsel = sum(1 for a, b in zip(sels[0], sels[1]) if a[0] != b[0] or a[2] != b[2])
+    p_y = pcc(ys[0], ys[1])
+    print(f"padded chunks {chunks} (1024-row buckets) vs one-shot {N}: y pcc {p_y:.7f} max|d| "
+          f"{(ys[0] - ys[1]).abs().max().item():.3g}; selection rows differing {dsel} (sparse rows "
+          f"{sum(r[0] for r in sels[1])}); caches equal {same}")  # fmt: skip
+    ok &= same and dsel == 0 and p_y > 0.99999
     qp.release()
     return ok
 
