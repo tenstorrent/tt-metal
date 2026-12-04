@@ -105,7 +105,7 @@ class ErgoDecoderLayer:
                 expert_dtype=expert_dtype,
             )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
 
     def _norm(self, x, weight):

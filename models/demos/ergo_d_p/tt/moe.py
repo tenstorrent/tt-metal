@@ -14,7 +14,6 @@ as the gate weights is ``relu(x @ up)^2``. Each expert's output RMSNorm then run
 it has to sit between the expert and the weighted sum, so it cannot fold into the down projection.
 """
 
-
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_real_token_counts
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
@@ -215,14 +214,22 @@ class ErgoMoE:
         )
         self.global_expert_idx = ttnn.squeeze(ttnn.squeeze(global_idx, 0), 0)
         self.router_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=False
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi3,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
         )
         # Kimi K3 / GLM-5.3: bfp4 experts at LoFi, fp32 dest.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
         )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
         self._padding = {}
 
