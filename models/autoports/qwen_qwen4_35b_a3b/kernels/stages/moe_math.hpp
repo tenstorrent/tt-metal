@@ -12,7 +12,8 @@
 //               256 experts followed by the renormalisation over the top 8 is exactly this (the full denominator
 //               cancels).
 //   sigmoid:    sg = 1 / (1 + exp(-z)).
-// exp: logits to Q24 fixed point (truncated, |error| <= 2^-24), d = l - l_0 <= 0, 2^(d log2 e) = 2^n * 2^f with a
+// exp: logits to Q24 fixed point (truncated, |error| <= 2^-24; |l| >= 128 saturates), d = l - l_0 <= 0 (d < -80 ->
+// weight 0), 2^(d log2 e) = 2^n * 2^f with a
 // degree-7 polynomial for 2^f on [0, 1) in Q30 (max relative error 1.4e-10 + rounding), kept as mantissa / exponent
 // (full relative precision for small values); sums in Q60; ratios via one 64-bit reciprocal per row; results rounded
 // to fp32.
@@ -22,24 +23,22 @@
 
 namespace qmk_moe {
 
-// orderable key of fp32 bits: a > b as floats <=> key(a) > key(b) (-0 < +0; NaN not handled)
-inline uint32_t okey(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
+constexpr uint32_t TOPK = 8;
 
-// fp32 bits -> round-toward-zero Q24 fixed point (denormals -> 0, |v| >= 2^38 clamped)
-inline int64_t to_q24(uint32_t bits) {
+// orderable key of fp32 bits: a > b as floats <=> key(a) > key(b) (-0 < +0; NaN not handled); every key > 0
+inline uint32_t okey(uint32_t b) { return b ^ (static_cast<uint32_t>(static_cast<int32_t>(b) >> 31) | 0x80000000u); }
+inline uint32_t from_key(uint32_t k) { return k ^ ((k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu); }
+
+// fp32 bits -> round-toward-zero Q24 fixed point (|v| < 2^-24 -> 0, |v| >= 128 saturates)
+inline int32_t to_q24(uint32_t bits) {
     const int32_t e = static_cast<int32_t>((bits >> 23) & 255);
-    if (e == 0) {
+    if (e < 103) {
         return 0;
     }
-    const uint64_t m = (bits & 0x7FFFFFu) | 0x800000u;
+    const uint32_t m = (bits & 0x7FFFFFu) | 0x800000u;
     const int32_t sh = e - 126;  // value * 2^24 = m * 2^(e - 127 - 23 + 24)
-    uint64_t q;
-    if (sh >= 0) {
-        q = m << (sh > 38 ? 38 : sh);
-    } else {
-        q = (-sh) >= 64 ? 0 : (m >> (-sh));
-    }
-    return (bits & 0x80000000u) ? -static_cast<int64_t>(q) : static_cast<int64_t>(q);
+    const uint32_t q = sh >= 8 ? 0x7FFFFFFFu : (sh >= 0 ? (m << sh) : (m >> (-sh)));
+    return (bits & 0x80000000u) ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
 }
 
 inline uint32_t clz64(uint64_t v) {
@@ -57,27 +56,26 @@ struct F {
     int32_t e;
 };
 
-// exp(d) for d <= 0 (Q24); d < -100 -> 0
+// exp(d) for d <= 0 (Q24, int64 to take any difference of two Q24 values); d < -80 -> 0
 inline F exp_f(int64_t d) {
-    constexpr int64_t DMIN = -(100ll << 24);
+    constexpr int64_t DMIN = -(80ll << 24);
     if (d < DMIN) {
         return F{0, 0};
     }
-    constexpr int64_t LOG2E_Q30 = 1549082005;         // log2(e) * 2^30
-    const int64_t t = (d * LOG2E_Q30) >> 30;          // Q24, <= 0 (arithmetic shift: floor)
-    const int32_t n = static_cast<int32_t>(t >> 24);  // floor, <= 0
-    const uint32_t f = static_cast<uint32_t>(t - (static_cast<int64_t>(n) << 24));  // [0, 2^24)
-    const uint64_t x = static_cast<uint64_t>(f) << 6;                               // Q30
+    constexpr int32_t LOG2E_Q30 = 1549082005;  // log2(e) * 2^30
+    const int32_t t = static_cast<int32_t>((static_cast<int64_t>(static_cast<int32_t>(d)) * LOG2E_Q30) >> 30);  // Q24
+    const int32_t n = t >> 24;                                       // floor, <= 0
+    const uint32_t x = (static_cast<uint32_t>(t) & 0xFFFFFFu) << 6;  // f in Q30, [0, 2^30)
     constexpr uint32_t c[8] = {1073741824u, 744261129u, 257941057u, 59598471u, 10322243u, 1442191u, 153490u, 23243u};
-    uint64_t p = c[7];
+    uint32_t p = c[7];
     for (int i = 6; i >= 0; --i) {
-        p = c[i] + ((p * x) >> 30);
+        p = c[i] + static_cast<uint32_t>((static_cast<uint64_t>(p) * x) >> 30);  // 32 x 32 -> 64
     }
     // 2^f in Q30 ([2^30, 2^31]; the rounding can reach 2^31 at f -> 1)
     if (p >> 31) {
         return F{0x80000000u, n - 30};
     }
-    return F{static_cast<uint32_t>(p) << 1, n - 31};
+    return F{p << 1, n - 31};
 }
 
 // F -> unsigned Q60 (values <= 8)
@@ -125,42 +123,43 @@ inline uint32_t ratio_bits(const F& num, const Recip& rc) {
     return (static_cast<uint32_t>(be) << 23) | (m & 0x7FFFFFu);
 }
 
-constexpr uint32_t TOPK = 8;
+struct NoMark {
+    void operator()(uint32_t) const {}
+};
 
-// top-8 of n logits (fp32 bits via get(i)), descending, ties -> lower id first; then the renormalised softmax weights
-// (fp32 bits). Returns nothing; ids / wts are TOPK words each.
-template <class Get>
-inline void topk8(Get get, uint32_t n, uint32_t* ids, uint32_t* wts) {
-    uint32_t key[TOPK], lb[TOPK];
-    uint32_t cnt = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t b = get(i);
-        const uint32_t k = okey(b);
-        if (cnt == TOPK && k <= key[TOPK - 1]) {
-            continue;  // equal to the 8th: the earlier (lower) id stays
-        }
-        uint32_t p = cnt < TOPK ? cnt : TOPK - 1;
-        while (p > 0 && key[p - 1] < k) {  // strictly smaller ones move down (equal ones stay ahead)
-            key[p] = key[p - 1];
-            lb[p] = lb[p - 1];
-            ids[p] = ids[p - 1];
-            --p;
-        }
-        key[p] = k;
-        lb[p] = b;
-        ids[p] = i;
-        if (cnt < TOPK) {
-            ++cnt;
+// top-8 of 16 * nseg logits (fp32 bits; seg(s) -> pointer to the 16 contiguous logits of ids 16 s .. 16 s + 15),
+// descending, ties -> lower id first; then the renormalised softmax weights (fp32 bits). mark(0) after the scan.
+template <class Seg, class Mark = NoMark>
+inline void topk8(Seg seg, uint32_t nseg, uint32_t* ids, uint32_t* wts, Mark mark = Mark()) {
+    uint32_t key[TOPK] = {0, 0, 0, 0, 0, 0, 0, 0};  // every real key is > 0: the first 8 always enter
+    uint32_t thr = 0;
+    for (uint32_t s = 0; s < nseg; ++s) {
+        const uint32_t* p = seg(s);
+#pragma GCC unroll 4
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t k = okey(p[c]);
+            if (k > thr) {  // equal to the 8th: the earlier (lower) id stays
+                uint32_t q = TOPK - 1;
+                while (q > 0 && key[q - 1] < k) {  // strictly smaller ones move down (equal ones stay ahead)
+                    key[q] = key[q - 1];
+                    ids[q] = ids[q - 1];
+                    --q;
+                }
+                key[q] = k;
+                ids[q] = 16 * s + c;
+                thr = key[TOPK - 1];
+            }
         }
     }
+    mark(0);
     F e[TOPK];
-    uint64_t s = 0;
-    const int64_t q0 = to_q24(lb[0]);
+    uint64_t sum = 0;
+    const int32_t q0 = to_q24(from_key(key[0]));
     for (uint32_t j = 0; j < TOPK; ++j) {
-        e[j] = exp_f(to_q24(lb[j]) - q0);
-        s += q60(e[j]);
+        e[j] = exp_f(static_cast<int64_t>(to_q24(from_key(key[j]))) - q0);
+        sum += q60(e[j]);
     }
-    const Recip rc = recip(from_q60(s));
+    const Recip rc = recip(from_q60(sum));
     for (uint32_t j = 0; j < TOPK; ++j) {
         wts[j] = ratio_bits(e[j], rc);
     }

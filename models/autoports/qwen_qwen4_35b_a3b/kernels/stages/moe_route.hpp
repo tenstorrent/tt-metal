@@ -21,7 +21,7 @@ f32_word(uint32_t r, uint32_t c, uint32_t tr) {  // word of element (r, c) of an
 }
 }  // namespace qmk_moe
 
-// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, DONE_SEM, DBG (probe marks 20-22).
+// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, DONE_SEM, DBG (probe marks 20-23).
 // runtime args at RT: LBUF address, TBUF address, first row, leader noc x, leader noc y
 template <class C>
 FORCE_INLINE void moe_route() {
@@ -40,7 +40,17 @@ FORCE_INLINE void moe_route() {
     for (uint32_t r = row0; r < C::BATCH; r += C::STEP) {
         uint32_t ids[qmk_moe::TOPK], wts[qmk_moe::TOPK];
         const uint32_t o0 = qmk_moe::f32_word(r, 0, C::TR), o1 = qmk_moe::f32_word(r, 16, C::TR);
-        qmk_moe::topk8([&](uint32_t i) { return lg[(i >> 5) * TW + ((i & 16) ? o1 : o0) + (i & 15)]; }, 256, ids, wts);
+        const uint32_t o[2] = {o0, o1};
+        qmk_moe::topk8(
+            [&](uint32_t sg) { return reinterpret_cast<const uint32_t*>(lbuf) + (sg >> 1) * TW + o[sg & 1]; },
+            16,
+            ids,
+            wts,
+            [&](uint32_t) {
+                if constexpr (C::DBG) {
+                    qmk::mark(23);  // the scan
+                }
+            });
         if constexpr (C::DBG) {
             qmk::mark(21);  // top-8 + weights of the row
         }

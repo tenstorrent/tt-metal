@@ -41,7 +41,7 @@ def _shim():
     with open(src, "w") as f:
         f.write('#include "moe_math.hpp"\n'
                 'extern "C" void route(const uint32_t* lg, uint32_t n, uint32_t* ids, uint32_t* wts) {\n'
-                '    qmk_moe::topk8([&](uint32_t i) { return lg[i]; }, n, ids, wts); }\n'
+                '    qmk_moe::topk8([&](uint32_t s) { return lg + 16 * s; }, n / 16, ids, wts); }\n'
                 'extern "C" uint32_t sig(uint32_t z) { return qmk_moe::sigmoid_bits(z); }\n')  # fmt: skip
     so = os.path.join(d, "shim.so")
     subprocess.check_call(["g++", "-O2", "-shared", "-fPIC", f"-I{KST}", src, "-o", so])
@@ -201,9 +201,9 @@ def timing(b, prog, m, sink, mhz):
         us = lambda a, z: (z - a) / mhz  # noqa: E731
         if os.environ.get("QMK_MOE_DBG"):
             c0, r0 = m.workers[0]
-            dbg = [us(t_mv, int(rows[c0][{"br": 0, "nc": 32}[r0] + i])) for i in (20, 21, 22)]
+            dbg = [us(t_mv, int(rows[c0][{"br": 0, "nc": 32}[r0] + i])) for i in (20, 23, 21, 22)]
             print(f"  chip{chip}: t0 {t0} x {us(t0, t_x):.1f} mv {us(t0, t_mv):.1f} sel {us(t0, t_sel):.1f} "
-                  f"(worker0 after mv: landed {dbg[0]:.1f} top8 {dbg[1]:.1f} sig {dbg[2]:.1f}) topk {us(t0, t_tk):.1f} "
+                  f"(worker0 after mv: landed {dbg[0]:.1f} scan {dbg[1]:.1f} top8 {dbg[2]:.1f} sig {dbg[3]:.1f}) topk {us(t0, t_tk):.1f} "
                   f"stream {us(t0, t_st):.1f} xp {us(t0, t_xp):.1f} sink {us(t0, t_sk):.1f}", flush=True)  # fmt: skip
         out.append(dict(x=us(t0, t_x), router=us(t_x, t_mv), select=us(t_mv, t_sel), topk=us(t_sel, t_tk),
                         stream=us(t_tk, t_st), experts=us(t_tk, t_xp), ar=us(t_xp, t_sk), total=us(t0, t_sk),
