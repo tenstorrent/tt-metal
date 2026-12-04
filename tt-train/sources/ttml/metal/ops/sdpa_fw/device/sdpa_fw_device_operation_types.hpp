@@ -14,6 +14,9 @@ struct SDPAForwardParams {
     AttentionMaskType mask_type{AttentionMaskType::Causal};
     float dropout_probability{0.0F};
     bool has_gate{false};
+    // Write the output in FP32 (the backward then computes u = rowsum(dO * O) from FP32 O; see sdpa_bw). Otherwise
+    // the output takes the query's dtype.
+    bool fp32_output{false};
 };
 
 struct SDPAForwardInputs {

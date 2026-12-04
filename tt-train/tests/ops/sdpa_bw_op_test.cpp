@@ -1228,8 +1228,27 @@ TEST_F(SDPABackwardTest, Validation_RejectsFP32Inputs) {
         << "sdpa_bw should reject FP32 grad_output (input CBs are sized for BFLOAT16 tiles)";
 
     EXPECT_ANY_THROW(metal::sdpa_bw(
-        in.grad_output, fp32_tensor, in.query, in.key, in.value, in.intermediates, metal::AttentionMaskType::None))
-        << "sdpa_bw should reject FP32 attn_output (input CBs are sized for BFLOAT16 tiles)";
+        in.grad_output,
+        in.attn_output,
+        fp32_tensor,
+        in.key,
+        in.value,
+        in.intermediates,
+        metal::AttentionMaskType::None))
+        << "sdpa_bw should reject FP32 query (input CBs are sized for BFLOAT16 tiles)";
+
+    EXPECT_ANY_THROW(metal::sdpa_bw(
+        in.grad_output,
+        fp32_tensor,
+        in.query,
+        in.key,
+        in.value,
+        in.intermediates,
+        metal::AttentionMaskType::None,
+        /*mask=*/std::nullopt,
+        /*dropout_probability=*/0.0F,
+        /*gate=*/in.attn_output))
+        << "sdpa_bw should reject FP32 attn_output when a gate is provided";
 }
 
 TEST_F(SDPABackwardTest, Validation_RejectsMalformedGate) {
@@ -1587,4 +1606,78 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
     EXPECT_THROW(ops::scaled_dot_product_attention_composite(query, key, value, std::nullopt), std::invalid_argument);
     EXPECT_THROW(
         ops::scaled_dot_product_attention_composite(query, key, value, autograd::TensorPtr{}), std::invalid_argument);
+}
+
+TEST_F(SDPABackwardTest, FP32Precision_HighScoreMagnitudeAndFp32Output) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    constexpr uint32_t B = 1U;
+    constexpr uint32_t qH = 4U;
+    constexpr uint32_t kvH = 2U;
+    constexpr uint32_t S = 128U;
+    constexpr uint32_t D = 64U;
+
+    // Large Q/K magnitudes produce large LSE and sharply peaked softmax where TF32 truncation of
+    // lse, u = rowsum(dO*O), and dP - u previously skewed dQ/dK/dV.
+    const auto q_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, S, D}, -2.5F, 2.5F, 101U);
+    const auto k_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, kvH, S, D}, -2.5F, 2.5F, 102U);
+    const auto v_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, kvH, S, D}, -1.0F, 1.0F, 103U);
+    const auto dout_data =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, S, D}, -1.0F, 1.0F, 104U);
+
+    // 1. Direct metal::sdpa_fw with fp32_output=true returns FLOAT32 output.
+    {
+        auto q_tt = core::from_xtensor(q_data, device);
+        auto k_tt = core::from_xtensor(k_data, device);
+        auto v_tt = core::from_xtensor(v_data, device);
+        auto fw = metal::sdpa_fw(
+            q_tt,
+            k_tt,
+            v_tt,
+            metal::AttentionMaskType::Causal,
+            std::nullopt,
+            0.0F,
+            /*return_intermediates=*/true,
+            /*gate=*/std::nullopt,
+            /*fp32_output=*/true);
+        ASSERT_TRUE(fw[0].has_value());
+        EXPECT_EQ(fw[0]->dtype(), tt::tt_metal::DataType::FLOAT32);
+    }
+
+    // 2. Compare fused scaled_dot_product_attention forward + backward against causal composite.
+    xt::xarray<float> causal_mask = xt::zeros<float>({1U, 1U, S, S});
+    for (uint32_t r = 0; r < S; ++r) {
+        for (uint32_t c = 0; c <= r; ++c) {
+            causal_mask(0, 0, r, c) = 1.0F;
+        }
+    }
+
+    auto run = [&](bool fused) {
+        auto q = autograd::create_tensor(core::from_xtensor(q_data, device), /*requires_grad=*/true);
+        auto k = autograd::create_tensor(core::from_xtensor(k_data, device), /*requires_grad=*/true);
+        auto v = autograd::create_tensor(core::from_xtensor(v_data, device), /*requires_grad=*/true);
+        auto out = fused ? ops::scaled_dot_product_attention(q, k, v, std::nullopt)
+                         : ops::scaled_dot_product_attention_composite(
+                               q, k, v, autograd::create_tensor(core::from_xtensor(causal_mask, device)));
+        out->set_grad(core::from_xtensor(dout_data, device));
+        out->backward();
+        auto res = std::array{
+            core::to_xtensor(out->get_value()),
+            core::to_xtensor(q->get_grad()),
+            core::to_xtensor(k->get_grad()),
+            core::to_xtensor(v->get_grad())};
+        autograd::ctx().reset_graph();
+        return res;
+    };
+
+    const auto fused = run(/*fused=*/true);
+    const auto ref = run(/*fused=*/false);
+    EXPECT_TRUE(xt::allclose(fused[0], ref[0], 3e-2F, 3e-2F));
+    EXPECT_TRUE(xt::allclose(fused[1], ref[1], 8e-2F, 8e-2F));
+    EXPECT_TRUE(xt::allclose(fused[2], ref[2], 8e-2F, 8e-2F));
+    EXPECT_TRUE(xt::allclose(fused[3], ref[3], 8e-2F, 8e-2F));
 }

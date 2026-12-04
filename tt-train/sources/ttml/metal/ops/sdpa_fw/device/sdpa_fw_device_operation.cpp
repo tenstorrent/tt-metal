@@ -157,7 +157,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             preallocated_output.value(),
             "Preallocated Output",
             tt::tt_metal::Layout::TILE,
-            tt::tt_metal::DataType::BFLOAT16);
+            args.fp32_output ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16);
 
         const auto output_shape = preallocated_output->padded_shape();
         // Output shape (B, H, S, vE) - heads NOT fused, inner dim matches V
@@ -221,7 +221,9 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
         output_specs.emplace_back(
             shape,
             tt::tt_metal::TensorLayout(
-                tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+                args.fp32_output ? tt::tt_metal::DataType::FLOAT32 : tensor_args.query.dtype(),
+                tt::tt_metal::Layout::TILE,
+                tensor_args.query.memory_config()));
     }
 
     if (args.return_intermediates) {
@@ -279,14 +281,16 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const bool fp32_output) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .return_intermediates = return_intermediates,
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
-        .has_gate = gate.has_value()};
+        .has_gate = gate.has_value(),
+        .fp32_output = fp32_output};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,

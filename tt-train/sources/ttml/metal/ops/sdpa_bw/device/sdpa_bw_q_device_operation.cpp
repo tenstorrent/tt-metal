@@ -54,7 +54,16 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
     // intermediates are.
     const DeviceTensorRequirements any_memory_layout{.memory_layout = std::nullopt};
     check_device_tensor(grad_output, "SDPABackwardQ", "grad_output", any_memory_layout);
-    check_device_tensor(tensor_args.attn_output, "SDPABackwardQ", "attn_output", any_memory_layout);
+    // O may also be FP32 (the forward's fp32_output, no gate): its CB takes its dtype and the compute kernel then forms
+    // u from it on the SFPU.
+    check_device_tensor(
+        tensor_args.attn_output,
+        "SDPABackwardQ",
+        "attn_output",
+        {.dtypes = {tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::DataType::FLOAT32}, .memory_layout = std::nullopt});
+    TT_FATAL(
+        tensor_args.attn_output.dtype() == tt::tt_metal::DataType::BFLOAT16 || !tensor_args.gate.has_value(),
+        "SDPABackwardQ: an FP32 attn_output is supported only without a gate");
     check_device_tensor(query, "SDPABackwardQ", "query", any_memory_layout);
     check_device_tensor(key, "SDPABackwardQ", "key", any_memory_layout);
     check_device_tensor(value, "SDPABackwardQ", "value", any_memory_layout);
