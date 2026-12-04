@@ -1,0 +1,14 @@
+3x50x200_i32_bf16
+   base         end_p50=  1638 end_max=  1859
+   c_early      end_p50=  1565 end_max=  1772     -73 ns
+   w_both2      end_p50=  1584 end_max=  1765     -54 ns
+   r_lean2      end_p50=  1545 end_max=  1726     -93 ns
+   rec          end_p50=  1405 end_max=  1593    -233 ns
+   best         end_p50=  1412 end_max=  1607    -226 ns
+3x50x200_bf16_f8
+   base         end_p50=  1520 end_max=  1668
+   c_early      end_p50=  1475 end_max=  1624     -45 ns
+   w_both2      end_p50=  1510 end_max=  1637     -10 ns
+   r_lean2      end_p50=  1473 end_max=  1627     -47 ns
+   rec          end_p50=  1320 end_max=  1450    -200 ns
+   best         end_p50=  1286 end_max=  1429    -234 ns

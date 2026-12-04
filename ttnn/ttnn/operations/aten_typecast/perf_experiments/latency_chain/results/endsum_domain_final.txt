@@ -1,0 +1,40 @@
+grid_f32_bf16
+   base         end_p50=  2559 end_max=  3348
+   rec          end_p50=  2495 end_max=  3287     -64 ns
+   best         end_p50=  2531 end_max=  3416     -28 ns
+grid_bf16_f32
+   base         end_p50=  2347 end_max=  3043
+   rec          end_p50=  2205 end_max=  3052    -142 ns
+   best         end_p50=  2176 end_max=  2973    -171 ns
+grid_f32_i32
+   base         end_p50=  3145 end_max=  3868
+   rec          end_p50=  3076 end_max=  3854     -69 ns
+   best         end_p50=  3100 end_max=  3940     -45 ns
+grid_i32_f32
+   base         end_p50=  3134 end_max=  3781
+   rec          end_p50=  3127 end_max=  3931      -7 ns
+   best         end_p50=  3132 end_max=  3895      -2 ns
+grid_i32_i16
+   base         end_p50=  3121 end_max=  3823
+   rec          end_p50=  3128 end_max=  3849      +7 ns
+   best         end_p50=  3078 end_max=  3719     -43 ns
+grid_i64_bool
+   base         end_p50=  2556 end_max=  3489
+   rec          end_p50=  2489 end_max=  3376     -67 ns
+   best         end_p50=  2488 end_max=  3344     -68 ns
+grid_f32_f8
+   base         end_p50=  2553 end_max=  3483
+   rec          end_p50=  2476 end_max=  3310     -77 ns
+   best         end_p50=  2474 end_max=  3327     -79 ns
+grid_f32_i8
+   base         end_p50=  3067 end_max=  3756
+   rec          end_p50=  2993 end_max=  3729     -74 ns
+   best         end_p50=  3017 end_max=  3812     -50 ns
+2048sq_f32_bf16
+   base         end_p50= 41571 end_max= 57850
+   rec          end_p50= 40218 end_max= 57488   -1353 ns
+   best         end_p50= 40314 end_max= 57784   -1257 ns
+3072_f32_bf16_l1out
+   base         end_p50=  3879 end_max=  4392
+   rec          end_p50=  3787 end_max=  4282     -92 ns
+   best         end_p50=  3797 end_max=  4327     -82 ns

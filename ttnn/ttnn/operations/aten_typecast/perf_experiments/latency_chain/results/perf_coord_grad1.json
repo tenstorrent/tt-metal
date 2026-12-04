@@ -1,0 +1,276 @@
+{
+ "box": "bh-lb-18-special-jmitrovic-for-reservation-319870",
+ "arch": "BLACKHOLE",
+ "rows": [
+  {
+   "case": "3x50x200_i32_bf16",
+   "variant": "lc_off",
+   "ns": 2138.0,
+   "exact": true
+  },
+  {
+   "case": "3x50x200_i32_bf16",
+   "variant": "base",
+   "ns": 1943.0,
+   "exact": true
+  },
+  {
+   "case": "3x50x200_i32_bf16",
+   "variant": "rec",
+   "ns": 1941.0,
+   "exact": true
+  },
+  {
+   "case": "3x50x200_bf16_f8",
+   "variant": "lc_off",
+   "ns": 1994.0,
+   "exact": true
+  },
+  {
+   "case": "3x50x200_bf16_f8",
+   "variant": "base",
+   "ns": 1786.0,
+   "exact": true
+  },
+  {
+   "case": "3x50x200_bf16_f8",
+   "variant": "rec",
+   "ns": 1762.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_bf16",
+   "variant": "lc_off",
+   "ns": 3776.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_bf16",
+   "variant": "base",
+   "ns": 3678.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_bf16",
+   "variant": "rec",
+   "ns": 3861.0,
+   "exact": true
+  },
+  {
+   "case": "grid_bf16_f32",
+   "variant": "lc_off",
+   "ns": 3371.0,
+   "exact": true
+  },
+  {
+   "case": "grid_bf16_f32",
+   "variant": "base",
+   "ns": 3270.0,
+   "exact": true
+  },
+  {
+   "case": "grid_bf16_f32",
+   "variant": "rec",
+   "ns": 3148.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i32",
+   "variant": "lc_off",
+   "ns": 4192.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i32",
+   "variant": "base",
+   "ns": 4210.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i32",
+   "variant": "rec",
+   "ns": 4014.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_f32",
+   "variant": "lc_off",
+   "ns": 4181.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_f32",
+   "variant": "base",
+   "ns": 4067.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_f32",
+   "variant": "rec",
+   "ns": 4304.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_i16",
+   "variant": "lc_off",
+   "ns": 4264.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_i16",
+   "variant": "base",
+   "ns": 4351.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i32_i16",
+   "variant": "rec",
+   "ns": 4025.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i64_bool",
+   "variant": "lc_off",
+   "ns": 3837.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i64_bool",
+   "variant": "base",
+   "ns": 3775.0,
+   "exact": true
+  },
+  {
+   "case": "grid_i64_bool",
+   "variant": "rec",
+   "ns": 3801.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_f8",
+   "variant": "lc_off",
+   "ns": 3736.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_f8",
+   "variant": "base",
+   "ns": 3716.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_f8",
+   "variant": "rec",
+   "ns": 3859.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i8",
+   "variant": "lc_off",
+   "ns": 3950.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i8",
+   "variant": "base",
+   "ns": 4122.0,
+   "exact": true
+  },
+  {
+   "case": "grid_f32_i8",
+   "variant": "rec",
+   "ns": 4160.0,
+   "exact": true
+  },
+  {
+   "case": "2048sq_f32_bf16",
+   "variant": "lc_off",
+   "ns": 58188.0,
+   "exact": true
+  },
+  {
+   "case": "2048sq_f32_bf16",
+   "variant": "base",
+   "ns": 57984.0,
+   "exact": true
+  },
+  {
+   "case": "2048sq_f32_bf16",
+   "variant": "rec",
+   "ns": 57957.0,
+   "exact": true
+  },
+  {
+   "case": "3072_f32_bf16_l1out",
+   "variant": "lc_off",
+   "ns": 4705.0,
+   "exact": true
+  },
+  {
+   "case": "3072_f32_bf16_l1out",
+   "variant": "base",
+   "ns": 4572.0,
+   "exact": true
+  },
+  {
+   "case": "3072_f32_bf16_l1out",
+   "variant": "rec",
+   "ns": 4624.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_bf16",
+   "variant": "lc_off",
+   "ns": 10190.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_bf16",
+   "variant": "base",
+   "ns": 10189.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_bf16",
+   "variant": "rec",
+   "ns": 10016.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_i32_f8",
+   "variant": "lc_off",
+   "ns": 10011.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_i32_f8",
+   "variant": "base",
+   "ns": 10560.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_i32_f8",
+   "variant": "rec",
+   "ns": 10346.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_i8",
+   "variant": "lc_off",
+   "ns": 12797.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_i8",
+   "variant": "base",
+   "ns": 12871.0,
+   "exact": true
+  },
+  {
+   "case": "ragged_f32_i8",
+   "variant": "rec",
+   "ns": 12167.0,
+   "exact": true
+  }
+ ]
+}

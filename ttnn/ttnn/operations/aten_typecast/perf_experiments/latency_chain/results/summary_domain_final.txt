@@ -1,0 +1,40 @@
+grid_f32_bf16
+   base        med=    3713  runs=[3830, 3713, 3710]
+   rec         med=    3625  runs=[3716, 3601, 3625]    -2.4%     -88 ns
+   best        med=    3709  runs=[3859, 3698, 3709]    -0.1%      -4 ns
+grid_bf16_f32
+   base        med=    3367  runs=[3176, 3367, 3493]
+   rec         med=    3193  runs=[3167, 3193, 3382]    -5.2%    -174 ns
+   best        med=    3152  runs=[3093, 3152, 3169]    -6.4%    -215 ns
+grid_f32_i32
+   base        med=    4070  runs=[3950, 4070, 4084]
+   rec         med=    4189  runs=[4189, 4020, 4337]    +2.9%    +119 ns
+   best        med=    4267  runs=[4267, 4434, 4120]    +4.8%    +197 ns
+grid_i32_f32
+   base        med=    3991  runs=[3921, 4187, 3991]
+   rec         med=    4048  runs=[4048, 4396, 4006]    +1.4%     +57 ns
+   best        med=    4047  runs=[4047, 4172, 3966]    +1.4%     +56 ns
+grid_i32_i16
+   base        med=    3969  runs=[3935, 3969, 4080]
+   rec         med=    4117  runs=[4215, 3918, 4117]    +3.7%    +148 ns
+   best        med=    3942  runs=[3977, 3942, 3887]    -0.7%     -27 ns
+grid_i64_bool
+   base        med=    3883  runs=[4049, 3761, 3883]
+   rec         med=    3722  runs=[3722, 3740, 3699]    -4.1%    -161 ns
+   best        med=    3773  runs=[3727, 3876, 3773]    -2.8%    -110 ns
+grid_f32_f8
+   base        med=    3779  runs=[3970, 3559, 3779]
+   rec         med=    3742  runs=[3742, 3876, 3727]    -1.0%     -37 ns
+   best        med=    3760  runs=[3760, 3721, 3761]    -0.5%     -19 ns
+grid_f32_i8
+   base        med=    4122  runs=[3919, 4144, 4122]
+   rec         med=    3945  runs=[3945, 4159, 3856]    -4.3%    -177 ns
+   best        med=    4054  runs=[3873, 4069, 4054]    -1.6%     -68 ns
+2048sq_f32_bf16
+   base        med=   58019  runs=[57994, 58019, 58230]
+   rec         med=   57836  runs=[57584, 57847, 57836]    -0.3%    -183 ns
+   best        med=   58154  runs=[58286, 58154, 58014]    +0.2%    +135 ns
+3072_f32_bf16_l1out
+   base        med=    4675  runs=[4687, 4675, 4650]
+   rec         med=    4652  runs=[4665, 4652, 4603]    -0.5%     -23 ns
+   best        med=    4595  runs=[4527, 4706, 4595]    -1.7%     -80 ns

@@ -1,0 +1,60 @@
+
+grid_f32_bf16
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             3698     3698        5       62      283     1830      220      852      885     1955     2029     1150     1178     2172     2459     2493     3404      210
+  rec              3601     3601        9       65      284     1885      216      843      868     1991     2071     1131     1153     2210     2470     2505     3293      204
+  base             3713     3713        3       91      367     1747      nan      976     1001     1859     1923     1343     1361     2169     2518     2553     3292      211
+
+grid_bf16_f32
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             3152     3152        8       64      290     1038      223      627      653     1113      343      784      820     1323     2152     2187     2973      209
+  rec              3193     3193        7       62      295     1034      213      653      678     1103      323      810      843     1348     2132     2167     3052      209
+  base             3367     3367        9       97      378     1139      nan      735      767     1213      277      963      995     2023     2286     2320     2961      209
+
+grid_f32_i32
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             4434     4434        7       61      280     1809      217      850      883     1934     2078     1221     1255     2359     3040     3075     4002      206
+  rec              4020     4020        9       65      285     1659      228      866      892     1806     1950     1266     1298     2366     3051     3086     3779      209
+  base             4070     4070        2       88      384     1736      nan      966     1001     1892     2027     1490     1520     2842     3144     3181     3868      207
+
+grid_i32_f32
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             4172     4172        8       63      286     1896      237      829      861     2024     2146     1171     1203     2414     3053     3088     3741      206
+  rec              4396     4396        4       62      289     1924      239      852      883     2035     2153     1209     1243     2403     3089     3127     3964      207
+  base             4187     4187        7       91      363     1734      nan      948      973     1864     1979     1355     1399     2811     3083     3134     3855      210
+
+grid_i32_i16
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             3942     3942        6       62      282     1682      217      857      890     1817     1961     1257     1289     2401     3072     3107     3719      209
+  rec              3918     3918        7       63      284     1658      216      847      873     1780     1918     1235     1270     2374     3051     3086     3630      205
+  base             3969     3969        7       92      384     1734      nan      967      993     1873     2004     1460     1493     2836     3066     3110     3745      209
+
+grid_i64_bool
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             3876     3876        7       66      304     1679      244      869      902     1829     1920     1267     1291     2123     2452     2488     3461      209
+  rec              3740     3740        6       65      303     1661      228      857      889     1812     1924     1242     1268     2129     2443     2479     3376      206
+  base             3761     3761        7       92      377     1727      nan      942      968     1886     1981     1429     1445     2233     2499     2534     3489      202
+
+grid_f32_f8
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             3721     3721        7       76      314     1663      229      906      943     1810     1962     1329     1356     2107     2445     2491     3327      208
+  rec              3876     3876        4       62      303     1684      233      858      884     1827     1983     1232     1256     2120     2439     2474     3451      211
+  base             3559     3559        7       93      383     1725      nan      947      973     1881     2014     1429     1447     2220     2518     2553     3273      208
+
+grid_f32_i8
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             4069     4069        9       66      305     1656      nan      861      897     1860     2155     1524     1555     2343     3033     3075     3812      206
+  rec              4159     4159        9       65      281     1628      nan      857      883     1823     2122     1537     1570     2331     2957     2993     3729      210
+  base             4144     4144        7       97      385     1746      nan      959      985     1919     2224     1609     1640     2759     3069     3104     3756      204
+
+2048sq_f32_bf16
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best            58154    58154        7       62    34260    39050      215    10664    10698    39435    39773    39832    11564    39993    40280    40314    57784      208
+  rec             57847    57847        6       62    35048    38572      216    10816    10837    38973    39323    39374    11702    39543    39887    39923    57488      213
+  base            58019    58019        7      107    36002    39536      nan    10291    10314    39911    40247    40303    11292    40522    40739    40774    58019      207
+
+3072_f32_bf16_l1out
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best             4706     4706       14       68      447     3097      245      866      901     3322     3404     2965     1203     3533     3740     3775     4433      207
+  rec              4652     4652        4       67      445     3109      247      867      893     3329     3413     2920     1178     3549     3755     3794     4296      200
+  base             4675     4675        4       93      547     3217      nan      975     1000     3427     3493     3075     1373     3690     3841     3879     4404      205

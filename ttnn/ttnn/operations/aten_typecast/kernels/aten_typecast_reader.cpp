@@ -24,6 +24,14 @@
 // The final block of a core transfers only its valid pages but pushes the nominal block_tiles, so every CB call uses
 // the same quantum (ring closure, op_design.md -> Mechanism caps).
 //
+// First read on the wire first (Perf 2, latency_chain): the zones open, then only x_addr and the walk's first page id
+// are read and that page is issued (trid 1) into the CB region start (the CB is empty at kernel start, so block 0
+// needs no cb_reserve_back and lands at get_write_ptr()); the rest of the runtime args, the walk and the slot
+// arithmetic follow while it is in flight. The trid ring advances by increment instead of `block % read_depth`, and
+// every page goes out as one NoC packet (aten_typecast_page_io.hpp). Measured with the writer / compute halves of the
+// bundle (BH p150b, 1 tile per core): the first block lands 84-98 ns earlier; (3, 50, 200) int32 -> bf16 and
+// bf16 -> f8 whole-op -10..-12.5% with all three halves.
+//
 // Raw dataflow (no kernel_lib helper streams TensorAccessor pages into a CB; op_design.md -> API Mapping). The trid
 // tag / wait pair is the kernel_lib's (dataflow_kernel_lib::set_read_trid / async_read_barrier_with_trid).
 
@@ -32,43 +40,73 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "aten_typecast_page_io.hpp"
 #include "aten_typecast_page_walk.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
     constexpr uint32_t in_page_bytes = get_compile_time_arg_val(1);
     constexpr auto x_args = TensorAccessorArgs<2>();
-
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(1);
-    const uint32_t block_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t cb_blocks = get_arg_val<uint32_t>(3);
-    const uint32_t read_depth = get_arg_val<uint32_t>(4);
     constexpr uint32_t walk_group = get_named_compile_time_arg_val("walk_group");
     constexpr uint32_t walk_skip = get_named_compile_time_arg_val("walk_skip");
-    aten_typecast::PageWalk<walk_group, walk_skip> walk(5);
-    ASSERT(read_depth >= 1 && read_depth <= NOC_MAX_TRANSACTION_ID && read_depth <= cb_blocks);
-    ASSERT(block_tiles <= NOC_MAX_TRANSACTION_ID_COUNT);
+    using Walk = aten_typecast::PageWalk<walk_group, walk_skip>;
+    constexpr uint32_t walk_first_arg =
+        5;          // runtime args: x_addr, num_blocks, block_tiles, cb_blocks, read_depth, walk
+    const Noc noc;  // this RISC's default NoC: the one the page reads issue on
 
-    const auto x_accessor = TensorAccessor(x_args, x_addr, in_page_bytes);
-    const Noc noc;  // this RISC's default NoC: the one noc_async_read_page issues on
-
-    const uint32_t block_bytes = block_tiles * in_page_bytes;
-    const uint32_t cb_bytes = cb_blocks * block_bytes;
-    const uint32_t cb_end = get_write_ptr(cb_input_tiles) + cb_bytes;  // before any push: the CB region's start
-    // Block slot `j` past `from`, wrapped once at the end of the CB region (j < cb_blocks, so one wrap suffices).
-    auto slot = [=](uint32_t from, uint32_t j) {
-        const uint32_t a = from + j * block_bytes;
-        return a >= cb_end ? a - cb_bytes : a;
-    };
-
+    uint32_t num_blocks;
+    uint32_t read_depth;
+    uint32_t block_tiles;
     MaybeDeviceZoneScope("reader_total");
-    uint32_t remaining = walk.total();
     {
         // Issue every block (and, past read_depth blocks, retire the oldest per trid: that wait is inside this zone).
         MaybeDeviceZoneScope("reader_issue");
-        for (uint32_t block = 0; block < num_blocks; ++block) {
-            const uint32_t trid = (block % read_depth) + 1;
+        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(0), in_page_bytes);
+        auto read_page = [&](uint32_t page, uint32_t l1_addr) {
+#ifdef ATEN_TYPECAST_ABLATE_READS
+            (void)page;
+            (void)l1_addr;
+#else
+            aten_typecast::read_page<in_page_bytes>(x_accessor, page, l1_addr);
+#endif
+        };
+        // The core's first page (the walk starts at seg0_page; every core owns >= 1 page) goes out before anything
+        // else: block 0, trid 1, at the CB region start.
+        const uint32_t cb_start = get_write_ptr(cb_input_tiles);  // before any push: the CB region's start
+        dataflow_kernel_lib::set_read_trid(noc, 1);               // tags every read below until changed
+        read_page(get_arg_val<uint32_t>(walk_first_arg), cb_start);
+
+        num_blocks = get_arg_val<uint32_t>(1);
+        block_tiles = get_arg_val<uint32_t>(2);
+        const uint32_t cb_blocks = get_arg_val<uint32_t>(3);
+        read_depth = get_arg_val<uint32_t>(4);
+        Walk walk(walk_first_arg);
+        ASSERT(read_depth >= 1 && read_depth <= NOC_MAX_TRANSACTION_ID && read_depth <= cb_blocks);
+        ASSERT(block_tiles <= NOC_MAX_TRANSACTION_ID_COUNT);
+        const uint32_t block_bytes = block_tiles * in_page_bytes;
+        const uint32_t cb_bytes = cb_blocks * block_bytes;
+        const uint32_t cb_end = cb_start + cb_bytes;
+        // Block slot `j` past `from`, wrapped once at the end of the CB region (j < cb_blocks, so one wrap suffices).
+        auto slot = [=](uint32_t from, uint32_t j) {
+            const uint32_t a = from + j * block_bytes;
+            return a >= cb_end ? a - cb_bytes : a;
+        };
+
+        uint32_t remaining = walk.total();
+        (void)walk.next();  // the first page, issued above
+        {
+            // The rest of block 0 (same trid, contiguous after the first page).
+            const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+            uint32_t l1_addr = cb_start + in_page_bytes;
+            for (uint32_t i = 1; i < extent; ++i) {
+                read_page(walk.next(), l1_addr);
+                l1_addr += in_page_bytes;
+            }
+            remaining -= extent;
+        }
+        uint32_t trid = 1;
+        for (uint32_t block = 1; block < num_blocks; ++block) {
+            trid = trid == read_depth ? 1 : trid + 1;  // (block % read_depth) + 1
             if (block >= read_depth) {
                 // Retire block (block - read_depth): it carries this same id.
                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
@@ -76,15 +114,11 @@ void kernel_main() {
             }
             const uint32_t in_flight = block < read_depth ? block : read_depth - 1;
             cb_reserve_back(cb_input_tiles, (in_flight + 1) * block_tiles);
-            dataflow_kernel_lib::set_read_trid(noc, trid);  // tags every read below until changed
+            dataflow_kernel_lib::set_read_trid(noc, trid);
             const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
             uint32_t l1_addr = slot(get_write_ptr(cb_input_tiles), in_flight);
             for (uint32_t i = 0; i < extent; ++i) {
-#ifdef ATEN_TYPECAST_ABLATE_READS
-                (void)walk.next();
-#else
-                noc_async_read_page(walk.next(), x_accessor, l1_addr);
-#endif
+                read_page(walk.next(), l1_addr);
                 l1_addr += in_page_bytes;
             }
             remaining -= extent;

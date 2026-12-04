@@ -1,0 +1,12 @@
+
+3x50x200_i32_bf16
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  base             2145     2145       10       89      274      715      nan      719      748      998     1145      530     1193     1407     1592     1627     1815      207
+  rec              1916     1916        4       61      182      621      220      625      652      808      976      390     1015     1158     1363     1397     1572      204
+  best             1907     1907       10       62      183      622      224      624      661      826      982      389     1023     1168     1379     1414     1567      210
+
+3x50x200_bf16_f8
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  base             1984     1984        5       95      276      627      nan      631      670      830     1007      530     1050     1266     1474     1509     1647      214
+  rec              1755     1755        8       63      186      532      217      536      567      667      831      391      880     1029     1251     1286     1436      211
+  best             1747     1747        7       65      187      532      223      535      564      679      832      386      873     1017     1232     1267     1396      211

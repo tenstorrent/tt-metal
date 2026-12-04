@@ -1,0 +1,18 @@
+
+ragged_f32_bf16
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best            10519    10519        8       64      505     6782      220     2097     2129     7041     7211     6150     2615     7401     8006     8041    10145      210
+  rec             10267    10267        8       63      506     6963      214     2276     2302     7306     7490     6403     2783     7673     8209     8244     9889      212
+  base            10292    10292        4      102      599     7238      nan     2105     2131     7526     7687     6402     2688     7928     8225     8260     9853      210
+
+ragged_i32_f8
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best            10450    10450        7       61      506     6948      219     2162     2194     7311     7672     6626     2874     7859     8169     8206    10359      211
+  rec             10564    10564        7       62      510     6819      216     2081     2107     7106     7480     6463     2790     7671     8091     8137    10187      210
+  base            10200    10200        6      103      600     7068      nan     2109     2135     7390     7740     6454     2889     8009     8259     8294     9762      207
+
+ragged_f32_i8
+  variant        dev_ns      dur   nc_k_s rd_iss_s rd_iss_e rd_drn_e u_init_e u_wait_e u_conv_s u_conv_e m_conv_e p_conv_e w_wait_e w_strm_e  w_bar_e  end_p50  end_max   skew50
+  best            12702    12702        7       61      506     7194      nan     2177     2202     7986     8604     6964     3345     9713    10641    10677    12531      212
+  rec             12564    12564        8       64      531     7290      nan     2168     2194     7872     8491     6999     3312     9621    10526    10568    12393      209
+  base            12613    12613        4      104      619     8107      nan     2213     2239     8467     9089     7753     3361    10532    10720    10764    12244      211
