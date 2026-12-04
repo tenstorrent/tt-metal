@@ -49,7 +49,7 @@ constexpr uint32_t cb_counts = tt::CBIndex::c_10;
 constexpr uint32_t cb_offsets = tt::CBIndex::c_11;
 constexpr uint32_t cb_idx = tt::CBIndex::c_12;
 
-// Tiles per NOC read barrier; a multiple of both block sizes.
+// Tiles per read barrier; whole blocks.
 constexpr uint32_t kReadBatchTiles = 32;
 
 }  // namespace
@@ -69,7 +69,7 @@ tt::tt_metal::ProgramDescriptor RoutedExpertRmsNormProgramFactory::create_descri
 
     const uint32_t Wt = y.padded_shape()[-1] / tt::constants::TILE_WIDTH;
     const uint32_t y_tile_rows = y.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
-    // One DEST half: 4 fp32 or 8 16-bit tiles.
+    // Tiles in one DEST half.
     const uint32_t block_size = fp32_dest_acc_en ? 4 : 8;
     TT_FATAL(kReadBatchTiles % block_size == 0, "read batch must hold whole blocks");
     const uint32_t row_tiles = tt::round_up(Wt, kReadBatchTiles);

@@ -66,7 +66,7 @@ void kernel_main() {
     DataflowBuffer counts(cb_counts);
     DataflowBuffer idx(cb_idx);
 
-    // The tile-row is read by offset and popped whole.
+    // Read by offset, popped whole per row.
     constexpr auto x_resident = ckl::input(
         cb_x,
         ckl::WaitPolicy::Upfront,

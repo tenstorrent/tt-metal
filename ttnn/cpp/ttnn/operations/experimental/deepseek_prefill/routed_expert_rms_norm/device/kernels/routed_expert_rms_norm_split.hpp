@@ -22,7 +22,7 @@ struct RoutedExpertRmsNormRows {
     uint32_t count;  // tile-rows this core takes
 };
 
-// The split, from the named compile-time args every kernel of the op gets.
+// Split from the op's named compile-time args.
 struct RoutedExpertRmsNormSplit {
     static constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
     static constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");

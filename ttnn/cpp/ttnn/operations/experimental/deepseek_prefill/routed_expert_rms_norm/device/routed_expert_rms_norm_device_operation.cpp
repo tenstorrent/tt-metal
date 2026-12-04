@@ -41,7 +41,7 @@ void validate_index_tensor(const ttnn::Tensor& tensor, const std::string& name) 
 
 }  // namespace
 
-// Region bounds are device data; the reader asserts them.
+// Region bounds are device data; reader asserts.
 void RoutedExpertRmsNormDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     const auto& y = tensor_args.y;

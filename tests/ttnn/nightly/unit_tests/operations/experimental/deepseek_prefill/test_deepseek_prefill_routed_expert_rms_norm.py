@@ -127,7 +127,7 @@ def test_routed_expert_rms_norm(device, local_counts, hidden_dim):
 def test_routed_expert_rms_norm_program_cache_hit(device):
     """A cache hit must read the new counts and buffers, not those of the miss."""
     device.enable_program_cache()
-    # Same tile-row total, so y's shape and the program hash match.
+    # Same tile-row total: same y shape, same hash.
     assert _run_and_check(device, [0, 1, 31, 32, 33, 300, 64, 5], 1024, seed=0) == 1
     assert _run_and_check(device, [70, 3, 0, 96, 1, 32, 200, 33], 1024, seed=1) == 0
 
