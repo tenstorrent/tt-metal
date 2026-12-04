@@ -83,9 +83,11 @@ def prep_data(inp: torch.Tensor, tt_model: Flux2VaeDecoder) -> ttnn.Tensor:
 @pytest.mark.parametrize(
     ("batch_size", "height", "width"),
     # 1088x1184 gives 34 x 74 latent pixels per device on 2x4, not whole tiles
-    # for the group norm.
-    [(1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184), (2, 1024, 1184)],
-    ids=["1024", "1024x1184", "1056x1024", "1088x1184", "batch2_1024x1184"],
+    # for the group norm. 272x1024 has 34 latent rows, which the decoder pads
+    # to 36 on 4 devices and to 40 (15%) on 8, and 1056x1024's 132 rows pad to
+    # 136 on 8.
+    [(1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184), (2, 1024, 1184), (1, 272, 1024)],
+    ids=["1024", "1024x1184", "1056x1024", "1088x1184", "batch2_1024x1184", "272x1024"],
 )
 # The VAE splits rows over mesh axis 1, and channels (tp_h) or columns (h_w)
 # over axis 0.
@@ -112,12 +114,6 @@ def test_vae_flux2_decoder(
     ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
     vae_parallel_config = Flux2VaeParallelConfig.from_axes(mesh_device, tp_axis=tp_axis, h_axis=h_axis, w_axis=w_axis)
 
-    # The decoder splits whole latent rows. 1056x1024 has 132 latent rows, which
-    # split over 4 devices but not over 8.
-    h_factor = vae_parallel_config.h_parallel.factor if vae_parallel_config.h_parallel is not None else 1
-    if (height // 8) % h_factor != 0:
-        pytest.skip(f"{height // 8} latent rows do not split into whole latent rows per device")
-
     z_channels = torch_model.config.latent_channels
     patch_size = 2
     vae_scale_factor = 8
@@ -139,8 +135,12 @@ def test_vae_flux2_decoder(
 
     torch_output = _torch_decode_reference(torch_model, inp)  # [B, 3, H, W]
 
+    # Latent rows or columns that do not split over the devices are padded,
+    # and the masks and the ratio keep the padding out of the convs and the
+    # group norms.
     tt_inp = prep_data(inp, tt_model)
-    tt_out = tt_model.forward(tt_inp)
+    latent_hw = {"height": inp.shape[2] * patch_size, "width": inp.shape[3] * patch_size}
+    tt_out = tt_model.forward(tt_inp, tt_model.padding_masks(**latent_hw), tt_model.padded_to_real_ratio(**latent_hw))
     ttnn.synchronize_device(mesh_device)
 
     # The output stays split over the H and W axes.
@@ -148,6 +148,7 @@ def test_vae_flux2_decoder(
     w_mesh_axis = vae_parallel_config.w_parallel.mesh_axis if vae_parallel_config.w_parallel is not None else None
     tt_out = flat_to_row_major(tt_out, tt_model.output_hw((tt_inp.shape[1], tt_inp.shape[2])))
     tt_out_torch = tensor.to_torch(tt_out, mesh_axes=[None, h_mesh_axis, w_mesh_axis, None]).permute(0, 3, 1, 2)
+    tt_out_torch = tt_out_torch[:, :, :height, :width]
     assert_quality(torch_output, tt_out_torch, pcc=0.9978, relative_rmse=0.034)
 
 
