@@ -58,7 +58,9 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # 0.474 -> 0.453 at 1888)
 A42_SET = ("presk", "prev3", "postrb")
 # postrm (opt-in until measured): mhc_post_stats' units dealt row-major (coefficient setup once per row tile per core)
-A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm")
+# a50 (ported from a42's branch, opt-in until measured at full size): postrot = mhc_post_stats' per-core column
+# order rotated (DRAM bank spread); qkrm = qk_norm_rope's units row-tile-major, cos / sin read once per row tile
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "postrot", "qkrm")
 # A42_SET (+ router gres) default on since 253568: CFG step 0.4174 -> 0.4004 s, bit-identical; MAGI2_A42=0 turns it off
 _A42 = os.environ.get("MAGI2_A42", "1") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
@@ -197,13 +199,15 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
                                                    q.memory_config())  # fmt: skip
     oq, ok = alloc(), alloc()
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
-    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    rmaj = bool(A36["qkrm"])  # a42: units row-tile-major, the cos / sin tables read once per row tile
+    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
+        ("rmaj",) if rmaj else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = 2 * ut
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
@@ -344,7 +348,7 @@ def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
         grid = device.compute_with_storage_grid_size()
         total = (rows // TILE) * ct
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 4), _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]
         reader_ct = [EM_IN, EM_MB, EM_RV, EM_RAW, ct]

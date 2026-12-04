@@ -2379,7 +2379,8 @@ class PreviewLayer(Module):
                                                   direct=COLSPLIT["direct"], pair=pair, defer=defer,
                                                   deep=deep, v3ss=bool(a36k.A36["postv3ss"]),
                                                   rbatch=bool(a36k.A36["postrb"]) and not a36k.A36["postrm"],
-                                                  rmajor=bool(a36k.A36["postrm"]))  # fmt: skip
+                                                  rmajor=bool(a36k.A36["postrm"]),
+                                                  rot=bool(a36k.A36["postrot"]))  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0

@@ -306,6 +306,8 @@ def _arm_apply(arm, tm, lm, a36k, rk, defaults):
     tm.PRESK_CORES = next((int(t[2:]) for t in toks if t.startswith("sk") and t[2:].isdigit()), defaults["sk"])
     a36k.A36["router4"] = defaults["router4"] and "r2" not in toks
     rk.SFPI["gc4"] = "gc4" in toks
+    for k in ("postrot", "qkrm"):  # a42 kernels ported by a50 (bit-identical, opt-in)
+        a36k.A36[k] = k in toks
     return "pad4" in toks
 
 
