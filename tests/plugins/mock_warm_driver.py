@@ -172,12 +172,15 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
         summary = "; no warm summary (the batched build did not run)"
     _say(config, f"warm {ended} in {time.time() - t0:.1f} s{summary}")
     if process.returncode != 0:
-        _say_errors(config, warm_dir / "junit.xml")
+        _say_errors(config, warm_dir)
 
 
-def _say_errors(config, junit):
+def _say_errors(config, warm_dir):
     """The warm's failures outside test bodies (the plugin catches those in bodies): setup, teardown, collection. They
-    go to the job log because the warm directory is not uploaded: it holds the board capture."""
+    go to the job log because the warm directory is not uploaded: it holds the board capture. In CI the repo conftest
+    adds a timestamp to the junit's name, so the newest junit*.xml in the warm directory is read."""
+    junits = sorted(warm_dir.glob("junit*.xml"), key=lambda path: path.stat().st_mtime)
+    junit = junits[-1] if junits else warm_dir / "junit.xml"
     try:
         cases = ElementTree.parse(junit).getroot().iter("testcase")
     except (OSError, ElementTree.ParseError) as error:
