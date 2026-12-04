@@ -18,6 +18,7 @@
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
+#include "device/device_event_handlers.hpp"
 #include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -246,12 +247,8 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                 throw;
             }
         }
-        std::vector<internal::DeviceEventHandler> event_handlers;
-        if (auto handler = internal::l1_ecc_halt_event_handler(descriptor_->metal_context())) {
-            event_handlers.push_back(std::move(*handler));
-        }
         device_events_ = std::make_unique<internal::DeviceEventListener>(
-            *cluster_.get_driver(), device_ids, std::move(event_handlers));
+            *cluster_.get_driver(), device_ids, internal::device_event_handlers(descriptor_->metal_context()));
     }
     initialized_ = true;
 }

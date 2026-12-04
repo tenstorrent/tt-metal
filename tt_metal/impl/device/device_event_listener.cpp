@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include <tt-logger/tt-logger.hpp>
@@ -15,6 +17,8 @@
 #include <tt-umd-workload/cluster_device_event_listener.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt_stl/assert.hpp>
+
+#include "hostdev/device_events.h"
 
 namespace tt::tt_metal::internal {
 
@@ -30,9 +34,15 @@ constexpr uint16_t fw_events_lost_event_type = 0x8000;
 DeviceEventListener::DeviceEventListener(
     umd::Cluster& cluster, const std::set<ChipId>& device_ids, std::vector<DeviceEventHandler> handlers) :
     handlers_(std::move(handlers)) {
-    std::set<uint16_t> types;
+    std::map<uint16_t, std::string_view> names;
     for (const DeviceEventHandler& handler : handlers_) {
-        TT_FATAL(types.insert(handler.type).second, "Two device event handlers for type 0x{:x}", handler.type);
+        const auto [it, inserted] = names.emplace(handler.type, handler.name);
+        TT_FATAL(
+            inserted,
+            "Device event handlers {} and {} both handle type 0x{:x}",
+            it->second,
+            handler.name,
+            handler.type);
     }
     if (handlers_.empty()) {
         return;
@@ -88,7 +98,14 @@ void DeviceEventListener::run() {
                         return h.type == e.type;
                     });
                     if (handler == handlers_.end()) {
-                        log_debug(tt::LogMetal, "Chip {}: no handler for device event type 0x{:x}", device_id, e.type);
+                        // tt-metal raised it, so it needs a handler; other producers' events may be of no interest.
+                        if (e.type >= tt_metal_event_type_min && e.type <= tt_metal_event_type_max) {
+                            log_warning(
+                                tt::LogMetal, "Chip {}: no handler for device event type 0x{:x}", device_id, e.type);
+                        } else {
+                            log_debug(
+                                tt::LogMetal, "Chip {}: no handler for device event type 0x{:x}", device_id, e.type);
+                        }
                         continue;
                     }
                     // One failing handler must not stop the events of every other type.
@@ -97,9 +114,9 @@ void DeviceEventListener::run() {
                     } catch (const std::exception& error) {
                         log_warning(
                             tt::LogMetal,
-                            "Chip {}: device event type 0x{:x} not handled: {}",
+                            "Chip {}: device event handler {} failed: {}",
                             device_id,
-                            e.type,
+                            handler->name,
                             error.what());
                     }
                 }
