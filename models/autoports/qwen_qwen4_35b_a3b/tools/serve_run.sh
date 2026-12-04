@@ -10,6 +10,8 @@
 # Options: --tests  run the plugin tests/tt smoke suite against the live server
 #          --keep   leave the server running after the probe (YOU must stop it; never leave it idle)
 #          --probe-only  skip the plugin suite (default)
+# Env: SERVED_CHECK=1 (tools/served_check.py); EVAL_CMD="..." runs an eval in eval_env against the live server ($URL,
+#      $MODEL_NAME exported), output in eval.log, before the server stops
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 MODEL_DIR=$(cd "$HERE/.." && pwd)                    # .../models/autoports/qwen_qwen4_35b_a3b
@@ -147,6 +149,13 @@ if [ $RUN_TESTS = 1 ]; then
       --tt-server-url "http://localhost:$PORT" --tt-model-name "$SERVED" --tt-max-num-seqs "$MAXSEQS" \
       ${PYTEST_ARGS:-} 2>&1 | tee "$OUT/pytest.log" )
   [ ${PIPESTATUS[0]} = 0 ] || RC=1
+fi
+if [ -n "${EVAL_CMD:-}" ]; then   # an eval against the live server (eval_env; URL / MODEL exported), then the server stops
+  TE=$(date +%s)
+  ( export URL="http://127.0.0.1:$PORT/v1" MODEL_NAME="$SERVED"; source "$BRINGUP/eval_env/bin/activate" && bash -c "$EVAL_CMD" ) \
+     2>&1 | tee "$OUT/eval.log"
+  [ ${PIPESTATUS[0]} = 0 ] || RC=1
+  echo "[serve_run] eval wall $(( $(date +%s) - TE ))s"
 fi
 echo "[serve_run] steps run in $(( $(date +%s) - T0 ))s total, rc=$RC"
 if [ $KEEP = 1 ]; then echo "[serve_run] --keep: server pid $SPID left running (stop it yourself)"; fi
