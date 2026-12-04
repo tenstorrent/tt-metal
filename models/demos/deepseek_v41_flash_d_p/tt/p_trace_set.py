@@ -48,14 +48,29 @@ def ring_bucketed(chunk: int, n_chips: int) -> bool:
     return int(chunk) // int(n_chips) < RING_ROWS_MIN
 
 
+def trace_b_on() -> bool:
+    """PONE_P_TRACE_B=1 (TEST ONLY until its device check and tail's items: audit_trace.md §15.3): zone / final chunks (``last`` None
+    or True) at a chunk-aligned start get keys too, full ("zone") or partial ("zone_p": the pad masks are a graph change)
+    """
+    return os.environ.get("PONE_P_TRACE_B", "0") == "1"
+
+
 def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: bool | None = False) -> TraceKey | None:
     """the trace key of a chunk, or None (eager): a full chunk at 0 or at a multiple of the chunk, not the request's last
-    (trace A: the decode-skip body; the tail zone is trace B, not keyed here yet)"""
+    (trace A: the decode-skip body); with ``trace_b_on`` also a zone / final chunk at 0 or a multiple of the chunk ending inside it
+    (trace B; kinds zone / zone_p, "_cold" at 0: no carry)"""
     start, end, chunk = int(start), int(end), int(chunk)
-    if last is not False or end != start + chunk or start % chunk:
+    if start % chunk:
         return None
     ring = start % RING if ring_bucketed(chunk, n_chips) else -1
-    return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
+    if last is False:
+        if end != start + chunk:
+            return None
+        return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
+    if not trace_b_on() or not start < end <= start + chunk:
+        return None
+    kind = ("zone" if end == start + chunk else "zone_p") + ("_cold" if start == 0 else "")
+    return TraceKey(chunk, kind, bool(bsel), ring)
 
 
 # True while a P chunk's device half is being captured (PTraceSet.capture): code that must stay as captured (no h2d)

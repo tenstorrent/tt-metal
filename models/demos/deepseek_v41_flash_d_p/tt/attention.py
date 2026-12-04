@@ -1161,6 +1161,40 @@ class TtWindowCache:
         self._after_ring_write(end)
         return pieces if defer else None
 
+    # ---- pone perf-trace trace B (audit_trace.md §15.3): a partial chunk's host bookkeeping, recomputed at a replay's own end
+    def book_own_write(self, start: int, end: int) -> list:
+        """write_own's host bookkeeping for a chunk [start, end), no device work: the ring's plan calls and the pin's (as _pin_put
+        makes them, row0 0), then _after_ring_write(end). Idempotent for the same (start, end). -> the plan calls made
+        [(ring attr, args)] (runners/adapter._HostBook compares them with the ones its capture recorded)."""
+        g = self.geo
+        lo, hi = self._ring_span(start, end)
+        calls = []
+        for q in range(g.n):
+            a, b = max(lo - start, q * g.q_rows), min(hi - start, (q + 1) * g.q_rows)
+            if a < b:
+                args = (a - q * g.q_rows, start + a, b - a, end, q)
+                self.ring.plan(*args)
+                calls.append(("ring", args))
+            if self.pin is not None:
+                p0 = start + q * g.q_rows
+                pa = max(p0, self.pin_at - WINDOW, 0)
+                pb = min(p0 + g.q_rows, self.pin_at, -(-int(end) // 32) * 32)
+                if pa < pb:
+                    args = (pa - p0, pa, pb - pa, end, q)
+                    self.pin.plan(*args)
+                    calls.append(("pin", args))
+        self._after_ring_write(end)
+        return calls
+
+    def book_snapshot(self, end: int) -> None:
+        """write_snapshot's host state (snap_missing, snap_cap) after a chunk ending at ``end`` (src = this cache), no device work"""
+        cap = snapshot_cap(end)
+        lo = cap
+        while lo > max(0, cap - SNAP) and self.history and self.ring.holds(lo - 32, lo):
+            lo -= 32
+        self.snap_missing = (max(0, cap - SNAP), lo) if lo > max(0, cap - SNAP) else None
+        self.snap_cap = cap
+
     def _pin_put(self, src: ttnn.Tensor, row0: int, p0: int, n: int, valid: int, owner: int | None) -> None:
         """snapshot128: rows [row0, row0 + n) of ``src`` are positions [p0, p0 + n) (valid below ``valid``); the part in
         [pin_at - 128, pin_at) (and below ceil32(valid)) into the pin, held by ``owner``."""

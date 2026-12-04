@@ -327,3 +327,99 @@ def test_host_book_rekeys_kept_tails():
     book.apply(model, st2, 20480, 25600)
     assert st2.window[0]._tail_blocks == (25600, tb) and st2.window[0]._tail == (25600, kb)
     assert st2.window[1]._tail is None and st2.window[1]._tail_blocks is None
+
+
+def test_trace_b_zone_keys(monkeypatch):
+    """§15.3: PONE_P_TRACE_B=1 keys zone / final chunks at chunk-aligned starts (full "zone", partial "zone_p", "_cold" at 0); off-grid
+    starts and flag off stay eager; non-last chunks keep trace A's keys"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.delenv("PONE_P_TRACE_B", raising=False)
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=None) is None
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=False).kind == "cont"
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=None).kind == "zone"
+    assert PT.key_of(5120, 8520, 5120, 32, False, last=True).kind == "zone_p"
+    assert PT.key_of(0, 724, 1024, 32, False, last=None).kind == "zone_p_cold"
+    assert PT.key_of(0, 1024, 1024, 32, False, last=None).kind == "zone_cold"
+    assert PT.key_of(5632, 9032, 5120, 32, False, last=None) is None  # (off the grid: step 4)
+    assert PT.key_of(5120, 8520, 5120, 32, False, last=False) is None  # (a partial non-last chunk: eager as before)
+    a, b = PT.key_of(5120, 8520, 5120, 32, False, last=None), PT.key_of(10240, 13900, 5120, 32, False, last=None)
+    assert a == b  # (one trace for every end of the class)
+
+
+class _Ring:
+    def __init__(self):
+        self.planned = {}
+
+    def plan(self, row0, p0, n, valid, owner):
+        for q in range(p0, p0 + n, 32):
+            self.planned[(q // 32) % 6] = (q, min(q + 32, valid), owner)
+        return []
+
+
+class _Win:
+    """a window cache stand-in: book_own_write plans [max(start, ceil32(end) - 192), ceil32(end)) on owner 0, as the real one does for
+    a one-chip geometry; book_snapshot: cap = end // 64 * 64"""
+
+    def __init__(self):
+        self.ring, self.pin = _Ring(), None
+        self.end = self.snap_cap = self.snap_missing = self.rtail_end = None
+        self._tail_blocks = self._tail = None
+
+    def skip(self, a, b):
+        pass
+
+    def computed(self, a, b):
+        self.done = (a, b)
+
+    def _after_ring_write(self, end):
+        self.end = end
+
+    def book_own_write(self, start, end):
+        b = -(-end // 32) * 32
+        lo = max(start, b - 192)
+        args = (lo - start, lo, b - lo, end, 0)
+        self.ring.plan(*args)
+        self._after_ring_write(end)
+        return [("ring", args)]
+
+    def book_snapshot(self, end):
+        self.snap_cap, self.snap_missing = end // 64 * 64, None
+
+    def eager(self, start, end):  # (what a chunk's Python does)
+        b = -(-end // 32) * 32
+        lo = max(start, b - 192)
+        self.ring.plan(lo - start, lo, b - lo, end, 0)
+        self._after_ring_write(end)
+        self.computed(start, start + 5120)
+        self.snap_cap = end // 64 * 64
+
+
+def test_host_book_partial_recomputes_at_the_replay_end():
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    w = _Win()
+    st = types.SimpleNamespace(window={0: w}, compress={})
+    book = AD._HostBook(st, [0], 10240, 13640, partial=True)
+    w.eager(10240, 13640)  # (the capture runs the Python once)
+    book.stop()
+    assert book.ok and book.booked == [0] and book.snapped == [0]
+    ref = _Win()
+    ref.eager(20480, 24100)  # (an eager chunk at another start and end)
+    w2 = _Win()
+    book.apply(types.SimpleNamespace(_kpf_start=1), types.SimpleNamespace(window={0: w2}, compress={}), 20480, 24100)
+    assert w2.ring.planned == ref.ring.planned and w2.end == ref.end == 24100
+    assert w2.snap_cap == ref.snap_cap and w2.done == ref.done
+
+
+def test_host_book_partial_refuses_a_recompute_mismatch():
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    w = _Win()
+    st = types.SimpleNamespace(window={0: w}, compress={})
+    book = AD._HostBook(st, [0], 10240, 13640, partial=True)
+    w.ring.plan(0, 13440, 64, 13640, 1)  # (a plan call the recompute does not make: another owner)
+    w._after_ring_write(13640)
+    book.stop()
+    assert not book.ok and "plan calls" in book.why

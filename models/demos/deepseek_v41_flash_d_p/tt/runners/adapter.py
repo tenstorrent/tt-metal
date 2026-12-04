@@ -165,10 +165,15 @@ class _HostBook:
     WindowRing.plan (ring and pin: the blocks' positions / owners), TtWindowCache.skip / computed / _after_ring_write,
     with every position argument made relative to the chunk; the positional assignments rtail_end / snap_cap (their
     values relative to the chunk); the compress caches' version bumps (deltas). Positions shift by the replay's start
-    minus the capture's: exact for whole chunks (every position the chunk writes moves with it)."""
+    minus the capture's: exact for whole chunks (every position the chunk writes moves with it).
+    ``partial`` (trace B, audit_trace.md §15.3: a chunk ending before start + chunk): the ring / pin plan calls, _after_ring_write and
+    the snapshot state depend on the end; apply() recomputes them from the replay's (start, end) (TtWindowCache.book_own_write /
+    book_snapshot) instead of shifting the capture's, and stop() checks that those recompute exactly what the capture recorded
+    (``ok`` False otherwise: the key is not replayed)."""
 
-    def __init__(self, st, layers, start: int, end: int):
+    def __init__(self, st, layers, start: int, end: int, partial: bool = False):
         self.s0, self.e0 = int(start), int(end)
+        self.partial, self.ok, self.why = bool(partial), True, None
         self.calls = []  # (layer, ring attr or None, method, args)
         self.assign = {}  # (layer, attr) -> value relative to s0, or None
         self.versions = {}  # (src, cache attr) -> delta
@@ -238,13 +243,48 @@ class _HostBook:
                     self.tails[(i, a)] = (int(v[0]) - self.s0, v[1])
                 else:  # (a chunk-allocated tail: never re-keyed; the next chunk reads its carry from the cache)
                     self.tails[(i, a)] = None
+        if self.partial:
+            self._check_partial(st)
         self._st = None
+
+    def _check_partial(self, st) -> None:
+        """trace B: the recompute (book_own_write / book_snapshot, idempotent at the capture's own (start, end)) must give exactly the
+        plan calls and snapshot state the capture recorded; else not replayable"""
+        self.booked = sorted({i for i, rn, name, _ in self.calls if name in ("plan", "_after_ring_write")})
+        self.snapped = sorted(i for (i, a), v in self.assign.items() if a == "snap_cap" and v is not None)
+        for i in self.booked:
+            c = st.window[i]
+            rec = [(rn, tuple(args)) for j, rn, name, args in self.calls if j == i and name == "plan"]
+            got = [(rn, tuple(args)) for rn, args in c.book_own_write(self.s0, self.e0)]
+            if rec != got:
+                self.ok, self.why = (
+                    False,
+                    f"layer {i}: the capture's plan calls {rec[:3]} != book_own_write's {got[:3]}",
+                )
+                return
+        for i in self.snapped:
+            c = st.window[i]
+            before = (c.snap_cap, c.snap_missing)
+            c.book_snapshot(self.e0)
+            if (c.snap_cap, c.snap_missing) != before:
+                self.ok, self.why = (
+                    False,
+                    f"layer {i}: snapshot state {before} != book_snapshot's {(c.snap_cap, c.snap_missing)}",
+                )
+                return
 
     _POS = {"plan": (1, 3), "skip": (0, 1), "computed": (0, 1), "_after_ring_write": (0,)}
 
     def apply(self, model, st, start: int, end: int) -> None:
         d = int(start) - self.s0
+        booked = set(self.booked) if self.partial else set()
+        for i in sorted(
+            booked
+        ):  # (trace B: a partial chunk's end-dependent ring / pin bookkeeping at this replay's end)
+            st.window[i].book_own_write(int(start), int(end))
         for i, rn, name, args in self.calls:
+            if i in booked and name in ("plan", "_after_ring_write"):
+                continue
             c = st.window[i]
             obj = getattr(c, rn) if rn else c
             a = list(args)
@@ -253,6 +293,9 @@ class _HostBook:
                     a[k] = int(a[k]) + d
             getattr(obj, name)(*a)
         for (i, a), v in self.assign.items():
+            if self.partial and a == "snap_cap" and v is not None:
+                st.window[i].book_snapshot(int(end))  # (trace B: the cap and the missing rows follow this replay's end)
+                continue
             setattr(st.window[i], a, None if v is None else v + int(start))
         for (src, a), dv in self.versions.items():
             x = getattr(st.compress[src], a)
@@ -516,6 +559,9 @@ class DS41PrefillRuntime:
             self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
             return False
         book = self._ptrace_books.get(key)
+        if book is not None and not book.ok:  # (trace B: its host bookkeeping cannot be recomputed at another end)
+            self.ptrace_why["host book not replayable"] = self.ptrace_why.get("host book not replayable", 0) + 1
+            return False
         if book is not None and book.slot_state is not st:  # (a capture bakes its slot's slab / window buffers: §11)
             self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
@@ -543,12 +589,14 @@ class DS41PrefillRuntime:
             return None
 
         if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
-            book = _HostBook(st, layers, start, run_end)
+            book = _HostBook(st, layers, start, run_end, partial=int(run_end) < int(start) + int(key.chunk))
             try:
                 ts.capture(key, lambda: None, device_half, graph_check=getattr(ts, "graph_check", False))
             finally:
                 book.stop()
             self._ptrace_books[key] = book
+            if not book.ok:
+                print(f"PONE_PTRACE {key}: host book not replayable ({book.why}); the key runs eager", flush=True)
             return ts.run(key, lambda: None)
         ok = ts.run(key, lambda: None)
         if ok:  # (a replay runs no Python: the chunk's host bookkeeping, as its capture recorded it, at this start)
