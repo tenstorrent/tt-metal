@@ -30,6 +30,7 @@ tests/galaxy_prefill_kv_pcc.py (cache readback + RoPE swizzle convention).
 """
 
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -39,7 +40,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
+from models.common.multimedia_store.reader import FetchRequest, StoreUnavailable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
@@ -105,60 +106,19 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
-def _probe(reader, keys: list) -> dict:
-    """{key: error} for each key whose first byte cannot be fetched; every key once the store is unreachable."""
-    bad = {}
-    for k in keys:
-        try:
-            reader.fetch_batch([FetchRequest(k, 0, 1)])
-        except StoreUnreachable as down:
-            return {**dict.fromkeys(keys, down), **bad}
-        except (Missing, ValueError, StoreUnavailable) as probe_error:
-            bad[k] = probe_error
-    return bad
-
-
-def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[dict, dict]:
-    """({key: rows}, {key: error}) for the forward's refs; without isolate, a failed fetch raises. A key is an error
-    when its value is missing or not image rows, it cannot be fetched on its own, or the store is unreachable. The rows
-    come from one last fetch_batch, or are copied out of single reads: another host's value is a view the next fetch
-    overwrites."""
+def _fetch_media(reader, hidden: int, media_refs: list) -> tuple[dict, dict]:
+    """({key: rows}, {key: error}) for the forward's refs, from one fetch_batch. A key is an error when the store
+    cannot serve it or its value is not image rows; an error that fails the whole fetch is every key's."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-    errors, retried, probed = {}, False, False
-    for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
-        try:
-            bufs = reader.fetch_batch([FetchRequest(k) for k in keys]) if keys else []
-            break
-        except (Missing, ValueError, StoreUnavailable) as batch_error:
-            if not isolate:
-                raise
-            if not retried and not errors:
-                logger.warning(f"prefill: fetching {len(keys)} media value(s) failed: {batch_error!r}")
-            if isinstance(batch_error, StoreUnreachable):  # retried once, never probed key by key
-                bad = {} if not retried else dict.fromkeys(keys, batch_error)
-            elif not probed:  # the keys left after a probe all read their first byte, so it runs once
-                bad, probed = _probe(reader, keys), True
-            else:
-                bad = {}
-            if not bad and not retried:
-                retried = True
-                continue
-            if not bad:
-                bufs = []
-                for i, k in enumerate(keys):
-                    try:
-                        bufs.append(bytes(reader.fetch_batch([FetchRequest(k)])[0]))
-                    except StoreUnreachable as down:
-                        errors.update(dict.fromkeys(keys[i:], down))
-                        break
-                    except (Missing, ValueError, StoreUnavailable) as read_error:
-                        errors[k] = read_error
-                keys = [k for k in keys if k not in errors]
-                break
-            errors.update(bad)
-            keys = [k for k in keys if k not in errors]
-    values = {}
-    for key, buf in zip(keys, bufs, strict=True):
+    try:
+        got = reader.fetch_batch([FetchRequest(k) for k in keys])
+    except StoreUnavailable as batch_error:
+        return {}, dict.fromkeys(keys, batch_error)
+    values, errors = {}, {}
+    for key, buf in zip(keys, got, strict=True):
+        if isinstance(buf, Exception):
+            errors[key] = buf
+            continue
         try:
             kind = media_format.Header.read(buf).kind
             if kind != "image":
@@ -207,6 +167,10 @@ class TtPrefillRuntime:
         self._layer_completion_sink = None
         # Where a chunk whose media cannot be served is reported (chunk_failed); None raises instead.
         self._chunk_failure_sink = None
+        # Chunks failed for their media, by the error's class: Missing, ValueError (not image rows of the ref's size),
+        # ReadBufferUnavailable, StoreUnreachable (always batch-wide) and StoreUnavailable (one key, or batch-wide when
+        # Mooncake's binding raised).
+        self.media_failures = Counter()
 
         # The Model builds `hf_config.num_hidden_layers` decoder layers, but the KV cache (and gather /
         # PCC) is sized to `config.num_layers`. Pin them equal so a partial-model run (PREFILL_NUM_LAYERS
@@ -458,9 +422,7 @@ class TtPrefillRuntime:
         sink = self._chunk_failure_sink
         failed = {}  # chunk index -> the first error among its refs
         if rows_of is None:
-            values, errors = _fetch_media(
-                self.media_embedding_reader, self.hf_config.hidden_size, media_refs, isolate=sink is not None
-            )
+            values, errors = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, media_refs)
             for ref in media_refs:
                 rows = values.get(ref.media_key)
                 if rows is None:
@@ -474,7 +436,11 @@ class TtPrefillRuntime:
         def report_failed():
             for k, e in failed.items():
                 c = chunks[k]
-                logger.error(f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}")
+                self.media_failures[type(e).__name__] += 1
+                logger.error(
+                    f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}; "
+                    f"media failures so far: {dict(self.media_failures)}"
+                )
                 sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
 
         media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
