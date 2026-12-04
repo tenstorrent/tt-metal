@@ -15,6 +15,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     device/automatmul_weight_layout.hpp
     device/amm_hw.hpp
     device/amm_debug.hpp
+    device/amm_guard.hpp
     device/arg_tables.hpp
     device/bands/bands_geometry.hpp
     device/bands/bands_program.hpp

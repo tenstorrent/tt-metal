@@ -19,6 +19,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #endif
 
+#include "amm_guard.hpp"
 #include "amm_hw.hpp"
 #include "arg_tables.hpp"
 #include "bands/bands_program.hpp"
@@ -207,6 +208,7 @@ NativeCachedProgram native_create(
     const Tensor& a = tensor_args.a;
     const auto addr = io_addresses(tensor_args, output);
     auto [pd, io_slots] = native_descriptor(L, tensor_args, output);
+    guard::check_program(pd, cost::geometry(*L.weight));  // GRD: K5 / K6 / K7 before launch (DESIGN.md §1.2 K6)
     NativeShared sv;
     if (L.arg_tables) {
         // the weights' address args are found by value (as _dispatch.Launcher does: weights=((1, extent), ...))

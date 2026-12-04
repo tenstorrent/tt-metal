@@ -77,8 +77,9 @@ def _cores(kd):
                 yield x, y
 
 
-def check_program(prog, what="program"):
-    """K1 / K4 over a ttnn ProgramDescriptor's data-movement kernels, and the fabric-door rule (X7) on their sources."""
+def check_program(prog, what="program", geo=None):
+    """K1 / K4 over a ttnn ProgramDescriptor's data-movement kernels, the fabric-door rule (X7) on their sources, and
+    (geo: the die's _cost_bands.Geometry, launch_geometry) K5 / K6 / K7 on its broadcasts (check_mcasts)."""
     entries = []
     for i, kd in enumerate(prog.kernels):
         s = dm_slot(kd.config)
@@ -88,6 +89,7 @@ def check_program(prog, what="program"):
         entries.append((name, list(_cores(kd)), s[0], s[1], s[2]))
         check_kernel_doors(kd, what)
     check_dm(entries, what)
+    check_mcasts(prog, geo, what)
 
 
 # ------------------------------------------------------------------------------------------------ X7 fabric doors
@@ -208,3 +210,344 @@ def check_coords(cmap, what="probe_coords"):
         if not (2 <= y0 <= 11) or x0 in (0, 8, 9):
             raise NotImplementedError(f"automatmul {what}: logical core {c} maps to ({x0}, {y0}), outside the Tensix "
                                       "area (rows 2-11, not the DRAM / L2CPU columns 0, 8, 9)")
+
+
+# ------------------------------------------------------------------------------- K5 / K6 / K7: broadcast trees (GRD)
+# DESIGN.md §1.2 K6 (GRD, 2026-12-02). The ISA's rule (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md,
+# NOC_CMD_PATH_RESERVE): a path-reserving broadcast can lose a flit and hang the NoC when its reservation is refused at a
+# router two or more hops past the initiating tile's router because another broadcast holds the virtual channel the
+# reservation needs there. A VC is held per link (router -> router, or router -> NIU): the 4-bit number is dateline x
+# class x buddy (NoC README "Virtual channels"); every broadcast is class 0b10, so two broadcasts can hold each other's
+# VC only on a link both trees use, with equal buddy bits (static VC; tt-metal's kernels: NOC_MULTICAST_WRITE_VC = 4,
+# buddy 0; dispatch: 5, buddy 1). The dateline bit is not used to clear a pair (its flip points for broadcasts are not
+# documented). A linked run holds its tree's VCs from its reservation until its closing packet has passed; an unlinked
+# packet holds each link while it passes.
+#   K6 (enforced): two broadcasts on one NoC from different sequencing chains (nothing orders one after the other's
+#       last packet has drained) whose trees share a link, with equal VCs, where the link is >= 2 hops past one of the
+#       initiators' routers and that one reserves its path. The planner drops such a candidate (BANDS: _bands._build5;
+#       the other modes' trees are disjoint by construction and the launch check below proves it per program).
+#   K5 (enforced): the same pair without path reservation on either side: any shared link (deadlock rule).
+#   K6-chain (reported, not enforced): successive transactions of one chain (the same sender's next chunk or rectangle,
+#       a group's next sender after its valid word) are ordered by program order or by one destination's flag only, not
+#       by all destinations' acknowledgements; DESIGN.md §4 GRD-1.
+#   K7 / SRC_INCLUDE (enforced): every broadcast has a destination other than its initiator (no 1x1 rectangle on the
+#       sender: ISA NOC_CMD_BRCST_SRC_INCLUDE), and its destination count is the rectangle's receivers less itself.
+# Trees follow the ISA's broadcast route with X as the major axis (tt-metal never sets NOC_CMD_BRCST_XY;
+# tt-isa-documentation Diagrams/Src/NoC.lua plot_broadcast_path): X to the rectangle's start column unless the sender's
+# column is inside the rectangle, then Y from the sender's row (NoC0 south, NoC1 north; torus), filling each wanted row
+# along X from that column until every wanted column is covered (wrapping when the sender sits inside). Only Tensix
+# workers eject (firmware masks the other tiles); the initiator does not (no loopback source).
+NOC_TORUS = (17, 12)
+VC_MC = 4  # NOC_MULTICAST_WRITE_VC: class 0b10, buddy 0, static (every automatmul multicast and semaphore multicast)
+_TREES = {}
+
+
+def bcast_tree(noc, src, rect, rx, gxy=NOC_TORUS):
+    """Links of one broadcast as {resource: hops}. noc 0 / 1; src physical (x, y); rect physical (x0, y0, x1, y1) with
+    x0 <= x1, y0 <= y1; rx: physical tiles that receive (Tensix workers). Resources: (noc, (x, y), (nx, ny)) a router ->
+    router link, valued by the hop count of its downstream router from the initiator's router; (noc, "e", (x, y)) a
+    router -> NIU delivery, valued by its router's hop count."""
+    key = (noc, src, rect, rx, gxy)  # rx: a frozenset (its hash is cached)
+    t = _TREES.get(key)
+    if t is not None:
+        return t
+    GX, GY = gxy
+    x0, y0, x1, y1 = rect
+    s = 1 if noc == 0 else -1
+    sx = x0 if noc == 0 else x1
+    nwx, nwy = x1 - x0 + 1, y1 - y0 + 1
+    out = {}
+    x, y = src
+    d = 0
+    if not x0 <= x <= x1:  # stage 1: along X to the start column
+        while x != sx:
+            nx = (x + s) % GX
+            d += 1
+            out[(noc, (x, y), (nx, y))] = d
+            x = nx
+    left = nwy
+    while True:  # stage 2: along Y, each wanted row filled along X (stage 3)
+        if y0 <= y <= y1:
+            xx, dd, cnt = x, d, nwx
+            while True:
+                if x0 <= xx <= x1:
+                    if (xx, y) in rx and (xx, y) != tuple(src):
+                        out[(noc, "e", (xx, y))] = dd
+                    cnt -= 1
+                    if cnt == 0:
+                        break
+                nx = (xx + s) % GX
+                dd += 1
+                out[(noc, (xx, y), (nx, y))] = dd
+                xx = nx
+            left -= 1
+            if left == 0:
+                break
+        ny = (y + s) % GY
+        d += 1
+        out[(noc, (x, y), (x, ny))] = d
+        y = ny
+    if len(_TREES) > 8192:  # bounded: a tree holds up to ~400 links
+        _TREES.clear()
+    _TREES[key] = out
+    return out
+
+
+class Mcast:
+    """One broadcast stream as a kernel issues it: NoC, initiator and rectangle (physical), static VC, path reservation,
+    its sequencing chain (streams of one chain are ordered among themselves; different chains are not), destination
+    count as the kernel was given it (None: not checked), and a label for messages."""
+    __slots__ = ("noc", "src", "rect", "vc", "pr", "chain", "ndst", "what", "epoch")
+
+    def __init__(self, noc, src, rect, chain, vc=VC_MC, pr=True, ndst=None, what="", epoch=0):
+        x0, y0, x1, y1 = rect
+        self.noc, self.src, self.chain, self.epoch = int(noc), tuple(src), chain, epoch
+        self.rect = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        self.vc, self.pr, self.ndst, self.what = vc, pr, ndst, what
+
+    def __repr__(self):
+        g = lambda a, d=None: getattr(self, a, d)  # noqa: E731  (also while __init__ runs: traceback rendering)
+        return f"{g('what') or 'mc'}[noc{g('noc')} {g('src')}->{g('rect')} chain={g('chain')}]"
+
+
+def _shared(ta, tb):
+    if len(ta) > len(tb):
+        ta, tb = tb, ta
+    return [k for k in ta if k in tb]
+
+
+def mcast_violations(mcs, rx, gxy=NOC_TORUS, first=True, chains=False):
+    """K5 / K6 / K7 over a program's broadcasts. mcs: [Mcast]; rx: physical receiving tiles. -> [(rule, text)]
+    (first: stop at the first violation). chains=True also lists the K6-chain pairs (same chain, report only)."""
+    out = []
+    trees = []
+    for m in mcs:
+        t = bcast_tree(m.noc, m.src, m.rect, rx, gxy)
+        trees.append(t)
+        nd = sum(1 for k in t if k[1] == "e")
+        if nd == 0:
+            out.append(("K7", f"{m!r}: no destination other than the initiator (NOC_CMD_BRCST_SRC_INCLUDE rule)"))
+        elif m.ndst is not None and m.ndst != nd:
+            out.append(("K7", f"{m!r}: destination count {m.ndst} != {nd} receivers in the rectangle"))
+        if out and first:
+            return out
+    for i in range(len(mcs)):
+        a, ta = mcs[i], trees[i]
+        for j in range(i + 1, len(mcs)):
+            b, tb = mcs[j], trees[j]
+            if a.noc != b.noc or a.vc != b.vc:
+                continue
+            same = a.chain == b.chain
+            if same and not chains:
+                continue
+            for k in _shared(ta, tb):
+                hit = None
+                if a.pr and ta[k] >= 2:
+                    hit = (a, b, ta[k])
+                elif b.pr and tb[k] >= 2:
+                    hit = (b, a, tb[k])
+                elif not a.pr and not b.pr:
+                    out.append(("K5", f"{a!r} and {b!r} share {k} without path reservation"))
+                    break
+                if hit:
+                    rule = "K6-chain" if same else "K6"
+                    out.append((rule, f"{hit[0]!r} reserves {k} {hit[2]} hops out while {hit[1]!r} can hold its VC"))
+                    break
+            if out and first and out[-1][0] != "K6-chain":
+                return out
+    return out
+
+
+# ------------------------------------------------------------------------------------- BANDS candidates (planner)
+def bands_mcasts(g, pl):
+    """The activation broadcasts of a built BANDS candidate (_cost_bands.build): one chain per activation group (its
+    senders take the chunks in turn, each after the previous chunk's valid word), every sender into every rectangle of
+    its group that has a destination other than itself (_bands.mc_rect_args)."""
+    from ._cost_bands import rect_phys
+
+    out = []
+    for gi, gr in enumerate(pl["agroups"]):
+        for s in gr["senders"]:
+            for r in gr["rects"]:
+                if len(r["cores"]) - (1 if s in r["cores"] else 0) == 0:
+                    continue
+                out.append(Mcast(pl["noc_a"], g.phys[s], rect_phys(g, r["noc0"]), ("bands", gi),
+                                 what=f"band{gr['band']} sender {s}"))
+    return out
+
+
+def receivers(g):
+    """Physical tiles that receive broadcasts on a die (_cost_bands.Geometry): its Tensix workers."""
+    rx = g.__dict__.get("_rx")
+    if rx is None:
+        rx = g.__dict__["_rx"] = frozenset(g.phys.values())
+    return rx
+
+
+def bands_ok(w, pl):
+    """K5 / K6 / K7 for one BANDS candidate: False drops it before pricing (DESIGN.md §1.2 K6)."""
+    if pl is None or not k6_enabled():
+        return True
+    from ._cost_bands import geometry
+
+    g = geometry(w)
+    return not mcast_violations(bands_mcasts(g, pl), receivers(g))
+
+
+# ------------------------------------------------------------------------------------- built programs (launch)
+# Every kernel that broadcasts, and where its runtime args hold the rectangle (NoC coordinates; NoC1 order is end corner
+# first, normalized by Mcast). A kernel whose source (or a local include) calls a broadcast API and is not listed here
+# is refused: the launch check would not see its trees. Fabric kernels send NocUnicast* headers only (the receiving
+# router's local writes are unicast, class 0b00 / 0b01: they cannot hold a broadcast VC); a NocMulticast header would
+# make the router broadcast on FAB_NOC and is refused by the same rule.
+_MC_CALL = re.compile(r"\b(noc_async_write_multicast\w*|noc_semaphore_set_multicast\w*|async_write_multicast|"
+                      r"set_multicast|to_noc_multicast\w*|NocMulticast\w*)\s*[(<{]")
+_ASTREAM = {"astream_out.cpp", "l1s_astream.cpp"}
+_IN0 = {"mm2d_in0_sender.cpp": 18, "in0s_wr.cpp": 18, "xfu_in0_sender.cpp": 18, "tt_mm2d_in0_sender.cpp": 18,
+        "in0s_tt_wr.cpp": 18, "mm2d_in1_sender_writer.cpp": 13}  # rect at args 2-5; compile arg: destination count
+_SKIPPABLE = {"mm2d_in0_sender.cpp", "in0s_wr.cpp", "mm2d_in1_sender_writer.cpp"}  # honour SKIP_MCAST
+_MC_SEEN = {}
+
+
+def _kernel_file(kd):
+    src = str(getattr(kd, "kernel_source", "") or "")
+    return src if "FILE_PATH" in str(getattr(kd, "source_type", "FILE_PATH")) else ""
+
+
+def _broadcasts(path):
+    """Whether a kernel file (or a local include) calls a broadcast API (cached per file version)."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return False
+    r = _MC_SEEN.get(key)
+    if r is None:
+        r = _MC_SEEN[key] = any(_MC_CALL.search(s) for _, s in _sources(path))
+    return r
+
+
+def _args_of(kd, x, y):
+    try:
+        return [int(v) for v in kd.runtime_args[x][y]]
+    except Exception:  # noqa: BLE001  (no args on this core)
+        return []
+
+
+def _list(v):
+    try:
+        return list(v or [])
+    except TypeError:
+        return []
+
+
+def _defines(kd):
+    out = {}
+    for d in _list(getattr(kd, "defines", None)):
+        try:
+            k, v = d
+        except Exception:  # noqa: BLE001
+            continue
+        out[str(k)] = str(v)
+    return out
+
+
+def program_mcasts(prog, g):
+    """[Mcast] of a ProgramDescriptor as built (per-core runtime args, before the arg-table conversion). g: the die's
+    _cost_bands.Geometry (logical -> physical; its translated map inv). Chains: an astream group (its sender list), or
+    one sender core (mm2d / 1D / CCL in0 and in1 senders, wdist). Epochs: the fused MLP's phase B runs after every
+    phase-A writer has counted (mlp_astream.cpp hidden barrier)."""
+    from ._cost_bands import rect_phys
+
+    out = []
+
+    def rect(a, i):
+        x0, y0, x1, y1 = a[i:i + 4]
+        r = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        return rect_phys(g, r)
+
+    for ki, kd in enumerate(prog.kernels):
+        s = dm_slot(kd.config)
+        if s is None:
+            continue
+        noc = s[1]
+        path = _kernel_file(kd)
+        base = os.path.basename(path)
+        if not path or not _broadcasts(path):
+            continue
+        defs = _defines(kd)
+        ct = [int(v) for v in _list(getattr(kd, "compile_time_args", None))]
+        phases = None
+        if base in _ASTREAM:
+            phases = [(0, 0)]
+        elif base == "mlp_astream.cpp":
+            phases = [(0, 0), (int(defs.get("AMM_RT_B", "0")), 1)]
+        elif base not in _IN0 and base != "wdist.cpp":
+            raise RuntimeError(f"automatmul program: kernel {base} broadcasts but the K5 / K6 launch check cannot read "
+                               f"its rectangles (_guards.program_mcasts; DESIGN.md §1.2 K6)")
+        if base in _SKIPPABLE and "SKIP_MCAST" in defs:
+            continue
+        for x, y in _cores(kd):
+            a = _args_of(kd, x, y)
+            if not a:
+                continue
+            src = g.phys[(x, y)]
+            if phases is not None:
+                for off, ep in phases:
+                    if len(a) < off + 24 or a[off] == 0 or a[off + 8] >= a[off + 7]:
+                        continue
+                    S = a[off + 7]
+                    chain = ("astream", ki, ep, tuple(a[off + 9:off + 9 + S]))
+                    for r in range(a[off + 23]):
+                        i = off + 13 + 5 * r
+                        out.append(Mcast(noc, src, rect(a, i), chain, ndst=a[i + 4], what=f"{base}@{(x, y)}",
+                                         epoch=ep))
+            elif base == "wdist.cpp":
+                if a[0] and a[6]:
+                    out.append(Mcast(noc, src, rect(a, 2), ("wdist", ki, (x, y)), ndst=a[6], what=f"{base}@{(x, y)}"))
+            else:
+                nd = ct[_IN0[base]] if len(ct) > _IN0[base] else None
+                out.append(Mcast(noc, src, rect(a, 2), (base, ki, (x, y)), ndst=nd, what=f"{base}@{(x, y)}"))
+    return out
+
+
+def launch_geometry(co, device=None):
+    """The die geometry the launch check routes on: the probed translated map and tt-metal's east DRAM anchor (as the
+    planner's _cost_bands.geometry)."""
+    from . import _cost_bands as CB
+
+    anchor = None
+    if device is not None:
+        try:
+            import ttnn
+
+            a = ttnn.device.get_optimal_dram_bank_to_logical_worker_assignment(device, ttnn.NOC.NOC_0)
+            xs = [c.x for b, c in enumerate(a) if CB.EP_NOC0[b][0] == 9]
+            anchor = min(xs) if xs else None
+        except Exception:  # noqa: BLE001  (an unrecorded device: the translated map's order)
+            anchor = None
+    gx = 1 + max(c[0] for c in co)
+    gy = 1 + max(c[1] for c in co)
+    return CB.Geometry(anchor if anchor is not None else 6, gx, gy, co=co)
+
+
+def k6_enabled():
+    from . import _debug
+
+    return _debug.get("K6") != "0"
+
+
+def check_mcasts(prog, g, what="program"):
+    """K5 / K6 / K7 on a built program (DESIGN.md §1.2): raises RuntimeError on the first violation."""
+    if g is None or not k6_enabled():
+        return
+    mcs = program_mcasts(prog, g)
+    if not mcs:
+        return
+    by_ep = {}
+    for m in mcs:
+        by_ep.setdefault(m.epoch, []).append(m)
+    for ms in by_ep.values():
+        v = mcast_violations(ms, receivers(g))
+        if v:
+            rule, text = v[0]
+            raise RuntimeError(f"automatmul {what}: {rule} violation: {text} (DESIGN.md §1.2 {rule})")

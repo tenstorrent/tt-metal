@@ -20,6 +20,8 @@ reads (the others only steer the Python reference):
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
   CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
+  K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
+                      measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
   MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA, 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP,
   MLP_XZONE, MLP_ONLY, XRD_ACCT, XRD_*_DELAY, XRD_DEPTH, XRD_NSP, XRD_DBG, XRD_DBG_K, XRS_PZ, XRS_SKEW
                       the Python reference's (see _pyref/_debug's history in DESIGN.md)
@@ -39,7 +41,7 @@ KNOWN = frozenset({"BANDS_SKIP", "MEMO", "ARGTAB", "NOCSWAP", "ASIDE", "COMPACT"
                    "2D_TR", "2D_NOB", "2D_NOBW", "WDIST_RA", "ROWS_RA", "1D_WVC", "2D_WVC", "1D_WFLUSH", "1D_WNOC",
                    "ACT_FAST", "ACT_ROWS", "MLP_XZONE", "MLP_ONLY", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC",
                    "XRD_FIN", "XRD_ACCT", "XRD_RD_DELAY", "XRD_WR_DELAY", "XRD_ADD_DELAY", "XRD_DEPTH", "XRD_NSP",
-                   "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW", "CCL_LINE", "CCL_MC"})
+                   "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW", "CCL_LINE", "CCL_MC", "K6"})
 # the AMM_1D* switches the 1D planner reads from the environment: part of key(), so they can be toggled in one process
 ENV_KEYED = ("AMM_1D", "AMM_1D_IN0", "AMM_1D_CORNER", "AMM_1D_IBW", "AMM_1D_PLACE", "AMM_1D_NS1", "AMM_1D_SUB")
 

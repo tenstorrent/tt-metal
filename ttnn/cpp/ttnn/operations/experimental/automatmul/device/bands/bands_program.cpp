@@ -13,6 +13,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
 #include "bands_geometry.hpp"
 
@@ -245,6 +246,74 @@ BandsProgram build_bands_program(
     const uint32_t Ga = chunk_blocks(NB, Da, m_r * kb * act_tb, acap);
     const uint32_t nchunk = (NB + Ga - 1) / Ga;
     const uint32_t a_addr = io.a_addr, o_addr = io.out_addr;
+    // the gather program's sender count and order per group (one group per band); GRD: when the bands' senders would
+    // break K6 (a sender away from its rectangle's start corner wraps its tree through another band: the forced decode
+    // K split), every group keeps its start-corner sender only (S = 1); s_force is left as asked (the launch check then
+    // refuses it). DESIGN.md §1.2 K6.
+    auto gather_senders = [&](const std::vector<Core>& members, const std::vector<Rect>& rects, uint32_t cap) {
+        const uint32_t s_max = gather->s_force.value_or(
+            (l1_par || (gather->ig.has_value() && th < 32)) ? S_MAX : (P <= 2 ? (th < 32 ? 2u : 1u) : S_MAX));
+        const uint32_t S =
+            Da >= NB ? std::min({s_max, nchunk, static_cast<uint32_t>(members.size()), S_MAX, cap}) : 1u;
+        std::vector<std::vector<Core>> sides;
+        for (const auto& r : rects) {
+            std::set<Core> rc(r.cores.begin(), r.cores.end());
+            std::vector<Core> sd;
+            for (const auto& c : members) {
+                if (rc.contains(c)) {
+                    sd.push_back(c);
+                }
+            }
+            sides.push_back(sd);
+        }
+        std::vector<Core> order;  // zip_longest of the sides
+        size_t longest = 0;
+        for (const auto& sd : sides) {
+            longest = std::max(longest, sd.size());
+        }
+        for (size_t i = 0; i < longest; ++i) {
+            for (const auto& sd : sides) {
+                if (i < sd.size()) {
+                    order.push_back(sd[i]);
+                }
+            }
+        }
+        if (order.empty()) {
+            order = members;
+        }
+        order = start_corner_order(w, order, rects, noc1_a);
+        return std::vector<Core>(order.begin(), order.begin() + std::min<size_t>(S, order.size()));
+    };
+    auto sorted_members = [](const BandRects& br) {
+        std::vector<Core> m(br.members.begin(), br.members.end());
+        std::stable_sort(m.begin(), m.end(), [](const Core& a, const Core& b) {
+            return std::make_pair(a.second, a.first) < std::make_pair(b.second, b.first);
+        });
+        return m;
+    };
+    uint32_t gather_cap = S_MAX;
+    if (gather && !gather->s_force && guard::enabled()) {
+        const auto geo = cost::geometry(w);
+        std::vector<guard::Mcast> mcs;
+        for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
+            const auto& br = lay.rects[bi];
+            for (const auto& s : gather_senders(sorted_members(br), br.rects, S_MAX)) {
+                for (const auto& r : br.rects) {
+                    const bool in = std::find(r.cores.begin(), r.cores.end(), s) != r.cores.end();
+                    if (r.cores.size() - (in ? 1 : 0) == 0) {
+                        continue;
+                    }
+                    guard::Mcast m;
+                    m.noc = noc1_a ? 1 : 0, m.src = guard::phys_of(geo, s), m.chain = "g/" + std::to_string(bi);
+                    m.rect = guard::rect_phys(geo, {int(r.noc0[0]), int(r.noc0[1]), int(r.noc0[2]), int(r.noc0[3])});
+                    mcs.push_back(std::move(m));
+                }
+            }
+        }
+        if (!guard::mcast_violations(mcs, guard::receivers(geo)).empty()) {
+            gather_cap = 1;
+        }
+    }
     for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
         const auto& br = lay.rects[bi];
         std::vector<Core> band_members(br.members.begin(), br.members.end());
@@ -289,10 +358,7 @@ BandsProgram build_bands_program(
         for (const auto& [members, rects] : groups) {
             uint32_t S;
             if (gather) {
-                const uint32_t s_max = gather->s_force.value_or(
-                    (l1_par || (gather->ig.has_value() && th < 32)) ? S_MAX
-                                                                     : (P <= 2 ? (th < 32 ? 2u : 1u) : S_MAX));
-                S = Da >= NB ? std::min({s_max, nchunk, static_cast<uint32_t>(members.size()), S_MAX}) : 1u;
+                S = static_cast<uint32_t>(gather_senders(members, rects, gather_cap).size());
             } else {
                 S = act_senders(P, th, Da >= NB, l1_par, nchunk, members.size());
             }

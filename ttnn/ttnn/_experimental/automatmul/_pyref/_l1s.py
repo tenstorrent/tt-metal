@@ -22,6 +22,7 @@ from ._hw import KDIR, FID, act_defines, act_half, p32_partials, bbox_cores, div
     is_pair, odt_ttnn, out_tile_bytes, rects_crs
 from ._bands import (BANDS_MAX_M, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
                      chunk_blocks, mc_rect_args, start_corner_order, wstream_readers)
+from . import _guards
 
 TM = ttnn.TensorMemoryLayout
 
@@ -257,14 +258,37 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
     # 73.7 -> 72.4, ff2_8b +2 %); with 32-row tiles they lose (ff1_70b_tp8 M=32 64.7 -> 66.6), one sender as BANDS
     s_max = s_force or (S_MAX if par or (ig is not None and th < 32) else ((2 if th < 32 else 1) if P <= 2 else S_MAX))
     groups_act = [(bi, br["members"], br["rects"]) for bi, br in enumerate(lay["rects"])]
-    for bi, members, rects in groups_act:
-        members = sorted(members, key=lambda c: (c[1], c[0]))
-        S = min(s_max, nchunk, len(members), S_MAX) if Da >= NB else 1
+
+    def pick_senders(members, rects, cap):
+        S = min(s_max, nchunk, len(members), S_MAX, cap) if Da >= NB else 1
         sides = [[c for c in members if c in set(r["cores"])] for r in rects]
         order = [c for pair in itertools.zip_longest(*sides) for c in pair if c is not None] or members
         # AMM_ACT_CORNER=start: senders at the start corner of their rectangles' NoC
         order = start_corner_order(w.co, order, rects, NOC_A == ttnn.NOC.NOC_1)
-        senders = order[:S]
+        return order[:S]
+
+    # GRD: when the bands' senders would break K6 (a sender away from its rectangle's start corner wraps its tree
+    # through another band: the forced decode K split), every group keeps its start-corner sender only (S = 1);
+    # s_force is left as asked (the launch check then refuses it). DESIGN.md §1.2 K6.
+    cap = S_MAX
+    if not s_force and _guards.k6_enabled():
+        from ._cost_bands import geometry, rect_phys
+
+        geo = geometry(w)
+        mcs = []
+        for bi, members, rects in groups_act:
+            for s_ in pick_senders(sorted(members, key=lambda c: (c[1], c[0])), rects, S_MAX):
+                for r in rects:
+                    if len(r["cores"]) - (1 if s_ in r["cores"] else 0) == 0:
+                        continue
+                    mcs.append(_guards.Mcast(1 if NOC_A == ttnn.NOC.NOC_1 else 0, geo.phys[s_],
+                                             rect_phys(geo, r["noc0"]), ("g", bi)))
+        if _guards.mcast_violations(mcs, _guards.receivers(geo)):
+            cap = 1
+    for bi, members, rects in groups_act:
+        members = sorted(members, key=lambda c: (c[1], c[0]))
+        senders = pick_senders(members, rects, cap)
+        S = len(senders)
         nrecv = len(members) - 1
         for c in members:
             g, _ = member_of[c]
