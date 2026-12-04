@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
 
 import torch
@@ -57,7 +58,11 @@ def stage_times(h):
         ends = [int(v[o + s.index]) for v in m.values() for o in (0, 32, 64) if int(v[o + s.index]) > 0]
         if ends:
             rows.append((s.name, min(ends), max(ends)))
-    t0 = min(r[1] for r in rows)
+    # t0: the earliest kernel start (words 96 / 97 = BRISC / NCRISC start) over all cores
+    t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
+    if os.environ.get("QMK_LAYER_DBG"):
+        for n, lo, hi in rows:
+            print(f"   {n}: first end {(lo - t0) / AICLK:.1f} last end {(hi - t0) / AICLK:.1f}", flush=True)
     out, prev = [], t0
     for n, _, e in rows:
         out.append((n, (e - t0) / AICLK, (e - prev) / AICLK))
@@ -119,7 +124,7 @@ def run(args):
                 names = [n for n, _, _ in tt[0]]
                 med = {n: sorted(s[i][2] for s in tt)[len(tt) // 2] for i, n in enumerate(names)}
                 tot = sorted(s[-1][1] for s in tt)[len(tt) // 2]
-                print(f"L{L} B={B}: {'PASS' if good else 'FAIL'}; layer program {tot:.1f} us (chip 0, first mark -> "
+                print(f"L{L} B={B}: {'PASS' if good else 'FAIL'}; layer program {tot:.1f} us (chip 0, kernel start -> "
                       f"last stage end); per stage (+us after the previous end): " +
                       "; ".join(f"{n} {v:.1f}" for n, v in med.items()), flush=True)  # fmt: skip
                 report.append(dict(layer=L, B=B, ok=good, worst=worst, top8_agree=min(agree), total_us=tot,
