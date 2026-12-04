@@ -1,0 +1,365 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""a70 s23: the ring2 MoE block as ONE token-and-accumulator ring program per device (MAGI2_R2_MRING=1, default off).
+
+Replaces (x rm4 + all-gather, untilize, expert kernel, ring2_combine, reduce-scatter) after ring2_index. Per mesh row
+of S SP devices, ring position r. Each shard's rows are cut in two token halves (forward: token tiles 0 .. TSF - 1 of
+every head, backward: the rest), each with its own accumulator; the forward half of shard s visits s, s + 1, ...,
+s + S - 1, the backward half s, s - 1, ... At hop k device r holds the forward half of shard r - k and the backward half
+of shard r + k:
+  - expert cores (columns 0 .. CE - 1): the ring2 expert kernel (reader / compute / writer_experts.cpp, EX_RING +
+    EX_MRING), one deal per hop of every local expert's rows of the hop's two halves (the gather's half-shard offsets,
+    ring2_index(soff=2)); x rows of the own shard from x_local, the others from x_all once they arrived (READY_X); y
+    rows at the same dense positions as the expert kernel's (bit-identical y). After each hop one count per core on the
+    gate's hub semaphore.
+  - combine cores (the other columns but the last, and the last column's cores below the senders): ring2_combine's
+    W @ Y per token tile of the hop's halves (reader / compute / writer_r2rs.cpp, RC_MRING), plus from hop 1 on the
+    previous device's sum as one more K tile with W = identity (fp32 dest, one bf16 rounding per hop), once the gate
+    says every expert core's y of the hop is written (YREADY) and the sum arrived (READY_A of the direction). The sums
+    go to the ring buffer (row-major token-tile pages; the last hop's packed as tiles).
+  - senders (one core per link and direction, mring_send.cpp): the x halves (store and forward, running ahead) and the
+    accumulator parts (as soon as all combine cores wrote a part) to the next device; the last hop's sums to the
+    owner's output tiles. X is not sent on the last hop.
+  - gate (the last sender core's other RISC, mring_gate.cpp): arrivals and the y hub -> READY counts.
+After S hops the owner holds the full sums of its own rows: the reduce-scatter's output [1, hl, R, d] bf16 TILE.
+The sums are added in another order than ring2_combine + reduce-scatter (bf16 partials per hop): lossless by the stage
+rule. x_all, the ring buffer and the arrival slots live for the run (a peer may write into them before this device's
+program starts; reused a layer later). Lossless configuration only (bf16 weights)."""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import ttnn
+
+from . import expert_kernel
+from .expert_kernel import BF16_TILE, CB_CNT, CB_DN, CB_GU, CB_H, CB_IDX, CB_OUT, CB_PART, CB_PLAN, CB_X, CB_XRM, CB_YBASE, F32_TILE, TILE
+from .mhc_mix import KERNEL_DIR
+
+MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
+      # combine columns (full grid columns before the last one) besides the last column's cores below the senders
+      "ccols": int(os.environ.get("MAGI2_MRING_CCOLS", "2")),
+      # accumulator parts per direction and hop (a part is sent as soon as the combine cores finished it)
+      "parts": int(os.environ.get("MAGI2_MRING_PARTS", "2")),
+      # sender bank bytes (two banks; X 4 KB pages, A 16 KB pages)
+      "bank": int(os.environ.get("MAGI2_MRING_BANK", "32768")),
+      # per-hop deals without a budget search (ring_x.RING["fast"] semantics): 0 = searched
+      "fast": int(os.environ.get("MAGI2_MRING_FAST", "0"))}  # fmt: skip
+SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
+CB_WSOFF, CB_RSCR = 12, 11
+CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
+ROW_BYTES = 512
+SLOTS = 64
+
+_STATE: dict = {}
+_PROGS: dict = {}
+
+
+def supported(layout, x_heads: ttnn.Tensor, gu: ttnn.Tensor, fidelity, n: int, pack1: int) -> bool:
+    c = expert_kernel.cfg()
+    if layout.sp < 2 or layout.ccl_manager.topology != ttnn.Topology.Ring or not pack1:
+        return False
+    if c["duo"] or c["jrot"] or c["stamp"] or c["diag"] or c["il"] or fidelity is not None:
+        return False
+    if gu.dtype != ttnn.bfloat16 or x_heads.shape[-1] * 2 != ROW_BYTES:
+        return False
+    r = n // layout.sp
+    if r % TILE or (r // TILE) < 2 * MR["parts"] or MR["parts"] * layout.sp > 32:
+        return False
+    grid = layout.mesh_device.compute_with_storage_grid_size()
+    return grid.y > 2 * layout.ccl_manager.num_links + 1 and grid.x > MR["ccols"] + 2
+
+
+def _persist(key, make):
+    t = _STATE.get(key)
+    if t is None:
+        t = _STATE[key] = make()
+    return t
+
+
+def _l1_zeros(mesh, cores: ttnn.CoreRangeSet, rows: int, words: int) -> ttnn.Tensor:
+    t = ttnn.from_torch(
+        torch.zeros(rows, words, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                        ttnn.ShardSpec(cores, [1, words], ttnn.ShardOrientation.ROW_MAJOR)))  # fmt: skip
+    ttnn.synchronize_device(mesh)
+    return t
+
+
+def release() -> None:
+    for t in _STATE.values():
+        ttnn.deallocate(t)
+    _STATE.clear()
+
+
+def _items(s: int, rc: int, ts: int, hl: int) -> list[int]:
+    """Tiles per schedule item (ring_rs_sched.hpp, RC_MRING)."""
+    tsf = (ts + 1) // 2
+    tsb = ts - tsf
+    out = []
+    for i in range(s * 2 * rc):
+        p = i % (2 * rc)
+        if p < rc:
+            t0, t1 = p * tsf // rc, (p + 1) * tsf // rc
+        else:
+            pp = p - rc
+            t0, t1 = pp * tsb // rc, (pp + 1) * tsb // rc
+        out.append(hl * (t1 - t0))
+    return out
+
+
+def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor, info: ttnn.Tensor, tables,
+             gu: ttnn.Tensor, dn: ttnn.Tensor, n: int, y_rows: int, top_k: int) -> ttnn.Tensor:  # fmt: skip
+    """x_heads [1, hl, R, d] bf16 TILE; r2_all, xri, info, tables = ring2.ring2_index(..., soff=2) -> [1, hl, R, d]
+    bf16 TILE: this device's rows of the MoE output summed over SP (the reduce-scatter's result)."""
+    from . import ring2
+
+    mesh = layout.mesh_device
+    s_ring, links = layout.sp, layout.ccl_manager.num_links
+    hl, r_rows, d = x_heads.shape[1], x_heads.shape[2], x_heads.shape[3]
+    assert n == s_ring * r_rows and r_rows % TILE == 0, (n, s_ring, r_rows)
+    cnt, ltab, p_chunks, soff = tables[0], tables[1], tables[2], tables[3]
+    pack1 = ring2._heads(r2_all, top_k)[1]
+    x_local = ttnn.reshape(ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT), [hl * r_rows, d])
+    max_payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+    ts = r_rows // TILE
+    rf = (ts + 1) // 2 * TILE
+    pr = next(v for v in (8, 4, 2, 1) if v * ROW_BYTES <= max_payload and r_rows % v == 0 and rf % v == 0)
+    grid = mesh.compute_with_storage_grid_size()
+    gx, gy = grid.x, grid.y
+    nsend = 2 * links
+    gate = ttnn.CoreCoord(gx - 1, gy - 1)
+    rc = MR["parts"]
+    xw = 2 * s_ring * links
+    slots = _persist(("slots", id(mesh), xw), lambda: _l1_zeros(
+        mesh, ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)]), 1, 16 * ((xw + 2 * s_ring * rc * links + 15) // 16)))
+    done = _persist(("done", id(mesh), nsend), lambda: _l1_zeros(
+        mesh, ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(gx - 1, gy - nsend), ttnn.CoreCoord(gx - 1, gy - 1))]),
+        nsend, 32))  # fmt: skip
+    x_all = _persist(("x_all", id(mesh), hl * n, pr), lambda: ttnn.allocate_tensor_on_device(
+        ttnn.Shape([hl * n // pr, pr * d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG))
+    buf = _persist(("buf", id(mesh), hl * n, d), lambda: ttnn.allocate_tensor_on_device(
+        ttnn.Shape([hl * n // TILE, TILE * d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG))
+    y = ttnn.allocate_tensor_on_device(ttnn.Shape([y_rows, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
+                                       ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, r_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [x_local, xri, info, gu, dn, x_all, soff, slots, y, r2_all, cnt, ltab, buf, done, out]
+    c = expert_kernel.cfg()
+    key = ("mring", id(mesh), MR["ccols"], rc, MR["bank"], MR["fast"], hl, n, d, y_rows, pr, top_k, p_chunks,
+           info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
+    hit = _PROGS.get(key)
+    if hit is None:
+        hit = _PROGS[key] = _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c)
+    mesh_prog, per_prog = hit
+    a = [t.buffer_address() for t in io]
+    gate_noc = mesh.worker_core_from_logical_core(gate)
+    for (_, prog), r in zip(mesh_prog, per_prog):
+        k = prog.kernels
+        k[0].common_runtime_args = a[:7] + [r]  # expert reader
+        k[1].common_runtime_args = [a[8], 0, a[4], a[2], a[6], r, gate_noc.x, gate_noc.y]  # expert writer
+        k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
+        k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
+        k[6].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
+        k[7].common_runtime_args = [a[7], *k[7].common_runtime_args[1:]]  # gate
+    MR["calls"] += 1
+    ttnn.generic_op(io, mesh_prog)
+    ttnn.deallocate(x_local)
+    ttnn.deallocate(y)
+    return out
+
+
+def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
+    from . import ring2
+
+    mesh = layout.mesh_device
+    s_ring, links, sp_axis = layout.sp, layout.ccl_manager.num_links, layout.sp_axis
+    x_local, xri, info, gu, dn, x_all, soff, slots, y, r2_all, cnt, ltab, buf, done, out = io
+    groups = hl * SLOTS
+    inter = dn.shape[0] // groups
+    nb, mt_max, xrows, wcost = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"]
+    grid = mesh.compute_with_storage_grid_size()
+    gx, gy = grid.x, grid.y
+    nsend = 2 * links
+    ce = gx - 1 - MR["ccols"]  # expert columns
+    ne = ce * gy
+    nc = (gx - 1 - ce) * gy + gy - nsend
+    expert_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(ce - 1, gy - 1))])
+    comb_cores = ttnn.CoreRangeSet([
+        ttnn.CoreRange(ttnn.CoreCoord(ce, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
+        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - 1)),
+    ])  # fmt: skip
+    senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
+    send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
+    gate = ttnn.CoreCoord(gx - 1, gy - 1)
+    gate_cores = ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)])
+    all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
+    dt, ht = d // TILE, inter // TILE
+    ts, t_tiles = r_rows // TILE, n // TILE
+    rc = MR["parts"]
+
+    # ---- expert cores (ring_x.py's program with EX_MRING)
+    plan_cap = groups + 64
+    plan_bytes = (4 * (1 + 4 * plan_cap + 2) + 63) // 64 * 64
+    info_bytes = info.shape[-1] * 4
+    ex_defines = [
+        ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
+        ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ne)), ("EX_GRID_Y", str(gy)),
+        ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)),
+        ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(BF16_TILE)),
+        ("EX_DIAG", "0"), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
+        ("EX_ROT", str(c["rot"])), ("EX_JROT", "0"), ("EX_DNW", str(c["dnw"])), ("EX_ACTMATH", str(c["actmath"])),
+        ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])),
+        ("EX_FENCE", str(c["fence"])), ("EX_DZERO", str(c["dzero"])), ("EX_DUO", "0"), ("EX_SCATTER", "0"),
+        ("EX_YBASE", "1"), ("EX_YBASE_OFF", str(ring2.layout(hl)["base"])), ("EX_YBASE_BYTES", str(info_bytes)),
+        ("EX_YBASE_CB", str(CB_YBASE)),
+        ("EX_FASTPLAN", str(MR["fast"])), ("EX_LATE", "0"), ("EX_RING", str(s_ring)), ("EX_PR", str(pr)),
+        ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)), ("EX_READY_SEM", str(SEM_X)), ("EX_RSCR", str(CB_RSCR)),
+        ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(0xFE)), ("EX_NPLAN", str(s_ring)),
+        ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
+    ]  # fmt: skip
+
+    def cb(index, pages, dtype, page, cores):
+        return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)])  # fmt: skip
+
+    def rounded(nbytes):
+        return (nbytes + 63) // 64 * 64
+
+    gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
+    cnt_w = (groups + 15) // 16 * 16
+    scr_words = cnt_w + groups * 32 + groups
+    ec = expert_cores
+    cbs = [
+        cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_GU, c["wbuf"] * gu_tiles, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_DN, c["wbuf"] * dn_tiles, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_X, mt_max * dt, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_H, mt_max * nb, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE, ec),
+        cb(CB_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_PLAN, s_ring, ttnn.uint32, plan_bytes, ec),
+        cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups), ec),
+        cb(CB_IDX, 1, ttnn.uint32, rounded(2 * 4 * mt_max * TILE + 128 * (2 * s_ring + 2)), ec),
+        cb(CB_WSOFF, 1, ttnn.uint32, rounded(groups * 128), ec),
+        cb(CB_YBASE, 1, ttnn.uint32, rounded(info_bytes), ec),
+        cb(CB_RSCR, 1, ttnn.uint32, rounded(4 * scr_words), ec),
+    ]
+    acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
+    ex_reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_local) + acc(xri) + acc(info)
+    ex_reader_ct += acc(gu) + acc(dn) + acc(x_all) + acc(soff)
+    ex_writer_ct = [CB_OUT, CB_PLAN, 9, CB_DN] + acc(dn) + acc(y) + acc(info) + acc(soff)
+    ex_compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
+    ex_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[CB_PART] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    ex_cfg.unpack_to_dest_mode = modes
+
+    # ---- combine cores (ring_rs.py's work cores, RC_MRING schedule)
+    _, _, _, p2, lmax, ntmax = ring2._geometry(mesh, hl, n)
+    assert p2 == p_chunks, (p2, p_chunks)
+    maxt = sum(-(-m // nc) for m in _items(s_ring, rc, ts, hl)) + 1
+    slots_k = top_k + 1
+    max_payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+    apage = TILE * d * 2
+    ch = next(v for v in (4096, 2048, 1024, 512) if v <= max_payload and apage % v == 0)
+    rc_defines = ring2._defines(hl, n, t_tiles, p_chunks, lmax, ntmax, grid, top_k, s_ring, pack1) + [
+        ("EX_SLOTS", str(slots_k)), ("EX_DZERO", "1"),
+        ("RC_S", str(s_ring)), ("RC_C", str(rc)), ("RC_TS", str(ts)), ("RC_HL", str(hl)), ("RC_NC", str(nc)),
+        ("RC_GRID_Y", str(gy)), ("RC_READY_SEM", str(SEM_AF)), ("RC_DONE_SEM", "5"), ("RC_L", str(links)),
+        ("RC_LW", str(links)), ("RC_TILEOUT", "1"), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", "2"),
+        ("RC_MRING", "1"), ("RC_CBASE", str(ce * gy)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
+    words = ring2.layout(hl)["words"]
+    scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
+    scr += maxt * 4 + 128
+    cc = comb_cores
+    cbs += [
+        cb(CC_XRM, 2 * slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
+        cb(CC_W, 2 * slots_k, ttnn.float32, F32_TILE, cc),
+        cb(CC_META, 2, ttnn.uint32, 64, cc),
+        cb(CC_SCR, 1, ttnn.uint32, rounded(scr), cc),
+        cb(CC_X, slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
+        cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE, cc),
+    ]
+    rc_reader_ct = [CC_XRM, CC_W, CC_META, CC_SCR, dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
+    rc_reader_ct += acc(info) + acc(buf)
+    rc_writer_ct = [CC_OUT, dt] + acc(buf) + acc(out)
+    rc_compute_ct = [CC_XRM, CC_W, CC_META, CC_X, CC_OUT, dt]
+    rc_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+
+    # ---- senders, gate
+    bank = MR["bank"]
+    xpage = pr * ROW_BYTES
+    assert bank % xpage == 0 and bank % apage == 0, (bank, xpage, apage)
+    hdrs = max(bank // xpage, (bank // apage) * max(apage // ch, dt))
+    cbs += [
+        cb(0, 1, ttnn.bfloat16, 2 * bank, send_cores),
+        cb(1, 1, ttnn.uint32, 192 * (2 * hdrs + 1), send_cores),  # packet headers
+    ]
+    send_defines = rc_defines + [("MR_PR", str(pr)), ("MR_R", str(r_rows)), ("MR_RF", str(rf)), ("MR_CH", str(ch)),
+                                 ("MR_BANK", str(bank)), ("MR_HDRS", str(hdrs)), ("MR_READY_X", str(SEM_X))]  # fmt: skip
+    send_ct = acc(x_local) + acc(x_all) + acc(buf) + acc(out)
+    gate_defines = [("MR_S", str(s_ring)), ("MR_L", str(links)), ("MR_RC", str(rc)), ("MR_NE", str(ne)),
+                    ("MR_READY_X", str(SEM_X)), ("MR_READY_A", str(SEM_AF)), ("MR_YREADY", str(SEM_Y)),
+                    ("MR_YDONE", str(SEM_YDONE))]  # fmt: skip
+    gate_noc = mesh.worker_core_from_logical_core(gate)
+    corners = []
+    for lo, hi in (((0, 0), (gx - 2, gy - 1)), ((gx - 1, 0), (gx - 1, gy - 2))):
+        p0 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*lo))
+        p1 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*hi))
+        corners += [p0.x, p0.y, p1.x, p1.y]
+    gate_ct = [(gx - 1) * gy, gy - 1]
+    sender_noc = []  # forward senders (one per link), then backward (writer_r2rs.cpp's done targets)
+    for fwd in (True, False):
+        for k, core in enumerate(senders):
+            if (k % 2 == 0) == fwd:
+                p0 = mesh.worker_core_from_logical_core(core)
+                sender_noc += [p0.x, p0.y]
+    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0)
+                  for i in (SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE)]  # fmt: skip
+
+    def kd(src, cores, ct, common, config, defs, rt=None):
+        return ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, src), core_ranges=cores,
+                                     compile_time_args=ct, runtime_args=rt if rt is not None else ttnn.RuntimeArgs(),
+                                     common_runtime_args=common, config=config, defines=defs)  # fmt: skip
+
+    rows, cols = tuple(mesh.shape)
+    per_prog = []
+    mesh_prog = ttnn.MeshProgramDescriptor()
+    for i in range(rows):
+        for j in range(cols):
+            coord = ttnn.MeshCoordinate(i, j)
+            r = coord[sp_axis]
+            send_rt = ttnn.RuntimeArgs()
+            for k, core in enumerate(senders):
+                send_rt[core.x][core.y] = [k // 2, k % 2]
+            kernels = [
+                kd("reader_experts.cpp", ec, ex_reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), ex_defines),
+                kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 8, ttnn.WriterConfigDescriptor(), ex_defines),
+                kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
+                kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor(), rc_defines),
+                kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor(),
+                   rc_defines),
+                kd("compute_r2rs.cpp", cc, rc_compute_ct, [], rc_cfg, rc_defines),
+                kd("mring_send.cpp", send_cores, send_ct, [0] * 9, ttnn.WriterConfigDescriptor(), send_defines,
+                   rt=send_rt),
+                kd("mring_gate.cpp", gate_cores, gate_ct, [0, *corners, gate_noc.x, gate_noc.y],
+                   ttnn.ReaderConfigDescriptor(), gate_defines),
+            ]  # fmt: skip
+            prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+            src = mesh.get_fabric_node_id(coord)
+            for k, core in enumerate(senders):
+                link, fwd = (k // 2) % links, k % 2 == 0
+                peer = [coord[0], coord[1]]
+                peer[sp_axis] = (peer[sp_axis] + (1 if fwd else -1)) % s_ring
+                dst = mesh.get_fabric_node_id(ttnn.MeshCoordinate(*peer))
+                fabric = list(ttnn.setup_fabric_connection(mesh, src, dst, link, prog, core))
+                prog.kernels[6].runtime_args[core.x][core.y].extend([1, *fabric, 0] if fwd else [0, 1, *fabric])
+            prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+            mesh_prog[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            per_prog.append(r)
+    return mesh_prog, per_prog

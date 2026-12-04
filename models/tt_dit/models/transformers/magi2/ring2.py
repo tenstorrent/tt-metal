@@ -113,10 +113,14 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     lists = _u32(device, [hl * p * SLOTS, lmax // 2])  # uint16 token offsets, LMAX per page
     xri = _u32(device, [1, g2 * n])
     info = _u32(device, [1, lay["words"]])
-    so = _u32(device, [1, g2 * 16]) if soff else None
+    # a70 s23 soff 2 (moe_ring.py): 32 words per expert, the half-shard boundaries (the backward half of shard s starts
+    # rf rows in: ceil(TS / 2) token tiles)
+    sow = 32 if soff == 2 else 16
+    rf = ((n // sp // TILE) + 1) // 2 * TILE
+    so = _u32(device, [1, g2 * sow]) if soff else None
     defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
         ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0"),
-        ("R2_SOFF", "1" if soff else "0")]  # fmt: skip
+        ("R2_SOFF", str(int(soff))), ("R2_RF", str(rf))]  # fmt: skip
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
     key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1, FAST["on"], soff,
            repr([str(x.memory_config()) for x in (r2_all, dev_info)]))  # fmt: skip
@@ -136,7 +140,7 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
             runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * (7 if soff else 6),
             config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
         gather_cbs = [_cb(cores, 0, (hl * p + 2 * hl) * ROW_WORDS * 4 + 128), _cb(cores, 1, p * lmax * 2),
-                      _cb(cores, 2, max(n, lay["words"]) * 4 + 64)] + ([_cb(cores, 3, 64)] if soff else [])  # fmt: skip
+                      _cb(cores, 2, max(n, lay["words"]) * 4 + 64)] + ([_cb(cores, 3, sow * 4)] if soff else [])  # fmt: skip
         base = zlib.crc32(repr(key[:1] + key[2:]).encode())
         hit = _PROGRAMS[key] = (scan, scan_cbs, base | (0x6D686331 << 32), gather, gather_cbs,
                                 base | (0x6D686332 << 32))  # fmt: skip

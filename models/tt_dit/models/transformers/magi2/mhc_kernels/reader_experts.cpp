@@ -217,7 +217,14 @@ void kernel_main() {
         constexpr uint32_t S = EX_RING;
         constexpr auto xa_args = TensorAccessorArgs<dn_args.next_compile_time_args_offset()>();
         constexpr auto so_args = TensorAccessorArgs<xa_args.next_compile_time_args_offset()>();
-        constexpr uint32_t SO_BYTES = EX_G * 64;  // soff: 16 words per local expert, one page
+#ifndef EX_MRING
+#define EX_MRING 0
+#endif
+        // a70 s23 EX_MRING (moe_ring.py): segments are half shards (2 S + 1 boundaries, 32 words per expert), hop k
+        // the forward half of shard r - k and the backward half of shard r + k (ring_seg::mring_groups)
+        constexpr uint32_t SOW = EX_MRING ? 32 : 16;
+        constexpr uint32_t NSEG = EX_MRING ? 2 * S : S;
+        constexpr uint32_t SO_BYTES = EX_G * SOW * 4;  // soff: SOW words per local expert, one page
         constexpr uint32_t CNT_W = (EX_G + 15) & ~15u;
         const auto xa_acc = TensorAccessor(xa_args, get_common_arg_val<uint32_t>(5), EX_PR * ROW_BYTES);
         const auto so_acc = TensorAccessor(so_args, get_common_arg_val<uint32_t>(6), SO_BYTES);
@@ -229,7 +236,7 @@ void kernel_main() {
         const uint32_t scr = cbscr.get_write_ptr();
         volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
         volatile tt_l1_ptr uint32_t* soff = cnts + CNT_W;
-        volatile tt_l1_ptr uint32_t* hc = soff + EX_G * 16;
+        volatile tt_l1_ptr uint32_t* hc = soff + EX_G * SOW;
         noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(scr), EX_G * 4, {.page_id = 0}, {});
         noc.async_read(so_acc, CoreLocalMem<uint32_t>(scr + CNT_W * 4), SO_BYTES, {.page_id = 0}, {});
         noc.async_read_barrier();
@@ -245,7 +252,11 @@ void kernel_main() {
 #define EX_NPLAN EX_RING
 #endif
         uint32_t gmask[S], glast[S];
+#if EX_MRING
+        const uint32_t ngroups = ring_seg::mring_groups<S>(r, gmask, glast);
+#else
         const uint32_t ngroups = ring_seg::groups<S>(r, EX_HOPG, gmask, glast);
+#endif
         ASSERT(ngroups == EX_NPLAN);
         (void)ngroups;
         // EX_LATE: experts with at most EX_LATE row tiles in all run whole in the last deal (all shards here by
@@ -253,14 +264,14 @@ void kernel_main() {
 #ifndef EX_LATE
 #define EX_LATE 0
 #endif
-        constexpr uint32_t FULL = (1u << S) - 1;
+        constexpr uint32_t FULL = (1u << NSEG) - 1;
         const auto late = [&](uint32_t g) { return EX_LATE > 0 && cnts[g] <= EX_LATE * 32; };
         const auto emask = [&](uint32_t g, uint32_t k) -> uint32_t {
             return cnts[g] == 0 ? 0u : late(g) ? (k == EX_NPLAN - 1 ? FULL : 0u) : gmask[k];
         };
         for (uint32_t k = 0; k < EX_NPLAN; ++k) {
             for (uint32_t g = 0; g < EX_G; ++g) {
-                hc[g] = ring_seg::count<S>(soff + g * 16, emask(g, k));
+                hc[g] = ring_seg::count<NSEG>(soff + g * SOW, emask(g, k));
             }
             cbplan.reserve_back(1);
             volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
@@ -293,10 +304,10 @@ void kernel_main() {
                 volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
                 {
                     constexpr uint32_t STAGE = EX_MTMAX * 32 * 4 + 64;
-                    uint32_t piece_src[S], piece_n[S], np = 0, dst = idx_l1 + STAGE;
-                    ring_seg::Cursor<S> cur;
-                    cur.start(soff + g * 16, emask(g, k), row0);
-                    for (uint32_t left = rows; left > 0 && np < S;) {
+                    uint32_t piece_src[NSEG], piece_n[NSEG], np = 0, dst = idx_l1 + STAGE;
+                    ring_seg::Cursor<NSEG> cur;
+                    cur.start(soff + g * SOW, emask(g, k), row0);
+                    for (uint32_t left = rows; left > 0 && np < NSEG;) {
                         const uint32_t take = cur.run() < left ? cur.run() : left;
                         if (take == 0) {
                             break;

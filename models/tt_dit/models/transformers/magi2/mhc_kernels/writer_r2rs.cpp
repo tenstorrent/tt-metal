@@ -30,7 +30,10 @@ void kernel_main() {
     constexpr uint32_t S = RC_S, L = RC_LW;  // L: sender shares per direction (links x workers per link)
     const auto buf_acc = TensorAccessor(buf_args, buf_addr, TROW_BYTES);
     const auto out_acc = TensorAccessor(out_args, out_addr, RC_TILEOUT ? 2048 : ROW_BYTES);
-    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
+#ifndef RC_CBASE
+#define RC_CBASE 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y() - RC_CBASE;
     // per-item done counters on the senders (persistent L1, same address on each sender core; the sender clears each
     // after use): a core may run items ahead of others, so one running count would not say an item is complete
     const uint32_t done = get_common_arg_val<uint32_t>(3 + 4 * L);
@@ -42,7 +45,8 @@ void kernel_main() {
         const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);
         uint32_t m0, m1;
         ring_rs::core_range(it.m, core_i, RC_NC, &m0, &m1);
-        const bool last = it.k == S - 1;
+        // (a70 s23 MoE ring: every hop's sums go to the ring buffer; the senders take the last hop's to the owner)
+        const bool last = !RC_MRING && it.k == S - 1;
         for (uint32_t m = m0; m < m1; ++m) {
             cbo.wait_front(DT);
             if (last) {

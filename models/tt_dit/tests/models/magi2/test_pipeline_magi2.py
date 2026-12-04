@@ -1131,6 +1131,19 @@ def test_moe_r2_step_time(mesh_device):
             rsmod.RS["parts"] = int(mrs.group(3)) if mrs.group(3) else 4
             rsmod.RS["send_k"] = int(mrs.group(4)) if mrs.group(4) else 2
             rsmod.RS["workers"] = int(mrs.group(5)) if mrs.group(5) else 1
+        # a70 s23: "r2mring[c<k>][p<k>][f<k>][b<k>]" = the MoE as one token-and-accumulator ring program (moe_ring):
+        # combine columns, accumulator parts per direction, per-hop deals without a search, sender bank KB
+        from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
+
+        _mm = re.search(r"mring((?:[cpfb]\d+)*)$", name)
+        mrmod.MR["on"] = _mm is not None
+        if _mm:
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfb])(\d+)", _mm.group(1)))
+            mrmod.MR["ccols"] = _opts.get("c", 2)
+            mrmod.MR["parts"] = _opts.get("p", 2)
+            mrmod.MR["fast"] = _opts.get("f", 0)
+            mrmod.MR["bank"] = _opts.get("b", 32) * 1024
+            rsmod.RS["on"] = False
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
@@ -1141,6 +1154,9 @@ def test_moe_r2_step_time(mesh_device):
     from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod2, ring_x as rxmod2
 
     rxmod2.RING["on"], rsmod2.RS["on"] = False, False  # (a70: the debug read is on the plain ring2 path)
+    from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod2
+
+    mrmod2.MR["on"] = False
     for name in ("r2nb", "r2"):
         tmod.R2["on"], tmod.R2["balance"], tmod.R2["debug"], tmod.R2["debug_log"] = True, name == "r2", True, []
         step()

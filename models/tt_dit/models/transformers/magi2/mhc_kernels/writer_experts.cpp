@@ -61,19 +61,33 @@ void kernel_main() {
     // a70 EX_HOPG: a unit's rows are local rows of its deal's shards (as the reader's): mapped to list entries by
     // the shard offsets (soff, common arg 4) and the deal's shard mask; counts = info words 0 .. EX_G - 1
     constexpr uint32_t S = EX_RING;
-    constexpr uint32_t FULL = (1u << S) - 1;
+#ifndef EX_MRING
+#define EX_MRING 0
+#endif
+    // a70 s23 EX_MRING (moe_ring.py): half-shard segments (as the reader's); after each hop's y rows have landed, one
+    // increment of the hub semaphore EX_YDONE_SEM on the gate core (common args 6, 7: its noc x, y): the gate tells the
+    // combine cores when every expert core has written the hop's y
+    constexpr uint32_t SOW = EX_MRING ? 32 : 16;
+    constexpr uint32_t NSEG = EX_MRING ? 2 * S : S;
+    constexpr uint32_t FULL = (1u << NSEG) - 1;
     constexpr auto so_args = TensorAccessorArgs<info_args.next_compile_time_args_offset()>();
-    const auto so_acc = TensorAccessor(so_args, get_common_arg_val<uint32_t>(4), EX_G * 64);
+    const auto so_acc = TensorAccessor(so_args, get_common_arg_val<uint32_t>(4), EX_G * SOW * 4);
     CircularBuffer cbso(EX_WSOFF_CB);
     cbso.reserve_back(1);
     const uint32_t so_l1 = cbso.get_write_ptr();
-    noc.async_read(so_acc, CoreLocalMem<uint32_t>(so_l1), EX_G * 64, {.page_id = 0}, {});
+    noc.async_read(so_acc, CoreLocalMem<uint32_t>(so_l1), EX_G * SOW * 4, {.page_id = 0}, {});
     noc.async_read_barrier();
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* soff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(so_l1);
     volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info_l1);
     uint32_t gmask[S], glast[S];
+#if EX_MRING
+    ring_seg::mring_groups<S>(get_common_arg_val<uint32_t>(5), gmask, glast);
+    const uint64_t ydone_hub = get_noc_addr(get_common_arg_val<uint32_t>(6), get_common_arg_val<uint32_t>(7),
+                                            get_semaphore(EX_YDONE_SEM));
+#else
     ring_seg::groups<S>(get_common_arg_val<uint32_t>(5), EX_HOPG, gmask, glast);
+#endif
     for (uint32_t hop = 0; hop < EX_NPLAN; ++hop) {
     cbplan.wait_front(hop + 1);
     invalidate_l1_cache();
@@ -183,8 +197,8 @@ void kernel_main() {
                 const uint32_t em = cnts[g] == 0 ? 0u
                                     : (EX_LATE > 0 && cnts[g] <= EX_LATE * 32) ? (hop == EX_NPLAN - 1 ? FULL : 0u)
                                                                                : gmask[hop];
-                ring_seg::Cursor<S> cur;
-                cur.start(soff + g * 16, em, row0 + m * 32);
+                ring_seg::Cursor<NSEG> cur;
+                cur.start(soff + g * SOW, em, row0 + m * 32);
                 for (uint32_t r = 0; r < valid;) {
                     uint32_t take = cur.run() < valid - r ? cur.run() : valid - r;
                     if (take == 0) {
@@ -217,6 +231,11 @@ void kernel_main() {
 #endif
     }
 #if EX_RING
+#if EX_MRING
+    noc.async_write_barrier();  // this hop's y rows landed (each tile-row's writes were already barriered)
+    noc_semaphore_inc(ydone_hub, 1);
+    noc_async_atomic_barrier();
+#endif
     }  // hop
 #endif
 #if EX_STAMP

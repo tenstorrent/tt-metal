@@ -1037,6 +1037,11 @@ class CoreMultiHeadMoE(Module):
         from . import ring_x
 
         gu, dn = self._r2_weights()
+        from . import moe_ring
+
+        if moe_ring.MR["on"] and moe_ring.supported(lay, x_heads, gu, self.lp_expk_fidelity, r_loc * lay.sp,
+                                                        int(ring2.PACK["one"])):
+            return self._forward_r2_mring(x_heads, weights, gu, dn)
         if ring_x.RING["on"] and ring_x.supported(lay, x_heads, gu, self.lp_expk_fidelity):
             return self._forward_r2_ring(x_heads, weights, gu, dn)
         if xrm == 8 and r_loc % 32 == 0 and d == 256:
@@ -1116,6 +1121,35 @@ class CoreMultiHeadMoE(Module):
         for t in (y, r2_all, info, *tables[:2], tables[3]):
             ttnn.deallocate(t)
         return combined
+
+    def _forward_r2_mring(self, x_heads: ttnn.Tensor, weights: ttnn.Tensor, gu: ttnn.Tensor,
+                          dn: ttnn.Tensor) -> ttnn.Tensor:  # fmt: skip
+        """a70 s23 (moe_ring.py, MAGI2_R2_MRING=1): after the routing all-gather and ring2_index, the whole MoE data
+        path (x ring, experts, combine, reduce-scatter) as one token-and-accumulator ring program -> [1, hl, R, d], already
+        summed over SP (self._r2_reduced set)."""
+        from . import layers_magi2 as lm
+        from . import moe_ring, ring2
+        from .layers_magi2 import CCL_HYPER
+
+        lay, hl, sec = self.layout, self.local_heads, self.sections
+        n = x_heads.shape[2] * lay.sp
+        packed, self._r2_packed = getattr(self, "_r2_packed", None), None  # a68 rtp: packed by route()
+        if packed is None:
+            packed = ring2.pack_routing(self.last_indices, weights)
+        r2_all = lm.all_gather(lay.ccl_manager, packed, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        ttnn.deallocate(packed)
+        if sec:
+            sec.mark("all_gather")
+        xri, info, tables = ring2.ring2_index(r2_all, self._r2_dev, self.top_k, lay.sp, balance=R2["balance"],
+                                              soff=2)  # fmt: skip
+        out = moe_ring.moe_ring(lay, x_heads, r2_all, xri, info, tables, gu, dn, n, ring2.y_rows(hl, n, self.top_k),
+                                self.top_k)  # fmt: skip
+        if sec:
+            sec.mark("fused_experts")
+        for t in (xri, r2_all, info, *tables[:2], tables[3]):
+            ttnn.deallocate(t)
+        self._r2_reduced = True
+        return out
 
     def _r2_combine(self, y, r2_all, tables, info, n: int) -> ttnn.Tensor:
         """ring2_combine -> [1, hl, n, d]; or a70 ring_rs (MAGI2_R2_RS=1): the combine and the SP reduce-scatter as

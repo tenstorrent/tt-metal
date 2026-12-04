@@ -20,11 +20,36 @@ struct Item {
     uint32_t s, p, k, t0, len, m;
 };
 
+#ifndef RC_MRING
+#define RC_MRING 0
+#endif
+
 template <uint32_t S, uint32_t RC, uint32_t TS, uint32_t HL>
 FORCE_INLINE Item item(uint32_t r, uint32_t i) {
     Item it;
     it.k = i / (2 * RC);
     it.p = i % (2 * RC);
+#if RC_MRING
+    // a70 s23 MoE ring (moe_ring.py): hop k of ring position r holds the forward half (token tiles 0 .. TSF - 1 of
+    // every head) of shard r - k and the backward half (TSF .. TS - 1) of shard r + k; each half cut into RC parts.
+    // At hop 0 the accumulator starts (own shard), at hops 1 .. S - 1 the previous device's sum is added; after hop
+    // S - 1 the sum goes to its owner (the next device in its direction).
+    {
+        constexpr uint32_t TSF = (TS + 1) / 2, TSB = TS - TSF;
+        const bool fwd = it.p < RC;
+        const uint32_t pp = fwd ? it.p : it.p - RC;
+        it.s = fwd ? (r + S - it.k) % S : (r + it.k) % S;
+        if (fwd) {
+            it.t0 = pp * TSF / RC;
+            it.len = (pp + 1) * TSF / RC - it.t0;
+        } else {
+            it.t0 = TSF + pp * TSB / RC;
+            it.len = TSF + (pp + 1) * TSB / RC - it.t0;
+        }
+        it.m = HL * it.len;
+        return it;
+    }
+#endif
     it.s = it.p < RC ? (r + 2 * S - 1 - it.k) % S : (r + 1 + it.k) % S;
     it.t0 = it.p * TS / (2 * RC);
     it.len = (it.p + 1) * TS / (2 * RC) - it.t0;

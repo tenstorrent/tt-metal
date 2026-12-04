@@ -380,6 +380,34 @@ def test_moe_r2(mesh_device):
             check(f"moe_r2{'_bal' if bal else ''}", out_r2, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             if not bal:  # the same pairs on the same devices: only a token's fp32 pair order in the combine changes
                 assert pcc > 0.99999, pcc
+        # a70 s23: the MoE data path as one token-and-accumulator ring program (moe_ring.py): another bf16 order of
+        # the SP sum; PCC >= 0.9999 and RMSE <= 1 % vs ring2, at the bars vs the reference; 3 calls (persistent
+        # buffers; the last with the per-hop deals without a search), all bit-identical to each other
+        from models.tt_dit.models.transformers.magi2 import moe_ring
+
+        ts_mr = tok.padded // layout.sp // 32
+        parts_mr0, fast_mr0 = moe_ring.MR["parts"], moe_ring.MR["fast"]
+        moe_ring.MR["parts"] = max(1, min(parts_mr0, ts_mr // 2))
+        outs_mr = []
+        for rep in range(3):
+            moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
+            calls = moe_ring.MR["calls"]
+            out_mr = tok.to_host(moe(tok.to_device(x), tok.masks))
+            moe_ring.MR["on"] = False
+            assert moe_ring.MR["calls"] > calls, "moe_ring path not engaged"
+            a, b = out_mr.flatten().float(), out_r2.flatten().float()
+            pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+            rel = float(((a - b).pow(2).mean().sqrt() / b.std()).item())
+            logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}): max "
+                        f"|mring - r2| {float((a - b).abs().max())}, PCC {pcc:.7f}, RMSE/std {rel:.5f}")  # fmt: skip
+            check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+            assert pcc >= 0.9999 and rel <= 0.01, (pcc, rel)
+            outs_mr.append(out_mr)
+        logger.info(f"a70 moe_ring calls bitwise equal: {[torch.equal(o, outs_mr[0]) for o in outs_mr[1:]]}")
+        assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
+        moe_ring.MR["parts"], moe_ring.MR["fast"] = parts_mr0, fast_mr0
+        if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
+            return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine
         # loops (ring2.FAST): each bit-identical to ring2
         fast0 = ring2.FAST["on"]
@@ -449,8 +477,9 @@ def test_moe_r2(mesh_device):
         ring_rs.RS["split"] = 0
         assert not getattr(ring_x, "TEST_FAILS", []), ring_x.TEST_FAILS
     finally:
-        from models.tt_dit.models.transformers.magi2 import ring_rs, ring_x
+        from models.tt_dit.models.transformers.magi2 import moe_ring, ring_rs, ring_x
 
+        moe_ring.MR["on"] = os.environ.get("MAGI2_R2_MRING", "0") == "1"
         ring_x.RING["on"] = os.environ.get("MAGI2_R2_RING", "0") == "1"
         ring_rs.RS["on"] = os.environ.get("MAGI2_R2_RS", "0") == "1"
         tm.R2["on"] = False

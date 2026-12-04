@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// a70 s23 MoE ring (moe_ring.py), gate (a sender core's other RISC). Polls three things, in order each, and turns them
+// into READY counts multicast to every core of the program (two rectangles and itself):
+//   X: hop k = 1 .. S - 1 has arrived when the slots X(0, k - 1, l) and X(1, k - 1, l) of every link are set (both
+//      token halves) -> MR_READY_X += 1 (expert readers: hop k; senders: forward the hop's halves);
+//   A, per direction d: part (k, pp) (k = 0 .. S - 1, pp < RC) when A(d, k, pp, l) of every link are set -> READY_A[d]
+//      += 1 (combine readers: the previous device's sum; parts of k = S - 1 are this device's final output, counted
+//      only so the program ends after they landed);
+//   Y: the hub semaphore MR_YDONE (one increment per expert core and hop) reaches NE (k + 1) -> MR_YREADY += 1.
+// The slots live in a persistent L1 buffer on this core (a peer may write before this program starts) and are cleared
+// once counted (each is set once per call).
+// Compile-time args: 0 cores in rectangle A, 1 cores in rectangle B.
+// Common runtime args: 0 slot base, 1-4 rectangle A noc x0, y0, x1, y1, 5-8 rectangle B, 9-10 own noc x, y.
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t NA_ = get_compile_time_arg_val(0);
+    constexpr uint32_t NB_ = get_compile_time_arg_val(1);
+    constexpr uint32_t S = MR_S, L = MR_L, RC = MR_RC, NE = MR_NE;
+    constexpr uint32_t XW = 2 * S * L;
+    constexpr uint32_t NAP = S * RC;  // parts per direction
+    const uint32_t slot_base = get_common_arg_val<uint32_t>(0);
+    volatile tt_l1_ptr uint32_t* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base);
+    volatile tt_l1_ptr uint32_t* ydone = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MR_YDONE));
+    auto rect = [&](uint32_t base, uint32_t addr) {
+        const uint32_t x0 = get_common_arg_val<uint32_t>(base), y0 = get_common_arg_val<uint32_t>(base + 1);
+        const uint32_t x1 = get_common_arg_val<uint32_t>(base + 2), y1 = get_common_arg_val<uint32_t>(base + 3);
+        return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr) : get_noc_multicast_addr(x1, y1, x0, y0, addr);
+    };
+    const uint32_t own_x = get_common_arg_val<uint32_t>(9), own_y = get_common_arg_val<uint32_t>(10);
+    auto bump = [&](uint32_t sem) {
+        const uint32_t addr = get_semaphore(sem);
+        if constexpr (NA_ > 0) {
+            noc_semaphore_inc_multicast(rect(1, addr), 1, NA_);
+        }
+        if constexpr (NB_ > 0) {
+            noc_semaphore_inc_multicast(rect(5, addr), 1, NB_);
+        }
+        noc_semaphore_inc(get_noc_addr(own_x, own_y, addr), 1);
+        noc_async_atomic_barrier();
+    };
+    auto all_set = [&](uint32_t base) {
+        for (uint32_t l = 0; l < L; ++l) {
+            if (slots[base + l] < 1) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto clear = [&](uint32_t base) {
+        for (uint32_t l = 0; l < L; ++l) {
+            slots[base + l] = 0;
+        }
+    };
+
+    uint32_t kx = 1, ky = 0;
+    uint32_t ka[2] = {0, 0};
+    while (kx < S || ky < S || ka[0] < NAP || ka[1] < NAP) {
+        invalidate_l1_cache();
+        if (kx < S) {
+            const uint32_t b0 = (0 * S + kx - 1) * L, b1 = (1 * S + kx - 1) * L;
+            if (all_set(b0) && all_set(b1)) {
+                clear(b0);
+                clear(b1);
+                bump(MR_READY_X);
+                ++kx;
+            }
+        }
+        for (uint32_t d = 0; d < 2; ++d) {
+            if (ka[d] < NAP) {
+                const uint32_t b = XW + (d * NAP + ka[d]) * L;
+                if (all_set(b)) {
+                    clear(b);
+                    bump(MR_READY_A + d);
+                    ++ka[d];
+                }
+            }
+        }
+        if (ky < S && *ydone >= NE * (ky + 1)) {
+            bump(MR_YREADY);
+            ++ky;
+        }
+    }
+}

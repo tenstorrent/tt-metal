@@ -28,7 +28,11 @@ void kernel_main() {
     const uint32_t info_addr = get_common_arg_val<uint32_t>(4);
     const uint32_t buf_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t r = get_common_arg_val<uint32_t>(6);
-    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
+#ifndef RC_CBASE
+#define RC_CBASE 0
+#endif
+    // (a70 s23 MoE ring: the combine cores are the ids RC_CBASE .. RC_CBASE + RC_NC - 1)
+    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y() - RC_CBASE;
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -113,6 +117,11 @@ void kernel_main() {
     uint32_t rank[r2::SLOTS];
     uint32_t cur = 0xFFFFFFFFu;
     uint32_t waited = 0;
+    uint32_t ywaited = 0, awaited[2] = {0, 0};  // (RC_MRING)
+    (void)ywaited;
+    (void)awaited;
+    (void)waited;
+    (void)ready;
     if (count > 0) {
         issue(list[0] & 0xFFFFFu, 0);
     }
@@ -183,7 +192,7 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[0] = kt;
         // RC_TILEOUT: the last step's tiles (this device's own shard) are packed as tiles (the output is TILE)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[1] =
-            (RC_TILEOUT && i >= (S - 1) * 2 * RC_C) ? 1 : 0;
+            ((RC_TILEOUT || RC_MRING) && i >= (S - 1) * 2 * RC_C) ? 1 : 0;
         EX_STORE_FENCE();
         cbm.push_back(1);
         for (uint32_t z = 0; z < ZERO_BYTES / 4; ++z) {
@@ -199,6 +208,21 @@ void kernel_main() {
         const uint32_t x_l1 = cbx.get_write_ptr();
         const uint32_t x_lim = get_local_cb_interface(cb_x).fifo_limit, x_size = get_local_cb_interface(cb_x).fifo_size;
         const uint32_t kpairs = has_sum ? kp : kt;  // K tiles of pairs (or one zero tile)
+#if RC_MRING
+        // a70 s23 MoE ring: the hop's y rows are written by the expert cores of this program: wait until the gate has
+        // seen every expert core's y of hop k (RC_YREADY_SEM counts hops)
+        {
+            const uint32_t hop = i / (2 * RC_C);
+            if (ywaited < hop + 1) {
+                volatile tt_l1_ptr uint32_t* yready =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_YREADY_SEM));
+                do {
+                    invalidate_l1_cache();
+                } while (*yready < hop + 1);
+                ywaited = hop + 1;
+            }
+        }
+#endif
         for (uint32_t tq = 0; tq < kpairs; ++tq) {
             uint32_t xs = x_l1 + tq * DT * 2048;
             xs = xs >= x_lim ? xs - x_size : xs;
@@ -215,6 +239,21 @@ void kernel_main() {
             }
         }
         if (has_sum) {
+#if RC_MRING
+            // a70 s23: per direction, the gate counts the arrived parts in order (hop k part pp: (k - 1) RC + pp + 1)
+            {
+                const uint32_t p = i % (2 * RC_C), dir = p < RC_C ? 0 : 1, pp = p - dir * RC_C;
+                const uint32_t need = (i / (2 * RC_C) - 1) * RC_C + pp + 1;
+                if (awaited[dir] < need) {
+                    volatile tt_l1_ptr uint32_t* ra =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_READY_SEM + dir));
+                    do {
+                        invalidate_l1_cache();
+                    } while (*ra < need);
+                    awaited[dir] = need;
+                }
+            }
+#else
             const uint32_t need = i - 2 * RC_C + 1;  // items of steps >= 1 up to this one (the gate's count)
             if (waited < need) {
                 do {
@@ -222,6 +261,7 @@ void kernel_main() {
                 } while (*ready < need);
                 waited = need;
             }
+#endif
             uint32_t xs = x_l1 + kp * DT * 2048;
             xs = xs >= x_lim ? xs - x_size : xs;
             noc.async_read(buf_acc, CoreLocalMem<uint32_t>(xs), TROW_BYTES, {.page_id = tt}, {});

@@ -56,8 +56,10 @@ void kernel_main() {
 #define R2_SOFF 0
 #endif
 #if R2_SOFF  // a70 ring: per local expert the shard offsets of its list, [1, G2 * 16] uint32 (one page)
+    // (R2_SOFF 2, a70 s23 MoE ring: 32 words per expert, the 2 SP + 1 half-shard boundaries)
+    constexpr uint32_t SOW = R2_SOFF == 2 ? 32 : 16;
     constexpr auto soff_args = TensorAccessorArgs<dev_args.next_compile_time_args_offset()>();
-    const auto soff_acc = TensorAccessor(soff_args, get_common_arg_val<uint32_t>(6), G2 * 64);
+    const auto soff_acc = TensorAccessor(soff_args, get_common_arg_val<uint32_t>(6), G2 * SOW * 4);
     CircularBuffer cbso(3);
     cbso.reserve_back(1);
     const uint32_t soff_l1 = cbso.get_write_ptr();
@@ -232,8 +234,17 @@ void kernel_main() {
             constexpr uint32_t RS = IX_N / R2_SP;
             volatile tt_l1_ptr uint32_t* so = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(soff_l1);
             uint32_t lo0 = 0;
-            for (uint32_t s = 0; s <= R2_SP; ++s) {  // binary search: first entry >= the boundary
+#if R2_SOFF == 2  // boundaries u = 0 .. 2 SP: shard u / 2's start, + R2_RF rows for odd u (its backward half)
+            constexpr uint32_t NB_ = 2 * R2_SP;
+#else
+            constexpr uint32_t NB_ = R2_SP;
+#endif
+            for (uint32_t s = 0; s <= NB_; ++s) {  // binary search: first entry >= the boundary
+#if R2_SOFF == 2
+                const uint32_t lim = hh * IX_N + (s >> 1) * RS + (s & 1) * R2_RF;
+#else
                 const uint32_t lim = hh * IX_N + s * RS;
+#endif
                 uint32_t lo = lo0, hi = pos;
                 while (lo < hi) {
                     const uint32_t mid = (lo + hi) >> 1;
@@ -246,7 +257,7 @@ void kernel_main() {
                 so[s] = lo;
                 lo0 = lo;
             }
-            for (uint32_t s = R2_SP + 1; s < 16; ++s) {
+            for (uint32_t s = NB_ + 1; s < SOW; ++s) {
                 so[s] = 0;
             }
         }
@@ -258,7 +269,7 @@ void kernel_main() {
         EX_STORE_FENCE();
         noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, nbytes, {}, {.page_id = 0, .offset_bytes = g * IX_N * 4});
 #if R2_SOFF
-        noc.async_write(CoreLocalMem<uint32_t>(soff_l1), soff_acc, 64, {}, {.page_id = 0, .offset_bytes = g * 64});
+        noc.async_write(CoreLocalMem<uint32_t>(soff_l1), soff_acc, SOW * 4, {}, {.page_id = 0, .offset_bytes = g * SOW * 4});
 #endif
         noc.async_write_barrier();
     }

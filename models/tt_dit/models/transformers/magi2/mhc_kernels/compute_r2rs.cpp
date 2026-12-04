@@ -32,7 +32,10 @@ constexpr uint32_t X_PAGES = KTMAX * DT;
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_w, cb_x, cb_out);  // matmul: in0 (W) -> srcB, in1 (Y) -> srcA
     dest_zero_all();
-    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
+#ifndef RC_CBASE
+#define RC_CBASE 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y() - RC_CBASE;
     // this core's token tiles over all items (the reader's walk; the ring position does not change the counts)
     uint32_t count = 0;
     for (uint32_t i = 0; i < RC_S * 2 * RC_C; ++i) {
