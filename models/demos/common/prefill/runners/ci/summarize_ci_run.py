@@ -375,7 +375,8 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
         # window clipped at the request's edge still holds four. Packed, a clipped window can hold a single
         # forward (the first probe: chunks 3 -> 7; the last: 403 -> 407 at 4 a forward), so one slow
         # interval, such as the first forward after pipeline fill, sets the probe. Widen it away from the
-        # edge to two forwards, as many as an interior window holds.
+        # edge to two forwards, as many as an interior window holds at up to 4 chunks a forward (wider packing
+        # can widen interior windows too). A request of two forwards has one interval, and reports it.
         min_fwds = 2 if cpf > 1 else 1
         while sum(1 for i in forward_ends if lo < i <= hi) < min_fwds:
             later = [i for i in forward_ends if i > hi]
