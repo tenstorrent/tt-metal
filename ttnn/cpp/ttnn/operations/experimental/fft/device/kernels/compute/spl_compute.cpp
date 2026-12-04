@@ -23,19 +23,91 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// Phase 2e sub-tile SFPU recon: when USE_SUBTILE_SFPU=1, in-tile butterflies
+// call the SFPU with VectorMode::R (faces 0+1 = 512 elements) instead of the
+// default VectorMode::RC (all 4 faces = 1024 elements).  The reader writes
+// exactly 512 valid butterflies into positions 0..511 of each in-tile stage
+// CB (= face 0 + face 1 in storage layout), so faces 2+3 are garbage and
+// the writer never reads them back.  Cross-tile stages still need
+// VectorMode::RC because their CBs hold a full 1024-element tile.
+//
+// Routed via SFPU_BINARY_CALL — the same macro that public add/sub/mul_binary_tile
+// use — but with the VectorMode parameter exposed instead of hardcoded to RC.
+// Both the macro and the calculate_sfpu_binary* functions are already pulled
+// in by eltwise_binary_sfpu.h above (inside its TRISC_MATH guard).
+
 constexpr uint32_t LOG2_N = get_arg(args::log2_N);
 constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
+constexpr uint32_t USE_SUBTILE_SFPU = get_arg(args::use_subtile_sfpu);
 constexpr uint32_t kMaxInTileStages = 10u;
 constexpr uint32_t IN_TILE_STAGES =
     (LOG2_N < kMaxInTileStages) ? LOG2_N : kMaxInTileStages;
 constexpr uint32_t CROSS_TILE_STAGES = LOG2_N - IN_TILE_STAGES;
 constexpr uint32_t CROSS_TILE_PAIRS_PER_ROW = CROSS_TILE_STAGES * (NUM_TILES / 2u);
+constexpr uint32_t IN_TILE_BFLYS_PER_ROW = NUM_TILES * IN_TILE_STAGES;
 constexpr uint32_t BUTTERFLIES_PER_ROW =
-    NUM_TILES * IN_TILE_STAGES + CROSS_TILE_PAIRS_PER_ROW;
+    IN_TILE_BFLYS_PER_ROW + CROSS_TILE_PAIRS_PER_ROW;
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 
-template <uint32_t OP, typename DfbA, typename DfbB, typename DfbOut>
+// Low-level binary-SFPU call that respects a compile-time VectorMode.
+// Mirrors the body of add/sub/mul_binary_tile in eltwise_binary_sfpu.h but
+// takes the VectorMode as a template parameter.  Defaults to RC so callers
+// not aware of sub-tile vector modes get the standard full-tile behavior.
+template <uint32_t OP, ckernel::VectorMode VM = ckernel::VectorMode::RC>
+FORCE_INLINE void sfpu_binop_inplace(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+#ifdef ARCH_QUASAR
+    if constexpr (OP == OP_ADD) {
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary,
+            (APPROX, ckernel::BinaryOp::ADD, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+            idst0, idst1, odst, VM)));
+    } else if constexpr (OP == OP_SUB) {
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary,
+            (APPROX, ckernel::BinaryOp::SUB, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+            idst0, idst1, odst, VM)));
+    } else {  // OP_MUL
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary_mul,
+            (APPROX, ckernel::BinaryOp::MUL, DST_ACCUM_MODE),
+            idst0, idst1, odst, VM)));
+    }
+#else
+    if constexpr (OP == OP_ADD) {
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary,
+            (APPROX, ckernel::BinaryOp::ADD, 8 /*ITERATIONS*/, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+            idst0, idst1, odst, VM)));
+    } else if constexpr (OP == OP_SUB) {
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary,
+            (APPROX, ckernel::BinaryOp::SUB, 8 /*ITERATIONS*/, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+            idst0, idst1, odst, VM)));
+    } else {  // OP_MUL
+        MATH((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary_mul,
+            (APPROX, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
+            idst0, idst1, odst, VM)));
+    }
+#endif
+}
+
+// Per-op init calls (same as add/sub/mul_binary_tile_init).  Keep separate
+// from sfpu_binop_inplace so the kernel can init once per op type up front
+// (same behavior as the baseline).
+template <uint32_t OP>
+FORCE_INLINE void sfpu_binop_init() {
+    if constexpr (OP == OP_ADD) {
+        add_binary_tile_init();
+    } else if constexpr (OP == OP_SUB) {
+        sub_binary_tile_init();
+    } else {
+        mul_binary_tile_init();
+    }
+}
+
+template <uint32_t OP, ckernel::VectorMode VM = ckernel::VectorMode::RC, typename DfbA, typename DfbB, typename DfbOut>
 FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
     tile_regs_acquire();
 
@@ -45,16 +117,8 @@ FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
     copy_init(b);
     copy_tile(b, 0, 1);
 
-    if constexpr (OP == OP_ADD) {
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-    } else if constexpr (OP == OP_SUB) {
-        sub_binary_tile_init();
-        sub_binary_tile(0, 1, 0);
-    } else if constexpr (OP == OP_MUL) {
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
-    }
+    sfpu_binop_init<OP>();
+    sfpu_binop_inplace<OP, VM>(0, 1, 0);
 
     tile_regs_commit();
 
@@ -66,33 +130,32 @@ FORCE_INLINE void sfpu_binop_push(DfbA a, DfbB b, DfbOut out) {
     cb_out.push_back(1);
 }
 
-template <typename AR, typename AI, typename BR, typename BI, typename OutR, typename OutI>
+template <ckernel::VectorMode VM, typename AR, typename AI, typename BR, typename BI, typename OutR, typename OutI>
 FORCE_INLINE void cmul(AR ar, AI ai, BR br, BI bi, OutR outr, OutI outi) {
     DataflowBuffer cb_tmp_r(dfb::tmp_r);
     DataflowBuffer cb_tmp_i(dfb::tmp_i);
-    sfpu_binop_push<OP_MUL>(ar, br, dfb::tmp_r);
-    sfpu_binop_push<OP_MUL>(ai, bi, dfb::tmp_i);
+    sfpu_binop_push<OP_MUL, VM>(ar, br, dfb::tmp_r);
+    sfpu_binop_push<OP_MUL, VM>(ai, bi, dfb::tmp_i);
     cb_tmp_r.wait_front(1);
     cb_tmp_i.wait_front(1);
-    sfpu_binop_push<OP_SUB>(dfb::tmp_r, dfb::tmp_i, outr);
+    sfpu_binop_push<OP_SUB, VM>(dfb::tmp_r, dfb::tmp_i, outr);
     cb_tmp_r.pop_front(1);
     cb_tmp_i.pop_front(1);
 
-    sfpu_binop_push<OP_MUL>(ar, bi, dfb::tmp_r);
-    sfpu_binop_push<OP_MUL>(ai, br, dfb::tmp_i);
+    sfpu_binop_push<OP_MUL, VM>(ar, bi, dfb::tmp_r);
+    sfpu_binop_push<OP_MUL, VM>(ai, br, dfb::tmp_i);
     cb_tmp_r.wait_front(1);
     cb_tmp_i.wait_front(1);
-    sfpu_binop_push<OP_ADD>(dfb::tmp_r, dfb::tmp_i, outi);
+    sfpu_binop_push<OP_ADD, VM>(dfb::tmp_r, dfb::tmp_i, outi);
     cb_tmp_r.pop_front(1);
     cb_tmp_i.pop_front(1);
 }
 
-void kernel_main() {
-    const uint32_t batch_per_core = get_arg(args::batch_per_core);
-
-    compute_kernel_hw_startup(dfb::even_r, dfb::out0_r);
-    copy_init(dfb::even_r);
-
+// One Cooley-Tukey radix-2 butterfly.  VM selects the SFPU vector mode:
+//   VectorMode::R  — faces 0+1 (512 elements) — for in-tile stages
+//   VectorMode::RC — all 4 faces (1024 elements) — for cross-tile stages
+template <ckernel::VectorMode VM>
+FORCE_INLINE void one_butterfly() {
     DataflowBuffer cb_even_r(dfb::even_r);
     DataflowBuffer cb_even_i(dfb::even_i);
     DataflowBuffer cb_odd_r(dfb::odd_r);
@@ -102,35 +165,55 @@ void kernel_main() {
     DataflowBuffer cb_tw_odd_r(dfb::tw_odd_r);
     DataflowBuffer cb_tw_odd_i(dfb::tw_odd_i);
 
-    const uint32_t total_butterflies = batch_per_core * BUTTERFLIES_PER_ROW;
-    for (uint32_t k = 0; k < total_butterflies; ++k) {
-        cb_even_r.wait_front(1);
-        cb_even_i.wait_front(1);
-        cb_odd_r.wait_front(1);
-        cb_odd_i.wait_front(1);
-        cb_tw_r.wait_front(1);
-        cb_tw_i.wait_front(1);
+    cb_even_r.wait_front(1);
+    cb_even_i.wait_front(1);
+    cb_odd_r.wait_front(1);
+    cb_odd_i.wait_front(1);
+    cb_tw_r.wait_front(1);
+    cb_tw_i.wait_front(1);
 
-        // tw_odd = twiddle * odd  (complex multiply)
-        cmul(dfb::odd_r, dfb::odd_i, dfb::twiddle_r, dfb::twiddle_i, dfb::tw_odd_r, dfb::tw_odd_i);
+    cmul<VM>(dfb::odd_r, dfb::odd_i, dfb::twiddle_r, dfb::twiddle_i, dfb::tw_odd_r, dfb::tw_odd_i);
 
-        cb_odd_r.pop_front(1);
-        cb_odd_i.pop_front(1);
-        cb_tw_r.pop_front(1);
-        cb_tw_i.pop_front(1);
+    cb_odd_r.pop_front(1);
+    cb_odd_i.pop_front(1);
+    cb_tw_r.pop_front(1);
+    cb_tw_i.pop_front(1);
 
-        cb_tw_odd_r.wait_front(1);
-        cb_tw_odd_i.wait_front(1);
+    cb_tw_odd_r.wait_front(1);
+    cb_tw_odd_i.wait_front(1);
 
-        // Butterfly outputs.
-        sfpu_binop_push<OP_ADD>(dfb::even_r, dfb::tw_odd_r, dfb::out0_r);
-        sfpu_binop_push<OP_ADD>(dfb::even_i, dfb::tw_odd_i, dfb::out0_i);
-        sfpu_binop_push<OP_SUB>(dfb::even_r, dfb::tw_odd_r, dfb::out1_r);
-        sfpu_binop_push<OP_SUB>(dfb::even_i, dfb::tw_odd_i, dfb::out1_i);
+    sfpu_binop_push<OP_ADD, VM>(dfb::even_r, dfb::tw_odd_r, dfb::out0_r);
+    sfpu_binop_push<OP_ADD, VM>(dfb::even_i, dfb::tw_odd_i, dfb::out0_i);
+    sfpu_binop_push<OP_SUB, VM>(dfb::even_r, dfb::tw_odd_r, dfb::out1_r);
+    sfpu_binop_push<OP_SUB, VM>(dfb::even_i, dfb::tw_odd_i, dfb::out1_i);
 
-        cb_even_r.pop_front(1);
-        cb_even_i.pop_front(1);
-        cb_tw_odd_r.pop_front(1);
-        cb_tw_odd_i.pop_front(1);
+    cb_even_r.pop_front(1);
+    cb_even_i.pop_front(1);
+    cb_tw_odd_r.pop_front(1);
+    cb_tw_odd_i.pop_front(1);
+}
+
+void kernel_main() {
+    const uint32_t batch_per_core = get_arg(args::batch_per_core);
+
+    compute_kernel_hw_startup(dfb::even_r, dfb::out0_r);
+    copy_init(dfb::even_r);
+
+    for (uint32_t b = 0; b < batch_per_core; ++b) {
+        // In-tile butterflies (reader packs 512 valid pairs per CB in
+        // positions 0..511 = face 0 + face 1).
+        if constexpr (USE_SUBTILE_SFPU == 1u) {
+            for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
+                one_butterfly<ckernel::VectorMode::R>();
+            }
+        } else {
+            for (uint32_t k = 0; k < IN_TILE_BFLYS_PER_ROW; ++k) {
+                one_butterfly<ckernel::VectorMode::RC>();
+            }
+        }
+        // Cross-tile butterflies (full 1024-element tiles).
+        for (uint32_t k = 0; k < CROSS_TILE_PAIRS_PER_ROW; ++k) {
+            one_butterfly<ckernel::VectorMode::RC>();
+        }
     }
 }

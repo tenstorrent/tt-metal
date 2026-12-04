@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 #include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
 #include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
@@ -116,7 +117,15 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
             {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
         .hw_config = ttnn::create_writer_datamovement_config(device->arch())};
 
-    KernelSpec compute = spec::make_compute(log2_N, num_tiles);
+    // Phase 2e recon: allow TT_FFT_SUBTILE_SFPU=1 to switch compute kernel
+    // from VectorMode::RC (full tile, baseline) to VectorMode::R (faces 0+1
+    // only, matches the 512-butterfly layout in in-tile stages).  Cross-tile
+    // stages keep VectorMode::RC regardless.  Flag has no effect if unset.
+    uint32_t use_subtile_sfpu = 0u;
+    if (const char* env = std::getenv("TT_FFT_SUBTILE_SFPU"); env && env[0] == '1') {
+        use_subtile_sfpu = 1u;
+    }
+    KernelSpec compute = spec::make_compute(log2_N, num_tiles, use_subtile_sfpu);
 
     // ── Per-core runtime args ──────────────────────────────────────────
     KernelRunArgs reader_args{.kernel = spec::READER};
