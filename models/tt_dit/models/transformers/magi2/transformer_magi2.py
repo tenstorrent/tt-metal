@@ -2801,6 +2801,30 @@ class Magi2PreviewTransformer(Module):
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> PreviewSequence:
         return PreviewSequence(self.layout, video_thw, n_audio, n_text, rope_bands=self.rope_bands)
 
+    def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts) -> list[PreviewSequence]:
+        """The CFG pair's sequences. With the row-split residual (a50) and ROW_PAD["mode"] "last" (MAGI2_ROW_PAD_MODE)
+        only the pair's total rows per device are padded to whole tiles per TP device, the extra tiles on the last
+        sequence (instead of each sequence to whole tiles per TP device, "each")."""
+        from . import layers_magi2 as lm
+
+        mode = lm.ROW_PAD.get("mode", "each")
+        tp = self.layout.tp
+        if not ROWSPLIT["on"] or mode == "each" or tp == 1:
+            return [self.sequence(video_thw, n_audio, n) for n in n_texts]
+        q = 32 * self.layout.sp
+        saved = lm.ROW_PAD["tp"]
+        lm.ROW_PAD["tp"] = 1
+        try:
+            n_tok = [math.prod(video_thw) + n_audio + n for n in n_texts]
+            tiles = [-(-n // q) for n in n_tok]
+            tiles[-1] += (-sum(tiles)) % tp
+            lm.ROW_PAD["force"] = [t * q for t in tiles]
+            seqs = [self.sequence(video_thw, n_audio, n) for n in n_texts]
+            assert all(s.n == n for s, n in zip(seqs, n_tok)), ([s.n for s in seqs], n_tok)
+            return seqs
+        finally:
+            lm.ROW_PAD["tp"], lm.ROW_PAD["force"] = saved, None
+
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
         """`magi2_checkpointing._apply_router_bias_ema`: inference routes with the EMA bias."""

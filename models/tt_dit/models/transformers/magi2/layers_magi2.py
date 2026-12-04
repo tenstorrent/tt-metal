@@ -1122,7 +1122,10 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
 
 # a50 (row-split residual, transformer_magi2.ROWSPLIT): sequences padded so each SP device's rows split into whole
 # tiles over the TP devices too (pad rows are padding as before). 1 = the old padding (multiple of 32 * sp).
-ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI2_ROWSPLIT", "0") == "1" else "1"))}
+ROW_PAD = {"tp": int(os.environ.get("MAGI2_ROW_PAD", "4" if os.environ.get("MAGI2_ROWSPLIT", "0") == "1" else "1")),
+           # CFG pair (Magi2PreviewTransformer.cfg_sequences): "each" sequence to whole tiles per TP device, or only
+           # the pair's total ("last": the extra tiles on the last sequence)
+           "mode": os.environ.get("MAGI2_ROW_PAD_MODE", "each"), "force": None}
 
 
 def padded_len(n: int, sp: int) -> int:
