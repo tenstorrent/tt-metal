@@ -73,6 +73,8 @@ LBATCH = (
 )  # the ST-3 loads: load_all a set of PSTORE_LOAD_NL layers (default all)
 LOAD_NL = int(os.environ.get("PSTORE_LOAD_NL", "0")) or None
 RBATCH = os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
+# rebuild lever 1: the rebuild at bind replays captured pieces (warm_rebuild_trace after warm_rebuild_all; needs RBATCH)
+RTRACE = os.environ.get("PONE_STORE_REBUILD_TRACE", "0") == "1"
 # one chunk captured as a trace (P.21's ceiling method, tt/perf_trace.py) slab vs paged: does any per-chunk store work survive traces?
 TRACED_LAT = (
     os.environ.get("PSTORE_TRACED_LAT", "0") == "1"
@@ -606,6 +608,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             kvcache.warm_rebuild()
             if RBATCH:
                 kvcache.warm_rebuild_all()
+            if RTRACE:
+                kvcache.set_broadcast_out(lambda t, out: pccl1.all_gather(t, 2, SP1, out=out))
+                kvcache.warm_rebuild_trace()
     kblock = None
     if (
         KBLOCK and d.index_owner
@@ -623,6 +628,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             kblock.warm_rebuild()
             if RBATCH:
                 kblock.warm_rebuild_all()
+            if RTRACE:
+                kblock.set_gathers_out(
+                    lambda t, out: pccl2.all_gather(t, 2, TP2, out=out),
+                    lambda t, out: pccl2.all_gather(t, 2, SP2, out=out),
+                )
+                kblock.warm_rebuild_trace()
     kb_other = None
     if PERSIZE and kblock is not None:  # (the other lane's cache: built, warmed as the backend does, attached last)
         kb_other = PVB.BlockKeyCache(store, OTHER, MAXSEQ, sizes=(OTHER,))
@@ -632,6 +643,17 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             kb_other.warm_rebuild()
             if RBATCH:
                 kb_other.warm_rebuild_all()
+            if RTRACE:
+                kb_other.set_gathers_out(
+                    lambda t, out: pccl2.all_gather(t, 2, TP2, out=out),
+                    lambda t, out: pccl2.all_gather(t, 2, SP2, out=out),
+                )
+                kb_other.warm_rebuild_trace()
+    if RTRACE and kvcache is not None and kblock is not None:
+        res["rebuild_trace_mib_per_chip"] = dict(
+            kv=round(kvcache.trace_bytes_per_chip() / 2**20, 2),
+            keys=round(kblock.trace_bytes_per_chip() / 2**20, 2),
+        )
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -1782,7 +1804,15 @@ def _op_timers(monkeypatch, store, views, sync):
     monkeypatch.setattr(PS, "copy_multi", wrap("copy_multi", PS.copy_multi))
     monkeypatch.setattr(store, "_upload", wrap("h2d_upload", store._upload))
     monkeypatch.setattr(store, "_free", wrap("free", store._free))
-    for nm in ("allocate_tensor_on_device", "typecast", "to_layout", "reshape", "embedding"):
+    for nm in (
+        "allocate_tensor_on_device",
+        "typecast",
+        "to_layout",
+        "reshape",
+        "embedding",
+        "execute_trace",
+        "copy_host_to_device_tensor",
+    ):
         monkeypatch.setattr(ttnn, nm, wrap(nm, getattr(ttnn, nm)))
     kv, kb = views
     monkeypatch.setattr(kv, "_bcast", wrap("ag_sp_kv", kv._bcast))
@@ -1824,6 +1854,14 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
     kb.set_gathers(lambda t: pccl.all_gather(t, 2, TP_AXIS), lambda t: pccl.all_gather(t, 2, SP_AXIS))
     kb.warm()
     kb.warm_rebuild_all()
+    if RTRACE:  # (lever 1: the captured pieces; their persistent bytes reported)
+        kv.set_broadcast_out(lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out))
+        kv.warm_rebuild_trace()
+        kb.set_gathers_out(
+            lambda t, out: pccl.all_gather(t, 2, TP_AXIS, out=out),
+            lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out),
+        )
+        kb.warm_rebuild_trace()
     store.attach_kv_cache(kv)
     store.attach_key_block(kb)
 
@@ -1832,6 +1870,11 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
 
     sync()
     res = dict(chunk=CHUNK, maxseq=maxseq, hs=RB_HS, user=USER, setup_s=round(time.time() - t0, 1), by_h={})
+    res["flags"] = {k: os.environ.get(k, "0") for k in ("PONE_STORE_REBUILD_SEL", "PONE_STORE_REBUILD_TRACE")}
+    if RTRACE:
+        res["trace_mib_per_chip"] = dict(
+            kv=round(kv.trace_bytes_per_chip() / 2**20, 2), keys=round(kb.trace_bytes_per_chip() / 2**20, 2)
+        )
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
     for h in RB_HS:
         r = res["by_h"][str(h)] = {}

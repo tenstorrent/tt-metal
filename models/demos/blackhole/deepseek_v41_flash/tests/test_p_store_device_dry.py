@@ -98,6 +98,8 @@ class DryTTNN(C.FakeTTNN):
     def begin_trace_capture(self, md, cq_id=0):
         tid = len(self._marks) + 1
         self._marks[tid] = None
+        self._starts = getattr(self, "_starts", {})
+        self._starts[tid] = C._Buf.n
         return tid
 
     def end_trace_capture(self, md, tid, cq_id=0):
@@ -105,8 +107,14 @@ class DryTTNN(C.FakeTTNN):
         self._marks[tid] = C._Buf.n
 
     def unsafe(self, tid):
+        """buffers made after the capture and alive at a replay, when the capture FREED a buffer it made (an intermediate whose address a
+        later buffer may take); a capture that keeps every buffer it made (store's rebuild traces, lever 1) leaves nothing to overwrite
+        """
         mark = self._marks[tid]
         assert mark is not None, f"trace {tid} still capturing"
+        start = getattr(self, "_starts", {}).get(tid, 0)
+        if all(uid in self.live for uid in range(start + 1, mark + 1)):
+            return {}
         return {uid: f"{t.dtype} {list(t.shape)}" for uid, t in self.live.items() if uid > mark and t.buf.alive}
 
     def release_trace(self, md, tid):
@@ -712,6 +720,17 @@ ARMS = [
     ),
     # (PONE_STORE_REBUILD_BATCH: the packed KV rebuild at bind + its timings; PSTORE_TRACED_LAT: one chunk traced slab vs paged)
     pytest.param(dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1"), id="view-kblock-rebuild-rbatch"),
+    # (lever 1, coordinator 12-04: the rebuild at bind as replays of captured pieces (+ step 0's sel tables))
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_REBUILD_SEL="1",
+            PONE_STORE_REBUILD_TRACE="1",
+        ),
+        id="view-kblock-rebuild-rbatch-trace",
+    ),
     # (step 0, coordinator 12-04: rebuild_all's sel tables precomputed at warm_rebuild_all)
     pytest.param(
         dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PONE_STORE_REBUILD_SEL="1"),
@@ -836,6 +855,9 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
             assert sorted(res["rebuild_timing_ms"]) == ["keys_batch", "keys_per_owner", "kv_batch", "kv_per_source"]
             assert res["rebuild_stats"]["rebuild_kv_pieces"] >= 1 and any(c[0] == "copy_runs" for c in dk.calls)
             assert res["rebuild_stats"]["rebuild_key_pieces"] >= 1
+        if mod.RTRACE:  # (lever 1: the captured pieces' persistent bytes; the rebuild ran as replays)
+            tm = res["rebuild_trace_mib_per_chip"]
+            assert tm["kv"] > 0 and tm["keys"] > 0 and any(c[0] == "replay" for c in dk.calls), (tm, dk.calls[-5:])
     if mod.CROPE:
         assert sorted(res["crope_rows_equal"]) == ["1", "2"]
     if mod.PERSIZE:
@@ -973,7 +995,8 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
 
 
 # ==================================================================================================== the rebuild timing test (coordinator 12-04)
-def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path):
+@pytest.mark.parametrize("trace", ["0", "1"])
+def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
     """test_p_store_rebuild_time (P not loaded) runs through on the fake device: every h, both kinds' rebuild_all (reps), the bind at h,
     both op-timer passes (host; a sync around every op), its JSON; the wrapped ops are unwrapped afterwards"""
     for k in list(os.environ):
@@ -983,6 +1006,7 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path):
         PSTORE_MODE="device", PSTORE_OUT=str(tmp_path), PSTORE_RB_HS="2048,4096", PSTORE_CHUNK="1024", PSTORE_REPS="3"
     )
     env["PONE_STORE_REBUILD_SEL"] = "1"  # (step 0: the G1 timing runs with it)
+    env["PONE_STORE_REBUILD_TRACE"] = trace
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     mod = _load(monkeypatch, "rbtime")
@@ -999,5 +1023,11 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path):
         for kind in ("kv", "keys"):
             x = r[kind]
             assert x["pieces"] >= 1 and x["synced"] >= x["host"] >= 0 and len(x["reps"]) == 3, x
-            assert "gather_raw" in x["ops_host_ms"] and sorted(x["ops_host_ms"]) == sorted(x["ops_sync_each_ms"]), x
-        assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r
+            assert sorted(x["ops_host_ms"]) == sorted(x["ops_sync_each_ms"]), x
+            if trace == "1":  # (lever 1: a piece = its table uploads + one replay; no eager op)
+                assert x["ops_host_ms"]["execute_trace"][0] == x["pieces"] and "gather_raw" not in x["ops_host_ms"], x
+            else:
+                assert "gather_raw" in x["ops_host_ms"], x
+        if trace == "0":
+            assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r
+    assert ("trace_mib_per_chip" in res) == (trace == "1"), res.keys()

@@ -402,45 +402,68 @@ def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
 RUNS_MAX = 32  # (copy_runs: runs a dispatch, a fixed count of runtime args)
 
 
-def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=RUNS_MAX):
+def runs_table(runs, jmax=RUNS_MAX):
+    """copy_runs' device runs table (runs_t): int32 [1, HDR + 4 jmax]: word 0 = the run count, words [HDR + 4 j ..) = (k, s0, d0, n)"""
+    runs = [tuple(int(v) for v in r) for r in runs]
+    assert len(runs) <= int(jmax), (len(runs), jmax)
+    w = torch.zeros(HDR + 4 * int(jmax), dtype=torch.long)
+    w[0] = len(runs)
+    for j, r in enumerate(runs):
+        w[HDR + 4 * j : HDR + 4 * j + 4] = torch.tensor(r)
+    return w.reshape(1, -1).to(torch.int32)
+
+
+def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=RUNS_MAX, runs_t=None):
     """dsts[k][d0 + i] = src[s0 + i] for i < n, for every run (k, s0, d0, n) of ``runs`` (paged_kernels/row_copy_runs.cpp: bytes as they
     are, contiguous row runs into K destinations of one accessor geometry, the runs as runtime values: EAGER only, e.g. a bind's view
-    rebuild). ``dsts``: a fixed-length list (pad with dsts[0]: one program per K); at most ``jmax`` runs a call."""
+    rebuild). ``dsts``: a fixed-length list (pad with dsts[0]: one program per K); at most ``jmax`` runs a call.
+    ``runs_t`` (rebuild lever 1, PONE_STORE_REBUILD_TRACE=1): the runs from that DEVICE table instead (uint32 [1, HDR + 4 jmax],
+    runs_table's layout; ``runs`` ignored): the kernel's RUNS_DEV variant, capturable (a replay copies the table's current runs).
+    """
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
 
     K = len(dsts)
-    runs = [tuple(int(v) for v in r) for r in runs]
+    runs = [] if runs_t is not None else [tuple(int(v) for v in r) for r in runs]
     assert K >= 1 and len(runs) <= int(jmax), (K, len(runs), jmax)
     assert all(0 <= r[0] < K and r[3] >= 0 for r in runs), runs
+    if runs_t is not None:
+        assert int(runs_t.shape[-1]) == HDR + 4 * int(jmax), (tuple(runs_t.shape), jmax)
     acc = _acc(dsts[0])
     assert all(_acc(t) == acc for t in dsts[1:]), "copy_runs: destinations of one accessor geometry"
     n_cores = max(1, int(n_cores))
     cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-    total = int(g) * int(row_b)
+    dev = runs_t is not None
+    tab_b = -(-(HDR + 4 * int(jmax)) * 4 // 64) * 64 if dev else 0
+    total = tab_b + int(g) * int(row_b)
     cb = ttnn.CBDescriptor(
         total_size=total,
         core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
     )
-    ct = [n_cores, 0, int(row_b), int(g), K, int(jmax)] + _acc(src) + acc
+    # (RUNS_DEV after the accessors, then the runs table's accessor (src's as a stand-in when eager))
+    ct = [n_cores, 0, int(row_b), int(g), K, int(jmax)] + _acc(src) + acc + [int(dev)] + _acc(runs_t if dev else src)
     rt = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt[c.x][c.y] = [i]
-    words = [w for r in runs for w in r] + [0] * (4 * (int(jmax) - len(runs)))
+    if dev:
+        common = [src.buffer_address(), runs_t.buffer_address()] + [t.buffer_address() for t in dsts]
+    else:
+        words = [w for r in runs for w in r] + [0] * (4 * (int(jmax) - len(runs)))
+        common = [src.buffer_address(), len(runs)] + [t.buffer_address() for t in dsts] + words
     k = ttnn.KernelDescriptor(
         kernel_source=f"{KDIR}/row_copy_runs.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
         compile_time_args=ct,
         runtime_args=rt,
-        common_runtime_args=[src.buffer_address(), len(runs)] + [t.buffer_address() for t in dsts] + words,
+        common_runtime_args=common,
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
     prog.custom_program_hash = (0x9B7 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
-    io, seen = [src], set()
+    io, seen = [src] + ([runs_t] if dev else []), set()
     for t in dsts:
         if t.buffer_address() not in seen:
             seen.add(t.buffer_address())

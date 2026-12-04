@@ -1777,8 +1777,15 @@ def test_kv_cache_rebuild_at_bind(fk, monkeypatch, h):
 
 
 def _fake_copy_runs(fk):
-    def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=32):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=32, runs_t=None):
         _need(src, *dsts)
+        if runs_t is not None:  # (lever 1's RUNS_DEV: the runs from the device table, the same on every chip)
+            _need(runs_t)
+            assert int(runs_t.shape[-1]) == PS.HDR + 4 * int(jmax)
+            w = next(iter(runs_t.d.values())).reshape(-1).long()
+            runs = [tuple(int(v) for v in w[PS.HDR + 4 * j : PS.HDR + 4 * j + 4]) for j in range(int(w[0]))]
         assert len(runs) <= jmax
         for key in src.d:
             S_ = src.d[key].reshape(-1, src.d[key].shape[-1])
@@ -1786,9 +1793,63 @@ def _fake_copy_runs(fk):
                 D = dsts[k].d[key].reshape(-1, dsts[k].d[key].shape[-1])
                 assert d0 + n <= D.shape[0] and s0 + n <= S_.shape[0], (k, s0, d0, n)
                 D[d0 : d0 + n] = S_[s0 : s0 + n]
-        fk.calls.append(("copy_runs", len(dsts), len(runs)))
+        fk.calls.append(("copy_runs_dev" if runs_t is not None else "copy_runs", len(dsts), len(runs)))
 
     return copy_runs
+
+
+def _trace_emu(fk, monkeypatch):
+    """rebuild lever 1's traces on the fake: begin..end_trace_capture records every device call wrapped with ``rec`` (its args and its
+    new output tensor, if any); execute_trace replays the recorded calls with THOSE args (a trace bakes them) and copies each new
+    output into the captured one (a replay writes the same buffers). -> (state {traces, replays, cap}, rec)"""
+    st = dict(cap=None, traces={}, replays=[])
+
+    def begin(md, cq_id=0):
+        assert st["cap"] is None, "nested capture"
+        tid = len(st["traces"]) + 1
+        st["traces"][tid], st["cap"] = [], tid
+        return tid
+
+    def end(md, tid, cq_id=0):
+        assert st["cap"] == tid, (st["cap"], tid)
+        st["cap"] = None
+
+    def execute(md, tid, cq_id=0, blocking=False):
+        assert st["cap"] is None, "replay inside a capture"
+        st["replays"].append(tid)
+        for fn, a, k, out in st["traces"][tid]:
+            res = fn(*a, **k)
+            if out is not None:
+                for key in out.d:
+                    out.d[key].copy_(res.d[key])
+                bufs = {id(x.buf) for x in (*a, *k.values(), out) if isinstance(x, _T)}
+                if id(res.buf) not in bufs:  # (a view of an input (reshape) shares its buffer: never freed here)
+                    fk.deallocate(res)
+
+    def release(md, tid):
+        st["traces"].pop(tid)
+
+    for nm, f in (
+        ("begin_trace_capture", begin),
+        ("end_trace_capture", end),
+        ("execute_trace", execute),
+        ("release_trace", release),
+    ):
+        monkeypatch.setattr(fk, nm, f, raising=False)
+
+    def rec(fn):
+        def call(*a, **k):
+            out = fn(*a, **k)
+            if (
+                st["cap"] is not None
+            ):  # (a NEW output tensor is the capture's; an op returning its out= argument is in place)
+                fresh = isinstance(out, _T) and all(out is not x for x in (*a, *k.values()))
+                st["traces"][st["cap"]].append((fn, a, k, out if fresh else None))
+            return out
+
+        return call
+
+    return st, rec
 
 
 @pytest.mark.parametrize("pieces", [None, "64,256", "128"])
@@ -2042,6 +2103,191 @@ def test_rebuild_sel_precomputed(fk, monkeypatch, h):
     for L in a:
         for k in a[L]:
             assert torch.equal(a[L][k], bb[L][k]), (L, k)
+
+
+@pytest.mark.parametrize("piece", [512, 2048])
+@pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
+def test_kv_rebuild_trace_equal_eager(fk, monkeypatch, h, start, piece):
+    """lever 1 (PONE_STORE_REBUILD_TRACE=1): KVCache.warm_rebuild_trace captures ONE piece (gather_raw -> mesh gather into a persistent
+    output -> copy_runs with the device runs table); rebuild_all then replays it a piece (two h2d into the persistent tables + one
+    replay; no eager device op, nothing allocated) and leaves every view EXACTLY as the eager rebuild_all (entries [start / r, h / r);
+    nothing else written); free releases the trace"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_TRACE_PIECE", str(piece))
+    _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    tst, rec = _trace_emu(fk, monkeypatch)
+    monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_runs", rec(PS.copy_runs))
+    bc = _fake_bcast_sp(fk)
+
+    def bcast_out(t, out):
+        gg = bc(t)
+        for k in out.d:
+            out.d[k].copy_(gg.d[k].reshape(out.d[k].shape))
+        fk.deallocate(gg)
+        return out
+
+    U, b, S = 2, 5, 1024
+    got = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", on)
+        d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+        st = PS.PagedPStore(d, chunk_sizes=(S,))
+        kvc = PV.KVCache(st)
+        kvc.set_broadcast(bc)
+        kvc.set_broadcast_out(rec(bcast_out))
+        kvc.warm()
+        kvc.warm_rebuild_all()
+        if on == "1":
+            kvc.warm_rebuild_trace()
+            assert kvc._tr["P"] == piece and len(tst["traces"][kvc._tr["tid"]]) == 3
+            assert kvc.trace_bytes_per_chip() > 0
+        st.attach_kv_cache(kvc)
+        store_api.install(st)
+        st.bind(b, None, 0, 8 * S)
+        for lo in range(0, 8 * S, S):
+            st.chunk(lo, lo + S, S)
+            for L in (2, 8, 14, 20):
+                r = PS.SRC_RATIO[L]
+                t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+                store_api.publish(("latents", L), t, lo, lo + S)
+                fk.deallocate(t)
+        st.finish()
+        for L in (2, 8, 14, 20):
+            for k in kvc.view(L).d:
+                kvc.view(L).d[k].fill_(SENT)
+        live = set(fk.live)
+        fk.calls.clear()
+        n_rep = len(tst["replays"])
+        st.bind(b, None, h, 8 * S)
+        n = kvc.rebuild_all(h, start=start) if start else None  # (a kept prefix: rebuild_all from start directly)
+        sf = st.finish()
+        assert set(fk.live) == live
+        pieces = sf["rebuild_kv_pieces"] if not start else n
+        if on == "1":
+            reps = len(tst["replays"]) - n_rep
+            assert reps == sf["rebuild_kv_pieces"] + (n or 0), (reps, sf)
+            kinds = [c[0] for c in fk.calls]
+            assert kinds.count("h2d") == 2 * reps and "copy_runs" not in kinds, kinds  # (only replays move rows)
+        got[on] = ({L: {k: v.clone() for k, v in kvc.view(L).d.items()} for L in (2, 8, 14, 20)}, pieces)
+        if on == "1":
+            tid = kvc._tr["tid"]
+            kvc.free()
+            assert tid not in tst["traces"]
+        store_api.install(None)
+    for L in (2, 8, 14, 20):
+        for k in got["0"][0][L]:
+            assert torch.equal(got["0"][0][L][k], got["1"][0][L][k]), (L, k)
+
+
+def _into(fk, g):
+    """a gather that returns a new tensor -> the same into a given output (P's CCL with out=)"""
+
+    def go(t, out):
+        gg = g(t)
+        for k in out.d:
+            out.d[k].copy_(gg.d[k].reshape(out.d[k].shape))
+        fk.deallocate(gg)
+        return out
+
+    return go
+
+
+@pytest.mark.parametrize("cap", [None, "2048"])
+@pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
+def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, cap):
+    """lever 1 (PONE_STORE_REBUILD_TRACE=1): BlockKeyCache.warm_rebuild_trace captures ONE group piece per owner group (K gathers of
+    the slab pages -> TP / SP gathers into persistent outputs -> bf16 typecast, untilize, embedding with the persistent sel table,
+    bfp8 typecast (outputs kept) -> copy_multi with the persistent cid table); rebuild_all then uploads a group's sel once and replays a
+    piece with its pids + cid (no eager piece, nothing allocated): every owner's rows of entries [start / r, h / r) EXACTLY as the eager
+    rebuild_all; free releases the traces"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
+    if cap is None:
+        monkeypatch.delenv("PONE_STORE_REBUILD_KEY_CAP", raising=False)
+    else:
+        monkeypatch.setenv("PONE_STORE_REBUILD_KEY_CAP", cap)
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    tst, rec = _trace_emu(fk, monkeypatch)
+    monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_multi", rec(PS.copy_multi))
+    for nm in ("typecast", "to_layout", "reshape", "embedding"):
+        monkeypatch.setattr(fk, nm, rec(getattr(fk, nm)))
+    g_tp, g_sp = (lambda t: all_gather(t, 2, 1)), _fake_bcast_sp(fk)
+    U, b, S = 2, 5, 1024
+    got = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", on)
+        d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+        st = PS.PagedPStore(d, chunk_sizes=(S,))
+        kb = PV.BlockKeyCache(st, S, 8192)
+        kb.set_gathers(g_tp, g_sp)
+        kb.set_gathers_out(rec(_into(fk, g_tp)), rec(_into(fk, g_sp)))
+        kb.warm()
+        kb.warm_rebuild_all()
+        if on == "1":
+            kb.warm_rebuild_trace()
+            groups = sorted(kb._trs)
+            assert groups == ([(2, 8, 14), (20,)] if cap is None else [(2, 8), (14,), (20,)]), groups
+            assert all(len(tr["keep"]) == 6 for tr in kb._trs.values()) and kb.trace_bytes_per_chip() > 0
+        st.attach_key_block(kb)
+        store_api.install(st)
+        st.bind(b, None, 0, 8 * S)
+        for lo in range(0, 8 * S, S):
+            st.chunk(lo, lo + S, S)
+            for L in (2, 8, 14, 20):
+                r = PS.SRC_RATIO[L]
+                t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+                store_api.publish(("keys", L), t, lo, lo + S)
+                fk.deallocate(t)
+        st.finish()
+        for L in kb.buf:
+            for k in kb.view(L).d:
+                kb.view(L).d[k].fill_(SENT)
+        live = set(fk.live)
+        n_rep = len(tst["replays"])
+        if on == "1":  # (no eager group piece once traced)
+            monkeypatch.setattr(
+                kb, "_key_piece_multi", lambda *a, **k: (_ for _ in ()).throw(AssertionError("eager piece"))
+            )
+        fk.calls.clear()
+        st.bind(b, None, h, 8 * S)
+        n = kb.rebuild_all(h, start=start) if start else 0
+        sf = st.finish()
+        assert set(fk.live) == live
+        if on == "1":
+            reps = len(tst["replays"]) - n_rep
+            assert reps == sf["rebuild_key_pieces"] + n, (reps, sf, n)
+            nsel = len(kb._trs) * (
+                2 if start else 1
+            )  # (a group's sel once a rebuild_all; twice here when start: bind + direct)
+            assert sum(1 for c in fk.calls if c[0] == "h2d") == 2 * reps + nsel, fk.calls
+        got[on] = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+        if on == "1":
+            tids = [tr["tid"] for tr in kb._trs.values()]
+            kb.free()
+            assert not any(t in tst["traces"] for t in tids)
+        store_api.install(None)
+    for L in got["0"]:
+        r = PS.SRC_RATIO[L]
+        q, row = PV.block_rows(torch.arange(h // r), S, ROWS, r)
+        for k in got["0"][L]:
+            a, bb = got["0"][L][k].reshape(-1, 128), got["1"][L][k].reshape(-1, 128)
+            rows = row[q == k[0]]
+            assert torch.equal(a[rows], bb[rows]), (L, k)
 
 
 def _two_size_store(fk, monkeypatch, sizes, both=True):

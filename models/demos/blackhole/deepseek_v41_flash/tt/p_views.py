@@ -94,6 +94,15 @@ def rebuild_batch_on() -> bool:
     return os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
 
 
+def rebuild_trace_on() -> bool:
+    """PONE_STORE_REBUILD_TRACE=1 (rebuild lever 1, coordinator 12-04; default off): the rebuild at bind replays fixed-shape captured
+    pieces (warm_rebuild_trace, before rel7's first capture) with every per-piece value in persistent device tables, instead of
+    ~6 (KV) / ~17 (keys) eager dispatches a piece (g1_rbtime [M .45]: host-bound ~6x at 512k)."""
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_TRACE", "0") == "1"
+
+
 def rebuild_pieces(largest: int) -> list:
     """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
     set each, warmed)."""
@@ -443,6 +452,8 @@ class KVCache:
         assert store._lut is not None, "KVCache needs the store's fp8 LUT (an fp8_e4m3 pool)"
         self.ttnn, self.store = ttnn, store
         self._bcast = None  # (set_broadcast: the rebuild's gather over the mesh rows)
+        self._bcast_out = None  # (set_broadcast_out: the same into a given output, for the captured piece)
+        self._tr = None  # (PONE_STORE_REBUILD_TRACE: warm_rebuild_trace's persistent buffers + trace id)
         self.content = None  # (PONE_STORE_VIEW_PREFIX: ViewContent, kept by the store)
         max_ctx = int(store.pool.max_pages) * PAGE_TOKENS
         self.buf, self.E, self._ids = {}, {}, {}
@@ -552,6 +563,8 @@ class KVCache:
         """
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, copy_runs
 
+        if rebuild_trace_on() and self._tr is not None:  # (lever 1: replays of the captured piece)
+            return self._rebuild_all_traced(h, start)
         ttnn, st = self.ttnn, self.store
         assert self._bcast is not None, "KVCache.rebuild_all: set_broadcast(all_gather over the mesh rows) first"
         b = st._bound()
@@ -592,6 +605,107 @@ class KVCache:
             st._free([stage, g, ids], keep=(*dsts, st.pool.pool))
             pieces += 1
         return pieces
+
+    def set_broadcast_out(self, all_gather_sp_out):
+        """``all_gather_sp_out(t, out)``: the gather over the mesh rows into ``out`` (P's CCL with out=; the captured rebuild piece)."""
+        self._bcast_out = all_gather_sp_out
+
+    def trace_bytes_per_chip(self):
+        if self._tr is None:
+            return 0
+        P, R = self._tr["P"], int(self.store.rows)
+        return P * 4 + P * ROW_B * (1 + R) + (self._tr["runs"].shape[-1]) * 4
+
+    def warm_rebuild_trace(self, P=None):
+        """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured rebuild piece of P rows (PONE_STORE_REBUILD_TRACE_PIECE, default 8192), its
+        buffers persistent and allocated here (before rel7's first capture): the pool-row ids ([1, P] a chip, the user's row's; SKIP
+        elsewhere), the staging, the mesh gather's output and copy_runs' device runs table. The piece runs eagerly once (every program
+        built), then is captured; rebuild_all then fills the tables (two h2d) and replays it a piece. Size a chip: P x 512 B x
+        (1 + mesh rows) (P 8192, 4 rows: 21 MB)."""
+        import os
+
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR, RUNS_MAX, runs_table
+
+        ttnn, st = self.ttnn, self.store
+        assert (
+            self._bcast_out is not None
+        ), "warm_rebuild_trace: set_broadcast_out(gather over the mesh rows into out) first"
+        assert self._tr is None, "warm_rebuild_trace: captured already"
+        P = int(P or os.environ.get("PONE_STORE_REBUILD_TRACE_PIECE", "8192"))
+        R, dram = int(st.rows), ttnn.DRAM_MEMORY_CONFIG
+        tr = dict(P=P)
+        tr["ids"] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, P]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram)
+        tr["stage"] = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        tr["g"] = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, R * P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        tr["runs"] = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, HDR + 4 * RUNS_MAX]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+        )
+        ttnn.copy_host_to_device_tensor(st._host(torch.full((R, P), SKIP, dtype=torch.long), dims=(0, None)), tr["ids"])
+        ttnn.copy_host_to_device_tensor(st._host(runs_table([]), dims=(None, None)), tr["runs"])
+        self._tr = tr
+        self._tr_body()  # (eager: every program of the piece built; SKIP ids, no runs: nothing written to the views)
+        tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+        self._tr_body()
+        ttnn.end_trace_capture(st.md, tid, cq_id=0)
+        tr["tid"] = tid
+
+    def _tr_body(self):
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
+
+        tr, st = self._tr, self.store
+        gather_raw(st.pool.pool, tr["ids"], tr["stage"], tr["P"], c0=0, n_max=tr["P"])
+        self._bcast_out(tr["stage"], tr["g"])  # [1, 1, rows x P, 512] on every chip
+        copy_runs([self.buf[L] for L in sorted(self.buf)], tr["g"], [], row_b=ROW_B, runs_t=tr["runs"])
+
+    def _rebuild_all_traced(self, h, start):
+        """rebuild_all under PONE_STORE_REBUILD_TRACE=1: the same packing into pieces of the captured P rows; a piece = its pool-row ids
+        and its runs (two h2d into the persistent tables) + one replay. The same view bytes as the eager rebuild_all (G0).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, runs_table
+
+        ttnn, st, tr = self.ttnn, self.store, self._tr
+        b = st._bound()
+        R, P = int(st.rows), tr["P"]
+        todo = []
+        for k, L in enumerate(sorted(self.buf)):
+            r = SRC_RATIO[L]
+            E, s = int(h) // r, int(start) // r
+            assert E <= self.E[L] and s * r == int(start), (L, h, start, self.E[L])
+            if E > s:
+                todo.append([k, s, E, view_rows(st._pages, L, E, E)])
+        pieces = 0
+        while todo:
+            per = torch.full((P,), SKIP, dtype=torch.long)
+            runs, used = [], 0
+            while todo and used < P and len(runs) < RUNS_MAX:
+                k, e0, E, rows = todo[0]
+                n = min(E - e0, P - used)
+                per[used : used + n] = rows[e0 : e0 + n]
+                runs.append((k, b.row * P + used, e0, n))
+                used += n
+                if e0 + n == E:
+                    todo.pop(0)
+                else:
+                    todo[0][1] = e0 + n
+            ttnn.copy_host_to_device_tensor(st._host(mesh_rows_ids(per, R, b.row), dims=(0, None)), tr["ids"])
+            ttnn.copy_host_to_device_tensor(st._host(runs_table(runs), dims=(None, None)), tr["runs"])
+            ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+            pieces += 1
+        return pieces
+
+    def free_trace(self):
+        if self._tr is None:
+            return
+        if "tid" in self._tr:
+            self.ttnn.release_trace(self.store.md, self._tr["tid"])
+        for k in ("ids", "stage", "g", "runs"):
+            if self._tr[k].is_allocated():
+                self.ttnn.deallocate(self._tr[k])
+        self._tr = None
 
     def warm_rebuild_all(self):
         """rebuild_all's programs (one piece of every size, every id SKIP: nothing moves), before rel7's first capture."""
@@ -643,6 +757,7 @@ class KVCache:
                 st._free([z], keep=(self.buf[L],))
 
     def free(self):
+        self.free_trace()
         for t in [*self.buf.values(), *self._ids.values()]:
             if t.is_allocated():
                 self.ttnn.deallocate(t)
@@ -696,6 +811,13 @@ class BlockKeyCache:
         ttnn = store.ttnn
         self.ttnn, self.store, self.S, self.sp = ttnn, store, int(chunk_grid), int(store.rows)
         self._g_tp = self._g_sp = None  # (set_gathers: the rebuild's gathers over the mesh columns / rows)
+        self._g_tp_out = (
+            self._g_sp_out
+        ) = None  # (set_gathers_out: the same into given outputs, for the captured pieces)
+        self._trs = (
+            {}
+        )  # (PONE_STORE_REBUILD_TRACE: an owner group (its layers) -> its captured piece's buffers + trace id)
+        self._sel_host = {}  # (the traced rebuild's sel tables a (r, P, K, mesh row), host: uploaded once a bind)
         self.content = None  # (PONE_STORE_VIEW_PREFIX: ViewContent, kept by the store)
         self.W = self.S // self.sp
         self.buf, self.crows, self._ids, self._cur = {}, {}, {}, {}
@@ -929,6 +1051,8 @@ class BlockKeyCache:
         upload, one gather a source into one staging, the two mesh gathers, one typecast / layout / embedding, one copy_multi into every
         owner's cache) in pieces sized to what is left (_key_sizes), instead of all of that a owner a 25600-entry piece. The same cache
         rows < h / r as rebuild an owner (G0). -> pieces."""
+        if rebuild_trace_on() and self._trs:  # (lever 1: replays of the captured group pieces)
+            return self._rebuild_all_traced(h, start)
         st = self.store
         assert self._g_sp is not None, "BlockKeyCache.rebuild_all: set_gathers(over the columns, over the rows) first"
         b = st._bound()
@@ -950,14 +1074,11 @@ class BlockKeyCache:
                     pieces += 1
         return pieces
 
-    def _key_piece_multi(self, Ls, r, u, c0, P, mrow, warm=False):
-        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR, copy_multi
-
-        ttnn, st = self.ttnn, self.store
-        cols, R = int(st.cols), int(st.rows)
-        K = len(Ls)
-        ixs = [st.owners[L] for L in Ls]
-        NL = int(ixs[0].k_cache.shape[2])
+    def _pids_host(self, Ls, u, c0, P, mrow, warm=False):
+        """int64 [rows, K x npg]: a group piece's slab tile pages (the user's mesh row; SKIP elsewhere and past its slots)"""
+        st = self.store
+        cols, R, K = int(st.cols), int(st.rows), len(Ls)
+        NL = int(st.owners[Ls[0]].k_cache.shape[2])
         nt = P // cols // 32
         npg = nt * TILES_W  # (tile pages of a column's slots of one owner in the piece)
         pages = torch.full((R, K * npg), SKIP, dtype=torch.long)
@@ -967,7 +1088,33 @@ class BlockKeyCache:
             pv = ((t0 + torch.arange(nt))[:, None] * TILES_W + torch.arange(TILES_W)[None, :]).reshape(-1)
             for k in range(K):  # (the owners of a ratio share the slab layout: the same pages, another source)
                 pages[mrow, k * npg : k * npg + ntv * TILES_W] = pv[: ntv * TILES_W]
-        pids = st._upload(pages, dims=(0, None))
+        return pages
+
+    def _cid_host(self, Ls, c0, P, warm=False):
+        """int32 [1, HDR + 2 K n_out]: copy_multi's table of a group piece (the k8 tiles in order -> each owner's cache tile pages of
+        the piece's local rows; SKIP past the cache)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
+
+        R, K = int(self.store.rows), len(Ls)
+        n_out = P // R // 32 * TILES_W
+        sids = torch.arange(K * n_out)
+        dids = torch.full((K * n_out,), SKIP, dtype=torch.long)
+        if not warm:
+            dst = (c0 // R) // 32 * TILES_W + torch.arange(n_out)
+            ok = dst < self.crows[Ls[0]] // 32 * TILES_W
+            for k in range(K):
+                dids[k * n_out : (k + 1) * n_out] = torch.where(ok, dst, torch.full_like(dst, SKIP))
+        return torch.cat([torch.zeros(HDR, dtype=torch.long), sids, dids]).reshape(1, -1).to(torch.int32)
+
+    def _key_piece_multi(self, Ls, r, u, c0, P, mrow, warm=False):
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
+
+        ttnn, st = self.ttnn, self.store
+        cols, R = int(st.cols), int(st.rows)
+        K = len(Ls)
+        ixs = [st.owners[L] for L in Ls]
+        npg = P // cols // 32 * TILES_W
+        pids = st._upload(self._pids_host(Ls, u, c0, P, mrow, warm), dims=(0, None))
         stage = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, K * P // cols, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -990,22 +1137,157 @@ class BlockKeyCache:
         )  # [1, K P / sp, 128]: owner after owner, local-row order
         k8 = ttnn.typecast(ttnn.reshape(emb, [1, 1, K * P // R, KEY_DIM]), ttnn.bfloat8_b)
         n_out = P // R // 32 * TILES_W
-        sids = torch.arange(K * n_out)
-        dids = torch.full((K * n_out,), SKIP, dtype=torch.long)
-        if not warm:
-            dst = (c0 // R) // 32 * TILES_W + torch.arange(n_out)
-            ok = dst < self.crows[Ls[0]] // 32 * TILES_W
-            for k in range(K):
-                dids[k * n_out : (k + 1) * n_out] = torch.where(ok, dst, torch.full_like(dst, SKIP))
-        cid = st._upload(
-            torch.cat([torch.zeros(HDR, dtype=torch.long), sids, dids]).reshape(1, -1).to(torch.int32),
-            dims=(None, None),
-        )
+        cid = st._upload(self._cid_host(Ls, c0, P, warm), dims=(None, None))
         copy_multi([self.buf[L] for L in Ls], k8, cid, n_out, base=0, n_cores=64, row_b=BFP8_TILE)
         st._free(
             [pids, stage, gt, gs, tb, rm, tab, emb, k8, cid] + ([sel] if own else []),
             keep=tuple(self.buf[L] for L in Ls) + tuple(ix.k_cache for ix in ixs) + (() if own else (sel,)),
         )
+
+    def set_gathers_out(self, all_gather_tp_out, all_gather_sp_out):
+        """``(t, out)`` gathers over the mesh columns (TP) and rows (SP) into ``out`` (P's CCL with out=; the captured pieces)."""
+        self._g_tp_out, self._g_sp_out = all_gather_tp_out, all_gather_sp_out
+
+    def _trace_key_piece(self, r):
+        """PONE_STORE_REBUILD_TRACE_KEY_PIECE (entries, rounded up to the ratio's unit; default the smallest key piece size): the captured
+        group piece's size"""
+        import math
+        import os
+
+        v = os.environ.get("PONE_STORE_REBUILD_TRACE_KEY_PIECE")
+        if not v:
+            return self._key_sizes(r)[0]
+        u = math.lcm(32 * int(self.store.cols), self.S // int(r), 128 * int(self.store.cols))
+        return -(-int(v) // u) * u
+
+    def trace_bytes_per_chip(self):
+        """the captured pieces' persistent bytes a chip (bfp8 1088 B a 1024-value tile; bf16 2 B; uint32 4 B; a reshape's view counted)"""
+        import math
+
+        ttnn, n = self.ttnn, 0
+        for tr in self._trs.values():
+            for t in [tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs")] + tr["keep"]:
+                v = math.prod(int(x) for x in t.shape)
+                n += v * 2 if t.dtype == ttnn.bfloat16 else v * 4 if t.dtype == ttnn.uint32 else v * 1088 // 1024
+        return n
+
+    def warm_rebuild_trace(self):
+        """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured group piece per owner group of rebuild_all (a ratio's owners, cap'd groups)
+        at P entries an owner (_trace_key_piece), its buffers persistent and allocated here (before rel7's first capture): the slab
+        page ids (pids [1, K npg] a chip), the selection table (sel: the bind's mesh row's, h2d once a bind), copy_multi's table
+        (cid), the staging and both gathers' outputs, and the captured ttnn ops' outputs (bf16 typecast, untilize, embedding, bfp8
+        typecast: kept for the trace's life). Each piece runs eagerly once (programs), then is captured."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
+
+        ttnn, st = self.ttnn, self.store
+        assert self._g_tp_out is not None and self._g_sp_out is not None, "warm_rebuild_trace: set_gathers_out first"
+        cols, R, dram = int(st.cols), int(st.rows), ttnn.DRAM_MEMORY_CONFIG
+        for r, Ls_all in self._by_ratio():
+            P = self._trace_key_piece(r)
+            k = max(1, self._key_cap() // P)
+            for i in range(0, len(Ls_all), k):
+                Ls = tuple(Ls_all[i : i + k])
+                if Ls in self._trs:
+                    continue
+                K = len(Ls)
+                npg = P // cols // 32 * TILES_W
+                n_out = P // R // 32 * TILES_W
+                tr = dict(r=int(r), P=P, K=K, Ls=Ls, keep=[])
+                tr["pids"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, K * npg]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+                )
+                tr["sel"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, K * (P // self.sp)]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+                )
+                tr["cid"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, HDR + 2 * K * n_out]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+                )
+                tr["stage"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, 1, K * P // cols, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, st.md, dram
+                )
+                tr["gt"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, 1, K * P, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, st.md, dram
+                )
+                tr["gs"] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, 1, R * K * P, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, st.md, dram
+                )
+                ttnn.copy_host_to_device_tensor(
+                    st._host(self._pids_host(Ls, 0, 0, P, 0, warm=True), dims=(0, None)), tr["pids"]
+                )
+                ttnn.copy_host_to_device_tensor(
+                    st._host(self._cid_host(Ls, 0, P, warm=True), dims=(None, None)), tr["cid"]
+                )
+                z = torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long)
+                ttnn.copy_host_to_device_tensor(st._host(z, dims=(0, None)), tr["sel"])
+                outs = self._tr_body(
+                    tr
+                )  # (eager: every program built; SKIP pages / pages ids: nothing written to the caches)
+                st._free(outs, keep=())
+                tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+                tr["keep"] = self._tr_body(tr)
+                ttnn.end_trace_capture(st.md, tid, cq_id=0)
+                tr["tid"] = tid
+                self._trs[Ls] = tr
+
+    def _tr_body(self, tr):
+        """one group piece on the persistent buffers; -> the ttnn ops' new outputs (the caller frees them after the eager run and
+        keeps them after the capture)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
+
+        ttnn, st = self.ttnn, self.store
+        cols, R = int(st.cols), int(st.rows)
+        P, K, Ls = tr["P"], tr["K"], tr["Ls"]
+        npg = P // cols // 32 * TILES_W
+        n_out = P // R // 32 * TILES_W
+        for k, L in enumerate(Ls):
+            gather_raw(st.owners[L].k_cache, tr["pids"], tr["stage"], npg, c0=k * npg, n_max=K * npg, row_b=BFP8_TILE)
+        self._g_tp_out(tr["stage"], tr["gt"])  # [1, 1, K P, 128]: column c's block at c K P / cols
+        self._g_sp_out(tr["gt"], tr["gs"])  # [1, 1, sp K P, 128]: mesh row m's block at m K P
+        tb = ttnn.typecast(tr["gs"], ttnn.bfloat16)
+        rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
+        tab = ttnn.reshape(rm, [R * K * P, KEY_DIM])
+        emb = ttnn.embedding(
+            tr["sel"], tab, layout=ttnn.TILE_LAYOUT
+        )  # [1, K P / sp, 128]: owner after owner, local-row order
+        e4 = ttnn.reshape(emb, [1, 1, K * P // R, KEY_DIM])
+        k8 = ttnn.typecast(e4, ttnn.bfloat8_b)
+        copy_multi([self.buf[L] for L in Ls], k8, tr["cid"], n_out, base=0, n_cores=64, row_b=BFP8_TILE)
+        return [tb, rm, tab, emb, e4, k8]
+
+    def _rebuild_all_traced(self, h, start):
+        """rebuild_all under PONE_STORE_REBUILD_TRACE=1: a group's sel table of the bind's mesh row uploaded once, then a piece = its
+        slab page ids + its copy table (two h2d into the persistent tables) + one replay. The same cache rows < h / r as the eager
+        rebuild_all (G0)."""
+        ttnn, st = self.ttnn, self.store
+        b = st._bound()
+        u, mrow = b.user % st.U, b.row
+        pieces = 0
+        for Ls, tr in self._trs.items():
+            r, P, K = tr["r"], tr["P"], tr["K"]
+            E, s = int(h) // r, int(start) // r
+            assert s * r == int(start) and s % self._start_unit(r) == 0, (r, start, self._start_unit(r))
+            if E <= s:
+                continue
+            sk = (r, P, K, int(mrow))
+            if sk not in self._sel_host:
+                self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
+            ttnn.copy_host_to_device_tensor(st._host(self._sel_host[sk], dims=(0, None)), tr["sel"])
+            for c0 in range(s, E, P):
+                ttnn.copy_host_to_device_tensor(
+                    st._host(self._pids_host(Ls, u, c0, P, mrow), dims=(0, None)), tr["pids"]
+                )
+                ttnn.copy_host_to_device_tensor(st._host(self._cid_host(Ls, c0, P), dims=(None, None)), tr["cid"])
+                ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+                pieces += 1
+        return pieces
+
+    def free_trace(self):
+        st = self.store
+        for tr in self._trs.values():
+            if "tid" in tr:
+                self.ttnn.release_trace(st.md, tr["tid"])
+            st._free([tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs")] + tr["keep"], keep=())
+        self._trs = {}
 
     def warm_rebuild_all(self):
         """rebuild_all's programs (every group size and piece size a request can use, every id SKIP: nothing moves), before rel7's
@@ -1062,6 +1344,7 @@ class BlockKeyCache:
                 break  # (one program a chunk rows n: the owners share its shape)
 
     def free(self):
+        self.free_trace()
         for t in [*self.buf.values(), *self._ids.values(), *self._sel.values()]:
             if t.is_allocated():
                 self.ttnn.deallocate(t)
