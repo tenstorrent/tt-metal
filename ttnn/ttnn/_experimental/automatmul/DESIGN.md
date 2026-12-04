@@ -5016,7 +5016,7 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
 - [N, K] reads column by column (NAT-11 closed): the convoy, not the compute.
 - Batched weights [B, K, N] read in place by a batched mode (NAT-3), sharded activations still converted (NAT-13),
   height-sharded-by-batch weights read but mispriced (NAT-14), the planner's pick not always the measured best (NAT-15).
-- Fused selu / softplus through tt-metal's own forms (NAT-6, cycles to measure).
+- Fused selu / softplus through tt-metal's own forms (NAT-6; measured cycles 1399 / 876 per tile).
 - What tt-metal main accepts on Blackhole, established on a BH Galaxy chip (`fp_model/nat/accept_probe.py`,
   `results/glx_acc`): transpose_a, an L1-interleaved weight, an fp32 weight, a bf8 activation in 16x32 tiles, fused
   selu / softplus and sub_device_id (an 8 x 4 sub-device): accepted. 8x32 block-float activations: refused
