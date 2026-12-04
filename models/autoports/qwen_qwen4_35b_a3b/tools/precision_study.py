@@ -70,12 +70,17 @@ def wclass(k):
 def quant_layer(W, v):
     out = {}
     for k, t in W.items():
+        if v.get("all") == "bf16":  # w_bf16_all: every floating tensor (norms, A_log, dt_bias, conv, router too)
+            out[k] = t.to(torch.bfloat16).float() if t.is_floating_point() else t
+            continue
         c = wclass(k)
         if "only" in v:
             c = "x" if fine_class(k) == v["only"] else None
             v = dict(v, x=v["fmt"])
-        if c is None or v[c] in ("bf16", "fp32"):
+        if c is None or v[c] == "fp32":
             out[k] = t
+        elif v[c] == "bf16":  # round to bf16 (was left at fp32 before: "GR bf16" was never emulated)
+            out[k] = t.to(torch.bfloat16).float()
         elif str(v.get(c, "")).startswith("noise"):
             g = torch.Generator().manual_seed(0)
             out[k] = t * (1 + float(v[c][5:]) * torch.randn(t.shape, generator=g))
@@ -101,6 +106,7 @@ for _n, _c in _ONLY.items():
 VARIANTS["noise_shared_2e-3"] = dict(only="shared", fmt="noise2e-3", head="fp32")
 VARIANTS["noise_shared_2e-5"] = dict(only="shared", fmt="noise2e-5", head="fp32")
 VARIANTS["noise_shared_0"] = dict(only="shared", fmt="noise0", head="fp32")
+VARIANTS["w_bf16_all"] = dict(all="bf16", head="bf16")
 VARIANTS["same"] = dict(only="none", fmt="bf16", head="fp32")
 
 
@@ -109,6 +115,8 @@ def main():
     ap.add_argument("--n", type=int, default=512)
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("--text", default="golden", help="golden | reasoning | code (/home/ubuntu/bringup/ref/accuracy)")
+    ap.add_argument("--save-ref", default=None, help="save fp32 logits [n, vocab] here (for the HF bf16 comparison)")
     ap.add_argument("--out", default="/home/ubuntu/bringup/ref/precision_study.json")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
@@ -117,7 +125,10 @@ def main():
     ckpt = Checkpoint()
     table = ckpt.ngram_table()
     head = M.Head(cfg, ckpt)
-    ids = golden_text_ids(a.n)
+    if a.text == "golden":
+        ids = golden_text_ids(a.n)
+    else:
+        ids = torch.load(f"/home/ubuntu/bringup/ref/accuracy/{a.text}.pt")["token_ids"][: a.n].long()
     streams = {n: head.embed_stream(ids) for n in names}
     states = {n: [{} for _ in range(cfg.num_layers)] for n in names}
     t0 = time.time()
@@ -130,14 +141,21 @@ def main():
     res = {}
     lm = head.lm_head
     ref = head.logits(streams["fp32"])
+    if a.save_ref:
+        torch.save(dict(ids=ids, logits=ref), a.save_ref)
     for n in names[1:]:
         hw = head.lm_head
-        head.lm_head = quant_linear_weight(lm, VARIANTS[n]["head"]) if VARIANTS[n]["head"] != "fp32" else lm
+        hf_ = VARIANTS[n]["head"]
+        head.lm_head = (
+            lm if hf_ == "fp32" else lm.to(torch.bfloat16).float() if hf_ == "bf16" else quant_linear_weight(lm, hf_)
+        )
         lg = head.logits(streams[n])
         head.lm_head = hw
         res[n] = kl_stats(ref[16:], lg[16:])
         print(n, res[n], flush=True)
-    json.dump(dict(n=a.n, results=res), open(a.out, "w"), indent=1)
+    print("total layer-major time", time.time() - t0, "s for", len(names), "streams", flush=True)
+    res["_time_s"] = time.time() - t0
+    json.dump(dict(n=a.n, text=a.text, results=res), open(a.out, "w"), indent=1)
 
 
 if __name__ == "__main__":

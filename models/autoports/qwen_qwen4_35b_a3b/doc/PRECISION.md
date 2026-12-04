@@ -22,3 +22,44 @@ device config (bf16 activations alone) will sit far above the usual 0.01–0.03;
 device config measured (accuracy skill), and comparisons need many positions/texts (high variance per text).
 Decision for v1: dense bf8, experts bf8, GR bf16, router bf16, LM head bf8; bf4 experts rejected for now (2.5x the KL
 of bf8); revisit each class against the device's most precise (all-bf16) configuration.
+
+## Calibration vs native bf16 (CPU; tools/precision_study.py, tools/hf_bf16.py)
+
+Bug fix: `quant_layer` left a class set to "bf16" at fp32 (`v[c] in ("bf16","fp32")`), so "GR bf16" was never rounded.
+"bf16" now rounds weights to bf16 (`t.to(bfloat16).float()`); "fp32" stays identity. It changes no number above,
+because every tensor in the checkpoint is already bf16 (GR, router, norms, A_log, dt_bias, conv, experts, head,
+PLE projections: checked on layers 0 and 3, and `w_bf16_all` below is bit-exact): the fp32 reference is bf16 weights
+computed in fp32, so "weights bf16" is the reference's own weights.
+
+Native bf16 = the unmodified HF `Qwen4MoeForCausalLM` (all 40 layers, eager attention/experts, torch fallbacks for
+GDN/conv) with bf16 weights AND bf16 activations on CPU, teacher-forced, vs the fp32 layer-streamed reference (not an
+emulation; the PLE table is a sparse mmap bf16 file with only the needed rows filled). n=512 tokens per text, KL over
+positions 16..511; texts: golden (requests code-review chat), reasoning and code (first 512 tokens of
+ref/accuracy/{reasoning,code}.pt).
+
+| text | variant | KL mean | KL p95 | top-1 |
+|---|---|---|---|---|
+| golden | native bf16 (HF) | 0.442 | 2.23 | 84.5% |
+| golden | v1 (dense bf8, experts bf8, GR bf16, head bf8) | 0.219 | 0.81 | 89.3% |
+| golden | w_bf16_all | 0 | 0 | 100% |
+| reasoning | native bf16 (HF) | 0.180 | 0.78 | 90.3% |
+| reasoning | v1 | 0.109 | 0.52 | 92.3% |
+| reasoning | w_bf16_all | 0 | 0 | 100% |
+| code | native bf16 (HF) | 0.062 | 0.33 | 91.3% |
+| code | v1 | 0.043 | 0.17 | 92.7% |
+| code | w_bf16_all | 0 | 0 | 100% |
+| pooled (3 texts, equal n) | native bf16 (HF) | 0.228 | 1.11 (mean of per-text p95) | 88.7% |
+| pooled | v1 | 0.124 | 0.50 (mean of per-text p95) | 91.5% |
+| pooled | w_bf16_all | 0 | 0 | 100% |
+
+Run time (6 threads, shared host): precision_study layer-major, 3 streams (fp32, v1, w_bf16_all) 164-177 s per text
+(about 55 s per stream); native bf16 HF: model build/load a few minutes once, forward 6 s per 512-token text.
+
+Conclusion: the model as normally deployed (bf16 weights and bf16 activations) is itself far from fp32, KL mean 0.23
+pooled (0.06-0.44 by text) and top-1 88.7%, i.e. WORSE than v1 on every text (v1: 0.12 pooled, 91.5%), so v1's KL
+of ~0.2 is inside the model's native noise and is not evidence of lost accuracy; bf16 dense/experts are not needed
+on this basis. Weight-only quantization to bf8 leaves activations in fp32 here, so v1 is a lower bound for the device
+(bf16 activations will add native-sized noise on top); a device all-bf16 config should be expected near the native
+row (not near 0.02). Caveats: three 512-token texts, high per-text variance (route-flip cascades), v1 is weights-only
+bf8 and native is activations-only bf16, so the two rows are separate noise sources, not nested configs; the combined
+bf8-weights + bf16-activations case was not measured.
