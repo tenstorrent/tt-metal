@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <limits>
 
+#include "../amm_guard.hpp"
 #include "../bands/bands_geometry.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
@@ -132,7 +133,13 @@ std::optional<Plan> BandsPlanner::build5(
     a.compact = v.compact;
     a.l1b_kb = v.l1b;
     a.cb_room = cb_room_;
-    return build(w_, epi_, a);
+    auto pl = build(w_, epi_, a);
+    // GRD: a candidate whose activation broadcasts can refuse each other's path reservation >= 2 hops out (K6) is
+    // dropped before pricing (DESIGN.md §1.2 K6)
+    if (pl && !guard::bands_ok(w_, *pl)) {
+        return std::nullopt;
+    }
+    return pl;
 }
 
 std::optional<BandsCand> BandsPlanner::estimate5(
