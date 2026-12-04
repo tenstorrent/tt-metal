@@ -227,8 +227,9 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     w = R.Weights.random(seed=5)
     steps = args.steps
     max_pos = ctx + 3 * B + steps + 64
-    max_blocks = ((max_pos + BLOCK - 1) // BLOCK + 15) // 16 * 16
-    num_blocks = B * ((max_pos + BLOCK - 1) // BLOCK) + 16
+    need = (max_pos + 64 + BLOCK - 1) // BLOCK  # block_table's blocks per user
+    max_blocks = (need + 15) // 16 * 16
+    num_blocks = B * need + 16
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import paged_caches
 
     caches = make_users(B, ctx, w, gen, tie)
