@@ -54,6 +54,36 @@ def glue_marks(prog, pl):
     return out
 
 
+def ring_users(pl, chip=0):
+    """the device ring as [9 slots, B, 8192]"""
+    lay = pl.stream.lay
+    t = ttnn.to_torch(ttnn.get_device_tensors(pl.ring)[chip]).float()
+    return torch.stack([lay.from_flat(t[k * lay.NG : (k + 1) * lay.NG], lay.B) for k in range(9)])
+
+
+def check_inactive(prog, pl, state, stream, B, ids, gold):
+    """one more run with user B - 1 inactive (state POS = 0xFFFFFFFF): its 9 ring rows and its state row stay
+    bitwise unchanged, the active users' slot-c rows are written (others unchanged), r stays finite"""
+    t = 0
+    rows = HS.DecodeState.rows([ids[200 + t]] * B, [200 + t] * B, [(ids[198 + t], ids[199 + t])] * B, [0] * B,
+                               [0.0] * B, [32] * B, [1.0] * B)  # fmt: skip
+    rows[B - 1, HS.S_POS] = 0xFFFFFFFF
+    state.set(rows)
+    stream.set(gold["stream_in"][t].expand(B, -1))
+    before, c = ring_users(pl), PS.read_step(pl)
+    prog.run()
+    ttnn.synchronize_device(pl.stream.mesh)
+    after = ring_users(pl)
+    keep = torch.equal(before[:, B - 1], after[:, B - 1])
+    others = all(torch.equal(before[k, : B - 1], after[k, : B - 1]) for k in range(9) if k != c)
+    written = not torch.equal(before[c, : B - 1], after[c, : B - 1])
+    finite = all(bool(torch.isfinite(stream.get(ch)).all()) for ch in range(4))
+    st_same = torch.equal(state.get(0)[B - 1], rows[B - 1].to(torch.int64) & 0xFFFFFFFF)
+    print(f"B={B} inactive user {B - 1}: ring rows kept {keep}; active slot {c} written {written}, other slots kept "
+          f"{others}; state row kept {st_same}; r finite {finite}", flush=True)  # fmt: skip
+    return keep and others and written and finite and st_same
+
+
 def gain(d, g):
     return float((d.double() * g.double()).sum() / (g.double() ** 2).sum())
 
@@ -175,6 +205,8 @@ def main():
                 worst = dict(out_pcc=min(worst["out_pcc"], po), out_gain=max(worst["out_gain"], ga),
                              gate=max(worst["gate"], gm), val=min(worst["val"], pv), key=min(worst["key"], pk))  # fmt: skip
             print(f"B={B} worst over steps: {worst}", flush=True)
+            if not with_gr and B > 1 and args.glue == "sfpu":
+                ok &= check_inactive(prog, pl, state, stream, B, ids, gold)
             for _ in range(3):
                 prog.run()
             ttnn.synchronize_device(mesh)

@@ -714,15 +714,23 @@ FORCE_INLINE void hd_sample() {
             }
             tok = t.id[pick];
         }
-        // ---- state update: ctx <- (ctx1, tok_in), tok_in <- tok, pos + 1
-        srow[hd::S_CTX0] = srow[hd::S_CTX1];
-        srow[hd::S_CTX1] = srow[hd::S_TOK];
-        srow[hd::S_TOK] = tok;
-        srow[hd::S_POS] = srow[hd::S_POS] + 1;
-        srow[hd::S_LAST] = tok;
-        srow[hd::S_NKEEP] = nkeep;
-        srow[hd::S_RNG] = draw;
-        noc_async_write_page(u, st, st_a);
+        // ---- state update: ctx <- (ctx1, tok_in), tok_in <- tok, pos + 1. An inactive row (POS = 0xFFFFFFFF) keeps
+        // its state row exactly; its r gets the embedding of its own pending TOK (finite, unused)
+        if (srow[hd::S_POS] == 0xFFFFFFFFu) {
+            tok = srow[hd::S_TOK];
+            if (tok >= 4 * C::VCHIP) {
+                tok = 0;
+            }
+        } else {
+            srow[hd::S_CTX0] = srow[hd::S_CTX1];
+            srow[hd::S_CTX1] = srow[hd::S_TOK];
+            srow[hd::S_TOK] = tok;
+            srow[hd::S_POS] = srow[hd::S_POS] + 1;
+            srow[hd::S_LAST] = tok;
+            srow[hd::S_NKEEP] = nkeep;
+            srow[hd::S_RNG] = draw;
+            noc_async_write_page(u, st, st_a);
+        }
         // ---- the token -> every r core's slot u
         tokw[0] = tok;
         for (uint32_t s = 0; s < C::NG; ++s) {

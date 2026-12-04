@@ -159,6 +159,22 @@ def check_greedy(prog, hd, stream, state, B, gold, l39, embed):
     return ok, logits
 
 
+def check_inactive(prog, stream, state, B, gold, l39):
+    """user B - 1 inactive (POS = 0xFFFFFFFF): its state row stays bitwise unchanged, the others advance, r finite"""
+    rows = stat_rows(B, gold, 0.0, 32, 1.0)
+    rows[B - 1, HS.S_POS] = 0xFFFFFFFF
+    stream.set(l39[0:1].expand(B, -1))
+    state.set(rows)
+    prog.run()
+    st = state.get(0)
+    kept = torch.equal(st[B - 1], rows[B - 1] & 0xFFFFFFFF)
+    moved = all(int(st[u, HS.S_POS]) == int(rows[u, HS.S_POS]) + 1 for u in range(B - 1))
+    finite = all(bool(torch.isfinite(stream.get(c)).all()) for c in range(HS.NCHIP))
+    print(f"B={B} inactive user {B - 1}: state row kept {kept}; active users advanced {moved}; r finite {finite}",
+          flush=True)  # fmt: skip
+    return kept and moved and finite
+
+
 def run_seeds(prog, stream, state, B, r0, base_rows, seeds, mesh):
     rows = base_rows.clone()
     for u in range(B):
@@ -244,6 +260,8 @@ def main():
             g_ok, logits = check_greedy(prog, hd, stream, state, B, gold, l39, embed)
             print(f"B={B} greedy checks: {'PASS' if g_ok else 'FAIL'}", flush=True)
             ok &= g_ok
+            if B > 1:
+                ok &= check_inactive(prog, stream, state, B, gold, l39)
             # stage times (the last of a few launches)
             for _ in range(args.reps):
                 prog.run()

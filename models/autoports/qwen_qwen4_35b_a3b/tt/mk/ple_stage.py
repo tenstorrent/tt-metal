@@ -170,12 +170,14 @@ class _Glue2(Stage):
                  T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
                  K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 1)),
-                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"])  # fmt: skip
-        ct = list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args())
+                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"], B=lay.B)  # fmt: skip
+        ct = list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args()) + list(
+            ttnn.TensorAccessorArgs(pl.state.t).get_compile_time_args()
+        )
         a = [pl.ring.buffer_address(), pl.kland.buffer_address(), pl.vland.buffer_address(), pl.step.buffer_address()]
 
         def rt_br(chip, core):
-            return [rank[core]] + a + [pl.k_out.targets[core], pl.v_out.targets[core]]
+            return [rank[core]] + a + [pl.k_out.targets[core], pl.v_out.targets[core], pl.state.t.buffer_address()]
 
         def rt_nc(chip, core):
             return [rank[core]] + xy

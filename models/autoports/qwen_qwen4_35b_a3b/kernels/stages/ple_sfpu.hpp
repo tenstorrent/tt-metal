@@ -66,8 +66,10 @@ FORCE_INLINE void to_flat(uint32_t dst, uint32_t src, uint32_t n) {
 
 #if defined(COMPILE_FOR_BRISC)
 // ring taps, landing tiles -> flat, gn -> ring, r final -> DONE_SEM, step counter. C: CB_P (pool), token CBs T_H, T_K,
-// T_V, T_GN, NG, T, RB, NQ, HV, NI, TR, K_SEM, V_SEM, DONE_SEM, CT (ring accessor). Runtime args at RT: s, ring,
-// kland, vland, step word address, K target, V target
+// T_V, T_GN, NG, T, RB, NQ, HV, NI, TR, B, K_SEM, V_SEM, DONE_SEM, CT (ring accessor, then the decode state's).
+// Runtime args at RT: s, ring, kland, vland, step word address, K target, V target, decode state address.
+// Inactive rows (state POS = 0xFFFFFFFF) keep their ring rows: the gn page is written row piece by row piece (64 B,
+// coalesced) for the active rows only (the host rotates an inactive row's ring by the skipped steps on resume)
 template <class C>
 FORCE_INLINE void ple2_br() {
     using namespace plg;
@@ -76,11 +78,28 @@ FORCE_INLINE void ple2_br() {
     constexpr uint32_t ROW = C::HV * C::NQ * P32;  // one (slot, core) ring page
     constexpr auto rargs = TensorAccessorArgs<C::CT>();
     const auto ring = TensorAccessor(rargs, get_arg_val<uint32_t>(C::RT + 1), ROW);
+    constexpr auto sargs = TensorAccessorArgs<rargs.next_compile_time_args_offset()>();
+    const auto state = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 7), 64);
     const uint32_t kland = get_arg_val<uint32_t>(C::RT + 2), vland = get_arg_val<uint32_t>(C::RT + 3);
     volatile tt_l1_ptr uint32_t* step =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(C::RT + 4));
     const uint32_t c = step[0] % 9;
     const uint32_t pool = cb_base(C::CB_P);
+    // active rows: bit u (rows >= B count as active); the state rows land in the second gn page (unused until o2)
+    uint32_t act = 0xFFFFFFFFu;
+    {
+        const uint32_t sbuf = pool + (PP::GN + 1) * P32;
+        for (uint32_t u = 0; u < C::B; u++) {
+            noc_async_read_page(u, state, sbuf + u * 64);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        for (uint32_t u = 0; u < C::B; u++) {
+            if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbuf + u * 64)[1] == 0xFFFFFFFFu) {
+                act &= ~(1u << u);
+            }
+        }
+    }
     // taps h[t-9], h[t-6], h[t-3] = slots c, c + 3, c + 6, one flat page at a time (3 pages, 2 buffers)
     for (uint32_t pg = 0; pg < PP::NR; pg++) {
         cb_reserve_back(C::T_H, 1);
@@ -113,7 +132,25 @@ FORCE_INLINE void ple2_br() {
     // gn pages (each pushed after its r page) -> ring slot c; after the last: r is final and the pool is free -> DONE
     for (uint32_t pg = 0; pg < PP::NR; pg++) {
         cb_wait_front(C::T_GN, 1);
-        noc_async_write(pool + (PP::GN + pg % 2) * P32, ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
+        const uint32_t src = pool + (PP::GN + pg % 2) * P32;
+        constexpr uint32_t RMASK = C::RB >= 32 ? 0xFFFFFFFFu : ((1u << C::RB) - 1);
+        const uint32_t rm = (act >> ((pg / C::NQ) * C::RB)) & RMASK;  // this half's rows; piece i = row i % RB
+        if (rm == RMASK) {
+            noc_async_write(src, ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
+        } else if (rm != 0) {
+            for (uint32_t i = 0; i < 64;) {
+                if (!((rm >> (i % C::RB)) & 1)) {
+                    i++;
+                    continue;
+                }
+                uint32_t j = i + 1;
+                while (j < 64 && ((rm >> (j % C::RB)) & 1)) {
+                    j++;
+                }
+                noc_async_write(src + i * 64, ring.get_noc_addr(c * C::NG + s, pg * P32 + i * 64), (j - i) * 64);
+                i = j;
+            }
+        }
         noc_async_writes_flushed();
         cb_pop_front(C::T_GN, 1);
     }
