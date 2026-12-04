@@ -1,0 +1,152 @@
+#!/usr/bin/env python
+"""Served checks + speed against a live server (run by serve_run.sh with SERVED_CHECK=1; needs only httpx).
+
+  batched == solo : N greedy prompts one at a time, then all at once (staggered starts) -> identical text
+  idle slots      : one greedy prompt while other slots are idle == solo (inactive rows must not change results)
+  reuse == cold   : a session (prompt -> reply -> next turn) warm (prefix cache) vs after /reset_prefix_cache
+                    (cold) -> identical text; cached_tokens reported
+  seeds           : same seed twice -> identical; different seed -> different (T=1, top_k 20, top_p 0.95)
+  speed           : streaming TTFT and decode tok/s per user at concurrency 1 and --conc (total tok/s)
+Writes one json line per check to --out (and prints a summary). Exit 1 on any mismatch.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import random
+import sys
+import time
+
+import httpx
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--url", default="http://localhost:8000")
+ap.add_argument("--model", required=True)
+ap.add_argument("--out", default="served_check.jsonl")
+ap.add_argument("--n", type=int, default=6)
+ap.add_argument("--max-tokens", type=int, default=64)
+ap.add_argument("--conc", type=int, default=32)
+ap.add_argument("--speed-tokens", type=int, default=256)
+ap.add_argument("--long-words", type=int, default=2500, help="words of the session prompt (> 2 x 1024 tokens)")
+ap.add_argument("--skip", default="", help="comma list of checks to skip")
+args = ap.parse_args()
+skip = set(args.skip.split(",")) if args.skip else set()
+cli = httpx.Client(base_url=args.url, timeout=3600)
+outf = open(args.out, "a")
+fails = []
+
+TOPICS = ["the history of the printing press", "how a heat pump works", "the rules of chess openings",
+          "why the sky is blue", "the life cycle of a star", "how vaccines train the immune system",
+          "the causes of the French revolution", "how a compiler turns code into machine instructions"]  # fmt: skip
+
+
+def rec(name, ok, **kw):
+    outf.write(json.dumps(dict(check=name, ok=ok, t=time.time(), **kw)) + "\n")
+    outf.flush()
+    print(f"[served_check] {name}: {'PASS' if ok else 'FAIL'} {json.dumps(kw)[:400]}", flush=True)
+    if not ok:
+        fails.append(name)
+
+
+def chat(messages, max_tokens, temperature=0.0, seed=None, top_k=None, top_p=None, **extra):
+    body = dict(model=args.model, messages=messages, max_tokens=max_tokens, temperature=temperature, **extra)
+    if seed is not None:
+        body["seed"] = seed
+    if top_k is not None:
+        body["top_k"] = top_k
+    if top_p is not None:
+        body["top_p"] = top_p
+    r = cli.post("/v1/chat/completions", json=body)
+    r.raise_for_status()
+    j = r.json()
+    m = j["choices"][0]["message"]
+    text = (m.get("reasoning_content") or m.get("reasoning") or "") + "|" + (m.get("content") or "")
+    return text, j
+
+
+def stream(messages, max_tokens, delay=0.0):
+    time.sleep(delay)
+    body = dict(model=args.model, messages=messages, max_tokens=max_tokens, temperature=0.0, stream=True,
+                stream_options={"include_usage": True}, ignore_eos=True)  # fmt: skip
+    t0 = time.time()
+    times, usage = [], None
+    with cli.stream("POST", "/v1/chat/completions", json=body) as r:
+        for line in r.iter_lines():
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            j = json.loads(line[6:])
+            if j.get("usage"):
+                usage = j["usage"]
+            if j.get("choices") and (j["choices"][0].get("delta") or {}):
+                d = j["choices"][0]["delta"]
+                if d.get("content") or d.get("reasoning_content") or d.get("reasoning"):
+                    times.append(time.time() - t0)
+    n = (usage or {}).get("completion_tokens", len(times))
+    ttft = times[0] if times else float("nan")
+    dec = (n - 1) / (times[-1] - times[0]) if len(times) > 1 and times[-1] > times[0] else float("nan")
+    return dict(ttft=ttft, tok_s=dec, n=n, wall=time.time() - t0, prompt=(usage or {}).get("prompt_tokens"))
+
+
+def msgs(topic):
+    return [{"role": "user", "content": f"Explain {topic} in a few paragraphs."}]
+
+
+# ---- batched == solo, idle slots
+if "batched" not in skip:
+    prompts = [msgs(TOPICS[i % len(TOPICS)]) for i in range(args.n)]
+    solo = [chat(p, args.max_tokens)[0] for p in prompts]
+    with cf.ThreadPoolExecutor(args.n) as ex:
+        futs = [ex.submit(lambda p, d: (time.sleep(d), chat(p, args.max_tokens)[0])[1], p, 0.3 * i)
+                for i, p in enumerate(prompts)]  # fmt: skip
+        batched = [f.result() for f in futs]
+    bad = [i for i in range(args.n) if batched[i] != solo[i]]
+    rec("batched_equals_solo", not bad, mismatched=bad, solo0=solo[0][:200], batched0=batched[0][:200])
+    again = chat(prompts[0], args.max_tokens)[0]
+    rec("solo_repeat_equal", again == solo[0])
+
+# ---- session reuse == cold
+if "reuse" not in skip:
+    words = " ".join(random.Random(7).choice(["alpha", "river", "stone", "cloud", "metal", "garden", "signal", "harbor"])
+                     for _ in range(args.long_words))  # fmt: skip
+    turn1 = [{"role": "user", "content": f"Here is a list of words: {words}\nCount how often 'river' appears."}]
+    a1, _ = chat(turn1, 48)
+    content1 = a1.split("|", 1)[1]
+    turn2 = turn1 + [{"role": "assistant", "content": content1},
+                     {"role": "user", "content": "Now name the rarest word in the list."}]  # fmt: skip
+    warm, jw = chat(turn2, 48)
+    cached = ((jw.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+    try:
+        cli.post("/reset_prefix_cache").raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        print(f"[served_check] reset_prefix_cache: {e}")
+    cold, jc = chat(turn2, 48)
+    cached_cold = ((jc.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+    rec("session_reuse_equals_cold", warm == cold, cached_warm=cached, cached_cold=cached_cold,
+        prompt_tokens=(jw.get("usage") or {}).get("prompt_tokens"), warm=warm[:160], cold=cold[:160])  # fmt: skip
+
+# ---- seeds
+if "seeds" not in skip:
+    p = msgs("a random animal and one fact about it")
+    s1 = chat(p, 32, temperature=1.0, seed=1234, top_k=20, top_p=0.95)[0]
+    s2 = chat(p, 32, temperature=1.0, seed=1234, top_k=20, top_p=0.95)[0]
+    s3 = chat(p, 32, temperature=1.0, seed=(1 << 40) + 7, top_k=20, top_p=0.95)[0]
+    u1 = chat(p, 32, temperature=1.0, top_k=20, top_p=0.95)[0]
+    u2 = chat(p, 32, temperature=1.0, top_k=20, top_p=0.95)[0]
+    rec("seeded_deterministic", s1 == s2, s1=s1[:120], s2=s2[:120])
+    rec("seed_changes_output", s1 != s3, s3=s3[:120])
+    rec("unseeded_vary", u1 != u2, u1=u1[:80], u2=u2[:80])
+
+# ---- speed
+if "speed" not in skip:
+    r1 = stream(msgs(TOPICS[0]), args.speed_tokens)
+    rec("speed_b1", True, **r1)
+    with cf.ThreadPoolExecutor(args.conc) as ex:
+        t0 = time.time()
+        rs = list(ex.map(lambda i: stream(msgs(TOPICS[i % len(TOPICS)]), args.speed_tokens), range(args.conc)))
+        wall = time.time() - t0
+    tot = sum(r["n"] for r in rs)
+    per = sorted(r["tok_s"] for r in rs)
+    rec(f"speed_b{args.conc}", True, per_user_tok_s_median=per[len(per) // 2], total_tok_s=tot / wall,
+        ttft_median=sorted(r["ttft"] for r in rs)[len(rs) // 2], ttft_max=max(r["ttft"] for r in rs), wall=wall)  # fmt: skip
+
+print(f"[served_check] {'ALL PASS' if not fails else 'FAIL: ' + ','.join(fails)}")
+sys.exit(1 if fails else 0)

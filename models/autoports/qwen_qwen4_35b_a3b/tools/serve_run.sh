@@ -127,6 +127,11 @@ RC=0
 python "$HERE/serve_probe.py" --url "http://localhost:$PORT" --model "$SERVED" --reply-log "$REPLY_LOG" \
    ${PROBE_ARGS:-} 2>&1 | tee "$OUT/probe.log"
 [ ${PIPESTATUS[0]} = 0 ] || RC=1
+if [ "${SERVED_CHECK:-0}" = 1 ]; then   # batched == solo, reuse == cold, seeds, speed (tools/served_check.py)
+  python "$HERE/served_check.py" --url "http://localhost:$PORT" --model "$SERVED" --out "$OUT/served_check.jsonl" \
+     --conc "$MAXSEQS" ${CHECK_ARGS:-} 2>&1 | tee "$OUT/served_check.log"
+  [ ${PIPESTATUS[0]} = 0 ] || RC=1
+fi
 if [ $RUN_TESTS = 1 ]; then
   ( cd "$PLUGIN" && python -m pytest tests/tt -q -rsfE -p no:cacheprovider \
       --tt-server-url "http://localhost:$PORT" --tt-model-name "$SERVED" --tt-max-num-seqs "$MAXSEQS" \
