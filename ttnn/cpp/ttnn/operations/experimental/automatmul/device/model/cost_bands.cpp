@@ -278,6 +278,10 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             r.partners = partners;
             r.piece = piece;
             r.band = bi;
+            // ISR: the division-free row loop for a row-strided strip whose rows fit one packet and whose ring is not
+            // slot-padded (wstream fast_rows), else the generic piece loop
+            const bool padded = pl.wslot && sh.kb * st.w != pl.wslot && pl.Dw.at(st.w) < sh.NB;
+            r.iss = (split && st.w * w.tb <= C::PKT && !padded) ? C::C_ISS_ROW : C::C_ISS_PIECE;
             pl.readers.push_back(std::move(r));
         }
         for (uint32_t bi = 0; bi < g.cores.size(); ++bi) {
@@ -840,7 +844,7 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     std::array<double, 8> ch_b;
     ch_b.fill(ch);
-    const double eff16 = (C::PKT / C::REQ_B) / (C::REQ_A_CYC + C::PKT / C::REQ_B);
+    const double eff16 = (C::PKT / C::REQ_B) / (C::REQ_A_RD + C::PKT / C::REQ_B);
     std::array<double, 8> mm{};
     if (!pl.readers.empty()) {  // CH_NOC: _noc.portfair over the weight responses' routes and the channels
         const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
@@ -861,21 +865,27 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
         }
     }
     for (uint32_t b = 0; b < 8; ++b) {
-        double tot = 0, occ = 0;
-        bool any = false;
+        double tot = 0, occ = 0, door = 0;
+        int nrd = 0;
         for (const auto& r : pl.readers) {
             if (r.bank != b) {
                 continue;
             }
-            any = true;
+            ++nrd;
             const double bn = double(int64_t(r.blk) * r.nb);
             tot += bn;
-            occ += bn * (C::REQ_A_CYC / r.piece + 1.0 / C::REQ_B);
+            occ += bn * (C::REQ_A_RD / r.piece + 1.0 / C::REQ_B);
+            door += bn * (double(noc::flits(r.piece)) + C::RESP_GAP) / r.piece;
         }
-        if (!any) {
+        if (nrd == 0) {
             continue;
         }
         ch_b[b] = std::min(ch, mm[b]) * (tot / C::REQ_B) / occ / eff16;
+        if (nrd > noc::N_VC_RESP) {
+            // ISR: more readers than response VC numbers: the door sends one response packet at a time, each its flits
+            // + RESP_GAP AICLK cycles (a stage after the channel's fetch: the bank runs at the slower one)
+            ch_b[b] = std::min(ch_b[b], tot / door * f);
+        }
     }
     double act_dram = 0.0;
     if (!pl.in_l1) {

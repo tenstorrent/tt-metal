@@ -64,6 +64,7 @@ struct Reader {
     std::vector<Core> partners;
     double piece = 0;
     uint32_t band = 0;
+    double iss = 0;  // ISR: RISC cycles per request of the wstream loop this reader runs (C_ISS_ROW / C_ISS_PIECE)
 };
 
 struct AGroup {

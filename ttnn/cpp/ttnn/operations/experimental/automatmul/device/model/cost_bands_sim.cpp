@@ -207,7 +207,8 @@ struct Sim {
         const double chb = ch_b[r.bank] * 1e3 / fk;
         auto it = ub.find(r.bank);
         const double u = start ? 1.0 : (it != ub.end() ? it->second : 1.0);  // GLX WLAT_START: launch burst
-        const double wait = double(nrd_bank[r.bank] - 1) * u * (C::REQ_A_CYC + C::PKT / chb);
+        // ISR: each other reader's queued request is its own piece (a strip row when row-strided), not a 16 KB packet
+        const double wait = u * (double(nrd_bank[r.bank] - 1) * C::REQ_A_RD + (pcs_bank[r.bank] - pc) / chb);
         return us(l + wait);
     }
 
@@ -277,7 +278,7 @@ struct Sim {
                 if (!pcs.empty()) {
                     auto ui = ub.find(b);
                     const double u = ui != ub.end() ? ui->second : 1.0;
-                    Tb.push_back(u * (C::REQ_A_CYC + *std::max_element(pcs.begin(), pcs.end()) / (ch_b[b] * 1e3 / fk)));
+                    Tb.push_back(u * (C::REQ_A_RD + *std::max_element(pcs.begin(), pcs.end()) / (ch_b[b] * 1e3 / fk)));
                 }
             }
             if (!Tb.empty()) {
@@ -852,7 +853,7 @@ std::tuple<double, double, Detail> Sim::run() {
     }
     std::map<int, double> caps;
     for (int i = 0; i < int(pl.readers.size()); ++i) {
-        caps[i] = pl.readers[i].piece / C::RD_REQ_CYC * fk;
+        caps[i] = pl.readers[i].piece / pl.readers[i].iss * fk;  // ISR: the issue loop's cycles
     }
     const auto phases = port_phases(die, pl, ch_b, bank_eff, stretch, caps);  // BANK_PORT_RR
     for (const auto& r : pl.readers) {
@@ -864,9 +865,9 @@ std::tuple<double, double, Detail> Sim::run() {
         RState st;
         st.r = &r;
         double rate = ch_b[r.bank] * 1e3 * double(int64_t(r.blk) * r.nb) / std::max(bank_eff[r.bank], 1.0) / stretch;
-        rate = std::min(rate, r.piece / C::RD_REQ_CYC * fk);
+        rate = std::min(rate, r.piece / r.iss * fk);
         st.rate = rate;
-        const double cap = r.piece / C::RD_REQ_CYC * fk;
+        const double cap = r.piece / r.iss * fk;
         auto pi = phases.find(i);
         if (pi != phases.end()) {
             std::vector<std::pair<double, double>> ph;
