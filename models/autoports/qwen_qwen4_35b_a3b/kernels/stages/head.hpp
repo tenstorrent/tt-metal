@@ -289,6 +289,7 @@ constexpr uint32_t TL_MAXU = 8;                      // users per TRISC thread
 constexpr uint32_t TL_RISC = 2 * TL_MAXU * TL_HEAP;  // per TRISC thread: TL_MAXU heaps, then TL_MAXU lists
 constexpr uint32_t TL_READY = 3 * TL_RISC;           // ready word of RISC R at TL_READY + 4 R (R = 1..4)
 constexpr uint32_t TL_BYTES = TL_READY + 64;
+constexpr uint32_t TL_MAIL = 4;  // byte offset in the flags tensor: the TRISC 0 -> math thread CB_TL base mailbox
 FORCE_INLINE void fence() { asm volatile("fence" ::: "memory"); }
 
 // heapsort in place (best first), then KC keys + KC ids (u32, missing: key 0 / id 0xFFFF) at out
@@ -403,10 +404,25 @@ FORCE_INLINE void hd_topk() {
     [[maybe_unused]] const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 1);
     [[maybe_unused]] const uint32_t flags = get_arg_val<uint32_t>(C::RT + 2);
     // tl: the CB_TL region (NR 5; static CB, base in bytes on every RISC); the runtime arg RT + 4 is unused (0)
-    [[maybe_unused]] const uint32_t tl =
-        NR == 5 ? (get_local_cb_interface(C::CB_TL).fifo_limit - get_local_cb_interface(C::CB_TL).fifo_size)
-                      << cb_addr_shift
-                : 0;
+    // The math thread (TRISC 1) has no CB interface: TRISC 0 posts the base in the mailbox word flags + TL_MAIL (an
+    // unused word of slot 0's 16 B flag); the math thread waits for it only if it has users (the BRISC clears it at
+    // the end, after the ready words of every RISC with users).
+    uint32_t tl = 0;
+#if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 1
+    if constexpr (NU > 0) {
+        volatile uint32_t* mail = reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL);
+        while ((tl = *mail) == 0) {
+        }
+    }
+#else
+    if constexpr (NR == 5) {
+        tl = (get_local_cb_interface(C::CB_TL).fifo_limit - get_local_cb_interface(C::CB_TL).fifo_size)
+             << cb_addr_shift;
+#if defined(COMPILE_FOR_TRISC) && COMPILE_FOR_TRISC == 0
+        *reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL) = tl;
+#endif
+    }
+#endif
     [[maybe_unused]] volatile uint32_t* ready = reinterpret_cast<volatile uint32_t*>(tl + hd::TL_READY);
     [[maybe_unused]] uint32_t t_first = 0;
 #if defined(COMPILE_FOR_TRISC)
@@ -479,6 +495,7 @@ FORCE_INLINE void hd_topk() {
         for (uint32_t s = 0; s < nslots; ++s) {
             *reinterpret_cast<volatile uint32_t*>(flags + s * 16) = 0;
         }
+        *reinterpret_cast<volatile uint32_t*>(flags + hd::TL_MAIL) = 0;
     }
     hd::stamp(100 + 4 * R, t_first);
     hd::stamp(101 + 4 * R, c_scan);
