@@ -857,6 +857,31 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     assert calls == [] and asked == []
 
 
+def test_halo_rows_refuses_a_position_without_carry(env, monkeypatch, expect_error):
+    """g4e2: an APC record asked the carry at a position no window holds any more (halo_tap's _ring_carry ValueError): halo_rows raises
+    HaloRowsRefused (a ValueError the APC skips the record on), counts halo_rows_refused and frees the rows it had already selected"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt import halo_tap, store_api
+
+    ft, m, p, st, tl, be = mk()
+    freed = []
+    wins = {0: types.SimpleNamespace(ring=types.SimpleNamespace(holds=lambda a, b: True)), 1: types.SimpleNamespace(ring=None)}
+    monkeypatch.setattr(be, "_windows_of", lambda u: wins)
+    monkeypatch.setattr(store_api, "select_carry", lambda wc, at, store: "sel0")
+    monkeypatch.setattr(halo_tap, "free", lambda w, got: freed.append(dict(got)))
+
+    def boom(w, at, layers):
+        raise ValueError(f"carry [{at - 128}, {at}) not kept")
+
+    monkeypatch.setattr(halo_tap, "rows", boom)
+    with expect_error(PW.HaloRowsRefused, "refused"):
+        be.halo_rows(3, 1536, [0, 1])
+    assert be.stats["halo_rows_refused"] == 1 and freed == [{0: "sel0"}]
+    monkeypatch.setattr(halo_tap, "rows", lambda w, at, layers: {L: f"tap{L}" for L in layers})
+    assert be.halo_rows(3, 1536, [0, 1]) == {0: "sel0", 1: "tap1"}
+
+
 def test_switch_halos_dropped_at_release_and_after_warm(env):
     """store 17:25Z (latent wrong output): a user's switch halos never outlive its request: _release (finish, abort) and the warm drop them,
     through SwitchHalos.drop when the store has it, else its host bookkeeping held[(user, layer)]"""
@@ -1652,7 +1677,10 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
     assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
     assert (e["PONE_STORE_REBUILD_TRACE"], e["PONE_STORE_REBUILD_KEYS_LOCALSEL"], e["PONE_STORE_REBUILD_SEL"]) == ("1", "1", "1")  # (c5: late capture)
-    assert (e["PONE_APC_DENSE_HEAD"], e["PONE_APC_BRANCH_RECORD"], e["PONE_APC_TOUCH_PATH"]) == ("65536", "1", "1")  # (apc 8b6f0b0c662)
+    assert "PONE_APC_DENSE_HEAD" not in e and "PONE_APC_BRANCH_RECORD" not in e and "PONE_APC_TOUCH_PATH" not in e  # (gated off: g4e2)
+    e_h = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_APC_HALO_A": "1"}
+    PW.compose_env(e_h, log=lambda s: None)
+    assert (e_h["PONE_APC_DENSE_HEAD"], e_h["PONE_APC_BRANCH_RECORD"], e_h["PONE_APC_TOUCH_PATH"]) == ("65536", "1", "1")  # (one line back on)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
     PW.compose_env(e2, log=lambda s: None)

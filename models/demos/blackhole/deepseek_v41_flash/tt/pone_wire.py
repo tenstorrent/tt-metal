@@ -66,7 +66,8 @@ def enabled():
 GATES = {
     "PONE_STORE_REBUILD_TRACE": True,  # (store lever 1, exact [M .45 g1_rebuild_trace]; captured late since c5 (store bee5e67b60b +
     # capture_store_traces after rel7's last capture): g4e [M .44] had 6 trackgate blocks with the early capture; proof run: 0 blocks)
-    "DSV41_PONE_TRACE_B": False,  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
+    "DSV41_PONE_TRACE_B": False,
+    "PONE_APC_HALO_A": False,  # (apc 8b6f0b0c662's halo A records: g4e2 [M .44] engine died in halo_rows (a record at 1536, carry not kept): OFF)  # (trace B: ON after perf-trace's tb1 rerun (partial-zone rings) + tail's cl_ab2)
 }
 
 
@@ -240,11 +241,6 @@ def composed_flags(environ=None):
                 "Phase B: a hit loads P's carry from the restored rows and skips the resume-time ring write (apc 57dd95318ef; the final "
                 "carries write the rings before decode reads them); rp_a [M .45]: resume / traced bit-exact, ~50-70 ms host a hit saved",
             ),
-            # (apc 8b6f0b0c662, halo A records behind resident blocks; g4c_b16_44 [M]: branch points inside long prompts had no record.
-            # CPU both ways + replay (no live-record evictions); the served lookup lines are their device check)
-            ("PONE_APC_DENSE_HEAD", "65536", "Phase B: a halo record at every chunk end in a request's first 64k tokens"),
-            ("PONE_APC_BRANCH_RECORD", "1", "Phase B: a lookup past its deepest record over resident blocks leaves a record there"),
-            ("PONE_APC_TOUCH_PATH", "1", "Phase B: a hit refreshes the records of its whole path (BlockIndex.touch_path)"),
             (
                 "PONE_WIRE_RESUME_EAGER_CHUNKS",
                 "0",
@@ -252,6 +248,14 @@ def composed_flags(environ=None):
                 "traced == eager, 0 mismatches; g4b_b8_44g [M .44]: the eager 2nd piece cost 314 ms of host enqueue)",
             ),
         ]
+        if gate_on("PONE_APC_HALO_A", env):
+            # (apc 8b6f0b0c662, halo A records behind resident blocks; g4c_b16_44 [M]: branch points inside long prompts had no record.
+            # GATED OFF: g4e2 [M .44] died in halo_rows (APC commit asked the carry at 1536, not kept by the ring))
+            out += [
+                ("PONE_APC_DENSE_HEAD", "65536", "Phase B (gated): a halo record at every chunk end in a request's first 64k tokens"),
+                ("PONE_APC_BRANCH_RECORD", "1", "Phase B (gated): a lookup past its deepest record over resident blocks leaves a record there"),
+                ("PONE_APC_TOUCH_PATH", "1", "Phase B (gated): a hit refreshes the records of its whole path (BlockIndex.touch_path)"),
+            ]
         if gate_on("PONE_STORE_REBUILD_TRACE", env):
             out.append(
                 (
@@ -591,6 +595,10 @@ class _Req:
         self.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2")) if int(start) > 0 else 0
         self.img = False
         self.park_mode = None  # ("halo": wire's switch halos; "apc": a halo record through ApcBackend.park)
+
+
+class HaloRowsRefused(ValueError):
+    """halo_rows could not read the carry at the asked position (no window holds [at - 128, at) any more): the APC record is skipped"""
 
 
 class PoneBackend:
@@ -1490,7 +1498,14 @@ class PoneBackend:
             else:
                 other.append(int(L))
         if other:
-            out.update(halo_tap.rows(wins, at, other))
+            try:
+                out.update(halo_tap.rows(wins, at, other))
+            except ValueError as e:
+                # (g4e2: an APC record asked a position whose carry no window holds any more: refused, never fatal by itself; the APC
+                # skips the record when it catches HaloRowsRefused (apc's side); the rows already selected for this call are freed)
+                self.stats["halo_rows_refused"] = self.stats.get("halo_rows_refused", 0) + 1
+                self.free_rows(user, out)
+                raise HaloRowsRefused(f"pone wire: halo rows of user {user} at {at} refused: {e}") from e
         self._sp_add(user, "halo_rows_ms", t0)
         return {int(L): out[int(L)] for L in layers}
 
