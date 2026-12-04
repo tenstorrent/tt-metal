@@ -373,9 +373,10 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
     // FP32 input with an FP32 Dest: every elementwise and reduce step runs on the SFPU from operands unpacked
-    // straight to Dest, since the FPU reads FP32 through TF32 source registers.
+    // straight to Dest, since the FPU reads FP32 through TF32 source registers. Not on Quasar, which has no
+    // accurate FP32 reduce helper path or sfpu_bcast_scalar; ttnn.experimental.quasar.softmax covers FP32 there.
     const bool accurate_fp32 = fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 &&
-                               attributes.numeric_stable && !use_large_kernel;
+                               attributes.numeric_stable && !use_large_kernel && arch != tt::ARCH::QUASAR;
     if (accurate_fp32) {
         compute_defines["ACCURATE_FP32"] = "1";
     }

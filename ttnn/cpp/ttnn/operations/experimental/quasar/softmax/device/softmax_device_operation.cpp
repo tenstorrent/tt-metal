@@ -9,6 +9,7 @@
 #include <tt-metalium/data_formats/tile.hpp>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
@@ -61,10 +62,12 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!a.is_sharded(), "Quasar softmax does not support sharded input.");
     TT_FATAL(!operation_attributes.output_mem_config.is_sharded(), "Quasar softmax does not support sharded output.");
     TT_FATAL(
-        a.dtype() == DataType::BFLOAT16 || is_mx(a.dtype()),
-        "Quasar softmax: input must be BFLOAT16 or an MX format (no BFLOAT8_B on Quasar; FLOAT32 not implemented), "
-        "got: {}",
+        a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32 || is_mx(a.dtype()),
+        "Quasar softmax: input must be BFLOAT16, FLOAT32 or an MX format (no BFLOAT8_B on Quasar), got: {}",
         a.dtype());
+    TT_FATAL(
+        a.dtype() != DataType::FLOAT32 || ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config),
+        "Quasar softmax: FLOAT32 input requires fp32_dest_acc_en in the compute kernel config");
     TT_FATAL(
         a.tensor_spec().tile() == Tile{},
         "Quasar softmax requires standard 32x32 tiles, got {}x{}",
