@@ -3,9 +3,10 @@
 # and stops the RoCE launch before its program starts (E101); the guard passes the reports to tt-run, which warns and
 # runs the job again over TCP, where the tests pass. Run from the repo root.
 set -uo pipefail
-if ls /dev/infiniband/uverbs* >/dev/null 2>&1; then echo "SKIP: this host has an RDMA device; the check needs one without"; exit 0; fi
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
+# never a skip: on a host with RDMA the fallback is not what runs, so the lane is wrong for this check
+! ls /dev/infiniband/uverbs* >/dev/null 2>&1 || fail "this host has an RDMA device; the check needs a host without one"
 
 timeout 120 tt-run --transport roce --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml \
   --mpi-args "--allow-run-as-root --oversubscribe" ./build/test/tt_metal/multihost/mpi_transport_distributed_context_tests \

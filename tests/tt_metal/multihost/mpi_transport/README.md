@@ -31,9 +31,11 @@ tt-run --transport tcp --rank-binding tests/tt_metal/distributed/config/dual_bh_
   --mpi-args "--oversubscribe" ./build/test/tt_metal/multihost/mpi_transport_distributed_context_tests
 ```
 Across hosts, one rank per host, tcp and roce: `tests/scripts/multihost/run_mpi_transport_multihost_tests.sh --hosts
-host1,host2` (`--dry-run` prints the commands). roce needs an RDMA device (`/dev/infiniband`, an ACTIVE port) and an
-Open MPI with the UCX PML: the installed one, or `TT_RUN_ROCE_HOME=<dir>` naming a separate install (`ompi-ucx/`,
-`ucx/`), which tt-run also takes as its `--roce-home`.
+host1,host2` (`--dry-run` prints the commands). roce runs over RDMA when every host has an ACTIVE port with its verbs
+device (`/dev/infiniband`), and `tt_metal_roce` must stay on RoCE. Otherwise the roce cases check the fallback: the raw
+job under tt-run-rank must stop with each such host's E101, and tt-run must warn and pass over TCP. They never skip; a
+host the check cannot reach fails the run. roce needs an Open MPI with the UCX PML: the installed one, or
+`TT_RUN_ROCE_HOME=<dir>` naming a separate install (`ompi-ucx/`, `ucx/`), which tt-run also takes as its `--roce-home`.
 
 In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_unit_tests.sh`) runs tcp and ucx on one
 host (it has no RDMA); the SC4 lane's "SC4 MPI transport tests" entry runs the multi-host script.
