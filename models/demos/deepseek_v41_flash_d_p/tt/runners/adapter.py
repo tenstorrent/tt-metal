@@ -442,6 +442,17 @@ class DS41PrefillRuntime:
                 with force_block_select(force[n_] if n_ < len(force) else None):
                     self.prefill_packed(inp, kv_cache, desc, acks=False)
                 ttnn.deallocate(inp)
+            from ..moe_block_v2_adapter import force_owner_move, owner_move
+
+            # MX.1 (MOE_SHARED_OWNER_MOVE, read per MoE call): the first layout again with the other value, so both the
+            # all_to_all path's and the fused moe_tail's programs are built here (they depend on the chunk's shape only)
+            other = "fused" if owner_move() == "all_to_all" else "all_to_all"
+            desc = descs[0]
+            ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
+            inp = self.make_packed_input(desc, ids)
+            with force_owner_move(other):
+                self.prefill_packed(inp, kv_cache, desc, acks=False)
+            ttnn.deallocate(inp)
             from .. import gather_engine
 
             if gather_engine.on():

@@ -53,6 +53,7 @@ ttsl::hash::hash_t MoETailDeviceOperation::compute_program_hash(
         attributes.first_block,
         attributes.forward_chunks,
         attributes.row_tokens,
+        attributes.owner_rows,
         args.actual_start.has_value(),
         args.metadata.has_value(),
         attributes.output_memory_config,
@@ -88,7 +89,15 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(attributes.all_to_all_plan != nullptr, "moe_tail: the all-to-all plan is missing");
         const auto& geometry = attributes.all_to_all_plan->geometry;
         check_shape(args.y_own, "y_own", geometry.owned_rows * attributes.row_blocks, geometry.hidden_dim);
-        if (args.shared_expert.has_value()) {
+        if (attributes.owner_rows) {
+            TT_FATAL(args.shared_expert.has_value(), "moe_tail: the owner-rows tail needs the shared expert's columns");
+            TT_FATAL(attributes.row_blocks == 1, "moe_tail: the owner-rows tail runs one row block");
+            TT_FATAL(
+                !args.actual_start.has_value() && !args.metadata.has_value(),
+                "moe_tail: the owner-rows tail computes every row (no padded forward's span)");
+            check_dram_interleaved(*args.shared_expert, "shared_expert", Layout::TILE);
+            check_shape(*args.shared_expert, "shared_expert", geometry.rows, geometry.hidden_dim / geometry.tp_size);
+        } else if (args.shared_expert.has_value()) {
             check_dram_interleaved(*args.shared_expert, "shared_expert", Layout::TILE);
             check_shape(
                 *args.shared_expert, "shared_expert", geometry.owned_rows * attributes.row_blocks, geometry.hidden_dim);
@@ -117,6 +126,9 @@ MoETailDeviceOperation::spec_return_value_t MoETailDeviceOperation::compute_outp
     if (attributes.kind == TailKind::Engine) {
         rows = attributes.engine_plan->geometry.rows;
         columns = attributes.engine_plan->geometry.output_dim;
+    } else if (attributes.owner_rows) {
+        rows = attributes.all_to_all_plan->geometry.owned_rows;
+        columns = attributes.all_to_all_plan->geometry.hidden_dim;
     } else {
         rows = attributes.all_to_all_plan->geometry.rows;
         columns = attributes.all_to_all_plan->geometry.hidden_dim / attributes.all_to_all_plan->geometry.tp_size;

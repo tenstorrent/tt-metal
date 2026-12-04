@@ -92,6 +92,12 @@ struct MoEBlockConfig {
     // caller turns y into owner rows (a TP all-to-all) itself; MoEBlock's tail takes the rows scatter only. false: the
     // source's rows scatter.
     bool shared_scatter_columns = false;
+    // With shared_scatter_columns, no latent (bring-up fork option, deepseek_v41_flash_d_p MX.1): moe_tail runs the
+    // owner-rows tail - moe_tail(y_own, shared_expert [rows, H / TP] (the head's columns scatter), ...) returns this
+    // chip's owner rows [S / N, H] = tilize(y_own) + the shared expert's values of those rows, the column blocks moved
+    // over TP to their owner chip inside the tail (no separate all-to-all; the same values, so the same bits). It
+    // changes no other op's program. false: moe_tail takes the rows scatter only.
+    bool shared_owner_tail = false;
     // The router's logits: the TP partials summed in chip order (chip 0's + chip 1's + ...) whatever chip owns the
     // token (bring-up fork option, deepseek_v41_flash_d_p PB.7). false: the source's - the owner's own partial first,
     // then the others in its predicted landing order (an fp32 sum whose order depends on the owner chip: a token's

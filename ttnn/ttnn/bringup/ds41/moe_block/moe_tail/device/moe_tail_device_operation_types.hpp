@@ -38,6 +38,11 @@ struct MoETailParams {
     uint32_t first_block = 0;
     uint32_t forward_chunks = 1;
     uint32_t row_tokens = 0;
+    // The owner-rows tail (MoEBlockConfig.shared_owner_tail, the all-to-all plan): the shared expert comes by columns
+    // [S/SP, H/TP] (the head's columns scatter); each chip's column block of every TP chip's owner rows moves over the
+    // fabric into that chip's landing buffer while the workers tilize y_own; out = tilize(y_own) + the shared expert's
+    // owner rows, [S/N, H].
+    bool owner_rows = false;
     MemoryConfig output_memory_config;
     // The plans (owned by the resources, built once). Hash-excluded: plan_key, ring_slots and the tensor specs
     // determine them.
@@ -53,6 +58,7 @@ struct MoETailParams {
         "first_block",
         "forward_chunks",
         "row_tokens",
+        "owner_rows",
         "output_memory_config");
     auto attribute_values() const {
         return std::forward_as_tuple(
@@ -64,6 +70,7 @@ struct MoETailParams {
             first_block,
             forward_chunks,
             row_tokens,
+            owner_rows,
             output_memory_config);
     }
 };
@@ -76,7 +83,9 @@ struct MoETailInputs {
     Tensor ready{};  // NOLINT(readability-redundant-member-init): an explicit default constructor; the fence's ready
                      // word on every port core (the per-row-tile words are per-call CBs)
     std::optional<Tensor> arrival;  // all-to-all: the ports' arrival counters
-    std::optional<Tensor> staging;  // all-to-all: z [1, 1, S/N, H] TILE, DRAM (the blocks for other chips)
+    // all-to-all: z [1, 1, S/N, H] TILE, DRAM (the blocks for other chips); owner rows: the landing buffer
+    // [1, 1, S/N, H] TILE, DRAM (the other chips' column blocks of my owner rows)
+    std::optional<Tensor> staging;
     std::optional<Tensor> output;   // preallocated output
     // A padded forward (moe_head's): one chunk's actual_start / actual_end, or the forward's metadata words
     std::optional<Tensor> actual_start;

@@ -29,6 +29,35 @@ flat expert binds inside the moe_block submodule).
 - Needed by: deepseek_v41_flash_d_p DS.4
 - Files: the whole folder; history before the move: git log of `ttnn/ttnn/bringup/moe_block_ttnn` (its entries below).
 
+### shared_owner_tail: moe_tail's owner-rows tail for the columns scatter (2026-12-04, deepseek_v41_flash_d_p MX.1)
+- What: `MoEBlockConfig.shared_owner_tail` (default false; with `shared_scatter_columns`, no latent): `moe_tail(y_own,
+  shared_expert [1, 1, S/SP, H/TP], resources=, row_blocks=1, output=)` returns this chip's owner rows [1, 1, S/N, H] =
+  tilize(y_own) + the shared expert's values of those rows. The all-to-all plan of moe_tail run the other way: each
+  port reads its chip's column block of every other TP chip's owner rows straight from the head's output (no staging,
+  no z-ready words) and sends it into that chip's landing buffer (a persistent `moe_tail/owner_rows_landing` tensor of
+  the resources) with the same runs, readies and arrival counts; once a port's arrivals are in it bumps the landed
+  semaphore (id 1) of the workers whose column block is another chip's. The workers (new kernels
+  `all_to_all/owner_worker_reader.cpp`, `owner_tilize_add_compute.cpp`, `owner_worker_writer.cpp`) tilize y_own up to
+  `tilize_ahead` row tiles ahead (<= 256 KB of L1), then add each row tile's shared expert (their own chip's block from
+  the head's columns, the others' from the landing buffer read through NoC 1, the routers' endpoint) and write the
+  owner rows. The add is worker_tilize_add_compute's (fp32_dest_acc_en off): the values of
+  all_to_all_async_generic(in_dim 3, out_dim 2) + to_layout + ttnn.add, bit for bit. Port kernels: compile-time
+  `owner_rows` / `hidden_tiles` (off: the programs as before). One row block, no padded span (TT_FATAL otherwise).
+  Nothing else changes: the head, dispatch and combine programs never read the option.
+- Why: OWNER 2026-12-04 (PK.1 fix 1): the free-order shared expert paid a separate TP all_to_all a layer (20 a packed
+  chunk, ~0.72 ms exposed) plus to_layout and add; the move now overlaps the tilize inside the tail, 3 ops -> 1.
+- Tests: models/demos/deepseek_v41_flash_d_p/tests/moe_block/test_shared_owner_tail.py (via tests/
+  test_moe_tail_owner_rows.py, the model's mesh, BATCH_SHARED): chunk 8192 / 5120 on 8x4 (Blackhole, FABRIC_2D_TORUS_XY):
+  byte-equal to the all_to_all + to_layout + add path on every chip, the placement equal to the host's owner rows, three
+  calls byte-equal (re-armed words). Option off: no program of the fork changes (no regression suite run, per the task).
+- Core map (rule 18): no matmul; workers hidden_tiles / worker_columns (20 at H 5120) cores tilize / add, the ports one
+  a (direction, link) as the all-to-all tail's.
+- Needed by: deepseek_v41_flash_d_p MX.1 (MOE_SHARED_OWNER_MOVE=fused)
+- Files: common/{moe_block_config.hpp,common_nanobind.cpp}, moe_tail/{moe_tail.cpp,device/moe_tail_device_operation.cpp,
+  device/moe_tail_device_operation_types.hpp,device/moe_tail_program_factory.cpp,device/kernels/tail_named_args.hpp,
+  device/kernels/all_to_all/{port_common.hpp,port_staging_reader.cpp,port_fabric_sender.cpp,owner_worker_reader.cpp,
+  owner_tilize_add_compute.cpp,owner_worker_writer.cpp}}, moe_tail/README.md, README.md
+
 ## History of the legacy fork (moe_block_ttnn)
 
 

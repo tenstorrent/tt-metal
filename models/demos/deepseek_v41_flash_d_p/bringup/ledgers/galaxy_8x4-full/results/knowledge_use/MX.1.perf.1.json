@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "DS41-483",
+   "how": "the target: the free-order se all_to_all in moe_block_v2_adapter._own_rows; MX.1 measures its exposure (0.72 ms a chunk) and replaces it with moe_tail's owner-rows tail (MOE_SHARED_OWNER_MOVE=fused)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-339",
+   "how": "kept the columns scatter's add order (each row's partials in its column block's ring order) untouched: the move only relocates values, so placement independence holds",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-138",
+   "how": "read the all_to_all's in_dim 3 / out_dim 2 as columns-concat / rows-split to derive the owner-rows block map the tail's ports reproduce (rows [256p, 256p+256) x chip c's columns to chip p)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-149",
+   "how": "the fused path returns the pinned load-time 'moe.out' object itself, not moe_tail's new wrapper (the wrapper was freed downstream: 'Input Tensor is not allocated')",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-417",
+   "how": "MOE_HEAD_ORDER=packed: free order on packed chunks only, so the change touches the packed path and the single path (source order) stays unchanged",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a timing-only skip side that changes a layer's values changes the MoE's own time through routing (now DS41-492)",
+  "the moe_tail all-to-all plan is a transposed block map of the free-order se move (same 8 x 40 tile blocks): a ready base for reverse moves"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or duplicated: the owner-rows tail moves exactly the 3 x 256 x 1280 bf16 blocks a chip the all_to_all moved; the fork was extended (moe_tail owner_rows mode, MoEBlockConfig.shared_owner_tail) with its own test (tests/moe_block/test_shared_owner_tail.py)"
+  }
+ ],
+ "cited_only": [
+  "DS41-492"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MX.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T05:53:18",
+  "head": "a9a125e5ced",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MX.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MX.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MX.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/moe_block/test_shared_owner_tail.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mx1_se_move_exposure.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_moe_tail_owner_rows.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/moe_block_v2_adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/README.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/common/common_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/common/moe_block_config.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/README.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/owner_tilize_add_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/owner_worker_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/owner_worker_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/port_common.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/port_fabric_sender.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/port_staging_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/tail_named_args.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/moe_tail_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/moe_tail_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/moe_tail_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/moe_tail.cpp"
+  ]
+ }
+}

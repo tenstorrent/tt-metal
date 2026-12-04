@@ -11,6 +11,8 @@
 //  - sends each run over the fabric (2D: routed by node, 1D: by hops) into the destination's output (DRAM), with a
 //    fused arrival increment every arrival_increment_every-th run; then awaits every arrival expected here and re-arms
 //    the counter; the fabric connection and the packet headers are set up once, for all blocks
+//  - owner_rows (MoEBlockConfig.shared_owner_tail): the runs go into the destinations' landing buffers (my column block
+//    of their owner rows); once every arrival expected here landed, +1 on LANDED_SEM of each listed worker
 // Note: the fabric routers write on NoC 1, so the destination DRAM address is resolved for NoC 1 (SYS-1419)
 
 #include "../../../../common/kernels/moe_block_args.hpp"
@@ -65,6 +67,13 @@ void kernel_main() {
     const uint32_t num_destinations = moe_block_args::arg(arg_index++);
     const uint32_t destinations = arg_index;
     arg_index += 6 * num_destinations;
+    // (owner rows: the workers told once every arrival expected here landed: x | y << 16 each)
+    uint32_t num_notified = 0, notified = 0;
+    if constexpr (owner_rows) {
+        num_notified = moe_block_args::arg(arg_index++);
+        notified = arg_index;
+        arg_index += num_notified;
+    }
     const bool sends = num_destinations > 0 || num_readies > 0;
     WorkerToFabricEdmSender connection;
     volatile tt_l1_ptr PACKET_HEADER_TYPE* headers[runs_per_group + 1];  // (the last: a padding row tile's increments)
@@ -120,8 +129,11 @@ void kernel_main() {
                                    runs = moe_block_args::arg(destination_args + 4);
                     const uint32_t port_xy = moe_block_args::arg(destination_args + 5);
                     const uint64_t arrival = get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, arrival_address);
-                    // (my rows' row_tile in the destination's output)
-                    const uint32_t row_tile_first_page = (my_position * owned_row_tiles + row_tile) * block_tiles;
+                    // (my rows' row_tile in the destination's output; owner rows: my columns of its landing
+                    // buffer's row_tile)
+                    const uint32_t row_tile_first_page =
+                        owner_rows ? row_tile * hidden_tiles_of_row + my_position * block_tiles
+                                   : (my_position * owned_row_tiles + row_tile) * block_tiles;
                     // (a padding row tile: nothing sent, its runs counted - an increment due goes alone, so the
                     // destination's arrival count stays the plan's)
                     if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
@@ -178,6 +190,13 @@ void kernel_main() {
             noc_semaphore_wait_min(arrived, expected_arrivals);
             noc_semaphore_inc(get_noc_addr(arrival_address), 0u - expected_arrivals);
             noc_async_atomic_barrier();
+            if constexpr (owner_rows) {  // (the landing buffer's pages through my side are in: its readers may go)
+                for (uint32_t i = 0; i < num_notified; ++i) {
+                    const uint32_t worker_xy = moe_block_args::arg(notified + i);
+                    noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(LANDED_SEM)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
         }
     }
     if (sends) {

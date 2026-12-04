@@ -965,6 +965,19 @@ TABLE = {
         "and sizing before PK8.1 (the bring-up forks ds41/chunk_program / ds41/layer_send then run their option-off "
         "programs, the same programs as the original ttnn.chunk_program / ttnn.layer_send)",
     ),
+    "MOE_SHARED_OWNER_MOVE": Setting(
+        "fused",
+        ("all_to_all", "fused"),
+        "MX.1 (OWNER 2026-12-04, PK.1 fix 1), read per call (CALL-TIME, bringup/hooks.py batch_call_settings): how "
+        "MOE_HEAD_ORDER=free's shared expert (the head's columns scatter, [S/SP, H/TP]) reaches the owner rows on the "
+        "OWN_ROWS path (tt/moe_block_v2_adapter._own_rows). all_to_all = PB.7's: a TP all_to_all_async_generic (in 3 -> "
+        "out 2), to_layout(y_own), add. fused = one ttnn.bringup.ds41.moe_block.moe_tail program (fork option "
+        "MoEBlockConfig.shared_owner_tail, its owner-rows tail): each chip's column block of the other TP chips' owner "
+        "rows moves over the fabric into their landing buffer while the workers tilize y_own, then tilize(y_own) + se "
+        "(the same values and the same bf16 add: bits unchanged, placement-independent as the columns scatter). Both "
+        "run on the same free-order block (no other program changes); the source order (single path) is untouched. "
+        "Default all_to_all until the owner accepts the change",
+    ),
     "MOE_HEAD_ORDER": Setting(
         "packed",
         ("packed", "free", "source"),

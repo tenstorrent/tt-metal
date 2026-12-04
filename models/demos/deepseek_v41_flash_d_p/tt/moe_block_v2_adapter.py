@@ -164,6 +164,29 @@ def _host_routed(ck, layer: int, mesh, cfg):
     return flat_w, me.bfp4_stats
 
 
+_MOVE_FORCE = [None]  # (force_owner_move: runtime.compile warms both MOE_SHARED_OWNER_MOVE paths)
+
+
+class force_owner_move:
+    """Context: MOE_SHARED_OWNER_MOVE = ``value`` for the MoE calls inside, whatever the setting (runtime.compile warms
+    both values' programs: they depend on the chunk's shape only, MX.1)."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        self.prev = _MOVE_FORCE[0]
+        _MOVE_FORCE[0] = self.value
+
+    def __exit__(self, *a):
+        _MOVE_FORCE[0] = self.prev
+
+
+def owner_move() -> str:
+    """MOE_SHARED_OWNER_MOVE for this call (all_to_all / fused; force_owner_move first)."""
+    return _MOVE_FORCE[0] or settings.get("MOE_SHARED_OWNER_MOVE")
+
+
 def _lean_out(mesh, yt, se):
     """LEAN_PY=on (P.66): the load-time MoE output for yt's spec (tt/host_alloc.reserve_sites' "moe.out"), or None
     (legacy, no such buffer, or an add whose output dtype is not yt's)."""
@@ -290,6 +313,9 @@ class TtMoEBlockV2Layer:
         cfg.combine_snap = COMBINE_SNAP
         cfg.shared_scatter_columns = bool(cols)
         cfg.router_canonical_sum = bool(cols)
+        # MX.1: lets moe_tail run the owner-rows tail (MOE_SHARED_OWNER_MOVE=fused, chosen per call in _own_rows); it
+        # changes no other op's program, so one free-order block serves both values
+        cfg.shared_owner_tail = bool(cols)
         t0 = time.time()
         res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
         blk = MoEBlock(
@@ -611,6 +637,21 @@ class TtMoEBlockV2Layer:
         ttnn.deallocate(arena)
         se = head.shared_expert_output
         se_cols = getattr(blk, "_ds41_se_cols", False)
+        if se_cols and owner_move() == "fused":
+            # (MX.1: one moe_tail program - the se column blocks move to their owner chips while the workers tilize
+            # y_own, then tilize(y_own) + se: the all_to_all's, to_layout's and add's values, bits unchanged)
+            from . import host_alloc, lean
+
+            ob = host_alloc.out(self.mesh, "moe.out", x_own.shape, ttnn.bfloat16) if lean.ON[0] else None
+            out = mb.moe_tail(y_own, se, resources=blk.resources, row_blocks=1, output=ob)
+            if ob is not None:  # (DS41-149: hand on the pinned load-time object itself, never the op's new wrapper)
+                out = ob
+            assert (
+                tuple(out.shape)[-2:] == tuple(x_own.shape)[-2:]
+            ), f"MOE_SHARED_OWNER_MOVE=fused: owner rows {tuple(out.shape)}, x {tuple(x_own.shape)}"
+            if len(out.shape) != len(x_own.shape):
+                out = ttnn.reshape(out, x_own.shape)
+            return out
         if se_cols:  # (MOE_HEAD_ORDER=free: se [S/SP, H/TP] -> the chip's owner rows [S/(SP TP), H], as y_own's)
             se = ttnn.experimental.all_to_all_async_generic(
                 se, in_dim=3, out_dim=2, num_links=2, memory_config=DRAM, cluster_axis=TP_AXIS

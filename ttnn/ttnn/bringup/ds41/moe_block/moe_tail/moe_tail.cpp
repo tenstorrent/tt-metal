@@ -135,11 +135,22 @@ Tensor moe_tail(
         const auto& geometry = plan->geometry;
         params.kind = TailKind::AllToAll;
         params.all_to_all_plan = plan;
+        // (MoEBlockConfig.shared_owner_tail with the columns scatter: the owner-rows tail - the same plan, the blocks
+        // moved the other way; its landing buffer in place of the staging buffer)
+        params.owner_rows = config.shared_scatter_columns && config.shared_owner_tail;
+        TT_FATAL(
+            !config.shared_owner_tail || config.shared_scatter_columns,
+            "moe_tail: MoEBlockConfig.shared_owner_tail needs shared_scatter_columns (the head's columns scatter)");
+        TT_FATAL(
+            !params.owner_rows || (row_blocks == 1 && !inputs.actual_start.has_value() && !inputs.metadata.has_value()),
+            "moe_tail: the owner-rows tail runs one row block and every row (row_blocks {}, a span {})",
+            row_blocks,
+            inputs.actual_start.has_value() || inputs.metadata.has_value());
         // (the fence's arrival and ready words; the z-ready words are a per-call CB on the ports)
         inputs.arrival = resources.persistent_words("moe_tail/all_to_all_arrival", plan->port_union, 4);
         inputs.ready = resources.persistent_words("moe_tail/all_to_all_ready", plan->port_union, 4);
         inputs.staging = resources.persistent_tensor(
-            "moe_tail/all_to_all_staging",
+            params.owner_rows ? "moe_tail/owner_rows_landing" : "moe_tail/all_to_all_staging",
             tt::tt_metal::TensorSpec(
                 ttnn::Shape({1, 1, geometry.owned_rows, geometry.hidden_dim}),
                 tt::tt_metal::TensorLayout(

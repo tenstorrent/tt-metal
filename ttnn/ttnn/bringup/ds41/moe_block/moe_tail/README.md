@@ -31,6 +31,19 @@ One device operation (`ttnn::prim::moe_block_tail`), two program factories; one 
   staging buffer once the workers wrote a row tile, `port_fabric_sender` sends it over the fabric (2D multi-hop) into
   the destination chip's output, with an arrival count the destination waits for.
 
+**Owner rows** (`MoEBlockConfig.shared_owner_tail` with `shared_scatter_columns`, no latent; the all-to-all factory
+and plan, `MoETailParams.owner_rows`): `shared_expert` is the head's columns scatter `[S/SP, H/TP]` and the result is
+this chip's owner rows `[S/N, H]` = tilize(y_own) + the shared expert's values of those rows. The ports read their
+chip's column block of every other TP chip's owner rows from the shared expert (an earlier program's: no staging, no
+z-ready words) and send it into that chip's landing buffer (`moe_tail/owner_rows_landing`, persistent) with the
+all-to-all's runs, readies and arrival counts; a port whose arrivals are all in bumps the landed semaphore of the
+workers whose column block is another chip's. The workers (`owner_worker_reader`, `owner_tilize_add_compute`,
+`owner_worker_writer`) tilize up to `tilize_ahead` row tiles of y_own ahead (the move runs meanwhile), then add each row
+tile's shared expert (their own chip's block straight from the columns, the others' from the landing buffer through NoC
+1, the fabric routers' endpoint) and write the owner rows. The add is the all-to-all workers' (fp32_dest_acc_en off):
+the same bits as all_to_all_async_generic(in_dim 3, out_dim 2) + to_layout + ttnn.add (deepseek_v41_flash_d_p MX.1,
+tests/moe_block/test_shared_owner_tail.py). One row block, every row (no padded span).
+
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - engine cores (every grid column but the last, in pairs - one core per K half of the latent): the latent rows are
   gathered over TP straight into their L1 (`gather_port_*` in the last grid column), multicast along each row
@@ -46,6 +59,9 @@ A padded forward (moe_head's `actual_start` / `actual_end` or `metadata`): the a
 real row and writes zeros to the output's padding row tiles; the latent engine computes every row.
 
 ## Tests
+
+- `models/demos/deepseek_v41_flash_d_p/tests/moe_block/test_shared_owner_tail.py` (the owner-rows tail, 8x4, chunk
+  8192 / 5120): byte-equal to the all_to_all + to_layout + add path and to the host's owner rows, deterministic.
 
 - `tests/ttnn/unit_tests/operations/experimental/moe_block/test_moe_tail_lb.py` (a LoudBox, SP 2 x TP 4; GLM-5.3 and
   Kimi-K3): accuracy vs torch, determinism and traced device time.

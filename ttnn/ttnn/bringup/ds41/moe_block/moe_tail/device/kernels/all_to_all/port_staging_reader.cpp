@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // port_staging_reader: an all-to-all port's reader - its runs of every destination from staging into the staging CB
+// (owner_rows, MoEBlockConfig.shared_owner_tail: from the shared expert's columns, port_common.hpp)
 // Runs on: all-to-all port cores (plan.port_union; idle on a chip where the core is no port), RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
 //  - each row block: zeroes the block's z-ready words (CB_Z_READY, L1, a row tile's 16 B apart - the first CB on the
@@ -43,12 +44,14 @@ void kernel_main() {
     }
     constexpr uint32_t words_per_row_tile = 16 / sizeof(uint32_t);  // (a row tile's z-ready word: 16 B apart)
     for (uint32_t block = 0; block < row_blocks; ++block) {
-        for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
-            z_ready[words_per_row_tile * row_tile] = 0;
-        }
-        for (uint32_t worker = 0; worker < num_workers; ++worker) {
-            const uint32_t worker_xy = moe_block_args::arg(workers + worker);
-            noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
+        if constexpr (!owner_rows) {  // (owner rows: the source is an earlier program's - no z-ready words, no gate)
+            for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
+                z_ready[words_per_row_tile * row_tile] = 0;
+            }
+            for (uint32_t worker = 0; worker < num_workers; ++worker) {
+                const uint32_t worker_xy = moe_block_args::arg(workers + worker);
+                noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
+            }
         }
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
@@ -60,12 +63,17 @@ void kernel_main() {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
                 continue;  // (its workers neither wrote nor counted it)
             }
-            noc_semaphore_wait_min(
-                z_ready + words_per_row_tile * row_tile, num_workers);  // (every worker wrote this row tile)
+            if constexpr (!owner_rows) {
+                noc_semaphore_wait_min(
+                    z_ready + words_per_row_tile * row_tile, num_workers);  // (every worker wrote this row tile)
+            }
             for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                 const uint32_t entry = moe_block_args::arg(destinations + destination_index), position = entry & 0xFF,
                                part = (entry >> 8) & 3;
-                const uint32_t row_tile_first_page = row_tile * hidden_tiles + position * block_tiles;
+                // (staging: my row tile's block of the destination's columns; owner rows: the destination's owner
+                // row tile of my columns)
+                const uint32_t row_tile_first_page = owner_rows ? (position * owned_row_tiles + row_tile) * block_tiles
+                                                                : row_tile * hidden_tiles + position * block_tiles;
                 for_each_run(block_tiles, link, num_links, part, [&](uint32_t run_first_page, uint32_t pages) {
                     if (runs_in_group == 0) {
                         cb_reserve_back(staging_cb, pages_per_run * runs_per_group);

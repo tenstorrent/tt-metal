@@ -28,6 +28,9 @@ each op folder describe the ops; this fork adds only the deltas below (CHANGELOG
   #67450 (core d's block k in bank (d + k) % banks), so weight caches packed before stay valid.
 - `MoEBlockConfig.shared_scatter_columns` (False) and `router_canonical_sum` (False): the head's shared expert reduced by
   columns and the router's TP logits summed in chip order: a token row's bits independent of its TP chip.
+- `MoEBlockConfig.shared_owner_tail` (False): with shared_scatter_columns, moe_tail's owner-rows tail - the shared
+  expert's column blocks moved to their owner chips inside the tail while y_own is tilized, out = tilize(y_own) + the
+  owner rows (no separate TP all-to-all; bit-identical to all_to_all + to_layout + add). moe_tail/README.md.
 - common/mesh_chip_exchange: a single-host stand-in for main #66944's mesh chip exchange (not in this tree's main).
 - No core cap: main's plans keep the matmul cores within 110 a chip on a Galaxy (rule 18 of 2026-12-01); the fork's
   former set_max_grid is gone.

@@ -683,3 +683,47 @@
 - Per-chunk values (rule 20): no model change. The probe reads only. The proposed fixes move existing native sends
   between regions of the same kinds (runtime args), with the plan made from the chunk header's segment starts as today.
 - Re-run: see results/PK.2_report.md "Re-run" (raw json under /scratch/$USER/pk2/).
+
+## MX.1 (perf, OWNER 2026-12-04, PK.1 fix 1): the free-order shared expert onto its owner rows without the TP all_to_all
+
+- Expected saving (written before the code change). Today, per MoE layer on a packed chunk (PK.1 1x8k 51,200,
+  slowest chip): se all_to_all 35 us (93 us on the worst chip), to_layout(y_own) 51 us, add 19 us. The change
+  replaces all three with one moe_tail program (MOE_SHARED_OWNER_MOVE=fused: the se column blocks move to their owner
+  chips while the workers tilize y_own, then the add). Expected: device -0.6..-1.2 ms a chunk (20 layers x 30-60 us),
+  the same at every packing and history (the move is 1024 x 1280 bf16 a chip whatever the segments). Host: -40
+  launches a chunk (2 fewer a layer), ~-1..-2 ms of dispatch on a host-bound span.
+- Needs the full 21-layer model for the exposure probe (the move's exposure is only defined inside a real chunk);
+  the op's own byte-equality test runs on the mesh alone (no model).
+- Done: the move inside moe_tail (fork option MoEBlockConfig.shared_owner_tail, moe_tail's owner-rows tail; native
+  C++). Adapter: tt/moe_block_v2_adapter._own_rows takes it when the block is free-order and MOE_SHARED_OWNER_MOVE=fused
+  (`owner_move()`, `force_owner_move`). The free-order block always sets the option: it changes no other program, so
+  one block serves both values. Setting MOE_SHARED_OWNER_MOVE (all_to_all default until accepted, the owner's words)
+  is call-time (hooks batch_call_settings; batch_call_apply refreshes it in a frozen snapshot). runtime.compile runs
+  the first glued layout again with the other value, so both paths' programs are built at warm-up.
+- Why the tail and not the head or the combine: results/MX.1_report.md section 3. In short, the head's final sums sit on
+  matmul cores without fabric, the same bytes would go through the RS ports, and the head would end later. The combine
+  would hide the move, but it needs a new DRAM landing path and keeps to_layout + add.
+- Gotchas:
+  - DS41-149 hit again: with LEAN_PY the op must return the pinned "moe.out" object itself (`out = ob`). The op's new
+    wrapper of the same buffer was freed by ccl.dealloc downstream ("Input Tensor is not allocated" in the next
+    layer's moe_tail).
+  - DS41-492: a timing-only skip side changes the MoE's own time through the data (routing), unwritten or zero alike.
+    Use stamps and a same-values A/B.
+  - The box is Blackhole: the landing buffer is read on NoC 1, the fabric routers' endpoint (the cross-port stale read
+    the all-to-all factory's notes describe).
+- Measured (results/MX.1_report.md): the all_to_all's exposure 0.71-0.73 ms a chunk in all 16 cells (stamps, two
+  loads). Fused vs all_to_all: changed ops -0.6..-0.7 ms (median chip), chunk device -0.25..-2.56 ms (15 of 16 cells
+  lower), -40 launches. Op test byte-equal at 8192 / 5120.
+- Per-chunk values (rule 20): none. moe_tail's program depends on (mesh, chunk) only; no segment, position or slot
+  reaches it; addresses patch on a hit; persistent words re-arm every call.
+- Re-run: results/MX.1_report.md "Re-run".
+- Accuracy with MOE_SHARED_OWNER_MOVE=fused (gate --check --unit with DS41_MOE_SHARED_OWNER_MOVE=fused in the
+  environment; the request env carries it): determinism, chunk8192_reference, fast tier (26 segments, outputs 0) and
+  deep sweep (484 segments, outputs 0, served 0) PASS. orchestrator measure --task MX.1: no_rebuild and the 4 walls
+  rc 0.
+  - Gotcha: the fast tier's first try after the C++ rebuild failed only its 330 s wall (356 s, compile 93.9 s on a
+    cold JIT kernel cache; PF.4 had 375.8 s the same way). It passed at 136.4 s on the re-run.
+- Default: MOE_SHARED_OWNER_MOVE=all_to_all, as the owner's task text says ("the default until accepted"). The
+  orchestrator sets the value for both A/B sides. Accepting the change = flipping the Setting's default to fused.
+- Gate: `DS41_MOE_SHARED_OWNER_MOVE=fused gate MX.1 --check` PASS (219 metrics ok; err_layer / err_final / top5 within
+  their noise floors, no_rebuild 1, 0 builds after warm-up, determinism 0) on the final code.

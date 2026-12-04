@@ -18,7 +18,9 @@
 //   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (not the writer), kRowBlocks and the block strides of
 //     the buffers the kernel addresses, kSkipPadding
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
-//     sender also kOutputBlockStrideBytes), kSkipPadding
+//     sender also kOutputBlockStrideBytes), kSkipPadding, kOwnerRows, kHiddenTiles
+//   the owner-rows tail's workers (owner_worker_reader / owner_tilize_add_compute: kWorkerColumns, kTilizeAhead;
+//     owner_worker_writer: kWorkerColumns)
 //   the all-to-all's dataflow kernels also read the padded forward's names of moe_head_named_args
 //     (padded_forward_chunks, padded_forward_metadata: moe_head's padded_rows.hpp, shared by both ops)
 //
@@ -69,5 +71,11 @@ inline constexpr const char* kPagesPerRun = "pages_per_run";
 inline constexpr const char* kNumDramBanks = "num_dram_banks";
 inline constexpr const char* kRunsPerGroup = "runs_per_group";
 inline constexpr const char* kArrivalIncrementEvery = "arrival_increment_every";
+// the owner-rows tail (MoEBlockConfig.shared_owner_tail): 1 on the ports - the shared expert's column blocks into the
+// owner chips' landing buffers (no staging, no z-ready words); the hidden dim's tiles (a landing row tile's stride)
+inline constexpr const char* kOwnerRows = "owner_rows";
+inline constexpr const char* kHiddenTiles = "hidden_tiles";
+// the owner-rows workers: the row tiles of y_own tilized ahead of the adds (the reader's and the compute's schedule)
+inline constexpr const char* kTilizeAhead = "tilize_ahead";
 
 }  // namespace moe_tail_named_args

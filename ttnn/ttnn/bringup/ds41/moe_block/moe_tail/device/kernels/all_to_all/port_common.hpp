@@ -28,8 +28,15 @@ constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args
 constexpr uint32_t page_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kPageBytes);
 static_assert(page_bytes == moe_block_tiles::kBf16TileBytes, "the all-to-all moves bfloat16 tiles");
 // (all_to_all_cb::CB_Z_READY: the workers' z-ready words, the same address on workers and ports; the workers' zero-gate
-// semaphore id)
-constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0;
+// semaphore id; the owner-rows tail's landed semaphore id, on the workers and the ports)
+constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0, LANDED_SEM = 1;
+// the owner-rows tail (MoEBlockConfig.shared_owner_tail): the reader reads the shared expert's columns
+// [S/SP, H/TP] (block p: rows p owned_row_tiles .., every column of mine), the sender writes them into the
+// destination's landing buffer [S/N, H] (row tile t: my column block of it, t hidden_tiles + my_position block_tiles
+// ..); no staging and no z-ready words (the source is an earlier program's); a port's arrivals complete -> +1 on
+// LANDED_SEM of the workers of the other column blocks
+constexpr bool owner_rows = get_named_compile_time_arg_val(moe_tail_named_args::kOwnerRows) != 0;
+constexpr uint32_t hidden_tiles_of_row = get_named_compile_time_arg_val(moe_tail_named_args::kHiddenTiles);
 
 // a port's runs of a destination block's row tile: link `link` of num_links takes the bank offsets
 // bank_offset = link, link + num_links, .. (< min(num_dram_banks, block_tiles)); part 1 / 2 the first / second half of

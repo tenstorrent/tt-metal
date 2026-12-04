@@ -1143,7 +1143,8 @@ def batch_call_settings(env=None) -> tuple:
     # SDPA_HIST_READ (PF.2: tt/history_gather.stride, the gathered history's owner stride, read per gather / table
     # call, refreshed like POS_DYNAMIC; every buffer is allocated with room for either stride); SINGLE_IDS_READBACK
     # (PF.3: adapter._host_ids, read per chunk, refreshed like POS_DYNAMIC); PACKED_SEG_WRITES (PF.4: compressor
-    # write_lanes / history_gather owned packs, read per call, refreshed like POS_DYNAMIC)
+    # write_lanes / history_gather owned packs, read per call, refreshed like POS_DYNAMIC); MOE_SHARED_OWNER_MOVE (MX.1:
+    # moe_block_v2_adapter._own_rows, read per MoE call, refreshed like POS_DYNAMIC; one block serves both values)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1167,6 +1168,7 @@ def batch_call_settings(env=None) -> tuple:
         "SDPA_HIST_READ",
         "SINGLE_IDS_READBACK",
         "PACKED_SEG_WRITES",
+        "MOE_SHARED_OWNER_MOVE",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1187,6 +1189,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["SDPA_HIST_READ"] = _settings._read("SDPA_HIST_READ")  # PF.2: likewise
         _settings.snap["SINGLE_IDS_READBACK"] = _settings._read("SINGLE_IDS_READBACK")  # PF.3: likewise
         _settings.snap["PACKED_SEG_WRITES"] = _settings._read("PACKED_SEG_WRITES")  # PF.4: likewise
+        _settings.snap["MOE_SHARED_OWNER_MOVE"] = _settings._read("MOE_SHARED_OWNER_MOVE")  # MX.1: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")
