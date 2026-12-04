@@ -86,9 +86,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[0].unpack_B_dst,
         ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces),
         ckernel::make_tensor_shape_from_legacy(g0_face_r_dim, g0_num_faces));
-    _llk_unpack_tilize_init_wrapper_(formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, 1 /* ct_dim */, g0_tensor_shape);
+    _llk_unpack_tilize_init_wrapper_(formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, 1 /*ct_dim*/, g0_tensor_shape);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_A[0]), 0 /* tile_index */, formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, g0_block_ct, g0_tensor_shape);
+        L1_ADDRESS(params.buffer_A[0]), 0 /*tile_index*/, formats_array[0].unpack_A_src, formats_array[0].unpack_A_dst, g0_block_ct, g0_tensor_shape);
 
     // Wait until the run-0 packer has drained before touching unpacker state.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);

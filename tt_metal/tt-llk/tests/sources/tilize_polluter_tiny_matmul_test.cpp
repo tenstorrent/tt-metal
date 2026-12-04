@@ -65,7 +65,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].unpack_B_dst,
         pol_tensor_shape,
         pol_tensor_shape);
-    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /* ct_dim */, pol_tensor_shape);
+    _llk_unpack_tilize_init_wrapper_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /*ct_dim*/, pol_tensor_shape);
     // Read the regular operand B buffer (full 32x32 tile) as raw row-major input.
     _llk_unpack_tilize_wrapper_(
         L1_ADDRESS(params.buffer_B[0]),

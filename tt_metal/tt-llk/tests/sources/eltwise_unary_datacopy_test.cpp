@@ -48,7 +48,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
                 formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
             _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
+                0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
         }
         else
         {
@@ -94,7 +94,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t j = 0; j < BLOCK_CT_DIM; j++)
                         {
                             _llk_unpack_tilize_wrapper_(
-                                L1_ADDRESS(buffer_A[read_offset]), j, formats.unpack_A_src, formats.unpack_A_dst, 0 /* block_ct_dim */, tensor_shape);
+                                L1_ADDRESS(buffer_A[read_offset]), j, formats.unpack_A_src, formats.unpack_A_dst, 0 /*block_ct_dim*/, tensor_shape);
                         }
                     }
                 }

@@ -71,6 +71,7 @@ inline void _llk_unpack_tilize_mop_config_(const ckernel::TensorShape tensor_sha
  * @param tensor_shape: Tile geometry. Supported: 32x32, 16x32, 32x16, 16x16, and 1/2/4/8x32
  *        (face_r_dim < 16 only with one row of two faces). A tile one face wide (num_faces_c_dim == 1)
  *        is read with a 16-datum row stride, any other tile with a 32-datum one.
+ * @note Asserts face_r_dim < 16 only on 1/2/4/8x32.
  * @note Call @ref _llk_unpack_tilize_uninit_ after this function to revert the config it writes.
  * @ref _llk_unpack_tilize_ is the matching execute call.
  * @ref _llk_math_eltwise_unary_datacopy_init_ (DataCopyType::A2D) is the matching init on the math thread.
@@ -268,27 +269,26 @@ inline void _llk_unpack_tilize_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_tilize_", tensor_shape);
-    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
-    const std::uint32_t num_faces  = tensor_shape.total_num_faces();
-    const bool narrow_tile         = (tensor_shape.num_faces_c_dim == 1);
-    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(
+        tensor_shape.total_num_faces() == 1 || tensor_shape.total_num_faces() == 2 || tensor_shape.total_num_faces() == 4, "num_faces must be 1, 2, or 4");
+    // Read the face grid directly: a 1x1/1x2/2x1/2x2 grid gives num_faces_r_dim face-row loops and a tile
+    // num_faces_c_dim faces wide, so no per-tile face count or narrow-tile flag is needed.
+    const std::uint32_t face_r_dim      = tensor_shape.face_r_dim;
+    const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
     // In case of 32-bit numbers, we have to unpack into dest register
     // For integers, always unpack to dest. For Float32, only if unpack_dst_format is Float32 (lossless tilize mode)
     const bool unpack_to_dest = (unpack_src_format == to_underlying(DataFormat::UInt32)) || (unpack_src_format == to_underlying(DataFormat::Int32)) ||
                                 (unpack_dst_format == to_underlying(DataFormat::Float32));
 
-    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
-    // Each iteration unpacks 2 face_r_dimx16 faces (1st 0,1 2nd 2,3 unless tile is <=16x32)
-    // For narrow tile we unpack 1 face in each iteration
-    // For num_faces == 1 we unpack a single face per tile
-    // Offset address is in 16B words
+    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (num_faces_c_dim - 1);
+    // Each iteration unpacks one face row (1 or 2 faces). Offset address is in 16B words.
     // Datum count = tile_index*face_r_dim (/16 to get word count)
 
-    const std::uint32_t block_c_dim_16B   = block_ct_dim * (narrow_tile ? FACE_C_DIM / 16 : TILE_C_DIM / 16);
+    const std::uint32_t block_c_dim_16B   = block_ct_dim * num_faces_c_dim;
     std::uint32_t bot_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, face_r_dim * block_c_dim_16B); //*N rows / 16 to get 16B word aligned address
 
     // Program srcA and srcB base addresses
-    std::uint32_t num_loops = (num_faces == 1) ? 1 : (narrow_tile ? 2 : num_faces >> 1);
+    std::uint32_t num_loops = tensor_shape.num_faces_r_dim;
 
     if (!unpack_to_dest)
     {
@@ -399,6 +399,7 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const ckernel::TensorShape tensor_
  *        1/2/4/8x32 (face_r_dim < 16 only with one row of two faces). With zero_srcA only a single-face
  *        tile may be one face wide; see @ref _llk_unpack_tilizeA_B_mop_config_.
  * @param tensor_shape_b: Operand B tile geometry; only its face_r_dim is used.
+ * @note Asserts operand A face_r_dim < 16 only on 1/2/4/8x32.
  * @note Call @ref _llk_unpack_tilizeA_B_uninit_ after this function to revert the config it writes.
  * @ref _llk_unpack_tilizeA_B_ is the matching execute call.
  */
@@ -476,23 +477,23 @@ inline void _llk_unpack_tilizeA_B_(
     std::uint32_t block_ct_dim,
     const ckernel::TensorShape tensor_shape_a = ckernel::DEFAULT_TENSOR_SHAPE)
 {
-    const std::uint32_t face_r_dim = tensor_shape_a.face_r_dim;
-    const std::uint32_t num_faces  = tensor_shape_a.total_num_faces();
-    const bool narrow_tile         = (tensor_shape_a.num_faces_c_dim == 1);
-    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpA_src_format, tile_index_a) << (narrow_tile ? 0 : 1);
+    LLK_ASSERT(
+        tensor_shape_a.total_num_faces() == 1 || tensor_shape_a.total_num_faces() == 2 || tensor_shape_a.total_num_faces() == 4,
+        "num_faces must be 1, 2, or 4");
+    // Read the face grid directly, as in @ref _llk_unpack_tilize_; the face count is needed only for zero_srcA.
+    const std::uint32_t face_r_dim      = tensor_shape_a.face_r_dim;
+    const std::uint32_t num_faces_c_dim = tensor_shape_a.num_faces_c_dim;
+    const bool four_faces               = zero_srcA && (tensor_shape_a.total_num_faces() == MAX_NUM_FACES);
+    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpA_src_format, tile_index_a) << (num_faces_c_dim - 1);
 
-    // Each iteration unpacks 2 face_r_dimx16 faces (1st 0,1 2nd 2,3 unless tile is <=16x32)
-    // For narrow tile we unpack 1 face in each iteration
-    // Offset address is in 16B words
+    // Each iteration unpacks one face row (1 or 2 faces). Offset address is in 16B words.
     // Datum count = tile_index*face_r_dim (/16 to get word count)
 
-    const std::uint32_t block_c_dim_16B   = block_ct_dim * ((narrow_tile || (num_faces == 1)) ? FACE_C_DIM / 16 : TILE_C_DIM / 16);
+    const std::uint32_t block_c_dim_16B   = block_ct_dim * num_faces_c_dim;
     std::uint32_t bot_face_offset_address = SCALE_DATUM_SIZE(unpA_src_format, face_r_dim * block_c_dim_16B); //*N rows / 16 to get 16B word aligned address
 
     // Program srcA and srcB base addresses
-    // One loop for a 1-face tile, two single-face loops for a narrow tile, num_faces / 2 face-row loops otherwise.
-    std::uint32_t num_loops = (num_faces == 1) ? 1 : (narrow_tile ? 2 : num_faces / 2);
+    std::uint32_t num_loops = tensor_shape_a.num_faces_r_dim;
 
     // Clear z/w start counters for SrcB
     TTI_SETADCZW(UNP1, 0, 0, 0, 0, 0b1111);
@@ -507,7 +508,7 @@ inline void _llk_unpack_tilizeA_B_(
         // Clear z/w start counters
         if constexpr (zero_srcA)
         {
-            if (num_faces == 4 && n == 1)
+            if (four_faces && n == 1)
             {
                 TTI_SETADCZW(UNP0, 0, 0, 0, 0, 0b1011);
             }
@@ -536,14 +537,14 @@ inline void _llk_unpack_tilizeA_B_(
         // Run MOP
         if constexpr (zero_srcA)
         {
-            if (num_faces == 4 && n == 0)
+            if (four_faces && n == 0)
             {
                 TTI_UNPACR_NOP(p_srcs::SrcA, p_unpacr_nop::UNP_ZEROSRC);
             }
 
             ckernel::ckernel_template::run();
 
-            if (num_faces == 4 && n != 0)
+            if (four_faces && n != 0)
             {
                 TTI_UNPACR_NOP(p_srcs::SrcA, p_unpacr_nop::UNP_SET_DVALID);
                 TTI_UNPACR_NOP(p_srcs::SrcB, p_unpacr_nop::UNP_SET_DVALID);

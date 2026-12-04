@@ -117,8 +117,7 @@ UNPACK_FUNCTIONS = (
     "_llk_unpack_tilize_mop_config_",
     "_llk_unpack_tilize_",
     "_llk_unpack_tilize_uninit_",
-    # The tilizeA_B LLKs emit no TensorShape probe (no validate on that path; ttnn pool runs
-    # untested production shapes), so they are absent until the validate comes back.
+    # tilizeA_B LLKs have no validate, so they emit no probe.
 )
 
 # Predicate name used when seeding from a checked-in TRISC header.
