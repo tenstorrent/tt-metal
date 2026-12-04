@@ -2599,6 +2599,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* ablate = std::getenv("TT_SDPA_RING_ABLATE"); ablate != nullptr && *ablate != '\0') {
         defines["SDPA_RING_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
     }
+    if (const char* ra = std::getenv("TT_SDPA_RING_READER_ABLATE"); ra != nullptr && *ra != '\0') {
+        defines["SDPA_RING_READER_ABLATE"] = std::to_string(std::strtoul(ra, nullptr, 0));
+    }
     if (ring_joint_head_mcast_env() >= 2) {
         defines["RING_JOINT_DEFER_MCAST_FLUSH"] = "1";  // the multicast K / V injector overlaps its next DRAM read
     }
