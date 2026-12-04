@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsg]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsge]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsg])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsge])(\d+)", _mm.group(1)))
+            mrmod.MR["ne"] = _opts.get("e", 0)  # e<k>: k expert cores
             mrmod.MR["split"] = _opts.get("s", 0)
             mrmod.MR["hopg"] = _opts.get("g", 0xFE)
             mrmod.MR["ccols"] = _opts.get("c", 2)

@@ -55,7 +55,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "split": int(os.environ.get("MAGI2_MRING_SPLIT", "0")), "slots": int(os.environ.get("MAGI2_MRING_SLOTS", "4")),
       # expert deal groups: bit k = hop k starts a new deal (one weight read per expert and deal); 0xFE: a deal per
       # hop; 0xAA: {0}, {1, 2}, {3, 4}, {5, 6}, {7}
-      "hopg": int(os.environ.get("MAGI2_MRING_HOPG", str(0xFE)), 0)}  # fmt: skip
+      "hopg": int(os.environ.get("MAGI2_MRING_HOPG", str(0xFE)), 0),
+      # expert cores (core ids below it; 0: by ccols), the rest up to the senders combine
+      "ne": int(os.environ.get("MAGI2_MRING_NE", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -168,7 +170,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     c = expert_kernel.cfg()
     from .layers_magi2 import linear_fidelity
 
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["hopg"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -211,14 +213,24 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     gx, gy = grid.x, grid.y
     nsend = 2 * links
     split = int(bool(MR["split"]))
-    ce = gx - 1 - MR["ccols"]  # expert columns
-    ne = ce * gy
-    nc = (gx - 1 - ce) * gy + gy - nsend - split
-    expert_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(ce - 1, gy - 1))])
-    comb_cores = ttnn.CoreRangeSet([
-        ttnn.CoreRange(ttnn.CoreCoord(ce, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
-        ttnn.CoreRange(ttnn.CoreCoord(gx - 1, 0), ttnn.CoreCoord(gx - 1, gy - nsend - 1 - split)),
-    ])  # fmt: skip
+    # expert cores: the core ids x gy + y below ne (MR["ne"], else the first gx - 1 - ccols columns); combine cores: the
+    # ids from ne up to the senders / gate (both ranges contiguous in id order)
+    ne = MR["ne"] or (gx - 1 - MR["ccols"]) * gy
+    last = gx * gy - nsend - split  # first id of the gate / senders
+
+    def id_ranges(a, b):  # core ids [a, b) as column-major core ranges
+        out = []
+        while a < b:
+            x, y = divmod(a, gy)
+            y1 = min(gy, y + (b - a))
+            out.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y1 - 1)))
+            a += y1 - y
+        return ttnn.CoreRangeSet(out)
+
+    assert 0 < ne < last - 1, (ne, last)
+    nc = last - ne
+    expert_cores = id_ranges(0, ne)
+    comb_cores = id_ranges(ne, last)
     senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
     send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
     gate = ttnn.CoreCoord(gx - 1, gy - 1 - split * nsend)
@@ -302,7 +314,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
         ("RC_S", str(s_ring)), ("RC_C", str(rc)), ("RC_TS", str(ts)), ("RC_HL", str(hl)), ("RC_NC", str(nc)),
         ("RC_GRID_Y", str(gy)), ("RC_READY_SEM", str(SEM_AF)), ("RC_DONE_SEM", "5"), ("RC_L", str(links)),
         ("RC_LW", str(links)), ("RC_TILEOUT", "1"), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", "2"),
-        ("RC_MRING", "1"), ("RC_CBASE", str(ce * gy)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
+        ("RC_MRING", "1"), ("RC_CBASE", str(ne)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
