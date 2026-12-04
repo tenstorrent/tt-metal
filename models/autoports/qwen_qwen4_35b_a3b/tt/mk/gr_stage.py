@@ -360,7 +360,10 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
                C=cb("C", f, HV, True),
                HB=cb("HB", "bf16", rd.nh), UIN=cb("UIN", f, NQ, True), XB=cb("XB", "bf16", 1),
                YIN=cb("YIN", "bf16", 1),
-               G=b.cb(("gr", "G"), cores, "u32", 1, page_bytes=gbytes),
+               # G: used on the leader only (the other glue cores gather into the leader's); b.state["gr_g_alias"]: an
+               # alias key a preceding stage on the glue cores (PLE) shares it with (its use must end before the first
+               # n gather into the leader, i.e. before the leader's norm partials)
+               G=b.cb(("gr", "G"), cores, "u32", 1, page_bytes=gbytes, alias=b.state.get("gr_g_alias")),
                GT=b.cb(("gr", "GT"), cores, "u32", 1, page_bytes=64))  # fmt: skip
     cbs["R"] = b.cb_tensor(("gr", "R"), cores, f, tile_rows=32, fp32_dest=True)
     b.bind_cb(("gr", "R"), stream.r)
