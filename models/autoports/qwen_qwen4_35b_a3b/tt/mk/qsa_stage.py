@@ -259,6 +259,8 @@ class QsaStage:
             os.environ.get("QSA_DBG_NOGATHER") == "1"
         ):  # timing experiment: attention without its KV reads (wrong output)
             defines.append(("QSA_DBG_NOGATHER", "1"))
+        if os.environ.get("QSA_DBG_NOCOMPUTE") == "1":  # timing experiment: gathers only (wrong output)
+            defines.append(("QSA_DBG_NOCOMPUTE", "1"))
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":

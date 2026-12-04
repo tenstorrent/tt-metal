@@ -352,6 +352,28 @@ ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
 }
 
 ALWI void op_attend(uint32_t nch, bool masked, bool popq) {
+#if defined(QSA_DBG_NOCOMPUTE)
+    // timing experiment only (wrong output): consume the gathered chunks, emit uninitialized partials
+    cb_wait_front(CB_QA, 8);
+    for (uint32_t i = 0; i < nch; ++i) {
+        cb_wait_front(CB_KVRM, 16);
+        cb_pop_front(CB_KVRM, 16);
+    }
+    if (masked) {
+        cb_wait_front(CB_MASK, 1);
+        cb_pop_front(CB_MASK, 1);
+    }
+    cb_reserve_back(CB_MX, 1);
+    cb_push_back(CB_MX, 1);
+    cb_reserve_back(CB_L, 1);
+    cb_push_back(CB_L, 1);
+    cb_reserve_back(CB_O, 8);
+    cb_push_back(CB_O, 8);
+    if (popq) {
+        cb_pop_front(CB_QA, 8);
+    }
+    return;
+#endif
     tc_rewind(CB_KV);
     tc_rewind(CB_S);
     tc_rewind(CB_P);
