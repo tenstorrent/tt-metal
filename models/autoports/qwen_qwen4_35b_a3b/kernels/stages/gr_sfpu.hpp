@@ -175,6 +175,30 @@ inline void gr2_c() {
     }
 }
 
+// K-group partials (W_down x_local): chunk 0 += chunks 1 .. G-1, chunk 8 += chunks 9 .. 7 + G (INJ). A chunk is RB
+// planes (RB >= 2: plane-aligned).
+template <int RB, int G, int INJ>
+inline void gr2_gsum() {
+    static_assert(RB >= 2, "gr2_gsum: chunks are plane-aligned for RB >= 2");
+#pragma GCC unroll 1
+    for (int p = 0; p < RB; p++) {
+        sfpi::vFloat a = sfpi::dst_reg[p];
+#pragma GCC unroll 3
+        for (int g = 1; g < G; g++) {
+            a = a + sfpi::dst_reg[g * RB + p];
+        }
+        sfpi::dst_reg[p] = a;
+        if constexpr (INJ != 0) {
+            sfpi::vFloat c = sfpi::dst_reg[8 * RB + p];
+#pragma GCC unroll 3
+            for (int g = 1; g < G; g++) {
+                c = c + sfpi::dst_reg[(8 + g) * RB + p];
+            }
+            sfpi::dst_reg[8 * RB + p] = c;
+        }
+    }
+}
+
 // h = silu(d / 4) on planes [0, NPL) in place. Needs sigmoid_tile_init.
 template <int NPL>
 inline void gr2_h() {

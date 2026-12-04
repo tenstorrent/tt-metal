@@ -242,7 +242,8 @@ class _Glue(Stage):
                       NRECT=len(b.readers.rects), NRN=rd.nrn, TGT_F_STEP=lay.NG, GFREE_SEM=rd.gfree_sem,
                       TGT_GFREE=rd.tgt_gfree, LDONE_SEM=rd.ldone_sem, TGT_LDONE=rd.tgt_ldone,
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
-                      CB_DBG=cb.get("DBG", 0), CB_G=cb["G"])  # fmt: skip
+                      CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
+                      D_NT=rd.d_nt)  # fmt: skip
         if self.kind == "norm":
             f = rd.feeds["n"]
             wk, wt = rd.wait if rd.wait is not None else (None, 0)
@@ -254,6 +255,17 @@ class _Glue(Stage):
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
             c.update(FEED_KIND=0, VAL_SEM_BR=f["val_br"])
+            if rd.xl:  # the K groups' reader rectangles (gr.hpp xl_each)
+                rects = []
+                for g, _, _, rs in rd.mv_down.x_ranges(b):
+                    for x0, y0, x1, y1 in rs:
+                        a, z = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
+                        n = (x1 - x0 + 1) * (y1 - y0 + 1)
+                        rects.append((a[0] | a[1] << 8 | z[0] << 16 | z[1] << 24, n | g << 16 | int(a[0] <= lx) << 24))
+                assert len(rects) <= 16, rects
+                c["XL_NRECT"] = len(rects)
+                for i, (pw, qw) in enumerate(rects):
+                    c[f"XLR{i}"], c[f"XLN{i}"] = pw, qw
             return [Call("gr", "nc", "gr_norm_nc", c, rt=rt_n), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "tr", "gr_norm_tr", c, rt=rt2)]  # fmt: skip
         if self.kind == "mid":
@@ -324,7 +336,14 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     RB, NQ, NG, HV = lay.RB, lay.NQ, lay.NG, lay.HV
     assert HV == 1 or tr == 32, "two glue halves need 32-row landing tiles"
     rd.ni = max(1, NG * 256 // 4096)
-    rd.nd = -(-9 * 32 * RB // 1024)  # d: 9 chunks
+    # x_local W_down (matvec kgroups = 4, x_local): every reader computes one K group (2048 columns of n) and finds it
+    # at x landing tile 0 -> x_land 2048 wide instead of 8192 (TR 32: 128 KB, not 512); the 4 partials are summed in
+    # gr_mid. Default for B > 16 (TR 32); QMK_GR_XL = 0 / 1 overrides (needs RB >= 2)
+    xl_env = os.environ.get("QMK_GR_XL")
+    rd.xl = (HV == 2) if xl_env is None else (xl_env == "1")
+    assert not rd.xl or RB >= 2, "GR x_local needs RB >= 2"
+    rd.dg = 4 if rd.xl else 1
+    rd.nd = -(-(12 if rd.xl else 9) * 32 * RB // 1024)  # d: 9 chunks (x_local: h partials at 0..3, inj at 8..11)
     rd.nh = 1  # h: one chunk per core s < 8
     f = "fp32"
 
@@ -381,10 +400,10 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
 
     rd.feeds = {}
     # landing buffers of the matvec outputs ([TRB, 32] fp32 tiles)
-    rd.dland = b.l1_sharded(cores, [tr, 9 * 32], "fp32", tile_rows=tr)
+    rd.dland = b.l1_sharded(cores, [tr, rd.dg * 9 * 32], "fp32", tile_rows=tr)
     rd.uland = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
     b.add(_Glue(rd, "norm"))
-    rd.feeds["n"] = feed("n", HC * H, NG * rd.nrn)
+    rd.feeds["n"] = feed("n", HC * H // rd.dg, NG * rd.nrn)
     # n feed rounds: GFREE (every glue core, from the leader's NCRISC) and LDONE (leader, from its BRISC) per round but
     # the last
     rd.gfree_sem, rd.ldone_sem = b.sem(("gr_gfree",), cores), b.sem(("gr_ldone",), cores)
@@ -400,8 +419,12 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # compact OutL1 destinations (n0, n1, absolute): core s < 8: tiles s .. nd-1 (its h chunk s .. the inj tile,
     # contiguous); the others: the last tile (inj; unused without inj); tile n always lands at dland + n tb
     od.dests = [(s, nd, True) for s in range(8)] + [(nd - 1, nd, True)] * (NG - 8)
+    if rd.xl:  # group g's partial of tile n at dland tile g nd + n
+        od.dests = [[(g * nd + a, g * nd + nd, True) for g in range(rd.dg)] for a, _, _ in od.dests]
+    rd.d_nt = nd
+    kw = dict(kgroups=rd.dg, x_local=True) if rd.xl else {}
     rd.mv_down = b.add(Matvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32", out=od,
-                              fidelity=fidelity))  # fmt: skip
+                              fidelity=fidelity, **kw))  # fmt: skip
     rd.sem_d, rd.tgt_d = b.sem(od.sem_key, cores), od.targets[cores[0]]
     rd.feeds["h"] = feed("h", 256, 8)
     b.add(_Glue(rd, "mid"))

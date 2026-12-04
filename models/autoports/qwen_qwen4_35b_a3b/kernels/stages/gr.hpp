@@ -157,6 +157,53 @@ template <class C>
 FORCE_INLINE void leader_bcast(uint32_t ntiles, uint32_t val_sem) {
     leader_round<C>(0, 1, ntiles, val_sem);
 }
+// x_local (XL, matvec.x_local of W_down): the reader rectangles of K group g as compile-time words XLR<i> (NoC x0 | y0
+// << 8 | x1 << 16 | y1 << 24) and XLN<i> (cores | g << 16 | RISC << 24); f(x0, y0, x1, y1, n) on this RISC's rects of g
+template <class C, class F>
+FORCE_INLINE void xl_each(uint32_t g, F&& f) {
+    static_assert(C::XL_NRECT <= 16, "XL: at most 16 group rectangles");
+#define GR_XLR(I)                                                                    \
+    if constexpr (I < C::XL_NRECT) {                                                 \
+        constexpr uint32_t P = C::XLR##I, Q = C::XLN##I;                             \
+        if (((Q >> 16) & 0xFFu) == g && (Q >> 24) == MY_RISC) {                      \
+            f(P & 0xFFu, (P >> 8) & 0xFFu, (P >> 16) & 0xFFu, P >> 24, Q & 0xFFFFu); \
+        }                                                                            \
+    }
+    GR_XLR(0)
+    GR_XLR(1)
+    GR_XLR(2)
+    GR_XLR(3)
+    GR_XLR(4)
+    GR_XLR(5) GR_XLR(6) GR_XLR(7) GR_XLR(8) GR_XLR(9) GR_XLR(10) GR_XLR(11) GR_XLR(12) GR_XLR(13) GR_XLR(14) GR_XLR(15)
+#undef GR_XLR
+}
+// n feed, leader, round r of nr (gather buffer = the round's 256 / nr tiles). XL: K group g = tiles [64 g, 64 g + 64)
+// lands at x landing tile 0 of group g's rectangles only, whose epoch is set right after (they start on their group)
+template <class C>
+FORCE_INLINE void leader_round_n(uint32_t r, uint32_t nr, uint32_t val_sem) {
+    if constexpr (!C::XL) {
+        leader_round<C>(r, nr, 256 / nr, val_sem);
+    } else {
+        constexpr uint32_t TB = 32 * C::TRB * 2, GT = 256 / C::XL_G;
+        qmk::sem_wait_ge(C::SEM_F, C::TGT_F - (nr - 1 - r) * (C::TGT_F_STEP));
+        const uint32_t gpr = C::XL_G / nr;
+        for (uint32_t g = r * gpr; g < (r + 1) * gpr; g++) {
+            const uint32_t src = cb_base(C::CB_G) + (g - r * gpr) * GT * TB;
+            xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+                noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, C::X_LAND), GT * TB, n);
+            });
+        }
+        noc_async_write_barrier();
+        *qmk::sem_ptr(val_sem) = C::EPOCH;
+        for (uint32_t g = r * gpr; g < (r + 1) * gpr; g++) {
+            xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+                noc_semaphore_set_multicast(
+                    get_semaphore(val_sem), qmk::mcast_addr(x0, y0, x1, y1, get_semaphore(C::X_SEM)), n);
+            });
+        }
+        noc_async_write_barrier();
+    }
+}
 // x epoch semaphore := epoch on the reader rectangle cores of this RISC (val_sem: a local semaphore word used as the
 // source)
 template <class C>
@@ -244,7 +291,7 @@ FORCE_INLINE void gr_norm_nc() {
         noc_async_write_barrier();
         gather_done<C>();
         if (s == 0) {
-            leader_round<C>(r, NRN, GT, C::VAL_SEM);
+            leader_round_n<C>(r, NRN, C::VAL_SEM);
             if (r < NRN - 1) {
                 qmk::sem_wait_ge(C::LDONE_SEM, C::TGT_LDONE - (NRN - 1) + r + 1);  // the BRISC's east half
                 for (uint32_t i = 0; i < C::NG; i++) {
@@ -312,7 +359,7 @@ FORCE_INLINE void gr_feed_br() {
     if (arg<C>(0) == 0) {
         if constexpr (C::FEED_KIND == 0) {
             for (uint32_t r = 0; r < C::NRN; r++) {
-                leader_round<C>(r, C::NRN, 256 / C::NRN, C::VAL_SEM_BR);
+                leader_round_n<C>(r, C::NRN, C::VAL_SEM_BR);
                 if (r < C::NRN - 1) {
                     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::LDONE_SEM)), 1);
                 }
@@ -337,11 +384,14 @@ FORCE_INLINE void gr_mid_br() {
         cb_reserve_back(C::CB_DIN, C::ND);
         const uint32_t w = get_write_ptr(C::CB_DIN);
         const uint32_t d = C::D_LAND + half_off<C, 4>(v);
-        if (arg<C>(1)) {  // h core (s < 8): d chunk s (tile s of the landing) -> DIN chunk 0
-            to_flat<trh<C>(), C::RB, 4, TB>(w, d + arg<C>(0) * TB, 1);
-        }
-        if constexpr (C::INJECT) {
-            to_flat<trh<C>(), C::RB, 4, TB>(w + 8 * CH, d + 8 * TB, 1);
+        // D_G K-group partials (W_down x_local: group g's tile n at landing tile g D_NT + n) -> DIN chunks g / 8 + g
+        for (uint32_t g = 0; g < C::D_G; g++) {
+            if (arg<C>(1)) {  // h core (s < 8): d chunk s (tile s of the landing) -> DIN chunk g
+                to_flat<trh<C>(), C::RB, 4, TB>(w + g * CH, d + (g * C::D_NT + arg<C>(0)) * TB, 1);
+            }
+            if constexpr (C::INJECT) {
+                to_flat<trh<C>(), C::RB, 4, TB>(w + (8 + g) * CH, d + (g * C::D_NT + 8) * TB, 1);
+            }
         }
         noc_async_read_barrier();
         cb_push_back(C::CB_DIN, C::ND);
@@ -546,6 +596,10 @@ FORCE_INLINE void gr_mid_tr() {
         tile_regs_acquire();
         copy_n(C::CB_DIN, C::ND, 0);
         copy(C::CB_MM, 0, 6);
+        if constexpr (C::D_G > 1) {  // the K-group partials -> chunks 0 / 8
+            MATH((SFPU_UNARY_INIT(unused)));
+            GR_SFPU(gr2_gsum, (C::RB, C::D_G, C::INJECT));
+        }
         sigmoid_tile_init();  // + the reciprocal's constant (_sfpu_sigmoid_)
         if constexpr (C::INJECT) {
             GR_SFPU(gr2_c, (C::RB, 6, 7));
