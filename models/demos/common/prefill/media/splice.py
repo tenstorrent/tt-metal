@@ -69,7 +69,8 @@ class MediaSpliceBuffers:
         if fixed_height:
             # Row 0, then at most one slot per position an SP row holds.
             self._fixed_height = math.ceil((s_total // sp + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-            self.table = self.table_for(self._fixed_height)[0]
+            self.table, host, _ = self.table_for(self._fixed_height)
+            ttnn.copy_host_to_device_tensor(host, self.table)
 
     def _to_device(self, t, dtype, layout, dims):
         return ttnn.from_torch(
