@@ -147,16 +147,30 @@ def gr_cores(b: MkBuilder, B: int):
 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
-                    n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
+                    n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None,
+                    ple: dict | None = None) -> LayerHandle:  # fmt: skip
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
-    the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256)."""
+    the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256). ple (layer 1): dict(table=
+    PleTable, state=DecodeState, w=PleWeights[, nw=32, ncores=4]): the PLE stage first (r += PLE out), the attention
+    GR read waits for it; h.ple = the add_ple handle (DeviceState.apply_ple(h.ple) loads its conv ring)."""
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     use_l1_pool(b, l1_pool)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
+    wait = None
+    h.ple = None
+    if ple is not None:
+        from .ple_stage import add_ple
+
+        nw, nc = ple.get("nw", 32), ple.get("ncores", 4)
+        wk = free_cores(b, [PRODUCER] + lanes)
+        assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"
+        h.ple = add_ple(b, ple["table"], ple["state"], PRODUCER, wk[nw : nw + nc], wk[:nw], stream, ple["w"],
+                        wdtype=ple.get("wdtype", "bf8"))  # fmt: skip
+        wait = (h.ple.done_key, h.ple.done_target)
     # ---- attention half
-    rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)
+    rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID, wait=wait)
     in_buf = b.l1_sharded([PRODUCER], [tr, 97 * TILE], "bf16", tile_rows=tr)
     out_buf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1([PRODUCER], in_buf, "gdn_in")

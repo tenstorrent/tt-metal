@@ -117,11 +117,14 @@ def qsa_tensors(mesh, lw, cache: dict, B: int, steps: int):
 
 
 def run(args):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import QsaLayerWeights, build_qsa_layer
 
     ck = Checkpoint()
     mesh = open_mesh("torus")
     ok, report = True, []
+    table = None
     try:
         for L in args.layer:
             lw = None
@@ -145,8 +148,18 @@ def run(args):
                         st = None
                     else:
                         st = GdnLayerState.from_cache(mesh, lw.params, cache, B)
+                        ple = None
+                        if "ple.conv_state" in cache:  # layer 1: PLE first
+                            if table is None:
+                                table = PS.PleTable(mesh)
+                                print(f"PLE table upload {sum(table.upload_s):.0f} s", flush=True)
+                            ple = dict(table=table, state=HS.DecodeState(mesh), w=PS.PleWeights(ck))
                         h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
-                                            moe_ids=ids, tiny=args.tiny)  # fmt: skip
+                                            moe_ids=ids, tiny=args.tiny, ple=ple)  # fmt: skip
+                        if ple is not None:
+                            P = json.load(open(f"{gdir}/index.json"))["P"]
+                            tok_ids = json.load(open(f"{gdir}/index.json"))["token_ids"]
+                            PS.set_ring(h.ple, [PS.ring_rows(cache["ple.conv_state"], P)] * B)
                     worst = {}
 
                     def acc(k, mtr):
@@ -160,6 +173,11 @@ def run(args):
                     for t in range(args.steps):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
                         stream.set(rep(gold["stream_in"]))
+                        if h.__dict__.get("ple") is not None:
+                            p_ = P + t
+                            ple["state"].set(HS.DecodeState.rows([tok_ids[p_]] * B, [p_] * B,
+                                                                 [(tok_ids[p_ - 2], tok_ids[p_ - 1])] * B, [0] * B,
+                                                                 [0.0] * B, [32] * B, [1.0] * B))  # fmt: skip
                         if qsa:
                             pos = torch.full((1, 32), -1, dtype=torch.int32)
                             pos[0, :B] = npos + t
