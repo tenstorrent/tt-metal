@@ -282,6 +282,14 @@ constexpr TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_di
 }
 
 /**
+ * @brief @ref make_tensor_shape_from_legacy with a narrow_tile flag: a narrow tile is one face wide (32x16 or 16x16).
+ */
+constexpr TensorShape make_tensor_shape_from_legacy_narrow(const std::uint8_t face_r_dim, const std::uint8_t num_faces, const bool narrow_tile)
+{
+    return narrow_tile ? make_tensor_shape(face_r_dim, MAX_FACE_C_DIM, num_faces, 1 /*num_faces_c_dim*/) : make_tensor_shape_from_legacy(face_r_dim, num_faces);
+}
+
+/**
  * @brief Validates shapes for ops that depend on face positioning within a tile.
  *
  * Keep this conservative until larger TensorShape variants have coverage. A tile with more than one

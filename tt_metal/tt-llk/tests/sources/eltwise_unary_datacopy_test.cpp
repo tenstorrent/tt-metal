@@ -111,7 +111,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t j = 0; j < BLOCK_CT_DIM; j++)
                         {
                             _llk_unpack_tilize_wrapper_(
-                                L1_ADDRESS(buffer_A[read_offset]), j, formats.unpack_A_src, formats.unpack_A_dst, 0 /* block_ct_dim */, tensor_shape);
+                                L1_ADDRESS(buffer_A[read_offset]), j, formats.unpack_A_src, formats.unpack_A_dst, 0 /*block_ct_dim*/, tensor_shape);
                         }
                     }
                 }

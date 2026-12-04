@@ -60,7 +60,7 @@ def test_unpack_tilize_uninit_restore(
     dest_acc,
     num_faces,
 ):
-    # BH unpack_tilize does not support num_faces=1 (LLK asserts num_faces in {2, 4}).
+    # BH unpack_tilize does not support num_faces=1 (LLK asserts a 32-wide tile).
     # WH supports num_faces=1. Tracked in https://github.com/tenstorrent/tt-metal/issues/50707.
     if num_faces == 1 and get_chip_architecture() == ChipArchitecture.BLACKHOLE:
         pytest.skip(
