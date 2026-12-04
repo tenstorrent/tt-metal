@@ -25,14 +25,13 @@ class UnmodelledHardwareWarning(RuntimeWarning):
     """A hardware behaviour this golden knowingly does not reproduce."""
 
 
-#: Frames inside this package are internal plumbing. A warning raised in one of
-#: them is about something the caller outside the package asked for. Public
-#: because a test legitimately needs the same boundary this module reasons about.
-PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-
-#: The whole heavyweight golden, one level further out. Not the blame boundary,
-#: which stops at the blocks, but the scope a rule about this package covers.
-HEAVYWEIGHT_ROOT = os.path.dirname(PACKAGE_ROOT)
+#: Frames inside the heavyweight golden are internal plumbing. A warning raised
+#: in one of them is about something a caller outside it asked for, so the first
+#: frame out here is the one to blame. Public because the tests, and the lint
+#: that pushes warn sites at :func:`caller_stacklevel`, use the same boundary.
+HEAVYWEIGHT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+)
 
 
 def caller_stacklevel() -> int:
@@ -47,9 +46,10 @@ def caller_stacklevel() -> int:
     wrong nothing fails, the warning just points at the wrong file. See
     `README.md`, "Who a warning blames".
 
-    The boundary is the whole golden and not the blocks alone, so a warn site
-    in ``operations/`` blames its caller rather than itself. Stopping at the
-    blocks worked only while every warn site lived inside them.
+    The boundary is the whole golden and not the blocks alone. Stopping at the
+    blocks blamed the first ``operations/`` frame it reached, which is golden
+    internals rather than the caller, and a warn site outside the blocks blamed
+    its own line.
     """
     frame = inspect.currentframe()
     if frame is None:
