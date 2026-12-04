@@ -179,6 +179,26 @@ int east_anchor_of(const WeightLayout& w) {
 
 Geometry geometry(const WeightLayout& w) { return Geometry(east_anchor_of(w), w.gx, w.gy, w.co); }
 
+std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
+                                      int noc_w) {
+    const Geometry die = geometry(w);
+    const auto& ep = noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
+    std::vector<std::pair<XY, XY>> flows;
+    flows.reserve(readers.size());
+    for (const auto& [c, b] : readers) {
+        flows.emplace_back(die.ph(c), ep[b]);
+    }
+    const auto v = noc::assign_vcs(noc_w, flows);
+    std::map<uint32_t, uint32_t> out;
+    for (uint32_t b = 0; b < 8; ++b) {
+        auto it = v.find(ep[b]);
+        if (it != v.end()) {
+            out[b] = uint32_t(it->second);
+        }
+    }
+    return out;
+}
+
 std::string dtype_name(const WeightLayout& w) {
     return w.tb == 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
 }

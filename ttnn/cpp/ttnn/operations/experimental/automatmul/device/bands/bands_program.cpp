@@ -16,6 +16,7 @@
 #include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
 #include "bands_geometry.hpp"
+#include "../model/cost_bands.hpp"
 
 namespace ttnn::experimental::prim::automatmul::bands {
 
@@ -193,13 +194,22 @@ BandsProgram build_bands_program(
     }
     const uint32_t waddr = io.w_addr;
     std::map<Core, std::pair<const Group*, uint32_t>> member_of;
+    // ISR (2026-12-04): the weight readers' static request VC per bank from the program's request routes
+    // (cost::door_vcs = _cost_bands.door_vcs: no bank's requests queue behind another door's backlog on a shared VC)
+    std::vector<std::pair<Core, uint32_t>> vc_readers;
+    for (const auto& g : lay.groups) {
+        for (const auto& [bi, rd, partners] : wstream_readers(g, ks)) {
+            vc_readers.emplace_back(rd, g.strip.bank);
+        }
+    }
+    const auto vcs = cost::door_vcs(w, vc_readers, cfg.swap ? 1 : 0);
     for (const auto& g : lay.groups) {
         const auto& st = g.strip;
         std::vector<uint32_t> rows = st.row_stride ? std::vector<uint32_t>{st.w * w.tb, st.row_stride}
                                                    : std::vector<uint32_t>{0, 0};
         const uint32_t wb = kb * st.w * w.tb;
         const uint32_t Gw = chunk_blocks(NB, Dw.at(st.w), wb, 49152);
-        const uint32_t vc = st.bank & 3;
+        const uint32_t vc = vcs.at(st.bank);
         for (const auto& [bi, rd, partners] : wstream_readers(g, ks)) {
             const uint32_t row_b = st.row_stride ? st.row_stride : st.w * w.tb;
             const uint32_t off = st.off_tiles * w.tb + (ks > 1 ? bi * sh.Kt * row_b : 0);
