@@ -333,12 +333,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t chunk = 0; chunk < num_tile_chunks; chunk++)
                     {
-                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always;
-                        // within-face 16x16 and acc_to_dest only on the non-32-bit path, where the
-                        // unpacker does the whole 32x32 by itself (acc_to_dest with unpack_to_dest is
-                        // static_asserted out in llk_unpack_A.h). Re-run per chunk to stay in step with
-                        // the math thread's own re-init.
-                        _llk_unpack_A_init_<BroadcastType::NONE, !unpack_to_dest /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always, acc_to_dest
+                        // false, within-face 16x16 only on the non-32-bit path where the unpacker does the whole
+                        // 32x32 by itself. Re-run per chunk to stay in step with the math thread's own re-init.
+                        _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                             1 /* transpose_of_faces */,
                             unpack_to_dest ? 0 : 1 /* within_face_16x16_transpose */,
                             ckernel::DEFAULT_TENSOR_SHAPE,

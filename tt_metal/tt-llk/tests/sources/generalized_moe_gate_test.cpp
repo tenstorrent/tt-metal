@@ -181,14 +181,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             // transpose_tile: the 32x32 transpose is the unpacker's, both flags set.
                             //
-                            // acc_to_dest is true on the init and false on the call, which is the asymmetry
-                            // transpose_init/transpose_tile ship and neither value is arbitrary. The init ignores
-                            // it outright: the transpose_of_faces branch of the mop config never reads it. The
-                            // call does not -- acc_to_dest picks which unpacker's base address register receives
-                            // the L1 address, SEC0 (SrcA) when false and SEC1 (SrcB) when true. This mop issues
-                            // UNPACR on SrcA, so a true here would leave it unpacking whatever SEC0 last pointed
-                            // at, which is the id tile above.
-                            _llk_unpack_A_init_<BroadcastType::NONE, true /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                            // acc_to_dest is false on both init and call, matching transpose_init/transpose_tile.
+                            // The init ignores it (the transpose_of_faces mop branch never reads it); the call
+                            // needs false so SrcA's SEC0 base-address register, not SrcB's SEC1, gets the L1
+                            // address -- otherwise SrcA would unpack whatever SEC0 last pointed at, the id tile.
+                            _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                                 1 /* transpose_of_faces */, 1 /* within_face_16x16_transpose */, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
                             _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                                 L1_ADDRESS(input_a[0]), formats.unpack_A_src, formats.unpack_A_dst);
