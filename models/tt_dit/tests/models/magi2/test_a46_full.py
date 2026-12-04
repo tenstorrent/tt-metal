@@ -293,3 +293,76 @@ def test_full_ab(mesh_device):
     with open(os.path.join(out_dir, "full_ab.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     logger.info(f"FULL AB SUMMARY {json.dumps(summary, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(1200)
+def test_sdpa_sweep_full(mesh_device):
+    """Ring SDPA config sweep at full size, whole CFG step (both sequences, untraced): the auto config, then each
+    config in MAGI2_SDPA_SWEEP or a46_sdpa_sweep.txt ("q<rows>k<rows>[w<width>]", "+"-separated) fixed for every
+    layer: 1 warm-up + MAGI2_AB_REPS timed steps each, outputs vs auto (PCC), auto again at the end."""
+    import re
+
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+
+    spec = os.environ.get("MAGI2_SDPA_SWEEP", "")
+    f = os.path.join(os.path.dirname(__file__), "a46_sdpa_sweep.txt")
+    if not spec and os.path.exists(f):
+        with open(f) as fh:
+            spec = fh.read().strip()
+    names = [n for n in spec.replace("+", ",").split(",") if n]
+    if not names:
+        pytest.skip("set MAGI2_SDPA_SWEEP")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model = pipe.transformer
+    model.speculate, model.trace = False, False
+    pair, pair_rows, tv, ta = _full_inputs(pipe, model, seconds)
+    attns = [layer.attention for layer in model.block.layers]
+    dev = model.layout.mesh_device
+    g = dev.compute_with_storage_grid_size()
+    reps = int(os.environ.get("MAGI2_AB_REPS", "2"))
+
+    def step():
+        t0 = time.time()
+        out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, out
+
+    def auto():
+        for a in attns:
+            a.sdpa_auto, a._sdpa_configs = True, {}
+
+    def run():
+        step()
+        times = [round(step()[0], 4) for _ in range(reps)]
+        out = [tuple(t.clone() for t in o) for o in step()[1]]
+        return times, out
+
+    auto()
+    res = {}
+    t_auto, ref = run()
+    res["auto"] = {"s": t_auto, "grid": [g.x, g.y],
+                   "configs": {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.compute_with_storage_grid_size)]
+                               for r, (pc, _) in attns[0]._sdpa_configs.items()}}  # fmt: skip
+    logger.info(f"SDPA SWEEP auto {res['auto']}")
+    for name in names:
+        m = re.fullmatch(r"q(\d+)k(\d+)(?:w(\d+))?", name)
+        if not m:
+            res[name] = "bad name"
+            continue
+        q, k, w = int(m[1]), int(m[2]), m[3]
+        try:
+            pc, _, off = sdpa_setup(dev, q_chunk=q, k_chunk=k, reserve="row", worker=(int(w), g.y - 1) if w else None)
+            for a in attns:
+                a.sdpa_auto, a.program_config, a.ccl_offset = False, pc, off
+            t, out = run()
+            res[name] = {"s": t, "pcc_vs_auto": [round(_pcc(x, y), 6) for o1, o2 in zip(out, ref)
+                                                 for x, y in zip(o1, o2)]}  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - recorded
+            res[name] = f"err {type(e).__name__}: {str(e)[:160]}"
+        logger.info(f"SDPA SWEEP {name} {res[name]}")
+    auto()
+    res["auto_end"] = run()[0]
+    logger.info(f"SDPA SWEEP SUMMARY {json.dumps(res, default=str)}")
