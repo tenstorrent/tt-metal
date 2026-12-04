@@ -1,0 +1,87 @@
+{
+ "used": [
+  {
+   "id": "DS41-484",
+   "how": "the open fix it names (a one-segment packed chunk's history to single_gather) is what GE.3 re-implements; the entry now points to DS41-501",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-500",
+   "how": "judged the 1x8k walls with a seeded shuffled side order and 96 pairs a cell (test_op2_ab OP2_ORDER=shuffle), not fixed-order ABBA",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-495",
+   "how": "explains the extra device idle before each engine region's first step: region host calls after the engram wait land on a device with no backlog",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-442",
+   "how": "the engine begins at the engram wait (SINGLE_GATHER_AT=engram); its init overlaps the engram worker, so the cost seen is the per-region work after the wait",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-496",
+   "how": "GE.2's v2 host path is the base; expected engine host was taken from its per-call numbers",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-497",
+   "how": "OP.1's mesh-program engine (region 77 us, drain ~45 us a call) used as is; expected saving written from it",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the device-idle cost of a sub-device region on a device with no backlog: per region ~0.2-0.45 ms here, larger than DS41-495's 0.1 ms per switch; now DS41-501"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; no kernel or fork change"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "the gate's packed walls ran 1x8k, 4x2k and 8x1k with the change on (measure --part test rc 0). 4x1792s is not among this gate's units, and the change cannot reach it: PackedChunk.trivial is False for any multi-segment chunk"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every A/B cell in GE.3_report.md is reported steady and resumed (96 pairs each)"
+  }
+ ],
+ "cited_only": [
+  "DS41-501"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GE.3",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T22:32:21",
+  "head": "e94f1402d9f",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GE.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GE.3.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_op2_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
+  ]
+ }
+}
