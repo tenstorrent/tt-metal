@@ -37,7 +37,7 @@ def main():
         g.copier = PageCopier(mesh)
         g.timing = dict(state_copy_s=0.0, remaps=0)
         g.book = GC.SamplingBook(32)
-        g.pos, g.fresh, g.ple = [-1] * 32, {}, None
+        g.pos, g.fresh, g.ple, g.idle_at = [-1] * 32, {}, None, {}
         gl = [L for L in range(40) if L not in QSA_LAYERS]
         # GDN layer L -> QSA layer by group position (3 groups of 10 GDN layers over 10 attention slots)
         g.gdn_qsa = {L: QSA_LAYERS[i % 10] for i, L in enumerate(gl)}
@@ -67,7 +67,17 @@ def main():
             for c in range(nd):
                 conv, S = st.read_gdn(L, c)
                 if not (torch.equal(conv[6], ref[L][c][0][2]) and torch.equal(S[6], ref[L][c][1][2])):
-                    fails.append(f"round trip layer {L} chip {c}")
+                    fails.append(f"round trip layer {L} chip {c}: conv max err "
+                                 f"{(conv[6] - ref[L][c][0][2]).abs().max():.3g}, S max err "
+                                 f"{(S[6] - ref[L][c][1][2]).abs().max():.3g}")  # fmt: skip
+                    if L == gl[0] and c == 0:
+                        kvr = ttnn.to_torch(ttnn.get_device_tensors(st.qsa[g.gdn_qsa[L]]["kv"])[0])
+                        reg = (
+                            kvr.reshape(-1, 2048)[5 * 256 : 6 * 256].contiguous().view(torch.int32).view(torch.float32)
+                        )
+                        sv = reg.reshape(256, 1024)[:128].reshape(-1)
+                        print("[gen_dev] diag: region S head", sv[:6].tolist(), "ref", ref[L][c][1][2].reshape(-1)[:6].tolist(),
+                              "slot6", S[6].reshape(-1)[:6].tolist())  # fmt: skip
                 if not (torch.equal(conv[1], ref[L][c][0][1]) and torch.equal(S[7], ref[L][c][1][7])):
                     fails.append(f"neighbour slot changed layer {L} chip {c}")
                 ref[L][c][0][6], ref[L][c][1][6] = conv[6].clone(), S[6].clone()

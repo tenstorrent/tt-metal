@@ -69,8 +69,10 @@ class PageCopier:
     def __init__(self, mesh):
         self.mesh = mesh
         g = mesh.compute_with_storage_grid_size()
-        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
-        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+        # 16 cores (2 rows of 8): a state move is ~200 x 4 KiB pages, host runtime-arg work grows with the core count
+        nx, ny = min(8, int(g.x)), 2
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(ny) for x in range(nx)]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))])
         self.src_code = ksrc.inline_source(COPY_KERNEL)
         self.tables = {}
 
