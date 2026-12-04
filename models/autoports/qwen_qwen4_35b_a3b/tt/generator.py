@@ -324,7 +324,27 @@ class Qwen4Generator:
         PF = self.PF
         groups = self._groups(mamba_state) if mamba_state is not None else []
         ckpt_pos = getattr(mamba_state, "checkpoint_positions", None) if mamba_state is not None else None
-        out = []
+        out, admits = [], []
+        # the decode stack's L1 tensors are parked for the prefill (the prefill kernels' static CBs overlap them);
+        # QWEN4_PARK_L1=0 (with QWEN4_PREFILL_XP=loop) keeps them, for plumbing tests only
+        park = os.environ.get("QWEN4_PARK_L1", "1") == "1"
+        if park:
+            self.timing["park_s"] = self.timing.get("park_s", 0.0) + self.ds.park_l1()
+        try:
+            self._prefill_rows(tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate,
+                               out, admits)  # fmt: skip
+        finally:
+            if park:
+                t0 = time.time()
+                self.ds.restore_l1()
+                self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
+        for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
+            self._admit(*a)
+        return out
+
+    def _prefill_rows(self, tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate, out,
+                      admits):  # fmt: skip
+        PF = self.PF
         for i, (s0, e, slot) in enumerate(zip(starts, ends, slots)):
             t0 = time.time()
             self._set_bt_rows({slot: page_table[i]})
@@ -370,7 +390,7 @@ class Qwen4Generator:
                 if PLE_LAYER in layers:
                     self._keep_ple(wb, carry)
             if final:
-                self._admit(slot, e, ids, carry)
+                admits.append((slot, e, ids, carry))
                 if sampling is not None:
                     sp = sampling
                     self.book.admit(slot, sp.temperature[i], sp.top_k[i], sp.top_p[i], sp.seed[i])
@@ -381,7 +401,6 @@ class Qwen4Generator:
             out.append(lg)
             self.timing["prefill_rows"] += 1
             self.timing["prefill_s"] += time.time() - t0
-        return out
 
     def _keep_ple(self, block, carry):
         if carry.ple_conv is not None:
