@@ -1,12 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only guard for the ``Case`` dataclasses of the SFPU plot harnesses.
-
-Python 3.11+ ``dataclasses`` rejects a field default whose class is unhashable
-(``ValueError: mutable default ...``), and that fails collection of the whole
-module. On 3.11+ a reintroduced default already fails the import below; this
-applies the same rule so it is caught on older interpreters too."""
+"""Host-only guard: Python 3.11+ rejects unhashable ``Case`` defaults at import, so
+the same rule is checked here on any Python version."""
 
 from dataclasses import MISSING, fields
 
