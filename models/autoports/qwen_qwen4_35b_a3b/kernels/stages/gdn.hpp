@@ -120,8 +120,8 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         // trid 1: this core's state tiles (the bulk of the bytes; lands while the inputs are scattered)
         cb_reserve_back(C::CB_S, 4 * NV);
         const uint32_t s_l1 = get_write_ptr(C::CB_S);
-        noc_async_read_set_trid(1);
         for (uint32_t mi = 0; mi < ((GDN_ABL & 8) ? 0 : 4); mi++) {
+            noc_async_read_set_trid(4 + mi);  // per key-tile group: the compute starts pass 1 as each group lands
             for (uint32_t nl = 0; nl < NV; nl++) {
                 noc_async_read(
                     s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
@@ -252,9 +252,11 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
             noc_async_write_barrier();
             cb_push_back(C::CB_RECW, 2);
         }
-        noc_async_read_barrier_with_trid(1);
+        for (uint32_t mi = 0; mi < 4; mi++) {
+            noc_async_read_barrier_with_trid(4 + mi);
+            cb_push_back(C::CB_S, NV);
+        }
         GDN_STAMP_DM(3 + 3 * (j & 7));
-        cb_push_back(C::CB_S, 4 * NV);
     }
     noc_async_read_barrier();
 }
@@ -429,7 +431,6 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
         // ---- W1: prologue, prep, pass 1, mid
         cb_wait_front(C::CB_VEC, 1);
         cb_wait_front(C::CB_CONV, 2);
-        cb_wait_front(C::CB_S, 4 * NV);
         cb_reserve_back(C::CB_VEC2, 1);
         cb_reserve_back(C::CB_DELTA, 1);
         if constexpr (SPLIT > 1) {
@@ -450,6 +451,7 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
         GDN_M(MATH(
             (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_prep, (C::SCALE_BITS), 0, VectorMode::RC_custom))));
         for (uint32_t mi = 0; mi < 4; mi++) {
+            cb_wait_front(C::CB_S, (mi + 1) * NV);  // key-tile group mi landed (the reader pushes per group)
             copy_init(C::CB_S);
             for (uint32_t nl = 0; nl < NV; nl++) {
                 copy_tile(C::CB_S, mi * NV + nl, nl);
