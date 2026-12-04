@@ -137,20 +137,14 @@ def gaps(args, mesh, st, ds, B):
     ds.release()
 
 
-TIE_BOUND = 2 * 0.0095  # = test_mk_layer.TIE_BOUND: 2 x the largest router-logit error measured in test_mk_moe
-
-
 def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
     """tie-aware end-to-end gate (40 layers + head, B rows, teacher-forced steps): the device runs the programs one at
-    a time (host dispatch) and records every layer's top-8 experts; the fp32 reference (reference/model.py, from
-    cache_after_prefill) is re-run layer-major and, where the device's experts differ from its own top-8, follows the
-    device's routing iff the swapped pair is a near-tie in the reference's router logits (gap < TIE_BOUND) -- every
-    other mismatch is rejected (and fails). The device logits must match that reference: pcc > min_pcc per step, KL
-    mean < 0.01, top-1 equal at every step. Returns ok."""
-    import torch.nn.functional as F
+    a time (host dispatch) and records every layer's top-8 experts and the head logits; tests/tie_ref.py (ref_env: the
+    fp32 reference/model.py) re-runs the reference following the device's routing at near-ties only and gates the
+    logits. Returns (ok, result dict)."""
+    import os
+    import subprocess
 
-    from models.autoports.qwen_qwen4_35b_a3b.reference import model as RM
-    from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import topk_result
 
     T = args.steps
@@ -169,95 +163,15 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
             if kind == "layer":
                 dev_ids[(L, t)] = torch.as_tensor(topk_result(ds.handles[L].moe, B, 0)[0]).long()
         dev_logits.append(torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1))
-    # ---- fp32 reference following the device's near-tie flips
-    ck = Checkpoint()
-    cfg = RM.Cfg()
-    table = ck.ngram_table()
-    head = RM.Head(cfg, ck)
-    tid = torch.tensor(ids)
-    stream = head.embed_stream(tid[P : P + T])
-    flips, rejected = [], []
-    orig_moe = RM.moe
-    cur = {}
-
-    def moe_follow(cfg_, x, W, rec=None):
-        L, t = cur["L"], cur["t"]
-        logits = F.linear(x, W["mlp.gate.weight"])
-        probs = F.softmax(logits, dtype=torch.float, dim=-1)
-        ref_i = torch.topk(probs, cfg_.top_k, dim=-1)[1][0]
-        d = dev_ids[(L, t)]
-        if any(not torch.equal(torch.sort(d[r]).values, torch.sort(d[0]).values) for r in range(B)):
-            rejected.append(dict(layer=L, step=t, why="device rows differ"))
-        G = set(ref_i.tolist()) - set(d[0].tolist())
-        D = set(d[0].tolist()) - set(ref_i.tolist())
-        if not G:
-            return orig_moe(cfg_, x, W, rec)
-        lg = logits[0].double()
-        gap = max(float(lg[g]) for g in G) - min(float(lg[e]) for e in D)
-        (flips if gap < TIE_BOUND else rejected).append(dict(layer=L, step=t, ref_only=sorted(G), dev_only=sorted(D),
-                                                              gap=gap))  # fmt: skip
-        # follow the device's routing (fp32 experts, the reference's router probabilities over the device's ids)
-        p = "mlp."
-        se = p + "shared_expert."
-        shared = F.linear(F.silu(F.linear(x, W[se + "gate_proj.weight"])) * F.linear(x, W[se + "up_proj.weight"]),
-                          W[se + "down_proj.weight"])  # fmt: skip
-        ids_f = d[0]
-        w = probs[0, ids_f]
-        if cfg_.norm_topk:
-            w = w / w.sum()
-        gu, dn = W[p + "experts.gate_up_proj"], W[p + "experts.down_proj"]
-        routed = torch.zeros_like(x)
-        for e, we in zip(ids_f.tolist(), w):
-            g_, u_ = F.linear(x, gu[e]).chunk(2, dim=-1)
-            routed += F.linear(F.silu(g_) * u_, dn[e]) * we
-        sg = torch.sigmoid(F.linear(x, W[p + "shared_expert_gate.weight"]))
-        return routed + sg * shared
-
-    RM.moe = moe_follow
-    try:
-        for L in range(cfg.num_layers):
-            W = ck.layer(L)
-            c = torch.load(f"{gdir}/cache_after_prefill/layer_{L:02d}.pt")
-            s_ = {}
-            if "gdn.conv_state" in c:
-                s_["gdn"] = dict(conv=c["gdn.conv_state"].clone(), rec=c["gdn.rec_state"].clone())
-            if "qsa.k" in c:
-                s_["qsa"] = dict(k=c["qsa.k"].clone(), v=c["qsa.v"].clone(), ckeys=c["qsa.idx_ckeys"].clone(),
-                                 tail=c["qsa.idx_tail_raw"].clone())  # fmt: skip
-            if "ple.conv_state" in c:
-                s_["ple"] = dict(ctx=c["ple.ngram_ctx"].clone(), conv=c["ple.conv_state"].clone())
-            outs = []
-            for t in range(T):
-                cur.update(L=L, t=t)
-                outs.append(RM.run_layer(cfg, L, W, stream[t : t + 1], tid[P + t : P + t + 1], P + t, s_, table,
-                                         score_rows=[0]))  # fmt: skip
-            stream = torch.cat(outs)
-            del W
-    finally:
-        RM.moe = orig_moe
-    ref_logits = head.logits(stream)
-    ok = not rejected
-    kls = []
-    for t in range(T):
-        out, gl = dev_logits[t], ref_logits[t]
-        m = metrics(out, gl[None].expand(B, -1))
-        lp = torch.log_softmax(gl.double(), -1)
-        kl = max(float((lp.exp() * (lp - torch.log_softmax(out[u].double(), -1))).sum()) for u in range(B))
-        kls.append(kl)
-        top1 = all(int(out[u].argmax()) == int(gl.argmax()) for u in range(B))
-        gtop = int(fin["logits"][t + 1].argmax())
-        ok &= m[1] > args.min_pcc and top1
-        print(f"t={t} tie-aware: logits pcc {m[1]:.6f} gain {m[2]:.5f} KL {kl:.4g} top1 {'=' if top1 else '!='} "
-              f"ref {int(gl.argmax())} (unfollowed golden {gtop})", flush=True)  # fmt: skip
-    ok &= sum(kls) / T < 0.01
-    for f in flips:
-        print(f"  accepted near-tie flip: layer {f['layer']} step {f['step']} ref-only {f['ref_only']} device-only "
-              f"{f['dev_only']} gap {f['gap']:.4g} < {TIE_BOUND:.4g}", flush=True)  # fmt: skip
-    for f in rejected:
-        print(f"  REJECTED: {f}", flush=True)
-    print(f"tie-aware e2e: {len(flips)} accepted flips, {len(rejected)} rejected; KL mean {sum(kls) / T:.4g}; "
-          f"{'PASS' if ok else 'FAIL'}", flush=True)  # fmt: skip
-    return ok, dict(flips=flips, rejected=rejected, kl=kls)
+    out = args.tie_out
+    torch.save(dict(gdir=gdir, P=P, T=T, B=B, ids=dev_ids, logits=dev_logits, min_pcc=args.min_pcc), out)
+    rj = out + ".json"
+    if os.path.exists(rj):
+        os.remove(rj)
+    r = subprocess.run([os.environ.get("QWEN4_REF_PY", "/home/ubuntu/bringup/ref_env/bin/python"), "-m",
+                        "models.autoports.qwen_qwen4_35b_a3b.tests.tie_ref", out, "--json", rj])  # fmt: skip
+    res = json.load(open(rj)) if os.path.exists(rj) else dict(ok=False, error=f"tie_ref rc {r.returncode}")
+    return bool(res.get("ok")) and r.returncode == 0, res
 
 
 def per_layer(args, mesh, st, ds, gdir, layers, P, ids, B):
@@ -425,6 +339,7 @@ def main():
     p.add_argument("--min-pcc", type=float, default=0.999)
     p.add_argument("--cache", default=None)
     p.add_argument("--json", default=None)
+    p.add_argument("--tie-out", default="/tmp/qwen4_tie_dev.pt", help="--tie-e2e: device experts / logits file")
     p.add_argument(
         "--tie-e2e",
         action="store_true",
