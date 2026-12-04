@@ -1405,8 +1405,9 @@ def test_refiner_ab(mesh_device):
     passes (cond + uncond), and the velocity's PCC / max diff vs the first configuration."""
     spec = os.environ.get("MAGI2_RF_AB", "base:rf")  # ':' also (sbatch --export splits ',')
     # a queued job's list can be replaced by <stage>/workers/a45-refiner/ab_configs.txt (stage = MAGI2_OUTPUT/../..)
+    # (a51: MAGI2_AB_WORKER names the worker folder, default a45-refiner)
     ab_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
-                           "workers", "a45-refiner", "ab_configs.txt")  # fmt: skip
+                           "workers", os.environ.get("MAGI2_AB_WORKER", "a45-refiner"), "ab_configs.txt")  # fmt: skip
     if os.path.exists(ab_file) and os.environ.get("MAGI2_RF_AB_NOFILE") != "1":
         spec = open(ab_file).read().strip() or spec
     configs = re.split(r"[,:]", spec)
