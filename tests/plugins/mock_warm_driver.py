@@ -24,7 +24,8 @@ The capture never falls back to default board facts: without a capture there is 
 Options:
   --mock-warm-descriptor=<path>  use this descriptor (its .snapshot.yaml beside it) instead of a capture
   --mock-warm-dir=<dir>          the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
-  --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); then FINISH_GRACE_S for its build
+  --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); its batched build then runs to its end,
+                                 unless the tests do not stop within STOP_GRACE_S
 Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
 """
 
@@ -47,8 +48,9 @@ WARM_ARGS = [
     *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
 ]
 OPEN_FILES = 65536
-# After the warm's limit: how long the warm process may take to build what it queued before it is killed.
-FINISH_GRACE_S = 600
+# After the warm's limit: how long its tests may take to stop (the plugin then starts the batched build, which is let
+# run to its end: the real run would build those kernels itself). A warm whose tests do not stop is killed.
+STOP_GRACE_S = 120
 # How many of a failed warm's errors the job log names.
 ERRORS_SHOWN = 20
 
@@ -112,6 +114,16 @@ def _capture(config, warm_dir):
     return str(descriptor)
 
 
+def _build_started(process, marker, seconds):
+    """Whether, within `seconds`, the warm process starts its batched build (the plugin touches `marker`) or ends."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if marker.exists() or process.poll() is not None:
+            return True
+        time.sleep(1)
+    return marker.exists() or process.poll() is not None
+
+
 def _raise_open_file_limit():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = OPEN_FILES if hard == resource.RLIM_INFINITY else min(OPEN_FILES, hard)
@@ -125,6 +137,8 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
     env["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = descriptor
     env.pop("TT_VISIBLE_DEVICES", None)
     (warm_dir / "mock_warm.json").unlink(missing_ok=True)
+    build_started = warm_dir / "mock_warm.json.build_started"
+    build_started.unlink(missing_ok=True)
     # The files, not the node ids: a node id the warm process does not collect leaves that test out, not the warm.
     files = sorted({line.split("::", 1)[0] for line in ids_file.read_text().splitlines()})
     command = [sys.executable, "-m", "pytest", *files, *WARM_ARGS, f"--junitxml={warm_dir / 'junit.xml'}"]
@@ -146,14 +160,14 @@ def _run_warm(config, warm_dir, ids_file, descriptor):
             rc = process.wait(timeout=limit)
             ended = f"ended with rc {rc}" + ("" if rc in (0, 1) else " (crash or usage error)")
         except subprocess.TimeoutExpired:
-            # Interrupt the tests, not the compilers: pytest still ends the session, and the plugin builds what the
-            # tests so far queued.
+            # Interrupt the tests, not the compilers: the plugin stops after the current test and builds what the
+            # tests so far queued, however long that takes.
             process.send_signal(signal.SIGINT)
-            try:
-                process.wait(timeout=FINISH_GRACE_S)
+            if _build_started(process, build_started, STOP_GRACE_S):
+                process.wait()
                 ended = f"interrupted after {limit:.0f} s, then built what it had queued"
-            except subprocess.TimeoutExpired:
-                ended = f"timed out after {limit:.0f} s and {FINISH_GRACE_S} s more for its build"
+            else:
+                ended = f"interrupted after {limit:.0f} s; its tests did not stop within {STOP_GRACE_S} s: killed"
         finally:
             # The whole warm process group, also on a timeout or an interrupt of this process.
             if process.poll() is None:

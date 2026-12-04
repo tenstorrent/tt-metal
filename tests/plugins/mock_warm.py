@@ -13,7 +13,9 @@ On a MOCK cluster it turns the run into a cache warm:
                    (traceback.clear_frames) and it is NOT raised, so pytest never holds it; then gc.collect(1) at once,
                    while the body's objects are still young (a full collection is ~0.2 s per test), so the mock's
                    device memory is freed for the next test
-  sessionfinish    FinishQueuedBuilds(drop_queued=False): every queued kernel build, in one batch on all CPUs; then
+  SIGINT           sets session.shouldstop: the tests stop after the current one (a second SIGINT stops at once)
+  sessionfinish    FinishQueuedBuilds(drop_queued=False): every queued kernel build, in one batch on all CPUs (it
+                   touches <report>.build_started first, so the driver lets it finish); then
                    QueuedBuildsReport, EndDryRun, and the caught counts, so that a warm's "passed" is never read as a
                    real pass
 Without a mock every hook returns at once (one line says the plugin is inert), so a failing test still fails.
@@ -26,8 +28,10 @@ import collections
 import gc
 import json
 import os
+import signal
 import time
 import traceback
+from pathlib import Path
 
 import pytest
 
@@ -59,6 +63,16 @@ def pytest_sessionstart(session):
 
     ttnn._ttnn.device.BeginDryRun()
     _say(f"on (mock {os.environ['TT_METAL_MOCK_CLUSTER_DESC_PATH']}): BeginDryRun; failures are caught, not reported")
+
+    # The driver interrupts the warm at its limit. Stop after the current test instead of raising KeyboardInterrupt
+    # inside it: pytest would format every argument of every frame of the test (a tensor printed in full can take
+    # minutes). A second interrupt stops at once.
+    def stop_after_this_test(signum, frame):
+        if session.shouldstop:
+            signal.default_int_handler(signum, frame)
+        session.shouldstop = "interrupted at the mock warm's limit"
+
+    signal.signal(signal.SIGINT, stop_after_this_test)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -99,6 +113,11 @@ def pytest_sessionfinish(session, exitstatus):
     import ttnn
 
     device = ttnn._ttnn.device
+    out = session.config.getoption("mock_warm_report")
+    _say(f"batched build starts: {device.QueuedBuildsReport().get('listed')} kernel builds queued")
+    if out:
+        # Tells the driver the tests are over: it lets the build run to its end.
+        Path(out + ".build_started").touch()
     t0 = time.time()
     built = device.FinishQueuedBuilds(drop_queued=False)
     wall = time.time() - t0
@@ -115,7 +134,6 @@ def pytest_sessionfinish(session, exitstatus):
         f"caught in test bodies (NOT real outcomes): {dict(_caught)}; bodies {_body['tests']} in "
         f"{_body['seconds']:.1f} s; gc.collect(1) {_gc['calls']} calls {_gc['seconds']:.2f} s"
     )
-    out = session.config.getoption("mock_warm_report")
     if out:
         with open(out, "w") as f:
             json.dump(
