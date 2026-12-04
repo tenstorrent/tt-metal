@@ -1,0 +1,40 @@
+# Task 1302 notes (one file; read alone after a compact)
+
+Times PST, 2026-12-04.
+
+## Done
+- Step 1: clean-up commit f08d45a1ebf12d3838515acd790ec42a60e6e1cf on branch ttp/t1302-two-pass-shapes-cleanup-stale-comment-re
+  (parent 915bba64fe7a = origin/ltx-rt at 02:00). 3 files, +58 -49. Committed with SKIP=check-models-do-not-import-tests
+  (that hook fails on an LTX line that is on ltx-rt already, models/tt_dit/tools/diffvae_bench.py:756; LTX is stopped).
+  Four notes: (a) stale comment: done; (b) refine dropped by what the low-res stage decided (5th return value), not by
+  re-reading the request: done; (c) FRAME_AXIS in latent_upscaler_minimax_h3.py: done at lines 84 and 88, the slice/expand
+  at line 88 still positional (ponytail nit, left out); (d) two test leftovers: done.
+- Step 2: host tests 683 passed, 3 skipped (173.75 s; $TTP_RUN_DIR/out/clip-2.log); ttp checks --target origin/ltx-rt:
+  4 checks passed on f08d45a1ebf1; ponytail.json verdict pass on that head; ttp slop: no finding.
+  Reproduce-first: new test fails on base pipeline file (assert [4, 3] == [4]), passes on the head.
+- Rule line written before any clip: /home/smarton/fasth3/private/two-pass-shapes/RULE-MYSTIC10.txt
+  sha256 c0f5612e0090f4a84877536dc0f62e0055307edf43ef16de2169c2dd241eed9a (RULE-SHAPES.txt untouched, 3448eefafb49...).
+- Data folder /home/smarton/fasth3/data/t1302 (ledger #7263, ends 12-11): tree-f08d45a1ebf1, dit_cache and jit reflink copies
+  of t1253's, cases.json, frames. Job scripts in tt-project/t1302 (tp-commit 708b2cb5bfdd): prep1302.sh, run1302.sh,
+  chain1302.sh, blx04-submit.sh. Driver: t1253/drive_t1253.py unchanged (sha256 ffe141503d6e...).
+- Housekeeping: ledger 6475 and 6541 renewed to 2026-12-10 00:00 PST (hand-off line SC-H).
+
+## Device job
+- Chain m10 started 02:26 (ttp detach chain1302, rc file $TTP_RUN_DIR of run 4727: chain1302.rc; chain files
+  tt-project/t1302/m10.{state,log,results,ran,done}). blx04 job 615 submitted 02:26:48, place 1 behind job 614
+  (ltx-host, preemptable 25 min, began 02:24:56). LINE note sent 02:26:48.
+- Plan: ex4s-10-1344x768-f8-eu-s44-w, ...-eu-s44, ...-2p-s44-w, ...-2p-s44 (label v1tm025). Clips land in
+  /home/smarton/fasth3/data/t1302/out/v1tm025/ (<name>.yuv, .aud.npy, .json, renders.jsonl, done|stopped).
+- m10.done holds the chain's rc: 0 = plan kept. Exit 7 of a job = part kept, the chain submits one more (cap 2 jobs).
+
+## Next steps
+1. When m10.done exists: read tt-project/t1302/m10.results (tail) and the job's broker log
+   (/var/log/tt-device-broker/*_<id>.log): both arms rendered without error, the three two-pass lines.
+2. Step 4: fetch origin/ltx-rt; if the tip is still 915bba64fe7a push the head, else
+   git switch -c <branch>-land origin/ltx-rt + cherry-pick f08d45a1ebf1; ttp push --detach;
+   ttp note "landed: <sha> ..."; tt-project/harness/bin/ttp task FastH3 superseded 1253 68ead95632ea.
+3. Step 5: rows with tt-project/t1302/post1302.sh (copy of t1253's post scripts), VBench supporting row through
+   fasth3-score --list (detached), append the Mystic 10 s row to TABLE-SHAPES.txt (existing rows untouched), clips to
+   clips/ as mystic-10s-1344x768-..., note to sulphur (commit + row, under 4,000 chars, [Authored by AI]).
+4. Hand-off: SC-P, SC-C, SC-T, SC-D, SC-M, SC-N, SC-X, SC-H lines; cells: cleanup, host-tests, device-job,
+   mystic-10s-row, landed, note-sulphur; message = the deliverable for the user's chat.
