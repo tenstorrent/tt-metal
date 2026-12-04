@@ -149,6 +149,7 @@ def run(args):
             per_layer(args, mesh, st, ds, gdir, layers, P, ids, B)
             raise _Done
         worst = [0.0, 1.0, 0.0]
+        kls = []
         traced = False
         for t in range(args.steps):
             # QSA positions: the stack's first program copies them from the decode rows (no host write per step)
@@ -171,8 +172,11 @@ def run(args):
                 gl = fin["logits"][t + 1]
                 m = metrics(out, gl[None].expand(B, -1))
                 top1 = [int(out[u].argmax()) for u in range(B)]
-                print(f"   head: top1 {top1[:4]} golden {int(gl.argmax())} next_token {int(fin['next_token'][t])}",
-                      flush=True)  # fmt: skip
+                lp_g = torch.log_softmax(gl.double(), -1)
+                kl = [float((lp_g.exp() * (lp_g - torch.log_softmax(out[u].double(), -1))).sum()) for u in range(B)]
+                kls.append(max(kl))
+                print(f"   head: top1 {top1[:4]} golden {int(gl.argmax())} next_token {int(fin['next_token'][t])}; "
+                      f"KL(fp32 || dev) max over rows {max(kl):.4g}", flush=True)  # fmt: skip
                 ok &= all(v == int(gl.argmax()) for v in top1)
                 dm = 0.0  # each chip holds its own vocabulary slice: no cross-chip equality to check
             else:
@@ -187,6 +191,16 @@ def run(args):
             ok &= dm == 0  # NaN compares unequal: fails
         ok &= worst[1] > args.min_pcc
         res.update(worst_err=worst[0], worst_pcc=worst[1], worst_gain_dev=worst[2])
+        if kls:
+            res.update(kl=kls)
+            print(f"KL(fp32 || dev) per step: {' '.join(f'{v:.4g}' for v in kls)}; mean {sum(kls) / len(kls):.4g}",
+                  flush=True)  # fmt: skip
+        if args.time_pos is not None:  # timing at another context length: every slot's decode row at that position
+            tp = args.time_pos
+            st.decode.set(HS.DecodeState.rows([ids[P]] * B + [0] * (32 - B), [tp] * B + [0] * (32 - B),
+                                              [(ids[P - 2], ids[P - 1])] * B + [(0, 0)] * (32 - B),
+                                              list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
+            res["time_pos"] = tp
         # ---- timing (state keeps advancing: numbers only)
         n = args.time_iters
         ds.run()
@@ -239,6 +253,7 @@ def main():
     p.add_argument("--min-pcc", type=float, default=0.999)
     p.add_argument("--cache", default=None)
     p.add_argument("--json", default=None)
+    p.add_argument("--time-pos", type=int, default=None, help="timing with the decode rows at this position")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
     ok = run(p.parse_args())
