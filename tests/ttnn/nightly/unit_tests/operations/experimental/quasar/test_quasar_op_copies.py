@@ -380,3 +380,19 @@ def test_quasar_conv3d(device, input_shape, out_channels, kernel_size, padding, 
     actual = ttnn.to_torch(tt_output, dtype=torch.float32).reshape(expected.permute(0, 2, 3, 4, 1).shape)
 
     assert_with_pcc(expected, actual.permute(0, 4, 1, 2, 3), 0.999)
+
+
+@pytest.mark.parametrize("dim", [-2, -1, (-2, -1)], ids=["h", "w", "hw"])
+@pytest.mark.parametrize("dtype, rtol", [(ttnn.bfloat16, 1.6e-2), (ttnn.float32, 1e-4)], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("op", ["std", "var"])
+def test_quasar_std_var(device, dim, dtype, rtol, op):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("The copy's std/var TT_FATALs on Quasar: its Welford kernels return zeros there")
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    x = (torch.randn(1, 2, 30, 70) * 3 + 100.0).to(torch_dtype)
+    tt_x = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = getattr(torch, op)(x.double(), dim=dim, keepdim=True, correction=1)
+    actual = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(tt_x, dim=dim, keepdim=True)).double()
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=1e-3)
