@@ -1140,7 +1140,7 @@ class _FakeP:
     def exact_rows(self):
         return len(self.decoder) * 127 + 128
 
-    def begin_chunk(self, ids, lo, last=None):
+    def begin_chunk(self, ids, lo, last=None, valid=None):
         self.begins.append((lo, last))
 
     def embed(self, ids, lo):
