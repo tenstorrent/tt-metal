@@ -79,9 +79,11 @@ def run(args):
             m = metrics(out, g_out["stream_out"][t : t + 1].expand(B, -1))
             dm = max((ds.stream.get(c) - out).abs().max().item() for c in range(1, 4))
             worst = [max(worst[0], m[0]), min(worst[1], m[1]), max(worst[2], abs(m[2] - 1))]
+            if any(v != v for v in m):  # NaN fails
+                worst = [float("inf"), float("-inf"), float("inf")]
             print(f"t={t} {'trace' if traced else 'host '}: stream after layer {layers[-1]}: err {m[0]:.4g} pcc "
                   f"{m[1]:.6f} gain {m[2]:.5f} | chips differ {dm:.3g}", flush=True)  # fmt: skip
-            ok &= dm == 0
+            ok &= dm == 0  # NaN compares unequal: fails
         ok &= worst[1] > args.min_pcc
         res.update(worst_err=worst[0], worst_pcc=worst[1], worst_gain_dev=worst[2])
         # ---- timing (state keeps advancing: numbers only)
