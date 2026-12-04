@@ -144,14 +144,19 @@ def prepare_rows(tests: list[Test], edc: list[dict]):
             ch = t.chips[c]
             for b in ch.banks:
                 bank = ch.banks[b]
-                error_rate = bank.errors / bank.total_bytes * 1e6
+                # total_bytes is 0 when the log has mismatches for the bank but no DRAM_BW line.
+                error_rate = bank.errors / bank.total_bytes * 1e6 if bank.total_bytes else None
+                if error_rate is None:
+                    error_rate_text = "n/a" if bank.errors else "0"
+                else:
+                    error_rate_text = f"{error_rate:.2f}ppm" if error_rate else "0"
                 row = [
                     t.short_name,
                     ch.id,
                     ch.bdf,
                     b,
                     "OK" if bank.passed else "FAIL",
-                    f"{error_rate:.2f}ppm" if error_rate else "0",
+                    error_rate_text,
                     f"{bank.write_gbps:.2f}",
                     f"{bank.read_gbps:.2f}",
                     f"{bank.write_bpc:.2f}",
