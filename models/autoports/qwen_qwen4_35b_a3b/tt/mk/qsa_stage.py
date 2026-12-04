@@ -76,7 +76,7 @@ SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 # (name, dtype, page bytes, pages)
 CB_GROUPS = [
     [("XQK", FP32, 4096, 8), ("QIS", FP32, 4096, 4), ("S", FP32, 4096, CHMAX)],
-    [("XG", FP32, 4096, 8), ("SR", FP32, 4096, 2), ("P", FP32, 4096, CHMAX)],
+    [("XG", FP32, 4096, 8), ("SR", FP32, 4096, 4), ("P", FP32, 4096, CHMAX)],
     [("XV", FP32, 4096, 8), ("SC", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
     [("WQK", FP32, 4096, 8), ("KC", BF16, 2048, KC_PAGES), ("O", FP32, 4096, 8)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
@@ -163,7 +163,9 @@ class QsaStage:
         return ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=self.mesh,
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
 
-    def alloc(self, w: R.Weights, kv=None, kc=None, tail=None, bt=None, pos=None, x=None, debug_sel=True):
+    def alloc(
+        self, w: R.Weights, kv=None, kc=None, tail=None, bt=None, pos=None, x=None, debug_sel=True, debug_ts=False
+    ):
         """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device)."""
         n = self.ndev
         t = {}
@@ -181,6 +183,8 @@ class QsaStage:
         t["cst"] = self._put([const_tiles(w)] * n, FP32, ttnn.TILE_LAYOUT)
         t["x"] = put(x, (32, R.XW), FP32, ttnn.TILE_LAYOUT)
         t["out"] = self._zeros((32, 1024), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        if debug_ts:
+            t["ts"] = self._put([torch.zeros(64, 64, dtype=torch.int32)] * n, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         if debug_sel:
             t["sel"] = self._put([torch.zeros(32, 512, dtype=torch.int32)] * n, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         return t
@@ -205,6 +209,10 @@ class QsaStage:
                 ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
                 for name, dt, page, _ in g]))  # fmt: skip
         defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
+        if "ts" in t:
+            defines.append(("QSA_DEBUG_TS", "1"))
+        if "sel" in t:
+            defines.append(("QSA_DEBUG_SEL", "1"))
         xy = []
         for c in self.cores:
             v = self.mesh.worker_core_from_logical_core(c)
@@ -212,7 +220,8 @@ class QsaStage:
         addr = lambda k: int(t[k].buffer_address())  # noqa: E731
         base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
-                addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0]  # fmt: skip
+                addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
+                addr("ts") if "ts" in t else 0]  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base + xy
@@ -238,7 +247,7 @@ class QsaStage:
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
     def run(self, t: dict, loops: int = 1):
-        io = [t[k] for k in ("x", "kv", "kc", "tail", "bt", "pos", "rope", "cst", "out", "sel") if k in t]
+        io = [t[k] for k in ("x", "kv", "kc", "tail", "bt", "pos", "rope", "cst", "out", "sel", "ts") if k in t]
         ttnn.generic_op(io, self.program(t, loops))
         return t["out"]
 
@@ -390,7 +399,7 @@ def _make_qsa_mk():
                 oa, os_, otr, osem = addr("out"), 0, 32, 0
             NC = len(self.cores)
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
-                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem]  # fmt: skip
+                    addr("cst"), oa, self.max_blocks * 4, 1, 0, xs, xtr, xw[0], xw[1], os_, otr, osem, 0]  # fmt: skip
             xy = []
             for c in self.cores:
                 xy.append(nocw(c))

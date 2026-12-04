@@ -11,7 +11,8 @@
 //   OP_COMB {nst}:       the owner's combine of its user's partials (stacked 8 per tile: rows 4 p + h):
 //                        E = exp(m_p,h - M_h), W_s = W01 * E (row bcast), O = sum_s W_s O_s, l = sum_s W_s l_s,
 //                        out = O / l * sigmoid(gate) (bf16)
-// fp32 DST (half sync: 4 tiles per acquire); the fp32 CBs read by copy_tile are unpacked straight to DST.
+// fp32 DST (half sync: 4 tiles per acquire); the fp32 CBs read by copy_tile are unpacked straight to DST. Every SFPU op
+// runs on the top 16 rows only (VectorMode::R): the stage's rows are q heads 0-3, k (4), user rows 0-3 / row 0.
 #pragma once
 
 #include <cstdint>
@@ -69,15 +70,15 @@ ALWI void pack_to(uint32_t d, uint32_t cb) {
 }
 ALWI void sfmul(uint32_t a, uint32_t b, uint32_t o) {
     mul_binary_tile_init();
-    mul_binary_tile(a, b, o);
+    mul_binary_tile(a, b, o, VectorMode::R);
 }
 ALWI void sfadd(uint32_t a, uint32_t b, uint32_t o) {
     add_binary_tile_init();
-    add_binary_tile(a, b, o);
+    add_binary_tile(a, b, o, VectorMode::R);
 }
 ALWI void sfsub(uint32_t a, uint32_t b, uint32_t o) {
     sub_binary_tile_init();
-    sub_binary_tile(a, b, o);
+    sub_binary_tile(a, b, o, VectorMode::R);
 }
 
 // rows of cbx (nt tiles): x * rsqrt(mean(x^2) + eps) * w  -> nt tiles of out (reserved / pushed here)
@@ -96,10 +97,10 @@ ALWI void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint3
     sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
     sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(1);
     binop_with_scalar_tile_init();
-    mul_unary_tile(1, inv_n);
-    add_unary_tile(1, F_EPS);
+    mul_unary_tile(1, inv_n, VectorMode::R);
+    add_unary_tile(1, F_EPS, VectorMode::R);
     rsqrt_tile_init();
-    rsqrt_tile(1);
+    rsqrt_tile(1, VectorMode::R);
     tile_regs_commit();
     tile_regs_wait();
     pack_to(1, CB_TMP2);
@@ -112,7 +113,7 @@ ALWI void rmsnorm(uint32_t cbx, uint32_t cbw, uint32_t nt, uint32_t inv_n, uint3
         load(cbx, d, 0);
         load(CB_TMP2, 0, 1);
         sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
+        sfpu_mul_bcast_col(0, 1, VectorMode::R);
         load(cbw, d, 2);
         sfmul(0, 2, 0);
         tile_regs_commit();
@@ -221,7 +222,7 @@ ALWI void op_prologue(bool completing) {
             sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(0);
             binop_with_scalar_tile_init();
-            mul_unary_tile(0, F_QUARTER);
+            mul_unary_tile(0, F_QUARTER, VectorMode::R);
             tile_regs_commit();
             tile_regs_wait();
             pack_to(0, CB_TMP);
@@ -249,39 +250,70 @@ ALWI void op_prologue(bool completing) {
     cb_pop_front(CB_M4, 1);
 }
 
-ALWI void op_score(uint32_t n) {
+// n compressed-key tile rows, up to 4 per DST batch (never straddling the CB_KC ring end, as the BRISC fills it)
+ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
     cb_wait_front(CB_QIS, 4);
-    for (uint32_t i = 0; i < n; ++i) {
-        cb_wait_front(CB_KC, 4);
-        cb_reserve_back(CB_SR, 1);
+    uint32_t i = 0;
+    while (i < n) {
+        uint32_t m = n - i;
+        if (m > 4) {
+            m = 4;
+        }
+        const uint32_t room = (KC_PAGES - kc_rd) / 4;
+        if (m > room) {
+            m = room;
+        }
+        cb_wait_front(CB_KC, 4 * m);
+        tc_rewind(CB_SR);
+        cb_reserve_back(CB_SR, m);
         tile_regs_acquire();
         reconfig_data_format(CB_KC, CB_QIS);
         matmul_init(CB_QIS, CB_KC, 1);
-        for (uint32_t d = 0; d < 4; ++d) {
-            matmul_tiles(CB_QIS, CB_KC, d, d, 0);
+        for (uint32_t j = 0; j < m; ++j) {
+            for (uint32_t d = 0; d < 4; ++d) {
+                matmul_tiles(CB_QIS, CB_KC, d, 4 * j + d, j);
+            }
         }
         relu_tile_init();
-        relu_tile(0);
+        for (uint32_t j = 0; j < m; ++j) {
+            relu_tile(j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_SR);
+        pack_reconfig_data_format(CB_SR);
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, CB_SR);
+        }
         tile_regs_release();
-        cb_push_back(CB_SR, 1);
-        cb_pop_front(CB_KC, 4);
-        cb_wait_front(CB_SR, 1);
-        cb_reserve_back(CB_SC, 1);
+        cb_push_back(CB_SR, m);
+        cb_pop_front(CB_KC, 4 * m);
+        kc_rd = (kc_rd + 4 * m) % KC_PAGES;
+        cb_wait_front(CB_SR, m);
         tile_regs_acquire();
-        load(CB_SR, 0, 0);
+        reconfig_data_format_srca(CB_SR);
+        copy_init(CB_SR);
+        for (uint32_t j = 0; j < m; ++j) {
+            copy_tile(CB_SR, j, j);
+        }
         sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(0);
+        for (uint32_t j = 0; j < m; ++j) {
+            sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(j);
+        }
         binop_with_scalar_tile_init();
-        mul_unary_tile(0, F_INVSQRT128);
+        for (uint32_t j = 0; j < m; ++j) {
+            mul_unary_tile(j, F_INVSQRT128, VectorMode::R);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, CB_SC);
+        pack_reconfig_data_format(CB_SC);
+        for (uint32_t j = 0; j < m; ++j) {
+            cb_reserve_back(CB_SC, 1);
+            pack_tile(j, CB_SC);
+            cb_push_back(CB_SC, 1);
+        }
         tile_regs_release();
-        cb_push_back(CB_SC, 1);
-        cb_pop_front(CB_SR, 1);
+        cb_pop_front(CB_SR, m);
+        i += m;
     }
     cb_pop_front(CB_QIS, 4);
 }
@@ -333,7 +365,7 @@ ALWI void op_attend(uint32_t nch, bool masked) {
     for (uint32_t i = 1; i < nch; ++i) {
         load(CB_S, i, 1);
         binary_max_tile_init();
-        binary_max_tile(0, 1, 0);
+        binary_max_tile(0, 1, 0, VectorMode::R);
     }
     sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
     sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
@@ -351,9 +383,9 @@ ALWI void op_attend(uint32_t nch, bool masked) {
         load(CB_S, i, 0);
         load(CB_MX, 0, 1);
         sfpu_sub_bcast_col_init();
-        sfpu_sub_bcast_col(0, 1);
+        sfpu_sub_bcast_col(0, 1, VectorMode::R);
         exp_tile_init();
-        exp_tile(0);
+        exp_tile(0, VectorMode::R);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, CB_P);
@@ -421,7 +453,7 @@ ALWI void op_combine(uint32_t nst) {
         load(CB_MB, 0, 1);
         sfsub(0, 1, 0);
         exp_tile_init();
-        exp_tile(0);
+        exp_tile(0, VectorMode::R);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, CB_EW);
@@ -450,7 +482,7 @@ ALWI void op_combine(uint32_t nst) {
         matmul_tiles(CB_WS, CB_LST, s, s, 0);
     }
     recip_tile_init();
-    recip_tile(0);
+    recip_tile(0, VectorMode::R);
     tile_regs_commit();
     tile_regs_wait();
     pack_to(0, CB_LINV);
@@ -467,7 +499,7 @@ ALWI void op_combine(uint32_t nst) {
         }
         load(CB_LINV, 0, 1);
         sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
+        sfpu_mul_bcast_col(0, 1, VectorMode::R);
         load(CB_G, d, 1);
         sfmul(0, 1, 0);
         tile_regs_commit();
@@ -487,6 +519,7 @@ ALWI void op_combine(uint32_t nst) {
 }
 
 ALWI void qsa_trisc_loop() {
+    uint32_t kc_rd = 0;  // CB_KC ring position (tiles), as the BRISC's kc_wr
     for (;;) {
         cb_wait_front(CB_CMD, 1);
         const uint32_t op = read_tile_value(CB_CMD, 0, 0);
@@ -498,7 +531,7 @@ ALWI void qsa_trisc_loop() {
         } else if (op == OP_PRO) {
             op_prologue(a0 != 0);
         } else if (op == OP_SCORE) {
-            op_score(a0);
+            op_score(a0, kc_rd);
         } else if (op == OP_ATT) {
             op_attend(a0, a1 != 0);
         } else if (op == OP_COMB) {

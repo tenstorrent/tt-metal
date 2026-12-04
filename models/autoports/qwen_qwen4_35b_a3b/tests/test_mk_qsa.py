@@ -242,7 +242,7 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops):
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
     nd = st.ndev
     kc = torch.randn(num_blocks * 32, 128, generator=gen).bfloat16().float()  # random compressed keys (scores)
-    t = st.alloc(w, kc=[kc] * nd, bt=[bt] * nd, debug_sel=False)
+    t = st.alloc(w, kc=[kc] * nd, bt=[bt] * nd, debug_sel=False, debug_ts=True)
     pos = torch.full((1, 32), -1, dtype=torch.int32)
     pos[0, :B] = ctx
     st.write(t, "pos", [pos] * nd)
@@ -262,9 +262,61 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops):
     fl = floor_us(B, ctx)
     print(f"TIME B={B} ctx={ctx}: {us:.1f} us/step (single launch {res[1] * 1e6:.0f} us) floor {fl:.1f} us "
           f"-> {fl / us:.2f} of floor")  # fmt: skip
+    phase_report(st.read(t, "ts")[0], B, us)
     for v in t.values():
         ttnn.deallocate(v)
     return us, fl
+
+
+BR_MARKS = [
+    "start",
+    "prologue cmd",
+    "prologue done",
+    "barrier1",
+    "score issued",
+    "top-k done",
+    "barrier2",
+    "gathers",
+    "own:h1 in",
+    "own:h2 in",
+    "own:h3 in",
+    "own:tie reports",
+    "own:sel in",
+]
+NC_MARKS = [
+    "start",
+    "zeroed",
+    "prologue",
+    "barrier1",
+    "score",
+    "barrier2",
+    "partials sent",
+    "combine",
+    "pro:inputs",
+    "pro:k|v packed",
+    "pro:cache writes",
+    "pro:q packed",
+    "comb:partials in",
+    "comb:out packed",
+]
+
+
+def phase_report(ts, B, us):
+    """per phase: the latest core's arrival, relative to the earliest BRISC start (last loop of the timed program)"""
+    a = ts.reshape(64, 64).to(torch.int64) & 0xFFFFFFFF
+    br, nc = a[:, : len(BR_MARKS)], a[:, 32 : 32 + len(NC_MARKS)]
+    t0 = br[:, 0][br[:, 0] > 0].min()
+    rel = lambda v: [(int(x) - int(t0)) for x in v]  # noqa: E731
+    end = max(int(nc[:B, 7].max()), int(br[:, 7].max())) - int(t0)
+    scale = us / end if end > 0 else 0  # us per tick (calibrated: the step spans start .. last combine)
+    out = []
+    for name, col in [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)] + [
+        (f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)
+    ]:
+        v = [x for x in rel(col) if x >= 0 and x < 50 * end]
+        if v:
+            out.append(f"{name} {max(v) * scale:.1f}")
+    print(f"   phases (us, latest core; {end} ticks = {us:.1f} us): " + ", ".join(out))
 
 
 def main():

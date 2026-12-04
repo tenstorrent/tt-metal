@@ -40,6 +40,7 @@ constexpr uint32_t SCR_MISC = 23808;     // 256 B: report / M staging
 constexpr uint32_t SCR_PLAN_BR = 24064;  // Plan (BRISC)
 constexpr uint32_t SCR_PLAN_NC = 25216;  // Plan (NCRISC)
 constexpr uint32_t SCR_SEGS = 26368;     // NCRISC score segments (BMAX x 32 B)
+constexpr uint32_t SCR_TS = 27648;       // debug timestamps: BRISC words 0-31, NCRISC 32-63
 constexpr uint32_t SCR_BYTES = 28672;
 static_assert(sizeof(Plan) <= 1152, "plan scratch");
 // score scratch inside CB_KV (dead until the attention phase): keys (u32), candidates and selections (u16 indices),
@@ -62,6 +63,7 @@ struct DmArgs {
     uint32_t xw_sem, xw_target;  // core 0 waits semaphore xw_sem >= xw_target, then releases the owners (SEM_X)
     uint32_t osrc;               // NoC of the core receiving out tiles [o_tr, 32] bf16 (32 tiles at out_addr, L1)
     uint32_t o_tr, o_sem;        // ... then semaphore o_sem on that core += 1 from every owner core u < B
+    uint32_t ts_addr;            // debug: per-core phase timestamps of the last loop -> DRAM [NC, 64] u32 (0 = off)
 };
 
 FORCE_INLINE DmArgs read_args(uint32_t a0) {
@@ -88,7 +90,8 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.osrc = get_arg_val<uint32_t>(a0 + 19);
     a.o_tr = get_arg_val<uint32_t>(a0 + 20);
     a.o_sem = get_arg_val<uint32_t>(a0 + 21);
-    a.xy_arg0 = a0 + 22;
+    a.ts_addr = get_arg_val<uint32_t>(a0 + 22);
+    a.xy_arg0 = a0 + 23;
     return a;
 }
 
@@ -178,6 +181,24 @@ struct Ctx {
         }
     }
 };
+
+// debug timestamps (risc 0 = BRISC, 1 = NCRISC); compiled in only with QSA_DEBUG_TS (kernel text budget)
+#if defined(QSA_DEBUG_TS)
+FORCE_INLINE void ts_mark(const Ctx& x, uint32_t risc, uint32_t i) {
+    if (x.a.ts_addr != 0) {
+        w32(x.scr + SCR_TS)[32 * risc + i] = static_cast<uint32_t>(get_timestamp());
+    }
+}
+FORCE_INLINE void ts_flush(const Ctx& x, uint32_t risc) {
+    if (x.a.ts_addr != 0) {
+        noc_async_write(x.scr + SCR_TS + 128 * risc, dram(x.a.ts_addr, 256).get_noc_addr(x.a.me, 128 * risc), 128);
+        noc_async_write_barrier();
+    }
+}
+#else
+FORCE_INLINE void ts_mark(const Ctx&, uint32_t, uint32_t) {}
+FORCE_INLINE void ts_flush(const Ctx&, uint32_t) {}
+#endif
 
 // local semaphore helpers
 FORCE_INLINE volatile tt_l1_ptr uint32_t* sem(uint32_t id) {
@@ -319,16 +340,20 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
         noc_async_write_barrier();
     };
     sem_wait_ge(SEM_OWN, nc);
+    ts_mark(x, 0, 8);
     const uint32_t b1 = radix_pick(own + H1F, own + H1C, 32, krem);
     bcast(0, b1, krem);
     sem_wait_ge(SEM_OWN, 2 * nc);
+    ts_mark(x, 0, 9);
     const uint32_t b2 = radix_pick(own + H2F, own + H2C, 32, krem);
     bcast(1, b2, krem);
     sem_wait_ge(SEM_OWN, 3 * nc);
+    ts_mark(x, 0, 10);
     const uint32_t b3 = radix_pick(own + H3F, own + H3C, 64, krem);
     bcast(2, b3, krem);
     // tie round: krem keys equal to the threshold are taken, lowest group first (= contributor order)
     sem_wait_ge(SEM_OWN, 4 * nc);
+    ts_mark(x, 0, 11);
     uint32_t off = 0, rem = krem;
     for (uint32_t k = 0; k < nc; ++k) {
         const uint32_t ngt = own[HREP + 4 * k], neq = own[HREP + 4 * k + 1];
@@ -344,10 +369,13 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
     }
     noc_async_write_barrier();
     sem_wait_ge(SEM_OWN, 5 * nc);
+    ts_mark(x, 0, 12);
+#if defined(QSA_DEBUG_SEL)
     if (x.a.sel_addr != 0) {
         noc_async_write(x.scr + SCR_SEL, dram(x.a.sel_addr, 2048).get_noc_addr(u), 2048);
         noc_async_write_barrier();
     }
+#endif
 }
 
 // attention gathers of this core's chunks; one OP_ATT per partial
@@ -441,25 +469,33 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
     x.init(args);
     uint32_t nnc = 0;
     for (uint32_t it = 0; it < args.loops; ++it) {
+        ts_mark(x, 0, 0);
         x.load_plan(SCR_POS_BR, SCR_PLAN_BR);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
         if (own) {
             push_cmd(OP_PRO, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0);
         }
+        ts_mark(x, 0, 1);
         sem_wait_ge(SEM_NC, ++nnc);
+        ts_mark(x, 0, 2);
         global_barrier(x, ++x.nbar);
         sem_inc_local(SEM_BR);
+        ts_mark(x, 0, 3);
         if (p.any_sparse) {
             br_score(x);
+            ts_mark(x, 0, 4);
             if (own && p.u[x.a.me].sparse) {
                 br_coordinate(x, x.a.me);
             }
+            ts_mark(x, 0, 5);
             sem_wait_ge(SEM_NC, ++nnc);
             global_barrier(x, ++x.nbar);
             sem_inc_local(SEM_BR);
+            ts_mark(x, 0, 6);
         }
         br_attend(x);
+        ts_mark(x, 0, 7);
         if (own) {
             push_cmd(OP_COMB, (p.nparts(x.a.me) + 7) / 8);
         }
@@ -472,6 +508,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         }
     }
     push_cmd(OP_END, 0);
+    ts_flush(x, 0);
 }
 #endif  // COMPILE_FOR_BRISC
 
@@ -580,6 +617,7 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
     cb_push_back(CB_WQK, 8);
     cb_push_back(CB_WIX, 4);
     cb_push_back(CB_M4, 1);
+    ts_mark(x, 1, 8);
     if (comp) {
         cb_push_back(CB_XCM, 4);
         cb_push_back(CB_WKC, 4);
@@ -590,6 +628,7 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
     // cache row: k = row 4 of QK16, v = row 0 of V16 (bf16)
     cb_wait_front(CB_QK16, 8);
     cb_wait_front(CB_V16, 8);
+    ts_mark(x, 1, 9);
     const uint32_t qk16 = get_read_ptr(CB_QK16), v16 = get_read_ptr(CB_V16);
     for (uint32_t d = 0; d < 8; ++d) {
         for (uint32_t h = 0; h < 2; ++h) {
@@ -626,10 +665,12 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
         cb_pop_front(CB_KC16, 4);
     }
     // the persistent outputs are packed before anyone reads them
+    ts_mark(x, 1, 10);
     cb_wait_front(CB_Q32, 8);
     cb_wait_front(CB_QI, 4);
     cb_wait_front(CB_G, 8);
     noc_async_write_barrier();
+    ts_mark(x, 1, 11);
 }
 
 // segment of this core's score range
@@ -683,11 +724,11 @@ FORCE_INLINE void nc_score(Ctx& x) {
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
     Seg* seg = reinterpret_cast<Seg*>(x.scr + SCR_SEGS);
     uint32_t nseg = 0, koff = 0, trl = 0;
-    volatile tt_l1_ptr uint32_t* keys = w32(x.kvb + KV_KEYS);
-    volatile tt_l1_ptr uint16_t* cand = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(x.kvb + KV_CAND);
-    volatile tt_l1_ptr uint16_t* seli = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(x.kvb + KV_SELI);
-    volatile tt_l1_ptr uint32_t* h = w32(x.scr + SCR_HIST);
-    volatile tt_l1_ptr uint32_t* hc = h + 2048;
+    uint32_t* keys = reinterpret_cast<uint32_t*>(x.kvb + KV_KEYS);  // NCRISC-private: plain (cacheable) accesses
+    uint16_t* cand = reinterpret_cast<uint16_t*>(x.kvb + KV_CAND);
+    uint16_t* seli = reinterpret_cast<uint16_t*>(x.kvb + KV_SELI);
+    uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
+    uint32_t* hc = h + 2048;
     // extraction: keys of each segment, round-1 histogram (digit = bits 30..21), sent per segment
     for (uint32_t t = lo; t < hi;) {
         const uint32_t u = p.user_of_tr(t);
@@ -878,6 +919,7 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     const uint32_t P = p.nparts(u);
     sem_wait_ge(SEM_PART, P);
+    ts_mark(x, 1, 12);
     volatile tt_l1_ptr uint32_t* mst = w32(cb_base(CB_MST));
     uint32_t best[4] = {0, 0, 0, 0};
     for (uint32_t q = 0; q < P; ++q) {
@@ -904,6 +946,7 @@ FORCE_INLINE void nc_combine(Ctx& x, uint32_t u) {
     cb_push_back(CB_OST, 8 * MAXSTACK);
     // output row u: [head h | 256] bf16 from rows 0-3 of the 8 output tiles
     cb_wait_front(CB_OUT, 8);
+    ts_mark(x, 1, 13);
     const uint32_t o = get_read_ptr(CB_OUT);
     for (uint32_t hh = 0; hh < 4; ++hh) {
         for (uint32_t d = 0; d < 8; ++d) {
@@ -941,6 +984,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
     noc_async_read_barrier();
     uint32_t nbr = 0;
     for (uint32_t it = 0; it < args.loops; ++it) {
+        ts_mark(x, 1, 0);
         x.load_plan(SCR_POS_NC, SCR_PLAN_NC);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
@@ -974,20 +1018,27 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
                 sem_wait_ge(SEM_X, it + 1);
             }
         }
+        ts_mark(x, 1, 1);
         if (own) {
             cb_push_back(CB_W01, 1);
             nc_prologue(x, x.a.me);
         }
+        ts_mark(x, 1, 2);
         sem_inc_local(SEM_NC);
         sem_wait_ge(SEM_BR, ++nbr);
+        ts_mark(x, 1, 3);
         if (p.any_sparse) {
             nc_score(x);
+            ts_mark(x, 1, 4);
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
         }
+        ts_mark(x, 1, 5);
         nc_attend(x);
+        ts_mark(x, 1, 6);
         if (own) {
             nc_combine(x, x.a.me);
+            ts_mark(x, 1, 7);
             cb_pop_front(CB_Q32, 8);
             cb_pop_front(CB_QI, 4);
         }
@@ -1000,6 +1051,7 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             sem_wait_ge(SEM_BR, ++nbr);
         }
     }
+    ts_flush(x, 1);
 }
 #endif  // COMPILE_FOR_NCRISC
 
