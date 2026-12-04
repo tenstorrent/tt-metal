@@ -391,16 +391,31 @@ void py_module(nb::module_& mod) {
     mod.def(
         "copy_host_to_device_tensor_regions",
         [](ttnn::Tensor& device_tensor,
-           const std::vector<std::tuple<
-               tt::tt_metal::distributed::MeshCoordinate,
-               uint64_t,
-               nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>>& writes,
+           const std::vector<
+               std::tuple<tt::tt_metal::distributed::MeshCoordinate, uint64_t, nb::ndarray<nb::ro, nb::device::cpu>>>&
+               writes,
            bool blocking,
            const std::optional<QueueId>& cq_id) {
             std::vector<ttnn::experimental::region_write::TensorRegionWrite> regions;
             regions.reserve(writes.size());
             for (const auto& [coord, byte_offset, data] : writes) {
-                regions.push_back({coord, byte_offset, {static_cast<const std::byte*>(data.data()), data.nbytes()}});
+                const auto* bytes = static_cast<const std::byte*>(data.data());
+                bool contiguous = true;
+                int64_t expected = 1;
+                for (int64_t i = int64_t(data.ndim()) - 1; i >= 0; --i) {
+                    contiguous = contiguous && (data.shape(i) == 1 || data.stride(i) == expected);
+                    expected *= int64_t(data.shape(i));
+                }
+                if (contiguous || data.nbytes() == 0) {
+                    regions.push_back({coord, byte_offset, {bytes, data.nbytes()}});
+                    continue;
+                }
+                TT_FATAL(
+                    data.ndim() == 2 && data.stride(1) == 1 && data.stride(0) > int64_t(data.shape(1)),
+                    "A region write takes a contiguous array, or a 2-D array of contiguous rows");
+                const uint64_t pitch = data.stride(0) * data.itemsize();
+                const uint64_t size = (data.shape(0) - 1) * pitch + data.shape(1) * data.itemsize();
+                regions.push_back({coord, byte_offset, {bytes, size}, pitch});
             }
             ttnn::experimental::region_write::write_tensor_regions(device_tensor, regions, blocking, cq_id);
         },
@@ -413,16 +428,18 @@ void py_module(nb::module_& mod) {
         R"doc(
         Copies host buffers into page-aligned regions of an interleaved device tensor, per device. Fast dispatch only.
 
-        Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. Offset and size
-        must be whole pages (for the ROW_MAJOR tensors it is tested with, one row), the region must fit inside that
-        device's part, and the coordinate must be one of the tensor's devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
+        Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. A 2-D buffer
+        whose rows are apart in memory, like a column slice ``rows[:, a:b]``, goes one row per page, the rows
+        consecutive on the device. Offset and size must be whole pages (for the ROW_MAJOR tensors it is tested with,
+        one row), the region must fit inside that device's part, and the coordinate must be one of the tensor's
+        devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
         buffers are copied into the command queue before this returns, so they can be released right after. With
         ``blocking`` false it never waits for queued device work, unless one device's writes do not fit in its command
         queue's free space: then it waits until the device frees enough of it.
 
         Args:
             device_tensor (ttnn.Tensor): the interleaved device tensor to write into.
-            writes (List[Tuple[ttnn.MeshCoordinate, int, numpy.ndarray | torch.Tensor]]): ``(mesh_coordinate, byte_offset, buffer)`` per region; each buffer is a contiguous CPU array.
+            writes (List[Tuple[ttnn.MeshCoordinate, int, numpy.ndarray | torch.Tensor]]): ``(mesh_coordinate, byte_offset, buffer)`` per region; each buffer is a CPU array, contiguous or a 2-D array of contiguous rows.
 
         Keyword Args:
             blocking (bool, optional): Defaults to `False`. True waits for the whole command queue, not only these writes.

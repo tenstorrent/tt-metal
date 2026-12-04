@@ -24,14 +24,16 @@ struct TensorRegionWrite {
     tt::tt_metal::distributed::MeshCoordinate coord;
     uint64_t byte_offset = 0;  // into that device's shard
     ttsl::Span<const std::byte> data;
+    // Bytes from one page to the next in data; 0 means contiguous. Then data holds n pages, the last one ending it:
+    // (n - 1) * src_page_stride + page size bytes.
+    uint64_t src_page_stride = 0;
 };
 
-// Copies each write's bytes, as they are, into one device's part of an interleaved mesh tensor, at byte_offset. Offset
+// Copies each write's pages, as they are, into one device's part of an interleaved mesh tensor, at byte_offset. Offset
 // and size must be whole pages (one row of a ROW_MAJOR tensor); an empty write, or a write to another host's device,
-// is skipped. The data is copied into the command
-// queue before this returns, so the host buffers can be released right after. It never waits for queued device work,
-// unless one device's writes do not fit in its command queue's free space: then it waits until the device frees enough
-// of it.
+// is skipped. The data is copied into the command queue before this returns, so the host buffers can be released
+// right after. It never waits for queued device work, unless one device's writes do not fit in its command queue's
+// free space: then it waits until the device frees enough of it.
 void write_tensor_regions(
     ttnn::Tensor& device_tensor,
     const std::vector<TensorRegionWrite>& writes,

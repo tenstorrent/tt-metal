@@ -23,9 +23,11 @@ def _zeros_on_mesh(mesh_device):
     )
 
 
+@pytest.mark.parametrize("column_slice", [False, True], ids=["contiguous", "column_slice"])
 @pytest.mark.parametrize("blocking", [False, True], ids=["async", "blocking"])
 @pytest.mark.parametrize("mesh_device", [(1, 1), (2, 2)], indirect=True)
-def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mesh_device, blocking):
+def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mesh_device, blocking, column_slice):
+    """column_slice writes the middle WIDTH columns of wider rows, one row per page."""
     rows, cols = tuple(mesh_device.shape)
     tensor = _zeros_on_mesh(mesh_device)
     gen = np.random.default_rng(0)
@@ -34,7 +36,8 @@ def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mes
     for r in range(rows):
         for c in range(cols):
             for first, n in ((1 + r + 2 * c, 3), (40, 2)):  # two regions on each device in one call
-                data = gen.integers(0, 1 << 15, (n, WIDTH), dtype=np.uint16)
+                data = gen.integers(0, 1 << 15, (n, 3 * WIDTH), dtype=np.uint16)
+                data = data[:, WIDTH : 2 * WIDTH] if column_slice else np.ascontiguousarray(data[:, :WIDTH])
                 writes.append((ttnn.MeshCoordinate(r, c), first * WIDTH * 2, data))
                 want[r, c, first : first + n] = torch.from_numpy(data.view(np.int16))
 
@@ -52,14 +55,28 @@ def test_copy_host_to_device_tensor_regions_refuses_a_region_past_the_shard(mesh
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])
 
 
-@pytest.mark.parametrize("byte_offset, row_width", [(2, WIDTH), (0, WIDTH // 2)], ids=["offset", "size"])
+@pytest.mark.parametrize(
+    "byte_offset, data",
+    [
+        (2, np.zeros((1, WIDTH), np.uint16)),
+        (0, np.zeros((1, WIDTH // 2), np.uint16)),
+        (0, np.zeros((2, WIDTH), np.uint16)[:, : WIDTH // 2]),
+    ],
+    ids=["offset", "size", "column_slice_row"],
+)
 def test_copy_host_to_device_tensor_regions_refuses_a_region_that_is_not_whole_pages(
-    mesh_device, expect_error, byte_offset, row_width
+    mesh_device, expect_error, byte_offset, data
 ):
     tensor = _zeros_on_mesh(mesh_device)
-    data = np.zeros((1, row_width), dtype=np.uint16)
-    with expect_error(RuntimeError, "is not whole pages"):
+    with expect_error(RuntimeError, "not whole pages"):
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), byte_offset, data)])
+
+
+def test_copy_host_to_device_tensor_regions_refuses_rows_that_are_not_contiguous(mesh_device, expect_error):
+    tensor = _zeros_on_mesh(mesh_device)
+    data = np.zeros((WIDTH, 2), dtype=np.uint16).T
+    with expect_error(RuntimeError, "2-D array of contiguous rows"):
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 0, data)])
 
 
 def test_copy_host_to_device_tensor_regions_refuses_a_sharded_tensor(mesh_device, expect_error):
