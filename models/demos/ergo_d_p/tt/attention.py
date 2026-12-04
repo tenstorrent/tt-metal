@@ -92,14 +92,21 @@ class ErgoAttention:
             exp_approx_mode=False,
         )
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False
+        )
+        # HiFi3 + fp32 dest: wqkv feeds the KV cache.
+        self.qkv_compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=True
+        )
+        self.wo_compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, packer_l1_acc=True
         )
 
     def __call__(self, x, rope_mats, transformation_mat, kv_cache: GptOssKVCache, slot, cache_layer, cached_len):
         """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
-        xqkv = ttnn.linear(x, self.wqkv, dtype=ttnn.bfloat16)
+        xqkv = ttnn.linear(x, self.wqkv, dtype=ttnn.bfloat16, compute_kernel_config=self.qkv_compute)
         q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1)
         xqkv.deallocate(True)
         q_normed = ttnn.rms_norm(
@@ -148,6 +155,6 @@ class ErgoAttention:
         q.deallocate(True)
         heads = concat_heads(out)
         out.deallocate(True)
-        partial = ttnn.matmul(heads, self.wo, dtype=ttnn.bfloat16)
+        partial = ttnn.matmul(heads, self.wo, dtype=ttnn.bfloat16, compute_kernel_config=self.wo_compute)
         heads.deallocate(True)
         return self.mesh_config.allreduce(partial, self.ccl, axis=self.mesh_config.tp_axis)

@@ -215,7 +215,7 @@ class ErgoMoE:
         )
         self.global_expert_idx = ttnn.squeeze(ttnn.squeeze(global_idx, 0), 0)
         self.router_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True, packer_l1_acc=False
         )
         # Kimi K3 / GLM-5.3: bfp4 experts at LoFi, fp32 dest.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
