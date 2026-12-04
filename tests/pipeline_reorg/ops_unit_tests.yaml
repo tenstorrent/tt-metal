@@ -689,6 +689,25 @@
   budget_type: e2e
   category: dp_op_unit_tests
 
+- name: ttnn all_to_all_matmul tests (QB2; ring and line)
+  # ttnn.experimental.all_to_all_matmul, the fused MLA prefill all-to-all + matmul (forward, q-stem, converse).
+  # The whole QuietBox 2 as a straight 1x4 ring (FABRIC_2D_TORUS_XY + the [RING, RING] descriptor next to the tests,
+  # so the op splits the antipode over both directions): accuracy vs torch references, refusals, the
+  # caller-resources contract, and the device-time gates (real-time profiler, fail only on a regression). Then the
+  # same box as a 1x4 line (FABRIC_2D + the [LINE, LINE] descriptor, read once per process, hence a second pytest):
+  # topology=Linear accuracy, trace replay and refusals, and the line device-time gates. The Galaxy 4x4 layouts
+  # run by hand (all_to_all_matmul/galaxy/run_galaxy_4x4.sh).
+  cmd: |
+    TT_MESH_GRAPH_DESC_PATH=tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/bh_qb_1_4_ring_ring.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -v --timeout=600 || exit $?
+    TT_MESH_GRAPH_DESC_PATH=tt-train/configs/mgd/bh_1_4_line_line.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_line_bh.py tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_perf_bh.py -v --timeout=600
+  skus:
+    bh_quietbox_2:
+      timeout: 25
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
+  category: dp_op_unit_tests
+
 # combine_fabric2d's production shape is the 8x4 XY torus, which no other dp_op_unit_tests SKU can form, and
 # its relaunch, back-to-back and next-op cases are 8x4-only. A CI Galaxy skips TorusXY unless certified;
 # BH Galaxy runners are health-checked against the XY-torus cabling, so this leg certifies itself.
