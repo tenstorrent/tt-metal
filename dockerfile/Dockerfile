@@ -260,9 +260,12 @@ ARG TT_METAL_INFRA_DIR=/opt/tt_metal_infra
 
 # Install tt-smi from GitHub releases and make it executable for all users
 # (notably the default non-root container user). Verify the installed version
-# matches TT_SMI_VERSION in the same command.
-RUN curl -fsSL -o /usr/local/bin/tt-smi \
-    "https://github.com/tenstorrent/tt-smi/releases/download/v${TT_SMI_VERSION}/tt-smi-${TT_SMI_VERSION}-ubuntu-${UBUNTU_VERSION}" && \
+# matches TT_SMI_VERSION in the same command. tt-smi publishes no 26.04 binary;
+# the 24.04 one runs there because glibc is backward compatible.
+RUN TT_SMI_UBUNTU="${UBUNTU_VERSION}"; \
+    if [ "${UBUNTU_VERSION}" = "26.04" ]; then TT_SMI_UBUNTU="24.04"; fi; \
+    curl -fsSL -o /usr/local/bin/tt-smi \
+    "https://github.com/tenstorrent/tt-smi/releases/download/v${TT_SMI_VERSION}/tt-smi-${TT_SMI_VERSION}-ubuntu-${TT_SMI_UBUNTU}" && \
     chmod a+rx /usr/local/bin/tt-smi && \
     tt-smi --version | grep -q "${TT_SMI_VERSION}"
 
