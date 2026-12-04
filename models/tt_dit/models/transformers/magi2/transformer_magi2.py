@@ -128,8 +128,9 @@ NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 # the dense weights' all-to-all, index / combine kernels on it, and each SP device also holding the previous device's
 # expert group so each group's pairs are split per call between its owner and the next device (balance). Lossless:
 # the same experts compute the same rows. MAGI2_MOE_R2=1; MAGI2_MOE_R2_BALANCE=0 keeps every pair on its owner (the
-# compact routing alone). "on" / "balance" are read at each call (A/B).
-R2 = {"on": os.environ.get("MAGI2_MOE_R2", "0") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
+# compact routing alone). "on" / "balance" are read at each call (A/B). Default on: 160 W A/B 255385 lossless 1.995 -> 1.80 s,
+# LP 1.884 -> 1.724 s per preview CFG step; MAGI2_MOE_R2=0 for the previous path.
+R2 = {"on": os.environ.get("MAGI2_MOE_R2", "1") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
       "calls": 0, "lp": os.environ.get("MAGI2_MOE_R2_LP", "1") == "1"}  # lp: also in the low-precision configuration
 
 
