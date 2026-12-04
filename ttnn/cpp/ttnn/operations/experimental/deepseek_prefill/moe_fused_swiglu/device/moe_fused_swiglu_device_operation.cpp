@@ -226,7 +226,8 @@ void MoeFusedSwiGluDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         operation_arguments.activation == RoutedExpertActivation::Silu ||
             operation_arguments.activation == RoutedExpertActivation::SituGlu ||
-            operation_arguments.activation == RoutedExpertActivation::SwiGluOai,
+            operation_arguments.activation == RoutedExpertActivation::SwiGluOai ||
+            operation_arguments.activation == RoutedExpertActivation::SiluClamped,
         "moe_fused_swiglu: activation must be RoutedExpertActivation::Silu, "
         "RoutedExpertActivation::SituGlu or RoutedExpertActivation::SwiGluOai");
     // All three or none: biasing some projections and not others is wrong numbers with no error.

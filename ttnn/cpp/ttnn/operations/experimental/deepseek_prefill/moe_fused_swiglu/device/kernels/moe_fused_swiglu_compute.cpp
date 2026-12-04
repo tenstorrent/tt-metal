@@ -32,10 +32,13 @@
 #if defined(SWIGLU_OAI) && defined(SITU_GLU)
 #error "SWIGLU_OAI and SITU_GLU are mutually exclusive activation variants"
 #endif
-#if defined(SWIGLU_OAI) || defined(SITU_GLU)
+#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(SILU_CLAMPED)) > 1
+#error "SWIGLU_OAI, SITU_GLU and SILU_CLAMPED are mutually exclusive activation variants"
+#endif
+#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(SILU_CLAMPED)
 #define FUSED_BINARY_ACT 1
 #endif
-#ifdef SWIGLU_OAI
+#if defined(SWIGLU_OAI) || defined(SILU_CLAMPED)
 // swiglu_sfpu.h lives under the gpt-oss moe_gpt op; the repo-root-relative include resolves on the
 // kernel include path, the same convention unified_routed_expert_ffn's compute kernel uses for it.
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
@@ -71,6 +74,15 @@ constexpr bool kFp32DestAccEn = FP32_DEST_ACC_EN != 0;
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()
 #define BINARY_ACT_TILE(g, u, o) situ_glu_tile(g, u, o)
+#elif defined(SILU_CLAMPED)
+// jw: DeepSeek-V4 silu(clamp(gate,max=10))*clamp(up,+-10), the same SFPU op and config
+// unified_routed_expert_ffn uses under SILU_CLAMPED, so both halves of a hybrid agree.
+constexpr bool kFp32DestAccEn = FP32_DEST_ACC_EN != 0;
+#define BINARY_ACT_INIT() MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
+#define BINARY_ACT_TILE(g, u, o) \
+    MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu<kFp32DestAccEn, ckernel::sfpu::SwiGLUConfigDeepSeekV4>(g, u, o)))
+#else
+#error "FUSED_BINARY_ACT is set but no activation variant matched"
 #endif
 #endif
 
