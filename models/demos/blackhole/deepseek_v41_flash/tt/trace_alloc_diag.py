@@ -11,7 +11,11 @@ Two switches for served measurement runs (sched 12-04, g4f2: the per-replay cost
                                  the check is one C++ query (get_unsafe_tracked_ids): the first occurrence of each buffer set is logged in the same format,
                                  nothing is collected, nothing raises (a buffer that only gc would have freed is reported: logging, not a gate on its own).
   DSV41_TRACE_ALLOC_OFF_FILE=P   when the file P exists, every later replay skips the check (latched: the launcher touches it after trackgate, so the
-                                 AgentX window runs without per-replay checks; the C++ allocation accounting stays on: it is set at process start)."""
+                                 AgentX window runs without per-replay checks; the C++ allocation accounting stays on: it is set at process start).
+  DSV41_TRACE_ALLOC_EXEMPT=store (sched 12-04, coordinator's rel8 gate rule; default off): a flagged buffer whose id is in store's rebuild-trace kept-buffer
+                                 registry (p_views.rebuild_trace_kept(): the 4 outputs a store rebuild capture keeps, consumed inside their own replay [C store])
+                                 is NOT counted: it is logged on its own 'TRACE-ALLOC-EXEMPT trace <tid>: N ...' line (once per distinct set); every other
+                                 buffer is reported as before. No registry (an older tree) or entries without "uid": nothing is exempt (said once)."""
 
 import os
 import re
@@ -19,6 +23,42 @@ import sys
 from collections import Counter
 
 _SEEN = set()
+_EXEMPT_SAID = [False]
+
+
+def store_kept_uids():
+    """-> the buffer ids of store's rebuild-trace kept buffers (p_views.rebuild_trace_kept(): {trace: [entry with "uid", ...]}); empty without it"""
+    try:
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views
+
+        f = getattr(p_views, "rebuild_trace_kept", None)
+        reg = f() if callable(f) else {}
+    except Exception:  # noqa: BLE001 (no store / an older tree: nothing exempt)
+        reg = {}
+    uids, n = set(), 0
+    for es in (reg or {}).values():
+        for e in es or ():
+            n += 1
+            if isinstance(e, dict) and e.get("uid") is not None:
+                uids.add(int(e["uid"]))
+    if n and not uids and not _EXEMPT_SAID[0]:
+        _EXEMPT_SAID[0] = True
+        print(f"TRACE-ALLOC-EXEMPT: store's registry has {n} entries but no 'uid': nothing is exempt", flush=True)
+    return uids
+
+
+def _exempt(trace_id, ids, uids):
+    """log the exempt ids once per (trace, set); -> the ids that still count"""
+    ex = tuple(sorted(int(b) for b in ids if int(b) in uids))
+    if ex:
+        k = ("exempt", trace_id if isinstance(trace_id, int) else str(trace_id), ex)
+        if k not in _SEEN:
+            _SEEN.add(k)
+            print(
+                f"TRACE-ALLOC-EXEMPT trace {trace_id}: {len(ex)} store rebuild-trace kept buffer(s) (registry), not counted",
+                flush=True,
+            )
+    return [b for b in ids if int(b) not in uids]
 
 
 def install():
@@ -37,6 +77,7 @@ def install():
     off_file = os.environ.get("DSV41_TRACE_ALLOC_OFF_FILE") or None
     state = {"off": False, "calls": 0}
     query = getattr(T, "get_unsafe_tracked_ids", None)
+    exempt = os.environ.get("DSV41_TRACE_ALLOC_EXEMPT") == "store"
 
     def verify(mesh_device, trace_id):
         if off_file is not None and not state["off"]:
@@ -50,13 +91,24 @@ def install():
             live = query(mesh_device, trace_id)
             if not live:
                 return None
+            if exempt:
+                keep = set(_exempt(trace_id, list(live), store_kept_uids()))
+                live = {b: c for b, c in live.items() if b in keep}
+                if not live:
+                    return None
             ids = tuple(sorted(int(b) for b in live))
             key = (trace_id if isinstance(trace_id, int) else id(trace_id), ids)
             if key in _SEEN:
                 return None
             _SEEN.add(key)
-            ops = Counter(str(ctx or "?").splitlines()[0][:60] if str(ctx or "?").strip() else "?" for ctx in live.values())
-            print(f"TRACE-ALLOC-DIAG trace {trace_id}: {len(ids)} buffers alive before replay (allocated after its capture)", file=sys.stdout, flush=True)
+            ops = Counter(
+                str(ctx or "?").splitlines()[0][:60] if str(ctx or "?").strip() else "?" for ctx in live.values()
+            )
+            print(
+                f"TRACE-ALLOC-DIAG trace {trace_id}: {len(ids)} buffers alive before replay (allocated after its capture)",
+                file=sys.stdout,
+                flush=True,
+            )
             for k, v in ops.most_common():
                 print(f"TRACE-ALLOC-DIAG   x{v} {k}", flush=True)
             return None
@@ -67,6 +119,11 @@ def install():
             if "still alive before trace replay" not in msg:
                 raise
             ids = tuple(sorted(re.findall(r"^Buffer (\d+)", msg, re.M)))
+            uids = store_kept_uids() if exempt else set()
+            if uids:
+                ids = tuple(sorted(str(b) for b in _exempt(trace_id, [int(b) for b in ids], uids)))
+                if not ids:
+                    return None
             key = (trace_id if isinstance(trace_id, int) else id(trace_id), ids)
             if key in _SEEN:
                 return None
@@ -84,6 +141,9 @@ def install():
                 m = re.match(r"Buffer (\d+)(?: \[op: (.*)\])?$", ln)
                 if m:
                     flush()
+                    if int(m.group(1)) in uids:  # (exempt: not counted, its stack skipped)
+                        cur, last, chain = None, None, []
+                        continue
                     cur, last = (m.group(2) or "?")[:60], None
                     chain = []
                     ops[cur] += 1

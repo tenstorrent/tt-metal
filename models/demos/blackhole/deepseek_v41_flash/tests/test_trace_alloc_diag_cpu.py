@@ -22,7 +22,10 @@ def fake(monkeypatch):
             calls["orig"] += 1  # (the real one: gc.collect() + a referrer report, then raises)
             ids = live.get(trace_id, {})
             if ids:
-                raise RuntimeError("Found %d device buffer(s) still alive before trace replay.\n" % len(ids) + "".join(f"Buffer {b} [op: {c}]\n" for b, c in ids.items()))
+                raise RuntimeError(
+                    "Found %d device buffer(s) still alive before trace replay.\n" % len(ids)
+                    + "".join(f"Buffer {b} [op: {c}]\n" for b, c in ids.items())
+                )
 
     def query(mesh_device, trace_id):
         calls["query"] += 1
@@ -65,7 +68,9 @@ def test_nogc_queries_once_per_replay_and_logs_the_same_format(fake, capsys, mon
     assert calls["orig"] == 0 and calls["query"] == 6  # (no gc.collect / referrer report: the original is never called)
     out = capsys.readouterr().out
     assert out.count("TRACE-ALLOC-DIAG trace 7: 2 buffers alive before replay (allocated after its capture)") == 1
-    assert "TRACE-ALLOC-DIAG   x1 program_cache: GenericOpDeviceOperation program_kind=0" in out  # (trackgate's rule (b) still sees it)
+    assert (
+        "TRACE-ALLOC-DIAG   x1 program_cache: GenericOpDeviceOperation program_kind=0" in out
+    )  # (trackgate's rule (b) still sees it)
     assert "TRACE-ALLOC-DIAG   x1 ttnn.allocate_tensor_on_device" in out
 
 
@@ -87,3 +92,76 @@ def test_off_file_latches_the_check_off(fake, capsys, monkeypatch, tmp_path):
         T.verify_before_replay(None, 7)
     assert calls["query"] == q and calls["orig"] == 0  # (latched off for the rest of the process)
     assert "TRACE-ALLOC-DIAG off:" in capsys.readouterr().out
+
+
+def _registry(monkeypatch, entries):
+    import importlib as _il
+
+    pkg = _il.import_module("models.demos.blackhole.deepseek_v41_flash.tt")
+    pv = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.p_views")
+    pv.rebuild_trace_kept = lambda: entries
+    monkeypatch.setitem(sys.modules, "models.demos.blackhole.deepseek_v41_flash.tt.p_views", pv)
+    monkeypatch.setattr(pkg, "p_views", pv, raising=False)
+
+
+def test_exempt_store_registry_nogc(fake, capsys, monkeypatch):
+    """DSV41_TRACE_ALLOC_EXEMPT=store (coordinator 12-04, rel8 gate): store's rebuild-trace kept buffers (registry uid) are logged apart, not counted"""
+    D, T, calls = fake
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_NOGC", "1")
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102, "addr": 4096, "bytes": 1310720}]})
+    D.install()
+    assert T.verify_before_replay(None, 7) is None
+    out = capsys.readouterr().out
+    assert "TRACE-ALLOC-EXEMPT trace 7: 1 store rebuild-trace kept buffer(s) (registry), not counted" in out
+    assert (
+        "TRACE-ALLOC-DIAG trace 7: 1 buffers alive before replay (allocated after its capture)" in out
+    )  # (101 still counts)
+    assert "TRACE-ALLOC-DIAG   x1 program_cache: GenericOpDeviceOperation program_kind=0" in out
+    assert "x1 ttnn.allocate_tensor_on_device" not in out
+
+
+def test_exempt_all_or_no_uid(fake, capsys, monkeypatch):
+    D, T, calls = fake
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_NOGC", "1")
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 101}, {"uid": 102}]})
+    D.install()
+    assert T.verify_before_replay(None, 7) is None
+    out = capsys.readouterr().out
+    assert (
+        "TRACE-ALLOC-EXEMPT trace 7: 2 store rebuild-trace kept buffer(s)" in out
+        and "TRACE-ALLOC-DIAG trace 7" not in out
+    )
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"addr": 4096, "bytes": 64}]})  # (no uid: nothing exempt, said once)
+    D._SEEN.clear()
+    assert T.verify_before_replay(None, 7) is None
+    out = capsys.readouterr().out
+    assert "registry has 1 entries but no 'uid': nothing is exempt" in out
+    assert "TRACE-ALLOC-DIAG trace 7: 2 buffers alive before replay" in out
+
+
+def test_exempt_off_by_default(fake, capsys, monkeypatch):
+    D, T, calls = fake
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102}]})
+    D.install()  # (no DSV41_TRACE_ALLOC_EXEMPT: the registry is not read)
+    T.verify_before_replay(None, 7)
+    out = capsys.readouterr().out
+    assert "TRACE-ALLOC-EXEMPT" not in out and "TRACE-ALLOC-DIAG trace 7: 2 buffers alive" in out
+
+
+def test_exempt_default_path(fake, capsys, monkeypatch):
+    """the default (gc + raise) path: the raised message's exempt buffer is dropped, the rest logged as before"""
+    D, T, calls = fake
+    monkeypatch.setenv("DSV41_TRACE_ALLOC_EXEMPT", "store")
+    _registry(monkeypatch, {"MeshTraceId(149)": [{"uid": 102}]})
+    D.install()
+    T.verify_before_replay(None, 7)
+    out = capsys.readouterr().out
+    assert calls["orig"] == 1
+    assert "TRACE-ALLOC-EXEMPT trace 7: 1 store rebuild-trace kept buffer(s)" in out
+    assert "TRACE-ALLOC-DIAG trace 7: 1 buffers alive before replay" in out
+    assert (
+        "x1 program_cache: GenericOpDeviceOperation program_kind=0" in out
+        and "ttnn.allocate_tensor_on_device" not in out
+    )
