@@ -33,3 +33,16 @@ dashboards:
       - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
       - job: check-docker-bake-ci
+      # llk-perf-merge-gate-measure, blackhole legs.
+      - job: llk-perf-merge-gate-p150b-g1
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g2
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g3
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g4
+        when:
+          changed: [llk-perf]
