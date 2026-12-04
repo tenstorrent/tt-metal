@@ -404,6 +404,7 @@ def test_moe_r2(mesh_device):
                 ring_x.RING["fast"] = 0
             # a70 s22: hop groups {0}, {1, 2}, {3 .. 7} (with / without late), {0}, {1 .. 7}, per hop
             ring_x.RING["hopg"] = {6: 10, 7: 10, 8: 2}.get(rep, 0xFE)
+            ring_x.SEND["workers"] = 2 if rep in (1, 7) else 1  # a70 s22: two sender cores per link and direction
             if rep == 7:
                 ring_x.RING["late"] = 0
             calls = ring_x.RING["calls"]
@@ -416,6 +417,7 @@ def test_moe_r2(mesh_device):
                 fails.append(f"ring_x call {rep} not bit-identical to ring2")
             ring_x.TEST_FAILS = fails
         ring_x.RING["fast"], ring_x.RING["late"], ring_x.RING["hopg"] = fast0, late0, hopg0
+        ring_x.SEND["workers"] = 1
         # a70: combine + reduce-scatter as one ring program (ring_rs), without / with ring_x: another bf16 rounding
         # order of the SP sum (fp32 W @ Y + sum, one rounding per step), at the bars and PCC >= 0.9999 vs ring2
         from models.tt_dit.models.transformers.magi2 import ring_rs

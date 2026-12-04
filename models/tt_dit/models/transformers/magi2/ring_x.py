@@ -50,7 +50,9 @@ RING = {"on": os.environ.get("MAGI2_R2_RING", "0") == "1", "calls": 0,
 CB_WSOFF = 12
 CB_RSCR = 11
 READY_SEM = 0
-SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4"))}  # sender: pages per bank (2 banks)
+SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4")),  # sender: pages per bank (2 banks)
+        # a70 s22: sender cores per link and direction (each its own fabric connection; one core moved ~12 GB/s)
+        "workers": int(os.environ.get("MAGI2_R2_RING_WORKERS", "1"))}
 ROW_BYTES = 512  # one bf16 row of d = 256
 SLOTS = 64  # ring2 local slots per head
 
@@ -67,7 +69,7 @@ def supported(layout, x_heads: ttnn.Tensor, gu: ttnn.Tensor, fidelity) -> bool:
     if gu.dtype != ttnn.bfloat16 or x_heads.shape[-1] * 2 != ROW_BYTES:
         return False
     grid = layout.mesh_device.compute_with_storage_grid_size()
-    return x_heads.shape[2] % TILE == 0 and grid.y > 2 * layout.ccl_manager.num_links
+    return x_heads.shape[2] % TILE == 0 and grid.y > 2 * layout.ccl_manager.num_links * SEND["workers"]
 
 
 def _state(mesh_device, gate: ttnn.CoreCoord, s: int, links: int) -> dict:
@@ -75,7 +77,7 @@ def _state(mesh_device, gate: ttnn.CoreCoord, s: int, links: int) -> dict:
     st = _STATE.get(key)
     if st is None:
         core = ttnn.CoreRangeSet([ttnn.CoreRange(gate, gate)])
-        words = 16 * ((s * links + 15) // 16)
+        words = 16 * ((s * max(links, 8) + 15) // 16)  # (room for up to 8 sender shares per direction)
         slots = ttnn.from_torch(
             torch.zeros(1, words, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
@@ -144,7 +146,7 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     pr = next(v for v in (8, 4, 2, 1) if v * ROW_BYTES <= max_payload and r_rows % v == 0)
     grid = mesh.compute_with_storage_grid_size()
     gate = ttnn.CoreCoord(grid.x - 1, grid.y - 1)
-    st = _state(mesh, gate, s_ring, links)
+    st = _state(mesh, gate, s_ring, links * SEND["workers"])
     x_all = _x_all(st, mesh, hl * n, pr)
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([y_rows, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
@@ -152,7 +154,7 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     c = expert_kernel.cfg()
     if RING["wauto"] >= 0:
         c = {**c, "wauto": RING["wauto"]}
-    key = ("r2ring", id(mesh), SEND["k"], RING["fast"], RING["late"], RING["hopg"], groups, n, d, y_rows, pr, hl, info.shape[-1],
+    key = ("r2ring", id(mesh), SEND["k"], SEND["workers"], RING["fast"], RING["late"], RING["hopg"], groups, n, d, y_rows, pr, hl, info.shape[-1],
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -183,7 +185,8 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
     nb, mt_max, xrows, wcost = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"]
     grid = mesh.compute_with_storage_grid_size()
     gx, gy = grid.x, grid.y
-    nsend = 2 * links
+    lw = links * SEND["workers"]  # sender shares per direction
+    nsend = 2 * lw
     ncores = gx * gy - nsend  # expert cores: ids x * gy + y below this (the senders are the last ids)
     expert_cores = ttnn.CoreRangeSet([
         ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 2, gy - 1)),
@@ -254,14 +257,14 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
     modes[CB_PART] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = modes
     qs = r_rows // pr
-    send_ct = [hl * qs, qs, n // pr, pr, ROW_BYTES, links, READY_SEM] + acc(x_local) + acc(x_all)
+    send_ct = [hl * qs, qs, n // pr, pr, ROW_BYTES, lw, READY_SEM] + acc(x_local) + acc(x_all)
     gate_noc = mesh.worker_core_from_logical_core(gate)
     corners = []
     for lo, hi in (((0, 0), (gx - 2, gy - 1)), ((gx - 1, 0), (gx - 1, gy - 2))):
         a = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*lo))
         b = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*hi))
         corners += [a.x, a.y, b.x, b.y]
-    gate_ct = [s_ring, links, READY_SEM, (gx - 1) * gy, gy - 1]
+    gate_ct = [s_ring, lw, READY_SEM, (gx - 1) * gy, gy - 1]
     semaphores = [ttnn.SemaphoreDescriptor(id=READY_SEM, core_ranges=all_cores, initial_value=0)]
 
     def kd(src, cores, ct, common, config, rt=None, defs=None):
@@ -294,7 +297,7 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
             src = mesh.get_fabric_node_id(coord)
             for k, core in enumerate(senders):
-                link, fwd = k // 2, k % 2 == 0
+                link, fwd = (k // 2) % links, k % 2 == 0
                 peer = [coord[0], coord[1]]
                 peer[sp_axis] = (peer[sp_axis] + (1 if fwd else -1)) % s_ring
                 dst = mesh.get_fabric_node_id(ttnn.MeshCoordinate(*peer))

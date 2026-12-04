@@ -1112,6 +1112,8 @@ def test_moe_r2_step_time(mesh_device):
         rxmod.RING["late"] = int(_ml.group(1)) if _ml else 0
         _mg = _re.search(r"ring\w*?g(\d+)", name)  # a70: "...g<mask>" = hop groups (ring_x.RING["hopg"])
         rxmod.RING["hopg"] = int(_mg.group(1)) if _mg else 0xFE
+        _mn = _re.search(r"ring\w*?n(\d+)", name)  # a70: "...n<k>" = k x sender cores per link and direction
+        rxmod.SEND["workers"] = int(_mn.group(1)) if _mn else 1
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 
