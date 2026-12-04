@@ -217,3 +217,5 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - 17:0x Overseer decision (owner asked 'when'; no answer to the swap offer within the heartbeat): EG.1 BEFORE GE.3 (EG.1's cheap-engine finding bears on GE.3). Order: GE.2 gate, EG.1, GE.3, PL.5...
 - 17:1x OWNER: 'put more promising stuff earlier'. Queue ordered by expected saving: EG.1 (per-chip dispatch survey + engine), then its picks ranked, then GE.3, then ladders, pages, push. Rule added to the skill (committed at the next stop).
 - 17:1x Paused before GE.2's accept gate; EG.1 applied (deps GE.2; GE.3 deps EG.1); validate clean; skill rule committed. Resumed --until PL.6: GE.2 gate, EG.1, (its picks), GE.3, PL.5, PL.5S, PL.6.
+- 17:13 GE.2 accept gate PASS -> 9efcd56df68 (all units reused from the agent's passes on the same code). EG.1 next.
+- 17:3x EG.1 agent loaded the runner: 62 GB available with the model held (driver leak since the reset ~65 GB). Hand-off line 20-30 GB.

@@ -938,3 +938,25 @@
 - Re-run: results/GE.2_report.md "Re-run"; the accuracy side:
   `python -m models.demos.common.bringup.orchestrator measure --task GE.2 --part test`.
 - Gate: `measure --task GE.2 --part test` rc 0 (no_rebuild, skip_positions); `gate GE.2 --check` PASS (131 metrics).
+
+## EG.1 (fix 1; investigation): the gather engine as one mesh program, and a survey of per-chip ds41 programs
+
+- Needs the full model because host launch costs and walls are only real on the served path with every layer; one
+  load on the resident runner (three tests `&&`-joined: the batch form; `--one-process` is refused by
+  `resident submit`).
+- New probe `tests/perf/test_eg1_survey.py`: wraps every `ttnn.bringup.ds41.*` / `moe_block.*` callable (perf_counter,
+  per caller via sys._getframe, span from a model.layer wrapper). Timing only, nothing switched but the engine
+  thresholds on side `eng`.
+- Findings (results/EG.1_report.md):
+  - The engine's 32 programs differ only in runtime-arg values (me, peer, fabric connection). Main's
+    merge_per_device_program_descriptors via moe_block/common/chip_program.cpp merge_chip_workload makes it one
+    program with no kernel change (DS41-497). DS41-225's chip-independent table gives the same host cost for ~2.5x
+    the work.
+  - Expected: region 115-184 -> ~40-60 us, drain 80-128 -> ~40-60 us. Packed >= 393k: -0.8..-1.6 ms host a chunk;
+    single 1M: -0.6..-0.8.
+  - A cheaper engine does not pay below 393216 / 917504 (DS41-498). Keep both thresholds.
+  - Survey ranking (early host saving): owned sends > engine > glued derive > layer_send (largest total, 40 calls) >
+    packed indexer lanes > embedding / glued rows (8 programs, a row each). fabric_reduce_scatter: 0 calls in these
+    paths.
+- Per-chunk values (rule 20): none touched (no model change).
+- Re-run: results/EG.1_report.md "Re-run"; tables: /scratch/$USER/eg1/tables.py, savings.py.

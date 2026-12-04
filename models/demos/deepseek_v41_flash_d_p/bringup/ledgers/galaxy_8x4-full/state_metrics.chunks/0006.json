@@ -1,4 +1,8 @@
 {
+ "EG.1": {
+  "selftest_failed": 0,
+  "selftest_passed": 13
+ },
  "GE.2": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

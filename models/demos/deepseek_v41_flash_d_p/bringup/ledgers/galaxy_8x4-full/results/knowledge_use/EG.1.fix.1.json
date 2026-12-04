@@ -1,0 +1,83 @@
+{
+ "used": [
+  {
+   "id": "DS41-225",
+   "how": "took its chip-independent table (my_device_id, common-arg table, channel before build_from_args) as design A for the engine; its 336 -> 110 us is one anchor of the one-program estimate",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-496",
+   "how": "started from its engine launch numbers (0.118 vs the signal's 0.043 ms, 7 regions + 3 drains at 1M) for the single path's saving at 1M",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-422",
+   "how": "ranked the packed ring_indexer_score (lane_rows / lane_ranges) as harder: its override patches per-device lane values, so a merge needs SetRuntimeArgsPerDevice on a hit; checked the engine's patched words are equal on every chip, so the trap does not apply",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-442",
+   "how": "read the single path's wall loss with the engine forced on (device better, wall worse) as engine host work in the host-bound layer-0-2 span",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-495",
+   "how": "kept the region load / clear (~0.1 ms host a region early) out of the one-program saving: the engine rides the regions, it does not remove them",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-407",
+   "how": "classified embedding as one program a mesh row (8 programs) in the survey",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "used the rt-profiled device ms of the A/Bs only as a diagnostic beside walls and stamped exposure",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which ds41 ops are still one program per chip and what each costs a call on the host (now DS41-497 + EG.1_report.md section 4)",
+  "that main's per-device runtime args (#65124) plus moe_block/common/chip_program.cpp merge per-chip fabric programs with no kernel change (the DS41-225 entry names only the kernel-table route)",
+  "resident submit takes several test files only as '&&'-joined runs, not scripts/run_safe_pytest.sh --one-process"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: nothing padded, duplicated or inflated; no op, kernel or model change (only tests/perf/test_eg1_survey.py and docs)"
+  }
+ ],
+ "cited_only": [
+  "DS41-308",
+  "DS41-497",
+  "DS41-498"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "EG.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T17:38:55",
+  "head": "9efcd56df68",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EG.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/EG.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_eg1_survey.py"
+  ]
+ }
+}
