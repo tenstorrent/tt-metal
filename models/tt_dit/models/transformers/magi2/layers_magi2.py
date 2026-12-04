@@ -125,8 +125,12 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # "mm": blockings (MM_BIG_CFG format) per (K tiles, N tiles) of the full-K matmul (test_a61_tpccl.py).
 # "mmrs_min_k": from this many K tiles per device (the MoE output's 64) instead the fused matmul + reduce-scatter
 # along the columns (minimal_matmul_strided_reduce_scatter_async) and an all-to-all columns -> rows of its output.
-TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1", "mm": {},
-          "mmrs_min_k": int(os.environ.get("MAGI2_TP_A2A_MMRS_K", "1000000"))}
+# "max_k": only up to this many K tiles per device (MAGI2_TP_A2A_MAX_K=24: the attention projection only).
+# 255299 (TDP off, isolated, 14,592 rows): attention proj + reduce-scatter 1.65 -> 1.03 ms; MoE output 2.71 -> 2.51.
+TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1",
+          "mm": {(96, 96): ("mm", 12, 10, 16, 8, 4, 1, 4)},  # 255299: 0.68 (auto) -> 0.63 ms at 3,648 rows
+          "mmrs_min_k": int(os.environ.get("MAGI2_TP_A2A_MMRS_K", "1000000")),
+          "max_k": int(os.environ.get("MAGI2_TP_A2A_MAX_K", "1000000"))}
 # a61: on the row-split residual, the rows all-gather of a sublayer's normalised input + its first column-parallel
 # linear (attention qkv, MoE split) as an all-to-all rows -> columns ([R / tp, C] -> [R, C / tp], 1 / tp of the
 # all-gather's bytes) and tt-metal's all_gather_minimal_matmul_async (the K all-gather under the matmul); its gathered
@@ -494,17 +498,40 @@ class MeshLayout:
             hit = cache[id(w)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], self.tp * k, n]))
         return hit[1]
 
-    def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear) -> ttnn.Tensor | None:
-        """a61 TP_AGMM: x_full = rows_full(xn) with lin(x_full) computed by the fused all-gather matmul and left in
-        lin (`MagiLinear.forward` returns it for x_full); None if it does not apply (then rows_full as before)."""
-        if not (TP_AGMM["on"] and self.tp > 1 and lin.num_modality == 1 and lin.bias is None and len(xn.shape) == 4
-                and xn.dtype == ttnn.bfloat16 and xn.shape[-2] == xn.padded_shape[-2]
+    def full_n_weight(self, w: ttnn.Tensor) -> ttnn.Tensor:
+        """a61: a column-parallel weight's TP shards [K, N_local] side by side in TP order, [K, tp * N_local] on
+        every device (all-gather, once per weight tensor)."""
+        cache = self.__dict__.setdefault("_a61_wfull_n", {})
+        hit = cache.get(id(w))
+        if hit is None or hit[0] is not w:
+            k, n = w.shape[-2], w.shape[-1]
+            g = ttnn.all_gather(ttnn.reshape(w, [1, 1, k, n]), 3, cluster_axis=self.tp_axis,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG, num_links=self.ccl_manager.num_links,
+                                topology=self.ccl_manager.topology)  # fmt: skip
+            hit = cache[id(w)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], k, self.tp * n]))
+        return hit[1]
+
+    def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear, small: tuple = ()) -> ttnn.Tensor | None:
+        """a61 TP_AGMM, in place of rows_full(xn) for a sublayer whose only consumers of the gathered rows are `lin`
+        and the narrow column-parallel linears `small`: lin(x_full) by the all-to-all rows -> columns + the fused
+        all-gather matmul (K gathered), each small linear on the local rows against its weight's TP shards side by
+        side + an all-to-all columns -> rows of the (narrow) output. The results are left in the linears
+        (`MagiLinear.forward` returns them when called with the returned tensor, a stand-in for x_full: it holds
+        this device's column chunk of the rows, not x_full). None if it does not apply (then rows_full as before)."""
+        lins = (lin, *small)
+        if not (TP_AGMM["on"] and self.tp > 1 and all(li.num_modality == 1 and li.bias is None for li in lins)
+                and len(xn.shape) == 4 and xn.dtype == ttnn.bfloat16 and xn.shape[-2] == xn.padded_shape[-2]
                 and xn.padded_shape[-1] % (self.tp * TILE) == 0):  # fmt: skip
             return None
         from ....utils.matmul import get_agmm_config
 
         try:
             ccl, w = self.ccl_manager, lin.weight.data
+            outs = []
+            for s in small:
+                gl = matmul(xn, self.full_n_weight(s.weight.data), compute=s.compute, dtype=ttnn.bfloat16)
+                outs.append(self.tp_all_to_all(gl, 3, 2))  # [1, 1, R, N_local]
+                ttnn.deallocate(gl)
             xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
             m, k, n = xc.padded_shape[-2], w.padded_shape[-2], w.padded_shape[-1]
             _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
@@ -517,16 +544,19 @@ class MeshLayout:
                 num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
                 force_transpose=TP_AGMM["ft"], num_workers_per_link=workers, num_buffers_per_channel=24, chunks=1,
                 dtype=ttnn.bfloat16)[0]  # fmt: skip
-            ttnn.deallocate(xc)
         except Exception as e:  # noqa: BLE001 - any rejection: rows_full + matmul from then on
             TP_AGMM["on"] = False
             logger.warning(f"a61 all-to-all + all-gather matmul failed, using the rows all-gather: {type(e).__name__}: {e}")
             return None
-        lin._a61_pre = (buf, y)
-        return buf
+        # job 255299: the op's gathered-input buffer did not always hold x_full afterwards: not used
+        lin._a61_pre = (xc, y)
+        for s, o in zip(small, outs):
+            s._a61_pre = (xc, o)
+        return xc
 
     def a2a_ok(self, x: ttnn.Tensor) -> bool:
         return (TP_A2A["on"] and self.rs_only and self.rs_rows and self.tp > 1 and len(x.shape) == 4
+                and x.padded_shape[-1] // TILE <= TP_A2A["max_k"]
                 and x.shape[-2] == x.padded_shape[-2] and x.padded_shape[-2] % (self.tp * TILE) == 0)  # fmt: skip
 
     def matmul_sum(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:

@@ -251,6 +251,34 @@ def test_tpccl(mesh_device):
         out[name] = res
         logger.info(f"A61 {name} {json.dumps(res, default=str)}")
 
+    # ---- linear_g path of rows_full_mm: local rows @ the side-by-side shards, all-to-all columns -> rows
+    res = {}
+    xt = torch.randn(tp, 1, R // tp, D, generator=gen)
+    wt = torch.randn(tp, 1, D, 32, generator=gen) / D**0.5
+    x, w = _tp_tensor(mesh_device, xt), _tp_tensor(mesh_device, wt)
+    xf = xt.reshape(R, D).double()
+    refs = [(xf @ wt[i, 0].double()).float() for i in range(tp)]
+    xg = lay.rows_full(x)
+    got = _per_tp(mm(xg, w, None))
+    wn = lay.full_n_weight(w)
+    res["w_full_n_shape"] = list(wn.shape)
+
+    def gpath():
+        gl = mm(x, wn, None)
+        y = a2a(gl, 3, 2)
+        ttnn.deallocate(gl)
+        return y
+
+    res["cur_mm"], y = timed(lambda: mm(xg, w, None))
+    _drop(y)
+    res["gpath"], y = timed(gpath)
+    new = _per_tp(y)
+    res["shape"] = list(y.shape)
+    res["pcc_vs_cur"] = [round(_pcc(a, b), 7) for a, b in zip(new, got)]
+    res["pcc_vs_fp64"] = [round(_pcc(a, b), 7) for a, b in zip(new, refs)]
+    out["gate"] = res
+    logger.info(f"A61 gate {json.dumps(res, default=str)}")
+
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "a61_tpccl.json"), "w") as f:

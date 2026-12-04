@@ -2587,10 +2587,12 @@ class PreviewLayer(Module):
             self._mark("mhc_pre")
             nrm = sub.pre_norm
             xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
-            # a61 TP_AGMM: the rows all-gather fused into the sublayer's first linear (its output kept in the linear)
-            first = (self.attention.linear_qkv if not (GQKV["on"] or FUSED_QK or self.attention.lp_fused) else None) if sub is self.attention \
-                else getattr(sub, "split_linear", None)  # fmt: skip
-            x_full = lay.rows_full_mm(xn, first) if first is not None else None
+            # a61 TP_AGMM (attention, one modality): the rows all-gather fused into the qkv matmul, linear_g on the
+            # local rows + all-to-all (their outputs kept in the linears; x_full a stand-in only they read). The
+            # MoE side keeps rows_full (job 255299: the fused op is fabric-bound at N 768, no gain).
+            x_full = None
+            if sub is self.attention and not (GQKV["on"] or FUSED_QK or sub.lp_fused):
+                x_full = lay.rows_full_mm(xn, sub.linear_qkv, (sub.linear_g,))
             if x_full is None:
                 x_full = lay.rows_full(xn)
             ttnn.deallocate(xn)

@@ -216,6 +216,10 @@ def _switches(model):
         sw["tpagmm"] = (lambda on: lm.TP_AGMM.update(on=on), lambda: dict(lm.TP_AGMM))
         sw["tpboth"] = (lambda on: (lm.TP_A2A.update(on=on), lm.TP_AGMM.update(on=on)),
                         lambda: [lm.TP_A2A["on"], dict(lm.TP_AGMM)])  # fmt: skip
+        mk = lm.TP_A2A["max_k"]
+        # the all-to-all + full-K matmul on the attention projection only (not the MoE output), + TP_AGMM
+        sw["tpattn"] = (lambda on: (lm.TP_A2A.update(on=on, max_k=24 if on else mk), lm.TP_AGMM.update(on=on)),
+                        lambda: [lm.TP_A2A["on"], lm.TP_A2A["max_k"], dict(lm.TP_AGMM)])  # fmt: skip
     group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
     sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
@@ -290,7 +294,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask", "tpa2a", "tpagmm", "tpboth"))  # default
+            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask", "tpa2a", "tpagmm", "tpboth", "tpattn"))  # default
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
