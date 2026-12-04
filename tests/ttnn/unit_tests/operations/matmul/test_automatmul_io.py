@@ -320,7 +320,7 @@ def test_io_bias(device, bshape, activation, M):
 
 @pytest.mark.parametrize("plan, M", [("P1c1k1", 1), ("P1c1k1", 32), ("P1c1k1", 96), ("P2c1k1", 96), ("P1c1k2", 32),
                                      ("P1c1k2", 96), ("gather", 32), ("gather", 96), ("2D", 64), ("2D", 512),
-                                     ("2D", 1000), ("1D", 32), ("1D", 128)])
+                                     ("2D", 1000), ("1D", 64), ("1D", 128), ("1D", 512)])
 def test_io_bias_fused_paths(device, plan, M):
     """NAT: the fused bias on the BANDS output paths: Dst (P1, no spill), several bands, the K split (band 0's
     copy-out), the GATHER program (L1 width-sharded input), 2D (the in1 sender multicasts the bias, the last K block

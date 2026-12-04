@@ -4881,6 +4881,20 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   PCC >= 0.984 bf4, the bf16 cells 0.99996; 32 new sharded prefill cells, M = 512 / 1024, all 2D with no conversion);
   test_automatmul_l1s 81 passed / 2 skipped. BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0): io 453, l1s 81 / 2.
   Full suite, ccl and Galaxy suite: NAT_HANDOVER.md.
+- Device-free parity (TTOP sandbox, sources 7384e842ffa + the bias commits): programs 1340 identical / 0 failing (94 not
+  ported), call path 1434 same on the QB2 grid and on the Galaxy grid, cost model 25663 calls / 0 failing.
+
+**Against tt-metal on the same I/O** [M] (CMP protocol, tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, Galaxy
+bh-glx-120-d06u02 chip 0; table SUPPORT_MATRIX.md "NAT", cells NAT_HANDOVER §4): 39 cells per machine (dtype pairs at
+M 32 / 1024, L1 block-sharded ROW / COL_MAJOR, L1 width-sharded, Llama 70B Galaxy shapes). Best automatmul (in place or
+strips) / tt-metal's best config, sustained geomean 0.769 (QB2) / 0.751 (GLX), no cell lost. In place: 0.826 / 0.807,
+one cell lost on both: l70_qkv (M 32, K 2048, N 1280 bf8; 13.24 vs 11.52 us, 1.15x; strips 8.06). Its in-place read (5
+tile columns per bank, interleaved page order) runs 64 % slower than BANDS is priced (9.22 us, the strips' price), so the
+planner never tries another plan (§4 NAT-9). The sharded cells win most (0.33-0.66): tt-metal's block-sharded 2D and
+width-sharded DRAMSharded configs run far below automatmul's 2D on the same shards. ws_p1024 (512 KB width shards in and
+out): tt-metal refuses every config (L1 allocation / CB clash); automatmul hit a CB / L1 buffer clash too, because the
+output shard it allocates after planning was not counted in the CB room. Fixed (4a28a418c4c: plan_entry takes the
+output shard's bytes off the room; test_io_sharded_large_shards).
 - Parity (sandbox): programs 1340 identical (0 failing), call path 1434 same (QB2 grid; incl. 420 dtype signatures and
   the native2d route), Galaxy grid / cost: NAT_HANDOVER.md.
 
@@ -5035,6 +5049,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   interleaved weight (permuted columns: the bias would need the same permutation, a bias prepared with the weight).
   ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
   passes' cycle constants are BANDS-measured [A] (NAT-8).
+- **NAT-9: l70_qkv in place is 1.15x tt-metal** (§2.24): the in-place interleaved read of a weight with 5 tile columns
+  per bank (N = 1280) runs 64 % slower than BANDS' price (the strips' rate). Needs the in-place read measured per
+  columns-per-bank and priced (DRAM request pricing: ISR's area, tcheda/automatmul-isr), or 1D with tt-metal's
+  interleaved read as a candidate at M = 32 (cost1d MT_MIN), which tt-metal's best config is.
 - **NAT-2: transpose_a / transpose_b.** tt-metal reads the transposed operand natively in 1D / 2D / reuse (tile index
   swap + a tile transpose in compute). automatmul transposes a with ttnn.transpose per call and needs
   prepare_weight(transpose_b=True) for b.

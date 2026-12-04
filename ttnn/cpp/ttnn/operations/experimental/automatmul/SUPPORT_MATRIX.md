@@ -98,6 +98,28 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 * BH Galaxy chip (TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): io 421; l1s 81 / 2 skipped; raw 110 / 1; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 163 / 2 skipped / 1 deselected (GLX-11). 1371 passed, 0 failed.
 * test_automatmul_kargs (device-free, TTOP sandbox, this branch): AMM_KARGS_QUICK=1 7 passed (51 min); full sweep 7 passed (90 min, --timeout=14400: with --timeout=3600 its module planning fixture timed out on the loaded sandbox, 7 errors, all 'Timeout >3600 s', none an assertion).
 
+## NAT: automatmul vs tt-metal on the same I/O (2026-12-04)
+
+CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal
+main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against
+automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); per-cell numbers
+in `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4. Tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02
+chip 0.
+
+| family (cells per machine) | QB2 in place: geomean (range) | QB2 best amm | GLX in place | GLX best amm |
+|---|---|---|---|---|
+| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.97) | 0.796 | 0.829 (0.76-0.91) | 0.751 |
+| the same, prefill M 1024 (14) | 0.903 (0.87-0.95) | 0.888 | 0.912 (0.88-0.96) | 0.906 |
+| L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.500 (0.33-0.66) | 0.492 | 0.476 (0.31-0.64) | 0.466 |
+| L1 width-sharded in and out, M 512 (1; M 1024: tt-metal refuses every config) | 0.425 | 0.365 | 0.412 | 0.341 |
+| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.917 (0.83-1.15) | 0.775 | 0.902 (0.80-1.15) | 0.763 |
+| all (39) | 0.826 | 0.769 | 0.807 | 0.751 |
+
+No cell where tt-metal's best beats automatmul's best. One cell slower in place on both machines: **l70_qkv** (M 32, K 2048,
+N 1280, bf8 in / out, DRAM-interleaved weight): 13.24 us vs tt-metal's 1D 11.52 (1.15x); on strips 8.06 (0.70x). The
+in-place read of 5 tile columns per bank runs 64 % slower than priced (9.22 us), so the planner keeps BANDS (§ DESIGN
+2.24; in-place DRAM request pricing is ISR's area).
+
 ## What the models use, and what changed (ranked by model rows)
 
 | configuration | model rows | before IO | now |
