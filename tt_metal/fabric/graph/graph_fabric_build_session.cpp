@@ -133,7 +133,26 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         for (const auto& p : ports) {
             planes[p.node].insert(p.plane);
         }
+        const bool z_ports_get_routers =
+            stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
+        const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
+            return *p.direction == RoutingDirection::Z && !z_ports_get_routers;
+        };
+        for (const auto& p : perimeter_) {
+            if (is_unroutable_z_port(p)) {
+                log_warning(
+                    tt::LogFabric,
+                    "fabric graph: no inter-domain router on Z port {} chan {} plane {}: it would reuse the stock "
+                    "inter-mesh boundary router, which needs VC1 or intermesh_vc_disabled",
+                    p.node,
+                    p.eth_chan,
+                    p.plane);
+            }
+        }
         const auto routed = [&](const PerimeterPort& p) {
+            if (is_unroutable_z_port(p)) {
+                return false;
+            }
             const auto it = planes.find(p.node);
             return p.link_trained && (it == planes.end() || it->second.contains(p.plane));
         };
