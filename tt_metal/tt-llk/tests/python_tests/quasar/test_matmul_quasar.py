@@ -607,6 +607,43 @@ def test_matmul_tiny(
     )
 
 
+# PR-gate slice of test_matmul_tiny (nightly): the 1-row face, a narrow in1, and the single-face pair.
+TINY_MATMUL_GATE_SHAPE_CASES = [
+    ((1, 32), (32, 32)),
+    ((8, 32), (32, 16)),
+    ((16, 16), (16, 16)),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    input_tile_dimensions=runtime(TINY_MATMUL_GATE_SHAPE_CASES),
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+    dest_acc=[DestAccumulation.No],
+    ct_dim=runtime([2]),
+    rt_dim=runtime([2]),
+    kt_dim=runtime([2]),
+)
+def test_matmul_tiny_gate(
+    input_tile_dimensions, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    test_matmul(
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        MathFidelity.LoFi,
+        DestSync.Half,
+        dest_acc,
+        formats,
+        None,
+        False,
+        Transpose.No,
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
+
+
 @pytest.mark.quasar
 @pytest.mark.skipif(
     not is_4row_arch(),
