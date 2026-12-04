@@ -450,10 +450,8 @@ def test_xlogy_nonpositive(device):
 def test_xlogy_y_equals_one_is_zero(device):
     """log(1) must be exactly 0, so xlogy(x, 1) must be exactly 0 for every x.
 
-    The kernel used to evaluate log with its own coarse cubic, so log(1) came
-    back near 4.4e-4 and the product carried that offset out to every
-    magnitude. Spanning the exponents covers the whole range where that fixed
-    ratio showed up.
+    Spanning the exponents covers the full range of x, where a log offset would
+    scale with |x| and show up as a fixed error ratio.
 
     | x                                 | y | expected         |
     |-----------------------------------|---|------------------|
@@ -471,12 +469,11 @@ def test_xlogy_y_equals_one_is_zero(device):
 
 
 def test_xlogy_matches_log(device):
-    """xlogy(x, y) must track x * log(y) away from the old bound, not only at y = 1.
+    """xlogy(x, y) must track x * log(y), not only at y = 1.
 
-    The kernel now evaluates log(y) with the same bfloat16 polynomial ttnn.log uses, rather than its own coarse
-    cubic whose error reached 1.5e-2. y spans [0.05, 8] plus the bfloat16 neighbours of 1, where the old log was
-    worst in relative terms, so a regression in the polynomial away from y = 1 fails here even though
-    XLOGY_LOG_ATOL is still wide enough for the old cubic.
+    The kernel evaluates log(y) with the same bfloat16 polynomial ttnn.log uses. y spans [0.05, 8] plus the
+    bfloat16 neighbours of 1, so a regression in the polynomial away from y = 1 fails here even though
+    XLOGY_LOG_ATOL is wide enough elsewhere.
 
     | y                   | expected                               |
     |---------------------|----------------------------------------|

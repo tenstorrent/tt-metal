@@ -164,13 +164,8 @@ inline void calculate_sfpu_binary(
         return;
     }
     if constexpr (BINOP == BinaryOp::XLOGY) {
-        // XLOGY runs here rather than as another arm of the loop below because it needs the full
-        // accurate log, the heaviest body in this header: the polynomial alone keeps several
-        // temporaries and three program constants live, which does not fit the LREGs alongside
-        // the both-operands live the loop below loads up front. Logging y first, into a single
-        // vFloat, and only then reading x, keeps that many values live at once down to what fits.
-        // FAST_APPROX and HAS_BASE_SCALING are false, so this is the same untouched path the
-        // standalone log op uses: log(1) is exactly 0 and xlogy(x, 1) is exactly 0.
+        // XLOGY takes the full accurate log (the same path the log op uses), computed first so
+        // only the log stays live across it: log(1) is exactly 0 and xlogy(x, 1) is exactly 0.
         for (int d = 0; d < ITERATIONS; d++) {
             // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
             constexpr std::uint32_t dst_tile_size_sfpi = 32;
@@ -179,8 +174,7 @@ inline void calculate_sfpu_binary(
                 /*HAS_BASE_SCALING=*/false,
                 is_fp32_dest_acc_en>(sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi], /*log_base_scale_factor=*/0);
             if constexpr (!is_fp32_dest_acc_en) {
-                // Round the log to bf16 with RNE, the same way calculate_log rounds the log op's own
-                // output, as the Dest round trip this replaces narrowed it to the 16-bit Dest.
+                // Round the log to bf16 with RNE, matching the log op's own output.
                 log_in1 = sfpi::convert<sfpi::vFloat16b>(log_in1, sfpi::RoundMode::Nearest);
             }
             // y is dead once its log exists, and x is read only now, so neither is live across the log.

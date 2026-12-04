@@ -439,12 +439,8 @@ def test_xlogy_nonpositive(device):
 def test_xlogy_y_equals_one_is_zero(device):
     """log(1) must be exactly 0, so xlogy(x, 1) must be exactly 0 for every x.
 
-    The kernel used to evaluate log with its own bfloat16-grade cubic rather
-    than the log implementation ttnn.log uses, so log(1) came back near
-    4.4e-4 and the product carried that offset out to every magnitude:
-    xlogy(1e38, 1) returned 4.4e+34. The test pins the identity across
-    the whole exponent range, which is where the old error showed up as a
-    fixed 4.4e-4 ratio.
+    The test pins the identity across the whole exponent range, where a log
+    offset would scale with |x| and show up as a fixed error ratio.
 
     | x                                   | y | expected         |
     |-------------------------------------|---|------------------|
@@ -465,9 +461,9 @@ def test_xlogy_matches_log(device):
     """xlogy(x, y) must agree with multiply(x, log(y)) to float32 tolerance.
 
     The standalone log op is exact to about 1.3e-07 relative, so the product
-    built from it bounds what xlogy may add on top. y spans [0.05, 8] plus the
-    just-above-1 band, where the old internal log was worst in relative terms:
-    xlogy(x, 1.0001) was out by about 997% because log(1.0001) is near 1e-4.
+    built from it bounds what xlogy may add on top. y spans [0.05, 8] plus a
+    just-above-1 band, where a small log error is largest in relative terms
+    because log(1.0001) is near 1e-4.
 
     | y              | expected relative error                    |
     |----------------|--------------------------------------------|
