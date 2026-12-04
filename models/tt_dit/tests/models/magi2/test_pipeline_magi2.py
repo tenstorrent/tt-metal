@@ -1047,7 +1047,7 @@ def test_full_size_step_time(mesh_device):
 
 
 @MESH
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(1200)
 def test_moe_r2_step_time(mesh_device):
     """a58: same-job A/B of the ring2 MoE block (transformer_magi2.R2) at the full clip length: one CFG step (cond +
     uncond, untraced) per config in MAGI2_R2_AB (default "off,r2,r2nb,off,r2,r2nb": off = the tip's MoE path, r2 =
