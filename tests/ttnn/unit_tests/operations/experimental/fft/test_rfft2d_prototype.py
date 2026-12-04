@@ -244,3 +244,133 @@ def test_rfft2d_perf_cryoem(device, B, N1, N2):
     print(f"  ttnn rfft2d_proto (this PR)               {rfft2d_ms:9.2f} ms  {rfft2d_ms*1e6/npts:6.2f} ns/pt")
     print(f"  speedup (rfft2d vs naive complex 2D):     {naive_ms/rfft2d_ms:.2f}x")
     print(f"  slowdown vs torch CPU rfft2:              {rfft2d_ms/torch_ms:.2f}x")
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Per-step profile — breaks rfft2d_proto_device into its 8 components
+# so we can see where the ~86 ms actually goes.  Each step is bracketed
+# by synchronize_device() to attribute GPU time correctly; the
+# synchronization itself adds overhead so TOTAL here will be a bit
+# above the non-synchronized 86 ms.  The *fractions* are what matter.
+#
+# Goal: answer "is Phase 2e-item-4 (fused 2D op / drop corner-turn) the
+# right next kernel direction, or is the time actually in one of the
+# FFT calls?"
+# ─────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("B,N1,N2", [(1, 4096, 4096)])
+def test_rfft2d_profile_cryoem(device, B, N1, N2):
+    """Decompose rfft2d_proto_device into per-step GPU time."""
+    n_iter = 30
+    torch.manual_seed(0)
+    x = torch.randn(B, N1, N2, dtype=torch.float32)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    half2 = N2 // 2
+
+    steps = [
+        "reshape_in",   # (B,N1,N2) -> (B*N1, N2) — view, should be free
+        "row_rfft",     # ttnn.experimental.rfft(tx_flat)   ← the row pass
+        "reshape_mid1", # row rfft outputs back to 3D — view
+        "transpose1",   # 2× transpose_rm (real + imag)    ← corner-turn A
+        "reshape_mid2", # transposed to col-flat — view
+        "col_fft",      # ttnn.experimental.fft(re_t, im_t) ← the column pass (r4!)
+        "reshape_out1", # col fft output back to 3D — view
+        "transpose2",   # 2× transpose_rm (real + imag)    ← corner-turn B
+    ]
+    acc = {k: 0.0 for k in steps}
+
+    # Also time the per-iter "pure sync overhead" baseline: 8 empty
+    # synchronize_device calls, so we can subtract that if desired.
+    sync_overhead_acc = 0.0
+
+    # Warmup
+    for _ in range(3):
+        _ = rfft2d_proto_device(tx)
+    ttnn.synchronize_device(device)
+
+    for _ in range(n_iter):
+        # Step 1: input reshape
+        ttnn.synchronize_device(device)
+        t0 = time.perf_counter()
+        tx_flat = ttnn.reshape(tx, [B * N1, N2])
+        ttnn.synchronize_device(device)
+        acc["reshape_in"] += time.perf_counter() - t0
+
+        # Step 2: row rfft
+        t0 = time.perf_counter()
+        re_s, im_s = ttnn.experimental.rfft(tx_flat)
+        ttnn.synchronize_device(device)
+        acc["row_rfft"] += time.perf_counter() - t0
+
+        # Step 3: reshape to 3D for transpose
+        t0 = time.perf_counter()
+        re_s3 = ttnn.reshape(re_s, [B, N1, half2])
+        im_s3 = ttnn.reshape(im_s, [B, N1, half2])
+        ttnn.synchronize_device(device)
+        acc["reshape_mid1"] += time.perf_counter() - t0
+
+        # Step 4: corner-turn A (2× transpose_rm)
+        t0 = time.perf_counter()
+        re_t = ttnn.experimental.transpose_rm(re_s3)
+        im_t = ttnn.experimental.transpose_rm(im_s3)
+        ttnn.synchronize_device(device)
+        acc["transpose1"] += time.perf_counter() - t0
+
+        # Step 5: reshape for col fft
+        t0 = time.perf_counter()
+        re_t_flat = ttnn.reshape(re_t, [B * half2, N1])
+        im_t_flat = ttnn.reshape(im_t, [B * half2, N1])
+        ttnn.synchronize_device(device)
+        acc["reshape_mid2"] += time.perf_counter() - t0
+
+        # Step 6: column complex FFT (this is where r4 kicks in)
+        t0 = time.perf_counter()
+        col_re, col_im = ttnn.experimental.fft(re_t_flat, im_t_flat)
+        ttnn.synchronize_device(device)
+        acc["col_fft"] += time.perf_counter() - t0
+
+        # Step 7: reshape to 3D for final transpose
+        t0 = time.perf_counter()
+        col_re3 = ttnn.reshape(col_re, [B, half2, N1])
+        col_im3 = ttnn.reshape(col_im, [B, half2, N1])
+        ttnn.synchronize_device(device)
+        acc["reshape_out1"] += time.perf_counter() - t0
+
+        # Step 8: corner-turn B (2× transpose_rm) — final output
+        t0 = time.perf_counter()
+        out_re = ttnn.experimental.transpose_rm(col_re3)
+        out_im = ttnn.experimental.transpose_rm(col_im3)
+        ttnn.synchronize_device(device)
+        acc["transpose2"] += time.perf_counter() - t0
+
+        # Sync-overhead baseline: 8 empty syncs matches the per-step overhead
+        t0 = time.perf_counter()
+        for _ in range(8):
+            ttnn.synchronize_device(device)
+        sync_overhead_acc += time.perf_counter() - t0
+
+    total_ms = sum(acc.values()) / n_iter * 1e3
+    sync_ms = sync_overhead_acc / n_iter * 1e3
+    npts = B * N1 * N2
+
+    print(f"\nrfft2d_proto_device  per-step breakdown  B={B}  {N1}x{N2}  ({n_iter} iters)")
+    print(f"  {'step':15s}  {'ms':>9s}  {'ns/pt':>8s}  {'% of total':>10s}")
+    print(f"  {'-'*15}  {'-'*9}  {'-'*8}  {'-'*10}")
+    for k in steps:
+        ms = acc[k] / n_iter * 1e3
+        pct = 100.0 * acc[k] / sum(acc.values())
+        print(f"  {k:15s}  {ms:9.3f}  {ms*1e6/npts:8.3f}  {pct:9.1f}%")
+    print(f"  {'-'*15}  {'-'*9}  {'-'*8}  {'-'*10}")
+    print(f"  {'TOTAL':15s}  {total_ms:9.3f}  {total_ms*1e6/npts:8.3f}  {100.0:9.1f}%")
+    print(f"  {'(sync overhead)':15s}  {sync_ms:9.3f}       (subtract to estimate real work)")
+
+    # ── Item 4 ROI decision helper ──
+    corner_turn_ms = (acc["transpose1"] + acc["transpose2"]) / n_iter * 1e3
+    ffts_ms = (acc["row_rfft"] + acc["col_fft"]) / n_iter * 1e3
+    other_ms = total_ms - corner_turn_ms - ffts_ms
+    print(f"\n  ── ROI for item 4 (eliminate corner-turn) ──")
+    print(f"  corner-turn (2× transpose steps):  {corner_turn_ms:7.2f} ms  ({100*corner_turn_ms/total_ms:.1f}% of total)")
+    print(f"  FFT compute  (row_rfft + col_fft):  {ffts_ms:7.2f} ms  ({100*ffts_ms/total_ms:.1f}% of total)")
+    print(f"  other        (reshape + sync):      {other_ms:7.2f} ms  ({100*other_ms/total_ms:.1f}% of total)")
+    print(f"  →  max possible speedup from killing corner-turn: {total_ms/(total_ms-corner_turn_ms):.2f}x")
+    print(f"  →  max possible speedup from halving FFT compute: {total_ms/(total_ms-ffts_ms/2):.2f}x")
