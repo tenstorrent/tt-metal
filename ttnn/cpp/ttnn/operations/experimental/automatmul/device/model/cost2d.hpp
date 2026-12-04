@@ -42,6 +42,7 @@ struct Cfg {
     uint32_t atbv() const { return atb.value_or(2048); }
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
     bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
+    bool trb = false;   // NAT: stored [N, K] (the read's bank map)
     uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
 };
 

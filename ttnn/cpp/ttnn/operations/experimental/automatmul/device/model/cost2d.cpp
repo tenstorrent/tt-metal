@@ -326,9 +326,30 @@ struct In1Shape {
 };
 
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                   bool il = false) {
+                   bool il = false, bool trb = false, int64_t Kt = 0) {
     std::array<double, 8> occ{};
-    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
+    if (il) {
+        // NAT: one request per tile; each bank's occupancy from the page map over one K block (all column senders read
+        // the same block at once): row-major [K, N] page k Nt + n, [N, K] page n Kt + k (a block of ibw < 8 rows sits in
+        // ibw banks when Kt % 8 == 0)
+        int64_t nreq_max = 0, tot = 0, link = 0;
+        for (int64_t x = 0; x < nbx; ++x) {
+            const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+            int64_t nreq = 0, b = 0;
+            for (int64_t n = n0; n < n1; ++n) {
+                for (int64_t k = 0; k < ibw; ++k) {
+                    occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
+                    nreq += 1;
+                    b += w_tb;
+                }
+            }
+            nreq_max = std::max(nreq_max, nreq);
+            tot += b;
+            link = std::max(link, b);
+        }
+        return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+    }
+    const auto segs = strip_segments(Nt_full);
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -350,8 +371,8 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 }
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                    double f, double req_us, bool tr, bool il = false) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il);
+                    double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -501,8 +522,8 @@ std::pair<double, Terms> simulate(
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
-    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
+    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -951,7 +972,8 @@ std::pair<double, double> lower_bound(
         if (din) {
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
-        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il);
+        const double rd1 =
+            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1125,6 +1147,7 @@ std::vector<Cfg> candidates_one(
                                 }
                                 c.bias = kw.bias;
                                 c.il = kw.il;
+                                c.trb = kw.trb;
                                 c.bias_tb = kw.bias_tb;
                                 c.rem = rw;
                                 c.tr = tr;

@@ -73,6 +73,10 @@ struct Cfg {
     uint32_t nslot0 = 2, nslot1 = 2, Mt = 0, Nt = 0;
     Place place = Place::Blind;
     bool w_interleaved = false;
+    // NAT: a tile-by-tile weight (WeightLayout::il): bank loads per K block from the page map (kt: the weight's K tiles;
+    // trb: stored [N, K], tile (k, n) at page n Kt + k)
+    bool il = false, trb = false;
+    uint32_t kt = 0;
     std::optional<Geo> geo;  // absent: tt_cfg (tt-metal's own program)
     std::optional<double> oscale;  // epilogue keys, present only when not the default
     std::optional<uint32_t> ocb;
@@ -101,6 +105,7 @@ struct CandKw {
     std::optional<std::pair<uint32_t, uint32_t>> sub_only;
     std::vector<Place> places{Place::Blind, Place::Near, Place::Rows};
     bool w_interleaved = false, pair = false;
+    bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
     double oscale = 1.0;
     uint32_t ocb = 2048;
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
@@ -163,7 +168,8 @@ struct In1Shape {
     int64_t link = 0, nreq_max = 0;
     double occ = 0, rsz = 0;
 };
-In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved);
+In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
+                   const Cfg* il_cfg = nullptr);
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb);
 // (core us, channel us, requests of the busiest core)

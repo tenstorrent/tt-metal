@@ -376,7 +376,8 @@ double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C
 
 double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm"); }
 
-In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved) {
+In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
+                   const Cfg* il_cfg) {
     In1Shape r;
     if (interleaved) {
         const int64_t b = ibw * pcn * w_tb;
@@ -384,6 +385,18 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
         r.nreq_max = ibw * pcn;
         r.occ = double(b * n) / 8.0;
         r.rsz = double(w_tb);
+        if (il_cfg && il_cfg->il) {
+            // NAT: every slice reads the same K block at once: the busiest bank's bytes per block from the page map
+            // (row-major [K, N]: page k Nt + n; [N, K]: page n Kt + k, which puts a K block of ibw < 8 rows into ibw
+            // banks when Kt % 8 == 0)
+            std::array<int64_t, 8> cnt{};
+            for (int64_t c = 0; c < Nt; ++c) {
+                for (int64_t k = 0; k < ibw; ++k) {
+                    cnt[(il_cfg->trb ? c * int64_t(il_cfg->kt) + k : k * Nt + c) % 8] += 1;
+                }
+            }
+            r.occ = double(*std::max_element(cnt.begin(), cnt.end()) * w_tb);
+        }
         return r;
     }
     std::array<double, 8> occ{};
@@ -459,7 +472,7 @@ std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
     double act_b, std::optional<double> req_us, bool lb) {
     const double fk = f * 1e3;
-    const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved);
+    const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved, &cfg);
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
     const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
@@ -836,6 +849,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.Nt = Nt;
                                 c.place = place;
                                 c.w_interleaved = kw.w_interleaved;
+                                c.il = kw.il;
+                                c.trb = kw.trb;
+                                c.kt = uint32_t(Kt);
                                 c.geo = kw.geo;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
@@ -1287,6 +1303,8 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
     kw.w_interleaved = w_interleaved || w.il || (w.out_perm != 0 && w.num_devices == 1);
+    kw.il = w.il;
+    kw.trb = w.trb;
     const double osc = hw::out_scale(epi.act, epi.odt);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);
