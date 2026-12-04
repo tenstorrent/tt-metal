@@ -36,7 +36,7 @@ HEAVYWEIGHT_ROOT = os.path.dirname(PACKAGE_ROOT)
 
 
 def caller_stacklevel() -> int:
-    """The ``stacklevel`` that blames the first frame outside this package.
+    """The ``stacklevel`` that blames the first frame outside the golden.
 
     Call it from the function that calls :func:`warnings.warn`::
 
@@ -46,6 +46,10 @@ def caller_stacklevel() -> int:
     number of wrappers between a unit and the caller, and if that number is
     wrong nothing fails, the warning just points at the wrong file. See
     `README.md`, "Who a warning blames".
+
+    The boundary is the whole golden and not the blocks alone, so a warn site
+    in ``operations/`` blames its caller rather than itself. Stopping at the
+    blocks worked only while every warn site lived inside them.
     """
     frame = inspect.currentframe()
     if frame is None:
@@ -54,7 +58,7 @@ def caller_stacklevel() -> int:
     # f_back is the frame that will call warnings.warn, which is level 1.
     frame, level = frame.f_back, 1
     while frame is not None:
-        if not os.path.realpath(frame.f_code.co_filename).startswith(PACKAGE_ROOT):
+        if not os.path.realpath(frame.f_code.co_filename).startswith(HEAVYWEIGHT_ROOT):
             return level
         frame, level = frame.f_back, level + 1
     return level

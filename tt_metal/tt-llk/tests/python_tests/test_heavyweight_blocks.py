@@ -26,7 +26,6 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks import (
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units import Fpu
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units.warn import (
     HEAVYWEIGHT_ROOT,
-    PACKAGE_ROOT,
 )
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
@@ -38,6 +37,7 @@ from helpers.golden_generator.heavyweight.operations import (
     OpConfig,
     Reg,
 )
+from helpers.golden_generator.heavyweight.operations import golden as golden_module
 from helpers.llk_params import (
     MathFidelity,
     MathOperation,
@@ -113,11 +113,42 @@ def test_warning_blames_the_caller(trigger):
     same depth, used a different number, so one of the two had to be wrong.
     """
     for origin in _origins(trigger):
-        assert not origin.startswith(PACKAGE_ROOT), (
-            f"warning blames {origin}, which is inside data_transfer_blocks/. "
-            f"It should blame whoever asked. A stacklevel has gone stale; see "
+        assert not origin.startswith(HEAVYWEIGHT_ROOT), (
+            f"warning blames {origin}, which is inside the golden. It should "
+            f"blame whoever asked. A stacklevel has gone stale; see "
             f"units/warn.py"
         )
+
+
+def test_a_warning_from_the_operations_layer_blames_the_caller_too():
+    """The lint covers the whole golden, so it sends an ``operations/`` author
+    to ``caller_stacklevel``. Counting only to the blocks boundary returns 1
+    from out there, which blames the warn site itself.
+
+    Planted rather than waiting for a real warn site, because there are none
+    outside the blocks today and this is what would greet the first one.
+    """
+    planted = (
+        "def _planted():\n"
+        "    import warnings\n"
+        "    from helpers.golden_generator.heavyweight.data_transfer_blocks"
+        ".units.warn import caller_stacklevel\n"
+        "    warnings.warn('planted', UserWarning, stacklevel=caller_stacklevel())\n"
+    )
+    exec(  # noqa: S102
+        compile(planted, golden_module.__file__, "exec"), golden_module.__dict__
+    )
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            golden_module._planted()
+        origin = os.path.realpath(caught[0].filename)
+        assert not origin.startswith(HEAVYWEIGHT_ROOT), (
+            f"a warning raised in operations/ blames {origin}, inside the "
+            f"golden, so caller_stacklevel counted to the wrong boundary"
+        )
+    finally:
+        del golden_module._planted
 
 
 def test_no_hard_coded_stacklevel_comes_back():
