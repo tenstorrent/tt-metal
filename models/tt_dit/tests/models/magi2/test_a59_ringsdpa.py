@@ -74,7 +74,9 @@ def test_ring_sdpa_variants(mesh_device):
                                       worker=(wa, g.y - 1) if wa else None, extra=bool(extra),
                                       ccl_cores=2 * NUM_LINKS,
                                       interleave_pv=os.environ.get("A59_IL", "0") == "1")  # fmt: skip
-        return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} il{int(pc.interleave_pv)}"
+        if os.environ.get("A59_PACK"):
+            pc.min_blocked_pack_tiles = int(os.environ["A59_PACK"])
+        return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} il{int(pc.interleave_pv)} pack{pc.min_blocked_pack_tiles}"
 
     pc, compute, off, desc = make_config()
     logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, {desc}, reps {reps}")
