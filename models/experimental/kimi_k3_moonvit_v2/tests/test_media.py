@@ -73,7 +73,7 @@ def test_expansion_matches_hf_prompt():
     the ids HF gets from the same chat with its processor's image prompts, each <|media_pad|> widened to the image's
     embeddings as the model does."""
     media = KimiK3Media(MEDIA_CONFIG)
-    tokenizer = media.tokenizer
+    tokenizer = hf_tokenizer()
     # (height, width): unresized, padded, resized by the side limit, and sizes whose digits cross 3-digit groups.
     items = [media.prepare("image", random_array(*hw)) for hw in [(1080, 1920), (20, 33), (300, 8000), (1, 1)]]
     content = [{"type": "image_url", "image_url": {"url": f"file://{i}.png"}} for i in range(len(items))]
@@ -91,6 +91,27 @@ def test_expansion_matches_hf_prompt():
     assert ours == hf_ids
 
 
+def hf_tokenizer():
+    """The checkpoint's own tokenizer, which runs its `tokenization_kimi.py`."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(os.environ[CHECKPOINT_ENV], trust_remote_code=True, local_files_only=True)
+
+
+def test_tokenizer_matches_the_checkpoints_own():
+    """KimiTokenizer, built from the data files, gives the ids of the checkpoint's own tokenizer: image prompts of
+    many sizes, text around special tokens, and every special token's id."""
+    ours, hf = KimiK3Media(MEDIA_CONFIG).tokenizer, hf_tokenizer()
+    rng = np.random.default_rng(0)
+    sizes = [(1, 1), (999, 1000), (1889, 7377), (65536, 100000), *rng.integers(1, 20000, (500, 2)).tolist()]
+    texts = [KimiK3VisionProcessor.make_image_prompt(width, height) for width, height in sizes]
+    texts += ["", "hello <|media_pad|> world\n", "图像 1x2", "<|im_end|>[EOS]<|reserved_token_163700|>"]
+    for text in texts:
+        assert ours.encode(text) == hf.encode(text), text
+    for token, token_id in ours.special_tokens.items():
+        assert hf.convert_tokens_to_ids(token) == token_id, token
+
+
 def test_tokenizer_source(monkeypatch, tmp_path, expect_error):
     """The folder given, else the one $KIMI_K3_HF_MODEL names; an error, not a download, when a file is missing."""
     for name in TOKENIZER_FILES:
@@ -100,7 +121,7 @@ def test_tokenizer_source(monkeypatch, tmp_path, expect_error):
     (other / "tiktoken.model").touch()
     monkeypatch.setenv(CHECKPOINT_ENV, str(other))
     assert tokenizer_source(str(tmp_path)) == str(tmp_path)
-    with expect_error(FileNotFoundError, f"{other} has no tokenizer_config.json, tokenization_kimi.py"):
+    with expect_error(FileNotFoundError, f"{other} has no tokenizer_config.json"):
         tokenizer_source()
     monkeypatch.setenv(CHECKPOINT_ENV, str(tmp_path))
     assert tokenizer_source() == str(tmp_path)
@@ -114,14 +135,14 @@ def test_constructor_takes_the_checkpoint_folder(monkeypatch):
     folder = os.environ[CHECKPOINT_ENV]
     monkeypatch.delenv(CHECKPOINT_ENV)
     media = KimiK3Media(MEDIA_CONFIG, weights_path=folder)
-    assert media.tokenizer.convert_tokens_to_ids("<|media_pad|>") == MEDIA_PAD
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == MEDIA_PAD
 
 
 def test_constructor_loads_the_tokenizer(expect_error):
     """The constructor loads the tokenizer, once per process, and checks it against config.json's placeholder."""
     media = KimiK3Media(MEDIA_CONFIG)
     assert media.tokenizer is KimiK3Media(MEDIA_CONFIG).tokenizer
-    assert media.tokenizer.convert_tokens_to_ids("<|media_pad|>") == MEDIA_PAD
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == MEDIA_PAD
     with expect_error(ValueError, "to 163605, config.json's media_placeholder_token_id is 163606"):
         KimiK3Media({**MEDIA_CONFIG, "media_placeholder_token_id": MEDIA_PAD + 1})
 
@@ -180,7 +201,7 @@ def test_image_pickles_out_of_band():
 
 def test_prepare_does_not_import_ttnn():
     """The constructor, prepare and stored_nbytes run where the service prepares images, which may have no ttnn
-    (expansion too; the constructor imports only transformers and the tokenizer). A fresh interpreter, since this one
+    (expansion too; the constructor imports only tiktoken). A fresh interpreter, since this one
     has ttnn imported already."""
     code = (
         "import sys, numpy as np\n"

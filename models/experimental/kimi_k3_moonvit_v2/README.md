@@ -24,8 +24,8 @@ encoder norms, which cast the fp32 residual stream to bf16, and the final norm r
 The TT code needs only `ttnn` and `torch` (plus numpy and Pillow in `tt/image_prep.py`) and imports
 nothing from `reference/`. The reference needs `transformers`. `service/` is the one exception: it reads
 the weights with `reference/checkpoint.py` (`torch` and `safetensors`) and builds each image's prompt with
-`reference/kimi_k3_vision_processing.py` (`transformers`), and its constructor loads Kimi's tokenizer
-(`transformers` and `tiktoken`).
+`reference/kimi_k3_vision_processing.py` (`transformers`), and its constructor builds Kimi's tokenizer
+from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; no code from the checkpoint runs).
 
 | Path | Contents |
 |---|---|

@@ -17,7 +17,7 @@ ttnn is imported only where the chips are used, in `device_params` and `load`: `
 `stored_nbytes` must also run in a process without ttnn. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
-The constructor loads Kimi's own tokenizer (it needs `transformers` and `tiktoken`) from a local checkpoint folder,
+The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint folder,
 its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it. `expansion` uses
 it to tokenize each image's prompt. Each folder is loaded once per process.
 
@@ -27,9 +27,11 @@ the one captured trace.
 
 from __future__ import annotations
 
+import base64
 import functools
 import gc
 import hashlib
+import json
 import os
 import traceback
 from dataclasses import dataclass
@@ -50,7 +52,20 @@ if TYPE_CHECKING:
 
 # The ring is along mesh axis 1.
 SP_AXIS = 1
-TOKENIZER_FILES = ("tokenizer_config.json", "tokenization_kimi.py", "tiktoken.model")
+TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
+RESERVED_SPECIAL_TOKENS = 256
+PAT_STR = "|".join(
+    [
+        r"""[\p{Han}]+""",
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""\p{N}{1,3}""",
+        r""" ?[^\s\p{L}\p{N}]+[\r\n]*""",
+        r"""\s*[\r\n]+""",
+        r"""\s+(?!\S)""",
+        r"""\s+""",
+    ]
+)
 
 
 def tokenizer_source(weights_path: str | None = None) -> str:
@@ -66,12 +81,34 @@ def tokenizer_source(weights_path: str | None = None) -> str:
     return source
 
 
-@functools.cache
-def load_tokenizer(source: str):
-    """Kimi-K3's tokenizer from the local folder `source`, loaded once per process."""
-    from transformers import AutoTokenizer
+class KimiTokenizer:
+    """Kimi-K3's tokenizer for the image prompt, built from two data files of the checkpoint folder: `tiktoken.model`
+    (the BPE ranks) and `tokenizer_config.json` (the names of the special tokens). It gives the ids of the
+    checkpoint's own `tokenization_kimi.py:TikTokenTokenizer.encode` without running that file."""
 
-    return AutoTokenizer.from_pretrained(source, trust_remote_code=True, local_files_only=True)
+    def __init__(self, source: str) -> None:
+        import tiktoken
+
+        with open(os.path.join(source, "tiktoken.model")) as f:
+            ranks = {base64.b64decode(token): int(rank) for token, rank in map(str.split, f.read().splitlines())}
+        with open(os.path.join(source, "tokenizer_config.json")) as f:
+            names = {int(i): token["content"] for i, token in json.load(f)["added_tokens_decoder"].items()}
+        self.special_tokens = {
+            names.get(i, f"<|reserved_token_{i}|>"): i for i in range(len(ranks), len(ranks) + RESERVED_SPECIAL_TOKENS)
+        }
+        self._model = tiktoken.Encoding(
+            name="tiktoken.model", pat_str=PAT_STR, mergeable_ranks=ranks, special_tokens=self.special_tokens
+        )
+
+    def encode(self, text: str) -> list[int]:
+        """Token ids of `text`, with every special token's name encoded as that token."""
+        return self._model.encode(text, allowed_special="all")
+
+
+@functools.cache
+def load_tokenizer(source: str) -> KimiTokenizer:
+    """Kimi-K3's tokenizer from the local folder `source`, loaded once per process."""
+    return KimiTokenizer(source)
 
 
 @dataclass(frozen=True)
@@ -156,7 +193,7 @@ class KimiK3Media:
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
         source = tokenizer_source(weights_path)
         self.tokenizer = load_tokenizer(source)
-        pad = self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
+        pad = self.tokenizer.special_tokens.get("<|media_pad|>")
         if pad != self.placeholder_token_ids["image"]:
             raise ValueError(
                 f"the tokenizer of {source} maps <|media_pad|> to {pad}, config.json's media_placeholder_token_id is"
