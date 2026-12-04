@@ -960,7 +960,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     writer_to_computes(DFB_EPS);
 
     if (!use_welford) {
-        // The writer fills scaler_global on every core; only the sender compute reads it.
+        // The writer fills scaler_global on every core; only the sender compute uses it, but every compute drains it.
         add_dfb(DFB_SCALER_GLOBAL, in2_DFB_size, single_tile_size, dfb_data_format);
         writer_to_computes(DFB_SCALER_GLOBAL);
     }
