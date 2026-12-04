@@ -102,24 +102,25 @@ Tensor automatmul_mlp_call(
 
 AutomatmulCollectiveWeight automatmul_prepare_ag_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
-    const std::string& fidelity, uint32_t kbw, uint32_t ilv) {
+    const std::string& fidelity, uint32_t kbw, uint32_t ilv, std::optional<uint32_t> cluster_axis) {
     const auto& sh = per_die.at(0).logical_shape();
-    return amm::prepare_ag_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), kbw, ilv);
+    return amm::prepare_ag_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), kbw, ilv, cluster_axis);
 }
 
 AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& gates, const std::vector<Tensor>& ups,
-    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv) {
+    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv,
+    std::optional<uint32_t> cluster_axis) {
     const auto& sh = gates.at(0).logical_shape();
     return amm::prepare_ag_swiglu_weight(mesh, hosts(gates), hosts(ups), sh[-2], sh[-1], dtype, fid_of(fidelity), kbw,
-                                         ilv);
+                                         ilv, cluster_axis);
 }
 
 AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
-    const std::string& fidelity) {
+    const std::string& fidelity, std::optional<uint32_t> cluster_axis) {
     const auto& sh = per_die.at(0).logical_shape();
-    return amm::prepare_rs_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity));
+    return amm::prepare_rs_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), cluster_axis);
 }
 
 Tensor automatmul_all_gather_matmul(

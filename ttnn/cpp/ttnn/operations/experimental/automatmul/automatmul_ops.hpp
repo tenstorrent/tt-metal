@@ -12,7 +12,7 @@
 //     the caller's L1 leaves), run by the program factories (BANDS, 2D, 1D, ROWS, L1S GATHER, the converted fallback)
 //   automatmul_mlp_call: the decode MLP (fused program or the split pair)
 //   automatmul_prepare_ag_weight / _ag_swiglu_weight / _rs_weight, automatmul_all_gather_matmul,
-//   automatmul_matmul_reduce_scatter: the fused collectives on the (1, 4) ring
+//   automatmul_matmul_reduce_scatter: the fused collectives on one mesh axis (GCL: any group)
 
 #pragma once
 
@@ -73,13 +73,14 @@ Tensor automatmul_mlp_call(
 
 AutomatmulCollectiveWeight automatmul_prepare_ag_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
-    const std::string& fidelity, uint32_t kbw, uint32_t ilv);
+    const std::string& fidelity, uint32_t kbw, uint32_t ilv, std::optional<uint32_t> cluster_axis = std::nullopt);
 AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& gates, const std::vector<Tensor>& ups,
-    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv);
+    tt::tt_metal::DataType dtype, const std::string& fidelity, uint32_t kbw, uint32_t ilv,
+    std::optional<uint32_t> cluster_axis = std::nullopt);
 AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
-    const std::string& fidelity);
+    const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt);
 Tensor automatmul_all_gather_matmul(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
     const std::optional<std::string>& path, const std::string& kernel_dir);

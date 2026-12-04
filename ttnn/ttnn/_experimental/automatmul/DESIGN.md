@@ -4533,7 +4533,7 @@ Measured on exabox `bh_110a_sc16` (bh-glx-110-a07u02 / a07u08 / a07u14 / a08u08,
   or a hang. Kept.
 - Dispatch: same core type and axis as p300c (a Tensix column), so §2.18 TRC's model applies; measured replay
   boundary E for BANDS 3.26 us median at ~1.33 GHz = 4.3 k cycles (TRC: 4.5 k on QB2).
-- Fused collectives (§2.17): **QB2-only in this release.** N = 4 is built into the step schedules, the K ring order,
+- Fused collectives (§2.17): **QB2-only in this release** (superseded by GCL, §2.23: any group of either axis). N = 4 is built into the step schedules, the K ring order,
   the phase kernels (XRS_NPH = 4) and the RS slot layout, and a Galaxy's TP8 axis is a ring only with the torus mesh
   graph (`single_bh_galaxy_torus_{x,y}`), otherwise a line. `_ccl.Ring` raises NotImplementedError on a Galaxy
   (checked on a07u02). Plain `matmul` on Galaxy meshes works: `test_automatmul_glxmesh.py` (new) on the 8 x 4 mesh
@@ -4599,6 +4599,199 @@ Decode and prefill are priced better on the Galaxy (the clamp pins the clock: no
 for the iteration-dependent door wait (BANDS mid 0.078 -> 0.060 with WLAT_START, re-priced) and BANDS P2 (GLX-2).
 DRAM-I/O short-K prefill is under-priced on both boxes, more on the Galaxy (k512 M=1024-4096 DRAM 0.80-0.86 vs QB2
 0.87-0.92; L1 I/O 0.95-1.03): §4 GLX-10.
+
+### 2.23 Fused collectives on a Blackhole Galaxy: any group of either mesh axis, ring or line (GCL, 2026-12-01)
+
+Measured on TTOP bh-glx-120-d01u08 (Quad9 rack 120-D, 8 kW: `hwmon power1_max` 75 W on every chip, the exabox site
+cap's value), tt-metal main 21a3626 + the op (branch `tcheda/automatmul-glxccl`, built on the worker), unless marked.
+Scripts, ids, data: `qwen38-mm-bw/fp_model/gcl/` (`ttop/*` the worker scripts, `res/` the results); handover
+`fp_model/GCL_HANDOVER.md`. [M unless marked]
+
+**What the Galaxy fabric gives (sources; [D] = from tt-metal main's source, file:line in GCL_HANDOVER).**
+- Mesh graph descriptors `single_bh_galaxy_{mesh,torus_x,torus_y,torus_xy}`: device_topology [8, 4], 2 channels per
+  neighbour pair (mesh RELAXED, torus STRICT). Mesh axis 0 is the 8-long one (fabric "Y", N / S), axis 1 the 4-long one
+  ("X", E / W); TORUS_Y wraps axis 0, TORUS_X axis 1 (`fabric_types.hpp` torus_flag_for_axis). [D]
+- FabricConfig -> FabricType: FABRIC_1D and FABRIC_2D -> MESH; FABRIC_1D_RING on a UBB Galaxy -> TORUS_XY; the
+  2D_TORUS_* configs their torus (`fabric_host_utils.cpp`). A single-process open builds the mesh graph by auto-discovery
+  (`topology_mapper.cpp` generate_mesh_graph_from_physical_system_descriptor): TORUS_XY falls back to TORUS_Y, then
+  TORUS_X, never to MESH for a ring config (`ring_requires_torus`, #32146). [D]
+- The wraps are QSFP-DD cables, one port = 2 Ethernet channels per wrap pair (tools/scaleout board.cpp tray map:
+  intra-tray links channels 0-1 / 6-7 and 4-5 / 2-3, QSFP 0-1 / 2-3, Z links 8-9; cabling descriptors
+  `bh_galaxy_rev_{ab,c}_{x,y,xy}_torus`): whether a machine has them is cabling, not source. [D]
+- **Probe on the Galaxy** (`gcl/topo.py`, every fabric config one process, `res/topo/`): under FABRIC_1D the axis-0
+  pair (7 -> 0) routes NORTH, the same direction as 7 -> 6 (a route back along the line: no wrap), axis 1 (3 -> 0) WEST;
+  under FABRIC_1D_RING and FABRIC_2D_TORUS_XY 7 -> 0 routes SOUTH and 3 -> 0 EAST: a wrap on both axes (this rack is
+  torus-cabled). 2 forwarding links per neighbour pair on both axes, wraps included (`ttnn.get_num_links` 2 / 2; some
+  chips have 4 Ethernet channels in a direction and 2 routing planes). ttnn.all_gather is exact on both axes under all
+  four configs. [M]
+- What tt-metal main's Galaxy code uses [D]: Llama-70B Galaxy (`models/demos/llama3_70b_galaxy`): conftest maps
+  `fabric_config: True` to FABRIC_1D on BH (its galaxy_type is "6U" only for WH GALAXY) while the model's CCL_TOPOLOGY
+  is Ring on BH (32 PCIe devices) - a mismatch in source; Qwen3-32B Galaxy tests and ttt_compat: FABRIC_2D_TORUS_XY;
+  BH Galaxy CCL nightlies: FABRIC_1D + Linear, FABRIC_1D_RING + Ring and 2D torus; the Qwen3.8-27B DP4 x TP8 port
+  (46dedd5ceeb `models/demos/blackhole/qwen36`): FABRIC_1D_RING on a (4, 8) mesh, four (1, 8) submeshes, Ring.
+- How the models call CCL + matmul [D] (exact calls in GCL_HANDOVER):
+  - Qwen3.8-27B TP8 prefill: **fused** `ttnn.experimental.all_gather_minimal_matmul_async` for GDN in (5120 -> 2080
+    per die), attention QKV (5120 -> 2048), GDN out column-parallel (6144 -> 640) and MLP gate|up + SwiGLU (5120 -> 2 x
+    2176, `fuse_swiglu=True`): 2 links, 8 x 9 grid (4 workers per link), transposed, M 4 / N 8 (SwiGLU 8 / 16), K block
+    the largest power of two dividing K / 8 tiles (4), 8 buffers per channel; a tuned table (QWEN36_PREFILL_AGMM_TUNED,
+    11-12 x 9 grids) for some (shape, S). **Split** for MLP down and attention wo: a matmul + `tt_all_reduce` =
+    `reduce_scatter_minimal_async` (Ring, chunks_per_sync 10, 2 workers per link, 2 buffers) + all_gather. Decode: local
+    matmuls + all_reduce_async / all_gather_async.
+  - Llama-70B 8 x 4 on BH (no prefetcher branch): **split** everywhere: `ttnn.linear` (or `minimal_matmul` from S 4096)
+    + `ttnn.reduce_scatter` (FF1 / FF3 over the 4-die rows, cluster_axis 1), `ttnn.all_gather` (FF2 input, axis 1) +
+    `ttnn.linear`, all_reduce over axis 0 after FF2 / wo; the fused AGMM is used on WH only (a source comment says it
+    did not compile against the 2D torus header on BH, which main's 2D AGMM nightly contradicts).
+  - `minimal_matmul_strided_reduce_scatter_async` (fused MMRS) runs Ring only (op TT_FATAL); no Galaxy model calls it
+    at these commits; its Galaxy config is the H3 FF2 test (MM 12 x 8, RS row 8, 2 links x 5 workers).
+
+**Decision: one collective per mesh axis, its groups as the fabric connects them.**
+- `prepare_ag_weight / prepare_rs_weight(..., cluster_axis=None)`: the axis (default: the only axis longer than 1:
+  QB2's (1, 4) -> 1); its groups are the mesh rows (axis 1) or columns (axis 0), n dies each, rank = the index along
+  the axis. Weights: one per rank (the same on every group: the DP replicas) or one per mesh die (row-major). Every
+  group runs at once; programs are built per group and placed at the dies' row-major mesh indices (one SPMD launch when
+  the dies agree after the argument-table conversion, else per die, as QB2).
+- **Ring or line:** a group is a ring when the fabric connects its ends directly: the direction from rank n - 1 to 0
+  differs from the one to n - 2 (and 0 -> n - 1 from 0 -> 1), with forwarding links, for every group of the axis
+  (`ccl_ops.cpp` ring_of); else a line. QB2's (1, 4) stays a ring by construction (the 2 x 2 box). The ring schedules
+  need an even n >= 4. Debug hook CCL_LINE=1 (at prep; the weight keeps it) runs the line on a ring-capable fabric;
+  `_ccl.topology(mesh, axis)` reports what the axis' groups run. The kernels use the 1D fabric API (LowLatency headers,
+  1-hop unicasts): FABRIC_1D (lines) or FABRIC_1D_RING (rings); 2D fabric configs are not supported (the 2D header).
+- **The general gather (XAG_GEN; every group but the 4-die ring, whose programs are unchanged), store-and-forward:** a worker's sequence
+  per sub-block is NSS segments: its own slice (A) into the neighbour's G block, then forwards of what its upstream
+  neighbour sent (segment k forwards the neighbour's segment k - 1, from this die's G block SRC[k] to the receiver's
+  DST[k]). Ring of n: NSS = n / 2 per worker, the last forward segment a half (the far die r + n / 2 gets the first
+  half from the forward chain, the second from the backward one; X2's 4-die schedule is the n = 4 case). Line: die r's
+  forward worker sends r + 1 segments (die n - 1's none: it only receives, no fabric connection, XAG_NOSEND), its
+  backward worker n - r (die 0's none); the receivers' arrivals (NSR) differ from the sends, so EXPECT is the
+  neighbour's count. G holds the slices in arrival order: own, r - 1, r + 1, r - 2, r + 2, ... (ring: r + n / 2 last;
+  line: without the ranks past either end), with the X2 full interleave by gather K block; the weight is K-permuted
+  per die to that order (`ccl::ring_order(geo, r)`), so the in0 sender still reads G linearly. Gates: one per worker
+  (X3's per-worker rule), raised once per event of its arrival order (per K block of chunk 0: one per received
+  segment; or, with one sub-block per chunk (small S), per K block of each full segment and NKB times when the half
+  lands); the in0 sender opens G block b at K block kb when every contributing worker's count reaches kb NSR + seg + 1
+  (or seg NKB + kb + 1), from a per-die table XAG_BT (directions, segment) per block.
+- **A multicast gather (XAG_MC; built, validated, off by default: debug hook CCL_MC=1).** A worker sends only its own
+  slice, as 1D fabric multicasts over its direction (ring: n / 2 hops for the forward worker's first half of each
+  sub-block and n / 2 - 1 for the rest, the backward worker the other way round; line: to the end), into G in absolute
+  slice order (the same address on every die; the in0 sender maps its K order onto it, XAG_ORD), one arrival counter per
+  source rank (global semaphores), an increment forced at the range change, a ready multicast to every die in range.
+  Correct first time (24 / 24 fused cases, both fabrics and axes, gate stress, multi-chunk). **Measured slower** where
+  the matmul binds (A/B in the comparison below, same chips, alternating rounds: gdn_in / attn qkv 1024-4096 +10-15 %,
+  MLP gate|up 512-4096 +6-22 %) and faster only where the gather binds (gdn_out 4096: 811 vs 925 us); its packets land
+  far later than a wire-rate price (gdn_out 1024: priced 130, measured 200). Mechanism not measured (§4 GCL-1), so the
+  store-and-forward gather is the default and the chooser prices it.
+- **The reduce-scatter on a ring of n (FusedRS1, FusedRSD):** n phases / stages; step k computes the first half of
+  block r - k (forward chain) and the second half of r + k (backward), step n the die's own block (X2's table is
+  n = 4); stacked partials (n - 1) S / n S, received (n - 1) S; xrd up to 8 stages. The 4-program FusedRS stays the
+  4-die ring's (FusedRS1's fallback). **A line runs the split path only** (automatmul + tt-metal's
+  reduce_scatter_minimal_async, Linear): the bidirectional line RS has chains of 1..n-1 hops whose per-die schedules
+  differ; not built (§4 GCL-3).
+- The fused programs' matmul grid is the full grid less its last row (`mm_grid`: QB2 11 x 9 as before, Galaxy 12 x 9).
+
+**Pricing (C++ only; QB2's prices bit-exact by construction: every new term is keyed on a group other than the 4-die
+ring).**
+- AG: the longest worker sequence over the group's dies (ring: (n / 2 - 1) A + a half; line: n - 1 full segments at
+  die n - 2's forward worker) at the placement's packet time scaled to the call's clock (F_LOOP_GHZ / f, X9); the
+  stall over every die's gates, the K loop running n slices of nkb gather K blocks; the fused programs on the 12 x 9
+  grid.
+- RS: FusedRS1 / FusedRSD over n phases (n - 1 transfers; the busy terms 3 (n - 1) / 3 n - 1 partial moves); the
+  split is automatmul's price + tt-metal's RS run E as measured on the Galaxy behind a ttnn.add filler (X5's method;
+  `gcl/ttop/tt_rs_probe.py`, n 4 / 8, ring / line, N 3584-5120, S 32-4096; interpolated in bytes per die; QB2 keeps
+  its table). FusedRS1 needs an even half block in tile pairs (N / n / 64 even): priced inf otherwise (Llama-70B FF1
+  over 8: 3584 / 8 / 64 = 7 was a build-time refusal before).
+- Clock: the planner's contour on a Galaxy is GLX_DEFAULT (75 W); the CCL prices take the clock at the activity of
+  the call's matmul (X9), so the RISC-loop terms stretch by 1.35 / f at the 0.800 GHz floor.
+
+
+**Validation on the Galaxy (d01u08; one pytest process per case, `ttop/run_tests_w.sh`, 600 s per case).**
+- `test_automatmul_glxmesh.py` on the final kernels and pricing (b9121cd, the multicast gather on by default then):
+  **130 / 130 passed**: GLX's matmul meshes 18; all_gather_matmul fused / split / priced 24 (gdn_out 6144 -> 640 at
+  S = 128, Llama FF2 3584 -> 512 at 512; both fabrics x both axes), SwiGLU 8, S = 32 (one sub-block) and 4096 (two
+  chunks) 8, gate stress 8 (8 fresh calls, both sender NoCs), forced line 4, x placements (L1, L1 width-sharded) 16;
+  matmul_reduce_scatter every path priced finite + priced 20 (Qwen down 2176 -> 5120 at 512 / 2048, Llama FF1
+  2048 -> 3584 at 128, 1536 -> 4096 at 512 / 4096: FusedRS1, FusedRSD (where N / n / 32 % 8 == 0), split), RS x
+  placements 8, traced replays (fused AG + every RS path, two replays) 4, axis checks 2; the other QB2 paths on the
+  mesh: fused MLP 4, L1-sharded route 3, in-place DRAM-sharded weight 3. The store-and-forward default was the run
+  before (a36ad67 + tests): every AG case passed there too (24 + 8 + 8 + 8 + 4 + 16); its 5 failures were 4 test-helper
+  shapes and the FusedRS1 odd half block, both fixed for the final run. The multicast variant alone: 24 / 24.
+- **Final run on the branch HEAD (c8a87e47b33: store-and-forward default, the CCL_MC=1 cases added), 2026-12-02, TTOP
+  d01u08 (hold hold-gcl2, ttop-ipmi-reset first): 142 / 142 passed** (the 130 above + 12 multicast cases: fused AG with
+  CCL_MC=1, gdn_out 128 / 4096 and Llama FF2 512, both fabrics and axes) (`gcl/res/final/`).
+- CCL parity (cpp-op's harness on the branch's sources, `gcl/run_ccl_parity_gcl.sh`): 22 / 22 signatures, 384 / 384
+  per-die programs equal: QB2's (1, 4) programs and prices are unchanged.
+- The QB2 suite (test_automatmul_ccl.py on 27250736, 49 cases): see §4 GCL-2.
+
+**Against tt-metal on the Galaxy models' per-chip shapes** (§0.1 protocol: each side its own process, two rounds in
+alternating order, sustained 10-call trace and the in-replay P from a 40-call trace, AICLK stamped telemetry-free on
+die 0; the 8 x 4 mesh under FABRIC_1D_RING, every group of the axis running at once: Qwen3.8-27B TP8 = axis 0 rings of
+8, Llama-70B = axis 1 rings of 4; tt's strongest per point among: the Qwen port's all_gather_minimal_matmul_async
+(default config and its tuned table), ttnn.all_gather + ttnn.linear / minimal_matmul; for the RS ttnn.linear /
+minimal_matmul + reduce_scatter_minimal_async (the port's settings) and minimal_matmul_strided_reduce_scatter_async
+(H3 FF2 config); `gcl/ttop/gcl_bench.py`, `gcl/gcl_an.py`, data `gcl/res/bench_ag`, `bench_rs`). automatmul = the
+priced path with the default (store-and-forward) gather. Not a tuner sweep of tt-metal's configs (§4 GCL-7).
+
+| op (per die) | S | amm path | amm us | tt best | tt us | amm / tt (10-call) | P ratio |
+|---|---|---|---|---|---|---|---|
+| l70_ff2 | 128 | split | 32.6 | tt_fused | 66.8 | 0.488 | 0.490 |
+| l70_ff2 | 512 | split | 78.6 | tt_fused | 88.6 | 0.887 | 0.900 |
+| l70_ff2 | 1024 | split | 148.7 | tt_fused | 161.7 | 0.920 | 0.925 |
+| l70_ff2 | 2048 | fused | 254.9 | tt_fused | 311.7 | 0.818 | 0.822 |
+| l70_ff2 | 4096 | split | 568.5 | tt_fused | 602.9 | 0.943 | 0.964 |
+| q_attn_qkv | 128 | fused | 53.3 | tt_fused | 124.8 | 0.427 | 0.423 |
+| q_attn_qkv | 512 | fused | 153.9 | tt_fused | 188.8 | 0.816 | 0.820 |
+| q_attn_qkv | 1024 | fused | 266.6 | tt_fused | 297.9 | 0.895 | 0.899 |
+| q_attn_qkv | 2048 | fused | 519.6 | tt_fused | 558.9 | 0.930 | 0.928 |
+| q_attn_qkv | 4096 | fused | 1040.6 | tt_fused | 1085.0 | 0.959 | 0.960 |
+| q_gdn_in | 128 | fused | 55.6 | tt_fused | 126.2 | 0.440 | 0.436 |
+| q_gdn_in | 512 | fused | 154.6 | tt_fused | 188.0 | 0.822 | 0.821 |
+| q_gdn_in | 1024 | fused | 267.5 | tt_fused | 296.6 | 0.902 | 0.903 |
+| q_gdn_in | 2048 | fused | 518.6 | tt_fused | 558.8 | 0.928 | 0.932 |
+| q_gdn_in | 4096 | fused | 1036.5 | tt_fused | 1084.9 | 0.955 | 0.956 |
+| q_gdn_out | 128 | fused | 36.7 | tt_split | 51.9 | 0.706 | 0.674 |
+| q_gdn_out | 512 | fused | 99.3 | tt_fused | 126.8 | 0.783 | 0.782 |
+| q_gdn_out | 1024 | fused | 192.8 | tt_fused | 237.2 | 0.813 | 0.811 |
+| q_gdn_out | 2048 | fused | 386.2 | tt_tuned | 455.4 | 0.848 | 0.848 |
+| q_gdn_out | 4096 | split | 925.3 | tt_split | 882.4 | 1.049 | 1.072 |
+| q_mlp_gu | 128 | split | 93.3 | tt_tuned | 289.1 | 0.323 | 0.326 |
+| q_mlp_gu | 512 | fused | 230.0 | tt_tuned | 363.0 | 0.634 | 0.632 |
+| q_mlp_gu | 1024 | fused | 370.9 | tt_tuned | 495.5 | 0.748 | 0.748 |
+| q_mlp_gu | 2048 | fused | 726.8 | tt_tuned | 811.2 | 0.896 | 0.899 |
+| q_mlp_gu | 4096 | fused | 1409.6 | tt_fused | 2034.8 | 0.693 | 0.685 |
+| l70_ff1 | 128 | split | 38.2 | tt_split_mm | 75.2 | 0.508 | 0.491 |
+| l70_ff1 | 512 | split | 85.3 | tt_mmrs | 125.4 | 0.681 | 0.691 |
+| l70_ff1 | 1024 | split | 157.3 | tt_mmrs | 207.3 | 0.759 | 0.760 |
+| l70_ff1 | 2048 | fused | 350.2 | tt_mmrs | 400.4 | 0.875 | 0.872 |
+| l70_ff1 | 4096 | split | 559.8 | tt_mmrs | 750.7 | 0.746 | 0.750 |
+| q_down | 128 | split | 63.4 | tt_split | 93.5 | 0.678 | 0.676 |
+| q_down | 512 | split | 177.2 | tt_mmrs | 225.2 | 0.787 | 0.789 |
+| q_down | 1024 | split | 334.0 | tt_mmrs | 400.8 | 0.833 | 0.836 |
+| q_down | 2048 | split | 657.2 | tt_mmrs | 750.7 | 0.875 | 0.892 |
+| q_down | 4096 | split | 1250.6 | tt_mmrs | 1335.2 | 0.937 | 0.938 |
+| q_wo | 128 | split | 46.7 | tt_split | 60.5 | 0.772 | 0.749 |
+| q_wo | 512 | split | 105.7 | tt_split_mm | 144.8 | 0.730 | 0.733 |
+| q_wo | 1024 | split | 189.7 | tt_split | 252.8 | 0.751 | 0.752 |
+| q_wo | 2048 | split | 368.8 | tt_mmrs | 501.2 | 0.736 | 0.736 |
+| q_wo | 4096 | split | 700.7 | tt_mmrs | 862.5 | 0.812 | 0.816 |
+
+40 points: geomean 0.757 (all-gather + matmul, 25 points) and 0.758 (matmul + reduce-scatter, 15); automatmul wins
+39, 1 tie (gdn_out 4096: the chooser takes the split, 925 vs tt's split 882 within the window spread; the multicast
+fused measured 811), no tt win. Power-loop locks (§0.1 item 6, k x 83.33 us within 0.12 %): 2 tt rows (l70_ff1 4096, q_down 2048) and 1
+automatmul row (q_down 4096); no burst arm was taken, so those three are not claims.
+- Where the time goes: at S <= 512 tt's fused AGMM pays ~90-130 us of fixed cost (q_gdn_in 128: 126 vs 56 us); from
+  1024 the Qwen in-projections are matmul-bound on both sides at the 0.800 GHz floor (stamped 0.80 / 0.80) and the
+  margin is the 2D program on 108 cores vs tt's 8 x 9 / 12 x 9 (4-10 %). The RS wins come from the split's automatmul
+  matmul (the RS is tt's reduce_scatter_minimal_async with 8 workers x 8 buffers per link, faster than the port's
+  2 x 2 by 12-60 %); the fused RS paths price above the split at n = 8 (eighth-N phases: per-phase fill and tail).
+- Priced / measured (store-and-forward): AG fused 0.84-1.06 (gdn_out 1024: 202 / 193; gdn_in 1024 225 / 267: the
+  matmul at the floor clock, X5-2's sustained-clock gap); RS split 0.84-0.95 before the Galaxy RS table (q_down 1024:
+  282 / 334; with the table +27 us).
+**The other QB2 features on a Galaxy (task 5).** Per chip, every single-die suite passed on Galaxy chips (GLX §2.21;
+the C++ release run: test_automatmul 163 / 2s (one 1D hang seen once, GLX-11), 1d 82, act 127, act_fast 241, epi 118,
+l1room 11, l1s 81 / 2s, mlp 17, raw 110 / 1s, kargs 7 on the 12-wide grid). On the 8 x 4 mesh (new here): the fused
+decode MLP (fused and split), the L1-sharded route and a model's DRAM-sharded weight read in place, every die checked.
+What does not run on a Galaxy, with the reason: a fused reduce-scatter on a line (split only, GCL-3); FusedRSD at the
+models' Galaxy block widths (bank pairs, GCL-4); any collective under a 2D fabric config (1D API, GCL-6); a calibrated
+clock under caps other than 75 W without `calibrate_clock` (GLX-8). Nothing cheap was left to fix there.
 
 ## 3. Rejected or removed: do not retry
 
@@ -5267,7 +5460,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   p01t01). N16's replay share used to hide these; the span model's door / in1 timing (N14-2 family) is the next look.
 - N16-2 closed by TRC: BANDS and 2D pay the same boundary, now from one mechanism (`_cost2d.replay_cyc`) for every mode;
   none is priced per call (model-like context).
-- **GLX-1: fused collectives on a Blackhole Galaxy** (§2.21). `all_gather_matmul` / `matmul_reduce_scatter` refuse a
+- **GLX-1 (closed by GCL, §2.23): fused collectives on a Blackhole Galaxy.** Was: `all_gather_matmul` / `matmul_reduce_scatter` refuse a
   Galaxy (NotImplementedError). Needed: N = 8 (TP8) step schedules, K ring order, XRS_NPH and RS slots generalised from
   N = 4; the TP axis as a ring needs the torus mesh graph (`single_bh_galaxy_torus_{x,y}`), else a line schedule
   (bidirectional, no wrap); links per neighbour pair and the door rules of §2.17.X7 re-checked on Galaxy routers.
@@ -5310,6 +5503,113 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   at ~1 GHz, also ~205-215 B/clk), against BW_W_DRAM 236 B/clk (the regen NoC1 static-VC-1 figure, §1.4: 205-260
   measured). g_wo 768 x 5120 M=2048 DRAM 0.84 likewise. Re-measure the 2D writers' DRAM write rate (row 0 / column 0
   on NoC0, interior NoC1) and price it per writer class.
+
+- **GLX-11: one 1D hang on a Galaxy chip (2026-11-27), not reproducible (HNG, 2026-12-01).** `test_automatmul_bf8_lofi[dram-M=128-K=2560-N=4160]`
+  hung in its first launch on bh-glx-110-a08u14 chip 0 (C++ op, release, main 21a3626, job 240836), the 21st test of one
+  pytest process (20 passed before it). Plan: 1D, n 65 (pcn 2) in a 12 x 6 box, near placement, K block 20 (4 blocks), amm in0
+  sender at the NoC1 start corner, nslot0 3 / nslot1 2, sub 1 x 2, DRAM output written by the in0 kernels (AMM_OUT_R1).
+  Ruled out offline: a C++ / Python difference (the programs and the 1D arg tables are identical; `amm_parity`
+  argtab mode now covers 1D), and harvest or p300c assumptions (every kernel NoC coordinate comes from the probed
+  translated map; the guessed `phys_x` only feeds the near assignment and the price, GLX-5). Same chip, job 241396:
+  the HiFi2 program (differs only in math fidelity and the weight address) and the L1-activation variant passed.
+  GLX's earlier Python pass on a07u02 ran K block 8 (before WLAT_START / 75 W), not this program. Bounded reproduction
+  (`cpp-op/exa/repro_batch.sh`: fresh process per launch, 60 s limit, kill + `tt-smi -glx_reset`, at most 3 hangs):
+  fresh processes: a08u14 chip 0 10 / 10 (job 241635), a07u14 chip 0 10 / 10 (job 241971, plan checked: 1D K block 20,
+  amm corner near); one pytest process with 240836's order up to the case (21 tests, pytest-timeout 60 s): a08u14 5 / 5
+  runs (job 241970), a07u14 5 / 5 (job 241971). 0 hangs, no reset. a07u08 (harvest mask 32) was not usable: device 0
+  failed to open ("Query mappings failed ... No such device") before any launch (jobs 241644 / 241910).
+  HNG (2026-12-01; `cpp-op/exa/hng/`: `hng_loop.py`, `hng_batch.sh` template v2 with a reset first, `cachels.sh`,
+  `qb2_loop.sh`; records `data/galaxy_hang_repro.txt`): **not a race of this program; the 2026-11-27 event is not
+  reproducible.** The case was captured as a 200-call trace and replayed under three duty patterns in turn (sustained on
+  the 75 W clock floor, short bursts from idle that cross the throttle, single eager launches with idle gaps; an eager
+  call + PCC readback every 5 s; every PCC 0.99988), on chip 0 alone and on all 32 chips of the 8 x 4 mesh from one
+  process, with the fabric idle and with FABRIC_1D initialized; plus 240836's 21-test order in one pytest process with
+  a fresh (cold) JIT cache per run, as the original was, and with a warm one. Plan checked in every run: 1D, pcn 2,
+  K block 20, 65 cores, amm corner, near, sub 1 x 2. Hangs 0 everywhere:
+
+  | node, job | chip 0 traced | 32-chip mesh traced (chip-launches) | in-process 21 tests cold / warm | fresh |
+  |---|---|---|---|---|
+  | a07u02, 247048 | 6.84 M mixed + 19.42 M sustained | 319.6 M mixed + 209.1 M fabric up | 6 / 3 | 3 |
+  | a08u14 (the hung chip), 247156 | 10.25 M mixed (+3.59 M L1 input) | 319.1 M mixed + 144.1 M fabric up | 6 / 3 | 3 |
+  | QB2 p04t03 (TTOP), same plan forced (AMM_1D_*: ibw 20, amm, corner, near, 1 x 2) at LoFi | 10.11 M mixed + 18.63 M sustained | - | - | - |
+
+  1.03 x 10^9 Galaxy chip-launches of the hung program (95 % upper bound on a per-launch hang rate: 2.9 x 10^-9;
+  the original was 1 in 31 runs) and 28.7 M on a p300c die. Bisection (L1 vs DRAM output, HiFi2, K block 8, writer
+  VC / NoC / flush, Python op) needs a repro rate and was not run.
+  Forensics of job 240836 (no device read): (1) the run did not stall in the JIT build: a08u14's node-local cache
+  holds all four kernels of the case (in1 writer brisc by its hash in 240836's log, two ncrisc builds = in0s_wr / in0r_wr by their build second, mm2d_compute trisc0-2) with
+  `.elf` files dated 14:26:02, the second of the last log line; so the process stopped after compile, in launch or
+  in the device wait (which of the two is unknown: no host stack was taken). (2) The node's kernel log shows no AER,
+  PCIe, MCE or SMC (firmware log forwarding) message from chip 0 (0000:01:00.0) between 14:22 and the reset at 14:36.
+  (3) No reset preceded the tests; the previous job on a08u14 (240729, another user, 12:46-12:49) ran NIC RDMA into
+  chips' DRAM bank 0 through 2 MB KMD TLB windows (freed at its end); its state could not be recreated. Every HNG job
+  resets first, so an inherited state stays untested; it is the remaining candidate with a transient chip event.
+  **Status: not reproducible; HNG proposes closing it.** No code change. The harness now takes host-side stacks (faulthandler in
+  process; /proc wchan / kernel stacks and a gdb backtrace without arguments before the kill) so a recurrence tells host
+  from device without reading the chip. `AMM_1D=0` is not advised.
+
+- **NOC-Q1 (closed, no change).** BANDS activation sender in row 0: priced offline (live planner + `_cost_bands`, p02t03
+  and p01t01, 9 points; `fp_model/noc_answers/q1_row0.py`). Row 0 on NoC1 (west = old `far`, east end) +0..+64 % (one
+  group +0-3 %, two groups +1..+64 % from wrapped routes crossing the other tree); row 0 on NoC0 = the priced swap
+  +22..+104 % (NoC1 weights path-capped); a dedicated idle NoC0 sender (the only K1-legal NoC0 form) is bounded below by
+  its page path through the weight doors (P7 150 vs 35.4 cycles per page: d_q >= 17.9 µs vs 14.07 call). No candidate.
+  W1's measured 4-48 % (start vs far) agrees. Keep `AMM_ACT_CORNER=start`.
+- **BSM5-1 (narrowed): GDDR bank conflicts ruled out for qsa_qg c3.** Command-level GDDR6 model (2 x 16-bit channels, 16
+  banks / 4 BG, 4 KB page, JESD250 / K4Z80325BC timing; `fp_model/noc_answers/gddr_bank.py`) over mapping and look-ahead
+  families: every family that runs the measured bf16_hifi2 M=128 P1c1 (4 strips 512 KB apart, 16 KB, served evenly, full
+  rate on every door, 239569) at its measured rate serves qsa c3 even at 46.9-47.3 B/clk (<= 1 % loss vs the slow doors'
+  10-16 %). Families that would split qsa c3 (no hash, <= 8 KB look-ahead) would also run that c1 ~9 % slow: refuted. The
+  2 KB-stagger probe would not discriminate (needs >= 8-16 KB) and is not needed. Remaining lead: service-order-dependent
+  NoC terms (one response at a time per door, `DOOR_KRESP`; request FIFOs, N10); next step a `_noc.Sim` replay of one
+  qsa c3 door with even vs parking-lot service.
+- **NOC-Q3 (record).** Flow control and deadlock, from the ISA: VC held until the tail crosses; 8-flit buffers (X9) so a
+  66-flit packet holds ~8-9 links; same-VC packets wait whole packets even on idle links, different VCs interleave;
+  dimension order removes cross-axis cycles and the dateline bit (README "Virtual channels", NOC_NODE_ID bits 26 / 27)
+  breaks ring cycles; flip points not documented for BH (inferred rule N10). Request / response classes keep protocol
+  deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
+  deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
+  loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
+- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). Same
+  chips, alternating rounds: gdn_in / attn qkv 1024-4096 +10-15 %, MLP gate|up 512-4096 +6-22 %; faster only at
+  gdn_out 4096 (811 vs 925 us); and the gather lands far later than its wire-rate price (gdn_out 1024 fused priced 130,
+  measured 200 us). Candidates, none measured: the routers' local writes of every multicast hop arrive on all dies at
+  once early in the call (the same bytes per die as store-and-forward, but concentrated while the matmul's in0 / output
+  traffic uses the NoC1 doors), the fused increment's flush at every hop (`flush_write_to_noc_pipeline` per chip), and
+  the router loop at the 0.800 GHz floor (most of the Ethernet tile is on AICLK).
+  Profile one gdn_in 1024 call with per-RISC accounting (X4's XRD_ACCT style) on both gathers before pricing it.
+- **GCL-2: the QB2 CCL suite on the GCL branch was not run on hardware.** Exabox bh_qb2 had only the excluded nodes
+  free and two sbatch submissions were refused by the session's permission classifier; every TTOP QB2 was occupied; a
+  TTOP job (`gcl/ttop/qb2ccl_w.sh`: 27250736 + the branch's tree, test_automatmul_ccl.py one case per process) was
+  queued as `tcheda-gcl-qb2ccl`. What holds without it: the CCL parity harness on the branch's sources (22 / 22
+  signatures, 384 / 384 per-die programs equal to the reference the 49 / 49 run used) and the kernels' defaults
+  reduce to the old constants without XAG_GEN; the Galaxy n = 4 rings ran the QB2 schedule (non-GEN) in every axis-1
+  ring case (40+ cases).
+- **GCL-3: a fused reduce-scatter on a line.** A line runs the split RS (automatmul + tt-metal's RS, Linear). The fused
+  line RS: block b's partial travels a forward chain from die 0 (dies 0..b-1 summed into b) and a backward chain from
+  die n - 1 (dies b+1..n-1); die r computes its forward blocks r+1..n-1 descending and its backward blocks 0..r-1
+  ascending, interleaved by availability, its own block last; the link r -> r + 1 carries n - 1 - r full blocks (a ring
+  link (n - 1) half blocks), so the ends bind. Not built: per-die phase tables in the 2D writers and the RS workers
+  (FusedRS1's XRS_NPH loop and FusedRSD's stages follow the ring's uniform step order).
+- **GCL-4: FusedRSD's bank pairs at the Galaxy model shapes.** The decoupled RS needs N / n / 32 % 8 == 0: Qwen TP8
+  (5120 / 8 = 640: 20 tiles) and Llama-70B FF1 over 4 (3584 / 4 = 896: 28 tiles) do not qualify. A lane rule for
+  Nbt % 8 != 0 would open it; FusedRS1 at n = 8 also prices above the split (eighth-N phases).
+- **GCL-5: priced vs measured on the Galaxy.** AG fused 0.84-1.06; the in-projections from S = 1024 run 16 % over their
+  price (matmul-bound at the floor clock: X5-2's sustained-clock gap); the split RS ran 0.84-0.95 under before the
+  Galaxy RS table (now +27 us at q_down 1024, not re-measured). The stamped AICLK of a whole CCL call averages the
+  matmul's floor with the collective's low-power tail (1.0-1.35 GHz), so it is not the matmul's clock.
+- **GCL-6: 2D fabric configs.** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
+  multicasts), so a mesh opened under FABRIC_2D / 2D_TORUS_* (main's Qwen3-32B Galaxy tests, ttt_compat) cannot run
+  them; such a model uses tt-metal's collectives around automatmul.matmul. Porting needs the 2D header
+  (HybridMeshPacketHeader, routes by (mesh, chip)).
+- **GCL-7: the tt-metal side of the Galaxy comparison is the models' configs, not a tuner sweep.** Per point: the Qwen
+  port's AGMM (default and its tuned table), all_gather + linear / minimal_matmul (default configs), linear /
+  minimal_matmul + reduce_scatter_minimal_async, the fused MMRS with the H3 FF2 Galaxy config. A §0.1-item-3 sweep of
+  AGMM / MMRS grids and blocks per shape is the next step before a release claim; no burst arm, no reverse-order
+  process per S (the rounds alternate per op set).
+- **GCL-8: the ring needs the torus.** The tested rack (TTOP 120-D Quad9, d01u08) is torus-cabled on both axes; whether
+  the exabox `bh_110a_sc16` Galaxies are is not known (their single-galaxy QSFP ports may go to other galaxies): there
+  FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
+  schedules, validated here under FABRIC_1D).
 
 ## 5. Contradictions between sources (latest state)
 

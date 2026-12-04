@@ -35,6 +35,118 @@ double pmax(double a, double b) { return b > a ? b : a; }  // Python max(a, b): 
 
 std::vector<uint32_t> ring_order(uint32_t r) { return {r, (r + N - 1) % N, (r + 1) % N, (r + 2) % N}; }
 
+// ------------------------------------------------------------------------------------------------ GCL: group topology
+bool gen(const RingGeo& g) { return !(g.ring && g.n == N); }
+
+std::optional<uint32_t> nbr(const RingGeo& g, uint32_t r, uint32_t d) {
+    if (g.ring) {
+        return d == 0 ? (r + 1) % g.n : (r + g.n - 1) % g.n;
+    }
+    if (d == 0) {
+        return r + 1 < g.n ? std::optional<uint32_t>(r + 1) : std::nullopt;
+    }
+    return r > 0 ? std::optional<uint32_t>(r - 1) : std::nullopt;
+}
+
+std::vector<BlockSrc> block_table(const RingGeo& g, uint32_t r) {
+    std::vector<BlockSrc> out;
+    const uint32_t n = g.n;
+    if (g.ring) {
+        if (n < 4 || n % 2) {
+            throw std::invalid_argument("automatmul CCL: a ring of " + std::to_string(n) +
+                                        " dies (the gather needs an even ring of >= 4 dies)");
+        }
+        for (uint32_t k = 0; k + 1 < n / 2; ++k) {
+            out.push_back({1u, k});
+            out.push_back({2u, k});
+        }
+        out.push_back({3u, n / 2 - 1});
+        return out;
+    }
+    for (uint32_t k = 0; k + 1 < n; ++k) {
+        if (k < r) {
+            out.push_back({1u, k});
+        }
+        if (k + 1 + r < n) {
+            out.push_back({2u, k});
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> ring_order(const RingGeo& g, uint32_t r) {
+    std::vector<uint32_t> out{r};
+    for (const auto& b : block_table(g, r)) {
+        const uint32_t d = b.dirs == 2 ? 1 : 0;  // both (the ring's last block): r + n / 2 either way
+        out.push_back(d == 0 ? (r + g.n - 1 - b.seg) % g.n : (r + 1 + b.seg) % g.n);
+    }
+    return out;
+}
+
+namespace {
+uint32_t block_of(const RingGeo& g, uint32_t r, uint32_t d, uint32_t seg) {
+    const auto t = block_table(g, r);
+    for (uint32_t b = 0; b < t.size(); ++b) {
+        if ((t[b].dirs >> d) & 1u && t[b].seg == seg) {
+            return b + 1;
+        }
+    }
+    throw std::logic_error("automatmul CCL: rank " + std::to_string(r) + " has no block of direction " +
+                           std::to_string(d) + " segment " + std::to_string(seg));
+}
+}  // namespace
+
+WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d) {
+    WorkerSeg w;
+    const uint32_t n = g.n;
+    if (g.ring) {
+        w.nss = w.nsr = n / 2;
+        w.half = true;
+    } else {
+        // the forward chain carries ranks 0..r into r + 1, the backward chain ranks r..n-1 into r - 1
+        w.nss = nbr(g, r, d) ? (d == 0 ? r + 1 : n - r) : 0;
+        w.nsr = d == 0 ? r : n - 1 - r;
+    }
+    const auto o = nbr(g, r, d);
+    for (uint32_t s = 0; s < w.nss; ++s) {
+        w.dst.push_back(block_of(g, *o, d, s));
+        w.src.push_back(s == 0 ? 0xffu : block_of(g, r, d, s - 1));
+    }
+    return w;
+}
+
+McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d) {
+    McWorker m;
+    const uint32_t n = g.n;
+    if (g.ring) {
+        const uint32_t h = n / 2;
+        m.ra = d == 0 ? h : h - 1;
+        m.rb = d == 0 ? h - 1 : h;
+        m.rr = h;
+        m.farhalf = true;
+        for (uint32_t k = 1; k <= h; ++k) {
+            m.src.push_back(d == 0 ? (r + n - k) % n : (r + k) % n);
+        }
+        return m;
+    }
+    m.ra = m.rb = m.rr = d == 0 ? n - 1 - r : r;
+    const uint32_t ns = d == 0 ? r : n - 1 - r;
+    for (uint32_t k = 1; k <= ns; ++k) {
+        m.src.push_back(d == 0 ? r - k : r + k);
+    }
+    return m;
+}
+
+// GCL: off by default (debug hook CCL_MC=1): measured on the Galaxy (d01u08, gcl/res/bench_ag) the multicast gather
+// made FusedAG 7-18 % slower than the store-and-forward one on every compute-bound Qwen TP8 shape (gdn_in / attn qkv
+// 1024-4096, MLP gate|up 512-4096) and faster only where the gather binds (gdn_out 4096: 811 vs 925 us); its packets
+// also arrive far later than the wire-rate price (gdn_out 1024: priced 130, measured 200 us). Mechanism open (§4 GCL-1).
+bool mc_ok(const RingGeo& g) { return gen(g) && debug::get_or("CCL_MC", "0") == "1"; }
+
+std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
+    return g == nullptr ? GRID : std::pair<uint32_t, uint32_t>{g->fx, g->fy - 1};
+}
+
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap) {
     uint32_t best = 0;
     for (uint32_t d = 2; d <= std::min(Ktl, cap); ++d) {
@@ -105,6 +217,9 @@ std::set<noc::Link> rx_door_links(const RingGeo& g, uint32_t r) {
     std::set<noc::Link> out;
     for (uint32_t d = 0; d < 2; ++d) {
         for (uint32_t l = 0; l < g.L; ++l) {
+            if (!g.eth.count({r, d, l})) {
+                continue;  // GCL: a line's end
+            }
             const auto src = noc::eth_core(g.eth.at({r, d, l}));
             for (const auto& door : noc::EP_NOC1) {
                 const auto rt = noc::route(1, src, door);
@@ -136,11 +251,13 @@ Placement choose_workers(
         for (int nc = 0; nc < 2; ++nc) {
             double worst = 0.0;
             bool shared = false;
-            for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t r = 0; r < g.n * g.groups; ++r) {
                 std::vector<noc::EthStream> streams;
                 for (uint32_t d = 0; d < 2; ++d) {
                     for (uint32_t l = 0; l < L; ++l) {
-                        streams.push_back({phys[d * L + l], g.eth.at({r, d, l}), nc, loop_us});
+                        if (g.eth.count({r, d, l})) {  // GCL: a line's end has no stream that way
+                            streams.push_back({phys[d * L + l], g.eth.at({r, d, l}), nc, loop_us});
+                        }
                     }
                 }
                 const auto ts = noc::eth_stream_times(streams, f_ghz);
@@ -325,6 +442,79 @@ std::vector<uint32_t> gate_arrivals(
     return out;
 }
 
+// GCL: the general gather (any group, ring or line): per die, the gate arrival counts of every remote gather K block
+// in G order (kb-major, then G block 1..n-1), each the slowest contributing worker's count at the event that opens
+// it (xag_common.h ev_thr, link 0: the most packets), and the longest worker sequence (sent or received packets).
+namespace {
+struct GenArr {
+    std::vector<uint32_t> arr;
+    uint32_t seq = 0;
+};
+// mc: the multicast gather (xag_common.h XAG_MC): every source's own packets counted on their own counter (a source's
+// count at the event, not a forwarding sequence); seq = one slice's link packets
+GenArr gate_arrivals_gen(const RingGeo& g, uint32_t r, uint32_t Ktl, uint32_t kbw, uint32_t rows0, uint32_t Mt,
+                         uint32_t L, bool mc = false) {
+    const int64_t LL = L;
+    auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
+    const int64_t nkb = Ktl / kbw;
+    const uint32_t segk = int64_t(rows0) * kbw / (2 * LL) >= SEGK_MIN_PKTS ? 0 : 1;
+    const auto bt = block_table(g, r);
+    const WorkerSeg ws[2] = {worker_seg(g, r, 0), worker_seg(g, r, 1)};
+    GenArr out;
+    // sequence lengths over the whole call (all chunks): per sub-block A = na, a half = max(h, na - h)
+    const int64_t P = int64_t(Mt) * Ktl / 2, na_all = lc(P), h_all = lc(floordiv(P + 1, 2));
+    const int64_t nb_all = std::max(h_all, na_all - h_all);
+    for (uint32_t d = 0; d < 2; ++d) {
+        for (uint32_t nseg : {ws[d].nss, ws[d].nsr}) {
+            const int64_t c = nseg == 0 ? 0 : (ws[d].half && nseg > 1 ? (nseg - 1) * na_all + nb_all : nseg * na_all);
+            out.seq = std::max<uint32_t>(out.seq, uint32_t(mc ? (nseg ? na_all : 0) : c));
+        }
+    }
+    auto cnt = [&](int64_t na, int64_t nb, uint32_t nseg, bool half) -> int64_t {
+        return nseg == 0 ? 0 : (half && nseg > 1 ? (nseg - 1) * na + nb : nseg * na);
+    };
+    const int64_t nps = int64_t(rows0) * kbw / 2, np0 = int64_t(rows0) * Ktl / 2;
+    int64_t rseq[2] = {0, 0};
+    for (int64_t kb = 0; kb < nkb; ++kb) {
+        int64_t na, nb;
+        if (segk == 0) {
+            na = lc((kb + 1) * nps) - lc(kb * nps);
+            nb = lc(kb * nps + floordiv(nps + 1, 2)) - lc(kb * nps);
+        } else {
+            na = lc(np0);
+            nb = lc(floordiv(np0 + 1, 2));
+        }
+        nb = std::max(nb, na - nb);
+        for (const auto& b : bt) {
+            int64_t need = 0;
+            for (uint32_t d = 0; d < 2; ++d) {
+                if (!((b.dirs >> d) & 1u)) {
+                    continue;
+                }
+                const bool hl = ws[d].half && b.seg > 0 && b.seg + 1 == ws[d].nsr;
+                int64_t v;
+                if (mc) {  // the source's own count: its sub-blocks through kb (the farthest a half)
+                    const bool far = ws[d].half && b.seg + 1 == ws[d].nsr;
+                    v = segk == 0 ? (kb + 1) * (far ? nb : na) : (far ? nb : lc((kb + 1) * nps));
+                } else if (segk == 0) {
+                    v = rseq[d] + (hl ? int64_t(b.seg) * na + nb : int64_t(b.seg + 1) * na);
+                } else {
+                    v = hl ? cnt(na, nb, ws[d].nsr, ws[d].half) : int64_t(b.seg) * na + lc((kb + 1) * nps);
+                }
+                need = std::max(need, v);
+            }
+            out.arr.push_back(uint32_t(need));
+        }
+        if (segk == 0) {
+            for (uint32_t d = 0; d < 2; ++d) {
+                rseq[d] += cnt(na, nb, ws[d].nsr, ws[d].half);
+            }
+        }
+    }
+    return out;
+}
+}  // namespace
+
 double tt_rs_us(uint32_t S) {
     static constexpr std::array<std::pair<uint32_t, double>, 6> TT{
         {{32, 12.24}, {128, 19.07}, {512, 50.13}, {1024, 93.40}, {2048, 179.66}, {4096, 363.2}}};
@@ -381,10 +571,11 @@ ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::
     return ChunkAt{T, tm.fill, tm.out_tail, tm.busy};
 }
 
-double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts) {
+double rs_busy(const WeightLayout& w, uint32_t Mt, uint32_t Nbt, bool stash, int64_t dram_parts, int64_t noc_parts,
+               int64_t restash) {
     const int64_t part = int64_t(Mt) * Nbt * 2048;
     const int64_t act = int64_t(Mt) * w.Kt * 2048;
-    return cost2d::dram_cyc_per_b() * double(dram_parts * part - (stash ? 3 * act : 0)) +
+    return cost2d::dram_cyc_per_b() * double(dram_parts * part - (stash ? restash * act : 0)) +
            cost2d::noc_cyc_per_b() * double(noc_parts) * double(part);
 }
 
@@ -416,14 +607,24 @@ AgPrice price_ag(
     }
     Plan2DArgs a;
     a.ibws = ibws;
+    a.grid = mm_grid(ring);
     const auto p_red = plan_2d(w, epi, S, a);
+    const bool gn = ring != nullptr && gen(*ring);  // GCL: any group but the 4-die ring
     double t_full = INF;
     try {
         t_full = amm(S).t_us;
     } catch (const std::exception&) {
         t_full = INF;
     }
-    const uint32_t npk = gather_stream_packets(Mt, Ktl, 2);
+    uint32_t npk = gather_stream_packets(Mt, Ktl, 2), npk_f = npk;
+    const bool mc = gn && mc_ok(*ring);
+    if (gn) {  // the longest worker sequence over the group's dies (split: store-and-forward; fused: multicast)
+        npk = npk_f = 0;
+        for (uint32_t r = 0; r < ring->n; ++r) {
+            npk = std::max(npk, gate_arrivals_gen(*ring, r, Ktl, kbw, Mt, Mt, ring->L).seq);
+            npk_f = std::max(npk_f, gate_arrivals_gen(*ring, r, Ktl, kbw, Mt, Mt, ring->L, mc).seq);
+        }
+    }
     double tp = T_PKT_US;  // X9: the FusedAG placement's packet time; offline T_PKT_US
     if (p_red && ring != nullptr && geo != nullptr) {
         uint32_t gx = 0, gy = 0;
@@ -448,14 +649,28 @@ AgPrice price_ag(
     const double clk0 = cost::py_round(chunks[0].terms.f, 3);  // _cfg_out's terms["clk"]
     const double sc = F_LOOP_GHZ / (clk0 != 0.0 ? clk0 : F_LOOP_GHZ);
     const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
-    const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2);
     const uint32_t nkb = Ktl / kbw;
     double stall = 0.0;
-    for (size_t j = 0; j < arr.size(); ++j) {
-        const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
-        stall = pmax(stall, v);
+    // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream crossing
+    // it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
+    const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
+    const double tpe = mc ? pmax(tp * sc, spl * T_WIRE_US) : tp * sc;  // us per counted packet at the call's clock
+    if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
+        for (uint32_t r = 0; r < ring->n; ++r) {
+            const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc).arr;
+            for (size_t j = 0; j < arr.size(); ++j) {
+                const double v = T0_US * sc + arr[j] * tpe - t0 * double(nkb + j) / double(ring->n * nkb);
+                stall = pmax(stall, v);
+            }
+        }
+    } else {
+        const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2);
+        for (size_t j = 0; j < arr.size(); ++j) {
+            const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
+            stall = pmax(stall, v);
+        }
     }
-    const double g = (T0_US + npk * tp) * sc;
+    const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk * tp) * sc;
     out.fused = pmax(t0 + stall, g) + (t_red - t0);
     out.amm_full = t_full;
     out.amm_grid = t_red;
@@ -472,14 +687,19 @@ RsPrice price_rs(
     std::optional<double> t_pkt, std::optional<double> f_opt) {
     const auto epi = ccl_epi(std::nullopt);
     const uint32_t Nbt = Nb / 32;
+    const int64_t nph = ring != nullptr ? ring->n : N;  // GCL: phases = the ring's dies (QB2: 4)
     Plan2DArgs a;
+    a.grid = mm_grid(ring);
     a.ibws = divisors(w.Kt);
     a.ocb = 4096;
     a.min_blocks = RS1_MIN_BLOCKS;
     a.rem = false;
     a.Nt = Nbt;
-    const auto p = plan_2d(w, epi, S, a);
     RsPrice out;
+    if ((Nbt / 2) % 2) {  // GCL: the RS workers move tile pairs of each half block (Nb / 32 / 2 even; QB2's always are)
+        return out;
+    }
+    const auto p = plan_2d(w, epi, S, a);
     if (!p) {
         return out;
     }
@@ -516,13 +736,13 @@ RsPrice price_rs(
             t_x = (T0_US + double(npk) * tp) * sc;
             double e = fill + pmax(t_ph, d0);
             const double t_wr = dram_us(0, part, f);
-            for (int k = 1; k <= 3; ++k) {
+            for (int k = 1; k < nph; ++k) {
                 const double w_prev = e + pmax(tail, t_wr);
                 e = pmax(e + pmax(t_ph + r_rd, d1), w_prev + t_x + r_rd + t_ph / double(nb));
             }
             tot += e + tail;
-            mm += fill + pmax(t_ph, d0) + 3 * pmax(t_ph + r_rd, d1) + tail;
-            busy += 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 9, 3);
+            mm += fill + pmax(t_ph, d0) + double(nph - 1) * pmax(t_ph + r_rd, d1) + tail;
+            busy += double(nph) * at.busy + rs_busy(w, c.Mt, Nbt, stash, 3 * (nph - 1), nph - 1, nph - 1);
             d.phases.push_back(RsPhase{cost::py_round(t_ph, 2), cost::py_round(d0, 2), cost::py_round(d1, 2),
                                        cost::py_round(r_rd, 2), stash});
         }
@@ -554,7 +774,9 @@ RsdPrice price_rsd(
     if (Nbt % 8) {
         return out;
     }
+    const int64_t nst = ring != nullptr ? ring->n : N;  // GCL: stages = the ring's dies (QB2: 4)
     Plan2DArgs a;
+    a.grid = mm_grid(ring);
     a.ibws = divisors(w.Kt);
     a.Nt = Nbt;
     a.m_mult = rsd_mult(Nbt);
@@ -613,22 +835,22 @@ RsdPrice price_rsd(
         const double t_wr = dram_us(0, part, f);
         const double t_turn = rd_noc1 ? dram_us(part, 0, f) : 0.0;
         double end = 0.0, door = 0.0;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < nst; ++k) {
             const double w0 = fill + double(k + 1) * t_ph + pmax(tail - t_wr, 0.0);
             const double ov = k ? std::min(pmax(end - w0, 0.0), t_wr) : 0.0;
             const double dk = t_wr != 0.0 ? t_turn * ov / t_wr : 0.0;
             door = pmax(door, dk);
             const double e_k = w0 + t_wr + dk;
-            if (k == 3 && fin) {
+            if (k == nst - 1 && fin) {
                 end = pmax(e_k + double(npk) * tl, end + 4 * tp);
             } else {
-                end = pmax(e_k, end) + double(npk) * (k < 3 ? tp : pmax(tl, tp));
+                end = pmax(e_k, end) + double(npk) * (k < nst - 1 ? tp : pmax(tl, tp));
             }
         }
         Ch r;
         r.t = T0_US * sc + end;
-        r.mm = fill + 4 * t_ph + tail;
-        r.busy = 4 * at.busy + rs_busy(w, c.Mt, Nbt, stash, 11, 3);
+        r.mm = fill + double(nst) * t_ph + tail;
+        r.busy = double(nst) * at.busy + rs_busy(w, c.Mt, Nbt, stash, 3 * nst - 1, nst - 1, nst - 1);
         r.st = RsdStage{cost::py_round(t_ph, 2), cost::py_round(tp, 4), cost::py_round(end, 2), cost::py_round(door, 2),
                         uint32_t(npk)};
         return r;
@@ -675,12 +897,41 @@ RsdPrice price_rsd(
     return out;
 }
 
-SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm) {
+std::optional<double> tt_rs_us_glx(uint32_t S, uint32_t N, uint32_t n, bool ring) {
+    // (bytes per die S N 2, us) per (n, ring): tt_rs_probe.py on TTOP bh-glx-120-d01u08 (75 W), FABRIC_1D_RING / FABRIC_1D,
+    // N 3584 / 4096 / 5120 x S 32-4096 (running maximum: non-decreasing in the bytes); fp_model/gcl/res/rsprobe
+    static const std::map<std::pair<uint32_t, bool>, std::vector<std::pair<double, double>>> TAB =
+    {{{4, false}, {{229376, 23.96}, {262144, 24.32}, {327680, 28.76}, {917504, 37.58}, {1048576, 38.09}, {1310720, 43.35}, {3670016, 89.67}, {4194304, 99.59}, {5242880, 119.79}, {7340032, 164.05}, {8388608, 185.00}, {10485760, 224.04}, {14680064, 291.82}, {16777216, 331.27}, {20971520, 399.62}, {29360128, 536.16}, {33554432, 618.06}, {41943040, 754.47}}},
+     {{4, true}, {{229376, 12.16}, {262144, 12.20}, {327680, 13.60}, {917504, 19.04}, {1048576, 19.54}, {1310720, 21.82}, {3670016, 45.42}, {4194304, 52.12}, {5242880, 62.24}, {7340032, 84.73}, {8388608, 106.86}, {10485760, 117.34}, {14680064, 161.98}, {16777216, 201.69}, {20971520, 227.31}, {29360128, 295.66}, {33554432, 366.45}, {41943040, 450.48}}},
+     {{8, false}, {{229376, 36.57}, {262144, 36.68}, {327680, 37.40}, {917504, 47.98}, {1048576, 48.10}, {1310720, 57.01}, {3670016, 98.44}, {4194304, 110.90}, {5242880, 132.83}, {7340032, 176.34}, {8388608, 200.18}, {10485760, 242.14}, {14680064, 330.72}, {16777216, 374.07}, {20971520, 463.37}, {29360128, 625.89}, {33554432, 703.48}, {41943040, 873.39}}},
+     {{8, true}, {{229376, 16.96}, {262144, 17.74}, {327680, 18.03}, {917504, 23.02}, {1048576, 23.75}, {1310720, 26.85}, {3670016, 46.98}, {4194304, 52.55}, {5242880, 63.54}, {7340032, 85.82}, {8388608, 97.79}, {10485760, 120.21}, {14680064, 165.37}, {16777216, 205.12}, {20971520, 233.12}, {29360128, 323.77}, {33554432, 388.94}, {41943040, 459.71}}}};
+    const auto it = TAB.find({n, ring});
+    if (it == TAB.end() || it->second.empty()) {
+        return std::nullopt;
+    }
+    const auto& t = it->second;
+    const double b = double(S) * double(N) * 2.0;
+    if (b <= t.front().first) {
+        return t.front().second;
+    }
+    for (size_t i = 0; i + 1 < t.size(); ++i) {
+        if (b <= t[i + 1].first) {
+            return t[i].second + (t[i + 1].second - t[i].second) * (b - t[i].first) / (t[i + 1].first - t[i].first);
+        }
+    }
+    return t.back().second * b / t.back().first;
+}
+
+SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm, const RingGeo* ring) {
     const auto pl = amm(S);
-    const double rs = tt_rs_us(S);
+    std::optional<double> glx;
+    if (ring != nullptr && ring->galaxy) {
+        glx = tt_rs_us_glx(S, w.N, ring->n, ring->ring);
+    }
+    const double rs = glx ? *glx : tt_rs_us(S);
     SplitPrice out;
     if (pl.mode != "2D" || pl.chunks.empty()) {
-        out.split = split_us(pl.t_us, S);
+        out.split = pl.t_us + rs;  // split_us(t, S) = t + tt_rs_us(S) on QB2
         out.amm = pl.t_us;
         return out;
     }
@@ -704,14 +955,19 @@ SplitPrice split_price(const WeightLayout& w, uint32_t S, const AmmPlan& amm) {
     return out;
 }
 
+bool rs_gen_ok(const RingGeo& g) { return g.ring; }  // GCL: the n-phase FusedRS1 / FusedRSD run on any ring
+
 std::vector<std::pair<std::string, double>> rs_prices(
     const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo,
     const AmmPlan& amm) {
     double t_split = INF;
     try {
-        t_split = split_price(w, S, amm).split;
+        t_split = split_price(w, S, amm, &ring).split;
     } catch (const std::exception&) {
         t_split = INF;
+    }
+    if (gen(ring) && !rs_gen_ok(ring)) {  // GCL: the fused RS schedules are ring steps (a line: split only)
+        return {{"split", t_split}, {"fused", INF}, {"decoupled", INF}};
     }
     std::vector<std::pair<std::string, double>> out{{"split", t_split}, {"fused", price_rs(w, Nb, S, &ring, geo).fused}};
     double dec = INF;
@@ -739,7 +995,10 @@ std::string choose_rs(const std::vector<std::pair<std::string, double>>& prices)
 // ------------------------------------------------------------------------------------------------ RS geometry
 uint32_t rsd_mult(uint32_t Nbt) { return 16 / std::gcd(Nbt, 16u); }
 
-std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k) {
+std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k, uint32_t n) {
+    if (n != N) {  // GCL: the general ring (n = 4 keeps X2's table below; the same blocks)
+        return {(r + n - k % n) % n, (r + k) % n};
+    }
     switch (k) {
         case 1: return {(r + N - 1) % N, (r + 1) % N};
         case 2: return {(r + 2) % N, (r + 2) % N};
@@ -749,8 +1008,8 @@ std::pair<uint32_t, uint32_t> step_blocks(uint32_t r, uint32_t k) {
 }
 
 std::vector<std::pair<uint32_t, uint32_t>> step_runs(
-    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0, std::optional<uint32_t> Nt_) {
-    const auto [a, b] = step_blocks(r, k);
+    uint32_t r, uint32_t k, uint32_t Nbt, uint32_t nt0, std::optional<uint32_t> Nt_, uint32_t n) {
+    const auto [a, b] = step_blocks(r, k, n);
     const uint32_t h = Nbt / 2;
     const std::array<std::pair<uint32_t, uint32_t>, 2> full{{{a * Nbt, h}, {b * Nbt + h, h}}};
     const uint32_t Nt = Nt_.value_or(Nbt - nt0);
@@ -766,8 +1025,8 @@ std::vector<std::pair<uint32_t, uint32_t>> step_runs(
     return out;
 }
 
-std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt) {
-    const auto [a, b] = step_blocks(r, k);
+std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt, uint32_t n) {
+    const auto [a, b] = step_blocks(r, k, n);
     std::vector<std::pair<uint32_t, uint32_t>> out;
     for (uint32_t c = 0; c < Nbt; c += 4) {
         const uint32_t blk = c % 8 < 4 ? a : b;

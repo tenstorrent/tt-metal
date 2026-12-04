@@ -540,42 +540,59 @@ CollectiveWeight = getattr(_N, "AutomatmulCollectiveWeight", None)
 
 
 def _per_die(weight, dim, n=4):
-    if isinstance(weight, (list, tuple)) and len(weight) == n:
+    """A list of n per-rank (or one per mesh die) weights as given; one tensor split into n along dim."""
+    if isinstance(weight, (list, tuple)):
         return [t.float() for t in weight]
     return [t.contiguous().float() for t in weight.chunk(n, dim=dim)]
 
 
-def prepare_ag_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi", swiglu=False, kbw=None, ilv=None):
-    """Weight for all_gather_matmul: y_r = gather(x) @ W_r on die r of the (1, 4) ring. weight: [W_0 .. W_3] torch
-    [K, N'] each (or one [K, 4 N'] split column-parallel); swiglu: pairs (W_gate_r, W_up_r), or (W_gate, W_up) split
-    column-parallel."""
+def _group_size(mesh, cluster_axis):
+    """(axis, n): the collective's mesh axis (given, or the only axis longer than 1) and its group size."""
+    shape = tuple(mesh.shape)
+    if cluster_axis is None:
+        long = [a for a in (0, 1) if shape[a] > 1]
+        if len(long) != 1:
+            raise ValueError(f"the mesh {shape} has two axes: pass cluster_axis")
+        cluster_axis = long[0]
+    return cluster_axis, shape[cluster_axis]
+
+
+def prepare_ag_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi", swiglu=False, kbw=None, ilv=None,
+                      cluster_axis=None):
+    """Weight for all_gather_matmul: y_r = gather(x) @ W_r on rank r of each group of cluster_axis (QB2: the (1, 4)
+    ring; a Galaxy: the 8-die columns (axis 0) or 4-die rows (axis 1) of the 8 x 4 mesh, ring or line as the fabric
+    connects them). weight: [W_0 .. W_{n-1}] torch [K, N'] each, the same on every group (or one per mesh die,
+    row-major), or one [K, n N'] split column-parallel; swiglu: pairs (W_gate_r, W_up_r), or (W_gate, W_up) split."""
     from ._ccl import _mesh_check
 
     _mesh_check(mesh)
+    axis, n = _group_size(mesh, cluster_axis)
     fid = _fid_name(math_fidelity)
     if swiglu:
-        if isinstance(weight, (list, tuple)) and len(weight) == 4:
+        if isinstance(weight, (list, tuple)) and isinstance(weight[0], (list, tuple)):
             gs, us = [p[0].float() for p in weight], [p[1].float() for p in weight]
         else:
-            gs, us = _per_die(weight[0], 1), _per_die(weight[1], 1)
+            gs, us = _per_die(weight[0], 1, n), _per_die(weight[1], 1, n)
         return _op().automatmul_prepare_ag_swiglu_weight(mesh, [_host(t) for t in gs], [_host(t) for t in us], dtype,
-                                                         fid, kbw=kbw or 0, ilv=2 if ilv is None else ilv)
-    return _op().automatmul_prepare_ag_weight(mesh, [_host(t) for t in _per_die(weight, 1)], dtype, fid, kbw=kbw or 0,
-                                              ilv=2 if ilv is None else ilv)
+                                                         fid, kbw=kbw or 0, ilv=2 if ilv is None else ilv,
+                                                         cluster_axis=axis)
+    return _op().automatmul_prepare_ag_weight(mesh, [_host(t) for t in _per_die(weight, 1, n)], dtype, fid,
+                                              kbw=kbw or 0, ilv=2 if ilv is None else ilv, cluster_axis=axis)
 
 
-def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"):
-    """Weight for matmul_reduce_scatter: die r holds the row-parallel shard W_r [K_r, N] (a list, or one [4 K_r, N]
-    split on K)."""
+def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi", cluster_axis=None):
+    """Weight for matmul_reduce_scatter: rank r of each group of cluster_axis holds the row-parallel shard W_r [K_r, N]
+    (a list of n, the same on every group, or one per mesh die, row-major; or one [n K_r, N] split on K)."""
     from ._ccl import _mesh_check
 
     _mesh_check(mesh)
-    return _op().automatmul_prepare_rs_weight(mesh, [_host(t) for t in _per_die(weight, 0)], dtype,
-                                              _fid_name(math_fidelity))
+    axis, n = _group_size(mesh, cluster_axis)
+    return _op().automatmul_prepare_rs_weight(mesh, [_host(t) for t in _per_die(weight, 0, n)], dtype,
+                                              _fid_name(math_fidelity), cluster_axis=axis)
 
 
 def all_gather_matmul(x, w, *, activation=None, path=None):
-    """y_r = act(gather(x) @ W_r) on every die of the (1, 4) ring: x [1, 1, S, K / 4] per die (sharded on dim 3).
+    """y_r = act(gather(x) @ W_r) on every die of the weight's groups: x [1, 1, S, K / n] per die (sharded on dim 3).
     path: None (priced), "fused" or "split"."""
     return _op().automatmul_all_gather_matmul(x, w, activation=_act_arg(activation),
                                               path=path if path is not None else _debug.get("AG_PATH"),
@@ -583,7 +600,7 @@ def all_gather_matmul(x, w, *, activation=None, path=None):
 
 
 def matmul_reduce_scatter(x, w, *, path=None):
-    """out_r = columns [r N/4, (r+1) N/4) of sum_q x_q @ W_q: x [1, 1, S, K_r] per die. path: None (priced),
+    """out_r = columns [r N/n, (r+1) N/n) of sum_q x_q @ W_q over the die's group: x [1, 1, S, K_r] per die. path: None (priced),
     "decoupled", "fused" or "split"."""
     return _op().automatmul_matmul_reduce_scatter(x, w, path=path if path is not None else _debug.get("RS_PATH"),
                                                   kernel_dir=KDIR)
