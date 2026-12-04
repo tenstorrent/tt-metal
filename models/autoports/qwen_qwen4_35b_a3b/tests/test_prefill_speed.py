@@ -75,7 +75,12 @@ def main():
             ple_dev = CompactPleTable(mesh, ck.ngram_table(), rows)
         res["ple"] = a.ple
         pf = PF.Prefill(
-            mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa, ple_dev=ple_dev, opts=PF.Opts(xp_xrm=a.xrm)
+            mesh,
+            layers=range(a.layers),
+            head=a.layers == 40,
+            qsa=qsa,
+            ple_dev=ple_dev,
+            opts=PF.Opts(xp_xrm=not a.no_xrm, xp_items_dram=a.items_dram, gr_tail=a.gr_tail),
         )
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles
