@@ -156,7 +156,7 @@ enum Word : uint32_t {
     MUX_NOC_X,
     MUX_NOC_Y,
     CHANNEL_ID,
-    NUM_BUFFERS_PER_CHANNEL,
+    NUM_BUFFERS_PER_CLIENT,
     CHANNEL_BUFFER_SIZE_BYTES,
     L1_BASE_SEMAPHORE_ID,
     CHANNEL_BASE_OFFSET,
@@ -182,8 +182,7 @@ FORCE_INLINE uint32_t arg(FabricMuxV1BindingToken token, Word word) {
 }
 }  // namespace fabric_mux_v1_binding
 
-// build_connection_to_program_local_fabric_mux for the V1 mux of a Metal 2.0 fabric mux binding: waits until the mux
-// is ready for traffic, and builds the connection to the client's channel.
+// Builds the connection of a Metal 2.0 fabric mux binding to its V1 mux server.
 template <uint8_t FABRIC_MUX_CHANNEL_NUM_BUFFERS = 0>
 WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_program_local_fabric_mux(
     FabricMuxV1BindingToken token) {
@@ -193,7 +192,7 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
         static_cast<uint8_t>(arg(token, MUX_NOC_X)),
         static_cast<uint8_t>(arg(token, MUX_NOC_Y)),
         static_cast<uint8_t>(arg(token, CHANNEL_ID)),
-        static_cast<uint8_t>(arg(token, NUM_BUFFERS_PER_CHANNEL)),
+        static_cast<uint8_t>(arg(token, NUM_BUFFERS_PER_CLIENT)),
         arg(token, CHANNEL_BUFFER_SIZE_BYTES),
         arg(token, L1_BASE_SEMAPHORE_ID),
         arg(token, CHANNEL_BASE_OFFSET),
@@ -208,9 +207,7 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
         fabric_mux_l1_base);
 }
 
-// Ends the client's use of the V1 mux of a Metal 2.0 fabric mux binding, after fabric_client_disconnect: the
-// termination master waits until each other client has ended its use, and then tells the mux to terminate gracefully;
-// each other client tells the termination master.
+// Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux.
 FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
     using namespace fabric_mux_v1_binding;
     const uint32_t termination_count_address = get_semaphore(arg(token, TERMINATION_COUNT_SEMAPHORE_ID));

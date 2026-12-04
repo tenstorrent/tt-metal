@@ -30,7 +30,7 @@ void kernel_main() {
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1MuxClientConnectsFromBindingJITSmoke) {
-    // A V1 mux client connects, disconnects and ends its use of the mux from its binding token.
+    // A V1 mux client connects, disconnects and ends from its binding token.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
     spec.kernels[0].source = KernelSpec::SourceCode{kV1MuxClientKernel};
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
@@ -66,7 +66,7 @@ void kernel_main() {
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxClientConnectsFromBindingJITSmoke) {
-    // A V2 mux client opens and closes its channel from its binding token.
+    // A V2 mux client opens and closes from its binding token.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}));
     spec.kernels[0].source = KernelSpec::SourceCode{kV2MuxClientKernel};

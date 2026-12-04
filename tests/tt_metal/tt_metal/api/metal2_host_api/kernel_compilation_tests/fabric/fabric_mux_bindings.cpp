@@ -58,7 +58,7 @@ static_assert(fabric_mux::v1::mux.num_buffers_per_client() == 3, "the token give
 void kernel_main() {}
 )";
 
-TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxTokenGivesBuffersPerChannelAtCompileTimeJITSmoke) {
+TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxTokenGivesBuffersPerClientAtCompileTimeJITSmoke) {
     // A V1 mux token gives the mux's num_buffers_per_client as a compile-time value.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
     mux.num_buffers_per_client = 3;
@@ -73,7 +73,7 @@ static_assert(fabric_mux::v2::mux.num_buffers_per_client() == 3, "the token give
 void kernel_main() {}
 )";
 
-TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxTokenGivesBuffersPerChannelAtCompileTimeJITSmoke) {
+TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxTokenGivesBuffersPerClientAtCompileTimeJITSmoke) {
     // A V2 mux token gives the mux's num_buffers_per_client as a compile-time value.
     experimental::FabricMuxSpec mux =
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{});
