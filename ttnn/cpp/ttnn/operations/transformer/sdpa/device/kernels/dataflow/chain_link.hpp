@@ -219,6 +219,11 @@ public:
         const uint32_t cb_addr = cb.get_write_ptr();
         Semaphore<> sender_sem(sender_sem_id_);
         if constexpr (mcast_enabled) {
+#ifdef RING_JOINT_DEFER_MCAST_FLUSH
+            // The previous multicast's data leaves L1 here rather than right after its issue, so the next DRAM read
+            // overlaps it. Its CB slot is rewritten two chunks later at the earliest, after this flush.
+            noc.async_writes_flushed();
+#endif
             sender_sem.wait(sender_wait_count_);
             sender_sem.set(0);
             noc.async_write_multicast(
@@ -244,7 +249,9 @@ public:
                     mcast_end_y_,
                     mcast_num_dests_,
                     /*linked=*/false);
+#ifndef RING_JOINT_DEFER_MCAST_FLUSH
             noc.async_writes_flushed();
+#endif
         } else {
             sender_sem.wait(1);
             sender_sem.set(0);

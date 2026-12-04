@@ -1085,7 +1085,15 @@ struct RingJointQWorkPlan {
     bool head_mcast_enabled = false;   // the row-wide multicast configuration was applied
 };
 
-enum class HeadMcastPolicy { IfEligible, Never };
+// Segmented: every head's cores, split into runs on one row (see apply_segmented_head_mcast).
+enum class HeadMcastPolicy { IfEligible, Never, Segmented };
+
+// TT_SDPA_RING_HEAD_MCAST=1: per-head K/V multicast over row segments instead of the store-and-forward chains
+// (apply_segmented_head_mcast). Keyed in the program hash.
+uint32_t ring_joint_head_mcast_env() {
+    const char* v = std::getenv("TT_SDPA_RING_HEAD_MCAST");
+    return (v != nullptr && v[0] >= '1' && v[0] <= '9') ? static_cast<uint32_t>(v[0] - '0') : 0u;
+}
 
 // Describe a core's flat Q range for K/V chain construction.
 void append_head_work(
@@ -1346,6 +1354,73 @@ void apply_head_chain_mcast(RingJointQWorkPlan& plan, const std::vector<McastCan
     }
 }
 
+// Segmented head multicast (B == 1): the cores are split into runs of consecutive cores that work on one head only,
+// have the same Q chunk count and sit next to each other on one row (logically adjacent, so no other worker lies
+// inside the run's physical rectangle). Each run of >= 2 cores is one multicast group: its injector reads each K / V
+// chunk from DRAM once per Q iteration and multicasts it to the run; the receivers only wait. A core in no group
+// (straddling two heads, or alone) reads its own K / V. Replaces the store-and-forward chains, whose per-hop
+// receive-then-forward serialises every core's reader. Returns the number of groups.
+uint32_t apply_segmented_head_mcast(RingJointQWorkPlan& plan, const std::vector<CoreCoord>& logical_cores) {
+    auto& cw = plan.core_work;
+    auto& cfgs = plan.head_chain_configs;
+    const uint32_t n = cw.size();
+    TT_FATAL(logical_cores.size() == n, "segmented head mcast needs every core's logical coordinate");
+    for (auto& c : cfgs) {
+        c = ChainConfig{};
+    }
+    const auto single_head = [&](uint32_t i) { return cw[i].global_q_count > 0 && cw[i].head_work.size() == 1; };
+    uint32_t groups = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        if (!single_head(i)) {
+            ++i;
+            continue;
+        }
+        const uint32_t head = cw[i].head_work[0].head;
+        const uint32_t q = cw[i].global_q_count;
+        uint32_t j = i + 1;
+        while (j < n && single_head(j) && cw[j].head_work[0].head == head && cw[j].global_q_count == q &&
+               cw[j].physical_core.y == cw[i].physical_core.y && cw[j].physical_core.x > cw[j - 1].physical_core.x &&
+               logical_cores[j].y == logical_cores[j - 1].y && logical_cores[j].x == logical_cores[j - 1].x + 1) {
+            ++j;
+        }
+        const uint32_t size = j - i;
+        if (size >= 2) {
+            // Spread the injectors (the DRAM readers) over the columns.
+            const uint32_t injector = i + (groups * 5) % size;
+            const CoreCoord start{cw[i].physical_core.x, cw[i].physical_core.y};
+            const CoreCoord end{cw[j - 1].physical_core.x, cw[i].physical_core.y};
+            for (uint32_t c = i; c < j; ++c) {
+                auto& cfg = cfgs[c];
+                cfg.participates = true;
+                cfg.head = head;
+                cfg.is_injector = c == injector;
+                cfg.is_sink = c != injector;
+                cfg.mcast_start = start;
+                cfg.mcast_end = end;
+                cfg.injector_physical = cw[injector].physical_core;
+                cfg.mcast_num_dests = c == injector ? size - 1 : 0;
+                cfg.next_core_q_chunks = c == injector ? q : 0;
+            }
+            log_debug(
+                tt::LogOp,
+                "Segmented head mcast: head {} cores {}..{} q {} injector {} rect ({},{})-({},{})",
+                head,
+                i,
+                j - 1,
+                q,
+                injector,
+                start.x,
+                start.y,
+                end.x,
+                end.y);
+            ++groups;
+        }
+        i = j;
+    }
+    return groups;
+}
+
 // Even head-major split of the flat (batch, head, q_chunk) space over the grid, then the per-head unicast chains
 // and, by policy, their row-wide multicast upgrade. Trailing cores get no work at short lengths.
 RingJointQWorkPlan build_q_work_plan(
@@ -1357,7 +1432,8 @@ RingJointQWorkPlan build_q_work_plan(
     bool enable_kv_chains,
     bool use_head_chain,
     bool build_kv_chains,
-    HeadMcastPolicy mcast_policy) {
+    HeadMcastPolicy mcast_policy,
+    const std::vector<CoreCoord>& logical_cores = {}) {
     const uint32_t num_cores = physical_cores.size();
     RingJointQWorkPlan plan;
     plan.core_work.resize(num_cores);
@@ -1404,6 +1480,10 @@ RingJointQWorkPlan build_q_work_plan(
             build_linear_chain(chain_segs, head_id, plan.head_chain_configs, plan.core_work);
         }
 
+        if (mcast_policy == HeadMcastPolicy::Segmented && B == 1) {
+            plan.head_mcast_enabled = apply_segmented_head_mcast(plan, logical_cores) > 0;
+            return plan;
+        }
         const auto candidates = head_chain_mcast_candidates(plan);
         plan.head_mcast_eligible = candidates.has_value() && !candidates->empty();
         const bool apply_mcast = mcast_policy == HeadMcastPolicy::IfEligible && plan.head_mcast_eligible;
@@ -2519,6 +2599,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* ablate = std::getenv("TT_SDPA_RING_ABLATE"); ablate != nullptr && *ablate != '\0') {
         defines["SDPA_RING_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
     }
+    if (ring_joint_head_mcast_env() >= 2) {
+        defines["RING_JOINT_DEFER_MCAST_FLUSH"] = "1";  // the multicast K / V injector overlaps its next DRAM read
+    }
     if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && (zones[0] == '1' || zones[0] == '2')) {
         defines["SDPA_RING_ZONES"] = std::string(1, zones[0]);  // 1: all K-step zones, 2: the K step and its phases
     }
@@ -2721,7 +2804,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         "no sliding window, K split, segmented accumulation, dynamic length, KV-pad rotation, indexed KV cache or GQA");
     const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, grid_size, extra_cores);
     const HeadMcastPolicy head_mcast_policy =
-        (dynamic_local_n || !extra_cores.empty()) ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
+        dynamic_local_n                    ? HeadMcastPolicy::Never
+        : ring_joint_head_mcast_env() != 0 ? HeadMcastPolicy::Segmented
+        : !extra_cores.empty()             ? HeadMcastPolicy::Never
+                                           : HeadMcastPolicy::IfEligible;
+    std::vector<CoreCoord> logical_cores;
+    logical_cores.reserve(physical_cores.size());
+    for (uint32_t i = 0; i < physical_cores.size(); ++i) {
+        logical_cores.push_back(ring_joint_worker_core(i, grid_size, extra_cores));
+    }
     const uint32_t total_q_chunks = B * NH * num_q_chunks;
     RingJointQWorkPlan q_work_plan;
     if (ksplit_count > 1) {
@@ -2739,7 +2830,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             enable_kv_chains,
             use_head_chain,
             build_kv_chains,
-            head_mcast_policy);
+            head_mcast_policy,
+            logical_cores);
     }
     auto& core_work = q_work_plan.core_work;
     auto& head_chain_configs = q_work_plan.head_chain_configs;  // MHA K/V or separate-V V

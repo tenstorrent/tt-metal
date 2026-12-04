@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string>
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -1390,7 +1392,9 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
         tensor_args.v_head_dim(args.latent_v_head_dim),
         args.sliding_window_size,
         args.all_gather_operation_attributes,
-        args.all_gather_tensor_args);
+        args.all_gather_tensor_args,
+        // TT_SDPA_RING_HEAD_MCAST (program factory: segmented per-head K/V multicast).
+        std::string(std::getenv("TT_SDPA_RING_HEAD_MCAST") != nullptr ? std::getenv("TT_SDPA_RING_HEAD_MCAST") : ""));
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> RingJointSDPADeviceOperation::create_op_performance_model(

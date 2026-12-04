@@ -1551,4 +1551,7 @@ void kernel_main() {
         }
     }
     synchronize_halo();
+#ifdef RING_JOINT_DEFER_MCAST_FLUSH
+    noc.async_write_barrier();
+#endif
 }
