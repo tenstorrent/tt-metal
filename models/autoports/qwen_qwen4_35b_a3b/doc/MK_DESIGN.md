@@ -261,6 +261,13 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
     the write-back): e1ead859242, test_mk_gdn_builder --inactive.
   - OPEN, B 1 in the builder: GDN writers end 10.3..17.9 us after the in_proj end (floor 2.2 us DRAM): per-core spread,
     not per-item compute (standalone 9.9 us).
+  - Builder-probe phases (gdn.hpp marks 104-112, test_mk_gdn_builder --time PHASES; us after the in_proj end, first
+    item, min..max over the GDN cores): B 1 tiny (32 cores): input in 1.7..9.0, then W1 +4.3, W2-5 +2.0, W6 +1.5,
+    written 9.6..17.0; B 8 (64 cores): input in 2.8..18.1, written 17.1..32.3. The input ARRIVAL spread (7 / 15 us)
+    is the GDN critical path in the program; once in, an item takes ~8 us (B 1). Cause: every GDN core makes ~33 64-B
+    reads of the single holder core (the producer): the spread grows ~8.5 ns per read with the core count. Not the
+    semaphore polling: poll back-off 32 / 512 / 4096 loop iterations -> input 9.0 / 9.7 / 30.7 us (B 1).
+    Fix: the input split over H holder cores (IN_MODE 2, gdn_stage.gdn_input): expected input spread / H.
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
