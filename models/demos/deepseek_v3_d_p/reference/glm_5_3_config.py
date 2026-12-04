@@ -34,7 +34,9 @@ class GLM53Config:
     # 3328 B (routing, the sparse-MLA high-bandwidth-gather and all-gather semaphores, matmul_reduce_scatter_prefill's
     # semaphores and mailbox; the GLM chunked-accuracy CI job, Nov 6) + the MoE block's persistent words' slab (2304 B,
     # MoEBlockConfig.words_slab_bytes) + 64 B allocator alignment. Was 1536 on TtMoe.
-    L1_SMALL_SIZE = 5696
+    # + 512 B: ttnn.experimental.all_to_all_matmul's global semaphores (MLA's q-stem / wkv_b2 calls; tt_ccl), kept in
+    # L1_SMALL rather than the L1 heap
+    L1_SMALL_SIZE = 5696 + 512
     MOE_INTERMEDIATE_SIZE = 2048  # MoE FFN hidden dimension
     # Routed-expert hybrid split: experts with <= this many active tokens go to
     # moe_fused_swiglu, the rest to unified_routed_expert_moe. The crossover is a function of the

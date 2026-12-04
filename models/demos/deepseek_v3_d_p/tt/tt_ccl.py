@@ -271,7 +271,9 @@ class TT_CCL:
         )
         if key not in self.all_to_all_matmul_resources:
             try:
-                entry = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
+                entry = ttnn.experimental.all_to_all_matmul_resources(
+                    x, weight, semaphore_buffer_type=ttnn.BufferType.L1_SMALL, **kwargs
+                )
             except (NotImplementedError, ValueError, RuntimeError) as e:
                 entry = (type(e), str(e))
             self.all_to_all_matmul_resources[key] = entry
