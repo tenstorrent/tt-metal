@@ -550,6 +550,19 @@ def xrow_on():
     return os.environ.get("DSV41_APC_PAGED_XROW", "0") == "1"
 
 
+def dense_head():
+    """PONE_APC_DENSE_HEAD=N (default 0 = off): a halo A record at EVERY chunk end inside the first N tokens of a prompt, whatever the per-prompt
+    spacing (g4c_b16_44 [M]: branch points inside long prompts' heads had no record: spacing ceil(blocks / budget) ~ 40k at 645k)
+    """
+    return int(os.environ.get("PONE_APC_DENSE_HEAD", "0"))
+
+
+def branch_record_on():
+    """PONE_APC_BRANCH_RECORD=1 (default off): a request whose lookup found resident blocks past its deepest record (depth > the planned hit)
+    leaves a record at that depth (the branch point) as it passes it: a tap there if it is inside a chunk"""
+    return os.environ.get("PONE_APC_BRANCH_RECORD", "0") == "1"
+
+
 def diag_on():
     """``PONE_APC_DIAG`` (default 1: PoneApc exists only in the pone composition): one ``pone APC lookup:`` line per plan_hit (the miss
     reason by tier) and one ``pone APC split:`` line per request (apc's host ms: plan / key restore / halo restore / host history / commit)
@@ -786,6 +799,13 @@ class PoneHook(AP.ApcPagedHook):
         d = self.apc.idx.last_diag if self.apc.idx.diag else None
         if d is not None and d.get("req") == request_id:
             self.apc.log(lookup_line(d, self.apc.idx.protect_live))
+        if d is not None and d.get("req") == request_id and branch_record_on():
+            planned = int(d.get("xrow") or d.get("hit") or 0)
+            depth = int(d.get("depth") or 0)
+            if depth > planned:
+                self.apc.branch_hint[request_id] = depth
+                while len(self.apc.branch_hint) > 4096:
+                    self.apc.branch_hint.pop(next(iter(self.apc.branch_hint)))
         return out
 
 
@@ -832,7 +852,12 @@ class PoneApc(APM.PagedApc):
             xrow_max=int(os.environ.get("DSV41_APC_PAGED_XROW_MAX", "65536")),
             loss_log=self.log if os.environ.get("DSV41_APC_LOSS_LOG", "0") == "1" else None,
         )
-        self.idx.diag = diag_on()
+        self.idx.diag = diag_on() or branch_record_on()
+        self.idx.touch_path = os.environ.get("PONE_APC_TOUCH_PATH", "0") == "1"
+        self.branch_hint, self.branch = (
+            {},
+            {},
+        )  # request id -> its lookup's branch point (depth); user -> the bound request's branch point
         self.t_halo = 0.0  # (host s of the halo record restores: apc's split)
         self.rid, self.auto, self.noc, self.plen = {}, set(), set(), {}
         self.ks = self.hs = None
@@ -990,6 +1015,7 @@ class PoneApc(APM.PagedApc):
                 self.last_halo[b] = start
                 self.zf.pop(b, None)
                 self.bcarry.pop(b, None)
+                self._set_branch(b, rid, start)
                 self.stats["hits"] += 1
                 self.stats["hit_tokens"] += start
                 return start, plan
@@ -1006,7 +1032,16 @@ class PoneApc(APM.PagedApc):
         self.last_halo[b] = 0
         self.zf.pop(b, None)
         self.bcarry.pop(b, None)
+        self._set_branch(b, rid, 0)
         return 0, None
+
+    def _set_branch(self, b, rid, h):
+        """PONE_APC_BRANCH_RECORD: the bound request's branch point (its lookup's resident depth past the planned hit) as a record target"""
+        d = self.branch_hint.pop(rid, None) if rid is not None else None
+        if d is not None and int(d) > int(h) and int(d) % GRID == 0:
+            self.branch[b] = int(d)
+        else:
+            self.branch.pop(b, None)
 
     def xrow_copy(self, b, rid, plan, total):
         """cross-row hit of request ``rid`` bound on user ``b``: the donor row ``plan.xrow_src`` holds the blocks, ``plan.page_ids`` are fresh pages of b's row.
@@ -1143,18 +1178,29 @@ class PoneApc(APM.PagedApc):
         chunk (a tip at a chunk end is the chunk end's carry). P's legal grid keeps lo on the 512 grid, so the tap rows [tip - 128, tip)
         are inside the chunk."""
         b = int(user)
-        if not final or not self.committing(b):
+        if not self.committing(b):
             return None
-        tip = tip_of(self.plen.get(b, hi))
-        if lo < tip < hi and tip - WINDOW >= lo:
-            return tip
+        if final:
+            tip = tip_of(self.plen.get(b, hi))
+            if lo < tip < hi and tip - WINDOW >= lo:
+                return tip
+        bt = self.branch.get(
+            b
+        )  # (PONE_APC_BRANCH_RECORD: the branch point when it lies strictly inside this chunk; the tip has priority)
+        if bt is not None and lo < bt < hi and bt - WINDOW >= lo:
+            return bt
         return None
 
     def halo_want(self, user, s, hi, tip, tapped):
         b = int(user)
-        if not (s == hi or (s == tip and tapped)):
+        if not (s == hi or tapped):
             return False
-        if s == tip:
+        if s == tip or s == self.branch.get(b):
+            return True
+        if tapped:
+            return False
+        dh = dense_head()
+        if dh and s <= dh:  # (PONE_APC_DENSE_HEAD: every chunk end of the head)
             return True
         return s - self.last_halo.get(b, 0) >= halo_spacing(self.plen.get(b, s), self.budget)
 
@@ -1292,6 +1338,7 @@ class PoneApc(APM.PagedApc):
         self.last_halo.pop(int(user), None)
         self.zf.pop(int(user), None)
         self.bcarry.pop(int(user), None)
+        self.branch.pop(int(user), None)
 
     # ---- rel7's PagedApc entry points that rel7's model / generator still call (A-9, state/pone_apc_to_wire.md) ------------------
     # (they use rel7's key-store / halo API and rel7's prefill; PoneApc's stores differ and build() already allocated + warmed everything,

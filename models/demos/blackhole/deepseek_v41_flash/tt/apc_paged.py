@@ -272,6 +272,9 @@ class BlockIndex:
         # its plan path, its committed blocks, shared blocks it re-committed) are evicted last, after every unreferenced record (tips last
         # among those), oldest first; a record pinned by a pending hit is never evicted (no victim -> the new block goes without a record)
         self.protect_live = bool(protect_live)
+        # touch_path (pone, PONE_APC_TOUCH_PATH; default off = rel7 unchanged): a hit refreshes the halo records of EVERY block of its path, not only
+        # the tip's (a shared prefix's records are passed by every hit through them; keeps them ahead of the LRU)
+        self.touch_path = False
         # DSV41_APC_PAGED_HALO_TIP=1 (default off): the halo records of a prompt's TIP block (the boundary the next turn of the conversation resumes at) are evicted last as long as no deeper block extends
         # the chain (a leaf): a short session's records can no longer push out the tip record of a finished giant (T24, .40 B=16 log: 30 halo losses = 5.6 M tokens at 80 / 32 slots)
         self.halo_tip = bool(halo_tip)
@@ -684,7 +687,7 @@ class BlockIndex:
         for blk in path:
             blk.refs += 1
             req.held.append(blk)
-            self._touch(row, blk, halos=blk is path[-1])
+            self._touch(row, blk, halos=blk is path[-1] or self.touch_path)
         tip = path[-1]
         tip.halo_pins += 1
         req.halo_pins.append(tip)

@@ -1613,6 +1613,88 @@ def test_park_refused_and_abort_while_parked(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+# ==================================================================================================== halo A records behind resident blocks (g4c_b16_44)
+def _records(pa, row=0):
+    return sorted(b.idx * 512 for b in pa.idx._rows[row].a_lru.values() if b.halo_a >= 0)
+
+
+@pytest.mark.parametrize("dense", [0, 10240])
+def test_dense_head_records(fk, monkeypatch, dense):
+    """PONE_APC_DENSE_HEAD=N: a record at every chunk end inside the first N tokens, whatever the per-prompt spacing (here budget 1: the tip
+    only otherwise)"""
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_BUDGET", "1")
+    monkeypatch.setenv("PONE_APC_DENSE_HEAD", str(dense))
+    m, pa, p, be = _mk(fk)
+    t = _toks(150, 16000)  # (chunks [0,5120) [5120,10240) [10240,15360) [15360,16000); tip 15872)
+    _request(be, m, 0, "d", t, 0)
+    recs = _records(pa)
+    assert 15872 in recs
+    if dense:
+        assert 5120 in recs and 10240 in recs and 15360 not in recs, recs
+    else:
+        assert 5120 not in recs and 10240 not in recs, recs
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_branch_record(fk, monkeypatch, on):
+    """PONE_APC_BRANCH_RECORD=1: B shares 8000 tokens with A's chain (records at A's tip only), its lookup finds resident blocks to 7680 and no
+    record (a full miss); B's commit taps 7680 inside its chunk [5120, 10240) and leaves a record there; C (the same 8000-token prefix) then hits
+    7680. Off (the mutation): C misses too"""
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_BUDGET", "1")
+    monkeypatch.setenv("PONE_APC_BRANCH_RECORD", "1" if on else "0")
+    m, pa, p, be = _mk(fk)
+    ta = _toks(151, 12000)
+    _request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    tb = np.concatenate([ta[:8000], _toks(152, 6000)])
+    hb, _ = pa.hook.plan_hit("b", tb, len(tb))
+    assert hb == 0
+    _request(be, m, 0, "b", tb, 0)
+    _abort(be, m, 0)
+    assert (7680 in _records(pa)) == on, _records(pa)
+    tc = np.concatenate([ta[:8000], _toks(153, 3000)])
+    hc, _ = pa.hook.plan_hit("c", tc, len(tc))
+    assert hc == (7680 if on else 0), hc
+    if hc:
+        user = pa.idx.reservation("c").user
+        _request(be, m, user, "c", tc, hc)
+        _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("touch", [True, False])
+def test_touch_path_keeps_shared_records(fk, monkeypatch, touch):
+    """PONE_APC_TOUCH_PATH=1: hits through A's mid-path record (5120) refresh it; churn from other prompts then evicts older records first, so a
+    request branching at 6000 from A's chain still hits 5120. Off (the mutation): the mid-path record is the oldest and goes
+    """
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_A", "4")
+    monkeypatch.setenv("PONE_APC_TOUCH_PATH", "1" if touch else "0")
+    m, pa, p, be = _mk(fk)
+    ta = _toks(154, 9000)  # (records 5120 (chunk end) + tip 8704)
+    _request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    t_other = _toks(155, 6000)  # (records 5120 + 5632 of another prompt)
+    _request(be, m, 0, "o1", t_other, 0)
+    _abort(be, m, 0)
+    for k in range(2):  # (two later turns of A: hits at A's tip, the path passes A's 5120 record)
+        t2 = np.concatenate([ta, _toks(156 + k, 600)])
+        h, _ = pa.hook.plan_hit(f"a{k}", t2, len(t2))
+        assert h == 8704, h
+        user = pa.idx.reservation(f"a{k}").user
+        _request(be, m, user, f"a{k}", t2, h)
+        _abort(be, m, user)
+    t_more = _toks(158, 5000)  # (one more record (tip 4608): the 4 slots overflow, the LRU evicts its oldest)
+    _request(be, m, 0, "o2", t_more, 0)
+    _abort(be, m, 0)
+    tb = np.concatenate([ta[:6000], _toks(159, 3000)])
+    hb, _ = pa.hook.plan_hit("b", tb, len(tb))
+    assert hb == (5120 if touch else 0), (hb, _records(pa))
+    pa.hook.cancel("b")
+    _all_refs_zero(pa)
+
+
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
     then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
