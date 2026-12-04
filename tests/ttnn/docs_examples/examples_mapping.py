@@ -406,6 +406,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.stack": data_movement.test_stack,
     "ttnn.split": data_movement.test_split,
     "ttnn.indexed_fill": data_movement.test_indexed_fill,
+    "ttnn.interleaved_to_sharded_partial": data_movement.test_interleaved_to_sharded_partial,
     "ttnn.gather": data_movement.test_gather,
     "ttnn.reshard": data_movement.test_reshard,
     "ttnn.sort": data_movement.test_sort,
