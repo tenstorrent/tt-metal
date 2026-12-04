@@ -414,6 +414,12 @@ class WindowTables:
         key = tuple(int(v) for v in ids)
         if key == self.carry_ids_cur:
             return False
+        # (tail, trace B step 3: a capture would bake this h2d; the traced chunk's host half must have written them)
+        if _capturing():
+            raise RuntimeError(
+                "F-S10 carry ids not prepared: a P trace capture needs other ring-carry ids than the table holds (the host half of a "
+                "traced ring-carry chunk writes them before the capture / replay: runners/adapter._prewrite_carry_ids)"
+            )
         host = from_torch(
             ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),

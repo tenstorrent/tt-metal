@@ -120,3 +120,24 @@ def test_write_carry_ids_only_on_change(monkeypatch):
     assert tb.write_carry_ids(ids) and len(wrote) == 1
     assert not tb.write_carry_ids(ids.clone()) and len(wrote) == 1
     assert tb.write_carry_ids(ids + 1) and len(wrote) == 2
+
+
+def test_write_carry_ids_refused_inside_a_capture(monkeypatch):
+    """trace B step 3 (tail): inside a P trace capture a carry-id write that is needed raises ("not prepared") instead of baking an h2d;
+    ids already in the table (the host half wrote them) pass with no write"""
+    import torch
+
+    A = pytest.importorskip("models.demos.deepseek_v41_flash_d_p.tt.attention")
+    wrote = []
+    monkeypatch.setattr(A, "from_torch", lambda t, **k: ("host", tuple(t.reshape(-1).tolist())))
+    monkeypatch.setattr(A.ttnn, "copy_host_to_device_tensor", lambda h, d: wrote.append(h))
+    monkeypatch.setattr(A.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    tb = object.__new__(A.WindowTables)
+    tb.mesh, tb.carry_ids, tb.carry_ids_cur = "mesh", "dev", None
+    ids = torch.arange(A.WINDOW)
+    assert tb.write_carry_ids(ids) and len(wrote) == 1  # (the host half: outside the capture)
+    monkeypatch.setattr(A, "_capturing", lambda: True)
+    assert not tb.write_carry_ids(ids.clone()) and len(wrote) == 1  # (prepared: nothing to write inside the capture)
+    with pytest.raises(RuntimeError, match="carry ids not prepared"):  # allow-pytest.raises: host error, G0
+        tb.write_carry_ids(ids + 1)
+    assert len(wrote) == 1 and tb.carry_ids_cur == tuple(int(v) for v in ids)
