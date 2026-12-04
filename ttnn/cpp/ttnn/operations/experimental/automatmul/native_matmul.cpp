@@ -158,7 +158,8 @@ cost::Force force_of(const std::optional<std::string>& f) {
 
 Entry plan_entry(
     const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool in_l1,
-    bool out_l1, bool in_sh, bool out_sh, bool out_given, const std::optional<std::string>& force) {
+    bool out_l1, bool in_sh, bool out_sh, bool out_given, const std::optional<std::string>& force,
+    const tt::tt_metal::MemoryConfig& omc) {
     const auto ov = gather_overrides(force);
     Entry e;
     auto* dev = a.device();
@@ -168,6 +169,15 @@ Entry plan_entry(
         const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
         const uint32_t banks = dev->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
         out_pb = (Mt * out_Nt + banks - 1) / banks * prim::hw::out_tile_bytes(th, epi.odt);
+    }
+    if (!out_given && out_sh) {  // NAT: a sharded output about to be allocated (launch: default_out_mc): its shard
+        const uint32_t Mt = (M + th - 1) / th;  // lowers every core's L1 bank by its size (lockstep L1 allocator)
+        const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
+        const auto mc = prim::l1s::default_out_mc(a.memory_config(), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
+        if (mc.shard_spec().has_value()) {
+            const auto& sh = mc.shard_spec()->shape;
+            out_pb = ((sh[0] + th - 1) / th) * ((sh[1] + 31) / 32) * prim::hw::out_tile_bytes(th, epi.odt);
+        }
     }
     e.cb_room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
     if (in_sh || out_sh || ov) {  // sharded input or output, or the activation-relay program forced (_l1s.matmul)
@@ -470,7 +480,8 @@ Tensor matmul(
             }
             it = cache.plans
                      .emplace(key, std::make_shared<const Entry>(plan_entry(a, *layout, epi, M, th, in_l1, out_l1,
-                                                                             in_sh, out_sh, output.has_value(), force)))
+                                                                             in_sh, out_sh, output.has_value(), force,
+                                                                             omc)))
                      .first;
         }
         e = it->second;
@@ -501,7 +512,7 @@ Tensor matmul(
                 ++g_stats.replanned;
             }
             e = cache.plans[key] = std::make_shared<const Entry>(
-                plan_entry(a, *layout, epi, M, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force));
+                plan_entry(a, *layout, epi, M, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force, omc));
             cache.last = Last{e, M, th, epi, {}};
         }
         return launch_rec(*e);

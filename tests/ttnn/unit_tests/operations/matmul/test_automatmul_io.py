@@ -177,6 +177,19 @@ def test_io_sharded_native_prefill(device, ik, ok, M):
     check(f"sharded_native:{ik}->{ok}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N0])
 
 
+def test_io_sharded_large_shards(device):
+    """NAT: 512 KB width shards in and out (M = 1024, K = N = 2048 on 8 cores; CMP cell ws_p1024, which every tt-metal
+    config refuses for L1): the output's shard, allocated by the call, counts against the CB room (a 2D plan whose CBs
+    reach the shard was a CB / L1 buffer clash at program build)."""
+    K, N, M = 2048, 2048, 1024
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, M, K), mc=in_mc("l1_ws", M, K))
+    omc = out_mc("l1_ws", M, N)
+    y = amm.matmul(a, w, memory_config=omc)
+    assert y.memory_config().shard_spec == omc.shard_spec
+    check(f"sharded_large:{w.last_info['mode']}", w, y, a_q @ w_t, shape=[1, 1, M, N])
+
+
 # ---------------------------------------------------------------------------------------------- dtypes
 @pytest.mark.parametrize("M", [32, 256], ids=["decode", "prefill"])
 @pytest.mark.parametrize("idt", ["bf16", "bf8", "bf4", "fp32"])
