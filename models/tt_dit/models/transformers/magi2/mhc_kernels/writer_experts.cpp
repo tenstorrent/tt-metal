@@ -42,9 +42,22 @@ void kernel_main() {
     noc.async_read_barrier();
     volatile tt_l1_ptr uint32_t* ybase = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info_l1) + EX_YBASE_OFF;
 #endif
+#ifndef EX_RING
+#define EX_RING 0
+#endif
+    // a70 ring (a48's): one plan page per hop (EX_RING pages, written by the reader in turn, never popped)
+#if EX_RING
+    static_assert(!EX_STAMP, "ring: no stamps");
+    for (uint32_t hop = 0; hop < EX_RING; ++hop) {
+    cbplan.wait_front(hop + 1);
+    invalidate_l1_cache();
+    volatile tt_l1_ptr uint32_t* plan =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr() + hop * EX_PLAN_BYTES);
+#else
     cbplan.wait_front(1);
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
+#endif
     const uint32_t units = plan[0];
 #if EX_DNW
     // EX_DNW: the down weights stream through this kernel (the writer's NoC) instead of the reader's: the reader and
@@ -154,6 +167,9 @@ void kernel_main() {
         tiles += mt;
 #endif
     }
+#if EX_RING
+    }  // hop
+#endif
 #if EX_STAMP
     // page: core, units, row tiles, reader start, plan done, writer saw the plan, first output, end
     const uint32_t t_end = get_timestamp_32b();

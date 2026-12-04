@@ -1033,6 +1033,11 @@ class CoreMultiHeadMoE(Module):
         if self._r2_dev is None:
             self._r2_dev = ring2.device_info(lay)
         xrm, r_loc = R2X["xrm"], x_heads.shape[2]
+        from . import ring_x
+
+        gu, dn = self._r2_weights()
+        if ring_x.RING["on"] and ring_x.supported(lay, x_heads, gu, self.lp_expk_fidelity):
+            return self._forward_r2_ring(x_heads, weights, gu, dn)
         if xrm == 8 and r_loc % 32 == 0 and d == 256:
             xr = ring2.rm4_tiles(x_heads)
             x_all = lm.all_gather(lay.ccl_manager, xr, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
@@ -1080,6 +1085,34 @@ class CoreMultiHeadMoE(Module):
                 "layer": getattr(self, "layer_idx", -1), "pairs_run": iv[:, :, lw["cuts"] + 2].tolist(),
                 "own_pairs_run": own.tolist()})  # fmt: skip
         for t in (y, r2_all, info, tables[0], tables[1]):
+            ttnn.deallocate(t)
+        return ttnn.reshape(combined, [1, hl, n, d])
+
+    def _forward_r2_ring(self, x_heads: ttnn.Tensor, weights: ttnn.Tensor, gu: ttnn.Tensor,
+                         dn: ttnn.Tensor) -> ttnn.Tensor:  # fmt: skip
+        """a70 (ring_x.py): _forward_r2 with the x all-gather inside the expert program (the x shards go around the
+        SP ring while the experts run on the shards already here). Same y rows (bit-identical)."""
+        from . import layers_magi2 as lm
+        from . import ring2, ring_x
+        from .layers_magi2 import CCL_HYPER
+
+        lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
+        n = x_heads.shape[2] * lay.sp
+        packed, self._r2_packed = getattr(self, "_r2_packed", None), None  # a68 rtp: packed by route()
+        if packed is None:
+            packed = ring2.pack_routing(self.last_indices, weights)
+        r2_all = lm.all_gather(lay.ccl_manager, packed, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        ttnn.deallocate(packed)
+        if sec:
+            sec.mark("all_gather")
+        xri, info, tables = ring2.ring2_index(r2_all, self._r2_dev, self.top_k, lay.sp, balance=R2["balance"],
+                                              soff=True)  # fmt: skip
+        y = ring_x.routed_experts_ring(lay, x_heads, xri, info, tables[3], gu, dn, n, ring2.y_rows(hl, n, self.top_k))
+        if sec:
+            sec.mark("fused_experts")
+        ttnn.deallocate(xri)
+        combined = ring2.ring2_combine(y, r2_all, tables, info, self.top_k, self.top_k, lay.sp)
+        for t in (y, r2_all, info, *tables[:2], tables[3]):
             ttnn.deallocate(t)
         return ttnn.reshape(combined, [1, hl, n, d])
 

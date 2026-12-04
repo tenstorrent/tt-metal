@@ -52,6 +52,16 @@ void kernel_main() {
     const auto info_acc = TensorAccessor(info_args, info_addr, r2::INFO_WORDS * 4);
     const auto dev_acc = TensorAccessor(dev_args, dev_addr, 128);
 
+#ifndef R2_SOFF
+#define R2_SOFF 0
+#endif
+#if R2_SOFF  // a70 ring: per local expert the shard offsets of its list, [1, G2 * 16] uint32 (one page)
+    constexpr auto soff_args = TensorAccessorArgs<dev_args.next_compile_time_args_offset()>();
+    const auto soff_acc = TensorAccessor(soff_args, get_common_arg_val<uint32_t>(6), G2 * 64);
+    CircularBuffer cbso(3);
+    cbso.reserve_back(1);
+    const uint32_t soff_l1 = cbso.get_write_ptr();
+#endif
     Noc noc;
     CircularBuffer cbc(cb_cnt), cbl(cb_lists), cbr(cb_run);
     cbc.reserve_back(1);
@@ -216,12 +226,33 @@ void kernel_main() {
             }
             pos += k;
         }
+#if R2_SOFF
+        // a70 ring: the list's entries before each shard boundary s * R (s = 0 .. SP; the list is in token order)
+        {
+            constexpr uint32_t RS = IX_N / R2_SP;
+            volatile tt_l1_ptr uint32_t* so = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(soff_l1);
+            uint32_t i = 0;
+            for (uint32_t s = 0; s <= R2_SP; ++s) {
+                const uint32_t lim = hh * IX_N + s * RS;
+                while (i < pos && run[i] < lim) {
+                    ++i;
+                }
+                so[s] = i;
+            }
+            for (uint32_t s = R2_SP + 1; s < 16; ++s) {
+                so[s] = 0;
+            }
+        }
+#endif
         const uint32_t nbytes = pos == 0 ? 64 : (pos * 4 + 63) & ~63u;
         for (uint32_t q = pos; q < nbytes / 4; ++q) {
             run[q] = IX_HL * IX_N;
         }
         EX_STORE_FENCE();
         noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, nbytes, {}, {.page_id = 0, .offset_bytes = g * IX_N * 4});
+#if R2_SOFF
+        noc.async_write(CoreLocalMem<uint32_t>(soff_l1), soff_acc, 64, {}, {.page_id = 0, .offset_bytes = g * 64});
+#endif
         noc.async_write_barrier();
     }
 }

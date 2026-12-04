@@ -389,7 +389,22 @@ def test_moe_r2(mesh_device):
             logger.info(f"ring2 xrm={xrm} fast={fast} (local rows {tok.n // layout.sp}): max |a67 - r2| "
                         f"{float((out_x - out_r2).abs().max())}")
             assert torch.equal(out_x, out_r2), f"xrm {xrm} fast {fast} not bit-identical"
+        # a70: the x all-gather inside the expert program (ring_x): bit-identical to ring2, twice (persistent buffers)
+        from models.tt_dit.models.transformers.magi2 import ring_x
+
+        tm.R2X["xrm"], ring2.FAST["on"] = 0, fast0
+        ring_x.RING["on"] = True
+        for rep in range(2):
+            calls = ring_x.RING["calls"]
+            out_ring = tok.to_host(moe(tok.to_device(x), tok.masks))
+            assert ring_x.RING["calls"] > calls, "ring_x path not engaged"
+            logger.info(f"a70 ring_x call {rep}: max |ring - r2| {float((out_ring - out_r2).abs().max())}, "
+                        f"bitwise equal {torch.equal(out_ring, out_r2)}")  # fmt: skip
+            assert torch.equal(out_ring, out_r2), "ring_x not bit-identical to ring2"
     finally:
+        from models.tt_dit.models.transformers.magi2 import ring_x
+
+        ring_x.RING["on"] = os.environ.get("MAGI2_R2_RING", "0") == "1"
         tm.R2["on"] = False
         tm.R2X["xrm"] = int(os.environ.get("MAGI2_R2_XRM", "0"))
         ring2.FAST["on"] = os.environ.get("MAGI2_R2_FAST", "0") == "1"

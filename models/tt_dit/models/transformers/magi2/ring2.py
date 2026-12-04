@@ -97,8 +97,11 @@ def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1=0):
             ("EX_FENCE", "1")]  # fmt: skip
 
 
-def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int, balance: bool = True):
-    """r2_all [1, 2 hl, n, 32] bf16 TILE (ids | weights, all rows) -> (x_row_index [1, hl * 64 * n], info, tables)."""
+def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int, balance: bool = True,
+                soff: bool = False):  # fmt: skip
+    """r2_all [1, 2 hl, n, 32] bf16 TILE (ids | weights, all rows) -> (x_row_index [1, hl * 64 * n], info, tables).
+    a70 `soff`: also per local expert the entries of its list before each SP shard boundary ([1, hl * 64 * 16]
+    uint32, words 0 .. sp; written for the experts with rows here only), appended to the tables."""
     device = r2_all.device()
     (hl, pack1), n = _heads(r2_all, top_k), r2_all.shape[2]
     grid, ncores, t, p, lmax, ntmax = _geometry(device, hl, n)
@@ -110,10 +113,12 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     lists = _u32(device, [hl * p * SLOTS, lmax // 2])  # uint16 token offsets, LMAX per page
     xri = _u32(device, [1, g2 * n])
     info = _u32(device, [1, lay["words"]])
+    so = _u32(device, [1, g2 * 16]) if soff else None
     defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
-        ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0")]  # fmt: skip
+        ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0"),
+        ("R2_SOFF", "1" if soff else "0")]  # fmt: skip
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
-    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1, FAST["on"],
+    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1, FAST["on"], soff,
            repr([str(x.memory_config()) for x in (r2_all, dev_info)]))  # fmt: skip
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -126,11 +131,12 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
                     _cb(cores, 2, (1 + ntmax) * ROW_WORDS * 4 + 128)]  # fmt: skip
         gather = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_r2_gather.cpp"), core_ranges=cores,
-            compile_time_args=[0, 1, 2] + acc(cnt) + acc(ltab) + acc(lists) + acc(xri) + acc(info) + acc(dev_info),
-            runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(),
-            defines=defines)  # fmt: skip
+            compile_time_args=[0, 1, 2] + acc(cnt) + acc(ltab) + acc(lists) + acc(xri) + acc(info) + acc(dev_info)
+            + (acc(so) if soff else []),
+            runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * (7 if soff else 6),
+            config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
         gather_cbs = [_cb(cores, 0, (hl * p + 2 * hl) * ROW_WORDS * 4 + 128), _cb(cores, 1, p * lmax * 2),
-                      _cb(cores, 2, max(n, lay["words"]) * 4 + 64)]  # fmt: skip
+                      _cb(cores, 2, max(n, lay["words"]) * 4 + 64)] + ([_cb(cores, 3, 64)] if soff else [])  # fmt: skip
         base = zlib.crc32(repr(key[:1] + key[2:]).encode())
         hit = _PROGRAMS[key] = (scan, scan_cbs, base | (0x6D686331 << 32), gather, gather_cbs,
                                 base | (0x6D686332 << 32))  # fmt: skip
@@ -141,12 +147,13 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     program.custom_program_hash = scan_hash
     ttnn.generic_op([r2_all, dev_info, cnt, ltab, lists], program)
     gather.common_runtime_args = [cnt.buffer_address(), ltab.buffer_address(), lists.buffer_address(),
-                                  xri.buffer_address(), info.buffer_address(), dev_info.buffer_address()]  # fmt: skip
+                                  xri.buffer_address(), info.buffer_address(), dev_info.buffer_address()] + (
+                                      [so.buffer_address()] if soff else [])  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[gather], semaphores=[], cbs=gather_cbs)
     program.custom_program_hash = gather_hash
-    ttnn.generic_op([cnt, ltab, lists, dev_info, xri, info], program)
+    ttnn.generic_op([cnt, ltab, lists, dev_info, xri, info] + ([so] if soff else []), program)
     ttnn.deallocate(lists)
-    return xri, info, (cnt, ltab, p)
+    return xri, info, (cnt, ltab, p) + ((so,) if soff else ())
 
 
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -155,7 +162,7 @@ CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
 def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor, slots: int, top_k: int,
                   sp: int) -> ttnn.Tensor:  # fmt: skip
     """sum over the pairs this device computed of weight * y row -> [1, 1, hl * n, d] bf16 TILE (fp32 W @ Y)."""
-    cnt, ltab, p = tables
+    cnt, ltab, p = tables[:3]
     d = y.shape[-1]
     (hl, pack1), n = _heads(r2_all, top_k), r2_all.shape[2]
     device = y.device()

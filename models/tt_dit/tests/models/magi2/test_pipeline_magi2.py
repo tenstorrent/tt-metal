@@ -1098,7 +1098,11 @@ def test_moe_r2_step_time(mesh_device):
             rest = name[2:]
             r2mod.FAST["on"] = rest.endswith("f")
             rest = rest.rstrip("f")
-            tmod.R2X["xrm"] = int(rest[1:]) if rest.startswith("x") else 0
+            tmod.R2X["xrm"] = int(rest[1:]) if rest.startswith("x") and rest[1:].isdigit() else 0
+        # a70: "r2ring" = ring2 with the x all-gather inside the expert program (ring_x)
+        from models.tt_dit.models.transformers.magi2 import ring_x as rxmod
+
+        rxmod.RING["on"] = "ring" in name
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))

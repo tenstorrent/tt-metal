@@ -60,6 +60,12 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbx(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbplan(cb_plan), cbcnt(cb_cnt), cbidx(cb_idx);
 
+#ifndef EX_RING
+#define EX_RING 0
+#endif
+#if EX_RING
+    const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+#else
     // counts -> plan
     cbcnt.reserve_back(1);
     const uint32_t cnt_l1 = cbcnt.get_write_ptr();
@@ -121,6 +127,7 @@ void kernel_main() {
 #endif
     EX_STORE_FENCE();  // the plan's stores land in L1 before the compute / writer can see the page
     cbplan.push_back(1);
+#endif  // !EX_RING
 
     cbidx.reserve_back(1);
     const uint32_t idx_l1 = cbidx.get_write_ptr();
@@ -192,6 +199,121 @@ void kernel_main() {
     };
 #endif
 
+#if EX_RING
+    // a70 ring (a48's x ring on the a58 ring2 index): the x shards arrive during the call (the program's sender cores
+    // move them around the SP ring), so the work runs in hops: hop k takes shard s_k of this device's hop order r,
+    // r - 1, r + 1, r - 2, ... (the order they arrive in), as its own deal of every local expert's rows of that shard
+    // into plan page k. Expert g's rows of shard s are the entries soff[g][s] ... soff[g][s + 1] of its x_row_index
+    // list (token order; soff written by the ring2 gather). A unit's first row is its row in the expert's whole list,
+    // so y is written exactly as without the ring (bit-identical rows). Hop k's x rows are read once READY >= k (the
+    // gate's count of arrived shards); this device's own shard (hop 0) from x_local ([HL * R, d] row-major), the
+    // others from x_all (EX_PR rows per page, row id h * N + t as in x_row_index).
+    {
+        static_assert(!EX_DUO && !EX_STAMP && !EX_DIAG, "ring: no DUO / stamps / diagnostics");
+        constexpr uint32_t S = EX_RING;
+        constexpr auto xa_args = TensorAccessorArgs<dn_args.next_compile_time_args_offset()>();
+        constexpr auto so_args = TensorAccessorArgs<xa_args.next_compile_time_args_offset()>();
+        constexpr uint32_t SO_BYTES = EX_G * 64;  // soff: 16 words per local expert, one page
+        constexpr uint32_t CNT_W = (EX_G + 15) & ~15u;
+        const auto xa_acc = TensorAccessor(xa_args, get_common_arg_val<uint32_t>(5), EX_PR * ROW_BYTES);
+        const auto so_acc = TensorAccessor(so_args, get_common_arg_val<uint32_t>(6), SO_BYTES);
+        const uint32_t r = get_common_arg_val<uint32_t>(7);
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EX_READY_SEM));
+
+        CircularBuffer cbscr(EX_RSCR);
+        cbscr.reserve_back(1);
+        const uint32_t scr = cbscr.get_write_ptr();
+        volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
+        volatile tt_l1_ptr uint32_t* soff = cnts + CNT_W;
+        volatile tt_l1_ptr uint32_t* hc = soff + EX_G * 16;
+        noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(scr), EX_G * 4, {.page_id = 0}, {});
+        noc.async_read(so_acc, CoreLocalMem<uint32_t>(scr + CNT_W * 4), SO_BYTES, {.page_id = 0}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        uint32_t hop_s[S];
+        {
+            uint32_t k = 0;
+            hop_s[k++] = r;
+            for (uint32_t d = 1; k < S; ++d) {
+                const uint32_t a = (r + S - d) % S, b = (r + d) % S;
+                hop_s[k++] = a;
+                if (k < S && b != a) {
+                    hop_s[k++] = b;
+                }
+            }
+        }
+        for (uint32_t k = 0; k < S; ++k) {
+            const uint32_t s = hop_s[k];
+            for (uint32_t g = 0; g < EX_G; ++g) {
+                hc[g] = cnts[g] == 0 ? 0 : soff[g * 16 + s + 1] - soff[g * 16 + s];
+            }
+            cbplan.reserve_back(1);
+            volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
+            uint32_t hunits = 0;
+            if (me < EX_NCORES) {
+                hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, hp + 1);
+            }
+            ASSERT(hunits <= EX_PLAN_CAP);
+            for (uint32_t u = 0; u < hunits; ++u) {
+                volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
+                unit[1] = unit[1] + soff[unit[0] * 16 + s];
+            }
+            hp[0] = hunits;
+            EX_STORE_FENCE();
+            cbplan.push_back(1);
+            if (k > 0 && hunits > 0) {
+                do {
+                    invalidate_l1_cache();
+                } while (*ready < k);
+            }
+            const bool local = s == r;
+            for (uint32_t u = 0; u < hunits; ++u) {
+                volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
+                const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
+                const uint32_t hh = g / EX_SLOTSH;  // the expert's head: its token rows hh * N + t
+                const uint32_t lbase = hh * EX_N + r * EX_R - hh * EX_R;  // id - lbase: x_local row
+                read_block(g, 0);
+                const uint32_t first_byte = (g * EX_N + row0) * 4;
+                const uint32_t start = first_byte & ~63u;
+                uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
+                if (start + nbytes > EX_IDX_BYTES) {
+                    nbytes = EX_IDX_BYTES - start;
+                }
+                if (rows > 0) {
+                    noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+                    noc.async_read_barrier();
+                }
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint32_t* ids =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
+                for (uint32_t m = 0; m < mt; ++m) {
+                    cbx.reserve_back(EX_DT);
+                    const uint32_t l1 = cbx.get_write_ptr();
+                    const uint32_t left = rows - m * 32;
+                    const uint32_t valid = left < 32 ? left : 32;
+                    for (uint32_t rr = 0; rr < valid; ++rr) {
+                        const uint32_t id = ids[m * 32 + rr];
+                        if (id >= EX_XN) {
+                            continue;
+                        }
+                        if (local) {
+                            noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + rr * ROW_BYTES), ROW_BYTES,
+                                           {.page_id = id - lbase}, {});
+                        } else {
+                            noc.async_read(xa_acc, CoreLocalMem<uint32_t>(l1 + rr * ROW_BYTES), ROW_BYTES,
+                                           {.page_id = id / EX_PR, .offset_bytes = (id % EX_PR) * ROW_BYTES}, {});
+                        }
+                    }
+                    noc.async_read_barrier();
+                    cbx.push_back(EX_DT);
+                }
+                for (uint32_t j = 1; j < EX_J; ++j) {
+                    read_block(g, j);
+                }
+            }
+        }
+    }
+#else
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * experts_plan::kUnitWords;
         const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
@@ -244,6 +366,7 @@ void kernel_main() {
             read_block(g, jj < EX_J ? jj : jj - EX_J);
         }
     }
+#endif  // EX_RING
 #if EX_DIAG & 8
     // diagnostic (cache test): leave zeros in this RISC's L1 cache for the counts page's first 64 bytes (experts
     // 0-15), as an earlier kernel's reads at these addresses would: the next call's counts read must not see them
