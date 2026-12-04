@@ -518,7 +518,8 @@ Mode1DProgram build_1d_program(
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
     pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));
     if (bias) {
-        pd.cbs.push_back(cb(pcn * 2048, box, CB_BIAS, tt::DataFormat::Float16_b, 2048));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
         pd.cbs.push_back(cb(sh * sw * 4096, box, CB_BTMP, tt::DataFormat::Float32, 4096));
     }
     for (uint32_t i = 0; i < 4; ++i) {

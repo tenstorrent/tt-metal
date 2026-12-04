@@ -807,7 +807,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                     for (const auto& [sh, sw, pad] : subs) {
                         // NAT: a fused bias's CBs (the bias row, the bias pass's fp32 scratch subblock)
                         if (kw.bias && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
-                                               Mt * pcn * (int64_t(kw.ocb) + 4096) + pcn * 2048 + sh * sw * 4096 >
+                                               Mt * pcn * (int64_t(kw.ocb) + 4096) + pcn * int64_t(kw.bias_tb) + sh * sw * 4096 >
                                            budget) {
                             continue;
                         }
@@ -1295,6 +1295,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     }
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
     kw.bias = epi.bias && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (not with SwiGLU)
+    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);

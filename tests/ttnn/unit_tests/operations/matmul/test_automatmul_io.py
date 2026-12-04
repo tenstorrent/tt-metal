@@ -336,6 +336,26 @@ def test_io_bias_fused_paths(device, plan, M):
     check(f"bias_fused:{plan}:M{M}", w, y, ref, shape=[1, 1, M, N0])
 
 
+@pytest.mark.parametrize("M", [32, 512])
+@pytest.mark.parametrize("bkind", ["bf8", "bf4", "fp32", "l1_ws", "l1_i", "out_ws", "out_bs"])
+def test_io_bias_kinds(device, bkind, M):
+    """NAT: the fused bias in any float dtype (its CB format), interleaved or L1 width-sharded (read through its
+    TensorAccessor), and with a sharded output (as tt-metal's FUSE_BIAS): nothing converted."""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0))
+    torch.manual_seed(8)
+    b_t = torch.randn(1, N0)
+    bdt = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b, "fp32": ttnn.float32}.get(bkind, ttnn.bfloat16)
+    bmc = {"l1_ws": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (32, N0 // 8)),
+           "l1_i": ttnn.L1_MEMORY_CONFIG}.get(bkind, ttnn.DRAM_MEMORY_CONFIG)
+    b = ttnn.from_torch(b_t, dtype=bdt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=bmc)
+    omc = {"out_ws": out_mc("l1_ws", M, N0), "out_bs": out_mc("l1_bs", M, N0)}.get(bkind, ttnn.DRAM_MEMORY_CONFIG)
+    y = amm.linear(a, w, bias=b, activation="silu", memory_config=omc)
+    assert w.last_info["io"] == [], w.last_info
+    ref = torch.nn.functional.silu(a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N0))
+    check(f"bias_kind:{bkind}:M{M}", w, y, ref, shape=[1, 1, M, N0])
+
+
 @pytest.mark.parametrize("plan, M", [(None, 32), ("2D", 512), ("1D", 128), (None, 1024)])
 def test_io_bias_inplace(device, plan, M):
     """NAT: the fused bias on a plain DRAM-interleaved weight read in place (ceil(N / 32) % 8 == 0): the programs

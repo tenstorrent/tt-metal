@@ -312,14 +312,17 @@ Tensor io_impl(
         const auto bt = bias->tensor_spec().tile();
         bias_try = th == 32 && !pair && lead == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
                    bias->layout() == Layout::TILE && bt.get_height() == 32 && bt.get_width() == 32 &&
-                   bias->dtype() == DataType::BFLOAT16 && !sharded(bias->memory_config()) && !sharded(want_mc) &&
+                   // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
+                   // its TensorAccessor), with any output placement
+                   (bias->dtype() == DataType::BFLOAT16 || bias->dtype() == DataType::BFLOAT8_B ||
+                    bias->dtype() == DataType::BFLOAT4_B || bias->dtype() == DataType::FLOAT32) &&
                    bias->is_allocated() && bias->storage_type() == StorageType::DEVICE;
     }
     const DataType core_dt = (bfp_out && (th != 32 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
-    const bool mc_native = out_native(want_mc, Mt, out_Nt, th) && !(bias.has_value() && sharded(want_mc));
+    const bool mc_native = out_native(want_mc, Mt, out_Nt, th) && !(bias.has_value() && !bias_try && sharded(want_mc));
     // a preallocated output matmul() writes in place: the default output's shape, dtype, tile and a native placement
     bool out_inplace = false;
     if (output.has_value()) {
@@ -422,7 +425,16 @@ Tensor io_impl(
         if (activation.has_value()) {
             acts.push_back(unary_of(*activation));
         }
-        Tensor yb = ttnn::add(y, *bias, std::nullopt, y.memory_config(), std::nullopt, acts);
+        // (a sharded result the plan wrote without its bias: the add on an interleaved copy, then back)
+        const bool y_sh = sharded(y.memory_config());
+        Tensor yi = y_sh ? ttnn::to_memory_config(y, interleaved(y.memory_config().buffer_type())) : y;
+        Tensor yb = ttnn::add(yi, *bias, std::nullopt, yi.memory_config(), std::nullopt, acts);
+        if (y_sh) {
+            Tensor ys = ttnn::to_memory_config(yb, y.memory_config());
+            yb.deallocate(true);
+            yi.deallocate(true);
+            yb = ys;
+        }
         y.deallocate(true);
         y = yb;
         io.push_back(std::string("bias: added after the matmul (add") + (acts.empty() ? ")" : " with the activation)"));

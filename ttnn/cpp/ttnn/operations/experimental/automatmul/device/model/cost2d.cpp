@@ -438,7 +438,7 @@ std::pair<double, Terms> simulate(
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * 2048 + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -923,7 +923,7 @@ std::pair<double, double> lower_bound(
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * 2048 + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -1092,7 +1092,7 @@ std::vector<Cfg> candidates_one(
                                 const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                                 // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                                 const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                                const double bias_b = kw.bias ? double(pcn * 2048 + sh_ * sw_ * 4096) : 0.0;
+                                const double bias_b = kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0;
                                 if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
                                         double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                                     double(budget)) {
@@ -1125,6 +1125,7 @@ std::vector<Cfg> candidates_one(
                                 }
                                 c.bias = kw.bias;
                                 c.il = kw.il;
+                                c.bias_tb = kw.bias_tb;
                                 c.rem = rw;
                                 c.tr = tr;
                                 c.nob = nob;

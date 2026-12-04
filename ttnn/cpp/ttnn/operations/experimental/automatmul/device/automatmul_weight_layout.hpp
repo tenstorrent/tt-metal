@@ -88,6 +88,7 @@ struct Epilogue {
     Dt idt = Dt::BF16;  // the activation's dtype (unpacked to SrcB as it is)
     // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
     bool bias = false;
+    Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

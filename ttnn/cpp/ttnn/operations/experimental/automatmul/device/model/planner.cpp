@@ -96,6 +96,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
         kw.tt_only = tt_only;
         kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+        kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
         kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
         kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
@@ -157,6 +158,7 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     e.odt = epi_.odt;
     e.idt = epi_.idt;
     e.bias = epi_.bias;
+    e.bdt = epi_.bdt;
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -275,6 +277,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.odt = epi_.odt;
     e.idt = epi_.idt;
     e.bias = epi_.bias;
+    e.bdt = epi_.bdt;
     if ((!fnone || M <= BANDS_MAX_M) && !w_.il) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
@@ -370,6 +373,14 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         c.Mt = sh.Mt;
         std::tie(c.P, c.cs, c.ks) = key;
         cands.push_back(from_bands(c));
+    }
+    if (fnone && M <= 32 && !w_.il && (!th || *th == 32) && (one_d || cost1d::enabled())) {
+        // NAT: 1D at one row tile against BANDS (bounded by the best BANDS plan; tt-metal's decode choice)
+        const std::optional<double> bb = best < INF ? std::optional<double>(best) : std::nullopt;
+        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb);
+        if (p1) {
+            cands.push_back(*p1);
+        }
     }
     if (others) {
         auto o = plan_others(M, th, in_l1, out_l1, best);

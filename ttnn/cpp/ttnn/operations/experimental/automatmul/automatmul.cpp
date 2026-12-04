@@ -122,6 +122,7 @@ Tensor automatmul_bands(
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
+    L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -153,6 +154,7 @@ Tensor automatmul_2d(
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
+    L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -228,6 +230,7 @@ Tensor automatmul_1d(
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
+    L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -288,6 +291,7 @@ Tensor automatmul_gather(
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
     L.epi.bias = bias.has_value();
+    L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;

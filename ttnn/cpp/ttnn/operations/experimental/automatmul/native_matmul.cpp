@@ -44,7 +44,7 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT))
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool>;  // (+ a fused bias, NAT)
+                       uint8_t, bool, uint8_t>;  // (+ a fused bias, NAT)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -458,8 +458,9 @@ Tensor matmul(
     epi.odt = odt;
     epi.idt = idt;
     epi.bias = bias.has_value();
+    epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value()};
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt)};
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {
@@ -623,6 +624,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
     epi.odt = L->epi.odt;
     epi.idt = L->epi.idt;
     epi.bias = L->epi.bias;
+    epi.bdt = L->epi.bdt;
     auto bands = [&](const prim::AutomatmulBandsProgramConfig& c) {
         ci.P = c.P;
         ci.cs = c.cs;

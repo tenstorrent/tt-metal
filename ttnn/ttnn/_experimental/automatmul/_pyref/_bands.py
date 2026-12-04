@@ -968,6 +968,11 @@ class AutoMatmulWeight:
                          comp_end=round(det["comp_end"], 2), end=round(det["end"], 2), cores=det["cores"], S=det["S"],
                          l1_kb=self.shape5(M, P, th, cs, ks, l1b=v.get("l1b"))["l1"] / 1024)
             cands.append(Plan("BANDS", t, terms, sh["th"], sh["Mt"], 1, P, cs, ks))
+        if force is None and M <= 32 and th in (None, 32) and _mode1d.enabled():
+            # NAT: 1D at one row tile against BANDS (bounded by the best BANDS plan; tt-metal's decode choice)
+            p1 = _mode1d.plan(self, M, io, bound=best if best < math.inf else None)
+            if p1:
+                cands.append(p1)
         if others:
             cands += self._plan_others(M, th, io, best)
         if not cands:

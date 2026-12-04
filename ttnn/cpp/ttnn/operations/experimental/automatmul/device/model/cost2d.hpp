@@ -42,6 +42,7 @@ struct Cfg {
     uint32_t atbv() const { return atb.value_or(2048); }
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
     bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
+    uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
 };
 
 struct Terms {
@@ -72,6 +73,7 @@ struct CandKw {
     bool bias = false;      // NAT: a fused bias (C++ only)
     bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
     bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
+    uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
 };
 
 std::vector<Cfg> candidates(

@@ -118,7 +118,7 @@ Mm2dProgram build_mm2d_program(
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    const uint32_t bias_cb_b = bias ? pcn * 2048 + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
+    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
@@ -548,7 +548,8 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));
     if (bias) {
-        pd.cbs.push_back(cb(pcn * 2048, all_cores, CB_BIAS, tt::DataFormat::Float16_b, 2048));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));
         pd.cbs.push_back(cb(sh * sw * 4096, all_cores, CB_BTMP, tt::DataFormat::Float32, 4096));
     }
     for (uint32_t i = 0; i < 4; ++i) {

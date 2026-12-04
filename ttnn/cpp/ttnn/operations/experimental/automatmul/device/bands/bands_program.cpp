@@ -174,7 +174,8 @@ BandsProgram build_bands_program(
                         tt::DataFormat::Float32, th * 32 * 4, th));
     if (epi.bias) {
         TT_FATAL(th == 32 && !pair, "automatmul BANDS: a fused bias needs 32-row tiles and no SwiGLU");
-        pd.cbs.push_back(cb(wmax * 2048, everyone, cb_bias, tt::DataFormat::Float16_b, 2048, th));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(wmax * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
     }
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     if (ks > 1) {

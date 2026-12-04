@@ -325,7 +325,9 @@ std::optional<Shape5> shape5(
     const uint32_t out_b = static_cast<uint32_t>(m_r * wmax * t * 64 * hw::out_scale(epi.act, epi.odt));
     // (NAT: a fused bias packs the Dst result into the fp32 partials first, then adds the bias row from them)
     const uint32_t part_b = (spill || epi.bias) ? m_r * wmax * t * 32 * 4 : t * 32 * 4;
-    const uint32_t fixed = out_b + part_b + (ks - 1) * m_r * wmax * t * 32 * 4;
+    // (NAT: + the fused bias's CB, one row of wmax bias tiles)
+    const uint32_t fixed = out_b + part_b + (ks - 1) * m_r * wmax * t * 32 * 4 +
+                           (epi.bias ? wmax * hw::dt_tile_bytes(epi.bdt, 32) : 0);
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
         if (d < NB) {

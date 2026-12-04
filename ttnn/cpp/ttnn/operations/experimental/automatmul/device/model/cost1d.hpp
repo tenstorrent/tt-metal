@@ -37,9 +37,9 @@ using XY = noc::XY;
 using Seg = std::array<int64_t, 3>;  // (c0, width, bank) of one live strip, column order
 using Segs = std::vector<Seg>;
 
-inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
-// NAT: a weight read tile by tile (WeightLayout::il) has 1D / 2D only: 1D also at one row tile (M <= 32)
-inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
+// M <= 512: one M block per core; NAT: also one row tile (M <= 32), priced against BANDS
+inline constexpr int64_t MT_MIN = 1, MT_MAX = 16;
+inline int64_t mt_min(const WeightLayout&) { return MT_MIN; }
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
 inline constexpr double C_PG_L1_TT = 44.7;
@@ -103,6 +103,7 @@ struct CandKw {
     uint32_t ocb = 2048;
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
     bool bias = false;    // NAT: a fused bias (C++ only)
+    uint32_t bias_tb = 2048;  // NAT: its tile bytes (dtype)
     Geo geo;
     std::optional<Segs> segs;
 };
