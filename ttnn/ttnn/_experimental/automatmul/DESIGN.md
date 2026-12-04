@@ -4878,6 +4878,28 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   column-split picks the QB2 dies run fast and this die slow: q27_gateup c2 65.1 vs c1 58.3 (QB2 54.5 vs 60.5), l8_down
   c2 43.6 vs c1 33.8 (QB2 34.5 vs 33.6). Profile (`fp_model/isr/out/prof_gx.jsonl.z`): bank 0's six row-11 readers end
   11-12 us after every other bank's: ISR-1 again, made worse by the split's deeper door-4 backlog (§4 ISR-1).
+- **ISR-1 decision (2026-12-04, second round): the request VC map is chosen per program (`door_vcs`).** wstream's
+  static request VC was bank & 3, so banks 0 and 4 (doors (0,11) and (9,11)) shared VC 0 on row 11. With datelines
+  (`_noc.req_dateline`) bank 4's requests enter door 0's router on the link and dateline bit that bank 0's own requests
+  arrive on, and queue behind door 0's backlog (`_noc.req_crossings`); in column splits the off-row readers' requests
+  run down the door columns and cross more doors. Now program5, the L1S gather and C++ `bands_program` set each bank's
+  VC from `noc::assign_vcs` over the program's own (reader, bank) request routes (the exact 4-colouring with the fewest
+  crossings on a shared VC; zero for every c1 / c2 / k2 layout checked, one for c3). The price has no head-of-line term
+  then (none is left to price); REQ_HOL stays off.
+  - Evidence (forced plans, P, same die, `fp_model/isr/out/kvd_*`, kernel-only maps `kv_*`): door_vcs vs bank & 3 on
+    QB2 p04t01 / Galaxy d05u08: g31_qkv_sl c1 31.91 -> 27.41 / 29.42 -> 27.39; q27_gateup c1 60.40 -> 57.16 / 58.44 ->
+    57.54, c2 54.55 -> 54.61 / 65.11 -> 54.57; l8_down c2 34.51 -> 32.79 / 43.61 -> 32.73; l8_lmh c2 297.9 -> 289.7 /
+    298.7 -> 291.6, c3 303.3 -> 293.2 / 302.8 -> 289.8. Other single-bank VC changes (bank 1, 5, 6 alone) change nothing
+    (+-0.2 %); only separating banks 0 and 4 matters (bank 4 alone to VC 2: same gains and costs as any full map).
+  - Cost, measured, mechanism open (§4 ISR-5): the decoupled bank 0 / 4 pair costs +0.2-0.6 us (+1.0-3.1 %) on the c1 /
+    c2 plans whose coupling was benign (g31_qkv_full 33.72 -> 34.19, l8_gateup c1 36.58 -> 37.18, l8_o c1 11.87 ->
+    12.11, q27_o, q27_inproj +1.0 %); P and the 10-call metric agree, the device profiler does not reproduce it (with
+    zones on, door_vcs is the faster one).
+  - The die dependence (CMP / ISR item 2): the harvest moves the row-11 readers (p04t01 dev 0: ENABLED_TENSIX_COL 0x1FF7,
+    bank 0 readers at physical x 1-4, bank 4 at 11-14; p03t08 0x2FDF and d05u08 0x3FFE: 2-5 and 10-13), which changes how
+    deep the coupled backlog gets: g31_qkv_sl c1 31.9 on p04t01, 29.4 on the other two. Decoupled, it is 27.3-27.4 on all
+    three. AICLK (1.35 GHz under load, stamped) and GDDR speed (16000, tt-smi) are equal on the three dies. The coupling
+    test reads only rows and door columns, so the price needs no per-die harvest input once the map is coupling-free.
 - **Validation.** Parity (05f6f30964b): cost replay 25662 / 25662 bit-exact, call path 540 / 350 / 24 on the QB2 and
   Galaxy grids. QB2 suite (p04t01): 951 passed / 5 skipped, ccl 49 / 49, traced C++ vs Python 54 / 54 equal. Galaxy
   (d05u08 chip 0): 951 / 5 skipped, glxmesh 142 / 142 one process per case.
@@ -5707,7 +5729,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
-- **ISR-1: bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1), now the in-place stream's largest loss.** With
+- **ISR-1 (resolved by the per-program VC map, §2.24 "ISR-1 decision"; the text below is the first round's state)**
+  **bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1).** With
   the issue loop fixed (§2.24) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
   other banks (its readers' requests pass door 4's router on VC 0). Measured fixes (kernel A/B, p03t08): VC (bank & 3) ^
   (bank >> 2) 29.40 -> 27.30 us, bank 4 alone on VC 1 27.29, 2-4 blocks in flight 27.18-27.32; each costs 0.5-6 % on
@@ -5723,6 +5746,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   under-prices both, c1 by 1.2 us (q27_o c1 12.38 vs 10.79). Profile (`fp_model/isr/out/prof_p*`): the c1 output
   writes end 1.6 us after the weight stream (c2 1.0). The price now picks c2 for l8_o / ttt8_wo (wins); the c1 tail term
   is open.
+- **ISR-5: the cost of decoupling a benign pair.** door_vcs costs +0.2-0.6 us on c1 / c2 plans where bank 0 / 4's
+  shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
+  invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
+  leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 

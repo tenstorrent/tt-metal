@@ -927,8 +927,8 @@ def port_share(act, rate, caps, piece):
         R -= sum(over.values())
 
 
-REQ_VC = None  # ISR (2026-12-04): the programs use door_vcs (the per-program colouring); was lambda b: b & 3, whose
-               # bank 0 / bank 4 row-11 crossing queued one door's requests behind the other's backlog (DESIGN 2.24)
+REQ_VC = lambda b: b & 3  # the 1D model's strip VC map (_mode1d strip_vcmap) and the N9 req_hol trial; the BANDS
+                          # programs set their weight readers' VCs with door_vcs since ISR (DESIGN 2.24)
 
 
 def door_vcs(w, readers, noc_w):
