@@ -5,9 +5,15 @@
 // block_pool unit order, shared by the pool reader, compute and writer and the senders so they agree without per-core
 // runtime args.
 //
-// A unit is (tensor t in {q, k, v}, head h, output tile row g): the 32 blocks [32g, 32g+32) of one head of one shard,
-// i.e. the 64 tile rows [64g, 64g+64) clipped to RT. Groups g < G_FULL = RT/64 are full; group G_FULL, if any, holds
-// the RT % 64 remaining rows; later groups are empty (zero output tiles).
+// The reduce mode (named compile-time arg "reduce") sets what a unit reduces its rows to:
+//   MEAN64: the mean of each 64-row block of Q, K and V; GROUP = 64 tile rows give one output tile row.
+//   MEAN16: the mean of each 16-row cell of Q and K; GROUP = 16.
+//   FOLD16: the dual-band fold of each 16-row patch of Q and K, 8 planes of D columns: plane i holds q[i] + q[i + 8]
+//           or k[14 - 2i] + k[15 - 2i], plain sums over the patch's real rows; GROUP = 16.
+//
+// A unit is (tensor t in {q, k, v}, head h, output tile row g): the 32 cells [32g, 32g+32) of one head of one shard,
+// i.e. the GROUP tile rows [GROUP g, GROUP g + GROUP) clipped to RT. Groups g < G_FULL = RT/GROUP are full; group
+// G_FULL, if any, holds the RT % GROUP remaining rows; later groups are empty (zero output tiles).
 //
 // The K and V units come first, so the senders can push them while the Q units are still pooled: K/V full, K/V short,
 // Q full, Q short. The pool cores claim units in this order from a queue on the first sender core, so a core that gets
@@ -20,6 +26,7 @@
 namespace block_pool {
 
 constexpr uint32_t BLOCK = 64;
+constexpr uint32_t MEAN64 = 0, MEAN16 = 1, FOLD16 = 2;
 // Program semaphores. BARRIER_SEM: the pool-to-route barrier on every core. FLAGS_READY_SEM (pool cores): one increment
 // per sender once its page is zeroed. CLAIM_SEM (pool cores): the queue's reply to the reader's latest request,
 // (request number << 16) | unit. CLAIMS_SEM (pool cores): the unit pages the reader has written to CB_UNITS.
@@ -46,18 +53,26 @@ struct SenderPage {
     static constexpr uint32_t BYTES = (REPLY_WORD + 4 * NCORES) * 4;
 };
 
+// Per reduce mode: the tile rows per output tile row, the tensors after Q (K and V, or K) and the output planes.
+template <uint32_t MODE>
+struct Reduce {
+    static constexpr uint32_t GROUP = MODE == MEAN64 ? BLOCK : 16;
+    static constexpr uint32_t KV = MODE == MEAN64 ? 2 : 1;
+    static constexpr uint32_t PLANES = MODE == FOLD16 ? 8 : 1;
+};
+
 struct Unit {
     uint32_t t, h, g;
 };
 
-template <uint32_t H, uint32_t RT, uint32_t NBPT>
+template <uint32_t H, uint32_t RT, uint32_t NBPT, uint32_t GROUP = BLOCK, uint32_t KV = 2>
 struct Layout {
-    static constexpr uint32_t G_FULL = (RT / BLOCK < NBPT) ? RT / BLOCK : NBPT;
+    static constexpr uint32_t G_FULL = (RT / GROUP < NBPT) ? RT / GROUP : NBPT;
     static constexpr uint32_t G_SHORT = NBPT - G_FULL;
-    static constexpr uint32_t KV_FULL = 2 * H * G_FULL;
-    static constexpr uint32_t KV_UNITS = 2 * H * NBPT;
+    static constexpr uint32_t KV_FULL = KV * H * G_FULL;
+    static constexpr uint32_t KV_UNITS = KV * H * NBPT;
     static constexpr uint32_t Q_FULL = KV_UNITS + H * G_FULL;
-    static constexpr uint32_t UNITS = 3 * H * NBPT;
+    static constexpr uint32_t UNITS = (KV + 1) * H * NBPT;
     static constexpr uint32_t GF1 = G_FULL ? G_FULL : 1;
     static constexpr uint32_t GS1 = G_SHORT ? G_SHORT : 1;
 
@@ -77,5 +92,8 @@ struct Layout {
         return {0, s / GS1, G_FULL + s % GS1};
     }
 };
+
+template <uint32_t MODE, uint32_t H, uint32_t RT, uint32_t NBPT>
+using ModeLayout = Layout<H, RT, NBPT, Reduce<MODE>::GROUP, Reduce<MODE>::KV>;
 
 }  // namespace block_pool
