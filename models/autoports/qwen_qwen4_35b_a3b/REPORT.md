@@ -29,6 +29,11 @@ STATUS: item=B=8/32 L1 fit of the 40-layer stack (critical path for serving) + s
   QSA prefill agent): the generator re-captures the decode trace after every prefill (capture records, executes
   nothing: e2e --cases recapture checks slot state bitwise), and fails on any device-memory growth across a prefill
   vs the post-warm-up level. Cost per prefill: recapture time in the TTFT numbers (SERVING.md 10).
+- QSA prefill kv check (random weights): split into two exact checks instead of loosening the 1-ulp bound. The
+  device's RMSNorm sums in SFPU REDUCE_ROW order, which torch cannot reproduce, so a few values land 1 ulp across a
+  bf16 rounding boundary. Now (1) kv must be within 1 bf16 ulp of a reference that uses the device's own 1/rms, and
+  (2) that 1/rms must be within 8x2^-23 of float64 (the fp32 reduction error bound for the row). The old end-to-end
+  max ulp is still printed.
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
