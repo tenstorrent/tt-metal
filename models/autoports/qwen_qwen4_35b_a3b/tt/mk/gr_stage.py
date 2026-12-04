@@ -519,7 +519,12 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
         # AR1: glue core s < nd sends landing tile s (its partial) to the lanes; the sum lands back at dland on every
         # glue core (+L on the same semaphore: gr_mid waits the all-reduce's target, the producers the matvec's)
         npad = dtiles
-        rd.ar1 = b.add(FabricAllReduceStage(f"{name}_ar1", ArOut(list(cores), rd.dland, sem_key=od.sem_key),
+        # result: one multicast per rectangle of the glue cores (rects_of: exactly them), then +1 per core (a unicast
+        # copy per core moved NG x the result per lane: 30 us at B 32)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import rects_of
+
+        a1 = ArOut(list(cores), 0, sem_key=od.sem_key, nodata=True, rects=rects_of(cores), rect_addr=rd.dland)
+        rd.ar1 = b.add(FabricAllReduceStage(f"{name}_ar1", a1,
                                             sched=rd.ar_sched, producers=cores[:nd], dtype="fp32", ntiles=npad,
                                             rows=tr))  # fmt: skip
         rd.tgt_dp, rd.tgt_d = rd.tgt_d, rd.ar1.out.targets[cores[0]]

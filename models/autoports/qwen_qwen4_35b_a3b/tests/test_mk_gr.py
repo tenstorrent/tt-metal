@@ -151,6 +151,15 @@ def run(args):
                   f"|gain-1| {worst['mg']:.2e} -> {'PASS' if good else 'FAIL'}", flush=True)  # fmt: skip
             ok &= good
             ends = spans(prog, b, f" B={B}")
+            if args.sharded:  # the all-reduce lanes per chip: end of each RISC's call (µs from the chip's kernel start)
+                for chip, m in prog.marks().items():
+                    t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
+                    out = []
+                    for s in b.stages:
+                        if s.name.endswith(("_ar1", "_ar2")):
+                            e = [max(int(m[l][o + s.index]) for l in s.lanes) for o in (0, 32, 64)]
+                            out.append(f"{s.name} br/nc/tr " + "/".join(f"{(x - t0) / AICLK:.1f}" for x in e))
+                    print(f"LANES B={B} chip {chip}:", " | ".join(out), flush=True)
             prev = 0.0
             for i, rd in enumerate(rds):
                 xr = ends.get(f"gr_x_{rd.name}", 0.0)
