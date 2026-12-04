@@ -1552,8 +1552,13 @@ def test_view_prefix_keys_and_src_at_every_bind(env, monkeypatch):
     assert rec[-1][0] == 0 and rec[-1][3] == "A" and torch.equal(rec[-1][2], tA[:nA])  # (cold: own rid, the token ids)
     pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)  # (B parks A at CH)
     assert rec[-1][0] == 0 and rec[-1][3] == "B"
-    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)  # (A unparks at CH: own ids + rid)
-    assert rec[-1][0] == CH and rec[-1][3] == "A" and torch.equal(rec[-1][2], tA[:nA])
+    import types
+
+    vk = tA[:nA] + 7  # (ApcBackend.view_keys (apc 42b33b7b02c): the keys A was bound with, APC key-token form)
+    be._apc = types.SimpleNamespace(view_keys=lambda u: vk if u == 1 else None)
+    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)  # (A unparks at CH: its bound keys + rid)
+    assert rec[-1][0] == CH and rec[-1][3] == "A" and torch.equal(rec[-1][2], vk)
+    be._apc = None
     pp.abort(1)
     pp.abort(2)
     be.begin(3, "C", 2 * CH, nB, False, keys=tB[:nB])  # (a resume without the APC's src: None)

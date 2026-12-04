@@ -1228,7 +1228,14 @@ class PoneBackend:
         slot = self.free_slots.pop(0)
         try:
             # (VIEW_PREFIX: an unpark's [0, c) are the request's own bytes: with its keys a view that still holds them rebuilds nothing)
-            keys = None if r.ids is None or os.environ.get("PONE_STORE_VIEW_PREFIX", "0") != "1" else torch.as_tensor(r.ids)
+            # (apc 42b33b7b02c: the views are keyed by APC key tokens at every bind; the unpark passes the same keys (ApcBackend.view_keys),
+            # else the request's ids (safe: they only stop the kept prefix at its first image span))
+            keys = None
+            if os.environ.get("PONE_STORE_VIEW_PREFIX", "0") == "1":
+                vk = getattr(self._apc, "view_keys", None) if self._apc is not None else None
+                keys = vk(u) if vk is not None else None
+                if keys is None and r.ids is not None:
+                    keys = torch.as_tensor(r.ids)
             self._bind_store(u, r.pos, r.total, r.rid, keys=keys, src=r.rid)
         except BaseException:
             self.free_slots.insert(0, slot)
