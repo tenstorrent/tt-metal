@@ -20,7 +20,7 @@ import ttnn
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
 H = 2048
-MAX_ITEMS = 96  # work items per core per call (runtime args 4 + 3 x 96 words)
+MAX_ITEMS = 96  # work items per core per call (runtime args 5 + 3 x 96 words)
 WDT = {"bf8": (ttnn.bfloat8_b, 1088), "bf16": (ttnn.bfloat16, 2048)}
 FIDS = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
         "hifi4": ttnn.MathFidelity.HiFi4}  # fmt: skip
@@ -73,14 +73,22 @@ class PfExperts:
             heapq.heappush(heap, (c + 3.0 + it[2], i))
         return per
 
-    def run(self, xg, plan, y=None, wt=None):
+    def run(self, xg, plan, y=None, wt=None, dst=None):
+        """dst: None -> y [Rp, 2048] in sorted-row order; else a uint32 [Rp / 32, 32] ROW_MAJOR tensor of destination
+        rows: y = the token-major slabs [8 Sp + 32, 2048] (scatter writer)"""
         wt = wt if wt is not None else self.wt
         npad = xg.shape[-2]
         if y is None:
+            assert dst is None
             y = ttnn.empty([1, 1, npad, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         per = self.items(plan)
         self.last_items = per
-        base = [xg.buffer_address(), wt.buffer_address(), y.buffer_address()]
+        base = [
+            xg.buffer_address(),
+            wt.buffer_address(),
+            y.buffer_address(),
+            dst.buffer_address() if dst is not None else 0,
+        ]
         rt = ttnn.RuntimeArgs()
         if max(len(p) for p in per) > MAX_ITEMS:
             raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
@@ -96,8 +104,10 @@ class PfExperts:
         if self.wtb != 1088:
             raise ValueError("pf_xp: the L1-resident expert block (GU 512 + D 256 tiles) fits L1 only in bf8")
         cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
-               cb(4, self.wfmt, self.wtb, 256), cb(5, ttnn.float32, 4096, 16)]  # fmt: skip
-        defs = [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
+               cb(4, self.wfmt, self.wtb, 256), cb(5, ttnn.float32, 4096, 16), cb(6, ttnn.uint32, 128, 1)]  # fmt: skip
+        defs = [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))] + (
+            [("PFXP_SCATTER", "1")] if dst is not None else []
+        )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
@@ -113,5 +123,72 @@ class PfExperts:
             semaphores=[],
             cbs=cbs,
         )  # fmt: skip
-        ttnn.generic_op([xg, wt, y], prog)
+        ttnn.generic_op([xg, wt] + ([dst] if dst is not None else []) + [y], prog)
         return y
+
+
+class PfCombine:
+    """out [1, 1, Sp, 2048] fp32 = ysh + sum_k w_k * slab_k (kernels/prefill/pf_comb*): ys = the token-major slabs of
+    PfExperts.run(dst=...), wt = [1, 1, 8 Sp, 32] fp32 (row k Sp + t: w[t, k] in every column)"""
+
+    CG = 16
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, ys, wt, ysh, out=None):
+        Sp = ysh.shape[-2]
+        if out is None:
+            out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        nu = (Sp // 32) * (64 // self.CG)
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        base = [ys.buffer_address(), wt.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
+        for i, c in enumerate(self.cores):
+            u0, u1 = i * nu // nc, (i + 1) * nu // nc
+            rt[c.x][c.y] = base + [u0, u1 - u0]
+
+        def cb(idx, n):
+            return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
+
+        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
+                kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("pf_comb_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=[cb(0, 8), cb(1, 18), cb(2, 4)],
+        )  # fmt: skip
+        ttnn.generic_op([ys, wt, ysh, out], prog)
+        return out
+
+
+def scatter_tables(ids, wts, S, Sp):
+    """routes of S real tokens (padded tokens [S, Sp) get experts 0..7 with weight 0, so every slab row is written)
+    -> (ids_full [Sp, 8], plan, dst [npad] int64 slab row per sorted row, wtile [8 Sp, 32] fp32)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import expert_plan
+
+    idf = torch.cat([ids.long(), torch.arange(8).repeat(Sp - S, 1)]) if Sp > S else ids.long()
+    wf = torch.cat([wts.float(), torch.zeros(Sp - S, 8)]) if Sp > S else wts.float()
+    plan, idx, pos = expert_plan(idf, Sp, Sp)
+    npad = idx.numel()
+    dst = 8 * Sp + (torch.arange(npad) % 32)  # padded sorted rows -> the spare tile row
+    k = torch.arange(8).repeat(Sp, 1)
+    t = torch.arange(Sp)[:, None].expand(Sp, 8)
+    dst[pos.reshape(-1)] = (k * Sp + t).reshape(-1)
+    wtile = wf.t().reshape(8 * Sp, 1).expand(8 * Sp, 32).contiguous()
+    return idf, plan, idx, dst, wtile

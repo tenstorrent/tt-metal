@@ -23,7 +23,12 @@ import ttnn  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import expert_plan  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import stats  # noqa: E402
-from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfExperts, bank_tensor  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import (  # noqa: E402
+    PfCombine,
+    PfExperts,
+    bank_tensor,
+    scatter_tables,
+)
 
 E, H, I = 256, 2048, 128
 
@@ -80,7 +85,7 @@ def main():
         t_conv = time.time() - t0
         a0 = ttnn.to_torch(ttnn.get_device_tensors(wt)[1])
         a1 = ttnn.to_torch(ttnn.get_device_tensors(wt2)[1])
-        same = bool(torch.equal(a0, a1))
+        same = bool(torch.equal(a0.reshape(-1), a1.reshape(-1)))
         if not same:  # where: first differing tile (expert, tile, bank)
             t0_, t1_ = a0.reshape(-1, 96, 32, 8, 32), a1.reshape(-1, 96, 32, 8, 32)
             bad = ((t0_ != t1_).any(dim=(2, 4))).nonzero()
@@ -114,28 +119,84 @@ def main():
             ok &= s["pcc"] > 0.9999 and abs(s["gain"] - 1) < 2e-3
         ttnn.deallocate(xg)
         ttnn.deallocate(y)
+        # scatter to token-major slabs + combine (shared y + sum_k w_k slab_k), S not a multiple of 128
+        comb = PfCombine(mesh)
+        S = a.S - 24
+        Sp = (S + 127) // 128 * 128
+        ids, wts = routes(S, g), torch.rand(S, 8, generator=g)
+        idf, plan, idx, dst, wtile = scatter_tables(ids, wts, S, Sp)
+        xa = torch.randn(Sp, H, generator=g).bfloat16()
+        ysh = torch.randn(Sp, H, generator=g) * 0.1
+
+        def rep(t, dt, layout=ttnn.TILE_LAYOUT):
+            h = ttnn.from_torch(t, dtype=dt, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            return ttnn.to_device(h, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        npad = idx.numel()
+        xg = rep(xa[idx].reshape(1, 1, npad, H), ttnn.bfloat16)
+        dst_t = rep(dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        wt_t = rep(wtile.reshape(1, 1, 8 * Sp, 32), ttnn.float32)
+        ysh_t = rep(ysh.reshape(1, 1, Sp, H), ttnn.float32)
+        slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xp.run(xg, plan, y=slabs, dst=dst_t)
+        out = comb.run(slabs, wt_t, ysh_t)
+        od = [ttnn.to_torch(t).reshape(Sp, H) for t in ttnn.get_device_tensors(out)]
+        for c in range(a.chips):
+            ref = ysh.clone()
+            for k in range(8):
+                for e in idf[:S, k].unique().tolist():
+                    tk = (idf[:S, k] == e).nonzero()[:, 0]
+                    h = xa[tk].float() @ q8(gus[c][e])
+                    act = (torch.nn.functional.silu(h[:, :I]) * h[:, I:]).bfloat16().float()
+                    ref[tk] += wts[tk, k : k + 1] * (act @ q8(dns[c][e]))
+            st = stats(od[c][:S], ref[:S])
+            pad_ok = bool(torch.isfinite(od[c]).all())
+            res[f"comb_chip{c}"] = dict(st, pad_finite=pad_ok)
+            print(f"scatter+combine chip {c}: pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f} "
+                  f"finite {pad_ok}")  # fmt: skip
+            ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3 and pad_ok
+        for t in (xg, dst_t, wt_t, ysh_t, slabs, out):
+            ttnn.deallocate(t)
         for S in a.time_S:
-            plan, idx, _ = expert_plan(routes(S, g), S, (S + 127) // 128 * 128)
+            Sp = S
+            idf, plan, idx, dst, wtile = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
             npad = idx.numel()
             xg = ttnn.full([1, 1, npad, H], 0.01, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             y = ttnn.empty([1, 1, npad, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+            dst_t = rep(dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            wt_t = rep(wtile.reshape(1, 1, 8 * Sp, 32), ttnn.float32)
+            ysh_t = ttnn.full([1, 1, Sp, H], 0.0, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+            out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
 
-            def fn():
+            def f_sorted():
                 xp.run(xg, plan, y=y)
 
-            fn.mesh = mesh
-            dt = timed(fn, a.reps)
+            def f_scatter():
+                xp.run(xg, plan, y=slabs, dst=dst_t)
+
+            def f_comb():
+                comb.run(slabs, wt_t, ysh_t, out=out)
+
+            tm = {}
+            for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb)):
+                fn.mesh = mesh
+                tm[nm] = timed(fn, a.reps) * 1e3
             rt = npad // 32
             cyc = {"lofi": 16, "hifi2": 32, "hifi3": 48, "hifi4": 64}[a.fid]
-            fpu = rt * (64 * 8 + 4 * 64) * cyc / (110 * 1350e6)
-            dram = E * 768 * 1088 / 512e9
+            fpu = rt * (64 * 8 + 4 * 64) * cyc / (110 * 1350e6) * 1e3
             nmax = max(len(p) for p in xp.last_items)
-            res[f"t{S}"] = dict(ms=dt * 1e3, fpu_ms=fpu * 1e3, w_ms=dram * 1e3, rows=npad, max_items=nmax)
-            print(f"S {S}: rows {npad} {dt * 1e3:.3f} ms/layer; FPU floor ({a.fid}) {fpu * 1e3:.3f} ms, weight bytes "
-                  f"{dram * 1e3:.3f} ms, util {max(fpu, dram) / dt:.3f}; items/core max {nmax}")  # fmt: skip
-            ttnn.deallocate(xg)
-            ttnn.deallocate(y)
+            # DRAM bytes of the scatter design: x rows (bf16) + weights per item + y rows (fp32) write; combine reads
+            items = sum(len(p) for p in xp.last_items)
+            byt = npad * H * 2 + items * 768 * 1088 + npad * H * 4
+            res[f"t{S}"] = dict(tm, fpu_ms=fpu, dram_ms=byt / 512e9 * 1e3, rows=npad, items=items, max_items=nmax)
+            print(f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: sorted {tm['sorted']:.3f}, scatter "
+                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
+                  f"{byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms")  # fmt: skip
+            for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out):
+                ttnn.deallocate(t)
     finally:
         close_mesh(mesh)
     print("PASS" if ok else "FAIL")

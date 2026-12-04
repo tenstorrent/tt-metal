@@ -16,7 +16,7 @@
 using namespace pfxp;
 
 void kernel_main() {
-    const uint32_t n_items = get_arg_val<uint32_t>(3);
+    const uint32_t n_items = get_arg_val<uint32_t>(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_W, CB_ACT);
     for (uint32_t it = 0; it < n_items; it++) {
         const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);

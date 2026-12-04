@@ -31,7 +31,8 @@ void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
     const uint32_t w_base = get_arg_val<uint32_t>(1);
     const uint32_t y_addr = get_arg_val<uint32_t>(2);
-    const uint32_t n_items = get_arg_val<uint32_t>(3);
+    const uint32_t dst_addr = get_arg_val<uint32_t>(3);
+    const uint32_t n_items = get_arg_val<uint32_t>(4);
     for (uint32_t it = 0; it < n_items; it++) {
         const uint32_t slot = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it);
         const uint32_t rt0 = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 1);
@@ -70,12 +71,34 @@ void kernel_main() {
         }
 #else
         for (uint32_t r = 0; r < mb; r++) {
+#if defined(PFXP_SCATTER)
+            // destination rows of this row tile's 32 sorted rows
+            const uint32_t dl = get_write_ptr(CB_DST);
+            noc_async_read(page(dst_addr, 128, rt0 + r), dl, 128);
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* dv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dl);
+#endif
             for (uint32_t b = 0; b < 8; b++) {
                 cb_wait_front(CB_OUT, 8);
                 const uint32_t s = get_read_ptr(CB_OUT);
+#if defined(PFXP_SCATTER)
+                // row i of each fp32 tile: faces (i / 16) * 2 + {0, 1} at (i % 16) * 64 B, 64 B each
+                for (uint32_t i = 0; i < 32; i++) {
+                    const uint32_t d = dv[i];
+                    const uint32_t so = ((i / 16) * 2) * 1024 + (i % 16) * 64;
+                    const uint32_t doff = (((d % 32) / 16) * 2) * 1024 + (d % 16) * 64;
+                    const uint32_t tb = (d / 32) * NT + 8 * b;
+                    for (uint32_t n = 0; n < 8; n++) {
+                        const uint64_t dst = page(y_addr, Y_TB, tb + n) + doff;
+                        noc_async_write(s + n * Y_TB + so, dst, 64);
+                        noc_async_write(s + n * Y_TB + so + 1024, dst + 1024, 64);
+                    }
+                }
+#else
                 for (uint32_t n = 0; n < 8; n++) {
                     noc_async_write(s + n * Y_TB, page(y_addr, Y_TB, (rt0 + r) * NT + 8 * b + n), Y_TB);
                 }
+#endif
                 noc_async_writes_flushed();
                 cb_pop_front(CB_OUT, 8);
             }
