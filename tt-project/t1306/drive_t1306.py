@@ -847,6 +847,9 @@ def test_t1306(mesh_device):
                     stages.step(len(steps))
                 if saver:
                     saver.step(len(steps))
+                if stages and len(steps) == 1:  # forward 1's state on disk now: the check against job 643 survives a job cut later
+                    early = _try(lambda: len(stages.write(ROOT, NAME)["arrays"]))
+                    logger.info(f"T1306 stage files after forward 1: {early}")
                 _append("progress.jsonl", {"name": NAME, "step": len(steps), "step_s": round(now - last_t, 3)})
             elif kind in ("SectionStart", "SectionEnd"):
                 marks.setdefault(event.name, []).append(now)
@@ -884,11 +887,11 @@ def test_t1306(mesh_device):
             schedule = getattr(pipeline, "_sol_schedule", None)
             pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
             pm.build_ref2va_packed_sequence, pipeline._decode_video = pack0, decode0
-            if stages:
-                stages.restore()
-            if saver:
+            if saver:  # installed last, put back first: its _before_step wraps the stages' one
                 saver.restore()
                 saver.finish()
+            if stages:
+                stages.restore()
         start = marks.get("denoising", [t])[0]
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
         low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines if "low-res first stage" in x), None)

@@ -66,8 +66,10 @@ for f in $T1306_ADAPTER $DST/cache_dict.json $B/ttnn/ttnn/_ttnn.so $B/build_Rele
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1306_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
 SW="$(env | grep -E '^(H3_|MINIMAX_H3_|LTX_|TT_DIT_)' | sort | tr '\n' ' ')"
-[ "$BUDGET" != check ] || { echo "T1306 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, adapter $T1306_ADAPTER, load switches $SW"; exit 0; }
 DRIVER=$D/drive_t1306.py
+HC=$(cut -d' ' -f1 $D/drive_t1306.sha256 2>/dev/null)  # written by hostcheck1306.sh when the host check of this very file passes
+[ -n "$HC" ] && [ "$(sha256sum $DRIVER | cut -d' ' -f1)" = "$HC" ] || { echo "T1306_INPUT $DRIVER is not the file the host check passed (${HC:-no record}): run hostcheck1306.sh"; exit 3; }
+[ "$BUDGET" != check ] || { echo "T1306 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, adapter $T1306_ADAPTER, driver sha256 ${HC:0:16} (host-checked), load switches $SW"; exit 0; }
 if [ "${T1306_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1306_${LABEL}_collect.py
   mkdir -p $Q/tmp; cp $DRIVER $DRV; rc=0
@@ -91,6 +93,8 @@ DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1306_${LABEL}_job.py
 trap 'rm -f "$DRV"; echo "$T1306_JOB $LABEL $(( $(date +%s) - START ))" >> $Q/out/boxtime.txt' EXIT  # the driver copy leaves the tree; this job's seconds on the box, for the 20-minute cap
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1306_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" extra "$OPT" adapter "$T1306_ADAPTER" load_switches "$SW"
 cp $DRIVER $DRV
+[ "$(sha256sum "$DRV" | cut -d' ' -f1)" = "$HC" ] || { echo "T1306_INPUT the staged copy $DRV differs from the host-checked driver ($HC)"; exit 3; }
+echo "T1306 staged driver sha256 $HC: equal to the host-checked file"
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k test_t1306 2>&1 | tee run.last.log | tee -a run.log
 prc=${PIPESTATUS[0]}

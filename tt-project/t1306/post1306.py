@@ -153,7 +153,7 @@ def table(d):
     return "\n".join(L) + "\n"
 
 
-res["bit_equal"] = {label: equal(label, base) for label, base in OURS.items() if Path(base + ".json").exists()}
+res["bit_equal"] = {label: equal(label, base) for label, base in OURS.items() if Path(base + ".json").exists() or Path(base + ".st-fwd1-video.npy").exists()}  # the stage files are on disk from forward 1's end
 res["meta"] = {}
 for m in sorted(BL.glob("meta-job*.json")):
     j = json.loads(m.read_text())

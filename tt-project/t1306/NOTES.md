@@ -37,6 +37,32 @@ no_push: notes, drivers and measurement only. Base H3 + LightX2V reference adapt
   The forced test itself runs inside the CPU process only when the device's save is on disk at that time; all block
   arguments are saved, so it can be made later from files.
 
+## Second run (2026-12-04, about 11:25 PST): the third and last blx04 job, allowed by the coordinator's update
+
+- Why job 651 hit the same error as job 650: `chain1306.sh` retried by itself. Job 650 ended at 09:58:47 PST and its
+  step A2 submitted job 651 at 09:59:30 PST, 43 s later, with the same driver and no read of job 650's log; the fix
+  was made at 10:03 PST. It was not a stale staged copy (`run1306.sh` copies the driver at job time). The cause is
+  gone: `chain1306b.sh` has one step (A3), CAP 1 and no retry of a job that ran our script, and `run1306.sh` now
+  refuses, in its pre-submit check and at job time, a driver whose sha256 is not the one the host check passed.
+- Host check, no device (`hostcheck1306.sh`, through fasth3-cpu; `hostcheck1306.py`): `python3 -I -m py_compile`
+  passes; then the driver's own `test_t1306 -> render -> forward 1` runs on stand-ins for the pipeline, the
+  transformer (50 blocks called as the pinned tree's block_stack calls them) and the device calls. It checks the call
+  order, the hooks' restore, meta-job990.json (no errors, forward 1 seen at prologue call 1, 50 of 50 kept), `E.npy`
+  and `B00`..`B49.npy` bit for bit against forward 1's stand-in outputs (and unequal to forward 2's), the block
+  arguments' files, the exact 64 file names of the blocks folder, the clip's files and record, the stage files after
+  forward 1 and at the end, and that a second run renders nothing. Passed; it records the driver's sha256 in
+  `drive_t1306.sha256`: `e90620d3b00ed2de6f320ca7128d59a7f98205a03eec64a49701f9607c97b2b6`.
+  `run1306.sh ... pin check cpu-both` prints `driver sha256 e90620d3b00ed2de (host-checked)`; at job time it prints
+  `T1306 staged driver sha256 ...: equal to the host-checked file` or exits 3.
+- What the host check cannot show: the reads of real multi-device tensors (`Blocks._hidden`, `_sp_last`, `_sp_rows`).
+  Each sits in a try that records the error in the job's meta file and never raises into the render. Jobs 650 and 651
+  ran everything up to `pack` (line 818) on the device; the hooks' call shapes were checked against the pinned tree.
+- Driver changes of this run: the object is `saver` (the name clash); `render`'s `finally` restores the saver before
+  the stages; the stage files are written once at the end of forward 1 as well (so the bit-equal check against job
+  643 survives a job cut later), and `post1306.py` reads them when the clip's `.json` is not there.
+- If the third job ends without the block outputs: no further job; the cause, its first error line and at most the
+  last 40 lines of its log go back to the coordinator.
+
 ## Next step
 
 1. When `cpu1306.rc` is there: read `cpu1306.log`'s last lines, the `READ1306` line and the state check; read task
