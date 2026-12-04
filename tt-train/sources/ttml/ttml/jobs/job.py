@@ -10,9 +10,10 @@ It holds no training loop: SFT runs ``ttml.trainers.SFTTrainer``. The job owns w
 
 - ``setup(config)`` checks everything that needs no device first (``ttml.models.check_hf``, the data), so a bad
   request fails before a device opens; any failure goes to ``on_setup_error`` and is re-raised.
-- ``train()`` validates before the first step and after the last (``SFTTrainer.evaluate``), runs the trainer, and
-  saves the last step. Any exception, a callback's included, goes to ``on_train_error`` and is re-raised; the
-  trainer's ``on_train_end`` fires only when the loop finished.
+- ``train()`` runs the trainer, which also validates before the first step and validates and saves the last step
+  (``run.eval_on_start``, ``run.eval_on_end`` and ``checkpoint.save_last`` set ``SFTConfig``'s ``eval_on_start``,
+  ``eval_on_end`` and ``save_on_end``). Any exception, a callback's included, goes to ``on_train_error`` and is
+  re-raised; the trainer's ``on_train_end`` fires only when its run finished.
 - ``cleanup()`` frees the run and closes the device; it can run twice, and after any failure. The callbacks stay,
   so one job object runs one config after another, as a service does.
 
@@ -76,7 +77,6 @@ class _RunState(TrainerCallback):
         self.train_loss: Optional[float] = None
         self.eval_loss: Optional[float] = None
         self.eval_step: Optional[int] = None
-        self.last_saved: Optional[int] = None
 
     def on_step_end(self, trainer, step, *args, **kwargs):
         if args:
@@ -259,6 +259,9 @@ class TrainingJob:
                 checkpoint_dir=ckpt.output_dir if ckpt else "checkpoints",
                 max_grad_norm=run.max_grad_norm,
                 disable_progress_bar=True,
+                eval_on_start=run.eval_on_start,
+                eval_on_end=run.eval_on_end,
+                save_on_end=ckpt is not None and ckpt.save_last,
             ),
             optimizer=optimizer,
             lr_lambda=_lr_lambda(run, self.total_steps),
@@ -273,28 +276,17 @@ class TrainingJob:
     # ── train ──
 
     def train(self) -> None:
-        """Run the job set up last: validation at step 0, the trainer's loop, validation and a checkpoint at the last
-        step. Runs once per ``setup``. Any exception goes to ``on_train_error`` and is re-raised."""
+        """Run the job set up last on its trainer. Runs once per ``setup``. Any exception goes to ``on_train_error``
+        and is re-raised."""
         if self.trainer is None:
             raise RuntimeError("TrainingJob.setup(config) must succeed before train()")
         if self._trained:
             raise RuntimeError("train() runs once per setup(); call setup(config) again")
         self._trained = True
-        trainer, run, ckpt = self.trainer, self.config.run, self.config.checkpoint
         try:
-            if trainer.eval_dataloader is not None and run.eval_on_start and trainer.step == 0:
-                trainer.evaluate()
-            trainer.train()
-            last = trainer.step
-            evaluated = run.eval_interval and last % run.eval_interval == 0
-            if trainer.eval_dataloader is not None and run.eval_on_end and not evaluated:
-                trainer.evaluate()
-            if ckpt is not None and ckpt.save_last and self._state.last_saved != last:
-                path = self._save(trainer)
-                for cb in [self._state, *self.callbacks]:
-                    cb.on_save(trainer, last, path)
+            self.trainer.train()
         except BaseException as exception:
-            self._fire("on_train_error", trainer, exception)
+            self._fire("on_train_error", self.trainer, exception)
             raise
 
     # ── checkpoints ──
@@ -335,7 +327,6 @@ class TrainingJob:
             "tt_metal_version": tt_metal_version(),
         }
         (directory / TRAINER_STATE).write_text(json.dumps(state, indent=2) + "\n")
-        self._state.last_saved = step
         if ckpt.keep_last is not None:
             self._rotate(Path(ckpt.output_dir), ckpt.keep_last)
         return str(directory)
@@ -370,9 +361,7 @@ class TrainingJob:
 
     def _load_state(self, trainer: Any, path: str) -> int:
         """Restore the run from ``<path>/state``; returns its step."""
-        step = self._state_io().load(trainer, os.path.join(path, STATE_DIR))
-        self._state.last_saved = step
-        return step
+        return self._state_io().load(trainer, os.path.join(path, STATE_DIR))
 
     # ── cleanup ──
 
