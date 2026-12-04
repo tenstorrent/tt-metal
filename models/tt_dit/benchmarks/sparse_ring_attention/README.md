@@ -36,6 +36,9 @@ trace replays. Each replay is timed on the host from `execute_trace` to `synchro
 excluded and the time is device time plus one synchronize. We report the median, p10 and p90 over the replays. For
 the sparse backends the headline `ms_*` is scoring + attention in one trace; `extra.scoring_ms_median` and
 `extra.attention_only_ms_median` time each part alone in its own trace (they need not add up exactly).
+`extra.replay_ms` lists the time of every timed replay of the headline trace in order, and `extra.warmup_replay_ms`
+the warm-up replays before them (measured the same way, left out of the median): the dense op gets slower from
+replay to replay, so its median, and every speedup against it, depends on `--warmup` and `--reps`.
 
 Accuracy: every backend's output is compared with exact attention computed in fp64 on the host from the same bf16
 inputs, in the packed order (the tile-layout outputs are unpacked first). The comparison uses a slice (default:
@@ -50,6 +53,17 @@ For the sparse backends, `extra.pcc_vs_block_sparse_ref` also checks the op agai
 block-sparse result it is meant to compute, using the same mask (for the tile layout, on the first and last shard of
 that layout). This is a kernel-correctness check, separate from the sparsity error.
 `extra.max_abs_diff_traced_vs_eager` should be 0.
+
+For `subblock` and `dba`, `extra.mask_diff_fraction_vs_cpu_reference` compares the mask itself: the share of mask
+bits in which the device mask differs from the mask of the CPU reference
+(`models/tt_dit/layers/block_scoring_reference.py`, float64) computed from the same bf16 Q and K, on the same slice of
+heads and query shards (`mask_diff_bits` of `mask_bits_compared`; a bit the device sets on a padding block counts).
+The fields above cannot show a wrong mask: the block-sparse reference uses the device's own mask, and a top-k rule
+keeps the same share of the blocks whichever blocks it picks. Blocks on the selection boundary differ by rounding
+(bf16 cells, fp32 sums on device): 5.5e-4 of the bits for `subblock` and 5.8e-4 for `dba` at 5 s on the structured
+inputs at gain 0.72. A fraction far above that is a wrong mask. `extra.mask_kept_fraction_on_slice` and
+`extra.reference_kept_fraction_on_slice` are the kept shares of the two masks on that slice (`kept_fraction` is over
+all heads and shards, and counts the padding query blocks in its denominator).
 
 At the pipeline rung, VSA and cube process more rows than the dense layout: 45,312 / 82,688 / 120,320 against
 37,749 / 73,425 / 109,101 real tokens (+20 % / +13 % / +10 %; ragged 4x4x4 cubes and the ladder's rounding). Their
@@ -226,7 +240,13 @@ filtered by 56 heads x 128 and at least 4,096 tokens.
 Optional fields: `input`, `generator` (`randn`, `structured`, or the input file's `generator` metadata), `gain` (of
 the structured generator, else null), `layer`, `step`, `reps`, `extra` (platform-specific details; here for the
 sparse backends `scoring_ms_median` and `attention_only_ms_median`, each part timed alone, for VSA / cube the layout:
-`rung`, `shuffle`, `video_grid`, `topk`, ..., and for `subblock` / `dba` `select`, `scored_block_tokens`, `topk`). A
+`rung`, `shuffle`, `video_grid`, `topk`, ..., and for `subblock` / `dba` `scoring_mode`, `select` (the selection
+rule), `scored_block_tokens`, `topk`, `sort_width` (the blocks of a row the selection sorts), `exact_matmuls` (the
+score matmuls: exact by default for `subblock`, plain for `dba`), `score_passes` and the mask comparison
+`mask_diff_fraction_vs_cpu_reference`, `mask_diff_bits`, `mask_bits_compared`, `mask_kept_fraction_on_slice`,
+`reference_kept_fraction_on_slice`), `warmup`
+(the `--warmup` replays; `reps` the timed ones). Every record's `extra` has `replay_ms` and `warmup_replay_ms`, the
+time of each replay of the headline trace in ms. A
 GPU record from FA /
 `sol_attn` on the same safetensors files, timed with CUDA events over warm calls, fits this schema directly. If
 the GPU reference is the FA bf16 output instead of exact attention, say so in `extra`; FA's own error vs exact is

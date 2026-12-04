@@ -20,7 +20,11 @@ Inputs: --inputs FILE|DIR ... (safetensors with q / k / v [B, T, H, D] bf16, see
 same shapes with runs of 128 tokens that share a direction; the rows per device of the packed order are then a multiple
 of 128, so that every shard starts on a run); --save-inputs writes either in the same format.
 Each (input, backend) appends one JSONL record (README.md, "Result schema") to --output. The sparse backends' time
-is scoring + attention, both on device, in one trace; each part is in `extra`.
+is scoring + attention, both on device, in one trace; each part is in `extra`, with the time of every replay
+(`replay_ms`, and `warmup_replay_ms` for the --warmup replays the median leaves out). A dba or subblock record also
+holds the share of mask bits in which the device mask differs from the CPU reference's mask of the same inputs
+(`mask_diff_fraction_vs_cpu_reference`), the scoring mode, the selection rule, the sort width and whether the score
+matmuls were exact.
 
 Run from the tt-metal root:
   python models/tt_dit/benchmarks/sparse_ring_attention/bench_tt.py --synthetic --seconds 5 \
@@ -55,6 +59,16 @@ from models.tt_dit.layers.block_cell_prepass import (  # noqa: E402
     real_blocks,
     top_k_blocks,
 )
+from models.tt_dit.layers.block_cell_score import CELL  # noqa: E402
+from models.tt_dit.layers.block_scoring_reference import (  # noqa: E402
+    DBA,
+    SCORING_MODES,
+    SUBBLOCK,
+    cell_scores,
+    expand_block_mask,
+    select_blocks,
+)
+from models.tt_dit.layers.block_select import TILE as SORT_TILE  # noqa: E402
 from models.tt_dit.layers.block_select import TOP_K, TOP_P  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3.sol_prepass import SolGeometry, SolPrepass  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3.vsa_prepass import VSAPrepass, vsa_routing_request  # noqa: E402
@@ -367,6 +381,87 @@ def prefix_segments(meta):
     return tuple(n for name, n in seg.items() if name != "video")
 
 
+# ----------------------------------------------------------------------------- CPU reference mask (dba, subblock)
+
+
+def reference_block_mask(q, k, mode, rule, value, tokens, rows, heads, shards):
+    """The mask of the CPU reference (models/tt_dit/layers/block_scoring_reference.py) for the query blocks of
+    `shards` on `heads`, from the host Q and K the device was given ([1, H, S * rows, D], bf16 values): bool
+    [len(heads), len(shards), rows / 64, S, rows / 64] on 64-token blocks, row = query block of the shard, False on
+    every block without a real token.
+
+    `tokens[s]` real tokens lead shard s and `rows` is a multiple of the mode's block, so the per-shard blocks are the
+    blocks of the sequence. Where every token is real this is `block_mask_prepass` followed by `expand_block_mask`.
+    Padding is left out as the device leaves it out: a cell is reduced over its real tokens (the mean of a ragged
+    subblock cell is the mean of those), cells without a real token take no part in a softmax or a log-sum-exp, and
+    the selection runs over the blocks that hold a real token. `value` is tau (top_p) or k (top_k). float64
+    throughout: no device rounding is modelled, so blocks on the selection boundary can differ from the device's."""
+    spec, block = SCORING_MODES[mode], SCORING[mode][1]
+    S = len(tokens)
+    assert rows % block == 0 and q.shape[2] == S * rows, (rows, block, tuple(q.shape))
+    g, factor = block // CELL, block // BLOCK
+    nb, nb64 = rows // block, rows // BLOCK
+    position = torch.arange(S * rows)
+    real = (position % rows) < torch.tensor(tokens)[position // rows]
+    cell_tokens = real.reshape(-1, CELL).sum(-1)
+    cell_real = cell_tokens > 0
+    block_real = cell_real.reshape(S * nb, g).any(-1)
+    real64 = real.reshape(S, nb64, BLOCK).any(-1)
+    columns = block_real.nonzero().flatten()
+    out = torch.zeros(len(heads), len(shards), nb64, S, nb64, dtype=torch.bool)
+    for i, h in enumerate(heads):
+        q_red, k_red = spec.reduce(*(x[:, h].double() * real[None, :, None] for x in (q, k)), CELL, torch.float64)
+        if mode == SUBBLOCK:  # the mean of a ragged cell's real tokens, from the mean over all 16 with zeros
+            ragged = (CELL / cell_tokens.clamp(min=1)).double()[None, :, None]
+            q_red, k_red = q_red * ragged, k_red * ragged
+        for j, s in enumerate(shards):
+            mine = slice(s * nb * g, (s + 1) * nb * g)
+            scaled = cell_scores(q_red[:, mine], k_red) / spec.divisor(CELL, q.shape[-1])
+            scaled = scaled.masked_fill(~cell_real, -math.inf)
+            if mode == DBA:
+                probs = torch.softmax(scaled, dim=-1) * cell_real[mine][None, :, None]
+                scores = probs.reshape(nb, g, S * nb, g).sum(dim=(1, 3))
+            else:
+                scaled = scaled.masked_fill(~cell_real[mine][None, :, None], -math.inf)
+                scores = torch.logsumexp(scaled.reshape(nb, g, S * nb, g), dim=(1, 3))
+            mine_real = block_real[s * nb : (s + 1) * nb].nonzero().flatten()
+            if mine_real.numel() == 0:
+                continue
+            scored = scores[mine_real][:, columns]
+            if mode == SUBBLOCK and rule == TOP_P:  # top-p over the weights the scores stand for
+                scored = torch.exp(scored - scored.amax(dim=-1, keepdim=True))
+            kept, _ = select_blocks(scored, **{"tau" if rule == TOP_P else "top_k": value})
+            full = torch.zeros(nb, S * nb, dtype=torch.bool)
+            full[mine_real[:, None], columns[None, :]] = kept
+            wide = expand_block_mask(full, factor).reshape(nb64, S, nb64)
+            out[i, j] = wide & real64[s][:, None, None] & real64[None]
+    return out
+
+
+def mask_difference(device_mask, reference, tokens, heads, shards):
+    """The device mask ([S, H, nb_pad, S * nb_pad], row = query block, as composed over the mesh) against
+    `reference_block_mask` on its slice. `mask_diff_bits`: the entries of the slice that differ; an entry the device
+    set on a block without a real token counts. `mask_bits_compared`: the block pairs of the slice with real tokens on
+    both sides. The fraction is their ratio; the two kept fractions are the device's and the reference's kept share
+    of those pairs."""
+    S, nb_pad, nb64 = device_mask.shape[0], device_mask.shape[2], reference.shape[2]
+    device = device_mask[shards][:, heads].permute(1, 0, 2, 3).reshape(len(heads), len(shards), nb_pad, S, nb_pad) != 0
+    wide = torch.zeros_like(device)
+    wide[:, :, :nb64, :, :nb64] = reference
+    # Real 64-token blocks: the first ones of every shard.
+    real = torch.arange(nb_pad)[None] < torch.tensor([-(-t // BLOCK) for t in tokens])[:, None]
+    pairs = real[shards][:, :, None, None] & real[None, None]
+    bits = len(heads) * int(pairs.sum())
+    diff = int((device != wide).sum())
+    return {
+        "mask_diff_fraction_vs_cpu_reference": diff / bits,
+        "mask_diff_bits": diff,
+        "mask_bits_compared": bits,
+        "mask_kept_fraction_on_slice": int((device & pairs).sum()) / bits,
+        "reference_kept_fraction_on_slice": int(wide.sum()) / bits,
+    }
+
+
 # ----------------------------------------------------------------------------- VSA tile layout
 
 
@@ -442,11 +537,13 @@ def quantiles(times):
     return q(0.5), q(0.1), q(0.9)
 
 
-def traced(mesh_device, fn, reps, warmup, readback=None):
+def traced(mesh_device, fn, reps, warmup, readback=None, warmup_times=None):
     """Compile call, one trace capture, warmup + reps timed replays (each followed by a synchronize).
 
     fn(hold) returns its output tensor and appends intermediates it allocates to `hold`; they stay allocated until
-    the trace is released. readback(out) runs on the last replay's output. Returns (replay ms, readback result).
+    the trace is released. readback(out) runs on the last replay's output. Returns (replay ms, readback result): the
+    times of the `reps` replays after the warm-up, in order. `warmup_times`, a list, receives the times of the warm-up
+    replays, measured the same way.
     """
     hold = []
     _free(fn(hold), hold)
@@ -461,8 +558,11 @@ def traced(mesh_device, fn, reps, warmup, readback=None):
         t0 = time.perf_counter()
         ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh_device)
+        ms = (time.perf_counter() - t0) * 1e3
         if i >= warmup:
-            times.append((time.perf_counter() - t0) * 1e3)
+            times.append(ms)
+        elif warmup_times is not None:
+            warmup_times.append(ms)
     result = readback(out) if readback is not None else None
     ttnn.release_trace(mesh_device, trace_id)
     _free(out, hold)
@@ -533,6 +633,7 @@ class Bench:
         device_inputs = [tq, tk, tv]
         sl = dict(heads=self.heads, shards=self.shards)
         fields, extra = {"kept_fraction": 1.0}, {"rows_per_device": rows, "k_chunk": k_chunk if sparse else None}
+        extra["warmup_replay_ms"] = []
         try:
             if backend == "fa":
                 fn = lambda hold: self._fa_call(case, tq, tk, tv)  # noqa: E731
@@ -542,7 +643,9 @@ class Bench:
                 eager_heads = self.output_heads(eager)
                 ttnn.deallocate(eager)
                 fields.update(self.accuracy(eager_heads, exact, logical_n))
-                times, traced_heads = traced(self.mesh, fn, self.args.reps, self.args.warmup, self.output_heads)
+                times, traced_heads = traced(
+                    self.mesh, fn, self.args.reps, self.args.warmup, self.output_heads, extra["warmup_replay_ms"]
+                )
             else:
                 times, traced_heads, eager_heads = self._sol(
                     case, cfg, tq, tk, tv, q, k, v, meta, exact, fields, extra, sl
@@ -592,12 +695,14 @@ class Bench:
             ttnn.synchronize_device(self.mesh)
             eager_heads = self.output_heads(eager)
             ttnn.deallocate(eager)
-            times, traced_heads = traced(self.mesh, fn, self.args.reps, self.args.warmup, self.output_heads)
+            warm = []
+            times, traced_heads = traced(self.mesh, fn, self.args.reps, self.args.warmup, self.output_heads, warm)
         finally:
             for t in (tq, tk, tv, case.buf_k, case.buf_v):
                 ttnn.deallocate(t)
         fields = {"kept_fraction": 1.0, "rel_l2_vs_dense": None, "pcc_vs_dense": None, "scale_vs_dense": None}
         extra = {
+            "warmup_replay_ms": warm,
             "rows_per_device": rows,
             "rung": lay.padded_len,
             "dense_chunks": list(geo.dense_chunks),
@@ -686,7 +791,9 @@ class Bench:
         fields.update(self.accuracy(eager_heads, exact, geo.logical_n, ref))
         del ref, mask
 
-        times, traced_heads = traced(self.mesh, full, self.args.reps, self.args.warmup, self.output_heads)
+        times, traced_heads = traced(
+            self.mesh, full, self.args.reps, self.args.warmup, self.output_heads, extra["warmup_replay_ms"]
+        )
         # The two halves alone: the pre-pass, and the attention call on the eager call's mask / pooled K / V.
         pre_times, _ = traced(
             self.mesh, lambda h: _hold_all(pre(tq, tk, tv, scale=scale), h), self.args.reps, self.args.warmup
@@ -752,6 +859,7 @@ class Bench:
         counts = request.counts.reshape(-1).to(torch.int64)  # [S * nb_pad], as the device block_counts
         fields = {}
         extra = {
+            "warmup_replay_ms": [],
             "rows_per_device": rows,
             "k_chunk": k_chunk,
             "rung": lay.padded_len,
@@ -798,7 +906,9 @@ class Bench:
             fields.update(self.accuracy(eager_heads, exact, logical_n, ref))
             del ref
 
-            times, traced_heads = traced(self.mesh, full, self.args.reps, self.args.warmup, unpacked_heads)
+            times, traced_heads = traced(
+                self.mesh, full, self.args.reps, self.args.warmup, unpacked_heads, extra["warmup_replay_ms"]
+            )
             score_times, _ = traced(self.mesh, lambda h: score(h)["block_mask"], self.args.reps, self.args.warmup)
             attn_times, _ = traced(
                 self.mesh,
@@ -865,11 +975,17 @@ class Bench:
         counts = (torch.tensor(tokens)[:, None] - BLOCK * torch.arange(geo.nb_pad())).clamp(0, BLOCK).reshape(-1)
         fields = {}
         extra = {
+            "warmup_replay_ms": [],
             "rows_per_device": rows,
             "k_chunk": k_chunk,
+            "scoring_mode": pre.mode,
             "scored_block_tokens": block,
             "select": rule,
             "topk": topk,
+            # The blocks of a row the selection sorts (k_max of the pre-pass, in whole tiles); top-p sorts them all.
+            "sort_width": pre.selector.kt * SORT_TILE,
+            "exact_matmuls": bool(pre.scorer.exact_matmuls),
+            "score_passes": pre.scorer.passes(pre.scorer.resident_rows),
             "scoring_inputs": "bf16" if case.dtype == ttnn.bfloat16 else "bf16 (the cell reduce reads bf16 only)",
         }
 
@@ -891,6 +1007,12 @@ class Bench:
             eager_heads = self.output_heads(eager)
             ttnn.deallocate(eager)
             fields["kept_fraction"] = _density(mask, geo, S, counts)
+            # The device mask against the CPU reference's mask of the same Q and K, on the accuracy slice: a wrong
+            # mask shows here even where the time and the kept fraction look right.
+            value = parameter if rule == TOP_P else topk
+            expected = reference_block_mask(q, k, backend, rule, value, tokens, rows, self.heads, self.shards)
+            extra.update(mask_difference(mask, expected, tokens, self.heads, self.shards))
+            del expected
             rq, rk, rv = self._ref_inputs(case, q, k, v)
             zeros = torch.zeros(1, rq.shape[1], S * geo.nb_pad(), D)  # no pooled entries in kept-only mode
             ref = sparse_reference(
@@ -901,7 +1023,9 @@ class Bench:
             fields.update(self.accuracy(eager_heads, exact, logical_n, ref[:, self.heads, :logical_n]))
             del ref
 
-            times, traced_heads = traced(self.mesh, full, self.args.reps, self.args.warmup, self.output_heads)
+            times, traced_heads = traced(
+                self.mesh, full, self.args.reps, self.args.warmup, self.output_heads, extra["warmup_replay_ms"]
+            )
             score_times, _ = traced(self.mesh, lambda h: score(h)["block_mask"], self.args.reps, self.args.warmup)
             attn_times, _ = traced(
                 self.mesh,
@@ -965,8 +1089,8 @@ def main():
     p.add_argument("--kv-dtype", choices=("bf16", "bf8"), default="bf16", help="K / V dtype of the sparse op")
     p.add_argument("--dense-tokens", type=int, default=None, help="non-video prefix length when inputs lack it")
     p.add_argument("--batch-index", type=int, default=0)
-    p.add_argument("--reps", type=int, default=10)
-    p.add_argument("--warmup", type=int, default=2)
+    p.add_argument("--reps", type=int, default=10, help="timed replays of every trace")
+    p.add_argument("--warmup", type=int, default=2, help="replays before the timed ones (timed too, kept apart)")
     p.add_argument("--ref-heads", default=None, help="heads of the accuracy slice (default first and last)")
     p.add_argument("--ref-shards", default=None, help="SP shards of the accuracy slice (default first and last)")
     p.add_argument("--output", default="results_tt.jsonl")
@@ -1021,6 +1145,10 @@ def main():
                 if ignored:
                     extra["pipeline_keys_not_applied"] = ignored
                 extra["padded_tokens"] = extra["rows_per_device"] * MESH_CONFIG.sp_size
+                # Every replay of the headline trace, in order: the timed ones (ms_median, ms_p10 and ms_p90 are
+                # theirs) and, before them, the warm-up ones.
+                extra["replay_ms"] = [round(t, 4) for t in times]
+                extra["warmup_replay_ms"] = [round(t, 4) for t in extra["warmup_replay_ms"]]
                 dtype = "bf16"
                 if backend != "fa":
                     dtype = ("bf16" if args.kv_dtype == "bf16" else "q bf16, kv bf8") + (" lofi" if args.lofi else "")
@@ -1050,6 +1178,7 @@ def main():
                     "layer": meta.get("layer"),
                     "step": meta.get("step"),
                     "reps": args.reps,
+                    "warmup": args.warmup,
                     "extra": {**fields, **extra},
                 }
                 acc = ", ".join(
