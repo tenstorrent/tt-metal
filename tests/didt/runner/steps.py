@@ -69,6 +69,11 @@ VDD_OFFSETS_MV = (0, 25, 50)
 # A sweep pass is a galaxy reset, a mesh open and the sweep itself: with less budget left than this none starts, it
 # would only be killed before it logs a summary.
 MIN_SWEEP_PASS_S = 600
+# A pass's timeout comes from its work: setup (reset, mesh open, first telemetry) plus SWEEP_POINT_S per clock and
+# VDD point at the sweep's 1000 iterations. Measured on bhgx-dbg-04: setup about 280 s, a point about 185 s, a
+# four-point sweep pass 1105 s in all; the constants leave margin over those.
+SWEEP_SETUP_S = 420
+SWEEP_POINT_S = 200
 IDENTITY = ("dev", "bdf", "tray", "asic", "asic_id", "kmd")
 ND_DATA = {"failed_checks", "elements", "cores"}
 # Triage on a wedged chip can hang too; the bound keeps the hook's `kill -9 $PPID` reachable so the step ends.
@@ -856,9 +861,16 @@ class Runner:
     def _budget_left(self, fb: Fallback) -> float | None:
         return None if fb.budget_s is None else fb.budget_s - self.sweep_spent
 
-    def _pass_timeout(self, fb: Fallback) -> float | None:
+    def _pass_timeout(self, fb: Fallback, points: int) -> float:
+        """Setup plus SWEEP_POINT_S per point of the pass, capped by fb.timeout if set and by what is left of
+        fb.budget_s (the whole run's safety cap)."""
+        caps = [SWEEP_SETUP_S + points * SWEEP_POINT_S]
+        if fb.timeout is not None:
+            caps.append(fb.timeout)
         left = self._budget_left(fb)
-        return fb.timeout if left is None else (left if fb.timeout is None else min(fb.timeout, left))
+        if left is not None:
+            caps.append(left)
+        return min(caps)
 
     def _budget_spent(self, fb: Fallback) -> bool:
         left = self._budget_left(fb)
@@ -917,8 +929,14 @@ class Runner:
 
         def one_pass(label, clocks, margin, keys):
             began = time.monotonic()
+            points = len(clocks) * (len(VDD_OFFSETS_MV) if margin else 1)
             run = self.sweep_run(
-                step, d / label, lambda devs: base_opts + sweep(clocks, margin, devs), keys, env, self._pass_timeout(fb)
+                step,
+                d / label,
+                lambda devs: base_opts + sweep(clocks, margin, devs),
+                keys,
+                env,
+                self._pass_timeout(fb, points),
             )
             self.sweep_spent += time.monotonic() - began
             if run is not None:
@@ -944,6 +962,13 @@ class Runner:
                     attempts[k].extra["margin_skipped"] = f"sweep budget spent ({fb.budget_s:g} s)"
                 self.note(f"WARNING {step.key} {fb.name} margin pass skipped: sweep budget spent")
             else:
+                est = SWEEP_SETUP_S + len(clocks) * len(VDD_OFFSETS_MV) * SWEEP_POINT_S
+                left = self._budget_left(fb)
+                if left is not None and left < est:
+                    self.note(
+                        f"WARNING {step.key} {fb.name} margin pass needs about {est:.0f} s, budget left {left:.0f} s: "
+                        "it will be cut to the budget left"
+                    )
                 names = ", ".join(_chip_name(attempts[k].extra["target"]) for k in margin_at)
                 self.note(f"{step.key} {fb.name} margin on {names} at {clocks} MHz, VDD +{list(VDD_OFFSETS_MV)} mV")
                 run = one_pass("margin", clocks, True, list(margin_at))

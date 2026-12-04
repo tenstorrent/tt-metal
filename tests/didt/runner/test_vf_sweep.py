@@ -287,8 +287,8 @@ def test_sweep_timeout_is_no_data_not_hang(tmp_path):
     _, steps, _ = _run(tmp_path, ["nd:minimal"], outcomes=out)
     for sw in steps["nd:minimal"]["fallbacks"]:
         assert (sw["status"], sw["verdict"]) == ("FAIL", "NO_DATA") and "hung_at" not in sw
-        # the pass timeout is cut to the budget left (2700 s of sweeping), below the fallback's 3600 s
-        assert sw["reason"] == "no VF sweep summary in the log (timeout after 2700 s)"
+        # the pass timeout is SWEEP_SETUP_S + 4 points * SWEEP_POINT_S = 420 + 4 * 200 = 1220 s (derived from the work)
+        assert sw["reason"] == "no VF sweep summary in the log (timeout after 1220 s)"
 
 
 def test_a_hang_another_chip_caused_keeps_this_chips_points(tmp_path):
@@ -388,9 +388,8 @@ def test_duty_sweep_keeps_the_galaxy_mgd(tmp_path):
     _, _, shell = _run(tmp_path, ["nd:duty-cycle-bursty-5"], outcomes=out)
     (sweep,) = shell.workload_calls("nd/duty-cycle-bursty-5_vf_sweep/sweep")
     assert "TT_MESH_GRAPH_DESC_PATH" in sweep["env"]
-    # duty takes --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the
-    # 2700 s budget
-    assert "--timeout" not in sweep["cmd"] and " 1800" not in sweep["cmd"] and sweep["timeout"] == 2700
+    # duty takes --timeout 1800 as two words: both are dropped; the wall timeout is the derived 420 + 4 * 200 = 1220 s
+    assert "--timeout" not in sweep["cmd"] and " 1800" not in sweep["cmd"] and sweep["timeout"] == 1220
 
 
 def test_gtest_step_missing_binary_does_not_collect(tmp_path, monkeypatch):
@@ -530,3 +529,11 @@ def test_chip_rerun_pass_leaves_nothing_to_sweep(tmp_path):
     chip, sw = steps["nd:minimal"]["fallbacks"]
     assert (chip["status"], chip["reason"]) == ("PASS", "passed alone at TT_MM_THROTTLE_PERF=5")
     assert (sw["name"], sw["status"]) == ("vf_sweep", "SKIP")
+
+
+def test_margin_pass_timeout_follows_its_points(tmp_path):
+    # the margin pass runs the failing clocks at 3 VDD offsets: setup + 6 points x 200 s = 1620 s, not a fixed cap
+    out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350, "nd/minimal_vf_sweep/margin": SWEEP_ND1350}
+    _, _, shell = _run(tmp_path, ["nd:minimal"], outcomes=out)
+    (margin,) = shell.workload_calls("nd/minimal_vf_sweep/margin")
+    assert margin["timeout"] == steps_mod.SWEEP_SETUP_S + 2 * 3 * steps_mod.SWEEP_POINT_S == 1620
