@@ -49,6 +49,18 @@ constexpr uint32_t F_INV128 = 0x3C000000u;      // 1 / 128
 constexpr uint32_t F_QUARTER = 0x3E800000u;     // 0.25
 constexpr uint32_t F_INVSQRT128 = 0x3DB504F3u;  // 1 / sqrt(128)
 
+ALWI void tc_shift(uint32_t cb, uint32_t off) {  // (TRISC CB addresses are in 16-B units)
+    UNPACK(({
+        LocalCBInterface& i = get_local_cb_interface(cb);
+        i.fifo_limit += off >> cb_addr_shift;
+        i.fifo_rd_ptr += off >> cb_addr_shift;
+    }));
+    PACK(({
+        LocalCBInterface& i = get_local_cb_interface(cb);
+        i.fifo_limit += off >> cb_addr_shift;
+        i.fifo_wr_ptr += off >> cb_addr_shift;
+    }));
+}
 ALWI void tc_rewind(uint32_t cb) {
     UNPACK(({
         LocalCBInterface& i = get_local_cb_interface(cb);
@@ -691,6 +703,15 @@ ALWI void qsa_trisc_loop() {
 }
 
 ALWI void qsa_trisc() {
+    if constexpr (QSA_CBOFF_XQK != 0) {
+        tc_shift(CB_XQK, QSA_CBOFF_XQK);
+    }
+    if constexpr (QSA_CBOFF_XV != 0) {
+        tc_shift(CB_XV, QSA_CBOFF_XV);
+    }
+    if constexpr (QSA_CBOFF_ROPE != 0) {
+        tc_shift(CB_ROPE, QSA_CBOFF_ROPE);
+    }
     compute_kernel_hw_startup(CB_QA, CB_KV, CB_S);
     qsa_trisc_loop();
 }

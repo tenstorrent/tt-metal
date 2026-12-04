@@ -29,6 +29,17 @@ constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row
 #ifndef QSA_DIET2
 #define QSA_DIET2 0
 #endif
+// DIET2 >= 2: CBs placed at byte offsets inside their alias region (qsa_stage.py CB_OFF); every RISC moves its local
+// CB interface once at kernel start (qsa_cb_shift)
+#ifndef QSA_CBOFF_XQK
+#define QSA_CBOFF_XQK 0
+#endif
+#ifndef QSA_CBOFF_XV
+#define QSA_CBOFF_XV 0
+#endif
+#ifndef QSA_CBOFF_ROPE
+#define QSA_CBOFF_ROPE 0
+#endif
 constexpr uint32_t CHMAX = QSA_DIET2 ? 3 : 4;  // chunks (32 tokens) per partial (max)
 constexpr uint32_t MINCH = 3;               // min chunks per partial (bounds partials per user)
 constexpr uint32_t MAXPART = 24;            // partials per user (3 stacks of 8; the plan keeps nparts <= it)

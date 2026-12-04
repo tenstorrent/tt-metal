@@ -93,7 +93,9 @@ SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 CB_GROUPS = [
     # prologue part 2 inputs live until after the score (part 2 overlaps the score / top-k): no alias with the score
     *(
-        [  # DIET2: XV / XG reuse the XQK / WQK regions (read after the TRISC popped those)
+        [[("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)]]  # XQK / XV: in KVRM's region
+        if DIET2 >= 2
+        else [  # DIET2: XV / XG reuse the XQK / WQK regions (read after the TRISC popped those)
             [("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
             [("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)],
         ]
@@ -113,15 +115,17 @@ CB_GROUPS = [
     [("SC", FP32, 4096, 8), ("WS", FP32, 4096, 2 * MAXSTACK), ("WIX", FP32, 4096, 4)],  # WS: W_s, then W_s / l
     [("KC", BF16, 2048, KC_PAGES), ("OST", FP32, 4096, 8 * MAXSTACK)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
-    [("ROPE", FP32, 4096, 4)] + ([("E", FP32, 4096, CHMAX)] if DIET2 else []),
+    *([] if DIET2 >= 2 else [[("ROPE", FP32, 4096, 4)] + ([("E", FP32, 4096, CHMAX)] if DIET2 else [])]),
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2), ("EW", FP32, 4096, 3)],  # EW: combine, 3 stacks per acquire
-    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * KVR), ("XIX", FP32, 4096, 4)],
+    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * KVR), ("XIX", FP32, 4096, 4)]
+    # DIET2 >= 2: prologue CBs at offsets inside KVRM's region (attention only; CB_OFF, rebased in-kernel: qsa_cb_shift)
+    + ([("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("ROPE", FP32, 4096, 4)] if DIET2 >= 2 else []),
     [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8), ("XCM", FP32, 4096, 4)],
     [("KC16", BF16, 2048, 4), ("L", FP32, 4096, 1)],
     [("CMD", U32, 16, 8)],
-    [("M4", FP32, 4096, 1)],
-    [("TMP2", FP32, 4096, 2)],
+    [("M4", FP32, 4096, 1)] + ([("E", FP32, 4096, CHMAX)] if DIET2 >= 2 else []),
+    [("TMP2", FP32, 4096, 2)] + ([("S", FP32, 4096, CHMAX)] if DIET2 >= 2 else []),
     [("Q32", FP32, 4096, 8)],
     [("QI", FP32, 4096, 4)] + ([("P", FP32, 4096, CHMAX)] if DIET2 else []),
     [("G", FP32, 4096, 8)],
@@ -132,6 +136,14 @@ CB_GROUPS = [
     [("ZERO", U32, 4096, 1)],
     [("SCR", U32, SCR_BYTES, 1)],
 ]
+# byte offsets of CBs inside their group's region (the group's largest member at 0 must cover them)
+CB_OFF = {"XQK": 16384, "XV": 16384, "ROPE": 49152} if DIET2 >= 2 else {}
+if DIET2 >= 2:
+    assert KVR == 2, "DIET2 >= 2 packs XQK / XV / ROPE into the 64 KB CB_KVRM region"
+for _g in CB_GROUPS:
+    _big = max(page * pages for _, _, page, pages in _g)
+    for _n, _, _page, _pages in _g:
+        assert CB_OFF.get(_n, 0) + _page * _pages <= _big, (_n, _g)
 UNPACK_TO_DEST = {"XQK", "XG", "XV", "XIX", "XCM", "ROPE", "WQK", "WIX", "WKC", "M4", "TMP", "TMP2", "SR", "MASK", "S",
                   "MX", "E", "MST", "MB", "LINV", "G"}  # fmt: skip
 CB = {}
@@ -265,14 +277,19 @@ class QsaStage:
                 ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
                 for name, dt, page, _ in g]))  # fmt: skip
         defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
-        defines += [
-            ("QSA_RED_MODE", str(RED_MODE)),
-            ("QSA_W4", str(W4)),
-            ("QSA_KVR", str(KVR)),
-            ("QSA_DIET2", str(DIET2)),
-            ("QSA_W2", str(W2)),
-            ("QSA_KEEPQ", str(KEEPQ)),
-        ]
+        defines += (
+            [
+                ("QSA_RED_MODE", str(RED_MODE)),
+                ("QSA_W4", str(W4)),
+                ("QSA_KVR", str(KVR)),
+                ("QSA_DIET2", str(DIET2)),
+            ]
+            + [(f"QSA_CBOFF_{k}", str(v)) for k, v in CB_OFF.items()]
+            + [
+                ("QSA_W2", str(W2)),
+                ("QSA_KEEPQ", str(KEEPQ)),
+            ]
+        )
         if (
             os.environ.get("QSA_DBG_NOGATHER") == "1"
         ):  # timing experiment: attention without its KV reads (wrong output)
@@ -541,6 +558,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
+            lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")

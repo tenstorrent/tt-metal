@@ -139,6 +139,23 @@ FORCE_INLINE Acc dram(uint32_t addr, uint32_t page) {
     return a;
 }
 
+FORCE_INLINE void cb_shift(uint32_t cb, uint32_t off) {
+    LocalCBInterface& i = get_local_cb_interface(cb);
+    i.fifo_limit += off;
+    i.fifo_rd_ptr += off;
+    i.fifo_wr_ptr += off;
+}
+FORCE_INLINE void qsa_cb_shift() {
+    if constexpr (QSA_CBOFF_XQK != 0) {
+        cb_shift(CB_XQK, QSA_CBOFF_XQK);
+    }
+    if constexpr (QSA_CBOFF_XV != 0) {
+        cb_shift(CB_XV, QSA_CBOFF_XV);
+    }
+    if constexpr (QSA_CBOFF_ROPE != 0) {
+        cb_shift(CB_ROPE, QSA_CBOFF_ROPE);
+    }
+}
 FORCE_INLINE uint32_t cb_base(uint32_t cb) {
     LocalCBInterface& i = get_local_cb_interface(cb);
     return i.fifo_limit - i.fifo_size;
@@ -775,6 +792,7 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
 
 FORCE_INLINE void qsa_brisc(const DmArgs& args) {
     Ctx x;
+    qsa_cb_shift();
     x.init(args);
     ts_init(x, 0);
     uint32_t nnc = 0;
@@ -1356,6 +1374,7 @@ __attribute__((noinline)) void nc_combine(Ctx& x, uint32_t u) {
 
 FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
     Ctx x;
+    qsa_cb_shift();
     x.init(args);
     ts_init(x, 1);
     // the zero tile
