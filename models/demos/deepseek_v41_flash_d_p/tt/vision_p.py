@@ -424,6 +424,12 @@ def enable_engram_sentinel(engram_rows_by_layer) -> int | None:
     return sentinel
 
 
+def engram_table_ok(table: str, rows: str) -> bool:
+    """P_VIS: the Engram tables whose host job writes a zero row for an image position (row -1): the resident bfp8 table and
+    ENGRAM_TABLE=shared (pone Engram sharing: rel7's raw table, the one-call raw job or the split gather; bfp8 rows)."""
+    return table in ("resident", "shared") and rows == "bfp8"
+
+
 def engram_ids(ids, mask, sentinel: int, valid: int | None = None):
     """the chunk's natural-order host ids [n] (PAD past the end) -> a copy with ``sentinel`` at the image positions
     below ``valid`` (the pad stays pad)"""
@@ -475,12 +481,12 @@ class VisionP:
             assert (
                 settings.get("ENGRAM_HOST_IMPL") == "cpp"
             ), "P_VIS: image rows are zeroed by the C++ hash (ENGRAM_HOST_IMPL=cpp)"
-            # (row -1 -> a zero row only in the C++ hash + the resident table's tiling: the served path, resident bfp8
-            # with ENGRAM_ASYNC + HOST_HIDE. The reference-hash paths and the mmap table's gather would hash or reject an
-            # image position instead.)
-            assert (
-                settings.get("ENGRAM_TABLE") == "resident" and settings.get("ENGRAM_ROWS") == "bfp8"
-            ), "P_VIS: the Engram zero rows need the resident bfp8 table (ENGRAM_TABLE=resident, ENGRAM_ROWS=bfp8)"
+            # (row -1 -> a zero row in the C++ hash + the bfp8 tiling: the resident table's (tile_block) or, pone Engram
+            # sharing, rel7's raw table's (fill_job_raw's raw_tile_block; the split path's gather zeroes it too), with
+            # ENGRAM_ASYNC + HOST_HIDE. The reference-hash paths would hash an image position instead.)
+            assert engram_table_ok(
+                settings.get("ENGRAM_TABLE"), settings.get("ENGRAM_ROWS")
+            ), "P_VIS: the Engram zero rows need a bfp8 table P tiles itself (ENGRAM_TABLE=resident or shared, ENGRAM_ROWS=bfp8)"
             assert getattr(
                 self.model, "_host_hide", False
             ), "P_VIS: Engram jobs must hash in C++ (ENGRAM_ASYNC=on, HOST_HIDE on)"

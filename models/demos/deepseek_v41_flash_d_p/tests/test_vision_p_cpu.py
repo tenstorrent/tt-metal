@@ -349,6 +349,47 @@ def test_engram_job_zero_rows_for_image_positions():
     assert out_mix[0].any() and int(nt[-1]) == int(h.token_map[int(ids2[-1])])
 
 
+def test_engram_job_shared_table_equals_resident_for_image_positions():
+    """pone Engram sharing + P_VIS: the one-call raw job over rel7's raw table (fill_job_raw) writes the resident packed table's bytes
+    for a chunk with image positions (the sentinel's DEAD rows -> zero rows), an all-image chunk and a chunk ending in an image; both
+    pack forms; the guard admits shared / resident with bfp8 rows only"""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+    from models.demos.deepseek_v41_flash_d_p.tt import engram_bfp8 as EB
+
+    EH = _eh()
+    h = _hasher(1)
+    sentinel = VP.enable_engram_sentinel({1: _Rows(h)})
+    slots, dim = (M - 1) * HEADS, 32
+    num_rows = int((h.offsets[0] + h.primes[0].reshape(-1)).max())
+    g = torch.Generator().manual_seed(7)
+    w = torch.randint(0, 256, (num_rows, dim), generator=g, dtype=torch.int64).to(torch.uint8)
+    w[(w & 0x7F) == 0x7F] = 0x3C  # (no e4m3 NaN)
+    sc = torch.randint(110, 140, (num_rows, dim // 32), generator=g, dtype=torch.int64).to(torch.uint8)
+    e, mg = EB.pack_rows(w, sc, threads=2)  # (the resident table: its build's pack of the same bytes)
+    packed = torch.cat([e.view(num_rows, -1), mg.view(num_rows, -1)], 1).contiguous().numpy()
+    q, chips = 32, 2
+    nbytes = q * slots * dim * 17 // 16
+    tail = torch.tensor([DEAD, DEAD], dtype=torch.int64)
+    rng = np.random.default_rng(9)
+    mixed = torch.as_tensor(rng.integers(0, VOCAB, size=q * chips))
+    mixed[10:30] = sentinel
+    mixed[45] = sentinel
+    ends = torch.as_tensor(rng.integers(0, VOCAB, size=q * chips))
+    ends[50:] = sentinel
+    for ids in (mixed, torch.full((q * chips,), sentinel, dtype=torch.int64), ends):
+        for fast in (True, False):
+            a = tuple(np.full(nbytes, 0x11, dtype=np.uint8) for _ in range(chips))
+            b = tuple(np.full(nbytes, 0x22, dtype=np.uint8) for _ in range(chips))
+            ta, _ = EH.fill_job(h, 1, ids, tail, packed, a, q, threads=2)
+            tb, _ = EH.fill_job_raw(h, 1, ids, tail, w, sc, b, q, threads=2, fast=fast)
+            assert all(np.array_equal(x, y) for x, y in zip(a, b)) and np.array_equal(ta, tb)
+    allimg = tuple(np.ones(nbytes, dtype=np.uint8) for _ in range(chips))
+    EH.fill_job_raw(h, 1, torch.full((q * chips,), sentinel, dtype=torch.int64), tail, w, sc, allimg, q, threads=2)
+    assert not any(x.any() for x in allimg), "an all-image chunk writes zero rows only"
+    assert VP.engram_table_ok("shared", "bfp8") and VP.engram_table_ok("resident", "bfp8")
+    assert not VP.engram_table_ok("mmap", "bfp8") and not VP.engram_table_ok("shared", "bf16")
+
+
 def test_fuse_index_layout():
     idx2 = torch.tensor([[0, 1, 1, 0]], dtype=torch.int32)
     idxs = {7: torch.tensor([[0, 5, 0, 0]], dtype=torch.int32), 3: torch.tensor([[0, 0, 9, 0]], dtype=torch.int32)}
