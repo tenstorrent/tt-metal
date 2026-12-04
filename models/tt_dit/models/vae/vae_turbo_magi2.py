@@ -16,6 +16,8 @@ sliding window over latent frames (`TurboVAED._sliding_window_decode`) stay with
 
 from __future__ import annotations
 
+import os
+import time
 from typing import Sequence
 
 import torch
@@ -56,6 +58,45 @@ _BLOCKINGS = {
 }
 
 
+# Per-shape blockings at the production size (refined 1088x1920 on the 4x8 mesh), from test_conv3d_sweep_magi2.py:
+# ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking. Used with MAGI2_VAE_SHAPE_BLK=1 (the
+# default); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B). First set: the
+# LTX-2 decoder's swept blockings for the same channel pairs (job 253894: VAE device time 11.9 -> 2.8 s for the clip,
+# frames PCC 0.99991 vs _BLOCKINGS, a different fp32 accumulation order).
+_SHAPE_BLOCKINGS: dict = {
+    ((512, 512, (3, 3, 3)), 17): (64, 256, 1, 16, 2),  # mid block
+    ((512, 512, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 0
+    ((512, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 1 conv_in
+    ((256, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),
+    ((256, 256, (3, 3, 3)), 68): (64, 256, 1, 16, 2),  # up block 1
+    ((128, 128, (3, 3, 3)), 68): (128, 64, 7, 2, 16),  # up block 2 conv_in
+    ((128, 128, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 2
+    ((128, 64, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 3 conv_in
+    ((64, 64, (3, 3, 3)), 136): (64, 64, 7, 2, 16),  # up block 3
+    ((64, 32, (3, 3, 3)), 136): (64, 32, 7, 2, 16),  # conv_out
+    # job 254179 (bit-identical: same C_in_block): spatial 1x3x3 convs 3.84 -> 3.58 s, time convs -0.09 s
+    ((512, 512, (1, 3, 3)), 34): (256, 128, 2, 8, 4),  # up block 0 upsampler
+    ((256, 256, (1, 3, 3)), 68): (256, 128, 2, 8, 4),  # up block 1 upsampler
+    ((128, 128, (1, 3, 3)), 136): (128, 128, 2, 8, 4),  # up block 2 upsampler
+    ((512, 1024, (3, 1, 1)), 17): (256, 128, 3, 4, 4),  # up block 0 time conv
+    ((256, 512, (3, 1, 1)), 34): (256, 128, 3, 4, 4),  # up block 1 time conv
+}
+
+
+def _shape_blockings() -> dict:
+    spec = os.environ.get("MAGI2_VAE_BLK")
+    if spec is None:
+        return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "1") == "1" else {}
+    table = {}
+    spec = spec.replace("/", ";").replace(".", ",")  # sbatch --export splits on commas: "." and "/" also accepted
+    for item in filter(None, spec.split(";")):
+        lhs, rhs = item.split("=")
+        conv, h = lhs.split("@") if "@" in lhs else (lhs, "0")
+        ci, co, kt, kh, kw = (int(v) for v in conv.split(","))
+        table[((ci, co, (kt, kh, kw)), int(h))] = tuple(int(v) for v in rhs.split(","))
+    return table
+
+
 def _hifi4(mesh_device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
@@ -72,6 +113,18 @@ def _unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     c = cpp // (patch_size * patch_size)
     x = x.reshape(b, c, patch_size, patch_size, t, h, w).permute(0, 1, 4, 5, 3, 6, 2)
     return x.reshape(b, c, t, h * patch_size, w * patch_size)
+
+
+def frames_uint8(y_BTHWC: torch.Tensor, out: torch.Tensor, patch_size: int = 2) -> None:
+    """Raw decoder output (TurboVAEDDecoder.forward(raw=True): (1, T, h, w, C p p), channel c p p + p_w p + p_h) ->
+    uint8 frames (T, h p, w p, C) written into `out`, with the same float32 arithmetic as decode_video's
+    (x * 0.5 + 0.5).clamp(0, 1) * 255 then truncation, so the result is bit-identical."""
+    b, t, h, w, cpp = y_BTHWC.shape
+    p = patch_size
+    c = cpp // (p * p)
+    x = y_BTHWC[0].float().view(t, h, w, c, p, p).permute(0, 1, 5, 2, 4, 3).reshape(t, h * p, w * p, c)
+    x = x.mul(0.5).add_(0.5).clamp_(0, 1).mul_(255)
+    out.copy_(x.to(torch.uint8))
 
 
 class TurboVAEDConv3d(LTXCausalConv3d):
@@ -99,21 +152,42 @@ class TurboVAEDConv3d(LTXCausalConv3d):
             dtype=dtype,
         )
         self.compute_kernel_config = _hifi4(mesh_device)
-
-        blocking = _BLOCKINGS.get((self.in_channels, self.out_channels, self.kernel_size))
-        if blocking is not None and dtype != ttnn.float32:
-            c_in_block, c_out_block, t_block, h_block, w_block = blocking
-            # Set before load: _prepare_torch_state lays the weights out by C_in_block.
-            self.conv_config = ttnn.Conv3dConfig(
-                weights_dtype=dtype,
-                output_layout=ttnn.ROW_MAJOR_LAYOUT,
-                T_out_block=t_block,
-                W_out_block=w_block,
-                H_out_block=h_block,
-                C_out_block=c_out_block,
-                C_in_block=c_in_block,
-                compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+        if os.environ.get("MAGI2_LOW_PRECISION", "0") == "1" and os.environ.get("MAGI2_LP_VAE_FIDELITY", "HiFi2") != "HiFi4":
+            # low-precision configuration: the convs' matmuls at HiFi2 (or LoFi), fp32 accumulation kept
+            self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("MAGI2_LP_VAE_FIDELITY", "HiFi2")),
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
             )
+
+        key = (self.in_channels, self.out_channels, self.kernel_size)
+        # Per-shape blockings (by the per-device input height, which tells the stage apart): the first entry's
+        # C_in_block lays out the weights; entries with another C_in_block are skipped.
+        self._shape_configs: dict[int, ttnn.Conv3dConfig] = {}
+        shaped = [(h, b) for (k, h), b in _shape_blockings().items() if k == key]
+        blocking = shaped[0][1] if shaped else _BLOCKINGS.get(key)
+        if blocking is not None and dtype != ttnn.float32:
+            self.conv_config = self._config(blocking)  # set before load: the weights are laid out by C_in_block
+        self._base_config = self.conv_config
+        if blocking is not None and dtype != ttnn.float32:
+            for h, b in shaped:
+                if b[0] == blocking[0]:
+                    self._shape_configs[h] = self._config(b)
+
+    def _config(self, blocking) -> ttnn.Conv3dConfig:
+        c_in_block, c_out_block, t_block, h_block, w_block = blocking
+        return ttnn.Conv3dConfig(
+            weights_dtype=self.dtype,
+            output_layout=ttnn.ROW_MAJOR_LAYOUT,
+            T_out_block=t_block,
+            W_out_block=w_block,
+            H_out_block=h_block,
+            C_out_block=c_out_block,
+            C_in_block=c_in_block,
+            compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+        )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         # LTXCausalConv3d pads the weight's out channels to the tile but not the stored bias (conv_out: 12 -> 32).
@@ -123,6 +197,9 @@ class TurboVAEDConv3d(LTXCausalConv3d):
         super()._prepare_torch_state(state)
 
     def forward(self, x_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int) -> ttnn.Tensor:
+        if self._shape_configs:
+            base = self._shape_configs.get(0, self._base_config)
+            self.conv_config = self._shape_configs.get(int(x_BTHWC.shape[2]), base)
         return super().forward(x_BTHWC, causal=False, logical_h=logical_h, logical_w=logical_w)
 
 
@@ -385,6 +462,10 @@ class TurboVAEDDecoder(Module):
         )
         self.conv_out = TurboVAEDConv3d(channels, out_channels * patch_size**2, kernel_size=3, **common)
         self.norm_compute_kernel_config = _hifi4(mesh_device)
+        # Per-call time split (seconds, summed over calls): host -> device, device (synchronized only when
+        # sync_stats), device -> host, host unpatchify. Read and reset by timing tests.
+        self.sync_stats = False
+        self.stats: dict[str, float] = {}
 
     @classmethod
     def from_config(cls, config: dict, **kwargs) -> TurboVAEDDecoder:
@@ -426,10 +507,16 @@ class TurboVAEDDecoder(Module):
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
 
-    def forward(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True) -> torch.Tensor:
-        """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W)."""
+    def forward(
+        self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True, raw: bool = False, keep: tuple | None = None
+    ) -> torch.Tensor:
+        """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W).
+        `raw`: the device output as downloaded instead, bf16 (B, T', H / 2, W / 2, 12), still patchified (for
+        frames_uint8, which turns it into frames without float32 copies of the whole clip). `keep` (lo, hi): only
+        those output frames are downloaded (with the 12-channel slice)."""
         pc = self.parallel_config
         mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
+        t0 = time.time()
 
         x = conv_pad_in_channels(z_BCTHW.permute(0, 2, 3, 4, 1))
         x, logical_h = conv_pad_height(x, pc.height_parallel.factor)
@@ -437,9 +524,86 @@ class TurboVAEDDecoder(Module):
         x_tt = tensor.from_torch(
             x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_axes=mesh_axes
         )
+        t1 = time.time()
 
         y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
+        if os.environ.get("MAGI2_VAE_SLICE_OUT", "1") == "1":
+            # only the valid channels (12 of the 32 conv_out writes) go to the host: same values, 2.7x fewer bytes
+            b, t, h, w, _ = y_tt.shape
+            c = self.out_channels * self.patch_size**2
+            t_lo, t_hi = keep if keep is not None else (0, t)
+            y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
+            t = t_hi - t_lo
+            if os.environ.get("MAGI2_VAE_WIDE_OUT", "1") == "1":
+                # one page per image row (w * c values) instead of one per pixel: the download is page-bound
+                y_tt = ttnn.reshape(y_tt, (b, t, h, w * c))
+        if self.sync_stats:
+            ttnn.synchronize_device(self.mesh_device)
+        t2 = time.time()
 
-        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes)
-        y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2].float()
-        return _unpatchify(y.permute(0, 4, 1, 2, 3), self.patch_size)
+        if os.environ.get("MAGI2_VAE_DL_SPLIT") == "1":  # timing: device -> host shards, then the composition
+            y_tt = ttnn.from_device(y_tt)
+            self.stats["dl_device_s"] = self.stats.get("dl_device_s", 0.0) + time.time() - t2
+        if os.environ.get("MAGI2_VAE_FAST_D2H", "1") == "1" and ttnn.is_tensor_storage_on_device(y_tt):
+            # async DMA from all 32 devices at once, zero-copy shards, host-side concat (as the LTX decoder)
+            concat = [None, None]
+            concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3
+            y = tensor.fast_device_to_host(y_tt, self.mesh_device, concat)
+        else:
+            y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)], composer_device=self.mesh_device)
+        if y.dim() == 4:  # wide download: (B, T, H, W * c) -> (B, T, H, W, c)
+            y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, self.out_channels * self.patch_size**2)
+        t3 = time.time()
+        y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2]
+        if not raw:
+            y = _unpatchify(y.float().permute(0, 4, 1, 2, 3), self.patch_size)
+        t4 = time.time()
+        for k, v in (("upload_s", t1 - t0), ("device_s", t2 - t1), ("download_s", t3 - t2), ("host_s", t4 - t3)):
+            self.stats[k] = self.stats.get(k, 0.0) + v
+        self.stats["calls"] = self.stats.get("calls", 0) + 1
+        return y
+
+    def start_async(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool, keep: tuple | None = None):
+        """forward(raw=True, keep=keep) split in two: dispatches the chunk and a non-blocking read of its (sliced,
+        row-paged) output, returns `finish()` which waits for that read and returns the same raw bf16 tensor. The
+        caller can dispatch the next chunk before calling finish (from another thread), so the host side of each
+        download overlaps the next chunk's device work."""
+        pc = self.parallel_config
+        mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
+        x = conv_pad_in_channels(z_BCTHW.permute(0, 2, 3, 4, 1))
+        x, logical_h = conv_pad_height(x, pc.height_parallel.factor)
+        x, logical_w = conv_pad_width(x, pc.width_parallel.factor)
+        x_tt = tensor.from_torch(
+            x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_axes=mesh_axes
+        )
+        y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
+        b, t, h, w, _ = y_tt.shape
+        c = self.out_channels * self.patch_size**2
+        t_lo, t_hi = keep if keep is not None else (0, t)
+        y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
+        y_tt = ttnn.reshape(y_tt, (b, t_hi - t_lo, h, w * c))
+        mesh_coords = list(y_tt.tensor_topology().mesh_coords())
+        if os.environ.get("MAGI2_VAE_CQ2_READ", "0") == "1":
+            # read on command queue 1 (mesh opened with num_command_queues=2) once CQ0 has produced the output, so
+            # the DMA runs alongside the next chunk's compute on CQ0
+            ttnn.wait_for_event(1, ttnn.record_event(self.mesh_device, 0))
+            host = y_tt.cpu(blocking=False, cq_id=1)
+            event = ttnn.record_event(self.mesh_device, 1)
+        else:
+            host = y_tt.cpu(blocking=False)
+            event = ttnn.record_event(self.mesh_device, 0)
+        concat = [None, None]
+        concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3
+
+        def finish() -> torch.Tensor:
+            ttnn.event_synchronize(event)
+            shards = ttnn.get_device_tensors(host)
+            shape = list(shards[0].shape)
+            trim = tuple(slice(0, d) for d in shape)
+            parts = [tensor._to_torch_zero_copy(s)[trim] for s in shards]
+            y = tensor._reassemble_2d(mesh_coords, parts, shape, tuple(self.mesh_device.shape), concat)
+            y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, c)
+            return y[:, :, :logical_h, :logical_w]
+
+        finish.device_output = y_tt  # freed with `finish`, on the caller's thread, after the read
+        return finish

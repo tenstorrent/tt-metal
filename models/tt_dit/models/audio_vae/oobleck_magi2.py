@@ -17,6 +17,7 @@ Activations are (B, T, C) ROW_MAJOR on one device; the input is replicated on a 
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Sequence
 
@@ -100,9 +101,12 @@ class OobleckDecoderBlock(Module):
         assert stride % 2 == 0, f"odd stride {stride} needs padding ceil(stride / 2) != (k - stride) // 2"
         common = dict(mesh_device=mesh_device, dtype=dtype)
         self.act = SnakeBeta(in_channels, alpha_logscale=True, **common)
+        # MAGI2_AUDIO_POLYPHASE=1: the transposed conv as one conv over the input with stride x the output channels
+        # (no zero-stuffed input, ~5x less work; same weights, the zero products dropped)
         self.up = ConvTranspose1dViaConv3d(
-            in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode, **common
-        )
+            in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode,
+            polyphase=os.environ.get("MAGI2_AUDIO_POLYPHASE", "1") == "1", **common  # 2.13 -> 1.81 s, identical (254179)
+        )  # fmt: skip
         self.res = ModuleList(
             OobleckResidualUnit(out_channels, dilation=d, split_mode=split_mode, **common) for d in (1, 3, 9)
         )
@@ -181,3 +185,41 @@ class OobleckDecoder(Module):
         )
         y = local_device_to_torch(self.forward_device(x))
         return y[..., : self.out_channels].float().transpose(1, 2).contiguous()
+
+    def chunk_windows(self, frames: int, halo: int) -> list[tuple[int, int, int]] | None:
+        """Equal latent windows, one per device: (window start, kept start, kept end) in latent frames, with at least
+        `halo` frames of context on each side of the kept part except at the clip's own ends. None if the windows do
+        not fit (short clips: decode on one device)."""
+        n = self.mesh_device.get_num_devices()
+        core = -(-frames // n)
+        length = core + 2 * halo
+        if n == 1 or length > frames:
+            return None
+        windows = []
+        for i in range(n):
+            lo, hi = min(i * core, frames), min((i + 1) * core, frames)
+            windows.append((min(max(i * core - halo, 0), frames - length), lo, hi))
+        return windows
+
+    def forward_chunked(self, latent_BCT: torch.Tensor, *, halo: int = 16) -> torch.Tensor:
+        """forward() split over the mesh's devices along time: device i decodes an overlapping latent window (all the
+        same length) and keeps the samples of its own frames. The decoder's receptive field is ~10 latent frames
+        (conv_in k7, then the first block's dilated k7 units at 8x), so with `halo` >= 16 each kept sample sees the
+        same inputs as in the whole-clip decode. Every op is per device (weights replicated), no collectives."""
+        assert latent_BCT.shape[0] == 1
+        frames = latent_BCT.shape[2]
+        windows = self.chunk_windows(frames, halo)
+        if windows is None:
+            return self.forward(latent_BCT)
+        n = len(windows)
+        core = -(-frames // n)
+        length = core + 2 * halo
+        x = latent_BCT[0].transpose(0, 1).float()  # (T, C)
+        stacked = torch.stack([x[s : s + length] for s, _, _ in windows]).contiguous()  # (n, L, C)
+        x_tt = ttnn.from_torch(stacked, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype,
+                               mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0))  # fmt: skip
+        y_tt = self.forward_device(x_tt)
+        y = ttnn.to_torch(y_tt, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=0))  # (n, L * up, C')
+        up = y.shape[1] // length
+        parts = [y[i, (lo - s) * up : (hi - s) * up, : self.out_channels] for i, (s, lo, hi) in enumerate(windows) if hi > lo]
+        return torch.cat(parts, dim=0).float().T.unsqueeze(0).contiguous()

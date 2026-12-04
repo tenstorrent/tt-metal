@@ -895,6 +895,78 @@ def test_preview_layer_profile(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_preview_layer_profile_full(mesh_device):
+    """a46: device profile (run under tracy) at the full clip length (MAGI2_SECONDS, default 10 s), both CFG sequences
+    in one pass as the pipeline runs them (forward_cfg): a MAGI2_PROF_LAYERS-layer model (default 4: layers 0, 1
+    dense, 2, 3 MoE, so the profiled MoE layer 2 has a next layer as in the full model) from the DiT cache, two warm-up
+    passes, then one pass with the profiler drained after each layer (the C++ report splits it at those gaps).
+    MAGI2_PROF_LP=1: the same again in the low-precision configuration."""
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
+
+    cache = os.environ.get("MAGI2_DIT_CACHE")
+    if not cache:
+        pytest.skip("set MAGI2_DIT_CACHE")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2PreviewTransformer(pipe.layout, num_layers=int(os.environ.get("MAGI2_PROF_LAYERS", "4")))
+    model.load_cache(cache)
+    model.speculate, model.trace = False, False
+    cfg = pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    logger.info(f"profile full size {seconds} s: tokens {[s.n for s in seqs]}, local rows {pair.local}")
+
+    def run():
+        model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+
+    def profiled_pass(prefix: str):
+        originals = []
+        for i, layer in enumerate(model.block.layers):
+            fwd = layer.forward
+
+            def profiled(*a, _fwd=fwd, _i=i, **k):
+                ttnn.synchronize_device(mesh_device)
+                ttnn.ReadDeviceProfiler(mesh_device)
+                t0 = time.time()
+                out = _fwd(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"PROFILED {prefix}layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
+                ttnn.ReadDeviceProfiler(mesh_device)
+                return out
+
+            originals.append((layer, fwd))
+            layer.forward = profiled
+        try:
+            run()
+            ttnn.ReadDeviceProfiler(mesh_device)
+        finally:
+            for layer, fwd in originals:
+                layer.forward = fwd
+
+    for _ in range(2):
+        run()
+    ttnn.ReadDeviceProfiler(mesh_device)
+    profiled_pass("")
+    if os.environ.get("MAGI2_PROF_LP") == "1":
+        model.set_low_precision(**model.low_precision_env())
+        model.prepare_expert_weights()
+        for _ in range(2):
+            run()
+        ttnn.ReadDeviceProfiler(mesh_device)
+        time.sleep(1.0)
+        profiled_pass("lp_")
+        logger.info(f"PROFILED low precision {model.low_precision}")
+
+
+@MESH
 @pytest.mark.timeout(900)
 def test_full_size_step_time(mesh_device):
     """One CFG step (cond + uncond in one pass, the pipeline's default path) at the model's full clip length
