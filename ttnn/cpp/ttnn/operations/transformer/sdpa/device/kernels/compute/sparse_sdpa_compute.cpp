@@ -649,11 +649,7 @@ void kernel_main() {
     const uint32_t n_segs = (head_c0 != 0 ? 1u : 0u) + tok_count + (tail_c1 != 0 ? 1u : 0u);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, out);
-    if constexpr (recipe::lofi) {
-        recipe_mm_init(q, k, true, 1, 1, 1);
-    } else {
-        matmul_init(q, k);
-    }
+    recipe_mm_init(q, k, true, 1, 1, 1);
     // The reduce scaler, the column identity and the per-row sinks stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     CircularBuffer(col_identity).wait_front(1);
