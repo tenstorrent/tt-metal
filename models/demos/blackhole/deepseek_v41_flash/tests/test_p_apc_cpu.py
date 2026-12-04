@@ -1776,6 +1776,41 @@ def test_carry_restored_after_each_part(fk, monkeypatch, ext, want_b):
     _all_refs_zero(pa)
 
 
+@pytest.mark.parametrize("hook", [True, False])
+def test_ring_put_skip(fk, monkeypatch, hook):
+    """PONE_APC_RING_PUT=0: with the inner's carry_restored(rows=) hook the resume writes no ring rows (the hook gets the exact restored records,
+    the store loads P's carry from them); without the hook the ring write stays (the rows would reach nobody)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setenv("PONE_APC_RING_PUT", "0")
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = (FakeTailP if hook else FakeRingP)(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    t1 = _toks(140, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(141, 900)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    puts = [c for c in p.calls if c[0] == "put_carry"]
+    if hook:
+        assert not puts and pa.stats["ring_puts_skipped"] == len(pa.parts["A"])
+        for L in pa.parts["A"]:
+            assert torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)), L
+    else:
+        assert sorted(c[2] for c in puts) == sorted(pa.parts["A"]) and not pa.stats.get("ring_puts_skipped")
+    lo, hi, size = _plan_chunks(hit, len(t2))[0]
+    be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    be.first([user], False)
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
 def test_seed_history_sets_the_slot_history_and_image_sentinels():
     from types import SimpleNamespace
 

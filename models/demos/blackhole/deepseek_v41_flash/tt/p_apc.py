@@ -1069,14 +1069,16 @@ class PoneApc(APM.PagedApc):
                 rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
                 self.stats["head_rebuilds"] += 1
 
-    def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None):
+    def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None, rows_only=False):
         """the hit's halo records (part A; part B when the hit needs it) -> P's carry at h. ``put_carry(layer, rows, end)``: the store's ring write
         for the bound user (ST-3: P's carry at a chunk start is read from rel7's rings): each layer's record is restored into a persistent staging
         tensor (``stage``, [1, 1, 128, 512] per layer, the user's mesh row) and written to the user's ring slots of positions [h - 128, h). Else
         ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind. ``on_part(part, h, layers, rows)`` after
         each part's records are written (tail's row 6: "the carry of these layers at h is complete"; state/pone_apc_to_tail.md); ``rows`` on
         the ring path = {layer: stage[layer]} (the restored bf16 records, valid until the next restore: store's exact ring load,
-        state/pone_apc_to_store.md 12-03), None on the per-user-halo path.
+        state/pone_apc_to_store.md 12-03), None on the per-user-halo path. ``rows_only`` (PONE_APC_RING_PUT=0, the backend decides): the records go to
+        the stage and the hook only, no ring write (the store loads P's carry from the rows; rel7's rings are written at the request's end by the
+        final carries before decode reads them: the resume-time ring write is the restore's largest host cost, wire pb8 [M] ~50-70 ms a hit).
         """
         b = int(user)
         U = int(self.model.U)
@@ -1084,12 +1086,15 @@ class PoneApc(APM.PagedApc):
         for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
             if part not in self.hs.store or slot is None or int(slot) < 0:
                 continue
-            if put_carry is not None:
+            if put_carry is not None or rows_only:
                 t_h = time.perf_counter()
                 self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
                 self.t_halo += time.perf_counter() - t_h
-                for L in self.hs.layers[part]:
-                    put_carry(L, self.stage[L], h)
+                if put_carry is not None and not rows_only:
+                    for L in self.hs.layers[part]:
+                        put_carry(L, self.stage[L], h)
+                else:
+                    self.stats["ring_puts_skipped"] = self.stats.get("ring_puts_skipped", 0) + len(self.hs.layers[part])
                 rows = {L: self.stage[L] for L in self.hs.layers[part]}
             elif halo_dst is not None:
                 t_h = time.perf_counter()
@@ -1256,7 +1261,9 @@ class PoneApc(APM.PagedApc):
                     if part in self.hs.store and slot >= 0:
                         self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, carry_rows(self.hs.layers[part]))
                 self.stats["halo_records"] += 1
-                self.stats["park_saves"] = self.stats.get("park_saves", 0) + 1  # (the forced save: no record at c before the park)
+                self.stats["park_saves"] = (
+                    self.stats.get("park_saves", 0) + 1
+                )  # (the forced save: no record at c before the park)
             except Exception:
                 self.idx.abort_chunk(cp)
                 raise
@@ -1416,6 +1423,7 @@ class ApcBackend:
                     if done is not None
                     else None
                 ),
+                rows_only=self._rows_only(put, done),
             )
             if sp is not None:
                 sp["halo"] = 1e3 * (self.apc.t_halo - th0)
@@ -1589,10 +1597,17 @@ class ApcBackend:
                 if done is not None
                 else None
             ),
+            rows_only=self._rows_only(put, done),
         )
         self.pos[u] = c
         self.apc.stats["unparks"] = self.apc.stats.get("unparks", 0) + 1
         return c
+
+    def _rows_only(self, put, done):
+        """PONE_APC_RING_PUT=0 (default 1: the ring write stays): skip the resume-time ring write when the inner loads P's carry from the
+        restored rows (``carry_restored(rows=)``) and has a ring write to skip; without the hook the rows would reach nobody -> ring write
+        """
+        return os.environ.get("PONE_APC_RING_PUT", "1") == "0" and put is not None and done is not None
 
     def _log_split(self, u, end):
         sp = self.split.pop(int(u), None)
