@@ -50,6 +50,8 @@ constexpr uint32_t KV_KEYS = 0;
 constexpr uint32_t KV_CAND = MAXK * 4;
 constexpr uint32_t KV_SELI = KV_CAND + MAXK * 2;
 constexpr uint32_t KV_OWN = KV_SELI + MAXK * 2;
+constexpr uint32_t KV_RED = KV_OWN + OWN_WORDS * 4;  // owner: the reducers' pulled bins (NRED x 64 words)
+static_assert(KV_RED + NRED * 256 <= 16 * CHMAX * 2048, "KV scratch");
 
 struct DmArgs {
     uint32_t me, NC, B;
@@ -418,6 +420,24 @@ FORCE_INLINE void br_score(Ctx& x) {
 }
 
 // top-k coordinator of the owner's user (exact radix select: 10 + 10 + 11 bits, then the tie quotas in core order)
+// owner, reducer mode: own[off, off + n) = the sum of the NRED reducers' words [off, off + n) (n <= 64)
+__attribute__((noinline)) void red_pull(const Ctx& x, uint32_t off, uint32_t n) {
+    volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
+    volatile tt_l1_ptr uint32_t* rb = w32(x.kvb + KV_RED);
+    for (uint32_t k = 0; k < NRED; ++k) {
+        rd(x.core(1 + k, x.kvb + KV_OWN + 4 * off), x.kvb + KV_RED + 256 * k, 4 * n);
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < NRED; ++k) {
+            v += rb[64 * k + i];
+        }
+        own[off + i] = v;
+    }
+}
+
 FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     uint32_t first, nc;
@@ -447,6 +467,15 @@ FORCE_INLINE void br_coordinate(Ctx& x, uint32_t u) {
     for (uint32_t r = 0; r < 3; ++r) {
         ts_mark(8 + r);
         const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
+        if (p.red()) {  // the coarse bins, then the fine bins of the threshold's coarse bin
+            const uint32_t ncw = r == 2 ? 64 : 32;
+            red_pull(x, hcw, ncw);
+            uint32_t cum = 0, cb = ncw - 1;
+            for (; cb > 0 && cum + own[hcw + cb] < krem; --cb) {
+                cum += own[hcw + cb];
+            }
+            red_pull(x, hf + 32 * cb, 32);
+        }
         const uint32_t b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
         const uint32_t fin = (r == 2 || own[hf + b] == krem) ? 1 : 0;
         bcast(r, b, krem, fin);
@@ -875,18 +904,19 @@ struct Seg {
 // (fine_w, coarse_w) with NoC atomic increments, clearing them (the histogram is all zero between rounds)
 __attribute__((noinline)) void send_hist(
     const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
+    const uint32_t dst = x.pl->red() ? 1 + x.a.me % NRED : owner;  // reducer mode (Plan::red)
     uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
     uint32_t* hc = h + 2048;
     const uint16_t* tl = reinterpret_cast<const uint16_t*>(x.scr + SCR_TL);
     const uint32_t own = x.kvb + KV_OWN;
     for (uint32_t i = 0; i < nt; ++i) {
         const uint32_t d = tl[i];
-        sem_inc(x.core(owner, own + 4 * (fine_w + d)), h[d]);
+        sem_inc(x.core(dst, own + 4 * (fine_w + d)), h[d]);
         h[d] = 0;
         const uint32_t c = d >> 5;
         const uint32_t vc = hc[c];
         if (vc) {
-            sem_inc(x.core(owner, own + 4 * (coarse_w + c)), vc);
+            sem_inc(x.core(dst, own + 4 * (coarse_w + c)), vc);
             hc[c] = 0;
         }
     }
@@ -1178,6 +1208,9 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
             x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
             x.zero_fill(cb_base(CB_QIS), 4 * T32);
+            if (p.red() && x.a.me >= 1 && x.a.me <= NRED) {  // a histogram reducer
+                x.zero_fill(x.kvb + KV_OWN, HREP * 4);
+            }
             noc_async_read_barrier();
         }
         if (x.a.xw_target != 0) {  // builder mode: x produced in this program (core 0 holds the producer's signal)
