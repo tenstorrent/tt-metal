@@ -60,8 +60,12 @@ def test_device_latents_debug(mesh_device):
     sched = flow_unipc_scheduler(c.shift)
     set_flow_timesteps(sched, 4, c.shift)
     t = float(sched.timesteps[0])
+    (hvc, hac), (hvu, hau) = model.forward_cfg(pair, pair_rows, tv, ta, t)
     out = model.forward_cfg_device(pair, pair_rows, xh, t)
     (vc, ac), (vu, au) = [model._split(s, o) for s, o in zip(pair.seqs, pair.to_host(out))]
+    res["devfwd_vs_hostfwd"] = [float((p - q).abs().max()) for p, q in ((vc, hvc), (ac, hac), (vu, hvu), (au, hau))]
+    (hvc2, hac2), _ = model.forward_cfg(pair, pair_rows, tv, ta, t)
+    res["hostfwd_repeat"] = [float((hvc2 - hvc).abs().max()), float((hac2 - hac).abs().max())]
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
 
     r0, r1 = pair.local
