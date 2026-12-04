@@ -67,7 +67,15 @@ ttnn::Tensor permute_impl(
     }
 
     auto prim_permute = [&](const ttnn::Tensor& input) -> ttnn::Tensor {
-        return ttnn::prim::permute(input, dims, output_mem_config.value_or(a.memory_config()), std::nullopt, pad_value);
+        const auto& input_memory_config = a.memory_config();
+        // Preserve the shard layout while deriving a spec for the permuted shape.
+        auto default_config =
+            a.is_sharded()
+                ? (input_memory_config.created_with_nd_shard_spec()
+                       ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
+                       : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()))
+                : input_memory_config;
+        return ttnn::prim::permute(input, dims, output_mem_config.value_or(default_config), std::nullopt, pad_value);
     };
 
     // An MX tile (Quasar) is not a flat element array: only the 4D CN permute moves whole tiles. Every other MX
@@ -95,15 +103,6 @@ ttnn::Tensor permute_impl(
     }
 
     if (rank > 4) {
-        if (a.is_sharded()) {
-            // Preserve input's shard layout; compute_output_specs derives a valid spec.
-            const auto& input_memory_config = a.memory_config();
-            auto effective_config = output_mem_config.value_or(
-                input_memory_config.created_with_nd_shard_spec()
-                    ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
-                    : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()));
-            return ttnn::prim::permute(a, dims, effective_config, std::nullopt, pad_value);
-        }
         return prim_permute(a);
     }
 
@@ -116,11 +115,14 @@ ttnn::Tensor permute_impl(
     bool cn = N == 1 && C == 0 && H == 2 && W == 3;
     bool cnwh = N == 1 && C == 0 && H == 3 && W == 2;
     bool bfloat8_supported = wh || cn || cnwh;
-    // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
+    // Interleaved-only operations retain the BF16 fallback outside WH/CN. Any
+    // sharded block-float path uses the primitive's common output-spec derivation
+    // and avoids transpose chains that could requantize twice.
     const DataType input_dtype = formatted_input_tensor.dtype();
-    bool typecast =
-        (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
-        !a.is_sharded();
+    const bool block_float = input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B;
+    const bool any_sharded = a.is_sharded() || (output_mem_config.has_value() && output_mem_config->is_sharded());
+    const bool native_block_float = block_float && any_sharded && pad_value == 0.0f;
+    bool typecast = block_float && !bfloat8_supported && !a.is_sharded() && !native_block_float;
     formatted_input_tensor =
         typecast ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16) : formatted_input_tensor;
 
@@ -140,7 +142,9 @@ ttnn::Tensor permute_impl(
     };
 
     // Sharded: decompose into transpose chains or fall back to prim::permute.
-    if (a.is_sharded()) {
+    if (native_block_float) {
+        output = prim_permute(formatted_input_tensor);
+    } else if (a.is_sharded()) {
         if (N == 0 && C == 1 && H == 2 && W == 3) {
             output = formatted_input_tensor;
         } else if (N == 0 && C == 1 && H == 3 && W == 2) {
@@ -156,13 +160,7 @@ ttnn::Tensor permute_impl(
         } else if (N == 1 && C == 0 && H == 2 && W == 3) {
             output = transpose_cn(formatted_input_tensor);
         } else {
-            // Preserve input's shard layout; compute_output_specs derives a valid spec.
-            const auto& input_memory_config = a.memory_config();
-            auto effective_config = output_mem_config.value_or(
-                input_memory_config.created_with_nd_shard_spec()
-                    ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
-                    : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()));
-            output = ttnn::prim::permute(formatted_input_tensor, dims, effective_config, std::nullopt, pad_value);
+            output = prim_permute(formatted_input_tensor);
         }
     } else {
         if (N == 0 && C == 1 && H == 2 && W == 3) {
