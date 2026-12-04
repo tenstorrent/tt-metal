@@ -5,8 +5,8 @@
 #   raw_mpi_roce    mpirun (pml ucx, UCX_TLS=rc,self: only RDMA can carry it) runs mpi_transport_raw_tests
 #   tt_metal_roce   tt-run --transport roce runs mpi_transport_distributed_context_tests, and must stay on RoCE
 # The roce cases are never skipped. When a host has no RDMA port they check the fallback instead: under tt-run-rank the
-# raw job must stop with that host's E101, and tt-run must report it and pass over TCP. A host the check cannot reach,
-# or an Open MPI without the UCX PML, fails the run.
+# raw job must stop with that host's E101, and tt-run must report it and pass over TCP. A host the check cannot reach
+# fails the run. With an Open MPI without the UCX PML, tt-run must fall back to TCP (no raw roce case can run).
 # The tests are gtest binaries: every rank checks every byte it receives (tests/tt_metal/multihost/mpi_transport).
 #
 # Run it from the repository root:
@@ -127,10 +127,13 @@ ROCE_PML_OK=1
   | grep -q "mca:pml:ucx:" || ROCE_PML_OK=0
 NO_RDMA=""
 [ "$DRY_RUN" -eq 1 ] || NO_RDMA=$(hosts_without_rdma) || { fail "roce: $NO_RDMA"; NO_RDMA=unreachable; }
-if [ "$ROCE_PML_OK" -eq 0 ]; then
-  fail "roce: $ROCE_MPIRUN has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"
-elif [ "$NO_RDMA" = unreachable ]; then
+if [ "$NO_RDMA" = unreachable ]; then
   :
+elif [ "$ROCE_PML_OK" -eq 0 ]; then
+  # no raw roce case without the UCX PML (its MPI_Init cannot load it); tt-run must say so and run over TCP
+  echo "  roce: $ROCE_MPIRUN has no UCX PML: checking that tt-run falls back to TCP (the raw roce case needs the PML)"
+  run_case tt_metal_roce_falls_back --require "runs over TCP instead" "${TTRUN[@]}" --transport roce \
+    --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
 elif [ -z "$NO_RDMA" ]; then
   run_case raw_mpi_roce env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH \
     --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$TESTS/mpi_transport_raw_tests"
