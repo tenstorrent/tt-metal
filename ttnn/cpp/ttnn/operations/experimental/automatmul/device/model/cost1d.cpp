@@ -1294,7 +1294,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.ocb = uint32_t(2048 * osc);
     }
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
-    kw.bias = epi.bias && !w.out_perm && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (columns in order)
+    kw.bias = epi.bias && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (not with SwiGLU)
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);

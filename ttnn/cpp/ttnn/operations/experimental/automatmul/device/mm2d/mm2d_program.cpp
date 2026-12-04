@@ -91,7 +91,8 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
     // NAT: a fused bias (tt-metal's FUSE_BIAS data movement in the in1 kernels: the sender reads the block's pcn bias
     // tiles after the K loop and multicasts them like an in1 block; mm2d_compute adds them per subblock of the last K
-    // block). One output block per core, columns in order (no in-place interleaved weight permutation), no SwiGLU.
+    // block). One output block per core, no SwiGLU. An in-place interleaved weight's permuted columns (AMM_OUT_PERM_WB)
+    // read their bias tiles through the same permutation (the sender's bias page id).
     const bool bias = epi.bias;
     constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
     const bool pair = hw::is_pair(epi.act);
@@ -106,8 +107,7 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
-    TT_FATAL(!bias || (nobt == 1 && !w.out_perm && !pair), "automatmul 2D: a fused bias needs one output block per core, "
-             "columns in order and no SwiGLU");
+    TT_FATAL(!bias || (nobt == 1 && !pair), "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
     const bool l1acc_en = c.l1acc && num_blocks > 2;
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "

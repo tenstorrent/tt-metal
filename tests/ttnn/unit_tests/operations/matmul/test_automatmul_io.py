@@ -336,6 +336,28 @@ def test_io_bias_fused_paths(device, plan, M):
     check(f"bias_fused:{plan}:M{M}", w, y, ref, shape=[1, 1, M, N0])
 
 
+@pytest.mark.parametrize("plan, M", [(None, 32), ("2D", 512), ("1D", 128), (None, 1024)])
+def test_io_bias_inplace(device, plan, M):
+    """NAT: the fused bias on a plain DRAM-interleaved weight read in place (ceil(N / 32) % 8 == 0): the programs
+    compute its columns bank-major (AMM_OUT_PERM_WB), BANDS reads each column's bias tile through AMM_OCOL, the 2D / 1D
+    in1 sender through the same permutation."""
+    K, N = K0, 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K))
+    torch.manual_seed(7)
+    b = ttnn.from_torch(torch.randn(N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, t, bias=b, activation="silu", **({} if plan is None else {"plan": plan}))
+    w = amm._raw_weight(t, None)
+    assert w.layout_kind != "strips", w.layout_kind
+    assert w.last_info["io"] == [], w.last_info  # fused: no "bias: added after"
+    if plan is not None:
+        assert w.last_info["mode"] == plan, w.last_info
+    ref = torch.nn.functional.silu(a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N))
+    check(f"bias_inplace:{plan}:M{M}", w, y, ref, shape=[1, 1, M, N])
+
+
 @pytest.mark.parametrize("odt, omc", [("bf8", "dram_i"), ("fp32", "dram_i"), ("bf16", "l1_ws"), ("bf8", "l1_ws")])
 def test_io_bias_out(device, odt, omc):
     """bias with a converted output dtype / a sharded output, and with a batch fold"""

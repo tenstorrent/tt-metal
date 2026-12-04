@@ -4860,13 +4860,13 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   rt args 18 / 19, compile-time arg 29, the bias accessor after the output's; the receivers' in3_block_w) and a bias
   pass in mm2d_compute's last K block: each subblock's fp32 sum is packed to a scratch CB (8), added to the bias row
   into Dst, then the epilogue and the pack, and the matmul configuration is restored for the next subblock. Priced per
-  subblock (`bias_sub_cycles`: the BANDS copy-out constants per tile and per pass [A]) and in the CB budget. Not with
-  an in-place interleaved weight (its output-column permutation would need the bias permuted), not with several
-  output blocks per core, not with SwiGLU. **1D** fuses it the same way (the same in1 kernel with SKIP_MCAST: each
+  subblock (`bias_sub_cycles`: the BANDS copy-out constants per tile and per pass [A]) and in the CB budget. An
+  in-place interleaved weight's programs compute its columns bank-major (AMM_OUT_PERM_WB: computed column c is output
+  column (c % Wb) * 8 + c / Wb); the in1 sender reads each column's bias tile through the same map (BANDS already reads
+  its bias through AMM_OCOL). Not with several output blocks per core, not with SwiGLU. **1D** fuses it the same way (the same in1 kernel with SKIP_MCAST: each
   slice core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped by tt-metal's
   last_block_w guard; the same compute pass, CBs 3 / 8, cost1d's CB budget and per-subblock pass). ROWS has no fused
-  bias: the planner adds `bias_add_us` (the add priced as a conversion of the output's bytes [A]) to its price (and
-  to 2D / 1D on an in-place interleaved weight), it runs without the bias and the activation, and matmul_io adds both
+  bias: the planner adds `bias_add_us` (the add priced as a conversion of the output's bytes [A]) to its price, it runs without the bias and the activation, and matmul_io adds both
   after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
   sharded bias or output (§4 NAT-1).
 - **IO-6 closed: a test bug, not the op.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast cache prepared
@@ -5045,8 +5045,7 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
 - **NAT-1: fused bias outside BANDS / GATHER / 2D / 1D.** tt-metal fuses it in 2D / 1D / reuse / DS; automatmul fuses
-  a row bias in BANDS / GATHER / 2D / 1D (§2.24); ROWS adds it after the call, and so do 2D / 1D on an in-place
-  interleaved weight (permuted columns: the bias would need the same permutation, a bias prepared with the weight).
+  a row bias in BANDS / GATHER / 2D / 1D, also on in-place weights (§2.24); ROWS adds it after the call.
   ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
   passes' cycle constants are BANDS-measured [A] (NAT-8).
 - **NAT-9: l70_qkv in place is 1.15x tt-metal** (§2.24): the in-place interleaved read of a weight with 5 tile columns

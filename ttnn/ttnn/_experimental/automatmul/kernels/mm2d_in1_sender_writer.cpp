@@ -842,11 +842,18 @@ void kernel_main() {
                         uint32_t in3_tensor_tile_id = in3_tensor_current_w_dim_block_tile_id;
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                // NAT: with AMM_OUT_PERM_WB computed column c is output column (c % Wb) * 8 + c / Wb:
+                                // its bias tile is that output column's
                                 noc.async_read(
                                     s3,
                                     dfb_in3,
                                     bias_single_tile_size_bytes,
+#ifdef AMM_OUT_PERM_WB
+                                    {.page_id = (in3_tensor_tile_id % AMM_OUT_PERM_WB) * 8 +
+                                                in3_tensor_tile_id / AMM_OUT_PERM_WB},
+#else
                                     {.page_id = in3_tensor_tile_id},
+#endif
                                     {.offset_bytes = in3_write_offset});
                             }
                             in3_write_offset += bias_single_tile_size_bytes;

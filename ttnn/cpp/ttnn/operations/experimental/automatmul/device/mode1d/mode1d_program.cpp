@@ -247,10 +247,11 @@ Mode1DProgram build_1d_program(
     const uint32_t q = pair ? 2 : 1;
     TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
     // NAT: a fused bias, as 2D's (mm2d_program): tt-metal's FUSE_BIAS read in the in1 kernel (SKIP_MCAST: each slice
-    // core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped), mm2d_compute's bias pass
+    // core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped; permuted columns
+    // (AMM_OUT_PERM_WB) through the same permutation), mm2d_compute's bias pass
     const bool bias = epi.bias;
     constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
-    TT_FATAL(!bias || (!pair && !w.out_perm), "automatmul 1D: a fused bias needs columns in order and no SwiGLU");
+    TT_FATAL(!bias || !pair, "automatmul 1D: a fused bias needs no SwiGLU");
     const uint32_t NFo = NF / q, swo = sw / q, pcno = pcn / q;
     const uint32_t n = cdiv(Nt, pcn);
     const uint32_t nb = Kt / ibw;
