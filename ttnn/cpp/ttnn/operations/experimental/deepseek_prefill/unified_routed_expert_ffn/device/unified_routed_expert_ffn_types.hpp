@@ -95,6 +95,9 @@ struct UnifiedRoutedExpertFfnParams {
 
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config;
 
+    // fp32 DEST accumulation (compute_kernel_config's fp32_dest_acc_en); halves the DST tiles a subblock gets.
+    bool fp32_dest_acc_en = false;
+
     // Active-token band this op owns. An expert whose count falls outside it is dropped
     // like a zero count, which is how a hybrid dispatch splits the experts between this op
     // and moe_fused_swiglu over ONE shared counts vector -- no masked tensors, no host sync.
@@ -129,6 +132,7 @@ struct UnifiedRoutedExpertFfnParams {
         "x_is_row_major",
         "activation",
         "fuse_bias",
+        "fp32_dest_acc_en",
         "min_active_tokens",
         "max_active_tokens",
         "l1_end",
@@ -142,6 +146,7 @@ struct UnifiedRoutedExpertFfnParams {
             x_is_row_major,
             activation,
             fuse_bias,
+            fp32_dest_acc_en,
             min_active_tokens,
             max_active_tokens,
             l1_end,
