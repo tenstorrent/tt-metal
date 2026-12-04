@@ -1,0 +1,55 @@
+{
+ "used": [
+  {
+   "id": "DS41-499",
+   "how": "the merged kinds and their host per call (OP.1) told which ops 1x8k runs (WINDOW_FUSED, SNAP_ONCE) and what to wrap and compare per call",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-308",
+   "how": "host-bound early layers / device-bound rest: read the wall against the host enqueue (host ~37 ms ahead) to explain why merged-op host savings do not reach 1x8k's wall",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-496",
+   "how": "expected no wall effect from engine host at 1M; then found the ladder's 1x8k does not run the engine at all (PACKED=on lone segment)",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "1x8k walls are bimodal (~2.5 ms apart, same device ms): a fixed-order two-side A/B reads false 1-3 ms gaps; added as DS41-500",
+  "the ladder's 1x8k rung (PACKED=on, GluedChunk of one segment) never reaches single_gather (the gather engine): only the PACKED=off single chunk does"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the step measured only, and its temporary switch was reverted; no kernel or fork change"
+  }
+ ],
+ "cited_only": [
+  "DS41-500"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "OP.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T21:40:47",
+  "head": "aac1cb6916d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/OP.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_op2_ab.py"
+  ]
+ }
+}

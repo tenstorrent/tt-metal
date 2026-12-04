@@ -1010,3 +1010,28 @@
   `python3 /scratch/$USER/op1/tables.py /scratch/$USER/op1/survey.json`.
 - Gate: `measure --task OP.1 --part test` rc 0; `measure --task OP.1` rc 0 (reused); `gate OP.1 --check` PASS (255
   metrics, determinism 0). Report: results/OP.1_report.md.
+
+## OP.2 (fix 1): is 1x8k slower with FABRIC_PROGRAMS=mesh? No; nothing changed
+
+- Needs the full model (21 layers held) because the walls are only real on the served path; the device was opened once
+  and the model loaded once, on the resident runner. 7 requests on the held model: 3-5 min of device time in total.
+- New `tests/perf/test_op2_ab.py` (BATCH_SHARED):
+  - The ladder's 1x8k chunk, as `ladder_common.packed_ladder`'s harness: GluedChunk of one segment, PACKED=on,
+    PACKED_GLUED=on, slot 0, the real previous chunk untimed first.
+  - The sides OP2_SIDES (A per_chip, B mesh), interleaved: ABBA, or OP2_ORDER=shuffle for a seeded random order.
+  - Each timed run's wall and host enqueue.
+  - OP2_PROF real-time-profiled chunks a side: every ttnn.bringup.ds41 call's host us, device us (slowest chip) and
+    the device's idle gap before it.
+- Result (results/OP.2_report.md):
+  - 7 of 8 cells are noise (pooled 293/544 pairs mesh slower, p 0.08, +0.2 ms).
+  - Resumed 262,144 leaned toward mesh in fixed-order ABBA (74/120). It did not hold with a shuffled order: 72/144
+    pairs, +0.26 / -0.21 ms.
+  - The 1x8k walls are bimodal (DS41-500).
+  - Device ms and the merged kinds' device us a call are unchanged. Host is cut, as OP.1 found.
+- Locating it: a temporary FABRIC_PROGRAMS_ONE_SEG switch (window / snapshot kept per-chip on one-segment calls) was
+  measured and reverted. The brief says "if it is noise, change nothing".
+- Gotcha: the ladder's 1x8k (PACKED=on, a lone segment) never runs the gather engine, even at 1,024,000:
+  `single_gather.begin` is reached only from the PACKED=off single chunk (`model._sg_start`). The engine's 1M numbers
+  are OP.1's survey `single|1024000` (GE2.Cell, PACKED=off).
+- Per-chunk values (rule 20): none touched (no model change).
+- Re-run: results/OP.2_report.md "Re-run"; pooling script /scratch/$USER/op2/pool.py.
