@@ -262,6 +262,157 @@ def test_attn_sparsity_full(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(5400)
+def test_sparse_real_ab(mesh_device):
+    """Block-sparse attention (LP) on real inputs: the 10 s pipeline (real text, real weights) runs lossless to step
+    MAGI2_AB_STEP (default 50); there one CFG step runs lossless, then low precision with the dense ring, then low
+    precision with each MAGI2_A49_SPARSE entry ("tag=spec;...", ops_magi2.SparsePreviewAttention), each twice (the
+    second timed, untraced); outputs (video / audio, cond / uncond) PCC vs LP dense and vs lossless; mask densities."""
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import SparsePreviewAttention
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
+
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    ab_step = int(os.environ.get("MAGI2_AB_STEP", "50"))
+    specs = [item.split("=", 1) for item in os.environ.get("MAGI2_A49_SPARSE", "t4=tau:4;t6=tau:6;t8=tau:8").split(";")
+             if "=" in item]  # fmt: skip
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    pipe = Magi2Pipeline(mesh_device, _ckpt(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+    cache = os.environ.get("MAGI2_DIT_CACHE")
+    if not (cache and Magi2PreviewTransformer.cache_exists(cache)):
+        logger.info("no DiT cache on this node: loading the checkpoint (no cache written)")
+        cache = None
+    pipe.load_transformer(cache)
+    model = pipe.transformer
+    attns = [layer.attention for layer in model.block.layers]
+    lay = model.layout
+    helpers = {tag: SparsePreviewAttention(spec, mesh_device, lay.sp_axis, lay.tp_axis) for tag, spec in specs}
+    orig_fwd = model.forward_cfg
+    state = {"step": -1}
+    res = {"step": ab_step, "specs": dict(specs)}
+
+    def run(args, kwargs):
+        orig_fwd(*args, **kwargs)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        out = orig_fwd(*args, **kwargs)
+        ttnn.synchronize_device(mesh_device)
+        return time.time() - t0, [t.clone().float() for o in out for t in o]
+
+    def fwd(*args, **kwargs):
+        state["step"] += 1
+        if state["step"] < ab_step:
+            return orig_fwd(*args, **kwargs)
+        t_ll, ref_ll = run(args, kwargs)
+        res["lossless_s"] = round(t_ll, 4)
+        model.set_low_precision(**model.low_precision_env())
+        model.prepare_expert_weights()
+        t_lp, ref_lp = run(args, kwargs)
+        res["lp_dense_s"] = round(t_lp, 4)
+        res["lp_dense_pcc_vs_lossless"] = [round(_pcc(a, b), 6) for a, b in zip(ref_lp, ref_ll)]
+        logger.info(f"SPARSE AB {json.dumps(res)}")
+        for tag, helper in helpers.items():
+            try:
+                for a in attns:
+                    a.lp_sparse = helper
+                t, out = run(args, kwargs)
+                res[tag] = {"s": round(t, 4), "density_last": helper.density(),
+                            "pcc_vs_lp_dense": [round(_pcc(a, b), 6) for a, b in zip(out, ref_lp)],
+                            "pcc_vs_lossless": [round(_pcc(a, b), 6) for a, b in zip(out, ref_ll)]}  # fmt: skip
+            except Exception as e:  # noqa: BLE001 - recorded
+                res[tag] = f"err {type(e).__name__}: {str(e)[:300]}"
+            finally:
+                for a in attns:
+                    a.lp_sparse = None
+            logger.info(f"SPARSE AB {tag}: {json.dumps(res[tag], default=str)}")
+        t_lp2, _ = run(args, kwargs)
+        res["lp_dense_end_s"] = round(t_lp2, 4)
+        raise _Stop()
+
+    model.forward_cfg = fwd
+    try:
+        pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT, num_inference_steps=100, seed=SEED)
+    except _Stop:
+        pass
+    finally:
+        model.forward_cfg = orig_fwd
+    logger.info(f"SPARSE AB SUMMARY {json.dumps(res, default=str)}")
+    with open(os.path.join(out_dir, "sparse_real_ab.json"), "w") as f:
+        json.dump(res, f, indent=1, default=str)
+
+
+def _frame_of_block(g_blocks: torch.Tensor, r: int, sp: int, nb: int, frame_tokens: int, n_video: int) -> torch.Tensor:
+    """Global 64-block id (s * nb + b, device-aligned) -> latent frame of its first token (-1: not video)."""
+    s, b = g_blocks // nb, g_blocks % nb
+    tok = s * r + b * 64
+    return torch.where(tok < n_video, tok // frame_tokens, torch.full_like(tok, -1))
+
+
+def test_mask_study():
+    """Offline (no device): from test_attn_sparsity_full's maps (MAGI2_MAP_DIR), the mass a block mask drops, per call:
+    oracle top-rho (by the mean-row block mass), Sol-style proxy top-rho (pooled q . pooled k), and static temporal
+    windows (video Q blocks keep K blocks within +-T latent frames plus every non-video block; non-video Q blocks keep
+    all). Dropped mass: mean row (mean map) and an upper bound of the worst row (sum of worst-row masses)."""
+    map_dir = os.environ.get("MAGI2_MAP_DIR")
+    if not map_dir or not os.path.isdir(map_dir):
+        pytest.skip("set MAGI2_MAP_DIR")
+    frame_tokens = int(os.environ.get("MAGI2_FRAME_TOKENS", "1024"))
+    n_video = int(os.environ.get("MAGI2_N_VIDEO", str(56 * 1024)))
+    rhos = (0.0625, 0.125, 0.25, 0.5)
+    radii = (1, 2, 4, 8, 16)
+    out = []
+    for fn in sorted(os.listdir(map_dir)):
+        m = torch.load(os.path.join(map_dir, fn))
+        meta = m["meta"]
+        mx, mn = m["max"].float(), m["mean"].float()  # [H, nqb, nkb]
+        h_n, nqb, nkb = mn.shape
+        sp, r, win, off = meta["sp"], meta["rows"], meta["win"], meta["win_off"]
+        nb = nkb // sp
+        valid = mn.sum((0, 1)) > 0  # K blocks with any mass (valid)
+        nvalid = int(valid.sum())
+        rec = {"file": fn, **{k: meta[k] for k in ("step", "layer", "seq")}}
+
+        def dropped(keep):  # keep [H, nqb, nkb] bool
+            dm = (mn * ~keep).sum(-1)
+            dx = (mx * ~keep).sum(-1)
+            dens = float((keep & valid).float().sum(-1).mean()) / nvalid
+            return [round(dens, 4), float(f"{float(dm.mean()):.3g}"), float(f"{float(dm.amax()):.3g}"),
+                    float(f"{float(dx.amax()):.3g}")]  # fmt: skip
+
+        for name, score in (("oracle", mn), ("proxy", None)):
+            if score is None:
+                pq, pk = m["pooled_q"].float(), m["pooled_k"].float()  # [H, nqb, D], [H, sp, nb, D]
+                score = (pq @ pk.reshape(h_n, sp * nb, -1).transpose(1, 2)) * meta["scale"]
+            score = score.masked_fill(~valid, -float("inf"))
+            order = score.argsort(-1, descending=True)
+            for rho in rhos:
+                k = max(1, int(round(rho * nvalid)))
+                keep = torch.zeros_like(mn, dtype=torch.bool).scatter_(-1, order[..., :k], True)
+                rec[f"{name}_top{rho}"] = dropped(keep)
+        # static temporal windows
+        qb = torch.arange(nqb)
+        q_dev, q_i = qb // (win // 64), qb % (win // 64)
+        q_glob = q_dev * nb + off // 64 + q_i
+        fq = _frame_of_block(q_glob, r, sp, nb, frame_tokens, n_video)
+        fk = _frame_of_block(torch.arange(nkb), r, sp, nb, frame_tokens, n_video)
+        for t in radii:
+            keep2 = ((fq[:, None] - fk[None, :]).abs() <= t) | (fk[None, :] < 0) | (fq[:, None] < 0)
+            rec[f"window_t{t}"] = dropped(keep2[None].expand(h_n, -1, -1))
+        rec["sink_mean"] = float(m["sink"].float().mean())
+        out.append(rec)
+        logger.info(f"MASK STUDY {json.dumps(rec)}")
+    # mean over calls per method
+    keys = [k for k in out[0] if isinstance(out[0][k], list)]
+    summ = {k: [round(sum(o[k][i] for o in out) / len(out), 5) if i < 2 else max(o[k][i] for o in out) for i in range(4)]
+            for k in keys}  # fmt: skip
+    summ["_cols"] = ["density", "mean_drop (mean over calls)", "max mean-row drop (max)", "worst-row drop bound (max)"]
+    logger.info(f"MASK STUDY SUMMARY {json.dumps(summ)}")
+    with open(os.path.join(os.environ.get("MAGI2_OUTPUT", "."), "mask_study.json"), "w") as f:
+        json.dump({"summary": summ, "calls": out}, f, indent=1)
+
+
+@MESH
 @pytest.mark.timeout(1500)
 def test_sdpa_limits_full(mesh_device):
     """The dense ring SDPA at the full-size shape (one CFG sequence, 57,612 tokens, 24 heads x 128, SP 8 x TP 4,
@@ -305,8 +456,8 @@ def test_sdpa_limits_full(mesh_device):
     qa, wa = sdpa_auto_chunks(rows, heads // tp, g.x, g.y - 1, 512)
     pc, _, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=512, reserve="row", worker=(wa, g.y - 1) if wa else None)
 
-    def ring(qq=q, kk=k, vv=v, compute=hifi2, prog=pc, sk=sink):
-        return lambda: ops.ring_attention_with_sink(qq, kk, vv, sk, ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=tokens,  # noqa: E731
+    def ring(qq=q, kk=k, vv=v, compute=hifi2, prog=pc, sk=sink, n=tokens):
+        return lambda: ops.ring_attention_with_sink(qq, kk, vv, sk, ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=n,  # noqa: E731
                                                     scale=scale, program_config=prog, compute_kernel_config=compute,
                                                     ccl_core_grid_offset=off)  # fmt: skip
 
@@ -423,6 +574,32 @@ def test_sdpa_limits_full(mesh_device):
                     b8v = ccl.get_ag_ping_pong_buffer(v.shape, 2, SP_AXIS, dtype=ttnn.bfloat8_b)
                     c8 = lambda call=call, b8k=b8k, b8v=b8v: call(buf_k=b8k, buf_v=b8v, kk=kb8, vv=vb8)  # noqa: E731
                     record(name + "_bf8kv", lambda: timed(c8), compare="nosink" if dens == 1.0 else None)
+    # The model's block-sparse helper (ops_magi2.SparsePreviewAttention) vs the ring without sink: keep-all (tau
+    # huge: must match), tau 6; and at the uncond length (rows per device not a multiple of 64: padded path)
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import SparsePreviewAttention
+
+    gather = lambda x: lm.all_gather(ccl, x, dim=2, mesh_axis=SP_AXIS)  # noqa: E731
+    for n_tok in (tokens, int(os.environ.get("MAGI2_SDPA_TOKENS2", "58023"))):
+        if n_tok == tokens:
+            qq, kk, vv = q, k, v
+        else:
+            pad2 = -(-n_tok // (32 * sp)) * 32 * sp
+            qq, kk, vv = (tensor.from_torch(torch.randn(1, heads, pad2, d, generator=gen).bfloat16(), device=mesh_device,
+                                            mesh_axes=axes) for _ in range(3))  # fmt: skip
+        ref2 = tensor.to_torch(ring(qq, kk, vv, sk=None, n=n_tok)(), mesh_axes=axes).float()[:, :, sample]
+        for tag, spec in (("all", "tau:1000"), ("all_nopool", "tau:1000/pooled:0"), ("t6", "tau:6"), ("t3", "tau:3")):
+            name = f"helper_{tag}_n{n_tok}"
+            try:
+                helper = SparsePreviewAttention(spec, mesh_device, SP_AXIS, TP_AXIS)
+                call = lambda helper=helper, qq=qq, kk=kk, vv=vv: helper(  # noqa: E731
+                    qq, kk, vv, ccl_manager=ccl, logical_n=n_tok, scale=scale, compute_kernel_config=hifi2, gather=gather)
+                ms, y = timed(call)
+                out = tensor.to_torch(y, mesh_axes=axes).float()[:, :, sample]
+                res[name] = [round(ms, 3), round(_pcc(out, ref2), 6), helper.density()]
+            except Exception as e:  # noqa: BLE001 - recorded
+                res[name] = f"err {type(e).__name__}: {str(e)[:300]}"
+            logger.info(f"LIMITS {name}: {res[name]}")
     logger.info(f"LIMITS SUMMARY {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
     os.makedirs(out_dir, exist_ok=True)

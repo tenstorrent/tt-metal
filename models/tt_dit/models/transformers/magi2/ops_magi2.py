@@ -198,6 +198,117 @@ def ring_attention_with_sink(
     return out
 
 
+# ---------------------------------------------------------------- block-sparse preview attention (a49, LP)
+
+
+class SparsePreviewAttention:
+    """a49 (low precision only): the preview's full attention as Sol-Attn style block-sparse ring attention on
+    `sparse_ring_sdpa`, mask made on device per call. 64-token blocks, each device's rows padded to a multiple of 64
+    (padding rows marked by `block_counts`). Pooled (mean) q / k / v per block; proxy score of (Q block, K block) =
+    pooled q . pooled k * scale; a Q block keeps the K blocks whose proxy is within `tau` of its best (always its own
+    block); with `pooled` the other blocks enter the softmax as one pooled entry each (Sol-Attn), else they are
+    dropped. The attention sink is not applied (the op has none): lossy, measured against the dense path.
+    Settings "tau:6/pooled:1/kc:512/grid:11x10" (MAGI2_LP_SPARSE; any omitted key takes this default)."""
+
+    def __init__(self, spec: str, mesh_device, sp_axis: int, tp_axis: int):
+        kv = dict(item.split(":", 1) for item in spec.split("/") if ":" in item)
+        self.tau = float(kv.get("tau", "6"))
+        self.pooled = kv.get("pooled", "1") == "1"
+        self.k_chunk = int(kv.get("kc", "512"))
+        self.grid = tuple(int(a) for a in kv.get("grid", "11x10").split("x"))
+        self.mesh_device, self.sp_axis, self.tp_axis = mesh_device, sp_axis, tp_axis
+        self.sp = tuple(mesh_device.shape)[sp_axis]
+        self._geo: dict = {}
+        self.last_density = None
+
+    def _geometry(self, rows: int, n: int, heads: int):
+        key = (rows, n, heads)
+        if key in self._geo:
+            return self._geo[key]
+        sp, B = self.sp, SPARSE_BLOCK
+        nb = math.ceil(rows / B)
+        r64 = nb * B
+        nb_pad = TILE * math.ceil(nb / TILE)
+        counts = torch.zeros(sp, nb_pad, dtype=torch.int32)
+        avg = torch.zeros(sp, 1, nb_pad, r64)  # per device: pooled = avg @ x (mean over each block's real rows)
+        for s in range(sp):
+            real = (s * rows + torch.arange(rows)) < n
+            for b in range(nb):
+                c = int(real[b * B : min((b + 1) * B, rows)].sum())
+                counts[s, b] = c
+                if c:
+                    avg[s, 0, b, b * B : b * B + c] = 1.0 / c
+        dims = [None, None]
+        dims[self.sp_axis] = 0
+        dev = self.mesh_device
+        geo = {
+            "nb": nb, "r64": r64, "nb_pad": nb_pad,
+            "counts": _replicated(counts.view(1, 1, 1, sp * nb_pad), dev, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            "avg": ttnn.from_torch(avg.expand(-1, heads, -1, -1).contiguous(), dtype=ttnn.bfloat16,
+                                   layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims)),
+            # proxy bias: 0 for real K blocks, -inf-ish for empty / padding blocks (all devices alike)
+            "kbias": _replicated(torch.where(counts.view(1, 1, 1, -1) > 0, 0.0, -1.0e9).float(), dev, ttnn.float32),
+            # own block: local Q block b of device s <-> global column s * nb_pad + b
+            "diag": ttnn.from_torch(
+                torch.stack([torch.nn.functional.pad(torch.eye(nb_pad), (s * nb_pad, (sp - 1 - s) * nb_pad))
+                             for s in range(sp)]).view(sp, 1, nb_pad, sp * nb_pad).expand(-1, heads, -1, -1).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims)),
+        }  # fmt: skip
+        self._geo[key] = geo
+        return geo
+
+    def __call__(self, q, k, v, *, ccl_manager, logical_n: int, scale: float, compute_kernel_config,
+                 gather) -> ttnn.Tensor:  # fmt: skip
+        """q / k / v [1, H, rows, D] (one sequence's rows on this device). `gather(x)`: all-gather over SP, dim 2."""
+        heads, rows, d = q.shape[1], q.shape[2], q.shape[3]
+        geo = self._geometry(rows, logical_n, heads)
+        r64 = geo["r64"]
+        if r64 != rows:
+            pad = [(0, 0), (0, 0), (0, r64 - rows), (0, 0)]
+            q, k, v = (ttnn.pad(t, pad, 0.0) for t in (q, k, v))
+        hifi = _hifi4(self.mesh_device)
+        mm = lambda a, b, dt=ttnn.bfloat16: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=hifi)  # noqa: E731
+        pq, pk = mm(geo["avg"], q), mm(geo["avg"], k, k.dtype)  # [1, H, nb_pad, D]; pooled K / V in K's dtype
+        pk_all = gather(pk)  # [1, H, sp * nb_pad, D]
+        s = ttnn.matmul(pq, pk_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=hifi)
+        s = ttnn.add(ttnn.multiply(s, scale), geo["kbias"])
+        keep = ttnn.ge(s, ttnn.subtract(ttnn.max(s, dim=-1, keepdim=True), self.tau))
+        keep = ttnn.maximum(ttnn.typecast(keep, ttnn.bfloat16), geo["diag"])
+        mask = ttnn.to_layout(ttnn.typecast(keep, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+        kw = {}
+        if self.pooled:
+            kw = {"pooled_k": pk_all, "pooled_v": gather(mm(geo["avg"], v, v.dtype))}
+        ag_k = ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis, dtype=k.dtype)
+        ag_v = ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis, dtype=v.dtype)
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        prog = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(*self.grid),
+                                      q_chunk_size=SPARSE_BLOCK, k_chunk_size=self.k_chunk, exp_approx_mode=False)  # fmt: skip
+        out = ttnn.transformer.sparse_ring_sdpa(
+            q, k, v, mask, persistent_output_buffer_k=ag_k, persistent_output_buffer_v=ag_v,
+            logical_n=self.sp * r64, program_config=prog, compute_kernel_config=compute_kernel_config, dim=2,
+            multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(self.sp_axis),
+            num_links=ccl_manager.num_links, cluster_axis=self.sp_axis, mesh_device=self.mesh_device,
+            topology=ccl_manager.topology, subdevice_id=ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=(grid.x - 1, 0), use_column_major_ccl=True, block_size=SPARSE_BLOCK,
+            block_counts=geo["counts"], scale=scale, **kw)  # fmt: skip
+        self._last_keep, self._last_geo = keep, geo
+        if r64 != rows:
+            out = ttnn.slice(out, [0, 0, 0, 0], [1, heads, rows, d])
+        return out
+
+    def density(self) -> float | None:
+        """Kept fraction of the last call's mask (host sync; diagnostics)."""
+        keep = getattr(self, "_last_keep", None)
+        if keep is None:
+            return None
+        geo = self._last_geo
+        t = ttnn.to_torch(ttnn.get_device_tensors(keep)[0]).float()[0]  # [H, nb_pad, sp * nb_pad], device 0
+        real = (ttnn.to_torch(ttnn.get_device_tensors(geo["counts"])[0]).view(-1) > 0)
+        return float(t[:, : geo["nb"]][..., real].mean())
+
+
 # ---------------------------------------------------------------- activation
 
 
