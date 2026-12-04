@@ -8,6 +8,7 @@ GPTQ dense weights are read by every build (prefill and decode)."""
 
 import json
 import os
+import pathlib
 import types
 
 import pytest
@@ -165,11 +166,16 @@ def test_read_only_and_old_markers(tmp_path, monkeypatch):
     assert a.weight_cache_is_complete("bf8")
     monkeypatch.delenv(DENSE)
     assert not a.weight_cache_is_complete("bf8")
-    marker.chmod(0o444)
-    try:
-        before = marker.read_text()
-        a.mark_weight_cache_complete("bf8")  # logs a warning, writes nothing
-        assert marker.read_text() == before
-        assert not a.weight_cache_is_complete("bf8")
-    finally:
-        marker.chmod(0o644)
+    # a read-only marker: its write raises PermissionError (not chmod 0o444, which root, as in CI, writes through)
+    write_text = pathlib.Path.write_text
+
+    def read_only(path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError(13, "Permission denied", str(path))
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "write_text", read_only)
+    before = marker.read_text()
+    a.mark_weight_cache_complete("bf8")  # logs a warning, writes nothing
+    assert marker.read_text() == before
+    assert not a.weight_cache_is_complete("bf8")
