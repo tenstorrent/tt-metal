@@ -150,20 +150,28 @@ def compare(dev: dict, ref: dict) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # device
 # ---------------------------------------------------------------------------------------------------------------------
-def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True):
+def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=8):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import x_tensor
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import ArOut, FarSink
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import add_moe
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import ROUTER_CORES, add_moe
 
     b = MkBuilder(mesh, batch=B, probe=probe)
     xt = x_tensor(mesh, torch.zeros(B, H), b.tr)
     xf = b.add(XFeed("x", PRODUCER, H, x_dram=xt))
     v = 2048 if B > 16 else 64 * B
     res = b.l1_sharded([SINK], [1, 64 * v // 4], "u32")
-    m = add_moe(b, mw, xf, ArOut([SINK], res, sem_key="moe_res"), ids_stored=ids_stored, xp_wdtype=wdtype)
+    m = add_moe(
+        b,
+        mw,
+        xf,
+        ArOut([SINK], res, sem_key="moe_res"),
+        ids_stored=ids_stored,
+        xp_wdtype=wdtype,
+        router_cores=ROUTER_CORES[:n_router],
+    )
     sink = b.add(FarSink("sink", m.ar, SINK))
     prog = b.build()
 
@@ -227,7 +235,7 @@ def gold(layer):
     return d.get("decode", d)
 
 
-def run(mesh, layer, batches, *, wdtype, mhz, iters):
+def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=8):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
@@ -254,7 +262,7 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters):
                 refs = [(f"step{s}", sl(gref, s), sl(ref8, s), gx[s : s + 1]) for s in range(8)]
             else:
                 refs = [("8users", gref, ref8, gx)]
-        b, prog, m, sink, res, set_x = build(mesh, mw, B, ids_stored=ids_stored, wdtype=wdtype)
+        b, prog, m, sink, res, set_x = build(mesh, mw, B, ids_stored=ids_stored, wdtype=wdtype, n_router=n_router)
         per = []
         for tag, gr, rf, x in refs:
             set_x(x)
@@ -287,7 +295,7 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters):
         rb = m.router.dram_bytes
         nu = statistics.median(p["n_union"] for p in per)
         xb = nu * 96 * 8 * tb
-        summary = dict(layer=layer, B=B, wdtype=wdtype, router_bytes=rb, router_floor_us=rb / 512e3,
+        summary = dict(layer=layer, B=B, wdtype=wdtype, n_router=n_router, parts=m.select.P, router_bytes=rb, router_floor_us=rb / 512e3,
                        xp_bytes_median=xb, xp_floor_us=xb / 512e3,
                        us={k: statistics.median(p["us"][k] for p in per) for k in per[0]["us"]},
                        xp_stream_gbps=statistics.median(p["n_union"] * 96 * 8 * tb / p["us"]["stream"] / 1e3
@@ -312,6 +320,7 @@ def main():
     ap.add_argument("--iters", type=int, default=3)
     ap.add_argument("--mhz", type=float, default=1350.0)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--n-router", type=int, default=8, help="router cores (2 workers each)")
     a = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
@@ -319,7 +328,7 @@ def main():
     out = []
     try:
         for layer in a.layers:
-            out += run(mesh, layer, a.batches, wdtype=a.wdtype, mhz=a.mhz, iters=a.iters)
+            out += run(mesh, layer, a.batches, wdtype=a.wdtype, mhz=a.mhz, iters=a.iters, n_router=a.n_router)
             gc.collect()
     finally:
         close_mesh(mesh)

@@ -36,7 +36,9 @@ SH_ID = 256  # the shared expert's id in the experts stage
 TB_WORDS = 544  # top-k buffer words (ids 256 | weights 256 | sg 32)
 N_EXPERTS = 256
 # router cores (logical, outside the reader rectangles; workers live in columns 3-6 and 10)
-DEFAULT_ROUTER_CORES = ((3, 0), (3, 1), (3, 2), (3, 3), (5, 0), (5, 1), (5, 2), (5, 3))
+ROUTER_CORES = ((3, 0), (3, 1), (3, 2), (3, 3), (5, 0), (5, 1), (5, 2), (5, 3),
+                (3, 5), (3, 6), (3, 7), (3, 8), (5, 5), (5, 6), (5, 7), (5, 8))  # fmt: skip
+DEFAULT_ROUTER_CORES = ROUTER_CORES[:8]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
