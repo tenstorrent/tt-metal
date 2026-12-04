@@ -414,7 +414,6 @@ def main():
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
                     help="golden case per kernel path: digits prologue kernel, mask tiles (11 = all kernels)")  # fmt: skip
-    ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument(
         "--rand-mask-tiles",
         type=int,
