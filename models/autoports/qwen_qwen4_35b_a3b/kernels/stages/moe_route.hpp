@@ -21,53 +21,106 @@ f32_word(uint32_t r, uint32_t c, uint32_t tr) {  // word of element (r, c) of an
 }
 }  // namespace qmk_moe
 
-// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, DONE_SEM, DBG (probe marks 20-23).
-// runtime args at RT: LBUF address, TBUF address, first row, leader noc x, leader noc y
+// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, P, OWN_SEM, DONE_SEM, DBG (marks 20-23).
+// runtime args at RT: LBUF address, TBUF address, row, leader noc (x, y), part, row owner noc (x, y), owner PART sem.
+//   P == 1: rows row, row + STEP, ... (whole rows per worker).
+//   P > 1:  one task per worker: (row, part) scans logits [256 part / P, 256 (part + 1) / P); parts > 0 send their
+//           sorted top-8 (keys | ids, 64 B at word 1024 + 16 (row P + part) of TBUF) to the row owner (part 0) and
+//           increment its OWN_SEM; the last part also computes sg; the owner merges the P lists and finalises.
 template <class C>
 FORCE_INLINE void moe_route() {
     const uint32_t lbuf = get_arg_val<uint32_t>(C::RT + 0);
     const uint32_t tbuf = get_arg_val<uint32_t>(C::RT + 1);
     const uint32_t row0 = get_arg_val<uint32_t>(C::RT + 2);
     const uint32_t lx = get_arg_val<uint32_t>(C::RT + 3), ly = get_arg_val<uint32_t>(C::RT + 4);
+    const uint32_t part = get_arg_val<uint32_t>(C::RT + 5);
+    const uint32_t ox = get_arg_val<uint32_t>(C::RT + 6), oy = get_arg_val<uint32_t>(C::RT + 7);
+    const uint32_t osem = get_arg_val<uint32_t>(C::RT + 8);
     qmk::sem_wait_ge(C::LG_SEM, C::LG_TARGET);
     invalidate_l1_cache();
     if constexpr (C::DBG) {
         qmk::mark(20);  // logits landed
     }
-    volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lbuf);
     volatile tt_l1_ptr uint32_t* tb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tbuf);
     constexpr uint32_t TW = C::LTB / 4;
-    for (uint32_t r = row0; r < C::BATCH; r += C::STEP) {
-        uint32_t ids[qmk_moe::TOPK], wts[qmk_moe::TOPK];
-        const uint32_t o0 = qmk_moe::f32_word(r, 0, C::TR), o1 = qmk_moe::f32_word(r, 16, C::TR);
-        const uint32_t o[2] = {o0, o1};
-        qmk_moe::topk8(
-            [&](uint32_t sg) { return reinterpret_cast<const uint32_t*>(lbuf) + (sg >> 1) * TW + o[sg & 1]; },
-            16,
-            ids,
-            wts,
-            [&](uint32_t) {
-                if constexpr (C::DBG) {
-                    qmk::mark(23);  // the scan
-                }
-            });
+    const uint32_t* lg = reinterpret_cast<const uint32_t*>(lbuf);
+    auto put = [&](uint32_t w, uint32_t bytes) {  // TBUF words [w, w + bytes / 4) -> the leader's
+        noc_async_write(tbuf + 4 * w, get_noc_addr(lx, ly, tbuf + 4 * w), bytes);
+    };
+    auto finish = [&](uint32_t r, const qmk_moe::Top8& t) {  // ids + weights of row r -> the leader
+        uint32_t wts[qmk_moe::TOPK];
+        t.weights(wts);
+        for (uint32_t k = 0; k < qmk_moe::TOPK; ++k) {
+            tb[r * qmk_moe::TOPK + k] = t.id[k];
+            tb[256 + r * qmk_moe::TOPK + k] = wts[k];
+        }
         if constexpr (C::DBG) {
             qmk::mark(21);  // top-8 + weights of the row
         }
-        for (uint32_t k = 0; k < qmk_moe::TOPK; ++k) {
-            tb[r * qmk_moe::TOPK + k] = ids[k];
-            tb[256 + r * qmk_moe::TOPK + k] = wts[k];
-        }
-        tb[512 + r] = qmk_moe::sigmoid_bits(lg[8 * TW + o0]);
+        put(r * qmk_moe::TOPK, 32);
+        put(256 + r * qmk_moe::TOPK, 32);
+    };
+    auto sigmoid = [&](uint32_t r) {
+        tb[512 + r] = qmk_moe::sigmoid_bits(lg[8 * TW + qmk_moe::f32_word(r, 0, C::TR)]);
         if constexpr (C::DBG) {
             qmk::mark(22);  // sigmoid
         }
-        noc_async_write(tbuf + 32 * r, get_noc_addr(lx, ly, tbuf + 32 * r), 32);
-        noc_async_write(tbuf + 1024 + 32 * r, get_noc_addr(lx, ly, tbuf + 1024 + 32 * r), 32);
-        noc_async_write(tbuf + 2048 + 4 * r, get_noc_addr(lx, ly, tbuf + 2048 + 4 * r), 4);
+        put(512 + r, 4);
+    };
+    auto seg_of = [&](uint32_t r) {
+        const uint32_t o0 = qmk_moe::f32_word(r, 0, C::TR), o1 = qmk_moe::f32_word(r, 16, C::TR);
+        return [=](uint32_t sg) { return lg + (sg >> 1) * TW + ((sg & 1) ? o1 : o0); };
+    };
+    bool signal = true;
+    if constexpr (C::P == 1) {
+        for (uint32_t r = row0; r < C::BATCH; r += C::STEP) {
+            qmk_moe::Top8 t;
+            t.scan(seg_of(r), 0, 16);
+            if constexpr (C::DBG) {
+                qmk::mark(23);  // the scan
+            }
+            finish(r, t);
+            sigmoid(r);
+        }
+    } else {
+        constexpr uint32_t SP = 16 / C::P;
+        const uint32_t r = row0;
+        qmk_moe::Top8 t;
+        t.scan(seg_of(r), part * SP, part * SP + SP);
+        if constexpr (C::DBG) {
+            qmk::mark(23);  // the scan
+        }
+        const uint32_t cw = 1024 + 16 * r * C::P;  // the row's candidate lists in TBUF (words)
+        if (part > 0) {
+            for (uint32_t j = 0; j < qmk_moe::TOPK; ++j) {
+                tb[cw + 16 * part + j] = t.key[j];
+                tb[cw + 16 * part + 8 + j] = t.id[j];
+            }
+            const uint32_t a = tbuf + 4 * (cw + 16 * part);
+            noc_async_write(a, get_noc_addr(ox, oy, a), 64);
+            noc_async_write_barrier();
+            qmk::sem_inc(ox, oy, osem);
+            if (part == C::P - 1) {
+                sigmoid(r);
+            } else {
+                signal = false;
+            }
+        } else {
+            qmk::sem_wait_ge(C::OWN_SEM, C::P - 1);
+            invalidate_l1_cache();
+            qmk_moe::Top8 m;
+            qmk_moe::merge8(
+                C::P,
+                [&](uint32_t p, uint32_t j) { return p == 0 ? t.key[j] : tb[cw + 16 * p + j]; },
+                [&](uint32_t p, uint32_t j) { return p == 0 ? t.id[j] : tb[cw + 16 * p + 8 + j]; },
+                m);
+            finish(r, m);
+        }
     }
     noc_async_write_barrier();
-    qmk::sem_inc(lx, ly, C::DONE_SEM);
+    if (signal) {
+        qmk::sem_inc(lx, ly, C::DONE_SEM);
+    }
     qmk::mark(C::MARK);
 }
 #endif

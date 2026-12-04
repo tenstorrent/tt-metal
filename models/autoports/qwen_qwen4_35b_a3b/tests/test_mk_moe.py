@@ -42,7 +42,13 @@ def _shim():
         f.write('#include "moe_math.hpp"\n'
                 'extern "C" void route(const uint32_t* lg, uint32_t n, uint32_t* ids, uint32_t* wts) {\n'
                 '    qmk_moe::topk8([&](uint32_t s) { return lg + 16 * s; }, n / 16, ids, wts); }\n'
-                'extern "C" uint32_t sig(uint32_t z) { return qmk_moe::sigmoid_bits(z); }\n')  # fmt: skip
+                'extern "C" uint32_t sig(uint32_t z) { return qmk_moe::sigmoid_bits(z); }\n'
+                'extern "C" void route_split(const uint32_t* lg, uint32_t np, uint32_t* ids, uint32_t* wts) {\n'
+                '    qmk_moe::Top8 part[16]; const uint32_t sp = 16 / np;\n'
+                '    for (uint32_t p = 0; p < np; ++p) part[p].scan([&](uint32_t s) { return lg + 16 * s; }, p * sp, p * sp + sp);\n'
+                '    qmk_moe::Top8 t; qmk_moe::merge8(np, [&](uint32_t p, uint32_t j) { return part[p].key[j]; },\n'
+                '        [&](uint32_t p, uint32_t j) { return part[p].id[j]; }, t);\n'
+                '    for (uint32_t j = 0; j < 8; ++j) ids[j] = t.id[j]; t.weights(wts); }\n')  # fmt: skip
     so = os.path.join(d, "shim.so")
     subprocess.check_call(["g++", "-O2", "-shared", "-fPIC", f"-I{KST}", src, "-o", so])
     lib = ctypes.CDLL(so)
@@ -67,6 +73,11 @@ def test_router_math_host():
         if t % 7 == 0:
             lg[rng.integers(0, 256, 20)] = lg[5]  # ties
         ids, w = host_route(lib, lg)
+        for np_ in (2, 4, 8, 16):  # column-split scan + merge == the one-pass scan, bit for bit
+            i2, w2 = np.zeros(8, np.uint32), np.zeros(8, np.uint32)
+            p = lambda a: a.ctypes.data_as(ctypes.c_void_p)  # noqa: E731
+            lib.route_split(p(np.ascontiguousarray(lg).view(np.uint32)), np_, p(i2), p(w2))
+            assert list(i2) == list(ids) and np.array_equal(w2.view(np.float32), w), (t, np_)
         order = sorted(range(256), key=lambda i: (-float(lg[i]), i))[:8]  # documented order: value desc, id asc
         assert list(ids) == order, (t, ids, order)
         v = lg[order].astype(np.float64)
@@ -193,14 +204,14 @@ def timing(b, prog, m, sink, mhz):
         feed_end = lambda st: max(mk(st.core, r, st) for r in st.groups)  # noqa: E731
         t_x = feed_end(xs)
         t_mv = max(mk(c, "nc", m.router) for c in rd)
-        t_sel = max(mk(c, r, m.select) for c, r in m.workers)
+        t_sel = max(mk(c, r, m.select) for c, r in m.select.active(b))
         t_tk = feed_end(m.topk)
         t_st = max(mk(c, "br", m.experts) for c in rd)
         t_xp = max(mk(c, "nc", m.experts) for c in rd)
         t_sk = mk(sink.core, "nc", sink)
         us = lambda a, z: (z - a) / mhz  # noqa: E731
         if os.environ.get("QMK_MOE_DBG"):
-            c0, r0 = m.workers[0]
+            c0, r0 = m.select.active(b)[0]
             dbg = [us(t_mv, int(rows[c0][{"br": 0, "nc": 32}[r0] + i])) for i in (20, 23, 21, 22)]
             print(f"  chip{chip}: t0 {t0} x {us(t0, t_x):.1f} mv {us(t0, t_mv):.1f} sel {us(t0, t_sel):.1f} "
                   f"(worker0 after mv: landed {dbg[0]:.1f} scan {dbg[1]:.1f} top8 {dbg[2]:.1f} sig {dbg[3]:.1f}) topk {us(t0, t_tk):.1f} "

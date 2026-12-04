@@ -124,15 +124,19 @@ def unpack_topk(words: torch.Tensor, B: int):
 # ---------------------------------------------------------------------------------------------------------------------
 class RouterSelect(Stage):
     """top-8 + weights + shared gate on the router cores (kernels/stages/moe_route.hpp). mv: the router Matvec (its
-    OutL1 lands the [TR, 288] fp32 logits in lbuf on every router core); workers: (core, "nc" | "br") pairs, rows dealt
-    round robin; tbuf: u32 [544] on every router core (the leader = cores[0] gathers the rows)."""
+    OutL1 lands the [TR, 288] fp32 logits in lbuf on every router core); workers: (core, "nc" | "br") pairs; tbuf: u32
+    [TB_WORDS + 256] on every router core (the leader = cores[0] gathers the rows; words 1024.. hold the candidate
+    lists of split rows). Work split: P = the largest of 16 / 8 / 4 / 2 / 1 with B * P <= workers: P > 1 splits each
+    row's 256 logits over P workers (the DM RISCs' L1 loads cost ~20 cycles: a 256-logit scan is ~4 us), whose sorted
+    top-8 lists the row's owner merges; P = 1 deals whole rows round robin."""
 
     headers = ("stages/moe_math.hpp", "stages/moe_route.hpp")
 
-    def __init__(self, name, mv: Matvec, cores, lbuf, tbuf, workers):
+    def __init__(self, name, mv: Matvec, cores, lbuf, tbuf, workers, parts: int | None = None):
         self.name, self.mv, self.cores = name, mv, [tuple(c) for c in cores]
         self.lbuf, self.tbuf, self.workers = lbuf, tbuf, workers
         self.leader = self.cores[0]
+        self.parts_req = parts
 
     def setup(self, b: MkBuilder):
         self.roles = {}
@@ -141,25 +145,45 @@ class RouterSelect(Stage):
             if role not in b.roles:
                 b.role(role, [c])
             self.roles[c] = role
+        B, W = b.batch, len(self.workers)
+        self.P = self.parts_req or next(p for p in (16, 8, 4, 2, 1) if B * p <= W or p == 1)
+        if self.P > 1 and B * self.P > W:
+            raise ValueError(f"{self.name}: {B} rows x {self.P} parts > {W} workers")
         self.lg_sem = b.sem(self.mv.out.sem_key, self.cores)
+        self.part_sem = {r: b.sem(("rt_part", self.name, r), self.cores) for r in ("nc", "br")}
         self.done_key = ("rt_done", self.name)
         self.done_sem = b.sem(self.done_key, [self.leader])
-        self.done_target = b.sem_add(self.done_key, self.leader, len(self.workers))
+        # signals to the leader: one per worker (P = 1), else per row the owner and the last part (sg)
+        n = len(self.workers) if self.P == 1 else B * (2 if self.P > 1 else 1)
+        self.done_target = b.sem_add(self.done_key, self.leader, n)
 
     def tensors(self):
         return [self.lbuf, self.tbuf]
 
     def calls(self, b: MkBuilder):
-        tr = b.tr
+        tr, P = b.tr, self.P
         lead = b.noc_xy(self.leader)
         out = []
         for w, (core, risc) in enumerate(self.workers):
+            if P == 1:
+                row, part, owner = w, 0, (core, risc)
+            else:
+                row, part = divmod(w, P)
+                if row >= b.batch:
+                    continue
+                owner = self.workers[row * P]
             consts = dict(LG_SEM=self.lg_sem, LG_TARGET=self.mv.out.targets[core], TR=tr,
-                          LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), DONE_SEM=self.done_sem,
+                          LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), P=P,
+                          OWN_SEM=self.part_sem[risc], DONE_SEM=self.done_sem,
                           DBG=int(os.environ.get("QMK_MOE_DBG", "0")))  # fmt: skip
-            rt = [self.lbuf.buffer_address(), self.tbuf.buffer_address(), w, *lead]
+            rt = [self.lbuf.buffer_address(), self.tbuf.buffer_address(), row, *lead, part, *b.noc_xy(owner[0]),
+                  self.part_sem[owner[1]]]  # fmt: skip
             out.append(Call(self.roles[core], risc, "moe_route", consts, rt=lambda chip, c, rt=rt: rt))
         return out
+
+    def active(self, b):
+        """the (core, risc) workers that run"""
+        return self.workers if self.P == 1 else self.workers[: b.batch * self.P]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -233,19 +257,20 @@ class Moe:
 def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: str = "moe",
             router_cores=DEFAULT_ROUTER_CORES, n_router: int | None = None, xp_wdtype: str = "bf8",
             router_wdtype: str = "bf16", router_fidelity: str = "hifi4", ids_stored=None, sched: str = "auto",
+            parts: int | None = None,
             **xp_kw) -> Moe:  # fmt: skip
     """router matvec -> selection -> top-k feed -> experts (+ shared) -> all-reduce into ar_out"""
     m = Moe()
     B, tr = b.batch, b.tr
-    R = n_router or max(1, min(len(router_cores), -(-B // 2)))
+    R = n_router or len(router_cores)
     cores = [tuple(c) for c in router_cores[:R]]
-    workers = [(c, r) for c in cores for r in ("nc", "br")][: min(B, 2 * R)]
+    workers = [(c, r) for c in cores for r in ("nc", "br")]
     m.lbuf = b.l1_sharded(cores, [tr, 9 * TILE], "fp32", tile_rows=tr)
-    m.tbuf = b.l1_sharded(cores, [1, TB_WORDS], "u32")
+    m.tbuf = b.l1_sharded(cores, [1, 1024 + 256], "u32")  # top-k buffer | candidate lists of split rows
     lg = OutL1(cores, m.lbuf, f"{name}_lg")
     m.router = b.add(Matvec(f"{name}_router", mw.wr, xfeed, wdtype=router_wdtype, out_dtype="fp32", out=lg,
                             fidelity=router_fidelity))  # fmt: skip
-    m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers))
+    m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers, parts=parts))
     m.topk = b.add(MoeTopkFeed(f"{name}_topk", cores[0], buf=m.tbuf, in_key=m.select.done_key,
                                in_target=m.select.done_target))  # fmt: skip
     m.ar = FabricAllReduceStage(f"{name}_ar", ar_out, sched=sched)

@@ -127,60 +127,102 @@ struct NoMark {
     void operator()(uint32_t) const {}
 };
 
-// top-8 of 16 * nseg logits (fp32 bits; seg(s) -> pointer to the 16 contiguous logits of ids 16 s .. 16 s + 15),
-// descending, ties -> lower id first; then the renormalised softmax weights (fp32 bits). mark(0) after the scan.
-template <class Seg, class Mark = NoMark>
-inline void topk8(Seg seg, uint32_t nseg, uint32_t* ids, uint32_t* wts, Mark mark = Mark()) {
+// running top-8 (key = okey of the logit, descending; ties -> the earlier = lower id first)
+struct Top8 {
     uint32_t key[TOPK] = {0, 0, 0, 0, 0, 0, 0, 0};  // every real key is > 0: the first 8 always enter
+    uint32_t id[TOPK] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t thr = 0;
-    auto insert = [&](uint32_t k, uint32_t id) {
+    inline void insert(uint32_t k, uint32_t i) {
         if (k > thr) {  // equal to the 8th: the earlier (lower) id stays
             uint32_t q = TOPK - 1;
             while (q > 0 && key[q - 1] < k) {  // strictly smaller ones move down (equal ones stay ahead)
                 key[q] = key[q - 1];
-                ids[q] = ids[q - 1];
+                id[q] = id[q - 1];
                 --q;
             }
             key[q] = k;
-            ids[q] = id;
+            id[q] = i;
             thr = key[TOPK - 1];
         }
-    };
-    for (uint32_t s = 0; s < nseg; ++s) {
-        const uint32_t* p = seg(s);
-        for (uint32_t c = 0; c < 16; c += 8) {
-            // 8 loads issued back to back (the L1 load latency of the data-movement RISCs dominates a 1-by-1 loop),
-            // one compare against the 8th for the group, element by element only when one of them enters
-            const uint32_t k0 = okey(p[c]), k1 = okey(p[c + 1]), k2 = okey(p[c + 2]), k3 = okey(p[c + 3]);
-            const uint32_t k4 = okey(p[c + 4]), k5 = okey(p[c + 5]), k6 = okey(p[c + 6]), k7 = okey(p[c + 7]);
-            const uint32_t m01 = k0 > k1 ? k0 : k1, m23 = k2 > k3 ? k2 : k3;
-            const uint32_t m45 = k4 > k5 ? k4 : k5, m67 = k6 > k7 ? k6 : k7;
-            const uint32_t m03 = m01 > m23 ? m01 : m23, m47 = m45 > m67 ? m45 : m67;
-            if ((m03 > m47 ? m03 : m47) > thr) {
-                const uint32_t id = 16 * s + c;
-                insert(k0, id);
-                insert(k1, id + 1);
-                insert(k2, id + 2);
-                insert(k3, id + 3);
-                insert(k4, id + 4);
-                insert(k5, id + 5);
-                insert(k6, id + 6);
-                insert(k7, id + 7);
+    }
+    // logits of segments [s0, s1) (seg(s) -> pointer to the 16 contiguous logits of ids 16 s .. 16 s + 15)
+    template <class Seg>
+    inline void scan(Seg seg, uint32_t s0, uint32_t s1) {
+        for (uint32_t s = s0; s < s1; ++s) {
+            const uint32_t* p = seg(s);
+            for (uint32_t c = 0; c < 16; c += 8) {
+                // 8 loads back to back (the data-movement RISCs' L1 load latency dominates a 1-by-1 loop), one
+                // compare against the 8th for the group, element by element only when one of them enters
+                const uint32_t k0 = okey(p[c]), k1 = okey(p[c + 1]), k2 = okey(p[c + 2]), k3 = okey(p[c + 3]);
+                const uint32_t k4 = okey(p[c + 4]), k5 = okey(p[c + 5]), k6 = okey(p[c + 6]), k7 = okey(p[c + 7]);
+                const uint32_t m01 = k0 > k1 ? k0 : k1, m23 = k2 > k3 ? k2 : k3;
+                const uint32_t m45 = k4 > k5 ? k4 : k5, m67 = k6 > k7 ? k6 : k7;
+                const uint32_t m03 = m01 > m23 ? m01 : m23, m47 = m45 > m67 ? m45 : m67;
+                if ((m03 > m47 ? m03 : m47) > thr) {
+                    const uint32_t i = 16 * s + c;
+                    insert(k0, i);
+                    insert(k1, i + 1);
+                    insert(k2, i + 2);
+                    insert(k3, i + 3);
+                    insert(k4, i + 4);
+                    insert(k5, i + 5);
+                    insert(k6, i + 6);
+                    insert(k7, i + 7);
+                }
             }
         }
     }
+    // the renormalised softmax weights of the 8 (fp32 bits)
+    inline void weights(uint32_t* wts) const {
+        F e[TOPK];
+        uint64_t sum = 0;
+        const int32_t q0 = to_q24(from_key(key[0]));
+        for (uint32_t j = 0; j < TOPK; ++j) {
+            e[j] = exp_f(static_cast<int64_t>(to_q24(from_key(key[j]))) - q0);
+            sum += q60(e[j]);
+        }
+        const Recip rc = recip(from_q60(sum));
+        for (uint32_t j = 0; j < TOPK; ++j) {
+            wts[j] = ratio_bits(e[j], rc);
+        }
+    }
+};
+
+// merge of np sorted top-8 lists of consecutive id ranges (list p: keyp(p, j), idp(p, j), j < 8): the top 8 overall,
+// ties -> the lower list (= the lower id). Reads np + 8 heads.
+template <class KeyP, class IdP>
+inline void merge8(uint32_t np, KeyP keyp, IdP idp, Top8& out) {
+    uint32_t pos[16], head[16];
+    for (uint32_t p = 0; p < np; ++p) {
+        pos[p] = 0;
+        head[p] = keyp(p, 0);
+    }
+    for (uint32_t j = 0; j < TOPK; ++j) {
+        uint32_t b = 0;
+        for (uint32_t p = 1; p < np; ++p) {
+            if (head[p] > head[b]) {
+                b = p;
+            }
+        }
+        out.key[j] = head[b];
+        out.id[j] = idp(b, pos[b]);
+        ++pos[b];
+        head[b] = pos[b] < TOPK ? keyp(b, pos[b]) : 0;
+    }
+    out.thr = out.key[TOPK - 1];
+}
+
+// top-8 of 16 * nseg logits, descending, ties -> lower id first; then the renormalised softmax weights (fp32 bits).
+// mark(0) after the scan.
+template <class Seg, class Mark = NoMark>
+inline void topk8(Seg seg, uint32_t nseg, uint32_t* ids, uint32_t* wts, Mark mark = Mark()) {
+    Top8 t;
+    t.scan(seg, 0, nseg);
     mark(0);
-    F e[TOPK];
-    uint64_t sum = 0;
-    const int32_t q0 = to_q24(from_key(key[0]));
     for (uint32_t j = 0; j < TOPK; ++j) {
-        e[j] = exp_f(static_cast<int64_t>(to_q24(from_key(key[j]))) - q0);
-        sum += q60(e[j]);
+        ids[j] = t.id[j];
     }
-    const Recip rc = recip(from_q60(sum));
-    for (uint32_t j = 0; j < TOPK; ++j) {
-        wts[j] = ratio_bits(e[j], rc);
-    }
+    t.weights(wts);
 }
 
 // sigmoid(z), z as fp32 bits -> fp32 bits
