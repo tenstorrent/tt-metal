@@ -20,6 +20,7 @@
 #include "ops/qkv_causal_conv1d_silu_bw/qkv_causal_conv1d_silu_bw.hpp"
 #include "ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "ops/scatter_to_dense/scatter_to_dense.hpp"
 #include "ops/sdpa_bw/sdpa_bw.hpp"
 #include "ops/sdpa_fw/sdpa_fw.hpp"
 #include "ops/select_target_logit/select_target_logit.hpp"
