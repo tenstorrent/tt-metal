@@ -152,8 +152,9 @@ def test_no_hard_coded_stacklevel_comes_back():
 def test_both_src_registers_dispatch(arch):
     """SrcA and SrcB both reach a real block, on every architecture.
 
-    These used to be reached as ``getattr(blocks, f"l1_to_{register}")``, so a
-    rename failed at run time and only on the path that used that register.
+    Through the public factories, which is what a pipeline calls, so a
+    register whose block went missing fails here rather than on whichever
+    chain happens to use that register.
     """
     golden = DataCopyGolden(arch=arch)
     cfg = OpConfig(
@@ -162,6 +163,9 @@ def test_both_src_registers_dispatch(arch):
         dest_format=DataFormat.Float16_b,
         geometry=dict(num_faces=4, face_r_dim=16),
     )
-    for register in (Reg.SRC_A, Reg.SRC_B):
-        assert golden._l1_to_register(cfg, register, In(0), register, 0, None)
-        assert golden._dest_to_register(cfg, register, Reg.DEST, register, None)
+    for from_l1, from_dest, register, index in (
+        (golden.l1_to_srcA, golden.dest_to_srcA, Reg.SRC_A, 0),
+        (golden.l1_to_srcB, golden.dest_to_srcB, Reg.SRC_B, 1),
+    ):
+        assert from_l1(cfg, source=In(0), into=register, index=index)
+        assert from_dest(cfg, source=Reg.DEST, into=register)
