@@ -939,6 +939,39 @@ def test_permute_bfloat4_round_trip(device, dims):
     assert_equal(expected, output)
 
 
+@pytest.mark.parametrize(
+    "dims",
+    [(2, 0, 1, 3), (3, 0, 1, 2), (1, 2, 0, 3), (2, 3, 1, 0), (1, 0, 2, 3), (0, 2, 1, 3)],
+)
+@pytest.mark.parametrize(
+    "strategy, core_grid",
+    [
+        (ttnn.ShardStrategy.HEIGHT, ttnn.CoreGrid(y=1, x=4)),
+        (ttnn.ShardStrategy.WIDTH, ttnn.CoreGrid(y=1, x=2)),
+        (ttnn.ShardStrategy.BLOCK, ttnn.CoreGrid(y=2, x=2)),
+    ],
+    ids=["height", "width", "block"],
+)
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_sharded_block_float(device, dtype, strategy, core_grid, dims):
+    """A sharded bfloat8_b or bfloat4_b input goes through bfloat16 when the permute reaches the primitive (#67720)."""
+    shape = (4, 1, 64, 64)
+    sharded = ttnn.create_sharded_memory_config(shape=shape, core_grid=core_grid, strategy=strategy)
+    # +-(1 + k / 8) is exact in both block floats and never rounds up to 2, so every value keeps one exponent.
+    torch.manual_seed(0)
+    magnitude = 1 + torch.randint(0, 8, shape).float() / 8
+    torch_input = torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded
+    )
+    expected = ttnn.to_torch(input_tensor).permute(dims).contiguous()
+    output_tensor = ttnn.permute(input_tensor, dims, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert output_tensor.dtype == dtype, f"Unexpected dtype: {output_tensor.dtype}"
+    output = ttnn.to_torch(output_tensor)
+    assert output.shape == expected.shape, f"Expected {expected.shape}, got {output.shape}"
+    assert_equal(expected, output)
+
+
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.permute))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.permute))
 def test_permute_docstring_supported_inputs(dtype, layout, buffer_type, device):

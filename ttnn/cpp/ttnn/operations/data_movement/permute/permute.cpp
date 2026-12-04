@@ -118,9 +118,7 @@ ttnn::Tensor permute_impl(
     bool bfloat8_supported = wh || cn || cnwh;
     // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
     const DataType input_dtype = formatted_input_tensor.dtype();
-    bool typecast =
-        (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
-        !a.is_sharded();
+    bool typecast = (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported;
     formatted_input_tensor =
         typecast ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16) : formatted_input_tensor;
 
