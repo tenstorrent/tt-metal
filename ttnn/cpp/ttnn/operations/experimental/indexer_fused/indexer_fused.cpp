@@ -123,7 +123,10 @@ void check_resources(const IndexerFusedResources& res, const tt::tt_metal::distr
 // Static CBs must end below the lowest occupied L1 address, so the budget runs from the allocator base up to it. The
 // blocking is solved once per (mesh, call shape) and kept while it fits that budget; it is re-solved when L1 has grown.
 planner::Blocking blocking_for(
-    tt::tt_metal::distributed::MeshDevice& mesh, const planner::PlanInputs& in, uint32_t mesh_id) {
+    tt::tt_metal::distributed::MeshDevice& mesh,
+    const planner::PlanInputs& in,
+    uint32_t mesh_id,
+    std::optional<uint32_t> row_blocks) {
     static ttsl::Indestructible<std::map<std::vector<uint32_t>, planner::Blocking>> cache;
     static std::mutex lock;
     const std::vector<uint32_t> key{
@@ -142,7 +145,8 @@ planner::Blocking blocking_for(
         static_cast<uint32_t>(in.dtypes.weight),
         static_cast<uint32_t>(in.dtypes.wp),
         static_cast<uint32_t>(in.dtypes.affine),
-        static_cast<uint32_t>(in.rope)};
+        static_cast<uint32_t>(in.rope),
+        row_blocks.value_or(0)};
     const uint64_t l1_base = mesh.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const uint64_t l1_end = l1_base + mesh.allocator()->get_bank_size(BufferType::L1);
     const uint64_t l1_top = std::min<uint64_t>(mesh.lowest_occupied_compute_l1_address().value_or(l1_end), l1_end);
@@ -152,7 +156,7 @@ planner::Blocking blocking_for(
     if (const auto it = map.find(key); it != map.end() && planner::blocking_fits(in, it->second, free_l1)) {
         return it->second;
     }
-    const planner::Blocking b = planner::solve_blocking(in, free_l1);
+    const planner::Blocking b = planner::solve_blocking(in, free_l1, row_blocks);
     map.insert_or_assign(key, b);
     return b;
 }
@@ -176,6 +180,7 @@ Resolved resolve(
     Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ComputeConfigDescriptor>& compute_kernel_config,
+    std::optional<int32_t> row_blocks,
     const IndexerFusedResources& resources) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
@@ -269,6 +274,11 @@ Resolved resolve(
     }
     const uint32_t H = HD / planner::kHeadDim;
     constexpr uint32_t D = planner::kHeadDim;
+    const uint32_t Rb = S / (32 * G);
+    if (row_blocks.has_value() && (*row_blocks < 1 || Rb % static_cast<uint32_t>(*row_blocks) != 0)) {
+        value_error(fmt::format(
+            "indexer_fused: row_blocks={} must divide the {} tile rows of a TP rank (S / (32 * G))", *row_blocks, Rb));
+    }
 
     struct Expect {
         const char* name;
@@ -406,10 +416,15 @@ Resolved resolve(
     r.params.mailbox_addr = static_cast<uint32_t>(resources.mailbox.buffer()->address());
     const planner::PlanInputs inputs =
         plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
-    const planner::Blocking blocking = blocking_for(*mesh, inputs, static_cast<uint32_t>(mesh->id()));
+    const planner::Blocking blocking = blocking_for(
+        *mesh,
+        inputs,
+        static_cast<uint32_t>(mesh->id()),
+        row_blocks.has_value() ? std::optional<uint32_t>(static_cast<uint32_t>(*row_blocks)) : std::nullopt);
     r.params.kb_q = blocking.kb_q;
     r.params.rope_rows = blocking.rope_rows;
     r.params.depth_wp = blocking.depth_wp;
+    r.params.row_blocks = blocking.row_blocks;
     r.plan = &planner::plan_for(inputs, blocking);
     if (!rope) {
         refuse_unless(
@@ -446,7 +461,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
+    std::optional<int32_t> row_blocks) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -466,6 +482,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         topology,
         num_links,
         compute_kernel_config,
+        row_blocks,
         resources);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;

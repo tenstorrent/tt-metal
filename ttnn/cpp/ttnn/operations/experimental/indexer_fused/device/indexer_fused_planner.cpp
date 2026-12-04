@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include <fmt/format.h>
 
@@ -19,6 +20,7 @@
 #include <tt-metalium/utils/math.hpp>
 
 #include "kernels/indexer_fused_args.hpp"
+#include "kernels/indexer_fused_roles.hpp"
 #include "ttnn/tensor/types.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused::planner {
@@ -245,12 +247,13 @@ std::array<uint32_t, 2> Plan::rows_of(uint32_t c) const {
     return {r0, r0 >= S_t ? 0u : std::min(R, S_t - r0)};
 }
 
-std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows) {
-    const auto [out_rows, out_depth] = q_out_chunks(p.Rb, p.in.rope ? rope_rows : p.Rb);
+std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows, uint32_t row_blocks) {
+    const uint32_t Rbp = p.Rb / row_blocks;
+    const auto [out_rows, out_depth] = q_out_chunks(Rbp, p.in.rope ? rope_rows : Rbp);
     std::vector<CbSpec> cbs{
-        {cb::QR_BLOCK, p.in.dtypes.qr, kDepthQ * p.Rb * kb_q, 0},
+        {cb::QR_BLOCK, p.in.dtypes.qr, kDepthQ * Rbp * kb_q, 0},
         {cb::WQB_BLOCK, p.in.dtypes.weight, kDepthQ * kb_q * p.C, 0},  // wqb_depth() == DEPTH_Q
-        {cb::Q_INTERM, DataType::FLOAT32, p.Rb * p.C, 0},              // Q_FP32_ACCUMULATE: fp32 interm
+        {cb::Q_INTERM, DataType::FLOAT32, Rbp * p.C, 0},               // Q_FP32_ACCUMULATE: fp32 interm
         {cb::Q_OUT, DataType::BFLOAT8_B, out_depth * out_rows * p.C, 0},
     };
     if (p.in.rope) {
@@ -263,41 +266,45 @@ std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows) {
     return cbs;
 }
 
-std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp) {
+std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks) {
     const auto f32 = DataType::FLOAT32;
-    const uint32_t R = p.R;
+    const uint32_t Rp = ::indexer_fused::rows_per_block(p.R, row_blocks);
     const uint32_t Hw = p.Hw;
     std::vector<CbSpec> cbs{
-        {cb::HIDDEN_BAND, p.in.dtypes.act, R * p.Kt_a, 0},
+        {cb::HIDDEN_BAND, p.in.dtypes.act, Rp * p.Kt_a, 0},
         {cb::WK_BLOCK, p.in.dtypes.weight, kDepthA * p.kb_a * kTileRowTiles, 0},
         {cb::WP_BLOCK, p.in.dtypes.wp, depth_wp * p.kb_a * Hw, 0},
         {cb::META, DataType::UINT32, 1, kMetaStride},
         {cb::GAMMA, p.in.dtypes.affine, kTileRowTiles, 0},
         {cb::BETA, p.in.dtypes.affine, kTileRowTiles, 0},
         {cb::REDUCE_SCALER, DataType::BFLOAT16, 1, 0},
-        {cb::K_PARTIAL, f32, R * kTileRowTiles, 0},
-        {cb::W_PARTIAL, f32, R * Hw, 0},
+        {cb::K_PARTIAL, f32, Rp * kTileRowTiles, 0},
+        {cb::W_PARTIAL, f32, Rp * Hw, 0},
         // never pushed: the fp32 (not unpack-to-dest) SrcA format of the key LayerNorm's dest-reuse affine
         {cb::LN_STAT, f32, 1, 0},
-        {cb::K_CACHE, DataType::BFLOAT8_B, R * kTileRowTiles, 0},
-        {cb::WEIGHTS_OUT, DataType::BFLOAT16, R * Hw, 0},
+        {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
+        {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
         {cb::META_WRITER, DataType::UINT32, 1, 3 * kMetaStride},
         {cb::RELAY_ACC, f32, kTileRowTiles, 0},
     };
     if (p.in.rope) {
-        // cb_k_norm is pushed once per call (indexed reads must not wrap)
-        cbs.push_back({cb::K_NORM, f32, R * kTileRowTiles, 0});
+        // cb_k_norm is pushed once per row block (indexed reads must not wrap)
+        cbs.push_back({cb::K_NORM, f32, Rp * kTileRowTiles, 0});
         push_rope_cbs(
-            cbs, {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN}, kTileRowTiles * R, kRopeK * R);
+            cbs,
+            {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN},
+            kTileRowTiles * Rp,
+            kRopeK * Rp);
     }
     return cbs;
 }
 
-std::vector<CbSpec> exchange_cbs(const Plan& p) {
-    const uint32_t k_tiles = p.R * kTileRowTiles;
-    const uint32_t w_tiles = p.R * p.Hw;
+std::vector<CbSpec> exchange_cbs(const Plan& p, uint32_t row_blocks) {
+    const uint32_t Rp = ::indexer_fused::rows_per_block(p.R, row_blocks);
+    const uint32_t k_tiles = Rp * kTileRowTiles;
+    const uint32_t w_tiles = Rp * p.Hw;
     return {
-        {cb::KW_SEND, kExchangeDtype, p.R * p.E, 0},
+        {cb::KW_SEND, kExchangeDtype, Rp * p.E, 0},
         {cb::LAND_K_FWD, kExchangeDtype, k_tiles, 0},
         {cb::LAND_K_BWD, kExchangeDtype, k_tiles, 0},
         {cb::LAND_W_FWD, kExchangeDtype, w_tiles, 0},
@@ -305,11 +312,13 @@ std::vector<CbSpec> exchange_cbs(const Plan& p) {
     };
 }
 
-std::vector<CbSpec> port_cbs(const Plan& p) {
+std::vector<CbSpec> port_cbs(const Plan& p, uint32_t row_blocks) {
+    // port_reader's tables: per served cell a 32 B Cell and 2 * Rp 16 B Entries.
+    const uint32_t Rp = ::indexer_fused::rows_per_block(p.R, row_blocks);
     return {
         {cb::PORT_STAGE, kExchangeDtype, kDepthPort * p.slot_tiles, 0},
         {cb::PORT_DESC, DataType::UINT32, kDepthPort, kDescBytes},
-        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + (p.mailbox_slots * 16 * (1 + (2 * p.R)))},
+        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + (p.mailbox_slots * 32 * (1 + Rp))},
     };
 }
 
@@ -318,9 +327,54 @@ namespace {
 int64_t cb_budget(uint64_t free_l1) { return static_cast<int64_t>(free_l1) - int64_t{kL1Reserve}; }
 
 // The A cells and the ports hold the exchange CBs below their own.
-bool a_fits(const Plan& p, uint32_t depth_wp, int64_t budget) {
-    const int64_t exchange = cb_bytes(exchange_cbs(p));
-    return exchange + cb_bytes(a_cbs(p, depth_wp)) <= budget && exchange + cb_bytes(port_cbs(p)) <= budget;
+bool a_fits(const Plan& p, uint32_t depth_wp, uint32_t row_blocks, int64_t budget) {
+    const int64_t exchange = cb_bytes(exchange_cbs(p, row_blocks));
+    return exchange + cb_bytes(a_cbs(p, depth_wp, row_blocks)) <= budget &&
+           exchange + cb_bytes(port_cbs(p, row_blocks)) <= budget;
+}
+
+// The blocking in `row_blocks` row blocks, or the refusal when it does not fit.
+std::variant<Blocking, std::string> solve_in(const Plan& p, uint32_t row_blocks, int64_t budget) {
+    const uint32_t Rbp = p.Rb / row_blocks;
+    std::vector<uint32_t> rr_opts;
+    if (p.in.rope) {
+        for (uint32_t d = std::min(Rbp, kRopeRowsMax); d > 0; --d) {
+            if (Rbp % d == 0) {
+                rr_opts.push_back(d);
+            }
+        }
+    } else {
+        rr_opts.push_back(Rbp);
+    }
+    bool found = false;
+    std::pair<uint32_t, uint32_t> best{0, 0};
+    for (uint32_t d = 1; d <= kKbQMax; ++d) {
+        for (const uint32_t rr : rr_opts) {
+            if (p.Kt_q % d == 0 && cb_bytes(q_cbs(p, d, rr, row_blocks)) <= budget) {
+                best = found ? std::max(best, std::pair{d, rr}) : std::pair{d, rr};
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        return fmt::format(
+            "indexer_fused: the Q block (Rb={} in {} row block(s), C={}) does not fit L1", p.Rb, row_blocks, p.C);
+    }
+    const uint32_t num_kb_a = p.Kt_a / p.kb_a;
+    // The k relays run before the w partial, so cb_wp_block deepens to up to kDepthWpMax K-blocks as L1 allows.
+    uint32_t depth_wp = kDepthA;
+    for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
+        depth_wp = d;
+        if (a_fits(p, d, row_blocks, budget)) {
+            break;
+        }
+        depth_wp = kDepthA;
+    }
+    if (!a_fits(p, depth_wp, row_blocks, budget)) {
+        return fmt::format(
+            "indexer_fused: the A band (R={} in {} row block(s), Kt_a={}) does not fit L1", p.R, row_blocks, p.Kt_a);
+    }
+    return Blocking{.kb_q = best.first, .rope_rows = best.second, .depth_wp = depth_wp, .row_blocks = row_blocks};
 }
 
 }  // namespace
@@ -329,51 +383,26 @@ bool blocking_fits(const PlanInputs& inputs, const Blocking& blocking, uint64_t 
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
     const int64_t budget = cb_budget(free_l1);
-    return cb_bytes(q_cbs(p, blocking.kb_q, blocking.rope_rows)) <= budget && a_fits(p, blocking.depth_wp, budget);
+    return cb_bytes(q_cbs(p, blocking.kb_q, blocking.rope_rows, blocking.row_blocks)) <= budget &&
+           a_fits(p, blocking.depth_wp, blocking.row_blocks, budget);
 }
 
-Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
+Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1, std::optional<uint32_t> row_blocks) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
     const int64_t budget = cb_budget(free_l1);
-    std::vector<uint32_t> rr_opts;
-    if (inputs.rope) {
-        for (uint32_t d = std::min(p.Rb, kRopeRowsMax); d > 0; --d) {
-            if (p.Rb % d == 0) {
-                rr_opts.push_back(d);
-            }
+    std::string refusal;
+    for (uint32_t b = row_blocks.value_or(1); b <= row_blocks.value_or(p.Rb); ++b) {
+        if (p.Rb % b != 0) {
+            continue;
         }
-    } else {
-        rr_opts.push_back(p.Rb);
-    }
-    bool found = false;
-    std::pair<uint32_t, uint32_t> best{0, 0};
-    for (uint32_t d = 1; d <= kKbQMax; ++d) {
-        for (const uint32_t rr : rr_opts) {
-            if (p.Kt_q % d == 0 && cb_bytes(q_cbs(p, d, rr)) <= budget) {
-                best = found ? std::max(best, std::pair{d, rr}) : std::pair{d, rr};
-                found = true;
-            }
+        auto solved = solve_in(p, b, budget);
+        if (auto* blocking = std::get_if<Blocking>(&solved)) {
+            return *blocking;
         }
+        refusal = std::get<std::string>(std::move(solved));
     }
-    if (!found) {
-        throw std::invalid_argument(fmt::format("indexer_fused: the Q block (Rb={}, C={}) does not fit L1", p.Rb, p.C));
-    }
-    const uint32_t num_kb_a = p.Kt_a / p.kb_a;
-    // The k relays run before the w partial, so cb_wp_block deepens to up to kDepthWpMax K-blocks as L1 allows.
-    uint32_t depth_wp = kDepthA;
-    for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
-        depth_wp = d;
-        if (a_fits(p, d, budget)) {
-            break;
-        }
-        depth_wp = kDepthA;
-    }
-    if (!a_fits(p, depth_wp, budget)) {
-        throw std::invalid_argument(
-            fmt::format("indexer_fused: the A band (R={}, Kt_a={}) does not fit L1", p.R, p.Kt_a));
-    }
-    return Blocking{.kb_q = best.first, .rope_rows = best.second, .depth_wp = depth_wp};
+    throw std::invalid_argument(refusal);
 }
 
 const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking) {
@@ -383,12 +412,18 @@ const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking) {
     key.push_back(blocking.kb_q);
     key.push_back(blocking.rope_rows);
     key.push_back(blocking.depth_wp);
+    key.push_back(blocking.row_blocks);
     auto it = cache.find(key);
     if (it == cache.end()) {
         Plan p = geometry_for(inputs);
         TT_FATAL(blocking.rope_rows > 0 && blocking.kb_q > 0, "indexer_fused: invalid blocking");
         p.blocking = blocking;
-        const auto [rows, depth] = q_out_chunks(p.Rb, blocking.rope_rows);
+        TT_FATAL(
+            blocking.row_blocks > 0 && p.Rb % blocking.row_blocks == 0,
+            "indexer_fused: {} row blocks do not divide Rb={}",
+            blocking.row_blocks,
+            p.Rb);
+        const auto [rows, depth] = q_out_chunks(p.Rb / blocking.row_blocks, blocking.rope_rows);
         p.q_out_rows = rows;
         p.q_out_depth = depth;
         it = cache.emplace(std::move(key), std::move(p)).first;

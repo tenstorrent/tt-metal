@@ -15,7 +15,11 @@
 - test_ring_refused: topology=Ring along a TP axis the open fabric does not wrap is refused before anything runs, also
   where the box's links would close the ring.
 - test_rows_per_chip_sweep / test_rows_per_chip_limit: on a TP group of 4, every rows-per-SP-chip size up to each model's
-  L1 limit runs and every larger one is refused up front; the largest accepted size is checked for accuracy.
+  one-row-block L1 limit runs in one row block and every larger one is refused up front in one; the largest accepted
+  size is checked for accuracy.
+- test_rows_beyond_one_block / test_row_blocks / test_row_blocks_trace_replay: twice that limit in the row blocks the op
+  picks; row_blocks > 1 bit-identical to one block (Ring and Linear, blocks with no rows on some A cells); a call in row
+  blocks traced and replayed.
 - post_commit marks the fast tier: one production cell per model on the TP ring, a Ring refusal and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
@@ -298,8 +302,9 @@ def test_ring_refused(fabric_config, mesh_shape, inputs, axes, mesh_device, expe
         case.call()
 
 
-# Largest rows per SP chip each model's production cell (bfloat8_b weights, 2 links) plans into L1 on a TP group of 4.
-# The chunk is these rows times the SP extent; production runs 640 (4x4 stage) or fewer.
+# Largest rows per SP chip each model's production cell (bfloat8_b weights, 2 links) plans into L1 in one row block on a
+# TP group of 4 (above it the op runs the rows in more blocks). The chunk is these rows times the SP extent; production
+# runs 640 (4x4 stage) or fewer.
 ROWS_LIMIT = {"kimi_k3_1": 5120, "glm_5_3": 4224}
 _ROWS_MODELS = {"kimi_k3_1": (_K31, "nope"), "glm_5_3": (_GLM, "rope_hadamard")}
 
@@ -339,8 +344,9 @@ def _rows_axes(model, sp_axis, topology):
 
 @pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
 def test_rows_per_chip_sweep(mesh_shape, sp_axis, topology, model, mesh_device, expect_error):
-    """Every rows-per-SP-chip size (whole tiles per TP rank) up to twice the model's limit: up to ROWS_LIMIT the op
-    plans and runs, above it the planner refuses (ValueError) before anything is allocated or launched."""
+    """Every rows-per-SP-chip size (whole tiles per TP rank) up to twice the model's one-block limit, in one row block:
+    up to ROWS_LIMIT the op plans and runs, above it the planner refuses (ValueError) before anything is allocated or
+    launched."""
     G = 4
     step = TILE * G
     limit = ROWS_LIMIT[model]
@@ -349,14 +355,16 @@ def test_rows_per_chip_sweep(mesh_shape, sp_axis, topology, model, mesh_device, 
             _inputs(S, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
         )
         if S <= limit:
-            for t in case.call():
+            for t in case.call(row_blocks=1):
                 ttnn.deallocate(t)
             ttnn.synchronize_device(mesh_device)
         else:
             with expect_error(ValueError, "does not fit L1"):
-                case.call()
+                case.call(row_blocks=1)
         del case
-    logger.info(f"{model}: {limit} rows per SP chip plan into L1 on a TP group of {G}; {limit + step} are refused")
+    logger.info(
+        f"{model}: {limit} rows per SP chip plan into L1 in one row block on a TP group of {G}; {limit + step} are refused"
+    )
 
 
 @pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
@@ -367,6 +375,93 @@ def test_rows_per_chip_limit(mesh_shape, sp_axis, topology, model, mesh_device):
         mesh_device=mesh_device,
         **_rows_axes(model, sp_axis, topology),
     )
+
+
+# Rows per SP chip beyond the one-block limit: twice it (a 4x4 stage chunk of 40,960 tokens for Kimi K3.1).
+ROWS_BEYOND = {"kimi_k3_1": 10240, "glm_5_3": 8448}
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
+def test_rows_beyond_one_block(mesh_shape, sp_axis, topology, model, mesh_device):
+    """Twice the one-block limit, with the row blocks left to the op (it takes the fewest that fit), over the whole
+    chunk schedule."""
+    run_indexer_fused(
+        _inputs(ROWS_BEYOND[model], _ROWS_MODELS[model][0]),
+        mesh_device=mesh_device,
+        **_rows_axes(model, sp_axis, topology),
+    )
+
+
+def _row_block_cells():
+    tp4 = _tp4_cell()
+    if tp4 is None:
+        return []
+    mesh_shape, sp_axis, ring_or_line = tp4
+    topologies = sorted({ring_or_line, ttnn.Topology.Linear}, key=lambda t: t.name)
+    # (model, rows per SP chip, row blocks), each against the blocks the op picks itself (one up to ROWS_LIMIT): Kimi
+    # K3.1 at 5120 rows has 4 rows per A cell and 40 per TP rank (2 blocks of 2 rows; 8 blocks of 1 row, the last four
+    # with none); GLM-5.3 at 3840 has 3 and 30 (2 blocks of 2 and 1 rows; 6 blocks of 1 row, the last three with
+    # none); beyond ROWS_LIMIT, GLM-5.3 at 8448 has 6 and 66, Kimi K3.1 at 10240 has 8 and 80.
+    runs = [
+        ("kimi_k3_1", 5120, 2),
+        ("kimi_k3_1", 5120, 8),
+        ("glm_5_3", 3840, 2),
+        ("glm_5_3", 3840, 6),
+        ("glm_5_3", 8448, 11),
+        ("kimi_k3_1", 10240, 16),
+    ]
+    return [
+        pytest.param(mesh_shape, sp_axis, topology, model, rows, blocks, id=f"{model}-{rows}-b{blocks}-{topology.name}")
+        for model, rows, blocks in runs
+        for topology in topologies
+    ]
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells())
+def test_row_blocks(mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+    """row_blocks > 1 against the row blocks the op picks (one up to ROWS_LIMIT) on the same inputs, over the chunk
+    schedule: q, head weights and the cache are bit-identical (a row's arithmetic does not depend on the blocks), and
+    match the reference."""
+    case = IndexerCase(
+        _inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
+    )
+    for chunk in range(len(case.schedule)):
+        case.load_chunk(chunk)
+        before = case.read_cache()
+        snaps = []
+        for blocks in (None, row_blocks):
+            q, w = case.call(row_blocks=blocks)
+            snaps.append((device_torch(q, case.mesh_shape), device_torch(w, case.mesh_shape), case.read_cache()))
+            if blocks == row_blocks:
+                case.check((q, w), chunk, before)
+            for t in (q, w):
+                ttnn.deallocate(t)
+        for name, a, b in zip(("q", "weights", "cache"), *snaps):
+            for dev in a:
+                assert torch.equal(
+                    a[dev], b[dev]
+                ), f"chunk {chunk} device {dev}: {name} differs with {row_blocks} blocks"
+
+
+@pytest.mark.trace_region
+@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells()[1:2])
+def test_row_blocks_trace_replay(mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+    """A call in row blocks captured once and replayed over the chunk schedule (as test_trace_replay)."""
+    case = IndexerCase(
+        _inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
+    )
+    output = case.call(row_blocks=row_blocks)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    case.call(row_blocks=row_blocks, output_tensors=list(output))
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    try:
+        for chunk in range(len(case.schedule)):
+            case.load_chunk(chunk)
+            before = case.read_cache()
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+            case.check(output, chunk, before)
+    finally:
+        ttnn.release_trace(mesh_device, tid)
 
 
 # ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, Linear along TP, on the system mesh ----
@@ -568,6 +663,9 @@ def _refusals():
         case.tt_weights_proj = ttnn.to_layout(case.tt_weights_proj, ttnn.ROW_MAJOR_LAYOUT)
         return {}
 
+    def row_blocks_not_dividing(case):
+        return {"row_blocks": 3}  # 2 tile rows per TP rank
+
     def slot_on_one_device(case):
         case.tt_slot = ttnn.combine_device_tensors(tensors=ttnn.get_device_tensors(case.tt_slot)[:1])
         return {}
@@ -583,6 +681,7 @@ def _refusals():
         pytest.param(hidden_16x32_tiles, NotImplementedError, "hidden_states must use the default 32x32", id="tile16"),
         pytest.param(weights_proj_row_major, NotImplementedError, "weights_proj must use the default", id="wp_rm"),
         pytest.param(slot_on_one_device, ValueError, "slot_idx must be stored on every device", id="slot_part"),
+        pytest.param(row_blocks_not_dividing, ValueError, "row_blocks=3 must divide", id="row_blocks"),
     ]
 
 

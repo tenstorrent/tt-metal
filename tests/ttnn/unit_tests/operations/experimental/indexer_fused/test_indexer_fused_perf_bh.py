@@ -5,8 +5,9 @@
 
 The sparse MLA indexer stem of Kimi K3.1 (NoPE) and GLM-5.3 (interleaved RoPE + Hadamard) at production precision
 (bfloat8_b wk / wq_b, HiFi2, fp32 DEST), the whole box as a TP group of 4 (1x4, 2 links), the fabric opened at each
-model's production packet payload. At the rows per SP chip of three 4x4-stage chunks: 2560 tokens (640 rows, also the
-8x4 at 5120), 10240 (_10k: 2560 rows) and 512 (_512: 128 rows). On the TP ring (FABRIC_2D_TORUS_XY, topology=Ring) and on
+model's production packet payload. At the rows per SP chip of five 4x4-stage chunks: 2560 tokens (640 rows, also the
+8x4 at 5120), 10240 (_10k: 2560 rows), 512 (_512: 128 rows), and in the row blocks the op picks, 20480 (_20k: 5120
+rows; one block for Kimi K3.1, more for GLM-5.3) and 40960 (_40k: 10240 rows, more than one block for both). On the TP ring (FABRIC_2D_TORUS_XY, topology=Ring) and on
 the TP line (FABRIC_2D, topology=Linear: the 4x4 prefill stage's TP axis). Each case: an eager call (compile; outputs
 and cache write checked), one traced call, one discarded replay, then REPLAYS back-to-back replays in one real-time
 profiler window; the gate is the median device time of the op's program (the slowest device per replay) at most
@@ -36,7 +37,7 @@ MODELS = {
     "kimi_k31": ((1792, 1536, 4096), "nope", "kimi_k3_1"),
     "glm_53": ((1536, 2048, 4096), "rope_hadamard", "glm_5_3"),
 }
-CHUNK_ROWS = {"": 640, "_10k": 2560, "_512": 128}  # rows per SP chip of the 2560-, 10240- and 512-token chunks
+CHUNK_ROWS = {"": 640, "_10k": 2560, "_512": 128, "_20k": 5120, "_40k": 10240}  # rows per SP chip of each chunk
 # name: (per-device (hidden_states, wq_b) shapes, variant, model)
 PERF_CASES = {
     f"{name}{suffix}": (((1, 1, rows, hs), (q, n)), variant, model)
@@ -64,6 +65,14 @@ EXPECTED_NS = {
     ("line", "glm_53_10k"): 170_100,
     ("line", "kimi_k31_512"): 27_500,
     ("line", "glm_53_512"): 35_200,
+    ("ring", "kimi_k31_20k"): 160_800,
+    ("ring", "glm_53_20k"): 330_900,
+    ("ring", "kimi_k31_40k"): 310_200,
+    ("ring", "glm_53_40k"): 648_200,
+    ("line", "kimi_k31_20k"): 161_600,
+    ("line", "glm_53_20k"): 331_000,
+    ("line", "kimi_k31_40k"): 313_000,
+    ("line", "glm_53_40k"): 649_000,
 }
 
 
