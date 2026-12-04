@@ -19,9 +19,12 @@ from loguru import logger
 
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     EPS,
+    TOLERANCES,
     block_shard_memory_config,
+    check_output,
     create_ttnn_input_tensor,
     group_norm_plan,
+    torch_group_norm,
 )
 
 pytestmark = pytest.mark.use_module_device
@@ -529,6 +532,33 @@ def test_dram_grid_size_matches_finder(device, helper_warnings):
     want = _find_expected_dram_grid(compute_grid.x, compute_grid.y, 1280, 32, 1024, 1)
     assert (got.x, got.y) == (want.x, want.y)
     assert len([m for m in helper_warnings if "determine_expected_group_norm_dram_grid_size" in m]) == 1
+
+
+def test_dram_grid_helper_pads_each_batch():
+    """[8, 256, 28, 28], G = 32: each batch's 784 rows pad to 25 tiles, 200 in all; 8x7 does not divide them."""
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    g = _find_expected_dram_grid(8, 8, 256, 32, 8 * 28 * 28, 8)
+    assert (g.x, g.y) == (8, 8)
+
+
+def test_dram_grid_from_helper_accepted(device, helper_warnings):
+    torch.manual_seed(0)
+    N, C, HW, G = 8, 256, 28 * 28, 32
+    x = torch.rand((N, 1, HW, C), dtype=torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=G, input_nhw=N * HW, num_batches=N
+    )
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, core_grid=grid, inplace=False)
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=[N, 1, HW, C],
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
 
 
 def test_negative_mask_is_complement_of_input_mask():
