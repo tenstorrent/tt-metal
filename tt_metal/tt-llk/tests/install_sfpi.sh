@@ -29,7 +29,8 @@ usage() {
 
 main() {
     local default_dest
-    default_dest="$(realpath -m -- "$SCRIPT_DIR/sfpi")"
+    # -s: a destination that is a link stays the link, so replacing it never removes the toolchain it points to.
+    default_dest="$(realpath -m -s -- "$SCRIPT_DIR/sfpi")"
     local dest="$default_dest"
     while [[ "$#" -gt 0 ]]; do
         case $1 in
@@ -47,7 +48,7 @@ main() {
         shift
     done
     # Absolute: the harness resolves LLK_SFPI_ROOT against its own working directory, not this one.
-    if ! dest="$(realpath -m -- "$dest")"; then
+    if ! dest="$(realpath -m -s -- "$dest")"; then
         echo "ERROR: Cannot resolve the destination '$dest'" >&2
         exit 1
     fi

@@ -12,6 +12,10 @@ on:
     paths:
       - .github/workflows/llk-harness-release.yaml
       - tt_metal/tt-llk/tests/harness_wheel/**
+      # What verify_wheel.sh installs with: no other pull request job resolves the wheel against them.
+      - tt_metal/tt-llk/tests/requirements.txt
+      - tt_metal/tt-llk/tests/install_sfpi.sh
+      - tt_metal/tt-llk/tests/sfpi-info.sh
       - tt_metal/tt-llk/tests/python_tests/tt_llk_harness/VERSION
   workflow_dispatch:
     inputs:
