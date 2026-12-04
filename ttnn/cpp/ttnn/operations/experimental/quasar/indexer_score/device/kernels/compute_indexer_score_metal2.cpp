@@ -10,7 +10,6 @@
 //   act = relu when apply_relu, else identity (raw dot). num_out_groups==1 sums all heads -> 1 plane;
 //   >1 keeps the groups separate. Heads stream in DEST passes (half-sync bf16); q/w resident when they fit.
 
-#include "indexer_score_runtime_args.hpp"
 #include "indexer_schedule.hpp"
 
 #include <cstdint>
@@ -24,40 +23,38 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reduce.h"            // block-max-pool: PoolType / ReduceDim enums
 #include "api/compute/reduce_custom.h"     // block-max-pool: batched reduce_block_max_row (scaler-resident)
-#include "api/dataflow/circular_buffer.h"  // Device 2.0 CircularBuffer wrapper (cb ops)
-#include "indexer_score_metadata.hpp"
+#include "api/dataflow/dataflow_buffer.h"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"  // block-max-pool: compute_kernel_lib::reduce
-#include "indexer_score_common_metal2.hpp"                      // shared CB indices, compile-time dims, work-unit walk
+#include "indexer_score_common_metal2.hpp"                      // shared compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 
+constexpr uint32_t cb_q = dfb::q;
+constexpr uint32_t cb_k = dfb::k;
+constexpr uint32_t cb_w = dfb::w;
+constexpr uint32_t cb_mask = dfb::mask;
+constexpr uint32_t cb_qk = dfb::qk;
+constexpr uint32_t cb_acc_strip = dfb::acc_strip;
+constexpr uint32_t cb_out_strip = dfb::out_strip;
+// Bound only when block-max-pooling.
+constexpr uint32_t cb_scaler = block_pool ? static_cast<uint32_t>(*dfb::get_token_if_present<"scaler">()) : 0;
+
 // qk subblock height (head rows per DEST pass).
-constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
+constexpr uint32_t heads_per_dest_pass = get_arg(args::heads_per_dest_pass);
 // heads buffered in cb_qk per matmul/mul phase chunk (multiple of HP).
-constexpr uint32_t qk_batch_heads = get_compile_time_arg_val(num_common_ct_args + 1);
+constexpr uint32_t qk_batch_heads = get_arg(args::qk_batch_heads);
 // k-cols batched per matmul<->mul mode switch in the full-strip path (1 = per-column).
-constexpr uint32_t qk_col_batch = get_compile_time_arg_val(num_common_ct_args + 2);
+constexpr uint32_t qk_col_batch = get_arg(args::qk_col_batch);
 // 1 = relu(q.kT) before the gate-mul; 0 = raw q.kT (no relu).
-constexpr bool apply_relu = get_compile_time_arg_val(num_common_ct_args + 3) != 0;
+constexpr bool apply_relu = get_arg(args::apply_relu) != 0;
 
 // Fused single-head path (one head/plane, no relu, bf16 q; host-decided). Gate w folded onto q up front
 // ((w*q).k == w*(q.k), valid without relu) so the matmul writes the gated score straight to the
 // accumulator -- no cb_qk staging, no gate-mul phase. reduce_heads==1 keeps the per-row gate exact.
-constexpr bool fuse_single = get_compile_time_arg_val(num_common_ct_args + 4) != 0;
+constexpr bool fuse_single = get_arg(args::fuse_single) != 0;
 // Fused + no mcast: stream k (waited incrementally in the matmul). Fused + mcast: k is one block, waited whole.
-constexpr bool fused_stream_k = get_compile_time_arg_val(num_common_ct_args + 5) != 0;
-// Fused ring visits physical K starts in the arrival-order permutation supplied in runtime args.
-constexpr bool fused_ring_enabled = get_compile_time_arg_val(num_common_ct_args + 6) != 0;
-constexpr bool shard_block_cyclic = get_compile_time_arg_val(num_common_ct_args + 7) != 0;
-constexpr uint32_t shard_chunk_local = get_compile_time_arg_val(num_common_ct_args + 8);
-constexpr uint32_t shard_key_stripes = get_compile_time_arg_val(num_common_ct_args + 9);
-constexpr uint32_t shard_physical_sp = get_compile_time_arg_val(num_common_ct_args + 10);
-// Metadata-derived causal values arrive through a reader-produced mailbox because compute cannot issue
-// NoC reads. Appended after main's shard block, so both factories push these last. #55617 inserted
-// shard_key_stripes ahead of the physical SP size, so these moved from +10/+11 to +11/+12.
-constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(num_common_ct_args + 11) != 0;
-constexpr uint32_t cb_meta_derived = get_compile_time_arg_val(num_common_ct_args + 12);
+constexpr bool fused_stream_k = get_arg(args::fused_stream_k) != 0;
 
 // k-cols sharing ONE dest acquire in the blocked-custom mul (dest-bounded). One unpack context per head
 // (w[h] + ct_dim qk cols), so unpack-context sync is paid 1/ct_dim of the per-tile bcast-mul rate.
@@ -111,7 +108,7 @@ inline void emit_qk_matmul_block(uint32_t head_in_group, uint32_t q_row, uint32_
 /** One matmul-phase DEST pass: act(q-row q_row @ k-col k_col^T) block-packed into cb_qk front. */
 template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb>
 void matmul_relu_pass(uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
-    CircularBuffer qk(qk_cb);
+    DataflowBuffer qk(qk_cb);
     emit_qk_matmul_block<q_cb, k_cb>(head_in_group, q_row, k_col);
     qk.reserve_back(heads_per_dest_pass);
     tile_regs_wait();
@@ -144,7 +141,7 @@ inline void set_mul_mode() {
  *  to acc_cb[acc_slot]. `first` overwrites the slot (l1_acc off); later chunks L1-accumulate. */
 template <uint32_t qk_cb, uint32_t w_cb, uint32_t acc_cb>
 void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t acc_slot) {
-    CircularBuffer qk(qk_cb);
+    DataflowBuffer qk(qk_cb);
     qk.wait_front(chunk_heads);
     tile_regs_acquire();
     for (uint32_t head = 0; head < chunk_heads; ++head) {
@@ -189,7 +186,7 @@ inline void set_mul_mode_custom() {
  *  sum_h act(q[h,q_row].k[k_col]^T)*w[h,q_row], MAC'd in DEST per chunk, L1-acc only across chunks. */
 template <uint32_t acc_cb>
 inline void accumulate_heads(uint32_t q_row, uint32_t k_col, uint32_t acc_slot) {
-    CircularBuffer q(cb_q);
+    DataflowBuffer q(cb_q);
     bool first = true;
     for (uint32_t group_start = 0; group_start < num_heads; group_start += heads_per_group) {
         if constexpr (stream_heads) {
@@ -248,7 +245,7 @@ inline void stamp_mask_tile(uint32_t slot, uint32_t k_tile, uint32_t partial_til
  *  One set_matmul_mode for the batch, one cb_qk reserve/push. */
 inline void matmul_phase(uint32_t r, uint32_t col_base, uint32_t cols, uint32_t head_base) {
     const uint32_t batch_tiles = cols * reduce_heads;
-    CircularBuffer qk(cb_qk);
+    DataflowBuffer qk(cb_qk);
     set_matmul_mode<cb_q, cb_k, cb_qk>();
     qk.reserve_back(batch_tiles);
     for (uint32_t col_in_batch = 0; col_in_batch < cols; ++col_in_batch) {
@@ -271,8 +268,8 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
     const uint32_t w_base = r * num_heads + head_base;
     // gates used only here: wait now (after the matmuls) so the reader reads w behind the latency-critical
     // q/k. Cumulative -> no-op once the resident group is in.
-    CircularBuffer qk(cb_qk);
-    CircularBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main
+    DataflowBuffer qk(cb_qk);
+    DataflowBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main
     set_mul_mode_custom<cb_qk, cb_w, cb_acc_strip>();
     qk.wait_front(batch_tiles);
     for (uint32_t sub_base = 0; sub_base < cols; sub_base += mul_ct_dim) {
@@ -294,7 +291,7 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
 /** PHASE 1+2 fallback for head-streaming / KC==1 (qk_col_batch == 1): each k-col runs accumulate_heads
  *  (matmul + STANDARD bcast-mul per head group). Reads cb_w by index, so wait the gates here. */
 inline void accumulate_row_streaming(uint32_t q_row, uint32_t slot_base) {
-    CircularBuffer(cb_w).wait_front(w_group_tiles);
+    DataflowBuffer(cb_w).wait_front(w_group_tiles);
     for (uint32_t k_col = 0; k_col < k_tiles_per_unit; ++k_col) {
         accumulate_heads<cb_acc_strip>(q_row, k_col, slot_base + k_col);
     }
@@ -304,7 +301,7 @@ inline void accumulate_row_streaming(uint32_t q_row, uint32_t slot_base) {
  *  reader re-issues the band-independent q reads on short columns). Drain exactly the q blocks the reader
  *  pushed for one band -- QC*KC tiles x (Hi/HB) head groups -- without compute. Mirrors the reader's loop. */
 inline void drain_phantom_band_q() {
-    CircularBuffer q(cb_q);
+    DataflowBuffer q(cb_q);
     for (uint32_t tile_idx = 0; tile_idx < q_tiles_per_unit * k_tiles_per_unit; ++tile_idx) {
         for (uint32_t group_start = 0; group_start < num_heads; group_start += heads_per_group) {
             q.wait_front(q_group_tiles);
@@ -317,8 +314,8 @@ inline void drain_phantom_band_q() {
  *  q tile (head_base, row r, dim d) *= w[r, head_base]. One mul per q-tile instead of the per-output
  *  gate-mul over KC columns. */
 inline void scale_q_by_w_inplace(uint32_t head_base) {
-    CircularBuffer q(cb_q);
-    CircularBuffer w(cb_w);
+    DataflowBuffer q(cb_q);
+    DataflowBuffer w(cb_w);
     q.wait_front(q_group_tiles);
     w.wait_front(w_group_tiles);
     pack_relu_config(ReluConfig::none());
@@ -387,8 +384,8 @@ inline void matmul_cols_to_acc(uint32_t head, uint32_t r, uint32_t c_base, uint3
  *  blocks_per_unit <= DEST cap (8 half-sync); fall back to the library reduce when it exceeds that. */
 template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb>
 inline void block_max_pool_batched(uint32_t unit_strip) {
-    CircularBuffer acc(acc_cb);
-    CircularBuffer out(out_cb);
+    DataflowBuffer acc(acc_cb);
+    DataflowBuffer out(out_cb);
     acc.wait_front(unit_strip);
     // One reduce_block_max_row per block folds block_tiles k-tiles into DEST[b] in one call, the 1.0
     // scaler resident in srcB across the block_tiles GMPOOL-MAX ops -- killing the per-reduce_tile
@@ -436,108 +433,54 @@ inline void stamp_masked_suffix(
     }
 }
 
-/** Causal and runtime-prefix mask for a shard-major packed unit. Retain the monotonic prefix walk for
- *  contiguous/SP-only layouts. TP-striped logical tile ids can reset at stripe-capacity boundaries, so
- *  classify every physical column independently there. */
-inline void stamp_masked_shard_major(
-    const ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp>&
-        shard_span,
-    uint32_t q_row,
-    uint32_t slot_base,
-    uint32_t k_tiles_in_unit,
-    uint32_t chunk_start_tiles,
-    uint32_t straddle_q_tile,
-    uint32_t straddle_jump_tiles) {
-    const uint32_t q_row_abs = shard_span.q_tile_start() + q_row;
-    const uint32_t partial_tile = iscore::causal_partial_tile(
-        q_row_abs, chunk_start_tiles, straddle_q_tile, straddle_jump_tiles, key_compression_ratio);
-    const uint32_t partial_mask_idx = iscore::causal_mask_index(
-        q_row_abs, chunk_start_tiles, straddle_q_tile, straddle_jump_tiles, key_compression_ratio);
-    const uint32_t capacity = shard_span.capacity_tiles();
-    if constexpr (!shard_block_cyclic || shard_key_stripes == shard_physical_sp) {
-        uint32_t valid = 0;
-        while (valid < k_tiles_in_unit && shard_span.logical_tile(valid) < partial_tile) {
-            ++valid;
-        }
-        for (uint32_t k_col = valid; k_col < k_tiles_per_unit; ++k_col) {
-            const uint32_t logical_tile = k_col < capacity ? shard_span.logical_tile(k_col) : 0xFFFFFFFFu;
-            stamp_mask_tile<cb_acc_strip, cb_mask>(slot_base + k_col, logical_tile, partial_tile, partial_mask_idx);
-        }
-    } else {
-        for (uint32_t k_col = 0; k_col < k_tiles_per_unit; ++k_col) {
-            const uint32_t logical_tile = k_col < capacity ? shard_span.logical_tile(k_col) : 0xFFFFFFFFu;
-            if (k_col >= k_tiles_in_unit || logical_tile >= shard_span.valid_k_len_tiles ||
-                logical_tile >= partial_tile) {
-                stamp_mask_tile<cb_acc_strip, cb_mask>(slot_base + k_col, logical_tile, partial_tile, partial_mask_idx);
-            }
-        }
-    }
-}
-
 void kernel_main() {
-    constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
-    constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
-    constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
-    constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
-    constexpr uint32_t schedule_max_bands = get_named_compile_time_arg_val("schedule_max_bands");
-    constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
-    constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
+    constexpr uint32_t schedule_blocks = get_arg(args::schedule_blocks);
+    constexpr uint32_t schedule_cols = get_arg(args::schedule_cols);
+    constexpr uint32_t schedule_groups = get_arg(args::schedule_groups);
+    constexpr uint32_t schedule_group_rows = get_arg(args::schedule_group_rows);
+    constexpr uint32_t schedule_max_bands = get_arg(args::schedule_max_bands);
+    constexpr uint32_t schedule_units = get_arg(args::schedule_units);
     // Banded schedule: this core owns a (group-phase x band) rectangle. groups stream in num_groups phases
     // (group = row_group0 + p*group_stride); each walks num_bands k-bands (band = band0 + j). One cell ==
     // one QC x KC work unit.
-    const uint32_t core_id = get_arg_val<uint32_t>(0);
+    const uint32_t core_id = get_arg(args::core_id);
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
-    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+    const auto schedule = indexer_schedule::for_core<false>(
+        core_id, group_stride, {1, schedule_units, 0, 0, schedule_blocks, schedule_cols, false});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
     constexpr uint32_t max_bands = schedule_max_bands;
     // Valid KV length in tiles: caps each cell's valid cols (mask suffix grows over the tail). Full when
     // unset (dense path unchanged). Hash-excluded.
-    uint32_t kv_len_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::KvLength);
+    const uint32_t kv_len_tiles = get_arg(args::kv_len);
     // Per-device chunk-start offset (tiles); runtime so distinct values reuse one program.
-    uint32_t chunk_start_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::ChunkStart);
+    const uint32_t chunk_start_tiles = get_arg(args::chunk_start);
     // Mid-slab boundary-chip diagonal straddle (tiles): q-rows >= straddle_q_tile jump by straddle_jump_tiles.
     // Both 0 on every non-boundary device and in the chunk-aligned case, leaving the diagonal linear.
-    uint32_t straddle_q_tile = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleQ);
-    uint32_t straddle_jump_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleJump);
+    const uint32_t straddle_q_tile = get_arg(args::straddle_q);
+    const uint32_t straddle_jump_tiles = get_arg(args::straddle_jump);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_qk);
 
-    if constexpr (chunk_start_from_metadata) {
-        // Consume the unconditional mailbox publication before the zero-work return.
-        CircularBuffer cb_derived(cb_meta_derived);
-        cb_derived.wait_front(1);
-        kv_len_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_kv_len_tiles_word);
-        chunk_start_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_chunk_start_tiles_word);
-        straddle_q_tile = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_straddle_q_tile_word);
-        straddle_jump_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_straddle_jump_tiles_word);
-        cb_derived.pop_front(1);
-    }
     if (num_groups == 0 || num_bands == 0) {
         return;
     }
 
     matmul_block_init(
         cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
-    CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
+    DataflowBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
     if constexpr (block_pool) {
-        CircularBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
+        DataflowBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
     }
 
-    CircularBuffer k(cb_k);
-    CircularBuffer acc(cb_acc_strip);
-    CircularBuffer q(cb_q);
+    DataflowBuffer k(cb_k);
+    DataflowBuffer acc(cb_acc_strip);
+    DataflowBuffer q(cb_q);
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
-    ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
-    shard_span.set_valid_k_len_tiles(kv_len_tiles);
 
     constexpr uint32_t unit_strip = q_tiles_per_unit * k_tiles_per_unit;  // QC x KC accumulator slots
     constexpr uint32_t q_row_tiles = q_group_tiles / q_tiles_per_unit;    // heads_per_group * head_dim_tiles
@@ -548,24 +491,11 @@ void kernel_main() {
     // (no k/compute/output). Resident never pads.
     const uint32_t band_iters = stream_heads ? max_bands : num_bands;
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
-        auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
-                band0);
         const uint32_t group = row_group0 + phase * group_stride;
         for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
-            uint32_t band = band_i;
-            uint32_t k_tiles_in_unit = 0;
-            if constexpr (fused_ring_enabled) {
-                uint32_t physical_start = 0;
-                ring_schedule.next(
-                    [](uint32_t shard) { return get_common_arg_val<uint32_t>(indexer_common::compute::Count + shard); },
-                    physical_start);
-                shard_span.set(group, physical_start, k_len_tiles / shard_physical_sp);
-                k_tiles_in_unit = shard_span.k_tiles();
-            } else {
-                span.set(group, band0 + band);
-                k_tiles_in_unit = span.k_tiles();
-            }
+            const uint32_t band = band_i;
+            span.set(group, band0 + band);
+            const uint32_t k_tiles_in_unit = span.k_tiles();
             if constexpr (stream_heads) {
                 if (band >= num_bands) {
                     drain_phantom_band_q();  // q-mcast rendezvous only; no compute/output
@@ -627,25 +557,14 @@ void kernel_main() {
                     // Matmul left srcA in k's format; the mask copies a bf16 -inf tile -> reconfig srcA to bf16.
                     reconfig_data_format_srca(cb_k, cb_mask);
                     for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
-                        if constexpr (fused_ring_enabled) {
-                            stamp_masked_shard_major(
-                                shard_span,
-                                r,
-                                r * k_tiles_per_unit,
-                                k_tiles_in_unit,
-                                chunk_start_tiles,
-                                straddle_q_tile,
-                                straddle_jump_tiles);
-                        } else {
-                            stamp_masked_suffix(
-                                span,
-                                r,
-                                r * k_tiles_per_unit,
-                                k_tiles_in_unit,
-                                chunk_start_tiles,
-                                straddle_q_tile,
-                                straddle_jump_tiles);
-                        }
+                        stamp_masked_suffix(
+                            span,
+                            r,
+                            r * k_tiles_per_unit,
+                            k_tiles_in_unit,
+                            chunk_start_tiles,
+                            straddle_q_tile,
+                            straddle_jump_tiles);
                     }
                     acc.push_back(unit_strip);
                 } else {
@@ -673,25 +592,14 @@ void kernel_main() {
                             accumulate_row_streaming(q_row, slot_base);
                         }
 
-                        if constexpr (fused_ring_enabled) {
-                            stamp_masked_shard_major(
-                                shard_span,
-                                q_row,
-                                slot_base,
-                                k_tiles_in_unit,
-                                chunk_start_tiles,
-                                straddle_q_tile,
-                                straddle_jump_tiles);
-                        } else {
-                            stamp_masked_suffix(
-                                span,
-                                q_row,
-                                slot_base,
-                                k_tiles_in_unit,
-                                chunk_start_tiles,
-                                straddle_q_tile,
-                                straddle_jump_tiles);
-                        }
+                        stamp_masked_suffix(
+                            span,
+                            q_row,
+                            slot_base,
+                            k_tiles_in_unit,
+                            chunk_start_tiles,
+                            straddle_q_tile,
+                            straddle_jump_tiles);
                     }
                     acc.push_back(unit_strip);
                 }
@@ -727,7 +635,7 @@ void kernel_main() {
         }
         // Group's units are done: release its resident q/w block. The reader always pushes the group; when every
         // unit is kv-empty, no compute path dereferences q/w, so pop_front returns that credit without a wait.
-        CircularBuffer(cb_w).pop_front(w_group_tiles);  // gates waited in the mul/scale phase
+        DataflowBuffer(cb_w).pop_front(w_group_tiles);  // gates waited in the mul/scale phase
         if constexpr (!stream_heads) {
             q.pop_front(q_group_tiles);
         }
