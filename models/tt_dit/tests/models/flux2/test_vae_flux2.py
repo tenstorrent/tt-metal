@@ -85,9 +85,18 @@ def prep_data(inp: torch.Tensor, tt_model: Flux2VaeDecoder) -> ttnn.Tensor:
     # 1088x1184 gives 34 x 74 latent pixels per device on 2x4, not whole tiles
     # for the group norm. 272x1024 has 34 latent rows, which the decoder pads
     # to 36 on 4 devices and to 40 (15%) on 8, and 1056x1024's 132 rows pad to
-    # 136 on 8.
-    [(1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184), (2, 1024, 1184), (1, 272, 1024)],
-    ids=["1024", "1024x1184", "1056x1024", "1088x1184", "batch2_1024x1184", "272x1024"],
+    # 136 on 8. 272x1040's 130 latent columns pad to 132 on 4, so on 4x8 both
+    # axes pad.
+    [
+        (1, 1024, 1024),
+        (1, 1024, 1184),
+        (1, 1056, 1024),
+        (1, 1088, 1184),
+        (2, 1024, 1184),
+        (1, 272, 1024),
+        (1, 272, 1040),
+    ],
+    ids=["1024", "1024x1184", "1056x1024", "1088x1184", "batch2_1024x1184", "272x1024", "272x1040"],
 )
 # The VAE splits rows over mesh axis 1, and channels (tp_h) or columns (h_w)
 # over axis 0.
