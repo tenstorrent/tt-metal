@@ -610,6 +610,10 @@ _SIDE_POOL: dict = {}
 # paged_fill_cache, no TP gather), else returned for side_write after the heads are concatenated
 SIDE_CFG = {"ag": os.environ.get("MAGI2_RF_SIDE_AG", "0") == "1",
             "heads": os.environ.get("MAGI2_RF_SIDE_HEADS", "1") == "1"}  # fmt: skip
+# a66 "fuse" (MAGI2_RF_SIDE_FUSE): the op writes the side stats inline after the partial outputs ([.., D + 64]), one
+# gather instead of two, and the merge as one kernel (rf_kernels.side_merge, checked against the ttnn merge on first
+# use: max diff <= 1 bf16 ulp of the largest value, PCC >= 0.99999)
+SIDE_CFG["fuse"] = os.environ.get("MAGI2_RF_SIDE_FUSE", "1") == "1"
 
 
 def _side_gather(ccl_manager, x: ttnn.Tensor, dim: int, axis: int) -> ttnn.Tensor:
@@ -639,12 +643,17 @@ def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
     side_q = ttnn.slice(g, [0, s * H, 0, 0], [1, (s + 1) * H, ts, D])
     ttnn.deallocate(g)
     dev = q.device()
-    key = (id(dev), H, ts, D)
+    fuse = bool(SIDE_CFG.get("fuse"))
+    key = (id(dev), H, ts, D, fuse)
     bufs = _SIDE_POOL.get(key)
     if bufs is None:
         mk = lambda w: ttnn.allocate_tensor_on_device(ttnn.Shape([1, H, ts, w]), ttnn.bfloat16, ttnn.TILE_LAYOUT,  # noqa: E731
                                                       dev, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-        bufs = _SIDE_POOL[key] = (mk(D), mk(2 * TILE))
+        if fuse:  # a66: the stats in the last 64 columns of one buffer (the op's "side_inline")
+            b = mk(D + 2 * TILE)
+            bufs = _SIDE_POOL[key] = (b, b)
+        else:
+            bufs = _SIDE_POOL[key] = (mk(D), mk(2 * TILE))
     return {"side_q": side_q, "side_out": bufs[0], "side_stats": bufs[1]}
 
 
@@ -653,8 +662,34 @@ def side_merge(side_out: ttnn.Tensor, side_stats: ttnn.Tensor, ccl_manager, sp_a
     the text queries' attention, [1, H, Ts, D] bf16 on every device: O = sum_s w_s O_s / sum_s w_s with
     w_s = l_s exp(scale (m_s - max_s m_s)) (m: column 0 of side_stats, l: column 32), in fp32."""
     H, ts, D = side_out.shape[1], side_out.shape[2], side_out.shape[3]
+    if side_out is side_stats:  # a66 "fuse": the stats inline after the output columns, one gather, one merge op
+        from . import a36_kernels as a36k
+        from . import rf_kernels as rk
+
+        D -= 2 * TILE
+        g = _side_gather(ccl_manager, side_out, 1, sp_axis)  # [1, sp * H, Ts, D + 64]
+
+        def ref():
+            sph, w = g.shape[1], g.shape[3]
+            go = ttnn.slice(g, [0, 0, 0, 0], [1, sph, ts, D])
+            gs = ttnn.slice(g, [0, 0, 0, D], [1, sph, ts, w])
+            return _merge_gathered(go, gs, H, ts, D, scale)
+
+        got = None
+        if SIDE_CFG.get("fuse_kernel", True):
+            got = a36k.checked("rf_side_merge", (H, ts, D), lambda: rk.side_merge(g, H, scale), ref, close=True)
+            if got is None or not a36k.CHECKED.get(("rf_side_merge", (H, ts, D)), True):
+                SIDE_CFG["fuse_kernel"] = False
+        if got is None:
+            got = ref()
+        ttnn.deallocate(g)
+        return got
     go = _side_gather(ccl_manager, side_out, 1, sp_axis)  # [1, sp * H, Ts, D]
     gs = _side_gather(ccl_manager, side_stats, 1, sp_axis)  # [1, sp * H, Ts, 64]
+    return _merge_gathered(go, gs, H, ts, D, scale)
+
+
+def _merge_gathered(go: ttnn.Tensor, gs: ttnn.Tensor, H: int, ts: int, D: int, scale: float) -> ttnn.Tensor:
     sp = go.shape[1] // H
     go = ttnn.reshape(go, [sp, H, ts, D])
     gs = ttnn.typecast(ttnn.reshape(gs, [sp, H, ts, 2 * TILE]), ttnn.float32)

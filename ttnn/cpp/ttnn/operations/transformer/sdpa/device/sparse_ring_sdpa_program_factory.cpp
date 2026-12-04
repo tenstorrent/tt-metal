@@ -1569,6 +1569,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"side_first", num_main_q_chunks},
         {"side_Nt", side ? side_Nt : 1u},
         {"cb_side_stats", side ? cbs.side_stats : cbs.q_in},
+        // a66: side_out [1, NH, side rows, DH + 64] holds the (max, sum) tiles after the output columns (side_stats is
+        // then the same tensor): one gather and one merge read per side row instead of two.
+        {"side_inline",
+         (side && tensor_args.side_out->logical_shape()[3] == tensor_args.side_q->logical_shape()[3] +
+                                                                  2 * tt::constants::TILE_WIDTH)
+             ? 1u
+             : 0u},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;

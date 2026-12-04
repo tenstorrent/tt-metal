@@ -1415,7 +1415,7 @@ def _refiner_state():
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
-    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS)]
+    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE")}
 
     def restore():
@@ -1468,6 +1468,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
+    om.SIDE_CFG["fuse"] = "sidefuse" in toks  # a66: side stats inline + one merge kernel
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
 
     rr.IO["rm"] = "tileio" not in toks

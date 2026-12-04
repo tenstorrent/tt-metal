@@ -374,19 +374,29 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
             "side_q must be [1, NH, a multiple of block_size, DH] in q's dtype and memory config, got {} {}",
             s,
             sq.dtype());
+        // a66: side_out may be [1, NH, rows, DH + 64] with the (max, sum) tiles in its last 64 columns ("inline";
+        // side_stats is then the same tensor)
+        const auto& sos = so.logical_shape();
+        const bool side_inline = sos[3] == DH + 2 * tt::constants::TILE_WIDTH;
         TT_FATAL(
-            so.logical_shape() == s && so.dtype() == DataType::BFLOAT16,
-            "side_out must be bf16 of side_q's shape {}, got {} {}",
+            sos[0] == s[0] && sos[1] == s[1] && sos[2] == s[2] && (sos[3] == DH || side_inline) &&
+                so.dtype() == DataType::BFLOAT16,
+            "side_out must be bf16 of side_q's shape {} (or DH + 64 wide with the stats inline), got {} {}",
             s,
-            so.logical_shape(),
+            sos,
             so.dtype());
-        TT_FATAL(
-            ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
-                ss.logical_shape()[3] == 2 * tt::constants::TILE_WIDTH && ss.dtype() == DataType::BFLOAT16,
-            "side_stats must be bf16 [1, NH, {}, 64], got {} {}",
-            s[2],
-            ss.logical_shape(),
-            ss.dtype());
+        if (side_inline) {
+            TT_FATAL(
+                ss.buffer() == so.buffer(), "side_out with the stats inline: side_stats must be the same tensor");
+        } else {
+            TT_FATAL(
+                ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
+                    ss.logical_shape()[3] == 2 * tt::constants::TILE_WIDTH && ss.dtype() == DataType::BFLOAT16,
+                "side_stats must be bf16 [1, NH, {}, 64], got {} {}",
+                s[2],
+                ss.logical_shape(),
+                ss.dtype());
+        }
         TT_FATAL(!tensor_args.pooled_route(), "side queries need the kept-blocks-only mode");
     }
     TT_FATAL(
