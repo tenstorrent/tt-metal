@@ -486,4 +486,5 @@ void kernel_main() {
     sentinel_plan->entry_count = 0;
     sentinel_entries[0].flags = PLAN_FLAG_END;
     cb_push_back(cb_plan_id, 1);
+    noc_async_atomic_barrier();  // jw: the baton increments (next_turn_sem.up) land before the kernel ends (watcher: inter-kernel race)
 }
