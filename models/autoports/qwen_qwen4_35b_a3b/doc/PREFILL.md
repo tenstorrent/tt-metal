@@ -85,12 +85,14 @@ Speed (40 layers, device QSA, device PLE lookup; tests/test_prefill_speed.py; on
 | v0 4096 | 29.2 | 140 | 0.0007 | MoE per-expert matmul loop (26.9 s) |
 | 4096, experts kernel (fp32 scatter), host PLE | 1.135 | 3610 | 0.018 | |
 | 4096, RM slabs, device PLE | 0.771 | 5313 | 0.027 | |
-| 4096, + in-kernel x rows, GR tail kernel, DRAM item tables (current) | 0.702 | 5836 | 0.029 | |
+| 4096, + in-kernel x rows, GR tail kernel, DRAM item tables | 0.702 | 5836 | 0.029 | |
+| 4096, + inject kernel (current) | 0.702 | 5831 | 0.029 | |
 | 32768, host PLE | 11.19 | 2929 | 0.015 | ple 1.78 s |
 | 32768, device PLE | 6.69 | 4902 | 0.025 | |
 | 32768, current | 5.72 | 5732 | 0.029 | |
 | 2048 at 4096 context, host PLE | 1.27 | 1613 | 0.008 | cold host n-gram lookup |
-| 2048 at 4096 context, current | 0.549 | 3730 | 0.018 | |
+| 2048 at 4096 context, before the inject kernel | 0.549 | 3730 | 0.018 | |
+| 2048 at 4096 context, + inject kernel (current) | 0.513 | 3993 | 0.020 | |
 Correctness of each step: tests/test_prefill_layer.py layers 0 / 1 / 3 pass the bars (stream_out >= 0.9999); the
 experts-kernel variants are bitwise equal to each other (x rows in-kernel vs gathered, item tables in DRAM vs
 runtime args). Resumed prefill (decode_P3000_T8, chunks of 1024, device QSA, slot 1): last-token KL 0.14, top-1
@@ -102,6 +104,16 @@ Trace probe (tests/test_prefill_trace.py, GDN-layer pre-route segment, ~90 ops):
 1.72 / 3.98 ms at 512 / 2048 rows (host enqueue 1.95 / 2.14 ms), replay bitwise equal: dispatch overlaps device
 time, so tracing pays <= 15% of this segment; not pursued.
 
+Experts-kernel probes (tests/test_prefill_xp.py, PFXP_PROBE: no_w skips the weight reads, no_y the slab writes;
+ms/layer, full kernel -> no_w / no_y / both): 2K 1.95 -> 1.90 / 1.96 / 1.87; 4K 2.26 -> 1.88 / 2.14 / 1.77;
+32K 10.2 -> 7.7 / 7.9 / 5.7. At 2-4K the kernel is neither DRAM- nor write-bound: ~1.8 ms is the per-item
+compute + x-row + sync chain (3 items per core, max), 9x the FPU floor; at 32K half is DRAM traffic.
+
+L1 after prefill (serving: the decode stack re-parks its L1 at fixed addresses after a prefill call):
+reduce_scatter takes use_l1_small_for_semaphores=True; all_gather puts its semaphores in L1_SMALL; the prefill
+kernels use CBs only. tests/test_prefill_l1.py checks the L1 allocator view before == after compile / warm /
+chunked calls (layers 0-3 incl. the device QSA stage).
+
 ## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
 | op | 32K | 2K | floor 32K | why not fused / next |
 |---|---|---|---|---|
@@ -112,7 +124,7 @@ time, so tracing pays <= 15% of this segment; not pursued.
 | GR (2 per layer: 4 rms_norm + glue + 2 matmuls + tail kernel) | 17.9 | 2.1 | 0.48 | head (norms, n16) still ttnn ops; a fused head kernel is next |
 | GDN (30 layers) | 16.2 | 1.3 | 1.8 | in_proj, conv, chunk rule, norm, gate, out_proj as ttnn ops |
 | CCL (all-gather x, reduce-scatter y) | 10.9 | 1.0 | | ttnn all_gather / reduce_scatter, Linear |
-| inject (2 per layer) | 7.1 | 0.8 | ~1 | 4 slices + 4 mul + 4 add; fusable into one kernel |
+| inject (2 per layer) | 7.1 | 0.8 | ~1 | now one in-place kernel (pf_inj, default); 2K profile 0.051 s total (was 0.08) |
 | MoE shared expert | 6.5 | 0.5 | 0.2 | 4 ttnn ops |
 | MoE combine kernel | 6.4 | 0.8 | ~2 | |
 | PLE (layer 1 only, per chunk) | 66 | 10 | | |
@@ -129,6 +141,7 @@ time, so tracing pays <= 15% of this segment; not pursued.
 | decode-weight reuse: experts bank (xp_banks), dense gather + exact column un-permute | 1.5 | 1.5 |
 | trace probe + DRAM item tables for the experts kernel | 1.5 | 1.5 |
 | in-kernel x rows (PFXP_XRM) + GR tail kernel + dense-from-decode wiring and tests | 2.5 | 3 |
+| inject kernel, experts-kernel probes, L1-after-prefill fix + test | 1.5 | 1.5 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
