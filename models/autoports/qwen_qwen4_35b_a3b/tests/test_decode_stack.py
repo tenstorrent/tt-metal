@@ -20,6 +20,7 @@ import torch
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.decode import DecodeStack
 from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS, DeviceState
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import default_dir
 
@@ -47,7 +48,9 @@ def run(args):
     gdir = f"{GROOT}/decode_{args.gold}_T8"
     g_in = torch.load(f"{gdir}/layer_{layers[0]:02d}.pt")
     g_out = torch.load(f"{gdir}/layer_{layers[-1]:02d}.pt") if layers[-1] != layers[0] else g_in
-    P = json.load(open(f"{gdir}/index.json"))["P"]
+    idx = json.load(open(f"{gdir}/index.json"))
+    P, ids = idx["P"], idx["token_ids"]
+    fin = torch.load(f"{gdir}/final.pt") if args.head else None
     cache_dir = args.cache or default_dir("v1")
     mesh = open_mesh("torus", trace_region_size=args.trace_mb << 20)
     B = args.B
@@ -58,7 +61,7 @@ def run(args):
         st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir)
         st.load_prefilled(gdir, range(B))
         res["state_s"] = time.time() - t0
-        ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False)
+        ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False, head=args.head)
         res["weights_s"], res["build_s"] = ds.load_s, ds.build_s
         has_qsa = any(L in QSA_LAYERS for L in layers)
         worst = [0.0, 1.0, 0.0]
@@ -66,6 +69,11 @@ def run(args):
         for t in range(args.steps):
             if has_qsa:
                 st.set_positions([P + t] * B)
+            # teacher forcing: every step's decode rows = the golden token / position / n-gram ctx (PLE, head)
+            p_ = P + t
+            st.decode.set(HS.DecodeState.rows([ids[p_]] * B + [0] * (32 - B), [p_] * B + [0] * (32 - B),
+                                              [(ids[p_ - 2], ids[p_ - 1])] * B + [(0, 0)] * (32 - B),
+                                              list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
             ds.stream.set(g_in["stream_in"][t : t + 1].expand(B, -1))
             if args.trace and t >= 1:
                 if not traced:
@@ -75,13 +83,23 @@ def run(args):
             else:
                 ds.run()
             ttnn.synchronize_device(mesh)
-            out = ds.stream.get(0)
-            m = metrics(out, g_out["stream_out"][t : t + 1].expand(B, -1))
-            dm = max((ds.stream.get(c) - out).abs().max().item() for c in range(1, 4))
+            if args.head:  # the head overwrote the stream (next embedding): its logits vs the golden's
+                out = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
+                gl = fin["logits"][t + 1]
+                m = metrics(out, gl[None].expand(B, -1))
+                top1 = [int(out[u].argmax()) for u in range(B)]
+                print(f"   head: top1 {top1[:4]} golden {int(gl.argmax())} next_token {int(fin['next_token'][t])}",
+                      flush=True)  # fmt: skip
+                ok &= all(v == int(gl.argmax()) for v in top1)
+                dm = 0.0  # each chip holds its own vocabulary slice: no cross-chip equality to check
+            else:
+                out = ds.stream.get(0)
+                m = metrics(out, g_out["stream_out"][t : t + 1].expand(B, -1))
+                dm = max((ds.stream.get(c) - out).abs().max().item() for c in range(1, 4))
             worst = [max(worst[0], m[0]), min(worst[1], m[1]), max(worst[2], abs(m[2] - 1))]
             if any(v != v for v in m):  # NaN fails
                 worst = [float("inf"), float("-inf"), float("inf")]
-            print(f"t={t} {'trace' if traced else 'host '}: stream after layer {layers[-1]}: err {m[0]:.4g} pcc "
+            print(f"t={t} {'trace' if traced else 'host '}: {'logits' if args.head else 'stream'} after layer {layers[-1]}: err {m[0]:.4g} pcc "
                   f"{m[1]:.6f} gain {m[2]:.5f} | chips differ {dm:.3g}", flush=True)  # fmt: skip
             ok &= dm == 0  # NaN compares unequal: fails
         ok &= worst[1] > args.min_pcc
@@ -126,6 +144,7 @@ def main():
     p.add_argument("--gold", default="P200")
     p.add_argument("--max-ctx", type=int, default=4096)
     p.add_argument("--tiny", action="store_true")
+    p.add_argument("--head", action="store_true", help="the head program last; checks logits vs final.pt (+ top-1)")
     p.add_argument("--trace", action="store_true", help="steps >= 1 run as the replayed trace")
     p.add_argument("--trace-mb", type=int, default=256)
     p.add_argument("--time-iters", type=int, default=20)
