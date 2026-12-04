@@ -44,8 +44,27 @@ runs:
         # pipefail), so the script keeps full fidelity and its own exit code.
         script=$(mktemp)
         printf '%s\n' "$RUN_WITH_LOG_SCRIPT" > "$script"
-        bash --noprofile --norc -eo pipefail "$script" 2>&1 | tee -a "$RUN_WITH_LOG_FILE"
-        rc=${PIPESTATUS[0]}
+        # [DO NOT MERGE] A/B on one runner: a script that runs pytest runs twice, plain, then with the mock warm
+        # (-p tests.plugins.mock_warm_driver), each from an empty local kernel cache; an AB_TIMING line closes each pass.
+        # Branch runs read the kernel ccache read-only, so the plain pass seeds nothing for the warm one.
+        if grep -q pytest "$script"; then passes="plain:0 warm:1"; else passes="once:0"; fi
+        base_addopts="${PYTEST_ADDOPTS:-}"
+        rc=0
+        for pass in $passes; do
+          label=${pass%%:*}; warm=${pass##*:}
+          rm -rf ${TT_METAL_CACHE:+"$TT_METAL_CACHE/tt-metal-cache"} "$HOME/.cache/tt-metal-cache" /tmp/tt-metal-cache
+          if [ "$warm" = "1" ]; then
+            export PYTEST_ADDOPTS="${base_addopts:+$base_addopts }-p tests.plugins.mock_warm_driver"
+          else
+            export PYTEST_ADDOPTS="$base_addopts"
+          fi
+          t0=$(date +%s%N)
+          bash --noprofile --norc -eo pipefail "$script" 2>&1 | tee -a "$RUN_WITH_LOG_FILE"
+          pass_rc=${PIPESTATUS[0]}
+          t1=$(date +%s%N)
+          echo "AB_TIMING leg=\"$RUN_WITH_LOG_FILE\" pass=$label mock_warm=$warm rc=$pass_rc ms=$(( (t1 - t0) / 1000000 )) runner=${RUNNER_NAME:-}" | tee -a "$RUN_WITH_LOG_FILE"
+          [ "$pass_rc" -eq 0 ] || rc=$pass_rc
+        done
         rm -f "$script"
 
         # Leading \n so the marker isn't glued to a newline-less final line.

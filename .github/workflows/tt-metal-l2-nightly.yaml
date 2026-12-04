@@ -348,6 +348,7 @@ jobs:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
       enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
+      timeout-minutes-override: 240  # [DO NOT MERGE] two passes (A/B)
 
   # =============================================================================
   # UMD team
