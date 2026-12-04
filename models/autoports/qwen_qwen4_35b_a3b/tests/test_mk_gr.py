@@ -88,12 +88,19 @@ def run(args):
     w = GrWeights.from_checkpoint(ck, f"layers.{args.layer}.attn_hyper_connection.")
     n, m, x, c = gr_reference(gold["stream_in"], w)
     print("host ref vs golden:", fmt("x", metrics(x, gold["attn_gr.x"])), "|", fmt("c", metrics(c, gold["attn_gr.c"])))
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    if args.sharded:  # the branch-sharded GR all-reduces over the fabric
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import open_mesh
+
+        mesh = open_mesh()
+    else:
+        mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
     ok = True
     try:
         for B in args.B:
             b = MkBuilder(mesh, batch=B, probe=True, tiny=args.tiny, ring_kb=args.ring_kb)
-            stream = GrStream(mesh, B, worker_cores(b))
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+
+            stream = GrStream(mesh, B, worker_cores(b, exclude=DEFAULT_LANES), sharded=args.sharded)
             ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
             rds = []
             for i in range(args.chain):
@@ -119,7 +126,11 @@ def run(args):
                     rr = rr + (yb[:, None, :] * ci[:, :, None]).reshape(B, -1)
                 xd, _ = x_landed(b, B)
                 mid = stream.get(0)
-                chips = max(metrics(stream.get(cc), mid)[0] for cc in range(1, 4))
+                if args.sharded:  # x on every chip's readers must be identical
+                    xs = [ttnn.to_torch(t).float()[:B, :2048] for t in ttnn.get_device_tensors(b.state["x"]["land"])]
+                    chips = max((xx - xs[0]).abs().max().item() for xx in xs[1:])
+                else:
+                    chips = max(metrics(stream.get(cc), mid)[0] for cc in range(1, 4))
                 if args.chain == 1:
                     mx = metrics(xd, rep(gold["attn_gr.x"]))
                     mm = metrics(mid, rep(gold["stream_mid"]))
@@ -197,6 +208,7 @@ def main():
     p.add_argument("--tiny", action="store_true")
     p.add_argument("--debug", action="store_true")
     p.add_argument("--wait", action="store_true")
+    p.add_argument("--sharded", action="store_true", help="branch-sharded GR (GrStream(sharded=True))")
     p.add_argument("--ring-kb", type=int, default=400)  # B > 16: x_land [32, 8192] needs 512 KB next to the rings
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")

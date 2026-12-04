@@ -39,17 +39,29 @@ def far_sync(mesh, lanes):
 
 
 class Geometry:
-    """packed layout of the [B, 2048] partial for `lanes` lanes and schedule sched (0 mcast, 1 rs)"""
+    """packed layout of the [B, 2048] partial for `lanes` lanes and schedule sched (0 mcast, 1 rs).
+    Optional (additive): ntiles column tiles instead of 64, rows packed rows per tile instead of B (e.g. the consumer's
+    tiny tile rows: the packed tile is then that [rows, 32] tile's image), dtype "fp32" (fp32 pages of 4096 B; the last
+    page of a lane may be padding)"""
 
-    def __init__(self, batch: int, lanes: int, sched: int):
-        self.brows = batch if batch <= 16 else 32
-        self.v = TB if self.brows >= 32 else 64 * self.brows  # packed bytes per column tile
+    def __init__(self, batch: int, lanes: int, sched: int, ntiles: int = 64, rows: int | None = None,
+                 dtype: str = "bf16"):  # fmt: skip
+        self.brows = rows if rows is not None else (batch if batch <= 16 else 32)
+        self.f32 = dtype == "fp32"
+        self.pb = 2 * TB if self.f32 else TB  # CB page bytes
+        if self.f32:
+            self.v = 128 * self.brows  # an fp32 [brows, 32] tile image
+        else:
+            self.v = TB if self.brows >= 32 else 64 * self.brows  # packed bytes per column tile
         self.g = 4 if sched == 1 else 1  # segments
-        self.s = 64 // self.g  # tiles per segment
+        self.s = ntiles // self.g  # tiles per segment
         self.qt = self.s // lanes  # tiles per lane per segment
-        self.qp = self.qt * self.v // TB  # pages per lane per segment
+        if self.qt * lanes * self.g != ntiles:
+            raise ValueError(f"{ntiles} tiles over {lanes} lanes x {self.g} segments")
+        self.resb = self.qt * self.v  # result bytes per lane per segment
+        self.qp = -(-self.resb // self.pb) if self.f32 else self.qt * self.v // TB  # pages per lane per segment
         self.pt = self.g * self.qp  # pages per lane
-        if self.qp * TB != self.qt * self.v or self.qp == 0:
+        if not self.f32 and (self.qp * TB != self.qt * self.v or self.qp == 0):
             raise ValueError(f"batch {batch}, {lanes} lanes, schedule {sched}: segments are not whole pages")
 
 
@@ -65,6 +77,11 @@ class ArOut:
     sem_key: object = "far_res"
     mcast: bool = False
     targets: dict = field(default_factory=dict)
+    # additive: nodata = the cores get only the semaphore; rects (logical (x0, y0, x1, y1)) get only the data, at
+    # rect_addr, one multicast per rectangle (e.g. the readers' x landing; a core in `cores` then sets their epoch)
+    nodata: bool = False
+    rects: list = field(default_factory=list)
+    rect_addr: object = 0
 
 
 class _CoreProducer:
@@ -85,7 +102,8 @@ class FabricAllReduceStage(Stage):
     headers = ("stages/fabric_ar.hpp", "stages/far_mk.hpp")
 
     def __init__(self, name, out: ArOut, *, lanes=DEFAULT_LANES, sched="auto", nbuf: int | None = None,
-                 pkt_tiles: int = 2, grp: int = 4, producers=None):  # fmt: skip
+                 pkt_tiles: int = 2, grp: int = 4, producers=None, dtype: str = "bf16", ntiles: int = 64,
+                 rows: int | None = None):  # fmt: skip
         self.name, self.out = name, out
         self.lanes = [tuple(l) for l in lanes]
         self.L = len(self.lanes)
@@ -97,6 +115,11 @@ class FabricAllReduceStage(Stage):
         # its "far_addr" semaphore once per launch; offsets as far_mv_io: producer_consts()), then adds 1 to "far_own"
         # on every lane (target: len(producers) per all-reduce)
         self.producers = [tuple(c) for c in producers] if producers is not None else None
+        # dtype "fp32" (core producers only): an fp32 all-reduce (fp32 sum, no rounding) of ntiles column tiles of
+        # `rows` packed rows each (its own CBs, nbuf 1 for every all-reduce of the program); ntiles / rows: Geometry
+        self.dtype, self.ntiles, self.rows = dtype, ntiles, rows
+        if dtype == "fp32" and producers is None:
+            raise ValueError("the fp32 all-reduce takes core producers")
 
     def setup(self, b):
         st = b.state.setdefault("far", dict(stages=[], lanes=self.lanes))
@@ -111,22 +134,27 @@ class FabricAllReduceStage(Stage):
         if sched == "auto":
             sched = "rs" if b.batch >= 8 else "mcast"
         self.sched = {"mcast": 0, "rs": 1}[sched]
-        self.geom = gm = Geometry(b.batch, self.L, self.sched)
+        self.geom = gm = Geometry(b.batch, self.L, self.sched, self.ntiles, self.rows, self.dtype)
         # full tiles (16 rows for B <= 16, 32 above) or tiny [TR, 32] tiles with TR >= B (faces [TR, 16])
-        if not (b.tr == (16 if gm.brows <= 16 else 32) or gm.brows <= b.tr <= 16):
+        if self.dtype == "bf16" and not (b.tr == (16 if gm.brows <= 16 else 32) or gm.brows <= b.tr <= 16):
             raise ValueError(f"tile rows {b.tr} vs batch {b.batch}")
-        self.nbuf = self.nbuf_req or (1 if self.sched == 1 or gm.pt > 16 else 2)
-        self.pkt = min(self.pkt_tiles, gm.qp)
+        self.nbuf = self.nbuf_req or (1 if self.sched == 1 or gm.pt > 16 or self.dtype == "fp32" else 2)
+        # fabric packets <= 2 bf16 pages (4 KB): an fp32 page is 4 KB
+        self.pkt = min(self.pkt_tiles if not gm.f32 else 1, gm.qp)
         lanes = self.lanes
-        self.cb_l = [b.cb(("far_land", q), lanes, "bf16", self.nbuf * gm.qp) for q in range(4)]
+        # CB keys / formats per mode (fp32: its own CBs, [32, 32] fp32 pages unpacked straight to DST)
+        pre, dt, f32 = ("far", "bf16", False) if self.dtype == "bf16" else ("far32", "fp32", True)
+        self.cb_l = [b.cb((f"{pre}_land", q), lanes, dt, self.nbuf * gm.qp, fp32_dest=f32) for q in range(4)]
         # rs: the 2-hop round-1 landing per source (far_mk.hpp MkCbs::cb)
         self.cb_x = (
-            [b.cb(("far_x", q), lanes, "bf16", self.nbuf * gm.qp) for q in range(4)] if self.sched == 1 else self.cb_l
+            [b.cb((f"{pre}_x", q), lanes, dt, self.nbuf * gm.qp, fp32_dest=f32) for q in range(4)]
+            if self.sched == 1
+            else self.cb_l
         )
-        self.cb_own = b.cb("far_own", lanes, "bf16", gm.pt)
-        self.cb_red = b.cb("far_red", lanes, "bf16", gm.qp)
-        self.cb_res = b.cb("far_res", lanes, "bf16", gm.pt if self.sched == 1 else 1)
-        for key, n in ((("far_land", 0), self.nbuf * gm.qp), ("far_own", gm.pt), ("far_red", gm.qp)):
+        self.cb_own = b.cb(f"{pre}_own", lanes, dt, gm.pt, fp32_dest=f32)
+        self.cb_red = b.cb(f"{pre}_red", lanes, dt, gm.qp)
+        self.cb_res = b.cb(f"{pre}_res", lanes, dt, gm.pt if self.sched == 1 else 1)
+        for key, n in (((f"{pre}_land", 0), self.nbuf * gm.qp), (f"{pre}_own", gm.pt), (f"{pre}_red", gm.qp)):
             if b.cb_reqs[key]["pages"] != n:
                 raise ValueError("all-reduce stages of one program need the same batch / schedule")
         self.own_sem = b.sem("far_own", lanes)
@@ -140,18 +168,22 @@ class FabricAllReduceStage(Stage):
         if self.producers is not None:
             if self.src is not None:
                 raise ValueError(f"{self.name}: producers and a FarMatvec")
-            self.addr_sem_p = b.sem(("far_addr_p", self.name), self.producers)
+            # one key per mode: the all-reduces of a mode publish the same CB_OWN address (a producer reading the
+            # previous one's value before this one's publish reads the right address)
+            self.addr_sem_p = b.sem(("far_addr_p", self.dtype), self.producers)
             src = _CoreProducer()
             for l in lanes:
                 src.out.targets[l] = b.sem_add("far_own", l, len(self.producers))
             self.src = src
 
-    def producer_consts(self, b) -> dict:
+    def producer_consts(self, b, prefix: str = "FAR_") -> dict:
         """the packing constants a producer core needs (far_mv_io's): tile n of the partial goes to lane h = (n % S) //
         QT at CB_OWN + ((n // S) QT + n % S % QT) V: BROWS valid rows (32: the whole tile), V bytes per tile"""
         gm = self.geom
-        return dict(FAR_LANES=self.L, FAR_BROWS=gm.brows, FAR_V=gm.v, FAR_S=gm.s, FAR_QT=gm.qt,
-                    FAR_ADDR_SEM=self.addr_sem_p, FAR_OWN_SEM=self.own_sem)  # fmt: skip
+        # SEG: bytes per segment in a lane's CB_OWN (QP pages: QT V, or more with fp32 page padding)
+        c = dict(LANES=self.L, BROWS=gm.brows, V=gm.v, S=gm.s, QT=gm.qt, SEG=gm.qp * gm.pb, ADDR_SEM=self.addr_sem_p,
+                 OWN_SEM=self.own_sem)  # fmt: skip
+        return {prefix + k: v for k, v in c.items()}
 
     def lane_xy(self, b) -> list:
         return [u for l in self.lanes for u in b.noc_xy(l)]
@@ -160,6 +192,16 @@ class FabricAllReduceStage(Stage):
         if self.src is None:
             raise ValueError(f"{self.name}: no producer (FarMatvec(..., ar=this))")
         st = b.state["far"]["stages"]
+        if any(x.sched != self.sched for x in st):  # far_mk.hpp: the FIRST all-reduce sets the routes up
+            raise ValueError("every all-reduce of a program needs the same schedule")
+        # landing slots follow the lanes' iteration count over every all-reduce: one NBUF per program when an fp32
+        # all-reduce (own CBs, NBUF 1) is in it
+        if self.nbuf > 1 and any(x.dtype == "fp32" for x in st):
+            if self.nbuf_req:
+                raise ValueError(f"{self.name}: nbuf {self.nbuf_req} next to an fp32 all-reduce")
+            self.nbuf = 1
+            for q in range(4):
+                b.cb_reqs[("far_land", q)]["pages"] = self.geom.qp
         k, K = st.index(self), len(st)
         self.first, self.last, self.defer = k == 0, k == K - 1, k + self.nbuf >= K
         self.own_target = self.src.out.targets[self.lanes[0]]
@@ -209,7 +251,8 @@ class FabricAllReduceStage(Stage):
                       OWN_SEM=self.own_sem, OWN_TARGET=self.own_target, FIRST=int(self.first), LAST=int(self.last),
                       DEFER=int(self.defer), CSEM=self.csem, NRECT=len(prects),
                       ADDR_SEM=self.addr_sem if self.producers is None else self.addr_sem_p,
-                      PUB=int(self.first or self.producers is not None),
+                      PUB=int(self.first or self.producers is not None), PB=gm.pb,
+                      RESB=gm.resb if gm.f32 else gm.qp * TB, F32=int(gm.f32),
                       HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red)  # fmt: skip
         if self.sched == 1 and self.topology(b) != "torus":
             raise ValueError("the rs schedule needs the torus fabric")
@@ -243,8 +286,17 @@ class FabricAllReduceStage(Stage):
             ents = []
             for c in o.cores:
                 xy = b.noc_xy(c)
-                ents += [xy[0], xy[1], xy[0], xy[1], 0, addr]
+                ents += [xy[0], xy[1], xy[0], xy[1], (1 << 17) if o.nodata else 0, addr]
             n_cons = len(o.cores)
+        if o.rects:  # data-only multicasts (far_mk.hpp: n bit 16)
+            if o.mcast:
+                raise ValueError(f"{self.name}: ArOut rects with mcast")
+            ra = o.rect_addr() if callable(o.rect_addr) else o.rect_addr
+            ra = ra.buffer_address() if hasattr(ra, "buffer_address") else int(ra)
+            for x0, y0, x1, y1 in o.rects:
+                lo, hi = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
+                ents += [lo[0], lo[1], hi[0], hi[1], (x1 - x0 + 1) * (y1 - y0 + 1) | (1 << 16), ra]
+                n_cons += 1
 
         def rt_n(chip, core):
             return [sync, chip, self.lanes.index(core)] + rects + [n_cons] + ents

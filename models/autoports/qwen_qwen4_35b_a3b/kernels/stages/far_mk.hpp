@@ -161,8 +161,8 @@ FORCE_INLINE void far_send_impl() {
     // packets (and on the last)
     auto stream = [&](uint32_t n, const uint32_t* tg, const uint32_t* src, const uint32_t* dst, const uint64_t* cnt) {
         for (uint32_t i = 0; i < NPKT; i++) {
-            const uint32_t off = i * C::PKT_T * TB;
-            const uint32_t len = (i + 1 < NPKT ? C::PKT_T : C::QP - i * C::PKT_T) * TB;
+            const uint32_t off = i * C::PKT_T * C::PB;
+            const uint32_t len = (i + 1 < NPKT ? C::PKT_T : C::QP - i * C::PKT_T) * C::PB;
             const bool sig = (i + 1) % C::GRP == 0 || i + 1 == NPKT;
             for (uint32_t k = 0; k < n; k++) {
                 MkTarget& T = g_mk_t[tg[k]];
@@ -199,7 +199,7 @@ FORCE_INLINE void far_send_impl() {
     }
     qmk::sem_wait_ge(C::OWN_SEM, C::OWN_TARGET);
     const uint32_t own = cb_base(C::CB_OWN);
-    const uint32_t par = ((g - 1) % C::NBUF) * C::QP * TB;
+    const uint32_t par = ((g - 1) % C::NBUF) * C::QP * C::PB;
     const uint32_t land = cb_base(MkCbs<C>::L[p]) + par;
     const uint64_t cnt = safe_get_noc_addr(lx, ly, sync + (ARR + p) * WORD, 0);
     if constexpr (C::SCHED == 0) {
@@ -216,7 +216,9 @@ FORCE_INLINE void far_send_impl() {
     } else {
         const uint32_t tg[3] = {0, 1, 2};
         const uint32_t src[3] = {
-            own + ((p + 1) & 3) * C::QP * TB, own + ((p + 3) & 3) * C::QP * TB, own + ((p + 2) & 3) * C::QP * TB};
+            own + ((p + 1) & 3) * C::QP * C::PB,
+            own + ((p + 3) & 3) * C::QP * C::PB,
+            own + ((p + 2) & 3) * C::QP * C::PB};
         const uint32_t dst[3] = {land, land, cb_base(MkCbs<C>::X[p]) + par};
         const uint64_t cn[3] = {cnt, cnt, safe_get_noc_addr(lx, ly, sync + (ARX + p) * WORD, 0)};
         stream(3, tg, src, dst, cn);
@@ -225,7 +227,7 @@ FORCE_INLINE void far_send_impl() {
         const uint32_t tg2[2] = {2, 1};
         const uint32_t red = get_read_ptr(C::CB_RED);
         const uint32_t src2[2] = {red, red};
-        const uint32_t res = cb_base(C::CB_RES) + p * C::QP * TB;
+        const uint32_t res = cb_base(C::CB_RES) + p * C::QP * C::PB;
         const uint32_t dst2[2] = {res, res};
         const uint64_t c2 = safe_get_noc_addr(lx, ly, sync + (AR2 + p) * WORD, 0);
         const uint64_t cn2[2] = {c2, c2};
@@ -256,7 +258,9 @@ FORCE_INLINE void far_send_impl() {
 // C: SCHED, QP, PT, G (segments: 1 mcast, 4 rs), S (tiles per segment), QT (tiles per lane per segment), V, NBUF,
 // PKT_T, GRP, CB_OWN, CB_L0..3, CB_RED, CB_RES, OWN_SEM, OWN_TARGET, CSEM, ADDR_SEM, NRECT, FIRST, RT.
 // runtime args at RT: sync, p, h (lane index), NRECT x (x0, y0, x1, y1, cores) (the producers' rectangles, NoC0
-// order), n_cons, n_cons x (x0, y0, x1, y1, n, dst) (n == 0: unicast to (x0, y0); n > 0: multicast to the rectangle)
+// order), n_cons, n_cons x (x0, y0, x1, y1, n, dst) (n == 0: unicast to (x0, y0); n > 0: multicast to the rectangle;
+// n bit 16: data only (no semaphore inc), bit 17: semaphore only (no data)). PB: CB page bytes (TB; fp32 mode 4096),
+// RESB: result bytes per lane and segment (QP PB, or less when the last page is padding)
 template <class C>
 FORCE_INLINE void far_recv_impl() {
     constexpr uint32_t NPKT = (C::QP + C::PKT_T - 1) / C::PKT_T;
@@ -330,23 +334,30 @@ FORCE_INLINE void far_recv_impl() {
     const uint32_t sem_addr = get_semaphore(C::CSEM);
     const size_t c0 = a;
     for (uint32_t k = 0; k < n_cons; k++, a += 6) {
-        const uint32_t n = get_arg_val<uint32_t>(a + 4);
+        const uint32_t nw = get_arg_val<uint32_t>(a + 4);
+        const uint32_t n = nw & 0xFFFFu;
         const uint32_t dst = get_arg_val<uint32_t>(a + 5);
+        if (nw & (1u << 17)) {  // a semaphore-only consumer
+            continue;
+        }
         for (uint32_t s = 0; s < C::G; s++) {
-            const uint32_t src = (C::SCHED == 0 || s == p) ? red : res + s * C::QP * TB;
+            const uint32_t src = (C::SCHED == 0 || s == p) ? red : res + s * C::QP * C::PB;
             const uint32_t d = dst + (s * C::S + h * C::QT) * C::V;
             if (n == 0) {
-                noc_async_write(
-                    src, get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), d), C::QP * TB);
+                noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), d), C::RESB);
             } else {
-                noc_async_write_multicast(src, mc(a, d), C::QP * TB, n);
+                noc_async_write_multicast(src, mc(a, d), C::RESB, n);
             }
         }
     }
     noc_async_write_barrier();
     a = c0;
     for (uint32_t k = 0; k < n_cons; k++, a += 6) {
-        const uint32_t n = get_arg_val<uint32_t>(a + 4);
+        const uint32_t nw = get_arg_val<uint32_t>(a + 4);
+        const uint32_t n = nw & 0xFFFFu;
+        if (nw & (1u << 16)) {  // a data-only consumer
+            continue;
+        }
         if (n == 0) {
             noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), sem_addr), 1);
         } else {
@@ -366,7 +377,25 @@ FORCE_INLINE void far_recv_impl() {
 #endif
 
 #if defined(COMPILE_FOR_TRISC)
-// C: SCHED, QP, PT, NBUF, CB_OWN, CB_L0..3, CB_RED, FIRST, RT. runtime args at RT: sync, p
+#if defined(TRISC_MATH)
+namespace sfpu {
+// the fp32 mode (C::F32): slot 0 <- (s0 + s1) + (s2 + s3), fp32 adds, no rounding (packed to an fp32 CB)
+template <int ITERATIONS>
+inline void sum4_f32(const uint32_t, const uint32_t, const uint32_t) {
+    constexpr uint32_t T = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat s01 = sfpi::dst_reg[0];
+        s01 = s01 + sfpi::dst_reg[T];
+        sfpi::vFloat s23 = sfpi::dst_reg[2 * T];
+        s23 = s23 + sfpi::dst_reg[3 * T];
+        sfpi::dst_reg[0] = s01 + s23;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace sfpu
+#endif
+// C: SCHED, QP, PT, NBUF, CB_OWN, CB_L0..3, CB_RED, FIRST, F32, RT. runtime args at RT: sync, p
 template <class C>
 FORCE_INLINE void far_reduce_impl() {
     const uint32_t sync = get_arg_val<uint32_t>(C::RT + 0);
@@ -402,7 +431,11 @@ FORCE_INLINE void far_reduce_impl() {
             }
         }
         add_binary_tile_init();
-        MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne<8>, 0, 1, 0, VectorMode::RC)));
+        if constexpr (C::F32) {
+            MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_f32<8>, 0, 1, 0, VectorMode::RC)));
+        } else {
+            MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne<8>, 0, 1, 0, VectorMode::RC)));
+        }
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(C::CB_RED, 1);

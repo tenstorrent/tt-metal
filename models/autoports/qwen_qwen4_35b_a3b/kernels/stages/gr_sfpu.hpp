@@ -13,6 +13,9 @@
 // (KC = max(1, RB / 4)), lane group g <-> beta = 4 k + g (RB >= 4); RB = 2: groups (beta 0, 1, 0, 1); RB = 1: all.
 #pragma once
 
+#if defined(COMPILE_FOR_TRISC)
+#include "api/compute/eltwise_unary/rsqrt.h"
+#endif
 #ifdef TRISC_MATH
 #include "sfpi.h"
 
@@ -84,15 +87,16 @@ constexpr int gr_kc() {
 
 // norm partials: slots [0, NQ) = r (flat), slot M = lane masks (plane k: 1 on lane-in-group k). Out: slot PS planes
 // [0, NP) = the packed per-(branch, batch row) sums of r^2 (vector v = b KC + k -> lane-in-group v % 8 of plane v / 8)
-template <int RB, int T, int M, int PS>
+// NBR: branches on this core (4; the branch-sharded GR: 1)
+template <int RB, int T, int M, int PS, int NBR = 4>
 inline void gr2_partials() {
-    constexpr int TP = T * RB, KC = gr_kc<RB>(), V = 4 * KC, NP = (V + 7) / 8;
+    constexpr int TP = T * RB, KC = gr_kc<RB>(), V = NBR * KC, NP = (V + 7) / 8;
 #pragma GCC unroll 2
     for (int j = 0; j < NP; j++) {
         sfpi::dst_reg[PS * 32 + j] = 0.0f;
     }
 #pragma GCC unroll 4
-    for (int b = 0; b < 4; b++) {
+    for (int b = 0; b < NBR; b++) {
 #pragma GCC unroll 4
         for (int k = 0; k < KC; k++) {
             sfpi::vFloat acc = 0.0f;
@@ -115,9 +119,9 @@ inline void gr2_partials() {
 
 // norm total: slots from 0 = the inbox (core s: planes 2 s, 2 s + 1 = its packed partials), slot M = masks. Out: slot
 // PS planes [0, V) = S vectors of (sum over the NG cores, fixed order) * INV_H + EPS (the rsqrt follows)
-template <int RB, int NG, int M, int PS, uint32_t INV_H_BITS, uint32_t EPS_BITS>
+template <int RB, int NG, int M, int PS, uint32_t INV_H_BITS, uint32_t EPS_BITS, int NBR = 4>
 inline void gr2_total() {
-    constexpr int KC = gr_kc<RB>(), V = 4 * KC, NP = (V + 7) / 8;
+    constexpr int KC = gr_kc<RB>(), V = NBR * KC, NP = (V + 7) / 8;
     const float inv_h = __builtin_bit_cast(float, INV_H_BITS);
     const float eps = __builtin_bit_cast(float, EPS_BITS);
 #pragma GCC unroll 2
@@ -139,17 +143,23 @@ inline void gr2_total() {
     }
 }
 
-// n = r * w * S: slot 0 = r tile Q, slot 1 = w tile Q, slot 2 = S vectors (planes v). Out: slot 0
-template <int RB, int T, int Q>
+// n = r * w * S: slot 0 = r tile Q, slot 1 = the w page of tile Q, slot 2 = S vectors (planes v). Out: slot 0. w is in
+// the flat layout of RBW = min(RB, 4) rows (batch-independent: every row of a chunk carries the same 32 values): RB <=
+// 4: the same planes as r; RB > 4: chunk c's face h rows sit in w plane pair 2 c + h (w page Q 4 / RB, plane offset
+// of tile Q's first chunk)
+template <int RB, int T, int Q, int NBR = 4>
 inline void gr2_apply() {
     constexpr int TP = T * RB, KC = gr_kc<RB>();
 #pragma GCC unroll 32
     for (int p = 0; p < 32; p++) {
         const int g = 32 * Q + p;
-        if (g < 4 * TP) {
+        if (g < NBR * TP) {
             const int b = g / TP, q = (g - TP * b) / 2, v = b * KC + q % KC;
             const sfpi::vFloat r = sfpi::dst_reg[p];
-            const sfpi::vFloat w = sfpi::dst_reg[32 + p];
+            constexpr int WP0 = RB <= 4 ? 0 : (128 * Q / RB) % 32;  // tile Q's first w plane in its page
+            const int i = g % RB;
+            const int wp = RB <= 4 ? p : WP0 + (p / RB) * 4 + ((i / 2) < RB / 4 ? 0 : 2) + i % 2;
+            const sfpi::vFloat w = sfpi::dst_reg[32 + wp];
             const sfpi::vFloat s = sfpi::dst_reg[64 + v];
             sfpi::dst_reg[p] = r * w * s;
         }
@@ -214,7 +224,8 @@ inline void gr2_h() {
 
 // x = 1/4 sum_b sigmoid(u_b) n_b: slots [0, NQ) = u (flat), [NQ, 2 NQ) = n (flat). Out: planes [0, TP) (in place).
 // Needs sigmoid_tile_init.
-template <int RB, int T, int NQ>
+// NBR 1 (branch-sharded): x_c = 1/4 sigmoid(u_c) n_c (the all-reduce sums the chips' x_c)
+template <int RB, int T, int NQ, int NBR = 4>
 inline void gr2_x() {
     constexpr int TP = T * RB, NO = NQ * 32;
 #pragma GCC unroll 1
@@ -223,7 +234,7 @@ inline void gr2_x() {
         const sfpi::vFloat n0 = sfpi::dst_reg[NO];
         sfpi::vFloat acc = _sfpu_sigmoid_<true>(u0) * n0;
 #pragma GCC unroll 3
-        for (int b = 1; b < 4; b++) {
+        for (int b = 1; b < NBR; b++) {
             const sfpi::vFloat u = sfpi::dst_reg[TP * b];
             const sfpi::vFloat n = sfpi::dst_reg[NO + TP * b];
             acc = acc + _sfpu_sigmoid_<true>(u) * n;
@@ -247,6 +258,30 @@ inline void gr2_write() {
             const sfpi::vFloat y = sfpi::dst_reg[NQ * 32 + p];
             sfpi::dst_reg[TP * b + p] = r + c * y;
         }
+    }
+}
+
+// branch-sharded write: r += c_sel * y with c_sel = sum_b c_b sel_b (sel: this chip's one-hot branch selector, mask
+// page planes 8 .. 11; exact). Slots [0, NQ) = r (flat, one branch), slot NQ = y, slot NQ + 1 = c S vectors (all 4
+// branches), slot NQ + 2 = the mask page
+template <int RB, int T, int NQ>
+inline void gr2_write_sel() {
+    constexpr int TP = T * RB, KC = gr_kc<RB>();
+#pragma GCC unroll 4
+    for (int k = 0; k < KC; k++) {
+        sfpi::vFloat c = sfpi::dst_reg[(NQ + 1) * 32 + k] * sfpi::dst_reg[(NQ + 2) * 32 + 8];
+#pragma GCC unroll 3
+        for (int b = 1; b < 4; b++) {
+            c = c + sfpi::dst_reg[(NQ + 1) * 32 + b * KC + k] * sfpi::dst_reg[(NQ + 2) * 32 + 8 + b];
+        }
+        sfpi::dst_reg[(NQ + 2) * 32 + 16 + k] = c;
+    }
+#pragma GCC unroll 32
+    for (int p = 0; p < TP; p++) {
+        const sfpi::vFloat r = sfpi::dst_reg[p];
+        const sfpi::vFloat c = sfpi::dst_reg[(NQ + 2) * 32 + 16 + (p / 2) % KC];
+        const sfpi::vFloat y = sfpi::dst_reg[NQ * 32 + p];
+        sfpi::dst_reg[p] = r + c * y;
     }
 }
 

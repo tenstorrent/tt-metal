@@ -139,6 +139,53 @@ template <class C>
 FORCE_INLINE void gather_done() {  // after every half's writes (barrier + CB pop per half by the caller)
     noc_semaphore_inc(leader_addr<C>(get_semaphore(C::SEM_F)), 1);
 }
+// branch-sharded GR (SH): this core's part of an all-reduce partial -> the lanes' CB_OWN (stages/far_mk.hpp; host
+// far_stage.FabricAllReduceStage(producers=...).producer_consts with prefix A1_ / A2_). Lane NoC xy: LX0, LY0, LX1,
+// LY1. Packed tile n -> lane (n % S) / QT at CB_OWN + (n / S) SEG + (n % S % QT) V (SEG: segment bytes, QT V unless
+// the fp32 mode pads the segment to whole pages).
+template <uint32_t S, uint32_t QT, uint32_t V, uint32_t SEG>
+struct LanePos {
+    static FORCE_INLINE uint32_t lane(uint32_t n) { return (n % S) / QT; }
+    static FORCE_INLINE uint32_t off(uint32_t n) { return (n / S) * SEG + (n % S % QT) * V; }
+};
+template <class C>
+FORCE_INLINE uint64_t lane_addr(uint32_t h, uint32_t addr) {
+    return h == 0 ? get_noc_addr(C::LX0, C::LY0, addr) : get_noc_addr(C::LX1, C::LY1, addr);
+}
+FORCE_INLINE uint32_t far_own_addr(uint32_t addr_sem) {  // the lanes publish CB_OWN's address (nonzero) once per launch
+    volatile tt_l1_ptr uint32_t* a = qmk::sem_ptr(addr_sem);
+    while (*a == 0) {
+        invalidate_l1_cache();
+    }
+    return *a;
+}
+template <class C>
+FORCE_INLINE void far_signal(uint32_t own_sem, uint32_t lanes) {  // + 1 on every lane's far_own (after a barrier)
+    for (uint32_t h = 0; h < lanes; h++) {
+        noc_semaphore_inc(lane_addr<C>(h, get_semaphore(own_sem)), 1);
+    }
+}
+// x_c chunks (bf16 flat, RB rows of half v) of tiles tile0 .. -> the lanes (packed tile = the landing tile image,
+// same as gather into the leader's buffer); the n_chunks tiles are contiguous in one lane
+template <class C>
+FORCE_INLINE void put_x(uint32_t src, uint32_t tile0, uint32_t n_chunks, uint32_t v, uint32_t own) {
+    using P = LanePos<C::A2_S, C::A2_QT, C::A2_V, C::A2_SEG>;
+    constexpr uint32_t TB = ltb<C, 2>(), CH = 32 * C::RB * 2, TRH = trh<C>();
+    static_assert(TB == C::A2_V, "x all-reduce: packed tile = landing tile");
+    const uint64_t g = lane_addr<C>(P::lane(tile0), own + P::off(tile0) + half_off<C, 2>(v));
+    if constexpr (C::TRB == C::RB) {
+        noc_async_write(src, g, n_chunks * TB);
+    } else {
+        for (uint32_t i = 0; i < n_chunks; i++) {
+            if constexpr (TRH == C::RB) {
+                noc_async_write(src + i * CH, g + i * TB, CH);
+            } else {
+                noc_async_write(src + i * CH, g + i * TB, CH / 2);
+                noc_async_write(src + i * CH + CH / 2, g + i * TB + 16 * TRH * 2, CH / 2);
+            }
+        }
+    }
+}
 template <class C>
 FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch);
 // leader, round r of nr: wait for the round's gather, gather buffer tiles [0, ntiles) -> x landing tiles r ntiles ..
@@ -147,8 +194,10 @@ template <class C>
 FORCE_INLINE void leader_round(uint32_t r, uint32_t nr, uint32_t ntiles, uint32_t val_sem) {
     constexpr uint32_t TB = 32 * C::TRB * 2;
     qmk::sem_wait_ge(C::SEM_F, C::TGT_F - (nr - 1 - r) * (C::TGT_F_STEP));
-    mcast_land<C>(cb_base(C::CB_G), r * ntiles * TB, ntiles * TB);
-    noc_async_write_barrier();
+    if (ntiles) {  // 0: the data is there already (branch-sharded x: the all-reduce lanes multicast it)
+        mcast_land<C>(cb_base(C::CB_G), r * ntiles * TB, ntiles * TB);
+        noc_async_write_barrier();
+    }
     if (r == nr - 1) {
         epoch_set<C>(val_sem, C::EPOCH);
     }
@@ -182,7 +231,7 @@ FORCE_INLINE void xl_each(uint32_t g, F&& f) {
 template <class C>
 FORCE_INLINE void leader_round_n(uint32_t r, uint32_t nr, uint32_t val_sem) {
     if constexpr (!C::XL) {
-        leader_round<C>(r, nr, 256 / nr, val_sem);
+        leader_round<C>(r, nr, 64 * C::NBR / nr, val_sem);
     } else {
         constexpr uint32_t TB = 32 * C::TRB * 2, GT = 256 / C::XL_G;
         qmk::sem_wait_ge(C::SEM_F, C::TGT_F - (nr - 1 - r) * (C::TGT_F_STEP));
@@ -234,16 +283,20 @@ template <class C>
 FORCE_INLINE void gr_norm_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
-    {  // this core's (1 + w) pages from DRAM (W_ADDR: interleaved [32, 32] fp32 pages, core s: s HV NQ ..)
-        constexpr uint32_t NR = C::HV * C::NQ;
-        const auto wacc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), C::W_ADDR, P32);
-        cb_reserve_back(C::CB_W, NR);
+    {  // this core's (1 + w) chunks from DRAM (W_ADDR: interleaved, page = chunk b 64 + column tile of the chip's
+        // branches in the flat layout of RBW = min(RB, 4) rows: batch-independent, gr_stage.w_dram) -> CB_W, local
+        // chunk b T + t (both halves use the same pages)
+        constexpr uint32_t RBW = C::RB < 4 ? C::RB : 4, CHW = 32 * RBW * 4;
+        const auto wacc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), C::W_ADDR, CHW);
+        cb_reserve_back(C::CB_W, C::NWP);
         const uint32_t wl = get_write_ptr(C::CB_W);
-        for (uint32_t p = 0; p < NR; p++) {
-            noc_async_read(wacc.get_noc_addr(s * NR + p), wl + p * P32, P32);
+        for (uint32_t b = 0; b < C::NBR; b++) {
+            for (uint32_t t = 0; t < C::T; t++) {
+                noc_async_read(wacc.get_noc_addr(b * 64 + s * C::T + t), wl + (b * C::T + t) * CHW, CHW);
+            }
         }
         noc_async_read_barrier();
-        cb_push_back(C::CB_W, NR);
+        cb_push_back(C::CB_W, C::NWP);
     }
     if constexpr (C::WAIT_ON) {  // add_gr_read(wait=): r is final once WAIT_SEM reaches WAIT_TGT -> gate the TRISC
         qmk::sem_wait_ge(C::WAIT_SEM, C::WAIT_TGT);
@@ -275,7 +328,7 @@ FORCE_INLINE void gr_norm_nc() {
     // n (bf16, flat; both halves) -> gather buffer tiles b 64 + s T + t, in NRN rounds of 256 / NRN tiles (the gather
     // buffer holds one round: B > 16): round r = branches [4 r / NRN, 4 (r + 1) / NRN); the leader frees the buffer
     // for the next round (GFREE_SEM on every glue core) once both its RISCs multicast it
-    constexpr uint32_t NRN = C::NRN, GT = 256 / NRN, BPR = 4 / NRN;
+    constexpr uint32_t NRN = C::NRN, GT = 64 * C::NBR / NRN, BPR = C::NBR / NRN;
     cb_wait_front(C::CB_NB, C::HV * C::NQ);
     qmk::mark(26);
     const uint32_t nb = get_read_ptr(C::CB_NB);
@@ -333,17 +386,29 @@ template <class C>
 FORCE_INLINE void gr_x_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
-    for (uint32_t v = 0; v < C::HV; v++) {
-        cb_wait_front(C::CB_XB, 1);
-        qmk::mark(29);
-        gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
-        noc_async_write_barrier();
-        cb_pop_front(C::CB_XB, 1);
+    if constexpr (C::SH) {  // x_c -> the all-reduce lanes; the leader sets the epoch once the lanes delivered x
+        const uint32_t own = far_own_addr(C::A2_ADDR_SEM);
+        for (uint32_t v = 0; v < C::HV; v++) {
+            cb_wait_front(C::CB_XB, 1);
+            qmk::mark(29);
+            put_x<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v, own);
+            noc_async_write_barrier();
+            cb_pop_front(C::CB_XB, 1);
+        }
+        far_signal<C>(C::A2_OWN_SEM, C::A2_LANES);
+    } else {
+        for (uint32_t v = 0; v < C::HV; v++) {
+            cb_wait_front(C::CB_XB, 1);
+            qmk::mark(29);
+            gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+            noc_async_write_barrier();
+            cb_pop_front(C::CB_XB, 1);
+        }
+        gather_done<C>();
     }
-    gather_done<C>();
     qmk::mark(30);
     if (s == 0) {
-        leader_bcast<C>(64, C::VAL_SEM);
+        leader_bcast<C>(C::SH ? 0 : 64, C::VAL_SEM);
         qmk::mark(28);
     }
     qmk::mark(C::MARK);
@@ -365,7 +430,7 @@ FORCE_INLINE void gr_feed_br() {
                 }
             }
         } else {
-            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : 64, C::VAL_SEM_BR);
+            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : (C::SH ? 0 : 64), C::VAL_SEM_BR);
         }
         qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: east half + epoch done
     }
@@ -378,8 +443,21 @@ FORCE_INLINE void gr_feed_br() {
 template <class C>
 FORCE_INLINE void gr_mid_br() {
     using namespace gr;
-    qmk::sem_wait_ge(C::SEM_D, C::TGT_D);
     constexpr uint32_t TB = ltb<C, 4>(), CH = 32 * C::RB * 4;
+    if constexpr (C::SH) {  // this chip's d partial: glue core s < A1_NP sends landing tile s to the fp32 all-reduce,
+        // whose result replaces the landing tiles on every glue core (SEM_D >= TGT_D)
+        const uint32_t s = arg<C>(0);
+        if (s < C::A1_NP) {
+            using P = LanePos<C::A1_S, C::A1_QT, C::A1_V, C::A1_SEG>;
+            static_assert(TB == C::A1_V, "d all-reduce: packed tile = landing tile");
+            qmk::sem_wait_ge(C::SEM_D, C::TGT_DP);
+            const uint32_t own = far_own_addr(C::A1_ADDR_SEM);
+            noc_async_write(C::D_LAND + s * TB, lane_addr<C>(P::lane(s), own + P::off(s)), TB);
+            noc_async_write_barrier();
+            far_signal<C>(C::A1_OWN_SEM, C::A1_LANES);
+        }
+    }
+    qmk::sem_wait_ge(C::SEM_D, C::TGT_D);
     for (uint32_t v = 0; v < C::HV; v++) {
         cb_reserve_back(C::CB_DIN, C::ND);
         const uint32_t w = get_write_ptr(C::CB_DIN);
@@ -408,7 +486,7 @@ FORCE_INLINE void gr_x_br() {
     for (uint32_t v = 0; v < C::HV; v++) {
         cb_reserve_back(C::CB_UIN, C::NQ);
         const uint32_t w = get_write_ptr(C::CB_UIN);
-        to_flat<trh<C>(), C::RB, 4, ltb<C, 4>()>(w, C::U_LAND + half_off<C, 4>(v), 4 * C::T);
+        to_flat<trh<C>(), C::RB, 4, ltb<C, 4>()>(w, C::U_LAND + half_off<C, 4>(v), C::NBR * C::T);
         noc_async_read_barrier();
         cb_push_back(C::CB_UIN, C::NQ);
     }
@@ -454,7 +532,7 @@ FORCE_INLINE void gr_write_br() {
 // ------------------------------------------------------------------------------------------------------- compute
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/gr_sfpu.hpp"
+// gr_sfpu.hpp: inlined by the builder before this header (_Glue.headers: a frozen export compiles its own copy)
 namespace gr {
 ALWI void copy(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format_srca(cb);  // copy_init does not set the unpacker format (CB_YIN / bf16 vs fp32)
@@ -491,10 +569,10 @@ ALWI void norm_apply_tile(uint32_t v) {
     if constexpr (Q < C::NQ) {
         tile_regs_acquire();
         copy(C::CB_R, v * C::NQ + Q, 0);
-        copy(C::CB_W, v * C::NQ + Q, 1);
+        copy(C::CB_W, C::RB <= 4 ? Q : Q * 4 / C::RB, 1);  // the W chunks of RBW = min(RB, 4) rows (gr2_apply)
         copy(C::CB_SB, 0, 2);
         MATH((SFPU_UNARY_INIT(unused)));
-        GR_SFPU(gr2_apply, (C::RB, C::T, Q));
+        GR_SFPU(gr2_apply, (C::RB, C::T, Q, C::NBR));
         tile_regs_commit();
         tile_regs_wait();
         pack_from(C::CB_NF, 0, 1);
@@ -526,7 +604,7 @@ FORCE_INLINE void gr_norm_tr() {
         cb_pop_front(C::CB_GT, 1);
     }
     cb_wait_front(C::CB_R, NR);
-    cb_wait_front(C::CB_W, NR);
+    cb_wait_front(C::CB_W, C::NWP);
     cb_wait_front(C::CB_MM, 1);
     // packed partial sums of r^2 -> CB_PT (one page per half)
     for (uint32_t v = 0; v < C::HV; v++) {
@@ -535,7 +613,7 @@ FORCE_INLINE void gr_norm_tr() {
         copy_n(C::CB_R, C::NQ, 0, v * C::NQ);
         copy(C::CB_MM, 0, 6);
         MATH((SFPU_UNARY_INIT(unused)));
-        GR_SFPU(gr2_partials, (C::RB, C::T, 6, 7));
+        GR_SFPU(gr2_partials, (C::RB, C::T, 6, 7, C::NBR));
         tile_regs_commit();
         tile_regs_wait();
         pack_from(C::CB_PT, 7, 1);
@@ -554,7 +632,7 @@ FORCE_INLINE void gr_norm_tr() {
         copy_n(C::CB_INB, C::NI, 0);
         copy(C::CB_MM, 0, 6);
         MATH((SFPU_UNARY_INIT(unused)));
-        GR_SFPU(gr2_total, (C::RB, C::NG, 6, 7, C::INV_H, C::EPS_BITS));
+        GR_SFPU(gr2_total, (C::RB, C::NG, 6, 7, C::INV_H, C::EPS_BITS, C::NBR));
         rsqrt_tile_init();
         rsqrt_tile(7);
         tile_regs_commit();
@@ -576,7 +654,7 @@ FORCE_INLINE void gr_norm_tr() {
         cb_push_back(C::CB_NB, C::NQ);
         cb_pop_front(C::CB_SB, 1);
     }
-    cb_pop_front(C::CB_W, NR);
+    cb_pop_front(C::CB_W, C::NWP);
     qmk::mark(C::MARK);
 }
 
@@ -639,7 +717,7 @@ FORCE_INLINE void gr_x_tr() {
         copy_n(C::CB_UIN, C::NQ, 0);
         copy_n(C::CB_NF, C::NQ, C::NQ);
         sigmoid_tile_init();
-        GR_SFPU(gr2_x, (C::RB, C::T, C::NQ));
+        GR_SFPU(gr2_x, (C::RB, C::T, C::NQ, C::NBR));
         tile_regs_commit();
         tile_regs_wait();
         pack_from(C::CB_XB, 0, 1);
@@ -663,7 +741,13 @@ FORCE_INLINE void gr_write_tr() {
         copy(C::CB_YIN, 0, C::NQ);
         copy(C::CB_C, 0, C::NQ + 1);
         MATH((SFPU_UNARY_INIT(unused)));
-        GR_SFPU(gr2_write, (C::RB, C::T, C::NQ));
+        if constexpr (C::SH) {  // one branch: c of this chip's branch (one-hot selector in the mask page)
+            copy(C::CB_MM, 0, C::NQ + 2);
+            MATH((SFPU_UNARY_INIT(unused)));
+            GR_SFPU(gr2_write_sel, (C::RB, C::T, C::NQ));
+        } else {
+            GR_SFPU(gr2_write, (C::RB, C::T, C::NQ));
+        }
         tile_regs_commit();
         cb_pop_front(C::CB_R, C::NQ);
         cb_reserve_back(C::CB_R, C::NQ);

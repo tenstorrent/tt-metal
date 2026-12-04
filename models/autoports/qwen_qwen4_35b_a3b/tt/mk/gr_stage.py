@@ -29,6 +29,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import ArOut, FabricAllReduceStage
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, _alloc_x_landing, _hook
 
 H, HC = 2048, 4
@@ -62,6 +63,18 @@ def _sharded(mesh, cores, host: torch.Tensor, dtype):
     return ttnn.to_device(h, mesh, memory_config=mc)
 
 
+def _sharded_chips(mesh, cores, hosts: list, dtype):
+    """_sharded with one host tensor per chip (hosts[c] on chip c)"""
+    n = len(cores)
+    rows = hosts[0].shape[0] // n
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
+    spec = ttnn.ShardSpec(grid, [rows, hosts[0].shape[1]], ttnn.ShardOrientation.ROW_MAJOR)
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+    h = ttnn.from_torch(torch.stack(hosts), dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    return ttnn.to_device(h, mesh, memory_config=mc)
+
+
 def _stream_to_mat(st: torch.Tensor) -> torch.Tensor:
     """flat page streams [..., 1024 k] (face-major tile images) -> row-major [32 k, 32] whose tilized bytes are st"""
     t = st.reshape(-1, 2, 2, 16, 16)  # page, face row, face col, r, c
@@ -77,72 +90,104 @@ class Layout:
     """the flat layout of a batch: HV halves (2 if B > 16) of RB rows, NG cores x T tiles per branch, NQ pages per core
     and half (half v: pages v NQ .. v NQ + NQ - 1, rows 16 v ..)"""
 
-    def __init__(self, B: int):
+    def __init__(self, B: int, nbr: int = HC):
         self.B, self.RB = B, glue_rows(B)
+        self.nbr = nbr  # branches per chip (4; branch-sharded: 1)
         self.HV = 2 if B > 16 else 1
         self.NG = 16 if self.RB <= 8 else 32
         self.T = 64 // self.NG
-        self.NT = 4 * self.T
-        self.NQ = max(1, self.T * self.RB // 8)
+        self.NT = nbr * self.T
+        self.NQ = max(1, nbr * self.T * self.RB // 32)
 
     def to_flat(self, r: torch.Tensor) -> torch.Tensor:
-        """r [rows <= HV RB, 8192] -> [NG, HV NQ * 1024] streams (core s, half v: chunk j = b T + t: face h rows beta,
-        16 cols)"""
-        RB, NG, T, HV = self.RB, self.NG, self.T, self.HV
-        full = torch.zeros(HV * RB, HC * H)
+        """r [rows <= HV RB, nbr 2048] -> [NG, HV NQ * 1024] streams (core s, half v: chunk j = b T + t: face h rows
+        beta, 16 cols)"""
+        RB, NG, T, HV, NB = self.RB, self.NG, self.T, self.HV, self.nbr
+        full = torch.zeros(HV * RB, NB * H)
         full[: r.shape[0]] = r.float()
         out = torch.zeros(NG, HV, self.NQ * 1024)
         for hv in range(HV):
-            v = full[hv * RB : (hv + 1) * RB].reshape(RB, HC, NG, T, 2, 16)  # beta, b, s, t, h, c
+            v = full[hv * RB : (hv + 1) * RB].reshape(RB, NB, NG, T, 2, 16)  # beta, b, s, t, h, c
             v = v.permute(2, 1, 3, 4, 0, 5).reshape(NG, self.NT * 32 * RB)
             out[:, hv, : v.shape[1]] = v
         return out.reshape(NG, -1)
 
     def from_flat(self, st: torch.Tensor, rows: int) -> torch.Tensor:
-        RB, NG, T, HV = self.RB, self.NG, self.T, self.HV
+        RB, NG, T, HV, NB = self.RB, self.NG, self.T, self.HV, self.nbr
         st = st.reshape(NG, HV, -1)
         parts = []
         for hv in range(HV):
-            v = st[:, hv, : self.NT * 32 * RB].reshape(NG, HC, T, 2, RB, 16)
-            parts.append(v.permute(4, 1, 0, 2, 3, 5).reshape(RB, HC * H))
+            v = st[:, hv, : self.NT * 32 * RB].reshape(NG, NB, T, 2, RB, 16)
+            parts.append(v.permute(4, 1, 0, 2, 3, 5).reshape(RB, NB * H))
         return torch.cat(parts)[:rows]
 
     def host(self, r: torch.Tensor) -> torch.Tensor:
         return _stream_to_mat(self.to_flat(r))
 
 
-def mask_page() -> torch.Tensor:
-    """planes k = 0..7 of a [32, 32] page: 1 on lane-in-group k (gr_sfpu.hpp); returned as a flat stream [1024]"""
+def _plane_idx(p: int, lane: int) -> int:
+    """stream index of DST plane p, lane `lane` of a [32, 32] page"""
+    f, pp = p // 8, p % 8
+    return 256 * f + 16 * ((pp // 2) * 4 + lane // 8) + 2 * (lane % 8) + pp % 2
+
+
+def mask_page(branch: int | None = None) -> torch.Tensor:
+    """planes k = 0..7 of a [32, 32] page: 1 on lane-in-group k (gr_sfpu.hpp); branch (branch-sharded: this chip's):
+    planes 8 + b = 1 on every lane for b == branch (gr2_write_sel's selector); returned as a flat stream [1024]"""
     st = torch.zeros(1024)
     for p in range(8):
         for lane in range(32):
             if lane % 8 == p:
-                row = (p // 2) * 4 + lane // 8
-                col = 2 * (lane % 8) + p % 2
-                st[16 * row + col] = 1.0
+                st[_plane_idx(p, lane)] = 1.0
+    if branch is not None:
+        for lane in range(32):
+            st[_plane_idx(8 + branch, lane)] = 1.0
     return st
 
 
 class GrStream:
-    """the persistent residual stream r [B, 8192] fp32 on the glue cores (role "gr")"""
+    """the persistent residual stream r [B, 8192] fp32 on the glue cores (role "gr"). sharded=True (branch-sharded GR,
+    doc/MK_DESIGN.md): chip c holds branch c only (r_c [B, 2048]); the mesh must be opened with tt/mk/mesh.py (fabric)
+    """
 
-    def __init__(self, mesh, B: int, cores):
-        self.mesh, self.B = mesh, B
-        self.lay = Layout(B)
+    def __init__(self, mesh, B: int, cores, sharded: bool = False):
+        self.mesh, self.B, self.sharded = mesh, B, sharded
+        self.chips = int(mesh.shape[0]) * int(mesh.shape[1])
+        if sharded and self.chips != HC:
+            raise ValueError("the branch-sharded GR needs 4 chips (one branch each)")
+        self.lay = Layout(B, 1 if sharded else HC)
         NG = self.lay.NG
         self.cores = [tuple(int(v) for v in c) for c in cores][:NG]
         assert len(self.cores) == NG, f"GR needs {NG} glue cores"
-        self.r = _sharded(mesh, self.cores, self.lay.host(torch.zeros(B, HC * H)), ttnn.float32)
-        mm = _stream_to_mat(mask_page()[None].expand(NG, -1).contiguous())
-        self.mm = _sharded(mesh, self.cores, mm, ttnn.float32)
+        zero = self.lay.host(torch.zeros(B, self.lay.nbr * H))
+        if sharded:
+            self.r = _sharded_chips(mesh, self.cores, [zero] * HC, ttnn.float32)
+            mms = [_stream_to_mat(mask_page(c)[None].expand(NG, -1).contiguous()) for c in range(HC)]
+            self.mm = _sharded_chips(mesh, self.cores, mms, ttnn.float32)
+        else:
+            self.r = _sharded(mesh, self.cores, zero, ttnn.float32)
+            mm = _stream_to_mat(mask_page()[None].expand(NG, -1).contiguous())
+            self.mm = _sharded(mesh, self.cores, mm, ttnn.float32)
 
     def set(self, r: torch.Tensor):
-        """r [B, 8192] (same on every chip)"""
-        h = ttnn.from_torch(self.lay.host(r), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
-                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        """r [B, 8192] (same on every chip; sharded: chip c takes columns [2048 c, 2048 c + 2048))"""
+        if self.sharded:
+            hosts = torch.stack([self.lay.host(r[:, c * H : (c + 1) * H]) for c in range(HC)])
+            h = ttnn.from_torch(hosts, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
+        else:
+            h = ttnn.from_torch(self.lay.host(r), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(h, self.r)
 
     def get(self, chip: int = 0) -> torch.Tensor:
+        """r [B, 8192] as chip `chip` holds it (sharded: the 4 chips' branches, chip ignored)"""
+        if self.sharded:
+            parts = []
+            for c in range(HC):
+                m = ttnn.to_torch(ttnn.get_device_tensors(self.r)[c]).float().reshape(-1, 32)
+                parts.append(self.lay.from_flat(_mat_to_stream(m), self.B))
+            return torch.cat(parts, 1)
         m = ttnn.to_torch(ttnn.get_device_tensors(self.r)[chip]).float()
         return self.lay.from_flat(_mat_to_stream(m), self.B)
 
@@ -173,11 +218,12 @@ def gr_reference(r: torch.Tensor, w: GrWeights, eps: float = EPS):
     return n, m, x, c
 
 
-def _up_perm(NG: int, T: int) -> torch.Tensor:
-    """W_up output column order (core-major): new tile s 4T + b T + t <- original tile b 64 + s T + t"""
+def _up_perm(NG: int, T: int, branches=range(HC)) -> torch.Tensor:
+    """W_up output column order (core-major): new tile s 4T + b T + t <- original tile b 64 + s T + t (branches: the
+    chip's, branch-sharded: [c] -> tile s T + t <- c 64 + s T + t)"""
     idx = []
     for s in range(NG):
-        for b in range(HC):
+        for b in branches:
             for t in range(T):
                 o = b * 64 + s * T + t
                 idx += list(range(o * 32, o * 32 + 32))
@@ -206,7 +252,7 @@ class _GrFeed(Stage):
 
 # ---------------------------------------------------------------------------------------------- glue stage (gr role)
 class _Glue(Stage):
-    headers = ("stages/gr.hpp",)
+    headers = ("stages/gr_sfpu.hpp", "stages/gr.hpp")  # inlined in this order (gr.hpp's TRISC code uses gr_sfpu)
 
     def __init__(self, rd: "GrRead", kind: str):
         self.rd, self.kind = rd, kind
@@ -243,14 +289,17 @@ class _Glue(Stage):
                       TGT_GFREE=rd.tgt_gfree, LDONE_SEM=rd.ldone_sem, TGT_LDONE=rd.tgt_ldone,
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
-                      D_NT=rd.d_nt)  # fmt: skip
+                      D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh))  # fmt: skip
+        if rd.sh:  # the all-reduce producers (gr.hpp lane_addr / LanePos)
+            (lx0, ly0), (lx1, ly1) = b.noc_xy(rd.ar1.lanes[0]), b.noc_xy(rd.ar1.lanes[-1])
+            common.update(LX0=lx0, LY0=ly0, LX1=lx1, LY1=ly1)
         if self.kind == "norm":
             f = rd.feeds["n"]
             wk, wt = rd.wait if rd.wait is not None else (None, 0)
             wt = wt() if callable(wt) else wt
             c = dict(common, WAIT_ON=int(wk is not None), WAIT_SEM=rd.wait_sem, WAIT_TGT=wt, CB_GT=cb["GT"])
             c = dict(c, CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_PT=cb["PT"], CB_INB=cb["INB"],
-                     CB_SB=cb["SB"], CB_NF=cb["NF"], CB_NB=cb["NB"], NI=rd.ni, FIRST=int(rd.first), W_ADDR=rd.wtile.buffer_address(),
+                     CB_SB=cb["SB"], CB_NF=cb["NF"], CB_NB=cb["NB"], NI=rd.ni, FIRST=int(rd.first), W_ADDR=rd.wtile.buffer_address(), NWP=rd.nwp,
                      INV_H=f32_bits(1.0 / H), EPS_BITS=f32_bits(EPS), SEM_P=rd.sem_p, TGT_P=rd.tgt_p,
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
                      HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
@@ -274,6 +323,8 @@ class _Glue(Stage):
                      INJECT=int(rd.inject), SEM_D=rd.sem_d, TGT_D=rd.tgt_d, D_LAND=rd.dland.buffer_address(),
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], VAL_SEM_BR=f["val_br"],
                      EPOCH=f["feed"].epoch, FEED_KIND=1)  # fmt: skip
+            if rd.sh:
+                c.update(rd.ar1.producer_consts(b, "A1_"), A1_NP=rd.d_nt, TGT_DP=rd.tgt_dp)
             return [Call("gr", "br", "gr_mid_br", c, rt=rt2), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "nc", "gr_mid_nc", c, rt=rt),
                     Call("gr", "tr", "gr_mid_tr", c, rt=rt2)]  # fmt: skip
@@ -282,14 +333,17 @@ class _Glue(Stage):
             c = dict(common, CB_UIN=cb["UIN"], CB_NF=cb["NF"], CB_XB=cb["XB"], SEM_U=rd.sem_u, TGT_U=rd.tgt_u,
                      U_LAND=rd.uland.buffer_address(), SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"],
                      VAL_SEM_BR=f["val_br"], EPOCH=f["feed"].epoch, FEED_KIND=2)  # fmt: skip
+            if rd.sh:
+                c.update(rd.ar2.producer_consts(b, "A2_"))
+                c["TGT_F"] = rd.ar2.out.targets[st.cores[0]]
             return [Call("gr", "br", "gr_x_br", c, rt=rt2), Call("gr", "br", "gr_feed_br", c, rt=rt),
                     Call("gr", "nc", "gr_x_nc", c, rt=rt),
                     Call("gr", "tr", "gr_x_tr", c, rt=rt2)]  # fmt: skip
         wr = self.rd.write
         if callable(wr["tgt"]):
             wr["tgt"] = wr["tgt"]()
-        c = dict(common, CB_R=cb["R"], CB_YIN=cb["YIN"], CB_C=cb["C"], Y_MODE=wr["mode"], Y_ADDR=wr["addr"],
-                 SEM_Y=wr["sem"], TGT_Y=wr["tgt"])  # fmt: skip
+        c = dict(common, CB_R=cb["R"], CB_YIN=cb["YIN"], CB_C=cb["C"], CB_MM=cb["MM"], Y_MODE=wr["mode"],
+                 Y_ADDR=wr["addr"], SEM_Y=wr["sem"], TGT_Y=wr["tgt"])  # fmt: skip
         return [Call("gr", "br", "gr_write_br", c, rt=rt2), Call("gr", "tr", "gr_write_tr", c, rt=rt2)]
 
     def tensors(self):
@@ -311,6 +365,25 @@ def y_packed(y: torch.Tensor) -> torch.Tensor:
     B = y.shape[0]
     v = y.to(torch.bfloat16).reshape(B, 64, 2, 16).permute(1, 2, 0, 3).contiguous()  # tile, face, row, col
     return v.reshape(-1).view(torch.int32).reshape(1, -1)
+
+
+def w_dram(mesh, w: GrWeights, rbw: int, sharded: bool):
+    """(1 + hc_norm) in DRAM, batch-independent (cached on w: one copy per (rbw, sharded) serves every batch bucket):
+    interleaved pages of one chunk each (page j = column tile j of the chip's branches: [rbw, 32] fp32, every row the
+    same 32 values, face 0 rows then face 1 rows; rbw = min(RB, 4), gr2_apply). Sharded: chip c holds branch c."""
+    cache = w.__dict__.setdefault("_w_dram", {})
+    key = (id(mesh), rbw, sharded)
+    if key not in cache:
+        v = (1.0 + w.hc_norm.float()).reshape(-1, 2, 16)  # column tile, face, 16 columns
+        ch = v[:, :, None, :].expand(-1, 2, rbw, 16).reshape(-1, 32 * rbw)  # [8192 / 32 chunks, 32 rbw]
+        kw = dict(dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                  memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        if sharded:
+            cache[key] = ttnn.from_torch(ch.reshape(HC, 64, 32 * rbw), mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+                                         **kw)  # fmt: skip
+        else:
+            cache[key] = ttnn.from_torch(ch, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kw)
+    return cache[key]
 
 
 def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "bf16", fidelity: str = "hifi4",
@@ -336,11 +409,17 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     RB, NQ, NG, HV = lay.RB, lay.NQ, lay.NG, lay.HV
     assert HV == 1 or tr == 32, "two glue halves need 32-row landing tiles"
     rd.ni = max(1, NG * 256 // 4096)
+    rd.sh = stream.sharded
+    NBR = lay.nbr
+    # sharded: x arrives as whole landing tiles from the all-reduce, whose rows >= RB would be uninitialised lane L1
+    # (possible NaN / Inf in inactive rows): tiny tiles only (tile rows == glue rows x halves)
+    assert not rd.sh or tr == lay.RB * lay.HV, f"branch-sharded GR needs tiny tiles (tile rows {tr}, glue {lay.RB})"
     # x_local W_down (matvec kgroups = 4, x_local): every reader computes one K group (2048 columns of n) and finds it
     # at x landing tile 0 -> x_land 2048 wide instead of 8192 (TR 32: 128 KB, not 512); the 4 partials are summed in
     # gr_mid. Default for B > 16 (TR 32); QMK_GR_XL = 0 / 1 overrides (needs RB >= 2)
     xl_env = os.environ.get("QMK_GR_XL")
-    rd.xl = (HV == 2) if xl_env is None else (xl_env == "1")
+    rd.xl = (HV == 2 and not rd.sh) if xl_env is None else (xl_env == "1")
+    assert not (rd.xl and rd.sh), "x_local is for the replicated GR (sharded: W_down has K 2048)"
     assert not rd.xl or RB >= 2, "GR x_local needs RB >= 2"
     rd.dg = 4 if rd.xl else 1
     rd.nd = -(-(12 if rd.xl else 9) * 32 * RB // 1024)  # d: 9 chunks (x_local: h partials at 0..3, inj at 8..11)
@@ -352,8 +431,8 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
 
     # the leader's gather buffer (same address on every glue core): 256 bf16 landing tiles, or a quarter (one branch per
     # round of the n feed) when B > 16 (512 KB at TR 32 does not fit next to x_land)
-    rd.nrn = int(os.environ.get("QMK_GR_NRN", 1 if HV == 1 else 4))  # env: test the rounds at B <= 16
-    gbytes = 256 // rd.nrn * 32 * tr * 2
+    rd.nrn = int(os.environ.get("QMK_GR_NRN", 1 if HV == 1 or rd.sh else 4))  # env: test the rounds at B <= 16
+    gbytes = 64 * NBR // rd.nrn * 32 * tr * 2
     # per half: PT, SB, NB, DIN, HB, UIN, XB, YIN cycle once per half; INB, NF, C hold both halves
     cbs = dict(PT=cb("PT", f, 1), INB=cb("INB", f, HV * rd.ni, True), SB=cb("SB", f, 1, True),
                NF=cb("NF", f, HV * NQ, True), NB=cb("NB", "bf16", HV * NQ), DIN=cb("DIN", f, rd.nd, True),
@@ -371,16 +450,10 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     b.bind_cb(("gr", "MM"), stream.mm)
     # (1 + w): DRAM (interleaved [32, 32] fp32 pages, core s: pages s HV NQ ..), read by gr_norm_nc into the static CB
     # W (one region shared by every GR read of the program; no persistent L1 per read)
-    wt = (1.0 + w.hc_norm.float()).reshape(1, HC * H).expand(HV * RB, -1)
-    rd.wtile = ttnn.from_torch(
-        lay.host(wt),
-        dtype=ttnn.float32,
-        layout=ttnn.TILE_LAYOUT,
-        device=b.mesh,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh),
-    )
-    cbs["W"] = cb("W", f, HV * NQ, True)
+    rd.wtile = w_dram(b.mesh, w, min(RB, 4), rd.sh)
+    rbw = min(RB, 4)
+    rd.nwp = -(-NBR * lay.T * 32 * rbw * 4 // 4096)  # CB_W pages (the core's chunks of rbw rows)
+    cbs["W"] = cb("W", f, rd.nwp, True)
     rd.dbg = None
     if debug:  # dump (gr.hpp GR_DBG): partials (packed), S (rsqrt), n page 0
         rd.dbg = _sharded(b.mesh, cores, torch.zeros(NG * 8 * 32, 32), ttnn.float32)
@@ -406,14 +479,18 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # one pair per program, shared by its GR reads (they run in sequence: a read's W_down lands after the previous
     # read's gr_mid / gr_x consumed theirs, its n feed waits for the previous write)
     lands = b.state.setdefault("gr_lands", {})
-    dkey, ukey = ("d", tuple(cores), rd.dg, tr), ("u", tuple(cores), lay.NT, tr)
+    # sharded: the fp32 all-reduce's tiles, 9 padded to the lanes x segments of the program's schedule (every
+    # all-reduce of a program uses one schedule: far_mk sets the fabric routes up once per launch)
+    rd.ar_sched = "rs" if b.batch >= 8 else "mcast"
+    dtiles = (16 if rd.ar_sched == "rs" else 10) if rd.sh else rd.dg * 9
+    dkey, ukey = ("d", tuple(cores), dtiles, tr), ("u", tuple(cores), lay.NT, tr)
     if dkey not in lands:
-        lands[dkey] = b.l1_sharded(cores, [tr, rd.dg * 9 * 32], "fp32", tile_rows=tr)
+        lands[dkey] = b.l1_sharded(cores, [tr, dtiles * 32], "fp32", tile_rows=tr)
     if ukey not in lands:
         lands[ukey] = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
     rd.dland, rd.uland = lands[dkey], lands[ukey]
     b.add(_Glue(rd, "norm"))
-    rd.feeds["n"] = feed("n", HC * H // rd.dg, NG * rd.nrn)
+    rd.feeds["n"] = feed("n", NBR * H // rd.dg, NG * rd.nrn)
     # n feed rounds: GFREE (every glue core, from the leader's NCRISC) and LDONE (leader, from its BRISC) per round but
     # the last
     rd.gfree_sem, rd.ldone_sem = b.sem(("gr_gfree",), cores), b.sem(("gr_ldone",), cores)
@@ -433,19 +510,39 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
         od.dests = [(a, z, True, rd.dg) for a, z, _ in od.dests]  # grouped: tiles [g nd + a, g nd + z) of every g
     rd.d_nt = nd
     kw = dict(kgroups=rd.dg, x_local=True) if rd.xl else {}
+    if rd.sh:  # chip c: the K rows of branch c -> a partial d_c, summed by an fp32 all-reduce (AR1)
+        wd = [wd[c * H : (c + 1) * H] for c in range(HC)]
     rd.mv_down = b.add(Matvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32", out=od,
                               fidelity=fidelity, **kw))  # fmt: skip
     rd.sem_d, rd.tgt_d = b.sem(od.sem_key, cores), od.targets[cores[0]]
+    if rd.sh:
+        # AR1: glue core s < nd sends landing tile s (its partial) to the lanes; the sum lands back at dland on every
+        # glue core (+L on the same semaphore: gr_mid waits the all-reduce's target, the producers the matvec's)
+        npad = dtiles
+        rd.ar1 = b.add(FabricAllReduceStage(f"{name}_ar1", ArOut(list(cores), rd.dland, sem_key=od.sem_key),
+                                            sched=rd.ar_sched, producers=cores[:nd], dtype="fp32", ntiles=npad,
+                                            rows=tr))  # fmt: skip
+        rd.tgt_dp, rd.tgt_d = rd.tgt_d, rd.ar1.out.targets[cores[0]]
     rd.feeds["h"] = feed("h", 256, 8)
     b.add(_Glue(rd, "mid"))
     ou = OutL1(list(cores), rd.uland, f"gr_u_{name}")
-    wu = w.up.float().T[:, _up_perm(NG, lay.T)]  # [256, 8192] core-major: core s takes tiles s NT .. s NT + NT - 1
+    if rd.sh:  # chip c: branch c's 2048 output columns
+        wu = [w.up.float().T[:, _up_perm(NG, lay.T, [c])] for c in range(HC)]
+    else:
+        wu = w.up.float().T[:, _up_perm(NG, lay.T)]  # [256, 8192] core-major: core s takes tiles s NT .. s NT + NT - 1
     NT = lay.NT
     ou.dests = [(s * NT, s * NT + NT, False) for s in range(NG)]  # core s: its NT tiles at uland
     rd.mv_up = b.add(Matvec(f"{name}_up", wu, rd.feeds["h"]["feed"], wdtype=wdtype, out_dtype="fp32", out=ou,
                             fidelity=fidelity))  # fmt: skip
     rd.sem_u, rd.tgt_u = b.sem(ou.sem_key, cores), ou.targets[cores[0]]
-    rd.feeds["x"] = feed("x", H, NG)
+    rd.feeds["x"] = feed("x", H, 0 if rd.sh else NG)
+    if rd.sh:
+        # AR2: x = sum_c x_c (bf16 [B, 2048]); the glue cores write x_c to the lanes, the lanes multicast x straight
+        # into the readers' x landing and inc the leader's feed semaphore; the leader then sets the epoch
+        st_x = b.state["x"]
+        rd.ar2 = b.add(FabricAllReduceStage(
+            f"{name}_ar2", ArOut([leader], 0, sem_key=("gr_f",), nodata=True, rects=list(b.readers.rects),
+                                 rect_addr=lambda: st_x["land"]), producers=cores, rows=tr))  # fmt: skip
     b.add(_Glue(rd, "x"))
     rd.xfeed = rd.feeds["x"]["feed"]
     return rd
