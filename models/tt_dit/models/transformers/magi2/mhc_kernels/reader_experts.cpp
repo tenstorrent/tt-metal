@@ -16,6 +16,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experts_plan.hpp"
+#include "ring_seg.hpp"
 #include "store_fence.hpp"
 
 void kernel_main() {
@@ -233,34 +234,33 @@ void kernel_main() {
         noc.async_read(so_acc, CoreLocalMem<uint32_t>(scr + CNT_W * 4), SO_BYTES, {.page_id = 0}, {});
         noc.async_read_barrier();
         invalidate_l1_cache();
-        uint32_t hop_s[S];
-        {
-            uint32_t k = 0;
-            hop_s[k++] = r;
-            for (uint32_t d = 1; k < S; ++d) {
-                const uint32_t a = (r + S - d) % S, b = (r + d) % S;
-                hop_s[k++] = a;
-                if (k < S && b != a) {
-                    hop_s[k++] = b;
-                }
-            }
-        }
-        // EX_LATE: experts with at most EX_LATE row tiles in all run whole in the last hop (all shards here by then)
-        // instead of a small piece per hop: one weight read instead of up to S, no per-hop partial row tiles
+        // a70 EX_HOPG: hop groups. Hop k (shard k of the order above) starts a new deal when bit k is set; a deal
+        // takes every local expert's rows of its shards at once (ring_seg.hpp maps its rows to list entries), so an
+        // expert's weights are read once per deal instead of once per hop, with fewer partial row tiles. The deal
+        // waits for the arrival of its last hop. 0xFE: a deal per hop (a70 s21).
+#ifndef EX_HOPG
+#define EX_HOPG 0xFE
+#endif
+#ifndef EX_NPLAN
+#define EX_NPLAN EX_RING
+#endif
+        uint32_t gmask[S], glast[S];
+        const uint32_t ngroups = ring_seg::groups<S>(r, EX_HOPG, gmask, glast);
+        ASSERT(ngroups == EX_NPLAN);
+        (void)ngroups;
+        // EX_LATE: experts with at most EX_LATE row tiles in all run whole in the last deal (all shards here by
+        // then) instead of a small piece per deal: one weight read, no per-deal partial row tiles
 #ifndef EX_LATE
 #define EX_LATE 0
 #endif
+        constexpr uint32_t FULL = (1u << S) - 1;
         const auto late = [&](uint32_t g) { return EX_LATE > 0 && cnts[g] <= EX_LATE * 32; };
-        for (uint32_t k = 0; k < S; ++k) {
-            const uint32_t s = hop_s[k];
+        const auto emask = [&](uint32_t g, uint32_t k) -> uint32_t {
+            return cnts[g] == 0 ? 0u : late(g) ? (k == EX_NPLAN - 1 ? FULL : 0u) : gmask[k];
+        };
+        for (uint32_t k = 0; k < EX_NPLAN; ++k) {
             for (uint32_t g = 0; g < EX_G; ++g) {
-                if (cnts[g] == 0) {
-                    hc[g] = 0;
-                } else if (late(g)) {
-                    hc[g] = k == S - 1 ? cnts[g] : 0;
-                } else {
-                    hc[g] = soff[g * 16 + s + 1] - soff[g * 16 + s];
-                }
+                hc[g] = ring_seg::count<S>(soff + g * 16, emask(g, k));
             }
             cbplan.reserve_back(1);
             volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
@@ -274,19 +274,13 @@ void kernel_main() {
 #endif
             }
             ASSERT(hunits <= EX_PLAN_CAP);
-            for (uint32_t u = 0; u < hunits; ++u) {
-                volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
-                if (!late(unit[0])) {
-                    unit[1] = unit[1] + soff[unit[0] * 16 + s];
-                }
-            }
-            hp[0] = hunits;
+            hp[0] = hunits;  // (unit rows: local rows of the deal's shards, ring_seg::Cursor)
             EX_STORE_FENCE();
             cbplan.push_back(1);
             if (k > 0 && hunits > 0) {
                 do {
                     invalidate_l1_cache();
-                } while (*ready < k);
+                } while (*ready < glast[k]);
             }
             for (uint32_t u = 0; u < hunits; ++u) {
                 volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
@@ -294,19 +288,42 @@ void kernel_main() {
                 const uint32_t hh = g / EX_SLOTSH;  // the expert's head: its token rows hh * N + t
                 const uint32_t lbase = hh * EX_N + r * EX_R - hh * EX_R;  // id - lbase: x_local row
                 read_block(g, 0);
-                const uint32_t first_byte = (g * EX_N + row0) * 4;
-                const uint32_t start = first_byte & ~63u;
-                uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
-                if (start + nbytes > EX_IDX_BYTES) {
-                    nbytes = EX_IDX_BYTES - start;
-                }
-                if (rows > 0) {
-                    noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+                // the unit's row ids: one read per run of list entries (a shard of the deal), each from a 64-byte
+                // aligned start into the staging area after the ids, then packed in order
+                volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+                {
+                    constexpr uint32_t STAGE = EX_MTMAX * 32 * 4 + 64;
+                    uint32_t piece_src[S], piece_n[S], np = 0, dst = idx_l1 + STAGE;
+                    ring_seg::Cursor<S> cur;
+                    cur.start(soff + g * 16, emask(g, k), row0);
+                    for (uint32_t left = rows; left > 0 && np < S;) {
+                        const uint32_t take = cur.run() < left ? cur.run() : left;
+                        if (take == 0) {
+                            break;
+                        }
+                        const uint32_t first_byte = (g * EX_N + cur.pos) * 4;
+                        const uint32_t start = first_byte & ~63u;
+                        uint32_t nbytes = (first_byte - start + take * 4 + 63) & ~63u;
+                        if (start + nbytes > EX_IDX_BYTES) {
+                            nbytes = EX_IDX_BYTES - start;
+                        }
+                        noc.async_read(idx_acc, CoreLocalMem<uint32_t>(dst), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+                        piece_src[np] = dst + (first_byte - start);
+                        piece_n[np++] = take;
+                        dst += nbytes;
+                        left -= take;
+                        cur.advance(take);
+                    }
                     noc.async_read_barrier();
+                    invalidate_l1_cache();
+                    uint32_t q = 0;
+                    for (uint32_t p = 0; p < np; ++p) {
+                        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(piece_src[p]);
+                        for (uint32_t i = 0; i < piece_n[p]; ++i) {
+                            ids[q++] = src[i];
+                        }
+                    }
                 }
-                invalidate_l1_cache();
-                volatile tt_l1_ptr uint32_t* ids =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
                 for (uint32_t m = 0; m < mt; ++m) {
                     cbx.reserve_back(EX_DT);
                     const uint32_t l1 = cbx.get_write_ptr();

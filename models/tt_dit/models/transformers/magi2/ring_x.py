@@ -43,7 +43,11 @@ RING = {"on": os.environ.get("MAGI2_R2_RING", "0") == "1", "calls": 0,
         # experts_plan::make_plan_fast); 0: the searched deal
         "fast": int(os.environ.get("MAGI2_R2_RING_FAST", "0")),
         # late: experts with at most this many row tiles in all run whole in the last hop (0: every expert per hop)
-        "late": int(os.environ.get("MAGI2_R2_RING_LATE", "0"))}
+        "late": int(os.environ.get("MAGI2_R2_RING_LATE", "0")),
+        # hopg: hop groups, bit k (k >= 1) = hop k starts a new deal (one deal over several shards: one weight read
+        # per expert and deal); 0xFE: a deal per hop. 10 = {0}, {1, 2}, {3 .. 7}
+        "hopg": int(os.environ.get("MAGI2_R2_RING_HOPG", str(0xFE)), 0)}
+CB_WSOFF = 12
 CB_RSCR = 11
 READY_SEM = 0
 SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4"))}  # sender: pages per bank (2 banks)
@@ -148,7 +152,7 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     c = expert_kernel.cfg()
     if RING["wauto"] >= 0:
         c = {**c, "wauto": RING["wauto"]}
-    key = ("r2ring", id(mesh), SEND["k"], RING["fast"], RING["late"], groups, n, d, y_rows, pr, hl, info.shape[-1],
+    key = ("r2ring", id(mesh), SEND["k"], RING["fast"], RING["late"], RING["hopg"], groups, n, d, y_rows, pr, hl, info.shape[-1],
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -157,7 +161,8 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     addr = [t.buffer_address() for t in io]
     for (_, prog), r in zip(mesh_prog, per_prog):
         prog.kernels[0].common_runtime_args = addr[:7] + [r]
-        prog.kernels[1].common_runtime_args = [y.buffer_address(), 0, dn.buffer_address(), info.buffer_address()]
+        prog.kernels[1].common_runtime_args = [y.buffer_address(), 0, dn.buffer_address(), info.buffer_address(),
+                                               soff.buffer_address(), r]
         sender = prog.kernels[3]
         sender.common_runtime_args = [addr[0], addr[5], *sender.common_runtime_args[2:4], addr[7]]
         gk = prog.kernels[4]
@@ -190,6 +195,8 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     dt, ht = d // TILE, inter // TILE
     plan_cap = groups + 64
+    hopg = RING["hopg"] & ((1 << s_ring) - 1) & ~1
+    nplan = 1 + bin(hopg).count("1")
     plan_bytes = (4 * (1 + 4 * plan_cap + 2) + 63) // 64 * 64
     info_bytes = info.shape[-1] * 4
     defines = [
@@ -206,6 +213,7 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
         # ring
         ("EX_FASTPLAN", str(RING["fast"])), ("EX_LATE", str(RING["late"])), ("EX_RING", str(s_ring)), ("EX_PR", str(pr)), ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)),
         ("EX_READY_SEM", str(READY_SEM)), ("EX_RSCR", str(CB_RSCR)), ("EX_PLAN_BYTES", str(plan_bytes)),
+        ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)), ("EX_WSOFF_CB", str(CB_WSOFF)),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page, cores=expert_cores):
@@ -229,7 +237,8 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
         cb(CB_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
         cb(CB_PLAN, s_ring, ttnn.uint32, plan_bytes),
         cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups)),
-        cb(CB_IDX, 1, ttnn.uint32, rounded(4 * mt_max * TILE + 128)),
+        cb(CB_IDX, 1, ttnn.uint32, rounded(2 * 4 * mt_max * TILE + 128 * (s_ring + 2))),  # ids + staging (hop groups)
+        cb(CB_WSOFF, 1, ttnn.uint32, rounded(groups * 64)),
         cb(CB_YBASE, 1, ttnn.uint32, rounded(info_bytes)),
         cb(CB_RSCR, 1, ttnn.uint32, rounded(4 * scr_words)),
         cb(0, 2 * SEND["k"], ttnn.bfloat16, page_bytes, cores=send_cores),
@@ -238,7 +247,7 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
     acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
     reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_local) + acc(xri) + acc(info)
     reader_ct += acc(gu) + acc(dn) + acc(x_all) + acc(soff)
-    writer_ct = [CB_OUT, CB_PLAN, 9, CB_DN] + acc(dn) + acc(y) + acc(info)
+    writer_ct = [CB_OUT, CB_PLAN, 9, CB_DN] + acc(dn) + acc(y) + acc(info) + acc(soff)
     compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -274,7 +283,7 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
                 send_rt[core.x][core.y] = [k // 2, len(items) // 4, *items]
             kernels = [
                 kd("reader_experts.cpp", expert_cores, reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), defs=defines),
-                kd("writer_experts.cpp", expert_cores, writer_ct, [0] * 4, ttnn.WriterConfigDescriptor(),
+                kd("writer_experts.cpp", expert_cores, writer_ct, [0] * 6, ttnn.WriterConfigDescriptor(),
                    defs=defines),
                 kd("compute_experts.cpp", expert_cores, compute_ct, [], compute_cfg, defs=defines),
                 kd("ring_x_send.cpp", send_cores, send_ct, [0, 0, gate_noc.x, gate_noc.y, 0],

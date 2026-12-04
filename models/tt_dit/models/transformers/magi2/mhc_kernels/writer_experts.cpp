@@ -13,6 +13,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "experts_plan.hpp"
+#include "ring_seg.hpp"
 
 #ifndef MEM_L1_ARC_FW_SCRATCH
 #define MEM_L1_ARC_FW_SCRATCH 16  // Blackhole dev_mem_map.h
@@ -48,7 +49,32 @@ void kernel_main() {
     // a70 ring (a48's): one plan page per hop (EX_RING pages, written by the reader in turn, never popped)
 #if EX_RING
     static_assert(!EX_STAMP, "ring: no stamps");
-    for (uint32_t hop = 0; hop < EX_RING; ++hop) {
+#ifndef EX_HOPG
+#define EX_HOPG 0xFE
+#endif
+#ifndef EX_NPLAN
+#define EX_NPLAN EX_RING
+#endif
+#ifndef EX_LATE
+#define EX_LATE 0
+#endif
+    // a70 EX_HOPG: a unit's rows are local rows of its deal's shards (as the reader's): mapped to list entries by
+    // the shard offsets (soff, common arg 4) and the deal's shard mask; counts = info words 0 .. EX_G - 1
+    constexpr uint32_t S = EX_RING;
+    constexpr uint32_t FULL = (1u << S) - 1;
+    constexpr auto so_args = TensorAccessorArgs<info_args.next_compile_time_args_offset()>();
+    const auto so_acc = TensorAccessor(so_args, get_common_arg_val<uint32_t>(4), EX_G * 64);
+    CircularBuffer cbso(EX_WSOFF_CB);
+    cbso.reserve_back(1);
+    const uint32_t so_l1 = cbso.get_write_ptr();
+    noc.async_read(so_acc, CoreLocalMem<uint32_t>(so_l1), EX_G * 64, {.page_id = 0}, {});
+    noc.async_read_barrier();
+    invalidate_l1_cache();
+    volatile tt_l1_ptr uint32_t* soff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(so_l1);
+    volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info_l1);
+    uint32_t gmask[S], glast[S];
+    ring_seg::groups<S>(get_common_arg_val<uint32_t>(5), EX_HOPG, gmask, glast);
+    for (uint32_t hop = 0; hop < EX_NPLAN; ++hop) {
     cbplan.wait_front(hop + 1);
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* plan =
@@ -152,6 +178,29 @@ void kernel_main() {
 #endif
             const uint32_t left = rows - m * 32;
             const uint32_t valid = left < 32 ? left : 32;
+#if EX_RING
+            {
+                const uint32_t em = cnts[g] == 0 ? 0u
+                                    : (EX_LATE > 0 && cnts[g] <= EX_LATE * 32) ? (hop == EX_NPLAN - 1 ? FULL : 0u)
+                                                                               : gmask[hop];
+                ring_seg::Cursor<S> cur;
+                cur.start(soff + g * 16, em, row0 + m * 32);
+                for (uint32_t r = 0; r < valid;) {
+                    uint32_t take = cur.run() < valid - r ? cur.run() : valid - r;
+                    if (take == 0) {
+                        break;
+                    }
+                    const uint32_t base = ybase[g] + cur.pos;
+                    for (uint32_t i = 0; i < take; ++i, ++r) {
+                        noc.async_write(cbo, y_acc, ROW_BYTES, {.offset_bytes = r * ROW_BYTES}, {.page_id = base + i});
+                    }
+                    cur.advance(take);
+                }
+            }
+            noc.async_write_barrier();
+            cbo.pop_front(EX_DT);
+            continue;
+#endif
 #if EX_YBASE
             const uint32_t base = ybase[g] + row0 + m * 32;
 #else

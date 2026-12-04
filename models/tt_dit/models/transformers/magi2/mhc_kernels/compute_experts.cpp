@@ -133,7 +133,10 @@ void kernel_main() {
 #define EX_RING 0
 #endif
     // a70 ring (a48's): one plan page per hop (EX_RING pages, written by the reader in turn, never popped)
-    constexpr uint32_t HOPS = EX_RING ? EX_RING : 1;
+#ifndef EX_NPLAN
+#define EX_NPLAN EX_RING
+#endif
+    constexpr uint32_t HOPS = EX_RING ? EX_NPLAN : 1;  // (a70 EX_HOPG: one page per deal)
     for (uint32_t hop = 0; hop < HOPS; ++hop) {
     cbplan.wait_front(hop + 1);
     uint32_t plan_l1 = 0;

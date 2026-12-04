@@ -1110,6 +1110,8 @@ def test_moe_r2_step_time(mesh_device):
         rxmod.RING["fast"] = int(_mf.group(1)) if _mf else 0
         _ml = _re.search(r"ring\w*?l(\d+)", name)  # a70: "...l<k>" = experts of <= k row tiles whole in the last hop
         rxmod.RING["late"] = int(_ml.group(1)) if _ml else 0
+        _mg = _re.search(r"ring\w*?g(\d+)", name)  # a70: "...g<mask>" = hop groups (ring_x.RING["hopg"])
+        rxmod.RING["hopg"] = int(_mg.group(1)) if _mg else 0xFE
         # a70: "...rs" = ring2's combine + reduce-scatter as one ring program (ring_rs)
         from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod
 
