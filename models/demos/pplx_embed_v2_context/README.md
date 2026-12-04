@@ -66,9 +66,9 @@ traced output checked equal to the eager output). This model traces its own forw
 
 | ISL 512 | perf.py avg latency | tok/s (B x 512) | Target tok/s (latency) | Fraction of target | Bring-up, same script and device |
 |---|---|---|---|---|---|
-| B8 | 11.35 ms | 360,976 | 389,000 (10.52 ms) | 0.93 | 221.4 ms |
-| B16 | 20.70 ms | 395,825 | 380,000 (21.58 ms) | **1.04** (above target) | 434.1 ms |
-| B32 | 39.26 ms | 417,331 | 378,000 (43.30 ms) | **1.10** (above target) | 1036.5 ms |
+| B8 | 11.35 ms | 360,817 | 389,000 (10.52 ms) | 0.93 | 221.4 ms |
+| B16 | 20.71 ms | 395,577 | 380,000 (21.58 ms) | **1.04** (above target) | 434.1 ms |
+| B32 | 39.30 ms | 416,949 | 378,000 (43.30 ms) | **1.10** (above target) | 1036.5 ms |
 
 perf.py feeds random token ids, exactly 512 tokens per row, and counts B x 512 tokens, so its tok/s is higher than the
 real-text document bench below for the same shape.
@@ -84,20 +84,20 @@ perf.py's for the same shape:
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
-| 512 | 8 | 12.73 | 307,352 | 389,000 | 0.790 | 0.99621 | 0.99746 |
-| 512 | 16 | 23.40 | 334,521 | 380,000 | 0.880 | 0.99595 | 0.99755 |
-| 512 | 32 | 43.11 | 363,130 | 378,000 | 0.961 | 0.99537 | 0.99711 |
-| 1024 | 8 | 23.80 | 336,721 | 375,000 | 0.898 | 0.99615 | 0.99712 |
-| 1024 | 16 | 44.96 | 356,543 | 365,000 | 0.977 | 0.99489 | 0.99678 |
-| 1024 | 32 | 89.68 | 357,475 | 364,000 | 0.982 | 0.99489 | 0.99690 |
-| 2048 | 8 | 49.26 | 328,837 | 349,000 | 0.942 | 0.99643 | 0.99751 |
-| 2048 | 16 | 98.35 | 329,396 | 339,000 | 0.972 | 0.99566 | 0.99733 |
-| 2048 | 32 | 196.83 | 329,196 | 337,000 | 0.977 | 0.99566 | 0.99743 |
+| 512 | 8 | 12.13 | 322,485 | 389,000 | 0.829 | 0.99749 | 0.99806 |
+| 512 | 16 | 22.18 | 352,913 | 380,000 | 0.929 | 0.99636 | 0.99786 |
+| 512 | 32 | 41.30 | 379,070 | 378,000 | 1.003 | 0.99583 | 0.99760 |
+| 1024 | 8 | 22.97 | 348,930 | 375,000 | 0.930 | 0.99539 | 0.99701 |
+| 1024 | 16 | 42.94 | 373,276 | 365,000 | 1.023 | 0.99554 | 0.99745 |
+| 1024 | 32 | 85.75 | 373,859 | 364,000 | 1.027 | 0.99554 | 0.99746 |
+| 2048 | 8 | 46.83 | 345,931 | 349,000 | 0.991 | 0.99624 | 0.99741 |
+| 2048 | 16 | 93.46 | 346,642 | 339,000 | 1.023 | 0.99606 | 0.99728 |
+| 2048 | 32 | 187.06 | 346,380 | 337,000 | 1.028 | 0.99581 | 0.99735 |
 
 tok/s counts valid (unpadded) tokens; the documents are about 4 % shorter than the nominal ISL. Cosine is vs HF fp32
 CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean). On top
-of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99724, 32 documents of about 16 tokens
-in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99792, and 32 documents of 3-6
+of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99692, 32 documents of about 16 tokens
+in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99745, and 32 documents of 3-6
 chunks of 1-5 tokens give min 0.99834 (0.953 with the fast path alone). The 1024x32, 2048x16 and 2048x32 batches
 (more than 16,384 packed rows) run as sub-batches of 16,384 rows inside one trace, so they reach the throughput of
 1024x16 and 2048x8.
@@ -106,7 +106,7 @@ Short spans take a more precise path, chosen per row (see the precision policy b
 chunks is shorter than 9 tokens, or shorter than 32 tokens in a row of fewer than 64 tokens. A batch with such rows and
 ordinary rows is split in two: the ordinary rows run the fast path and the short rows run the precise path, both
 inside one trace, and their outputs are joined on device. The precise path is several times slower per token, so the rows that
-take it are the cost of the accuracy: the document shapes above have no such row, and their cosines are 0.9948 or
+take it are the cost of the accuracy: the document shapes above have no such row, and their cosines are 0.9953 or
 better. Batches with a chunk shorter than 64 tokens also run the last layer's MLP down projection with bf16 instead
 of bfp8 weights. Between 9 and 16 tokens, chunks in long rows still run on the fast path, where a few chunks have been seen
 below 0.99 in stress sets of random short chunks (worst 0.948).
