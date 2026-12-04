@@ -341,9 +341,14 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormNoMcastProgra
         TT_FATAL(num_batches != 0, "num_batches should not equal 0");
         TT_FATAL(num_shards_r % num_batches == 0, "number of cores in a full column must be divisible by num_batches");
     }
+    // Non-aligned C split across cores: every core holds the same whole groups (the last core's extra groups cover
+    // only tile padding), so the groups need not divide evenly across the columns.
+    const bool non_aligned_split = num_virtual_cols > 1 && C % tile_width != 0;
     if (num_groups >= num_shards_c) {
         TT_FATAL(num_shards_c != 0, "num_shards_c should not equal 0");
-        TT_FATAL(num_groups % num_shards_c == 0, "num_groups must be divisible by number of cores in a full row");
+        TT_FATAL(
+            non_aligned_split || num_groups % num_shards_c == 0,
+            "num_groups must be divisible by number of cores in a full row");
     } else {
         TT_FATAL(num_groups != 0, "num_group should not equal 0");
         TT_FATAL(num_shards_c % num_groups == 0, "number of cores in a full row must be divisible by num_groups");
@@ -1587,8 +1592,6 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormNoMcastProgra
     uint32_t gamma_tile_start_id = 0;
     uint32_t beta_tile_start_id = 0;
     uint32_t input_mask_tile_start_id = 0;
-    // Non-aligned C split across cores: every core holds the same whole groups, so all cores use the same mask tiles.
-    const bool shared_mask_groups = num_virtual_cols > 1 && C % tile_width != 0;
     uint32_t curr_virtual_core_x = 0;
     for (size_t i = 0; i < core_coords.size(); ++i) {
         auto core = core_coords[i];
@@ -1611,7 +1614,8 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormNoMcastProgra
                 beta_tile_start_id = (beta_tile_start_id + gamma_beta_num_cols_tile_per_core) %
                                      (beta.value().physical_volume() / tile_width);
             }
-            if (input_mask.has_value() && !shared_mask_groups) {
+            // A non-aligned split gives every core the same whole groups, so all cores use the same mask tiles.
+            if (input_mask.has_value() && !non_aligned_split) {
                 // Wrap on the set size, not the whole tensor: the row-masked set is an offset off this.
                 input_mask_tile_start_id = (input_mask_tile_start_id + input_mask_num_tiles_per_core) % mask_set_tiles;
             }

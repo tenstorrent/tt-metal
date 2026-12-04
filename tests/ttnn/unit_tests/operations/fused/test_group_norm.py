@@ -2000,6 +2000,13 @@ def test_group_norm_tile_non_aligned_channels_core_grids(device, C, num_groups, 
     _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, True, core_grid=grid)
 
 
+@pytest.mark.parametrize("C, num_groups, x", [(40, 5, 2), (168, 7, 2)])
+def test_group_norm_tile_non_aligned_channels_no_mcast(device, C, num_groups, x):
+    # A one-row grid with x equal to the column count gives one virtual row, so batch 1 selects the no-mcast factory.
+    grid = ttnn.CoreGrid(x=x, y=1)
+    _run_tile_non_aligned_group_norm(device, 1, C, num_groups, 1024, False, True, core_grid=grid)
+
+
 @pytest.mark.parametrize("C, num_groups", [(40, 5), (72, 9)])
 def test_group_norm_tile_non_aligned_channels_auto_grid(device, C, num_groups):
     # The grid a model would get from the public helper.
