@@ -19,6 +19,17 @@ the tail) and == P's own projection row; other users / rows untouched.
 Latency: per arm, synced wall ms per request (median of TAILG2_REPS (3) after a warm-up), the zone chunks' and the other chunks' synced ms,
 and PTail.finish's ms (taps scatter + head + sample + prev_cs).
 TAILG2_MODE=mock: arm B once (every program built and enqueued), no checks.
+
+The 1024 lane (pone M1, wire's PONE_P_SIZES=5120,1024 path; TAILG2_LANE=1024): the tail (layers 21-39 on rel7's dense shards + the sink) at a
+1024 chunk on a SIBLING of the 5120 model (build_size: every weight the main model's, its own geometry, tables, buffers and trace keys), one
+PTail built for both sizes (bind(chunk=) per request). Two runs, the same tokens per n (seed 1357 + n):
+  TAILG2_LANE_MODE=save  BRINGUP_CHUNK=1024, PONE_P_SIZES unset: a P of that one size + PTail(m, 1024), eager = the reference; per n the first
+                         token, logits row, the user's tap rows, prev_cs rows, tap_n saved to TAILG2_LANE_REF/lane_ref_<lane>_n<n>.pt
+  TAILG2_LANE_MODE=cmp   BRINGUP_CHUNK=5120, PONE_P_SIZES=5120,1024: the main model + its 1024 sibling, PTail(m, 5120, sizes=(5120, 1024)),
+                         each n on the sibling: BIT-EQUAL to the reference (first token, logits, every tap row of every column, prev_cs, tap_n)
+                         is the gate; plus the same request on the main 5120 model (first token, logits / taps PCC: another chunking, not a
+                         gate) and both latencies (synced wall per request, zone chunk ms, PTail.finish ms; median of TAILG2_REPS).
+The sink tracker (programs built after warm + a dry request on each size) must stay 0, as in the base test.
 """
 
 from __future__ import annotations
@@ -67,6 +78,9 @@ SAVE_DIR = os.environ.get("TAILG2_SAVE_DIR", "")
 RESUME = os.environ.get("TAILG2_RESUME", "0") == "1"
 RESUME_SUFFIX = [int(v) for v in os.environ.get("TAILG2_RESUME_SUFFIX", "700,2600").split(",") if v.strip()]
 RESUME_PCC = float(os.environ.get("TAILG2_RESUME_PCC", "0.995"))
+LANE = int(os.environ.get("TAILG2_LANE", "0"))  # (0: off; 1024: the lane test above)
+LANE_MODE = os.environ.get("TAILG2_LANE_MODE", "cmp")
+LANE_REF = os.environ.get("TAILG2_LANE_REF", OUT)
 
 
 def _pcc(a, b) -> float:
@@ -108,7 +122,13 @@ def test_tail_g2(mesh_device, monkeypatch):
         paths["art"] = os.environ["TAILG1_ART"]
     S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), (max(NS) // chunk + 2) * chunk)
     rid = f"rel{REL[0]}-{REL[-1]}-{chunk}-n{'_'.join(map(str, NS))}-u{USER}-{MODE}"
-    res = dict(id=rid, rel=REL, chunk=chunk, ns=NS, user=USER, U=U, mode=MODE, R=PT.zone_rows())
+    if LANE:
+        assert LANE_MODE in ("save", "cmp"), LANE_MODE
+        assert (
+            chunk == LANE if LANE_MODE == "save" else chunk != LANE
+        ), f"TAILG2_LANE_MODE={LANE_MODE}: BRINGUP_CHUNK {chunk}, lane {LANE}"
+        rid += f"-lane{LANE}-{LANE_MODE}"
+    res = dict(id=rid, rel=REL, chunk=chunk, ns=NS, user=USER, U=U, mode=MODE, R=PT.zone_rows(), lane=LANE or None)
     os.makedirs(OUT, exist_ok=True)
     t0 = time.time()
     # ---- rel7's objects first (rel7's process builds them before P; the CCL before any of P's persistent L1)
@@ -156,13 +176,24 @@ def test_tail_g2(mesh_device, monkeypatch):
     floor = PT.l1_floor(mesh_device, int(os.environ.get("TAILG2_L1_FLOOR", "131072")))
     res["l1_floor_bytes"] = int(os.environ.get("TAILG2_L1_FLOOR", "131072"))
     prev = WS.install(PT.Rel7Weights(standalone=shards))
+    lane_model = None
     try:
         settings.thaw()
         model = S.hooks().device_model(mesh_device, S, list(range(40)), lm_head=False)
+        if (
+            LANE and LANE_MODE == "cmp"
+        ):  # (the 1024 sibling, at load as PInProc._add_sizes: its rel7 layers through the same provider)
+            tb = time.time()
+            lane_model = model.build_size(LANE)
+            res["lane_build_s"] = round(time.time() - tb, 1)
     finally:
         WS.install(prev)
     assert model.skip_mode == "exact" and model.decoder == list(range(20, 40)), (model.skip_mode, model.decoder)
-    tail = PT.PTail(m, chunk)  # (load-time buffers: before any request)
+    if lane_model is not None:
+        assert lane_model.chunk == LANE and lane_model.decoder == model.decoder, (lane_model.chunk, lane_model.decoder)
+    tail = PT.PTail(
+        m, chunk, sizes=(chunk, LANE) if lane_model is not None else None
+    )  # (load-time buffers: before any request)
     tail.warm()  # (every sink program built now, as before rel7's first capture: store F-S10 / wire F-W2)
     # tracker (coordinator 12-03): programs the sink builds after warm(), counted around its own calls; must stay 0 for every request
     sink_new = {"n": 0, "calls": 0, "steps": [], "last": None}
@@ -191,7 +222,7 @@ def test_tail_g2(mesh_device, monkeypatch):
     tail.layer_in, tail.proj_rows = counted(tail.layer_in), counted(tail.proj_rows)
     rel_att = {L: model.blocks[L].attention for L in REL}
     own_att = {}
-    if MODE != "mock":
+    if MODE != "mock" and not LANE:  # (the lane test's reference is the single-size run, not P's own weights)
         monkeypatch.setenv("DS41_DENSE_SRC", "own")
         settings.refresh()
         cfg = model.cfg
@@ -234,43 +265,44 @@ def test_tail_g2(mesh_device, monkeypatch):
             for L, a in attns.items()
         }
 
-    def request(which, n, tokens, timed=False, want_logits=True, dry=False):
+    def request(which, n, tokens, timed=False, want_logits=True, dry=False, pm=None):
         use(which)
+        pm = model if pm is None else pm  # (the lane test: the 1024 sibling)
         for a in attns.values():  # (prev_cs re-initialised: the request writes the user's row)
             ttnn.copy(cs_tensor(), a.prev_cs)
-        st = model.new_state(int(S.data["target"]["seq"]))
+        st = pm.new_state(int(S.data["target"]["seq"]))
         times = {"zone": [], "other": []}
         tc = [time.perf_counter()]
 
         def on_chunk(lo, hi, last, h):
             if timed:
-                model.sync()
+                pm.sync()
                 t = time.perf_counter()
                 times["zone" if last is None else "other"].append((t - tc[0]) * 1e3)
                 tc[0] = t
 
-        model.sync()
+        pm.sync()
         t = time.perf_counter()
         tc[0] = t
         orig = tail.finish
         fin = {}
 
         def finish(out, lo):
-            model.sync()
+            pm.sync()
             tf = time.perf_counter()
             r_ = orig(out, lo)
-            model.sync()
+            pm.sync()
             fin["ms"] = (time.perf_counter() - tf) * 1e3
             return r_
 
         tail.finish = counted(finish)
         try:
             tok, row, plan = PT.run_request(
-                model, st, tokens, n, tail, user=USER, want_logits=want_logits, on_chunk=on_chunk, dry=dry
+                pm, st, tokens, n, tail, user=USER, want_logits=want_logits, on_chunk=on_chunk, dry=dry
             )
         finally:
             tail.finish = orig
-        model.sync()
+        pm.sync()
         wall = (time.perf_counter() - t) * 1e3
         st.free()
         return dict(tok=tok, row=row, plan=plan, wall=wall, fin=fin.get("ms"), times=times)
@@ -280,6 +312,14 @@ def test_tail_g2(mesh_device, monkeypatch):
         monkeypatch.setattr(ttnn, "to_torch", lambda t, *a, **k: torch.zeros([int(x) for x in t.shape]))
         for n in NS:
             request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False)
+            if lane_model is not None:  # (the lane's programs: every chunk of the request at 1024 on the sibling)
+                request(
+                    "rel7",
+                    n,
+                    torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64),
+                    want_logits=False,
+                    pm=lane_model,
+                )
             if SPLIT_AB:  # (the split grid's programs: its partial non-zone chunk)
                 monkeypatch.setenv("PONE_TAIL_STAIR", "split")
                 try:
@@ -297,6 +337,10 @@ def test_tail_g2(mesh_device, monkeypatch):
     # ---- a DRY real request (writes nothing) after warm(): the programs warm() missed, per step, with the real tensors' specs; the
     # tracker gate starts after it (the integration warms the same way: its junk request before rel7's first capture)
     request("rel7", NS[0], torch.randint(100, 120000, (NS[0],), generator=g, dtype=torch.int64), dry=True)
+    if lane_model is not None:  # (and on the lane: its own geometry's sink programs with the real specs)
+        request(
+            "rel7", NS[0], torch.randint(100, 120000, (NS[0],), generator=g, dtype=torch.int64), dry=True, pm=lane_model
+        )
     res["missed_by_warm"] = [(lb, d, sp) for lb, d, sp in sink_new["steps"]]
     res["dry_request_new_programs"] = sink_new["n"]
     logger.info(
@@ -311,6 +355,15 @@ def test_tail_g2(mesh_device, monkeypatch):
         logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         assert good, res["resume"]
+        return
+    if LANE:
+        good = _lane_g1(request, stash_rows, cs_rows, m, model, lane_model, res, rid, cols)
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        good = good and sink_new["n"] == 0
+        res.update(ok=good, result=("SAVED" if LANE_MODE == "save" else "PASS") if good else "FAIL")
+        logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        assert good, res.get("lane")
         return
     if PROBE_ONLY:
         _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monkeypatch)
@@ -414,6 +467,88 @@ def test_tail_g2(mesh_device, monkeypatch):
     logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
     json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
     assert ok, per
+
+
+def _lane_g1(request, stash_rows, cs_rows, m, model, lane_model, res, rid, cols):
+    """TAILG2_LANE: per n the request on the lane (save: the single-size model at the lane's chunk; cmp: the main model's sibling), its
+    result rows and latency; save writes them, cmp compares them bit for bit with the saved ones and also runs the main size (see above).
+    """
+    med = lambda xs: round(sorted(xs)[len(xs) // 2], 3)  # noqa: E731
+
+    def lat_of(xs):
+        return dict(
+            wall_ms=med([x["wall"] for x in xs]),
+            finish_ms=med([x["fin"] for x in xs]),
+            zone_chunk_ms=med([v for x in xs for v in x["times"]["zone"]]),
+            other_chunk_ms=med([v for x in xs for v in x["times"]["other"]]) if xs[0]["times"]["other"] else None,
+            walls=[round(x["wall"], 2) for x in xs],
+        )
+
+    pm = model if lane_model is None else lane_model
+    out, good = {}, True
+    for n in NS:
+        tokens = torch.randint(100, 120000, (n,), generator=torch.Generator().manual_seed(1357 + n), dtype=torch.int64)
+        r = request("rel7", n, tokens, pm=pm)
+        taps = stash_rows(n)
+        got = dict(
+            tok=r["tok"],
+            row=r["row"].clone(),
+            taps=taps[0].clone(),
+            cs={L: v.clone() for L, v in cs_rows().items()},
+            tap_n=m.tap_n.get(USER),
+            plan=[(lo, hi, last) for lo, hi, last in r["plan"]],
+        )
+        rec = dict(
+            plan=got["plan"],
+            tok=got["tok"],
+            tap_n=got["tap_n"],
+            taps_cols_equal=all(torch.equal(taps[0], taps[c]) for c in range(cols)),
+            lat=lat_of([request("rel7", n, tokens, timed=True, pm=pm) for _ in range(REPS)]),
+        )
+        ok = rec["taps_cols_equal"] and rec["tap_n"] == n and all(last is None for *_, last in got["plan"])
+        path = os.path.join(LANE_REF, f"lane_ref_{LANE}_n{n}.pt")
+        if LANE_MODE == "save":
+            os.makedirs(LANE_REF, exist_ok=True)
+            torch.save(got, path)
+            rec["saved"] = path
+        else:
+            ref = torch.load(path)
+            rec.update(
+                ref_plan_equal=ref["plan"] == got["plan"],
+                tok_equal=ref["tok"] == got["tok"],
+                logits_bit_equal=bool(torch.equal(ref["row"], got["row"])),
+                taps_bit_equal=bool(torch.equal(ref["taps"], got["taps"])),
+                prev_cs_bit_equal={L: bool(torch.equal(ref["cs"][L], got["cs"][L])) for L in got["cs"]},
+                ref_tap_n=ref["tap_n"],
+            )
+            if not rec["logits_bit_equal"]:
+                rec["logits_pcc_vs_ref"] = round(_pcc(ref["row"], got["row"]), 8)
+            ok = (
+                ok
+                and rec["ref_plan_equal"]
+                and rec["tok_equal"]
+                and rec["logits_bit_equal"]
+                and rec["taps_bit_equal"]
+                and all(rec["prev_cs_bit_equal"].values())
+            )
+            # the same request on the main size (another chunking: PCC, not bit-equality; not a gate) and its latency
+            r5 = request("rel7", n, tokens, pm=model)
+            t5 = stash_rows(n)[0]
+            rec["main"] = dict(
+                chunk=model.chunk,
+                plan=[(lo, hi, last) for lo, hi, last in r5["plan"]],
+                tok=r5["tok"],
+                tok_equal_lane=r5["tok"] == got["tok"],
+                logits_pcc=round(_pcc(got["row"], r5["row"]), 6),
+                taps_pcc=[round(_pcc(got["taps"][li], t5[li]), 6) for li in range(3)],
+                lat=lat_of([request("rel7", n, tokens, timed=True, pm=model) for _ in range(REPS)]),
+            )
+        rec["ok"] = ok
+        good &= ok
+        out[str(n)] = rec
+        logger.info(f"TAILG2 {rid} lane n={n}: {json.dumps(rec, default=str)}")
+    res["lane"] = out
+    return good
 
 
 def _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monkeypatch):

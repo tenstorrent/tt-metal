@@ -503,16 +503,33 @@ class PTail:
 
     ``chunk``: P's chunk size (its own-rows block B = chunk / 32 on 4x8). ``tt`` / ``cc``: ttnn and the collectives (PCollectives; fakes in
     the CPU test). ``tap_layers`` / ``cs_layers``: what P's model runs (taps need 37-39, prev_cs the ratio-2 sources).
+    ``sizes`` (pone M1, the 1024 lane: PONE_P_SIZES=5120,1024): every chunk size P serves; ``chunk`` is the main one. One sink for all of
+    them: the load-time buffers (tap rows, select ids, prev_cs rows, the zero row) do not depend on the chunk, the geometry does (own-rows
+    block B, the tap select ids, the row sites): ``bind(..., chunk=)`` picks the request's size, ``warm`` builds every size's programs.
     """
 
-    def __init__(self, m, chunk: int, tt=None, cc=None, d_model: int = 5120, hc: int = 4, cs_width: int = 2 * HEAD_DIM):
+    def __init__(
+        self,
+        m,
+        chunk: int,
+        tt=None,
+        cc=None,
+        d_model: int = 5120,
+        hc: int = 4,
+        cs_width: int = 2 * HEAD_DIM,
+        sizes=None,
+    ):
         if tt is None:
             import ttnn as tt
         self.tt, self.m, self.md = tt, m, m.md
         self.rows, self.cols = tuple(self.md.shape)  # = P's (SP, TP) on the same mesh
         self.cc = cc if cc is not None else PCollectives(self.md)
-        self.chunk, self.D, self.hc, self.cs_w = int(chunk), int(d_model), int(hc), int(cs_width)
-        self.B = own_block(self.chunk, self.rows, self.cols)
+        self.D, self.hc, self.cs_w = int(d_model), int(hc), int(cs_width)
+        self.main = int(chunk)
+        self.sizes = tuple(sorted({int(c) for c in (sizes or ())} | {self.main}, reverse=True))
+        for c in self.sizes:
+            own_block(c, self.rows, self.cols)  # (every size a whole number of tile rows a chip)
+        self._geom(self.main)
         self.U = int(m.U)
         self.taps = getattr(
             getattr(m, "sink", None), "taps", None
@@ -552,18 +569,29 @@ class PTail:
         self.page_copy = None  # (P's tt/page_copy.page_copy; the CPU test's fake)
         self.probe = None  # (a test's hook: probe(label, [spec of the step's caller tensors]) after each sink step: program-cache tracking)
 
+    def _geom(self, chunk: int) -> None:
+        """The geometry the sink works on now: the bound request's chunk size (bind), else the main one."""
+        self.chunk = int(chunk)
+        self.B = own_block(self.chunk, self.rows, self.cols)
+
     def _probe(self, label: str, *ts) -> None:
         if self.probe is not None:
             self.probe(label, [spec_of(t) for t in ts])
 
     # ---- host
-    def bind(self, user: int, n: int, want_logits: bool = False, dry: bool = False) -> None:
+    def bind(self, user: int, n: int, want_logits: bool = False, dry: bool = False, chunk: int | None = None) -> None:
         """Before the request's first chunk: decode user ``user`` (mesh row user // U), prompt length ``n`` (the first token is
         sampled from position n - 1). ``dry``: every op of a real request runs on P's real tensors but nothing is written (stash ids all
         SKIP, the prev_cs mask all zero, tap_n untouched): the warm-up request before rel7's first capture builds every sink program with
-        the real tensors' specs (wire F-W2 / store F-S10; the integration's junk warm request)."""
+        the real tensors' specs (wire F-W2 / store F-S10; the integration's junk warm request). ``chunk``: the P chunk size every chunk
+        of this request runs at (one of ``sizes``; None: the main one)."""
         assert self.req is None, f"PTail: request {self.req} still bound"
+        c = self.main if chunk is None else int(chunk)
+        if c not in self.sizes:
+            raise ValueError(f"PTail: chunk size {c} not built (sizes {list(self.sizes)}: PTail(..., sizes=) at load)")
+        self._geom(c)
         self.req = dict(
+            chunk=c,
             user=int(user),
             n=int(n),
             want_logits=bool(want_logits),
@@ -580,6 +608,7 @@ class PTail:
         if self.req is not None:
             self._zero_taps()
         self.req = None
+        self._geom(self.main)
 
     def _zero_taps(self):
         for b in self.tap_buf:
@@ -606,6 +635,13 @@ class PTail:
         if r is None or not self.tap_buf or layer not in TAP_LAYERS or not hasattr(h, "streams"):
             return
         n, li = r["n"], TAP_LAYERS.index(layer)
+        rows = int(h.streams.shape[-2])
+        if (
+            rows != self.B
+        ):  # (a chunk of another size than the request was bound at: its rows would be read as this geometry's)
+            raise RuntimeError(
+                f"PTail: request bound at chunk {self.chunk} (own rows {self.B}) but layer {layer}'s chunk at {start} has {rows} own rows"
+            )
         end = start + self.chunk if end is None else int(end)
         if (
             r["sel"] != start
@@ -719,7 +755,20 @@ class PTail:
     ) -> None:
         """Build every program of the sink before rel7's first capture (store F-S10): one finish-like pass on load-time-shaped dummies with
         nothing written (tap select ids all the zero row, stash ids all SKIP, prev_cs mask all zero: prev_cs * 1 + new * 0 = prev_cs),
-        tap_n untouched. Allocates and frees its dummies."""
+        tap_n untouched. Allocates and frees its dummies. Every size of ``sizes`` (its own geometry's programs); ``like`` (P's real
+        tensors) applies to the size whose own rows match its streams, the others get default-spec dummies."""
+        assert self.req is None, f"PTail.warm: request {self.req} bound"
+        try:
+            for c in self.sizes:
+                self._geom(c)
+                lk = like
+                if like and "streams" in like and int(like["streams"].shape[-2]) != self.B:
+                    lk = None
+                self._warm_one(d_model, hc, pre_w, cs_rows if c == self.main else None, lk)
+        finally:
+            self._geom(self.main)
+
+    def _warm_one(self, d_model, hc, pre_w, cs_rows, like) -> None:
         tt, md = self.tt, self.md
         D, hc = self.D, self.hc
         dram, rep = tt.DRAM_MEMORY_CONFIG, tt.ReplicateTensorToMesh(md)
@@ -890,6 +939,7 @@ class PTail:
             self._free(keep, mk)
         self._probe("prev_cs")
         self.req = None
+        self._geom(self.main)
         return pend if self.defer_read else (tok, row)
 
 
@@ -966,7 +1016,8 @@ def run_request(
     carry_from: int | None = None,
 ):
     """One request through P's model directly (the harness path; the server path is PInProc): DECODER_SKIP=exact with the tail zone
-    (zone_plan), the tail sink bound (taps / prev_cs during the chunks, the first token at the end). ``store``: the PagedPStore (bound by
+    (zone_plan), the tail sink bound at the model's chunk size (taps / prev_cs during the chunks, the first token at the end;
+    ``p_model``: a main model or a PONE_P_SIZES sibling, build_size). ``store``: the PagedPStore (bound by
     the caller) gets each chunk's ids. Returns (token, logits row | None, plan); without ``tail`` returns (None, None, plan) and leaves the
     last output to ``on_chunk``."""
     from models.demos.deepseek_v41_flash_d_p.tt import tail_api
@@ -979,7 +1030,9 @@ def run_request(
     )
     prev = tail_api.install(tail) if tail is not None else None
     if tail is not None:
-        tail.bind(user, n, want_logits, dry=dry)
+        tail.bind(
+            user, n, want_logits, dry=dry, chunk=C
+        )  # (the model's size: a PONE_P_SIZES sibling binds its own geometry)
     try:
         out, last_lo = None, plan[-1][0]
         for lo, hi, last in plan:

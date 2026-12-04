@@ -695,6 +695,78 @@ class _Head:
     ],
 )
 def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
+    _ptail_e2e(chunk, n, split, defer, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "chunk,n,split,warm_first",
+    [
+        (1024, 1717, False, True),  # (the 1024 lane: a cold request <= 2048, the taps across its two chunks)
+        (1024, 1024 + 64, False, False),
+        (1024, 600, False, True),  # (one partial chunk)
+        (5120, 12017, True, True),  # (the main size of the same multi-size sink)
+    ],
+)
+def test_ptail_multi_size(chunk, n, split, warm_first, monkeypatch):
+    """pone M1, the 1024 lane: ONE sink built for sizes (5120, 1024) (PONE_P_SIZES) serves a request at either size, bound with
+    bind(chunk=): the same taps / first token / prev_cs as a sink built for that size alone; warm builds both geometries first
+    """
+    _ptail_e2e(chunk, n, split, False, monkeypatch, sizes=(5120, 1024), warm_first=warm_first)
+
+
+def test_ptail_multi_size_refusals():
+    """a size not built is refused at bind; a chunk of another size than the bound one is refused at the tap hook (its own rows would be
+    read as the bound geometry's); the geometry returns to the main size after a request"""
+    tt = FakeTT()
+    m, D = _tap_model(tt), 1024
+    tail = PT.PTail(m, 5120, tt=tt, cc=FakeCC(tt), d_model=D, sizes=(1024,))
+    assert tail.sizes == (5120, 1024) and tail.chunk == 5120 and tail.B == 160
+    with pytest.raises(ValueError, match="not built"):  # allow-pytest.raises: host error, G0
+        tail.bind(5, 2000, chunk=2048)
+    assert tail.req is None
+    tail.bind(5, 1717, chunk=1024)
+    assert (tail.chunk, tail.B) == (1024, 32)
+    wrong = _H(_own(tt, _bf(torch.randn(5120, 4 * D)), 5120, "bf16"), None)  # (a 5120 chunk's own rows: 160 a chip)
+    with pytest.raises(RuntimeError, match="own rows"):  # allow-pytest.raises: host error, G0
+        tail.layer_in(37, wrong, 1024, 1717)
+    tail.unbind()
+    assert (tail.chunk, tail.B, tail.req) == (5120, 160, None)
+
+
+def _tap_model(tt, D=1024, U=2):
+    pieces = D // PT.ROW_W
+    S10 = U * 128 * pieces
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=U, tap_n={}, mc=None, ccl=None)
+    m.sink = types.SimpleNamespace(
+        taps=types.SimpleNamespace(
+            Ud=U,
+            S10=S10,
+            stash=tt.from_torch(
+                torch.zeros(ROWS, 1, 3 * S10, PT.ROW_W),
+                dtype="bf16",
+                layout="rm",
+                device=1,
+                mesh_mapper=("shard", (0, None)),
+            ),
+        )
+    )
+    m.attns = {
+        L: types.SimpleNamespace(
+            prev_cs=tt.from_torch(
+                torch.zeros(1, 1, ROWS * U, 1024),
+                dtype="f32",
+                layout="tile",
+                device=1,
+                mesh_mapper=("shard", (2, None)),
+            )
+        )
+        for L in (2, 8, 14)
+    }
+    m.head = _Head(tt, D)
+    return m
+
+
+def _ptail_e2e(chunk, n, split, defer, monkeypatch, sizes=None, warm_first=False):
     # (defer: DSV41_PONE_DEFER_READ=1, pone wire: the first token / logits read non-blocking, resolved by PendingFirst.result())
     monkeypatch.setenv("DSV41_PONE_DEFER_READ", "1" if defer else "0")
     torch.manual_seed(1)
@@ -730,7 +802,11 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
     }
     m.attns[20] = types.SimpleNamespace()
     m.head = _Head(tt, D)
-    tail = PT.PTail(m, chunk, tt=tt, cc=cc, d_model=D)
+    if sizes:  # (one sink for every size: the main is the largest, this request binds its own)
+        tail = PT.PTail(m, max(sizes), tt=tt, cc=cc, d_model=D, sizes=sizes)
+        assert chunk in tail.sizes
+    else:
+        tail = PT.PTail(m, chunk, tt=tt, cc=cc, d_model=D)
 
     def scatter(stash, src, ids, base_offset=0):
         tt._need(stash, src, ids)
@@ -750,7 +826,13 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
     proj = {L: torch.randn(S, 1024) for L in (2, 8, 14)}
     plan = PT.zone_plan(n, chunk, R=3072, split=split)
     assert not split or sum(1 for *_, last in plan if last is None) == 1
-    tail.bind(user, n, want_logits=defer)
+    if warm_first:  # (every size's programs before the request, as before rel7's first capture)
+        tail.warm(pre_w=24)
+        assert set(tt.live) == persistent, "warm left temporaries"
+        assert (tail.chunk, tail.req) == (tail.main, None)
+        assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf) and m.tap_n == {}
+    tail.bind(user, n, want_logits=defer, chunk=chunk if sizes else None)
+    assert (tail.chunk, tail.B) == (chunk, chunk // (ROWS * COLS))
     out = None
     for lo, hi, last in plan:
         for L in (2, 8, 14):
@@ -811,6 +893,7 @@ def test_ptail_end_to_end(chunk, n, split, defer, monkeypatch):
             assert torch.equal(v[0, 0], ref), (L, k)
     # ---- the buffers are zero again for the next request
     assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf)
+    assert tail.chunk == tail.main and tail.req is None  # (back at the main geometry)
 
 
 def test_ptail_refuses_missing_prev_cs_row():
@@ -882,8 +965,9 @@ class _Sink:
     def __init__(self):
         self.calls = []
 
-    def bind(self, user, n, want_logits, dry=False):
+    def bind(self, user, n, want_logits, dry=False, chunk=None):
         self.calls.append(("bind", user, n, want_logits))
+        self.bound_chunk = chunk  # (run_request binds at the model's chunk size: a PONE_P_SIZES sibling's own geometry)
 
     def layer_in(self, i, h, lo, end):
         if i in PT.TAP_LAYERS:
@@ -914,6 +998,7 @@ def test_run_request(chunk, n):
     assert tok == 7 and row is None and plan == PT.zone_plan(n, chunk)
     assert p.begins == [(lo, last) for lo, _, last in plan] and st.notes == [(lo, hi) for lo, hi, _ in plan]
     assert sink.calls[0] == ("bind", 3, n, True)
+    assert sink.bound_chunk == chunk  # (bound at the model's own size)
     fin = sink.calls[-1]
     assert fin[0] == "finish" and fin[2] == plan[-1][0] and fin[1][1:3] == (plan[-1][0], 39), fin
     # the tap layers' inputs were offered on every chunk (the sink filters), in layer order
