@@ -58,11 +58,17 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # 0.474 -> 0.453 at 1888)
 A42_SET = ("presk", "prev3", "postrb")
 # postrm (opt-in until measured): mhc_post_stats' units dealt row-major (coefficient setup once per row tile per core)
-A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm")
+# a50 (ported from a42's branch, opt-in until measured at full size): postrot = mhc_post_stats' per-core column
+# order rotated (DRAM bank spread); qkrm = qk_norm_rope's units row-tile-major, cos / sin read once per row tile
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "postrot", "qkrm")
 # A42_SET (+ router gres) default on since 253568: CFG step 0.4174 -> 0.4004 s, bit-identical; MAGI2_A42=0 turns it off
 _A42 = os.environ.get("MAGI2_A42", "1") == "1"
+# Session 18 defaults at full size (254710, 160 W, with MAGI2_ROWSPLIT): qkrm on (bit-identical, -8..-15 ms per step);
+# router4 off so router2 + MAGI2_ROUTER_GC4 runs (bit-identical, -10..-15 ms)
+S18_ON, S18_OFF = ("qkrm",), ("router4",)
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
-                         "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
+                         "1" if k in S18_ON or (k not in S18_OFF and ((_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET)))
+                         else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
@@ -251,13 +257,15 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
                                                    q.memory_config())  # fmt: skip
     oq, ok = alloc(), alloc()
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
-    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    rmaj = bool(A36["qkrm"])  # a42: units row-tile-major, the cos / sin tables read once per row tile
+    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
+        ("rmaj",) if rmaj else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = 2 * ut
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip

@@ -61,7 +61,7 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         # 0.409 -> 0.426; 1888 rows router2 0.776 -> 0.605, router4 0.567 -> 0.603). On with MAGI2_A42=1.
         "gres": os.environ.get("MAGI2_ROUTER_GRES", os.environ.get("MAGI2_A42", "1")) == "1",
         # "gc4" (a42, MAGI2_ROUTER_GC4=1, router2 with gc): 4 steps per SFPI pass, accumulators in LREGs
-        "gc4": os.environ.get("MAGI2_ROUTER_GC4", "0") == "1"}  # fmt: skip
+        "gc4": os.environ.get("MAGI2_ROUTER_GC4", "1") == "1"}  # fmt: skip
 _GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
 
 

@@ -291,7 +291,10 @@ class Magi2Pipeline:
         gen = torch.Generator().manual_seed(seed)
         latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
         audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
-        seqs = [model.sequence((t_len, h, w), n_audio, x.shape[0]) for x in (text, null_text)]
+        if self.batch_cfg:  # (a50: the pair's padding may depend on both sequences, cfg_sequences)
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)])
+        else:
+            seqs = [model.sequence((t_len, h, w), n_audio, x.shape[0]) for x in (text, null_text)]
         text_rows = [model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))]
         if self.batch_cfg:
             pair = PreviewSequencePair(*seqs)

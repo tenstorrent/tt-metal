@@ -28,7 +28,15 @@ void kernel_main() {
     const auto s_ok = TensorAccessor(ok_args, ok_addr);
     Noc noc;
     CircularBuffer cbo(cb_out);
-    for (uint32_t u = start; u < start + count; ++u) {
+    for (uint32_t ui = start; ui < start + count; ++ui) {
+#if QK_RMAJ
+        // a42 "qkrm": idx = r * 2H + (is_k * H + head) (reader_a36_qknr.cpp)
+        constexpr uint32_t HH = UT / QK_RTM;
+        const uint32_t rr = ui / (2 * HH), rem = ui - rr * (2 * HH);
+        const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * QK_RTM + rr;
+#else
+        const uint32_t u = ui;
+#endif
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
         for (uint32_t c = 0; c < DT; ++c) {
