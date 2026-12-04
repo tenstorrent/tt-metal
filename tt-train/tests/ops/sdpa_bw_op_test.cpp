@@ -1702,7 +1702,7 @@ TEST_F(SDPABackwardTest, FP32Precision_HighScoreMagnitudeAndFp32Output) {
         const auto v_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
             std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 203U));
         const auto dout_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 204U));
+            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -8.0F, 8.0F, 204U));
 
         // Compute FP64 CPU reference for causal SDPA forward + backward.
         constexpr uint32_t Sh = 64U;
