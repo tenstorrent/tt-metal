@@ -109,7 +109,8 @@ class DeviceState:
         if cache_dir:
             p = os.path.join(cache_dir, f"layer_{L:02d}", "small.pt")
             if os.path.exists(p):
-                return R.Weights.from_checkpoint(torch.load(p)["qsa"])
+                n = torch.load(p)["qsa"]  # weight_cache small.pt: q_norm / k_norm / iq_norm / ik_norm
+                return R.Weights(n["q_norm"], n["k_norm"], n["iq_norm"], n["ik_norm"])
         return R.Weights.random(seed=L)
 
     # ------------------------------------------------------------------------------------------ block table / positions
