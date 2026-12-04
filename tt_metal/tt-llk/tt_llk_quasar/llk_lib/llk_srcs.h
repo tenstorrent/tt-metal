@@ -162,7 +162,7 @@ inline void _llk_unpack_srcs_binary_()
  * @param buf_desc_id_1: Buffer descriptor id for L1 input 1 (SrcS slice 1)
  * @param buf_desc_id_2: Buffer descriptor id for L1 input 2 (SrcS slice 2)
  * @note @ref _llk_unpack_srcs_ternary_ is the matching execute call on this thread. The caller must serialize
- *       unpack behind PACK1 (see llk_sfpu_srcs_ternary_impl in llk_sfpu_srcs_api.h).
+ *       unpack behind PACK1 (see SfpuSrcsOpBase<Op, 3>::run in llk_sfpu_srcs_api.h).
  */
 inline void _llk_unpack_srcs_ternary_mop_config_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const std::uint32_t buf_desc_id_2)
 {

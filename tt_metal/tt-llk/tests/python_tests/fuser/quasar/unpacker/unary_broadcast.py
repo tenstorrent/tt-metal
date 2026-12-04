@@ -64,7 +64,7 @@ class UnaryBroadcastUnpacker(Unpacker):
         return (
             "{\n"
             + compute_unit.src_a.program_bfd(BfdId.UNP1, result_name="bfd_id")
-            + f"_llk_unpack_unary_broadcast_operands_init_<p_unpacr::UNP_B, {broadcast_type}, {en_32bit_dest}, false>"
+            + f"_llk_unpack_unary_broadcast_operands_init_<{broadcast_type}, {en_32bit_dest}, false>"
             f"(bfd_id, {tensor_shape}, 1);\n}}\n"
         )
 
@@ -75,9 +75,10 @@ class UnaryBroadcastUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         return (
-            f"_llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B, false>"
-            f"({block.tile_id_src_a});\n"
+            f"_llk_unpack_unary_broadcast_operands_<false>"
+            f"({block.tile_id_src_a}, {tensor_shape});\n"
         )
 
     def uninit(

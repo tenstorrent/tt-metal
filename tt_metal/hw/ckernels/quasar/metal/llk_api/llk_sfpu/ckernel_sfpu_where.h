@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -38,7 +37,7 @@ sfpi_inline void calculate_where_operands(
             std::is_same_v<typename FalseInput::value_type, sfpi::vFloat> &&
             std::is_same_v<typename Output::value_type, sfpi::vFloat>,
         "WHERE requires floating-point operands");
-    calculate_ternary_operands<WhereMath, ITERATIONS>(condition, true_input, false_input, output);
+    calculate_operands<WhereMath, ITERATIONS>(output, condition, true_input, false_input);
 }
 
 /**
@@ -97,12 +96,11 @@ inline void calculate_where(
     }
 }
 
-/** @brief SrcS where op type; Sfpi only. Experimental, see llk_sfpu_srcs_ternary_impl. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using WhereSrcs = SrcsTernary<WhereMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
-
-// dispatch_sfpu_srcs_op relies on naming a float op for I32 without instantiating it; keep that true.
-static_assert(!srcs_op_supports<WhereSrcs, sfpi::DataLayout::I32>, "float SrcS ops must stay nameable for I32");
+// Math of op::Where. SrcS where is an example only, not for production: use Dest (calculate_where).
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Where, LAYOUT> {
+    using type = WhereMath;
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

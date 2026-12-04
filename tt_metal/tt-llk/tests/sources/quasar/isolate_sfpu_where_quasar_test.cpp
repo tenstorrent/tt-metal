@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Isolated SFPU where (ternary): UNPACK2 (UNP_S) x3 -> SrcS -> SFPU -> PACK1 -> L1.
-// All logic runs in LLK_TRISC_ISOLATE_SFPU through the WhereSrcs op type; UNPACK, MATH, PACK only open the
+// Example of a ternary op on SrcS, not a production path: ternary ops run on Dest.
+// All logic runs in LLK_TRISC_ISOLATE_SFPU through the op::Where op type; UNPACK, MATH, PACK only open the
 // perf zones so the zone rendezvous lines up across the four threads.
 
 #include <cstdint>
@@ -60,6 +61,7 @@ void run_kernel(RUNTIME_PARAMETERS /*params*/)
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
+#include "sfpu_srcs_test_helpers.h"
 
 using namespace ckernel::sfpu;
 
@@ -82,7 +84,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
-        dispatch_sfpu_srcs_op<WhereSrcs>(
+        dispatch_sfpu_srcs_op<op::Where>(
             unpack_S_dst,
             pack_S_src,
             [&](auto op)
@@ -102,7 +104,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            dispatch_sfpu_srcs_op<WhereSrcs>(
+            dispatch_sfpu_srcs_op<op::Where>(
                 unpack_S_dst,
                 pack_S_src,
                 [&](auto op)

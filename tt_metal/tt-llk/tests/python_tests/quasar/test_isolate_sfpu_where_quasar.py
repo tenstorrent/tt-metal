@@ -3,6 +3,7 @@
 
 """
 Isolated SFPU where (ternary): UNPACK2 (UNP_S) x3 -> SrcS -> SFPU -> PACK1 -> L1.
+Example of a ternary op on SrcS, not a production path: ternary ops run on Dest.
 No MATH kernel. condition (buffer_A), true value (buffer_B) and false value
 (buffer_C) are unpacked to SrcS slices 0, 1 and 2; the SFPU selects into slice 2
 and PACK1 writes it to L1.
@@ -30,7 +31,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
 )
 from helpers.utils import passed_test, result_tensor
-from quasar.test_sfpu_where_quasar import _build_condition_for_test_case
+from quasar.test_sfpu_ternary_quasar import _build_condition_for_test_case
 
 # Float formats with a SrcS register layout.
 SFPU_WHERE_FORMATS = input_output_formats(

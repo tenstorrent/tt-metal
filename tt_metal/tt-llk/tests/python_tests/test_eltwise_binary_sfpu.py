@@ -1933,6 +1933,12 @@ INT_SWEEP = dict(
         MathOperation.SfpuElwGt,
         MathOperation.SfpuElwLe,
         MathOperation.SfpuElwGe,
+        # The ops the Quasar int sweep also runs. MulInt32, Gcd and Lcm take their operand range
+        # from _INT_BINARY_STIMULI (and leave INT_UNIFORM_SWEEP); CopyDest uses the format default.
+        MathOperation.SfpuMulInt32,
+        MathOperation.SfpuGcd,
+        MathOperation.SfpuLcm,
+        MathOperation.SfpuCopyDest,
     ],
     dest_acc=[DestAccumulation.Yes],
 )
@@ -1968,8 +1974,15 @@ def test_eltwise_binary_sfpu_int(
     mathop,
     **run_kwargs,
 ):
-    # The random half of the Int32 coverage, on the positive-only tie-free integer default --
-    # so it cannot tell SfpuElwLe from SfpuElwLt. The two tests below cover the rest.
+    # The random half of the Int32 coverage. Ops without a _INT_BINARY_STIMULI range use the
+    # positive-only tie-free integer default, which cannot tell SfpuElwLe from SfpuElwLt;
+    # the two tests below cover the rest.
+    _skip_sfpu_lcm_dest_acc_bh(mathop, dest_acc)
+    if mathop in _INT_BINARY_STIMULI:
+        low, high = _INT_BINARY_STIMULI[mathop]
+        run_kwargs["spec_A"] = StimuliSpec(
+            distribution=DistributionKind.UNIFORM, low=low, high=high
+        )
     sfpu_binary(
         formats,
         dest_acc,
@@ -2178,8 +2191,9 @@ _INT_BINARY_STIMULI = {
 }
 
 
+# Ops already in INT_SWEEP run there, so the two sweeps never repeat a perf row key.
 INT_UNIFORM_SWEEP = dict(
-    mathop=list(_INT_BINARY_STIMULI),
+    mathop=[m for m in _INT_BINARY_STIMULI if m not in INT_SWEEP["mathop"]],
     dest_acc=[DestAccumulation.Yes],
 )
 

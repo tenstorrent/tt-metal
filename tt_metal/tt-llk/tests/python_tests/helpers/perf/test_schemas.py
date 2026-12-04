@@ -2197,9 +2197,10 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
     },
     "perf_custom_mm": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
             "dest_layout",
             "dest_sync",
@@ -2340,9 +2341,10 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_compressed_custom_mm": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
             "formats.input_A",
             "formats.input_B",
@@ -3261,7 +3263,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_sfpu_reduce_quasar": "perf_sfpu_reduce_quasar"},
     },
-    "perf_sfpu_where_quasar": {
+    "perf_sfpu_ternary_quasar": {
         "version": 3,
         "columns": [
             "approx_mode",
@@ -3290,7 +3292,10 @@ PERF_TEST_SCHEMAS_QSR = {
             "vector_mode",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_sfpu_where_quasar": "perf_sfpu_where_quasar"},
+        "test_name_aliases": {
+            "perf_sfpu_where_quasar": "perf_sfpu_ternary_quasar",
+            "perf_sfpu_ternary_quasar": "perf_sfpu_ternary_quasar",
+        },
     },
     "perf_transpose_dest_quasar": {
         "version": 6,

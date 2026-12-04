@@ -60,8 +60,11 @@ from helpers.utils import passed_test, result_tensor
 
 
 def eltwise_binary_dest_acc(formats):
-    """Int8 -> Int32 and Float32 need the 32-bit Dest."""
-    if formats.input_format in (DataFormat.Int8, DataFormat.Float32):
+    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest."""
+    if (
+        formats.input_format in (DataFormat.Int8, DataFormat.Float32)
+        or formats.output_format == DataFormat.Float32
+    ):
         return [DestAccumulation.Yes]
     return [DestAccumulation.No]
 
@@ -379,7 +382,10 @@ ELTWISE_BINARY_LOFI_HIFI4 = [MathFidelity.LoFi, MathFidelity.HiFi4]
 
 @pytest.mark.quasar
 @parametrize(
-    formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b)],
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    ],
     mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,
@@ -408,7 +414,7 @@ def test_eltwise_binary_float32_quasar(
     input_dimensions,
     acc_to_dest,
 ):
-    """Float32 L1 input packed to Float16_b; Float32 -> Float32 runs in test_eltwise_binary."""
+    """Mixed Float32/Float16_b pairs; Float32 -> Float32 runs in test_eltwise_binary."""
     test_eltwise_binary(
         formats,
         mathop,

@@ -116,6 +116,8 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         "indexed_fill: batch_id must be UINT32 or INT32, got {}",
         batch_ids.dtype());
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to Index Fill need to be on device!");
+    TT_FATAL(input_tensor_b.storage_type() == StorageType::DEVICE, "indexed_fill: input_b must be on device!");
+    TT_FATAL(batch_ids.storage_type() == StorageType::DEVICE, "indexed_fill: batch_id must be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to Index Fill need to be allocated in buffers on device!");
 
     auto require_interleaved_if_not_sharded = [](bool is_sharded, TensorMemoryLayout layout, const char* name) {
@@ -214,6 +216,9 @@ IndexedFillDeviceOperation::tensor_return_value_t indexed_fill(
     const Tensor& input_tensor_b,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     int64_t dim) {
+    // get_indexed_fill_worker_grid dereferences input_tensor_a.device(), which is null for a host
+    // tensor, and it runs before launch() calls validate_on_program_cache_miss.
+    TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "indexed_fill: input_a must be on device!");
     auto worker_grid = ttnn::operations::data_movement::indexed_fill::get_indexed_fill_worker_grid(
         input_tensor_a, input_tensor_b, batch_id, std::optional<tt::tt_metal::MemoryConfig>(output_mem_config));
 

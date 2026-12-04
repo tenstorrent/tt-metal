@@ -548,7 +548,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
     KIMI_REQUEST_LEN = {"kimi_k3": 1049600, "kimi_k3_1": 1049600}
     KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "100"}
     # Packed holds more per forward (four chunks), so it fits fewer slots than the one-chunk run, not just one fewer.
-    KIMI_K31_PACKED_USERS = "95"
+    KIMI_K31_PACKED_USERS = "90"
     KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "76"}
     KIMI_4X4_SP_AXIS = {"kimi_k3": 1, "kimi_k3_1": 0}
 
@@ -745,8 +745,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     def test_kimi_k3_1_sc4_rr_is_eight_ring_ring_stages_on_twelve_ranks(self):
         """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP moves to mesh
-        axis 1, so the probe checks that axis's cache; one chunk per forward acks through the completion router, packed
-        through D2H acks, and each producer rank follows its runner rank's host."""
+        axis 1, so the probe checks that axis's cache; layer acks keep the manifest's D2H transport, packed or not, and
+        each producer rank follows its runner rank's host."""
         for variant in ([], ["--variant", "packed"]):
             with self.subTest(variant=variant):
                 result, records = self.run_harness("kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=variant)
@@ -761,7 +761,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
                 self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
-                self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "1" if variant else "0")
+                self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
                 self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
                 self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1", 1)
                 producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]

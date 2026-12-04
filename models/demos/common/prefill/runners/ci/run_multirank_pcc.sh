@@ -69,14 +69,8 @@ sc4_rr_layout() {
   RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
   # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
-  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
-  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
-  # per forward reports through the completion router.
-  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
-  else
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
-  fi
+  # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
+  # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
   # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
   # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
   RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
@@ -311,9 +305,9 @@ case "${MODEL}" in
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_1_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/kimi_k3_1.json"
     if [ "${VARIANT}" = _packed ]; then
-      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; one
-      # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
-      # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
+      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; 90
+      # slots, sized by stage 6. Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token chunks the
+      # budget would pack two, not the four production runs.
       case "${CONFIG}" in
         sc1|sc4|sc4_rr) ;;
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;

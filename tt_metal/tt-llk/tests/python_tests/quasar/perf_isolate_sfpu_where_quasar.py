@@ -10,7 +10,7 @@ from quasar.test_isolate_sfpu_where_quasar import (
 from quasar.test_isolate_sfpu_where_quasar import (
     test_isolate_sfpu_where_quasar as run_isolate_sfpu_where_quasar,
 )
-from quasar.test_sfpu_where_quasar import PERF_SFPU_WHERE_TEST_CASES
+from quasar.test_sfpu_ternary_quasar import PERF_SFPU_WHERE_TEST_CASES
 
 # Only TRISC3 does work in this kernel; L1_TO_L1 already covers it.
 PERF_RUN_TYPES_ISOLATE_SFPU = [[PerfRunType.L1_TO_L1]]
