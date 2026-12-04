@@ -17,6 +17,7 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
     DEST_MANTISSA_BITS,
     L1_MANTISSA_BITS,
     L1_MIN_NORMAL_EXP,
+    flush_output_subnormals,
     mantissa_ties,
     pack_early_round,
     round_to_block_lattice,
@@ -458,3 +459,61 @@ def test_the_k_face_windows_cover_the_tile_exactly_once():
         seen_a.append(a_index.flatten())
     for seen in (torch.cat(seen_b), torch.cat(seen_a)):
         assert torch.equal(seen.sort().values, torch.arange(TILE_DIM * TILE_DIM))
+
+
+# ---------------------------------------------------------------------------
+# The output flush, which the packers leave to the end of a run
+
+
+def test_a_block_at_the_floor_returns_zero_where_dest_held_zero():
+    """The block codec rounds a zero datum up to the smallest magnitude its
+    shared exponent can hold, so without the output flush a run reports ~5.9e-39
+    on a lane the device reads as 0."""
+    tiny = torch.finfo(torch.bfloat16).smallest_normal
+    values = torch.randn(16, generator=torch.Generator().manual_seed(7)) * 2.0**-125
+    held = to_dest_storage(values, DataFormat.Float16_b, ties_away=False).to(
+        torch.float32
+    )
+    assert not bool(((held != 0) & (held.abs() < tiny)).any()), "Dest kept a denormal"
+    quantized = round_to_block_lattice(held, 7)
+    assert int(((held == 0) & (quantized != 0)).sum()), (
+        "this block no longer lifts a zero off the floor, so the test has "
+        "stopped exercising the flush"
+    )
+    flushed = flush_output_subnormals(quantized, DataFormat.Bfp8_b)
+    assert not int(((held == 0) & (flushed != 0)).sum())
+
+
+@pytest.mark.parametrize(
+    "out_format, threshold",
+    [
+        (DataFormat.Float32, float(torch.finfo(torch.float32).tiny)),
+        (DataFormat.Float16_b, float(torch.finfo(torch.bfloat16).tiny)),
+        (DataFormat.Float16, 2.0**-24),
+        (DataFormat.Bfp8_b, 1e-37),
+    ],
+    ids=lambda v: v.name if isinstance(v, DataFormat) else "",
+)
+def test_the_output_flush_keeps_the_existing_golden_s_floors(out_format, threshold):
+    """Copied from the existing golden rather than imported, so the two can
+    drift. Float16's floor is its smallest subnormal and not its smallest
+    normal, which is the entry most likely to be 'corrected' by mistake."""
+    just_under = torch.tensor([threshold * 0.99, -threshold * 0.99])
+    just_over = torch.tensor([threshold * 1.01, -threshold * 1.01])
+    assert torch.equal(
+        flush_output_subnormals(just_under, out_format), torch.zeros(2)
+    ), f"{out_format.name} kept a value below {threshold}"
+    assert torch.equal(flush_output_subnormals(just_over, out_format), just_over)
+
+
+def test_the_output_flush_leaves_integers_alone():
+    """Integers have no subnormals, so the exemption is not about the floor.
+
+    It is about the float32 round trip the flush would otherwise put them
+    through, which cannot hold an Int32 above 2**24 exactly.
+    """
+    values = torch.tensor([0, 1, -1, 2**24 + 1, 2**30 + 1], dtype=torch.int32)
+    assert not torch.equal(
+        values.float().to(torch.int32), values
+    ), "pick a value float32 cannot hold, or this passes either way"
+    assert torch.equal(flush_output_subnormals(values, DataFormat.Int32), values)
