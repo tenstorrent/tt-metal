@@ -22,7 +22,9 @@ namespace ttnn {
 //                          (create_group_norm_weight_bias_rm, or any K covering the rows native read) is unpacked
 //                          the way native read it; deprecated, warns once
 //   memory_config          interleaved input: DRAM or L1 interleaved, or a sharded config the result is moved to;
-//                          nullopt = the input's own (as native). Sharded input: nullopt or the input's own config,
+//                          nullopt = the input's own (as native). Sharded input: nullopt, the input's own config,
+//                          or one placing every shard on the same core (same buffer type, memory layout, shard
+//                          shape and core order, e.g. the other orientation on a one-row height-sharded grid);
 //                          ignored when in place (the output is the input)
 //   inplace                true: sharded input only, the result overwrites the input's shard and the input is
 //                          returned. false: out of place. nullopt: out of place, as native's C++ default; where the

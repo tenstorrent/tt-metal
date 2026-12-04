@@ -6,6 +6,9 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
 
   * in place on a sharded input, memory_config is ignored: the output is the input (inplace=False keeps the
     ValueError, see test_group_norm_out_mem.py::test_sharded_memory_config_errors).
+  * out of place on a sharded input, a memory_config that places every shard on the same core (the other orientation
+    on a one-row height-sharded grid): the output has that config. Any other placement stays a ValueError: native ran
+    a different grid but returned wrong values, and refused block sharding in the other orientation.
   * a sharded memory_config on an interleaved input: the result is computed interleaved and moved there.
   * epsilon <= 0.
   * packed ROW_MAJOR (1, 1, K, 32) weight / bias with more rows than native read; fewer rows stay a ValueError.
@@ -85,6 +88,87 @@ def test_in_place_ignores_memory_config(device, make_input, inplace, memory_conf
         expected_layout=layout,
         tolerance=BF16_SHARDED_TOLERANCE,
     )
+
+
+# --- sharded input, out of place, a memory_config placed as the input -------------------------------------------
+
+OTHER_PLACEMENT_SHAPE, OTHER_PLACEMENT_G = (1, 1, 1024, 256), 32
+ROW, COL = ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR
+BLOCK = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+
+
+def _hs_one_row(layout, orientation, device):
+    return shard_config((128, 256), (8, 1), HEIGHT, layout=layout, dtype=BF16, orientation=orientation, device=device)
+
+
+@pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
+@pytest.mark.parametrize("inplace", [False, None], ids=["inplace_false", "inplace_none"])
+def test_sharded_input_other_orientation_one_row_output(device, layout, inplace):
+    """HEIGHT_SHARDED over one row of 8 cores: COL_MAJOR orders those cores as ROW_MAJOR does, so the output is
+    allocated with the requested config and holds the values the input's own config gives."""
+    torch.manual_seed(0)
+    shape, G = OTHER_PLACEMENT_SHAPE, OTHER_PLACEMENT_G
+    x = torch.randn(shape).to(torch.bfloat16)
+    in_mem = _hs_one_row(layout, ROW, device)
+    out_mem = _hs_one_row(layout, COL, device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=in_mem)
+    # The input's own config first, freed before the call under test so both plan against the same free L1.
+    own = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False)
+    assert own.memory_config() == in_mem
+    own_values = ttnn.to_torch(own)
+    own.deallocate()
+
+    out = ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=inplace, memory_config=out_mem)
+
+    assert out.buffer_address() != tt_x.buffer_address()
+    assert out.memory_config() == out_mem
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=layout,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+    assert torch.equal(ttnn.to_torch(out), own_values)
+
+
+def _hs_other_grid(device):
+    return shard_config((256, 256), (4, 1), HEIGHT, layout=TILE, dtype=BF16, device=device)
+
+
+def _hs_shifted_row(device):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(7, 1))})
+    return shard_config((128, 256), grid, HEIGHT, layout=TILE, dtype=BF16, device=device)
+
+
+def _hs_two_rows(orientation, device):
+    return shard_config((128, 256), (4, 2), HEIGHT, layout=TILE, dtype=BF16, orientation=orientation, device=device)
+
+
+def _bs_square(orientation, device):
+    return shard_config((256, 64), (4, 4), BLOCK, layout=TILE, dtype=BF16, orientation=orientation, device=device)
+
+
+@pytest.mark.parametrize(
+    "make_in, make_out",
+    [
+        (lambda d: _hs_one_row(TILE, ROW, d), _hs_other_grid),
+        (lambda d: _hs_one_row(TILE, ROW, d), _hs_shifted_row),
+        (lambda d: _hs_two_rows(ROW, d), lambda d: _hs_two_rows(COL, d)),
+        (lambda d: _bs_square(ROW, d), lambda d: _bs_square(COL, d)),
+    ],
+    ids=["hs_fewer_cores", "hs_other_cores", "hs_two_rows_other_orientation", "bs_other_orientation"],
+)
+def test_sharded_input_other_placement_refused(device, expect_error, make_in, make_out):
+    """A requested config that moves any shard to another core stays a ValueError: native ran a different grid with
+    wrong values and refused block sharding in the other orientation."""
+    shape, G = OTHER_PLACEMENT_SHAPE, OTHER_PLACEMENT_G
+    tt_x = create_ttnn_input_tensor(
+        torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE, memory_config=make_in(device)
+    )
+    with expect_error(ValueError, r"(?i)inplace=False, memory_config"):
+        ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False, memory_config=make_out(device))
 
 
 # --- interleaved input, sharded memory_config ---------------------------------------------------------------------

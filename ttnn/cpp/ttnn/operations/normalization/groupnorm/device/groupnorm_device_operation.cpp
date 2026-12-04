@@ -11,6 +11,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -28,6 +29,27 @@ void refuse_axis(std::string_view axis, std::string_view value, std::string_view
 
 bool is_sharded_layout(TensorMemoryLayout layout) {
     return layout == TensorMemoryLayout::BLOCK_SHARDED || layout == TensorMemoryLayout::HEIGHT_SHARDED;
+}
+
+// Whether a sharded output with config `out` occupies exactly the L1 the input's shards do, so the kernels write it as
+// they write the input's own: same buffer type, layout and shard shape, and shard k on the input's k-th core. Another
+// orientation passes only where it leaves that core order unchanged (a one-row or one-column grid). Block sharding maps
+// a shard's (row, column) onto the grid by orientation rather than through one core list, so it needs the same one.
+bool same_shard_placement(const MemoryConfig& in, const MemoryConfig& out) {
+    if (in.buffer_type() != out.buffer_type() || in.memory_layout() != out.memory_layout() ||
+        !in.shard_spec().has_value() || !out.shard_spec().has_value()) {
+        return false;
+    }
+    const ShardSpec& a = *in.shard_spec();
+    const ShardSpec& b = *out.shard_spec();
+    if (a.shape != b.shape) {
+        return false;
+    }
+    if (in.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED && a.orientation != b.orientation) {
+        return false;
+    }
+    return corerange_to_cores(a.grid, std::nullopt, a.orientation == ShardOrientation::ROW_MAJOR) ==
+           corerange_to_cores(b.grid, std::nullopt, b.orientation == ShardOrientation::ROW_MAJOR);
 }
 
 // An interleaved input's output config: L1 interleaved when the caller asked for it, else DRAM interleaved.
@@ -182,10 +204,12 @@ GroupNormParams check_support(
         throw std::invalid_argument(fmt::format("{}: inplace=True requires a sharded (L1) input", kOp));
     }
     // In place, the output is the input whatever memory_config says (native ignored it there too).
-    if (sharded && !in_place && memory_config.has_value() && *memory_config != in_mc) {
+    const bool requested_out_mc = sharded && !in_place && memory_config.has_value() && *memory_config != in_mc;
+    if (requested_out_mc && !same_shard_placement(in_mc, *memory_config)) {
         throw std::invalid_argument(fmt::format(
-            "{}: with inplace=False, memory_config must be None or the sharded input's own memory config (the "
-            "output keeps the input's shard spec); convert the result with ttnn.to_memory_config instead",
+            "{}: with inplace=False, memory_config must be None, the sharded input's own memory config, or one that "
+            "places every shard on the same core (same buffer type, memory layout, shard shape and core order); "
+            "convert the result with ttnn.to_memory_config instead",
             kOp));
     }
 
@@ -258,9 +282,11 @@ GroupNormParams check_support(
                 "default, DRAM_INTERLEAVED, L1_INTERLEAVED (ttnn.group_norm also takes a sharded config)");
         }
     }
-    // The output's config, referenced rather than copied and reassigned: the sharded input's own, else DRAM or L1
-    // interleaved. The attributes below take their one copy of it.
-    const MemoryConfig& out_mc = sharded ? in_mc : interleaved_output_config(out_l1);
+    // The output's config, referenced rather than copied and reassigned: for a sharded input the requested one (placed
+    // as the input, checked above) or the input's own, else DRAM or L1 interleaved. The attributes below take their one
+    // copy of it.
+    const MemoryConfig& out_mc =
+        sharded ? (requested_out_mc ? *memory_config : in_mc) : interleaved_output_config(out_l1);
 
     // (4) EXCLUSIONS (the sharded cells), in list order.
     if (is_sharded_layout(mem_layout)) {

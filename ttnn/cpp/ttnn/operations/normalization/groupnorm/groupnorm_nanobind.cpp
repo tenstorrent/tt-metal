@@ -206,7 +206,9 @@ void bind_group_norm(nb::module_& mod) {
             bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
             memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM or L1 interleaved output, or a
                 sharded config the result is moved to (ttnn.to_memory_config); defaults to the input's own. Sharded
-                input: None or the input's own config; ignored, with a warning, when the op runs in place.
+                input: None, the input's own config, or one that places every shard on the same core (same buffer
+                type, memory layout, shard shape and core order, e.g. the other orientation on a one-row
+                height-sharded grid); ignored, with a warning, when the op runs in place.
             inplace (bool, optional): True: sharded input only; write the result over the input shard and return
                 the input. False: always allocate a new output. Left out: in place for a sharded input when no
                 output_tensor is given and output_layout (if set) keeps the input's layout, so the returned

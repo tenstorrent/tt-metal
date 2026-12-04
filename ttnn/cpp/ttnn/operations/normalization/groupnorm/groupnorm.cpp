@@ -276,7 +276,9 @@ Tensor group_norm_impl(
         }
         // In place keeps the API's promise that the output is the input: the result is copied into its shard.
         const Tensor* dst = in_place ? &input_tensor : (output_tensor.has_value() ? &*output_tensor : nullptr);
-        result = ttnn::to_memory_config(result, dst != nullptr ? dst->memory_config() : input_tensor.memory_config());
+        // Out of place, memory_config has passed the support check: None, the input's own, or placed as the input.
+        result = ttnn::to_memory_config(
+            result, dst != nullptr ? dst->memory_config() : memory_config.value_or(input_tensor.memory_config()));
         if (dst == nullptr) {
             return result;
         }

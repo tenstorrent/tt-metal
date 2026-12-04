@@ -11,9 +11,9 @@ The `memory_config` keyword (interleaved output in L1 or DRAM) and L1-interleave
   * test_explicit_dram_memory_config: ttnn.DRAM_MEMORY_CONFIG on an L1 input gives a DRAM output.
   * test_interleaved_out_mem_cache: the same shape twice with different output buffer types (the output accessor's
     buffer type is a compile-time arg: two programs, two correct outputs).
-  * test_sharded_memory_config_errors: out of place, a sharded input admits only None or its own memory config
-    (ValueError otherwise); its own config keeps the shard spec. In place, memory_config is ignored
-    (test_group_norm_native_parity.py).
+  * test_sharded_memory_config_errors: out of place, a sharded input refuses an interleaved memory config
+    (ValueError); its own config keeps the shard spec. A sharded config placing every shard on the same core, and in
+    place, where memory_config is ignored, are in test_group_norm_native_parity.py.
 """
 
 import pytest
