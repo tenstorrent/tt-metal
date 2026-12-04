@@ -22,6 +22,7 @@ import math
 from pathlib import Path
 
 import ttnn
+from models.demos.pplx_embed_v2_context.tt.attn_l1 import cb_budget
 
 TILE = 32
 KDIR = Path(__file__).resolve().parent / "kernels" / "gated_proj"
@@ -63,7 +64,7 @@ def plan(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype, pw=PW, na_depth=
         if pw2 < 1 or Kt * pw % (N // TILE) or n2 % (TILE * pw2):
             return None
         cb += rmax * (N // TILE) * _tb(out_dtype) + 2 * pw2 * _tb(o_dtype) - 2 * pw * _tb(out_dtype)
-    return rmax if cb <= CB_BUDGET else None
+    return rmax if cb <= cb_budget(device, CB_BUDGET) else None
 
 
 def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=True, fp32=True,
@@ -170,7 +171,7 @@ def plan2d(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype) -> bool:
         return False
     kt = K // TILE
     total = 2 * kt * _tb(x_dtype) + kt * G2D_ST * _tb(w_dtype) + 2 * G2D_ST * _tb(a_dtype) + 2 * G2D_ST * _tb(out_dtype)
-    return total <= CB_BUDGET
+    return total <= cb_budget(device, CB_BUDGET)
 
 
 def gate_mul_2d(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=False, memory_config=None):

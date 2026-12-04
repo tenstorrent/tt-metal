@@ -26,6 +26,7 @@ import struct
 from pathlib import Path
 
 import ttnn
+from models.demos.pplx_embed_v2_context.tt.attn_l1 import cb_budget
 
 TILE = 32
 KDIR = Path(__file__).resolve().parent / "kernels" / "qkv_nr"
@@ -92,7 +93,7 @@ def plan(device, m_rows, k, d, x_dtype, w_dtype, cs_dtype, out_dtype, hpr=12, wd
     rmax = max(1, max(nr for _, nr, _, _ in _units(m_rows // TILE, hpr, g.x * g.y)))
     total = sum(p * _TB[t] for _, p, t in _cb_list(rmax, k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype, wd))
     total += (2 + rmax) * _TB[out_dtype]  # bias-channel pad tiles (cb 27)
-    return rmax if total <= CB_BUDGET else None
+    return rmax if total <= cb_budget(device, CB_BUDGET) else None
 
 
 def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_heads, eps, out_dtype=ttnn.bfloat8_b,
@@ -228,7 +229,8 @@ def plan2d(device, m_rows, k, d, n, hpr, x_dtype, w_dtype, cs_dtype, out_dtype) 
     g = device.compute_with_storage_grid_size()
     if g.x < hpr:
         return False
-    return sum(p * _TB[t] for _, p, t in _cb_list2d(k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype)) <= CB_BUDGET
+    total = sum(p * _TB[t] for _, p, t in _cb_list2d(k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype))
+    return total <= cb_budget(device, CB_BUDGET)
 
 
 def qkv_norm_rope_2d(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_heads, eps, out_dtype=ttnn.bfloat8_b,

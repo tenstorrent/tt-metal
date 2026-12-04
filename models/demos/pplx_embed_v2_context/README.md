@@ -66,18 +66,21 @@ traced output checked equal to the eager output). This model traces its own forw
 
 | ISL 512 | perf.py avg latency | tok/s (B x 512) | Target tok/s (latency) | Fraction of target | Bring-up, same script and device |
 |---|---|---|---|---|---|
-| B8 | 12.27 ms | 333,901 | 389,000 (10.52 ms) | 0.86 | 221.4 ms |
-| B16 | 22.56 ms | 363,070 | 380,000 (21.58 ms) | 0.96 | 434.1 ms |
-| B32 | 41.67 ms | 393,208 | 378,000 (43.30 ms) | **1.04** (above target) | 1036.5 ms |
+| B8 | 11.35 ms | 360,976 | 389,000 (10.52 ms) | 0.93 | 221.4 ms |
+| B16 | 20.70 ms | 395,825 | 380,000 (21.58 ms) | **1.04** (above target) | 434.1 ms |
+| B32 | 39.26 ms | 417,331 | 378,000 (43.30 ms) | **1.10** (above target) | 1036.5 ms |
+
+perf.py feeds random token ids, exactly 512 tokens per row, and counts B x 512 tokens, so its tok/s is higher than the
+real-text document bench below for the same shape.
 
 ```bash
 PPLX_TRACE=0 pytest models/demos/pplx_embed_v2_context/tests/perf/perf.py::test_perf -s   # perf.py from the bring-up branch
 ```
 
-Measured with `tests/perf/bench.py` (real-text contextual documents, every shape gated against HF fp32). This bench is
-stricter than perf.py: each timed call also copies fresh inputs into the trace buffers and returns fresh outputs, and
-tok/s counts only valid tokens (documents are about 4 % shorter than the nominal ISL), so its numbers read about 8 %
-lower than perf.py's for the same code (512x32: 0.961 here, 1.04 above):
+Real-text documents, measured with `tests/perf/bench.py` (contextual documents, every shape gated against HF fp32).
+tok/s here counts real, unpadded tokens (about 489 per 512-token row) and the timing includes chunk pooling; each timed
+call also copies fresh inputs into the trace buffers and returns fresh outputs. Its tok/s is therefore lower than
+perf.py's for the same shape:
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|

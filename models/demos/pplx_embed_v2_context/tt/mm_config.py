@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 
 import ttnn
-from models.demos.pplx_embed_v2_context.tt import mm_row
+from models.demos.pplx_embed_v2_context.tt import mm_nn, mm_row
 
 TILE = 32
 _TILE_BYTES = {
@@ -277,6 +277,7 @@ def prefill_matmul(
 ):
     """x [1, 1, M, K] @ w [1, 1, K, N] (both TILE, DRAM interleaved) with the measured-best op per shape:
       N < 4 tiles      -> ttnn.linear default (1D)                               e.g. GDN ba
+      narrow N         -> mm_nn.nn_matmul (<= 4 output tiles per grid column)     GDN out projection
       tuned table hit  -> ttnn.experimental.minimal_matmul + minimal_block_config  (all projections at M > 4096,
                           K >= 2N and N >= 4096 at every M)
       otherwise        -> ttnn.linear + prefill_program_config                    (N 2048-3072 at M <= 4096)
@@ -290,6 +291,10 @@ def prefill_matmul(
         if fused_activation is not None:
             raise ValueError("fused_activation is not supported for N < 128")
         return y
+    if fused_activation is None and mm_nn.use_nn(x.device(), M, K, N, x.dtype, w.dtype, fp32_acc, out_dtype):
+        # narrow-N generic_op matmul (tt/mm_nn.py): the GDN out projection (K = 2048)
+        return mm_nn.nn_matmul(x, w, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc,
+                               memory_config=memory_config)
     if fused_activation is None and memory_config is None and mm_row.use_row(x.device(), M, K, N, x.dtype, w.dtype,
                                                                              fp32_acc, fidelity=fidelity):
         # row-owning generic_op matmul (tt/mm_row.py) for the K=1024 projections at >= 4 rows/core

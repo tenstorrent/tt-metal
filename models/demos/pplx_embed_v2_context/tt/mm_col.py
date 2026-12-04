@@ -5,14 +5,14 @@
     y = col_matmul(x, w, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=False, swiglu=True)
     qkv, z = col_matmul(x, w, w2=w_z, ...)                                   # DUAL: x read once, two outputs
 
-At up to ~4.5k rows (B8 at 512 tokens) minimal_matmul runs the K = 1024 projections well below the FPU peak (store
-and forward chains, synchronous output writes); with the operands resident in L1 the FPU runs near peak. Here core
-(cx, cy) of the gx x gy grid owns the tile rows of grid row cy (all of K, read once into L1 by the row's first core and
-multicast along the row) and the weight panels (Kt x pw tiles) of grid column cx; the column's top core reads each
-panel from DRAM once and multicasts it down the column. Every output tile is one full-K DST accumulation (no
-partials), packed straight to the output by a separate writer RISC. x rows of a core (ceil(Mt / gy) x Kt tiles) must
-fit L1; more rows go in up to MAX_PASSES row passes (each re-streams the weight panels). x / w / y DRAM or L1
-interleaved, TILE. Used for the MLP SwiGLU gate/up projection and the GDN qkv + z (DUAL) projection.
+At up to ~4.5k rows (B8 at 512 tokens) minimal_matmul runs the K = 1024 projections well below the FPU peak (store and
+forward chains, synchronous output writes); with the operands resident in L1 the FPU runs near peak. Here core (cx, cy)
+of the gx x gy grid owns the tile rows of grid row cy (all of K, each row read once into L1 by one of the row's first XS
+cores and multicast along the row) and the weight panels (Kt x pw tiles) of grid column cx; the column's top core reads
+each panel from DRAM once and multicasts it down the column. Every output tile is one full-K DST accumulation (no
+partials), packed straight to the output by a separate writer RISC. x rows of a core (ceil(Mt / gy) x Kt tiles) must fit
+L1; more rows go in up to MAX_PASSES row passes (each re-streams the weight panels). x / w / y DRAM or L1 interleaved,
+TILE. Used for the MLP SwiGLU gate/up projection and the GDN qkv + z (DUAL) projection.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ MIN_ROWS = 4  # tile rows per grid row (below: too little work per core)
 SLOTS = 2  # weight panel slots per core
 OUT_DEPTH = 16  # output CB tiles
 MAX_PASSES = 2  # row passes (each re-streams the weights)
+XS = 4  # x row owners (DRAM readers + multicasters) per grid row, round-robin over rows
 
 
 def _grid(device):
@@ -53,6 +54,11 @@ def _cb(index, pages, dtype, cores):
 
 def _acc(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+
+def _xy(device, cx, cy):
+    c = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+    return [c.x, c.y]
 
 
 def _split(total: int, parts: int, i: int) -> tuple[int, int]:
@@ -82,6 +88,8 @@ def plan(device, M, K, N, N2, x_dtype, w_dtype, fp32_acc, swiglu, out_dtype=ttnn
         npass = math.ceil(rows / rfit)
         if npass > MAX_PASSES:
             continue
+        if pw == 1 and npass > 1:
+            continue  # pw = 1 with more than one row pass hangs
         R = math.ceil(rows / npass)
         rt = max(1, min(max_dst // pw, R))
         cb = R * Kt * _tb(x_dtype) + fixed
@@ -127,6 +135,7 @@ def col_matmul(x, w, *, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=Fals
         y2 = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape2), out_dtype, ttnn.TILE_LAYOUT, device, mem)
     w2_ = w2 if dual else w
     y2_ = y2 if dual else y
+    xs = max(1, min(XS, g.x))
     rd_rt, wr_rt, cp_rt = [], [], []
     for cx in range(g.x):
         p0, np_ = _split(P, g.x, cx)
@@ -138,14 +147,15 @@ def col_matmul(x, w, *, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=Fals
             rgt = device.worker_core_from_logical_core(ttnn.CoreCoord(g.x - 1, cy))
             rd_rt.append(((cx, cy), [x.buffer_address(), w.buffer_address(), w2_.buffer_address(), r0, nr,
                                      int(cy == 0), top.x, top.y, bot.x, bot.y, top.x, top.y, p0, np_,
-                                     int(cx == 0), lft.x, lft.y, rgt.x, rgt.y, lft.x, lft.y]))
+                                     int(cx == 0), lft.x, lft.y, rgt.x, rgt.y, lft.x, lft.y]
+                           + ([min(cx, xs)] + [v for o in range(xs) for v in _xy(device, o, cy)] if xs > 1 else [])))
             wr_rt.append(((cx, cy), [y.buffer_address(), y2_.buffer_address(), r0, nr, p0, np_]))
             cp_rt.append(((cx, cy), [nr, np_]))
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                               compile_time_args=[Kt, Nt, Nt2 if dual else Nt, P1 if dual else P, pw, g.y, SLOTS,
-                                                 g.x, R, *_acc(x), *_acc(w), *_acc(w2_)],
+                                                 g.x, R, xs, *_acc(x), *_acc(w), *_acc(w2_)],
                               runtime_args=rd_rt, config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
@@ -162,7 +172,7 @@ def col_matmul(x, w, *, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=Fals
     ]
     cbs = [_cb(0, R * Kt, x.dtype, cores), _cb(1, SLOTS * Kt * pw, w.dtype, cores),
            _cb(16, OUT_DEPTH, out_dtype, cores)]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(4)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(max(4, 3 + xs))]
     io = [x, w] + ([w2] if dual else []) + ([y2] if dual else []) + [y]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
     return (y, y2) if dual else y

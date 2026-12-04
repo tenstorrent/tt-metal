@@ -27,6 +27,7 @@
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_softplus.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "conv2_silut.hpp"
 #endif
 
 // Every SFPU op (SiLU, rsqrt) runs on the PACK thread, on the DEST half the math thread just committed, so it
@@ -61,6 +62,21 @@ inline void gram_inv(uint32_t cs_bits, uint32_t eps_bits) {
         sfpi::dst_reg[0] = r * sfpi::dst_reg[32];
         sfpi::dst_reg++;
     }
+}
+// G's diagonal lies in faces 0 and 3 only, and faces 1 / 2 of D = I o r are exactly 0 (r finite): the rsqrt runs on
+// faces 0 / 3 and faces 1 / 2 are stored as 0 (same result, half the SFPU rows)
+inline void gram_inv_diag(uint32_t cs_bits, uint32_t eps_bits, uint32_t* face) {
+    const uint32_t f = (*face)++;
+    if (f == 1 || f == 2) {
+        const sfpi::vFloat zero = 0.0f;
+#pragma GCC unroll 0
+        for (int d = 0; d < 8; d++) {
+            sfpi::dst_reg[0] = zero;
+            sfpi::dst_reg++;
+        }
+        return;
+    }
+    gram_inv(cs_bits, eps_bits);
 }
 }  // namespace ckernel::sfpu
 #endif
@@ -116,8 +132,10 @@ void kernel_main() {
         tile_regs_commit();
         p_sfpu_begin();
         PACK((p_silu_consts()));
+        PACK((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
         for (uint32_t i = 0; i < Dt; i++) {
-            silu_tile_pack<false>(i);  // bf16-grade SiLU: y is bf16 anyway
+            // bf16-grade SiLU (y is bf16 anyway), two rows interleaved (conv2_silut.hpp)
+            PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_tti_face2, i, VectorMode::RC)));
         }
         p_sfpu_end();
         for (uint32_t i = 0; i < Dt; i++) {
@@ -145,8 +163,9 @@ void kernel_main() {
         tile_regs_commit();
         p_sfpu_begin();
         PACK((p_rsqrt_consts()));
-        PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, gram_inv, 0, VectorMode::RC,
-                                               isq ? CS_Q : 0x3f800000u, isq ? eps_q : eps_k)));
+        uint32_t gface = 0;
+        PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, gram_inv_diag, 0, VectorMode::RC,
+                                               isq ? CS_Q : 0x3f800000u, isq ? eps_q : eps_k, &gface)));
         p_sfpu_end();
         pack_tile(0, cb_inv, 0);
         tile_regs_release();

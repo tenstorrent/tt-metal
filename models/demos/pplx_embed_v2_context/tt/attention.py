@@ -51,6 +51,7 @@ import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt import mm_config as mc
+from models.demos.pplx_embed_v2_context.tt.attn_l1 import free_bottom
 from models.demos.pplx_embed_v2_context.tt.chunking import concat_many
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.fused_norm import make_gamma
@@ -101,6 +102,64 @@ def _gate_l1(device, m: int, n: int, dtype):
     g = device.compute_with_storage_grid_size()
     bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(dtype, 1.0625)
     return ttnn.L1_MEMORY_CONFIG if m * n * bpe / (g.x * g.y) <= GATE_L1_KB * 1024 else None
+
+
+# Short-span batches (tt/model.py sets SDPA_HP[0] per forward from inputs.hp_down) keep the batched SDPA at HiFi2.
+SDPA_HP = [False]
+# The batched SDPA at S_pad <= SDPA_SUBGRID_MAX_ROW runs on a sub-grid: with at most SDPA_SUBGRID_UNITS q128 work units
+# (B * heads * S_pad / 128) on 8x8 cores with q256 chunks, else on full-width x 8 rows. Whole rounds of work on fewer
+# cores beat uneven rounds on the full grid.
+SDPA_SUBGRID_MAX_ROW = 512
+SDPA_SUBGRID_UNITS = 512
+_TSZ = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
+
+
+def _sdpa_grid(g, batch, nq, s_pad):
+    """(grid, q_chunk preference) of the batched SDPA; (None, None) = full grid, the caller's chunk."""
+    if s_pad > SDPA_SUBGRID_MAX_ROW or s_pad % 128:
+        return None, None
+    if batch * nq * (s_pad // 128) <= SDPA_SUBGRID_UNITS:
+        return ttnn.CoreCoord(min(8, g.x), min(8, g.y)), (256 if s_pad % 256 == 0 else None)
+    return ttnn.CoreCoord(g.x, min(8, g.y)), None
+
+
+def _sdpa_cb_bytes(qc, kc, dh_t, vdh_t, q_dt, k_dt, v_dt, mask_dt, out_dt, fp32acc):
+    """Static CB bytes of ttnn's SDPA program (q, k / v x 2 slots, mask x 2, scalars, qk_im, out_im A / B, max / sum
+    A / B, exp_max_diff, out)."""
+    sq, sk = qc // 32, kc // 32
+    t = _TSZ.get
+    f32 = 4096 if fp32acc else 2048
+    b = sq * dh_t * 2 * t(q_dt, 2048) + sk * dh_t * 2 * t(k_dt, 2048) + sk * vdh_t * 2 * t(v_dt, 2048)
+    if mask_dt is not None:
+        b += sq * sk * 2 * t(mask_dt, 2048)
+    b += 3 * 2048  # identity scale, col identity, recip scratch
+    b += sq * sk * f32 + 2 * sq * vdh_t * 2048 + 4 * sq * f32 + sq * 2048 + sq * vdh_t * t(out_dt, 2048)
+    return b
+
+
+def _sdpa_fit(device, q, k, v, mask, qc, kc, s_pad, out_dt, fp32acc, out_l1_bytes=0):
+    """(qc, kc) whose SDPA static CBs fit below the lowest live L1 buffer: halves k_chunk, then q_chunk, until they
+    fit (q256 goes to q128 first). Unchanged when they already fit (the full 12x10 grid keeps the default chunks)."""
+    free = free_bottom(device)
+    if free is None:
+        return qc, kc
+    free -= out_l1_bytes
+    dh_t, vdh_t = q.shape[-1] // 32, v.shape[-1] // 32
+    mdt = mask.dtype if mask is not None else None
+
+    def need(a, b):
+        return _sdpa_cb_bytes(a, b, dh_t, vdh_t, q.dtype, k.dtype, v.dtype, mdt, out_dt, fp32acc)
+
+    while need(qc, kc) > free:
+        if qc > 128 and s_pad % (qc // 2) == 0:
+            qc //= 2
+        elif kc > 128 and (kc // 2) % 32 == 0 and s_pad % (kc // 2) == 0:
+            kc //= 2
+        elif qc > 32 and (qc // 2) % 32 == 0 and s_pad % (qc // 2) == 0:
+            qc //= 2
+        else:
+            break
+    return qc, kc
 
 
 def split_q_gate(q_proj_weight: torch.Tensor, num_heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -345,7 +404,7 @@ class GatedAttention(LightweightModule):
         return self._key_mask(inputs)
 
     def _sdpa_ckc_b(self, s_pad):
-        return self.sdpa_ckc_lofi if s_pad <= SDPA_LOFI_MAX_ROW else self.sdpa_ckc
+        return self.sdpa_ckc_lofi if s_pad <= SDPA_LOFI_MAX_ROW and not SDPA_HP[0] else self.sdpa_ckc
 
     def _pad_route(self, inputs) -> bool:
         """The bias channel applies (before the per-shape plan checks in forward)."""
@@ -430,6 +489,15 @@ class GatedAttention(LightweightModule):
             g = q.device().compute_with_storage_grid_size()
             if not pad_on and m_rows // TILE < GATE_FUSE_MIN_ROWS_PER_CORE * g.x * g.y:
                 sdpa_mem = _gate_l1(q.device(), m_rows, c.num_heads * c.head_dim, q.dtype)  # unfused gate chain
+            ckc_b = self._sdpa_ckc_b(inputs.s_pad)
+            sgrid, sq = _sdpa_grid(g, inputs.batch_size, q.shape[1], inputs.s_pad)
+            if sq is not None and qc < sq:
+                qc = sq
+            out_l1 = 0
+            if sdpa_mem is not None:
+                out_l1 = -(-m_rows * c.num_heads * c.head_dim * _TSZ.get(q.dtype, 2048) // (1024 * max(1, g.x * g.y)))
+            qc, kc = _sdpa_fit(q.device(), q, k, v, mask, qc, kc, inputs.s_pad, q.dtype,
+                               bool(getattr(ckc_b, "fp32_dest_acc_en", True)), out_l1)
             attn = ttnn.transformer.scaled_dot_product_attention(
                 q,
                 k,
@@ -438,12 +506,12 @@ class GatedAttention(LightweightModule):
                 is_causal=False,
                 scale=1.0 if self._q_prescaled else c.head_dim**-0.5,
                 program_config=ttnn.SDPAProgramConfig(
-                    compute_with_storage_grid_size=q.device().compute_with_storage_grid_size(),
+                    compute_with_storage_grid_size=sgrid or q.device().compute_with_storage_grid_size(),
                     q_chunk_size=qc,
                     k_chunk_size=kc,
                     exp_approx_mode=False,
                 ),
-                compute_kernel_config=self._sdpa_ckc_b(inputs.s_pad),
+                compute_kernel_config=ckc_b,
                 memory_config=sdpa_mem or dram,
                 output_concat_heads=True,
             )  # [B, 1, S, nq * D]

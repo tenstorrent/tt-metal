@@ -12,10 +12,14 @@
 // multicasts it to the same x CB offset of the other gx - 1 cores of the grid row. Per pass the receivers first free
 // their x CB (their compute popped the previous pass) and count themselves on the x sender (semaphore 2); then each
 // row needs only a count (semaphore 3 = rows valid so far, multicast after each row, monotonic over passes).
+// XS > 1: the row's x rows are owned round-robin by its first XS cores (row rr -> core rr % XS), each reading its own
+// rows (prefetching its next one) and multicasting them; every core grants every owner per pass (semaphore 2 on the
+// owner), data valid = owner o's row count (semaphore 3 + o). XS = 1: the single x sender above.
 // A one-core grid row reads its own rows.
-// CTAs: Kt, Nt, Nt2, P1, pw, ncol, SLOTS, nrowc, R, TensorAccessorArgs(x), (w), (w2)
+// CTAs: Kt, Nt, Nt2, P1, pw, ncol, SLOTS, nrowc, R, XS, TensorAccessorArgs(x), (w), (w2)
 // RTAs: x_addr, w_addr, w2_addr, row0, nrows, is_sender, mc_x0, mc_y0, mc_x1, mc_y1, snd_x, snd_y, p0, np,
-//       is_xsender, xmc_x0, xmc_y0, xmc_x1, xmc_y1, xsnd_x, xsnd_y
+//       is_xsender, xmc_x0, xmc_y0, xmc_x1, xmc_y1, xsnd_x, xsnd_y, then with XS > 1: xme (x-owner index or XS),
+//       XS x (owner x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -54,7 +58,8 @@ void kernel_main() {
     constexpr uint32_t nrowc = get_compile_time_arg_val(7);
     constexpr bool XMC = nrowc > 1;
     constexpr uint32_t R = get_compile_time_arg_val(8);
-    constexpr auto x_args = TensorAccessorArgs<9>();
+    constexpr uint32_t XS = get_compile_time_arg_val(9);
+    constexpr auto x_args = TensorAccessorArgs<10>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w2_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr uint32_t PT = Kt * pw;
@@ -86,19 +91,67 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* xcount = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xcount_addr);
     const uint64_t xsender_ready = get_noc_addr(xsnd_x, xsnd_y, xready_addr);
 
+    auto grant_owners = [&]() {
+        const uint32_t xme = get_arg_val<uint32_t>(21);
+        for (uint32_t o = 0; o < XS; ++o) {
+            if (o != xme) {
+                noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(22 + 2 * o), get_arg_val<uint32_t>(23 + 2 * o),
+                                               xready_addr),
+                                  1);
+            }
+        }
+    };
     // the x rows of pass q, pushed one row at a time so the pass's first panel starts on its first row
     auto read_rows = [&](uint32_t q) {
         const uint32_t rb = q * R;
         const uint32_t rq = (nrows - rb) < R ? (nrows - rb) : R;
         cb_x.reserve_back(rq * Kt);  // pass q - 1 popped by the compute
         const uint32_t xbase = cb_x.get_write_ptr();
+        if constexpr (XMC && XS > 1) {
+            if (q > 0) {
+                grant_owners();  // pass 0: granted at kernel start
+            }
+        }
         auto issue_row = [&](uint32_t r) {
             const uint32_t a = xbase + r * Kt * xb;
             for (uint32_t k = 0; k < Kt; ++k) {
                 noc_async_read(xa.get_noc_addr((row0 + rb + r) * Kt + k), a + k * xb, xb);
             }
         };
-        if constexpr (XMC) {
+        if constexpr (XMC && XS > 1) {
+            const uint32_t xme = get_arg_val<uint32_t>(21);
+            if (xme < XS) {
+                const uint32_t mine = (xme + XS - (rb % XS)) % XS;  // this core's first own row of the pass
+                if (mine < rq) {
+                    issue_row(mine);
+                }
+                noc_semaphore_wait(xready, nrowc - 1);  // every other row core freed its x CB for this pass
+                noc_semaphore_set(xready, 0);
+            }
+            for (uint32_t r = 0; r < rq; ++r) {
+                const uint32_t rr = rb + r;
+                const uint32_t o = rr % XS;
+                const uint32_t idx = rr / XS + 1;
+                if (o == xme) {
+                    noc_async_read_barrier();  // row r landed
+                    if (r + XS < rq) {
+                        issue_row(r + XS);  // overlaps the multicast of row r
+                    }
+                    const uint32_t a = xbase + r * Kt * xb;
+                    const uint32_t cnt_addr = get_semaphore(3 + o);
+                    noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a), Kt * xb,
+                                              nrowc - 1, true);
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_addr) = idx;
+                    noc_semaphore_set_multicast(cnt_addr,
+                                                get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cnt_addr),
+                                                nrowc - 1);
+                    noc_async_writes_flushed();
+                } else {
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 + o)), idx);
+                }
+                cb_x.push_back(Kt);
+            }
+        } else if constexpr (XMC) {
             if (xsender) {
                 noc_semaphore_wait(xready, nrowc - 1);  // every receiver of the row freed its x CB for this pass
                 noc_semaphore_set(xready, 0);
@@ -136,7 +189,9 @@ void kernel_main() {
         }
     };
     if constexpr (XMC) {
-        if (!xsender) {
+        if constexpr (XS > 1) {
+            grant_owners();  // started: the x CB (pass 0) may be written
+        } else if (!xsender) {
             noc_semaphore_inc(xsender_ready, 1);  // started: the x CB (pass 0) may be written
         }
         if (np == 0) {

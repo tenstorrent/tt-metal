@@ -17,6 +17,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/experimental/eltwise_mul_scalar.h"
+#include "conv2_silut.hpp"
 
 void kernel_main() {
     constexpr uint32_t Vt = get_compile_time_arg_val(0);
@@ -60,8 +61,10 @@ void kernel_main() {
             copy_tile(cb_z, vt, vt);
         }
         silu_tile_init();
+        MATH((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
         for (uint32_t vt = 0; vt < Vt; vt++) {
-            silu_tile<false>(vt);  // bf16-grade SiLU: z is bfp8 / bf16 anyway
+            // bf16-grade SiLU (z is bfp8 / bf16 anyway), two rows interleaved (conv2_silut.hpp)
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_tti_face2, vt, VectorMode::RC)));
         }
         tile_regs_commit();
         tile_regs_wait();

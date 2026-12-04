@@ -45,7 +45,7 @@ import torch
 import ttnn
 from models.common.lazy_weight import LazyWeight
 from models.common.lightweightmodule import LightweightModule
-from models.demos.pplx_embed_v2_context.tt import mlp
+from models.demos.pplx_embed_v2_context.tt import attention, mlp
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.pooling import EmbeddingHead, PoolPlan, build_pool_plan
 from models.demos.pplx_embed_v2_context.tt.rope import (
@@ -609,11 +609,12 @@ class PplxContextualModelTT(LightweightModule):
         self.text_model.build_arange_rope(self.rope)
         roped = self.text_model.with_rope(text, self.rope)
         cos, sin = roped.cos, roped.sin
-        mlp.DOWN_HP[0] = bool(getattr(inputs, "hp_down", False))  # baked into the trace (hp_down is in its key)
+        # short-span batches: bf16 down copy and HiFi2 SDPA, baked into the trace (hp_down is in its key)
+        mlp.DOWN_HP[0] = attention.SDPA_HP[0] = bool(getattr(inputs, "hp_down", False))
         try:
             hidden = self.text_model(roped, hidden_states=h0)
         finally:
-            mlp.DOWN_HP[0] = False
+            mlp.DOWN_HP[0] = attention.SDPA_HP[0] = False
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         if h0 is not None:

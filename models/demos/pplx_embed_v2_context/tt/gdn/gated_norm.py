@@ -4,7 +4,7 @@
 
     out[b, t, h*V:(h+1)*V] = o[b*H + h, t] * rsqrt(mean(o[b*H + h, t]^2) + eps) * w * silu(z[b, t, goff + h*V ...])
 
-o: head-major [B*H, S, V] fp32 TILE (chunk_gated_delta_rule output_head_major); z: token-major [*, B*S, Wz] bf16 TILE,
+o: head-major [B*H, S, V] TILE, fp32 / bf16 / bfp8 (the recurrence output); z: token-major [*, B*S, Wz] bf16 TILE,
 head h's gate at columns goff + h*V (read in place, e.g. from a fused projection); out: token-major [1, 1, B*S, H*V]
 bf16 TILE. Replaces kda.sigmoid_gated_rms_norm (norm * w * sigmoid(z)) + the separate `* z` multiply (one DRAM pass
 fewer). One work item = (b*H + h, 32-token tile row), spread evenly over the compute grid.

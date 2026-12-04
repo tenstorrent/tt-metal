@@ -705,7 +705,8 @@ inline void invert_block(
 
 #if defined(GDN_TINV_SFPU)
 // T_inv = (I - negN)^-1 of one 32x32 tile by forward substitution.
-//   negN   : fp32 CB whose front tile is -strictly_lower(N) (unit diagonal implicit), front-waited by the caller.
+//   negN   : fp32 (bf16 with GDN_TINV_BF16) CB whose front tile is -strictly_lower(N) (unit diagonal implicit),
+//            front-waited by the caller.
 //   cb_eye : CB holding the identity tile.
 //   out    : fp32 CB that receives T_inv (one tile pushed).
 inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
@@ -719,7 +720,12 @@ inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
     tile_regs_acquire();
     copy_tile(cb_eye, 0, DST_RHS);  // RHS = I
     triangle_solve_tile_init();
+#if defined(GDN_TINV_BF16)
+    // negN packed in bf16: one SFPLOADI per L element
+    triangle_solve_tile<DataFormat::Float16_b, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
+#else
     triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(DST_X, out, 0);
@@ -883,8 +889,15 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         // negN = -(strictly_lower(kk * L_mask)) = -A_strict, kept in cb.scr3: one DST pass per tile (kk from the
         // matmul, L_mask and the (I - 1) mask applied on the SFPU) instead of four packed blocks.
         WAIT(cb.kbeta, ck);
+#if defined(GDN_TINV_BF16)
+        // negN in bf16 through cb.s3 (unused by the SFPU-solve prep)
+        static_assert(Ct == 1 && kGdnTinvSfpu, "GDN_TINV_BF16: Ct == 1 SFPU solve only");
+        negn_fused(cb.kbeta, Kk, cb.lmask, cb.eye, cb.s3, ct, Kt);
+        WAIT(cb.s3, cc);
+#else
         negn_fused(cb.kbeta, Kk, cb.lmask, cb.eye, cb.scr3, ct, Kt);
         WAIT(cb.scr3, cc);
+#endif
     }
 
     {
@@ -896,8 +909,13 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         if constexpr (Ct == 1) {
 #if defined(GDN_TINV_SFPU)
             // One SFPU forward-substitution solve on negN in place.
+#if defined(GDN_TINV_BF16)
+            sfpu_tinv(cb.s3, cb.eye, cb.Tinv);
+            POP(cb.s3, cc);
+#else
             sfpu_tinv(cb.scr3, cb.eye, cb.Tinv);
             POP(cb.scr3, cc);
+#endif
 #else
             // Single 32x32 block: T_inv is just its inverse.
             invert_block(cb.scr3, 0, cb.Tinv, cb.ointer, cb.scr2, cb.eye, cb.mask, cb.S, cb.final_s, cb.s2, cb.s3);

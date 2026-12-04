@@ -79,7 +79,7 @@ class GdnRec:
         s0 tensor, no s0 read). reset_chunks: chunks per original row when rows are folded; the receivers replace the
         state entering every chunk c > 0 with c % reset_chunks == 0 by exact zeros (0 = off). short: prep and scan at
         HiFi2 (rows of at most 2048 tokens) instead of HiFi3."""
-        o_dtype = ttnn.bfloat16  # halves the gated norm's o read
+        o_dtype = ttnn.bfloat8_b  # the gated norm reads o in bfp8
         dev = self.device
         BH, NC = q.padded_shape[0], q.padded_shape[1]
         Ct, Kt, Vt = 1, q.padded_shape[-1] // 32, 4
@@ -119,7 +119,8 @@ class GdnRec:
         for name, n in (("eye", cc), ("tril", cc), ("ones", cc), ("S", 1), ("decay", Ct), ("decay_exp", Ct),
                         ("decayfac", Ct + 1), ("lmask", cc), ("kbeta", ck), ("kdec", ck), ("s2", 1), ("ointer", 1),
                         ("supd", ck), ("stmp", ck), ("final_s", 1), ("scr1", Ct), ("scr2", 1), ("scr3", cc), ("s3", 1)):  # fmt: skip
-            add_cb(prod_set, CB[name], n)
+            # s3 carries negN in bf16 to the SFPU solve (GDN_TINV_BF16)
+            add_cb(prod_set, CB[name], n, 1, b16 if name == "s3" else ttnn.float32)
         add_cb(rcv_set, CB["S"], kvl)
         add_cb(rcv_set, CB["vnew"], cvl)
         add_cb(rcv_set, CB["out"], cvl, 2, o_dtype)
@@ -186,13 +187,13 @@ class GdnRec:
             K("prep_reader", "dataflow/reader_chunk_gdn_prep.cpp", prod_set, prep_reader_ct, pr_rt,
               ttnn.ReaderConfigDescriptor(), defines=[("GDN_FUSED_PRODUCER", "1")], opt_level=os_level.Os),
             K("prep_compute", "compute/chunk_gdn_prep.cpp", prod_set, prep_compute_ct, pc_rt, cc_cfg(fast_fid or self.prep_fid),
-              defines=[("GDN_HOIST_RECONFIG", "1"), ("GDN_TINV_SFPU", "1")]),
+              defines=[("GDN_HOIST_RECONFIG", "1"), ("GDN_TINV_SFPU", "1"), ("GDN_TINV_BF16", "1")]),
             K("fused_writer", "dataflow/writer_chunk_gdn_fused.cpp", prod_set, fused_writer_ct, fw_rt,
               ttnn.WriterConfigDescriptor(), common_runtime_args=head_table),
             K("receiver_reader", "dataflow/reader_chunk_gdn_scan.cpp", rcv_set, receiver_ct, rr_rt,
               ttnn.ReaderConfigDescriptor(), defines=[("GDN_FUSED_RECEIVER", "1")], common_runtime_args=producer_table),
             K("scan_compute", "compute/chunk_gdn_scan.cpp", rcv_set, ct_scan, sc_rt, cc_cfg(fast_fid or self.scan_fid),
-              defines=[("GDN_O_BF16", "1")]),  # packer switch to bf16 at st_o
+              defines=[("GDN_O_BF16", "1")]),  # packer switch to the o format at st_o
             K("scan_writer", "dataflow/writer_chunk_gdn_scan.cpp", rcv_set, scan_writer_ct, sw_rt,
               ttnn.WriterConfigDescriptor()),
         ]  # fmt: skip

@@ -418,7 +418,7 @@ class GatedDeltaNet(LightweightModule):
             qk_flat=False, Hk=0,
         )
         if port:
-            # o in bf16; rows of at most 2048 tokens run prep + scan at HiFi2 (the fold keeps each row's state
+            # o in bfp8; rows of at most 2048 tokens run prep + scan at HiFi2 (the fold keeps each row's state
             # separate, so a row's recurrence length is its S_pad)
             o, fs = self.rec(q, k, v, g, beta, eye, tril, ones, masks, s0, nv,
                              reset_chunks=(s // 32) if self._hard_reset(b, s, fold) else 0, short=s <= 2048)

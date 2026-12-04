@@ -68,7 +68,7 @@ void kernel_main() {
     const uint32_t Z0 = get_arg_val<uint32_t>(2);
 
 #ifdef GDN_O_BF16
-    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_S);  // packer starts fp32; st_o switches to bf16 o and back
+    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_S);  // packer starts fp32; st_o switches to the o format and back
 #else
     compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_out);
 #endif
