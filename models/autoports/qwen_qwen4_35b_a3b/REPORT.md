@@ -20,4 +20,7 @@ STATUS: item=decode stack integration (GDN layers pass; QSA layer bug being fixe
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
   Hooks kept; agents commit only their own paths with explicit `git add <files>`.
+- QSA prefill agent: changing the random-weight kv cache check from "1 bf16 ulp" to "1 ulp + 1e-6 abs" (one RoPE value
+  near zero differs by 2 ulp, 1.2e-7 abs): denied as loosening a check. Check kept; the source (device RoPE) is to be
+  matched to torch instead; random cases report FAIL until then (golden case passes).
 - A subagent's bare `import ttnn` outside tools/devjob.sh (CPU-only check): denied. All ttnn use goes through devjob.sh.
