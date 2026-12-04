@@ -753,9 +753,13 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
     for (int64_t n = 2; n <= ncores; ++n) {
         pcns.insert(cdiv(Nt, n));
     }
+    const char* pcn_only = std::getenv("AMM_1D_PCN");  // debug hook: only this slice width
     for (const int64_t pcn : pcns) {
         const int64_t n = cdiv(Nt, pcn);
         if (n < 2 || n > ncores) {
+            continue;
+        }
+        if (pcn_only && *pcn_only && std::stoll(pcn_only) != pcn) {
             continue;
         }
         if (!kw.w_interleaved && pcn * w_tb > noc::PKT_MAX) {

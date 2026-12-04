@@ -14,6 +14,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 
@@ -495,6 +496,9 @@ Mode1DProgram build_1d_program(
         k.defines = {{"FP32_DEST_ACC_EN", "1"}};
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
+        }
+        if (debug::get("SKIPMM") == std::optional<std::string>("1")) {
+            k.defines.emplace_back("AMM_SKIP_MM", "1");  // experiment (AMM_DEBUG=SKIPMM=1): data movement and packing only
         }
         if (w.trb) {
             k.defines.emplace_back("AMM_IN1_TR", "1");  // transposed tiles: matmul_block (no row loop)
