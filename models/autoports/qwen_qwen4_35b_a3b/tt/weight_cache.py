@@ -1,0 +1,751 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Weight cache of the qmk decode stack: every per-chip device-layout weight tensor of the 40 layers + the head,
+converted once (block-float packing, bank/stream layouts) and stored as ttnn host tensors, loaded back with plain
+uploads. doc: see the module-level notes below and tt/mk/MK_DESIGN.md (sharding).
+
+HOW IT STAYS "EXACTLY AS THE STAGES EXPECT": nothing here re-implements a layout. The stages' own setup code runs
+(Matvec.setup / Experts.setup / add_gr_read, tt/mk/*) on the real mesh, with ttnn.to_device intercepted: the host
+tensor a stage is about to upload is dumped instead (one file per chip). At load time the SAME stage code runs again
+on placeholder weights (zero-stride tensors / meta tensors: no memory, no packing), ttnn.from_torch of the weight blob
+is stubbed and ttnn.to_device returns the pre-uploaded cached tensor: every other thing the stage derives from its
+weights (nc, ranges, tiles_r, table of expert addresses ...) is computed by the stage itself. So a stage that changes
+its layout changes the fingerprint of this cache (stale -> StaleCache) instead of silently loading wrong bytes.
+
+    # once (device job, tools/devjob.sh): python -m models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache build [--layers 0-39]
+    lw = load_layer(mesh, out_dir, L, batch=B)             # uploads the layer's weights (dict name -> mesh tensor)
+    with lw.inject():                                      # stages pick their weight tensors from lw by stage name
+        ... build the layer exactly as the tests do, but with the placeholder weights of lw.weights ...
+    lw.weights.gr("attn")  -> GrWeights, lw.weights.moe -> MoeWeights, lw.weights.gdn_in / gdn_out / gdn_params ...
+
+Stage names (the `name` of the Matvec / Experts as the stages build them): GR "attn" / "mlp" / "mix" ->
+"{gr}_down", "{gr}_up"; MoE add_moe(name="moe") -> "moe_router", "moe_xp"; GDN "in_proj", "out_proj"; QSA "qkv_proj",
+"o_proj"; PLE "pl_key", "pl_val"; head "lm_head". `lw.inject(rename={"their_name": "cached_name"})` maps other names.
+Files: ttnn.dump_tensor insists on the .tensorbin extension: layer_XX/<name>.<chip>.tensorbin (replicated tensors: one
+file <name>.rep.tensorbin), layer_XX/small.pt (norm vectors, GDN constants: tiny), layer_XX/manifest.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import hashlib
+import inspect
+import json
+import os
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+
+MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
+DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
+CAPTURE_VERSION = 1  # bump when this file's capture recipe changes
+NLAYERS = 40
+QSA_LAYERS = tuple(range(3, 40, 4))
+PLE_LAYER = 1
+PRODUCER = (4, 4)
+
+PRECISIONS = {
+    # PRECISION.md v1 decision: dense bf8, experts bf8, GR bf16, router bf16, LM head bf8, PLE bf8
+    "v1": dict(dense="bf8", gr="bf16", router="bf16", experts="bf8", lm_head="bf8", ple="bf8"),
+    # the most precise config the stages run (bf16 dense / GR / router / head; experts stay bf8: bf16 would not fit)
+    "bf16": dict(dense="bf16", gr="bf16", router="bf16", experts="bf8", lm_head="bf16", ple="bf16"),
+}
+
+
+class StaleCache(RuntimeError):
+    pass
+
+
+def default_dir(precision: str = "v1") -> str:
+    return os.path.join(DEFAULT_ROOT, f"qwen4_weights_{precision}")
+
+
+def is_qsa(L: int) -> bool:
+    return L in QSA_LAYERS
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# placeholders (the stage code runs on them at load time)
+# ---------------------------------------------------------------------------------------------------------------------
+def ph(*shape):
+    """a [shape] fp32 tensor that owns no memory (stride 0): enough for the stage's shape logic and the zero-fill it does"""
+    return torch.zeros(()).expand(*shape)
+
+
+def meta(*shape):
+    return torch.empty(*shape, device="meta")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# fingerprints
+# ---------------------------------------------------------------------------------------------------------------------
+def _stage_modules():
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import (
+        experts,
+        gdn_layout,
+        gdn_ref,
+        gr_stage,
+        head_stage,
+        matvec,
+        moe_stage,
+        ple_stage,
+        qsa_ref,
+        qsa_stage,
+    )
+
+    return dict(experts=experts, gdn_layout=gdn_layout, gdn_ref=gdn_ref, gr_stage=gr_stage, head_stage=head_stage,
+                matvec=matvec, moe_stage=moe_stage, ple_stage=ple_stage, qsa_ref=qsa_ref, qsa_stage=qsa_stage)  # fmt: skip
+
+
+def prep_fingerprints() -> dict:
+    """sha256 of the SOURCE of every function that decides a cached layout (not of whole files: kernel-side edits in
+    the stage .py files do not stale the cache) + the git blob hash of each stage file (informational / strict)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tests import test_mk_gdn_layer as TG
+
+    m = _stage_modules()
+    fns = {
+        "matvec.Matvec.setup": m["matvec"].Matvec.setup,
+        "matvec.Matvec._split": m["matvec"].Matvec._split,
+        "matvec.Matvec._weights": m["matvec"].Matvec._weights,
+        "matvec.quantize": m["matvec"].quantize,
+        "experts.Experts._bank_layout": m["experts"].Experts._bank_layout,
+        "experts.Experts._weights": m["experts"].Experts._weights,
+        "moe.MoeWeights.from_tensors": m["moe_stage"].MoeWeights.from_tensors,
+        "moe.MoeWeights.from_checkpoint": m["moe_stage"].MoeWeights.from_checkpoint,
+        "gr.add_gr_read": m["gr_stage"].add_gr_read,
+        "gr._up_perm": m["gr_stage"]._up_perm,
+        "gr.Layout": m["gr_stage"].Layout,
+        "gr.GrWeights": m["gr_stage"].GrWeights,
+        "gdn_ref.chip_slice": m["gdn_ref"].chip_slice,
+        "gdn_layout.head_constants": m["gdn_layout"].head_constants,
+        "gdn_layout.conv_to_records": m["gdn_layout"].conv_to_records,
+        "test_gdn_layer.chip_weights": TG.chip_weights,
+        "qsa_ref.Weights": m["qsa_ref"].Weights,
+        "qsa_stage.const_tiles": m["qsa_stage"].const_tiles,
+        "ple.PleWeights": m["ple_stage"].PleWeights,
+        "head.embedding_tensor": m["head_stage"].embedding_tensor,
+        "wc.capture_version": CAPTURE_VERSION,
+    }
+    out = {}
+    for k, f in fns.items():
+        src = f if isinstance(f, int) else inspect.getsource(f)
+        out[k] = hashlib.sha256(str(src).encode()).hexdigest()[:16]
+    return out
+
+
+def stage_file_hashes() -> dict:
+    out = {}
+    for rel in (
+        "tt/mk/matvec.py",
+        "tt/mk/experts.py",
+        "tt/mk/moe_stage.py",
+        "tt/mk/gr_stage.py",
+        "tt/mk/gdn_stage.py",
+        "tt/mk/gdn_layout.py",
+        "tt/mk/qsa_stage.py",
+        "tt/mk/qsa_ref.py",
+        "tt/mk/head_stage.py",
+        "tt/mk/ple_stage.py",
+        "tt/mk/builder.py",
+    ):
+        p = os.path.join(MF, rel)
+        out[rel] = subprocess.run(["git", "hash-object", p], capture_output=True, text=True).stdout.strip()
+    return out
+
+
+def checkpoint_id(ck) -> dict:
+    idx = os.path.join(ck.path, "model.safetensors.index.json")
+    return dict(snapshot=os.path.basename(os.path.normpath(ck.path)),
+                index_sha=hashlib.sha256(open(idx, "rb").read()).hexdigest()[:16])  # fmt: skip
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# capture / inject context: patches the weight upload of the stages
+# ---------------------------------------------------------------------------------------------------------------------
+BLOCKFLOAT = ("bf8", "bf4")
+
+
+class _Stub:
+    """what ttnn.from_torch returns for a weight blob at load time"""
+
+
+class _DummyDev:
+    """what ttnn.to_device returns at capture time (the experts stage reads buffer_address() right away)"""
+
+    def buffer_address(self):
+        return 0
+
+
+def _mc_json(mc) -> dict:
+    s = mc.shard_spec
+    rs = s.grid.ranges()
+    return dict(layout=str(mc.memory_layout).split(".")[-1], buffer=str(mc.buffer_type).split(".")[-1],
+                shape=list(s.shape), grid=[[r.start.x, r.start.y, r.end.x, r.end.y] for r in rs],
+                orient=str(s.orientation).split(".")[-1])  # fmt: skip
+
+
+def _mc_from_json(j) -> "ttnn.MemoryConfig":
+    if j is None:
+        return ttnn.DRAM_MEMORY_CONFIG
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(a, b), ttnn.CoreCoord(c, d)) for a, b, c, d in j["grid"]])
+    spec = ttnn.ShardSpec(grid, list(j["shape"]), getattr(ttnn.ShardOrientation, j["orient"]))
+    return ttnn.MemoryConfig(getattr(ttnn.TensorMemoryLayout, j["layout"]), getattr(ttnn.BufferType, j["buffer"]), spec)
+
+
+class _Ctx:
+    def __init__(self, mode: str, items: dict | None = None, rename: dict | None = None, batch: int | None = None):
+        self.mode, self.cur, self.stage = mode, None, None
+        self.records: dict = {}  # capture: stage name -> dict(host=, mc=, stage=)
+        self.items = items or {}  # inject: stage name -> (device tensor, item meta)
+        self.rename = rename or {}
+        self.batch = batch
+        self.used: set = set()
+
+
+@contextlib.contextmanager
+def _patched(ctx: _Ctx):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import experts, matvec
+
+    o_to_device, o_from_torch = ttnn.to_device, ttnn.from_torch
+    o_mv_setup, o_xp_setup = matvec.Matvec.setup, experts.Experts.setup
+    o_q_mv, o_q_xp = matvec.quantize, experts.quantize
+
+    def ident(w, dtype):  # the reference copy of the quantized weights: not needed (and slow) here
+        return w.float()
+
+    def key(stage):
+        return ctx.rename.get(stage.name, stage.name)
+
+    def wrap(orig):
+        def setup(self, b):
+            ctx.cur, ctx.stage = key(self), self
+            ctx.b = b
+            try:
+                return orig(self, b)
+            finally:
+                ctx.cur = ctx.stage = None
+
+        return setup
+
+    def from_torch(t, *a, **kw):
+        if ctx.mode == "inject" and ctx.cur is not None and isinstance(t, torch.Tensor):
+            dt, lay = kw.get("dtype"), kw.get("layout")
+            if (
+                kw.get("device") is None
+                and kw.get("mesh_mapper") is not None
+                and (t.is_meta or (lay == ttnn.TILE_LAYOUT and dt in (ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.bfloat16)))
+            ):
+                return _Stub()  # fmt: skip
+        return o_from_torch(t, *a, **kw)
+
+    def to_device(host, mesh, *a, **kw):
+        if ctx.cur is None:
+            return o_to_device(host, mesh, *a, **kw)
+        mc = kw.get("memory_config")
+        if ctx.mode == "capture":
+            ctx.records[ctx.cur] = dict(host=host, mc=mc, stage=ctx.stage)
+            return _DummyDev()
+        if ctx.cur not in ctx.items:
+            raise KeyError(f"stage '{ctx.cur}' uploads weights but the cache has no item of that name "
+                           f"(have: {sorted(ctx.items)}); use inject(rename={{...}})")  # fmt: skip
+        dev, it = ctx.items[ctx.cur]
+        _check_item(ctx, ctx.stage, it, mc)
+        ctx.used.add(ctx.cur)
+        return dev
+
+    ttnn.to_device, ttnn.from_torch = to_device, from_torch
+    matvec.Matvec.setup, experts.Experts.setup = wrap(o_mv_setup), wrap(o_xp_setup)
+    matvec.quantize, experts.quantize = ident, ident
+    try:
+        yield ctx
+    finally:
+        ttnn.to_device, ttnn.from_torch = o_to_device, o_from_torch
+        matvec.Matvec.setup, experts.Experts.setup = o_mv_setup, o_xp_setup
+        matvec.quantize, experts.quantize = o_q_mv, o_q_xp
+
+
+def _stage_sig(stage) -> dict:
+    """the parameters of a stage that decide its weight layout"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import Experts
+
+    if isinstance(stage, Experts):
+        return dict(kind="experts", E=int(stage.E), wdtype=stage.wdtype, ks=int(stage.ks))
+    return dict(kind="matvec", K=int(stage.K), N=int(stage.N), wdtype=stage.wdtype, nc=int(stage.nc),
+                layout=stage.layout)  # fmt: skip
+
+
+def _check_item(ctx, stage, it, mc):
+    """a cached blob is valid for this stage instance only if every layout parameter agrees"""
+    sig = _stage_sig(stage)
+    for k, v in sig.items():
+        if it["sig"].get(k) != v:
+            raise StaleCache(f"stage '{stage.name}': {k} = {v} but the cache was built with {it['sig'].get(k)} "
+                             f"(precision / stage parameters differ from the cache)")  # fmt: skip
+    if it.get("ng") is not None and ctx.batch is not None:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+
+        ng = Layout(ctx.b.batch).NG
+        if ng != it["ng"]:
+            raise StaleCache(f"stage '{stage.name}': W_up is cached for NG = {it['ng']} (batch {ctx.batch}), the "
+                             f"builder has batch {ctx.b.batch} (NG {ng})")  # fmt: skip
+    if mc is not None and it.get("mc") is not None and _mc_json(mc) != it["mc"]:
+        raise StaleCache(f"stage '{stage.name}': memory config {_mc_json(mc)} != cached {it['mc']}")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# capture harness (real stage setup on the real mesh)
+# ---------------------------------------------------------------------------------------------------------------------
+def _builder(mesh, rpb, batch=1, chunk_bytes=16384):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
+
+    b = MkBuilder(mesh, batch=batch, rpb=rpb, chunk_bytes=chunk_bytes)
+    return b, XFeed
+
+
+def capture_matvec(ctx, mesh, rpb, name, w, wdtype, *, nc=None, layout="contig"):
+    """the weights of ONE Matvec: the stage's own setup, on a builder with the same reader placement"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1
+
+    b, XFeed = _builder(mesh, rpb)
+    k = int((w[0] if isinstance(w, (list, tuple)) else w).shape[0])
+    xf = b.add(XFeed("x", PRODUCER, k))
+    b.add(Matvec(name, w, xf, wdtype=wdtype, out=OutL1([PRODUCER], 0, "cap"), nc=nc, layout=layout))
+
+
+def capture_experts(ctx, mesh, rpb, name, gu, dn, wdtype, ks=2):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import Experts
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import OutL1
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeTopkFeed
+
+    b, XFeed = _builder(mesh, rpb)
+    xf = b.add(XFeed("x", PRODUCER, 2048))
+    tk = b.add(MoeTopkFeed("tk", (3, 0)))
+    b.add(Experts(name, gu, dn, xf, tk, wdtype=wdtype, out=OutL1([PRODUCER], 0, "cap"), ks=ks))
+
+
+def _free_cores(b, n):
+    used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
+    gx, gy = b.grid
+    return [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in used][:n]
+
+
+def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
+    """GR read of `name` at a batch (NG = 16 for batch <= 8, 32 for <= 16): the real add_gr_read"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout, add_gr_read
+
+    b, _ = _builder(mesh, rpb, batch=batch)
+    ng = Layout(batch).NG
+    stream = GrStream(mesh, batch, _free_cores(b, ng))
+    add_gr_read(b, name, stream, w, wdtype=wdtype)
+    del stream, b
+    return ng
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# what a layer contains
+# ---------------------------------------------------------------------------------------------------------------------
+def qsa_chip_weights(ck, L):
+    """QSA projection matvecs per chip (no stage-side function exists; layout = tt/mk/qsa_ref.py docstring): x row
+    [3200] = q_proj heads 4c..4c+3 (q 256 | gate 256 each) | k (KV head c // 2) | v | indexer (4 x 128 q, 128 k);
+    o_proj [1024 rows per chip, 2048]"""
+    p = f"layers.{L}.self_attn."
+    q, k, v = (ck.text(p + n + ".weight") for n in ("q_proj", "k_proj", "v_proj"))
+    ix, o = ck.text(p + "indexer.index_qk_proj.weight"), ck.text(p + "o_proj.weight")
+    w_qkv, w_o = [], []
+    for c in range(4):
+        kv = slice(256 * (c // 2), 256 * (c // 2) + 256)
+        rows = torch.cat([q[2048 * c : 2048 * c + 2048], k[kv], v[kv], ix])  # [3200, 2048]
+        w_qkv.append(rows.T.contiguous())
+        w_o.append(o[:, 1024 * c : 1024 * c + 1024].T.contiguous())  # [1024, 2048]
+    names = ("self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.indexer.q_layernorm.weight",
+             "self_attn.indexer.k_layernorm.weight")  # fmt: skip
+    return w_qkv, w_o, {n: ck.text(f"layers.{L}." + n) for n in names}
+
+
+def _gr_prefix(L, which):
+    return f"layers.{L}.{which}_hyper_connection."
+
+
+@dataclass
+class Item:
+    name: str
+    fn: object  # callable(ctx) running the capture harness
+    ng: int | None = None
+    pre: str = ""  # variant suffix of the file name
+
+
+def _precision(precision):
+    return dict(PRECISIONS[precision]) if isinstance(precision, str) else dict(precision)
+
+
+def capture_layer(ctx, mesh, ck, L, prec, rpb, variants=(8, 16)):
+    """runs every weight-bearing stage setup of layer L under ctx (capture mode); returns the small tensors"""
+    from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn_layer import chip_weights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
+
+    small = {}
+    for which, nm in (("attn", "attn"), ("mlp", "mlp")):
+        w = GrWeights.from_checkpoint(ck, _gr_prefix(L, which))
+        small[f"hc_{nm}"] = w.hc_norm.clone()
+        for bt in variants:
+            capture_gr(ctx, mesh, rpb, nm, w, prec["gr"], bt)
+            # W_down | W_inj does not depend on NG (the later variant's identical blob overwrites the record)
+            ctx.records[f"{nm}_up.ng{16 if bt <= 8 else 32}"] = ctx.records.pop(f"{nm}_up")
+    if is_qsa(L):
+        w_qkv, w_o, qn = qsa_chip_weights(ck, L)
+        capture_matvec(ctx, mesh, rpb, "qkv_proj", w_qkv, prec["dense"])
+        capture_matvec(ctx, mesh, rpb, "o_proj", w_o, prec["dense"])
+        small["qsa"] = qn
+    else:
+        w_in, w_out, params, layer = chip_weights(ck, L)
+        capture_matvec(ctx, mesh, rpb, "in_proj", w_in, prec["dense"])
+        capture_matvec(ctx, mesh, rpb, "out_proj", w_out, prec["dense"])
+        small["gdn_params"] = params
+        small["gdn_layer"] = layer
+    mw = MoeWeights.from_checkpoint(ck, L)
+    capture_matvec(ctx, mesh, rpb, "moe_router", mw.wr, prec["router"])
+    capture_experts(ctx, mesh, rpb, "moe_xp", mw.gu, mw.dn, prec["experts"])
+    del mw
+    if L == PLE_LAYER:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleWeights
+
+        pw = PleWeights(ck)
+        capture_matvec(ctx, mesh, rpb, "pl_key", pw.key_proj.float().T.contiguous(), prec["ple"])
+        capture_matvec(ctx, mesh, rpb, "pl_val", pw.value_proj.float().T.contiguous(), prec["ple"])
+        small["ple"] = dict(norm_key=pw.norm_key, norm_query=pw.norm_query, norm_conv=pw.norm_conv, conv=pw.conv)
+    return small
+
+
+def capture_head(ctx, mesh, ck, prec, rpb, variants=(8, 16)):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.head_stage import NCHIP, VCHIP
+
+    small = {}
+    mixer = GrWeights.from_checkpoint(ck, "hyper_connection_mixer.", inject=False)
+    small["hc_mix"] = mixer.hc_norm.clone()
+    for bt in variants:
+        capture_gr(ctx, mesh, rpb, "mix", mixer, prec["gr"], bt)
+        ctx.records[f"mix_up.ng{16 if bt <= 8 else 32}"] = ctx.records.pop("mix_up")
+    lm = ck.get("lm_head.weight", dtype=None)
+    ws = [lm[c * VCHIP : (c + 1) * VCHIP].float().T.contiguous() for c in range(NCHIP)]
+    capture_matvec(ctx, mesh, rpb, "lm_head", ws, prec["lm_head"])
+    del ws, lm
+    # embedding (replicated bf16 row-major; head_stage.embedding_tensor uploads it directly: same recipe, host only)
+    emb = ck.text("embed_tokens.weight", dtype=torch.bfloat16)
+    host = ttnn.from_torch(emb, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    ctx.records["emb"] = dict(host=host, mc=ttnn.DRAM_MEMORY_CONFIG, stage=None, rep=True)
+    return small
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# dump
+# ---------------------------------------------------------------------------------------------------------------------
+def _dump_records(ctx, mesh, ldir, only_after=None) -> dict:
+    items = {}
+    for name, r in ctx.records.items():
+        stage = r["stage"]
+        shards = ttnn.get_device_tensors(r["host"])
+        rep = r.get("rep") or (stage is not None and _is_replicated(stage))
+        base, _, var = name.partition(".")
+        sig = _stage_sig(stage) if stage is not None else dict(kind="raw")
+        files = []
+        for c, s in enumerate(shards[:1] if rep else shards):
+            fn = f"{name}.{'rep' if rep else c}.tensorbin"
+            ttnn.dump_tensor(os.path.join(ldir, fn), s)
+            files.append(fn)
+        it = dict(files=files, rep=bool(rep), dtype=str(shards[0].dtype).split(".")[-1],
+                  shape=list(shards[0].shape), layout=str(shards[0].layout).split(".")[-1], sig=sig,
+                  mc=_mc_json(r["mc"]) if r["mc"] is not None and r["mc"].shard_spec is not None else None,
+                  ng=int(var[2:]) if var.startswith("ng") else None,
+                  bytes=sum(os.path.getsize(os.path.join(ldir, f)) for f in files))  # fmt: skip
+        items[name] = it
+    return items
+
+
+def _is_replicated(stage) -> bool:
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.experts import Experts
+
+    if isinstance(stage, Experts):
+        return not isinstance(stage.gu, (list, tuple))
+    return stage.w1 is not None  # one weight tensor for every chip
+
+
+def build_cache(out_dir=None, layers=range(NLAYERS), precision="v1", head=True, rpb=3, mesh=None, variants=(8, 16),
+                chunk_bytes=16384, ck=None, log=print):  # fmt: skip
+    """Converts and stores the weights. Needs the device queue (importing ttnn opens the boards): run it through
+    tools/devjob.sh. layers: iterable of layer ids; head: also the final mixer / lm_head / embedding. Resumable:
+    a layer whose manifest is present and fresh is skipped. Returns the global manifest dict."""
+    from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+
+    prec = _precision(precision)
+    pname = precision if isinstance(precision, str) else "custom"
+    out_dir = out_dir or default_dir(pname)
+    os.makedirs(out_dir, exist_ok=True)
+    ck = ck or Checkpoint()
+    fp, cid = prep_fingerprints(), checkpoint_id(ck)
+    head_info = dict(precision=prec, rpb=rpb, chunk_bytes=chunk_bytes, variants=list(variants), fingerprints=fp,
+                     files=stage_file_hashes(), checkpoint=cid, ttnn_dump_ext=".tensorbin")  # fmt: skip
+    own = mesh is None
+    mesh = mesh or open_mesh()
+    t_all = time.time()
+    try:
+        head_info["readers"] = _reader_sig(mesh, rpb)
+        gm = _read_global(out_dir)
+        gm.update(head_info)
+        gm.setdefault("layers", {})
+        todo = [(f"layer_{L:02d}", L) for L in layers] + ([("head", None)] if head else [])
+        for lname, L in todo:
+            ldir = os.path.join(out_dir, lname)
+            mpath = os.path.join(ldir, "manifest.json")
+            if os.path.exists(mpath):
+                old = json.load(open(mpath))
+                if _same_inputs(old, head_info):
+                    log(f"{lname}: fresh, skipped")
+                    continue
+            os.makedirs(ldir, exist_ok=True)
+            for f in os.listdir(ldir):
+                os.remove(os.path.join(ldir, f))
+            t0 = time.time()
+            ctx = _Ctx("capture")
+            with _patched(ctx):
+                small = capture_head(ctx, mesh, ck, prec, rpb, variants) if L is None else \
+                    capture_layer(ctx, mesh, ck, L, prec, rpb, variants)  # fmt: skip
+                t_conv = time.time() - t0
+            t1 = time.time()
+            items = _dump_records(ctx, mesh, ldir)
+            torch.save(small, os.path.join(ldir, "small.pt"))
+            man = dict(layer=L, items=items, bytes=sum(i["bytes"] for i in items.values()),
+                       prep_s=round(t_conv, 2), dump_s=round(time.time() - t1, 2), **{k: head_info[k] for k in (
+                           "precision", "rpb", "chunk_bytes", "variants", "fingerprints", "checkpoint", "readers")})  # fmt: skip
+            json.dump(man, open(mpath, "w"), indent=1)
+            gm["layers"][lname] = dict(bytes=man["bytes"], prep_s=man["prep_s"], dump_s=man["dump_s"])
+            log(f"{lname}: {man['bytes'] / 1e6:.0f} MB, prep {t_conv:.1f}s dump {man['dump_s']:.1f}s "
+                f"(total {time.time() - t_all:.0f}s)")  # fmt: skip
+            del ctx, small, items
+            gc.collect()
+        json.dump(gm, open(os.path.join(out_dir, "manifest.json"), "w"), indent=1)
+        return gm
+    finally:
+        if own:
+            close_mesh(mesh)
+
+
+def _read_global(out_dir):
+    p = os.path.join(out_dir, "manifest.json")
+    return json.load(open(p)) if os.path.exists(p) else {}
+
+
+def _same_inputs(man, info) -> bool:
+    return all(man.get(k) == info[k] for k in ("precision", "rpb", "chunk_bytes", "variants", "fingerprints",
+                                               "checkpoint", "readers"))  # fmt: skip
+
+
+def _reader_sig(mesh, rpb):
+    """the reader placement facts that decide weight layouts: banks / index per rank (rank = bank * rpb + j)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+
+    b = MkBuilder(mesh, batch=1, rpb=rpb)
+    return dict(banks=list(b.readers.banks), idx=list(b.readers.idx), rpb=b.readers.rpb)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# load
+# ---------------------------------------------------------------------------------------------------------------------
+_FRESH: dict = {}
+
+
+def check_fresh(out_dir, mesh=None, strict=False) -> dict:
+    """raises StaleCache when the stage prep code / checkpoint / reader placement differ from what built the cache"""
+    gm = _read_global(out_dir)
+    if not gm:
+        raise StaleCache(f"{out_dir}: no manifest.json (build the cache first)")
+    fp = prep_fingerprints()
+    bad = [k for k in fp if fp[k] != gm["fingerprints"].get(k)]
+    if bad:
+        raise StaleCache(f"{out_dir}: stage prep code changed since the cache was built: {bad}")
+    if strict:
+        fh = stage_file_hashes()
+        bad = [k for k in fh if fh[k] != gm["files"].get(k)]
+        if bad:
+            raise StaleCache(f"{out_dir}: stage files changed (strict): {bad}")
+    from models.autoports.qwen_qwen4_35b_a3b.reference.common import CKPT
+
+    cid = dict(snapshot=os.path.basename(os.path.normpath(CKPT)),
+               index_sha=hashlib.sha256(open(os.path.join(CKPT, "model.safetensors.index.json"), "rb").read())
+               .hexdigest()[:16])  # fmt: skip
+    if cid != gm["checkpoint"]:
+        raise StaleCache(f"{out_dir}: checkpoint {gm['checkpoint']} != {cid}")
+    if mesh is not None and _reader_sig(mesh, gm["rpb"]) != gm["readers"]:
+        raise StaleCache(f"{out_dir}: reader placement differs")
+    return gm
+
+
+class LayerWeights:
+    """a loaded layer / head: .tensors {stage name: mesh tensor}, .items (manifest entries), .small (torch)"""
+
+    def __init__(self, mesh, ldir, man, tensors, small, batch, load_s):
+        self.mesh, self.dir, self.man, self.tensors, self.small = mesh, ldir, man, tensors, small
+        self.batch, self.load_s = batch, load_s
+        self.layer = man["layer"]
+        self.weights = Placeholders(self)
+
+    @contextlib.contextmanager
+    def inject(self, rename: dict | None = None):
+        """within the block the stages' weight uploads return the cached tensors (matched by stage name)"""
+        items = {n: (t, self.man["items"][n]) for n, t in self.tensors.items()}
+        ctx = _Ctx("inject", items=items, rename=rename, batch=self.batch)
+        with _patched(ctx):
+            yield ctx
+        unused = set(items) - ctx.used
+        if unused:
+            print(f"[weight_cache] layer {self.layer}: cached tensors not consumed by a stage: {sorted(unused)}")
+
+    def __getitem__(self, name):
+        return self.tensors[name]
+
+
+def _load_host(ldir, it, pool=None):
+    hs = [ttnn.load_tensor(os.path.join(ldir, f)) for f in it["files"]]
+    return hs
+
+
+def load_layer(mesh, out_dir, L, batch: int = 1, check: bool = True, sync: bool = True, names=None, pool=None):
+    """Uploads layer L (L = "head": mixer, lm_head, embedding) -> LayerWeights. batch decides which W_up variant
+    (NG 16 for batch <= 8, 32 for <= 16) of the GR reads is loaded."""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import Layout
+
+    if check and out_dir not in _FRESH:
+        _FRESH[out_dir] = check_fresh(out_dir, mesh)
+    lname = L if isinstance(L, str) else f"layer_{L:02d}"
+    ldir = os.path.join(out_dir, lname)
+    man = json.load(open(os.path.join(ldir, "manifest.json")))
+    ng = Layout(batch).NG
+    t0 = time.time()
+    want = {}
+    for name, it in man["items"].items():
+        if it["ng"] is not None and it["ng"] != ng:
+            continue
+        key = name.split(".ng")[0]
+        if names is None or key in names:
+            want[key] = (name, it)
+    pool = pool or ThreadPoolExecutor(8)
+    futs = {k: pool.submit(_load_host, ldir, it) for k, (n, it) in want.items()}
+    tensors, items = {}, {}
+    ncores = mesh.shape[0] * mesh.shape[1]
+    for k, (n, it) in want.items():
+        hs = futs[k].result()
+        if it["rep"]:
+            hs = hs * ncores
+        host = ttnn.from_host_shards(hs, mesh.shape)
+        tensors[k] = ttnn.to_device(host, mesh, memory_config=_mc_from_json(it["mc"]))
+        items[k] = it
+    if sync:
+        ttnn.synchronize_device(mesh)
+    small = torch.load(os.path.join(ldir, "small.pt"))
+    lw = LayerWeights(mesh, ldir, dict(man, items=items), tensors, small, batch, time.time() - t0)
+    return lw
+
+
+class Placeholders:
+    """stage-ready weight objects whose big tensors are placeholders (the cached device tensors replace them)"""
+
+    def __init__(self, lw: LayerWeights):
+        self.lw = lw
+        self.small = lw.small
+
+    def gr(self, name: str, inject: bool = True):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
+
+        hc = self.small[{"attn": "hc_attn", "mlp": "hc_mlp", "mix": "hc_mix"}[name]]
+        return GrWeights(hc, ph(256, 8192), ph(8192, 256), ph(4, 8192) if inject and name != "mix" else None)
+
+    @property
+    def moe(self):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
+
+        return MoeWeights([meta(257, 2048, 256) for _ in range(4)], [meta(257, 128, 2048) for _ in range(4)],
+                          ph(2048, 257))  # fmt: skip
+
+    @property
+    def gdn_in(self):
+        return [ph(2048, 3088) for _ in range(4)]
+
+    @property
+    def gdn_out(self):
+        return [ph(1024, 2048) for _ in range(4)]
+
+    @property
+    def gdn_params(self):
+        return self.small["gdn_params"]
+
+    @property
+    def qsa_proj(self):
+        return [ph(2048, 3200) for _ in range(4)]
+
+    @property
+    def qsa_o(self):
+        return [ph(1024, 2048) for _ in range(4)]
+
+    @property
+    def qsa_weights(self):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+
+        return R.Weights.from_checkpoint(self.small["qsa"])
+
+    @property
+    def ple(self):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleWeights
+
+        w = PleWeights.__new__(PleWeights)
+        s = self.small["ple"]
+        w.key_proj, w.value_proj = ph(8192, 2048), ph(2048, 2048)
+        w.norm_key, w.norm_query, w.norm_conv, w.conv = s["norm_key"], s["norm_query"], s["norm_conv"], s["conv"]
+        return w
+
+    @property
+    def lm_head(self):
+        return ph(248320, 2048)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+def _parse_layers(s):
+    out = []
+    for part in s.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("cmd", choices=["build", "check"])
+    p.add_argument("--layers", default="0-39")
+    p.add_argument("--precision", default="v1")
+    p.add_argument("--out", default=None)
+    p.add_argument("--no-head", action="store_true")
+    p.add_argument("--head-only", action="store_true")
+    p.add_argument("--rpb", type=int, default=3)
+    a = p.parse_args()
+    out = a.out or default_dir(a.precision)
+    if a.cmd == "build":
+        layers = [] if a.head_only else _parse_layers(a.layers)
+        gm = build_cache(out, layers, a.precision, head=not a.no_head, rpb=a.rpb)
+        print("built", out, {k: v for k, v in gm.get("layers", {}).items()})
+    else:
+        print(check_fresh(out, strict=True).get("checkpoint"), "fresh")
+
+
+if __name__ == "__main__":
+    main()
