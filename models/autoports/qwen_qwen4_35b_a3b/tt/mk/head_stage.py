@@ -169,26 +169,48 @@ class _Sample(Stage):
         self.hd, self.name = hd, "hd_sample"
 
     def tensors(self):
-        return [self.hd.state.t, self.hd.emb, self.hd.abuf]
+        return [self.hd.state.t, self.hd.abuf, self.hd.tslot]
 
     def calls(self, b):
         hd = self.hd
         rank = {c: i for i, c in enumerate(hd.cores)}
         rxy = [v for c in hd.stream.cores for v in b.noc_xy(c)]
-        st, emb = hd.state.t, hd.emb
-        args = [hd.abuf.buffer_address(), st.buffer_address(), emb.buffer_address(), hd.stream.r.buffer_address()]
+        st = hd.state.t
+        args = [hd.abuf.buffer_address(), st.buffer_address(), hd.tslot.buffer_address()]
 
         def rt(chip, core):
             return [rank[core]] + args + rxy
 
-        ct = list(ttnn.TensorAccessorArgs(st).get_compile_time_args()) + list(
-            ttnn.TensorAccessorArgs(emb).get_compile_time_args()
-        )
+        ct = list(ttnn.TensorAccessorArgs(st).get_compile_time_args())
         c = dict(B=b.batch, BROWS=hd.ar.geom.brows, M=hd.m, VCHIP=VCHIP, RES_SEM=hd.res_sem,
-                 RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=hd.stream.lay.NG, T=hd.stream.lay.T,
-                 RB=hd.stream.lay.RB,
-                 EMB_PB=H * 2)  # fmt: skip
+                 RES_TARGET=hd.ar.out.targets[hd.merge[0]], SCR=hd.scr, NG=hd.stream.lay.NG,
+                 EMB_SEM=hd.emb_sem)  # fmt: skip
         return [Call("hd", "nc", "hd_sample", c, rt=rt, ct=ct)]
+
+
+class _Embed(Stage):
+    """next-step input on the r cores ("gr" role): token slot -> embedding columns of the core -> r (4 branches)"""
+
+    headers = ("stages/head.hpp",)
+
+    def __init__(self, hd):
+        self.hd, self.name = hd, "hd_embed"
+
+    def tensors(self):
+        return [self.hd.emb, self.hd.tslot, self.hd.stream.r]
+
+    def calls(self, b):
+        hd = self.hd
+        lay = hd.stream.lay
+        rank = {c: i for i, c in enumerate(hd.stream.cores)}
+        args = [hd.tslot.buffer_address(), hd.emb.buffer_address(), hd.stream.r.buffer_address()]
+
+        def rt(chip, core):
+            return [rank[core]] + args
+
+        ct = list(ttnn.TensorAccessorArgs(hd.emb).get_compile_time_args())
+        c = dict(B=b.batch, T=lay.T, RB=lay.RB, EMB_PB=H * 2, EMB_SEM=hd.emb_sem, SCR=hd.scr)
+        return [Call("gr", k, "hd_embed", c, rt=rt, ct=ct) for k in ("br", "nc")]
 
 
 class Head:
@@ -236,7 +258,9 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.l_sem = b.sem("hd_l", hd.tk)
     hd.in_sem = b.sem("hd_in", hd.cores)
     hd.res_sem = b.sem("hd_res", hd.cores)
-    hd.scr = b.cb("hd_scr", hd.tk, "u32", 1, page_bytes=SCR_BYTES)
+    hd.scr = b.cb(
+        "hd_scr", list(dict.fromkeys(hd.tk + [tuple(c) for c in stream.cores])), "u32", 1, page_bytes=SCR_BYTES
+    )
     nu = -(-b.batch // hd.m)
     hd.inbox = b.l1_sharded(hd.cores, [1, nu * hd.nt * 2 * 2 * KC], "u32")
     hd.cbuf = b.l1_sharded([hd.producer], [tr, 512], "bf16", tile_rows=tr)
@@ -250,7 +274,10 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.ar = FabricAllReduceStage("hd_ar", ArOut(list(hd.merge), hd.abuf, "hd_res"))
     hd.xchg = b.add(FarMatvec("hd_xchg", placement_weights(), xc, hd.ar, wdtype="bf8", fidelity="hifi4"))
     b.add(hd.ar)
+    hd.tslot = b.l1_sharded(list(stream.cores), [1, 32 * 4], "u32")
+    hd.emb_sem = b.sem("hd_emb", list(stream.cores))
     b.add(_Sample(hd))
+    b.add(_Embed(hd))
     return hd
 
 

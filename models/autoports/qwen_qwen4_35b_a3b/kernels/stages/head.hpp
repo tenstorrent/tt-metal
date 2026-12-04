@@ -15,7 +15,11 @@
 //             + 1 on the producer's HD_C semaphore
 //   hd_sample (NCRISC of merge core m): after the exchange (the packed all-reduce result: 4 chips x 32 candidates
 //             per user, identical bits on every chip): per user top-k (k <= 32), temperature, top-p, a counter-based
-//             RNG (seed, position) -> token; state row update; embedding row (bf16 DRAM) -> fp32 into r (4 branches)
+//             RNG (seed, position) -> token; state row update; the token -> every r core's token slot u, + 1 on its
+//             HD_EMB semaphore
+//   hd_embed  (BRISC + NCRISC of every r core s, users by parity): its 32 T columns of the embedding row (bf16 DRAM)
+//             -> fp32 into its part of r (4 branches); spread over the NG r cores: the DM RISCs' L1 loads / stores and
+//             NoC issue are the cost, not bytes
 #pragma once
 
 #include <cstdint>
@@ -324,11 +328,10 @@ FORCE_INLINE void hd_merge() {
 }
 #endif
 
-// C: B, BROWS (all-reduce packed rows: B <= 16 ? B : 32), M, VCHIP, RES_SEM, RES_TARGET, SCR, NG (r cores), T (column
-// tiles per branch per r core), RB (r rows),
-// EMB_PB (embedding page bytes, 4096), CT (state accessor, then embedding accessor), RT.
-// runtime args at RT: m, abuf (packed all-reduce result), state address, embedding address, r address, then NG x
-// (noc x, y) of the r cores
+// C: B, BROWS (all-reduce packed rows: B <= 16 ? B : 32), M, VCHIP, RES_SEM, RES_TARGET, SCR, NG (r cores), EMB_SEM,
+// CT (state accessor), RT.
+// runtime args at RT: m, abuf (packed all-reduce result), state address, token slots address (on the r cores), then NG
+// x (noc x, y) of the r cores
 #if defined(COMPILE_FOR_NCRISC)
 template <class C>
 FORCE_INLINE void hd_sample() {
@@ -337,17 +340,15 @@ FORCE_INLINE void hd_sample() {
         return;
     }
     const uint32_t abuf = get_arg_val<uint32_t>(C::RT + 1);
-    const uint32_t raddr = get_arg_val<uint32_t>(C::RT + 4);
+    const uint32_t tslot = get_arg_val<uint32_t>(C::RT + 3);
     constexpr auto sargs = TensorAccessorArgs<C::CT>();
     const auto st = TensorAccessor(sargs, get_arg_val<uint32_t>(C::RT + 2), hd::S_WORDS * 4);
-    constexpr auto eargs = TensorAccessorArgs<sargs.next_compile_time_args_offset()>();
-    const auto emb = TensorAccessor(eargs, get_arg_val<uint32_t>(C::RT + 3), C::EMB_PB);
     const uint32_t nu = (C::B - m + C::M - 1) / C::M;
-    // scratch: state row (64 B), emb row (4 KB), fp32 staging (8 KB)
+    // scratch: state row (64 B), token slot (16 B)
     const uint32_t st_a = (get_write_ptr(C::SCR) + 2048 + 63) & ~63u;  // after the top-k lists and the merge's
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(st_a);
-    const uint32_t erow = st_a + 64;
-    const uint32_t stage = erow + C::EMB_PB;
+    const uint32_t tok_a = st_a + 64;
+    volatile uint32_t* tokw = reinterpret_cast<volatile uint32_t*>(tok_a);
     const uint32_t* tab = hd::EXP2TAB.v;
     uint32_t prob[hd::KC];
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
@@ -450,38 +451,67 @@ FORCE_INLINE void hd_sample() {
         srow[hd::S_NKEEP] = nkeep;
         srow[hd::S_RNG] = draw;
         noc_async_write_page(u, st, st_a);
-        // ---- embedding row -> fp32 staging laid out per (r core s, tile t, half f): 16 floats each
-        noc_async_read_page(tok, emb, erow);
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-        const uint32_t* er = reinterpret_cast<const uint32_t*>(erow);
-        uint32_t* sg = reinterpret_cast<uint32_t*>(stage);
-        for (uint32_t i = 0; i < 1024; ++i) {  // bf16 pairs -> fp32 (column order = staging order)
-            const uint32_t w = er[i];
-            sg[2 * i] = w << 16;
-            sg[2 * i + 1] = w & 0xFFFF0000u;
-        }
-        // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64
-        // B. RB = 1: the T column tiles of a branch are one contiguous 128 T-byte run (natural column order)
+        // ---- the token -> every r core's slot u
+        tokw[0] = tok;
         for (uint32_t s = 0; s < C::NG; ++s) {
-            const uint32_t x = get_arg_val<uint32_t>(C::RT + 5 + 2 * s), y = get_arg_val<uint32_t>(C::RT + 6 + 2 * s);
-            for (uint32_t b = 0; b < 4; ++b) {
-                if constexpr (C::RB == 1) {
-                    noc_async_write(stage + s * C::T * 128, get_noc_addr(x, y, raddr + b * C::T * 128), C::T * 128);
-                } else {
-                    for (uint32_t t2 = 0; t2 < C::T; ++t2) {
-                        const uint32_t src = stage + ((s * C::T + t2) * 32) * 4;
-                        for (uint32_t h = 0; h < 2; ++h) {
-                            const uint32_t dst = raddr + (((b * C::T + t2) * 2 + h) * C::RB + u) * 64;
-                            noc_async_write(src + h * 64, get_noc_addr(x, y, dst), 64);
-                        }
-                    }
-                }
-            }
+            const uint32_t x = get_arg_val<uint32_t>(C::RT + 4 + 2 * s), y = get_arg_val<uint32_t>(C::RT + 5 + 2 * s);
+            noc_async_write(tok_a, get_noc_addr(x, y, tslot + u * 16), 16);
+        }
+        noc_async_writes_flushed();
+        for (uint32_t s = 0; s < C::NG; ++s) {
+            qmk::sem_inc(
+                get_arg_val<uint32_t>(C::RT + 4 + 2 * s), get_arg_val<uint32_t>(C::RT + 5 + 2 * s), C::EMB_SEM);
         }
     }
     noc_async_write_barrier();
     qmk::mark(C::MARK);
 }
 #endif
+
+// C: B, T (column tiles per branch per r core), RB (r rows), EMB_PB (embedding page bytes, 4096), EMB_SEM, SCR, CT
+// (embedding accessor), RT. runtime args at RT: s (r core index), token slots address, embedding address, r address.
+// r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64 B;
+// branch column (s T + t) 32 + 16 h + i
+template <class C>
+FORCE_INLINE void hd_embed() {
+#if defined(COMPILE_FOR_BRISC)
+    constexpr uint32_t R = 0;
+#else
+    constexpr uint32_t R = 1;
+#endif
+    const uint32_t s = get_arg_val<uint32_t>(C::RT + 0);
+    const volatile uint32_t* tslot = reinterpret_cast<const volatile uint32_t*>(get_arg_val<uint32_t>(C::RT + 1));
+    constexpr auto eargs = TensorAccessorArgs<C::CT>();
+    const auto emb = TensorAccessor(eargs, get_arg_val<uint32_t>(C::RT + 2), C::EMB_PB);
+    const uint32_t raddr = get_arg_val<uint32_t>(C::RT + 3);
+    constexpr uint32_t NB = C::T * 64;  // bf16 bytes of this core's columns
+    const uint32_t buf = ((get_write_ptr(C::SCR) + 63) & ~63u) + R * ((NB + 63) & ~63u);
+    qmk::sem_wait_ge(C::EMB_SEM, C::B);
+    invalidate_l1_cache();
+    for (uint32_t u = R; u < C::B; u += 2) {
+        noc_async_read(emb.get_noc_addr(tslot[u * 4], s * NB), buf, NB);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t* e = reinterpret_cast<const uint32_t*>(buf);
+        for (uint32_t t = 0; t < C::T; ++t) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                uint32_t v[16];
+#pragma GCC unroll 8
+                for (uint32_t i = 0; i < 8; ++i) {  // bf16 pairs -> fp32
+                    const uint32_t w = e[t * 16 + h * 8 + i];
+                    v[2 * i] = w << 16;
+                    v[2 * i + 1] = w & 0xFFFF0000u;
+                }
+                for (uint32_t b = 0; b < 4; ++b) {
+                    uint32_t* d = reinterpret_cast<uint32_t*>(raddr + (((b * C::T + t) * 2 + h) * C::RB + u) * 64);
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        d[i] = v[i];
+                    }
+                }
+            }
+        }
+    }
+    qmk::mark(C::MARK);
+}
 #endif
