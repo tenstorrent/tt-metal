@@ -41,6 +41,12 @@ GROOT = "/home/ubuntu/bringup/ref/goldens"
 AICLK = 1350.0
 
 
+def _rowdiff(x):
+    """per row: max |row - row 0| (identical inputs: all 0)"""
+    x = x.float()
+    return [round((x[r] - x[0]).abs().max().item(), 6) for r in range(x.shape[0])]
+
+
 def metrics(dev, ref):
     dev, ref = dev.double().flatten(), ref.double().flatten()
     err = (dev - ref).abs().max().item()
@@ -315,6 +321,14 @@ def run(args):
                               f"{dm:.3g}", flush=True)  # fmt: skip
                         if not dm == 0:
                             ok = False
+                        # batch invariance: every row has the same input, so every row's output must be bitwise equal
+                        rv = (out - out[:1]).abs().max().item() if act > 1 else 0.0
+                        iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(act))
+                        if rv != 0 or iv:
+                            print(f"{tag} t={t}: ROWS DIFFER (identical inputs): stream_out max|row - row 0| {rv:.3g} "
+                                  f"per row {[(out[r] - out[0]).abs().max().item() for r in range(act)]}; top-8 sets "
+                                  f"differ {iv}", flush=True)  # fmt: skip
+                            ok = False
                         if os.environ.get("QMK_LAYER_DBG"):  # the two all-reduce results vs the goldens' y
                             ys = (("attn y", h.ar_a, h.ybuf_a, "qsa.y" if qsa else "gdn.y"),
                                   ("moe y", h.moe.ar, h.ybuf_m, "moe.y"))  # fmt: skip
@@ -322,7 +336,7 @@ def run(args):
                             for nm, ar, buf, gk in ys[1:] if h.ybuf_m is h.ybuf_a else ys:
                                 w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)[0]
                                 y = ar.unpack(w, B)
-                                print(f"   {fmt(nm, metrics(y, rep(gold[gk])))}", flush=True)
+                                print(f"   {fmt(nm, metrics(y, rep(gold[gk])))} rows {_rowdiff(y)}", flush=True)
                         if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
                             ib_ = ttnn.to_torch(
                                 ttnn.get_device_tensors(h.in_buf)[0]
@@ -330,13 +344,14 @@ def run(args):
                             tr_ = int(h.in_buf.memory_config().shard_spec.shape[0])
                             ib = ib_.reshape(-1, tr_, ib_.shape[-1]).permute(1, 0, 2).reshape(tr_, -1)[:B]
                             iref = rep(gold["attn_gr.x"]) @ lw.w_in[0]
-                            print(f"   {fmt('in_proj (in_buf)', metrics(ib[:, :3088], iref))}", flush=True)
+                            print(f"   {fmt('in_proj (in_buf)', metrics(ib[:, :3088], iref))} rows {_rowdiff(ib)}",
+                                  flush=True)  # fmt: skip
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.out_buf)[0]).float().reshape(-1, 1024)[:B]
                             co = rep(gold["gdn.core_out"])[:, :1024].reshape(B, 8, 128)
                             zz = rep(gold["gdn.z"])[:, :1024].reshape(B, 8, 128)
                             oref = co * torch.rsqrt(co.pow(2).mean(-1, keepdim=True) + 1e-6) * lw.params[0]["norm_w"]
                             oref = (oref * torch.sigmoid(zz)).reshape(B, 1024)
-                            print(f"   {fmt('gdn o (out_buf)', metrics(ob, oref))}", flush=True)
+                            print(f"   {fmt('gdn o (out_buf)', metrics(ob, oref))} rows {_rowdiff(ob)}", flush=True)
                         if qsa and os.environ.get("QMK_LAYER_DBG"):
                             for nm, buf in (("qsa x", h.xbuf), ("qsa out", h.obuf)):
                                 v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
@@ -348,7 +363,8 @@ def run(args):
                             tr_ = xs.numel() // 3200
                             xb = xs.reshape(K_, tr_, 3200 // K_).permute(1, 0, 2).reshape(tr_, 3200)
                             xref = rep(gold["attn_gr.x"]) @ lw.w_in[0].float()
-                            print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))}", flush=True)
+                            print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))} rows "
+                                  f"{_rowdiff(xb[:B])}", flush=True)  # fmt: skip
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.obuf)[0]).float().reshape(-1, 1024)[:B]
                             print(
                                 f"   {fmt('qsa out (obuf)', metrics(ob, rep(gold['qsa.attn_out'])[:, :1024] * torch.sigmoid(rep(gold['qsa.gate'])[:, :1024])))}",
