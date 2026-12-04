@@ -16,6 +16,8 @@
 
 namespace qpro {
 constexpr uint32_t CB_X = 0, CB_W = 1, CB_R = 2, CB_T = 3, CB_T2 = 4, CB_O16 = 5, CB_O32 = 6;
+constexpr uint32_t CB_RK = 7;  // debug 1 / rms tile (own CB: a 1-tile push into CB_O32 would make its 4-tile pushes
+                               // straddle the buffer end)
 constexpr uint32_t NUNIT = 10;
 
 struct Args {

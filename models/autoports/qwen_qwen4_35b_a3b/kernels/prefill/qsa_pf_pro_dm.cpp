@@ -64,10 +64,10 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_pop_front(CB_O16, nt);
                 if (a.rk_addr != 0 && u == 4) {  // debug: the k unit's 1 / rms tile
-                    cb_wait_front(CB_O32, 1);
-                    noc_async_write(get_read_ptr(CB_O32), pg(a.rk_addr, 4096, R), 4096);
+                    cb_wait_front(CB_RK, 1);
+                    noc_async_write(get_read_ptr(CB_RK), pg(a.rk_addr, 4096, R), 4096);
                     noc_async_write_barrier();
-                    cb_pop_front(CB_O32, 1);
+                    cb_pop_front(CB_RK, 1);
                 }
             } else {
                 cb_wait_front(CB_O32, nt);
