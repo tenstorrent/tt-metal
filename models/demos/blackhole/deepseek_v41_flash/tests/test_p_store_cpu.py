@@ -57,6 +57,9 @@ class _T:
     def buffer_address(self):
         return self.buf.uid
 
+    def buffer_unique_id(self):  # (the tracker's id of the buffer: a view shares its buffer's)
+        return 1_000_000 + self.buf.uid
+
 
 def _need(*ts):
     for t in ts:
@@ -2630,12 +2633,15 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc, stats):
         assert sorted(caps) == sorted(tids) and all(str(t) in reg for t in tids), (sorted(caps), sorted(reg))
         for t in tids:
             assert {e["addr"] for e in reg[str(t)]} == caps[t], (t, reg[str(t)], caps[t])
+            # (the tracker's ids of exactly those buffers: sched's gate exempts by uid)
+            assert {e["uid"] for e in reg[str(t)]} == {fk.live[u].buffer_unique_id() for u in caps[t]}, (t, reg[str(t)])
             assert all(e["label"].startswith("keys ") and e["layers"] for e in reg[str(t)]), reg[str(t)]
         assert reg[str(kvc._tr["tid"])] == [] and all(reg[str(tr["tid"])] for tr in kb._trs.values())
         for (
             t
         ) in tids:  # (per-device ranges [addr, addr + max_size_per_bank); the overlap checker got the same, deduped)
             for e in reg[str(t)]:
+                assert e["bytes"] == 64 + e["addr"] % 7 and e["uid"] == 1_000_000 + e["addr"], e
                 assert e["reader"] and e["ranges"] == [
                     dict(device=d, lo=e["addr"], hi=e["addr"] + 64 + e["addr"] % 7) for d in (0, 1)
                 ], e

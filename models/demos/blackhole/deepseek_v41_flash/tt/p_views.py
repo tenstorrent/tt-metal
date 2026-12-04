@@ -175,7 +175,8 @@ _KEPT: dict = {}  # str(trace id) -> the buffers its capture allocated and kept 
 def rebuild_trace_kept() -> dict:
     """route (4), coordinator 12-04 (rel8's served gate, TRACE_TRACK=gate): every LIVE store rebuild trace -> EXACTLY the buffers its
     capture allocated and kept alive after it: {"MeshTraceId(N)": [entry, ...]}; entry = {trace_id, addr (buffer_address(): the mesh
-    buffer, the same base on every device), label ("kv" none / "keys tb" / "keys rm" / "keys emb" / "keys k8"), dtype, layout, shape,
+    buffer, the same base on every device), uid (tensor.buffer_unique_id(): the id the trace-allocation tracker reports; a folded
+    view: its buffer's), bytes (max_size_per_bank, when known), label ("kv" none / "keys tb" / "keys rm" / "keys emb" / "keys k8"), dtype, layout, shape,
     layers, ranges: [{device, lo, hi}] (lo = addr, hi = addr + max_size_per_bank, ttnn.reports.get_buffers; absent where that API
     is not)}. A KV rebuild trace keeps nothing (its list is empty); a key group's capture keeps its ttnn ops' outputs (bf16
     typecast, untilize, embedding, bfp8 typecast; reshape views folded into their buffer), each written and fully consumed inside
@@ -211,8 +212,12 @@ def _register_kept(st, tid, tensors, layers):
         a = int(t.buffer_address())
         if a in by_addr:  # (a reshape view shares its source's buffer)
             continue
+        uid = getattr(t, "buffer_unique_id", None)
         by_addr[a] = dict(
             trace_id=int(m.group(1)) if m else None,
+            uid=int(uid())
+            if callable(uid)
+            else None,  # (the trace-allocation tracker's buffer id: sched's gate matches on it)
             addr=a,
             label=label,
             reader=_KEPT_READER.get(label, ""),
@@ -229,6 +234,7 @@ def _register_kept(st, tid, tensors, layers):
                     by_addr[a].setdefault("ranges", []).append(
                         dict(device=int(b.device_id), lo=a, hi=a + int(b.max_size_per_bank))
                     )
+                    by_addr[a]["bytes"] = int(b.max_size_per_bank)  # (per bank: [addr, addr + bytes) on every device)
         except Exception:  # noqa: BLE001 (no reports API: the addresses alone)
             pass
     _KEPT[key] = list(by_addr.values())
