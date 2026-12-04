@@ -235,8 +235,23 @@ class Qwen4Generator:
                 assert it["dtype"] == "BFLOAT8_B" and it["sig"].get("ks") == 2 and it["sig"].get("E") == 257, it
                 assert it["mc"]["layout"] == "WIDTH_SHARDED" and it["mc"]["orient"] == "ROW_MAJOR", it["mc"]
                 xp[L] = h.weights["moe_xp"]
+        # GDN layers' dense prefill weights gathered from the decode tensors (tt/prefill_dense.py): in_proj / out_proj,
+        # router, shared expert (bank slot 256); QWEN4_PREFILL_DENSE_FROM_DECODE=0 loads them from the prefill cache
+        dense = None
+        if xp is not None and os.environ.get("QWEN4_PREFILL_DENSE_FROM_DECODE", "1") == "1":
+            dense = {}
+            for L, h in self.ds.handles.items():
+                if L in QSA_LAYERS:
+                    continue
+                for mv in (h.mv_in, h.mv_out, h.moe.router):
+                    for a in ("tile_src", "shard_tiles", "kt", "nt", "wdtype", "wt"):
+                        assert getattr(mv, a, None) is not None, (L, mv.name, a)
+                r = h.moe.router
+                assert r.wdtype == "bf16" and r.nt == 9, (L, r.wdtype, r.nt)
+                assert h.moe.experts.wt.buffer_address() == xp[L].buffer_address(), L
+                dense[L] = dict(mv_in=h.mv_in, mv_out=h.mv_out, router=r, bank=xp[L], bank_experts=257)
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
-                                  xp_banks=xp, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
+                                  xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode))  # fmt: skip
         t3 = time.time()
         for _ in range(NOUT):
             self.out_bufs.append(ttnn.from_torch(torch.zeros(32, 16, dtype=torch.int32), dtype=ttnn.uint32,

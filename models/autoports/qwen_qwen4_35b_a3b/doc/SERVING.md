@@ -335,17 +335,22 @@ without vLLM (solo / batched == solo / reuse == cold / seeds) in tests/test_gene
 Why aliasing and not a separate state pool: vLLM accounts a GDN state block exactly like an attention block (one shared
 pool; MambaSpec page padded to the attention page), so a separate pool would have to be sized for the worst case of
 blocks vLLM can hand to GDN groups (any of them): up to the whole pool again (10 x 0.54 MB per block). Aliasing costs no
-DRAM and keeps the 1M-context sizing a single number (tokens x 10.9 KB/chip). Moves are a table-driven DRAM page copy
-(`kernels/prefill/qsa_pf_copy.cpp`, the QSA prefill's kernel, via ttnn.generic_op) between the slot tensors (S: 4 KiB
-tiles, records: 4608-B rows, copied in 512-B units) and the 4 KiB kv pages. Decode does no state copy; copies happen
+DRAM and keeps the 1M-context sizing a single number (tokens x 10.9 KB/chip). Moves are ONE program per event for all
+30 layers (`kernels/gen/page_copy.cpp` via ttnn.generic_op, 32 cores x 2 RISCs): a cached table of entries
+(src tensor, page size, page | kind, offset; dst ...; unit) built once per direction, with the event's slot / block
+given as per-kind page bases in the runtime args (`gen_core.xfer_table` / `bases`); S as 4 KiB tiles, records
+(4608-B rows) in 512-B units, into the 4 KiB kv pages. Decode does no state copy; copies happen
 at prefill start (a hit or a later chunk: block -> slot), at every chunk end (slot -> window block, prefill checkpoints)
 and on `slot_remap`. Cost per user per event: see section 11.
 
 **Prefill.** `supports_prefill_resume_inside_kv_block=False`: non-final chunks end on 1024-token blocks, so a QSA
 prefill never resumes inside an indexer group (the slot's QSA tail is empty at every chunk start). Rows run one by one
-(tt/prefill.py has no multi-row call). Per row: block table row -> start state from `start_blocks` (block -> slot,
+(tt/prefill.py has no multi-row call). The decode stack's L1 tensors are parked around every prefill call
+(`DecodeStack.park_l1` / `restore_l1`: the prefill kernels' static CBs, e.g. the experts' ~1.2 MB, overlap them; the
+restore re-allocates at the same addresses, so the captured trace stays valid; the reload decode that follows every
+prefill rewrites the stream). Per row: block table row -> start state from `start_blocks` (block -> slot,
 `Prefill.import_gdn_state`, PLE carry from the host dict) -> `Prefill.run` split at a checkpoint position if any ->
-`write_gdn_state` -> slot -> `windows` (and checkpoint) blocks. A final chunk also writes the slot's PLE ring row
+`write_gdn_state` -> slot -> `windows` (and checkpoint) blocks. A final chunk also writes (after the L1 restore) the slot's PLE ring row
 (rotated onto the device counter) and records the n-gram context for the first decode reload.
 Device sampling of the prefill's token: an exact host replica of the head's sampler (`gen_core.sample_device_rule`:
 top-k order (key desc, id asc), Q31 exp2 table, top-p prefix, `rng24(seed, position)`), so a seeded stream is the same
