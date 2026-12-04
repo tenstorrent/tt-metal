@@ -114,6 +114,24 @@ void kernel_main() {
             p,
             p_is_negative);
 
+        if (mh || mw) {
+            // The padding was zeroed before the power, and 0^p is inf for a negative integer p. Zero it again so
+            // the inf cannot reach the sum, where the final 1/p root would turn it into a total of 0.
+            ckl::eltwise_chain(
+                ckl::IterationShape::one_tile(),
+                ckl::CopyTile<ckl::input(
+                    cb_correct_xpow, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, data_format_reconfig)>{
+                    dfb_correct_xpow_obj},
+                ckl::runtime_if(mh, CopyMaskH{dfb_mask_h_w_obj}, ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                ckl::runtime_if(
+                    mw,
+                    CopyMaskW{dfb_mask_h_w_obj, mask_w_tile_index},
+                    ckl::Mask<DataFormat::Float16_b, ckl::Dst::D0>{}),
+                ckl::PackTile<ckl::output(
+                    cb_correct_xpow, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, data_format_reconfig)>{
+                    dfb_correct_xpow_obj});
+        }
+
         if (tile_idx == 0) {
             ckl::copy<
                 ckl::input(cb_correct_xpow, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, data_format_reconfig),
