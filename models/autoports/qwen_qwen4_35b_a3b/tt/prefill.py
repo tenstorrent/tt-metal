@@ -65,6 +65,8 @@ class Opts:
         self.router_fid = "hifi4"
         self.moe_chunk = 8192  # tokens per MoE sub-pass (bounds the gathered rows)
         self.router_fp32_x = False  # router matmul on fp32 x (else bf16 x)
+        self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
+        self.xp_mb = 8  # row tiles per expert work item (kernel)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -187,6 +189,17 @@ class Prefill:
         self.o = opts or Opts()
         t0 = time.time()
         self.w = {L: PW.load(mesh, L, root) for L in self.layers}
+        if self.o.xp == "kernel":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfExperts
+
+            # v0 cache -> the decode bank layout on device (served: the decode Experts stage's tensor, one copy)
+            conv = ExpertsToBank(mesh)
+            for L in self.layers:
+                w = self.w[L]
+                w["xp_bank"] = conv(w.pop("xp_gu"), w.pop("xp_dn"))
+            ttnn.deallocate(conv.table)
+            self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid)
         self.head = PW.load(mesh, "head", root) if head else None
         self.load_s = time.time() - t0
         self.qsa_ext = qsa
@@ -383,20 +396,12 @@ class Prefill:
         idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         xg = ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)  # [1, npad, 2048]
         xg = ttnn.reshape(xg, (1, 1, npad, H))
-        outs = []
-        for e, r0, nr, n in plan:
-            a_ = ttnn.slice(xg, [0, 0, r0, 0], [1, 1, r0 + nr, H])
-            wg = ttnn.slice(w["xp_gu"], [0, e, 0, 0], [1, e + 1, H, 256])
-            h = ttnn.matmul(a_, wg, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
-            ac = ttnn.multiply(ttnn.silu(ttnn.slice(h, [0, 0, 0, 0], [1, 1, nr, 128])),
-                               ttnn.slice(h, [0, 0, 0, 128], [1, 1, nr, 256]), dtype=ttnn.bfloat16)  # fmt: skip
-            wd = ttnn.slice(w["xp_dn"], [0, e, 0, 0], [1, e + 1, 128, H])
-            outs.append(ttnn.matmul(ac, wd, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM))
-            for t in (a_, wg, h, ac, wd):
-                ttnn.deallocate(t)
-        Y = ttnn.concat(outs, dim=2, memory_config=DRAM)  # [1,1,npad,2048] fp32
-        for t in outs:
-            ttnn.deallocate(t)
+        if self.o.xp == "kernel":
+            Y = self.xpk.run(xg, plan, wt=w["xp_bank"])
+        else:
+            Y = self._xp_loop(w, xg, plan, f)
+        ttnn.deallocate(xg)
+        xg = None
         # combine: fp32 rows gathered as two bf16 halves (hi + lo) so the gather keeps ~16 mantissa bits
         yhi = ttnn.typecast(Y, ttnn.bfloat16)
         ylo = ttnn.typecast(ttnn.subtract(Y, ttnn.typecast(yhi, ttnn.float32)), ttnn.bfloat16)
@@ -415,9 +420,27 @@ class Prefill:
             y = ttnn.add(y, ttnn.multiply(part, wk), memory_config=DRAM)
         if rec is not None:
             rec["topk_ids"], rec["topk_w"], rec["router_logits"] = ids, wts, lg
-        for t in (xa, xrm, idx_t, xg, Y, yhi, ylo, *tabs, wt_t):
+        for t in (xa, xrm, idx_t, Y, yhi, ylo, *tabs, wt_t):
             ttnn.deallocate(t)
         return y
+
+    def _xp_loop(self, w, xg, plan, f):
+        """v0 routed experts: one ttnn matmul pair per active expert (standard-layout xp_gu / xp_dn)"""
+        outs = []
+        for e, r0, nr, n in plan:
+            a_ = ttnn.slice(xg, [0, 0, r0, 0], [1, 1, r0 + nr, H])
+            wg = ttnn.slice(w["xp_gu"], [0, e, 0, 0], [1, e + 1, H, 256])
+            h = ttnn.matmul(a_, wg, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+            ac = ttnn.multiply(ttnn.silu(ttnn.slice(h, [0, 0, 0, 0], [1, 1, nr, 128])),
+                               ttnn.slice(h, [0, 0, 0, 128], [1, 1, nr, 256]), dtype=ttnn.bfloat16)  # fmt: skip
+            wd = ttnn.slice(w["xp_dn"], [0, e, 0, 0], [1, e + 1, 128, H])
+            outs.append(ttnn.matmul(ac, wd, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM))
+            for t in (a_, wg, h, ac, wd):
+                ttnn.deallocate(t)
+        Y = ttnn.concat(outs, dim=2, memory_config=DRAM)  # [1,1,npad,2048] fp32
+        for t in outs:
+            ttnn.deallocate(t)
+        return Y
 
     # ---- PLE (layer 1), on local rows; ids of this chunk (host), r branch tensors
     def ple(self, r, ids, S, carry: Carry, rec=None):

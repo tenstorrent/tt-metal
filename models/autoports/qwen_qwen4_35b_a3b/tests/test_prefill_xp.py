@@ -65,6 +65,27 @@ def main():
     ok = True
     try:
         wt = bank_tensor(mesh, gus, dns)
+        # the on-device relayout (standard xp_gu / xp_dn -> bank layout) must give the same bytes
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import ExpertsToBank
+
+        def std(ts):
+            h = ttnn.from_torch(torch.stack([t.float() for t in ts])[:, None], dtype=ttnn.bfloat8_b,
+                                layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+            return ttnn.to_device(h, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        sgu, sdn = std(gus), std(dns)
+        t0 = time.time()
+        wt2 = ExpertsToBank(mesh)(sgu, sdn)
+        ttnn.synchronize_device(mesh)
+        t_conv = time.time() - t0
+        a0 = ttnn.to_torch(ttnn.get_device_tensors(wt)[1])
+        a1 = ttnn.to_torch(ttnn.get_device_tensors(wt2)[1])
+        same = bool(torch.equal(a0, a1))
+        res["relayout_equal"], res["relayout_s"] = same, t_conv
+        print(f"relayout to bank layout: equal {same} ({t_conv:.3f} s incl. compile)")
+        ok &= same
+        for t in (sgu, sdn, wt2):
+            ttnn.deallocate(t)
         xp = PfExperts(mesh, wt, mb=a.mb, fid=a.fid)
         ids = routes(a.S, g)
         plan, idx, _ = expert_plan(ids, a.S, (a.S + 127) // 128 * 128)

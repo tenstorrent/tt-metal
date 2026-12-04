@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""DRAM -> DRAM tile gather (kernels/prefill/pf_gather.cpp) between the decode weight layouts (bank-sharded Matvec /
+Experts tensors) and standard interleaved TILE tensors. Tables are built on the host once per weight shape and kept
+on device; a call costs one read + one write of the tiles.
+
+  experts_to_bank(...)  standard xp_gu / xp_dn -> the decode Experts bank layout (tt/mk/experts.py, ks 2)
+  matvec_to_std(...)    a decode Matvec's weight (mv.tile_src) -> standard [K, N] TILE (for the prefill matmuls)"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import torch
+
+import ttnn
+
+KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "prefill")
+NBANKS = 8
+BATCH = 16
+
+
+def word(t, i):
+    return (np.int64(t) << 28) | np.asarray(i, dtype=np.int64)
+
+
+def upload_table(mesh, src_words, dst_words):
+    e = np.stack([np.asarray(src_words, np.int64), np.asarray(dst_words, np.int64)], 1).reshape(-1)
+    t = torch.from_numpy(e.astype(np.uint32).view(np.int32)).reshape(1, -1)
+    return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+
+class Gather:
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, table, n_entries, page_bytes, tensors):
+        """tensors: up to 4 of (tensor, kind 0 interleaved | 1 bank-sharded, shard_pages); the last is the output"""
+        targs = []
+        for t, kind, shp in tensors:
+            targs += [t.buffer_address(), kind, shp]
+        targs += [0, 0, 1] * (4 - len(tensors))
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            e0, e1 = i * n_entries // nc, (i + 1) * n_entries // nc
+            rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
+        cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
+        kd = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, "pf_gather.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                     noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+        prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
+        ttnn.generic_op([table] + [t for t, _, _ in tensors], prog)
+        return tensors[-1][0]
+
+
+def experts_bank_words(E=256, kt=64, nt_gu=8, kt_d=4, nt_d=64):
+    """(src words, dst words) for xp_gu [E, 2048, 256] (tensor 0) + xp_dn [E, 128, 2048] (tensor 1) interleaved ->
+    the bank tensor (tensor 2; shard pages E * 96)"""
+    src, dst = [], []
+    sp = E * 96
+    for b in range(NBANKS):
+        j, h = b % 4, b // 4
+        i = np.arange(32)
+        e = np.arange(E)[:, None]
+        g = word(0, e * kt * nt_gu + (32 * h + i)[None] * nt_gu + j)
+        u = word(0, e * kt * nt_gu + (32 * h + i)[None] * nt_gu + 4 + j)
+        ii = np.arange(32)
+        nh, k, n4 = ii // 16, (ii % 16) // 4, ii % 4
+        d = word(1, e * kt_d * nt_d + k[None] * nt_d + (8 * b + 4 * nh + n4)[None])
+        s = np.concatenate([g, u, d], 1)  # [E, 96]
+        src.append(s.reshape(-1))
+        dst.append(word(2, b * sp + np.arange(E * 96)))
+    return np.concatenate(src), np.concatenate(dst)
+
+
+def bank_tensor_empty(mesh, E=256, dtype=ttnn.bfloat8_b):
+    rows = E * 96 * 32
+    spec = ttnn.ShardSpec(ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(NBANKS - 1, 0))]),
+                          [rows, 32], ttnn.ShardOrientation.ROW_MAJOR)  # fmt: skip
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, spec)
+    return ttnn.empty([1, 1, rows, NBANKS * 32], dtype, ttnn.TILE_LAYOUT, mesh, mc)
+
+
+class ExpertsToBank:
+    """standard xp_gu / xp_dn (DRAM interleaved TILE) -> a new decode-layout bank tensor"""
+
+    def __init__(self, mesh, E=256, page_bytes=1088, dtype=ttnn.bfloat8_b):
+        self.g = Gather(mesh)
+        self.E, self.pb, self.dtype = E, page_bytes, dtype
+        s, d = experts_bank_words(E)
+        self.n = len(s)
+        self.table = upload_table(mesh, s, d)
+
+    def __call__(self, gu, dn):
+        out = bank_tensor_empty(self.g.mesh, self.E, self.dtype)
+        return self.g.run(self.table, self.n, self.pb, [(gu, 0, 1), (dn, 0, 1), (out, 1, self.E * 96)])
+
+
+def matvec_words(mv):
+    """(src, dst) words: decode Matvec weight (tensor 0, bank-sharded, mv.shard_tiles) -> standard [kt*32, nt*32]
+    interleaved TILE (tensor 1, page k * nt + n)"""
+    ts = np.asarray(mv.tile_src, dtype=np.int64)
+    flat = np.nonzero(ts >= 0)[0]
+    return word(0, ts[flat]), word(1, flat)

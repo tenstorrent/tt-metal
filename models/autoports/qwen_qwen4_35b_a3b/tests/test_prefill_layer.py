@@ -71,7 +71,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0 = S): tests chunked continuation")
     ap.add_argument("--qsa", default="torch", choices=["torch", "device"])
     ap.add_argument("--out", default="")
-    ap.add_argument("--dense-fid", default="hifi2")
+    ap.add_argument("--dense-fid", default="hifi4")
+    ap.add_argument("--xp", default="kernel", choices=["kernel", "loop"])
     ap.add_argument("--gr-fid", default="hifi4")
     ap.add_argument("--router-fp32", action="store_true")
     a = ap.parse_args()
@@ -97,7 +98,7 @@ def main():
                 layers=[L],
                 head=False,
                 qsa=qsa,
-                opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32),
+                opts=PF.Opts(dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32, xp=a.xp),
             )
             load_s = time.time() - t0
             rec = {}
