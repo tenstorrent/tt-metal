@@ -461,6 +461,7 @@ def main():
         help="the stage wired as in layer.py build_qsa_layer (1x4 mesh, qkv matvec -> x, out -> o feed)",
     )
     ap.add_argument("--lcfg-cores", type=int, default=0, help="--layer-cfg: QSA on the first N row-major cores instead")
+    ap.add_argument("--x-split", type=int, default=1, help="--layer-cfg: x over the first N QSA cores (XL1 ncores)")
     ap.add_argument(
         "--kc-pages", type=int, default=None, help="builder: QsaMk CB_KC ring pages (default 32 at B=1, else 16)"
     )

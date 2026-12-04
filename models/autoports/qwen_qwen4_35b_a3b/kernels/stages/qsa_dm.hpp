@@ -68,7 +68,6 @@ struct DmArgs {
     uint32_t xsrc;  // NoC (x << 16 | y) of the core holding x tiles [x_tr, 32] fp32 at x_addr (L1)
     uint32_t x_tr;
     uint32_t x_tpc;  // 0: x on one core (xsrc); else x tiles split over stage cores 0.. (x_tpc tiles each, at x_addr)
-    uint32_t x_tpc;  // 0: x on one core (xsrc); else x tiles split over stage cores 0.. (x_tpc tiles each, at x_addr)
     uint32_t xw_sem, xw_target;  // core 0 waits semaphore xw_sem >= xw_target, then releases the owners (SEM_X)
     uint32_t osrc;               // NoC of the core receiving out tiles [o_tr, 32] bf16 (32 tiles at out_addr, L1)
     uint32_t o_tr, o_sem;        // ... then semaphore o_sem on that core += 1 from every owner core u < B
@@ -181,10 +180,6 @@ struct Ctx {
     uint64_t xin(uint32_t j, uint32_t u, uint32_t h) const {
         if (a.xsrc == 0) {
             return x.get_noc_addr(j, row_off32(u, h));
-        }
-        if (a.x_tpc != 0) {
-            const uint32_t c = j / a.x_tpc;
-            return core(c, a.x_addr + (j - c * a.x_tpc) * a.x_tr * 128 + row_off_tr(u, h, a.x_tr, 4));
         }
         if (a.x_tpc != 0) {
             const uint32_t c = j / a.x_tpc;
