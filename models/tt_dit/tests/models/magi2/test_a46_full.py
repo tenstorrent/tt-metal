@@ -322,7 +322,7 @@ def test_rowsplit_ab(mesh_device):
     from models.tt_dit.models.transformers.magi2 import router_kernel as rk
     from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 
-    arms = [a for a in os.environ.get("MAGI2_RS_AB", "").split(",") if a]
+    arms = [a for a in os.environ.get("MAGI2_RS_AB", "").replace("/", ",").split(",") if a]  # (/: sbatch --export)
     if not arms:
         pytest.skip("set MAGI2_RS_AB")
     ref_arm = os.environ.get("MAGI2_RS_REF", "")
