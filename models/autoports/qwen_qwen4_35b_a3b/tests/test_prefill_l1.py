@@ -4,7 +4,8 @@
 re-allocates its L1 at fixed addresses after prefill; cached program semaphores etc. must live in L1_SMALL or DRAM).
 Checks ttnn.get_memory_view(mesh, L1) before the first prefill call == after the first (compile) and the second call,
 on layers 0-3 (GDN, PLE, QSA with the device QSA stage) and a chunked call (chunk < prompt); and that DRAM bytes
-allocated after the later calls (carry.release()) == after the first (no per-call buffers survive run()).
+allocated after a repeated call (carry.release()) == after the first call of that chunk size (no per-call buffer
+survives run(); a new chunk size adds programs, whose kernel binaries live in DRAM).
 
   SNAPSHOT=1 tools/devjob.sh pf_l1 600 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_l1.py
 """
@@ -53,8 +54,10 @@ def main():
         ttnn.synchronize_device(mesh)
         v0 = view(mesh)
         print("L1 before:", v0)
-        d1 = None
-        for name, chunk in (("first call (compile)", 1024), ("second call", 1024), ("chunked call (512)", 512)):
+        dref = {}
+        calls = (("first call (compile)", 1024), ("second call", 1024), ("chunked call (512, compile)", 512),
+                 ("chunked call (512) again", 512))  # fmt: skip
+        for name, chunk in calls:
             carry, _ = pf.run(ids, chunk=chunk, logits=False, stream=stream)
             carry.release()
             ttnn.synchronize_device(mesh)
@@ -63,15 +66,15 @@ def main():
             ok &= same
             diff = {k: (v0.get(k), v[k]) for k in v if v0.get(k) != v[k]}
             print(f"L1 after {name}: equal {same}" + ("" if same else f"; changed {diff}"))
-            # DRAM: the first call creates the persistent caches (program cache, CCL semaphores, lazily built
-            # kernels); later calls (after carry.release()) must leave DRAM as the first call left it (no per-call leak)
+            # DRAM: the first call of a chunk shape creates persistent caches (programs incl. their DRAM kernel
+            # binaries, CCL semaphores, lazily built kernels); a repeat (after carry.release()) must leave DRAM as the
+            # first call of that shape left it (no per-call leak)
             d = view(mesh, ttnn.BufferType.DRAM)
-            if d1 is None:
-                d1 = d
-            else:
+            d1 = dref.setdefault(chunk, d)
+            if d1 is not d:
                 dsame = {k: d[k] for k in d if "allocated" in k} == {k: d1[k] for k in d1 if "allocated" in k}
                 ok &= dsame
-                print(f"DRAM allocated after {name} == after the first call: {dsame}"
+                print(f"DRAM allocated after {name} == after the first call of chunk {chunk}: {dsame}"
                       + ("" if dsame else f" ({d1.get('total_bytes_allocated_per_bank')} -> "
                                           f"{d.get('total_bytes_allocated_per_bank')})"))  # fmt: skip
     finally:
