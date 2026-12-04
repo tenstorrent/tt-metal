@@ -58,3 +58,13 @@ the new rc; after the cap (exit 3) report what is done instead and name the rest
   Likely end 21:20-21:45 PST. wake1267.sh still probes runs/4645/chain1267.rc. tp-commit --check listed none of ours.
 - The model-card and sources lines are already in table-notes.txt (lines 10-27), so TABLE.txt carries them.
 - The final wake's steps are unchanged (see "Left for the final wake" above). Budget left at 20:52 PST: about $17.
+
+## Final state at 21:25 PST 12-03 (run 4699): task finished
+- chain1267 (runs/4645) ended 0 at 21:03 PST: cpu1344 complete (record.json, r3.mp4, frames; final latents sha256
+  2166e4f29bdc09f6), `read all` exit 0, TABLE.txt 187 lines.
+- Verdicts by RULE.txt: B (1344x768 x 39 frames) SAME AS THE AUTHORS' CODE on all five lines (lossless); on the served
+  export line 5b reads differs in the leaves window (Q 4.45 CPU / 2.87 device, quotient 1.55 against 1.5; thin: an open
+  point). A (448x256 x 124 frames) DIFFERS on lines 1 and 2 (unchanged). VBench: device not worse on both sizes.
+- CONCLUSION.txt written (sha256 4cb7fab345219ab5...) in /home/smarton/fasth3/private/lx-fl-cpu/. Stills and crops of B
+  looked at: clean and alike on both sides.
+- Nothing of this task runs (ttp detach --list: all three jobs ended). Hand-off `done`, no_push.
