@@ -159,6 +159,13 @@ void MeshCommandQueueBase::drain_held_workloads_nolock() {
     held_workloads_.clear();
 }
 
+void MeshCommandQueueBase::take_held_workloads_nolock(std::vector<program_cache::detail::CachedProgramFactory>& into) {
+    for (auto& h : held_workloads_) {
+        into.push_back(std::move(h.workload));
+    }
+    held_workloads_.clear();
+}
+
 void MeshCommandQueueBase::release_all_held_workloads_nolock() { held_workloads_.clear(); }
 
 void MeshCommandQueueBase::wait_for_held_workloads_nolock() { this->finish_nolock(); }

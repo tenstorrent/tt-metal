@@ -264,10 +264,13 @@ public:
     // Before a sub-device manager switch or a quiesce, with lock_api_function_() held: waits for every held workload
     // and releases it.
     void drain_held_workloads_nolock();
-    // At close, with lock_api_function_() held: releases every held workload without waiting.
-    void release_all_held_workloads_nolock();
+    // At close, with lock_api_function_() held: moves every held workload into `into`, without waiting for it or
+    // freeing it.
+    void take_held_workloads_nolock(std::vector<program_cache::detail::CachedProgramFactory>& into);
 
 protected:
+    // With lock_api_function_() held: releases every held workload without waiting, for a queue that runs nothing.
+    void release_all_held_workloads_nolock();
     // Called with lock_api_function_() held, right before this queue enqueues a workload on `sub_device_id`. Records a
     // completion event on that sub-device only for the workloads held on it: the new workload's go signal already
     // waits for them, so the event delays nothing that would otherwise run.
@@ -275,8 +278,9 @@ protected:
     // Called with lock_api_function_() held. Releases the held workloads whose recorded completion has passed, and
     // those on `finished_sub_device_ids`, the sub-devices a finish() has just waited for.
     void release_held_workloads_nolock(ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
-    // For drain_held_workloads_nolock: waits until the device has finished every workload enqueued on this queue, and
-    // on a mesh that spans hosts, until every host has. finish_nolock() by default.
+    // For drain_held_workloads_nolock: waits until the device has finished every workload enqueued on this queue, on
+    // every sub-device of the active manager, and on a mesh that spans hosts, until every host has. finish_nolock() by
+    // default.
     virtual void wait_for_held_workloads_nolock();
     // Whether the hosts of this mesh allocate in lockstep, so only finish() and the drains, after a cross-host barrier,
     // release.

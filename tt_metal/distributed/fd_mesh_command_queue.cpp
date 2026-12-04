@@ -907,7 +907,7 @@ void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
 }
 
 void FDMeshCommandQueue::wait_for_held_workloads_nolock() {
-    this->finish_nolock();
+    this->finish_nolock(mesh_device_->get_sub_device_ids());
     if (spans_hosts()) {
         active_distributed_context_->barrier();
     }

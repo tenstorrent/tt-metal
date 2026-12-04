@@ -20,6 +20,7 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1237,10 +1238,12 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         }
 
         {
-            // Nothing allocates on this mesh after it closes, and waiting for the device could hang if it has failed.
+            // Not freed here: the queue destructors below first wait for in-flight work, and freeing buffers while the
+            // devices are still initialized hangs on multihost meshes using the hybrid allocator (see the program cache
+            // below).
             auto lock = lock_api();
             for (auto& command_queue : mesh_command_queues_) {
-                command_queue->release_all_held_workloads_nolock();
+                command_queue->take_held_workloads_nolock(closed_held_workloads_);
             }
         }
         mesh_command_queues_.clear();
