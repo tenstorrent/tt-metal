@@ -1,0 +1,114 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Per-program launch cost of qmk programs: N back-to-back generic_ops of one program in one trace, replayed; µs per
+program = replay time / N. Variants: cores, RISCs, kernel text (PAD nops), runtime args per core (NRT), CBs per core.
+Run: python tests/time_mk_boundary.py [variant ...]  (device: via tools/devjob.sh)"""
+
+from __future__ import annotations
+
+import sys
+import time
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import open_mesh
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, MkBuilder, Stage
+
+
+class Noop(Stage):
+    headers = ("stages/noop.hpp",)
+
+    def __init__(self, name, *, all_cores=True, riscs=("br", "nc", "tr"), pad=0, nrt=0, ncb=1, kernels=1):
+        self.name, self.all, self.riscs, self.pad, self.nrt, self.ncb, self.k = (
+            name,
+            all_cores,
+            riscs,
+            pad,
+            nrt,
+            ncb,
+            kernels,
+        )
+
+    def setup(self, b):
+        gx, gy = b.grid
+        rest = [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in set(b.rect_cores)]
+        self.roles = ["readers"]
+        if self.all:
+            b.role("wk", rest)
+            self.roles.append("wk")
+        else:
+            self.roles = ["wk"]
+            b.role("wk", rest[:1])
+        cores = [c for r in self.roles for c in b.roles[r]]
+        self.cbs = [b.cb(("noop", i), cores, "bf16", 2) for i in range(self.ncb)]
+        self.ts = [b.l1_sharded(cores[:1], [1, 32], "u32") for _ in range(2)]  # generic_op wants >= 2 io tensors
+
+    def tensors(self):
+        return self.ts
+
+    def calls(self, b):
+        out = []
+        for r in self.roles:
+            for risc in self.riscs:
+                for _ in range(self.k):
+                    out.append(
+                        Call(
+                            r,
+                            risc,
+                            "noop",
+                            dict(
+                                PAD=self.pad,
+                                NRT=self.nrt if risc != "tr" else 0,
+                                HW_A=self.cbs[0],
+                                HW_B=self.cbs[0],
+                                HW_OUT=self.cbs[0],
+                            ),
+                            rt=(lambda chip, core: list(range(self.nrt))) if risc != "tr" and self.nrt else None,
+                        )
+                    )
+        return out
+
+
+VARIANTS = {
+    "one_core_nc": dict(all_cores=False, riscs=("nc",)),
+    "all_nc": dict(riscs=("nc",)),
+    "all_3risc": dict(),
+    "all_3risc_rt64": dict(nrt=64),
+    "all_3risc_rt256": dict(nrt=256),
+    "all_3risc_cb16": dict(ncb=16),
+    "all_3risc_cb32": dict(ncb=32),
+    "all_3risc_pad2k": dict(pad=2000),
+    "all_3risc_pad6k": dict(pad=6000),
+}
+
+
+def time_variant(mesh, kw, n=20, iters=20):
+    b = MkBuilder(mesh)
+    b.add(Noop("noop", **kw))
+    prog = b.build()
+    prog.run()
+    ttnn.synchronize_device(mesh)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    for _ in range(n):
+        prog.run()
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh)
+    dt = (time.perf_counter() - t0) / iters / n * 1e6
+    ttnn.release_trace(mesh, tid)
+    return dt
+
+
+def main(names):
+    mesh = open_mesh(trace_region_size=64 << 20)
+    try:
+        for nm in names or list(VARIANTS):
+            print(f"BOUNDARY {nm}: {time_variant(mesh, VARIANTS[nm]):.1f} us/program", flush=True)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

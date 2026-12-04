@@ -25,6 +25,7 @@ class AliasCheck(Stage):
         self.b = b.cb("al_b", [CORE], "fp32", 1, alias="grp")  # 4 KB
         self.c = b.cb("al_c", [CORE], "bf16", 2)  # not aliased
         self.out = b.l1_sharded([CORE], [1, 32], "u32")
+        self.pad = b.l1_sharded([CORE], [1, 32], "u32")  # generic_op wants >= 2 io tensors
 
     def calls(self, b):
         addr = self.out.buffer_address()
@@ -32,7 +33,7 @@ class AliasCheck(Stage):
                      rt=lambda chip, core: [addr])]  # fmt: skip
 
     def tensors(self):
-        return [self.out]
+        return [self.out, self.pad]
 
 
 def test_cb_alias():
