@@ -2360,15 +2360,18 @@ def _into(fk, g):
     return go
 
 
+@pytest.mark.parametrize("loc", ["0", "1"])
 @pytest.mark.parametrize("capture", ["1", "0"])
 @pytest.mark.parametrize("cap", [None, "2048"])
 @pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048)])
-def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, cap):
+def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture, cap, loc):
     """lever 1 (PONE_STORE_REBUILD_TRACE=1): BlockKeyCache.warm_rebuild_trace captures ONE group piece per owner group (K gathers of
     the slab pages -> TP / SP gathers into persistent outputs -> bf16 typecast, untilize, embedding with the persistent sel table,
     bfp8 typecast (outputs kept) -> copy_multi with the persistent cid table); rebuild_all then uploads a group's sel once and replays a
     piece with its pids + cid (no eager piece, nothing allocated): every owner's rows of entries [start / r, h / r) EXACTLY as the eager
-    rebuild_all; free releases the traces"""
+    rebuild_all; free releases the traces. loc=1 (lever 3, PONE_STORE_REBUILD_KEYS_LOCALSEL): the select + bfp8 typecast on each mesh
+    row's K P entries BEFORE the SP gather (constant sel, a group's source base table once a bind instead of its sel): the same rows
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
@@ -2378,6 +2381,7 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
     monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
     monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
     monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", capture)
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
     if cap is None:
         monkeypatch.delenv("PONE_STORE_REBUILD_KEY_CAP", raising=False)
     else:
@@ -2407,6 +2411,9 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
             assert groups == ([(2, 8, 14), (20,)] if cap is None else [(2, 8), (14,), (20,)]), groups
             nkeep = 6 if capture == "1" else 0
             assert all(len(tr["keep"]) == nkeep for tr in kb._trs.values()) and kb.trace_bytes_per_chip() > 0
+            assert all(("sbase" in tr) == (loc == "1") and tr["loc"] == (loc == "1") for tr in kb._trs.values())
+            for tr in kb._trs.values():  # (lever 3: the sel spans every SP row's block of the K P local entries)
+                assert int(tr["sel"].shape[-1]) == tr["K"] * tr["P"] // (1 if loc == "1" else ROWS)
         st.attach_key_block(kb)
         store_api.install(st)
         st.bind(b, None, 0, 8 * S)
@@ -2452,6 +2459,130 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
             a, bb = got["0"][L][k].reshape(-1, 128), got["1"][L][k].reshape(-1, 128)
             rows = row[q == k[0]]
             assert torch.equal(a[rows], bb[rows]), (L, k)
+
+
+@pytest.mark.parametrize("loc", ["0", "1"])
+@pytest.mark.parametrize("h", [3072, 6144 + 512])
+def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc):
+    """served boot (coordinator 12-04, g4e trackgate F-S10: no program may be built after a capture): warm_rebuild_trace(capture=False)
+    allocates every persistent buffer and builds every program (eager warm) but captures nothing; a bind before the capture (a warm-up
+    request) rebuilds EAGERLY on the same tables (exact, nothing left allocated); store.capture_rebuild_traces() (after rel7's last
+    capture) then captures every piece: the KV capture allocates nothing, the key captures only their kept op outputs; idempotent;
+    later binds replay (exact). loc=1: the same with lever 3."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_TRACE_PIECE", "2048")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
+    monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    tst, rec = _trace_emu(fk, monkeypatch)
+    monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_runs", rec(PS.copy_runs))
+    monkeypatch.setattr(PS, "copy_multi", rec(PS.copy_multi))
+    for nm in ("typecast", "to_layout", "reshape", "embedding"):
+        monkeypatch.setattr(fk, nm, rec(getattr(fk, nm)))
+    g_tp, g_sp = (lambda t: all_gather(t, 2, 1)), _fake_bcast_sp(fk)
+    U, b, S = 2, 5, 1024
+    LS = (2, 8, 14, 20)
+
+    def snap(kvc, kb):
+        return (
+            {L: {k: v.clone() for k, v in kvc.view(L).d.items()} for L in LS},
+            {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf},
+        )
+
+    def wipe(kvc, kb):
+        for v in [kvc.view(L) for L in LS] + [kb.view(L) for L in kb.buf]:
+            for k in v.d:
+                v.d[k].fill_(SENT)
+
+    got = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("PONE_STORE_REBUILD_TRACE", on)
+        d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+        st = PS.PagedPStore(d, chunk_sizes=(S,))
+        kvc = PV.KVCache(st)
+        kvc.set_broadcast(g_sp)
+        kvc.set_broadcast_out(rec(_into(fk, g_sp)))
+        kvc.warm()
+        kvc.warm_rebuild_all()
+        kb = PV.BlockKeyCache(st, S, 8192)
+        kb.set_gathers(g_tp, g_sp)
+        kb.set_gathers_out(rec(_into(fk, g_tp)), rec(_into(fk, g_sp)))
+        kb.warm()
+        kb.warm_rebuild_all()
+        if on == "1":
+            kvc.warm_rebuild_trace(capture=False)
+            kb.warm_rebuild_trace(capture=False)
+            assert not tst["traces"] and "tid" not in kvc._tr and kb._trs
+            assert all("tid" not in tr and not tr["keep"] for tr in kb._trs.values())
+        st.attach_kv_cache(kvc)
+        st.attach_key_block(kb)
+        store_api.install(st)
+        st.bind(b, None, 0, 8 * S)
+        for lo in range(0, 8 * S, S):
+            st.chunk(lo, lo + S, S)
+            for L in LS:
+                r = PS.SRC_RATIO[L]
+                t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+                store_api.publish(("latents", L), t, lo, lo + S)
+                fk.deallocate(t)
+                t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+                store_api.publish(("keys", L), t, lo, lo + S)
+                fk.deallocate(t)
+        st.finish()
+        wipe(kvc, kb)
+        live = set(fk.live)
+        st.bind(b, None, h, 8 * S)  # (on: a warm-up bind BEFORE the capture: the pieces run eagerly)
+        sf = st.finish()
+        assert set(fk.live) == live
+        npc = sf["rebuild_kv_pieces"] + sf["rebuild_key_pieces"]
+        if on == "1":
+            assert sf.get("rebuild_eager_pieces", 0) == npc and not tst["replays"], (sf, tst["replays"])
+        got[on] = snap(kvc, kb)
+        if on == "0":
+            continue
+        # (rel7's warm-up and captures happen here; then the late capture)
+        live0 = set(fk.live)
+        n = st.capture_rebuild_traces()
+        assert n == 1 + len(kb._trs) and "tid" in kvc._tr and all("tid" in tr for tr in kb._trs.values())
+        keep = {t.buf.uid for tr in kb._trs.values() for t in tr["keep"]}
+        assert (
+            set(fk.live) - live0 == keep and len(keep) > 0
+        )  # (the KV capture allocates nothing; the keys only their kept outputs)
+        assert st.capture_rebuild_traces() == 0  # (idempotent)
+        wipe(kvc, kb)
+        r0 = len(tst["replays"])
+        live = set(fk.live)
+        st.bind(b, None, h, 8 * S)
+        sf = st.finish()
+        assert set(fk.live) == live
+        assert not sf.get("rebuild_eager_pieces", 0) and len(tst["replays"]) - r0 == npc, (sf, len(tst["replays"]) - r0)
+        got["1r"] = snap(kvc, kb)
+        kb.free()
+        kvc.free()
+        assert not tst["traces"]
+        store_api.install(None)
+    for L in LS:
+        for k in got["0"][0][L]:
+            for arm in ("1", "1r"):
+                assert torch.equal(got["0"][0][L][k], got[arm][0][L][k]), (arm, "kv", L, k)
+    for L in got["0"][1]:
+        r = PS.SRC_RATIO[L]
+        q, row = PV.block_rows(torch.arange(h // r), S, ROWS, r)
+        for k in got["0"][1][L]:
+            rows = row[q == k[0]]
+            for arm in ("1", "1r"):
+                a, bb = got["0"][1][L][k].reshape(-1, 128), got[arm][1][L][k].reshape(-1, 128)
+                assert torch.equal(a[rows], bb[rows]), (arm, "keys", L, k)
 
 
 @pytest.mark.parametrize("h,start", [(3072, 0), (6144 + 512, 0), (6144 + 512, 2048), (8192, 6144)])
@@ -3237,8 +3368,8 @@ def test_bind_rebuild_failure_unbinds(fk, monkeypatch):
 def _fake_copy_multi(fk):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
 
-    def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
-        _need(src, ids, *dsts)
+    def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024, sbase=None):
+        _need(src, ids, *dsts, *([sbase] if sbase is not None else []))
         K, W = len(dsts), int(W)
         N = K * W
         assert int(ids.shape[-1]) == PS.HDR + 2 * N
@@ -3248,6 +3379,8 @@ def _fake_copy_multi(fk):
         for key in src.d:
             w = ids.d[key].reshape(-1).long()
             sids, dids = w[PS.HDR : PS.HDR + N], w[PS.HDR + N : PS.HDR + 2 * N]
+            if sbase is not None:  # (lever 3: this chip's source base, word 0)
+                sids = sids + int(sbase.d[key].reshape(-1)[0])
             S_ = _pages(src.d[key]) if tiles else src.d[key].reshape(-1, src.d[key].shape[-1])
             for k, t in enumerate(dsts):
                 dk_, sk = dids[k * W : (k + 1) * W], sids[k * W : (k + 1) * W]

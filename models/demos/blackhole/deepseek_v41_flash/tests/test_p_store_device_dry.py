@@ -731,6 +731,31 @@ ARMS = [
         ),
         id="view-kblock-rebuild-rbatch-trace",
     ),
+    # (lever 3, coordinator 12-04 'option 1': the traced key pieces select before the SP gather)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_REBUILD_SEL="1",
+            PONE_STORE_REBUILD_TRACE="1",
+            PONE_STORE_REBUILD_KEYS_LOCALSEL="1",
+        ),
+        id="view-kblock-rebuild-rbatch-trace-loc",
+    ),
+    # (the served boot's order, coordinator 12-04 g4e trackgate: the rebuild pieces warmed early, captured after P's programs)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_REBUILD_SEL="1",
+            PONE_STORE_REBUILD_TRACE="1",
+            PSTORE_RTRACE_LATE="1",
+            **_RS,
+        ),
+        id="view-kblock-rebuild-rbatch-trace-late",
+    ),
     # (step 0, coordinator 12-04: rebuild_all's sel tables precomputed at warm_rebuild_all)
     pytest.param(
         dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PONE_STORE_REBUILD_SEL="1"),
@@ -858,6 +883,11 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         if mod.RTRACE:  # (lever 1: the captured pieces' persistent bytes; the rebuild ran as replays)
             tm = res["rebuild_trace_mib_per_chip"]
             assert tm["kv"] > 0 and tm["keys"] > 0 and any(c[0] == "replay" for c in dk.calls), (tm, dk.calls[-5:])
+            if (
+                mod.RTRACE_LATE
+            ):  # (late captures: every piece captured once after P's programs; the ring-load bind before ran eagerly)
+                lt = res["rebuild_trace_late"]
+                assert lt["captures"] >= 2 and lt["again"] == 0 and lt["eager_pieces_before"] >= 1, lt
     if mod.CROPE:
         assert sorted(res["crope_rows_equal"]) == ["1", "2"]
     if mod.PERSIZE:
@@ -995,7 +1025,7 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
 
 
 # ==================================================================================================== the rebuild timing test (coordinator 12-04)
-@pytest.mark.parametrize("trace", ["0", "1"])
+@pytest.mark.parametrize("trace", ["0", "1", "loc", "late"])
 def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
     """test_p_store_rebuild_time (P not loaded) runs through on the fake device: every h, both kinds' rebuild_all (reps), the bind at h,
     both op-timer passes (host; a sync around every op), its JSON; the wrapped ops are unwrapped afterwards"""
@@ -1006,7 +1036,11 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
         PSTORE_MODE="device", PSTORE_OUT=str(tmp_path), PSTORE_RB_HS="2048,4096", PSTORE_CHUNK="1024", PSTORE_REPS="3"
     )
     env["PONE_STORE_REBUILD_SEL"] = "1"  # (step 0: the G1 timing runs with it)
-    env["PONE_STORE_REBUILD_TRACE"] = trace
+    env["PONE_STORE_REBUILD_TRACE"] = "1" if trace in ("loc", "late") else trace
+    env["PONE_STORE_REBUILD_KEYS_LOCALSEL"] = "1" if trace == "loc" else "0"  # (lever 3)
+    env["PSTORE_RTRACE_LATE"] = "1" if trace == "late" else "0"  # (the served boot's late captures)
+    late = trace == "late"
+    trace = env["PONE_STORE_REBUILD_TRACE"]
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     mod = _load(monkeypatch, "rbtime")
@@ -1031,3 +1065,4 @@ def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path, trace):
         if trace == "0":
             assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r
     assert ("trace_mib_per_chip" in res) == (trace == "1"), res.keys()
+    assert ("rebuild_trace_late_captures" in res) == late, res.keys()

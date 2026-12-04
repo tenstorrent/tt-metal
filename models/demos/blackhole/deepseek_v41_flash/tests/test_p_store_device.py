@@ -75,6 +75,9 @@ LOAD_NL = int(os.environ.get("PSTORE_LOAD_NL", "0")) or None
 RBATCH = os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
 # rebuild lever 1: the rebuild at bind replays captured pieces (warm_rebuild_trace after warm_rebuild_all; needs RBATCH)
 RTRACE = os.environ.get("PONE_STORE_REBUILD_TRACE", "0") == "1"
+# (the served boot's order, coordinator 12-04 g4e trackgate: warm_rebuild_trace(capture=False) here, store.capture_rebuild_traces() after P's
+# runs built their programs (before the timed resume bind); the RINGLOAD arm's bind at h before it rebuilds EAGERLY on the same tables)
+RTRACE_LATE = os.environ.get("PSTORE_RTRACE_LATE", "0") == "1"
 # one chunk captured as a trace (P.21's ceiling method, tt/perf_trace.py) slab vs paged: does any per-chunk store work survive traces?
 TRACED_LAT = (
     os.environ.get("PSTORE_TRACED_LAT", "0") == "1"
@@ -619,7 +622,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 kvcache.warm_rebuild_all()
             if RTRACE:
                 kvcache.set_broadcast_out(lambda t, out: pccl1.all_gather(t, 2, SP1, out=out))
-                kvcache.warm_rebuild_trace()
+                kvcache.warm_rebuild_trace(capture=not RTRACE_LATE)
     kblock = None
     if (
         KBLOCK and d.index_owner
@@ -642,7 +645,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                     lambda t, out: pccl2.all_gather(t, 2, TP2, out=out),
                     lambda t, out: pccl2.all_gather(t, 2, SP2, out=out),
                 )
-                kblock.warm_rebuild_trace()
+                kblock.warm_rebuild_trace(capture=not RTRACE_LATE)
     kb_other = None
     if PERSIZE and kblock is not None:  # (the other lane's cache: built, warmed as the backend does, attached last)
         kb_other = PVB.BlockKeyCache(store, OTHER, MAXSEQ, sizes=(OTHER,))
@@ -657,7 +660,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                     lambda t, out: pccl2.all_gather(t, 2, TP2, out=out),
                     lambda t, out: pccl2.all_gather(t, 2, SP2, out=out),
                 )
-                kb_other.warm_rebuild_trace()
+                kb_other.warm_rebuild_trace(capture=not RTRACE_LATE)
     if RTRACE and kvcache is not None and kblock is not None:
         res["rebuild_trace_mib_per_chip"] = dict(
             kv=round(kvcache.trace_bytes_per_chip() / 2**20, 2),
@@ -1046,6 +1049,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         # (a RESUME bind at h, as serving does: a fresh bind at 0 would drop the user's switch halos (12-03 review fix); it rebuilds
         # the attached views, their gathers set above)
         store.bind(USER, None, h, NTOK, tag=RTAG)
+        eager_ld = int(
+            store.stats.get("rebuild_eager_pieces", 0)
+        )  # (RTRACE_LATE: this bind's pieces ran eagerly, before the captures)
         ld.warm(sb.window[LAYERS[0]].ring.t)
         if LBATCH:
             store.warm_load_batch(sb.window[LAYERS[0]].ring.t)
@@ -1467,6 +1473,19 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             ttnn.deallocate(jt)
         store.finish()
         model.sync()
+        if (
+            RTRACE and RTRACE_LATE
+        ):  # (the late captures: after P's programs; the bind at h above ran the pieces eagerly)
+            n_cap = store.capture_rebuild_traces()
+            model.sync()
+            res["rebuild_trace_late"] = dict(
+                captures=n_cap, eager_pieces_before=eager_ld, again=store.capture_rebuild_traces()
+            )
+            res["rebuild_trace_mib_per_chip"] = dict(
+                kv=round(kvcache.trace_bytes_per_chip() / 2**20, 2),
+                keys=round(kblock.trace_bytes_per_chip() / 2**20, 2),
+            )
+            logger.info(f"PSTORE {ID}: late rebuild captures {res['rebuild_trace_late']}")
         t_rb = time.perf_counter()
         store.bind(USER, None, h, NTOK)  # (the resume: rebuild_views)
         model.sync()
@@ -1867,21 +1886,32 @@ def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
     kb.warm_rebuild_all()
     if RTRACE:  # (lever 1: the captured pieces; their persistent bytes reported)
         kv.set_broadcast_out(lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out))
-        kv.warm_rebuild_trace()
+        kv.warm_rebuild_trace(capture=not RTRACE_LATE)
         kb.set_gathers_out(
             lambda t, out: pccl.all_gather(t, 2, TP_AXIS, out=out),
             lambda t, out: pccl.all_gather(t, 2, SP_AXIS, out=out),
         )
-        kb.warm_rebuild_trace()
+        kb.warm_rebuild_trace(capture=not RTRACE_LATE)
     store.attach_kv_cache(kv)
     store.attach_key_block(kb)
+    n_late = store.capture_rebuild_traces() if RTRACE and RTRACE_LATE else None  # (the served boot's late captures)
 
     def sync():
         ttnn.synchronize_device(mesh_device)
 
     sync()
     res = dict(chunk=CHUNK, maxseq=maxseq, hs=RB_HS, user=USER, setup_s=round(time.time() - t0, 1), by_h={})
-    res["flags"] = {k: os.environ.get(k, "0") for k in ("PONE_STORE_REBUILD_SEL", "PONE_STORE_REBUILD_TRACE")}
+    if n_late is not None:
+        res["rebuild_trace_late_captures"] = n_late
+    res["flags"] = {
+        k: os.environ.get(k, "0")
+        for k in (
+            "PONE_STORE_REBUILD_SEL",
+            "PONE_STORE_REBUILD_TRACE",
+            "PONE_STORE_REBUILD_KEYS_LOCALSEL",
+            "PSTORE_RTRACE_LATE",
+        )
+    }
     if RTRACE:
         res["trace_mib_per_chip"] = dict(
             kv=round(kv.trace_bytes_per_chip() / 2**20, 2), keys=round(kb.trace_bytes_per_chip() / 2**20, 2)

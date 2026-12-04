@@ -112,6 +112,17 @@ def rebuild_capture_on() -> bool:
     return os.environ.get("PONE_STORE_REBUILD_CAPTURE", "1") == "1"
 
 
+def rebuild_keys_localsel_on() -> bool:
+    """PONE_STORE_REBUILD_KEYS_LOCALSEL=1 (rebuild lever 3, coordinator 12-04 'option 1'; default off; with PONE_STORE_REBUILD_TRACE=1):
+    a traced key piece selects BEFORE the SP gather: every mesh row turns its TP-gathered K P entries into every SP row's block
+    (bf16 typecast, untilize, embedding with a CONSTANT sel table, bfp8 typecast: K P rows instead of sp K P), the SP gather then
+    moves those bfp8 tiles (the same bytes as today's gather), and each chip copies block (the user's mesh row, its own row) through
+    a per-group source base table (one h2d a group a bind, as today's sel)."""
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_KEYS_LOCALSEL", "0") == "1"
+
+
 def rebuild_pieces(largest: int) -> list:
     """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
     set each, warmed)."""
@@ -625,12 +636,14 @@ class KVCache:
         P, R = self._tr["P"], int(self.store.rows)
         return P * 4 + P * ROW_B * (1 + R) + (self._tr["runs"].shape[-1]) * 4
 
-    def warm_rebuild_trace(self, P=None):
+    def warm_rebuild_trace(self, P=None, capture=True):
         """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured rebuild piece of P rows (PONE_STORE_REBUILD_TRACE_PIECE, default 8192), its
         buffers persistent and allocated here (before rel7's first capture): the pool-row ids ([1, P] a chip, the user's row's; SKIP
         elsewhere), the staging, the mesh gather's output and copy_runs' device runs table. The piece runs eagerly once (every program
         built), then is captured; rebuild_all then fills the tables (two h2d) and replays it a piece. Size a chip: P x 512 B x
-        (1 + mesh rows) (P 8192, 4 rows: 21 MB)."""
+        (1 + mesh rows) (P 8192, 4 rows: 21 MB). ``capture=False`` (served boot, coordinator 12-04 g4e trackgate): buffers + the eager
+        warm only; capture_rebuild_trace() captures later, after rel7's LAST capture (no program may be built after a capture).
+        """
         import os
 
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR, RUNS_MAX, runs_table
@@ -657,11 +670,21 @@ class KVCache:
         ttnn.copy_host_to_device_tensor(st._host(runs_table([]), dims=(None, None)), tr["runs"])
         self._tr = tr
         self._tr_body()  # (eager: every program of the piece built; SKIP ids, no runs: nothing written to the views)
-        if rebuild_capture_on():
-            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-            self._tr_body()
-            ttnn.end_trace_capture(st.md, tid, cq_id=0)
-            tr["tid"] = tid
+        if capture:
+            self.capture_rebuild_trace()
+
+    def capture_rebuild_trace(self):
+        """the warmed piece captured (idempotent; nothing with PONE_STORE_REBUILD_CAPTURE=0). The served boot calls it after rel7's last
+        capture: the piece's programs were built by warm_rebuild_trace, so the capture builds none and allocates nothing (KV: no ttnn
+        op output). -> captures made"""
+        ttnn, st, tr = self.ttnn, self.store, self._tr
+        if tr is None or "tid" in tr or not rebuild_capture_on():
+            return 0
+        tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+        self._tr_body()
+        ttnn.end_trace_capture(st.md, tid, cq_id=0)
+        tr["tid"] = tid
+        return 1
 
     def _tr_body(self):
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
@@ -692,8 +715,9 @@ class KVCache:
             ttnn.copy_host_to_device_tensor(st._host_rep(runs_table(runs, RUNS_MAX)), tr["runs"])
             if "tid" in tr:
                 ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
-            else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly, on the same tables)
+            else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): the same ops eagerly)
                 self._tr_body()
+                st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
             pieces += 1
             yield pieces
 
@@ -1191,17 +1215,19 @@ class BlockKeyCache:
 
         ttnn, n = self.ttnn, 0
         for tr in self._trs.values():
-            for t in [tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs")] + tr["keep"]:
+            for t in [tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs", "sbase") if k in tr] + tr["keep"]:
                 v = math.prod(int(x) for x in t.shape)
                 n += v * 2 if t.dtype == ttnn.bfloat16 else v * 4 if t.dtype == ttnn.uint32 else v * 1088 // 1024
         return n
 
-    def warm_rebuild_trace(self):
+    def warm_rebuild_trace(self, capture=True):
         """PONE_STORE_REBUILD_TRACE=1 (lever 1): ONE captured group piece per owner group of rebuild_all (a ratio's owners, cap'd groups)
         at P entries an owner (_trace_key_piece), its buffers persistent and allocated here (before rel7's first capture): the slab
         page ids (pids [1, K npg] a chip), the selection table (sel: the bind's mesh row's, h2d once a bind), copy_multi's table
         (cid), the staging and both gathers' outputs, and the captured ttnn ops' outputs (bf16 typecast, untilize, embedding, bfp8
-        typecast: kept for the trace's life). Each piece runs eagerly once (programs), then is captured."""
+        typecast: kept for the trace's life). Each piece runs eagerly once (programs), then is captured. ``capture=False`` (served
+        boot, coordinator 12-04 g4e trackgate): buffers + the eager warm only; capture_rebuild_trace() captures after rel7's LAST
+        capture (no program may be built after a capture)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
 
         ttnn, st = self.ttnn, self.store
@@ -1217,13 +1243,23 @@ class BlockKeyCache:
                 K = len(Ls)
                 npg = P // cols // 32 * TILES_W
                 n_out = P // R // 32 * TILES_W
-                tr = dict(r=int(r), P=P, K=K, Ls=Ls, keep=[])
+                loc = rebuild_keys_localsel_on()
+                tr = dict(r=int(r), P=P, K=K, Ls=Ls, keep=[], loc=loc)
                 tr["pids"] = ttnn.allocate_tensor_on_device(
                     ttnn.Shape([1, K * npg]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
                 )
+                # (lever 3: sel = every SP row's block of the local K P entries, constant; else the bind's mesh row's block)
                 tr["sel"] = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([1, K * (P // self.sp)]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+                    ttnn.Shape([1, K * P if loc else K * (P // self.sp)]),
+                    ttnn.uint32,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    st.md,
+                    dram,
                 )
+                if loc:  # (copy_multi's per-chip source base: block (the bind's mesh row, this chip's row); h2d a bind)
+                    tr["sbase"] = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 16]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
+                    )
                 tr["cid"] = ttnn.allocate_tensor_on_device(
                     ttnn.Shape([1, HDR + 2 * K * n_out]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, st.md, dram
                 )
@@ -1242,16 +1278,34 @@ class BlockKeyCache:
                 ttnn.copy_host_to_device_tensor(
                     st._host(self._cid_host(Ls, 0, P, warm=True), dims=(None, None)), tr["cid"]
                 )
-                z = torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long)
-                ttnn.copy_host_to_device_tensor(st._host(z, dims=(0, None)), tr["sel"])
+                if loc:
+                    ttnn.copy_host_to_device_tensor(st._host_rep(self._sel_multi(r, P, K, 0).reshape(1, -1)), tr["sel"])
+                    ttnn.copy_host_to_device_tensor(st._host_rep(torch.zeros(1, 16, dtype=torch.long)), tr["sbase"])
+                else:
+                    z = torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long)
+                    ttnn.copy_host_to_device_tensor(st._host(z, dims=(0, None)), tr["sel"])
                 # (eager: every program built; SKIP pages / page ids: nothing written to the caches)
                 st._free(self._tr_body(tr), keep=())
-                if rebuild_capture_on():
-                    tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-                    tr["keep"] = self._tr_body(tr)
-                    ttnn.end_trace_capture(st.md, tid, cq_id=0)
-                    tr["tid"] = tid
                 self._trs[Ls] = tr
+        if capture:
+            self.capture_rebuild_trace()
+
+    def capture_rebuild_trace(self):
+        """every warmed group piece captured (idempotent; nothing with PONE_STORE_REBUILD_CAPTURE=0). The served boot calls it after
+        rel7's last capture: the programs were built by warm_rebuild_trace, so the captures build none; their ttnn ops' outputs (kept
+        for the traces' life) are the only allocations. -> captures made"""
+        ttnn, st, n = self.ttnn, self.store, 0
+        if not rebuild_capture_on():
+            return 0
+        for tr in self._trs.values():
+            if "tid" in tr:
+                continue
+            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+            tr["keep"] = self._tr_body(tr)
+            ttnn.end_trace_capture(st.md, tid, cq_id=0)
+            tr["tid"] = tid
+            n += 1
+        return n
 
     def _tr_body(self, tr):
         """one group piece on the persistent buffers; -> the ttnn ops' new outputs (the caller frees them after the eager run and
@@ -1266,6 +1320,30 @@ class BlockKeyCache:
         for k, L in enumerate(Ls):
             gather_raw(st.owners[L].k_cache, tr["pids"], tr["stage"], npg, c0=k * npg, n_max=K * npg, row_b=BFP8_TILE)
         self._g_tp_out(tr["stage"], tr["gt"])  # [1, 1, K P, 128]: column c's block at c K P / cols
+        if tr.get(
+            "loc"
+        ):  # (lever 3: select first, on this mesh row's K P entries; then the SP gather of the selected bfp8 tiles)
+            tb = ttnn.typecast(tr["gt"], ttnn.bfloat16)
+            rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
+            tab = ttnn.reshape(rm, [K * P, KEY_DIM])
+            emb = ttnn.embedding(
+                tr["sel"], tab, layout=ttnn.TILE_LAYOUT
+            )  # [1, K P, 128]: SP row q's block at q K P / sp
+            e4 = ttnn.reshape(emb, [1, 1, K * P, KEY_DIM])
+            k8 = ttnn.typecast(e4, ttnn.bfloat8_b)
+            self._g_sp_out(k8, tr["gs"])  # [1, 1, sp K P, 128]: mesh row m's blocks at m K P
+            # (chip of row q: tiles from (the bind's row b) K P + q K P / sp = sbase (b sp + q) K n_out tile pages)
+            copy_multi(
+                [self.buf[L] for L in Ls],
+                tr["gs"],
+                tr["cid"],
+                n_out,
+                base=0,
+                n_cores=64,
+                row_b=BFP8_TILE,
+                sbase=tr["sbase"],
+            )
+            return [tb, rm, tab, emb, e4, k8]
         self._g_sp_out(tr["gt"], tr["gs"])  # [1, 1, sp K P, 128]: mesh row m's block at m K P
         tb = ttnn.typecast(tr["gs"], ttnn.bfloat16)
         rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
@@ -1296,20 +1374,35 @@ class BlockKeyCache:
             assert s * r == int(start) and s % self._start_unit(r) == 0, (r, start, self._start_unit(r))
             if E <= s:
                 continue
-            sk = (r, P, K, int(mrow))
-            if sk not in self._sel_host:
-                self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
-            ttnn.copy_host_to_device_tensor(st._host(self._sel_host[sk], dims=(0, None)), tr["sel"])
+            if tr.get(
+                "loc"
+            ):  # (lever 3: the sel is constant; the source base of block (the bind's row, the chip's row) a bind)
+                ttnn.copy_host_to_device_tensor(st._host(self._sbase_host(K, P, mrow), dims=(0, None)), tr["sbase"])
+            else:
+                sk = (r, P, K, int(mrow))
+                if sk not in self._sel_host:
+                    self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
+                ttnn.copy_host_to_device_tensor(st._host(self._sel_host[sk], dims=(0, None)), tr["sel"])
             pids_all, cid_all = self._plan_key_pieces(Ls, u, s, E, P)
             for pids, cid in zip(pids_all, cid_all):
                 ttnn.copy_host_to_device_tensor(st._host_rep(pids.reshape(1, -1)), tr["pids"])
                 ttnn.copy_host_to_device_tensor(st._host_rep(cid.reshape(1, -1)), tr["cid"])
                 if "tid" in tr:
                     ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
-                else:  # (PONE_STORE_REBUILD_CAPTURE=0: the piece's ops eagerly; their outputs freed)
+                else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): eagerly, freed)
                     st._free(self._tr_body(tr), keep=())
+                    st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
                 pieces += 1
                 yield pieces
+
+    def _sbase_host(self, K, P, mrow):
+        """int64 [sp, 16]: lever 3's per-chip source base (word 0) for SP row q: the gathered tile pages of block (mesh row mrow,
+        row q) = (mrow sp + q) K n_out"""
+        R = int(self.store.rows)
+        n_out = P // R // 32 * TILES_W
+        out = torch.zeros(R, 16, dtype=torch.long)
+        out[:, 0] = (int(mrow) * R + torch.arange(R)) * int(K) * n_out
+        return out
 
     def _plan_key_pieces(self, Ls, u, s, E, P):
         """every group piece of a traced rebuild at once (vectorized; option 1): -> (pids [pieces, K npg] int32: the slab pages of local
@@ -1344,7 +1437,9 @@ class BlockKeyCache:
         for tr in self._trs.values():
             if "tid" in tr:
                 self.ttnn.release_trace(st.md, tr["tid"])
-            st._free([tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs")] + tr["keep"], keep=())
+            st._free(
+                [tr[k] for k in ("pids", "sel", "cid", "stage", "gt", "gs", "sbase") if k in tr] + tr["keep"], keep=()
+            )
         self._trs = {}
 
     def warm_rebuild_all(self):
