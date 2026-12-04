@@ -1743,15 +1743,28 @@ def test_refiner_attn_bench(mesh_device):
                         parts.setdefault(name, []).append(round(1000 * (time.time() - t0), 2))
                     return time.time()
 
+                fixed: dict = {}
+                fixed_m: dict = {}
+
                 def call():
                     t0 = time.time()
-                    skw = om.side_inputs(dev[0], routing["side"], ccl, lay.sp_axis)
+                    if var.get("fixq") == "1" and fixed:  # the first call's side inputs again
+                        skw = fixed
+                    else:
+                        skw = om.side_inputs(dev[0], routing["side"], ccl, lay.sp_axis)
+                        if var.get("fixq") == "1":
+                            fixed.update(skw)
                     t0 = lap("inputs", t0)
                     o = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw, **skw)
-                    ttnn.deallocate(skw["side_q"])
+                    if var.get("fixq") != "1":
+                        ttnn.deallocate(skw["side_q"])
                     t0 = lap("op", t0)
+                    if var.get("nomerge") == "1" and fixed_m:
+                        return o, None
                     m = om.side_merge(skw["side_out"], skw["side_stats"], ccl, lay.sp_axis, HEAD_DIM_T ** -0.5)
                     lap("merge", t0)
+                    if var.get("nomerge") == "1":
+                        fixed_m["m"] = m
                     return o, m
 
             else:
