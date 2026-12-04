@@ -113,7 +113,13 @@ def main():
                 wg = GrWeights.from_checkpoint(ck, "layers.1.attn_hyper_connection.")
                 rd = add_gr_read(b, "attn", stream, wg, wait=(pl.done_key, pl.done_target))
                 add_gr_write(b, rd, y=ybuf)
-            prog = b.build()
+            try:
+                prog = b.build()
+            except RuntimeError as ex:  # e.g. L1: report and go on with the next case
+                print(f"B={B} gr={with_gr} sigf={sigf}: BUILD FAILED: {str(ex).splitlines()[0][:300]}", flush=True)
+                ok = False
+                del pl, b
+                continue
             PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B, pos=200)
             worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
             for t in range(args.steps):
