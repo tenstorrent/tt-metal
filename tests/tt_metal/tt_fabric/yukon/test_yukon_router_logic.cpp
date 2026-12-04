@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "fabric/fabric_edm_packet_header.hpp"
 #include "fabric/hw/inc/yukon/router_types.hpp"
@@ -24,9 +25,6 @@
 namespace tt::tt_fabric {
 namespace {
 
-// YukonPacketHeader inherits its common prefix from PacketHeaderBase, so it is not standard-layout.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
 TEST(YukonHeader, SizeAndLayout) {
     EXPECT_EQ(sizeof(YukonPacketHeader), 64u);
     EXPECT_EQ(alignof(YukonPacketHeader), 16u);
@@ -35,7 +33,13 @@ TEST(YukonHeader, SizeAndLayout) {
     EXPECT_EQ(offsetof(YukonPacketHeader, peer_mask), 44u);
     EXPECT_EQ(offsetof(YukonPacketHeader, src_l1_address), 48u);
 }
-#pragma GCC diagnostic pop
+
+TEST(YukonHeader, NoSrcChId) {
+    static_assert(!std::is_base_of_v<PacketHeaderBase<YukonPacketHeader>, YukonPacketHeader>);
+    static_assert(std::is_standard_layout_v<YukonPacketHeader>);
+    EXPECT_EQ(offsetof(YukonPacketHeader, noc_send_type), 42u);
+    EXPECT_EQ(offsetof(YukonPacketHeader, reserved0), 43u);
+}
 
 // The header has no usable constructor (device code builds it in place in L1), so tests view zeroed storage as one.
 struct ZeroedHeader {
@@ -48,6 +52,48 @@ TEST(YukonHeader, PeerMaskRoundTrip) {
     auto& header = storage.get();
     header.to_chip_peer_multicast(0b10100110);
     EXPECT_EQ(header.peer_mask, 0xA6u);
+}
+
+TEST(YukonHeader, SettersSetSendType) {
+    ZeroedHeader storage;
+    auto& h = storage.get();
+
+    h.to_noc_unicast_write(NocUnicastCommandHeader{0x1000}, 96);
+    EXPECT_EQ(h.noc_send_type, NOC_UNICAST_WRITE);
+    EXPECT_EQ(h.command_fields.unicast_write.noc_address, 0x1000u);
+    EXPECT_EQ(h.payload_size_bytes, 96u);
+
+    h.to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{0x2000, 5, false});
+    EXPECT_EQ(h.noc_send_type, NOC_UNICAST_ATOMIC_INC);
+    EXPECT_EQ(h.command_fields.unicast_seminc.noc_address, 0x2000u);
+    EXPECT_EQ(h.command_fields.unicast_seminc.val, 5u);
+    EXPECT_FALSE(h.command_fields.unicast_seminc.flush);
+    EXPECT_EQ(h.payload_size_bytes, 0u);
+
+    h.to_noc_unicast_inline_write(NocUnicastInlineWriteCommandHeader{0x3000, 0xCAFE});
+    EXPECT_EQ(h.noc_send_type, NOC_UNICAST_INLINE_WRITE);
+    EXPECT_EQ(h.command_fields.unicast_inline_write.noc_address, 0x3000u);
+    EXPECT_EQ(h.command_fields.unicast_inline_write.value, 0xCAFEu);
+    EXPECT_EQ(h.payload_size_bytes, 0u);
+
+    h.to_noc_fused_unicast_write_atomic_inc(NocUnicastAtomicIncFusedCommandHeader{0x4000, 0x4100, 3, true}, 64);
+    EXPECT_EQ(h.noc_send_type, NOC_FUSED_UNICAST_ATOMIC_INC);
+    EXPECT_EQ(h.command_fields.unicast_seminc_fused.noc_address, 0x4000u);
+    EXPECT_EQ(h.command_fields.unicast_seminc_fused.semaphore_noc_address, 0x4100u);
+    EXPECT_EQ(h.command_fields.unicast_seminc_fused.val, 3u);
+    EXPECT_TRUE(h.command_fields.unicast_seminc_fused.flush);
+    EXPECT_EQ(h.payload_size_bytes, 64u);
+
+    h.to_noc_unicast_scatter_write(NocUnicastScatterCommandHeader({0x5000, 0x5100}, {32}), 64);
+    EXPECT_EQ(h.noc_send_type, NOC_UNICAST_SCATTER_WRITE);
+    EXPECT_EQ(h.command_fields.unicast_scatter_write.chunk_count, 2u);
+    EXPECT_EQ(h.command_fields.unicast_scatter_write.noc_address[0], 0x5000u);
+    EXPECT_EQ(h.command_fields.unicast_scatter_write.noc_address[1], 0x5100u);
+    EXPECT_EQ(h.command_fields.unicast_scatter_write.chunk_size[0], 32u);
+    EXPECT_EQ(h.payload_size_bytes, 64u);
+
+    h.to_chip_peer_multicast(0x0Cu);
+    EXPECT_EQ(h.peer_mask, 0x0Cu);
 }
 
 TEST(YukonHeader, PullFieldsSurviveCopy) {
@@ -244,6 +290,21 @@ uint64_t Xlate(const yukon::AddressTable& t, uint8_t module, uint8_t x, uint8_t 
     uint64_t out = 0;
     EXPECT_TRUE(yukon::translate(t, TestClusterOfNoc, module, x, y, l1, atomic, out));
     return out;
+}
+
+TEST(Expander, DescriptorStaticFields) {
+    const auto t = MakeFullTable();
+    ZeroedHeader s;
+    MakeWrite(s.get(), 8000, 0b0110);  // two destinations, multiple chunks each
+    yukon::RequestExpander ex;
+    ex.reset(&s.get(), kLocal);
+    auto r = Drain(ex, t);
+    ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
+    ASSERT_GT(r.out.size(), 2u);
+    for (const auto& e : r.out) {
+        EXPECT_EQ(e.desc.dma_types, yukon::kDmaTypesValue);
+        EXPECT_EQ(e.desc.completion_sw, yukon::kCompletionSwRouter);
+    }
 }
 
 TEST(Expander, UnicastOneChunk) {

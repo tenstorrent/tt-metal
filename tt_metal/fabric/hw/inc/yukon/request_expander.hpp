@@ -64,6 +64,8 @@ public:
         const bool fused = type == NOC_FUSED_UNICAST_ATOMIC_INC;
 
         FWWriteDMADescriptor d{};
+        d.dma_types = kDmaTypesValue;
+        d.completion_sw = kCompletionSwRouter;
         d.target = dest;
         bool ok = true;
         bool last = false;

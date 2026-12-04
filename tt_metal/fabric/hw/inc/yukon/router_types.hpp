@@ -20,6 +20,11 @@ constexpr uint32_t kMaxScatterChunks = 4;
 constexpr uint32_t kMaxModules = 8;
 constexpr uint32_t kMaxClustersPerModule = 3;
 
+// Static descriptor fields (Day-2 "DMA Programming"): every descriptor is dma_types = 1. There is one SWQ per DMA
+// queue (1:1), and completion_sw = 0 is the router DM's SWQ selector.
+constexpr uint8_t kDmaTypesValue = 1;
+constexpr uint8_t kCompletionSwRouter = 0;
+
 // Hardware DMA write descriptor. Packed because the two uint64_t addresses sit after a 4-byte bitfield word, which
 // would otherwise be padded to 8-byte alignment (32 B total instead of 24 B).
 struct __attribute__((packed)) FWWriteDMADescriptor {
