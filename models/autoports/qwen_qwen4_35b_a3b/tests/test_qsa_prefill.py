@@ -99,6 +99,33 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
     return ok
 
 
+def oracle_rows(raw_xw_c, w, rows, pos_base=0):
+    """fp32 oracle (qsa_ref math) of query rows `rows` (positions pos_base + row) of chip c from the device's raw
+    projections raw_xw_c [T, 3200] (all tokens 0 .. T-1): -> attention (pre-gate) [len(rows), 4, 256], selection
+    sets, oracle scores"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K, C_V
+
+    xr = raw_xw_c
+    uc = R.prefill_user(xr[:, C_K:C_V], xr[:, C_V:C_IQ], xr[:, C_IK:C_END], w)
+    out, sels, scs = [], [], []
+    for i in rows:
+        p = pos_base + i
+        c, s = R.rope_cos_sin(torch.tensor(p))
+        q = R.rope(R.rms(xr[p, :1024].reshape(4, 256), w.q_norm), c, s)
+        qi = R.rope(R.rms(xr[p, C_IQ:C_IK].reshape(4, 128), w.iq_norm), c, s)
+        cg = (p + 1) // 4
+        sc = (qi @ uc.kc[:cg].T).relu().sum(0) / math.sqrt(R.IXD) if cg else torch.zeros(0)
+        sel = R.select_groups(sc, cg)
+        toks = (sel[:, None] * 4 + torch.arange(4)).flatten()
+        toks = torch.cat([toks, torch.arange(cg * 4, p + 1)]).sort().values
+        kk, vv = uc.kv[toks, :256], uc.kv[toks, 256:]
+        att = torch.softmax((q @ kk.T) * R.SCALE, dim=-1)
+        out.append(att @ vv)
+        sels.append(set(sel.tolist()) if cg > R.TOPK_G else None)
+        scs.append(sc)
+    return torch.stack(out), sels, scs
+
+
 def run_golden(ttnn, mesh, args):
     from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, host_weights
@@ -209,6 +236,66 @@ def run_golden(ttnn, mesh, args):
     return ok
 
 
+def run_rand(ttnn, mesh, args):
+    """random weights / x: S tokens as `chunks` (slot 0); sampled rows (chip 0..3) vs the oracle on the device's raw
+    projections: attention pcc, selection (exact vs own scores; vs oracle within tol = 2 x the row's score error)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, random_host_weights
+
+    chunks = args.rand
+    S = sum(chunks)
+    hw = random_host_weights(0)
+    w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
+    st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
+    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, debug=True)
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(S, 2048, generator=g)
+    p0 = 0
+    ok = True
+    raw = [[] for _ in range(4)]
+    checks = []
+    for n in chunks:
+        Sp = (n + 31) // 32 * 32
+        xc = torch.zeros(Sp, 2048)
+        xc[:n] = x[p0 : p0 + n]
+        xd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+        qp.dbg.clear()
+        qp(3, xd, slot=0, pos0=p0, S=n)
+        for c, t in enumerate(chips(ttnn, qp.dbg["xw"])):
+            raw[c].append(t.float().reshape(Sp, -1)[:n])
+        rows = sorted(set([0, n - 1, n // 2] + torch.randint(0, n, (13,), generator=g).tolist()))
+        dsel = dev_selection(ttnn, qp, n)
+        att = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1) for c in range(4)]
+        checks.append((p0, rows, [dsel[i] for i in rows], [a[:, rows].permute(1, 0, 2) for a in att]))
+        p0 += n
+    raw = [torch.cat(r) for r in raw]
+    worst_p, n_sel, n_self, n_eq, bad = 1.0, 0, 0, 0, 0
+    for p0, rows, dsel, att in checks:
+        for c in range(4):
+            o, sels, scs = oracle_rows(raw[c], w, rows, p0)
+            worst_p = min(worst_p, pcc(att[c], o))
+            if c:
+                continue
+            for (sp, cg, sel, sdev), osel, sc in zip(dsel, sels, scs):
+                if not sp:
+                    continue
+                n_sel += 1
+                n_self += sel == top512_stable(sdev, cg)
+                if sel == osel:
+                    n_eq += 1
+                    continue
+                thr = sc.sort(descending=True).values[R.TOPK_G - 1].item()
+                tol = 2 * (sdev - sc).abs().max().item()
+                if max(abs(sc[gg].item() - thr) for gg in sel ^ osel) > tol:
+                    bad += 1
+    print(f"rand {chunks}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}; selection rows {n_sel}: "
+          f"exact vs own scores {n_self}, == oracle {n_eq}, unexplained flips {bad}")  # fmt: skip
+    ok &= worst_p > 0.999 and n_self == n_sel and bad == 0
+    ok &= check_caches(ttnn, qp, st.qsa[3], 0, raw, S, w, "rand")
+    return ok
+
+
 def run_time(ttnn, mesh, args):
     from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, random_host_weights
@@ -241,6 +328,7 @@ def main():
     ap.add_argument("--golden", action="store_true")
     ap.add_argument("--chunked", action="store_true")
     ap.add_argument("--time", type=int, nargs="*", default=[])
+    ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
     args = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
@@ -251,6 +339,8 @@ def main():
     try:
         if args.golden or args.chunked:
             ok &= run_golden(ttnn, mesh, args)
+        if args.rand:
+            ok &= run_rand(ttnn, mesh, args)
         if args.time:
             run_time(ttnn, mesh, args)
     finally:

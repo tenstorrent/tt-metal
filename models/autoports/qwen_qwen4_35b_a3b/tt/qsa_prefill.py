@@ -68,11 +68,12 @@ def rup(a, b):
 # ------------------------------------------------------------------------------------------------------- module
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
-                 q_chunk: int = 2048, debug: bool = False):  # fmt: skip
+                 q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
+        self.score_kernel = score_kernel
         self.debug = debug
         self.dbg = {}
         g = mesh.compute_with_storage_grid_size()
@@ -177,7 +178,8 @@ class QsaPrefill:
 
     def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
         nr = 2 * len(self.cores)
-        scr = gmax * 4 + 8192 + Tp * 2 + 64
+        assert gmax < 65536
+        scr = 2 * gmax * 4 + 65536 + 2048 + Tp * 2 + 64
         scr = rup(scr, 64)
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC: context too long for the mask path"
         sca = scores.buffer_address() if scores is not None else 0
@@ -188,6 +190,46 @@ class QsaPrefill:
 
         io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
+
+    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp):
+        """fused indexer scores of the chunk's sparse tile-rows -> scores [n, Gp] fp32 ROW_MAJOR (qsa_pf_score*)"""
+        NC = len(self.cores)
+        ntr = n // 32
+        base = [NC, ntr, c0, pos0, S, G, iq.buffer_address(), Sp // 32, kc.buffer_address(), btd.buffer_address(),
+                nbt, scores.buffer_address(), Gp]  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [i] + base
+        cbs = [
+            ttnn.CBDescriptor(total_size=16 * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=FP32, page_size=4096)]),
+            ttnn.CBDescriptor(total_size=8 * 2048, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048)]),
+            ttnn.CBDescriptor(total_size=2 * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=2, data_format=FP32, page_size=4096)]),
+            ttnn.CBDescriptor(total_size=rup(nbt * 4, 64), core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.uint32, page_size=rup(nbt * 4, 64))]),
+        ]  # fmt: skip
+        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd(
+                    "qsa_pf_score_dm.cpp",
+                    dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+                    [("QPF_READER", "1")],
+                ),  # fmt: skip
+                kd("qsa_pf_score_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("qsa_pf_score_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([iq, kc, btd, scores], prog)
 
     # -------------------------------------------------------------------------------------------- plan
     def _plan(self, slot, pos0, S):
@@ -249,6 +291,10 @@ class QsaPrefill:
         P["Gp"] = Gp = max(32, rup(G, 32))
         P["kc_g"] = self._table(torch.tensor([[4 * int(bt[j]) + d, 0, 4 * j + d, 0] for j in range(Gp // 32)
                                               for d in range(4)], dtype=torch.long))  # fmt: skip
+        nbt = rup(max(1, Gp // 32), 16)
+        btrow = torch.zeros(1, nbt, dtype=torch.int32)
+        btrow[0, : min(nbt, bt.numel())] = bt[:nbt].int()
+        P["btd"], P["nbt"] = self._rep(btrow, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), nbt
         self._plan_key, self._planv = key, P
         return P
 
@@ -335,7 +381,7 @@ class QsaPrefill:
         K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
         V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
         any_sparse = (T // 4) > R.TOPK_G
-        if any_sparse:
+        if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
             self._copy(st["kc"], kcd, P["kc_g"], 2048, 2048, 2048)
             kcT = ttnn.transpose(kcd, 2, 3)  # [1, 1, 128, Gp]
@@ -350,7 +396,10 @@ class QsaPrefill:
             p_last = pos0 + c0 + n - 1
             sparse = (p_last + 1) // 4 > R.TOPK_G
             scores = None
-            if sparse:
+            if sparse and self.score_kernel:
+                scores = self._zeros((1, 1, n, Gp), FP32, ttnn.ROW_MAJOR_LAYOUT)
+                self._score(iq, st["kc"], P["btd"], P["nbt"], scores, c0, n, pos0, S, G, Gp, Sp)
+            elif sparse:
                 iqc = ttnn.slice(iq, (0, 0, c0, 0), (1, 4, c0 + n, 128))
                 sc = ttnn.relu(ttnn.matmul(iqc, kcT, dtype=FP32, compute_kernel_config=self.ck_mm))  # [1,4,n,Gp]
                 hs = [ttnn.slice(sc, (0, h, 0, 0), (1, h + 1, n, Gp)) for h in range(4)]
@@ -382,7 +431,8 @@ class QsaPrefill:
             if dbg is not None:
                 dbg.setdefault("attn", []).append(o)
             o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
-            o = ttnn.transformer.concatenate_heads(ttnn.typecast(o, BF16))  # [1, 1, n, 1024]
+            o = ttnn.typecast(o, BF16)
+            o = ttnn.concat([ttnn.slice(o, (0, h, 0, 0), (1, h + 1, n, 256)) for h in range(4)], dim=3)  # [1,1,n,1024]
             outs.append(ttnn.linear(o, W["o"], dtype=BF16, compute_kernel_config=self.ck_mm))
             self._mark("gate + o_proj")
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)

@@ -3,12 +3,14 @@
 // QSA prefill: per query row, the exact top-512 group selection (fp32 scores, ties -> lower group index) and the
 // row's additive attention mask over the Tp keys (bf16: 0 = attend, NEG = masked). tt/qsa_prefill.py.
 // Rows of one query chunk: row i (0 <= i < nrows) is the query at position p = p0 + i (rows i >= nvalid are padding:
-// they attend key 0 only). cg = (p + 1) / 4 complete groups. cg > 512: radix select over scores[i, 0 .. cg) (11 / 11 /
-// 10-bit digits, then the tie scan: the `need` lowest-index groups equal to the threshold), mask = selected groups'
+// they attend key 0 only). cg = (p + 1) / 4 complete groups. cg > 512: radix select over scores[i, 0 .. cg) (16-bit
+// digit histogram, then 8 + 8 bits among the threshold bin's candidates, then the tie scan: the `need` lowest-index
+// groups equal to the threshold), mask = selected groups'
 // tokens + the tail 4 cg .. p. cg <= 512: causal (t <= p).
 // Runtime args: sc_addr, sc_page (Gp * 4), mask_addr, mask_page (Tp * 2), dbg_addr (0 = off; [nrows, 16] u32 rows:
 // tau, gcut, cg, sparse), p0, nvalid, nrows, Tp, rid, nr (rows rid, rid + nr, ...), scratch offset in CB 0, gmax.
-// Scratch: keys gmax * 4 | hist 8 KiB | mask row Tp * 2 | dbg 64 B.
+// Scratch: keys gmax * 4 | candidates gmax * 4 | u16 histogram 64 KiB (gmax < 65536) | 2 x 256 u32 | mask row
+// Tp * 2 | dbg 64 B.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -48,11 +50,18 @@ void kernel_main() {
     const uint32_t gmax = get_arg_val<uint32_t>(12);
 
     const uint32_t keys_a = scr;
-    const uint32_t hist_a = keys_a + gmax * 4;
-    const uint32_t mrow_a = hist_a + 8192;
+    const uint32_t cand_a = keys_a + gmax * 4;
+    const uint32_t h16_a = cand_a + gmax * 4;
+    const uint32_t h8_a = h16_a + 65536;
+    const uint32_t mrow_a = h8_a + 2048;
     const uint32_t dbg_a = mrow_a + Tp * 2;
     volatile tt_l1_ptr uint32_t* keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(keys_a);
-    volatile tt_l1_ptr uint32_t* hist = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hist_a);
+    volatile tt_l1_ptr uint32_t* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cand_a);
+    volatile tt_l1_ptr uint16_t* h16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(h16_a);
+    volatile tt_l1_ptr uint32_t* h8 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h8_a);
+    for (uint32_t b = 0; b < 32768; b++) {
+        h16[b] = 0;
+    }
     volatile tt_l1_ptr uint32_t* mrow = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mrow_a);
     volatile tt_l1_ptr uint32_t* dbg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dbg_a);
     const uint32_t nw = Tp / 2;  // mask words (2 tokens each)
@@ -66,48 +75,56 @@ void kernel_main() {
             sparse = 1;
             noc_async_read(pg(sc_addr, sc_page, i, 0), keys_a, cg * 4);
             noc_async_read_barrier();
-            // pass 1: top 11 bits (scores are relu sums >= 0: fp32 bits order like u32; -0 -> 0)
-            for (uint32_t b = 0; b < 2048; b++) {
-                hist[b] = 0;
-            }
+            // pass 1: histogram of the top 16 bits (scores are relu sums >= 0: fp32 bits order like u32; -0 -> 0)
+            uint32_t bmin = 0xFFFF, bmax = 0;
             for (uint32_t g = 0; g < cg; g++) {
                 uint32_t k = keys[g];
                 if (k & 0x80000000u) {
                     k = 0;
                     keys[g] = 0;
                 }
-                hist[k >> 21]++;
+                const uint32_t b = k >> 16;
+                h16[b]++;
+                bmin = b < bmin ? b : bmin;
+                bmax = b > bmax ? b : bmax;
             }
             uint32_t need = TOPK;
-            const uint32_t b1 = top_bin(hist, 2048, need);
-            // pass 2: next 11 bits among keys with digit 1 == b1
-            for (uint32_t b = 0; b < 2048; b++) {
-                hist[b] = 0;
+            uint32_t b1 = bmax;
+            while (h16[b1] < need) {
+                need -= h16[b1];
+                b1--;
             }
+            for (uint32_t b = bmin; b <= bmax; b++) {
+                h16[b] = 0;  // clean for the next row
+            }
+            // pass 2: the candidates of bin b1 (ascending group index)
+            uint32_t nc = 0;
             for (uint32_t g = 0; g < cg; g++) {
-                const uint32_t k = keys[g];
-                if ((k >> 21) == b1) {
-                    hist[(k >> 10) & 0x7FF]++;
+                if ((keys[g] >> 16) == b1) {
+                    cand[nc++] = g;
                 }
             }
-            const uint32_t b2 = top_bin(hist, 2048, need);
-            const uint32_t pre = (b1 << 11) | b2;
-            for (uint32_t b = 0; b < 1024; b++) {
-                hist[b] = 0;
+            // the need-th largest of the low 16 bits among them: two 8-bit digits
+            for (uint32_t b = 0; b < 512; b++) {
+                h8[b] = 0;
             }
-            for (uint32_t g = 0; g < cg; g++) {
-                const uint32_t k = keys[g];
-                if ((k >> 10) == pre) {
-                    hist[k & 0x3FF]++;
+            for (uint32_t c = 0; c < nc; c++) {
+                h8[(keys[cand[c]] >> 8) & 0xFF]++;
+            }
+            const uint32_t d1 = top_bin(h8, 256, need);
+            for (uint32_t c = 0; c < nc; c++) {
+                const uint32_t k = keys[cand[c]];
+                if (((k >> 8) & 0xFF) == d1) {
+                    h8[256 + (k & 0xFF)]++;
                 }
             }
-            const uint32_t b3 = top_bin(hist, 1024, need);
-            tau = (pre << 10) | b3;
-            // tie scan: the need-th group (in index order) equal to tau
-            uint32_t c = 0;
-            for (uint32_t g = 0; g < cg; g++) {
-                if (keys[g] == tau && ++c == need) {
-                    gcut = g;
+            const uint32_t d2 = top_bin(h8 + 256, 256, need);
+            tau = (b1 << 16) | (d1 << 8) | d2;
+            // tie scan: the need-th candidate (in index order) equal to tau
+            uint32_t cnt = 0;
+            for (uint32_t c = 0; c < nc; c++) {
+                if (keys[cand[c]] == tau && ++cnt == need) {
+                    gcut = cand[c];
                     break;
                 }
             }
