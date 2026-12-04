@@ -98,10 +98,17 @@ def supervisor_pid(d: Path):
 def info(d: Path) -> dict:
     d = Path(d)
     st = _read(d / "status.json") or {}
+    sup = supervisor_pid(d)
+    phase = st.get("phase", "none")
+    # F338 (DeepSeek-V4.1 OP.1, 2026-12-04: the job was cancelled by the admins; status.json still said "busy" for a
+    # runner whose process and supervisor were gone, so every A/B run was refused as "the runner is busy"): a live
+    # phase written by a process that no longer exists, with no live supervisor, is a dead runner
+    if phase in ("ready", "busy", "starting", "restarting") and not sup and not alive(st.get("pid")):
+        phase = "dead"
     return {
         "dir": str(d),
-        "supervisor": supervisor_pid(d),
-        "phase": st.get("phase", "none"),
+        "supervisor": sup,
+        "phase": phase,
         "status": st,
         "queued": sorted(p.stem for p in (d / "queue").glob("*.json")) if (d / "queue").is_dir() else [],
         "active": sorted(p.stem for p in (d / "active").glob("*.json")) if (d / "active").is_dir() else [],

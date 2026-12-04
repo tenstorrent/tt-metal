@@ -480,3 +480,16 @@ def test_the_runner_compares_models_on_what_they_were_loaded_with_not_a_plans_ke
         queue(d, plan, rid=f"r{i}")
     assert s.serve(poll=0.01, max_idle=0.2) == "idle"
     assert [c["keys"] for c in calls] == [["resident"], ["resident"]]
+
+
+def test_a_live_phase_of_a_gone_process_is_dead(tmp_path):
+    """F338: a node lost with the runner busy leaves status.json at "busy" with a pid that no longer exists and no
+    supervisor; info() reports the runner dead, so a new run starts it instead of refusing as busy."""
+    import json as _json
+
+    from models.demos.common.bringup import resident as R
+
+    (tmp_path / "status.json").write_text(_json.dumps({"pid": 2**22 + 12345, "phase": "busy", "request": "x"}))
+    assert R.info(tmp_path)["phase"] == "dead"
+    (tmp_path / "status.json").write_text(_json.dumps({"pid": os.getpid(), "phase": "busy"}))
+    assert R.info(tmp_path)["phase"] == "busy"

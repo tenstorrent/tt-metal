@@ -3282,3 +3282,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   (`<task>_report.md`, knowledge-use) included: PF.1's and NB.2's reports were deleted with the code. Files under
   `led.results_dir` now stay and are committed with the decision. Selftest:
   `test_perf_ab.py::test_reject_keeps_the_task_report_in_results`.
+
+## F338: a runner whose process is gone is dead, not busy (2026-12-04, DeepSeek-V4.1 OP.1)
+- The admins cancelled the job with the resident runner busy; status.json kept phase "busy" and the dead pid, so after
+  the re-reservation every A/B run was refused ("the resident runner is busy", F286) and the A/B reported rc 1 without
+  measuring. `resident.info` now reports a live phase (ready / busy / starting / restarting) written by a process that
+  no longer exists, with no live supervisor, as "dead". Selftest: `test_resident.py::test_a_live_phase_of_a_gone_process_is_dead`.
