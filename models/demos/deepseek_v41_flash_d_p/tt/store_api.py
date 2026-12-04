@@ -471,13 +471,27 @@ def key_block_view(role: tuple):
 
 
 # ---- ST-3: the window carry at a resume point h, from the store's rings (device)
+class ContiguousRows:
+    """An APC hit's restored bf16 halo records of several layers in ONE tensor (coordinator 12-04, apc's carry_restored): ``tensor``
+    [1, 1, nl x 128, 512] bf16 ROW_MAJOR, layer ``layers[j]`` at rows j x 128 (positions [h - 128, h)), valid on the user's mesh row;
+    nl = the store's load batch (store.load_nl, the warmed shape). load_window_carry loads them with one mesh gather + one copy
+    (PONE_STORE_LOAD_BATCH=1 + attach_load_batch; required)."""
+
+    def __init__(self, tensor, layers):
+        self.tensor, self.layers = tensor, [int(L) for L in layers]
+
+    def __contains__(self, layer):
+        return int(layer) in self.layers
+
+
 def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
     layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
     with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
     ``windows``: {layer: TtWindowCache} (P's slot state's window caches).
       ``rows`` given (an APC resume): {layer: [1, 1, 128, 512] bf16 tensor} (the APC's restored bf16 halo records, valid on the user's mesh
-          row), the EXACT carry; EVERY listed layer must be in it (coordinator 12-03: a missing layer raises, never a fallback).
+          row), the EXACT carry; EVERY listed layer must be in it (coordinator 12-03: a missing layer raises, never a fallback). Or a
+          ContiguousRows (all layers in one tensor): one batched load (needs PONE_STORE_LOAD_BATCH=1 + attach_load_batch).
       ``rows`` None (a request suspended mid-prompt resuming): the store's switch halo of the layer when it holds [h - 128, h) under the
           bound request's tag (exact bf16), else the fp8 rings; a halo held at h under ANOTHER tag raises (another request's rows).
     -> layers loaded."""
@@ -493,7 +507,9 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     # (PONE_STORE_LOAD_BATCH=1 + store.attach_load_batch: P's bookkeeping a layer as before, the device writes deferred and issued as
     # one batched load of the ring layers + one of the switch layers (load_ring_device's write is its only device op))
     batch = load_batch_on() and getattr(store, "load_nl", None) is not None
-    ring_pairs, sw_pairs = [], []
+    if isinstance(rows, ContiguousRows) and not batch:
+        raise ValueError("load_window_carry: ContiguousRows need PONE_STORE_LOAD_BATCH=1 and store.attach_load_batch")
+    ring_pairs, sw_pairs, row_pairs = [], [], []
     n = 0
     sh = getattr(store, "switch_halos", None)
     b = store.binding
@@ -501,7 +517,11 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     tag = getattr(b, "tag", None)
     for L in layers:
         wc = windows[int(L)]
-        if rows is not None:  # (an APC hit: the restored bf16 halo records, exact)
+        if isinstance(
+            rows, ContiguousRows
+        ):  # (an APC hit, every layer's records in one tensor: one batched load below)
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): row_pairs.append((L, ring_t)))
+        elif rows is not None:  # (an APC hit: the restored bf16 halo records, exact)
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
         elif sh is not None and user is not None and sh.holds(user, int(L), int(h), tag):
             # (a suspended request resuming: its own bf16 switch halo, exact)
@@ -520,6 +540,8 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
             else:
                 wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1
+    if row_pairs:
+        ld.load_rows_all(rows, row_pairs, int(h))
     if ring_pairs:
         ld.load_all(ring_pairs, int(h))
     if sw_pairs:

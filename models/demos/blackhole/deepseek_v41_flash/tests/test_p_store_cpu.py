@@ -2826,6 +2826,74 @@ def test_load_window_carry_batch(fk, monkeypatch, nl):
             assert torch.equal(outs_apc["0"][L].ring.t.d[k], outs_apc["1"][L].ring.t.d[k]), (L, k)
 
 
+@pytest.mark.parametrize("nl", [11, 21])
+def test_load_window_carry_contiguous_rows(fk, monkeypatch, nl):
+    """apc's carry_restored with every layer's records in ONE tensor (store_api.ContiguousRows, coordinator 12-04; PONE_STORE_LOAD_BATCH=1):
+    one id upload + one mesh gather + one copy_multi for all layers (tensor order != call order), P's rings == per-layer load_rows of
+    the same records on every chip; a missing layer, a tensor not of the batch's shape, or no load batch raise"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    gather_out = _loader_env(fk, monkeypatch)
+    monkeypatch.setenv("PONE_STORE_LOAD_BATCH", "1")
+    U, b, h = 2, 5, 4096 + 64
+    layers = list(range(0, 21, 2))  # (11 layers)
+    d = _dmodel(fk, U, True, R=288)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    ld = PV.RingCarryLoader(st, gather_out)
+    st.attach_ring_loader(ld)
+    st.attach_load_batch(nl)
+    st.warm_load_batch(_junk_ring(fk))
+    recs = {L: _carry_rows(L, h, "natural") * 0.5 for L in layers}
+    order = list(reversed(layers))
+
+    def contiguous(ls, n):
+        big = torch.full((n * 128, 8), -5.0)
+        for j, L in enumerate(ls):
+            big[j * 128 : (j + 1) * 128] = recs[L]
+        t = fk._dev(
+            [1, 1, n * 128, 512],
+            {k: (big.clone() if k[0] == b // U else torch.full((n * 128, 8), -7.0)) for k in fk._keys()},
+            "bf16",
+            "rm",
+        )  # (valid on the user's mesh row only)
+        return store_api.ContiguousRows(t, ls)
+
+    rows_d = {
+        L: fk._dev(
+            [1, 1, 128, 512],
+            {k: (recs[L].clone() if k[0] == b // U else torch.full((128, 8), -7.0)) for k in fk._keys()},
+            "bf16",
+            "rm",
+        )
+        for L in layers
+    }
+    st.bind(b, None, h, h + 1024, tag="x")
+    wa, wb = {L: _LoadWin(fk) for L in layers}, {L: _LoadWin(fk) for L in layers}
+    store_api.load_window_carry(wa, layers, h, st, rows=rows_d)
+    fk.calls.clear()
+    assert store_api.load_window_carry(wb, layers, h, st, rows=contiguous(order, nl)) == len(layers)
+    kinds = [c[0] for c in fk.calls]
+    assert [k for k in kinds if k in ("copy_multi", "copy_offs", "paged_gather_rows")] == ["copy_multi"], kinds
+    assert kinds.count("h2d") == 1, kinds
+    assert all(w.loads == [h] for w in wb.values())
+    for L in layers:
+        for k in wa[L].ring.t.d:
+            assert torch.equal(wa[L].ring.t.d[k], wb[L].ring.t.d[k]), (L, k)
+        got = wb[L].ring.t.d[(0, 0)].reshape(192, 8)
+        for i, p in enumerate(range(h - 128, h)):
+            assert torch.equal(got[p % 192], recs[L][i]), (L, p)
+    with pytest.raises(ValueError, match="without halo rows for layers"):
+        store_api.load_window_carry({L: _LoadWin(fk) for L in layers}, layers, h, st, rows=contiguous(order[1:], nl))
+    with pytest.raises(AssertionError, match="must be"):
+        store_api.load_window_carry({L: _LoadWin(fk) for L in layers}, layers, h, st, rows=contiguous(order, nl + 1))
+    monkeypatch.setenv("PONE_STORE_LOAD_BATCH", "0")
+    with pytest.raises(ValueError, match="need PONE_STORE_LOAD_BATCH"):
+        store_api.load_window_carry({L: _LoadWin(fk) for L in layers}, layers, h, st, rows=contiguous(order, nl))
+    st.finish()
+
+
 def test_switch_halos_dropped_at_a_fresh_bind(fk, monkeypatch):
     """wire review 12-03: a user's switch halos belong to its live request only: a fresh bind (write_from 0) of that user id drops them
     (another request resuming at the same h must not load them); a bind at h > 0 (the suspended request resuming) keeps them; drop(user)

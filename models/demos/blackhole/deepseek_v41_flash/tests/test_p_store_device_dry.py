@@ -751,11 +751,13 @@ ARMS = [
         ),
         id="g1z15-slabsoff",
     ),
-    # (the 1024 lane: P at chunk 1024 + a second (5120-grid) BlockKeyCache attached last, every bind size=1024; the g1z15 flags)
+    # (the 1024 lane: P at chunk 1024 + a second (5120-grid) BlockKeyCache attached last, every bind size=1024; the g1z15 flags; the G1 env)
     pytest.param(
         dict(
             _VK,
             PSTORE_CHUNK="1024",
+            PSTORE_NTOK="12800",  # (the G1's exact env (chain_st45b ARM1): g1_persize 01:20Z failed a KeyView build at the default
+            PSTORE_MAXSEQ="20480",  # MAXSEQ 14336 (n 6400 -> nb 8192 > the slab's 928 a column) that n 2560 never reached)
             PSTORE_PERSIZE="1",
             PONE_P_SLABS_OFF="1",
             PSTORE_REBUILD="1",
@@ -847,6 +849,10 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert ("switch_back_eq_cold" in res) == bool(mod.SWITCH)
         if mod.LBATCH:
             assert sorted(res["ring_load_timing_ms"]) == ["batch", "per_layer"] and res["load_batch_mib_per_chip"] > 0
+            # (apc's carry_restored batched: one ContiguousRows load of every layer, when the batch holds them all)
+            assert ("ring_load_contiguous_rows" in res) == (
+                (mod.LOAD_NL or len(mod.LAYERS)) >= len(mod.LAYERS)
+            ), res.keys()
             nl = mod.LOAD_NL or len(mod.LAYERS)
             assert ("copy_multi", nl, 128) in dk.calls
         # (the chunk at h of each of the two states ran through every layer)

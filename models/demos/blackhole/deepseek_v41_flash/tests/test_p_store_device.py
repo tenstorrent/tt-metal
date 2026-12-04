@@ -1109,6 +1109,34 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             rows = torch.tensor([p % 192 for p in range(h - 128, h)])
             ex[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
         res["ring_load_exact_rows"] = {str(k): v for k, v in ex.items()}
+        ok_contig = True
+        if LBATCH and ld.nl is not None and ld.nl >= len(LAYERS):
+            # (apc's carry_restored batched, coordinator 12-04: every layer's bf16 rows in ONE tensor (store_api.ContiguousRows, layers
+            # in reverse order) -> one mesh gather + one copy_multi for all layers == load_rows a layer (sx), exactly)
+            from models.demos.deepseek_v41_flash_d_p.tt import store_api as SA
+
+            order = list(reversed(LAYERS))
+            big = torch.zeros(ld.nl * 128, 512)
+            for j, L in enumerate(order):
+                big[j * 128 : (j + 1) * 128] = carries[L].reshape(128, 512).float()
+            rows_c = ttnn.from_torch(
+                big.reshape(1, 1, -1, 512),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            sxc = model.new_state(MAXSEQ)
+            SA.load_window_carry(sxc.window, LAYERS, h, store, rows=SA.ContiguousRows(rows_c, order))
+            model.sync()
+            ttnn.deallocate(rows_c)
+            rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+            exc = {}
+            for L in LAYERS:
+                a, bb = sx.window[L].ring.host_rows(), sxc.window[L].ring.host_rows()
+                exc[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+            res["ring_load_contiguous_rows"] = {str(k): v for k, v in exc.items()}
+            ok_contig = all(exc.values())
         if (
             shalo is not None
         ):  # (a switch away (run B's final carries saved) and back: P's ring rows == run B's own (cold) ring rows)
@@ -1155,7 +1183,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         sxr.free()
         store.finish()
         res["ring_load"] = {str(k): v for k, v in rl.items()}
-        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values()) and all(ex.values())
+        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values()) and all(ex.values()) and ok_contig
         # one chunk at h from each state (the store bound at h: its views rebuilt; the same writes twice)
         ext = torch.randint(100, 120000, (CHUNK,), generator=torch.Generator().manual_seed(77), dtype=torch.int64)
         full = torch.cat([tokens, ext])

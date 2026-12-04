@@ -1220,6 +1220,45 @@ class RingCarryLoader:
         copy_offs(ring_t, self.gath, self.ids_w, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
         st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + 1
 
+    def load_rows_all(self, rows, pairs, h, user=None):
+        """PONE_STORE_LOAD_BATCH=1, the EXACT carry of an APC hit for several layers at once (apc's carry_restored, coordinator 12-04):
+        ``rows`` (store_api.ContiguousRows): ONE [1, 1, nl x 128, 512] bf16 ROW_MAJOR tensor, layer rows.layers[j] at rows j x 128, valid
+        on the user's mesh row (nl = ensure_batch's: the warmed gather shape) -> each (layer, P ring tensor) of ``pairs`` (<= nl): ONE
+        mesh gather + ONE copy_multi + one id upload, instead of an upload + 2 dispatches a layer (load_rows). The same P ring rows as
+        load_rows a layer (G0); the same programs as load_all's last two steps (warm_batch). -> 1."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
+
+        ttnn, st = self.ttnn, self.store
+        assert self.nl is not None, "load_rows_all: ensure_batch first"
+        t, nl, W = rows.tensor, self.nl, self.W
+        assert (int(t.shape[-2]), int(t.shape[-1])) == (
+            nl * W,
+            ROW_B,
+        ) and t.dtype == ttnn.bfloat16, (
+            f"load_rows_all: rows must be [1, 1, {nl} x 128, 512] bf16 (the batch's nl), got {tuple(t.shape)}"
+        )
+        assert len(pairs) <= nl and len(rows.layers) <= nl, (len(pairs), len(rows.layers), nl)
+        user = st._bound().user if user is None else int(user)
+        mrow = user // st.U
+        p = int(h) - W + torch.arange(W)
+        dst = torch.where(p >= 0, p % self.P, torch.full_like(p, SKIP))
+        sids = torch.zeros(nl * W, dtype=torch.long)
+        dids = torch.full((nl * W,), SKIP, dtype=torch.long)
+        dsts = []
+        for k, (L, ring_t) in enumerate(pairs):
+            dsts.append(ring_t)
+            j = rows.layers.index(int(L))
+            sids[k * W : (k + 1) * W] = mrow * nl * W + j * W + torch.arange(W)
+            dids[k * W : (k + 1) * W] = dst
+        dsts += [dsts[0]] * (nl - len(dsts))
+        w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), sids, dids])
+        ttnn.copy_host_to_device_tensor(st._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), self.ids_ma)
+        self.g(t, self.gath_all)  # (every chip: every mesh row's block, the user's at mrow x nl x 128)
+        copy_multi(dsts, self.gath_all, self.ids_ma, W, base=0, n_cores=64, row_b=2 * ROW_B)
+        st.stats["carry_loads"] = st.stats.get("carry_loads", 0) + len(pairs)
+        st.stats["carry_load_sets"] = st.stats.get("carry_load_sets", 0) + 1
+        return 1
+
     def warm(self, ring_t):
         """Every program of a load (all ids SKIP: nothing moves), before rel7's first capture; ``ring_t``: any P ring tensor."""
         st = self.store
