@@ -194,7 +194,7 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 64 * brows if brows < 32 else 2048
     h.ybuf_a = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
-    h.ar_a = FabricAllReduceStage("ar_attn", ArOut(list(stream.cores), h.ybuf_a, sem_key="gr_y_attn"))
+    h.ar_a = FabricAllReduceStage("ar_attn", ArOut(list(stream.cores), h.ybuf_a, sem_key="gr_y"))
     h.mv_out = b.add(FarMatvec("out_proj", lw.w_out, xo, h.ar_a, wdtype=wdtype, fidelity=PROJ_FID))
     b.add(h.ar_a)
     h.wr_a = add_gr_write(b, rd_a, ar_out=h.ar_a.out)
@@ -202,7 +202,9 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     rd_m = add_gr_read(b, "mlp", stream, lw.gr_mlp, fidelity=PROJ_FID)
     rcores = free_cores(b, [PRODUCER] + lanes)[:n_router]
     h.ybuf_m = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
-    h.moe = add_moe(b, lw.moe, rd_m.xfeed, ArOut(list(stream.cores), h.ybuf_m, sem_key="gr_y_mlp"),
+    # both all-reduces count on one glue-core semaphore (cumulative targets: the attention write waits for L, the MLP
+    # write for 2 L): the glue cores are short of semaphore ids (layer 1: + the PLE glue)
+    h.moe = add_moe(b, lw.moe, rd_m.xfeed, ArOut(list(stream.cores), h.ybuf_m, sem_key="gr_y"),
                     router_cores=rcores, xp_wdtype=xp_wdtype, ids_stored=moe_ids)  # fmt: skip
     h.wr_m = add_gr_write(b, rd_m, ar_out=h.moe.ar.out)
     h.rd_a, h.rd_m, h.b = rd_a, rd_m, b
