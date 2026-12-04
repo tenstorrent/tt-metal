@@ -284,6 +284,8 @@ FORCE_INLINE void far_recv_impl() {
                 }
             }
         }
+    }
+    if constexpr (C::PUB) {  // FIRST, or core producers (their own ADDR_SEM: published by each of their all-reduces)
         // publish CB_OWN's address to the producers (their ADDR_SEM, a program semaphore: set once per launch)
         *word(sync, SETVAL) = cb_base(C::CB_OWN);
         for (uint32_t r = 0; r < C::NRECT; r++) {
@@ -354,7 +356,7 @@ FORCE_INLINE void far_recv_impl() {
     noc_async_atomic_barrier();
     wait_ge(word(sync, SENT), g);  // round 2 read CB_RED; CB_OWN left this core
     cb_pop_front(C::CB_RED, C::QP);
-    if constexpr (C::FIRST) {
+    if constexpr (C::PUB) {
         noc_async_write_barrier();  // the ADDR_SEM multicast read its source word
     }
     *word(sync, RES_DONE) = g;

@@ -67,6 +67,13 @@ class ArOut:
     targets: dict = field(default_factory=dict)
 
 
+class _CoreProducer:
+    """FabricAllReduceStage(producers=...): the producer side's targets (no stage of its own)"""
+
+    def __init__(self):
+        self.out = ArOut([], 0)
+
+
 class FabricAllReduceStage(Stage):
     """One all-reduce of a [B, 2048] bf16 partial produced by a FarMatvec, result to `out` (ArOut).
 
@@ -78,13 +85,18 @@ class FabricAllReduceStage(Stage):
     headers = ("stages/fabric_ar.hpp", "stages/far_mk.hpp")
 
     def __init__(self, name, out: ArOut, *, lanes=DEFAULT_LANES, sched="auto", nbuf: int | None = None,
-                 pkt_tiles: int = 2, grp: int = 4):  # fmt: skip
+                 pkt_tiles: int = 2, grp: int = 4, producers=None):  # fmt: skip
         self.name, self.out = name, out
         self.lanes = [tuple(l) for l in lanes]
         self.L = len(self.lanes)
         assert self.L in (1, 2)
         self.sched_req, self.nbuf_req, self.pkt_tiles, self.grp = sched, nbuf, pkt_tiles, grp
         self.src = None  # the producing FarMatvec
+        # producers (optional): the partial is written by these cores' own kernels instead of a FarMatvec (e.g. the
+        # branch-sharded GR glue): each writes the packed rows of its column tiles into the lanes' CB_OWN (address in
+        # its "far_addr" semaphore once per launch; offsets as far_mv_io: producer_consts()), then adds 1 to "far_own"
+        # on every lane (target: len(producers) per all-reduce)
+        self.producers = [tuple(c) for c in producers] if producers is not None else None
 
     def setup(self, b):
         st = b.state.setdefault("far", dict(stages=[], lanes=self.lanes))
@@ -125,6 +137,24 @@ class FabricAllReduceStage(Stage):
         o.targets = {tuple(c): b.sem_add(o.sem_key, c, self.L) for c in o.cores}
         self.sync = far_sync(b.mesh, lanes)
         st["stages"].append(self)
+        if self.producers is not None:
+            if self.src is not None:
+                raise ValueError(f"{self.name}: producers and a FarMatvec")
+            self.addr_sem_p = b.sem(("far_addr_p", self.name), self.producers)
+            src = _CoreProducer()
+            for l in lanes:
+                src.out.targets[l] = b.sem_add("far_own", l, len(self.producers))
+            self.src = src
+
+    def producer_consts(self, b) -> dict:
+        """the packing constants a producer core needs (far_mv_io's): tile n of the partial goes to lane h = (n % S) //
+        QT at CB_OWN + ((n // S) QT + n % S % QT) V: BROWS valid rows (32: the whole tile), V bytes per tile"""
+        gm = self.geom
+        return dict(FAR_LANES=self.L, FAR_BROWS=gm.brows, FAR_V=gm.v, FAR_S=gm.s, FAR_QT=gm.qt,
+                    FAR_ADDR_SEM=self.addr_sem_p, FAR_OWN_SEM=self.own_sem)  # fmt: skip
+
+    def lane_xy(self, b) -> list:
+        return [u for l in self.lanes for u in b.noc_xy(l)]
 
     def finalize(self, b):
         if self.src is None:
@@ -170,12 +200,16 @@ class FabricAllReduceStage(Stage):
     def calls(self, b):
         gm = self.geom
         sync = self.sync.buffer_address()
+        # the producers' rectangles (CB_OWN address publish): the reader rectangles (FarMatvec) or one per producer core
+        prects = b.readers.rects if self.producers is None else [(x, y, x, y) for x, y in self.producers]
         consts = dict(SCHED=self.sched, QP=gm.qp, PT=gm.pt, G=gm.g, S=gm.s, QT=gm.qt, V=gm.v, NBUF=self.nbuf,
                       PKT_T=self.pkt, GRP=self.grp, CB_OWN=self.cb_own, CB_L0=self.cb_l[0], CB_L1=self.cb_l[1],
                       CB_L2=self.cb_l[2], CB_L3=self.cb_l[3], CB_X0=self.cb_x[0], CB_X1=self.cb_x[1],
                       CB_X2=self.cb_x[2], CB_X3=self.cb_x[3], CB_RED=self.cb_red, CB_RES=self.cb_res,
                       OWN_SEM=self.own_sem, OWN_TARGET=self.own_target, FIRST=int(self.first), LAST=int(self.last),
-                      DEFER=int(self.defer), CSEM=self.csem, ADDR_SEM=self.addr_sem, NRECT=len(b.readers.rects),
+                      DEFER=int(self.defer), CSEM=self.csem, NRECT=len(prects),
+                      ADDR_SEM=self.addr_sem if self.producers is None else self.addr_sem_p,
+                      PUB=int(self.first or self.producers is not None),
                       HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red)  # fmt: skip
         if self.sched == 1 and self.topology(b) != "torus":
             raise ValueError("the rs schedule needs the torus fabric")
@@ -192,7 +226,7 @@ class FabricAllReduceStage(Stage):
             return args
 
         rects = []
-        for x0, y0, x1, y1 in b.readers.rects:
+        for x0, y0, x1, y1 in prects:
             a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
             rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
         o = self.out
