@@ -68,8 +68,8 @@ class Opts:
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
         self.xp_rm = True  # experts output: weighted bf16 row-major slabs (else fp32 tile slabs + fp32-weight combine)
         self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
-        self.gr_tail = False  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
-        self.xp_items_dram = False  # experts kernel item lists from a DRAM table (fixed runtime args)
+        self.gr_tail = True  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
+        self.xp_items_dram = True  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
