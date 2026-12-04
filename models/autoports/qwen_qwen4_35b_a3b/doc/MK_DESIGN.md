@@ -170,6 +170,8 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   - Fidelity (bf8 weights, test_mk_experts fidcmp, vs the fp32 reference, rel rms B 1 / B 32): HiFi4 7.6e-4 /
     1.33e-3, HiFi3 7.4e-4 / 1.34e-3, HiFi2 9.6e-3 / 1.05e-2, LoFi 5.2e-2 / 5.5e-2. HiFi2 saves 1.5 us at B 1 (D 3.0 ->
     1.9 us) but is 10x less accurate: not taken. Block 2 = block 4 at B 1; block 1 +1.6 us (one exchange per expert).
+    HiFi3 (same accuracy, not bit-identical): B 1 21.8 -> 21.3 us (D 19.0 -> 18.4), B 32 unchanged; not the default
+    (an accuracy-for-speed change needs the model-level KL check first).
   - The MoE mover (xpm_io) is generated from xp_io (moe_xp_gen.py): an xp_io change must keep test_mk_moe green
     (296ad46774b broke its lane write until c07f55d9abd).
   Fidelity at B = 1: LoFi 21.9 / HiFi2 22.2 / HiFi4 22.7 us (D only).
