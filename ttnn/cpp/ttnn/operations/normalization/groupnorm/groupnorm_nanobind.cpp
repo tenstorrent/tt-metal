@@ -254,7 +254,9 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("core_grid") = nb::none(),
-        nb::arg("inplace").sig("<not given>") = InplaceNotGiven{},
+        // nanobind rejects None before any caster runs unless the argument opts in; only std::optional and a bare
+        // std::monostate opt in implicitly, not a variant holding one.
+        nb::arg("inplace").sig("<not given>").none() = InplaceNotGiven{},
         nb::arg("output_layout") = nb::none(),
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
