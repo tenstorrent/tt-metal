@@ -1002,6 +1002,45 @@ def test_park_through_the_apc_for_an_image_holder(env, monkeypatch, expect_error
     assert be.free_slots == [0] and be.parked == {}
 
 
+def test_rr_schedule_simulation_completes_every_request(env, monkeypatch):
+    """rr end to end on the CPU fakes (coordinator 12-04): a plugin-like rr scheduler (one piece a step, round robin over the live requests)
+    drives PPrefill over one P slot with 3 text requests and 1 image-like request (unparkable: no APC registered). Text holders park /
+    unpark through the switch halos; a newcomer that meets the unparkable holder is handed back (retry hook: back of the queue, restarted
+    from 0 as the plugin's preempt does without an APC hit); every request ends with its own first token and nothing is left bound"""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    st.switch_halos = type("H", (), {"held": {}})()
+    p.seed_history = lambda *a, **k: None
+    p.carry_restored = lambda *a, **k: None
+    retried = []
+    cap = PD.PCapacity(step_tokens=CH, sizes=(CH,), step_users=1, inflight=2)
+    pp = PD.PPrefill(be, cap, release_user=None, log=lambda s: None, retry=retried.append)
+    reqs = {u: dict(rid=f"r{u}", t=toks(10 + u, n), n=n, lo=0, img=(u == 1)) for u, n in ((1, 2 * CH + 900), (2, 3 * CH + 100), (3, CH + 700), (4, 2 * CH + 50))}
+    plans = {u: [min(e, r["n"]) for e in PW.piece_ends(r["n"], be.R, chunk=CH)] for u, r in reqs.items()}
+    queue, done, steps = [1, 2, 3, 4], {}, 0
+    while queue and steps < 200:
+        steps += 1
+        u = queue.pop(0)
+        r = reqs[u]
+        hi = next(e for e in plans[u] if e > r["lo"])
+        out = pp.run([(u, r["t"], r["lo"], hi)], {u: r["n"]}, {u: hi == r["n"]}, {u: r["rid"]}, None, False)
+        if u in pp.retried:  # (handed back: the plugin preempts it, it restarts from 0 later, behind the others)
+            r["lo"] = 0
+            queue.append(u)
+            continue
+        if r["img"] and u in be.req:
+            be.req[u].img = True  # (the image-like request: unparkable while it holds the slot)
+        r["lo"] = hi
+        if hi == r["n"]:
+            done[u] = out[u][0]
+        else:
+            queue.append(u)
+    assert set(done) == {1, 2, 3, 4}, (done, steps)
+    assert all(done[u] == 1000 + reqs[u]["n"] % 997 for u in done)
+    assert retried and be.stats.get("parks", 0) >= 1 and be.req == {} and be.parked == {} and be.free_slots == [0]
+
+
 def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
     """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
     (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty
