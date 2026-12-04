@@ -42,7 +42,11 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.stub_model import (  # >>> REAL MODE
 try:  # the plugin applies fabric_config before opening the mesh; importing ttnn does not open the device
     import ttnn
 
-    _FABRIC = {"config": ttnn.FabricConfig.FABRIC_1D_RING}
+    _FABRIC = {
+        "config": ttnn.FabricConfig.FABRIC_2D_TORUS_X  # tt/mk/mesh.py: the fused decode programs' fabric
+        if os.environ.get("QWEN4_BACKEND", "real") == "real"
+        else ttnn.FabricConfig.FABRIC_1D_RING
+    }
 except Exception:  # host-only unit tests
     _FABRIC = None
 

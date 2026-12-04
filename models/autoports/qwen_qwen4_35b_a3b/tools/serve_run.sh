@@ -59,6 +59,15 @@ qwen4)
   ARCH_OVERRIDE='{"architectures":["Qwen4TTForCausalLM"]}'
   MAXLEN=${MAXLEN:-32768}; MAXSEQS=${MAXSEQS:-16}; BLOCK=${BLOCK:-32}
   PREFIX_FLAG=${PREFIX_FLAG:---enable-prefix-caching}   # skeleton declares False -> plugin disables it (logged)
+  export QWEN4_BACKEND=${QWEN4_BACKEND:-real}
+  if [ "$QWEN4_BACKEND" = real ]; then
+    # the fused decode programs (tt/mk/mesh.py open_mesh): 1x4 ring descriptor + 2D torus fabric, 96 KB kernel config
+    # window (worker_l1_size = 1536 KiB - 41888 - 96 KiB), l1_small 24 KiB, 256 MiB trace region (42 programs)
+    export TT_MESH_GRAPH_DESC_PATH=${TT_MESH_GRAPH_DESC_PATH:-$MODEL_DIR/tools/qb2_1x4_ring_mgd.textproto}
+    TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"decode_only","trace_region_size":268435456,"fabric_config":"FABRIC_2D_TORUS_X","worker_l1_size":1432672,"l1_small_size":24576}}'}
+    MAXSEQS=${MAXSEQS_REAL:-$MAXSEQS}; MAXLEN=${MAXLEN_REAL:-$MAXLEN}
+    PREFIX_FLAG=${PREFIX_FLAG_REAL:---no-enable-prefix-caching}   # QWEN4_PREFIX_CACHING=1 + --enable-prefix-caching once checked
+  fi
   TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_region_size":200000000,"fabric_config":"FABRIC_1D_RING"}}'}
   # The checkpoint's own tokenizer (tiktoken, trust_remote_code) carries no jinja chat_template: without --chat-template every
   # /v1/chat/completions request is a 400 ("default chat template is no longer allowed"). The jinja in tokenizer-compat/
