@@ -535,7 +535,8 @@ class PreviewAttention(Module):
                 sp_axis = self.layout.sp_axis
                 outs.append(self.lp_sparse(part(q), part(k), part(v), ccl_manager=ccl, logical_n=n_tokens,
                                            scale=self.scale, compute_kernel_config=self.sdpa_compute,
-                                           gather=lambda x: _ag(ccl, x, dim=2, mesh_axis=sp_axis)))  # fmt: skip
+                                           gather=lambda x: _ag(ccl, x, dim=2, mesh_axis=sp_axis),
+                                           key=(id(self), a)))  # fmt: skip
                 continue
             program_config, offset = self._sdpa_config(b - a, hl)
             outs.append(ring_attention_with_sink(

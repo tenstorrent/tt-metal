@@ -218,7 +218,9 @@ class SparsePreviewAttention:
         self.grid = tuple(int(a) for a in kv.get("grid", "11x10").split("x"))
         self.mesh_device, self.sp_axis, self.tp_axis = mesh_device, sp_axis, tp_axis
         self.sp = tuple(mesh_device.shape)[sp_axis]
+        self.reuse = int(kv.get("reuse", "1"))  # a mask made at one call serves this many calls of the same key
         self._geo: dict = {}
+        self._masks: dict = {}  # key -> [mask, keep, calls since made]
         self.last_density = None
 
     def _geometry(self, rows: int, n: int, heads: int):
@@ -260,8 +262,9 @@ class SparsePreviewAttention:
         return geo
 
     def __call__(self, q, k, v, *, ccl_manager, logical_n: int, scale: float, compute_kernel_config,
-                 gather) -> ttnn.Tensor:  # fmt: skip
-        """q / k / v [1, H, rows, D] (one sequence's rows on this device). `gather(x)`: all-gather over SP, dim 2."""
+                 gather, key=None) -> ttnn.Tensor:  # fmt: skip
+        """q / k / v [1, H, rows, D] (one sequence's rows on this device). `gather(x)`: all-gather over SP, dim 2.
+        `key` (e.g. layer and sequence): with reuse > 1 the mask of that key is made again every `reuse` calls."""
         heads, rows, d = q.shape[1], q.shape[2], q.shape[3]
         geo = self._geometry(rows, logical_n, heads)
         r64 = geo["r64"]
@@ -270,13 +273,21 @@ class SparsePreviewAttention:
             q, k, v = (ttnn.pad(t, pad, 0.0) for t in (q, k, v))
         hifi = _hifi4(self.mesh_device)
         mm = lambda a, b, dt=ttnn.bfloat16: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=hifi)  # noqa: E731
-        pq, pk = mm(geo["avg"], q), mm(geo["avg"], k, k.dtype)  # [1, H, nb_pad, D]; pooled K / V in K's dtype
-        pk_all = gather(pk)  # [1, H, sp * nb_pad, D]
-        s = ttnn.matmul(pq, pk_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=hifi)
-        s = ttnn.add(ttnn.multiply(s, scale), geo["kbias"])
-        keep = ttnn.ge(s, ttnn.subtract(ttnn.max(s, dim=-1, keepdim=True), self.tau))
-        keep = ttnn.maximum(ttnn.typecast(keep, ttnn.bfloat16), geo["diag"])
-        mask = ttnn.to_layout(ttnn.typecast(keep, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+        cached = self._masks.get((key, rows)) if key is not None and self.reuse > 1 else None
+        if cached is not None and cached[2] < self.reuse:
+            mask, keep = cached[0], cached[1]
+            cached[2] += 1
+            pk_all = gather(mm(geo["avg"], k, k.dtype)) if self.pooled else None
+        else:
+            pq, pk = mm(geo["avg"], q), mm(geo["avg"], k, k.dtype)  # [1, H, nb_pad, D]; pooled K / V in K's dtype
+            pk_all = gather(pk)  # [1, H, sp * nb_pad, D]
+            s = ttnn.matmul(pq, pk_all, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=hifi)
+            s = ttnn.add(ttnn.multiply(s, scale), geo["kbias"])
+            keep = ttnn.ge(s, ttnn.subtract(ttnn.max(s, dim=-1, keepdim=True), self.tau))
+            keep = ttnn.maximum(ttnn.typecast(keep, ttnn.bfloat16), geo["diag"])
+            mask = ttnn.to_layout(ttnn.typecast(keep, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+            if key is not None and self.reuse > 1:
+                self._masks[(key, rows)] = [mask, keep, 1]
         kw = {}
         if self.pooled:
             kw = {"pooled_k": pk_all, "pooled_v": gather(mm(geo["avg"], v, v.dtype))}
