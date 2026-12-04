@@ -297,7 +297,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 60
+      timeout: 40
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
