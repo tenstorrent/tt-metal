@@ -1396,7 +1396,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     g = next((t[4:] for t in toks if t.startswith("grid")), "")  # grid10x10
     rm.RF["grid"] = tuple(int(v) for v in g.split("x")) if g else None
     if model is not None and hasattr(model, "_seq_kc"):  # layer-level tests call the layers directly
-        model._set_k_chunk(rm.RF["kc"] or model._seq_kc)
+        model._set_k_chunk(rm.RF["kc"] or model._seq_kc, rm.RF["bs"])
     lm.MMRS["on"] = "mmrs" in toks
 
 
@@ -1660,7 +1660,7 @@ def test_refiner_op_times(mesh_device):
     gen = torch.Generator().manual_seed(SEED)
     text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
     seq = model.sequence(thw, TEXT_TOKENS[0])
-    model._set_k_chunk(seq.k_chunk)
+    model._set_k_chunk(seq.k_chunk, seq.rows.block)
     model._seq_kc = seq.k_chunk
     rows = model.prepare_text(seq, text)
     tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
@@ -1670,7 +1670,7 @@ def test_refiner_op_times(mesh_device):
                                 seq.masks[0]), rows)  # fmt: skip
     spec = os.environ.get("MAGI2_PROF_CFGS", "base")
     cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
-                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+                            "workers", os.environ.get("MAGI2_AB_WORKER", "a45-refiner"), "prof_configs.txt")  # fmt: skip
     if os.path.exists(cfg_file):
         spec = open(cfg_file).read().strip() or spec
     h_rs = {}
@@ -1762,7 +1762,7 @@ def test_refiner_layer_profile(mesh_device):
     gen = torch.Generator().manual_seed(SEED)
     text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
     seq = model.sequence(thw, TEXT_TOKENS[0])
-    model._set_k_chunk(seq.k_chunk)
+    model._set_k_chunk(seq.k_chunk, seq.rows.block)
     model._seq_kc = seq.k_chunk
     rows = model.prepare_text(seq, text)
     tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
@@ -1777,7 +1777,7 @@ def test_refiner_layer_profile(mesh_device):
     # <stage>/workers/a45-refiner/prof_configs.txt, default base
     spec = os.environ.get("MAGI2_PROF_CFGS", "base")
     cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(os.environ.get("MAGI2_OUTPUT", ".")))),
-                            "workers", "a45-refiner", "prof_configs.txt")  # fmt: skip
+                            "workers", os.environ.get("MAGI2_AB_WORKER", "a45-refiner"), "prof_configs.txt")  # fmt: skip
     if os.path.exists(cfg_file):
         spec = open(cfg_file).read().strip() or spec
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
