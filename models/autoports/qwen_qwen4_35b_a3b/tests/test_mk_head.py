@@ -14,6 +14,7 @@ vs the fp32 goldens (decode_P200_T8 final.pt; input r = layer_39 stream_out of d
 import argparse
 import gc
 import math
+import os
 import sys
 import time
 
@@ -233,6 +234,8 @@ def main():
     p.add_argument("--ring", type=int, nargs="+", default=[0], help="LM-head weight ring tiles (0: builder default)")
     p.add_argument("--nr", type=int, nargs="+", default=[5], help="top-k scanning RISCs (2 or 5)")
     p.add_argument("--tiny", type=int, nargs="+", default=[0], help="MkBuilder(tiny=...) cases")
+    p.add_argument("--envflag", default=None, help="an environment flag read at build (e.g. QMK_HEAD_TL_CB) ...")
+    p.add_argument("--envvals", nargs="+", default=[None], help="... and its values: one case per value")
     p.add_argument(
         "--r-in",
         default=None,
@@ -342,8 +345,11 @@ def main():
     seed_tok = {}
     try:
         emb_t = HS.embedding_tensor(mesh, embed)
-        for B, ring, nr, tiny in [(B, rg, n, ty) for B in args.B for rg in args.ring for n in args.nr
-                                  for ty in args.tiny]:  # fmt: skip
+        for ev, B, ring, nr, tiny in [(ev, B, rg, n, ty) for ev in args.envvals for B in args.B for rg in args.ring
+                                      for n in args.nr for ty in args.tiny]:  # fmt: skip
+            if args.envflag and ev is not None:
+                os.environ[args.envflag] = ev
+                print(f"=== {args.envflag}={ev}", flush=True)
             print(f"--- B={B} ring={ring} nr={nr} tiny={tiny}", flush=True)
             try:
                 prog, hd, stream, state = build(

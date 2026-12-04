@@ -12,6 +12,7 @@ layer_01.pt, 8 decode steps, conv ring from cache_after_prefill carried on devic
 
 import argparse
 import gc
+import os
 import sys
 import time
 
@@ -105,6 +106,8 @@ def main():
     )
     p.add_argument("--sigf", type=int, nargs="+", default=[1], help="silu sigmoid: 0 fp32-accurate, 1 fast (bf16 exp)")
     p.add_argument("--ring", type=int, nargs="+", default=[0], help="add_ple ring_tiles cases (0: off)")
+    p.add_argument("--envflag", default=None, help="an environment flag read at build (e.g. QMK_PLE_WT_DRAM) ...")
+    p.add_argument("--envvals", nargs="+", default=[None], help="... and its values: one case per value")
     p.add_argument("--both", action="store_true", help="each B standalone, then with the attention GR (one mesh open)")
     args = p.parse_args()
     ck = Checkpoint()
@@ -129,9 +132,12 @@ def main():
         table = PS.PleTable(mesh)
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
-        cases = [(B, g, f, ty, rg) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
+        cases = [(B, g, f, ty, rg, ev) for ev in args.envvals for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
                  for ty in args.tiny for rg in args.ring]  # fmt: skip
-        for B, with_gr, sigf, tiny, ring in cases:
+        for B, with_gr, sigf, tiny, ring, ev in cases:
+            if args.envflag and ev is not None:
+                os.environ[args.envflag] = ev
+                print(f"=== {args.envflag}={ev}", flush=True)
             b = MkBuilder(mesh, batch=B, probe=True, tiny=bool(tiny))
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
