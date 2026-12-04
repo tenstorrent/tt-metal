@@ -9,6 +9,7 @@
 // Same knobs as the Python probe (PROBE_SCENARIO, PROBE_VICTIM, PROBE_PHASE, PROBE_COLL, PROBE_DELAY_MS,
 // PROBE_ON_ERROR, PROBE_SLOW_S, PROBE_MESH_ROWS/COLS, PROBE_MESH_SHAPE_VICTIM, PROBE_FABRIC_RANK, PROBE_PIDDIR),
 // same markers ("[probe r=R pid=P t=T] ...") and marker files, so the harness in sanity_common.py reads both alike.
+// Arguments: --operation-timeout SECONDS, --open-delay SECONDS (mesh probe's victim rank).
 //   scenarios: clean | mesh_open | throw | exit1 | exit0 | exit_nofinalize | abort_n | abort | sigkill | segv | sigint
 //              | hang | ignore_sigterm | slow_exit
 //   collectives: barrier | barrier_skip | barrier_slow | barrier_dead_peer | recv_dead_peer | send_no_recv
@@ -25,6 +26,7 @@
 #include <cxxabi.h>
 
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -46,6 +49,36 @@ const auto T0 = std::chrono::steady_clock::now();
 int g_rank = -1;  // the launch rank until the context exists, then the context's
 int g_size = 0;
 int g_file_rank = -1;  // the launch rank, for the marker files
+
+struct ProbeOptions {
+    OperationTimeout operation_timeout;
+    double open_delay = 0.0;
+};
+
+ProbeOptions parse_options(int argc, char** argv) {
+    ProbeOptions options;
+    for (int i = 1; i < argc; i += 2) {
+        const std::string_view option = argv[i];
+        if (option != "--operation-timeout" && option != "--open-delay") {
+            throw std::invalid_argument("unknown option " + std::string(option));
+        }
+        if (i + 1 == argc) {
+            throw std::invalid_argument(std::string(option) + " requires seconds");
+        }
+        const std::string value = argv[i + 1];
+        std::size_t parsed = 0;
+        const double seconds = std::stod(value, &parsed);
+        if (parsed != value.size() || !std::isfinite(seconds) || seconds < 0) {
+            throw std::invalid_argument(std::string(option) + " requires a finite nonnegative duration");
+        }
+        if (option == "--operation-timeout") {
+            options.operation_timeout = std::chrono::duration<double>(seconds);
+        } else {
+            options.open_delay = seconds;
+        }
+    }
+    return options;
+}
 
 std::string env(const char* k, const std::string& d) {
     const char* v = std::getenv(k);
@@ -173,11 +206,8 @@ void timed(const std::string& label, const std::function<void()>& fn) {
     }
 }
 
-void collectives(const DistributedContext& ctx) {
+void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
     const int rank = g_rank;
-    const std::string seconds = env("PROBE_OPERATION_TIMEOUT_S", "");
-    const OperationTimeout timeout =
-        seconds.empty() ? OperationTimeout{} : std::chrono::duration<double>(std::stod(seconds));
     auto barrier = [&] { ctx.barrier(timeout); };
     if (SCENARIO == "ignore_sigterm" && is_victim()) {
         mark("stuck: sleeping 600 s with SIGTERM ignored");
@@ -286,6 +316,13 @@ void collectives(const DistributedContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    ProbeOptions options;
+    try {
+        options = parse_options(argc, argv);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s: %s\n", argv[0], error.what());
+        return 2;
+    }
     g_rank = std::stoi(env("TT_RUN_RANK", env("OMPI_COMM_WORLD_RANK", "-1")));
     g_file_rank = g_rank;
     const std::string piddir = env("PROBE_PIDDIR", "");
@@ -330,6 +367,9 @@ int main(int argc, char** argv) {
         tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_2D);
         mark("fabric_config_set FABRIC_2D");
     }
+    if (is_victim() && options.open_delay > 0) {
+        sleep_s(options.open_delay);
+    }
     std::thread in_open_fault;
     if ((SCENARIO == "throw" || SCENARIO == "abort" || SCENARIO == "exit_nofinalize") && is_victim() &&
         PHASE == "in_open") {
@@ -353,7 +393,7 @@ int main(int argc, char** argv) {
     // ---- the collectives section: the fault lands here by default ----
     maybe_fault("after_open");
     touch("coll_ready");
-    collectives(ctx);
+    collectives(ctx, options.operation_timeout);
 
     auto t_close = std::chrono::steady_clock::now();
     mark("close_enter");

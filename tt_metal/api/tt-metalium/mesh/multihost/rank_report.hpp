@@ -17,7 +17,8 @@ namespace tt::tt_metal::distributed::multihost {
     X(501, PROGRAM_FAILED, "the program failed")                                             \
     X(502, PROGRAM_SIGNALED, "the program was killed by a signal")                           \
     X(601, RANK_NEVER_CHECKED, "the rank never reported its host checks")                    \
-    X(602, LAUNCH_TIMEOUT, "the launch did not complete before the startup deadline")
+    X(602, LAUNCH_TIMEOUT, "the launch did not complete before the startup deadline")         \
+    X(603, MPI_INIT_TIMEOUT, "MPI initialization did not complete before the startup deadline")
 
 enum class RankReportCode : int {
     NONE = 0,

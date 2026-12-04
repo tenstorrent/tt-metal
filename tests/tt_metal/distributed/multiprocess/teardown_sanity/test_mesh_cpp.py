@@ -57,12 +57,12 @@ def test_peer_dies_in_open():
 
 
 def test_stop_inside_open():
-    """SIGTERM at tt-run while both ranks are inside open: the control-plane collective in flight throws and the
-    rank leaves through teardown from inside tt-metal; 143."""
+    """Rank 1 delays opening the mesh so SIGTERM interrupts rank 0 during the control-plane collective."""
     r = run_case(
         "cppmesh_sigterm_in_open",
         {},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--open-delay", "3"],
         launcher_signal=signal.SIGTERM,
         launcher_ready=(0, "open_enter"),
         signal_after=0.3,
@@ -71,6 +71,7 @@ def test_stop_inside_open():
     ended(r)
     assert r.exit == 143 and "sent SIGTERM to all ranks" in r.log, str(r)
     assert "job forced down" not in r.log, r.log[-3000:]
+    assert not any("[probe r=0 " in line and "open_done" in line for line in r.log.splitlines()), r.log[-3000:]
     tore_down(r)
     clean(r)
 

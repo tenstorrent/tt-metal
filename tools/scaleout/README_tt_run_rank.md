@@ -56,8 +56,11 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 ```
 
 tt-run relays the `up` lines to the guard, which checks them against `--launch-timeout` (120 seconds by default,
-`0` disables it). The guard reports missing ranks as a JSON `LAUNCH_TIMEOUT` report. tt-run then stops the job
-and exits 242. The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
+`0` disables it). A TT-Metal rank also tells its wrapper when it enters and returns from `MPI_Init_thread` through
+the existing `TT_RUN_RANK_FD` pipe. The guard applies the same timeout separately to each reported initialization.
+If a deadline expires, the guard reports the affected ranks and tt-run stops the job with exit code 242.
+
+The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
 MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
 unsupported. The job goes on. A failed exec produces a rank failure with exit code 127, such as
 `cannot run PROGRAM: No such file or directory`.
@@ -123,7 +126,7 @@ tt-run-rank --uri <prterun PMIx server URI> --signal <N>
 
 | Variable | Set by | Meaning |
 |---|---|---|
-| `TT_RUN_RANK_FD` | the wrapper, for the rank | Write `failed <code> <reason>` here to report a failure before the rank closes. |
+| `TT_RUN_RANK_FD` | the wrapper, for the rank | Reports `failed <code> <reason>` before the rank closes, or `mpi-init-enter` and `mpi-init-return` around `MPI_Init_thread`. |
 | `TT_RUN_RANK_EVENTS_FD` | the wrapper, for the rank | Read `exit <rank> <code> <signal> <reason>` lines here when another rank failed. |
 
 The wrapper talks to its PMIx server as a tool (one connection per rank). Without PMIx in the build, or when it cannot

@@ -14,7 +14,7 @@ daemon signals its own ranks, the job is not aborted and no SIGKILL clock starts
 
 | Who | When |
 |---|---|
-| tt-run | Ctrl-C or SIGTERM at tt-run, the job's `--job-timeout`, or its `--launch-timeout` (a host whose daemon never completes the launch) |
+| tt-run | Ctrl-C or SIGTERM at tt-run, `--job-timeout`, or `--launch-timeout` (a rank never starts its program or gets stuck inside TT-Metal's `MPI_Init_thread`) |
 | `tt-run-rank`, the rank's wrapper | its rank failed (wrote `failed <code> <reason>` on the pipe, or exited non-zero without a stop having reached it) or died (SIGKILL, segfault) |
 
 The wrappers of the failed and the stopped ranks hold their exits until every rank has exited, so the launcher never
@@ -53,6 +53,8 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
   Omitting the argument waits indefinitely. While a call is pending, SIGTERM and peer exit take precedence over the
   deadline. On expiry, the call reports a rank failure and throws. The Metal runtime's
   `TT_METAL_OPERATION_TIMEOUT_SECONDS` does not set a context deadline.
+- During MPI initialization, TT-Metal reports entry and return from `MPI_Init_thread` through the rank wrapper.
+  The launcher guard applies `--launch-timeout` to that interval.
 - On the launcher's SIGTERM the rank exits 143 (`leave_job`), without `MPI_Finalize`. A SIGTERM that did not come
   through the wrapper (`kill`, `scancel` of one task) is reported as this rank's failure first, so the wrapper stops the
   job for it. A rank that exits 0 finalizes normally and starts nothing.

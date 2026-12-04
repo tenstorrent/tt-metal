@@ -52,8 +52,9 @@ def test_sigterm_in_a_wait(coll, victim, waiting_rank):
     """SIGTERM interrupts a pending barrier, receive, or split before its per-call deadline."""
     r = run_case(
         f"cpp_sigterm_{coll}",
-        {"PROBE_COLL": coll, "PROBE_VICTIM": str(victim), "PROBE_SLOW_S": "8", "PROBE_OPERATION_TIMEOUT_S": "5"},
+        {"PROBE_COLL": coll, "PROBE_VICTIM": str(victim), "PROBE_SLOW_S": "8"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "5"],
         rank_signal=(waiting_rank, signal.SIGTERM, 1.5),
         signal_on_marker="coll_ready",
     )
@@ -249,10 +250,9 @@ def test_peer_exit_notify_survivors_recover():
             "PROBE_PHASE": "after_open",
             "PROBE_COLL": "recover",
             "PROBE_ON_ERROR": "continue",
-            "PROBE_OPERATION_TIMEOUT_S": "5",
         },
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=[*legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")), "--operation-timeout", "5"],
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
@@ -302,8 +302,9 @@ def test_operation_timeout_fails_the_rank(coll, what, waiting_rank):
     """An explicit four-second timeout raises at the pending call and reports the failing rank."""
     r = run_case(
         f"cpp_timeout_{coll}",
-        {"PROBE_COLL": coll, "PROBE_OPERATION_TIMEOUT_S": "4", "PROBE_SLOW_S": "8"},
+        {"PROBE_COLL": coll, "PROBE_SLOW_S": "8"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     reason = f"{what} did not complete within 4 s"
@@ -317,8 +318,9 @@ def test_slow_collective_is_not_a_timeout():
     """Rank 1 joins the barrier 2 s late under a 5 s timeout: nothing fails, exit 0."""
     r = run_case(
         "cpp_slow_collective_ok",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "PROBE_OPERATION_TIMEOUT_S": "5"},
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "5"],
     )
     ended(r)
     assert r.exit == 0 and "stopping the job" not in r.log, str(r)
@@ -338,17 +340,19 @@ def test_default_wait_ignores_operation_timeout_env():
     clean(r)
 
 
-def test_init_timeout_ends_a_late_rank():
-    """Rank 1 starts 8 s late under TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS=3: rank 0's MPI_Init watchdog exits 1
-    and the launcher ends the job."""
+def test_launch_timeout_ends_stalled_mpi_init():
+    """Both programs start, but rank 0 waits in MPI_Init_thread for the delayed rank 1."""
     r = run_case(
         "cpp_init_timeout",
-        {"PROBE_START_DELAY_S": "8", "TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS": "3"},
+        {"PROBE_START_DELAY_S": "20", "TT_RUN_STOP_GRACE_S": "5"},
         DEADLINE_END,
+        cmd=legacy_cmd(ttrun_extra=("--launch-timeout", "6")),
     )
     ended(r)
-    nonzero(r)
-    assert "MPI_Init did not complete within" in r.log, r.log[-3000:]
+    assert "[rank 1] up" in r.log and "[rank 0] mpi-init-enter" in r.log, r.log[-3000:]
+    assert "[rank 0] mpi-init-return" not in r.log, r.log[-3000:]
+    assert "MPI_Init_thread did not finish within --launch-timeout 6 s (ranks 0 on " in r.log, r.log[-3000:]
+    assert r.exit == 242, str(r)
     clean(r)
 
 
@@ -357,8 +361,9 @@ def test_early_exit0_peer_times_out():
     0's barrier gives up and fails the rank; the job ends 1 naming rank 0."""
     r = run_case(
         "cpp_exit0_early",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_OPERATION_TIMEOUT_S": "4"},
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     stopped_by(r, 0, "barrier did not complete within", 1)

@@ -2135,7 +2135,7 @@ class TestJobOwnership:
             "/work/build/tools/scaleout/tt-run-rank" in text and "rank 2" in text and "Sync the checkout" in text
         ), text
 
-    @pytest.mark.parametrize("case", ["rank_missing", "all_ranks_up", "disabled"])
+    @pytest.mark.parametrize("case", ["rank_missing", "all_ranks_up", "mpi_initialized", "disabled"])
     def test_run_launcher_startup_guard(self, case, monkeypatch):
         from ttnn.distributed import ttrun as m
 
@@ -2152,10 +2152,14 @@ class TestJobOwnership:
             "echo '[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2: a "
             "mixed MPI install is unsupported and may fail or hang later; the job goes on (on h0)' >&2; "
         )
-        if case == "all_ranks_up":
+        if case in ("all_ranks_up", "mpi_initialized"):
             script += "echo '[rank 2] up (on h1, pid 13)' >&2; "
-        # Keep the launcher alive past the deadline. The guard counts unique ranks and cancels the clock once all
-        # are up. The fake launcher is one process, so it receives the stop directly if a rank is missing.
+        if case == "mpi_initialized":
+            script += (
+                "echo '[rank 0] mpi-init-enter (on h0, pid 11)' >&2; "
+                "echo '[rank 0] mpi-init-return (on h0, pid 11)' >&2; "
+            )
+        # Keep the launcher alive past the deadline to verify that startup checks do not limit runtime.
         script += "exec sleep 2.5"
         text, rc = self._logged_rc(
             lambda: m.run_launcher(
@@ -2621,25 +2625,35 @@ class TestJobOwnership:
         bare = m.build_generate_rank_bindings_mpi_cmd(exe, mgd, ["h1", "h2"], tmp_path)
         assert str(wrapper) not in bare and not m.has_mca_param(bare, "mpi_ft_enable"), bare
 
-    def test_phase1_takes_the_job_timeout_and_keeps_its_exit_code(self, tmp_path, monkeypatch, expect_error):
+    @pytest.mark.parametrize("exit_code", [130, 242])
+    def test_phase1_takes_the_launcher_timeouts_and_keeps_its_exit_code(
+        self, tmp_path, monkeypatch, expect_error, exit_code
+    ):
         from ttnn.distributed import ttrun as m
 
-        # --job-timeout reaches Phase 1's launch; a Phase 1 that was stopped (130) or timed out (241) keeps that
-        # code instead of becoming a generic failure.
+        # Both deadlines reach the Phase 1 launcher and its stop or timeout code is passed back to the caller.
         seen = {}
 
         def fake_launcher(cmd, cwd, job_timeout=None, prrte_timeout=False, **kw):
-            seen.update(job_timeout=job_timeout, prrte_timeout=prrte_timeout)
-            return 130
+            assert "--launch-timeout" not in cmd
+            seen.update(
+                job_timeout=job_timeout,
+                prrte_timeout=prrte_timeout,
+                launch_timeout=kw["launch_timeout"],
+                expected_ranks=kw["expected_ranks"],
+            )
+            return exit_code
 
         monkeypatch.setattr(m, "run_launcher", fake_launcher)
         monkeypatch.setattr(m, "find_generate_rank_bindings_executable", lambda: tmp_path / "generate_rank_bindings")
         mgd = tmp_path / "mesh.textproto"
         mgd.write_text("")
-        with expect_error(m.Phase1Failed, "generate_rank_bindings failed with exit code 130") as e:
-            m.run_phase1_generate_rank_bindings(mgd, ["h1"], tmp_path, mpi_args=["--timeout", "9"], job_timeout=60.0)
-        assert e.value.exit_code == 130
-        assert seen == {"job_timeout": 60.0, "prrte_timeout": True}, seen
+        with expect_error(m.Phase1Failed, f"generate_rank_bindings failed with exit code {exit_code}") as e:
+            m.run_phase1_generate_rank_bindings(
+                mgd, ["h1", "h2"], tmp_path, mpi_args=["--timeout", "9"], job_timeout=60.0, launch_timeout=20.0
+            )
+        assert e.value.exit_code == exit_code
+        assert seen == {"job_timeout": 60.0, "prrte_timeout": True, "launch_timeout": 20.0, "expected_ranks": 2}, seen
 
     def test_a_stop_goes_before_a_burst_of_passed_signals(self, monkeypatch):
         import signal
@@ -2760,7 +2774,8 @@ class TestJobOwnership:
         monkeypatch.setattr(m, "find_generate_rank_bindings_executable", lambda: exe)
         seen = {}
 
-        def fake_launcher(cmd, cwd, job_timeout=None, prrte_timeout=False, env=None, direct=False):
+        def fake_launcher(cmd, cwd, job_timeout=None, prrte_timeout=False, env=None, direct=False, **kw):
+            assert kw["launch_timeout"] is None and kw["expected_ranks"] is None
             seen.update(cmd=cmd, env=env, direct=direct, job_timeout=job_timeout)
             return 0
 
@@ -2772,7 +2787,7 @@ class TestJobOwnership:
             RuntimeError, "Phase 1 output not found"
         ):  # the fake wrote nothing; the launch is what counts
             m.run_phase1_generate_rank_bindings(
-                mgd, None, tmp_path, factory_system_descriptor=fsd, offline=True, job_timeout=30.0
+                mgd, None, tmp_path, factory_system_descriptor=fsd, offline=True, job_timeout=30.0, launch_timeout=20.0
             )
         assert seen["direct"] is True and seen["job_timeout"] == 30.0, seen
         assert (

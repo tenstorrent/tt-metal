@@ -369,21 +369,6 @@ static void sweep_stale_singleton_dirs(const std::filesystem::path& base) {
     }
 }
 
-// Teardown plan P10: a deadline for MPI_Init itself. MPI_Init is a cross-rank wire-up — a rank blocks in it until
-// every peer also calls MPI_Init — and it is not a DistributedContext collective, so the operation timeout cannot
-// reach it: a peer that never starts (a dead rank, or a start-up skew past any sane bound) would hang the job at
-// start-up. 0 (the default) keeps the unbounded wait, so a legitimately slow start is left alone; a positive value
-// bounds the wait for a peer to join MPI_Init.
-static double distributed_init_timeout_seconds() {
-    const char* v = std::getenv("TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS");
-    if (v == nullptr || *v == '\0') {
-        return 0.0;
-    }
-    char* end = nullptr;
-    const double s = std::strtod(v, &end);
-    return (end != v && s > 0.0) ? s : 0.0;
-}
-
 // The pause between two polls of a pending request: a few yields for the first kSpinS of a wait, so a collective that
 // completes promptly costs about what a blocking call costs, then a short sleep growing to kMaxPauseUs. The spin is
 // kept short on purpose: with many ranks oversubscribed on few cores (the CPU-only lanes), a rank spinning for long
@@ -660,37 +645,9 @@ inline void init_env(int& argc, char**& argv) {
                 std::atexit(remove_singleton_session_dir);
             }
         }
-        // Teardown plan P10: bound MPI_Init so a peer that never joins the wire-up cannot hang the job at start-up.
-        // MPI is not yet initialized, so we cannot MPI_Abort from here; instead a watchdog thread _Exit()s this rank
-        // when the deadline passes (the launcher then ends every other rank). Disabled by default (timeout 0), so a
-        // legitimately slow start is untouched; the watchdog is cancelled the moment MPI_Init returns.
-        const double init_timeout = distributed_init_timeout_seconds();
-        std::atomic<bool> init_complete{false};
-        std::thread init_watchdog;
-        if (init_timeout > 0.0) {
-            init_watchdog = std::thread([init_timeout, &init_complete] {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(init_timeout);
-                while (std::chrono::steady_clock::now() < deadline) {
-                    if (init_complete.load(std::memory_order_acquire)) {
-                        return;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
-                if (!init_complete.load(std::memory_order_acquire)) {
-                    std::fprintf(
-                        stderr,
-                        "[MPIContext] MPI_Init did not complete within TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS=%.0f "
-                        "s; a peer never joined the wire-up. Exiting so the launcher ends the job.\n",
-                        init_timeout);
-                    std::_Exit(EXIT_FAILURE);
-                }
-            });
-        }
+        job_stop::report_mpi_init(true);
         const int init_rc = MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
-        init_complete.store(true, std::memory_order_release);
-        if (init_watchdog.joinable()) {
-            init_watchdog.join();
-        }
+        job_stop::report_mpi_init(false);
         if (init_rc != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
         }

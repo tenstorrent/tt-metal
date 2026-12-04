@@ -24,8 +24,9 @@
 //   tt-run-rank --guard <launcher pid> [<signal tool>] [--stop-grace <s>]
 //               [--launch-timeout <s> --expected-ranks <count>]
 //
-// tt-run relays each wrapper's "up <rank> <host>" report on stdin. If ranks are missing at the deadline, the guard
-// sends a LAUNCH_TIMEOUT JSON report on the same stream as other rank reports. tt-run stops the job and returns 242.
+// tt-run relays each wrapper's "up", "mpi-init-enter", and "mpi-init-return" reports on stdin. The guard applies
+// the same limit separately to starting the programs and to each reported MPI_Init_thread. On expiry it sends a
+// JSON timeout report on the rank report stream. tt-run stops the job and returns 242.
 //
 // The guard tt-run starts next to the launcher, so the job still stops gracefully when tt-run itself is killed
 // (SIGKILL, an abort, a crash): tt-run cannot act then, and the launcher outlives it in a session of its own. While it
@@ -63,6 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -470,13 +472,20 @@ int guard(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     const auto started_at = Clock::now();
     std::vector<std::string> rank_hosts(launch_timeout > 0 && expected_ranks > 0 ? expected_ranks : 0);
+    std::map<size_t, Clock::time_point> mpi_init_started;
     size_t ranks_up = 0;
     std::string said;
     char buf[4096];
     for (;;) {
-        if (!rank_hosts.empty()) {
-            const double remaining = launch_timeout - std::chrono::duration<double>(Clock::now() - started_at).count();
-            if (remaining <= 0) {
+        const bool waiting_for_programs = ranks_up < rank_hosts.size();
+        auto first_wait = waiting_for_programs ? started_at : Clock::time_point::max();
+        for (const auto& entry : mpi_init_started) {
+            first_wait = std::min(first_wait, entry.second);
+        }
+        if (first_wait != Clock::time_point::max()) {
+            const auto now = Clock::now();
+            const double remaining = launch_timeout - std::chrono::duration<double>(now - first_wait).count();
+            if (remaining <= 0 && waiting_for_programs) {
                 std::string missing;
                 std::string up;
                 for (size_t rank = 0; rank < rank_hosts.size(); ++rank) {
@@ -498,6 +507,24 @@ int guard(int argc, char** argv) {
                 write_guard_report(
                     report_json({RankReportCode::LAUNCH_TIMEOUT, host_name(), missing}, -1, 242, 0, message.str()));
                 rank_hosts.clear();
+                mpi_init_started.clear();
+            } else if (remaining <= 0) {
+                std::string blocked;
+                for (const auto& [rank, entered] : mpi_init_started) {
+                    if (std::chrono::duration<double>(now - entered).count() >= launch_timeout) {
+                        if (!blocked.empty()) {
+                            blocked += ", ";
+                        }
+                        blocked += std::to_string(rank) + " on " + rank_hosts[rank];
+                    }
+                }
+                std::ostringstream message;
+                message << "MPI_Init_thread did not finish within --launch-timeout " << launch_timeout << " s (ranks "
+                        << blocked << ")";
+                write_guard_report(
+                    report_json({ReportCode::MPI_INIT_TIMEOUT, host_name(), blocked}, -1, 242, 0, message.str()));
+                rank_hosts.clear();
+                mpi_init_started.clear();
             } else {
                 pollfd input{STDIN_FILENO, POLLIN, 0};
                 const int wait_ms =
@@ -520,14 +547,19 @@ int guard(int argc, char** argv) {
                 if (line == "done") {
                     return 0;
                 }
-                if (!rank_hosts.empty() && line.starts_with("up ")) {
-                    std::istringstream report(line.substr(3));
+                if (!rank_hosts.empty()) {
+                    std::istringstream report(line);
+                    std::string event;
                     size_t rank;
                     std::string host;
-                    if (report >> rank >> host && rank < rank_hosts.size() && rank_hosts[rank].empty()) {
-                        rank_hosts[rank] = host;
-                        if (++ranks_up == rank_hosts.size()) {
-                            rank_hosts.clear();
+                    if (report >> event >> rank >> host && rank < rank_hosts.size()) {
+                        if (event == "up" && rank_hosts[rank].empty()) {
+                            rank_hosts[rank] = host;
+                            ++ranks_up;
+                        } else if (event == "mpi-init-enter" && !rank_hosts[rank].empty()) {
+                            mpi_init_started.try_emplace(rank, Clock::now());
+                        } else if (event == "mpi-init-return") {
+                            mpi_init_started.erase(rank);
                         }
                     }
                 }
@@ -991,7 +1023,11 @@ void read_words(int fd, std::string& said, pid_t child) {
         int code = 0;
         int used = 0;
         const std::string line = said.substr(0, nl);
-        if (g_reported == 0 && std::sscanf(line.c_str(), "failed %d %n", &code, &used) == 1) {
+        if (line == "mpi-init-enter" || line == "mpi-init-return") {
+            std::fprintf(
+                stderr, "[rank %s] %s (on %s, pid %d)\n", rank_name(), line.c_str(), host_name().c_str(), child);
+            std::fflush(stderr);
+        } else if (g_reported == 0 && std::sscanf(line.c_str(), "failed %d %n", &code, &used) == 1) {
             const std::string why = line.substr(static_cast<size_t>(used));
             report(why.empty() ? "failed" : why, code, 0, child);
         }

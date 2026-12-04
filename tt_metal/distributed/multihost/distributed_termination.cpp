@@ -18,12 +18,14 @@
 #include "job_stop_internal.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fcntl.h>
@@ -107,6 +109,13 @@ void install(int signal_number, void (*handler)(int, siginfo_t*, void*), struct 
 
 namespace job_stop {
 bool in_rank_wrapper() { return env_fd("TT_RUN_RANK_FD") >= 0; }
+void report_mpi_init(bool entering) {
+    if (const int fd = env_fd("TT_RUN_RANK_FD"); fd >= 0) {
+        const std::string_view message = entering ? "mpi-init-enter\n" : "mpi-init-return\n";
+        while (::write(fd, message.data(), message.size()) < 0 && errno == EINTR) {
+        }
+    }
+}
 bool stop_signal_seen() { return g_stop_signal.load(std::memory_order_relaxed); }
 }  // namespace job_stop
 

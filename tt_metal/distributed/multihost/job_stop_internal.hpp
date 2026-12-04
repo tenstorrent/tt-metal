@@ -12,6 +12,9 @@ namespace tt::tt_metal::distributed::multihost::job_stop {
 // fails; without one, the launcher's own abort is the only way to end the job.
 bool in_rank_wrapper();
 
+// Tell the wrapper that this rank entered or returned from MPI_Init_thread.
+void report_mpi_init(bool entering);
+
 // Whether the stop signal (SIGTERM) itself has reached this rank. A peer's failure can reach an MPI wait (ULFM's
 // MPI_ERR_PROC_FAILED) a few ms before the wrapper's SIGTERM does; the wait gives the signal that long to arrive, so
 // the rank leaves as a stopped rank and not as a second failure.

@@ -126,7 +126,9 @@ def test_barrier_timeout():
     a four-second timeout argument, the barrier gives up at the deadline and tears the whole job down (both
     ranks end, nothing left), rather than one rank raising while the peer keeps waiting. Ends well before the hang
     deadline, which proves the operation timeout fired, not the harness kill."""
-    r = run_case("barrier_skip", {"PROBE_COLL": "barrier_skip", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
+    r = run_case(
+        "barrier_skip", {"PROBE_COLL": "barrier_skip"}, DEADLINE_END, cmd=[*legacy_cmd(), "--operation-timeout", "4"]
+    )
     ended(r)
     rc_contains(r, 0, "barrier did not complete within 4 s")
     stopped_by(r, 0, "barrier did not complete within 4 s", 1)
@@ -135,7 +137,9 @@ def test_barrier_timeout():
 
 def test_send_timeout():
     """P16 on send: a send nobody receives gives up at its per-call timeout and the job is torn down."""
-    r = run_case("send_no_recv", {"PROBE_COLL": "send_no_recv", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
+    r = run_case(
+        "send_no_recv", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END, cmd=[*legacy_cmd(), "--operation-timeout", "4"]
+    )
     ended(r)
     rc_contains(r, 1, "send did not complete within 4 s")
     stopped_by(r, 1, "send did not complete within 4 s", 1)
@@ -225,25 +229,19 @@ def test_unsat_mgd():
     clean(r)
 
 
-def test_late_rank():
-    """P10: a peer that never joins the MPI wire-up hangs rank 0 inside MPI_Init, which the per-collective operation
-    timeout cannot reach (MPI_Init is not a DistributedContext collective). Here rank 1 starts 20 s late. With
-    TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS=5 rank 0's MPI_Init gives up at 5 s and exits, and the launcher ends the
-    job — well before the 20 s late start, instead of rank 0 waiting the whole time."""
+def test_launch_timeout_ends_stalled_mpi_init():
+    """Rank 1's program starts but delays importing ttnn, leaving rank 0 inside MPI_Init_thread."""
     r = run_case(
         "late_rank_init_timeout",
-        {"PROBE_START_DELAY_S": "20", "PROBE_START_DELAY_RANK": "1", "TT_METAL_DISTRIBUTED_INIT_TIMEOUT_SECONDS": "3"},
+        {"PROBE_START_DELAY_S": "30", "PROBE_START_DELAY_RANK": "1", "TT_RUN_STOP_GRACE_S": "5"},
         DEADLINE_END,
+        cmd=legacy_cmd(ttrun_extra=("--launch-timeout", "10")),
     )
     ended(r)
-    nonzero(r)
-    # Bounded: rank 0 gives up on MPI_Init at 3 s and exits; the rest is the launcher tearing the late rank down.
-    # Well under the ~35 s it takes when rank 0 waits out the 20 s late start (the unbounded behaviour this fixes).
-    m = re.search(r"job end: .* elapsed=([0-9.]+)s", r.log)  # tt-run's job time, not start-up on a loaded runner
-    assert m, r.log[-2000:]
-    assert (
-        float(m.group(1)) < 18
-    ), f"rank 0 waited {m.group(1)} s for the late rank with the init timeout at 3 s\n{r.log[-2000:]}"
+    assert "[rank 1] up" in r.log and "[rank 0] mpi-init-enter" in r.log, r.log[-3000:]
+    assert "[rank 0] mpi-init-return" not in r.log, r.log[-3000:]
+    assert "MPI_Init_thread did not finish within --launch-timeout 10 s (ranks 0 on " in r.log, r.log[-3000:]
+    assert r.exit == 242, str(r)
     clean(r)
 
 
@@ -253,8 +251,9 @@ def test_allgather_timeout():
     not a local raise that leaves the peers waiting."""
     r = run_case(
         "allgather_missing_peer",
-        {"PROBE_COLL": "allgather_skip", "PROBE_OPERATION_TIMEOUT_S": "4"},
+        {"PROBE_COLL": "allgather_skip"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     rc_contains(r, 0, "all_gather did not complete within 4 s")
@@ -265,7 +264,12 @@ def test_allgather_timeout():
 def test_recv_timeout():
     """P16 on recv: rank 0 waits in recv for a peer that never sends; the per-call timeout cancels it at the deadline
     and tears the job down."""
-    r = run_case("recv_without_send", {"PROBE_COLL": "recv_no_send", "PROBE_OPERATION_TIMEOUT_S": "4"}, DEADLINE_END)
+    r = run_case(
+        "recv_without_send",
+        {"PROBE_COLL": "recv_no_send"},
+        DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+    )
     ended(r)
     rc_contains(r, 0, "recv did not complete within 4 s")
     stopped_by(r, 0, "recv did not complete within 4 s", 1)
@@ -278,8 +282,9 @@ def test_slow_collective_ok():
     would tear this down, so this gate guards against that."""
     r = run_case(
         "slow_collective_ok",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2", "PROBE_OPERATION_TIMEOUT_S": "5"},
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "5"],
     )
     ended(r)
     assert r.exit == 0, str(r)
@@ -477,8 +482,9 @@ def test_early_exit0_hangs_peer():
     With the default unbounded wait, the job needs an external stop."""
     r = run_case(
         "exit0_after_open",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_OPERATION_TIMEOUT_S": "4"},
+        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"},
         DEADLINE_HANG,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     nonzero(r)
@@ -663,10 +669,9 @@ def test_peer_exit_notify_survivors_recover():
             "PROBE_PHASE": "after_open",
             "PROBE_COLL": "recover",
             "PROBE_ON_ERROR": "continue",
-            "PROBE_OPERATION_TIMEOUT_S": "5",
         },
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=[*legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")), "--operation-timeout", "5"],
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]

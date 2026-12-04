@@ -157,9 +157,9 @@ def test_abort_core_dump():
             "PROBE_SCENARIO": "abort",
             "PROBE_PHASE": "after_open",
             "PROBE_CORE_UNLIMITED": "1",
-            "PROBE_OPERATION_TIMEOUT_S": "4",
         },
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     nonzero(r)

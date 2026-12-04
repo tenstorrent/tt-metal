@@ -9,6 +9,8 @@ build environment, no kernels; 5-10 s a rank), one section of collectives on the
 collectives section. Timestamped markers on stdout let the test see how far each rank got and what each
 call returned.
 
+Pass --operation-timeout SECONDS to bound a collective in the probe.
+
 Env (all optional):
   PROBE_SCENARIO   clean | mesh_open | raise | exit_nofinalize | sigkill | segv | abort | use_before_init | sigint | fork_helper
                    segv: SIGSEGV to this rank (a crash; tt-run-rank stops the job in its place)
@@ -35,7 +37,9 @@ Env (all optional):
 
 from __future__ import annotations
 
+import argparse
 import atexit
+import math
 import os
 import signal
 import subprocess
@@ -195,6 +199,12 @@ def timed(label: str, fn) -> None:
 def run(mesh: bool) -> None:
     """The rank's whole life: context init, (the mesh open), the fault and the collectives, (the close), exit."""
     global RANK, SIZE
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--operation-timeout", metavar="SECONDS", type=float)
+    timeout = parser.parse_args().operation_timeout
+    if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+        parser.error("--operation-timeout requires a finite nonnegative duration")
+
     MESH = mesh
     atexit.register(lambda: mark("py_atexit"))
 
@@ -241,9 +251,6 @@ def run(mesh: bool) -> None:
     # The fault and the collectives run inside try/finally so the mesh is closed on every way out, the failing rank's
     # included and a SIGTERM's: ttnn turns SIGTERM into SystemExit (P28), and the finally is what a real rank program's
     # `with` block does.
-    timeout_seconds = env("PROBE_OPERATION_TIMEOUT_S", "")
-    timeout = float(timeout_seconds) if timeout_seconds else None
-
     def barrier():
         ttnn.distributed_context_barrier(timeout_seconds=timeout)
 
