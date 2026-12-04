@@ -348,6 +348,13 @@ void kernel_main() {
                     }
                 }
                 reconfig_data_format_srca(dfb_fused_attn, dfb_scale_mask);
+                // Without NUMERIC_STABLE dfb_x is dfb_exps: exp here, with no max to subtract.
+                if constexpr (!numeric_stable) {
+                    exp_tile_init<EXP_APPROX>();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        exp_tile<EXP_APPROX>(i);
+                    }
+                }
                 tile_regs_commit();
                 dfb_x_obj.reserve_back(static_cast<uint16_t>(n));
                 tile_regs_wait();
@@ -494,6 +501,10 @@ void kernel_main() {
             reconfig_data_format_srca(dfb_mask_padded, dfb_in0);
             sfpu_bcast_row_init();
             sfpu_add_bcast_row(0, 1);
+            if constexpr (!numeric_stable) {
+                exp_tile_init<EXP_APPROX>();
+                exp_tile<EXP_APPROX>(0);
+            }
             tile_regs_commit();
             dfb_x_obj.reserve_back(1);
             tile_regs_wait();

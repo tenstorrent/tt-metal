@@ -796,7 +796,7 @@ def test_softmax_accuracy(device, shape, fp32_acc_en, math_approx_mode, expected
     )
 
 
-def _softmax_fp32(device, variant, x, compute_kernel_config):
+def _softmax_fp32(device, variant, x, compute_kernel_config, numeric_stable=True):
     """Runs one FP32 softmax variant; returns (device output, fp64 reference)."""
     scale = 0.125
     W = x.shape[-1]
@@ -804,7 +804,7 @@ def _softmax_fp32(device, variant, x, compute_kernel_config):
         out = ttnn.softmax(
             ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device),
             dim=-1,
-            numeric_stable=True,
+            numeric_stable=numeric_stable,
             compute_kernel_config=compute_kernel_config,
         )
         return ttnn.to_torch(out).double(), torch.softmax(x.double(), dim=-1)
@@ -819,10 +819,12 @@ def _softmax_fp32(device, variant, x, compute_kernel_config):
     tm = ttnn.from_torch(mask, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, preserve_nan_values=True)
     if variant == "causal":
         out = ttnn.scale_mask_softmax_in_place(
-            tx, scale, tm, is_causal_mask=True, numeric_stable=True, compute_kernel_config=compute_kernel_config
+            tx, scale, tm, is_causal_mask=True, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
         )
     else:
-        out = ttnn.scale_mask_softmax(tx, scale, tm, numeric_stable=True, compute_kernel_config=compute_kernel_config)
+        out = ttnn.scale_mask_softmax(
+            tx, scale, tm, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
+        )
         mask = mask[:, :, :1, :]
     return ttnn.to_torch(out).double(), torch.softmax(x.double() * scale + mask.double(), dim=-1)
 
@@ -847,6 +849,12 @@ def _fp32_config(device, approx=False):
         ("scale_mask", 1024),
         ("scale_mask_padded", 1000),
         ("causal", 1024),
+        # rows too wide for L1: the large-row kernel
+        ("softmax", 16384),
+        ("softmax_padded", 16000),
+        ("scale_mask", 16384),
+        ("scale_mask_padded", 16000),
+        ("causal", 16384),
     ],
 )
 @pytest.mark.parametrize("shift", [0.0, 4096.0])
@@ -854,6 +862,20 @@ def test_softmax_fp32_shift_invariant(device, variant, W, shift):
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, W) + shift
     out, ref = _softmax_fp32(device, variant, x, _fp32_config(device))
+    assert (out - ref).abs().max().item() < 1e-6
+
+
+# Without the max subtraction exp(x) overflows FP32 past x ~ 88, so the shift stays small; the FP32 path still
+# keeps FP32 accuracy (TF32 truncation alone gives about 1e-3 at shift 64).
+@pytest.mark.parametrize(
+    "variant, W",
+    [("softmax", 1024), ("softmax_padded", 1000), ("scale_mask_padded", 1000), ("causal", 1024), ("causal", 16384)],
+)
+@pytest.mark.parametrize("shift", [0.0, 64.0])
+def test_softmax_fp32_not_numeric_stable(device, variant, W, shift):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, W) + shift
+    out, ref = _softmax_fp32(device, variant, x, _fp32_config(device), numeric_stable=False)
     assert (out - ref).abs().max().item() < 1e-6
 
 
