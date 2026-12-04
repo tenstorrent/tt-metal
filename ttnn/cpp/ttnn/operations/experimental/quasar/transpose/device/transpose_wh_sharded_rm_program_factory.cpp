@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "transpose_wh_sharded_rm_program_factory.hpp"
+#include "ttnn/operations/data_movement/transpose/device/transpose_wh_sharded_rm_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -81,19 +82,15 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const bool fp32_dest_acc_en = src0_cb_data_format == tt::DataFormat::Float32;
     const auto& all_cores = shard_spec.grid;
 
-    // The narrow-row pack_untilize packs H % 32 datums per output row straight into the output shard. It
-    // reads one face per row, so it is used only for a single tile column at most one face wide, with rows
-    // that fill the output shard's row pitch and whole 32-row tile columns. Every other shape packs full
-    // tile rows into the staging DFB, and the writer copies the H datums of each row into the shard at its
-    // row pitch. Quasar has no narrow-row pack, so it always stages: compute packs whole tiles and the
-    // writer copies each output row out of the padded tile rows.
-    const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // The output path is the one the data_movement factory and transpose's L1 preflight pick (see
+    // select_output_path there), so the three can't drift apart. Quasar has no narrow-row pack, so it always
+    // stages: compute packs whole tiles and the writer copies each output row out of the padded tile rows.
     const uint32_t output_row_bytes = H * output_tensor.element_size();
     const uint32_t output_row_pitch = tt::align(output_row_bytes, tt::tt_metal::hal::get_l1_alignment());
-    const uint32_t h_remainder = H % TILE_HEIGHT;
-    const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
-                                output_row_bytes == output_row_pitch && W % TILE_WIDTH == 0;
-    const bool use_out_staging = is_quasar || ht > 8 || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
+    const auto output_path =
+        ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
 
     // Reader/writer geometry (CTAs), verbatim from legacy.
     const uint32_t H_per_tile = H > TILE_HEIGHT ? TILE_HEIGHT : H % TILE_HEIGHT;
