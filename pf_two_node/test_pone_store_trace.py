@@ -201,6 +201,14 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
             out["n_bits_differ"] = {
                 k: int((bits(a[k]) != bits(b[k])).sum()) for k in bad[:20] if k in b and a[k].shape == b[k].shape
             }
+            # (trace B debug: which rows of a P window ring differ (a ring row = a ring slot p % 192), and how many)
+            rows = {}
+            for k in bad[:6]:
+                if k in b and a[k].shape == b[k].shape and a[k].dim() >= 2 and "ring" in k:
+                    r_ = (bits(a[k]) != bits(b[k])).reshape(-1, a[k].shape[-1]).any(-1).nonzero().reshape(-1).tolist()
+                    rows[k] = dict(n=len(r_), of=int(a[k].numel() // a[k].shape[-1]), first=r_[:16], last=r_[-4:])
+            if rows:
+                out["ring_rows_differ"] = rows
         if (
             "store_rings" in bad and a["store_rings"].shape == b["store_rings"].shape
         ):  # (which column / ring slot / row)
