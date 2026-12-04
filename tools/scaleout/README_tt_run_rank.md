@@ -55,10 +55,10 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 [rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
 ```
 
-tt-run relays the `up` lines to the guard, which checks them against `--launch-timeout` (120 seconds by default,
-`0` disables it). A TT-Metal rank also tells its wrapper when it enters and returns from `MPI_Init_thread` through
-the existing `TT_RUN_RANK_FD` pipe. The guard applies the same timeout separately to each reported initialization.
-If a deadline expires, the guard reports the affected ranks and tt-run stops the job with exit code 242.
+tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
+(120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
+finishing any pending TT-Metal `MPI_Init_thread` call. If startup exceeds that budget, the guard reports the
+affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
 
 The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
 MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
@@ -98,9 +98,9 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
   and the job exits 1. The failed rank prints `[rank R] E101 ROCE_NO_RDMA_PORT: <message> [<detail>] (on HOST, pid P);
   stopping the job (exit 1)`, and the lowest healthy rank one line naming every failed rank. A rank never heard is
   reported as E601. Without a PMIx connection a rank checks only its own host.
-- **Report codes**: `tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp` lists every code a rank reports; the hundreds digit is the category (1
-  RoCE, 2 TCP, 3 system, 4 dependency, 5 program, 6 launch). Each report also goes, as a JSON object, to the guard,
-  which writes it on its stdout for tt-run (`ttrun.py RankReport`); tt-run acts on the code, never on the text.
+- **Report codes**: [`rank_report.hpp`](../../tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp) defines the
+  shared C++ report structure and codes. The hundreds digit identifies the category (1 RoCE, 2 TCP, 3 system,
+  4 dependency, 5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.
 - **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft
   `RLIMIT_MEMLOCK` is raised to the hard one, since RDMA buffers are registered in locked memory and Slurm hands ranks
   the submitting shell's soft limit (often 8 MB).
@@ -126,7 +126,7 @@ tt-run-rank --uri <prterun PMIx server URI> --signal <N>
 
 | Variable | Set by | Meaning |
 |---|---|---|
-| `TT_RUN_RANK_FD` | the wrapper, for the rank | Reports `failed <code> <reason>` before the rank closes, or `mpi-init-enter` and `mpi-init-return` around `MPI_Init_thread`. |
+| `TT_RUN_RANK_FD` | the wrapper, for the rank | One versioned JSON report per line. Checkpoints carry a code, a state and optional detail. The wrapper supplies rank and host. The original `failed <code> <reason>` form is also supported. |
 | `TT_RUN_RANK_EVENTS_FD` | the wrapper, for the rank | Read `exit <rank> <code> <signal> <reason>` lines here when another rank failed. |
 
 The wrapper talks to its PMIx server as a tool (one connection per rank). Without PMIx in the build, or when it cannot

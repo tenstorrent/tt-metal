@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mpi_distributed_context.hpp"
+#include <tt-metalium/mesh/multihost/rank_report.hpp>
 #include "job_stop_internal.hpp"
 #include "dtype_size.hpp"
 #include <mpi.h>
@@ -645,9 +646,9 @@ inline void init_env(int& argc, char**& argv) {
                 std::atexit(remove_singleton_session_dir);
             }
         }
-        job_stop::report_mpi_init(true);
+        report_rank_checkpoint(RankReportCode::MPI_INITIALIZATION, RankCheckpointState::ENTERED);
         const int init_rc = MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
-        job_stop::report_mpi_init(false);
+        report_rank_checkpoint(RankReportCode::MPI_INITIALIZATION, RankCheckpointState::COMPLETED);
         if (init_rc != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
         }

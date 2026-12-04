@@ -41,17 +41,18 @@ def test_open_close_clean():
 
 
 def test_peer_dies_in_open():
-    """Rank 1 is SIGKILLed inside MeshDevice::create (gated on its open_enter marker): rank 0 leaves the control
-    plane's collective (the stop, or the ULFM error then the stop) and tears down; the job ends 137, nothing left."""
+    """Delay rank 0 from opening so rank 1 is still in mesh startup when SIGKILL arrives."""
     r = run_case(
         "cppmesh_sigkill_in_open",
-        {"PROBE_SCENARIO": "clean", "PROBE_VICTIM": "1"},
+        {"PROBE_SCENARIO": "clean", "PROBE_VICTIM": "0"},
         DEADLINE_END,
+        cmd=[*legacy_cmd(), "--open-delay", "3"],
         rank_signal=(1, signal.SIGKILL, 0.2),
         signal_on_marker="open_enter",
     )
     ended(r)
-    assert "FAULT NOT DELIVERED" not in r.signal_sent, r
+    fault_delivered(r)
+    assert not any("[probe r=1 " in line and "open_done" in line for line in r.log.splitlines()), r.log[-3000:]
     nonzero(r)
     clean(r)
 

@@ -50,6 +50,17 @@ def probe_fixture(path: Path):
     return _probe
 
 
+def rank_checkpoints(log, code):
+    from ttnn.distributed.ttrun import RankReport
+
+    prefix = "[tt-run-rank] report "
+    for line in log.splitlines():
+        if prefix in line:
+            report = RankReport.from_json(line.partition(prefix)[2])
+            if report is not None and report.code == code:
+                yield report
+
+
 def reached(r, rank: int, marker: str) -> None:
     """The row got as far as it means to test: the rank reached the marker. Raised as a harness error, not an
     AssertionError, so a strict xfail (raises=AssertionError) fails loudly instead of passing as the known gap."""

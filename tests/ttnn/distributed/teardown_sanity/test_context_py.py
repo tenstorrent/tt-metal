@@ -231,6 +231,8 @@ def test_unsat_mgd():
 
 def test_launch_timeout_ends_stalled_mpi_init():
     """Rank 1's program starts but delays importing ttnn, leaving rank 0 inside MPI_Init_thread."""
+    from ttnn.distributed.ttrun import CheckpointState, ReportCode
+
     r = run_case(
         "late_rank_init_timeout",
         {"PROBE_START_DELAY_S": "30", "PROBE_START_DELAY_RANK": "1", "TT_RUN_STOP_GRACE_S": "5"},
@@ -238,8 +240,9 @@ def test_launch_timeout_ends_stalled_mpi_init():
         cmd=legacy_cmd(ttrun_extra=("--launch-timeout", "10")),
     )
     ended(r)
-    assert "[rank 1] up" in r.log and "[rank 0] mpi-init-enter" in r.log, r.log[-3000:]
-    assert "[rank 0] mpi-init-return" not in r.log, r.log[-3000:]
+    assert "[rank 1] up" in r.log, r.log[-3000:]
+    observed = [(p.rank, p.checkpoint_state) for p in rank_checkpoints(r.log, ReportCode.MPI_INITIALIZATION)]
+    assert observed == [(0, CheckpointState.ENTERED)], r.log[-3000:]
     assert "MPI_Init_thread did not finish within --launch-timeout 10 s (ranks 0 on " in r.log, r.log[-3000:]
     assert r.exit == 242, str(r)
     clean(r)

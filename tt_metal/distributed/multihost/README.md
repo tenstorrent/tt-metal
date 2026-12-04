@@ -53,12 +53,19 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
   Omitting the argument waits indefinitely. While a call is pending, SIGTERM and peer exit take precedence over the
   deadline. On expiry, the call reports a rank failure and throws. The Metal runtime's
   `TT_METAL_OPERATION_TIMEOUT_SECONDS` does not set a context deadline.
-- During MPI initialization, TT-Metal reports entry and return from `MPI_Init_thread` through the rank wrapper.
-  The launcher guard applies `--launch-timeout` to that interval.
+- TT-Metal sends `MPI_INITIALIZATION` checkpoints before and after `MPI_Init_thread`. The launcher guard uses
+  one `--launch-timeout` budget from launch through program startup and pending MPI initialization.
 - On the launcher's SIGTERM the rank exits 143 (`leave_job`), without `MPI_Finalize`. A SIGTERM that did not come
   through the wrapper (`kill`, `scancel` of one task) is reported as this rank's failure first, so the wrapper stops the
   job for it. A rank that exits 0 finalizes normally and starts nothing.
 - No PMIx in the rank: it sees a pipe and a signal.
+
+## C++ checkpoints
+
+Include `<tt-metalium/mesh/multihost/rank_report.hpp>` and call
+`report_rank_checkpoint(RankReportCode::APPLICATION_CHECKPOINT, RankCheckpointState::REACHED, "weights loaded")`
+from `tt::tt_metal::distributed::multihost`. Use `ENTERED` and `COMPLETED` to report the boundaries of a phase.
+The wrapper adds the rank and host. A call made outside `tt-run-rank` returns `false` silently.
 
 ## Tests
 

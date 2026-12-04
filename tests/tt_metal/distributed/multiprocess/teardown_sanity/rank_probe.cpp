@@ -16,6 +16,7 @@
 //                | recv_no_send | allgather_skip | split | split_slow | split_peer_throws | recover | sleep
 
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/rank_report.hpp>
 #ifdef PROBE_MESH
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
@@ -213,7 +214,10 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
         mark("stuck: sleeping 600 s with SIGTERM ignored");
         sleep_s(600);
     }
-    if (COLL == "barrier") {
+    if (COLL == "checkpoint") {
+        report_rank_checkpoint(
+            RankReportCode::APPLICATION_CHECKPOINT, RankCheckpointState::REACHED, "loaded \"weights\"\nready");
+    } else if (COLL == "barrier") {
         timed("coll_barrier", barrier);
     } else if (COLL == "barrier_skip") {
         if (is_victim()) {

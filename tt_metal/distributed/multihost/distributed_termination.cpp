@@ -16,9 +16,11 @@
 
 #include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
 #include "job_stop_internal.hpp"
+#include "rank_report_wire.hpp"
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -109,15 +111,30 @@ void install(int signal_number, void (*handler)(int, siginfo_t*, void*), struct 
 
 namespace job_stop {
 bool in_rank_wrapper() { return env_fd("TT_RUN_RANK_FD") >= 0; }
-void report_mpi_init(bool entering) {
-    if (const int fd = env_fd("TT_RUN_RANK_FD"); fd >= 0) {
-        const std::string_view message = entering ? "mpi-init-enter\n" : "mpi-init-return\n";
-        while (::write(fd, message.data(), message.size()) < 0 && errno == EINTR) {
-        }
-    }
-}
 bool stop_signal_seen() { return g_stop_signal.load(std::memory_order_relaxed); }
 }  // namespace job_stop
+
+bool report_rank_checkpoint(RankReportCode checkpoint, RankCheckpointState state, std::string_view detail) {
+    const int fd = env_fd("TT_RUN_RANK_FD");
+    if (fd < 0 || !is_rank_checkpoint(checkpoint)) {
+        return false;
+    }
+    RankReport report;
+    report.code = checkpoint;
+    report.exit_code = 0;
+    report.checkpoint_state = state;
+    // Bound the input before escaping JSON. Each frame is sent atomically even when several threads report.
+    report.detail = detail.substr(0, 400);
+    const std::string line = encode_rank_report(report) + '\n';
+    if (line.size() > PIPE_BUF) {
+        return false;
+    }
+    ssize_t written;
+    do {
+        written = ::write(fd, line.data(), line.size());
+    } while (written < 0 && errno == EINTR);
+    return written == static_cast<ssize_t>(line.size());
+}
 
 void DistributedContext::mark_terminating() { g_terminating.store(true, std::memory_order_relaxed); }
 bool DistributedContext::is_terminating() { return g_terminating.load(std::memory_order_relaxed); }

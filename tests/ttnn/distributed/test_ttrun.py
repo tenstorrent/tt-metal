@@ -4,6 +4,7 @@
 """Unit tests for ttrun command-line utility."""
 
 import os
+import json
 import re
 import shlex
 import shutil
@@ -2135,7 +2136,7 @@ class TestJobOwnership:
             "/work/build/tools/scaleout/tt-run-rank" in text and "rank 2" in text and "Sync the checkout" in text
         ), text
 
-    @pytest.mark.parametrize("case", ["rank_missing", "all_ranks_up", "mpi_initialized", "disabled"])
+    @pytest.mark.parametrize("case", ["rank_missing", "all_ranks_up", "mpi_initialized", "shared_budget", "disabled"])
     def test_run_launcher_startup_guard(self, case, monkeypatch):
         from ttnn.distributed import ttrun as m
 
@@ -2152,15 +2153,29 @@ class TestJobOwnership:
             "echo '[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2: a "
             "mixed MPI install is unsupported and may fail or hang later; the job goes on (on h0)' >&2; "
         )
-        if case in ("all_ranks_up", "mpi_initialized"):
+        if case in ("all_ranks_up", "mpi_initialized", "shared_budget"):
             script += "echo '[rank 2] up (on h1, pid 13)' >&2; "
-        if case == "mpi_initialized":
-            script += (
-                "echo '[rank 0] mpi-init-enter (on h0, pid 11)' >&2; "
-                "echo '[rank 0] mpi-init-return (on h0, pid 11)' >&2; "
-            )
-        # Keep the launcher alive past the deadline to verify that startup checks do not limit runtime.
-        script += "exec sleep 2.5"
+        if case in ("mpi_initialized", "shared_budget"):
+
+            def checkpoint(state):
+                report = {
+                    "version": 1,
+                    "code": m.ReportCode.MPI_INITIALIZATION,
+                    "rank": 0,
+                    "host": "h0",
+                    "exit_code": 0,
+                    "checkpoint_state": state,
+                }
+                return f"printf '%s\\n' {shlex.quote('[tt-run-rank] report ' + json.dumps(report))} >&2; "
+
+            if case == "shared_budget":
+                # Entry at 1 s, completion at 2 s. A fresh 1.5 s interval would let the job finish.
+                script += "sleep 1; " + checkpoint(m.CheckpointState.ENTERED)
+                script += "sleep 1; " + checkpoint(m.CheckpointState.COMPLETED) + "exit 0"
+            else:
+                script += checkpoint(m.CheckpointState.ENTERED) + checkpoint(m.CheckpointState.COMPLETED)
+        if case != "shared_budget":
+            script += "exec sleep 2.5"
         text, rc = self._logged_rc(
             lambda: m.run_launcher(
                 ["bash", "-c", script],
@@ -2176,6 +2191,10 @@ class TestJobOwnership:
                 "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
             )
             assert "the launch did not complete: ranks 2 never started" in text, text
+        elif case == "shared_budget":
+            assert (
+                rc == 242 and "MPI_Init_thread did not finish within --launch-timeout 1.5 s (ranks 0 on h0)" in text
+            ), text
         else:
             assert rc == 0, text
         assert text.count("MPI versions differ across the job's hosts (h0") == 1, text
@@ -2527,15 +2546,23 @@ class TestJobOwnership:
         assert bool(named) != stop, err
         assert p.returncode == 1, err
 
-    def test_rank_wrapper_reports_a_failed_word_at_once(self, tmp_path):
+    @pytest.mark.parametrize("wire", ["legacy", "json"])
+    def test_rank_wrapper_reports_a_failure_at_once(self, wire):
         import subprocess
         import time
 
-        # "failed <code> <reason>" on TT_RUN_RANK_FD is reported while the program still runs, with its reason.
+        from ttnn.distributed.ttrun import ReportCode
+
+        # Both wire formats report the reason while the program still runs.
         wrapper = find_built_tt_run_rank()
         if wrapper is None:
             pytest.skip("tt-run-rank is not built")
-        program = 'echo "failed 3 RuntimeError: boom" >&"$TT_RUN_RANK_FD"; sleep 2; exit 3'
+        frame = "failed 3 RuntimeError: boom"
+        if wire == "json":
+            frame = json.dumps(
+                {"version": 1, "code": ReportCode.PROGRAM_FAILED, "exit_code": 3, "message": "RuntimeError: boom"}
+            )
+        program = f"printf '%s\\n' {shlex.quote(frame)} >&\"$TT_RUN_RANK_FD\"; sleep 2; exit 3"
         t0 = time.monotonic()
         p = subprocess.Popen([wrapper, "--", "bash", "-c", program], stderr=subprocess.PIPE, text=True)
         lines = [p.stderr.readline()]  # the "up" line, the host's MPI versions, then the report
@@ -3331,13 +3358,16 @@ class TestRoceTransport:
     )
 
     def test_report_codes_mirror_tt_run_rank(self):
-        """ReportCode is rank_report.hpp's code table, code for code and name for name."""
+        """The launcher uses the C++ report code and checkpoint state values."""
         from ttnn.distributed import ttrun as m
 
         root = Path(__file__).resolve().parents[3]
         text = (root / "tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp").read_text()
         codes = {name: int(code) for code, name in re.findall(r"^\s*X\((\d+), (\w+),", text, re.M)}
         assert codes == {c.name: c.value for c in m.ReportCode}, codes
+        block = text.partition("enum class RankCheckpointState : int {")[2].partition("};")[0]
+        states = {name: int(code) for name, code in re.findall(r"(\w+)\s*=\s*(\d+)", block)}
+        assert states == {s.name: s.value for s in m.CheckpointState}, states
 
     def test_a_report_reads_from_the_guard_or_the_stop_line(self):
         from ttnn.distributed import ttrun as m

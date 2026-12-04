@@ -170,7 +170,7 @@ _STOP_LINE = re.compile(
 
 
 class Category(IntEnum):
-    """A report code's hundreds digit (tt-metalium/mesh/multihost/rank_report.hpp)."""
+    """A rank report code's hundreds digit."""
 
     ROCE = 1
     TCP = 2
@@ -178,10 +178,11 @@ class Category(IntEnum):
     DEPENDENCY = 4
     PROGRAM = 5
     LAUNCH = 6
+    CHECKPOINT = 7
 
 
 class ReportCode(IntEnum):
-    """What a rank's tt-run-rank reports; mirrors rank_report.hpp (test_ttrun.py checks)."""
+    """What tt-run-rank reports. Mirrors rank_report.hpp."""
 
     ROCE_NO_RDMA_PORT = 101
     ROCE_NO_UCX = 102
@@ -190,6 +191,15 @@ class ReportCode(IntEnum):
     RANK_NEVER_CHECKED = 601
     LAUNCH_TIMEOUT = 602
     MPI_INIT_TIMEOUT = 603
+    PROGRAM_STARTED = 701
+    MPI_INITIALIZATION = 702
+    APPLICATION_CHECKPOINT = 703
+
+
+class CheckpointState(IntEnum):
+    REACHED = 0
+    ENTERED = 1
+    COMPLETED = 2
 
 
 @dataclass(frozen=True)
@@ -203,6 +213,7 @@ class RankReport:
     signal: int = 0
     detail: str = ""
     message: str = ""
+    checkpoint_state: Optional[CheckpointState] = None
 
     @property
     def category(self) -> Optional[Category]:
@@ -212,14 +223,18 @@ class RankReport:
     def from_json(cls, line: str) -> Optional["RankReport"]:
         try:
             d = json.loads(line)
+            if not isinstance(d, dict) or d.get("version", 1) != 1:
+                return None
+            code = int(d["code"])
             return cls(
-                int(d["code"]),
+                code,
                 int(d["rank"]),
                 str(d["host"]),
                 int(d.get("exit_code", 1)),
                 int(d.get("signal", 0)),
                 str(d.get("detail", "")),
                 str(d.get("message", "")),
+                CheckpointState(d["checkpoint_state"]) if code // 100 == Category.CHECKPOINT else None,
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -241,7 +256,8 @@ _DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
 # prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
 # generic daemon-lost text, since no rank ever ran.
 # Startup progress from the wrapper, relayed to the guard.
-_STARTUP_LINE = re.compile(r"\[rank (\d+)\] (up|mpi-init-enter|mpi-init-return) \(on (\S+), pid \d+\)")
+_UP_LINE = re.compile(r"\[rank (\d+)\] up \(on (\S+), pid \d+\)")
+_RANK_REPORT_PREFIX = "[tt-run-rank] report "
 # tt-run-rank's hard warning when its host's Open MPI differs from the launch host's (TT_RUN_LAUNCH_MPI).
 _MPI_MISMATCH = "WARNING: this host runs Open MPI v"
 # prterun's banner when a daemon came up but could not run the program there (the checkout, the environment or the
@@ -683,8 +699,7 @@ class LaunchedJob:
     ):
         self.cmd = cmd
         self.cwd = cwd
-        # --launch-timeout: every rank's wrapper must have started its program (its "up" line) within this many
-        # seconds of the launch, else a host's daemon never completed the launch (PRRTE has no clock for that).
+        # The guard uses one deadline for program startup and any pending MPI initialization.
         self.launch_timeout = launch_timeout
         self.expected_ranks = expected_ranks
         self.launch_report: Optional[RankReport] = None
@@ -838,6 +853,11 @@ class LaunchedJob:
                     pass  # tt-run's own stderr is gone (a closed terminal): keep draining the launcher's
                 self._stderr_tail.append(line)
                 del self._stderr_tail[:-400]
+                if _RANK_REPORT_PREFIX in line:
+                    frame = line.partition(_RANK_REPORT_PREFIX)[2]
+                    if (report := RankReport.from_json(frame)) is not None and report.category == Category.CHECKPOINT:
+                        self._write_guard_report(frame)
+                        continue
                 if _MPI_ABORT_BANNER in line:
                     self._abort_seen = True
                     self._wake()
@@ -846,13 +866,19 @@ class LaunchedJob:
                     if m:
                         self._rank_stopped(m)
                         self._wake()
-                    if self.launch_timeout and self.expected_ranks and (startup := _STARTUP_LINE.search(line)):
-                        with self._guard_lock:
-                            if self._guard_fd is not None:
-                                try:
-                                    os.write(self._guard_fd, f"{startup[2]} {startup[1]} {startup[3]}\n".encode())
-                                except OSError:
-                                    pass  # the guard has exited
+                    if self.launch_timeout and self.expected_ranks and (up := _UP_LINE.search(line)):
+                        self._write_guard_report(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "code": ReportCode.PROGRAM_STARTED,
+                                    "rank": int(up[1]),
+                                    "host": up[2],
+                                    "exit_code": 0,
+                                    "checkpoint_state": CheckpointState.REACHED,
+                                }
+                            )
+                        )
                     if _MPI_MISMATCH in line:
                         h = re.search(r"\(on (\S+)\)", line)
                         host = h.group(1) if h else "a host"
@@ -947,8 +973,16 @@ class LaunchedJob:
             if report.code in (ReportCode.LAUNCH_TIMEOUT, ReportCode.MPI_INIT_TIMEOUT):
                 self.launch_report = report
                 self._wake()
-            else:
+            elif report.category != Category.CHECKPOINT:
                 self._reports.append(report)
+
+    def _write_guard_report(self, line: str) -> None:
+        with self._guard_lock:
+            if self._guard_fd is not None:
+                try:
+                    os.write(self._guard_fd, (line.rstrip("\n") + "\n").encode())
+                except OSError:
+                    pass  # the guard has exited
 
     @property
     def reports(self) -> List[RankReport]:
@@ -4932,8 +4966,8 @@ def run_flow(flow: Callable[[], None], transport: Transport) -> None:
     type=click.FloatRange(min=0),
     default=LAUNCH_TIMEOUT_S,
     show_default=True,
-    help="Seconds allowed for all ranks to start their programs and, separately, for each reported TT-Metal "
-    "MPI_Init_thread call to finish. On expiry tt-run stops the job and exits 242. 0 disables both checks.",
+    help="Seconds from launch for all ranks to start their programs and for reported TT-Metal MPI initialization "
+    "to finish. On expiry tt-run stops the job and exits 242. 0 disables the startup deadline.",
 )
 @click.option(
     "--on-peer-exit",

@@ -342,6 +342,8 @@ def test_default_wait_ignores_operation_timeout_env():
 
 def test_launch_timeout_ends_stalled_mpi_init():
     """Both programs start, but rank 0 waits in MPI_Init_thread for the delayed rank 1."""
+    from ttnn.distributed.ttrun import CheckpointState, ReportCode
+
     r = run_case(
         "cpp_init_timeout",
         {"PROBE_START_DELAY_S": "20", "TT_RUN_STOP_GRACE_S": "5"},
@@ -349,10 +351,25 @@ def test_launch_timeout_ends_stalled_mpi_init():
         cmd=legacy_cmd(ttrun_extra=("--launch-timeout", "6")),
     )
     ended(r)
-    assert "[rank 1] up" in r.log and "[rank 0] mpi-init-enter" in r.log, r.log[-3000:]
-    assert "[rank 0] mpi-init-return" not in r.log, r.log[-3000:]
+    assert "[rank 1] up" in r.log, r.log[-3000:]
+    observed = [(p.rank, p.checkpoint_state) for p in rank_checkpoints(r.log, ReportCode.MPI_INITIALIZATION)]
+    assert observed == [(0, CheckpointState.ENTERED)], r.log[-3000:]
     assert "MPI_Init_thread did not finish within --launch-timeout 6 s (ranks 0 on " in r.log, r.log[-3000:]
     assert r.exit == 242, str(r)
+    clean(r)
+
+
+def test_application_checkpoint():
+    """Check that the wrapper adds rank identity and preserves a C++ checkpoint's payload."""
+    from ttnn.distributed.ttrun import CheckpointState, ReportCode
+
+    r = run_case("cpp_application_checkpoint", {"PROBE_COLL": "checkpoint"}, DEADLINE_END)
+    ended(r)
+    assert r.exit == 0, str(r)
+    reports = list(rank_checkpoints(r.log, ReportCode.APPLICATION_CHECKPOINT))
+    assert sorted(p.rank for p in reports) == [0, 1], r.log[-3000:]
+    for p in reports:
+        assert p.host and p.checkpoint_state == CheckpointState.REACHED and p.detail == 'loaded "weights"\nready', p
     clean(r)
 
 
