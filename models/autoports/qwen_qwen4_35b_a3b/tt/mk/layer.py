@@ -90,6 +90,28 @@ class GdnLayerState:
         return GdnLayerState(gdn, rec_t, s_t)
 
 
+def use_l1_pool(b: MkBuilder, pool: dict | None):
+    """layer programs run back to back, so their L1 scratch tensors (lockstep allocations: each would take its bytes on
+    every core) can be shared: the n-th b.l1_sharded of this builder reuses pool[(n, signature)] when a program of the
+    same shape allocated it before. Call right after MkBuilder(); pool: one dict per layer kind (None: no sharing)."""
+    if pool is None:
+        return
+    orig = b.l1_sharded
+    n = [0]
+
+    def l1_sharded(cores, shard_shape, dtype, tile_rows=None, layout=None):
+        key = (n[0], tuple(tuple(int(v) for v in c) for c in cores), tuple(shard_shape), dtype, tile_rows, str(layout))
+        n[0] += 1
+        t = pool.get(key)
+        if t is None:
+            t = pool[key] = orig(cores, shard_shape, dtype, tile_rows=tile_rows, layout=layout)
+        else:
+            b.extra_tensors.append(t)
+        return t
+
+    b.l1_sharded = l1_sharded
+
+
 def dense_marks(b: MkBuilder) -> dict:
     """probe mark slots (32 per RISC, qmk::mark(i & 31)) by stage, densely over the stages that have calls (a layer
     program has > 32 stages, the stage index would wrap): wraps each stage's calls() to set MARK. Returns
@@ -125,11 +147,12 @@ def gr_cores(b: MkBuilder, B: int):
 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
-                    n_router: int = 8, tiny: bool = False) -> LayerHandle:  # fmt: skip
+                    n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
     the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256)."""
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
+    use_l1_pool(b, l1_pool)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
     # ---- attention half
@@ -210,7 +233,8 @@ class QsaLayerWeights:
 
 def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: dict, *, num_blocks: int,
                     max_blocks: int, max_pos: int, wdtype="bf8", xp_wdtype="bf8", moe_ids=None, probe=True,
-                    qsa_cores: int | None = None, n_router: int = 8, tiny: bool = False) -> LayerHandle:  # fmt: skip
+                    qsa_cores: int | None = None, n_router: int = 8, tiny: bool = False,
+                    l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
     """one program: the whole QSA decode layer: attn GR read -> qkv/indexer projection (fp32 out to the QSA stage's
     core 0 L1) -> QsaMk (x / out in L1) -> o feed -> out_proj -> all-reduce -> GR write -> mlp GR read -> MoE -> GR
     write. qsa_t: QsaStage.alloc tensors (paged caches, block table, positions, rope, constants) of this layer."""
@@ -219,6 +243,7 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
 
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
+    use_l1_pool(b, l1_pool)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)

@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The decode stack (tt/decode.py) over a contiguous run of layers vs the goldens: the state is loaded from
+cache_after_prefill (tt/device_state.py), per step t the stream is set to the first layer's golden stream_in[t] and the
+programs of every layer run back to back (host dispatch, then as one trace); the stream after the last layer is
+compared with its golden stream_out[t]. Timing: µs per step of the replayed trace (host-free) and per layer.
+
+  tools/devjob.sh decode 2400 python models/autoports/qwen_qwen4_35b_a3b/tests/test_decode_stack.py --layers 4-6 --B 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.decode import DecodeStack
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS, DeviceState
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
+from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import default_dir
+
+GROOT = "/home/ubuntu/bringup/ref/goldens"
+
+
+def metrics(dev, ref):
+    dev, ref = dev.double().flatten(), ref.double().flatten()
+    err = (dev - ref).abs().max().item()
+    pcc = torch.corrcoef(torch.stack([dev, ref]))[0, 1].item()
+    gain = (dev @ ref / (ref @ ref)).item()
+    return err, pcc, gain
+
+
+def parse_layers(s):
+    out = []
+    for part in s.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def run(args):
+    layers = parse_layers(args.layers)
+    gdir = f"{GROOT}/decode_{args.gold}_T8"
+    g_in = torch.load(f"{gdir}/layer_{layers[0]:02d}.pt")
+    g_out = torch.load(f"{gdir}/layer_{layers[-1]:02d}.pt") if layers[-1] != layers[0] else g_in
+    P = json.load(open(f"{gdir}/index.json"))["P"]
+    cache_dir = args.cache or default_dir("v1")
+    mesh = open_mesh("torus", trace_region_size=args.trace_mb << 20)
+    B = args.B
+    res = dict(layers=layers, B=B, gold=args.gold)
+    ok = True
+    try:
+        t0 = time.time()
+        st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir)
+        st.load_prefilled(gdir, range(B))
+        res["state_s"] = time.time() - t0
+        ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False)
+        res["weights_s"], res["build_s"] = ds.load_s, ds.build_s
+        has_qsa = any(L in QSA_LAYERS for L in layers)
+        worst = [0.0, 1.0, 0.0]
+        traced = False
+        for t in range(args.steps):
+            if has_qsa:
+                st.set_positions([P + t] * B)
+            ds.stream.set(g_in["stream_in"][t : t + 1].expand(B, -1))
+            if args.trace and t >= 1:
+                if not traced:
+                    ds.capture()
+                    traced = True
+                ds.replay(blocking=True)
+            else:
+                ds.run()
+            ttnn.synchronize_device(mesh)
+            out = ds.stream.get(0)
+            m = metrics(out, g_out["stream_out"][t : t + 1].expand(B, -1))
+            dm = max((ds.stream.get(c) - out).abs().max().item() for c in range(1, 4))
+            worst = [max(worst[0], m[0]), min(worst[1], m[1]), max(worst[2], abs(m[2] - 1))]
+            print(f"t={t} {'trace' if traced else 'host '}: stream after layer {layers[-1]}: err {m[0]:.4g} pcc "
+                  f"{m[1]:.6f} gain {m[2]:.5f} | chips differ {dm:.3g}", flush=True)  # fmt: skip
+            ok &= dm == 0
+        ok &= worst[1] > args.min_pcc
+        res.update(worst_err=worst[0], worst_pcc=worst[1], worst_gain_dev=worst[2])
+        # ---- timing (state keeps advancing: numbers only)
+        n = args.time_iters
+        ds.run()
+        ttnn.synchronize_device(mesh)
+        t0 = time.perf_counter()
+        for _ in range(n):
+            ds.run()
+        ttnn.synchronize_device(mesh)
+        host_us = (time.perf_counter() - t0) / n * 1e6
+        if not traced:
+            ds.capture()
+        ds.replay(blocking=True)
+        t0 = time.perf_counter()
+        for _ in range(n):
+            ds.replay()
+        ttnn.synchronize_device(mesh)
+        trace_us = (time.perf_counter() - t0) / n * 1e6
+        ds.release()
+        res.update(host_dispatch_us=host_us, trace_us=trace_us, trace_us_per_layer=trace_us / len(layers))
+        print(f"{len(layers)} layers B={B}: host dispatch {host_us:.0f} us/step, traced {trace_us:.0f} us/step "
+              f"({trace_us / len(layers):.1f} us/layer); state {res['state_s']:.1f} s, weights {ds.load_s:.1f} s, "
+              f"build {ds.build_s:.1f} s", flush=True)  # fmt: skip
+    finally:
+        close_mesh(mesh)
+    res["ok"] = bool(ok)
+    print("PASS" if ok else "FAIL", f"worst pcc {res.get('worst_pcc', 0):.6f}")
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(res, f, indent=1)
+    return ok
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--layers", default="4-6", help="contiguous layers, e.g. 0-39")
+    p.add_argument("--B", type=int, default=1)
+    p.add_argument("--steps", type=int, default=4)
+    p.add_argument("--gold", default="P200")
+    p.add_argument("--max-ctx", type=int, default=4096)
+    p.add_argument("--tiny", action="store_true")
+    p.add_argument("--trace", action="store_true", help="steps >= 1 run as the replayed trace")
+    p.add_argument("--trace-mb", type=int, default=256)
+    p.add_argument("--time-iters", type=int, default=20)
+    p.add_argument("--min-pcc", type=float, default=0.999)
+    p.add_argument("--cache", default=None)
+    p.add_argument("--json", default=None)
+    ok = run(p.parse_args())
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

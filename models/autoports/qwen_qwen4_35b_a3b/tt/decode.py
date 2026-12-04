@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The qmk decode stack: one fused program per layer (tt/mk/layer.py), run back to back over the persistent residual
+stream (GrStream, L1 of the glue cores), weights from the on-disk weight cache (tt/weight_cache.py), state on device
+(tt/device_state.py). Traced: the 40 programs are captured once and replayed per step.
+
+    st = DeviceState(mesh, B=B, max_ctx=4096, layers=layers, cache_dir=cache_dir)
+    st.load_prefilled(golden_dir, range(B))
+    ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers)
+    ds.stream.set(x)            # [B, 8192] fp32 x 4 branches (the embedding / previous step's stream)
+    ds.run()                    # every layer program once (host dispatch)
+    ds.capture(); ds.replay()   # the same as one trace
+
+Layer programs share their L1 scratch tensors (layer.use_l1_pool, one pool per layer kind: they never run at the same
+time); the stream and the device state are the only data carried between programs.
+"""
+
+from __future__ import annotations
+
+import time
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnStage
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
+    PRODUCER,
+    GdnLayerState,
+    build_gdn_layer,
+    build_qsa_layer,
+    free_cores,
+)
+from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import load_layer
+
+
+def glue_cores(mesh, B: int, tiny: bool = False):
+    """the GR glue cores every layer program uses (the first free cores outside the producer and the AR lanes)"""
+    probe = MkBuilder(mesh, batch=B, tiny=tiny)
+    return free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])[: Layout(B).NG]
+
+
+class DecodeStack:
+    def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
+                 moe_ids=None, verbose=True):  # fmt: skip
+        self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
+        self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
+        self.pools = {"gdn": {}, "qsa": {}}
+        self.layers, self.handles, self.weights = list(layers), {}, {}
+        self.load_s = self.build_s = 0.0
+        self.tid = None
+        for L in self.layers:
+            t0 = time.time()
+            lw = load_layer(mesh, cache_dir, L, batch=B)
+            t1 = time.time()
+            W = lw.weights.layer_weights()
+            with lw.inject():
+                if L in QSA_LAYERS:
+                    h = build_qsa_layer(mesh, W, B, self.stream, state.qsa[L], num_blocks=state.num_blocks,
+                                        max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
+                                        moe_ids=moe_ids, l1_pool=self.pools["qsa"])  # fmt: skip
+                else:
+                    gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
+                    h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=moe_ids,
+                                        l1_pool=self.pools["gdn"])  # fmt: skip
+            self.handles[L], self.weights[L] = h, lw
+            self.load_s += t1 - t0
+            self.build_s += time.time() - t1
+            if verbose:
+                print(f"[decode] layer {L}: weights {t1 - t0:.1f} s, build {time.time() - t1:.1f} s", flush=True)
+
+    def run(self):
+        """every layer program once (host dispatch, no sync)"""
+        for L in self.layers:
+            self.handles[L].prog.run()
+
+    def capture(self):
+        """capture the layer programs as one trace (the programs must have run once: compiled, cached)"""
+        if self.tid is not None:
+            ttnn.release_trace(self.mesh, self.tid)
+        self.tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            self.run()
+        finally:
+            ttnn.end_trace_capture(self.mesh, self.tid, cq_id=0)
+
+    def replay(self, blocking=False):
+        ttnn.execute_trace(self.mesh, self.tid, cq_id=0, blocking=blocking)
+
+    def release(self):
+        if self.tid is not None:
+            ttnn.release_trace(self.mesh, self.tid)
+            self.tid = None
