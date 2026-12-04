@@ -498,6 +498,18 @@ void kernel_main() {
                     uint32_t slot[32];
                     const uint32_t u = router_topk::union_ids<q_cols, rows>(
                         ids, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks), slot);
+#ifdef MOE_EXACT_TOP1
+                    // exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): word 31 of the union buffer = the union
+                    // slots that are some row's top-1 expert (ids[r * topk] is row r's best); the gate|up / down
+                    // cores read those experts' exact MXFP4 split parts, the others the GPTQ-rounded part
+                    {
+                        uint32_t xmask = 0;
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            xmask |= 1u << slot[ids[r * q_cols]];
+                        }
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31] = xmask;
+                    }
+#endif
                     noc_async_write(exp_chunks, s_out.get_noc_addr(0), 128);
                     volatile tt_l1_ptr uint32_t* ctr =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(5));
@@ -768,7 +780,23 @@ void kernel_main() {
                     cnt[i] += wts[r * 32 + i] != 0 ? 1 : 0;
                 }
             }
+#ifdef MOE_EXACT_TOP1
+            // exact top-1 layers: rank by the rows whose top-1 the expert is first, then by all rows (an exact expert
+            // reads 1.55x the bytes of a rounded one, so its prefetch saves the most; measured 0.08 ms per round over
+            // ranking by all rows alone at P = 2, dflash/moe_fused.py SPLIT_PRED_P)
+            {
+                volatile tt_l1_ptr uint32_t* top_ids =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128 + 64 * rows + 128);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t id = top_ids[r * q_cols];
+                    for (uint32_t i = 0; i < u; ++i) {
+                        cnt[i] += uni[1 + i] == id ? 64 : 0;
+                    }
+                }
+            }
+#endif
             uint32_t pick[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            uint32_t pick_slot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             for (uint32_t k = 0; k < MOE_PRED && k < u; ++k) {
                 uint32_t best = 32;
                 for (uint32_t i = 0; i < u; ++i) {
@@ -781,6 +809,7 @@ void kernel_main() {
                     }
                 }
                 pick[k] = uni[1 + best];
+                pick_slot[k] = best;
             }
             const uint32_t pred_addr = get_arg_val<uint32_t>(7 + 2 * n);
             noc_semaphore_wait(
@@ -790,6 +819,13 @@ void kernel_main() {
             for (uint32_t k = 0; k < 8; ++k) {
                 pr[k] = pick[k];
             }
+#ifdef MOE_EXACT_TOP1
+            // bit 16: the prediction is some row's top-1 here (cnt >= 64): prefetch its exact parts, else its rounded
+            // part (moe_order::make_order_split)
+            for (uint32_t k = 0; k < MOE_PRED && k < u; ++k) {
+                pr[k] = pick[k] | (cnt[pick_slot[k]] >= 64 ? 0x10000u : 0u);
+            }
+#endif
         }
 #endif
     }

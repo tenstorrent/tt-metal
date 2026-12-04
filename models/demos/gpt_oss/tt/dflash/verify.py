@@ -26,7 +26,7 @@ import torch
 
 import ttnn
 
-from ..experts.weights import load_decode_down_bal
+from ..experts.weights import load_decode_down_bal, load_decode_down_bal_split
 from ..fused_decode.boundary import (
     KERNEL_DIR,
     DecodeBoundary,
@@ -65,6 +65,25 @@ LM_READERS = 2  # the BF8 head's padded layout (the rescore reads it)
 LM_PRESCREEN = 8  # each row's best candidates per stage-1 core
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
+
+
+def _native_stream(dtype):
+    """Whether a decode expert stream of this dtype is a GPTQ-rounded native stream: plain BFP4 bytes in transposed
+    tiles (fused_decode/stream.py _native_round_only: "split_r0" with GPT_OSS_DECODE_SPLIT_ROUND_ONLY and
+    GPT_OSS_DECODE_SPLIT_NATIVE)."""
+    from ..fused_decode import mxfp4_split as ms
+    from ..fused_decode.stream import _native_round_only
+
+    return _native_round_only(*ms.split_spec(dtype))
+
+
+def _exact_split_stream(dtype):
+    """Whether a decode expert stream of this dtype is an exact top-k split stream with a rounded part ("split_r<k>",
+    k > 0, GPT_OSS_DECODE_SPLIT_RANKS: [BFP4 part][BFP2 part][rounded BFP4 part] per segment)."""
+    from ..fused_decode import mxfp4_split as ms
+
+    is_split, ranks = ms.split_spec(dtype)
+    return is_split and ranks is not None and ranks > 0
 
 
 class FusedVerify:
@@ -178,22 +197,39 @@ class FusedVerify:
         # the MoE's down weights in the balanced layout (experts/weights.py load_decode_down_bal: one more copy per
         # layer, ~57 MB per device)
         self.down_bal, bal_plan = {}, None
+        # per layer, the expert stream layout (the release settings' GPT_OSS_DECODE_EXPERTS_SPLIT):
+        #   transposed: the GPTQ-rounded native streams (GPT_OSS_DECODE_SPLIT_NATIVE: plain BFP4 bytes in transposed
+        #               tiles; the union kernels read them with W_TRANSPOSED);
+        #   split:      the exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS, "split_r<k>", k > 0): exact MXFP4
+        #               split parts + a GPTQ-rounded part; the union experts that are some row's top-1 read the exact
+        #               parts (fused_decode/union.py split=True), the others the rounded part.
+        self.w_transposed, self.w_split = {}, {}
         for li, L in enumerate(self.layers):
             e = L.mlp.experts
             assert e.decode_weight_dtype == ttnn.bfloat4_b, "the DFlash union MoE streams BFP4 expert weights"
             dw = e.decode_weights
-            if any(d not in (None, ttnn.bfloat4_b) for d in (dw.gate_up_dtype, dw.down_dtype)):
-                # The split streams (the release setting GPT_OSS_DECODE_EXPERTS_SPLIT: exact top-1 experts, GPTQ
-                # rounding; dtype "split" / "split_r<k>") and bf8 streams are laid out for the one-user decode streams
-                # only; the union MoE and the balanced down copy read the plain BFP4 layout.
+            dts = (dw.gate_up_dtype, dw.down_dtype)
+            native = [_native_stream(d) for d in dts]
+            split = [_exact_split_stream(d) for d in dts]
+            if not all(n or x or d in (None, ttnn.bfloat4_b) for n, x, d in zip(native, split, dts)):
+                # bf8 streams and the all-exact split streams (no rounded part) are laid out for the one-user decode
+                # streams only
                 raise NotImplementedError(
-                    f"DFlash reads the plain BFP4 decode expert streams, but layer {li} holds other streams "
-                    f"(gate|up {dw.gate_up_dtype}, down {dw.down_dtype}): run DFlash with GPT_OSS_RELEASE_DEFAULTS=0 "
-                    "(GPT_OSS_DECODE_EXPERTS_SPLIT alone off also loses accepted tokens per round)"
+                    f"DFlash reads BFP4 / GPTQ-rounded / exact top-k split decode expert streams, but layer {li} holds "
+                    f"other streams (gate|up {dw.gate_up_dtype}, down {dw.down_dtype})"
                 )
-            self.down_bal[li], bal_plan = load_decode_down_bal(
-                mesh, e.config, e.mesh_config, e.decode_weights, e.weight_dtype, e.tensor_cache_path
-            )
+            assert native[0] == native[1] and split[0] == split[1], f"layer {li}: gate|up / down of different layouts"
+            self.w_transposed[li], self.w_split[li] = native[0], split[0]
+            if split[0]:
+                self.down_bal[li], plan = load_decode_down_bal_split(
+                    mesh, e.config, e.mesh_config, e.decode_weights, e.tensor_cache_path
+                )
+            else:
+                self.down_bal[li], plan = load_decode_down_bal(
+                    mesh, e.config, e.mesh_config, e.decode_weights, e.weight_dtype, e.tensor_cache_path
+                )
+            assert bal_plan is None or plan == bal_plan, "every layer's balanced down plan is the same"
+            bal_plan = plan
         self.moe_fused = MoEFused(
             mesh,
             b,
@@ -400,6 +436,8 @@ class FusedVerify:
                 self.down_bal[i],
                 self.partial,
                 layer=i,
+                transposed=self.w_transposed[i],
+                split=self.w_split[i],
             )
             res = pending.residual_out
             pending.residual.deallocate(True)
