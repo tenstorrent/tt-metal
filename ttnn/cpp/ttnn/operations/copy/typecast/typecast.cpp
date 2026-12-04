@@ -79,7 +79,7 @@ bool row_major_pages_match(
     if (input_tensor.layout() != Layout::ROW_MAJOR || memory_config == input_tensor.memory_config()) {
         return true;
     }
-    const auto output_spec = TensorSpec(
+    const auto output_spec = tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(), tt::tt_metal::TensorLayout(output_dtype, Layout::ROW_MAJOR, memory_config));
     return ttnn::prim::row_major_page_elements_match(input_tensor.tensor_spec(), output_spec);
 }
@@ -129,7 +129,7 @@ Tensor typecast_layout_change(
     const std::optional<CoreRangeSet>& sub_core_grids) {
     const auto output_spec = optional_output_tensor.has_value()
                                  ? optional_output_tensor->tensor_spec()
-                                 : TensorSpec(
+                                 : tt::tt_metal::TensorSpec(
                                        input_tensor.logical_shape(),
                                        tt::tt_metal::TensorLayout(output_dtype, output_layout, output_memory_config));
     if (ttnn::prim::can_fuse_typecast_layout_change(input_tensor, output_spec)) {

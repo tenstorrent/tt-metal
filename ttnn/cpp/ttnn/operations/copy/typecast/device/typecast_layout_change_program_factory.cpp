@@ -4,12 +4,12 @@
 
 #include "typecast_layout_change_program_factory.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -143,7 +143,10 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
     const auto& row_major = tilize ? input : output;
     const auto geometry =
         layout_change::block_geometry(input.logical_shape(), row_major.dtype(), row_major.memory_config());
-    TT_FATAL(geometry.block_width_tiles != 0, "Typecast layout change has no aligned block width for {}", input);
+    TT_FATAL(
+        geometry.block_width_tiles != 0,
+        "Typecast layout change has no aligned block width for input shape {}",
+        input.logical_shape());
     const auto block_width_tiles = geometry.block_width_tiles;
 
     const auto input_format = cb_dataformat_for(input.dtype());
