@@ -41,6 +41,7 @@ struct Cfg {
     std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
     uint32_t atbv() const { return atb.value_or(2048); }
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
+    bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
 };
 
 struct Terms {
@@ -69,6 +70,8 @@ struct CandKw {
     bool amm_only = false;  // candidates' in0s=("amm",) (_ccl.plan_2d: the fused programs extend automatmul's sender)
     bool tt_only = false;   // in0s=("tt",) (NAT: an L1-sharded input is read through the tt sender's TensorAccessor)
     bool bias = false;      // NAT: a fused bias (C++ only)
+    bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
+    bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
 };
 
 std::vector<Cfg> candidates(

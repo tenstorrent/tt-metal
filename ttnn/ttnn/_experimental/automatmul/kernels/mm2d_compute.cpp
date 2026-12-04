@@ -44,6 +44,14 @@
 #ifdef AMM_BIAS
 #include "api/compute/bcast.h"
 #endif
+// AMM_IN1_TR (NAT): the weight is stored [N, K] (transpose_b read in place): each in1 tile is transposed in the unpacker
+// (matmul_block's transpose argument, tt-metal's transpose_b); the row loop (AMM_FAST_MM) does not transpose
+#ifndef AMM_IN1_TR
+#define AMM_IN1_TR 0
+#endif
+#if AMM_IN1_TR && defined(AMM_FAST_MM)
+#error "AMM_IN1_TR needs matmul_block (no AMM_FAST_MM)"
+#endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0
 #endif
@@ -94,7 +102,7 @@ void kernel_main() {
 #else
     constexpr uint32_t out_sub_tiles = out_subblock_num_tiles;
 #endif
-    matmul_block_init(in0_cb, in1_cb, 0, out_subblock_w, out_subblock_h, in0_block_w);
+    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
     // the row loop reuses the activation tile along a subblock row: subblocks at least as wide as tall only (taller ones
     // keep matmul_block, which reuses the weight tile down a column)
     constexpr bool FAST = AMM_FAST_MM && out_subblock_w >= out_subblock_h;
@@ -152,7 +160,7 @@ void kernel_main() {
                     copy_block(part_cb, 0, 0, nt_);
                     cb_pop_front(part_cb, nt_);
                     reconfig_data_format_srca(part_cb, in1_cb);
-                    matmul_block_init(in0_cb, in1_cb, 0, sw_, out_subblock_h, in0_block_w);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
                     if constexpr (FAST) {
                         MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
                     }
@@ -184,7 +192,8 @@ void kernel_main() {
                     uint32_t in0_index = in0_off, in1_index = in1_off;
                     for (uint32_t k = 0; k < in0_block_w; ++k) {
                         matmul_block(
-                            in0_cb, in1_cb, in0_index, in1_index, 0, false, out_subblock_w, out_subblock_h, in0_block_w);
+                            in0_cb, in1_cb, in0_index, in1_index, 0, AMM_IN1_TR, out_subblock_w, out_subblock_h,
+                            in0_block_w);
                         in0_index++;
                         in1_index += in1_block_w;
                     }
@@ -239,7 +248,7 @@ void kernel_main() {
                     cb_push_back(out_cb, out_sub_tiles);
                     // the matmul's configuration for the next subblock
                     reconfig_data_format(btmp_cb, in1_cb, bias_cb, in0_cb);
-                    matmul_block_init(in0_cb, in1_cb, 0, sw_, out_subblock_h, in0_block_w);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
                     if constexpr (FAST) {
                         MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
                     }
@@ -312,7 +321,7 @@ void kernel_main() {
                             }
                             cb_pop_front(resid_cb, out_block_num_tiles);
                             reconfig_data_format_srca(resid_cb, in1_cb);
-                            matmul_block_init(in0_cb, in1_cb, 0, out_subblock_w, out_subblock_h, in0_block_w);
+                            matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
                             if constexpr (FAST) {
                                 MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
                             }

@@ -313,8 +313,14 @@ Mode1DProgram build_1d_program(
     std::vector<std::vector<uint32_t>> segs;
     uint32_t maxseg = 0;
     const bool il = cfg.w_interleaved;  // tt-metal's interleaved read: the tensor accessor, natural output order
-    TT_FATAL(!il || (w.out_perm && cfg.nslot1 <= 2), "automatmul 1D: interleaved reads need an in-place interleaved "
-             "weight and nslot1 <= 2");
+    TT_FATAL(!il || ((w.out_perm || w.il) && cfg.nslot1 <= 2), "automatmul 1D: interleaved reads need an in-place "
+             "interleaved weight and nslot1 <= 2");
+    TT_FATAL(il || !w.il, "automatmul 1D: this weight is read tile by tile (w_interleaved)");
+    if (w.trb) {  // NAT: [N, K] storage: tile (k, n) is page n Kt + k (tt-metal's transpose_b index swap)
+        in1_ct[0] = Kt;        // stride along N
+        in1_ct[1] = 1;         // stride along K
+        in1_ct[2] = ibw;       // next K block
+    }
     for (uint32_t i = 0; i < n && !il; ++i) {
         const uint32_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
         std::vector<uint32_t> seg{0};
@@ -378,7 +384,7 @@ Mode1DProgram build_1d_program(
     }
     for (uint32_t i = 0; i < n; ++i) {
         const Core c = holder[i];
-        std::vector<uint32_t> args{waddr, pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
+        std::vector<uint32_t> args{waddr, w.trb ? pcn * i * Kt : pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
         const std::vector<uint32_t> wpad =
             i == n - 1 ? std::vector<uint32_t>{last_bw, Mt / sh, sh, 0, pcn / sw, last_nz_sb_w, last_sb_w / q,
                                                skip_sub_addr, skip_w}
@@ -490,7 +496,11 @@ Mode1DProgram build_1d_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        k.defines.emplace_back("AMM_FAST_MM", "1");
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_TR", "1");  // transposed tiles: matmul_block (no row loop)
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }

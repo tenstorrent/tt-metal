@@ -96,6 +96,8 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
         kw.tt_only = tt_only;
         kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+        kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
+        kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
@@ -118,7 +120,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
     const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::MT_MIN <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1) {
+    if (!(cost1d::mt_min(w_) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1);
@@ -190,7 +192,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if (!th || *th == 32) {
+    if ((!th || *th == 32) && !w_.il) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
@@ -213,6 +215,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const std::string* fs = std::get_if<std::string>(&force);
     const uint32_t* fP = std::get_if<uint32_t>(&force);
     const bool fnone = std::holds_alternative<std::monostate>(force);
+    // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D
+    if (w_.il && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
+        throw std::invalid_argument("this weight is read tile by tile in place (1D / 2D plans only)");
+    }
+    if (w_.il && th && *th != 32) {
+        throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
+    }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt);
         if (!p || (th && *th != 32)) {
@@ -266,7 +275,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.odt = epi_.odt;
     e.idt = epi_.idt;
     e.bias = epi_.bias;
-    if (!fnone || M <= BANDS_MAX_M) {
+    if ((!fnone || M <= BANDS_MAX_M) && !w_.il) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
             if (fP && P != *fP) {
@@ -322,7 +331,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
     double best = INF;
-    bool others = others0;
+    bool others = others0 || (w_.il && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
     for (size_t i = 0; i < jobs.size(); ++i) {

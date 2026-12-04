@@ -74,7 +74,7 @@ CallPlan plan_call(
     // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
-    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias;
+    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il;
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -126,8 +126,9 @@ L1sChoice l1s_choice(
                 p.reset();
             }
         }
-        if (!force.has_value() && ov.empty() && M > 32) {
-            // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
+        if (!force.has_value() && ov.empty() && (M > 32 || w.il)) {
+            // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits (a weight read
+            // tile by tile has no GATHER: at any M)
             if (auto pn = native2d()) {
                 if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
                     pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);

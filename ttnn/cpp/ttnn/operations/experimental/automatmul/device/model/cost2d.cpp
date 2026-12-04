@@ -288,10 +288,21 @@ std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
 // PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
 // multicast runs: a response turning south at its bank's endpoint row r shares the links r -> nby - 1 when
 // 1 <= r <= nby - 2. -> (bytes per block, bytes of one request per such bank summed) of the worst column
+// NAT (il): a weight read tile by tile through its TensorAccessor: column c's tile of K row k is page k Nt_full + c in
+// bank (k Nt_full + c) % 8, one request per tile. Over a K block the requests spread evenly over the 8 banks (exact when
+// Nt_full % 8 == 0, balanced to one tile per row otherwise): segments of one tile, each bank carrying 1/8 of them
+std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
+    std::vector<std::array<int64_t, 3>> segs;
+    for (int64_t c = 0; c < Nt_full; ++c) {
+        segs.push_back({c, 1, c % 8});
+    }
+    return segs;
+}
+
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
-                                         int64_t ibw, int64_t w_tb) {
+                                         int64_t ibw, int64_t w_tb, bool il = false) {
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
-    const auto segs = strip_segments(Nt_full);
+    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
     std::pair<int64_t, int64_t> worst{0, 0};
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -314,9 +325,10 @@ struct In1Shape {
     double tot, occ;
 };
 
-In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb) {
+In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                   bool il = false) {
     std::array<double, 8> occ{};
-    const auto segs = strip_segments(Nt_full);
+    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -338,8 +350,8 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 }
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                    double f, double req_us, bool tr) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+                    double f, double req_us, bool tr, bool il = false) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -489,8 +501,8 @@ std::pair<double, Terms> simulate(
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
-    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -513,7 +525,7 @@ std::pair<double, Terms> simulate(
             mc1 += npk1 * C::MC_COL_RX / fk;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
-            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb);
+            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
             const double ovL = double(ovb) / C::LINK_B_CLK / fk;
             ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
             resp1 = ovL;
@@ -939,7 +951,7 @@ std::pair<double, double> lower_bound(
         if (din) {
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
-        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr);
+        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1039,8 +1051,13 @@ std::vector<Cfg> candidates_one(
                 if (swp > sw0 && fid != "HiFi4") {
                     subs.insert({sh, swp, true});
                 }
+                if (kw.trb) {  // NAT: matmul_block (transposed in1 tiles): whole subblocks, no padded / remainder ones
+                    for (auto it = subs.begin(); it != subs.end();) {
+                        it = std::get<2>(*it) ? subs.erase(it) : std::next(it);
+                    }
+                }
                 std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
-                if (kw.rem && sh == 1) {  // REM_SUB
+                if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
                     int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
                     swr = std::min(swr, pcn);
                     const int64_t r = pcn % swr;
@@ -1050,7 +1067,7 @@ std::vector<Cfg> candidates_one(
                 }
                 const int64_t cap = (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
                 std::vector<bool> ras{false};
-                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1) {
+                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
                     ras = {false, true};
                 }
                 std::vector<std::tuple<int64_t, int64_t, bool, int64_t>> all;
@@ -1107,6 +1124,7 @@ std::vector<Cfg> candidates_one(
                                     c.atb = kw.atb;
                                 }
                                 c.bias = kw.bias;
+                                c.il = kw.il;
                                 c.rem = rw;
                                 c.tr = tr;
                                 c.nob = nob;

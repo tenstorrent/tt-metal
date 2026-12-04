@@ -385,8 +385,9 @@ def test_io_transpose_a(device, M):
 @pytest.mark.parametrize("src", ["torch", "ttnn_dram", "ttnn_l1"])
 def test_io_transpose_b(device, src):
     """transpose_b (a [N, K] weight, DeepSeek's D-I weights): prepared once (prepare_weight(..., transpose_b=True)),
-    then linear(..., transpose_b=True) as with ttnn.linear. A plain [N, K] ttnn weight is refused with that fix; a
-    transposed-prepared weight without transpose_b=True (and the reverse) is refused."""
+    then linear(..., transpose_b=True) as with ttnn.linear. NAT: a plain DRAM-interleaved [N, K] ttnn weight is read in
+    place (1D / 2D, swapped tile indices, tiles transposed in the unpacker); an L1 one is refused with the
+    prepare_weight fix; a transposed-prepared weight without transpose_b=True (and the reverse) is refused."""
     torch.manual_seed(0)
     K, N = K0, 768
     w_nk = torch.randn(N, K) / math.sqrt(K)
@@ -395,9 +396,13 @@ def test_io_transpose_b(device, src):
     else:
         t = ttnn.from_torch(w_nk, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
                             memory_config=ttnn.L1_MEMORY_CONFIG if src == "ttnn_l1" else ttnn.DRAM_MEMORY_CONFIG)
-        a0, _ = act(device, (1, 1, 32, K))
-        with pytest.raises(ValueError, match="transpose_b=True"):
-            amm.linear(a0, t, transpose_b=True)
+        a0, a0_q = act(device, (1, 1, 32, K))
+        if src == "ttnn_l1":
+            with pytest.raises(ValueError, match="prepare_weight"):
+                amm.linear(a0, t, transpose_b=True)
+        else:
+            y0 = amm.linear(a0, t, transpose_b=True)
+            check("transpose_b:in_place", amm._raw_weight(t, None, True), y0, a0_q @ w_nk.T, shape=[1, 1, 32, N])
         w = amm.prepare_weight(device, t, transpose_b=True, math_fidelity="HiFi2")
     a, a_q = act(device, (1, 1, 32, K))
     y = amm.linear(a, w, transpose_b=True)
@@ -522,8 +527,8 @@ def test_io_trace_and_cache(device):
 @pytest.mark.parametrize("kind", ["dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "row_major", "fp32",
                                   "dram_hs"])
 def test_io_weight_kinds(device, kind):
-    """plain ttnn weights: read in place (DRAM interleaved with ceil(N / 32) % 8 == 0, DRAM WIDTH_SHARDED); any other
-    weight is refused by matmul with the prepare_weight call that converts it once (through the host)."""
+    """plain ttnn weights: read in place (DRAM interleaved: strips when ceil(N / 32) % 8 == 0, else tile by tile (NAT);
+    DRAM WIDTH_SHARDED); any other weight is refused by matmul with the prepare_weight call that converts it once."""
     K = K0
     N = 1100 if kind == "dram_i_n1100" else 1024  # 1100: 35 tiles, not a multiple of 8 (1000 is 32 tiles: in place)
     torch.manual_seed(0)
@@ -541,7 +546,7 @@ def test_io_weight_kinds(device, kind):
         dt = ttnn.float32
     t = ttnn.from_torch(w_t, dtype=dt, layout=layout, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, 32, K))
-    in_place = kind in ("dram_i_n256", "dram_ws")
+    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100")
     if in_place:
         y = amm.linear(a, t)
         p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
@@ -553,6 +558,34 @@ def test_io_weight_kinds(device, kind):
     w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
     y = amm.linear(a, w)
     check(f"weight:{kind}:prepared", w, y, a_q @ w_t, shape=[1, 1, 32, N])
+
+
+@pytest.mark.parametrize("M", [32, 128, 512, 1024])
+@pytest.mark.parametrize("N, trb", [(1100, False), (4120, False), (768, True), (1100, True)])
+def test_io_weight_tiles(device, N, trb, M):
+    """NAT: plain DRAM-interleaved weights read tile by tile in place, as tt-metal reads them: ceil(N / 32) % 8 != 0
+    (35 / 129 tile columns: a column's tiles change bank every K row), and [N, K] weights with transpose_b (swapped
+    tile indices, each tile transposed in the unpacker). 1D at M <= 512 (also one row tile), 2D at any M; with a bias."""
+    K = K0
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t.T.contiguous() if trb else w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT,
+                        device=device)
+    a, a_q = act(device, (1, 1, M, K))
+    b = ttnn.from_torch(torch.randn(N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, t, bias=b, transpose_b=trb)
+    w = amm._raw_weight(t, None, trb)
+    assert w.layout.il and w.layout.trb == trb, (w.layout.il, w.layout.trb)
+    assert w.last_info["mode"] in ("1D", "2D"), w.last_info
+    assert w.last_info["io"] == [], w.last_info  # the bias fused, nothing converted
+    ref = a_q @ w_t + ttnn.to_torch(b).float().reshape(1, 1, 1, N)
+    check(f"weight_tiles:N{N}:trb{int(trb)}:M{M}", w, y, ref, shape=[1, 1, M, N])
+    for plan in ("1D", "2D"):
+        if plan == "1D" and M > 512:
+            continue
+        y = amm.linear(a, t, bias=b, transpose_b=trb, plan=plan)
+        assert w.last_info["mode"] == plan, w.last_info
+        check(f"weight_tiles:N{N}:trb{int(trb)}:M{M}:{plan}", w, y, ref, shape=[1, 1, M, N])
 
 
 def test_io_batched_weight_refused(device):

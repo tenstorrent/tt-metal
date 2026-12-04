@@ -215,7 +215,7 @@ std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
     return {W, w};
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid) {
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
@@ -234,19 +234,29 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid) {
     }
     new_device(t.device());  // (_raw_weight: the die's contour on first sight)
     const auto& ps = t.padded_shape();
-    const uint32_t K = ps[-2], Np = ps[-1];
+    // transposed: the tensor is [N, K] (transpose_b, read in place with swapped tile indices and transposed tiles)
+    const uint32_t K = transposed ? ps[-1] : ps[-2], Np = transposed ? ps[-2] : ps[-1];
     w->K = K;
-    w->N = t.logical_shape()[-1];
+    w->N = t.logical_shape()[transposed ? -2 : -1];
     w->Kt = K / 32;
     w->wdtype = wdt(t.dtype());
     w->fidelity = fid;
     w->tb = prim::hw::tile_bytes(w->wdtype);
+    if (transposed && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+        refuse("transpose_b reads a DRAM-interleaved [N, K] weight in place; convert this one with "
+               "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
+    }
+    if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && (transposed || (Np / 32) % NB != 0)) {
+        // NAT: read tile by tile through the TensorAccessor (1D / 2D), natural column order, no strips
+        w->Nt = Np / 32;
+        w->il = true;
+        w->trb = transposed;
+        w->out_perm = 0;
+        probe_geometry(t.device(), *w);
+        return w;
+    }
     if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
         const uint32_t Nt = Np / 32;
-        if (Nt % NB != 0) {
-            refuse("a DRAM-interleaved weight is read in place only when its N tiles (ceil(N / 32)) are a multiple of "
-                   "8 (N = " + std::to_string(w->N) + "); convert it with prepare_weight");
-        }
         w->Nt = Nt;
         sharded_strips(*w, Nt / NB);
         w->out_perm = Nt / NB;

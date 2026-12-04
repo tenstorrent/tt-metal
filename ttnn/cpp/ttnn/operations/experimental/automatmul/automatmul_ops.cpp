@@ -66,8 +66,8 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
                                             n_half));
 }
 
-AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity) {
-    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity)));
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed) {
+    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity), transposed));
 }
 
 Tensor automatmul_matmul(

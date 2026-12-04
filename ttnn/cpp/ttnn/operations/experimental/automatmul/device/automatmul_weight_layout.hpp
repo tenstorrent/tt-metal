@@ -46,6 +46,11 @@ struct WeightLayout {
     uint32_t kt8 = 0, kr = 0;
     uint32_t gx = 11, gy = 10;
     uint32_t num_devices = 1;  // devices the weight is on (an in-place interleaved weight on one die reads tile by tile)
+    // NAT: a DRAM-interleaved weight read tile by tile through its TensorAccessor in natural column order (no strips):
+    // ceil(N / 32) % 8 != 0 (a column's tiles change bank from one K row to the next), or stored [N, K] (trb: read
+    // with the tile indices swapped and each tile transposed in the unpacker, as tt-metal's transpose_b). 1D / 2D only.
+    bool il = false;
+    bool trb = false;
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
     std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major

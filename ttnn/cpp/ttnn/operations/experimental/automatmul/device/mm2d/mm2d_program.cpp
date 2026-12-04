@@ -211,7 +211,16 @@ Mm2dProgram build_mm2d_program(
     if (!in1_recv.num_cores()) {
         in1_s_def.emplace_back("SKIP_MCAST", "1");
     }
-    in1_s_def.emplace_back("IN1_STRIPS", "1");
+    // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) takes the kernel's
+    // stock TensorAccessor read (tt-metal's): no strips, natural column order; [N, K] with swapped tile strides
+    const bool il = w.il;
+    if (!il) {
+        in1_s_def.emplace_back("IN1_STRIPS", "1");
+    } else if (w.trb) {
+        in1_s_ct[0] = Kt;   // stride along N
+        in1_s_ct[1] = 1;    // stride along K
+        in1_s_ct[2] = ibw;  // next K block
+    }
     if (bias) {
         in1_s_def.emplace_back("FUSE_BIAS", "1");
     }
@@ -242,7 +251,7 @@ Mm2dProgram build_mm2d_program(
     }
     auto segments = [&](uint32_t x) {
         std::vector<uint32_t> seg;
-        if (x * pcn >= Nt) {  // an N block wholly in the padding of the last grid column
+        if (il || x * pcn >= Nt) {  // (il: no segments) an N block wholly in the padding of the last grid column
             return std::vector<uint32_t>{0};
         }
         const uint32_t c0 = x * pcn, c1 = std::min(Nt, (x + 1) * pcn);
@@ -281,14 +290,16 @@ Mm2dProgram build_mm2d_program(
             maxseg = std::max(maxseg, segs[x].back()[0]);
         }
     }
-    in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
-    in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    if (!il) {
+        in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
+        in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    }
     hw::Defines perm_def;
     if (w.out_perm) {
         perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
     }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
-    if (nslot1 > 2) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
+    if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
     }
     const std::string kdir = io.kernel_dir;
@@ -336,7 +347,8 @@ Mm2dProgram build_mm2d_program(
                 // tr: along the sender's row on NoC1 (start = the east end); else down the column from NoC0's start corner
                 const auto st = tr ? noc0(ye, x) : noc0(x, std::min<int64_t>(1, ye));
                 const auto en = tr ? noc0(std::min<int64_t>(1, ye), x) : noc0(x, ye);
-                std::vector<uint32_t> args{waddr, nt0 + pcn * nobw * x, st[0], st[1], en[0], en[1], 0, io.out_addr,
+                const uint32_t col0 = nt0 + pcn * nobw * x;
+                std::vector<uint32_t> args{waddr, w.trb ? col0 * Kt : col0, st[0], st[1], en[0], en[1], 0, io.out_addr,
                                            out_start};
                 if (x == xe) {
                     args.insert(args.end(), {last_bw, pcm / sh, sh, 0, nsw, last_nz_sb_w, last_sb_w / q,
@@ -509,7 +521,12 @@ Mm2dProgram build_mm2d_program(
         k.core_ranges = all_cores;
         k.compile_time_args = comp_ct;
         k.defines = comp_def;
-        k.defines.emplace_back("AMM_FAST_MM", "1");
+        if (w.trb) {  // NAT: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
+            TT_FATAL(!rem, "automatmul 2D: an [N, K] weight needs whole subblocks (no AMM_REM_W)");
+            k.defines.emplace_back("AMM_IN1_TR", "1");
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());

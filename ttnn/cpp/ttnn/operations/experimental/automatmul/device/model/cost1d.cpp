@@ -1253,7 +1253,7 @@ bool enabled() {
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
     const int64_t Mt = cdiv(M, 32);
-    if (!(MT_MIN <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+    if (!(mt_min(w) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;
     }
     CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
@@ -1286,7 +1286,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     const auto g = cost::geometry(w);
     kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
-    kw.w_interleaved = w_interleaved || (w.out_perm != 0 && w.num_devices == 1);
+    kw.w_interleaved = w_interleaved || w.il || (w.out_perm != 0 && w.num_devices == 1);
     const double osc = hw::out_scale(epi.act, epi.odt);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);

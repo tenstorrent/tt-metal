@@ -38,6 +38,8 @@ using Seg = std::array<int64_t, 3>;  // (c0, width, bank) of one live strip, col
 using Segs = std::vector<Seg>;
 
 inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
+// NAT: a weight read tile by tile (WeightLayout::il) has 1D / 2D only: 1D also at one row tile (M <= 32)
+inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
 inline constexpr double C_PG_L1_TT = 44.7;

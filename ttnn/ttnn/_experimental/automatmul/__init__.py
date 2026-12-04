@@ -235,7 +235,7 @@ def _pair_columns(g, u):
     return torch.stack([gp.reshape(K, n32 // 32, 32), up.reshape(K, n32 // 32, 32)], dim=2).reshape(K, 2 * n32)
 
 
-def _wrap_checks(t):
+def _wrap_checks(t, transposed=False):
     mc = t.memory_config()
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED):
@@ -250,15 +250,15 @@ def _wrap_checks(t):
         raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(t.shape)}: a batched second operand "
                          "(per head / per expert, or a runtime activation) is ttnn.matmul's (automatmul runs one "
                          "static [K, N] weight against any batch of activations)")
-    Nt = t.padded_shape[-1] // 32
-    if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and Nt % 8:
-        raise ValueError(
-            f"a DRAM-interleaved weight is read in place only when its N tiles (ceil(N / 32)) are a multiple of 8 (N = "
-            f"{t.shape[-1]}: {Nt} tiles): otherwise a column's tiles move between DRAM banks from one K row to the "
-            "next and no strip read covers them. Convert it once with "
-            "ttnn.experimental.automatmul.prepare_weight(device, w) (a copy in the strip layout, same bytes), or pad "
-            "N to a multiple of 256.")
-    return "interleaved" if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED else "dram_sharded"
+    if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise ValueError("transpose_b=True reads a DRAM-interleaved [N, K] weight in place; convert this one once with "
+                         "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+    # NAT: a DRAM-interleaved weight with ceil(N / 32) % 8 != 0, or stored [N, K] (transpose_b), is read tile by tile
+    # through its TensorAccessor (1D / 2D, as tt-metal reads it)
+    Nt = t.padded_shape[-2 if transposed else -1] // 32
+    if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        return "interleaved_tiles" if (transposed or Nt % 8) else "interleaved"
+    return "dram_sharded"
 
 
 def _in_place(t):
@@ -378,17 +378,18 @@ _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
-def _raw_weight(t, fidelity):
+def _raw_weight(t, fidelity, transposed=False):
     mc = t.memory_config()
     ss = mc.shard_spec
     fid = _fid_name(fidelity if fidelity is not None else RAW_DEFAULT_FIDELITY)
     dev = t.device()
     key = (id(dev), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
-           mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid)
+           mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed))
     w = _RAW.get(key)
     if w is None:
-        kind = _wrap_checks(t)
-        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid), fid, t.dtype, kind)
+        kind = _wrap_checks(t, transposed)
+        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid, bool(transposed)), fid, t.dtype, kind,
+                             transposed=bool(transposed))
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:
             _RAW.popitem(last=False)
@@ -458,11 +459,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     fidelity = math_fidelity if math_fidelity is not None else ckc_fid
     raw = isinstance(w, ttnn.Tensor)
     if raw:
-        if transpose_b:
-            raise ValueError("transpose_b=True with a plain ttnn weight: automatmul reads [K, N] weights in place; "
-                             "convert the [N, K] tensor once with ttnn.experimental.automatmul.prepare_weight(device, "
-                             "w, transpose_b=True) and pass that (with transpose_b=True)")
-        w = _raw_weight(w, fidelity)
+        w = _raw_weight(w, fidelity, bool(transpose_b))  # NAT: an [N, K] weight is read in place (tile transpose)
     elif not isinstance(w, AutoMatmulWeight):
         raise TypeError("w must come from ttnn.experimental.automatmul.prepare_weight or be a ttnn weight tensor")
     else:

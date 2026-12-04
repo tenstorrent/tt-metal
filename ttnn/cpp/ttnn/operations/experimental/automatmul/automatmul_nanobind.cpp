@@ -306,6 +306,8 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("pairs", &prim::WeightLayout::pairs)
         .def_ro("n_half", &prim::WeightLayout::n_half)
         .def_ro("out_perm", &prim::WeightLayout::out_perm)
+        .def_ro("il", &prim::WeightLayout::il)
+        .def_ro("trb", &prim::WeightLayout::trb)
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)
@@ -751,7 +753,7 @@ void bind_automatmul(nb::module_& mod) {
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
         R"doc(The layout of a ttnn weight read in place (DRAM WIDTH_SHARDED, or DRAM interleaved with N a multiple of 256).)doc",
-        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2");
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
     ttnn::bind_function<"automatmul_matmul", "ttnn.experimental.">(
         mod,
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
