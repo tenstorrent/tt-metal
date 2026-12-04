@@ -493,7 +493,7 @@ def _i2s_partial_slices(
     input_tensor, memory_layout, buffer_type, output_dtype=None, orientation=ttnn.ShardOrientation.ROW_MAJOR
 ):
     """Copies every slice of ``input_tensor`` with ttnn.interleaved_to_sharded_partial, checks each against its rows of
-    the input, and returns the slices. When ``output_dtype`` changes the dtype, zeros are compared by value."""
+    the input, and returns the slices."""
     shard_shape, grids = _I2S_PARTIAL_SHARDS[memory_layout]
     grid_x, grid_y = grids[orientation.name]
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
@@ -517,11 +517,7 @@ def _i2s_partial_slices(
         assert output.layout == ttnn.TILE_LAYOUT
         assert output.memory_config() == memory_config
         expected = rows[slice_index * slice_height : (slice_index + 1) * slice_height]
-        assert_exact(
-            expected.reshape(1, 1, slice_height, -1),
-            ttnn.to_torch(output),
-            signed_zeros=output_dtype in (None, input_tensor.dtype),
-        )
+        assert_exact(expected.reshape(1, 1, slice_height, -1), ttnn.to_torch(output))
         slices.append(output)
     return slices
 
@@ -572,8 +568,8 @@ def test_interleaved_to_sharded_partial_docstring_supported_inputs(
 )
 def test_interleaved_to_sharded_partial_docstring_output_dtype(input_dtype, output_dtype, buffer_type, device):
     """Copies every slice of a TILE input into each output dtype the ttnn.interleaved_to_sharded_partial docstring
-    lists for an input of another dtype. The input values are exact in both dtypes and hold no NaN, so every slice keeps
-    them."""
+    lists for an input of another dtype. The input values are exact in both dtypes and hold no NaN or -0.0, as the
+    docstring requires, so every slice keeps them."""
     check_readable(input_dtype, output_dtype, buffer_type)
     input_tensor = ttnn.from_torch(
         convertible_input(_I2S_PARTIAL_SHAPE, input_dtype, output_dtype),
