@@ -449,6 +449,19 @@ TABLE = {
         "cast_core_limit // blocks segments (PK.2: 6 decodes a segment, 1-4 extra encode groups at 4-8 segments). The "
         "same bytes either way. Read per call (a held model takes the run's value through hooks.batch_call_apply)",
     ),
+    "PACKED_SNAPSHOT_SEND": Setting(
+        "once",
+        ("once", "per_segment"),
+        "SN.1 (OWNER-delegated perf, PK.1 fix 3), read per call (CALL-TIME: a held model takes the run's value through "
+        "hooks.batch_call_apply): the served window snapshot write after each layer (tt/snapshot_send.py). once = "
+        "ttnn.bringup.ds41.layer_send's kind SNAP_ONCE: every segment's 128-row snapshot of the layer in one call, each "
+        "32-row block multicast ONCE by the chip that owns it over the 2D fabric (N / S trunks with E / W teeth, the E / "
+        "W half-rows; 4 port cores a chip x every link of a direction, rows striped over the links) straight into "
+        "every chip's slab, no relay; one program for any segment count (the count, slots and blocks are runtime "
+        "values); a single-request chunk takes the same kind with one item. per_segment = the path before (PB.9G "
+        "SnapshotSend.multi / one dyn send a segment: a relay tree a block, store-and-forward a hop, link 0 only). The "
+        "same slab bytes on every chip either way",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),

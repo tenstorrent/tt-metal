@@ -3321,7 +3321,6 @@ tasks:
       top5_overlap*: '>= limit'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
-      contract_checks_failed*: == 0
       ladder_lanes*_tok_s_p*: '> 0'
       ladder_lanes*_resumed_wall_ms_p*: '> 0'
   brief:

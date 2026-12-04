@@ -795,3 +795,58 @@
 - Gotcha: `orchestrator measure --part <stem>` only knows the A/B's runs (no_rebuild, walls); the accuracy units
   (determinism, chunk8192_reference, fast tier, deep sweep) go through `gate GP.2 --check --unit GP.2#<stem>`.
 - Default: PACKED_GLUE_BATCH=multi (the brief: the change is the default; the orchestrator sets both sides).
+
+## SN.1 (OWNER-delegated perf, PK.1 fix 3): the window snapshot fan-out once a layer for every segment
+
+- Why it grows today (read from tt/snapshot_send.py and snap_*_multi.cpp, before any change): SnapshotSend.multi is
+  already ONE program a layer, so the per-segment cost is the transport. Each (segment, block) of 32 rows crosses a
+  worker relay tree (column first, then rows) one hop a block: a relay chip's home core waits for the whole block,
+  then its port core re-reads it from the slab and sends it on, over link 0 of the direction only. On a chip-aligned
+  packing every segment's last 128 rows sit in mesh column 3 (8 x 1k: chips (j, 3)), so the X ports of column 3 carry
+  every segment's 4 blocks to their rows: 32 blocks in series on one link at 8 segments (~2 us a block, plus the
+  tree's depth of 6 store-and-forward hops). 0.87 / 2.10 / 3.47 ms a chunk over 40 layers = ~22 / 53 / 87 us a layer.
+- Change (PACKED_SNAPSHOT_SEND=once): a new layer_send kind SNAP_ONCE. Each block's owner sends its rows ONCE as a
+  2D fabric multicast (the gather engine's F_MCAST shape, DS41-441: the N / S Y trunks with E / W teeth, the E / W
+  half-rows) from 4 directions x every link of each direction (rows striped over the links), straight into every
+  chip's slab rows. No relay: no wait-forward chain, no slab re-reads. Every chip's home core writes its zero / local
+  / own blocks and counts arrived pages (one counter). One program for any segment count (io padded to MAX_SEGS by
+  repetition, the count and the blocks as runtime values).
+- Expected saving a chunk (40 layers; device): 1 segment ~22 -> ~8-10 us a layer (no store-and-forward depth,
+  4 links), 8 segments ~87 -> ~20-30 us a layer (1 MB into a column-3 row over 4 links): 8x1k -2.0..-2.6 ms,
+  4x2k / 4x1792s -1.0..-1.6 ms, 1x8k (the single path, same kind with one item) -0.4..-0.6 ms. Host: ~0 (one call a
+  layer either way; a few us more Python a call for the padded values).
+- Built (C++ kind + Python): ttnn/ttnn/bringup/ds41/layer_send kind SNAP_ONCE (8): device/kernels/snap_home_once.cpp
+  (zero / local / own blocks ring -> slab, then wait for the expected pages on one global semaphore and take them back
+  by an atomic add), snap_port_once.cpp (a port core a (neighbour, link): the blocks this chip owns, groups of k = 4
+  rows striped g % L == link, each its direction's branch of a 2D multicast; reads of the next half overlap the
+  sends), program_factory snapshot_once (the call's head [n, (ring, slab, page0, rows, codes) x M] as COMMON runtime
+  args of both kernels: the first version had it per core and its host cost was +15..+50 us a call, 17 cores x 41
+  args x 32 chips patched). tt/snapshot_send.py: once / once_ok / send_batch / force_snapshot_send / mode; __call__
+  routes to once (one item) when on, so the single path and a trivial packed chunk take it too. tt/model.layer_packed
+  calls send_batch. Setting PACKED_SNAPSHOT_SEND (once default, per_segment), call-time (hooks.batch_call_settings +
+  batch_call_apply's snapshot refresh). runtime.compile warms the other value: every single kind and every glued
+  layout again under force_snapshot_send(other) (fast tier compile 17.6 s held, 100 s in a new process).
+- Decisions: the brief's "gather into one staging buffer, then one fan-out" was not built: multi is already one
+  program a layer; the cost was transport (a relay tree, link 0, store-and-forward a hop, column 3 holding every
+  owner). A single staging root would put all segments' bytes through one tree again. Each owner multicasting its
+  own rows on 4 links removes the relay and spreads the bytes; one call, one program for any count, as asked.
+  Line meshes (loudbox / quietbox FABRIC_2D): the extents run to the edges, the N / E side read from a unicast route
+  to the next chip (DS41-224); only the 8x4 torus was run here.
+- Core map (rule 18): home (0, 0) + port cores (1 + dir, link index), up to 4 x 4 = 16 + 1 cores a chip, data
+  movement only, no matmul.
+- Per-chunk values (rule 20): the segment count, each segment's slab batch row (page0 = (slot, layer) batch x 128),
+  its 4 ring rows and 4 block codes (owner chip / zero / local), and the ring and slab addresses: common runtime args
+  of the cached program, patched each call (override_runtime_arguments); io padded to MAX_SEGS by repetition, so no
+  value enters the program key. No host table: the codes come from WindowRing.own as before.
+- Gotcha: test_pk1_single_vs_packed keeps the calls of the median run only (runs[mid]); the other run's calls list is
+  empty. Per-op sums must read runs[mid].
+- Accuracy (final code, gate --check --unit / measure --part test): determinism, chunk8192_reference, deep sweep (484
+  segments vs alone: outputs / served / acks / bystanders 0), runner_dsv4disag, no_rebuild (0 builds), walls 1x8k /
+  4x2k / 4x1792s / 8x1k rc 0: PASS. Fast tier: in a new process FAIL on its 330 s wall only (358 s: load 150 s +
+  compile 100 s in the timer, every isolation check 0; DS41-488), PASS on the held model (144.7 s).
+- Op test: tests/test_sn1_snapshot_once.py (fork wrapper layer_send/tests/unit/test_snapshot_once.py): bytes == host
+  == per_segment on all 32 chips, 1 / 2 / 4 / 8 segments, chip-aligned and random owners, 32-row / 2-row ND shards and
+  interleaved; one program a geometry; repeat identical.
+- Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_sn1_snapshot_once.py"`; the A/B:
+  results/SN.1_report.md "Re-run".

@@ -36,3 +36,27 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Files: device/layer_send_device_operation_types.hpp, device/layer_send_device_operation.cpp,
   device/layer_send_program_factory.cpp, device/kernels/{tail_send,chip_rows}.cpp, layer_send.{hpp,cpp},
   layer_send_nanobind.cpp
+
+### Kind SNAP_ONCE (SN.1, PACKED_SNAPSHOT_SEND=once)
+- What: a new kind (default: the existing kinds unchanged). SNAP_ONCE (8): the served window snapshot of every segment
+  of a layer in one call, for any segment count up to M (consts [page, k, M, wait_limit, groups a half]; io [ring x M,
+  slab x M], the call's unused slots repeat a used tensor; values [n, (page0, ring rows, codes) x M]; sems [the arrival
+  counter]; hops every (neighbour, link) of a chip). Each block's owner multicasts its 32 rows once as its four
+  branches of a 2D fabric multicast (N / S Y trunks with E / W teeth, E / W half-rows: the gather engine's F_MCAST
+  shape; on a line the extents run to the edges, the side named by the route tables) on every forwarding link of each
+  direction (groups of k rows striped over the links), straight into every chip's slab rows (a packet a group when the
+  slab holds it contiguously, else a packet a row); each packet carries its rows' arrival increment (fused). Every
+  chip's home core copies its zero / local / own blocks and waits for the expected pages, then takes them back by
+  an atomic add. No relay (SNAP_DYN / SNAP_MULTI forward each block hop by hop on link 0, store-and-forward).
+  Kernels device/kernels/snap_home_once.cpp, snap_port_once.cpp (new).
+- Why: deepseek_v41_flash_d_p PK.1 / PK.2: the multi-segment snapshot fan-out grew with the segment count (0.76-0.87
+  ms a chunk at 1 segment, 2.10-2.31 at 4, 2.92-3.47 at 8): column 3 of the 8x4 holds every chip-aligned segment's
+  last rows, and its X ports forwarded every block in series.
+- Core map: home core (0, 0); port cores (1 + dir, link index), one a (neighbour, link): up to 4 x 4 on the 8x4.
+  Data movement only, no matmul.
+- Tests: models/demos/deepseek_v41_flash_d_p/tests/test_sn1_snapshot_once.py (fork wrapper tests/unit/
+  test_snapshot_once.py): bytes vs the host and vs SNAP_MULTI / SNAP_DYN on every chip, program count, device us.
+- Needed by: deepseek_v41_flash_d_p SN.1
+- Files: device/layer_send_device_operation_types.hpp, device/layer_send_device_operation.cpp,
+  device/layer_send_program_factory.cpp, device/kernels/snap_{home,port}_once.cpp, layer_send.{hpp,cpp},
+  layer_send_nanobind.cpp, README.md, tests/unit/test_snapshot_once.py

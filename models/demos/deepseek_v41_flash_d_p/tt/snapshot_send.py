@@ -49,6 +49,7 @@ from __future__ import annotations
 import ttnn
 
 from .packed import GLUED_MAX
+from .settings import settings
 
 HOME = (0, 0)  # the home core (logical); port core of direction d at (1 + d, 0)
 DIRS = ("Y+", "Y-", "X+", "X-")
@@ -251,6 +252,8 @@ class SnapshotSend:
 
     def __call__(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0: int, blocks) -> None:
         assert len(blocks) == BLOCKS, blocks
+        if once_on():  # SN.1 (PACKED_SNAPSHOT_SEND=once): the owners' multicast, one item
+            return self.once([(ring, slab, page0, blocks)])
         from .page_copy import dyn
 
         if dyn("snap"):  # PB.7C (glued layouts) / MB.2 (a last chunk's cap): one program for every pattern
@@ -307,3 +310,119 @@ def multi(self, items: list) -> None:
 
 SnapshotSend.multi = multi
 SnapshotSend.multi_ok = multi_ok
+
+
+# ------------------------------------------------------------------------------------- SN.1: once (owners' multicast)
+K_SNAP_ONCE = 8  # (ttnn.bringup.ds41.layer_send kind SNAP_ONCE)
+ONCE_LINKS = 4  # links a direction at most (port cores (1 + dir, link) of rows 0..3)
+ONCE_GROUPS = 4  # row groups a half batch of a port core (its reads of the next half overlap the sends)
+_ONCE_FORCE = [None]  # (force_snapshot_send: runtime.compile warms both PACKED_SNAPSHOT_SEND values)
+
+
+class force_snapshot_send:
+    """Context: PACKED_SNAPSHOT_SEND = ``value`` for the snapshot sends inside, whatever the setting (runtime.compile
+    warms both values' programs)."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        self.prev = _ONCE_FORCE[0]
+        _ONCE_FORCE[0] = self.value
+
+    def __exit__(self, *a):
+        _ONCE_FORCE[0] = self.prev
+
+
+def mode() -> str:
+    """PACKED_SNAPSHOT_SEND for this call (once / per_segment; force_snapshot_send first). Read per call."""
+    return _ONCE_FORCE[0] or settings.get("PACKED_SNAPSHOT_SEND")
+
+
+def once_on() -> bool:
+    return mode() == "once"
+
+
+def _once_hops(self) -> list:
+    """Every chip's (dir, peer row, peer col, link, 0, 0) for each of its fabric neighbours and each of the first
+    ONCE_LINKS forwarding links to it (one port core a (neighbour, link)); made once."""
+    if getattr(self, "_ohops", None) is None:
+        node = lambda rc: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*rc))
+        out = []
+        for r in range(self.R):
+            for c in range(self.C):
+                hs = []
+                for d, port in self.chips[(r, c)].items():
+                    pr = tuple(port["peer"])
+                    links = list(ttnn.get_forwarding_link_indices(self.mesh, node((r, c)), node(pr)))[:ONCE_LINKS]
+                    assert links, f"snapshot once: {(r, c)} -> {pr} has no forwarding link"
+                    for lk in links:
+                        hs.append((DIRS.index(d), int(pr[0]), int(pr[1]), int(lk), 0, 0))
+                out.append(hs)
+        self._ohops = out
+    return self._ohops
+
+
+def once_ok(self, items: list) -> bool:
+    """``once`` can take these snapshots in one call: 1..MAX_SEGS of them, every ring and every slab of one geometry
+    (one accessor config each; FIX.32)."""
+    if not 1 <= len(items) <= MAX_SEGS:
+        return False
+    r0, s0 = _geom(items[0][0]), _geom(items[0][1])
+    return all(_geom(r) == r0 and _geom(s) == s0 for r, s, _, _ in items[1:])
+
+
+def once(self, items: list) -> None:
+    """SN.1 (PACKED_SNAPSHOT_SEND=once): every given segment's snapshot of a layer in ONE call of the layer_send kind
+    SNAP_ONCE (``items`` [(ring, slab, page0, blocks)] as ``__call__``'s): each block's owner multicasts its 32 rows
+    once over the 2D fabric (4 branches x every link), straight into every chip's slab rows; the zero / local / own
+    blocks are copied on each chip. One program for any count up to MAX_SEGS (the count and the blocks are values; io
+    padded to MAX_SEGS by repeating the last item's tensors, never read). The same slab bytes as ``multi`` / one
+    ``__call__`` a segment."""
+    assert 1 <= len(items) <= MAX_SEGS, len(items)
+    plan = getattr(self, "_oplan", None)
+    if plan is None:
+        from .window_send import native_plan
+
+        hc = ttnn.CoreCoord(*HOME)
+        hcrs = ttnn.CoreRangeSet([ttnn.CoreRange(hc, hc)])
+        # (load time: the instance's first call is in runtime.compile's warm-up; the counter is left at 0 by every call)
+        self.osem = ttnn.create_global_semaphore(self.mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
+        consts = [self.page, self.k, MAX_SEGS, WAIT_LIMIT, ONCE_GROUPS]
+        sems = [int(ttnn.get_global_semaphore_address(self.osem))]
+        wraps = (self.wrap_x, self.wrap_y)
+        plan = self._oplan = native_plan(self.mesh, K_SNAP_ONCE, _once_hops(self), consts, sems, (), wraps)
+    vals = [len(items)]
+    for _, _, page0, blocks in items:
+        assert len(blocks) == BLOCKS, blocks
+        vals += [int(page0), *_pack_blocks(self.n, blocks)]
+    pad = MAX_SEGS - len(items)
+    vals += [0, 0, 0xFFFFFFFF] * pad
+    last = items[-1]
+    io = [it[0] for it in items] + [last[0]] * pad + [it[1] for it in items] + [last[1]] * pad
+    ttnn.bringup.ds41.layer_send(io, plan, vals)
+
+
+def send_batch(batch: list) -> None:
+    """A layer's collected snapshots (``batch`` [(instance, ring, slab, page0, blocks)], TtWindowCache.write_snapshot's
+    batch) sent: PACKED_SNAPSHOT_SEND=once one ``once`` call a geometry group (each group its first item's instance:
+    own arrival counter), per_segment one ``multi`` (PB.9G) or one call a segment."""
+    items = [b[1:] for b in batch]
+    if once_on():
+        groups: dict = {}
+        for snd, *it in batch:
+            groups.setdefault((_geom(it[0]), _geom(it[1])), []).append((snd, tuple(it)))
+        for its in groups.values():
+            for i in range(0, len(its), MAX_SEGS):  # (each call its first item's instance: distinct counters)
+                part = its[i : i + MAX_SEGS]
+                part[0][0].once([it for _, it in part])
+        return
+    if batch[0][0].multi_ok(items):
+        batch[0][0].multi(items)
+    else:  # (one snapshot, or slabs / rings of different geometries: one program each)
+        for snd, *it in batch:
+            snd(*it)
+
+
+SnapshotSend.once = once
+SnapshotSend.once_ok = once_ok

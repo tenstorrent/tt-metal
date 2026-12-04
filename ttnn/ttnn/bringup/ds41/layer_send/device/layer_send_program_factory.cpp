@@ -424,6 +424,112 @@ ProgramDescriptor snapshot(
     return prog;
 }
 
+// ----------------------------------------------------------------------------------------- snapshot once (SN.1)
+// consts: [page, k (rows a group), M (segment slots), wait_limit, B (groups a half batch)]; sems [arrival counter];
+// hops: every (neighbour, link) of the chip. io [ring_0 .. ring_{M-1}, slab_0 .. slab_{M-1}] (unused slots repeat a
+// used tensor); values [n, (page0, rows, codes) x M], with the io addresses the kernels' common runtime args. Home
+// core (0, 0): zero / local / own blocks, then the arrival wait. Port core (1 + dir, link index) a (neighbour, link):
+// its branch of the owners' 2D multicast.
+ProgramDescriptor snapshot_once(
+    const SendPlan& p,
+    const std::vector<Tensor>& io,
+    const std::vector<uint32_t>& values,
+    uint32_t q,
+    std::vector<SlotRef>& slots) {
+    auto& mesh = *io.at(0).device();
+    const uint32_t page = p.consts.at(0), krows = p.consts.at(1), M = p.consts.at(2), wait = p.consts.at(3);
+    const uint32_t B = p.consts.at(4);
+    TT_FATAL(krows >= 1 && kBlockRows % krows == 0, "layer_send snapshot once: k {} must divide 32", krows);
+    const uint32_t r = q / p.cols, c = q % p.cols;
+    const CoreCoord hc{0, 0};
+    const CoreCoord hv = mesh.worker_core_from_logical_core(hc);
+    // ports: every hop, core (1 + dir, its index among this direction's links)
+    std::vector<const Hop*> used;
+    std::vector<CoreCoord> pcs;
+    std::vector<uint32_t> link_idx, link_cnt;
+    std::map<uint32_t, uint32_t> per_dir;
+    for (const Hop& h : p.hops.at(q)) {
+        per_dir[h.dir] += 1;
+    }
+    std::map<uint32_t, uint32_t> seen;
+    for (const Hop& h : p.hops.at(q)) {
+        const uint32_t li = seen[h.dir]++;
+        used.push_back(&h);
+        pcs.push_back(CoreCoord{1 + h.dir, li});
+        link_idx.push_back(li);
+        link_cnt.push_back(per_dir[h.dir]);
+    }
+    const CoreRangeSet hcrs = cells({hc});
+    const CoreRangeSet pcrs = cells(pcs);
+
+    ProgramDescriptor prog;
+    prog.cbs.push_back(byte_cb(0, ((kBlockRows + 1) * page) + 64, hcrs));
+    const uint32_t units = M * kBlocks * (kBlockRows / krows);
+    if (!pcs.empty()) {
+        prog.cbs.push_back(byte_cb(0, (2 * B * krows * page) + (4 * units) + 64, pcrs));
+    }
+    std::vector<uint32_t> hct{page, M, wait};
+    std::vector<uint32_t> pct{page, krows, M, B};
+    append_accessor(hct, io.at(0));
+    append_accessor(hct, io.at(M));
+    append_accessor(pct, io.at(0));
+    append_accessor(pct, io.at(M));
+    // the call's head [n, (ring, slab, page0, rows, codes) x M]: common runtime args of each kernel (one patch a
+    // value a kernel, not a core: 2 x (1 + 5 M) a chip a call)
+    const auto head = [&](uint32_t kernel, KernelDescriptor& kd) {
+        std::vector<uint32_t> a;
+        const auto slot = [&](uint32_t src, uint32_t v) {
+            slots.push_back(SlotRef{
+                .kernel = kernel, .core = hc, .index = static_cast<uint32_t>(a.size()), .src = src, .common = true});
+            a.push_back(v);
+        };
+        slot(kValue, values.at(0));
+        for (uint32_t s = 0; s < M; ++s) {
+            slot(s, io.at(s).buffer()->address());
+            slot(M + s, io.at(M + s).buffer()->address());
+            for (uint32_t j = 0; j < 3; ++j) {
+                slot(kValue + 1 + (3 * s) + j, values.at(1 + (3 * s) + j));
+            }
+        }
+        kd.common_runtime_args = a;
+    };
+    Args h{.kernel = 0, .core = hc, .io = io, .values = values, .slots = slots, .a = {}};
+    h.us({q, p.sems.at(0)});
+    KernelDescriptor home;
+    home.kernel_source = kernel_path("snap_home_once.cpp");
+    home.core_ranges = hcrs;
+    home.compile_time_args = hct;
+    home.config = dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default);
+    head(0, home);
+    h.emit(home);
+    prog.kernels.push_back(std::move(home));
+    if (pcs.empty()) {
+        return prog;
+    }
+    KernelDescriptor port;
+    head(1, port);
+    port.kernel_source = kernel_path("snap_port_once.cpp");
+    port.core_ranges = pcrs;
+    port.compile_time_args = pct;
+    port.config = dm(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default);
+    for (size_t i = 0; i < used.size(); ++i) {
+        const Hop& hp = *used[i];
+        Args a{.kernel = 1, .core = pcs[i], .io = io, .values = values, .slots = slots, .a = {}};
+        a.us({q, node_chip_id(mesh, hp.peer_r, hp.peer_c), node_mesh_id(mesh, hp.peer_r, hp.peer_c)});
+        a.us({link_idx[i], link_cnt[i], p.wrap_x, p.wrap_y});
+        a.us({static_cast<uint32_t>(hv.x), static_cast<uint32_t>(hv.y), p.sems.at(0)});
+        a.fabric(
+            mesh,
+            tt::tt_metal::distributed::MeshCoordinate(r, c),
+            tt::tt_metal::distributed::MeshCoordinate(hp.peer_r, hp.peer_c),
+            hp.link,
+            prog);
+        a.emit(port);
+    }
+    prog.kernels.push_back(std::move(port));
+    return prog;
+}
+
 // ---------------------------------------------------------------------------------------------------- glued send
 // consts: [page, seg, nseg, window, batch, slot, q_rows, segs, copy_batch, ring_pieces(, chip_filter)]
 // io: [region, rows, tail_0 .. tail_{S-1}, ring_0 .. ring_{S-1}]; values: 4 S carry values, 3 RP S ring pieces
@@ -676,6 +782,7 @@ ProgramDescriptor LayerSendProgramFactory::create_descriptor(
         case SendKind::GLUED: return glued(p, tensor_args.io, attrs.values, q, slots);
         case SendKind::TAIL: return tail(p, tensor_args.io, attrs.values, q, slots);
         case SendKind::CHIP_ROWS: return chip_rows(p, tensor_args.io, attrs.values, slots);
+        case SendKind::SNAP_ONCE: return snapshot_once(p, tensor_args.io, attrs.values, q, slots);
     }
     TT_THROW("layer_send: unknown kind {}", static_cast<uint32_t>(p.kind));
 }
@@ -693,8 +800,9 @@ LayerSendMeshWorkloadFactory::cached_mesh_workload_t LayerSendMeshWorkloadFactor
         shared_variables_t sv;
         sv.patches.reserve(slots.size());
         for (const auto& s : slots) {
-            sv.patches.push_back(
-                Patch{.args = &GetRuntimeArgs(program, s.kernel, s.core), .index = s.index, .src = s.src});
+            auto* args =
+                s.common ? &GetCommonRuntimeArgs(program, s.kernel) : &GetRuntimeArgs(program, s.kernel, s.core);
+            sv.patches.push_back(Patch{.args = args, .index = s.index, .src = s.src});
         }
         workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(program));
         shared.emplace(ttnn::MeshCoordinateRange(coord), std::move(sv));

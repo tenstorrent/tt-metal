@@ -24,6 +24,7 @@ enum class SendKind : uint8_t {
     GLUED = 5,         // tt/packed_glued.GluedSend.__call__
     TAIL = 6,          // tt/tail_send.TailSend.__call__ (DS.4; DECODER_SKIP=replay128)
     CHIP_ROWS = 7,     // tt/packed_glued.ChipRows.__call__ (DS.4; PACKED_GLUED_DYNAMIC=off)
+    SNAP_ONCE = 8,     // tt/snapshot_send.SnapshotSend.once (SN.1; PACKED_SNAPSHOT_SEND=once: owners' 2D multicasts)
 };
 
 // One fabric connection of a sender core: the chip it opens it to (its first hop), the link, and for the window /

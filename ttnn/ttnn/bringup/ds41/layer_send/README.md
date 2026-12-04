@@ -17,6 +17,15 @@ Fork of the native `ttnn.bringup.ds41.layer_send` (ttnn/cpp/ttnn/operations/laye
   range `[lo, hi]` in the values (2 S after the ring pieces; `[1, 0]` = no chip): its carry block is copied only on the
   chips in it (define GLUED_CHIP_FILTER). The caller passes the chips whose rows read the block.
 
+- kind SNAP_ONCE (8, SN.1): the window snapshot of 1..M segments in one call (M = consts[2], the model's
+  PACKED_SEGS_MAX; io `[ring x M, slab x M]`, unused slots repeat a used tensor; values `[n, (page0, ring rows,
+  codes) x M]`): each block's owner sends its 32 rows once as its four branches of a 2D fabric multicast (N / S trunks
+  with E / W teeth, E / W half-rows; torus half-rings, line to the edges), on every forwarding link of each direction
+  (rows striped over the links in groups of k), straight into every chip's slab; each chip copies its zero / local /
+  own blocks and counts the arrived pages on one global semaphore (sems[0]). One program a slab geometry for any
+  segment count and block pattern. Core map: home (0, 0); port (1 + dir, link) a (neighbour, link), up to 4 x 4.
+  Data movement only, no matmul.
+
 ## Measured
 not measured at op level; the model's walls / ladder at 8 segments: deepseek_v41_flash_d_p results/PK8.1_report.md.
 

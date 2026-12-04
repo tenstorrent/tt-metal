@@ -31,6 +31,11 @@ void check_counts(const SendPlan& p, size_t n_io, size_t n_values) {
                 n_io >= 2 && n_io % 2 == 0 && n_io / 2 <= p.sems.size() / 4 && n_values == 3 * (n_io / 2),
                 "layer_send snapshot multi: io [rings, slabs], values (page0, rows, codes) a segment");
             break;
+        case SendKind::SNAP_ONCE:
+            TT_FATAL(
+                k.size() >= 5 && n_io == 2 * k.at(2) && n_values == 1 + (3 * k.at(2)) && !p.sems.empty(),
+                "layer_send snapshot once: io [rings, slabs] (M each), values [count, (page0, rows, codes) x M]");
+            break;
         case SendKind::GLUED:
             TT_FATAL(
                 n_io == 2 + (2 * k.at(7)) &&

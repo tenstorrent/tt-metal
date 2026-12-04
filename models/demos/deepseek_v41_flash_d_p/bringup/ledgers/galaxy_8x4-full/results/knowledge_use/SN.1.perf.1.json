@@ -1,0 +1,109 @@
+{
+ "used": [
+  {
+   "id": "DS41-441",
+   "how": "the gather engine's F_MCAST branch shape (N / S trunks with E / W teeth, E / W half-rows) is the snapshot's new transport (snap_port_once.cpp)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-224",
+   "how": "each port core takes its direction from the route tables (unicast root bits to its peer), and a line's N / E side from a probe route, not from mesh coordinates",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-118",
+   "how": "one port core per (neighbour, link), never two connections to one channel",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-324",
+   "how": "send_batch gives each once call (a geometry group or a split past MAX_SEGS) its first item's instance, so back-to-back calls never share an arrival counter",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-273",
+   "how": "read to find why the snapshot cost grows with segments (relay tree, link 0, store-and-forward)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-364",
+   "how": "SnapshotSend.multi is already one program a layer, so the per-segment cost is the transport, not launches",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-474",
+   "how": "the fork-folder test loads the model test by path, so the folder never shadows the op",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "the fast tier's first run in a new process failed only on its 330 s wall (model load + compile in the timer); reran on the held model: PASS",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-66",
+   "how": "BH neighbours have 4 links: the once kind uses every forwarding link of a direction (up to 4 port cores)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "tests/perf/test_pk1_single_vs_packed.py keeps the calls of the median run only (runs[mid]); the other runs' calls lists are empty, so per-op sums must read runs[mid]"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding of work: the once kind's io is padded to MAX_SEGS by repeating a used tensor only so the program key never changes; the kernels read only the call's n segments (snap_home_once.cpp / snap_port_once.cpp loop s < ns)"
+  }
+ ],
+ "cited_only": [
+  "DS41-494"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SN.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T12:49:57",
+  "head": "e7863772253",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SN.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SN.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SN.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_sn1_snapshot_once.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/snapshot_send.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/layer_send/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/layer_send/README.md",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/kernels/snap_home_once.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/kernels/snap_port_once.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/tests/unit/test_snapshot_once.py"
+  ]
+ }
+}

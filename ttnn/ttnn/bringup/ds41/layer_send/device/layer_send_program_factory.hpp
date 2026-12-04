@@ -24,6 +24,7 @@ struct SlotRef {
     CoreCoord core;
     uint32_t index = 0;
     uint32_t src = 0;
+    bool common = false;  // (SN.1: a slot of the kernel's common runtime args; core unused)
 };
 
 // One chip's program (the Python _build* loop body for that chip) and the slots of its per-call args.

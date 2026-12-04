@@ -31,14 +31,14 @@ void bind_layer_send_operation(nb::module_& mod) {
         nb::arg("sems"),
         nb::arg("pattern"),
         R"doc(The plan of one per-layer send instance of deepseek_v41_flash_d_p, made once at load time (kinds: 0 window,
-        1 window fused, 2 snapshot static, 3 snapshot dyn, 4 snapshot multi, 5 glued, 6 tail, 7 chip rows). hops: per chip (chip-linear) a
+        1 window fused, 2 snapshot static, 3 snapshot dyn, 4 snapshot multi, 5 glued, 6 tail, 7 chip rows, 8 snapshot once). hops: per chip (chip-linear) a
         list of (dir, peer row, peer col, link, dst row, dst col).)doc");
 
     ttnn::bind_function<"layer_send", "ttnn.bringup.ds41.">(
         mod,
         R"doc(
         One call of a per-layer fabric send of deepseek_v41_flash_d_p (the window neighbour send, its fused window
-        write, the window snapshot broadcast (static, dynamic, multi-segment) and the glued window send; NC.3): the
+        write, the window snapshot broadcast (static, dynamic, multi-segment, once: the owners' multicasts) and the glued window send; NC.3): the
         native C++ op of the model's Python prepared programs, the same kernels. In place; returns io[0].
 
         Args:

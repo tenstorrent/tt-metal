@@ -18,7 +18,7 @@ std::shared_ptr<const SendPlan> layer_send_plan(
     const std::vector<uint32_t>& sems,
     const std::vector<uint32_t>& pattern) {
     namespace ls = ::ttnn::operations::bringup::ds41::layer_send;
-    TT_FATAL(kind <= static_cast<uint32_t>(ls::SendKind::CHIP_ROWS), "layer_send_plan: unknown kind {}", kind);
+    TT_FATAL(kind <= static_cast<uint32_t>(ls::SendKind::SNAP_ONCE), "layer_send_plan: unknown kind {}", kind);
     TT_FATAL(hops.size() == rows * cols, "layer_send_plan: {} hop lists for a {}x{} mesh", hops.size(), rows, cols);
     auto p = std::make_shared<ls::SendPlan>();
     p->kind = static_cast<ls::SendKind>(kind);

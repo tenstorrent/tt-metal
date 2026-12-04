@@ -1691,7 +1691,8 @@ class TtDS41Model:
             return h
         out = self.blocks[i].packed(h, pk) if segs else h
         # PB.9G (chip-aligned lanes): every segment's snapshot of the layer in ONE program (SnapshotSend.multi; one
-        # arrival counter a (segment, block)); a trivial chunk: its own send
+        # arrival counter a (segment, block)); SN.1 PACKED_SNAPSHOT_SEND=once: SnapshotSend.once (snapshot_send.
+        # send_batch); a trivial chunk: its own send
         batch = None if pk.trivial else []
         for j, r in enumerate(segs):
             pk.enter(r)
@@ -1701,13 +1702,10 @@ class TtDS41Model:
             c = r.state.window[i]
             if c.snap is not None and not (self.skip_mode == "decode" and i in self.decoder):
                 c.write_snapshot(r.run_end, send=j, batch=batch)
-        if batch:
-            items = [b[1:] for b in batch]
-            if batch[0][0].multi_ok(items):
-                batch[0][0].multi(items)
-            else:  # (one snapshot, or slabs / rings of different geometries: one program each)
-                for snd, *it in batch:
-                    snd(*it)
+        if batch:  # SN.1: PACKED_SNAPSHOT_SEND=once one SNAP_ONCE call (owners' multicasts), per_segment multi
+            from .snapshot_send import send_batch
+
+            send_batch(batch)
         if segs:
             pk.enter(segs[0])
         return out

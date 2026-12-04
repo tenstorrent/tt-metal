@@ -38,6 +38,9 @@ std::shared_ptr<const SendPlan> layer_send_plan(
 //                                                                       (own row, ring row, rows) x pieces x 6
 //   TAIL          io [src, dst]                                        values []
 //   CHIP_ROWS     io [src, cst, dst]                                   values [table byte offset, bytes a page]
+//   SNAP_ONCE     io [ring_0 .. ring_{M-1}, slab_0 .. slab_{M-1}]      values [n, (page0, ring rows, codes) x M]
+//                 (M = consts[2] slots, the call's n <= M used: one program for any segment count; consts
+//                 [page, k, M, wait_limit, groups a half], sems [the arrival counter], hops every (neighbour, link))
 Tensor layer_send(
     const std::vector<Tensor>& io, const std::shared_ptr<const SendPlan>& plan, const std::vector<uint32_t>& values);
 

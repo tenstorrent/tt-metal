@@ -408,6 +408,17 @@ class DS41PrefillRuntime:
             with force_block_select(False):
                 self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
             ttnn.deallocate(ids)
+        from ..snapshot_send import force_snapshot_send
+        from ..snapshot_send import mode as snap_mode
+
+        # SN.1 (PACKED_SNAPSHOT_SEND, read per snapshot send): every single kind again with the other value, so both
+        # values' snapshot programs are built here (once: one program a slab geometry; per_segment: the dyn send)
+        snap_other = "per_segment" if snap_mode() == "once" else "once"
+        for start, end, ws in chunks:
+            ids = self.make_chunk_input([0] * (end - start), start)
+            with force_snapshot_send(snap_other):
+                self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
+            ttnn.deallocate(ids)
         from .. import single_gather
 
         if single_gather.on():
@@ -440,6 +451,14 @@ class DS41PrefillRuntime:
                 ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
                 inp = self.make_packed_input(desc, ids)
                 with force_block_select(force[n_] if n_ < len(force) else None):
+                    self.prefill_packed(inp, kv_cache, desc, acks=False)
+                ttnn.deallocate(inp)
+            # SN.1 (PACKED_SNAPSHOT_SEND): every layout again with the other value (per_segment: SnapshotSend.multi
+            # a segment count and the per-instance sends; once: its one program)
+            for desc in descs:
+                ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
+                inp = self.make_packed_input(desc, ids)
+                with force_snapshot_send(snap_other):
                     self.prefill_packed(inp, kv_cache, desc, acks=False)
                 ttnn.deallocate(inp)
             from ..moe_block_v2_adapter import force_owner_move, owner_move
