@@ -198,11 +198,11 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxWith64ClientsIsAccepted) {
 TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxWithZeroBuffersPerChannelFails) {
     // A fabric mux has at least one buffer per channel.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
-    mux.num_buffers_per_channel = 0;
+    mux.num_buffers_per_client = 0;
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(mux);
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 0 buffers per channel")));
+        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 0 buffers per client")));
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1TerminationMasterInKernelThatDoesNotBindTheMuxFails) {

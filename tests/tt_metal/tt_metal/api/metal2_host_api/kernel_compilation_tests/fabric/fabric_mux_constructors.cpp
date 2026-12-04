@@ -40,7 +40,7 @@ constexpr const char* kV1MuxClientWithBuffersKernel = R"(
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 void kernel_main() {
     constexpr auto token = fabric_mux::v1::mux;
-    auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_channel()>(token);
+    auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_client()>(token);
     tt::tt_fabric::fabric_client_connect(mux);
     tt::tt_fabric::fabric_client_disconnect(mux);
     tt::tt_fabric::fabric_endpoint_terminate(token);
@@ -48,9 +48,9 @@ void kernel_main() {
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1MuxClientWithTokenBuffersConnectsFromBindingJITSmoke) {
-    // A V1 mux client takes the buffers per channel at compile time from its binding token.
+    // A V1 mux client takes the buffers per client at compile time from its binding token.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
-    mux.num_buffers_per_channel = 2;
+    mux.num_buffers_per_client = 2;
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(mux);
     spec.kernels[0].source = KernelSpec::SourceCode{kV1MuxClientWithBuffersKernel};
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
@@ -77,17 +77,17 @@ constexpr const char* kV2MuxClientWithBuffersKernel = R"(
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 void kernel_main() {
     constexpr auto token = fabric_mux::v2::mux;
-    auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_channel()>::build_from_binding(token);
+    auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_client()>::build_from_binding(token);
     mux.open();
     mux.close();
 }
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxClientWithTokenBuffersConnectsFromBindingJITSmoke) {
-    // A V2 mux client takes the buffers per channel at compile time from its binding token.
+    // A V2 mux client takes the buffers per client at compile time from its binding token.
     experimental::FabricMuxSpec mux =
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{});
-    mux.num_buffers_per_channel = 2;
+    mux.num_buffers_per_client = 2;
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(mux);
     spec.kernels[0].source = KernelSpec::SourceCode{kV2MuxClientWithBuffersKernel};
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
