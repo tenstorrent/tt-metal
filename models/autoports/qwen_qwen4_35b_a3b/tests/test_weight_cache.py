@@ -82,6 +82,34 @@ def check_inject(mesh, lw, ck, L, batch, rpb):
     return bad
 
 
+def check_inject_head(mesh, lw, batch, rpb):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout, add_gr_read
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
+
+    prec = lw.man["precision"]
+    bad = 0
+    ctx = WC._Ctx("inject", items={n: (t, lw.man["items"][n]) for n, t in lw.tensors.items()}, batch=batch)
+    b = MkBuilder(mesh, batch=batch, rpb=rpb)
+    xf = b.add(XFeed("x", WC.PRODUCER, 2048))
+    t = time.time()
+    with WC._patched(ctx):
+        mv = b.add(Matvec("lm_head", [lw.weights.lm_head[c * 62080 : (c + 1) * 62080].T for c in range(4)], xf,
+                          wdtype=prec["lm_head"], out=OutL1([WC.PRODUCER], 0, "cap")))  # fmt: skip
+    ok = mv.wt is lw.tensors["lm_head"]
+    print(f"  inject lm_head: {ok} (stage setup on placeholders {time.time() - t:.1f}s)")
+    bad += 0 if ok else 1
+    b = MkBuilder(mesh, batch=batch, rpb=rpb)
+    stream = GrStream(mesh, batch, WC._free_cores(b, Layout(batch).NG))
+    with WC._patched(ctx):
+        rd = add_gr_read(b, "mix", stream, lw.weights.gr("mix"), wdtype=prec["gr"])
+    ok = rd.mv_down.wt is lw.tensors["mix_down"] and rd.mv_up.wt is lw.tensors["mix_up"]
+    print(f"  inject GR mix: {ok}")
+    bad += 0 if ok else 1
+    print("  emb", tuple(lw.tensors["emb"].shape), lw.tensors["emb"].dtype)
+    return bad
+
+
 def check_direct(mesh, lw, ck, L, rpb):
     """the cached tensors vs the tensors the stages upload themselves from the real checkpoint weights (no patching)"""
     from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gdn_layer import chip_weights
@@ -147,6 +175,8 @@ def main():
             bad += check_roundtrip(lw, os.path.join(a.out, L if isinstance(L, str) else f"layer_{L:02d}"))
             if not isinstance(L, str):
                 bad += check_inject(mesh, lw, ck, L, a.batch, a.rpb)
+            if isinstance(L, str):
+                bad += check_inject_head(mesh, lw, a.batch, a.rpb)
             if a.direct and not isinstance(L, str):
                 bad += check_direct(mesh, lw, ck, L, a.rpb)
             del lw
