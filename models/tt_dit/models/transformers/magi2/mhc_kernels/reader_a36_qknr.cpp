@@ -71,9 +71,14 @@ void kernel_main() {
 #if QK_RMAJ
     // a42 "qkrm": the deal runs over idx = r * 2H + (is_k * H + head) (all heads of q and k of a row tile next to
     // each other), so the row tile's cos / sin tiles are read from DRAM once and copied in L1 for its other units
+    // a73: with GQA k (QK_HK k heads, fewer than the HH q heads) the period is HH + QK_HK
     constexpr uint32_t HH = UT / RTM;
+#ifndef QK_HK
+#define QK_HK (UT / RTM)
+#endif
+    constexpr uint32_t PER = HH + QK_HK;
     auto unit_of = [&](uint32_t idx) -> uint32_t {
-        const uint32_t r = idx / (2 * HH), rem = idx - r * (2 * HH);
+        const uint32_t r = idx / PER, rem = idx - r * PER;
         return (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + r;
     };
     uint32_t prev_tr = 0xFFFFFFFFu, prev_cs = 0;

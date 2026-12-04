@@ -56,8 +56,9 @@ void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKerne
     }
     if (config->fp32_dest_acc_en) {  // precise mode (see UnifiedRoutedExpertFfnParams::precise)
         TT_FATAL(
-            config->math_fidelity == tt::tt_metal::MathFidelity::HiFi4,
-            "unified_routed_expert_ffn precise mode (fp32_dest_acc_en=True) runs at HiFi4 only");
+            config->math_fidelity == tt::tt_metal::MathFidelity::HiFi4 ||
+                config->math_fidelity == tt::tt_metal::MathFidelity::HiFi2,
+            "unified_routed_expert_ffn precise mode (fp32_dest_acc_en=True) runs at HiFi4 or HiFi2 only");
         TT_FATAL(!config->math_approx_mode, "unified_routed_expert_ffn needs math_approx_mode=False");
         TT_FATAL(!config->dst_full_sync_en, "unified_routed_expert_ffn needs dst_full_sync_en=False");
         return;
@@ -516,7 +517,9 @@ ttnn::Tensor unified_routed_expert_moe(
             .x_indexed = x_row_index.has_value(),
             .output_row_major = output.layout() == tt::tt_metal::Layout::ROW_MAJOR,
             .zero_output_row = zero_output_row,
-            .precise = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en},
+            .precise = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
+            .precise_hifi2 = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en &&
+                             compute_kernel_config->math_fidelity == tt::tt_metal::MathFidelity::HiFi2},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,

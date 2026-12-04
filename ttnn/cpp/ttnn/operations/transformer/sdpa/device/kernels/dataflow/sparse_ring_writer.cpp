@@ -220,8 +220,12 @@ void kernel_main() {
                 auto decoded_q =
                     kGqaShare > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, kGqaShare)
                                   : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
-                if constexpr (kGqaShare > 1 && side_on) {  // a63: as the reader
-                    decoded_q.q_chunk = sparse_balance::side_spread_chunk(decoded_q.q_chunk, num_q_chunks, side_first);
+                if constexpr (kGqaShare > 1 && side_on) {  // a73: as the reader (one side unit per position)
+                    const uint32_t per_g = kGqaShare * num_q_chunks;
+                    const uint32_t r = q_flat % (NH * num_q_chunks);
+                    const auto u = sparse_balance::share_side_unit(r % per_g, num_q_chunks, side_first, kGqaShare);
+                    decoded_q.q_chunk = u.q_chunk;
+                    decoded_q.nq = (r / per_g) * kGqaShare + u.head;
                 }
                 if (side_on && decoded_q.q_chunk >= side_first) {
                     const uint32_t qc = decoded_q.q_chunk - side_first;

@@ -227,7 +227,11 @@ class MultiHeadMoEDense:
         assert self.num_experts % self.ec == 0 and self.ec % TILE == 0
         h, e, d, inter, ec = self.num_heads, self.num_experts, self.d, self.inter, self.ec
         self.router_compute = _hifi4(device)
-        self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
+        # stage 1b: HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %); a74: the lossless linear fidelity
+        # (HiFi2 default since session 22, MAGI2_HIFI4=1 HiFi4), as the model's routed experts
+        from .layers_magi2 import linear_compute
+
+        self.expert_compute = linear_compute(device)
 
         # Router logits as an fp32 multiply-accumulate on the vector unit, one head-dim column at a time. ttnn.matmul
         # rounds its fp32 result to ~2^-12 relative even for exact bf16 operands (mean logit error 2.5e-4, measured
@@ -317,6 +321,76 @@ class MultiHeadMoEDense:
 # ---------------------------------------------------------------- refiner block-window attention
 
 
+def core_unit_split(costs: list[int], cores: int, cap: int, kmin: int = 1) -> list[int] | None:
+    """a73: unit counts per core (contiguous runs, each kmin ... cap units) with the least largest summed cost: binary
+    search on the bound, greedy fill; None if it cannot give every core a unit. kmin: sparse_ring_sdpa splits every
+    core's units into the same number of passes (largest count / slots per pass), so no core may hold fewer."""
+    if len(costs) < cores * kmin:
+        return None
+
+    def parts(t):
+        out, cur, k = [], 0, 0
+        for c in costs:
+            if k >= kmin and (cur + c > t or k >= cap):
+                out.append(k)
+                cur, k = 0, 0
+            cur += c
+            k += 1
+        out.append(k)
+        return out
+
+    lo, hi = max(costs) - 1, sum(costs)
+    if len(parts(hi)) > cores:  # the cap alone needs more cores
+        return None
+    while hi - lo > 1:
+        m = (lo + hi) // 2
+        if len(parts(m)) <= cores:
+            hi = m
+        else:
+            lo = m
+    p = parts(hi)
+    if len(p) > 1 and p[-1] < kmin:  # a short tail joins the run before it
+        p[-2] += p.pop()
+    while len(p) < cores:  # split the largest run until every core has one
+        i = max(range(len(p)), key=lambda j: p[j])
+        if p[i] < 2 * kmin:
+            return None
+        p[i : i + 1] = [p[i] // 2, p[i] - p[i] // 2]
+    return p
+
+
+# a73 "wsplit": sparse_ring_sdpa cores get equal work instead of equal unit counts (TT_SPARSE_RING_CORE_UNITS from
+# RefinerWindowLayout.core_units; GQA share only). "cap": at most this many units per core (the op's pass count is
+# the largest count / its slots per pass, 5 at full size: 38 units = 8 passes; bench 256904: cap 48 42.5-45.7 ms vs
+# 44.8-49.4 even). Set by transformer_magi2_refiner (MAGI2_RF_WSPLIT, MAGI2_RF_WSPLIT_CAP).
+WSPLIT = {"on": False, "cap": 48}
+
+
+def _set_core_units(routing: dict, q, k, gqa: bool, program_config) -> None:
+    val = ""
+    lay = routing.get("_layout")
+    if WSPLIT["on"] and lay is not None and gqa and os.environ.get("TT_SPARSE_RING_GQA_SHARE", "0") == "1":
+        g = program_config.compute_with_storage_grid_size
+        key = ("_wsplit", q.shape[1], q.shape[1] // k.shape[1], g.x * g.y, WSPLIT["cap"])
+        if key not in routing:
+            routing[key] = lay.core_units(key[1], key[2], key[3], key[4]) or ""
+        val = routing[key]
+    os.environ["TT_SPARSE_RING_CORE_UNITS"] = val
+    need = ""
+    if NEED["on"] and lay is not None:
+        if "_need" not in routing:
+            routing["_need"] = lay.shard_need()
+        need = routing["_need"]
+    os.environ["TT_SPARSE_RING_SHARD_NEED"] = need
+
+
+# a73 "need": sparse_ring_sdpa's first pass waits only for the K/V shards a device reads (RefinerWindowLayout.shard_need,
+# TT_SPARSE_RING_SHARD_NEED): with 8 passes per call, the first pass otherwise waits for the whole fused all-gather
+# (~13 ms of a ~45 ms call) though the refiner reads at most 5 of 8 shards (radius 2 in T; not with sbal's swaps).
+# Same arithmetic. MAGI2_RF_NEED=1, opt-in until measured.
+NEED = {"on": False}
+
+
 class RefinerWindowLayout:
     """Device row layout and block mask for the refiner's window attention on `sparse_ring_sdpa`.
 
@@ -330,7 +404,7 @@ class RefinerWindowLayout:
 
     def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
                  block: int = SPARSE_BLOCK, spread_tail: bool = False, spread_parts: int = 1,
-                 side: bool = False, balance_shards: bool = False):  # fmt: skip
+                 side: bool = False, balance_shards: bool = False, band: int = 0):  # fmt: skip
         """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window).
         `spread_parts` (a51): with spread_tail, the shard is seen as that many equal parts (the row-split layout's TP
         quarters) and text block i goes to part i % parts at the same offset in every part (`tail_local`: the text
@@ -352,11 +426,24 @@ class RefinerWindowLayout:
         start = torch.zeros(sp * self.bps, dtype=torch.int64)
         count = torch.zeros(sp * self.bps, dtype=torch.int64)
         window_of_block = torch.full((sp * self.bps,), -1, dtype=torch.int64)
+        # a73 "band": windows in bands of `band` window rows, column by column inside a band (t, h // band, w,
+        # h % band) instead of raster (t, h, w). sparse_ring_sdpa deals each core consecutive Q blocks and streams,
+        # per pass, the union of the K/V pieces its resident blocks keep: a raster run of ~14 windows keeps 5 x 18
+        # windows per neighbour slice, a band patch of the same count ~8 x 8. With an even band, a K piece of two
+        # blocks is two vertically adjacent windows. A reordering of rows: the same attention.
+        self.band = int(band) if band and int(band) > 1 else 0
+        worder = torch.arange(g.n_windows)
+        if self.band:
+            nt, nh, nw = g.grid
+            t, h, w = worder // (nh * nw), (worder // nw) % nh, worder % nw
+            nbands = math.ceil(nh / self.band)
+            key = ((t * nbands + h // self.band) * nw + w) * self.band + h % self.band
+            worder = worder[torch.argsort(key)]
         for j in range(bpw):
             blk = torch.arange(g.n_windows) * bpw + j
-            start[blk] = g.block_start + j * B
-            count[blk] = (g.block_len - j * B).clamp(0, B)
-            window_of_block[blk] = torch.arange(g.n_windows)
+            start[blk] = g.block_start[worder] + j * B
+            count[blk] = (g.block_len[worder] - j * B).clamp(0, B)
+            window_of_block[blk] = worder
         tail0 = g.n_windows * bpw
         for j in range(n_tail_blocks):
             start[tail0 + j] = g.n_video + j * B
@@ -465,7 +552,8 @@ class RefinerWindowLayout:
         nwin = g.n_windows
         wwork = torch.tensor([float(len(g.neighbours(w))) for w in range(nwin)])
         bw = torch.where(window_of_block >= 0, wwork[window_of_block.clamp(min=0)], torch.zeros(1))
-        run = int(g.grid[2])  # one row of windows (blocks; one block per window at block 128)
+        # one row of windows (blocks; one block per window at block 128); a73: one band of rows with the band order
+        run = int(g.grid[2]) * max(1, getattr(self, "band", 0))
         n_runs = bps // run
         moved = torch.zeros(sp, n_runs, dtype=torch.bool)
 
@@ -499,6 +587,46 @@ class RefinerWindowLayout:
         self.shard_work = [round(float(w) / float(W.mean()), 3) for w in W]
         return start, count, window_of_block
 
+    def shard_need(self) -> str:
+        """a73 "need": TT_SPARSE_RING_SHARD_NEED, per shard the bitmask of source shards any of its mask rows keeps
+        (its own always)."""
+        out = []
+        for s in range(self.sp):
+            cols = self.mask[s, 0].sum(0).view(self.sp, self.nb_pad).sum(1)
+            out.append(str(sum(1 << j for j in range(self.sp) if int(cols[j]) > 0 or j == s)))
+        return ",".join(out)
+
+    def core_units(self, heads: int, share: int, cores: int, cap: int) -> str | None:
+        """a73 "wsplit": sparse_ring_sdpa's per-core unit counts for TT_SPARSE_RING_CORE_UNITS, one list per shard:
+        the op's flat units (GQA-share order, each side unit at its share_side_unit position) cut into `cores`
+        contiguous runs of at most `cap` units with the least largest work, a unit's work being its kept K blocks
+        (its mask row) plus the op's fixed unit cost (sparse_balance::kUnitCost = 24). None without GQA sharing."""
+        if share <= 1:
+            return None
+        n_side = len(self.side_local) if self.side else 0
+        nqc = self.bps + n_side
+        n = share * nqc
+        ns = share * n_side
+        pos = [((2 * j + 1) * n) // (2 * ns) for j in range(ns)]
+        side_at = {p: j for j, p in enumerate(pos)}
+        chunk_of = []  # q chunk of each position rg of a kv group (share_side_unit)
+        before = 0
+        for rg in range(n):
+            if rg in side_at:
+                chunk_of.append(self.bps + side_at[rg] // share)
+                before += 1
+            else:
+                chunk_of.append((rg - before) // share)
+        lists = []
+        for s in range(self.sp):
+            kept = self.mask[s, 0].sum(-1).tolist()  # per mask row (q chunk; side rows at bps + j)
+            costs = [int(kept[c]) + 24 for c in chunk_of] * (heads // share)
+            p = core_unit_split(costs, cores, cap, kmin=max(1, -(-cap // 4)))  # >= the passes at >= 4 slots
+            if p is None:
+                return None
+            lists.append(",".join(str(k) for k in p))
+        return ";".join(lists)
+
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:
         """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""
         out = torch.zeros(x.shape[0], self.padded_len, x.shape[-1], dtype=x.dtype)
@@ -526,7 +654,7 @@ class RefinerWindowLayout:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        out = {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        out = {"block_mask": mask, "block_counts": counts, "_block": self.block, "_layout": self}
         if self.side:
             # a63: page table of the text blocks' local block offsets (paged_fill_cache of the merged text rows)
             pt = torch.tensor([self.side_local], dtype=torch.int32)
@@ -589,6 +717,7 @@ def refiner_window_attention(
     side_kw = {}
     if side is not None:
         side_kw = side_inputs(q, side, ccl_manager, sp_axis)
+    _set_core_units(routing, q, k, gqa, program_config)
     out = ttnn.transformer.sparse_ring_sdpa(
         q,
         k,
@@ -612,6 +741,8 @@ def refiner_window_attention(
         block_counts=routing["block_counts"],
         **side_kw,
     )
+    os.environ["TT_SPARSE_RING_CORE_UNITS"] = ""  # a73: wsplit / need for this call only
+    os.environ["TT_SPARSE_RING_SHARD_NEED"] = ""
     if side is None:
         return out
     ttnn.deallocate(side_kw["side_q"])

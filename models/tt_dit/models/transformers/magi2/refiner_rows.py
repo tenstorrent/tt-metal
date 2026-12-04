@@ -285,6 +285,70 @@ if os.environ.get("MAGI2_RF_MMBIG", os.environ.get("MAGI2_REFINER_FAST", "1")) =
     set_mm_big(True)
 
 
+# a73 "mmfill": mmsplit's text-row products written into x @ W_video in place (one paged_fill_cache over the
+# [R / B, 1, B, N] view, page table = the text blocks), instead of slicing the video product around them and
+# concatenating (two slices + a concat of the whole [R, N] output: ~10 ms per multi-modality layer at full size).
+# Same values (self-checked bitwise against the concat path once per shape). MAGI2_RF_MMFILL=1, opt-in until measured.
+MMFILL = {"on": os.environ.get("MAGI2_RF_MMFILL", "0") == "1"}
+_FILL_PT: dict = {}
+
+
+def a36k_ok(name: str) -> bool:
+    from . import a36_kernels as a36k
+
+    return a36k.A36.get(name, True)
+
+
+def _linear_fill(rw, x, w, w0, masks, mk, minimal, text_rows):
+    from . import a36_kernels as a36k
+    from .eltwise_kernel import mask_kcat
+
+    bsz = text_rows[0][1] - text_rows[0][0]
+    if any(b - a != bsz or a % bsz for a, b in text_rows) or x.shape[2] % bsz:
+        return None
+    r, n = x.shape[2], w.shape[-1]
+    dev = x.device()
+    blocks = tuple(a // bsz for a, _ in text_rows)
+    pk = (id(dev), blocks)
+    if pk not in _FILL_PT:
+        pt = torch.tensor([list(blocks)], dtype=torch.int32)
+        _FILL_PT[pk] = ttnn.from_torch(pt, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                                       mesh_mapper=ttnn.ReplicateTensorToMesh(dev))  # fmt: skip
+    pt = _FILL_PT[pk]
+
+    def text_product():
+        parts = []
+        for a, b in text_rows:
+            xs = ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+            ms = [ttnn.slice(m, [0, 0, a, 0], [1, 1, b, m.shape[-1]]) for m in mk]
+            xc = mask_kcat(xs, ms)
+            parts.append(matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal))
+            for t in [xs, xc] + ms:
+                ttnn.deallocate(t)
+        ys = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+        if len(parts) > 1:
+            for t in parts:
+                ttnn.deallocate(t)
+        return ys
+
+    def fast():
+        y = matmul_rf(x, w0, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+        ys = text_product()
+        ttnn.experimental.paged_fill_cache(ttnn.view(y, ttnn.Shape([r // bsz, 1, bsz, n])),
+                                           ttnn.view(ys, ttnn.Shape([1, 1, len(blocks) * bsz, n])), pt, batch_idx=0)  # fmt: skip
+        ttnn.deallocate(ys)
+        return y
+
+    def ref():
+        MMFILL["on"] = False
+        try:
+            return _linear(rw, x, w, masks, minimal=minimal, text_rows=text_rows)
+        finally:
+            MMFILL["on"] = True
+
+    return a36k.checked("rf_mmfill", (r, x.shape[-1], n), fast, ref)
+
+
 def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool, text_rows=None) -> ttnn.Tensor:
     """x @ w, bf16 out. Several modalities: one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x]
     and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
@@ -301,6 +365,10 @@ def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: b
         if id(w) not in w0s:
             k = x.shape[-1]
             w0s[id(w)] = ttnn.slice(w, [0, 0, 0, 0], [1, 1, k, w.shape[-1]])  # the video modality's block
+        if MMFILL["on"] and a36k_ok("rf_mmfill"):
+            got = _linear_fill(rw, x, w, w0s[id(w)], masks, mk, minimal, text_rows)
+            if got is not None:
+                return got
         y = matmul_rf(x, w0s[id(w)], compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
         r, n = x.shape[2], w.shape[-1]
         pieces, prev = [], 0

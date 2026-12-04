@@ -471,6 +471,11 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     const uint32_t n_bias) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
+    // a73 diagnosis bits (TT_SPARSE_RING_DIAG; timing only): 2 no rescale test, 4 no row max, 8 no row sums.
+    constexpr uint32_t kDiag = get_named_compile_time_arg_val("diag");
+    if constexpr ((kDiag & 16u) != 0) {
+        return;  // 16: no step work at all (the K/V entries are still popped by the caller)
+    }
     // A step covers n_entries (1, or 2 with kStepPieces == 2: pair steps) consecutive K/V entries of the CB. Run
     // columns are step columns: column c is tile c % Sk_chunk_t of entry c / Sk_chunk_t (runs never cross an entry),
     // so K^T tiles are addressed per entry and V rows, whose entries are contiguous rows of vDHt tiles, linearly.
@@ -664,7 +669,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
         CircularBuffer(cb_max_scratch).reserve_back(stats_cap);
         configure_single_tile_pack(cb_max_scratch);
         uint32_t last_w = 0;
-        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
+        for (uint32_t g0 = 0; g0 < ((kDiag & 4u) ? 0u : n_slots); g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
             tile_regs_acquire();
             bool any_init = false;
@@ -723,7 +728,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
         //      that word once the pack has landed (it polls the PACK_DONE token itself: a Tensix-side wait would not
         //      order its load) and read_tile_value hands the same word to the math and pack threads, so the three
         //      threads take the same branch. ----
-        if (n_init > 0) {
+        if (n_init > 0 && (kDiag & 2u) == 0) {
             // d = new - stored max of every initialized member, DEST batches of up to kDst tiles, packed to the
             // alpha scratch pages 0..nd-1 (nd <= n_slots * Sq_chunk_t <= stats_cap).
             uint32_t nd = 0;
@@ -948,7 +953,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     configure_single_tile_pack(cb_sum_in);
     {
         uint32_t rs_stride = 0;
-        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
+        for (uint32_t g0 = 0; g0 < ((kDiag & 8u) ? 0u : n_slots); g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
             tile_regs_acquire();
             for (uint32_t gg = 0; gg < n_g; ++gg) {
@@ -1220,8 +1225,10 @@ void sdpa_ring_resident(
     [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
     [[maybe_unused]] const auto res_qchunk = [&](uint32_t i) -> uint32_t {
         if constexpr (kGqaShare > 1) {
-            const uint32_t pos = (((global_q_start + i) % (NH * num_q_chunks)) % (kGqaShare * num_q_chunks)) / kGqaShare;
-            return side_on ? sparse_balance::side_spread_chunk(pos, num_q_chunks, side_first) : pos;
+            const uint32_t rg = ((global_q_start + i) % (NH * num_q_chunks)) % (kGqaShare * num_q_chunks);
+            // a73: one side unit per spread position (sparse_balance::share_side_unit, as the reader and writer)
+            return side_on ? sparse_balance::share_side_unit(rg, num_q_chunks, side_first, kGqaShare).q_chunk
+                           : rg / kGqaShare;
         } else if constexpr (unit_table_on) {
             return sparse_balance::unit_of(unit_table[global_q_start + i]) % num_q_chunks;
         } else {

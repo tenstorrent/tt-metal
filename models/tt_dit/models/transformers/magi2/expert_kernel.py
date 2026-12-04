@@ -11,7 +11,7 @@ device-side counts (experts_plan.hpp: whole experts per core where the balance a
 host. Per unit, the weights stream through in hidden blocks of NB tiles (gate / up interleaved per hidden tile, one
 matmul for both), SwiGLU-OAI in the fp32 dest on the pack thread, hidden bf16, the down matmul into fp32 L1 partials
 (packer accumulation over the blocks), the result rounded to bf16 once. Same numerics as the op's precise mode (bf16
-x / hidden, fp32 accumulation, HiFi4); the gate / up results feed the activation in fp32 straight from dest.
+x / hidden, fp32 accumulation; HiFi2 since a74, MAGI2_HIFI4=1 HiFi4); the gate / up results feed the activation in fp32 straight from dest.
 
     y[g * n + r] = expert_g(x[x_row_index[g * n + r]])   for r < counts[g]; other rows are not written.
 """
@@ -136,7 +136,8 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
     row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
     [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
-    HiFi4, lossless; lower only in the low-precision configuration). `act`: the SwiGLU activation variant (CFG
+    the lossless linear fidelity, layers_magi2.linear_fidelity: HiFi2, MAGI2_HIFI4=1 HiFi4; set by the low-precision
+    configuration). `act`: the SwiGLU activation variant (CFG
     "act"; None = the configured one; 2 = approximate exp, low-precision configuration only).
     a58 ring2: `info` (ring2_index's info: counts first, then skips, y bases) -> y [y_rows, d] with expert g's rows
     from base[g] (dense) instead of fixed regions g * n; `counts` is then info itself.
@@ -150,7 +151,10 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     if info is not None:
         c = {**c, "stamp": 0, "duo": 0}
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
-    fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
+    if fidelity is None:  # a74: the lossless linear fidelity (HiFi2; MAGI2_HIFI4=1: HiFi4)
+        from .layers_magi2 import linear_fidelity
+
+        fidelity = linear_fidelity()
     assert x_rm.dtype == ttnn.bfloat16 and (x_rm.layout == ttnn.ROW_MAJOR_LAYOUT or rm4), (x_rm.dtype, x_rm.layout)
     assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0

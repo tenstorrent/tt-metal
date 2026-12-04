@@ -41,6 +41,30 @@ inline uint32_t side_spread_chunk(uint32_t pos, uint32_t nqc, uint32_t side_firs
     return pos - before;
 }
 
+// a73: GQA sharing with side queries. A kv group holds share * nqc units; side_spread_chunk spread whole side blocks,
+// so the share q heads of a side block (each ~5x a window block's work: every key of the shard) were consecutive units
+// and landed on one core, which then set the op's pace. Here each side unit (side block, q head) gets its own evenly
+// spread position; the other positions hold the window blocks in (block, q head) order. Returns (q chunk, head in
+// group) of position rg.
+struct ShareUnit {
+    uint32_t q_chunk;
+    uint32_t head;
+};
+inline ShareUnit share_side_unit(uint32_t rg, uint32_t nqc, uint32_t side_first, uint32_t share) {
+    const uint32_t n = share * nqc;
+    const uint32_t ns = share * (nqc - side_first);
+    uint32_t before = 0;
+    for (uint32_t j = 0; j < ns; ++j) {
+        const uint32_t p = ((2 * j + 1) * n) / (2 * ns);
+        if (p == rg) {
+            return {side_first + j / share, j % share};
+        }
+        before += p < rg ? 1u : 0u;
+    }
+    const uint32_t t = rg - before;
+    return {t / share, t % share};
+}
+
 // A unit's cost: its kept blocks holding a real token plus kUnitCost, capped at kMaxUnitCost.
 constexpr uint32_t kUnitCost = 24;
 constexpr uint32_t kMaxUnitCost = 4095;

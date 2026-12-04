@@ -70,6 +70,12 @@ A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if k in S18_ON or (k not in S18_OFF and ((_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET)))
                          else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
+# a73 "qkrmg": qkrm also with GQA k (the refiner's 8 q + 2 kv heads; qk_norm_rope). Default on: bit-identical
+# (velocity maxdiff 0), refiner CFG pass 9.96-10.03 -> 9.83-9.97 s (256911, functional c03u14, 3x alternated)
+A36["qkrmg"] = os.environ.get("MAGI2_A36_QKRMG", "1") == "1"
+# a73 "gexpc": gate_mul_g's reader builds a head's fp32 gate tile once and copies it in L1 for the head's other column
+# tiles (1024 scalar stores per tile before). Opt-in until measured; with the refiner's gexp (MAGI2_RF_GEXP).
+A36["gexpc"] = os.environ.get("MAGI2_A36_GEXPC", "0") == "1"
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
 # compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)
@@ -196,13 +202,14 @@ def gate_mul_g(out: ttnn.Tensor, g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor
     rt = _rows(out) // TILE
     res = ttnn.allocate_tensor_on_device(out.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out.memory_config())
     io = [out, g, res]
-    key = ("gexp", id(device), rt, ct, head_tiles) + tuple(t.memory_config().buffer_type for t in io)
+    gcopy = bool(A36.get("gexpc", False))  # a73: a head's gate tile copied in L1 for its other column tiles
+    key = ("gexp", id(device), rt, ct, head_tiles, gcopy) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = rt * ct
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + ([("GEXP_COPY", "1")] if gcopy else [])
         cbs = [_cb(cores, EW_A, 2, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_B, 2, ttnn.float32, F32_TILE),
                _cb(cores, EW_G, 1, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles]
@@ -262,7 +269,9 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
     io = [q, k, wq, wk, cos, sin_s, oq, ok]
     # a42 "qkrm": units row-tile-major, the cos / sin tables read once per row tile. Its unit order assumes as many k
     # heads as q heads, so not with a51's GQA k (utk != ut: the refiner's unrepeated kv heads)
-    rmaj = bool(A36["qkrm"]) and utk == ut
+    # a73 "qkrmg": the row-tile-major order with GQA k too (period q heads + k heads per row tile, QK_HK): each row
+    # tile's fp32 cos / sin tables are read from DRAM once instead of once per head (10x at the refiner's 8 + 2)
+    rmaj = bool(A36["qkrm"]) and (utk == ut or bool(A36.get("qkrmg", False)))
     key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
         ("rmaj",) if rmaj else ())
     if utk != ut:
@@ -273,6 +282,8 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
         total = ut + utk
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid) + ([("QK_RMAJ", "1"), ("QK_RTM", str(rtm))] if rmaj else [])
+        if rmaj and utk != ut:
+            wd.append(("QK_HK", str(utk // rtm)))
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip

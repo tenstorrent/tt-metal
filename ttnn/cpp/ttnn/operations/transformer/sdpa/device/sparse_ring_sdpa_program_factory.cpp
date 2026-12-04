@@ -168,9 +168,16 @@ RingWorkMasks build_ring_work_masks(
     // RingIdSequencer accepts a sync callback for kernel semaphore waits. Host planning only needs the
     // same ring-id sequence, so use a no-op callback.
     auto noop_sync = [](uint32_t, uint32_t) {};
+    // a73 "need" (sparse_ring_shard_need): this shard's source-shard bitmask; ring iteration 0 (local) always stays.
+    const auto need = ttnn::prim::sparse_ring_shard_need();
+    const uint32_t own = ring_write_plan.transport_rank;
+    const uint32_t need_mask = need.size() == ring_size ? need[own] : 0xFFFFFFFFu;
 
     for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
         const uint32_t ring_id = seq.get_next_ring_id(noop_sync);
+        if (ring_iter > 0 && ((need_mask >> ring_id) & 1u) == 0) {
+            continue;
+        }
         uint32_t valid_kv_chunks = 0;
         for (uint32_t k_chunk = 0; k_chunk < num_local_k_chunks; ++k_chunk) {
             const uint32_t local_tile_start = k_chunk * k_chunk_tile_count;
@@ -622,11 +629,41 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
 
     // The (batch, head, Q block) units are divided evenly across the cores, in flat order.
     const uint32_t all_heads_num_q_chunks = B * NH * num_local_q_chunks;
-    const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
+    const bool balance = balancing.on;
+    // a73 "wsplit" (sparse_ring_core_units): this device's per-core unit counts; the pass split and CB slots take the
+    // largest / smallest count over every shard's list, so all devices build the same kernels.
+    std::vector<uint32_t> wsplit_units;
+    uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
+    uint32_t min_q_per_core = std::max(1u, all_heads_num_q_chunks / num_cores);
+    if (const auto lists = sparse_ring_core_units(); !lists.empty() && !balance) {
+        bool ok = true;
+        uint32_t mx = 0, mn = std::numeric_limits<uint32_t>::max();
+        for (const auto& l : lists) {
+            uint64_t sum = 0;
+            for (const uint32_t n : l) {
+                sum += n;
+                mx = std::max(mx, n);
+                mn = std::min(mn, n);
+            }
+            ok = ok && l.size() == num_cores && sum == all_heads_num_q_chunks;
+        }
+        const uint32_t shard = coord[args.all_gather_operation_attributes.cluster_axis.value_or(0)];
+        if (ok && mn >= 1) {
+            wsplit_units = lists[shard % lists.size()];
+            max_q_per_core = mx;
+            min_q_per_core = mn;
+        } else {
+            log_warning(
+                tt::LogOp,
+                "SparseRingSDPA: TT_SPARSE_RING_CORE_UNITS ignored ({} lists; each needs {} counts >= 1 summing to {})",
+                lists.size(),
+                num_cores,
+                all_heads_num_q_chunks);
+        }
+    }
 
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
-    const bool balance = balancing.on;
     log_debug(
         tt::LogOp,
         "SparseRingSDPA load balancing: within the device {}, across devices {}, balance core {}",
@@ -1245,7 +1282,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         Sk_chunk_t * tt::constants::TILE_HEIGHT);
     const uint32_t num_q_passes = passes_for(fit_slots);
     // Every working core holds base or base + 1 blocks (all hold one when there are fewer blocks than cores).
-    const uint32_t min_q_per_working_core = std::max(1u, all_heads_num_q_chunks / num_cores);
+    const uint32_t min_q_per_working_core = min_q_per_core;
     TT_FATAL(
         num_q_passes <= min_q_per_working_core,
         "SparseRingSDPA: {} passes of at most {} Q blocks would leave a core with {} blocks an empty pass; allow more "
@@ -1415,7 +1452,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     uint32_t next_global_chunk = 0;
     for (uint32_t i = 0; i < num_cores; ++i) {
         CoreCoord core = {i % grid_size.x, i / grid_size.x};
-        uint32_t chunk_count = base_chunks_per_core + ((i < cores_doing_extra_work) ? 1 : 0);
+        uint32_t chunk_count = wsplit_units.empty() ? base_chunks_per_core + ((i < cores_doing_extra_work) ? 1 : 0)
+                                                    : wsplit_units[i];
         if (next_global_chunk >= all_heads_num_q_chunks) {
             chunk_count = 0;
         } else if (chunk_count > all_heads_num_q_chunks - next_global_chunk) {
@@ -1563,6 +1601,12 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"kv_chains", use_head_chain ? 1u : 0u},
         // a51: GQA K/V sharing group (1 = off; sparse_ring_gqa_share).
         {"gqa_share", gqa_share},
+        // a73: diagnosis (sparse_ring_diag): 1 = no K/V DRAM reads.
+        {"diag_nokv", (sparse_ring_diag() & 1u) != 0 ? 1u : 0u},
+        // a73: diagnosis bits for compute (2: no rescale test, 4: no row max, 8: no row sums; timing only).
+        {"diag", sparse_ring_diag()},
+        // a73: a piece's K and V reads under one barrier (sparse_ring_kv_onebar).
+        {"kv_onebar", sparse_ring_kv_onebar() ? 1u : 0u},
         // The one-page plan's record base word (0 = a page per block); see plan_rec_base above.
         {"plan_rec_base", plan_rec_base},
         {"mask_nb", mask_nb},

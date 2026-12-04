@@ -374,6 +374,50 @@ def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
     )
 
 
+# a74 (stage 4 session 22, the lossless rule "bf16 with HiFi2 math and fp32 accumulation"): the bf16 linears
+# (attention qkv / gate / o-proj incl. the fused all-gather and reduce-scatter matmuls, dense MLP, MoE split / merge /
+# shared experts, refiner linears) and the routed experts (expert kernel, unified_routed_expert_ffn precise mode,
+# tiered path) run HiFi2 with fp32 accumulation. HiFi4 stays where exactness needs it: the router, mHC, norms, RoPE,
+# the 0/1 selection / permutation matmuls and the fp32 adapters. MAGI2_HIFI4=1 restores HiFi4 for all of them.
+LIN_FID = {"hifi4": os.environ.get("MAGI2_HIFI4", "0") == "1"}
+
+
+def linear_fidelity() -> ttnn.MathFidelity:
+    """The lossless bf16 linears' / routed experts' math fidelity: HiFi2 (default) or HiFi4 (MAGI2_HIFI4=1)."""
+    return ttnn.MathFidelity.HiFi4 if LIN_FID["hifi4"] else ttnn.MathFidelity.HiFi2
+
+
+def linear_compute(device) -> ttnn.DeviceComputeKernelConfig:
+    """hifi4's config at linear_fidelity() (fp32 dest, packer L1 accumulation)."""
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=linear_fidelity(),
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+
+
+def set_linear_fidelity(root, hifi4: bool) -> None:
+    """Switch a built model (preview or refiner) between the lossless HiFi2 and HiFi4 linears / routed experts (same-
+    job A/B). Only the lossless items move: linears with bf16 weights, and MoE expert configs not set by the low-
+    precision configuration. Drops a captured trace (made with the old configs)."""
+    LIN_FID["hifi4"] = hifi4
+    if hasattr(root, "release_trace"):
+        root.release_trace()
+    cfg = linear_compute(root.layout.mesh_device)
+    for mod in root._all_modules():
+        if isinstance(mod, MagiLinear) and mod.weight.dtype == ttnn.bfloat16:
+            mod.compute = cfg
+        elif hasattr(mod, "expert_compute") and hasattr(mod, "fused_precise"):  # CoreMultiHeadMoE
+            if getattr(mod, "lp_expk_fidelity", None) is None and getattr(mod, "fused_compute", None) is None \
+                    and not getattr(mod, "bf8_experts", False):  # fmt: skip
+                mod.expert_compute = mod.fused_precise = cfg
+        rw = mod.__dict__.get("_rows_w")  # refiner row-split weights (refiner_rows.RowWeights)
+        if rw is not None and hasattr(mod, "attention"):
+            rw.compute = mod.attention.linear_qkv.compute
+
+
 def norm_compute(device) -> ttnn.DeviceComputeKernelConfig:
     """The fused RMSNorm's config (as tt_dit's DistributedRMSNorm): HiFi4, fp32 dest, no packer L1 accumulation."""
     return ttnn.init_device_compute_kernel_config(
@@ -954,7 +998,8 @@ class MagiLinear(Module):
             if bias
             else None
         )
-        self.compute = hifi4(layout.mesh_device)
+        # a74: bf16 weights at the lossless linear fidelity (HiFi2, MAGI2_HIFI4=1: HiFi4); fp32 (adapters) HiFi4
+        self.compute = linear_compute(layout.mesh_device) if dtype == ttnn.bfloat16 else hifi4(layout.mesh_device)
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
         """[M * out, ...] -> per-device blocks [tp, M, local_out, ...] flattened to [tp * M * local_out, ...]."""
