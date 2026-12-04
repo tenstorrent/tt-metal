@@ -541,11 +541,13 @@ ALWI void sdpa_fixed_max_exp_bias() {
 }
 
 // Pack-thread half of a fixed-offset block: exp the sbh x sbw DEST tiles, pack them row-major into out_cb at
-// (row_base, col_base) and L1-accumulate them onto sum_cb's row tiles (first column block overwrites).
+// (row_base, col_base) and L1-accumulate them onto sum_cb's row tiles from sum_row_base (relative to its write
+// pointer; row groups already pushed are not counted) (first column block overwrites).
 ALWI void sdpa_fixed_max_exp_pack(
     uint32_t out_cb,
     uint32_t sum_cb,
     uint32_t row_base,
+    uint32_t sum_row_base,
     uint32_t out_num_cols,
     uint32_t col_base,
     uint32_t sbh,
@@ -569,7 +571,7 @@ ALWI void sdpa_fixed_max_exp_pack(
         PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < sbw; ++j) {
-            pack_tile<true>(dst_index++, sum_cb, row_base + i);
+            pack_tile<true>(dst_index++, sum_cb, sum_row_base + i);
             if (col_base == 0 && j == 0) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
             }
@@ -589,6 +591,7 @@ void sdpa_fixed_max_qk_block(
     uint32_t in0_index_start,
     uint32_t in1_index_start,
     uint32_t row_subblock_idx,
+    uint32_t sum_row_base,
     uint32_t col_base,
     uint32_t sbw,
     uint32_t sbh,
@@ -603,13 +606,20 @@ void sdpa_fixed_max_qk_block(
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(out_cb, sum_cb, row_subblock_idx * sbh, out_num_cols, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw);
     tile_regs_release();
 }
 
 // Masked chunks: exp in place of the raw (mask-stamped) scores already in inout_cb. Caller did copy init.
 ALWI void sdpa_fixed_max_exp_inplace(
-    uint32_t inout_cb, uint32_t sum_cb, uint32_t cols_in_row, uint32_t row_base, uint32_t col_base, uint32_t sbh, uint32_t sbw) {
+    uint32_t inout_cb,
+    uint32_t sum_cb,
+    uint32_t cols_in_row,
+    uint32_t row_base,
+    uint32_t sum_row_base,
+    uint32_t col_base,
+    uint32_t sbh,
+    uint32_t sbw) {
     tile_regs_acquire();
     uint32_t dst_index = 0;
     for (uint32_t i = 0; i < sbh; i++) {
@@ -619,7 +629,7 @@ ALWI void sdpa_fixed_max_exp_inplace(
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, row_base, cols_in_row, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, row_base, sum_row_base, cols_in_row, col_base, sbh, sbw);
     tile_regs_release();
 }
 
@@ -1390,6 +1400,7 @@ static void sdpa_inner_loop_step(
                         q_index_offset,
                         kt_index_offset,
                         q_subblock,
+                        q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                         kt_subblock * actual_sbw,
                         actual_sbw,
                         qkt_subblock_h,
@@ -1442,6 +1453,7 @@ static void sdpa_inner_loop_step(
                             cur.sum,
                             KT_stride,
                             q_subblock * qkt_subblock_h,
+                            q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                             kt_subblock * actual_sbw,
                             qkt_subblock_h,
                             actual_sbw);

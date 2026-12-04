@@ -2547,8 +2547,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} out of range [0, 88)", c);
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
         // Diagnostic A/B (not in the program hash, like TT_SDPA_RING_ABLATE): P@V row groups interleaved into the
-        // Q@K^T phase. "0" turns it off.
-        if (const char* il = std::getenv("TT_SDPA_FIXMAX_IL"); il == nullptr || il[0] != '0') {
+        // Q@K^T phase. Off by default ("1" turns it on).
+        if (const char* il = std::getenv("TT_SDPA_FIXMAX_IL"); il != nullptr && il[0] == '1') {
             defines["SDPA_FIXED_MAX_IL"] = "1";
         }
     }
