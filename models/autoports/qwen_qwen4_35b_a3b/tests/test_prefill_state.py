@@ -103,8 +103,8 @@ def main():
             rt_ok = True
             for L, cs in carry.gdn.items():
                 for k in ("S", "hist"):
-                    x0 = torch.cat([PF.ttnn.to_torch(t).float().flatten() for t in PF.chips(cs[k])])
-                    x1 = torch.cat([PF.ttnn.to_torch(t).float().flatten() for t in PF.chips(back.gdn[L][k])])
+                    x0 = torch.cat([t.float().flatten() for t in PF.chips(cs[k])])
+                    x1 = torch.cat([t.float().flatten() for t in PF.chips(back.gdn[L][k])])
                     rt_ok &= bool(torch.equal(x0, x1))
             res["state_roundtrip_equal"] = rt_ok
             print(f"GDN state -> DeviceState slot {a.slot} -> back: equal {rt_ok}")

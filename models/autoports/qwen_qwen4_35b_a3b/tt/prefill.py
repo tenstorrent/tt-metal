@@ -68,6 +68,7 @@ class Opts:
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
         self.xp_rm = True  # experts output: weighted bf16 row-major slabs (else fp32 tile slabs + fp32-weight combine)
         self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
+        self.xp_items_dram = False  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
@@ -206,7 +207,8 @@ class Prefill:
                 w = self.w[L]
                 w["xp_bank"] = xp_banks[L] if L in xp_banks else conv(w.pop("xp_gu"), w.pop("xp_dn"))
             ttnn.deallocate(conv.table)
-            self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid)
+            self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid, items_dram=self.o.xp_items_dram)
+            self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
             self.comb = PfCombine(mesh)
             self.combr = PfCombineRM(mesh)
         self.head = PW.load(mesh, "head", root) if head else None
@@ -449,7 +451,7 @@ class Prefill:
                 tab_t = up_rep(self.mesh, rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
                 self.mark("moe.xgather")
-                self.xpk.run(xrm, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True)
+                self.xpk.run(xrm, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True, items=self.xp_items)
                 self.mark("moe.experts")
                 out = self.combr.run(slabs, ysh)
                 self.mark("moe.combine")
@@ -466,7 +468,7 @@ class Prefill:
 
                 tab_t = up_rep(self.mesh, rm_table(dst, wsr), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
-                self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True)
+                self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, items=self.xp_items)
                 self.mark("moe.experts")
                 out = self.combr.run(slabs, ysh)
                 self.mark("moe.combine")
@@ -476,7 +478,7 @@ class Prefill:
             dst_t = up_rep(self.mesh, dst.reshape(npad // 32, 32).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             wk_t = up_rep(self.mesh, wk, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
             slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
-            self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=dst_t)
+            self.xpk.run(xg, plan, y=slabs, wt=w["xp_bank"], dst=dst_t, items=self.xp_items)
             out = self.comb.run(slabs, wk_t, ysh)
             for t in (xg, dst_t, wk_t, slabs, ysh):
                 ttnn.deallocate(t)

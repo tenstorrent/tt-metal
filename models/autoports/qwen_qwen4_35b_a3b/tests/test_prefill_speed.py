@@ -40,7 +40,8 @@ def main():
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
-    ap.add_argument("--xrm", action="store_true", help="experts kernel reads x rows from the row-major activations")
+    ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
+    ap.add_argument("--items-dram", action="store_true", help="experts kernel item lists from a DRAM table")
     ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
     base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
