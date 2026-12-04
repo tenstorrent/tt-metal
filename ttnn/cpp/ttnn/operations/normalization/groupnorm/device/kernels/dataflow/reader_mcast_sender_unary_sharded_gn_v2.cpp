@@ -100,18 +100,29 @@ void kernel_main() {
     Semaphore<> reduce_sender_sem(sem::reduce_sender);
     reduce_sender_sem.set(VALID);
 
+#ifndef COMPUTE_OWNS_EX_PARTIAL
     DataflowBuffer dfb_ex_partial(dfb::ex_partial);
+#endif
     DataflowBuffer dfb_ex(dfb::ex);
     DataflowBuffer dfb_ex_external(dfb::ex_external);
     DataflowBuffer dfb_ex_global(dfb::ex_global);
-    const DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_in0(dfb::in0);
 #ifdef READER_REPACK
     DataflowBuffer dfb_repack(dfb::repack);
     DataflowBuffer dfb_repack_out(dfb::repack_out);
 #endif
-    const DataflowBuffer dfb_out0(dfb::out0);
+    DataflowBuffer dfb_out0(dfb::out0);
 
-    const uint32_t single_tile_size_bytes = dfb_ex_partial.get_tile_size();
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
+
+    // ex_global has the same tile size as ex_partial, and is bound here in every configuration.
+    const uint32_t single_tile_size_bytes = dfb_ex_global.get_tile_size();
     const uint32_t num_bytes_read = datum_size_bytes;
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
@@ -143,6 +154,11 @@ void kernel_main() {
         zero_whole_dfb(dfb::ex_external, noc);
     }
 
+#ifdef COMPUTE_OWNS_EX_PARTIAL
+    // One core per mcast group: compute reads its own partial statistics back as the global ones, so the
+    // host binds ex_partial as a compute self-loop and this reader is not bound to it.
+    static_assert(num_mcast_cores == 1);
+#else
     if constexpr (num_mcast_cores > 1) {
         for (uint32_t m = 0; m < num_batch_group; ++m) {
             for (uint32_t n = 0; n < 2; ++n) {
@@ -292,6 +308,7 @@ void kernel_main() {
             }
         }
     }
+#endif
 
 #if defined(READER_REPACK) and defined(UNTILIZE_OUT)
     uint32_t l1_write_addr_repack = dfb_out0.get_write_ptr();
@@ -313,5 +330,15 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT)) and \
+    not(not defined(UNTILIZE_OUT) and defined(FUSE_GAMMA) and defined(FUSE_BETA))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly) and where compute also reads it back (tile output with both gamma and beta).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }

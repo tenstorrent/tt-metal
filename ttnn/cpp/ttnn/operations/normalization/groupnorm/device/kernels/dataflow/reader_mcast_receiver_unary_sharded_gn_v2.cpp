@@ -30,12 +30,20 @@ void kernel_main() {
     Semaphore<> reduce_sender_sem(sem::reduce_sender);
     DataflowBuffer dfb_ex_partial(dfb::ex_partial);
     DataflowBuffer dfb_ex_global(dfb::ex_global);
-    const DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_in0(dfb::in0);
 #ifdef READER_REPACK
     DataflowBuffer dfb_repack(dfb::repack);
     DataflowBuffer dfb_repack_out(dfb::repack_out);
 #endif
-    const DataflowBuffer dfb_out0(dfb::out0);
+    DataflowBuffer dfb_out0(dfb::out0);
+
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
     const uint32_t in0_l1_read_addr = dfb_in0.get_read_ptr();
@@ -91,5 +99,15 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT)) and \
+    not(not defined(UNTILIZE_OUT) and defined(FUSE_GAMMA) and defined(FUSE_BETA))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly) and where compute also reads it back (tile output with both gamma and beta).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }

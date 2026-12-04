@@ -544,6 +544,12 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
                 .processor = DataMovementProcessor::RISCV_0,
                 .noc = reader_noc,
             },
+        // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+        // opt their DFBs out of implicit sync (ignored on WH/BH).
+        .config_2xx =
+            DataMovementHardwareConfig::DataMovement2XXConfig{
+                .disable_dfb_implicit_sync_for_all = true,
+            },
     };
 
     // Welford readers use the _metal2 forks: the legacy files are also bound by
@@ -731,6 +737,12 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
                     DataMovementHardwareConfig::DataMovement1XXConfig{
                         .processor = DataMovementProcessor::RISCV_1,
                         .noc = writer_noc,
+                    },
+                // Quasar: these kernels move data by address and count tiles with explicit push/pop, so
+                // opt their DFBs out of implicit sync (ignored on WH/BH).
+                .config_2xx =
+                    DataMovementHardwareConfig::DataMovement2XXConfig{
+                        .disable_dfb_implicit_sync_for_all = true,
                     },
             },
     };

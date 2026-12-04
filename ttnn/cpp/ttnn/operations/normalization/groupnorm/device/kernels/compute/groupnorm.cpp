@@ -1068,6 +1068,8 @@ void kernel_main() {
     // on the mcast sender wait on it. Wait and pop it on every core so the buffer is left balanced;
     // otherwise the writer's exit drain on Quasar waits forever for the unread tile.
     dfb_scaler_global.wait_front(1);
+    // Quasar needs an unpacker op between a wait and its pop (TEN-4746); this reads nothing.
+    dummy_unpack(dfb_scaler_global_id);
     dfb_scaler_global.pop_front(1);
     // The epsilon tile is pushed once by the reader and re-waited on every group, so it is
     // popped once here to balance the buffer.

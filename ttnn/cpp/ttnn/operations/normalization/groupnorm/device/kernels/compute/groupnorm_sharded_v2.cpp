@@ -899,6 +899,8 @@ void kernel_main() {
     // buffer is left balanced; otherwise the writer's exit drain on Quasar waits forever for the
     // unread tile.
     dfb_scaler_global.wait_front(1);
+    // Quasar needs an unpacker op between a wait and its pop (TEN-4746); this reads nothing.
+    dummy_unpack(dfb_scaler_global_id);
     dfb_scaler_global.pop_front(1);
     dfb_eps.pop_front(1);
 #ifdef FUSE_BETA
