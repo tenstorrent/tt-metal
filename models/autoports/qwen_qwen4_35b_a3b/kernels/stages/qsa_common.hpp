@@ -26,7 +26,10 @@ constexpr uint32_t PAGES_PER_BLOCK = 32;    // KV pages (one group of 4 tokens, 
 constexpr uint32_t KV_PAGE = 4096;          // 4 tokens x (k 256 | v 256) bf16
 constexpr uint32_t ROW = 1024;              // one token row
 constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row (128 dims)
-constexpr uint32_t CHMAX = 4;               // chunks (32 tokens) per partial
+#ifndef QSA_DIET2
+#define QSA_DIET2 0
+#endif
+constexpr uint32_t CHMAX = QSA_DIET2 ? 3 : 4;  // chunks (32 tokens) per partial (max)
 constexpr uint32_t MINCH = 3;               // min chunks per partial (bounds partials per user)
 constexpr uint32_t MAXPART = 24;            // partials per user (3 stacks of 8; the plan keeps nparts <= it)
 constexpr uint32_t MAXSTACK = MAXPART / 8;  // 8 partials x 4 heads = 32 rows per stack tile

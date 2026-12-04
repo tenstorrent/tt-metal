@@ -57,7 +57,7 @@ constexpr uint32_t KV_CAND = MAXK * 4;
 constexpr uint32_t KV_SELI = KV_CAND + MAXK * 2;
 constexpr uint32_t KV_OWN = KV_SELI + MAXK * 2;
 constexpr uint32_t KV_RED = KV_OWN + OWN_WORDS * 4;  // owner: the reducers' pulled bins (NRED x 64 words)
-static_assert(KV_RED + NRED * 4 * (H1C + 32) <= 16 * CHMAX * 2048, "KV scratch");
+static_assert((QSA_RED_ON ? KV_RED + NRED * 4 * (H1C + 32) : KV_RED) <= 16 * CHMAX * 2048, "KV scratch");
 
 struct DmArgs {
     uint32_t me, NC, B;
@@ -320,9 +320,15 @@ QSA_HOT void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint3
 // steps without helpers) on the owner's BRISC after the score is issued: off the prologue's critical path; the page of
 // the new token (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked /
 // unused rows never reach an output row)
+void in2_vg(const Ctx& x, uint32_t u);
 QSA_HOT void in2(const Ctx& x, uint32_t u, bool rope, uint32_t mask) {
     const uint32_t pos = x.pl->u[u].n - 1;
     const bool qk = mask & 1, vg = mask & 2;
+    if (QSA_DIET2 && qk && vg) {  // XV / XG share the XQK / WQK regions: q / k first, v / gates once those are popped
+        in2(x, u, rope, 1);
+        in2_vg(x, u);
+        return;
+    }
     if (qk) {
         ocb_reserve_back(CB_XQK, 8);
         ocb_reserve_back(CB_WQK, 8);
@@ -374,6 +380,14 @@ QSA_HOT void in2(const Ctx& x, uint32_t u, bool rope, uint32_t mask) {
         ocb_push_back(CB_XG, 8);
         ocb_push_back(CB_XV, 8);
     }
+}
+
+// DIET2: the v / gate inputs into the XQK / WQK regions once the TRISC has popped those (its PREST order: q / k,
+// then v, then gates)
+__attribute__((noinline)) void in2_vg(const Ctx& x, uint32_t u) {
+    ocb_reserve_back(CB_XQK, 8);
+    ocb_reserve_back(CB_WQK, 8);
+    in2(x, u, false, 2);
 }
 
 #if defined(COMPILE_FOR_BRISC)
@@ -791,13 +805,17 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         ts_mark(3);
         if (p.any_sparse) {
             br_score(x);
+            const bool vg_late = QSA_DIET2 && p2 && !p.hlp && m2 == 3;  // (DIET2: v / gates after the top-k)
             if (p2 && !p.hlp) {
                 push_cmd(OP_PREST, m2);
-                in2(x, p.p2_user(x.a.me, m2), false, m2);
+                in2(x, p.p2_user(x.a.me, m2), false, vg_late ? 1 : m2);
             }
             ts_mark(4);
             if (own && p.u[x.a.me].sparse()) {
                 br_coordinate(x, x.a.me);
+            }
+            if (vg_late) {
+                in2_vg(x, p.p2_user(x.a.me, m2));
             }
             ts_mark(5);
             sem_wait_ge(SEM_NC, ++nnc);  // (this core's score and prologue TRISC work is done: CB_QA is free)

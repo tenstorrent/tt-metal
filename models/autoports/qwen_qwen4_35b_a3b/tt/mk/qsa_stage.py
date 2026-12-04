@@ -61,7 +61,11 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_sou
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
 BLOCK_TOK = 128
 PAGES_PER_BLOCK = 32
-CHMAX = 4
+# QSA_DIET2 (default 0 until validated in the stack): -96 KB static CBs per QSA core: CHMAX 3 (CB_KV 96 KB; the
+# plan's cp was 3 at B=1 / 32 anyway) and the PREST v / gate inputs read into the q / k input regions once the TRISC
+# has consumed those (qsa_dm.hpp in2_vg)
+DIET2 = int(os.environ.get("QSA_DIET2", "0"))
+CHMAX = 3 if DIET2 else 4
 MINCH = 3
 MAXSTACK = 3  # partial stacks per user (qsa_common.hpp MAXPART = 8 MAXSTACK)
 MAXTR = 256
@@ -88,10 +92,19 @@ SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 # (name, dtype, page bytes, pages)
 CB_GROUPS = [
     # prologue part 2 inputs live until after the score (part 2 overlaps the score / top-k): no alias with the score
-    [("XQK", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
-    [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
-    [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
-    [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+    *(
+        [  # DIET2: XV / XG reuse the XQK / WQK regions (read after the TRISC popped those)
+            [("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
+            [("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+        ]
+        if DIET2
+        else [
+            [("XQK", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
+            [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
+            [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
+            [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+        ]
+    ),
     [("QIS", FP32, 4096, 4), ("LST", FP32, 4096, MAXSTACK)],
     # score-phase CBs share regions with the owner's combine stacks (init_stacks after the score at sparse steps)
     [("SR", FP32, 4096, 4), ("MST", FP32, 4096, MAXSTACK)],
@@ -100,7 +113,7 @@ CB_GROUPS = [
     [("SC", FP32, 4096, 8), ("WS", FP32, 4096, 2 * MAXSTACK), ("WIX", FP32, 4096, 4)],  # WS: W_s, then W_s / l
     [("KC", BF16, 2048, KC_PAGES), ("OST", FP32, 4096, 8 * MAXSTACK)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
-    [("ROPE", FP32, 4096, 4)],
+    [("ROPE", FP32, 4096, 4)] + ([("E", FP32, 4096, CHMAX)] if DIET2 else []),
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2), ("EW", FP32, 4096, 3)],  # EW: combine, 3 stacks per acquire
     [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * KVR), ("XIX", FP32, 4096, 4)],
@@ -110,7 +123,7 @@ CB_GROUPS = [
     [("M4", FP32, 4096, 1)],
     [("TMP2", FP32, 4096, 2)],
     [("Q32", FP32, 4096, 8)],
-    [("QI", FP32, 4096, 4)],
+    [("QI", FP32, 4096, 4)] + ([("P", FP32, 4096, CHMAX)] if DIET2 else []),
     [("G", FP32, 4096, 8)],
     [("KV", BF16, 2048, 16 * CHMAX)],
     [("MB", FP32, 4096, 1)],
@@ -256,6 +269,7 @@ class QsaStage:
             ("QSA_RED_MODE", str(RED_MODE)),
             ("QSA_W4", str(W4)),
             ("QSA_KVR", str(KVR)),
+            ("QSA_DIET2", str(DIET2)),
             ("QSA_W2", str(W2)),
             ("QSA_KEEPQ", str(KEEPQ)),
         ]
@@ -526,6 +540,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
+            lines.append(f"#define QSA_DIET2 {DIET2}")
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")
