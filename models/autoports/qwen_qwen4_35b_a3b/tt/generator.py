@@ -329,6 +329,7 @@ class Qwen4Generator:
         ttnn.synchronize_device(self.mesh)
         self.alloc_base = _alloc_bytes(self.mesh)  # after the bucket warm-up + capture: the steady level
         self.pc_base = self.mesh.num_program_cache_entries()
+        self.alloc_prev, self.pc_prev = self.alloc_base, self.pc_base
         self._reset_slot_rows_after_warmup()
         logger.info(f"Qwen4 decode trace captured (B={self.B}) in {time.time() - t0:.1f}s")
 
@@ -443,23 +444,40 @@ class Qwen4Generator:
         return out
 
     def _after_prefill(self):
-        """(1) leak check: device memory allocated after a prefill equals the level after the bucket warm-up (every
-        prefill program and its CCL semaphores exist from the warm-up on; per-call tensors are freed) -- any growth
-        fails. (2) INTERIM (REPORT choices; drop once the QSA prefill is fixed-shape): re-capture the decode trace, so
-        it is recorded against the allocations as they are now (QSA prefill can still compile programs per position
-        after the warm-up). Capture records commands and executes nothing (tests/test_generator_e2e.py --recapture)."""
+        """(1) leak check, per call (same rule as tests/test_prefill_l1: compiled programs are a cache, compare per
+        shape): L1 allocated must equal the post-warm-up level exactly, always; DRAM / L1_SMALL may grow across a
+        prefill only if the program-cache entry count grew in the same call (a new program's binary / config buffers
+        and CCL semaphores, kept for the cache's lifetime); growth with an unchanged entry count fails (a per-call
+        leak). New entries, bytes per entry and the cumulative program-cache DRAM since the warm-up are logged, so
+        unbounded growth stays visible until the QSA prefill is fixed-shape; then this tightens to "no new entries
+        after the warm-up" and the recapture goes. (2) INTERIM (REPORT choices): re-capture the decode trace, so it is
+        recorded against the allocations as they are now. Capture records commands and executes nothing
+        (tests/test_generator_e2e.py --cases recapture checks slot state bitwise)."""
         if self.ds is None or self.ds.tid is None:
             return
         ttnn.synchronize_device(self.mesh)
         now = _alloc_bytes(self.mesh)
-        base = getattr(self, "alloc_base", None)
-        if base is not None and any(n > b for n, b in zip(now, base)):
-            pc = self.mesh.num_program_cache_entries()
+        pc = self.mesh.num_program_cache_entries()
+        base, pc_base = self.alloc_base, self.pc_base
+        prev, pc_prev = self.alloc_prev, self.pc_prev
+        if now[1] != base[1]:
+            raise RuntimeError(f"L1 allocated changed across a prefill: {base[1]} -> {now[1]} bytes (must be equal)")
+        grew = [n - p for n, p in zip(now, prev)]
+        new = pc - pc_prev
+        if (grew[0] > 0 or grew[2] > 0) and new <= 0:
             raise RuntimeError(
-                f"device memory grew across a prefill (DRAM, L1, L1_SMALL bytes): {base} -> {now}; "
-                f"program cache entries {getattr(self, 'pc_base', None)} -> {pc}"
+                f"device memory grew across a prefill with no new program-cache entry (a per-call leak): "
+                f"(DRAM, L1, L1_SMALL bytes) {prev} -> {now}; program cache entries {pc_prev} -> {pc}"
             )
-        self.timing["pc_new"] = self.mesh.num_program_cache_entries() - getattr(self, "pc_base", 0)
+        if new > 0:
+            logger.info(
+                f"Qwen4 prefill compiled {new} new programs ({pc - pc_base} since warm-up): DRAM +{grew[0]} B "
+                f"({grew[0] // new} B/entry), L1_SMALL +{grew[2]} B; program-cache DRAM since warm-up "
+                f"{(now[0] - base[0]) / 2**20:.1f} MiB"
+            )
+        self.alloc_prev, self.pc_prev = now, pc
+        self.timing["pc_new"] = pc - pc_base
+        self.timing["pc_dram_mib"] = (now[0] - base[0]) / 2**20
         if os.environ.get("QWEN4_RECAPTURE_AFTER_PREFILL", "1") == "1":
             t0 = time.time()
             self.ds.capture()
