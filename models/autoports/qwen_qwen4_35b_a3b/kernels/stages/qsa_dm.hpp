@@ -947,7 +947,9 @@ FORCE_INLINE void nc_score(Ctx& x) {
         s.nsel = 0;
         s.ncand = 0;
         s.done = 0;
+        ts_mark(10);  // (scoring cores; owners reuse 10-13 later) extraction done
         send_hist(x, u, H1F, H1C, nt);
+        ts_mark(11);
         koff += nk;
         trl += s.n;
         t += s.n;
@@ -986,7 +988,9 @@ FORCE_INLINE void nc_score(Ctx& x) {
             }
             s.ncand = nc;
             if (!fin) {
+                ts_mark(12);
                 send_hist(x, s.u, r == 1 ? H2F : H3F, r == 1 ? H2C : H3C, nt);
+                ts_mark(13);
             } else {
                 uint32_t first, ncon;
                 p.contributors(s.u, first, ncon);
