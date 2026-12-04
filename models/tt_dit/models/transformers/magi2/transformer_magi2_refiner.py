@@ -43,6 +43,7 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from . import ops_magi2 as _om
 from .ops_magi2 import SPARSE_BLOCK, RefinerWindowLayout, refiner_window_attention
 from .reference_magi2 import RefinerWindowGeometry
 
@@ -167,6 +168,22 @@ if _FAST and os.environ.get("MAGI2_RF_A73", "1") == "1":
     RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "1") == "1"
     if not _g:
         RF["grid"] = (11, 10)
+# a73 "wsplit": sparse_ring_sdpa's cores get equal work (kept K blocks + unit cost) instead of equal unit counts
+# (ops_magi2.WSPLIT, RefinerWindowLayout.core_units, TT_SPARSE_RING_CORE_UNITS; GQA share only). The same units, each
+# computed alike on another core: bit-identical. MAGI2_RF_WSPLIT=1, MAGI2_RF_WSPLIT_CAP (units per core, default 42).
+_om.WSPLIT["on"] = os.environ.get("MAGI2_RF_WSPLIT", "0") == "1"
+_om.WSPLIT["cap"] = int(os.environ.get("MAGI2_RF_WSPLIT_CAP", "48"))
+_om.NEED["on"] = os.environ.get("MAGI2_RF_NEED", "0") == "1"  # a73 (ops_magi2.NEED); off: no gain (256939)
+# a73 session 22 bundle (MAGI2_RF_A73B, default on with MAGI2_REFINER_FAST and MAGI2_RF_A73): wsplit (cap 48) + gexp
+# with gexpc (the compact gate and gate_mul_g with its gate tile copied per head). Functional A/Bs: wsplit 7.70-7.80 ->
+# 7.53-7.62 s (256914 c03u02), gexp + gexpc 9.54-9.68 -> 9.39-9.50 s (256939 c01u02); qkrmg (a36_kernels, default on)
+# 9.96-10.05 -> 9.81-9.98 s (256911).
+if _FAST and os.environ.get("MAGI2_RF_A73", "1") == "1" and os.environ.get("MAGI2_RF_A73B", "1") == "1":
+    _om.WSPLIT["on"] = os.environ.get("MAGI2_RF_WSPLIT", "1") == "1"
+    RF["gexp"] = os.environ.get("MAGI2_RF_GEXP", "1") == "1"
+    from . import a36_kernels as _a36k
+
+    _a36k.A36["gexpc"] = os.environ.get("MAGI2_A36_GEXPC", "1") == "1"
 
 
 def _set_chains() -> None:

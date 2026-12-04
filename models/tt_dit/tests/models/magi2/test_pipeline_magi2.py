@@ -1690,12 +1690,22 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["kv1"] = "kv1" in toks  # a73: K and V reads of a piece under one barrier
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
+    # a73: wsplit (cores get equal attention work, GQA share only), wcap<N> (at most N units per core)
+    om.WSPLIT["on"] = "wsplit" in toks
+    om.NEED["on"] = "need" in toks  # a73: first pass waits only for the K/V shards a device reads
+    om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 48)
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k_
+
+    a36k_.A36["qkrmg"] = "qkrmg" in toks  # a73: qk_norm_rope row-tile-major with GQA k (cos / sin read once)
+    a36k_.A36["gexpc"] = "gexpc" in toks  # a73: gate_mul_g's gate tile copied in L1 per head (with gexp)
+
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
     om.SIDE_CFG["fuse"] = "sidefuse" in toks  # a66: side stats inline + one merge kernel
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
 
     rr.IO["rm"] = "tileio" not in toks
     rr.IO["vio"] = "vio" in toks  # a51
+    rr.MMFILL["on"] = "mmfill" in toks  # a73: mmsplit text products written in place (no slices / concat)
     rr.set_mm_big("mmbig" in toks)  # a51
     if "timing" in toks:
         os.environ["MAGI2_RF_TIMING"] = "1"
@@ -1950,6 +1960,16 @@ def test_refiner_attn_bench(mesh_device):
                                                               math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
             kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))
             assert kvh == h or h // kvh == H // 2, (h, kvh)  # GQA: the refiner's group of 4
+            # a73: ws=1 (cores get equal work, GQA share only), wcap (units per core at most)
+            cu = ""
+            if var.get("ws") == "1" and kvh < h and var.get("sh") == "1":
+                cu = rows.core_units(h, h // kvh, gx * gy, int(var.get("wcap", 42))) or ""
+                logger.info(f"ATTN BENCH wsplit {tag}: shard 0 units {cu.split(';')[0] if cu else 'none'}")
+            os.environ["TT_SPARSE_RING_CORE_UNITS"] = cu
+            # a73: need=1 (the first pass waits only for the shards this device reads)
+            os.environ["TT_SPARSE_RING_SHARD_NEED"] = rows.shard_need() if var.get("need") == "1" else ""
+            if var.get("need") == "1":
+                logger.info(f"ATTN BENCH need {tag}: {os.environ['TT_SPARSE_RING_SHARD_NEED']}")
             dev = []
             for t, nh in ((q_t, h), (k_t if kvh == h else k_kv, kvh), (v_t if kvh == h else v_kv, kvh)):
                 host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]

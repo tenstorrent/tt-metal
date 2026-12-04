@@ -32,7 +32,11 @@ void kernel_main() {
 #if QK_RMAJ
         // a42 "qkrm": idx = r * 2H + (is_k * H + head) (reader_a36_qknr.cpp)
         constexpr uint32_t HH = UT / QK_RTM;
-        const uint32_t rr = ui / (2 * HH), rem = ui - rr * (2 * HH);
+#ifndef QK_HK
+#define QK_HK (UT / QK_RTM)
+#endif
+        constexpr uint32_t PER = HH + QK_HK;  // a73: GQA k (QK_HK k heads)
+        const uint32_t rr = ui / PER, rem = ui - rr * PER;
         const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * QK_RTM + rr;
 #else
         const uint32_t u = ui;
