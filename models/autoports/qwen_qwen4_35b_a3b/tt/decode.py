@@ -235,6 +235,12 @@ class DecodeStack:
             new[id(r["old"])] = t
         for f in fillers:
             ttnn.deallocate(f, force=True)
+        # the trace-allocation tracker flags buffers allocated while a trace exists; these ARE the trace's own buffers
+        # (every address asserted equal to the one captured above), so they are deregistered from its accounting
+        from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
+
+        for t in new.values():
+            acknowledge_corruptible(t)
         _swap_refs(self, new)
         self._parked = None
         ttnn.synchronize_device(self.mesh)
