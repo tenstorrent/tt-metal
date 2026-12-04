@@ -488,3 +488,26 @@ def test_trace_b_final_chunk_keeps_its_last_output(monkeypatch):
     )
     key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, keep_last_out=True, win_sig=((), (0,)), **ok)
     assert key is None and why.startswith("keep_last_out")  # (a non-last chunk: the caller never takes its output)
+
+
+def test_start_class_keys(monkeypatch):
+    """§15.6: PONE_P_TRACE_START_CLASS=1 (with PONE_P_TRACE_B) keys off-grid starts on the 512 grid per (start mod chunk, start mod 192);
+    without it, or off the 512 grid, they stay eager; on-grid keys are unchanged"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.delenv("PONE_P_TRACE_START_CLASS", raising=False)
+    assert PT.key_of(1536, 2236, 1024, 32, False, last=None) is None
+    monkeypatch.setenv("PONE_P_TRACE_START_CLASS", "1")
+    a = PT.key_of(1536, 2236, 1024, 32, False, last=None)
+    assert a.kind == "zone_p@512" and a.ring == 1536 % 192
+    b = PT.key_of(
+        1536 + 3 * 1024, 1536 + 3 * 1024 + 300, 1024, 32, False, last=None
+    )  # (+3072: same class, same mod 192)
+    assert b == a
+    c = PT.key_of(2560, 3000, 1024, 32, False, last=None)  # (same class, another ring bucket)
+    assert c.kind == a.kind and c.ring != a.ring and c != a
+    assert PT.key_of(1536, 2560, 1024, 32, False, last=False).kind == "cont@512"
+    assert PT.key_of(1600, 2300, 1024, 32, False, last=None) is None  # (off the 512 grid)
+    on = PT.key_of(5120, 10240, 5120, 32, False, last=False)
+    assert on.kind == "cont" and on.ring == -1  # (on the grid: as before)
