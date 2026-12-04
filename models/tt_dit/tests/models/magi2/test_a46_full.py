@@ -211,6 +211,11 @@ def _switches(model):
                                   all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
     sw["xrmag4"] = (lambda on: tm.XRMAG4.update(on=on), lambda: dict(tm.XRMAG4))
     sw["nomask"] = (lambda on: tm.NOMASK.update(on=on), lambda: dict(tm.NOMASK))
+    if hasattr(lm, "TP_A2A"):  # a61: row-split TP collectives (all-to-all + full-K matmul / fused all-gather matmul)
+        sw["tpa2a"] = (lambda on: lm.TP_A2A.update(on=on), lambda: {k: v for k, v in lm.TP_A2A.items() if k != "mm"})
+        sw["tpagmm"] = (lambda on: lm.TP_AGMM.update(on=on), lambda: dict(lm.TP_AGMM))
+        sw["tpboth"] = (lambda on: (lm.TP_A2A.update(on=on), lm.TP_AGMM.update(on=on)),
+                        lambda: [lm.TP_A2A["on"], dict(lm.TP_AGMM)])  # fmt: skip
     group = [k for k in ("mmbig", "mixrows", "modsplit", "colsplit") if k in sw]
     sw["a46all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
@@ -285,7 +290,7 @@ def test_full_ab(mesh_device):
             except Exception as e:  # noqa: BLE001 - recorded
                 res["error"] = f"{type(e).__name__}: {e}"
             res["after"] = state()
-            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask"))  # back to the default
+            setter(name not in ("sdpalofi", "lpexactnorm", "xrmag4", "nomask", "tpa2a", "tpagmm", "tpboth"))  # default
             summary[f"{tag}:{name}"] = res
             logger.info(f"FULL AB {tag} {name}: {json.dumps(res, default=str)}")
     out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")

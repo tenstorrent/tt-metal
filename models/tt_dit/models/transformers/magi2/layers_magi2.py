@@ -124,6 +124,12 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # tt-metal gather / scatter along the last dim only, so they do not apply to row collectives. MAGI2_TP_A2A=1.
 # "mm": blockings (MM_BIG_CFG format) per (K tiles, N tiles) of the full-K matmul (test_a61_tpccl.py).
 TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1", "mm": {}}
+# a61: on the row-split residual, the rows all-gather of a sublayer's normalised input + its first column-parallel
+# linear (attention qkv, MoE split) as an all-to-all rows -> columns ([R / tp, C] -> [R, C / tp], 1 / tp of the
+# all-gather's bytes) and tt-metal's all_gather_minimal_matmul_async (the K all-gather under the matmul); its gathered
+# input buffer is the rows all-gather's result, used by the sublayer's other linears. Same products and K order.
+# MAGI2_TP_AGMM=1. "ft": the op's force_transpose.
+TP_AGMM = {"on": os.environ.get("MAGI2_TP_AGMM", "0") == "1", "ft": os.environ.get("MAGI2_TP_AGMM_FT", "1") == "1"}
 _CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "rs")
 CCL_OPS = {"rs": "rs" in _CCL_ENV.split(","), "ag": "ag" in _CCL_ENV.split(","),
            "rs_workers": int(os.environ.get("MAGI2_CCL_RS_WORKERS", "0"))}  # fmt: skip
@@ -484,6 +490,37 @@ class MeshLayout:
                                 topology=self.ccl_manager.topology)  # fmt: skip
             hit = cache[id(w)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], self.tp * k, n]))
         return hit[1]
+
+    def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear) -> ttnn.Tensor | None:
+        """a61 TP_AGMM: x_full = rows_full(xn) with lin(x_full) computed by the fused all-gather matmul and left in
+        lin (`MagiLinear.forward` returns it for x_full); None if it does not apply (then rows_full as before)."""
+        if not (TP_AGMM["on"] and self.tp > 1 and lin.num_modality == 1 and lin.bias is None and len(xn.shape) == 4
+                and xn.dtype == ttnn.bfloat16 and xn.shape[-2] == xn.padded_shape[-2]
+                and xn.padded_shape[-1] % (self.tp * TILE) == 0):  # fmt: skip
+            return None
+        from ....utils.matmul import get_agmm_config
+
+        try:
+            ccl, w = self.ccl_manager, lin.weight.data
+            xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
+            m, k, n = xc.padded_shape[-2], w.padded_shape[-2], w.padded_shape[-1]
+            _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
+                                              cluster_size=self.tp, num_links=ccl.num_links,
+                                              force_transpose=TP_AGMM["ft"])  # fmt: skip
+            buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)
+            y = ttnn.experimental.all_gather_minimal_matmul_async(
+                input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=lin.compute,
+                persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.tp_axis),
+                num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
+                force_transpose=TP_AGMM["ft"], num_workers_per_link=workers, num_buffers_per_channel=24, chunks=1,
+                dtype=ttnn.bfloat16)[0]  # fmt: skip
+            ttnn.deallocate(xc)
+        except Exception as e:  # noqa: BLE001 - any rejection: rows_full + matmul from then on
+            TP_AGMM["on"] = False
+            logger.warning(f"a61 all-to-all + all-gather matmul failed, using the rows all-gather: {type(e).__name__}: {e}")
+            return None
+        lin._a61_pre = (buf, y)
+        return buf
 
     def a2a_ok(self, x: ttnn.Tensor) -> bool:
         return (TP_A2A["on"] and self.rs_only and self.rs_rows and self.tp > 1 and len(x.shape) == 4
@@ -990,6 +1027,11 @@ class MagiLinear(Module):
         `weight`: a derived copy of the weight to use instead (the K-concatenated layout when `uses_kcat`).
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
+        pre = self.__dict__.pop("_a61_pre", None)  # a61 MeshLayout.rows_full_mm: this linear of x, already computed
+        if pre is not None:
+            if pre[0] is x and weight is None and dtype == ttnn.bfloat16:
+                return pre[1]
+            ttnn.deallocate(pre[1])
         if self.uses_kcat(masks):
             if (MODSPLIT["on"] and weight is None and tail_of(masks)
                     and x.padded_shape[-2] >= MODSPLIT["min_rows"] and _eltwise_ok(x)):  # fmt: skip

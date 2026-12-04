@@ -2587,7 +2587,12 @@ class PreviewLayer(Module):
             self._mark("mhc_pre")
             nrm = sub.pre_norm
             xn = nrm.fused(x, lmasks if nrm.num_modality > 1 else None, dtype=ttnn.bfloat16)
-            x_full = lay.rows_full(xn)
+            # a61 TP_AGMM: the rows all-gather fused into the sublayer's first linear (its output kept in the linear)
+            first = (self.attention.linear_qkv if not (GQKV["on"] or FUSED_QK or self.attention.lp_fused) else None) if sub is self.attention \
+                else getattr(sub, "split_linear", None)  # fmt: skip
+            x_full = lay.rows_full_mm(xn, first) if first is not None else None
+            if x_full is None:
+                x_full = lay.rows_full(xn)
             ttnn.deallocate(xn)
             lay.rs_only, lay.rs_rows = True, True
             try:
