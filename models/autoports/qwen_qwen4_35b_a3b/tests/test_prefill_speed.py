@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--prof", action="store_true")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--out", default="")
+    ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     a = ap.parse_args()
     base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
     n = a.ctx + a.len
@@ -47,7 +48,15 @@ def main():
     res = dict(len=a.len, chunk=a.chunk, ctx=a.ctx, layers=a.layers)
     try:
         t0 = time.time()
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40)
+        qsa = None
+        if a.qsa == "device":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+            from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+            qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
+            st = DeviceState(mesh, B=1, max_ctx=n + 128, layers=qls)
+            qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=a.layers == 40, qsa=qsa)
         res["load_s"] = time.time() - t0
         for rep in range(a.reps + 1):  # rep 0 compiles
             carry = None
