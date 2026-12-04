@@ -4,7 +4,6 @@
 #include "groupnorm.hpp"
 
 #include <array>
-#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
@@ -19,7 +18,6 @@
 
 #include "device/groupnorm_v2_device_operation.hpp"
 #include "device/groupnorm_program_factory.hpp"
-#include "groupnorm_native.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -149,21 +147,6 @@ std::optional<Tensor> native_affine(std::string_view name, const std::optional<T
     return t->logical_shape().rank() < 4 ? std::optional(ttnn::unsqueeze_to_4D(*t)) : t;
 }
 
-// Which op ttnn::group_norm runs while the native one still exists: TTNN_GROUP_NORM_IMPL=new or native, unset or empty
-// for the default. Internal and temporary: it lets tests pin either op. Read on every call rather than once, so a
-// test can pin an op with monkeypatch.setenv in a process that runs both suites.
-constexpr bool kNewGroupNormIsDefault = true;
-
-bool use_new_group_norm() {
-    const char* impl = std::getenv("TTNN_GROUP_NORM_IMPL");
-    if (impl == nullptr || *impl == '\0') {
-        return kNewGroupNormIsDefault;
-    }
-    const std::string_view value(impl);
-    TT_FATAL(value == "new" || value == "native", "TTNN_GROUP_NORM_IMPL must be 'new' or 'native', got '{}'", value);
-    return value == "new";
-}
-
 // nullopt_in_place: what inplace=nullopt means where the op can run in place (default_in_place). Native's C++
 // default ran out of place there and its Python default in place, so each entry keeps its own.
 Tensor group_norm_impl(
@@ -184,26 +167,6 @@ Tensor group_norm_impl(
     const std::optional<Tensor>& negative_mask,
     bool use_welford,
     const std::optional<Tensor>& output_tensor) {
-    if (!use_new_group_norm()) {
-        TT_FATAL(!output_tensor.has_value(), "group_norm: output_tensor needs TTNN_GROUP_NORM_IMPL=new");
-        // An unset inplace from Python is the native binding's default, true.
-        return group_norm_native(
-            input_tensor,
-            num_groups,
-            epsilon,
-            input_mask,
-            weight,
-            bias,
-            memory_config,
-            dtype,
-            core_grid,
-            nullopt_in_place ? std::optional<bool>(inplace.value_or(true)) : inplace,
-            output_layout,
-            num_out_blocks,
-            compute_kernel_config,
-            negative_mask,
-            use_welford);
-    }
     namespace gn = operations::normalization::group_norm;
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
 
