@@ -1696,7 +1696,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     def _prepare_text_encoder(self):
         """Make the on-device Qwen3-VL conditioner resident."""
-        self.residency.load(self._text_encoder)
+        self._load_resident(self._text_encoder)
         return self._text_encoder
 
     def _build_vision_tower(self) -> None:
@@ -1729,7 +1729,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
 
     def _prepare_vision_tower(self):
-        self.residency.load(self._vision_tower)
+        if self._vision_tower is None:  # a serving task switch dropped it
+            self._build_vision_tower()
+        self._load_resident(self._vision_tower)
         return self._vision_tower
 
     def encode_prompt(
@@ -2077,7 +2079,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             for state in (*self._buckets.values(), self._request_state):
                 state.shape_key = None
             self._index_shape_key = None
-        self.residency.load(self._transformer)
+        self._load_resident(self._transformer)
         return self._transformer
 
     @property
@@ -2090,10 +2092,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     @_transformer.setter
     def _transformer(self, transformer: MiniMaxH3Transformer3DModel) -> None:
         # A transformer assigned after the build (a serving weights switch builds one, places its weights and assigns
-        # it) takes the old one's place in `residency`: the table is filled again from the pipeline's current
-        # modules, so the new one has an entry with its own file's cache leaf and no entry names the old one.
+        # it) takes the old one's place in `residency` at once, not at its first load: until then the other entries
+        # would evict the old one in its place.
         self.__dict__["_transformer"] = transformer
-        if self.__dict__.pop("residency", None) is not None:
+        if "residency" in self.__dict__:
             self._register_residency()
 
     @property
@@ -2277,7 +2279,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         the transformer evicts the video VAE, which reloads (or gathers its shards) on its next use. Untraced and with
         its stitcher / blender caches freed by an eviction hook, an offloaded VAE module releases no trace. Other
         tasks evict each stage before the next one loads; the VAE encoders and the audio VAE halves yield to the video
-        VAE decoder, and the audio halves to the DiT. The vision tower is permanent."""
+        VAE decoder, and the audio halves to the DiT. The vision tower is permanent.
+
+        Fills an empty table from the pipeline's current modules, so a second call leaves no module of an earlier one
+        behind, as a key or in another entry's `evicts`."""
+        self.__dict__.pop("residency", None)
         transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
         vae_modules = list(self._vae.modules)
         audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None]
@@ -2308,22 +2314,35 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 register(module, self._vae_spec(module), evicts=[text_encoder, transformer])
             # The video VAE decoder needs most of DRAM, so the VAE encoders and the audio halves yield to it.
             register(decoder, self._vae_spec(decoder), evicts=[text_encoder, transformer, *encoders, *audio])
-        register(
-            self._vision_tower,
-            {
-                "model_name": MODEL_NAME,
-                "subfolder": "vision_tower",
-                "parallel_config": self._vision_parallel_config,
-                "mesh_shape": tuple(self.mesh_device.shape),
-                "mesh_device": self.mesh_device,
-                # Keyed by the checkpoint shards' content, as ltx-rt's vision cache was.
-                "sources": minimax_h3_vision_sources(self.weights_dir / "text_encoder"),
-                "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
-            },
-        )
+        if self._vision_tower is not None:  # None: dropped by a serving task switch, built again at its next use
+            register(
+                self._vision_tower,
+                {
+                    "model_name": MODEL_NAME,
+                    "subfolder": "vision_tower",
+                    "parallel_config": self._vision_parallel_config,
+                    "mesh_shape": tuple(self.mesh_device.shape),
+                    "mesh_device": self.mesh_device,
+                    # Keyed by the checkpoint shards' content, as ltx-rt's vision cache was.
+                    "sources": minimax_h3_vision_sources(self.weights_dir / "text_encoder"),
+                    "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(
+                        self.weights_dir / "text_encoder"
+                    ),
+                },
+            )
         if self._audio_encoder is not None:
             register(self._audio_encoder, self._audio_encoder_spec())
         register(self._audio_decoder, self._audio_decoder_spec())
+
+    def _load_resident(self, module: Module) -> None:
+        """Make `module` resident through `residency`.
+
+        A module put in after the build (a serving task switch gives the VAE its ref2v video encoder, or drops the
+        vision tower, which is then built again) has no entry: the table is filled again from the pipeline's current
+        modules, where a new module gets a new entry and a rebuilt one takes the place of the one it replaces."""
+        if module not in self.residency._entries:
+            self._register_residency()
+        self.residency.load(module)
 
     def _transformer_spec(self) -> dict:
         # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
@@ -2374,7 +2393,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _load_vae_module(self, module: Module) -> None:
         """`MiniMaxH3Vae.weight_loader`: make one VAE sub-model resident through `residency`."""
         from_host = not module.is_loaded() and not module.is_transiently_sharded()
-        self.residency.load(module)
+        self._load_resident(module)
         if from_host and self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
             # Shard and gather once at each host load, so the shard and gather programs compile with the load (the
             # warmup) rather than at the first request's decode.
@@ -2434,7 +2453,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         }
 
     def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
-        self.residency.load(self._audio_encoder)
+        if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
+            self._build_audio_encoder()
+        self._load_resident(self._audio_encoder)
         return self._audio_encoder
 
     def _encode_keyframes(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
@@ -2569,7 +2590,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         }
 
     def _prepare_audio_decoder(self) -> MiniMaxH3AudioDecoder:
-        self.residency.load(self._audio_decoder)
+        self._load_resident(self._audio_decoder)
         return self._audio_decoder
 
     @property
