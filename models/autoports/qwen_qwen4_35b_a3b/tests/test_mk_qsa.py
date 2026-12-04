@@ -302,6 +302,9 @@ NC_MARKS = [
 ]
 
 
+TR_MARKS = ["pix done", "score done", "prest done", "att m", "att l", "att O", "comb 1/l", "comb out"]
+
+
 def phase_report(ts, B, us):
     """per phase: the latest core's arrival, relative to the earliest BRISC start (last loop of the timed program)"""
     a = ts.reshape(64, 64).to(torch.int64) & 0xFFFFFFFF
@@ -311,9 +314,12 @@ def phase_report(ts, B, us):
     end = max(int(nc[:B, 7].max()), int(br[:, 7].max())) - int(t0)
     scale = us / end if end > 0 else 0  # us per tick (calibrated: the step spans start .. last combine)
     out = []
-    for name, col in [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)] + [
-        (f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)
-    ]:
+    tr = a[:, 48 : 48 + len(TR_MARKS)]
+    for name, col in (
+        [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)]
+        + [(f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)]
+        + [(f"tr:{n}", tr[:, i]) for i, n in enumerate(TR_MARKS)]
+    ):
         v = [x for x in rel(col) if x >= 0 and x < 50 * end]
         if v:
             out.append(f"{name} {max(v) * scale:.1f}")

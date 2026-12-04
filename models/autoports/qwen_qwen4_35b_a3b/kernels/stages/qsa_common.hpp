@@ -75,6 +75,7 @@ constexpr uint32_t OWN_WORDS = HREP + 4 * 64;
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;
+constexpr uint32_t SCR_TS_OFF = 27648;  // scratch: debug timestamps (BRISC words 0-31, NCRISC 32-47, TRISC 48-63)
 
 struct UserPlan {
     uint32_t n, cg, ntr, nch, tr0, ch0;

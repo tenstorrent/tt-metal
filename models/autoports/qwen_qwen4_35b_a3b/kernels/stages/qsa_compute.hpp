@@ -60,6 +60,20 @@ ALWI void tc_rewind(uint32_t cb) {
         i.fifo_wr_tile_ptr = 0;
     }));
 }
+// debug timestamps of the pack thread (QSA_DEBUG_TS): words 48 + i of the scratch timestamp area (flushed by the
+// NCRISC)
+#if defined(QSA_DEBUG_TS)
+ALWI void tts(uint32_t i) {
+    PACK(({
+        LocalCBInterface& c = get_local_cb_interface(CB_SCR);
+        reinterpret_cast<volatile uint32_t*>(((c.fifo_limit - c.fifo_size) << cb_addr_shift) + SCR_TS_OFF)[48 + i] =
+            ckernel::reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }));
+}
+#else
+ALWI void tts(uint32_t) {}
+#endif
+
 ALWI void load(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
@@ -162,6 +176,7 @@ ALWI void op_pix(bool completing, bool pop_rope) {
         tile_regs_release();
     }
     cb_push_back(CB_QI, 4);
+    tts(0);
     cb_pop_front(CB_TMP, 4);
     cb_pop_front(CB_XIX, 4);
     cb_pop_front(CB_WIX, 4);
@@ -255,6 +270,7 @@ ALWI void op_prest() {
         tile_regs_release();
     }
     cb_push_back(CB_G, 8);
+    tts(2);
     cb_pop_front(CB_XG, 8);
     cb_pop_front(CB_ROPE, 4);
     cb_pop_front(CB_M4, 1);
@@ -326,6 +342,7 @@ ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
         i += m;
     }
     cb_pop_front(CB_QIS, 4);
+    tts(1);
 }
 
 ALWI void op_attend(uint32_t nch, bool masked) {
@@ -384,6 +401,7 @@ ALWI void op_attend(uint32_t nch, bool masked) {
     pack_to(0, CB_MX);
     tile_regs_release();
     cb_push_back(CB_MX, 1);
+    tts(3);
     cb_wait_front(CB_MX, 1);
     // P = exp(S - m)
     for (uint32_t i = 0; i < nch; ++i) {
@@ -420,6 +438,7 @@ ALWI void op_attend(uint32_t nch, bool masked) {
     pack_to(0, CB_L);
     tile_regs_release();
     cb_push_back(CB_L, 1);
+    tts(4);
     // O = P V
     cb_wait_front(CB_P, nch);
     cb_reserve_back(CB_O, 8);
@@ -441,6 +460,7 @@ ALWI void op_attend(uint32_t nch, bool masked) {
         tile_regs_release();
     }
     cb_push_back(CB_O, 8);
+    tts(5);
     cb_pop_front(CB_KV, 16 * nch);
     cb_pop_front(CB_S, nch);
     cb_pop_front(CB_P, nch);
@@ -498,6 +518,7 @@ ALWI void op_combine(uint32_t nst) {
     pack_to(0, CB_LINV);
     tile_regs_release();
     cb_push_back(CB_LINV, 1);
+    tts(6);
     cb_wait_front(CB_LINV, 1);
     // W'_s = W_s / l (row h scaled by 1 / l_h): the output needs no per-tile normalization
     cb_reserve_back(CB_WS, nst);
@@ -550,6 +571,7 @@ ALWI void op_combine(uint32_t nst) {
         tile_regs_release();
     }
     cb_push_back(CB_OUT, 8);
+    tts(7);
     cb_pop_front(CB_LINV, 1);
     cb_pop_front(CB_WS, 2 * nst);
     cb_pop_front(CB_MB, 1);
