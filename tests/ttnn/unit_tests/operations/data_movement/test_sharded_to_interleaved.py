@@ -274,7 +274,7 @@ def test_sharded_to_interleaved_docstring_blackhole_inputs(
 def test_sharded_to_interleaved_docstring_output_dtype(input_dtype, output_dtype, output_buffer_type, device):
     """Converts a HEIGHT_SHARDED TILE input to each output dtype the ttnn.sharded_to_interleaved docstring lists for
     an input of another dtype, into every interleaved output it lists. The input values are exact in both dtypes and
-    hold no NaN, so the output keeps them. Zeros are compared by value."""
+    hold no NaN or -0.0, as the docstring requires, so the output keeps them."""
     check_readable(input_dtype, output_dtype, output_buffer_type)
     input_tensor = ttnn.from_torch(
         convertible_input(_S2I_SHAPE, input_dtype, output_dtype),
@@ -289,4 +289,4 @@ def test_sharded_to_interleaved_docstring_output_dtype(input_dtype, output_dtype
     assert output.dtype == output_dtype
     assert output.layout == ttnn.TILE_LAYOUT
     assert output.memory_config() == memory_config
-    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=False)
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
