@@ -90,7 +90,7 @@ def speed(mesh, B, skew, rpb=3, **kw):
         feed = int(rows[TOPK_PRODUCER][b.stages[1].index])  # topk broadcast end on the producer
         ph = {}
         for nm, w in (("gu", 64 + 20), ("red", 64 + 21), ("d", 64 + 22), ("hpr", 32 + 24), ("acr", 32 + 25),
-                      ("yg", 32 + 26), ("out", 32 + 27)):  # fmt: skip
+                      ("yg", 32 + 26), ("out", 32 + 27), ("r_cp", 64 + 28), ("r_silu", 64 + 29), ("r_end", 64 + 30)):  # fmt: skip
             v = [int(rows[c][w]) - t0 for c in rd.cores if int(rows[c][w]) > t0 and int(rows[c][w]) - t0 < 1 << 28]
             ph[nm] = f"{max(v) / AICLK_MHZ:.1f}" if v else "-"
         lines.append(f"phases(max) {ph}")

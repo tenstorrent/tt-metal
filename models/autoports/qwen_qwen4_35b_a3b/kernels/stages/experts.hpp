@@ -394,6 +394,15 @@ FORCE_INLINE void gu(uint32_t bank) {
     cb_push_back(C::CB_HP, C::NP);
 }
 
+FORCE_INLINE void mmark(uint32_t i) {  // probe: MATH-thread wall clock (word 64 + i)
+#if defined(QMK_PROBE_ADDR)
+    MATH(({
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(QMK_PROBE_ADDR)[64 + (i & 31)] =
+            static_cast<uint32_t>(get_timestamp());
+    }));
+#endif
+}
+
 template <class C>
 FORCE_INLINE void red() {
     // SFPU work on the top 16 rows only when the fp32 tiles are [16, 32] (TR <= 16: rows >= 16 are junk)
@@ -407,17 +416,20 @@ FORCE_INLINE void red() {
         for (uint32_t t = 0; t < 4; ++t) {
             copy_tile(C::CB_IN, t, t);
         }
+        mmark(28);
         add_binary_tile_init();
         add_binary_tile(0, 1, 0, VM);
         add_binary_tile(2, 3, 2, VM);
         silu_tile_init();
         silu_tile(0);
+        mmark(29);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0, VM);
         copy_init(C::CB_WT);
         copy_tile(C::CB_WT, 0, 1);
         sfpu_mul_bcast_col_init();
         sfpu_mul_bcast_col(0, 1, VM);
+        mmark(30);
     } else {
         for (uint32_t h = 0; h < 2; ++h) {  // gate sum -> dst 0, up sum -> dst 1 (exact fp32)
             copy_init(C::CB_IN);
