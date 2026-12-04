@@ -31,15 +31,15 @@ ALWI void load(uint32_t cb, uint32_t i, uint32_t d) {
 }
 ALWI void sfmul(uint32_t a, uint32_t b, uint32_t o) {
     mul_binary_tile_init();
-    mul_binary_tile(a, b, o, VectorMode::R);
+    mul_binary_tile(a, b, o, VectorMode::RC);
 }
 ALWI void sfadd(uint32_t a, uint32_t b, uint32_t o) {
     add_binary_tile_init();
-    add_binary_tile(a, b, o, VectorMode::R);
+    add_binary_tile(a, b, o, VectorMode::RC);
 }
 ALWI void sfsub(uint32_t a, uint32_t b, uint32_t o) {
     sub_binary_tile_init();
-    sub_binary_tile(a, b, o, VectorMode::R);
+    sub_binary_tile(a, b, o, VectorMode::RC);
 }
 
 void kernel_main() {
@@ -80,10 +80,10 @@ void kernel_main() {
                 sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
                 sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(1);
                 binop_with_scalar_tile_init();
-                mul_unary_tile(1, nt == 8 ? F_INV256 : F_INV128, VectorMode::R);
-                add_unary_tile(1, F_EPS, VectorMode::R);
+                mul_unary_tile(1, nt == 8 ? F_INV256 : F_INV128, VectorMode::RC);
+                add_unary_tile(1, F_EPS, VectorMode::RC);
                 rsqrt_tile_init();
-                rsqrt_tile(1, VectorMode::R);
+                rsqrt_tile(1, VectorMode::RC);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(CB_T2);
@@ -98,7 +98,7 @@ void kernel_main() {
                     load(CB_X, d, 0);
                     load(CB_T2, 0, 1);
                     sfpu_mul_bcast_col_init();
-                    sfpu_mul_bcast_col(0, 1, VectorMode::R);
+                    sfpu_mul_bcast_col(0, 1, VectorMode::RC);
                     load(CB_W, w0 + d, 2);
                     sfmul(0, 2, 0);
                     tile_regs_commit();

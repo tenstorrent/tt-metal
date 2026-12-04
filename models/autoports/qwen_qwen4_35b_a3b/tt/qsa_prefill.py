@@ -136,6 +136,12 @@ class QsaPrefill:
             ),  # norm weight tiles of the prologue kernel  # fmt: skip
         )
 
+    def _dummy(self):
+        """a small device tensor (generic_op wants >= 1 input besides the output)"""
+        if getattr(self, "_dummy_t", None) is None:
+            self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        return self._dummy_t
+
     def _table(self, ent: torch.Tensor):
         """entries [n, 4] int -> DRAM u32 [npages, 256] (64 entries per 1 KiB page), replicated"""
         n = ent.shape[0]
@@ -198,7 +204,7 @@ class QsaPrefill:
             return [sca, gmax * 4, mask.buffer_address(), Tp * 2, dbg.buffer_address() if dbg is not None else 0,
                     p0, nvalid, nrows, Tp, 2 * i + risc, nr, risc * scr, gmax]  # fmt: skip
 
-        io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
+        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
 
     def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp):
@@ -253,7 +259,7 @@ class QsaPrefill:
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
                     nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, qc, kc]  # fmt: skip
 
-        io = ([scores] if scores is not None else []) + ([dbg] if dbg is not None else []) + [mask]
+        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
 
     def _prologue(self, xw, rope, wt, Sp):

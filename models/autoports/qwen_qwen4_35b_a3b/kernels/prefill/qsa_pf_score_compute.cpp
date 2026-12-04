@@ -46,11 +46,11 @@ void kernel_main() {
                 relu_tile(h);
             }
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0, VectorMode::R);  // ((h0 + h1) + h2) + h3, as the oracle's sum
-            add_binary_tile(0, 2, 0, VectorMode::R);
-            add_binary_tile(0, 3, 0, VectorMode::R);
+            add_binary_tile(0, 1, 0, VectorMode::RC);  // ((h0 + h1) + h2) + h3, as the oracle's sum
+            add_binary_tile(0, 2, 0, VectorMode::RC);
+            add_binary_tile(0, 3, 0, VectorMode::RC);
             binop_with_scalar_tile_init();
-            mul_unary_tile(0, F_INVSQRT128, VectorMode::R);
+            mul_unary_tile(0, F_INVSQRT128, VectorMode::RC);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(CB_SC);
