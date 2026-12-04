@@ -21,10 +21,10 @@ is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targe
 outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
 sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
-test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a captured prompt. Galaxy 8x4 gates 64K and 512K
-and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when the capture and
-checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (median and maximum
-distinct KV rows on Galaxy).
+test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers and Kimi-K3.1 DSA layers on a captured prompt. Galaxy
+8x4 gates 64K and 512K and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when
+the capture and checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (the
+median and maximum distinct KV rows on Galaxy at long context).
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
 GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
@@ -47,13 +47,12 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     GATE_CASES,
     LONG_CACHE_TOKENS,
     REAL_DATA_CASES,
-    REAL_DATA_LAYERS,
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
-    RealData,
     build_sparse_perf_case,
     detect_box,
     gate_params,
+    real_data_for,
     real_data_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
@@ -110,6 +109,12 @@ _REAL_TARGETS_MS = {
     "glm_5_3-no_indexer": {
         "L58-median": (1.79, 1.35, 1.85, 1.41),
         "L42-max": (1.82, 1.41, 2.55, 2.18),
+    },
+    # Measured on a Galaxy 8x4 (bh-glx-120-b07u02), scaled per scenario (warm -> 64k, long -> 512k) by the K3.1 synthetic
+    # gate's CI target / its time on that host; not yet on CI.
+    "kimi_k3_1": {
+        "L31-median": (2.54, 2.23, 6.19, 5.89),
+        "L11-max": (2.65, 2.33, 6.28, 5.93),
     },
 }
 PERF_TARGETS_MS = {
@@ -274,7 +279,7 @@ def _measure_and_gate(
     indirect=["mesh_device", "device_params", "variant"],
 )
 def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data, config_only):
-    real_data = RealData(REAL_DATA_LAYERS[layer])
+    real_data = real_data_for(variant.name, layer)
     if reason := real_data.missing():
         # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
         (pytest.fail if CI_RUN and BOX.name == "Galaxy" else pytest.skip)(reason)
