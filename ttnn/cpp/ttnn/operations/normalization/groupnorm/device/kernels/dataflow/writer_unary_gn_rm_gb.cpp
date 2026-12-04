@@ -62,6 +62,9 @@ void write_stat_element(
         for (uint32_t k = 0; k < element_bytes / sizeof(uint16_t); ++k) {
             tile[(offset_bytes / sizeof(uint16_t)) + k] = tile[k];
         }
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+        asm volatile("fence" ::: "memory");  // Quasar's NoC reads L1 directly: order the stores above first
+#endif
         noc.async_write(
             dfb,
             accessor,

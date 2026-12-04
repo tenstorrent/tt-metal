@@ -1026,3 +1026,34 @@ def test_group_norm_mean_rstd_rejected(device, expect_error, use_welford, mean_d
     mean = ttnn.from_torch(torch.zeros(1, 1, 2, 8), dtype=mean_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, message):
         ttnn.group_norm(tt_input, num_groups=8, epsilon=1e-5, inplace=False, use_welford=use_welford, mean=mean)
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+def test_group_norm_DRAM_mean_rstd_program_cache(device):
+    torch.manual_seed(0)
+    N, C, H, W, num_groups = 2, 32, 32, 32, 8
+    x = torch.randn(N, C, H, W).bfloat16().float()
+    grouped = x.reshape(N, num_groups, -1)
+    rstd = torch.rsqrt(grouped.var(-1, unbiased=False) + 1e-5)
+    # The second call hits the program cache with new mean/rstd tensors; -x negates the mean, keeps the rstd.
+    for sign in (1, -1):
+        stats = {
+            name: ttnn.from_torch(
+                torch.full((1, 1, N, num_groups), 7.0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+            )
+            for name in ("mean", "rstd")
+        }
+        tt_input = ttnn.from_torch(
+            (sign * x).permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+        )
+        ttnn.group_norm(tt_input, num_groups=num_groups, epsilon=1e-5, inplace=False, **stats)
+        if sign == 1:
+            cache_entries = device.num_program_cache_entries()
+        expected = {"mean": sign * grouped.mean(-1), "rstd": rstd}
+        for name, actual in stats.items():
+            actual_values = ttnn.to_torch(actual).float().reshape(N, num_groups)
+            assert torch.allclose(actual_values, expected[name], rtol=0.05, atol=0.02)
+    assert device.num_program_cache_entries() == cache_entries

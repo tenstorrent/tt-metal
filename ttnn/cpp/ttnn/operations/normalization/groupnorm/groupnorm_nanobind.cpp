@@ -49,6 +49,9 @@ std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> group_norm_nanobind_wrappe
     std::optional<ttnn::Tensor> rstd,
     bool return_mean_rstd) {
     if (return_mean_rstd) {
+        // Checked here because the op's own checks run after these allocations.
+        TT_FATAL(input_tensor.logical_shape().rank() == 4, "group_norm: input tensor must have rank 4");
+        TT_FATAL(num_groups > 0, "num_groups must be greater than 0, got {}", num_groups);
         // Like moreh_group_norm: input dtype and memory config. DRAM for sharded input, which the op rejects.
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({1, 1, input_tensor.logical_shape()[0], static_cast<uint32_t>(num_groups)}),
