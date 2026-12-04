@@ -158,6 +158,15 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   the tail is GU push (~13.5) -> RED (fp32 SFPU, ~0.8 us / expert) -> act (16.4) -> D (HiFi4 3 us, LoFi 1.5 us) ->
   group sum -> out. B = 32, 73 experts (61 MB, floor 119 us): 165 us (1.39x; was 274 us), block 2: 179 us.
   ks = 8 (K split over 8 banks) block 4: B = 1 36 us, B = 32 245 us (kept as an option).
+- Experts tail, qmk agent (expected vs measured; B = 1 chain, max over cores: gu 11.3 -> hp 13.5 -> RED 15.8 ->
+  act 16.1 -> D 19.1 -> yg 20.4 -> out 21.6 -> end 22.0 us):
+  - D(s - L2) before RED(s - L1) in each pipeline step (compute and mover; 3a162931fe9, 3ec88309125): expected -1.5 us
+    at B 1; measured B 1 22.3 -> 22.0 (none: at B 1 each group has 2 experts = ONE block, nothing to overlap),
+    B 32 165 -> 152 us (-8%: D hides the partner-partial wait).
+  - Each group writes its own reduced output tiles to the output directly (no hop through group 0; 296ad46774b):
+    expected -0.7 us; measured out -> end unchanged (0.4 us; the hop was not on the critical path).
+  - B 1 critical path is one block's serial chain: D of 2 experts x 4 K tiles x 8 N tiles per reader at HiFi4 3 us,
+    GU pack -> mover sees it 2.2 us, D pack -> group exchange 1.3 us.
   Fidelity at B = 1: LoFi 21.9 / HiFi2 22.2 / HiFi4 22.7 us (D only).
 
 - Program launch cost (tests/time_mk_boundary.py: N = 20 back-to-back generic_ops of one program per trace,
