@@ -86,7 +86,8 @@ Tensor all_to_all_matmul(
 // Ring only, tile-aligned S/G; qk_rope_head_dim a positive multiple of 32.
 // row_blocks: each device's S/G rows go through the exchange + matmul as row_blocks blocks inside the one launch, so a
 // block's matmul overlaps the next block's exchange; S/G a multiple of 32 * row_blocks. Default 1. The caller picks it
-// (measured on a 1x4 Blackhole ring: see test_all_to_all_matmul_perf_bh.py ROW_BLOCKS); on a line it does not pay.
+// (measured on a 1x4 Blackhole ring: 2 for 5120-token chunks, 4 for GLM-5.3 at 10240, 1 for shorter ones; see
+// row_blocks in the Python docstring); on a line it does not pay.
 // The converse (all_to_all_matmul with in_dim=2, out_dim=1) takes row_blocks too: there it bounds L1 (each core holds
 // two row blocks of its output instead of all T tokens), for chunks too large otherwise; T/32 a multiple of it.
 std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
