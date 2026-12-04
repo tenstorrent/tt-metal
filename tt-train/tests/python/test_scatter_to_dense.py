@@ -116,6 +116,9 @@ def test_scatter_to_dense_tp_mesh_windows(tp_mesh):
     vals_tt = _values_tensor(vals, mapper=mapper)
 
     out = ttml.ops.metal.scatter_to_dense(ids_tt, k, local_v, values=vals_tt, cluster_axis=1, first_v=first_v)
+    placements = out.tensor_topology().placements()
+    assert len(placements) == 2
+    assert isinstance(placements[1], ttnn.PlacementShard) and placements[1].dim == 3
     composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 3)
     got_full = np.asarray(ttml.autograd.Tensor(out, False).to_numpy(ttnn.DataType.FLOAT32, composer), dtype=np.float32)
     want_full = np.concatenate(
