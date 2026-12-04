@@ -605,6 +605,7 @@ def program_config_scale(q: ttnn.Tensor) -> float:
 
 # a63: side-query buffers per (device, shape): side_out / side_stats are written by the op, then gathered.
 _SIDE_POOL: dict = {}
+_SIDE_INLINE: set = set()  # a66: ids of side_out buffers holding the stats inline (kept alive by _SIDE_POOL)
 # a63: the side gathers by ttnn.all_gather (own semaphores and output) or the CCL manager's async op
 # "heads": the merged rows written into the head-split attention output by refiner_window_attention itself (one
 # paged_fill_cache, no TP gather), else returned for side_write after the heads are concatenated
@@ -649,9 +650,11 @@ def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
     if bufs is None:
         mk = lambda w: ttnn.allocate_tensor_on_device(ttnn.Shape([1, H, ts, w]), ttnn.bfloat16, ttnn.TILE_LAYOUT,  # noqa: E731
                                                       dev, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-        if fuse:  # a66: the stats in the last 64 columns of one buffer (the op's "side_inline")
+        if fuse:  # a66: the stats in the last 64 columns of one buffer (the op's "side_inline"); side_stats is a
+            # distinct unwritten placeholder (the same buffer twice breaks the mesh adapter's address patching)
             b = mk(D + 2 * TILE)
-            bufs = _SIDE_POOL[key] = (b, b)
+            _SIDE_INLINE.add(id(b))
+            bufs = _SIDE_POOL[key] = (b, mk(2 * TILE))
         else:
             bufs = _SIDE_POOL[key] = (mk(D), mk(2 * TILE))
     return {"side_q": side_q, "side_out": bufs[0], "side_stats": bufs[1]}
@@ -662,7 +665,7 @@ def side_merge(side_out: ttnn.Tensor, side_stats: ttnn.Tensor, ccl_manager, sp_a
     the text queries' attention, [1, H, Ts, D] bf16 on every device: O = sum_s w_s O_s / sum_s w_s with
     w_s = l_s exp(scale (m_s - max_s m_s)) (m: column 0 of side_stats, l: column 32), in fp32."""
     H, ts, D = side_out.shape[1], side_out.shape[2], side_out.shape[3]
-    if side_out is side_stats:  # a66 "fuse": the stats inline after the output columns, one gather, one merge op
+    if id(side_out) in _SIDE_INLINE:  # a66 "fuse": the stats inline after the output columns, one gather, one merge op
         from . import a36_kernels as a36k
         from . import rf_kernels as rk
 

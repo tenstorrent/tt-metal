@@ -385,10 +385,9 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
             s,
             sos,
             so.dtype());
-        if (side_inline) {
-            TT_FATAL(
-                ss.buffer() == so.buffer(), "side_out with the stats inline: side_stats must be the same tensor");
-        } else {
+        // With the stats inline side_stats is not written (any DRAM tensor: one buffer passed twice breaks the mesh
+        // adapter's runtime-address patching).
+        if (!side_inline) {
             TT_FATAL(
                 ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
                     ss.logical_shape()[3] == 2 * tt::constants::TILE_WIDTH && ss.dtype() == DataType::BFLOAT16,
