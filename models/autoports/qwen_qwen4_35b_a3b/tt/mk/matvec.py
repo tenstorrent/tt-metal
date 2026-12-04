@@ -363,7 +363,8 @@ class Matvec(Stage):
 
         c_consts = dict(CB_X=self.cb_x, XCAP=xcap, X_POP=int(self.x_pop), CB_W=self.cb_w, CAP=cap, CH=self.ch,
                         NC=self.nc, KT=self.kt, FID=int(FID[self.fid].value), CB_OUT=self.cb_out, CB_PART=self.cb_part,
-                        CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out)  # fmt: skip
+                        CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out,
+                        PTR=b.ptr)  # fmt: skip
         out = self.out
         if isinstance(out, OutDram):
             mode, ndest, dsem = 0, 0, 0

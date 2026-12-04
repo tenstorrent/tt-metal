@@ -235,14 +235,21 @@ FORCE_INLINE void mv_compute() {
                     cb_wait_front(C::CB_INBOX, nred);
                     reconfig_full_operand_srca(C::CB_OWN);
                     pack_reconfig_data_format<true>(C::CB_OUT);
+                    // SFPU adds on rows 0-15 only when the partials are [16, 32] (TR <= 16); one init per op kind
+                    constexpr VectorMode VM = C::PTR == 16 ? VectorMode::R : VectorMode::RC;
                     tile_regs_acquire();
                     copy_init(C::CB_OWN);
                     copy_tile(C::CB_OWN, 0, 0);
-                    for (uint32_t j = 0; j < nred; ++j) {
+                    for (uint32_t j0 = 0; j0 < nred; j0 += 3) {  // up to 3 partials in dst 1..3 per round
+                        const uint32_t m = nred - j0 < 3 ? nred - j0 : 3;
                         copy_init(C::CB_INBOX);
-                        copy_tile(C::CB_INBOX, j, 1);
+                        for (uint32_t j = 0; j < m; ++j) {
+                            copy_tile(C::CB_INBOX, j0 + j, 1 + j);
+                        }
                         add_binary_tile_init();
-                        add_binary_tile(0, 1, 0);
+                        for (uint32_t j = 0; j < m; ++j) {
+                            add_binary_tile(0, 1 + j, 0, VM);
+                        }
                     }
                     tile_regs_commit();
                     cb_reserve_back(C::CB_OUT, 1);
