@@ -125,6 +125,15 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class MATMUL_FULL_TILES(TemplateParameter):
+    """matmul_test.cpp: every operand is a full 4-face tile, so INIT takes literal tile arguments (a #define: tests that
+    do not pass it get the runtime-argument INIT)."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_FULL_TILES 1"
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 

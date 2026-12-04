@@ -399,7 +399,7 @@ def run_math_matmul(
 
     def make_config(mop_per_row):
         return TestConfig(
-            "sources/math_matmul_test.cpp",
+            "sources/matmul_test.cpp",
             formats,
             templates=[
                 STOCHASTIC_ROUNDING(matmul_config.stochastic_rnd),

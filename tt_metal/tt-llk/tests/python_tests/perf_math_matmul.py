@@ -60,7 +60,7 @@ MATMUL_FORMATS = input_output_formats(
     ]
 )
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
-# math_matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
+# matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
 # not sweep it.
 STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
 PERF_MATMUL_CONFIG_AXES = tuple(
@@ -282,7 +282,7 @@ def test_perf_math_matmul(
     )
 
     configuration = PerfConfig(
-        "sources/math_matmul_test.cpp",
+        "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
