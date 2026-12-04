@@ -195,9 +195,15 @@ class Qwen4TTForCausalLM:
             from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
 
             gen = Qwen4Generator(mesh_device, max_batch_size=max_batch_size, max_seq_len=max_seq_len)
+            assert isinstance(gen, Qwen4Generator), type(gen)
+            # served_check / serve_run.sh parse this line: no PASS unless the server reports the backend it was asked for
+            logger.info(f"QWEN4_BACKEND_CLASS={type(gen).__name__} backend=real")
             logger.info(f"Qwen4 generator (real) constructed in {time.time() - t0:.1f}s")
             return cls(gen, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)), real=True)
+        if _BACKEND != "stub":
+            raise ValueError(f"QWEN4_BACKEND={_BACKEND!r}: expected real or stub")
         model = Qwen4StubModel(max_batch_size, vocab_size=int(_text_cfg(hf_config).vocab_size))
+        logger.info(f"QWEN4_BACKEND_CLASS={type(model).__name__} backend=stub")
         logger.info(f"Qwen4 stub model constructed in {time.time() - t0:.1f}s (mesh shape {tuple(mesh_device.shape)})")
         return cls(model, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)))
 

@@ -124,6 +124,16 @@ echo "[serve_run] healthy after $(( $(date +%s) - T0 ))s"
 grep -E "Applied TT_MODEL_CLASS_OVERRIDES|prefix caching|Prefix caching|async|supports_" "$SERVER_LOG" | head -12
 
 RC=0
+if [ "$PROFILE" = qwen4 ]; then   # the adapter logs the backend class it built; no PASS from the wrong backend
+  WANT=${QWEN4_BACKEND:-real}; WANT_CLS=$([ "$WANT" = real ] && echo Qwen4Generator || echo Qwen4StubModel)
+  GOT=$(grep -o "QWEN4_BACKEND_CLASS=[A-Za-z0-9_]* backend=[a-z]*" "$SERVER_LOG" | tail -1)
+  if [ "$GOT" != "QWEN4_BACKEND_CLASS=$WANT_CLS backend=$WANT" ]; then
+    echo "[serve_run] FAIL: server reported '${GOT:-no backend line}', expected $WANT_CLS backend=$WANT; no checks run"
+    exit 1
+  fi
+  echo "[serve_run] backend: $GOT"
+  CHECK_ARGS="--server-log $SERVER_LOG --expect-backend $WANT ${CHECK_ARGS:-}"
+fi
 python "$HERE/serve_probe.py" --url "http://localhost:$PORT" --model "$SERVED" --reply-log "$REPLY_LOG" \
    ${PROBE_ARGS:-} 2>&1 | tee "$OUT/probe.log"
 [ ${PIPESTATUS[0]} = 0 ] || RC=1

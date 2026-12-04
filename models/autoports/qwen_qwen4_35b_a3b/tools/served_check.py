@@ -28,7 +28,24 @@ ap.add_argument("--conc", type=int, default=32)
 ap.add_argument("--speed-tokens", type=int, default=256)
 ap.add_argument("--long-words", type=int, default=2500, help="words of the session prompt (> 2 x 1024 tokens)")
 ap.add_argument("--skip", default="", help="comma list of checks to skip")
+ap.add_argument("--server-log", default=None, help="vLLM server log: the backend line the adapter logs at initialize")
+ap.add_argument(
+    "--expect-backend", default=None, help="real | stub: refuse to report PASS unless the server log says so"
+)
 args = ap.parse_args()
+BACKEND_CLASS = {"real": "Qwen4Generator", "stub": "Qwen4StubModel"}
+if args.expect_backend is not None:  # no PASS from a server that runs another backend than the one asked for
+    import re
+
+    if not args.server_log:
+        raise SystemExit("[served_check] --expect-backend needs --server-log")
+    found = re.findall(r"QWEN4_BACKEND_CLASS=(\w+) backend=(\w+)", open(args.server_log, errors="replace").read())
+    want = (BACKEND_CLASS[args.expect_backend], args.expect_backend)
+    if not found or found[-1] != want:
+        print(f"[served_check] backend: FAIL server reported {found[-1] if found else 'no backend line'}, expected "
+              f"{want} -- refusing to run the checks", flush=True)  # fmt: skip
+        raise SystemExit(1)
+    print(f"[served_check] backend: {want[1]} ({want[0]}) reported by the server", flush=True)
 skip = set(args.skip.split(",")) if args.skip else set()
 cli = httpx.Client(base_url=args.url, timeout=3600)
 outf = open(args.out, "a")
