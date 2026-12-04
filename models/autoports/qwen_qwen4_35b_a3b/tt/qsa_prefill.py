@@ -72,13 +72,14 @@ class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
                  mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
-                 mask_bf8: bool = True):  # fmt: skip
+                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 128)):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
         self.mask_tiles = mask_tiles
+        self.sdpa_chunks = sdpa_chunks  # SDPA (q, k) chunk rows when the query chunk is a multiple of q
         self.mask_dtype = ttnn.bfloat8_b if mask_bf8 else BF16  # tile mask format (0 / -2^99 exact in bfp8_b)
         self.prologue_kernel = prologue_kernel
         self.debug = debug
@@ -503,7 +504,9 @@ class QsaPrefill:
                 scores = ttnn.to_layout(ssum, ttnn.ROW_MAJOR_LAYOUT)
             self._mark("indexer scores")
             seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
-            qc, kc_ = 128 if n % 128 == 0 else 32, 128
+            qc, kc_ = self.sdpa_chunks
+            if n % qc or Tp % kc_:
+                qc, kc_ = (128 if n % 128 == 0 else 32), 128
             if self.mask_tiles:
                 mask = ttnn.empty([1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_)

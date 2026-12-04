@@ -450,10 +450,16 @@ def run_time(ttnn, mesh, args):
                                                                     prologue_kernel=False)),
                     ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
                     ("all kernels (prologue, score, bf8 tile mask)", dict())]  # fmt: skip
-        if S > 8192:
-            variants = variants[1:]
+        variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
+        if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
+            variants = variants[3:]
         for name, kw in variants:
-            qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
+            try:
+                qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
+                qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
+            except Exception as e:  # noqa: BLE001  (a variant that does not fit is reported, the others still run)
+                print(f"S={S} [{name}]: FAILED to run: {str(e).splitlines()[0][:200]}")
+                continue
             for it in range(2):
                 qp.prof = {} if it == 1 else None
                 ttnn.synchronize_device(mesh)
@@ -481,6 +487,8 @@ def main():
         help="golden case per weight dtype (bf16 | bf8); " "--chunked runs with the first",
     )
     ap.add_argument("--rand", type=int, nargs="*", default=[], help="random case: chunk lengths (slot 0)")
+    ap.add_argument("--sdpa-chunks", type=lambda v: tuple(int(t) for t in v.split(",")), nargs="*", default=[],
+                    help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
                     help="golden case per kernel path: digits prologue kernel, mask tiles[, bf8 tile mask] (11 = all kernels)")  # fmt: skip
