@@ -47,7 +47,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # sender bank bytes (two banks; X 4 KB pages, A 16 KB pages)
       "bank": int(os.environ.get("MAGI2_MRING_BANK", "32768")),
       # per-hop deals without a budget search (ring_x.RING["fast"] semantics): 0 = searched
-      "fast": int(os.environ.get("MAGI2_MRING_FAST", "0"))}  # fmt: skip
+      "fast": int(os.environ.get("MAGI2_MRING_FAST", "0")),
+      # timeline tests: the gate's event stamps per call into MR["stamps"] ([1, 128] uint32 per call, mring_gate.cpp)
+      "stamp": 0, "stamps": []}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -149,14 +151,20 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, r_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_local, xri, info, gu, dn, x_all, soff, slots, y, r2_all, cnt, ltab, buf, done, out]
+    stamp = None
+    if MR["stamp"]:
+        stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 128]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh,
+                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        io = io[:-1] + [stamp, out]
     c = expert_kernel.cfg()
-    key = ("mring", id(mesh), MR["ccols"], rc, MR["bank"], MR["fast"], hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
         hit = _PROGS[key] = _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c)
     mesh_prog, per_prog = hit
-    a = [t.buffer_address() for t in io]
+    a = [t.buffer_address() for t in io[:14]] + [out.buffer_address()]
+    st_addr = stamp.buffer_address() if stamp is not None else 0
     gate_noc = mesh.worker_core_from_logical_core(gate)
     for (_, prog), r in zip(mesh_prog, per_prog):
         k = prog.kernels
@@ -165,11 +173,13 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
         k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
         k[6].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
-        k[7].common_runtime_args = [a[7], *k[7].common_runtime_args[1:]]  # gate
+        k[7].common_runtime_args = [a[7], *k[7].common_runtime_args[1:11], st_addr]  # gate
     MR["calls"] += 1
     ttnn.generic_op(io, mesh_prog)
     ttnn.deallocate(x_local)
     ttnn.deallocate(y)
+    if stamp is not None:
+        MR["stamps"].append(stamp)
     return out
 
 
@@ -178,7 +188,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
 
     mesh = layout.mesh_device
     s_ring, links, sp_axis = layout.sp, layout.ccl_manager.num_links, layout.sp_axis
-    x_local, xri, info, gu, dn, x_all, soff, slots, y, r2_all, cnt, ltab, buf, done, out = io
+    x_local, xri, info, gu, dn, x_all, soff, slots, y, r2_all, cnt, ltab, buf, done = io[:14]
+    out = io[-1]
+    stamp = int(len(io) > 15)
     groups = hl * SLOTS
     inter = dn.shape[0] // groups
     nb, mt_max, xrows, wcost = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"]
@@ -305,7 +317,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     send_ct = acc(x_local) + acc(x_all) + acc(buf) + acc(out)
     gate_defines = [("MR_S", str(s_ring)), ("MR_L", str(links)), ("MR_RC", str(rc)), ("MR_NE", str(ne)),
                     ("MR_READY_X", str(SEM_X)), ("MR_READY_A", str(SEM_AF)), ("MR_YREADY", str(SEM_Y)),
-                    ("MR_YDONE", str(SEM_YDONE))]  # fmt: skip
+                    ("MR_YDONE", str(SEM_YDONE)), ("MR_STAMP", str(stamp))]  # fmt: skip
+    if stamp:
+        cbs.append(cb(2, 1, ttnn.uint32, 512, gate_cores))
     gate_noc = mesh.worker_core_from_logical_core(gate)
     corners = []
     for lo, hi in (((0, 0), (gx - 2, gy - 1)), ((gx - 1, 0), (gx - 1, gy - 2))):
@@ -347,7 +361,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
                 kd("compute_r2rs.cpp", cc, rc_compute_ct, [], rc_cfg, rc_defines),
                 kd("mring_send.cpp", send_cores, send_ct, [0] * 9, ttnn.WriterConfigDescriptor(), send_defines,
                    rt=send_rt),
-                kd("mring_gate.cpp", gate_cores, gate_ct, [0, *corners, gate_noc.x, gate_noc.y],
+                kd("mring_gate.cpp", gate_cores, gate_ct, [0, *corners, gate_noc.x, gate_noc.y, 0],
                    ttnn.ReaderConfigDescriptor(), gate_defines),
             ]  # fmt: skip
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)

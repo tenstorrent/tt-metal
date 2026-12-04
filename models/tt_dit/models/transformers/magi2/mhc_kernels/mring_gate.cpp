@@ -59,6 +59,23 @@ void kernel_main() {
         }
     };
 
+#ifndef MR_STAMP
+#define MR_STAMP 0
+#endif
+    // MR_STAMP (timeline tests): wall-clock stamps (get_timestamp_32b) of the events into a 128-word page of the
+    // stamp tensor (common arg 11): 0 start, 1 .. S - 1 X hop k arrived, 8 + k Y of hop k written, 16 + i forward
+    // part i arrived, 48 + i backward part i, 127 end
+#if MR_STAMP
+    cb_reserve_back(2, 1);
+    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(2));
+    for (uint32_t i = 0; i < 128; ++i) {
+        st[i] = 0;
+    }
+    st[0] = get_timestamp_32b();
+#define MR_ST(i) st[(i)] = get_timestamp_32b()
+#else
+#define MR_ST(i)
+#endif
     uint32_t kx = 1, ky = 0;
     uint32_t ka[2] = {0, 0};
     while (kx < S || ky < S || ka[0] < NAP || ka[1] < NAP) {
@@ -66,6 +83,7 @@ void kernel_main() {
         if (kx < S) {
             const uint32_t b0 = (0 * S + kx - 1) * L, b1 = (1 * S + kx - 1) * L;
             if (all_set(b0) && all_set(b1)) {
+                MR_ST(kx);
                 clear(b0);
                 clear(b1);
                 bump(MR_READY_X);
@@ -76,6 +94,7 @@ void kernel_main() {
             if (ka[d] < NAP) {
                 const uint32_t b = XW + (d * NAP + ka[d]) * L;
                 if (all_set(b)) {
+                    MR_ST(16 + 32 * d + ka[d]);
                     clear(b);
                     bump(MR_READY_A + d);
                     ++ka[d];
@@ -83,8 +102,16 @@ void kernel_main() {
             }
         }
         if (ky < S && *ydone >= NE * (ky + 1)) {
+            MR_ST(8 + ky);
             bump(MR_YREADY);
             ++ky;
         }
     }
+#if MR_STAMP
+    MR_ST(127);
+    const uint32_t st_addr = get_common_arg_val<uint32_t>(11);
+    const uint64_t dst = get_noc_addr_from_bank_id<true>(0, st_addr);  // page 0 of a one-page DRAM tensor (bank 0)
+    noc_async_write(reinterpret_cast<uint32_t>(st), dst, 512);
+    noc_async_write_barrier();
+#endif
 }

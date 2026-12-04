@@ -1150,6 +1150,37 @@ def test_moe_r2_step_time(mesh_device):
         res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
         outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
         logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+    # a70 s23: the moe_ring hop timeline: one more step of the last mring config with the gate's event stamps (per MoE
+    # call and device: X hop k arrived, hop k's y written, accumulator parts arrived, end; us at 1.35 GHz from the
+    # gate's start), medians / max over devices and MoE layers
+    mr_names = [nm for nm in ab.split(",") if "mring" in nm]
+    if mr_names and mr_names[-1] in outs:
+        from models.tt_dit.models.transformers.magi2 import moe_ring as mrst
+
+        mrst.MR["on"], mrst.MR["stamp"], mrst.MR["stamps"] = True, 1, []
+        try:
+            step()
+            rows_st = []
+            for t in mrst.MR["stamps"]:
+                v = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).to(torch.int64)
+                v = v.reshape(-1, 128) & 0xFFFFFFFF
+                rows_st.append((v - v[:, :1]) % (1 << 32))
+                ttnn.deallocate(t)
+            st = torch.cat(rows_st).double() / 1350.0  # [calls * devices, 128] us
+            nap = 8 * mrst.MR["parts"]
+            ev = {"x_arrived": list(range(1, 8)), "y_written": list(range(8, 16)),
+                  "a_fwd_arrived": list(range(16, 16 + nap)), "a_bwd_arrived": list(range(48, 48 + nap)), "end": [127]}
+            tl = {}
+            for k_, idx in ev.items():
+                tl[k_ + "_median_us"] = [round(float(st[:, i].median()), 1) for i in idx]
+                tl[k_ + "_max_us"] = [round(float(st[:, i].max()), 1) for i in idx]
+            tl["calls_x_devices"] = int(st.shape[0])
+            res["mring_timeline"] = tl
+            logger.info(f"R2 AB mring timeline {json.dumps(tl)}")
+        except Exception as e:  # noqa: BLE001 - diagnostics only
+            res["mring_timeline_error"] = f"{type(e).__name__}: {e}"
+            logger.warning(f"mring timeline failed: {res['mring_timeline_error']}")
+        mrst.MR["stamp"], mrst.MR["stamps"], mrst.MR["on"] = 0, [], False
     # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
     from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod2, ring_x as rxmod2
 
