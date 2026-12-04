@@ -74,7 +74,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // num_faces 4 is 32x32, 2 is face_r_dim x 32, 1 is 16x16.
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, tilize_num_faces);
-    _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /* ct_dim */, tensor_shape);
+    _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /*ct_dim*/, tensor_shape);
 
     drain_cfg_writes();
 

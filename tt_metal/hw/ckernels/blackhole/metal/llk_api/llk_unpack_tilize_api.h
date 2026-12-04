@@ -52,13 +52,6 @@ inline void llk_unpack_tilize_impl(
 }
 
 // Old-argument forms, kept for the experimental/2_0 callers and kernels outside this repo.
-// A narrow tile is one face wide; otherwise the flat face count maps as in make_tensor_shape_from_legacy.
-inline ckernel::TensorShape tensor_shape_from_legacy_tilize(
-    const std::uint32_t face_r_dim, const bool narrow_tile, const std::uint32_t num_faces) {
-    return narrow_tile ? ckernel::make_tensor_shape(face_r_dim, ckernel::MAX_FACE_C_DIM, num_faces, 1)
-                       : ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
-}
-
 inline void llk_unpack_tilize_init_impl(
     const std::uint32_t src_format,
     const std::uint32_t dst_format,
@@ -67,7 +60,7 @@ inline void llk_unpack_tilize_init_impl(
     const bool narrow_tile,
     const std::uint32_t num_faces) {
     llk_unpack_tilize_init_impl(
-        src_format, dst_format, ct_dim, tensor_shape_from_legacy_tilize(face_r_dim, narrow_tile, num_faces));
+        src_format, dst_format, ct_dim, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 }
 
 inline void llk_unpack_tilize_impl(
@@ -83,7 +76,7 @@ inline void llk_unpack_tilize_impl(
         tile_index,
         src_format,
         dst_format,
-        tensor_shape_from_legacy_tilize(face_r_dim, narrow_tile, num_faces));
+        ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 }
 
 /**
