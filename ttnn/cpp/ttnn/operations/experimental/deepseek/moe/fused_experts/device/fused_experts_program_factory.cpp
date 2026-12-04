@@ -698,7 +698,13 @@ ProgramDescriptor build_program_descriptor(
     // input tile is one it takes ({1, 2, 4, 8} x 32); taller batch tiles keep matmul_tiles at HiFi4 in
     // fp32 DEST. custom_mm unpacks in0 face by face at a plain datum stride, so the down matmul's
     // activation must then be bf16 -- at those heights no bigger than bf8 at 1 row, under 2x at 8.
-    const bool expert_custom_mm = device->arch() == tt::ARCH::BLACKHOLE && input_df == tt::DataFormat::Float16_b &&
+    // Wormhole runs the Wormhole custom_mm port (no split accumulators) the same way; TT_FUSED_EXPERTS_WH_CUSTOM_MM=0
+    // keeps matmul_tiles there.
+    const char* wh_custom_mm_env = std::getenv("TT_FUSED_EXPERTS_WH_CUSTOM_MM");
+    const bool custom_mm_arch =
+        device->arch() == tt::ARCH::BLACKHOLE ||
+        (device->arch() == tt::ARCH::WORMHOLE_B0 && !(wh_custom_mm_env != nullptr && wh_custom_mm_env[0] == '0'));
+    const bool expert_custom_mm = custom_mm_arch && input_df == tt::DataFormat::Float16_b &&
                                   (input_tile_h == 1 || input_tile_h == 2 || input_tile_h == 4 || input_tile_h == 8);
     const tt::DataFormat act_df = expert_custom_mm ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b;
     const uint32_t act_tile_bytes = input_tile.get_tile_size(act_df);
@@ -786,10 +792,9 @@ ProgramDescriptor build_program_descriptor(
     // path indexes S shards; custom_mm (Blackhole), whose grid always fits S == 1, and the fused all-reduce /
     // persistent epilogues (6-expert path) are left on one shard per core.
     TT_FATAL(
-        parallel_experts || shards_per_core == 1u ||
-            (!expert_custom_mm && all_reduce == nullptr && serial_out_tiles <= 4u),
-        "fused_experts: {} down shards per core (H = {} on a {}x{} grid) need the fp32 matmul_tiles path without a "
-        "fused all-reduce, and at most 4 output tiles per core",
+        parallel_experts || shards_per_core == 1u || (all_reduce == nullptr && serial_out_tiles <= 4u),
+        "fused_experts: {} down shards per core (H = {} on a {}x{} grid) need no fused all-reduce, and at most 4 "
+        "output tiles per core (custom_mm runs one block per shard)",
         shards_per_core,
         num_weight_shards * kOutTilesPerCore * tt::constants::TILE_WIDTH,
         grid.x,
@@ -946,6 +951,25 @@ ProgramDescriptor build_program_descriptor(
                                           (kSharedSplit - 1u) * kOutTilesPerCore * out_tile_bytes <= wtmp_cb_bytes
                                       ? kSharedSplit
                                       : 1u;
+
+    // The serial path's gate_up, K-split: with fewer SwiGLU producers than cores (a TP-sliced I: 8 of 48 at TP8),
+    // producer p's [K, 2] slice is read and multiplied in kspl K-parts by cores p, p + P, ..., p + (kspl - 1) P;
+    // parts past the first send their fp32 [gate | up] partial into the producer's cb_kpart (two expert slots, opened
+    // per expert on sem_kfree, counted on sem_kpart), which its compute adds before the SwiGLU. A producer alone
+    // multiplies the whole K=H at ~14 us per expert (32-row tiles at TP8): ~60% of the op.
+    // TT_FUSED_EXPERTS_KSPLIT=1 turns it off; a number caps it.
+    uint32_t kspl = 1u;
+    if (!parallel_experts && persistent == nullptr && all_reduce == nullptr && !shared_slot && num_producers > 0u &&
+        swiglu_tiles_per_core == 1u) {
+        kspl = serial_cores / num_producers;
+        if (const char* env = std::getenv("TT_FUSED_EXPERTS_KSPLIT")) {
+            kspl = std::min<uint32_t>(kspl, static_cast<uint32_t>(std::max(1, std::atoi(env))));
+        }
+        while (kspl > 1u &&
+               (k_tiles % kspl != 0u || (k_tiles / kspl) * 2u * swiglu_tiles_per_core > gate_up_reserve_tiles)) {
+            --kspl;
+        }
+    }
 
     // Only the current block's down slices can be prefetched: compute consumes them in block order,
     // so going past the block would stall the reader before its next gather.
@@ -1301,6 +1325,31 @@ ProgramDescriptor build_program_descriptor(
         }}},
     });
 
+    // The gate_up K-split's partials on a producer (see kspl): two expert slots of kspl - 1 [gate | up] fp32 parts.
+    constexpr uint32_t cb_kpart = CBIndex::c_24;
+    constexpr uint32_t sem_kpart_id = 7;
+    constexpr uint32_t sem_kfree_id = 8;
+    if (kspl > 1u) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 2u * (kspl - 1u) * 2u * swiglu_tiles_per_core * mm_tile_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = cb_kpart,
+                .data_format = mm_df,
+                .page_size = mm_tile_bytes,
+                .tile = input_tile_desc,
+            }}},
+        });
+        for (uint32_t id : {sem_kpart_id, sem_kfree_id}) {
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = id,
+                .core_type = CoreType::WORKER,
+                .core_ranges = all_cores,
+                .initial_value = 0,
+            });
+        }
+    }
+
     constexpr uint32_t cb_reduce = CBIndex::c_11;
     desc.cbs.push_back(CBDescriptor{
         .total_size = reduce_cb_bytes,
@@ -1576,6 +1625,17 @@ ProgramDescriptor build_program_descriptor(
         }
         return (pos % index_stride) * (index_cores / index_stride) + pos / index_stride;
     };
+    // index -> logical core (the K-split's peers)
+    std::vector<CoreCoord> core_of_index(index_cores);
+    for (uint32_t x = 0; x < GRID_X; ++x) {
+        for (uint32_t y = 0; y < GRID_Y; ++y) {
+            const CoreCoord c{x, y};
+            const uint32_t i = core_index_for(c);
+            if (i < index_cores) {
+                core_of_index[i] = c;
+            }
+        }
+    }
     // The core's down slot within its expert group, which picks its H shards: the group's bottom 2x8
     // (column-major, as core_index_for) on the 6-expert path, kNoDownShard for a 9th-row core. The
     // serial path's down shard is the core index itself.
@@ -2285,6 +2345,16 @@ ProgramDescriptor build_program_descriptor(
                     device->worker_core_from_logical_core(CoreCoord{peer_idx / GRID_Y, peer_idx % GRID_Y});
                 writer_args.push_back(static_cast<uint32_t>(peer_noc.x));
                 writer_args.push_back(static_cast<uint32_t>(peer_noc.y));
+                // The gate_up K-split's peers (see kspl): a producer's kspl - 1 helpers, or a helper's producer.
+                if (kspl > 1u) {
+                    for (uint32_t q = 1; q < kspl; ++q) {
+                        const uint32_t peer =
+                            idx < num_producers ? idx + q * num_producers : (q == 1u ? idx % num_producers : idx);
+                        const auto noc = device->worker_core_from_logical_core(core_of_index.at(peer));
+                        writer_args.push_back(static_cast<uint32_t>(noc.x));
+                        writer_args.push_back(static_cast<uint32_t>(noc.y));
+                    }
+                }
                 // Several experts per group: the folder of each of this down slot's H-slices s, group s's core of the
                 // slot (same row, the group's same column).
                 if (group_experts > 1u) {
@@ -2980,6 +3050,11 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_CB_WTMP", std::to_string(static_cast<uint32_t>(cb_wtmp)));
         kernel.defines.emplace_back("FE_CB_ACC", std::to_string(static_cast<uint32_t>(cb_acc)));
         kernel.defines.emplace_back("FE_ROUTED_SPLIT", std::to_string(routed_split) + "u");
+        kernel.defines.emplace_back("FE_KSPLIT", std::to_string(kspl) + "u");
+        kernel.defines.emplace_back("FE_CB_KPART", std::to_string(static_cast<uint32_t>(cb_kpart)));
+        kernel.defines.emplace_back("FE_CB_MM", std::to_string(static_cast<uint32_t>(cb_mm)));
+        kernel.defines.emplace_back("FE_SEM_KPART", std::to_string(sem_kpart_id));
+        kernel.defines.emplace_back("FE_SEM_KFREE", std::to_string(sem_kfree_id));
         kernel.defines.emplace_back("FE_GROUP_EXPERTS", std::to_string(group_experts) + "u");
         kernel.defines.emplace_back("FE_SEM_WEIGHTS", std::to_string(sem_weights_id));
         kernel.defines.emplace_back("FE_PARTNER_BASE", std::to_string(partner_base) + "u");

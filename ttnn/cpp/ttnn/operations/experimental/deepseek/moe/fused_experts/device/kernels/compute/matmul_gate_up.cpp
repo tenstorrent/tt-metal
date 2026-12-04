@@ -21,6 +21,12 @@
 #ifndef FE_SHARED_SPLIT
 #define FE_SHARED_SPLIT 1u
 #endif
+// The serial path's gate_up K-split (see the program factory's kspl): 1 = off. Core p + s * num_producers multiplies
+// K-part s of producer p's [gate | up] slice; parts past the first send it (cb_mm, fp32) into the producer's
+// FE_CB_KPART, which the producer adds onto its own before the SwiGLU.
+#ifndef FE_KSPLIT
+#define FE_KSPLIT 1u
+#endif
 // The routed gate_up's K-split (see the program factory's routed_split): 1 = off.
 #ifndef FE_ROUTED_SPLIT
 #define FE_ROUTED_SPLIT 1u
@@ -187,8 +193,10 @@ void kernel_main() {
 #if defined(FE_PERSISTENT)
     const bool uses_input = true;
 #else
-    const bool uses_input = swiglu_core || shared_core || shared_split_core || routed_partner;
+    const bool uses_input = swiglu_core || shared_core || shared_split_core || routed_partner ||
+                            (FE_KSPLIT > 1u && core_index < FE_KSPLIT * num_producers);
 #endif
+    const bool kpart_core = FE_KSPLIT > 1u && num_expert_groups == 1 && core_index < FE_KSPLIT * num_producers;
 
     constexpr uint32_t kOutTilesPerCore = 2;
     // This core's share of the SwiGLU I dim, and the gate|up tile-column width of its gate_up
@@ -299,6 +307,7 @@ void kernel_main() {
         CircularBuffer wtmp_cb(cb_wtmp_id);
         // Activation x is broadcast once and reused for every expert's gate_up matmul, in every block.
         if (uses_input) {
+            DeviceZoneScopedN("FE_C_IN_WAIT");
             in_cb.wait_front(k_tiles);
         }
 
@@ -1037,38 +1046,28 @@ void kernel_main() {
                 // expert's 2-tile activation slice is pushed to cb_out for the writer to scatter to the
                 // leader.
                 // ===============================================================================
-                if (swiglu_core) {
+                if (swiglu_core || kpart_core) {
                     for (uint32_t j = 0; j < block_experts; ++j) {
-#ifdef FE_CUSTOM_MM
-                        // gate -> dst [0, swiglu_tiles), up -> dst [swiglu_tiles, kShardTileCols) in one
-                        // custom_mm over the row-major slice, chained over the K-pieces.
-                        reconfig_full_operand(cb_weights_id, cb_input_id);
-                        pack_reconfig_data_format(cb_mm_id);
-                        custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
-                            cb_input_id, cb_weights_id, cb_mm_id, kShardTileCols);
-                        mm_cb.reserve_back(kShardTileCols);
-                        tile_regs_acquire();
-                        for (uint32_t p = 0; p < kGateUpPieces; ++p) {
+                        {
+                            DeviceZoneScopedN("FE_C_S_GU");
+#if FE_KSPLIT > 1
+                            // This core's K-part of the producer's [gate | up] slice -> cb_mm (fp32).
+                            constexpr uint32_t kPartK = k_tiles / FE_KSPLIT;
+                            static_assert(kPartK * FE_KSPLIT == k_tiles, "whole K tiles per part");
+                            static_assert(
+                                kPartK * kShardTileCols <= gate_up_reserve_tiles, "a K-part fits one reserve");
+                            const uint32_t k0 = (core_index / num_producers) * kPartK;
                             w_cb.wait_front(gate_up_reserve_tiles);
-                            if (p + 1 == kGateUpPieces) {
-                                custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
-                                    cb_input_id, cb_weights_id, p * kPieceK, 0, 0, kPieceK, kShardTileCols);
-                            } else {
-                                custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, false>(
-                                    cb_input_id, cb_weights_id, p * kPieceK, 0, 0, kPieceK, kShardTileCols);
-                            }
-                            w_cb.pop_front(gate_up_reserve_tiles);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        for (uint32_t n = 0; n < kShardTileCols; ++n) {
-                            pack_tile<true>(n, cb_mm_id, n);
-                        }
-                        tile_regs_release();
-                        mm_cb.push_back(kShardTileCols);
+#ifdef FE_CUSTOM_MM
+                            reconfig_full_operand(cb_weights_id, cb_input_id);
+                            pack_reconfig_data_format(cb_mm_id);
+                            custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
+                                cb_input_id, cb_weights_id, cb_mm_id, kShardTileCols);
+                            mm_cb.reserve_back(kShardTileCols);
+                            tile_regs_acquire();
+                            custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
+                                cb_input_id, cb_weights_id, k0, 0, 0, kPartK, kShardTileCols);
 #else
-                        if constexpr (kGateUpPieces > 1) {
-                            // gate -> dst n, up -> dst swiglu_tiles + n, summed over the slice's K-pieces.
 #ifdef FE_GU_BLOCK
                             matmul_block_init(cb_input_id, cb_weights_id, 0, kShardTileCols, 1, k_tiles);
 #else
@@ -1077,38 +1076,54 @@ void kernel_main() {
                             reconfig_full_operand(cb_weights_id, cb_input_id);
                             pack_reconfig_data_format(cb_mm_id);
                             mm_cb.reserve_back(kShardTileCols);
-
+                            tile_regs_acquire();
+#ifdef FE_GU_BLOCK
+                            matmul_block_k(
+                                cb_input_id,
+                                cb_weights_id,
+                                k0,
+                                0,
+                                0,
+                                false,
+                                kShardTileCols,
+                                1,
+                                k_tiles,
+                                kPartK,
+                                kShardTileCols);
+#else
+                            for (uint32_t k = 0; k < kPartK; ++k) {
+                                for (uint32_t n = 0; n < kShardTileCols; ++n) {
+                                    matmul_tiles(cb_input_id, cb_weights_id, k0 + k, k * kShardTileCols + n, n);
+                                }
+                            }
+#endif
+#endif  // FE_CUSTOM_MM
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            for (uint32_t n = 0; n < kShardTileCols; ++n) {
+                                pack_tile<true>(n, cb_mm_id, n);
+                            }
+                            tile_regs_release();
+                            mm_cb.push_back(kShardTileCols);
+                            w_cb.pop_front(gate_up_reserve_tiles);
+#elif defined(FE_CUSTOM_MM)
+                            // gate -> dst [0, swiglu_tiles), up -> dst [swiglu_tiles, kShardTileCols) in one
+                            // custom_mm over the row-major slice, chained over the K-pieces.
+                            reconfig_full_operand(cb_weights_id, cb_input_id);
+                            pack_reconfig_data_format(cb_mm_id);
+                            custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
+                                cb_input_id, cb_weights_id, cb_mm_id, kShardTileCols);
+                            mm_cb.reserve_back(kShardTileCols);
                             tile_regs_acquire();
                             for (uint32_t p = 0; p < kGateUpPieces; ++p) {
                                 w_cb.wait_front(gate_up_reserve_tiles);
-#ifdef FE_GU_BLOCK
-                                // the piece's [gate | up] tile rows as one block run (dst n gate, swiglu_tiles + n up)
-                                matmul_block_k(
-                                    cb_input_id,
-                                    cb_weights_id,
-                                    p * kPieceK,
-                                    0,
-                                    0,
-                                    false,
-                                    kShardTileCols,
-                                    1,
-                                    k_tiles,
-                                    kPieceK,
-                                    kShardTileCols);
-#else
-                                for (uint32_t k = 0; k < kPieceK; ++k) {
-                                    for (uint32_t n = 0; n < swiglu_tiles; ++n) {
-                                        matmul_tiles(
-                                            cb_input_id, cb_weights_id, p * kPieceK + k, k * kShardTileCols + n, n);
-                                        matmul_tiles(
-                                            cb_input_id,
-                                            cb_weights_id,
-                                            p * kPieceK + k,
-                                            k * kShardTileCols + swiglu_tiles + n,
-                                            swiglu_tiles + n);
-                                    }
+                                if (p + 1 == kGateUpPieces) {
+                                    custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
+                                        cb_input_id, cb_weights_id, p * kPieceK, 0, 0, kPieceK, kShardTileCols);
+                                } else {
+                                    custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, false>(
+                                        cb_input_id, cb_weights_id, p * kPieceK, 0, 0, kPieceK, kShardTileCols);
                                 }
-#endif
                                 w_cb.pop_front(gate_up_reserve_tiles);
                             }
                             tile_regs_commit();
@@ -1118,81 +1133,138 @@ void kernel_main() {
                             }
                             tile_regs_release();
                             mm_cb.push_back(kShardTileCols);
-                        } else {
-                            w_cb.wait_front(gate_up_reserve_tiles);
+#else
+                            if constexpr (kGateUpPieces > 1) {
+                                // gate -> dst n, up -> dst swiglu_tiles + n, summed over the slice's K-pieces.
+#ifdef FE_GU_BLOCK
+                                matmul_block_init(cb_input_id, cb_weights_id, 0, kShardTileCols, 1, k_tiles);
+#else
+                                matmul_init(cb_input_id, cb_weights_id);
+#endif
+                                reconfig_full_operand(cb_weights_id, cb_input_id);
+                                pack_reconfig_data_format(cb_mm_id);
+                                mm_cb.reserve_back(kShardTileCols);
 
-                            // ---- gate + up matmul -> cb_mm (gate tiles 0,1; up tiles 2,3). ----
-                            matmul_init(cb_input_id, cb_weights_id);
-                            // reconfig_full_operand (not reconfig_data_format): iteration j>0 leaves SrcA
-                            // configured for cb_mm (face_r_dim = input_tile_h, tiny for tile_h < 16) after
-                            // SwiGLU's srca reload, so we must reprogram face geometry AND format when we
-                            // put SrcA back on cb_weights (face_r_dim = 16). reconfig_data_format alone
-                            // leaves face geometry unchanged and would silently unpack the 32x32 weight
-                            // tile as if it were 1x32.
-                            reconfig_full_operand(cb_weights_id, cb_input_id);
-                            pack_reconfig_data_format(cb_mm_id);
-                            mm_cb.reserve_back(kShardTileCols);
+                                tile_regs_acquire();
+                                for (uint32_t p = 0; p < kGateUpPieces; ++p) {
+                                    w_cb.wait_front(gate_up_reserve_tiles);
+#ifdef FE_GU_BLOCK
+                                    // the piece's [gate | up] tile rows as one block run (dst n gate, swiglu_tiles + n
+                                    // up)
+                                    matmul_block_k(
+                                        cb_input_id,
+                                        cb_weights_id,
+                                        p * kPieceK,
+                                        0,
+                                        0,
+                                        false,
+                                        kShardTileCols,
+                                        1,
+                                        k_tiles,
+                                        kPieceK,
+                                        kShardTileCols);
+#else
+                                    for (uint32_t k = 0; k < kPieceK; ++k) {
+                                        for (uint32_t n = 0; n < swiglu_tiles; ++n) {
+                                            matmul_tiles(
+                                                cb_input_id, cb_weights_id, p * kPieceK + k, k * kShardTileCols + n, n);
+                                            matmul_tiles(
+                                                cb_input_id,
+                                                cb_weights_id,
+                                                p * kPieceK + k,
+                                                k * kShardTileCols + swiglu_tiles + n,
+                                                swiglu_tiles + n);
+                                        }
+                                    }
+#endif
+                                    w_cb.pop_front(gate_up_reserve_tiles);
+                                }
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t n = 0; n < kShardTileCols; ++n) {
+                                    pack_tile<true>(n, cb_mm_id, n);
+                                }
+                                tile_regs_release();
+                                mm_cb.push_back(kShardTileCols);
+                            } else {
+                                w_cb.wait_front(gate_up_reserve_tiles);
+
+                                // ---- gate + up matmul -> cb_mm (gate tiles 0,1; up tiles 2,3). ----
+                                matmul_init(cb_input_id, cb_weights_id);
+                                // reconfig_full_operand (not reconfig_data_format): iteration j>0 leaves SrcA
+                                // configured for cb_mm (face_r_dim = input_tile_h, tiny for tile_h < 16) after
+                                // SwiGLU's srca reload, so we must reprogram face geometry AND format when we
+                                // put SrcA back on cb_weights (face_r_dim = 16). reconfig_data_format alone
+                                // leaves face geometry unchanged and would silently unpack the 32x32 weight
+                                // tile as if it were 1x32.
+                                reconfig_full_operand(cb_weights_id, cb_input_id);
+                                pack_reconfig_data_format(cb_mm_id);
+                                mm_cb.reserve_back(kShardTileCols);
 
 #ifdef FE_GU_BLOCK
-                            // gate | up of every K step in one block run: dst n gate, dst swiglu_tiles + n up
-                            matmul_block_init(cb_input_id, cb_weights_id, 0, kShardTileCols, 1, k_tiles);
-                            reconfig_full_operand(cb_weights_id, cb_input_id);
-                            tile_regs_acquire();
-                            matmul_block_k(
-                                cb_input_id,
-                                cb_weights_id,
-                                0,
-                                0,
-                                0,
-                                false,
-                                kShardTileCols,
-                                1,
-                                k_tiles,
-                                k_tiles,
-                                kShardTileCols);
-                            tile_regs_commit();
-                            tile_regs_wait();
-                            for (uint32_t n = 0; n < kShardTileCols; ++n) {
-                                pack_tile<true>(n, cb_mm_id, n);
-                            }
-                            tile_regs_release();
+                                // gate | up of every K step in one block run: dst n gate, dst swiglu_tiles + n up
+                                matmul_block_init(cb_input_id, cb_weights_id, 0, kShardTileCols, 1, k_tiles);
+                                reconfig_full_operand(cb_weights_id, cb_input_id);
+                                tile_regs_acquire();
+                                matmul_block_k(
+                                    cb_input_id,
+                                    cb_weights_id,
+                                    0,
+                                    0,
+                                    0,
+                                    false,
+                                    kShardTileCols,
+                                    1,
+                                    k_tiles,
+                                    k_tiles,
+                                    kShardTileCols);
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t n = 0; n < kShardTileCols; ++n) {
+                                    pack_tile<true>(n, cb_mm_id, n);
+                                }
+                                tile_regs_release();
 #else
-                            // gate (weight tile (k, n) at k*kShardTileCols + n) -> dst n -> cb_mm n
-                            tile_regs_acquire();
-                            for (uint32_t n = 0; n < swiglu_tiles; ++n) {
-                                for (uint32_t k = 0; k < k_tiles; ++k) {
-                                    matmul_tiles(cb_input_id, cb_weights_id, k, k * kShardTileCols + n, n);
+                                // gate (weight tile (k, n) at k*kShardTileCols + n) -> dst n -> cb_mm n
+                                tile_regs_acquire();
+                                for (uint32_t n = 0; n < swiglu_tiles; ++n) {
+                                    for (uint32_t k = 0; k < k_tiles; ++k) {
+                                        matmul_tiles(cb_input_id, cb_weights_id, k, k * kShardTileCols + n, n);
+                                    }
                                 }
-                            }
-                            tile_regs_commit();
-                            tile_regs_wait();
-                            for (uint32_t n = 0; n < swiglu_tiles; ++n) {
-                                pack_tile<true>(n, cb_mm_id, n);
-                            }
-                            tile_regs_release();
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t n = 0; n < swiglu_tiles; ++n) {
+                                    pack_tile<true>(n, cb_mm_id, n);
+                                }
+                                tile_regs_release();
 
-                            // up (weight tile (k, n) at k*kShardTileCols + swiglu_tiles + n) -> dst n
-                            //    -> cb_mm swiglu_tiles + n
-                            tile_regs_acquire();
-                            for (uint32_t n = 0; n < swiglu_tiles; ++n) {
-                                for (uint32_t k = 0; k < k_tiles; ++k) {
-                                    matmul_tiles(
-                                        cb_input_id, cb_weights_id, k, k * kShardTileCols + swiglu_tiles + n, n);
+                                // up (weight tile (k, n) at k*kShardTileCols + swiglu_tiles + n) -> dst n
+                                //    -> cb_mm swiglu_tiles + n
+                                tile_regs_acquire();
+                                for (uint32_t n = 0; n < swiglu_tiles; ++n) {
+                                    for (uint32_t k = 0; k < k_tiles; ++k) {
+                                        matmul_tiles(
+                                            cb_input_id, cb_weights_id, k, k * kShardTileCols + swiglu_tiles + n, n);
+                                    }
                                 }
-                            }
-                            tile_regs_commit();
-                            tile_regs_wait();
-                            for (uint32_t n = 0; n < swiglu_tiles; ++n) {
-                                pack_tile<true>(n, cb_mm_id, swiglu_tiles + n);
-                            }
-                            tile_regs_release();
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t n = 0; n < swiglu_tiles; ++n) {
+                                    pack_tile<true>(n, cb_mm_id, swiglu_tiles + n);
+                                }
+                                tile_regs_release();
 #endif
 
-                            mm_cb.push_back(kShardTileCols);
-                            w_cb.pop_front(gate_up_reserve_tiles);
+                                mm_cb.push_back(kShardTileCols);
+                                w_cb.pop_front(gate_up_reserve_tiles);
+                            }
+#endif
                         }
-#endif
-
+                        if (!swiglu_core) {
+                            continue;  // a K-part helper: its writer sends cb_mm to the producer
+                        }
+                        DeviceZoneScopedN("FE_C_S_SWIGLU");
                         // ---- SwiGLU: cb_mm (gate | up) -> cb_out (swiglu_tiles tiles). ----
                         mm_cb.wait_front(kShardTileCols);
                         copy_init(cb_mm_id);
@@ -1209,6 +1281,23 @@ void kernel_main() {
                         for (uint32_t n = 0; n < kShardTileCols; ++n) {
                             copy_tile(cb_mm_id, n, n);
                         }
+#if FE_KSPLIT > 1
+                        {
+                            // The other K-parts' [gate | up] partials, onto this one's.
+                            constexpr uint32_t kParts = FE_KSPLIT - 1u;
+                            CircularBuffer kpart_cb(FE_CB_KPART);
+                            kpart_cb.wait_front(kParts * kShardTileCols);
+                            reconfig_full_operand_srcb(FE_CB_KPART);
+                            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(FE_CB_KPART);
+                            for (uint32_t q = 0; q < kParts; ++q) {
+                                for (uint32_t n = 0; n < kShardTileCols; ++n) {
+                                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                                        FE_CB_KPART, q * kShardTileCols + n, n);
+                                }
+                            }
+                            kpart_cb.pop_front(kParts * kShardTileCols);
+                        }
+#endif
 
                         // gate = silu(clamp(gate, max = limit))
                         clamp_tile_init();
@@ -1261,52 +1350,72 @@ void kernel_main() {
                 // (n / 2) * (2 * i_tiles) + 2k + n % 2 (== 2k + n at S == 1). The 2S tiles share one DEST acquire.
                 constexpr uint32_t kSerialOut = shards_per_core * kOutTilesPerCore;
                 const uint32_t block_act_tiles = block_experts * i_tiles;
-                act_cb.wait_front(block_act_tiles);
-                rscalar_cb.wait_front(block_experts);
+                {
+                    DeviceZoneScopedN("FE_C_S_ACT_WAIT");
+                    act_cb.wait_front(block_act_tiles);
+                    rscalar_cb.wait_front(block_experts);
+                }
 
                 for (uint32_t j = 0; j < block_experts; ++j) {
                     const uint32_t act_base = j * i_tiles;  // first activation tile of this block's expert j
-                    down_w_cb.wait_front(down_reserve_tiles);
+                    {
+                        DeviceZoneScopedN("FE_C_S_DW_WAIT");
+                        down_w_cb.wait_front(down_reserve_tiles);
+                    }
+                    {
+                        DeviceZoneScopedN("FE_C_S_DOWN");
 
-                    // ---- down matmul -> cb_mm staging (reuses the dead Phase-1 gate_up staging buffer). ----
+                        // ---- down matmul -> cb_mm staging (reuses the dead Phase-1 gate_up staging buffer). ----
 #ifdef FE_CUSTOM_MM
-                    reconfig_full_operand(cb_down_w_id, cb_act_id);
-                    pack_reconfig_data_format(cb_mm_id);
-                    custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
-                        cb_act_id, cb_down_w_id, cb_mm_id, kOutTilesPerCore);
-                    mm_cb.reserve_back(kSerialOut);  // == kOutTilesPerCore: custom_mm runs S == 1 only
+                        reconfig_full_operand(cb_down_w_id, cb_act_id);
+                        pack_reconfig_data_format(cb_mm_id);
+                        custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
+                            cb_act_id, cb_down_w_id, cb_mm_id, kOutTilesPerCore);
+                        mm_cb.reserve_back(kSerialOut);
 
-                    tile_regs_acquire();
-                    custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
-                        cb_act_id, cb_down_w_id, act_base, 0, 0, i_tiles, kOutTilesPerCore);
-#else
-                    matmul_init(cb_act_id, cb_down_w_id);
-                    // reconfig_full_operand: SrcA moves from cb_mm (face_r_dim = input_tile_h) back to
-                    // cb_down_w (face_r_dim=16). SrcB stays face_r_dim = input_tile_h (cb_input ->
-                    // cb_act, same tile shape). SrcA's face geometry changes, so plain
-                    // reconfig_data_format would keep the old face_r_dim in the unpacker.
-                    reconfig_full_operand(cb_down_w_id, cb_act_id);
-                    pack_reconfig_data_format(cb_mm_id);
-                    mm_cb.reserve_back(kSerialOut);
-
-                    tile_regs_acquire();
-                    for (uint32_t n = 0; n < kSerialOut; ++n) {
-                        const uint32_t w_base =
-                            (n / kOutTilesPerCore) * (i_tiles * kOutTilesPerCore) + n % kOutTilesPerCore;
-                        for (uint32_t k = 0; k < i_tiles; ++k) {
-                            matmul_tiles(cb_act_id, cb_down_w_id, act_base + k, w_base + k * kOutTilesPerCore, n);
+                        tile_regs_acquire();
+                        // One block per down shard of this core: shard s's [I, 64] tiles from s * i_tiles * 2, its two
+                        // output tiles at DEST 2s.
+                        for (uint32_t sh = 0; sh < shards_per_core; ++sh) {
+                            custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
+                                cb_act_id,
+                                cb_down_w_id,
+                                act_base,
+                                sh * i_tiles * kOutTilesPerCore,
+                                sh * kOutTilesPerCore,
+                                i_tiles,
+                                kOutTilesPerCore);
                         }
-                    }
-#endif
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t n = 0; n < kSerialOut; ++n) {
-                        pack_tile(n, cb_mm_id);
-                    }
-                    tile_regs_release();
+#else
+                        matmul_init(cb_act_id, cb_down_w_id);
+                        // reconfig_full_operand: SrcA moves from cb_mm (face_r_dim = input_tile_h) back to
+                        // cb_down_w (face_r_dim=16). SrcB stays face_r_dim = input_tile_h (cb_input ->
+                        // cb_act, same tile shape). SrcA's face geometry changes, so plain
+                        // reconfig_data_format would keep the old face_r_dim in the unpacker.
+                        reconfig_full_operand(cb_down_w_id, cb_act_id);
+                        pack_reconfig_data_format(cb_mm_id);
+                        mm_cb.reserve_back(kSerialOut);
 
-                    mm_cb.push_back(kSerialOut);
-                    down_w_cb.pop_front(down_reserve_tiles);
+                        tile_regs_acquire();
+                        for (uint32_t n = 0; n < kSerialOut; ++n) {
+                            const uint32_t w_base =
+                                (n / kOutTilesPerCore) * (i_tiles * kOutTilesPerCore) + n % kOutTilesPerCore;
+                            for (uint32_t k = 0; k < i_tiles; ++k) {
+                                matmul_tiles(cb_act_id, cb_down_w_id, act_base + k, w_base + k * kOutTilesPerCore, n);
+                            }
+                        }
+#endif
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t n = 0; n < kSerialOut; ++n) {
+                            pack_tile(n, cb_mm_id);
+                        }
+                        tile_regs_release();
+
+                        mm_cb.push_back(kSerialOut);
+                        down_w_cb.pop_front(down_reserve_tiles);
+                    }
+                    DeviceZoneScopedN("FE_C_S_WACC");
 
                     // The accumulation spans every block, so what matters is an expert's position in the whole
                     // selection, not in its block.
