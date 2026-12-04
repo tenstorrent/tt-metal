@@ -155,7 +155,8 @@ class _Glue2(Stage):
 
     def tensors(self):
         pl = self.pl
-        return [pl.ring, pl.wt, pl.gdbg, pl.step, pl.stream.r, pl.stream.mm, pl.kland, pl.vland]
+        return [t for t in (pl.ring, pl.wt, pl.gdbg, pl.step, pl.stream.r, pl.stream.mm, pl.kland, pl.vland)
+                if t is not None]  # fmt: skip
 
     def calls(self, b):
         pl, lay = self.pl, self.pl.stream.lay
@@ -166,7 +167,7 @@ class _Glue2(Stage):
         groups = b._alias_groups()
         pcap = b._alias_size(groups[("glue_scratch",)]) // 4096  # the pool's capacity: the shared region
         c = dict(CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_P=cb["P"], PCAP=pcap, CB_PA=cb["PA"], CB_TT=cb["TT"],
-                 CB_S=cb["S"], CB_GD=cb["GD"], T_H=cb["T_H"], T_K=cb["T_K"], T_V=cb["T_V"], T_PT=cb["T_PT"],
+                 CB_S=cb["S"], CB_GD=cb.get("GD", 0), GD_ON=int(pl.gdbg is not None), T_H=cb["T_H"], T_K=cb["T_K"], T_V=cb["T_V"], T_PT=cb["T_PT"],
                  T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
                  K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 1)),
@@ -235,13 +236,16 @@ def ring_rows(conv_state: torch.Tensor, pos: int) -> torch.Tensor:
 
 
 def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8",
-            glue: str = "sfpu", ring_tiles: int | None = None) -> Ple:  # fmt: skip
+            glue: str = "sfpu", ring_tiles: int | None = None, gate_debug: bool = False) -> Ple:  # fmt: skip
     """ids + lookup (cores) -> all-gather -> key / value projections -> glue -> r (stream) += PLE out.
     glue "sfpu" (default): on the compute engine of the r cores (workers unused; ple_sfpu.hpp); "dm": the integer
     fixed-point glue on the data movers of the 32 workers (ple.hpp ple_glue).
     ring_tiles: request a deeper weight ring (the builder's ("ring", wdtype) CB on the readers, shrunk to fit L1 at
-    build): the readers stream key / value weights while the x path (ids, rows, all-gather) runs (default off)."""
+    build): the readers stream key / value weights while the x path (ids, rows, all-gather) runs (default off).
+    gate_debug (sfpu glue): keep the gate in an L1 tensor per r core (pl.gdbg, HV x 4 KB lockstep L1) for read_gate;
+    off in the stack (tests/test_mk_ple.py turns it on for its gate check)."""
     pl = Ple()
+    pl.gate_debug = gate_debug
     if ring_tiles:
         b.cb(("ring", wdtype), b.readers.cores, wdtype, ring_tiles)
     pl.glue = glue
@@ -407,7 +411,7 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     pl.mp = 4 * NP
     pl.ni = NG * pl.mp // 32
     assert NG * pl.mp % 32 == 0
-    pl.gdbg = _sharded_tiles(b.mesh, cores, torch.zeros(NG, HV * 1024))
+    pl.gdbg = _sharded_tiles(b.mesh, cores, torch.zeros(NG, HV * 1024)) if pl.gate_debug else None
     pl.step = b.l1_sharded(cores, [1, 8], "u32")
     # conv ring: fp32 flat pages, row = slot NG + core (slot = step counter % 9)
     pl.ring = ttnn.from_torch(torch.zeros(9 * NG, HV * NQ * 1024), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -433,6 +437,8 @@ def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
     pl.cbs.update(T_H=token("T_H", 2), T_K=token("T_K", 1), T_V=token("T_V", 1), T_PT=token("T_PT", HV),
                   T_INB=token("T_INB", HV), T_GN=token("T_GN", 2))  # fmt: skip
     for key, t in (("R", stream.r), ("MM", stream.mm), ("W", pl.wt), ("GD", pl.gdbg)):
+        if t is None:
+            continue
         pl.cbs[key] = b.cb_tensor(("ple", key), cores, "fp32", tile_rows=32, fp32_dest=True)
         b.bind_cb(("ple", key), t)
     b.add(_Glue2(pl))
@@ -507,6 +513,7 @@ def _plane(st: torch.Tensor, p: int, lane: int) -> float:
 def read_gate(pl, B: int, chip: int, core: int = 0) -> torch.Tensor:
     """gate [B, 4] (the signed-sqrt gate)"""
     if pl.glue == "sfpu":
+        assert pl.gdbg is not None, "read_gate needs add_ple(..., gate_debug=True)"
         lay = pl.stream.lay
         RB, HV = lay.RB, lay.HV
         KC = max(1, RB // 4)

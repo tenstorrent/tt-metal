@@ -138,7 +138,8 @@ def main():
             stream = GrStream(mesh, B, workers[: Layout(B).NG])
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
-                            stream, w, wdtype=args.wdtype, glue=args.glue, ring_tiles=ring or None)  # fmt: skip
+                            stream, w, wdtype=args.wdtype, glue=args.glue, ring_tiles=ring or None,
+                            gate_debug=True)  # fmt: skip
             pl.sigf = sigf
             print(f"--- B={B} gr={with_gr} sigf={sigf} tiny={tiny} ring={ring} (TR {b.tr})", flush=True)
             pl.sub = int(not with_gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)

@@ -570,13 +570,19 @@ ALWI void gate_batches(uint32_t v) {
         PLG_SFPU(plg_gate, (C::RB, C::INV_H, C::EPS_BITS));
         tile_regs_commit();
         cb_reserve_back(C::CB_S, 1);
-        cb_reserve_back(C::CB_GD, 1);
+        if constexpr (C::GD_ON) {
+            cb_reserve_back(C::CB_GD, 1);
+        }
         tile_regs_wait();
         pack_to(C::CB_S, 7);
-        pack_to(C::CB_GD, 6);
+        if constexpr (C::GD_ON) {
+            pack_to(C::CB_GD, 6);
+        }
         tile_regs_release();
         cb_push_back(C::CB_S, 1);
-        cb_push_back(C::CB_GD, 1);
+        if constexpr (C::GD_ON) {
+            cb_push_back(C::CB_GD, 1);
+        }
     } else {
         tile_regs_commit();
         cb_reserve_back(C::CB_TT, 1);
@@ -617,8 +623,8 @@ ALWI void o2_pages(uint32_t v) {
 }
 }  // namespace plg
 
-// C: CB_R, CB_W, CB_MM, CB_P (pool, PCAP pages), CB_PA, CB_TT, CB_S, CB_GD, tokens T_H, T_K, T_V, T_PT, T_INB, T_GN,
-// RB, T, NQ, HV, NWP, NI, MP, INV_H, EPS_BITS, SIGF, SUB
+// C: CB_R, CB_W, CB_MM, CB_P (pool, PCAP pages), CB_PA, CB_TT, CB_S, CB_GD (GD_ON: the gate debug tensor bound), tokens
+// T_H, T_K, T_V, T_PT, T_INB, T_GN, RB, T, NQ, HV, NWP, NI, MP, INV_H, EPS_BITS, SIGF, SUB
 template <class C>
 FORCE_INLINE void ple2_tr() {
     using namespace plg;
