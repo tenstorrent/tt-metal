@@ -1622,9 +1622,10 @@ def _refiner_state():
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
-    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
+    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG, lm.LIN_FID)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
-                                         "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1")}
+                                         "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1",
+                                         "TT_SPARSE_RING_DIAG", "TT_SPARSE_RING_KV_ONEBAR")}
 
     def restore():
         for d, v in saved:
@@ -1643,8 +1644,13 @@ def _refiner_switch(cfg: str, model=None) -> None:
     """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
     per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter), mm (minimal_matmul), addss (fused residual
     add + sumsq), rows (row-split layout); lp2 / lp0 (low precision, bf8 weights, HiFi2 / LoFi linears and
-    attention; irreversible: put them last)."""
+    attention; irreversible: put them last); hifi4 (a74: the lossless linears at HiFi4 instead of the HiFi2 default;
+    unknown tokens such as r1 / r2 are ignored: repeats of a configuration for an alternated A/B)."""
     toks0 = set(cfg.split("+"))
+    if model is not None and not (toks0 & {"lp2", "lp0"}) and getattr(model, "low_precision", None) is None:
+        from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm0
+
+        lm0.set_linear_fidelity(model, "hifi4" in toks0 or os.environ.get("MAGI2_HIFI4", "0") == "1")
     if model is not None and (toks0 & {"lp2", "lp0"}):
         f = ttnn.MathFidelity.LoFi if "lp0" in toks0 else ttnn.MathFidelity.HiFi2
         # a64: lpax (approximate exp in the window attention), lpbf4 (MLP weights bf4), lpbf4all (all linears bf4;
@@ -1683,7 +1689,20 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["srem"] = "srem" in toks  # a66: cross-device load balancing with side queries
     rm.RF["bal"] = "bal" in toks  # a66: load balancing with the balance scratch in L1 (on at full size)
     rm.RF["sbal"] = "sbal" in toks  # a66: window rows swapped between shards for equal attention work
+    # a73: band<N> (windows in bands of N rows, column-major; sequences rebuilt by test_refiner_ab)
+    rm.RF["band"] = next((int(t[4:]) for t in toks if t.startswith("band") and t[4:].isdigit()), 0)
+    os.environ["TT_SPARSE_RING_DIAG"] = "1" if "diagnokv" in toks else "0"  # a73 diagnosis (wrong output)
+    rm.RF["kv1"] = "kv1" in toks  # a73: K and V reads of a piece under one barrier
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+
+    # a73: wsplit (cores get equal attention work, GQA share only), wcap<N> (at most N units per core)
+    om.WSPLIT["on"] = "wsplit" in toks
+    om.NEED["on"] = "need" in toks  # a73: first pass waits only for the K/V shards a device reads
+    om.WSPLIT["cap"] = next((int(t[4:]) for t in toks if t.startswith("wcap") and t[4:].isdigit()), 48)
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k_
+
+    a36k_.A36["qkrmg"] = "qkrmg" in toks  # a73: qk_norm_rope row-tile-major with GQA k (cos / sin read once)
+    a36k_.A36["gexpc"] = "gexpc" in toks  # a73: gate_mul_g's gate tile copied in L1 per head (with gexp)
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
     om.SIDE_CFG["fuse"] = "sidefuse" in toks  # a66: side stats inline + one merge kernel
@@ -1691,6 +1710,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
 
     rr.IO["rm"] = "tileio" not in toks
     rr.IO["vio"] = "vio" in toks  # a51
+    rr.MMFILL["on"] = "mmfill" in toks  # a73: mmsplit text products written in place (no slices / concat)
     rr.set_mm_big("mmbig" in toks)  # a51
     if "timing" in toks:
         os.environ["MAGI2_RF_TIMING"] = "1"
@@ -1805,9 +1825,10 @@ def test_refiner_ab(mesh_device):
         # a51: the block size and the text spread fix the row layout: new sequences
         want_parts = pipe.layout.tp if (rm_.RF["spread"] and rm_.RF.get("mmsplit")) else 1
         if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts,
-                getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False)) != (
+                getattr(seqs[0].rows, "side", False), getattr(seqs[0].rows, "balance_shards", False),
+                getattr(seqs[0].rows, "band", 0)) != (
                 rm_.RF["bs"], rm_.RF["spread"], want_parts, bool(rm_.RF.get("side")),
-                bool(rm_.RF.get("sbal"))):  # fmt: skip
+                bool(rm_.RF.get("sbal")), rm_.RF.get("band", 0) if rm_.RF.get("band", 0) > 1 else 0):  # fmt: skip
             # a66: the old sequences' device tensors freed first (256064: DRAM out of memory with both sets alive)
             import gc
 
@@ -1923,7 +1944,8 @@ def test_refiner_attn_bench(mesh_device):
         side_on = var.get("side") == "1"
         rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
                                    spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
-                                   side=side_on, balance_shards=var.get("sbal") == "1")  # fmt: skip
+                                   side=side_on, balance_shards=var.get("sbal") == "1",
+                                   band=int(var.get("band", 0)))  # fmt: skip
         if getattr(rows, "shard_work", None):
             logger.info(f"ATTN BENCH sbal shard work (relative): {rows.shard_work}")
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
@@ -1933,6 +1955,8 @@ def test_refiner_attn_bench(mesh_device):
         os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")  # a51: GQA K/V sharing (with kvh < h)
         os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = var.get("srem", "0")  # a66: cross-device balancing with side
         os.environ["TT_SPARSE_RING_BALANCE_L1"] = var.get("bal", "0")  # a66: balancing on at full size
+        os.environ["TT_SPARSE_RING_DIAG"] = var.get("diag", "0")  # a73: 1 = no K/V DRAM reads (timing only)
+        os.environ["TT_SPARSE_RING_KV_ONEBAR"] = var.get("kv1", "0")  # a73: K and V reads under one barrier
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
@@ -1941,6 +1965,16 @@ def test_refiner_attn_bench(mesh_device):
                                                               math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
             kvh = int(var.get("kvh", h))  # a51: kv heads per call (GQA when < h; q head i uses kv head i // (h / kvh))
             assert kvh == h or h // kvh == H // 2, (h, kvh)  # GQA: the refiner's group of 4
+            # a73: ws=1 (cores get equal work, GQA share only), wcap (units per core at most)
+            cu = ""
+            if var.get("ws") == "1" and kvh < h and var.get("sh") == "1":
+                cu = rows.core_units(h, h // kvh, gx * gy, int(var.get("wcap", 42))) or ""
+                logger.info(f"ATTN BENCH wsplit {tag}: shard 0 units {cu.split(';')[0] if cu else 'none'}")
+            os.environ["TT_SPARSE_RING_CORE_UNITS"] = cu
+            # a73: need=1 (the first pass waits only for the shards this device reads)
+            os.environ["TT_SPARSE_RING_SHARD_NEED"] = rows.shard_need() if var.get("need") == "1" else ""
+            if var.get("need") == "1":
+                logger.info(f"ATTN BENCH need {tag}: {os.environ['TT_SPARSE_RING_SHARD_NEED']}")
             dev = []
             for t, nh in ((q_t, h), (k_t if kvh == h else k_kv, kvh), (v_t if kvh == h else v_kv, kvh)):
                 host = rows.to_rows(t[:nh].to(torch.bfloat16))  # [sp, nh, rps, D]

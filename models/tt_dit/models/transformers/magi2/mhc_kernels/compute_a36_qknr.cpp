@@ -72,7 +72,10 @@ void kernel_main() {
     for (uint32_t ui = start; ui < start + count; ++ui) {
 #if QK_RMAJ
         // a42 "qkrm": idx = r * 2H + (is_k * H + head) (reader_a36_qknr.cpp); only is_k matters here
-        const uint32_t rem = ui % (2 * (UT / QK_RTM));
+#ifndef QK_HK
+#define QK_HK (UT / QK_RTM)
+#endif
+        const uint32_t rem = ui % (UT / QK_RTM + QK_HK);  // a73: GQA k (QK_HK k heads)
         const uint32_t u = rem >= UT / QK_RTM ? UT : 0;
 #else
         const uint32_t u = ui;

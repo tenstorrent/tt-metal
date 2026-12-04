@@ -2750,7 +2750,8 @@ class RefinerTokens:
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=tr.RF.get("spread", False),
                                         side=tr.RF.get("side", False),
-                                        balance_shards=tr.RF.get("sbal", False))  # fmt: skip  (a63, a66)
+                                        balance_shards=tr.RF.get("sbal", False),
+                                        band=tr.RF.get("band", 0))  # fmt: skip  (a63, a66, a73)
         video_coords = P.get_coords(latent, latent)[g.video_order()]
         self.coords = torch.cat([video_coords, _line_coords(n_tail)])
         self.modality = torch.tensor([0] * g.n_video + [2] * n_tail)

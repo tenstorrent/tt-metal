@@ -40,6 +40,7 @@ from .layers_magi2 import (
     head_gate_expand,
     head_perm_matrix,
     hifi4,
+    linear_compute,
     matmul,
     merge_heads,
     modality_masks,
@@ -941,8 +942,11 @@ class CoreMultiHeadMoE(Module):
                                       mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=mapper))  # fmt: skip
         self.eye = layout.replicated(torch.eye(ec).view(1, ec, 1, ec), dtype=ttnn.bfloat16)
         self.iota = layout.replicated(torch.arange(num_experts, dtype=torch.float32).view(1, 1, 1, num_experts))
-        self.compute = hifi4(dev)
-        self.expert_compute = self.compute  # routed expert matmuls (lower fidelity in the low-precision configuration)
+        self.compute = hifi4(dev)  # router / 0/1 selections (exact)
+        # routed expert matmuls: the lossless linear fidelity (a74: HiFi2, MAGI2_HIFI4=1 HiFi4; lower fidelity in the
+        # low-precision configuration); fused_precise: the fused op's precise mode at that fidelity
+        self.expert_compute = linear_compute(dev)
+        self.fused_precise = self.expert_compute
         self.bf8_experts = False  # low-precision configuration: gathered expert weights in bfloat8_b
         self._consts: dict = {}
         self.stats: list[tuple[int, int, int, int]] = []  # (rows, max expert load, capacity, most pairs) per call
@@ -1250,7 +1254,7 @@ class CoreMultiHeadMoE(Module):
         w_g, w_u, w_d = self._fused_weights()
         return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             x_rm, offsets, counts, idx_table, w_g, w_u, w_d, n,
-            compute_kernel_config=self.fused_compute or self.compute, activation=self._activation_swiglu_oai(),
+            compute_kernel_config=self.fused_compute or self.fused_precise, activation=self._activation_swiglu_oai(),
             x_row_index=x_row_index, output_row_major=True,
         )  # fmt: skip
 
