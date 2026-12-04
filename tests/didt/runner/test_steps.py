@@ -575,7 +575,7 @@ def test_caller_mgd_reaches_only_steps_that_set_one(tmp_path, monkeypatch):
     assert len(chips) == len(CHIPS) and all("TT_MESH_GRAPH_DESC_PATH" not in c["env"] for c in chips)
 
 
-def test_mgd_replaces_the_configs_descriptor_on_full_mesh_runs_only(tmp_path):
+def test_mgd_reaches_every_full_mesh_run_and_no_one_chip_process(tmp_path):
     out = {"nd/duty-cycle-bursty-5": "hang", "nd/duty-cycle-bursty-5_throttle": "pass"}
     _, _, _, shell, _ = _run(
         tmp_path,
@@ -583,9 +583,10 @@ def test_mgd_replaces_the_configs_descriptor_on_full_mesh_runs_only(tmp_path):
         mgd="/site/torus.textproto",
         outcomes=out,
     )
-    # minimal opens the mesh by auto discovery, as without --mgd
-    assert "TT_MESH_GRAPH_DESC_PATH" not in shell.workload_calls("nd/minimal")[0]["env"]
-    # the duty-cycle step names one: the first attempt and its full-mesh fallback get the caller's
+    # a step without its own descriptor gets the caller's too: on a torus-x galaxy auto discovery sees fewer than
+    # 32 chips, the (8,4) fixture skips and the runner turns the skip into FAIL
+    assert shell.workload_calls("nd/minimal")[0]["env"]["TT_MESH_GRAPH_DESC_PATH"] == "/site/torus.textproto"
+    # a step that names one gets the caller's instead: the first attempt and its full-mesh fallback
     for rel in ("nd/duty-cycle-bursty-5", "nd/duty-cycle-bursty-5_throttle"):
         assert shell.workload_calls(rel)[0]["env"]["TT_MESH_GRAPH_DESC_PATH"] == "/site/torus.textproto", rel
     # one-chip processes never get one
