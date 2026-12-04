@@ -13,7 +13,6 @@ from skimage.io import imsave
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
-from models.common.utility_functions import run_for_wormhole_b0
 from models.demos.vision.segmentation.vanilla_unet.demo import demo_utils
 from models.demos.vision.segmentation.vanilla_unet.tt.common import (
     VANILLA_UNET_L1_SMALL_SIZE,
@@ -162,7 +161,6 @@ def run_unet_demo_single_image(
     logger.info("Demo completed successfully!")
 
 
-@run_for_wormhole_b0()
 @pytest.mark.parametrize("batch_size", [1])
 @pytest.mark.parametrize(
     "device_params",

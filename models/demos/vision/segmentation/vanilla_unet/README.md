@@ -22,10 +22,17 @@ The tests and the demo download the pretrained weights on first use with
 
 ## Demo
 
-From the repository root, run inference on the sample image (Wormhole only for now):
+From the repository root, run inference on the sample image:
 
 ```sh
 pytest models/demos/vision/segmentation/vanilla_unet/demo/demo.py::test_unet_demo_single_image
+```
+
+With fewer levels (see [Reduced layer count](#reduced-layer-count)); the mask is then not a
+segmentation, since the reduced model is not the trained one:
+
+```sh
+VANILLA_UNET_NUM_LAYERS=1 pytest models/demos/vision/segmentation/vanilla_unet/demo/demo.py::test_unet_demo_single_image
 ```
 
 The prediction is outlined in red and the ground truth in green, in
@@ -48,8 +55,8 @@ pytest models/demos/vision/segmentation/vanilla_unet/tests/test_unet_perf.py::te
 ## Testing
 
 - `test_unet_model.py` runs the whole model on a random 480x640 input and checks its output
-  against the PyTorch reference; `test_unet_model_multi_device.py` does the same on every device
-  of a mesh:
+  against the PyTorch reference, at the full depth and at one level (`levels_4` and `levels_1`);
+  `test_unet_model_multi_device.py` does the same at full depth on every device of a mesh:
 
 ```sh
 pytest --disable-warnings models/demos/vision/segmentation/vanilla_unet/tests/test_unet_model.py
@@ -74,10 +81,11 @@ The trace + 2CQ performance tests reshard their input into the L1 plan, so they 
 
 `VANILLA_UNET_NUM_LAYERS=N` (1 to 4) keeps the first `N` encoder levels and the matching `N`
 decoder levels; below the full depth, encoder `N + 1` stands in for the bottleneck. The reference is
-reduced the same way. The tests and the demo read it:
+reduced the same way. The demo, the multi-device test and the perf tests read it;
+`test_unet_model.py` sets it for each of its depths, so select one with `-k`:
 
 ```sh
-VANILLA_UNET_NUM_LAYERS=1 pytest models/demos/vision/segmentation/vanilla_unet/tests/test_unet_model.py
+pytest models/demos/vision/segmentation/vanilla_unet/tests/test_unet_model.py -k levels_1
 ```
 
 ## Project Structure
