@@ -2530,6 +2530,23 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
+    // Fixed-offset softmax (compute_streaming.hpp, sdpa_fixed_max_exp_bias): exp(scale * s - c) for one constant c
+    // the caller guarantees bounds every scaled score from above; no running max. Plain MHA streaming path, bf16.
+    if (args.program_config.has_value() && args.program_config->fixed_max.has_value()) {
+        const float c = *args.program_config->fixed_max;
+        TT_FATAL(
+            use_streaming_compute && !args.is_causal && !v_shares_k_buffer && !kt_inplace_v && !has_sliding_window &&
+                !runtime_plan.kernel_chunked && grouped_sources == 1 &&
+                (args.program_config->k_splits <= 1) && !args.program_config->segmented_accumulation,
+            "fixed_max needs the plain non-causal streaming ring path (fp32_dest_acc_en=false, separate V, no "
+            "chunked prefill, K split, segmented accumulation or sliding window)");
+        TT_FATAL(
+            input_tensor_q.dtype() == DataType::BFLOAT16 && gathered_input_tensor_k.dtype() == DataType::BFLOAT16 &&
+                gathered_input_tensor_v.dtype() == DataType::BFLOAT16 && output_tensor.dtype() == DataType::BFLOAT16,
+            "fixed_max needs bf16 Q / K / V / output");
+        TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} out of range [0, 88)", c);
+        defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";

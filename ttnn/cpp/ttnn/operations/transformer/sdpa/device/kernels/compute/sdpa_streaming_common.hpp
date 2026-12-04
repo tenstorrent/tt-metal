@@ -475,12 +475,15 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                     sub_tiles_bcast_scalar(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, 0, 1);
                 }
                 sdpa_maybe_reconfig_data_format<scratch_cb, col_identity_cb, cb_attention_sink, scratch_cb>();
+#ifndef SDPA_FIXED_MAX
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
                 MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));
+#endif
+                // SDPA_FIXED_MAX: max is 0 and the sink tile holds -exp(sink - c), so DST[1] is the sink term.
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);
             }
