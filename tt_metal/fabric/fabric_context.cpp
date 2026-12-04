@@ -307,8 +307,8 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
-        const bool is_z_port = direction == eth_chan_directions::Z;  // never on a torus ring
-        if (is_z_port) {
+        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        if (direction == eth_chan_directions::Z) {
             return false;
         }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
