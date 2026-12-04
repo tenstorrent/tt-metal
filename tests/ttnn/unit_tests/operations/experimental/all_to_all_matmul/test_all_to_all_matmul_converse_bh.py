@@ -610,3 +610,66 @@ def test_converse_resources_from_larger_chunk(mesh_device, device_params):
         for chip, (a, b) in enumerate(zip(got, want)):
             assert torch.equal(a, b), f"T={t} chip {chip}: differs from the call with its own resources"
         ttnn.deallocate(out)
+
+
+@_blackhole
+@_mesh
+@pytest.mark.parametrize("row_blocks", [2, 4, 5])
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 640, 512), (1, 96, 512, 128)), ((1, 64, 640, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31_10k", "glm_53_10k"],
+)
+def test_converse_row_blocks(mesh_device, device_params, attn_shape, w_shape, row_blocks):
+    """Row blocks (T = 640: 20 tile rows): the reference, bit-identical to one block, twice in a row (the "row block
+    pulled" counters return to zero) and from a replayed trace."""
+    case = Case(mesh_device, 97, attn_shape=attn_shape, w_shape=w_shape)
+    one = read_back(converse(case.attn_tt, case.w_tt))
+    resources = ttnn.experimental.all_to_all_matmul_resources(
+        case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1, row_blocks=row_blocks
+    )
+
+    def run():
+        return converse(case.attn_tt, case.w_tt, resources=resources, row_blocks=row_blocks)
+
+    def same_as_one(out, tag):
+        got = check_output(out, case, tag=tag)
+        for chip, (a, b) in enumerate(zip(got, one)):
+            assert torch.equal(a, b), f"{tag} chip {chip}: differs from one block"
+
+    for i in range(2):
+        same_as_one(run(), f"{row_blocks} row blocks #{i}")
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = run()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for i in range(2):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            same_as_one(traced, f"{row_blocks} row blocks replay #{i}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+
+
+@_blackhole
+@_mesh
+def test_converse_row_blocks_fit_larger_chunk(mesh_device, device_params, expect_error):
+    """T = 4096 tokens per chip (GLM-5.3 heads, DRAM output): refused with one block (cb_out holds all 128 tile rows of
+    a core's heads), runs with row blocks (two blocks of 32 or 16 tile rows) and matches the reference."""
+    mesh_device.enable_program_cache()
+    case = Case(mesh_device, 98, attn_shape=(1, 64, 4096, 512), w_shape=(1, 64, 512, 256))
+    with expect_error(NotImplementedError, "more row_blocks"):
+        converse(case.attn_tt, case.w_tt, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    for row_blocks in (4, 8):
+        out = converse(case.attn_tt, case.w_tt, memory_config=ttnn.DRAM_MEMORY_CONFIG, row_blocks=row_blocks)
+        check_output(out, case, tag=f"T=4096 {row_blocks} row blocks", buffer=ttnn.BufferType.DRAM)
+        ttnn.deallocate(out)
+
+
+@_blackhole
+@_mesh
+@pytest.mark.post_commit
+def test_converse_row_blocks_refused(mesh_device, device_params, expect_error):
+    case = Case(mesh_device, 99, **SMALL)  # T = 64: 2 tile rows
+    for row_blocks in (0, 3):
+        with expect_error(ValueError, f"row_blocks={row_blocks} must be >= 1 and split the 2 token tile rows"):
+            converse(case.attn_tt, case.w_tt, row_blocks=row_blocks)

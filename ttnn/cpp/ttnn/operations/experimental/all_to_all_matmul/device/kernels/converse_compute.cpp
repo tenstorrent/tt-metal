@@ -65,7 +65,13 @@ void kernel_main() {
     constexpr uint32_t Mt = get_compile_time_arg_val(args::compute_ct::MT);
     constexpr uint32_t mt_block = get_compile_time_arg_val(args::compute_ct::MT_BLOCK);
 
-    constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
+    // Row blocks: block rb is tile rows [rb * MtB, (rb + 1) * MtB) of every head of this core; with more than one,
+    // cb_out is a ring of two row blocks of heads_per_core heads, so a core with fewer heads pads each block to its
+    // slot.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(args::compute_ct::ROW_BLOCKS);
+    constexpr uint32_t heads_per_core = get_compile_time_arg_val(args::compute_ct::HEADS_PER_CORE);
+    constexpr uint32_t MtB = Mt / row_blocks;
+    constexpr uint32_t blocks_per_rb = (MtB + mt_block - 1) / mt_block;
 
     // Common runtime args only (no per-core args): [grid_x, per logical core index: head_start | num_heads << 8]
     const uint32_t num_heads =
@@ -78,22 +84,31 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_attn_tiled, cb_weight, cb_out);
 
-    for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-        for (uint32_t mb = 0; mb < num_mt_blocks; ++mb) {
-            const uint32_t mt_rows = (Mt - mb * mt_block) < mt_block ? (Mt - mb * mt_block) : mt_block;
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
+        for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+            for (uint32_t mb = 0; mb < blocks_per_rb; ++mb) {
+                const uint32_t mt_rows = (MtB - mb * mt_block) < mt_block ? (MtB - mb * mt_block) : mt_block;
 
-            {
-                // unpack: waits on the reader (cb_attn_rm); pack: on cb_attn_tiled space
-                MaybeDeviceZoneScope("compute_tilize");
-                compute_kernel_lib::tilize<Kt, cb_attn_rm, cb_attn_tiled>(mt_rows);
+                {
+                    // unpack: waits on the reader (cb_attn_rm); pack: on cb_attn_tiled space
+                    MaybeDeviceZoneScope("compute_tilize");
+                    compute_kernel_lib::tilize<Kt, cb_attn_rm, cb_attn_tiled>(mt_rows);
+                }
+                {
+                    // unpack: waits on W (first block of a head) + the tiled block; pack: cb_out space
+                    MaybeDeviceZoneScope("compute_matmul");
+                    matmul_head_block<Kt, Nt>(cb_attn_tiled, cb_weight, cb_out, mt_rows);
+                }
             }
-            {
-                // unpack: waits on W (first block of a head) + the tiled block; pack: cb_out space
-                MaybeDeviceZoneScope("compute_matmul");
-                matmul_head_block<Kt, Nt>(cb_attn_tiled, cb_weight, cb_out, mt_rows);
+            // release_weight_block
+            cb_pop_front(cb_weight, Kt * Nt);
+        }
+        if constexpr (row_blocks > 1) {
+            const uint32_t pad = (heads_per_core - num_heads) * MtB * Nt;
+            if (pad > 0) {
+                cb_reserve_back(cb_out, pad);
+                cb_push_back(cb_out, pad);
             }
         }
-        // release_weight_block
-        cb_pop_front(cb_weight, Kt * Nt);
-    }
+    }  // row blocks
 }

@@ -49,6 +49,10 @@ void kernel_main() {
 
     constexpr uint32_t w_block_tiles = Kt * Nt;
     constexpr uint32_t padded_stick_bytes = Kt * get_tile_size(cb_attn_rm) / tile_h;
+    // Row blocks: tile rows [rb * MtB, (rb + 1) * MtB) of every head, block by block (W re-read per block and head)
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(args::reader_ct::ROW_BLOCKS);
+    constexpr uint32_t MtB = Mt / row_blocks;
+    static_assert(MtB * row_blocks == Mt, "row blocks split Mt evenly");
 
     // Common runtime args only (no per-core args, which keeps the launch short):
     //   [attn_addr, w_addr, grid_x, per logical core index y * grid_x + x:
@@ -95,40 +99,42 @@ void kernel_main() {
     }
 #endif
 
-    for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-        const uint32_t h = head_start + head_idx;
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
+        for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+            const uint32_t h = head_start + head_idx;
 
-        {
-            MaybeDeviceZoneScope("reader_w_issue");  // reserve (compute releases the previous W) + issue
-            cb_reserve_back(cb_weight, w_block_tiles);
-            uint32_t l1 = get_write_ptr(cb_weight);
-            const uint32_t w_tile0 = h * w_block_tiles;
-            noc_async_read_set_trid(W_TRID);
-            for (uint32_t t = 0; t < w_block_tiles; ++t) {
-                read_page(w, w_tile0 + t, l1, w_tile_bytes);
-                l1 += w_tile_bytes;
+            {
+                MaybeDeviceZoneScope("reader_w_issue");  // reserve (compute releases the previous W) + issue
+                cb_reserve_back(cb_weight, w_block_tiles);
+                uint32_t l1 = get_write_ptr(cb_weight);
+                const uint32_t w_tile0 = h * w_block_tiles;
+                noc_async_read_set_trid(W_TRID);
+                for (uint32_t t = 0; t < w_block_tiles; ++t) {
+                    read_page(w, w_tile0 + t, l1, w_tile_bytes);
+                    l1 += w_tile_bytes;
+                }
+            }
+
+            for (uint32_t r = rb * MtB; r < (rb + 1) * MtB; ++r) {  // one tile row per iteration
+                MaybeDeviceZoneScope("reader_attn_block");
+                const uint32_t tok0 = r * tile_h;
+                const uint32_t rows = (tokens - tok0) < tile_h ? (tokens - tok0) : tile_h;
+                cb_reserve_back(cb_attn_rm, Kt);
+                uint32_t l1 = get_write_ptr(cb_attn_rm);
+                noc_async_read_set_trid(ROW_TRID);
+                for (uint32_t i = 0; i < rows; ++i) {
+                    read_page(attn, h * tokens + tok0 + i, l1, stick_bytes);
+                    l1 += padded_stick_bytes;
+                }
+                noc_async_read_barrier_with_trid(ROW_TRID);
+                cb_push_back(cb_attn_rm, Kt);
+                if (r == rb * MtB) {
+                    noc_async_read_barrier_with_trid(W_TRID);  // W landed behind the first tile row
+                    cb_push_back(cb_weight, w_block_tiles);
+                }
             }
         }
-
-        for (uint32_t r = 0; r < Mt; ++r) {  // one tile row per iteration (mt_block only groups compute)
-            MaybeDeviceZoneScope("reader_attn_block");
-            const uint32_t tok0 = r * tile_h;
-            const uint32_t rows = (tokens - tok0) < tile_h ? (tokens - tok0) : tile_h;
-            cb_reserve_back(cb_attn_rm, Kt);
-            uint32_t l1 = get_write_ptr(cb_attn_rm);
-            noc_async_read_set_trid(ROW_TRID);
-            for (uint32_t i = 0; i < rows; ++i) {
-                read_page(attn, h * tokens + tok0 + i, l1, stick_bytes);
-                l1 += padded_stick_bytes;
-            }
-            noc_async_read_barrier_with_trid(ROW_TRID);
-            cb_push_back(cb_attn_rm, Kt);
-            if (r == 0) {
-                noc_async_read_barrier_with_trid(W_TRID);  // W landed behind the first tile row
-                cb_push_back(cb_weight, w_block_tiles);
-            }
-        }
-    }
+    }  // row blocks
     noc_async_read_set_trid(0);
 #ifdef A2A_READ_GATE_OFF
     if (gate_role == args::gate_role::SIGNAL) {

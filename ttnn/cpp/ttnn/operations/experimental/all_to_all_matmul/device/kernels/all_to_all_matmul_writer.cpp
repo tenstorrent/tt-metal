@@ -31,8 +31,12 @@ void kernel_main() {
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
     const uint32_t n_slots = get_arg_val<uint32_t>(writer_rt::N_SLOTS);
+    // Row blocks: the slot loop runs once per block rb; its rows are rb * Mq_t.. of the call's MqF_t per head.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(writer_ct::ROW_BLOCKS);
+    constexpr uint32_t MqF_t = get_compile_time_arg_val(writer_ct::MQ_T_FULL);
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
 
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
     for (uint32_t s = 0; s < n_slots; ++s) {
         const uint32_t rec = writer_rt::SLOTS_BASE + s * writer_slot::COUNT;
         const uint32_t h = get_arg_val<uint32_t>(rec + writer_slot::HEAD);
@@ -51,7 +55,7 @@ void kernel_main() {
                     const uint32_t m = m0 + rg * out_subblock_h + r;
                     const uint32_t b = m / Mq_t;
                     const uint32_t mt = m - b * Mq_t;
-                    const uint32_t page = ((b * H + h) * Mq_t + mt) * Nt + nb * block_n;
+                    const uint32_t page = ((b * H + h) * MqF_t + (rb * Mq_t) + mt) * Nt + nb * block_n;
                     // Issue order rotated per head (see the reader): spreads the writers over the DRAM banks.
                     uint32_t n = h % block_n;
                     for (uint32_t i = 0; i < block_n; ++i) {
@@ -65,5 +69,6 @@ void kernel_main() {
             }
         }
     }
+    }  // row blocks
     noc_async_write_barrier();
 }

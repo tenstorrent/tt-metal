@@ -134,6 +134,7 @@ _RESOURCE_KWARGS = (
     "qk_rope_head_dim",
     "in_dim",
     "out_dim",
+    "row_blocks",
 )
 _RESOURCES = {}
 
@@ -629,6 +630,14 @@ def test_qstem_caller_errors(mesh_device, device_params, expect_error):
     q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
     with expect_error(ValueError, "S/G to be a multiple of 32"):
         qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)
+    # S/G = 160 rows: 5 tiles, so only 5 blocks of one tile (or 1) split it
+    for rb in (2, 3):
+        with expect_error(ValueError, f"row_blocks={rb} needs S/G=160"):
+            qstem(q_tt, w_tt, KIMI, row_blocks=rb, resources=qstem_resources)
+    with expect_error(ValueError, "row_blocks must be >= 1"):
+        qstem(q_tt, w_tt, KIMI, row_blocks=0, resources=qstem_resources)
+    with expect_error(ValueError, "needs q-stem mode \\(qk_rope_head_dim\\) or the converse"):
+        forward(q_tt, w_tt, row_blocks=2, resources=qstem_resources)
 
 
 def _qstem_call(shape, mesh_device, resources, seed):
@@ -688,3 +697,42 @@ def test_qstem_resources_from_larger_chunk(mesh_device, device_params, shape):
             assert all(torch.equal(a, b) for x, y in zip(rep, want) for a, b in zip(x, y)), f"S={s}: replay differs"
         finally:
             ttnn.release_trace(mesh_device, trace_id)
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize(
+    "S, row_blocks", [(1280, 2), (2560, 4), (2560, 2)], ids=["S1280_rb2", "S2560_rb4", "S2560_rb2"]
+)
+@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
+def test_qstem_row_blocks(mesh_device, device_params, shape, S, row_blocks):
+    """Row blocks: the torch reference, bit-identical to one block, on resources made for one block, twice in a row
+    (the "slots freed" counters return to zero) and from a replayed trace."""
+    H, K, R, N, _ = shape
+    shape = (H, K, R, N, S)
+    q, w = qstem_inputs(shape, seed=50)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    ref = qstem_reference(q, w, shape)
+    resources = resources_for(
+        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), qk_rope_head_dim=R
+    )
+    one = [per_device(x) for x in qstem(q_tt, w_tt, shape, resources=resources)]
+
+    def same_as_one(outs, tag):
+        check_qstem(*outs, ref, ttnn.bfloat16, tag)
+        for x, y in zip((per_device(t) for t in outs), one):
+            for d, (a, b) in enumerate(zip(x, y)):
+                assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{tag} device {d}: differs from 1 block"
+
+    for i in range(2):
+        same_as_one(qstem(q_tt, w_tt, shape, resources=resources, row_blocks=row_blocks), f"{row_blocks} blocks #{i}")
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = qstem(q_tt, w_tt, shape, resources=resources, row_blocks=row_blocks)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for i in range(2):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            same_as_one(traced, f"{row_blocks} blocks replay #{i}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)

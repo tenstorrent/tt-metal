@@ -154,7 +154,8 @@ void check_caller_errors(
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     int32_t qk_rope_head_dim = 0,
-    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt) {
+    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt,
+    int32_t row_blocks = 1) {
     const auto& x = input.logical_shape();
     const auto& w = weight.logical_shape();
     const bool qstem = qk_rope_head_dim != 0;
@@ -223,6 +224,18 @@ void check_caller_errors(
     if (S % G != 0) {
         throw std::invalid_argument(fmt::format("all_to_all_matmul: S={} not divisible by G={}", S, G));
     }
+    if (row_blocks < 1) {
+        throw std::invalid_argument(fmt::format("all_to_all_matmul: row_blocks must be >= 1, got {}", row_blocks));
+    }
+    if (row_blocks > 1 && !qstem) {
+        throw std::invalid_argument("all_to_all_matmul: row_blocks > 1 needs q-stem mode (qk_rope_head_dim)");
+    }
+    if (row_blocks > 1 && (S / G) % (static_cast<uint32_t>(row_blocks) * tt::constants::TILE_HEIGHT) != 0) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: row_blocks={} needs S/G={} to split into blocks of a multiple of 32 rows",
+            row_blocks,
+            S / G));
+    }
     if (K % tt::constants::TILE_WIDTH != 0 || N % tt::constants::TILE_WIDTH != 0) {
         throw std::invalid_argument(fmt::format("all_to_all_matmul: K ({}) and N ({}) must be multiples of 32", K, N));
     }
@@ -260,14 +273,17 @@ AllToAllMatmulParams resolve_params(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     int32_t qk_rope_head_dim = 0,
-    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt) {
+    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt,
+    int32_t row_blocks = 1) {
     TT_FATAL(is_device_tensor(input), "all_to_all_matmul: input_tensor must be a device tensor");
-    check_caller_errors(input, weight, cluster_axis, num_links, memory_config, qk_rope_head_dim, rope_memory_config);
+    check_caller_errors(
+        input, weight, cluster_axis, num_links, memory_config, qk_rope_head_dim, rope_memory_config, row_blocks);
     AllToAllMatmulParams params{
         .cluster_axis = static_cast<uint32_t>(cluster_axis),
         .topology = topology,
         .num_links = static_cast<uint32_t>(num_links),
         .output_memory_config = memory_config.has_value() ? *memory_config : ttnn::DRAM_MEMORY_CONFIG,
+        .row_blocks = static_cast<uint32_t>(row_blocks),
     };
     if (qk_rope_head_dim > 0) {
         params.qk_rope_head_dim = static_cast<uint32_t>(qk_rope_head_dim);
@@ -401,8 +417,8 @@ std::vector<Tensor> launch(
     for (uint32_t i = 0; i < need.ready; ++i) {
         params.semaphore_addresses.push_back(address_of(resources.semaphores[resources.num_arrival + i]));
     }
-    if (need.rope > 0) {
-        params.semaphore_addresses.push_back(address_of(resources.semaphores[rope_index]));
+    for (uint32_t i = 0; i < need.rope; ++i) {
+        params.semaphore_addresses.push_back(address_of(resources.semaphores[rope_index + i]));
     }
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, resources.scratch, params);
 }
@@ -415,7 +431,10 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
         mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
+    a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
+    // q-stem: the rope counter and the row blocks' "slots freed" counter whatever row_blocks these resources were made
+    // with, so they also serve the same chunk in other row blocks (whose landing slots are smaller)
+    need.rope = plan.Rt > 0 ? 2u : 0u;
     const CoreRangeSet ports = a2a::port_cores(mesh_topo);
     ttnn::experimental::AllToAllMatmulResources resources{
         .in_dim = 1, .out_dim = 2, .num_arrival = need.arrival, .num_ready = need.ready, .num_rope = need.rope};
@@ -456,8 +475,8 @@ void check_converse_l1(
         throw a2a::UnsupportedConfiguration(fmt::format(
             "all_to_all_matmul (in_dim=2, out_dim=1): T={} needs {} B of L1 per core ({} B of circular buffers, {} B "
             "of "
-            "the output and {} B of the input per L1 bank), {} B available; use fewer tokens per device (or a DRAM "
-            "output)",
+            "the output and {} B of the input per L1 bank), {} B available; use fewer tokens per device, more "
+            "row_blocks (or a DRAM output)",
             g.T,
             cb_bytes + out_bytes + in_bytes,
             cb_bytes,
@@ -475,7 +494,8 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    int32_t row_blocks) {
     TT_FATAL(is_device_tensor(input_tensor), "all_to_all_matmul: input_tensor must be a device tensor");
     if (topology != tt::tt_fabric::Topology::Ring && topology != tt::tt_fabric::Topology::Linear) {
         throw a2a::UnsupportedConfiguration(fmt::format(
@@ -506,6 +526,17 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
         params.math_approx_mode = compute_kernel_config->math_approx_mode;
     }
     a2a::check_converse_support(input_tensor, weight, cluster_axis, num_links, params.fp32_dest_acc_en);
+    {
+        const uint32_t Mt = tt::div_up(input_tensor.logical_shape()[2], tt::constants::TILE_HEIGHT);
+        if (row_blocks < 1 || Mt % static_cast<uint32_t>(row_blocks) != 0) {
+            throw std::invalid_argument(fmt::format(
+                "all_to_all_matmul (in_dim=2, out_dim=1): row_blocks={} must be >= 1 and split the {} token tile rows "
+                "per device evenly",
+                row_blocks,
+                Mt));
+        }
+        params.row_blocks = static_cast<uint32_t>(row_blocks);
+    }
     check_fabric(input_tensor, cluster_axis, topology, num_links);
     params.cluster_axis = static_cast<uint32_t>(cluster_axis);
     params.topology = topology;
@@ -517,7 +548,8 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
         params.num_links,
         input_tensor,
         weight,
-        topology == tt::tt_fabric::Topology::Linear);
+        topology == tt::tt_fabric::Topology::Linear,
+        params.row_blocks);
     check_converse_l1(plan, mesh, input_tensor, params.output_memory_config);
     return {params, std::move(plan)};
 }
@@ -530,9 +562,10 @@ Tensor all_to_all_matmul_converse(
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
-    auto [params, plan] =
-        resolve_converse(input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    int32_t row_blocks) {
+    auto [params, plan] = resolve_converse(
+        input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
     MeshDevice* mesh = input_tensor.device();
     const uint32_t heads_per_core = plan.core_plan.heads_per_core;
     check_direction(resources, 2, 1);
@@ -566,10 +599,25 @@ Tensor all_to_all_matmul(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     int32_t in_dim,
-    int32_t out_dim) {
+    int32_t out_dim,
+    int32_t row_blocks) {
     if (in_dim == 2 && out_dim == 1) {
         return all_to_all_matmul_converse(
-            input_tensor, weight, cluster_axis, resources, topology, num_links, memory_config, compute_kernel_config);
+            input_tensor,
+            weight,
+            cluster_axis,
+            resources,
+            topology,
+            num_links,
+            memory_config,
+            compute_kernel_config,
+            row_blocks);
+    }
+    if (row_blocks != 1) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: row_blocks={} needs q-stem mode (qk_rope_head_dim) or the converse (in_dim=2, "
+            "out_dim=1)",
+            row_blocks));
     }
     if (in_dim != 1 || out_dim != 2) {
         throw std::invalid_argument(fmt::format(
@@ -593,7 +641,8 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<MemoryConfig>& rope_memory_config) {
+    const std::optional<MemoryConfig>& rope_memory_config,
+    int32_t row_blocks) {
     if (qk_rope_head_dim <= 0) {
         throw std::invalid_argument(
             fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", qk_rope_head_dim));
@@ -607,7 +656,8 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
         memory_config,
         compute_kernel_config,
         qk_rope_head_dim,
-        rope_memory_config);
+        rope_memory_config,
+        row_blocks);
     std::vector<Tensor> outs = launch(input_tensor, weight, params, resources);
     return {outs.at(0), outs.at(1)};
 }
@@ -622,13 +672,20 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     const std::optional<int32_t>& qk_rope_head_dim,
     int32_t in_dim,
-    int32_t out_dim) {
+    int32_t out_dim,
+    int32_t row_blocks) {
+    if (row_blocks != 1 && !qk_rope_head_dim.has_value() && !(in_dim == 2 && out_dim == 1)) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: row_blocks={} needs q-stem mode (qk_rope_head_dim) or the converse (in_dim=2, "
+            "out_dim=1)",
+            row_blocks));
+    }
     if (in_dim == 2 && out_dim == 1) {
         if (qk_rope_head_dim.has_value()) {
             throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
         }
         const auto [params, plan] = resolve_converse(
-            input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
+            input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
         MeshDevice* mesh = input_tensor.device();
         check_not_capturing(mesh);
         const uint32_t counters = plan.core_plan.heads_per_core;
@@ -650,7 +707,16 @@ AllToAllMatmulResources all_to_all_matmul_resources(
         throw std::invalid_argument(fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", rope));
     }
     const AllToAllMatmulParams params = resolve_params(
-        input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, rope);
+        input_tensor,
+        weight,
+        cluster_axis,
+        topology,
+        num_links,
+        memory_config,
+        compute_kernel_config,
+        rope,
+        std::nullopt,
+        row_blocks);
     return make_forward_resources(input_tensor, weight, params);
 }
 

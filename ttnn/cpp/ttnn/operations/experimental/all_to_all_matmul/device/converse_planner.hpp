@@ -54,9 +54,12 @@ struct Geometry {
     uint32_t packets_per_head = 0;
     uint32_t l1_alignment = 0;
     uint32_t meta_page_bytes = 0;
+    // Row blocks: the call's Mt tile rows in row_blocks blocks of Mt / row_blocks; cb_out then holds two blocks (of
+    // every head of a core) instead of all Mt rows.
+    uint32_t row_blocks = 1;
 };
-// TT_FATALs the planner asserts (mt_block, Nt <= DEST, tiles_per_packet >= 1).
-Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size);
+// TT_FATALs the planner asserts (mt_block, Nt <= DEST, tiles_per_packet >= 1, row_blocks | Mt).
+Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size, uint32_t row_blocks = 1);
 
 // One stream leaving a chip: heads sent to one destination over one (direction, link).
 struct Stream {

@@ -30,7 +30,13 @@ void kernel_main() {
     constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(args::writer_ct::OUT_TILE_BYTES);
     constexpr auto out_args = TensorAccessorArgs<args::writer_ct::COUNT>();
 
-    constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
+    // Row blocks (> 1): cb_out is a ring of two slots of slot_tiles (one row block of heads_per_core heads, padded by
+    // compute); slot rb % 2 is popped once every remote head of this core has been pulled from it (each fabric_tx
+    // reader bumps semaphore CONSUMED_SEM<rb % 2> per (head, row block)), one block behind the publishing.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(args::writer_ct::ROW_BLOCKS);
+    constexpr uint32_t slot_tiles = get_compile_time_arg_val(args::writer_ct::SLOT_TILES);
+    constexpr uint32_t MtB = Mt / row_blocks;
+    constexpr uint32_t blocks_per_rb = (MtB + mt_block - 1) / mt_block;
     constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;  // one destination head, all sources
 
     // Common runtime args only (no per-core args, which keeps the launch short):
@@ -51,36 +57,73 @@ void kernel_main() {
     const auto out = TensorAccessor(out_args, out_addr, out_tile_bytes);
     const uint32_t cb_base = get_read_ptr(cb_out);
 
-    uint32_t tiles_published = 0;
+    uint32_t num_remote = 0;
     for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-        const uint32_t h = head_start + head_idx;
-        const bool local = (h / heads_per_chip) == my_pos;
-        const uint32_t h_local = h % heads_per_chip;
-        const uint64_t counter_noc_addr = get_noc_addr(get_common_arg_val<uint32_t>(counter_args_base + head_idx), noc);
-        for (uint32_t mb = 0; mb < num_mt_blocks; ++mb) {
-            const uint32_t mt0 = mb * mt_block;
-            const uint32_t mt_rows = (Mt - mt0) < mt_block ? (Mt - mt0) : mt_block;
-            const uint32_t block_tiles = mt_rows * Nt;
-            {
-                MaybeDeviceZoneScope("writer_wait_block");  // starved on compute
-                cb_wait_front(cb_out, tiles_published + block_tiles);
-            }
-            if (local) {
-                MaybeDeviceZoneScope("writer_local_write");  // issue + barrier into the local L1 output
-                uint32_t l1 = cb_base + tiles_published * out_tile_bytes;
-                const uint32_t tile0 = h_local * tiles_per_source_head + (my_pos * Mt + mt0) * Nt;
-                for (uint32_t t = 0; t < block_tiles; ++t) {
-                    noc_async_write(l1, out.get_noc_addr(tile0 + t, 0, noc), out_tile_bytes, noc);
-                    l1 += out_tile_bytes;
+        num_remote += ((head_start + head_idx) / heads_per_chip) != my_pos ? 1 : 0;
+    }
+    // wait until every remote head of row block rb has been pulled from its slot, then free the slot
+    auto release_slot = [&](uint32_t rb) {
+        const uint32_t sem_id = (rb & 1) ? get_compile_time_arg_val(args::writer_ct::CONSUMED_SEM1)
+                                         : get_compile_time_arg_val(args::writer_ct::CONSUMED_SEM0);
+        volatile tt_l1_ptr uint32_t* consumed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
+        {
+            MaybeDeviceZoneScope("writer_wait_pulled");
+            noc_semaphore_wait_min(consumed, num_remote);
+        }
+        // no bump for this slot is in flight: the next block of its parity is not published yet
+        noc_semaphore_set(consumed, 0);
+        cb_pop_front(cb_out, slot_tiles);
+    };
+
+    uint32_t front = 0;  // tiles of cb_out waited for and not yet popped (the slot of block rb - 1)
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
+        const uint32_t slot_base = cb_base + (row_blocks > 1 ? (rb & 1) * slot_tiles * out_tile_bytes : 0);
+        uint32_t in_slot = 0;
+        for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+            const uint32_t h = head_start + head_idx;
+            const bool local = (h / heads_per_chip) == my_pos;
+            const uint32_t h_local = h % heads_per_chip;
+            const uint64_t counter_noc_addr =
+                get_noc_addr(get_common_arg_val<uint32_t>(counter_args_base + head_idx), noc);
+            for (uint32_t mb = 0; mb < blocks_per_rb; ++mb) {
+                const uint32_t mt0 = (rb * MtB) + (mb * mt_block);
+                const uint32_t mt_rows = (MtB - mb * mt_block) < mt_block ? (MtB - mb * mt_block) : mt_block;
+                const uint32_t block_tiles = mt_rows * Nt;
+                {
+                    MaybeDeviceZoneScope("writer_wait_block");  // starved on compute
+                    cb_wait_front(cb_out, front + in_slot + block_tiles);
                 }
-                noc_async_write_barrier(noc);
+                if (local) {
+                    MaybeDeviceZoneScope("writer_local_write");  // issue + barrier into the local L1 output
+                    uint32_t l1 = slot_base + in_slot * out_tile_bytes;
+                    const uint32_t tile0 = h_local * tiles_per_source_head + (my_pos * Mt + mt0) * Nt;
+                    for (uint32_t t = 0; t < block_tiles; ++t) {
+                        noc_async_write(l1, out.get_noc_addr(tile0 + t, 0, noc), out_tile_bytes, noc);
+                        l1 += out_tile_bytes;
+                    }
+                    noc_async_write_barrier(noc);
+                }
+                in_slot += block_tiles;
+                if (!local) {
+                    noc_semaphore_inc(counter_noc_addr, 1, noc);
+                }
             }
-            tiles_published += block_tiles;
-            if (!local) {
-                noc_semaphore_inc(counter_noc_addr, 1, noc);
+        }
+        if constexpr (row_blocks > 1) {
+            cb_wait_front(cb_out, front + slot_tiles);  // compute's padding of this slot
+            front += slot_tiles;
+            if (rb > 0) {
+                release_slot(rb - 1);
+                front -= slot_tiles;
             }
+        } else {
+            front = in_slot;
         }
     }
     noc_async_atomic_barrier(noc);
-    cb_pop_front(cb_out, tiles_published);
+    if constexpr (row_blocks > 1) {
+        release_slot(row_blocks - 1);
+    } else {
+        cb_pop_front(cb_out, front);
+    }
 }

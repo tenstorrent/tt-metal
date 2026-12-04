@@ -307,9 +307,17 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
     // ---- geometry ----
     const uint32_t Kt = in.K / TILE_WIDTH;
     uint32_t Nt = in.N / TILE_WIDTH;
-    const uint32_t Mq = in.S / G;
+    const uint32_t nblk = std::max(1u, in.row_blocks);
+    TT_FATAL(
+        nblk == 1 || (in.S / G) % (nblk * TILE_HEIGHT) == 0,
+        "all_to_all_matmul: {} row blocks need S/G = {} to split into tile-aligned blocks",
+        nblk,
+        in.S / G);
+    const uint32_t Mq = in.S / G / nblk;  // rows per chip of one block
     const uint32_t Mq_t = tt::div_up(Mq, TILE_HEIGHT);
     const uint32_t St = tt::div_up(in.S, TILE_HEIGHT);
+    plan.row_blocks = nblk;
+    plan.Mq_t_full = Mq_t * nblk;
     const uint32_t block_m = B * Mq_t;
     const uint32_t slot_tiles = block_m * Kt;
     const uint32_t in_tile = in.in_tile_bytes;
@@ -1012,7 +1020,8 @@ ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan) {
     return ForwardSemaphoreCounts{
         .arrival = plan.slots_per_core_max,
         .ready = static_cast<uint32_t>(plan.n_ready),
-        .rope = plan.Rt > 0 ? 1u : 0u,
+        // q-stem rope counter, then (row blocks) the "slots freed" counter, both on the port cores
+        .rope = (plan.Rt > 0 ? 1u : 0u) + (plan.row_blocks > 1 ? 1u : 0u),
     };
 }
 
@@ -1030,8 +1039,12 @@ MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresse
     MeshSemaphoreAddrs out;
     out.arrival_addrs.assign(addresses.begin(), addresses.begin() + n.arrival);
     out.ready_addrs.assign(addresses.begin() + n.arrival, addresses.begin() + n.arrival + n.ready);
-    if (n.rope > 0) {
-        out.rope_addr = addresses[n.arrival + n.ready];
+    uint32_t k = n.arrival + n.ready;
+    if (plan.Rt > 0) {
+        out.rope_addr = addresses[k++];
+    }
+    if (plan.row_blocks > 1) {
+        out.freed_addr = addresses[k++];
     }
     return out;
 }

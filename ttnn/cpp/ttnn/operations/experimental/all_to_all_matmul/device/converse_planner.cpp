@@ -103,7 +103,7 @@ void place_heads(const CorePlan& core_plan, std::vector<uint32_t> order, ChipPla
 
 }  // namespace
 
-Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size) {
+Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size, uint32_t row_blocks) {
     const auto& attn = input_tensor.logical_shape();
     Geometry g;
     g.n = ring_size;
@@ -119,6 +119,12 @@ Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_
     TT_FATAL(
         1 <= kMtBlock && kMtBlock <= g.Mt, "all_to_all_matmul (converse): mt_block {} out of [1, {}]", kMtBlock, g.Mt);
     g.num_mt_blocks = tt::div_up(g.Mt, kMtBlock);
+    TT_FATAL(
+        row_blocks >= 1 && g.Mt % row_blocks == 0 && (g.Mt / row_blocks) % kMtBlock == 0,
+        "all_to_all_matmul (converse): {} row blocks do not split {} tile rows evenly",
+        row_blocks,
+        g.Mt);
+    g.row_blocks = row_blocks;
     TT_FATAL(g.Nt <= kDestTilesHalfSync16b, "Nt must fit DEST as one output subblock");
     g.attn_tile_bytes = tt::tt_metal::tile_size(DataType::BFLOAT16);
     g.w_tile_bytes = tt::tt_metal::tile_size(DataType::BFLOAT8_B);

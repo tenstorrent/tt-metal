@@ -32,6 +32,9 @@ struct AllToAllMatmulParams {
     // rope columns of every head moved by the same exchange, no matmul, placed by rope_memory_config.
     uint32_t qk_rope_head_dim = 0;
     tt::tt_metal::MemoryConfig rope_memory_config;
+    // q-stem mode: each device's S/G rows go through the exchange + matmul as row_blocks blocks of S/G/row_blocks rows
+    // inside the one launch, so a block's matmul overlaps the next block's exchange. 1 = one block (the default).
+    uint32_t row_blocks = 1;
     // Direction: in_dim=1, out_dim=2 (heads -> sequence, then the matmul; the default) or in_dim=2, out_dim=1 (the
     // converse: the matmul first, then sequence -> heads; AllToAllMatmulConverseProgramFactory).
     uint32_t in_dim = 1;

@@ -43,6 +43,12 @@ struct ConverseCb {
     uint32_t num_pages;
 };
 
+// Row blocks: cb_out tiles of one row block of a core's heads (heads_per_core: cores with fewer heads pad).
+uint32_t converse_slot_tiles(const ConverseMeshPlan& plan) {
+    const converse::Geometry& geom = plan.geom;
+    return plan.core_plan.heads_per_core * (geom.Mt / geom.row_blocks) * geom.Nt;
+}
+
 std::vector<ConverseCb> converse_cbs(const ConverseMeshPlan& plan) {
     const converse::Geometry& geom = plan.geom;
     return {
@@ -57,7 +63,11 @@ std::vector<ConverseCb> converse_cbs(const ConverseMeshPlan& plan) {
          geom.attn_tile_bytes,
          converse::kAttnRmDepth * converse::kMtBlock * geom.Kt},
         {cv::cb::ATTN_TILED, DataType::BFLOAT16, geom.attn_tile_bytes, converse::kMtBlock * geom.Kt},
-        {cv::cb::OUT, DataType::BFLOAT8_B, geom.out_tile_bytes, plan.core_plan.heads_per_core * geom.Mt * geom.Nt},
+        // every block of the core's heads; with row blocks, two row blocks of them (slot_tiles each)
+        {cv::cb::OUT,
+         DataType::BFLOAT8_B,
+         geom.out_tile_bytes,
+         geom.row_blocks > 1 ? 2 * converse_slot_tiles(plan) : plan.core_plan.heads_per_core * geom.Mt * geom.Nt},
         {cv::cb::TX_STAGE,
          DataType::BFLOAT8_B,
          geom.out_tile_bytes,
@@ -136,6 +146,19 @@ ProgramDescriptor build_converse_chip_program(
     for (const ConverseCb& cb : converse_cbs(mesh_plan)) {
         desc.cbs.push_back(converse_cb(cb.index, cb.dtype, cb.page_size, cb.num_pages, program_set));
     }
+    // Row blocks: two "row block pulled" counters per program core (bumped by the fabric_tx readers on a worker),
+    // first among the program's semaphores so their ids are the same on every core.
+    const uint32_t slot_tiles = converse_slot_tiles(mesh_plan);
+    std::array<uint32_t, 2> consumed_sems{0, 0};
+    if (geom.row_blocks > 1) {
+        for (auto& id : consumed_sems) {
+            const auto free_id = desc.find_available_semaphore_id(core_plan.worker_cores.at(0), tt::CoreType::WORKER);
+            TT_FATAL(free_id.has_value(), "all_to_all_matmul (converse): no free semaphore id for row blocks");
+            id = *free_id;
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = program_set, .initial_value = 0});
+        }
+    }
 
     // ---------------- worker tables ----------------
     std::vector<uint32_t> core_table(core_plan.table_size, 0u);
@@ -168,6 +191,7 @@ ProgramDescriptor build_converse_chip_program(
     reader.compile_time_args[cv::reader_ct::ATTN_PAGE_BYTES] = geom.attn_page_bytes;
     reader.compile_time_args[cv::reader_ct::W_TILE_BYTES] = geom.w_tile_bytes;
     reader.compile_time_args[cv::reader_ct::TILE_H] = tt::constants::TILE_HEIGHT;
+    reader.compile_time_args[cv::reader_ct::ROW_BLOCKS] = geom.row_blocks;
     TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
     TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
     {
@@ -235,6 +259,10 @@ ProgramDescriptor build_converse_chip_program(
     writer.compile_time_args[cv::writer_ct::HEADS_PER_CHIP] = geom.hpc;
     writer.compile_time_args[cv::writer_ct::RING_SIZE] = n;
     writer.compile_time_args[cv::writer_ct::OUT_TILE_BYTES] = geom.out_tile_bytes;
+    writer.compile_time_args[cv::writer_ct::ROW_BLOCKS] = geom.row_blocks;
+    writer.compile_time_args[cv::writer_ct::SLOT_TILES] = slot_tiles;
+    writer.compile_time_args[cv::writer_ct::CONSUMED_SEM0] = consumed_sems[0];
+    writer.compile_time_args[cv::writer_ct::CONSUMED_SEM1] = consumed_sems[1];
     TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
@@ -264,6 +292,8 @@ ProgramDescriptor build_converse_chip_program(
     compute.compile_time_args[cv::compute_ct::NT] = geom.Nt;
     compute.compile_time_args[cv::compute_ct::MT] = geom.Mt;
     compute.compile_time_args[cv::compute_ct::MT_BLOCK] = converse::kMtBlock;
+    compute.compile_time_args[cv::compute_ct::ROW_BLOCKS] = geom.row_blocks;
+    compute.compile_time_args[cv::compute_ct::HEADS_PER_CORE] = heads_per_core;
     compute.common_runtime_args.reserve(cv::compute_common::TABLE + core_table.size());
     compute.common_runtime_args.push_back(static_cast<uint32_t>(grid.x));  // cv::compute_common::GRID_X
     compute.common_runtime_args.insert(compute.common_runtime_args.end(), core_table.begin(), core_table.end());
@@ -289,6 +319,10 @@ ProgramDescriptor build_converse_chip_program(
     tx_reader.compile_time_args[cv::tx_reader_ct::MAX_STREAM_HEADS] = ring_plan.max_stream_heads;
     tx_reader.compile_time_args[cv::tx_reader_ct::CB_TX_META] = cv::cb::TX_META;
     tx_reader.compile_time_args[cv::tx_reader_ct::POLL_STRIDE] = geom.l1_alignment;
+    tx_reader.compile_time_args[cv::tx_reader_ct::ROW_BLOCKS] = geom.row_blocks;
+    tx_reader.compile_time_args[cv::tx_reader_ct::SLOT_TILES] = slot_tiles;
+    tx_reader.compile_time_args[cv::tx_reader_ct::CONSUMED_SEM0] = consumed_sems[0];
+    tx_reader.compile_time_args[cv::tx_reader_ct::CONSUMED_SEM1] = consumed_sems[1];
     tx_reader.config = ReaderConfigDescriptor{};
 
     // ---------------- fabric_tx writer ----------------
@@ -429,9 +463,10 @@ ConverseMeshPlan plan_converse(
     uint32_t num_links,
     const Tensor& input,
     const Tensor& weight,
-    bool line) {
+    bool line,
+    uint32_t row_blocks) {
     ConverseMeshPlan plan;
-    plan.geom = converse::make_geometry(input, weight, mesh_device.shape()[cluster_axis]);
+    plan.geom = converse::make_geometry(input, weight, mesh_device.shape()[cluster_axis], row_blocks);
     plan.ring_plan = converse::solve_ring_plan(plan.geom, num_links, line);
     plan.core_plan =
         converse::plan_cores(mesh_device.compute_with_storage_grid_size(), plan.geom.H, plan.ring_plan.num_tx);
@@ -465,7 +500,8 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
         attrs.num_links,
         input,
         tensor_args.weight,
-        attrs.topology == tt::tt_fabric::Topology::Linear);
+        attrs.topology == tt::tt_fabric::Topology::Linear,
+        attrs.row_blocks);
     const ConverseSemaphoreAddrs sems =
         converse_semaphore_addrs(attrs.semaphore_addresses, mesh_plan.core_plan.heads_per_core);
 

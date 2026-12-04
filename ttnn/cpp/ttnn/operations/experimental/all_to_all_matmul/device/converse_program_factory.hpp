@@ -50,7 +50,8 @@ ConverseMeshPlan plan_converse(
     uint32_t num_links,
     const Tensor& input,
     const Tensor& weight,
-    bool line = false);
+    bool line = false,
+    uint32_t row_blocks = 1);
 // The L1 the program's circular buffers take on each program core (the same on every core and chip).
 uint64_t converse_cb_bytes_per_core(const ConverseMeshPlan& plan);
 

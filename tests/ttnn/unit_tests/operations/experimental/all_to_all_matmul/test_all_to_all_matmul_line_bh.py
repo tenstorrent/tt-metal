@@ -173,3 +173,56 @@ def test_line_ring_refused(mesh_device, direction, expect_error):
         kw = dict(cluster_axis=cvs.CLUSTER_AXIS, in_dim=2, out_dim=1)
     with expect_error(ValueError, "no wrap link"):
         ttnn.experimental.all_to_all_matmul_resources(*args, topology=ttnn.Topology.Ring, **kw)
+
+
+@_blackhole
+@pytest.mark.parametrize("S, row_blocks", [(1280, 2), (2560, 4)], ids=["S1280_rb2", "S2560_rb4"])
+@pytest.mark.parametrize("shape", [fwd.KIMI, fwd.GLM], ids=["kimi_k31", "glm_53"])
+def test_line_qstem_row_blocks(mesh_device, shape, S, row_blocks):
+    """q-stem row blocks on a line: the reference, and bit-identical to one block."""
+    H, K, R, N, _ = shape
+    shape = (H, K, R, N, S)
+    q, w = fwd.qstem_inputs(shape, seed=60)
+    q_tt = fwd.qstem_to_mesh(q, mesh_device)
+    w_tt = fwd.weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    one = [fwd.per_device(x) for x in fwd.qstem(q_tt, w_tt, shape, topology=LINEAR)]
+    outs = fwd.qstem(q_tt, w_tt, shape, topology=LINEAR, row_blocks=row_blocks)
+    fwd.check_qstem(*outs, fwd.qstem_reference(q, w, shape), ttnn.bfloat16, f"line {row_blocks} row blocks")
+    for x, y in zip((fwd.per_device(t) for t in outs), one):
+        for d, (a, b) in enumerate(zip(x, y)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"device {d}: differs from one block"
+
+
+@_blackhole
+@pytest.mark.parametrize("row_blocks", [4, 5])
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 640, 512), (1, 96, 512, 128)), ((1, 64, 640, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31_10k", "glm_53_10k"],
+)
+def test_line_converse_row_blocks(mesh_device, attn_shape, w_shape, row_blocks):
+    """Converse row blocks on a line (the end chips' fabric_tx cores carry several destinations): the reference, and
+    bit-identical to one block, twice in a row."""
+    case = cvs.Case(mesh_device, 61, attn_shape=attn_shape, w_shape=w_shape)
+    kw = dict(compute_kernel_config=cvs.compute_config(), topology=LINEAR)
+    one = cvs.read_back(cvs.converse(case.attn_tt, case.w_tt, **kw))
+    for i in range(2):
+        out = cvs.converse(case.attn_tt, case.w_tt, row_blocks=row_blocks, **kw)
+        got = cvs.check_output(out, case, tag=f"line {row_blocks} row blocks #{i}")
+        for chip, (a, b) in enumerate(zip(got, one)):
+            assert torch.equal(a, b), f"#{i} chip {chip}: differs from one block"
+
+
+@_blackhole
+def test_line_converse_row_blocks_fit_larger_chunk(mesh_device):
+    """T = 4096 tokens per chip (GLM-5.3 heads, DRAM output) on a line, with 4 row blocks."""
+    case = cvs.Case(mesh_device, 62, attn_shape=(1, 64, 4096, 512), w_shape=(1, 64, 512, 256))
+    out = cvs.converse(
+        case.attn_tt,
+        case.w_tt,
+        compute_kernel_config=cvs.compute_config(),
+        topology=LINEAR,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        row_blocks=4,
+    )
+    cvs.check_output(out, case, tag="line T=4096 4 row blocks", buffer=ttnn.BufferType.DRAM)

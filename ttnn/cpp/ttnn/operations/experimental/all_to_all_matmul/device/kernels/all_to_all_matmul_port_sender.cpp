@@ -71,6 +71,11 @@ void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(port_sender_ct::H);
     constexpr uint32_t Mq_t = get_compile_time_arg_val(port_sender_ct::MQ_T);
     static_assert(Rt == 0 || (rope_packet_tiles >= 1 && rope_packet_tiles <= NOC_SCATTER_WRITE_MAX_CHUNKS));
+    // Row blocks: everything from the ready fence on runs once per block. Before block rb > 0 every compute core of
+    // this chip has emptied its landing slots (each bumps this core's freed counter once per block); then the readies
+    // go out again and the destinations' readies are awaited again. rope_seq rows of block rb start at rb * Mq_t.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(port_sender_ct::ROW_BLOCKS);
+    constexpr uint32_t MqF_t = get_compile_time_arg_val(port_sender_ct::MQ_T_FULL);
     constexpr auto rope_args = TensorAccessorArgs<port_sender_ct::COUNT>();  // RT = 0: a placeholder, unused
     const uint32_t landing_addr = get_common_arg_val<uint32_t>(port_sender_common::LANDING_ADDR);
     const uint32_t rope_sem_addr = get_common_arg_val<uint32_t>(port_sender_common::ROPE_SEM_ADDR);
@@ -100,8 +105,8 @@ void kernel_main() {
             const uint32_t groups = get_arg_val<uint32_t>(port_sender_rt::ROPE_WAIT);
             if (groups != 0) {
                 volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_sem_addr);
-                noc_semaphore_wait_min(ctr, groups);
-                noc_semaphore_inc(get_noc_addr(rope_sem_addr), 0u - groups);
+                noc_semaphore_wait_min(ctr, groups * row_blocks);
+                noc_semaphore_inc(get_noc_addr(rope_sem_addr), 0u - (groups * row_blocks));
                 noc_async_atomic_barrier();
             }
         }
@@ -110,6 +115,8 @@ void kernel_main() {
         rope_fence();
         return;
     }
+    const uint32_t freed_addr = get_arg_val<uint32_t>(a++);  // 0: one block
+    const uint32_t n_compute = get_arg_val<uint32_t>(a++);
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);  // appended last
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[max_headers];
     ASSERT(n_dest * hdrs_per_dest <= max_headers);
@@ -146,8 +153,28 @@ void kernel_main() {
     }
     conn.open_finish();
 
+    uint32_t used[max_headers];  // headers of each destination used since the last flush
+    for (uint32_t d = 0; d < n_dest; ++d) {
+        used[d] = 0;
+    }
+    auto flushed = [&]() {
+        noc_async_writes_flushed();  // packet sources + headers have left L1
+        for (uint32_t d = 0; d < n_dest; ++d) {
+            used[d] = 0;
+        }
+    };
+    uint32_t pos = 0;
+    uint32_t awaited = 0;  // bit d: destination d's ready consumed (this block)
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
+    if (rb > 0) {
+        // this chip's landing slots are free again: every compute core has emptied its slots of block rb - 1
+        volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(freed_addr);
+        noc_semaphore_wait_min(freed, n_compute);
+        noc_semaphore_inc(get_noc_addr(freed_addr), 0u - n_compute);
+        flushed();
+        awaited = 0;
+    }
     // ---- ready fence: send every ready; the waits are per destination group (below) ----
-    uint32_t awaited = 0;  // bit d: destination d's ready consumed
     auto wait_ready = [&](uint32_t d) {
         const uint32_t addr = get_arg_val<uint32_t>(dest_idx + DEST_WORDS * d + port_sender_dest::READY_ADDR);
         if (addr == 0 || (awaited >> d) & 1) {
@@ -172,17 +199,6 @@ void kernel_main() {
         conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
     }
     // ---- entries ----
-    uint32_t used[max_headers];  // headers of each destination used since the last flush
-    for (uint32_t d = 0; d < n_dest; ++d) {
-        used[d] = 0;
-    }
-    auto flushed = [&]() {
-        noc_async_writes_flushed();  // packet sources + headers have left L1
-        for (uint32_t d = 0; d < n_dest; ++d) {
-            used[d] = 0;
-        }
-    };
-    uint32_t pos = 0;
     for (uint32_t g0 = 0; g0 < n_entries;) {
         // group: entries [g0, g1) to one destination chip
         const uint32_t d =
@@ -314,7 +330,8 @@ void kernel_main() {
                     for (uint32_t tt = 0; tt < n; ++tt) {
                         // tile (b, mt, rt) of head h -> rope_seq page ((b * H + h) * Mq_t + mt) * Rt + rt
                         const uint32_t b = i_e / (RtD * Mq_t);
-                        addrs[tt] = rope.get_noc_addr((b * H + h) * Mq_t * Rt + (i_e - b * RtD * Mq_t));
+                        addrs[tt] = rope.get_noc_addr(
+                            (((b * H + h) * MqF_t) + (rb * Mq_t)) * Rt + (i_e - b * RtD * Mq_t));
                         if (tt + 1 < n) {
                             sizes[tt] = static_cast<uint16_t>(tile_bytes);
                         }
@@ -363,6 +380,8 @@ void kernel_main() {
             g0 = g1;
         }
     }
+    flushed();
+    }  // row blocks
     noc_async_atomic_barrier();  // the ready re-arms
     noc_async_writes_flushed();
     conn.close();

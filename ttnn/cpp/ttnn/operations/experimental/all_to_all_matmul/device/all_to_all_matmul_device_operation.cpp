@@ -267,6 +267,7 @@ PlanInputs plan_inputs_of(
         .output_in_l1 = attrs.output_memory_config.buffer_type() == BufferType::L1,
         .fp32_dest_acc_en = attrs.fp32_dest_acc_en,
         .Rt = attrs.qk_rope_head_dim / tt::constants::TILE_WIDTH,
+        .row_blocks = attrs.row_blocks,
     };
 }
 

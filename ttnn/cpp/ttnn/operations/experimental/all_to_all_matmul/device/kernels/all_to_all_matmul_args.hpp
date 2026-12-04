@@ -68,6 +68,9 @@ enum : uint32_t {
     H,
     CB_ROPE_STAGE,
     ROPE_STAGE_TILES,
+    ROW_BLOCKS,  // row blocks per call (1 = off)
+    MQ_T_FULL,   // the call's rows per chip in tiles (MQ_T is one block's)
+    CAP_TILES,   // landing slots of a core per block (the cb_a_landed capacity)
     COUNT  // then TensorAccessorArgs(input), TensorAccessorArgs(weight), TensorAccessorArgs(rope_seq; RT = 0: input)
 };
 }  // namespace reader_ct
@@ -101,6 +104,8 @@ enum : uint32_t {
     NUM_N_BLOCKS,
     OUT_SUBBLOCK_H,
     OUT_SUBBLOCK_W,
+    ROW_BLOCKS,
+    CAP_TILES,
     COUNT
 };
 }  // namespace compute_ct
@@ -120,6 +125,8 @@ enum : uint32_t {
     NUM_N_BLOCKS,
     OUT_SUBBLOCK_H,
     H,
+    ROW_BLOCKS,
+    MQ_T_FULL,
     COUNT  // then TensorAccessorArgs(output)
 };
 }  // namespace writer_ct
@@ -154,6 +161,8 @@ enum : uint32_t {
     IN_ROW_STRIDE,
     RT,
     ROPE_PACKET_TILES,
+    ROW_BLOCKS,
+    MQ_T_FULL,
     COUNT  // then TensorAccessorArgs(input)
 };
 }  // namespace port_reader_ct
@@ -183,6 +192,8 @@ enum : uint32_t {
     B,
     H,
     MQ_T,
+    ROW_BLOCKS,
+    MQ_T_FULL,
     COUNT  // then TensorAccessorArgs(rope_seq; RT = 0: a placeholder)
 };
 }  // namespace port_sender_ct

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include "all_to_all_matmul_program_factory.hpp"
 
 #include <array>
@@ -83,6 +84,16 @@ ProgramDescriptor build_chip_program(
     const Plan& plan = solve_plan(topology, inputs);
     const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);
     const ChipPlan& chip = plan.chips.at(coord);
+    // The landing ring holds the caller's whole scratch shard: more than plan.cap_tiles with resources made for a
+    // larger call or fewer row blocks. Row blocks wait for the whole ring to be consumed before signalling "slots
+    // freed" (else the ports refill slots compute still reads) and pad each block to the ring's end (so the next
+    // block starts at the landing base, where the senders write): both by its real size.
+    const uint32_t landing_tiles = scratch.memory_config().shard_spec()->shape[0] / tt::constants::TILE_HEIGHT;
+    TT_FATAL(
+        landing_tiles >= plan.cap_tiles,
+        "all_to_all_matmul: landing scratch {} < {} tiles",
+        landing_tiles,
+        plan.cap_tiles);
     const bool qstem = plan.Rt > 0;
     TT_FATAL(
         outputs.size() == (qstem ? 2u : 1u), "all_to_all_matmul: {} outputs for q-stem mode {}", outputs.size(), qstem);
@@ -163,6 +174,9 @@ ProgramDescriptor build_chip_program(
         ct[reader_ct::H] = inputs.H;
         ct[reader_ct::CB_ROPE_STAGE] = cb::ROPE_STAGE;
         ct[reader_ct::ROPE_STAGE_TILES] = plan.rope_stage_tiles;
+        ct[reader_ct::ROW_BLOCKS] = plan.row_blocks;
+        ct[reader_ct::MQ_T_FULL] = plan.Mq_t_full;
+        ct[reader_ct::CAP_TILES] = landing_tiles;
     }
     TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
     TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
@@ -202,6 +216,8 @@ ProgramDescriptor build_chip_program(
         ct[compute_ct::NUM_N_BLOCKS] = plan.num_n_blocks;
         ct[compute_ct::OUT_SUBBLOCK_H] = plan.out_subblock_h;
         ct[compute_ct::OUT_SUBBLOCK_W] = plan.out_subblock_w;
+        ct[compute_ct::ROW_BLOCKS] = plan.row_blocks;
+        ct[compute_ct::CAP_TILES] = landing_tiles;
     }
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = attrs.math_fidelity,
@@ -225,6 +241,8 @@ ProgramDescriptor build_chip_program(
         ct[writer_ct::NUM_N_BLOCKS] = plan.num_n_blocks;
         ct[writer_ct::OUT_SUBBLOCK_H] = plan.out_subblock_h;
         ct[writer_ct::H] = inputs.H;
+        ct[writer_ct::ROW_BLOCKS] = plan.row_blocks;
+        ct[writer_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
     TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
     writer.emplace_common_runtime_args({output.buffer()});
@@ -235,6 +253,13 @@ ProgramDescriptor build_chip_program(
 
     // per-core args of the compute cores
     const size_t n_active = chip.cores.size();
+    // Row blocks: only cores with a slot written by another core (a remote head, a helper or M-split piece) signal
+    // "slots freed" per block. A core with only local heads (or none) is not held back by the exchange and would run
+    // ahead through the blocks, so its signals would let a sender start the next block while others still compute.
+    auto receives = [](const CoreWork& cw) {
+        return std::any_of(cw.slots.begin(), cw.slots.end(), [](const SlotWork& sw) { return sw.wait; });
+    };
+    const auto n_signal = static_cast<uint32_t>(std::count_if(chip.cores.begin(), chip.cores.end(), receives));
     reader.runtime_args.reserve(n_active);
     compute.runtime_args.reserve(n_active);
     writer.runtime_args.reserve(n_active);
@@ -267,6 +292,19 @@ ProgramDescriptor build_chip_program(
             wr[w0 + writer_slot::HEAD] = sw.h;
             wr[w0 + writer_slot::NBW] = nbw;
         }
+        if (plan.row_blocks > 1) {
+            rd.push_back(res.freed_addr);
+            std::vector<uint32_t> xy;
+            for (const PortWork& pw : chip.ports) {
+                if (pw.has_conn && receives(cw)) {
+                    const CoreCoord pv = virt(pw.core);
+                    xy.push_back(pv.x);
+                    xy.push_back(pv.y);
+                }
+            }
+            rd.push_back(static_cast<uint32_t>(xy.size() / 2));
+            rd.insert(rd.end(), xy.begin(), xy.end());
+        }
         reader.runtime_args.emplace_back(cw.core, std::move(rd));
         compute.runtime_args.emplace_back(cw.core, std::move(cp));
         writer.runtime_args.emplace_back(cw.core, std::move(wr));
@@ -297,6 +335,8 @@ ProgramDescriptor build_chip_program(
         ct[port_reader_ct::IN_ROW_STRIDE] = plan.in_row_stride;
         ct[port_reader_ct::RT] = plan.Rt;
         ct[port_reader_ct::ROPE_PACKET_TILES] = plan.rope_packet_tiles;
+        ct[port_reader_ct::ROW_BLOCKS] = plan.row_blocks;
+        ct[port_reader_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
     TensorAccessorArgs(*input.buffer()).append_to(port_reader.compile_time_args);
     port_reader.emplace_common_runtime_args({input.buffer()});
@@ -325,6 +365,8 @@ ProgramDescriptor build_chip_program(
         ct[port_sender_ct::B] = inputs.B;
         ct[port_sender_ct::H] = inputs.H;
         ct[port_sender_ct::MQ_T] = plan.Mq_t;
+        ct[port_sender_ct::ROW_BLOCKS] = plan.row_blocks;
+        ct[port_sender_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
     TensorAccessorArgs(qstem ? *rope_buffer : *output.buffer()).append_to(port_sender.compile_time_args);
     {
@@ -408,6 +450,8 @@ ProgramDescriptor build_chip_program(
             args.push_back(pw.rope_heads[e] | (pw.rope_dest_index[e] << port_sender_rope::DEST_SHIFT));
         }
         if (pw.has_conn) {
+            args.push_back(res.freed_addr);  // FREED_ADDR (0: one block)
+            args.push_back(n_signal);        // compute cores that signal it (those receiving from other cores)
             const auto dst_node = mesh_device->get_fabric_node_id(pw.peer);
             tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
                 *mesh_device, src_node, dst_node, pw.link, desc, pw.core, args, tt::CoreType::WORKER);

@@ -94,6 +94,8 @@ struct PlanInputs {
     bool fp32_dest_acc_en = true;
     // q-stem mode: rope tiles per head row (qk_rope_head_dim / 32); 0 = off. The input is then (1, 1, S, Hl*(K+R)).
     uint32_t Rt = 0;
+    // Row blocks (AllToAllMatmulParams::row_blocks): the plan is the one of a single block of S/G/row_blocks rows.
+    uint32_t row_blocks = 1;
     auto operator<=>(const PlanInputs&) const = default;
 };
 
@@ -156,6 +158,8 @@ struct ChipPlan {
 struct Plan {
     // geometry
     uint32_t Kt = 0, Nt = 0, Mq = 0, Mq_t = 0, St = 0;
+    // row blocks per call and the call's rows per chip in tiles (Mq_t is one block's)
+    uint32_t row_blocks = 1, Mq_t_full = 0;
     bool retile = false;
     uint32_t stage_tiles = 0, block_m = 0, slot_tiles = 0, slot_bytes = 0;
     uint32_t block_n = 0, num_n_blocks = 0, out_subblock_h = 1, out_subblock_w = 1;
@@ -196,6 +200,7 @@ ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan);
 tt::tt_metal::CoreRangeSet port_cores(const MeshTopology& topology);
 
 struct MeshSemaphoreAddrs {
+    uint32_t freed_addr = 0;  // row blocks: the port cores' "slots freed" counter (0 = one block)
     std::vector<uint32_t> arrival_addrs;
     std::vector<uint32_t> ready_addrs;
     uint32_t rope_addr = 0;

@@ -52,6 +52,11 @@ void kernel_main() {
     constexpr uint32_t RtD = Rt > 0 ? Rt : 1;  // divisor (the rope code is dead when Rt = 0)
     constexpr uint32_t rope_packet_tiles = get_compile_time_arg_val(port_reader_ct::ROPE_PACKET_TILES);
     constexpr uint32_t RptD = rope_packet_tiles > 0 ? rope_packet_tiles : 1;
+    // Row blocks: the walk below runs once per block; block rb's quarter of destination t starts at tile row
+    // t * MqF_t + rb * Mq_t of the call's rows (one block: t * Mq_t, as before).
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(port_reader_ct::ROW_BLOCKS);
+    constexpr uint32_t MqF_t = get_compile_time_arg_val(port_reader_ct::MQ_T_FULL);
+    static_assert(row_blocks == 1 || !retile, "row blocks need tile-aligned blocks");
     static_assert(Rt == 0 || (rope_packet_tiles >= 1 && rope_packet_tiles <= packet_tiles), "rope packet tiles");
     static_assert(window >= 1 && window <= 15, "port reader: 1..15 packets in flight (trids 1..15)");
     constexpr uint32_t ring_pages = 2 * batch_chunks;  // cb_port_chunks
@@ -71,17 +76,19 @@ void kernel_main() {
 
     // tile cursor over the entries: entry ce = (j, t), image b, tile r within the image's quarter (tile rk of the
     // quarter's tile row whose page offset from base is roff)
-    uint32_t ce = 0, j = 0, b = 0, r = 0, base = 0, rk = 0, roff = 0;
+    uint32_t ce = 0, j = 0, b = 0, r = 0, base = 0, rk = 0, roff = 0, t0 = 0, rb = 0;
     a2amm_retile::Quarter qr{};
     auto open_entry = [&](uint32_t e) {
         const uint32_t word = get_arg_val<uint32_t>(port_reader_rt::ENTRIES_BASE + e);
         j = word & port_reader_rt::ENTRY_HEAD_MASK;
-        qr = a2amm_retile::quarter_of<Mq>(word >> port_reader_rt::ENTRY_DEST_SHIFT);  // aligned: t0 = t * Mq_t, shift 0
+        const uint32_t t = word >> port_reader_rt::ENTRY_DEST_SHIFT;
+        qr = a2amm_retile::quarter_of<Mq>(t);  // aligned: t0 = t * Mq_t, shift 0
+        t0 = retile ? qr.t0 : (t * MqF_t) + (rb * Mq_t);
         b = 0;
         r = 0;
         rk = 0;
         roff = 0;
-        base = j * in_head_stride + qr.t0 * in_row_stride;
+        base = j * in_head_stride + t0 * in_row_stride;
     };
     uint32_t pos = 0;                                          // packets whose reads are issued
     const uint32_t ring_base = get_write_ptr(cb_port_chunks);  // nothing pushed yet: the ring's first page
@@ -93,6 +100,7 @@ void kernel_main() {
         oldest = (oldest + 1) % window;
         --pend;
     };
+    for (rb = 0; rb < row_blocks; ++rb) {
     for (uint32_t g0 = 0; g0 < n_entries;) {
         // group: entries [g0, g1) to one destination chip
         const uint32_t t_g =
@@ -143,7 +151,7 @@ void kernel_main() {
                                 open_entry(ce);
                             }
                         } else {
-                            base = b * in_batch_stride + j * in_head_stride + qr.t0 * in_row_stride;
+                            base = b * in_batch_stride + j * in_head_stride + t0 * in_row_stride;
                         }
                     }
                 }
@@ -173,7 +181,7 @@ void kernel_main() {
             auto open_rope = [&](uint32_t idx) {
                 const uint32_t word = get_arg_val<uint32_t>(rope_words + idx);
                 ebase = (word & port_reader_rt::ENTRY_HEAD_MASK) * in_head_stride +
-                        (word >> port_reader_rt::ENTRY_DEST_SHIFT) * Mq_t * in_row_stride + Kt;
+                        ((word >> port_reader_rt::ENTRY_DEST_SHIFT) * MqF_t + rb * Mq_t) * in_row_stride + Kt;
             };
             open_rope(e);
             for (uint32_t c = 0; c < packets;) {
@@ -211,6 +219,7 @@ void kernel_main() {
             g0 = g1;
         }
     }
+    }  // row blocks
     while (pend > 0) {
         retire_oldest();
     }

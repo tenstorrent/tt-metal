@@ -50,6 +50,7 @@ enum : uint32_t {
     ATTN_PAGE_BYTES,
     W_TILE_BYTES,
     TILE_H,
+    ROW_BLOCKS,
     COUNT  // then TensorAccessorArgs(attn), TensorAccessorArgs(W)
 };
 }  // namespace reader_ct
@@ -80,6 +81,10 @@ enum : uint32_t {
     HEADS_PER_CHIP,
     RING_SIZE,
     OUT_TILE_BYTES,
+    ROW_BLOCKS,
+    SLOT_TILES,     // row blocks: cb_out tiles of one row block (heads_per_core * Mt / ROW_BLOCKS * Nt)
+    CONSUMED_SEM0,  // row blocks: program semaphore ids, "row block pulled" per cb_out slot (even, odd blocks)
+    CONSUMED_SEM1,
     COUNT  // then TensorAccessorArgs(output)
 };
 }  // namespace writer_ct
@@ -91,7 +96,19 @@ enum : uint32_t { OUT_ADDR, MY_POS, GRID_X, TABLE_BASE, COUNTERS, COUNT = COUNTE
 
 // ---------------- worker compute ----------------
 namespace compute_ct {
-enum : uint32_t { CB_ATTN_RM, CB_ATTN_TILED, CB_WEIGHT, CB_OUT, KT, NT, MT, MT_BLOCK, COUNT };
+enum : uint32_t {
+    CB_ATTN_RM,
+    CB_ATTN_TILED,
+    CB_WEIGHT,
+    CB_OUT,
+    KT,
+    NT,
+    MT,
+    MT_BLOCK,
+    ROW_BLOCKS,
+    HEADS_PER_CORE,
+    COUNT
+};
 }  // namespace compute_ct
 
 namespace compute_common {
@@ -112,6 +129,10 @@ enum : uint32_t {
     MAX_STREAM_HEADS,
     CB_TX_META,
     POLL_STRIDE,
+    ROW_BLOCKS,
+    SLOT_TILES,
+    CONSUMED_SEM0,
+    CONSUMED_SEM1,
     COUNT
 };
 }  // namespace tx_reader_ct

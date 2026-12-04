@@ -45,6 +45,14 @@ void kernel_main() {
     constexpr uint32_t poll_stride = get_compile_time_arg_val(args::tx_reader_ct::POLL_STRIDE);
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
+    // Row blocks (> 1): the workers' cb_out holds two row blocks; block mb of a head sits in slot (its row block) % 2.
+    // Once a head's last block of a row block has landed here, bump the worker's CONSUMED_SEM<row block % 2>.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(args::tx_reader_ct::ROW_BLOCKS);
+    constexpr uint32_t slot_tiles = get_compile_time_arg_val(args::tx_reader_ct::SLOT_TILES);
+    constexpr uint32_t MtB = Mt / row_blocks;
+    static_assert(MtB % mt_block == 0, "a row block holds whole mt blocks");
+    constexpr uint32_t blocks_per_rb = MtB / mt_block;
+    uint32_t pending[tx_batch];  // per batch: (head << 1) | slot of each row block completed by its pulls
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
     constexpr uint32_t batch_pages = tx_batch * tiles_per_packet;
     // Poll scratch lives in a free packet slot of the batch being filled (a poll only runs with k < tx_batch).
@@ -86,6 +94,7 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* meta =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_tx_meta));
             uint32_t k = 0;
+            uint32_t np = 0;
 
             // Take head s's next packet: issue its pull (one barrier for the batch), describe it in the meta
             // page, advance the head. Returns true when that completes the head's block.
@@ -96,7 +105,9 @@ void kernel_main() {
                 const uint32_t block_tiles = mt_rows * Nt;
                 const uint32_t p = next_p[s];
                 const uint32_t chunks = (block_tiles - p) < tiles_per_packet ? (block_tiles - p) : tiles_per_packet;
-                const uint32_t first_tile = (head_arg(s, args::tx_reader_head::HEAD_IDX) * Mt + mt0) * Nt;
+                const uint32_t rb = mb / blocks_per_rb;
+                const uint32_t first_tile = (row_blocks > 1 ? (rb & 1) * slot_tiles : 0) +
+                                            (head_arg(s, args::tx_reader_head::HEAD_IDX) * MtB + (mt0 - rb * MtB)) * Nt;
                 noc_async_read(
                     get_noc_addr(
                         head_arg(s, args::tx_reader_head::WORKER_NOC_X),
@@ -111,7 +122,13 @@ void kernel_main() {
                     return false;
                 }
                 next_p[s] = 0;
-                if (++next_mb[s] == num_mt_blocks) {
+                ++next_mb[s];
+                if constexpr (row_blocks > 1) {
+                    if (next_mb[s] % blocks_per_rb == 0) {
+                        pending[np++] = (s << 1) | (rb & 1);
+                    }
+                }
+                if (next_mb[s] == num_mt_blocks) {
                     --heads_left;
                 }
                 return true;
@@ -155,6 +172,20 @@ void kernel_main() {
             }
 
             noc_async_read_barrier();
+            if constexpr (row_blocks > 1) {
+                for (uint32_t i = 0; i < np; ++i) {  // these row blocks have landed here: their slots may be reused
+                    const uint32_t s = pending[i] >> 1;
+                    const uint32_t sem_id = (pending[i] & 1)
+                                                ? get_compile_time_arg_val(args::tx_reader_ct::CONSUMED_SEM1)
+                                                : get_compile_time_arg_val(args::tx_reader_ct::CONSUMED_SEM0);
+                    noc_semaphore_inc(
+                        get_noc_addr(
+                            head_arg(s, args::tx_reader_head::WORKER_NOC_X),
+                            head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
+                            get_semaphore(sem_id)),
+                        1);
+                }
+            }
             meta[0] = k;
             cb_push_back(cb_tx_stage, batch_pages);
             cb_push_back(cb_tx_meta, 1);
@@ -173,4 +204,5 @@ void kernel_main() {
             0);
     }
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

@@ -47,7 +47,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const std::optional<int32_t>& qk_rope_head_dim,
     const std::optional<MemoryConfig>& rope_memory_config,
     int32_t in_dim,
-    int32_t out_dim) {
+    int32_t out_dim,
+    int32_t row_blocks) {
     if (qk_rope_head_dim.has_value() && (in_dim != 1 || out_dim != 2)) {
         throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
     }
@@ -62,7 +63,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
             num_links,
             memory_config,
             compute_kernel_config,
-            rope_memory_config);
+            rope_memory_config,
+            row_blocks);
     }
     if (rope_memory_config.has_value()) {
         throw std::invalid_argument("all_to_all_matmul: rope_memory_config needs qk_rope_head_dim");
@@ -77,7 +79,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
         memory_config,
         compute_kernel_config,
         in_dim,
-        out_dim);
+        out_dim,
+        row_blocks);
 }
 
 }  // namespace
@@ -149,6 +152,13 @@ void bind_all_to_all_matmul(nb::module_& mod) {
                 V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x
                 (1, 64, 512, 256)); a 4-chip ring.
             out_dim (int): 2 (default) or 1; see ``in_dim``.
+            row_blocks (int): q-stem mode: each device's S/G rows go through the exchange + matmul as this many
+                blocks inside the one call, so a block's matmul overlaps the next block's exchange. S/G a multiple
+                of 32 * row_blocks. Defaults to 1. Pays on a ring for longer chunks (measured on a 1x4 Blackhole ring,
+                q-stem: Kimi K3.1 and GLM-5.3 at 5120 tokens 2; GLM-5.3 at 10240 tokens 4, Kimi K3.1 1 with a DRAM
+                input, 2 with an L1 one); not on a line. The converse (in_dim=2, out_dim=1) also takes it: each core
+                then holds two row blocks of its output in L1 instead of all T tokens, so larger chunks fit (no faster:
+                the converse already streams one token tile row at a time); T/32 a multiple of row_blocks.
 
         Returns:
             ttnn.Tensor: (B, H, S/G, N) per device, the input's dtype, TILE. In q-stem mode a tuple
@@ -174,7 +184,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("qk_rope_head_dim") = nb::none(),
         nb::arg("rope_memory_config") = nb::none(),
         nb::arg("in_dim") = 1,
-        nb::arg("out_dim") = 2);
+        nb::arg("out_dim") = 2,
+        nb::arg("row_blocks") = 1);
 
     ttnn::bind_function<"all_to_all_matmul_resources", "ttnn.experimental.">(
         mod,
@@ -187,6 +198,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         largest chunk (tokens per device) also serve its smaller chunks; a call refuses resources too small for it.
 
         Takes the call's arguments: ``qk_rope_head_dim`` for a q-stem call, ``in_dim=2, out_dim=1`` for the converse.
+        Resources made with fewer ``row_blocks`` (e.g. the default 1) also serve a q-stem call with more.
         )doc",
         &ttnn::experimental::all_to_all_matmul_resources,
         nb::arg("input_tensor"),
@@ -199,7 +211,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("qk_rope_head_dim") = nb::none(),
         nb::arg("in_dim") = 1,
-        nb::arg("out_dim") = 2);
+        nb::arg("out_dim") = 2,
+        nb::arg("row_blocks") = 1);
 }
 
 }  // namespace ttnn::operations::experimental

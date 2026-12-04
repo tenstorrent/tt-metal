@@ -79,11 +79,16 @@ void kernel_main() {
     static_assert(block_m % out_subblock_h == 0 && block_n % out_subblock_w == 0, "subblocks must tile the block");
 
     const uint32_t n_slots = get_arg_val<uint32_t>(compute_rt::N_SLOTS);
+    // Row blocks: the slot loop runs once per block; the reader pads the landing ring after each block so the next
+    // block's slots start at the landing base: pop that padding too.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(compute_ct::ROW_BLOCKS);
+    constexpr uint32_t cap_tiles = get_compile_time_arg_val(compute_ct::CAP_TILES);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_landed, cb_weight, cb_out);
     // Tail M-split: a slot may hold only rows [m0, m1) of its head (at the slot's front); the A slot is still released
     // whole (the reader pushes slot_tiles per slot).
 
+    for (uint32_t rb = 0; rb < row_blocks; ++rb) {
     for (uint32_t s = 0; s < n_slots; ++s) {
         // this core's n-blocks [nb0, nb1) and rows [m0, m1) of the slot's head, 8 bits each
         const uint32_t nbw = get_arg_val<uint32_t>(compute_rt::NBW_BASE + s);
@@ -97,4 +102,12 @@ void kernel_main() {
         }
         cb_pop_front(cb_a_landed, slot_tiles);  // release_slot
     }
+    if constexpr (row_blocks > 1) {
+        const uint32_t pad = cap_tiles - n_slots * slot_tiles;
+        if (pad > 0) {
+            cb_wait_front(cb_a_landed, pad);
+            cb_pop_front(cb_a_landed, pad);
+        }
+    }
+    }  // row blocks
 }

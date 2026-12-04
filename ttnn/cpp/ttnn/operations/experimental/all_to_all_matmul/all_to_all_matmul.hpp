@@ -73,7 +73,8 @@ Tensor all_to_all_matmul(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     int32_t in_dim = 1,
-    int32_t out_dim = 2);
+    int32_t out_dim = 2,
+    int32_t row_blocks = 1);
 
 // q-stem mode (MLA early-Q stem in one call): the input is the unsplit q_b_proj output, per device
 //   input_tensor           (1, 1, S, Hl * (K + qk_rope_head_dim)), bfloat16, TILE, DRAM or L1 interleaved; head j's
@@ -83,6 +84,11 @@ Tensor all_to_all_matmul(
 //   rope_seq  (1, H, S/G, qk_rope_head_dim): the rope columns moved by the same exchange (no matmul), placed by
 //             rope_memory_config (interleaved, default DRAM)
 // Ring only, tile-aligned S/G; qk_rope_head_dim a positive multiple of 32.
+// row_blocks: each device's S/G rows go through the exchange + matmul as row_blocks blocks inside the one launch, so a
+// block's matmul overlaps the next block's exchange; S/G a multiple of 32 * row_blocks. Default 1. The caller picks it
+// (measured on a 1x4 Blackhole ring: see test_all_to_all_matmul_perf_bh.py ROW_BLOCKS); on a line it does not pay.
+// The converse (all_to_all_matmul with in_dim=2, out_dim=1) takes row_blocks too: there it bounds L1 (each core holds
+// two row blocks of its output instead of all T tokens), for chunks too large otherwise; T/32 a multiple of it.
 std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -93,12 +99,14 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt);
+    const std::optional<MemoryConfig>& rope_memory_config = std::nullopt,
+    int32_t row_blocks = 1);
 
 // The L1 a call with these arguments keeps between calls (the forward direction's landing scratch, both directions'
 // global semaphores), allocated now. Creating semaphores writes to the device and synchronizes the mesh, so it is
 // refused while a trace is being captured: make the resources before begin_trace_capture. qk_rope_head_dim: the q-stem
-// call's (nullopt: the plain call's); in_dim, out_dim: the call's direction.
+// call's (nullopt: the plain call's); in_dim, out_dim: the call's direction; row_blocks: the q-stem call's (resources
+// made with fewer row blocks, e.g. the default 1, also serve the call).
 AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -109,6 +117,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     const std::optional<int32_t>& qk_rope_head_dim = std::nullopt,
     int32_t in_dim = 1,
-    int32_t out_dim = 2);
+    int32_t out_dim = 2,
+    int32_t row_blocks = 1);
 
 }  // namespace ttnn::experimental

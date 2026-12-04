@@ -87,6 +87,15 @@ void kernel_main() {
     constexpr uint32_t SLOT_WORDS = reader_slot::COUNT;
 
     const uint32_t n_slots = get_arg_val<uint32_t>(reader_rt::N_SLOTS);
+    // Row blocks: the slot loop runs once per block rb (rows rb * Mq_t.. of the call's MqF_t per chip). Before block
+    // rb > 0 this core's landing slots must all be empty (compute popped block rb - 1, padding included); then it bumps
+    // the freed counter of every connected port core of its chip, whose senders re-send this chip's readies.
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(reader_ct::ROW_BLOCKS);
+    constexpr uint32_t MqF_t = get_compile_time_arg_val(reader_ct::MQ_T_FULL);
+    constexpr uint32_t cap_tiles = get_compile_time_arg_val(reader_ct::CAP_TILES);
+    static_assert(row_blocks == 1 || !retile, "row blocks need tile-aligned blocks");
+    uint32_t rb = 0;
+    const uint32_t freed_rec = reader_rt::SLOTS_BASE + n_slots * SLOT_WORDS;  // row blocks only
 
     const auto in = TensorAccessor(in_args, in_addr, in_tile_bytes);
     const auto w = TensorAccessor(w_args, w_addr, w_tile_bytes);
@@ -97,7 +106,7 @@ void kernel_main() {
     auto copy_rope = [&](uint32_t h, uint32_t j) {
         constexpr uint32_t total = B * Mq_t * Rt;
         const uint32_t stage = get_write_ptr(cb_rope_stage);  // scratch (never pushed)
-        const uint32_t row0 = my_q * Mq_t;
+        const uint32_t row0 = (my_q * MqF_t) + (rb * Mq_t);
         for (uint32_t i0 = 0; i0 < total; i0 += rope_stage_tiles) {
             const uint32_t n = (total - i0) < rope_stage_tiles ? (total - i0) : rope_stage_tiles;
             for (uint32_t i = 0; i < n; ++i) {
@@ -112,7 +121,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t e = i0 + i;
                 const uint32_t b = e / (RtD * Mq_t);
-                const uint32_t page = (b * H + h) * Mq_t * Rt + (e - b * RtD * Mq_t);
+                const uint32_t page = (((b * H + h) * MqF_t) + (rb * Mq_t)) * Rt + (e - b * RtD * Mq_t);
                 noc_async_write(stage + i * in_tile_bytes, rope.get_noc_addr(page), in_tile_bytes);
             }
             noc_async_writes_flushed();  // the stage is reused by the next chunk
@@ -145,6 +154,21 @@ void kernel_main() {
         cb_push_back(cb_weight, weight_block_tiles);
     };
 
+    for (rb = 0; rb < row_blocks; ++rb) {
+    if constexpr (row_blocks > 1) {
+        if (rb > 0) {
+            cb_reserve_back(cb_a_landed, cap_tiles);  // every slot of block rb - 1 consumed
+            const uint32_t freed_addr = get_arg_val<uint32_t>(freed_rec);
+            const uint32_t n_ports = get_arg_val<uint32_t>(freed_rec + 1);
+            for (uint32_t p = 0; p < n_ports; ++p) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        get_arg_val<uint32_t>(freed_rec + 2 + 2 * p), get_arg_val<uint32_t>(freed_rec + 3 + 2 * p),
+                        freed_addr),
+                    1);
+            }
+        }
+    }
     for (uint32_t s = 0; s < n_slots; ++s) {
         const uint32_t rec = reader_rt::SLOTS_BASE + s * SLOT_WORDS;
         const uint32_t word = get_arg_val<uint32_t>(rec + reader_slot::WORD);
@@ -176,7 +200,8 @@ void kernel_main() {
             uint32_t ap = get_write_ptr(cb_a_landed);
             const auto qr = a2amm_retile::quarter_of<Mq>(my_q);  // aligned: t0 = my_q * Mq_t, shift 0
             for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t base = b * in_batch_stride + j * in_head_stride + qr.t0 * in_row_stride;
+                const uint32_t t0 = retile ? qr.t0 : (my_q * MqF_t) + (rb * Mq_t);
+                const uint32_t base = b * in_batch_stride + j * in_head_stride + t0 * in_row_stride;
                 if constexpr (retile) {
                     const uint32_t stage = get_write_ptr(cb_retile_stage);  // scratch (never pushed)
                     a2amm_retile::stage_rows<in_tile_bytes, Kt>(in, base, qr.nsrc, stage);
@@ -219,6 +244,15 @@ void kernel_main() {
             }
         }
     }
+    if constexpr (row_blocks > 1) {
+        // pad the landing ring to its end so every block's slots start at the landing base (the senders' offsets)
+        const uint32_t pad = cap_tiles - n_slots * slot_tiles;
+        if (pad > 0) {
+            cb_reserve_back(cb_a_landed, pad);
+            cb_push_back(cb_a_landed, pad);
+        }
+    }
+    }  // row blocks
     noc_async_atomic_barrier();
     if constexpr (Rt > 0) {
         noc_async_write_barrier();  // the local rope copy has landed before the program ends
