@@ -143,7 +143,8 @@ class DFlashTapExport:
         first, end = cfg.first_layer_idx, cfg.first_layer_idx + cfg.num_layers
         if cfg.kv_only_last_layer and cfg.is_last_rank:
             end -= 1  # a kv-only last layer produces no output residual
-        owned = tuple(t for t in requested if first <= t < end)
+        tap_layer = getattr(runtime, "_dflash_tap_layer", lambda idx: idx)
+        owned = tuple(t for t in requested if first <= tap_layer(t) < end)
         assert all(
             0 <= t < runtime.hf_config.num_hidden_layers for t in requested
         ), f"{TAPS_ENV}={requested}: layers must be in [0, {runtime.hf_config.num_hidden_layers})"

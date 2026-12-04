@@ -128,8 +128,8 @@ void py_module_types(nb::module_& mod) {
             "Drain one transfer into caller-owned C-contiguous uint8 buffers (the composed global payload, "
             "payload_size_bytes(), and optionally the metadata record, metadata_size_bytes()), with the GIL released. "
             "Not in metadata-only mode.",
-            nb::arg("payload"),
-            nb::arg("metadata").none() = nb::none())
+            nb::arg("payload").noconvert(),
+            nb::arg("metadata").none().noconvert() = nb::none())
         .def(
             "read_from_tensor_bytes",
             [](tt::tt_metal::D2HStreamService& self) {

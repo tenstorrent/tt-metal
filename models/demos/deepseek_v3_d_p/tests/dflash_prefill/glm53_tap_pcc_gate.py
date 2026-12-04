@@ -40,19 +40,51 @@ def row_pcc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1) + 1e-30)
 
 
-def load_slot(dump_dir: str, slot: int) -> torch.Tensor:
-    """[n_exported_layers, L, hidden] fp32 from the slot's chunk files, in position order."""
-    parts = []
-    for f in glob.glob(os.path.join(dump_dir, f"s{slot}_*_*.npy")):
-        m = re.match(rf"s{slot}_(\d+)_(\d+)\.npy", os.path.basename(f))
-        parts.append((int(m.group(1)), int(m.group(2)), f))
-    parts.sort()
-    assert parts, f"no dumped chunks for slot {slot} in {dump_dir}"
+def load_slot(dump_dirs: list[str], slot: int, hidden_size: int) -> torch.Tensor:
+    """[n_exported_layers, L, hidden] fp32 from the slot's chunk files (.npy full or .npz partial-host), in position order."""
+    npy_parts = []
+    for d in dump_dirs:
+        for f in glob.glob(os.path.join(d, f"s{slot}_*_*.npy")):
+            m = re.match(rf"s{slot}_(\d+)_(\d+)\.npy", os.path.basename(f))
+            npy_parts.append((int(m.group(1)), int(m.group(2)), f))
+    if npy_parts:
+        npy_parts.sort()
+        pos = 0
+        arrs = []
+        for s, e, f in npy_parts:
+            assert s == pos, f"slot {slot}: chunk starts at {s}, expected {pos} (missing chunk?)"
+            arrs.append(np.load(f))
+            pos = e
+        u16 = np.concatenate(arrs, axis=1)
+        return torch.from_numpy(u16.astype(np.int32) << 16).view(torch.float32)
+
+    # Partial-host .npz dumps: merge across all dump_dirs by (positions, hidden_cols).
+    npz_by_range: dict[tuple[int, int], list[str]] = {}
+    for d in dump_dirs:
+        for f in glob.glob(os.path.join(d, f"s{slot}_*_*.npz")):
+            m = re.match(rf"s{slot}_(\d+)_(\d+)\.npz", os.path.basename(f))
+            key = (int(m.group(1)), int(m.group(2)))
+            npz_by_range.setdefault(key, []).append(f)
+    assert npz_by_range, f"no dumped chunks (.npy or .npz) for slot {slot} in {dump_dirs}"
     pos = 0
     arrs = []
-    for s, e, f in parts:
+    for (s, e), files in sorted(npz_by_range.items()):
         assert s == pos, f"slot {slot}: chunk starts at {s}, expected {pos} (missing chunk?)"
-        arrs.append(np.load(f))
+        first_data = np.load(files[0])
+        n_layers = first_data["taps"].shape[0]
+        chunk = np.zeros((n_layers, e - s, hidden_size), dtype=np.uint16)
+        covered = np.zeros((e - s, hidden_size), dtype=bool)
+        for f in files:
+            z = np.load(f)
+            taps_part = z["taps"]
+            positions = z["positions"].astype(np.int64) - s
+            cols = z["hidden_cols"].astype(np.int64)
+            if positions.size == 0 or cols.size == 0:
+                continue
+            chunk[:, positions[:, None], cols[None, :]] = taps_part
+            covered[positions[:, None], cols[None, :]] = True
+        assert covered.all(), f"slot {slot} [{s}, {e}): incomplete partial-host dump coverage"
+        arrs.append(chunk)
         pos = e
     u16 = np.concatenate(arrs, axis=1)
     return torch.from_numpy(u16.astype(np.int32) << 16).view(torch.float32)
@@ -69,7 +101,10 @@ def main() -> None:
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 
-    exported = json.load(open(os.path.join(a.dump_dir, "layers.json")))["layers"]
+    dump_dirs = [d for d in a.dump_dir.split(",") if d]
+    meta = json.load(open(os.path.join(dump_dirs[0], "layers.json")))
+    exported = meta["layers"]
+    hidden_size = int(meta["hidden_size"])
     slots = {int(k): v for k, v in json.load(open(a.prompts)).items()}
     with safe_open(os.path.join(a.golden, "drafter-incoai-GLM-5.3-DFlash2", "model.safetensors"), "pt") as f:
         w = f.get_tensor("fc.weight").float()  # [hidden, n_targets * hidden]
@@ -86,7 +121,7 @@ def main() -> None:
         g = torch.load(os.path.join(a.golden, "traces", f"{name}.pt"), map_location="cpu", weights_only=False)
         gold = g["reduced_hidden"].float()
         assert list(g["target_layer_ids"]) == targets
-        taps = load_slot(a.dump_dir, slot)
+        taps = load_slot(dump_dirs, slot, hidden_size)
         n = min(taps.shape[1], gold.shape[0])
         assert taps.shape[1] == gold.shape[0], f"{name}: {taps.shape[1]} device rows vs {gold.shape[0]} golden"
         res = {"rows": n}

@@ -140,13 +140,15 @@ class TapSender:
         hidden_cols: np.ndarray | None = None,
     ) -> None:
         rows = np.ascontiguousarray(rows)
-        buf = memoryview(rows).cast("B")
-        pos_buf = (
-            memoryview(np.ascontiguousarray(positions, dtype=np.uint32)).cast("B") if positions is not None else b""
-        )
-        col_buf = (
-            memoryview(np.ascontiguousarray(hidden_cols, dtype=np.uint32)).cast("B") if hidden_cols is not None else b""
-        )
+        buf = memoryview(rows).cast("B") if rows.size > 0 else b""
+        if positions is not None and positions.size > 0:
+            pos_buf = memoryview(np.ascontiguousarray(positions, dtype=np.uint32)).cast("B")
+        else:
+            pos_buf = b""
+        if hidden_cols is not None and hidden_cols.size > 0:
+            col_buf = memoryview(np.ascontiguousarray(hidden_cols, dtype=np.uint32)).cast("B")
+        else:
+            col_buf = b""
         t0 = time.perf_counter()
         if self.checksum:
             crc = zlib.crc32(pos_buf)
