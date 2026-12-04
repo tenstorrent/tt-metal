@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Stage 4 session 21: same-job A/B of runtime switches at full size (test_full_size_a69_ab's CFG step, untraced).
-MAGI2_SW_AB = "name:module.DICT.key=value,module.DICT.key=value;name2:..." (module in the magi2 transformer package,
+MAGI2_SW_AB = "name:module.DICT.key=value+module.DICT.key=value;name2:..." (module in the magi2 transformer package,
 DICT a module-level switch dict such as a69_kernels.A69 or transformer_magi2.R2X). The first configuration is the
 reference. Each is warmed up once, then MAGI2_AB_REPS rounds over all configurations in turn (alternated). Per
 configuration: step times, and the outputs vs the reference (PCC, max diff, bit-identical). Writes switch_ab.json."""
@@ -24,7 +24,7 @@ PKG = "models.tt_dit.models.transformers.magi2"
 
 def _parse(spec: str) -> list[tuple[dict, str, object]]:
     out = []
-    for item in [s for s in spec.split(",") if s]:
+    for item in [s for s in spec.split("+") if s]:
         path, val = item.split("=", 1)
         mod, dct, key = path.split(".")
         d = getattr(importlib.import_module(f"{PKG}.{mod}"), dct)
