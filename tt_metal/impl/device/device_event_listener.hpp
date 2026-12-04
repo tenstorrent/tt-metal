@@ -25,8 +25,8 @@ namespace tt::tt_metal::internal {
 
 // Reacts to the device events of one type; a type has at most one handler. on_event runs on the listener thread, so it
 // must be quick and thread-safe. An error the open cannot recover from goes to MetalContext::report_device_error.
-// Events can be lost, so the host must also be able to find what an event reports without it, as waits find a halted
-// core's record.
+// Events can be lost when a chip's ARC ring or its KMD queue fills before it is read, so the host must also be able
+// to find what an event reports without it, as waits find a halted core's record.
 struct DeviceEventHandler {
     uint16_t type;          // From hostdev/device_events.h; firmware, ARC, KMD and UMD pass it on unchanged.
     std::string_view name;  // For logs.
