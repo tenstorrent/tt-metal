@@ -99,9 +99,11 @@ def get_supported_reduce_axioms(
 
 
 SFPU_REDUCE_PERF_SWEEP = dict(
-    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce.
+    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take
+    # separate kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so
+    # they are swept too rather than assumed to track their signed twins.
     formats=input_output_formats(
-        [DataFormat.Float32, DataFormat.Int32],
+        [DataFormat.Float32, DataFormat.Int32, DataFormat.UInt32, DataFormat.UInt16],
         same=True,
     ),
     dest_acc=[DestAccumulation.Yes],
