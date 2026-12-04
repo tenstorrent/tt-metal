@@ -677,7 +677,7 @@ class PoneBackend:
         ok = getattr(self.store, "resume_ok", None)
         return bool(ok()) if callable(ok) else True
 
-    def begin(self, user, rid, start, total, nocommit):
+    def begin(self, user, rid, start, total, nocommit, keys=None, src=None):
         u, start, total = int(user), int(start), int(total)
         if u in self.req:
             raise RuntimeError(f"pone wire: user {u} begins request {rid} while it holds request {self.req[u].rid}")
@@ -703,7 +703,8 @@ class PoneBackend:
         t_b = time.perf_counter()
         defer = h > 0 and os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") == "1"
         try:
-            self._bind_store(u, h, total, rid, defer=defer)
+            # (VIEW_PREFIX: a cold bind's bytes are its own; a hit's are the APC entry's creator's (src from ApcBackend), unknown -> None)
+            self._bind_store(u, h, total, rid, defer=defer, keys=keys, src=src if src is not None else (rid if h == 0 else None))
         except BaseException:
             self.free_slots.insert(0, slot)
             raise
@@ -1147,7 +1148,7 @@ class PoneBackend:
         self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total} ({mode})")
         return None
 
-    def _bind_store(self, u, h, total, rid, defer=False):
+    def _bind_store(self, u, h, total, rid, defer=False, keys=None, src=None):
         """the store's binding of user u's request (store fa884eed7fc): tag = the request id on EVERY bind (its first and each unpark / resume),
         so its switch halos load only for the same request; a store without tags (Phase A fakes) is bound as before. ``defer`` (a resume at
         h > 0 under PONE_WIRE_DEFER_REBUILD=1, store lever 4 36985561a19): the rebuild at h is only planned; rebuild_step enqueues it a piece
@@ -1158,6 +1159,10 @@ class PoneBackend:
         kw = {"tag": rid} if "tag" in params else {}
         if defer and int(h) > 0 and "defer_rebuild" in params:
             kw["defer_rebuild"] = True
+        if keys is not None and "keys" in params:
+            # (PONE_STORE_VIEW_PREFIX, store 60ac9510753: the request's keys + the rid whose pool rows its [0, h) are; the store keeps each
+            # view's prefix only when src matches the view's content; keys None: nothing tracked, a resume rebuilds in full)
+            kw["keys"], kw["src"] = keys, src
         return self.store.bind(u, None, int(h), int(total), True, **kw)
 
     def rebuild_pending(self):
@@ -1211,7 +1216,9 @@ class PoneBackend:
         self.parked.pop(u)
         slot = self.free_slots.pop(0)
         try:
-            self._bind_store(u, r.pos, r.total, r.rid)
+            # (VIEW_PREFIX: an unpark's [0, c) are the request's own bytes: with its keys a view that still holds them rebuilds nothing)
+            keys = None if r.ids is None or os.environ.get("PONE_STORE_VIEW_PREFIX", "0") != "1" else torch.as_tensor(r.ids)
+            self._bind_store(u, r.pos, r.total, r.rid, keys=keys, src=r.rid)
         except BaseException:
             self.free_slots.insert(0, slot)
             self.parked[u] = r

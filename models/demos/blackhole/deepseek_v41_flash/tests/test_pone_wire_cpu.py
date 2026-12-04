@@ -1442,6 +1442,96 @@ def test_deferred_rebuild_steps_between_decode_replays(env, monkeypatch, expect_
             PW.check_env({**env_ok, drop: "0"})
 
 
+def test_prebind_at_a_decode_step_then_the_first_piece_skips_the_bind(env, monkeypatch):
+    """lever 4 pre-bind (plan pone_sched_to_wire.md 04:0xZ): PPrefill.prebind binds a resume at its hit h at a decode step (defer_rebuild),
+    the ticks run the pieces, and the request's first piece at h skips the bind (no second store bind); a first piece below the bound h
+    aborts (store.abort drops the plan) and binds again; declines: DEFER off, no hit, nocommit, user / rid bound, P busy; an abort of a
+    prebound user clears it"""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    n, h = 3 * CH + 3000, 2 * CH
+    ft, m, p, st, tl, be = mk()
+    _deferring_store(st, pieces=4)
+    pp = pp_of(be)
+    t = toks(21, n)
+    assert pp.prebind(1, "a", h, n, tokens=t) is None and pp.stats["prebind_declined_defer_off"] == 1
+    monkeypatch.setenv("PONE_WIRE_DEFER_REBUILD", "1")
+    assert pp.prebind(1, "a", 0, n) is None and pp.prebind(1, "a", h, n, nocommit=True) is None
+    assert pp.stats["prebind_declined_no_hit__image"] == 2 and st.binds == []
+    assert pp.prebind(1, "a", h, n, tokens=t) == h
+    assert st.binds == [dict(write_from=h, defer_rebuild=True)] and pp.lc.state(1) == PD.BOUND and be.rebuild_pending()
+    assert pp.prebind(2, "x", h, n) is None and pp.stats["prebind_declined_P_busy"] == 1  # (one P slot, the store bound)
+    assert pp.prebind(1, "a", h, n) is None and pp.stats["prebind_declined_bound"] == 1
+    assert [pp.rebuild_tick() for _ in range(3)] == [True, False, False] and st.ran == 4
+    pp.run([(1, t, h, h + CH)], {1: n}, {1: False}, {1: "a"}, None, False)
+    assert len(st.binds) == 1 and p.runtime.calls[-1]["lo"] == h and pp.stats["prebind_used"] == 1 and st.drained == []
+    assert pp.lc.state(1) == PD.PREFILL and 1 not in pp._prebound
+    pp.abort(1)
+    # (a first piece below the bound h: abort (plan dropped), then the normal bind at its start)
+    assert pp.prebind(1, "b", h, n, tokens=t) == h
+    pp.run([(1, t, h - CH, h)], {1: n}, {1: False}, {1: "b"}, None, False)
+    assert pp.stats["prebind_lost"] == 1 and ("abort", 1) in st.log
+    assert st.binds[-1] == dict(write_from=h - CH, defer_rebuild=True) and p.runtime.calls[-1]["lo"] == h - CH
+    pp.abort(1)
+    # (an abort of a prebound user before its first piece: the plan goes, the mark goes)
+    assert pp.prebind(1, "c", h, n) == h and be.rebuild_pending()
+    pp.abort(1)
+    assert not be.rebuild_pending() and pp._prebound == {} and pp.lc.state(1) == PD.FREE
+
+
+def test_view_prefix_keys_and_src_at_every_bind(env, monkeypatch):
+    """VIEW_PREFIX plumbing (store 60ac9510753): with PONE_STORE_VIEW_PREFIX=1 PPrefill passes the request's token ids as keys to a backend
+    whose begin takes them; a cold bind's src is its own rid, a resume without the APC's src passes None (the store rebuilds in full), an
+    explicit src (ApcBackend: the hit's creator) goes through; an unpark binds at c with the request's own ids and rid (nothing to rebuild
+    while the views still hold them); flag off: no keys"""
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+    rec, bind0 = [], st.bind
+
+    def bind(user, row, write_from, total, in_zone=False, tag=None, keys=None, src=None):
+        rec.append((int(write_from), tag, None if keys is None else keys.clone(), src))
+        return bind0(user, row, write_from, total, in_zone, tag)
+
+    st.bind = bind
+
+    class Halos:
+        def __init__(self):
+            self.held = {}
+
+    sh = st.switch_halos = Halos()
+    put0 = st.put_carry
+
+    def put_carry(L, rows, end, order="natural"):
+        sh.held[(st.binding.user, int(L))] = int(end)
+        return put0(L, rows, end, order)
+
+    st.put_carry = put_carry
+    p.seed_history = lambda slot, tokens, h, *a: None
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: None
+    pp = pp_of(be)
+    nA, nB = 3 * CH + 4000, 2 * CH + 3700
+    tA, tB = toks(31, nA), toks(32, nB)
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A"}, None, False)
+    assert rec[-1][0] == 0 and rec[-1][3] == "A" and torch.equal(rec[-1][2], tA[:nA])  # (cold: own rid, the token ids)
+    pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B"}, None, False)  # (B parks A at CH)
+    assert rec[-1][0] == 0 and rec[-1][3] == "B"
+    pp.run([(1, tA, CH, 2 * CH)], {1: nA}, {1: False}, {1: "A"}, None, False)  # (A unparks at CH: own ids + rid)
+    assert rec[-1][0] == CH and rec[-1][3] == "A" and torch.equal(rec[-1][2], tA[:nA])
+    pp.abort(1)
+    pp.abort(2)
+    be.begin(3, "C", 2 * CH, nB, False, keys=tB[:nB])  # (a resume without the APC's src: None)
+    assert rec[-1][0] == 2 * CH and rec[-1][3] is None
+    be.drop(3)
+    be.begin(3, "D", 2 * CH, nB, False, keys=tB[:nB], src="B")  # (ApcBackend's src: the hit's creator)
+    assert rec[-1][3] == "B"
+    be.drop(3)
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "0")
+    pp._begin_kw = None
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "E"}, None, False)
+    assert rec[-1][2] is None  # (flag off: nothing tracked)
+
+
 def test_gated_compositions_flip_with_one_line(env, monkeypatch):
     """c3: PONE_STORE_REBUILD_SEL composed ON in Phase B; the device-gated items (PW.GATES: store lever 1's REBUILD_TRACE, DSV41_PONE_TRACE_B)
     stay off until their line flips; flipped, REBUILD_TRACE joins Phase B only and trace B composes its flags in perf-trace's order; an

@@ -490,6 +490,10 @@ class PPrefill:
         # (the per-chunk vision slice: p_vision.chunk_vis(seq, start, n) -> vision_p.VisChunk, imported at the first image chunk; tests pass a stand-in)
         self.chunk_vis = chunk_vis
         self.lc = PLifecycle()
+        # (pone wire hunk, store lever 4 pre-bind: user -> rid of a request bound at a decode step before its first P step (prebind); its
+        # first piece then skips the bind)
+        self._prebound = {}
+        self._begin_kw = None  # (pone wire hunk, VIEW_PREFIX: whether backend.begin takes keys=)
         self.released_at = {}  # (user -> monotonic time its request finished in DECODE: placement's hold rows)
         self._inflight = deque()
         self.last = {}
@@ -523,6 +527,7 @@ class PPrefill:
         In-flight chunks of the user are NOT waited for: the device queue runs them before anything enqueued later can reuse the pages. -> the state the user was in.
         """
         old = self.lc.abort(user)
+        self._prebound.pop(int(user), None)
         if old == DECODE:  # (placement (c): a finished request's conversation may come back to this user's row within seconds)
             self.released_at[int(user)] = time.monotonic()
         if old != FREE:
@@ -558,12 +563,25 @@ class PPrefill:
                 )
                 self.abort(u)
                 life = None
+            if life is not None and self._prebound.get(u) == rid and rid is not None and life.chunks == 0:
+                # (pone wire hunk, pre-bind: the bind ran at a decode step; a piece at the bound start (or above it: the prebind's lost hit,
+                # P computes from there) continues; one below it aborts and binds again)
+                if st < life.pos:
+                    self.log(f"pone: prebound request {rid} (user {u}) at {life.pos}, its first piece starts at {st}: bound again")
+                    self.stats["prebind_lost"] = self.stats.get("prebind_lost", 0) + 1
+                    self.abort(u)
+                    life = None
+                else:
+                    if st > life.pos:
+                        self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
+                    st = life.pos
+                    self.stats["prebind_used"] = self.stats.get("prebind_used", 0) + 1
             if life is None:
                 # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
                 noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
                 self.lc.bind(u, rid, st, total, nocommit=noc)
                 try:
-                    got = self.backend.begin(u, rid, st, total, noc)
+                    got = self.backend.begin(u, rid, st, total, noc, **self._keys_kw(it.tokens, total))
                 except PBusy as e:
                     self._retry_later(u, rid, st, e)
                     out[u] = (0, None)
@@ -614,6 +632,7 @@ class PPrefill:
                 out[u] = (0, None)
                 continue
             self.lc.enqueue(u, st, e, final, reported=it.reported)
+            self._prebound.pop(u, None)
             if final:
                 fin.append(u)
             else:
@@ -699,6 +718,68 @@ class PPrefill:
     def bump(self, user, reported):
         """a piece that computed nothing (it would end inside an image span): vLLM's next piece starts at ``reported``, P resumes where it is"""
         self.lc.bump(user, reported)
+
+    def _keys_kw(self, tokens, total):
+        """pone wire hunk (VIEW_PREFIX, store 60ac9510753): {"keys": the request's token ids [total]} for backend.begin when it takes them
+        and PONE_STORE_VIEW_PREFIX=1; else {}. Token ids are safe keys: the store keeps at most the APC hit's h, which already respects
+        image identity, and an unpark compares with its own request's content only."""
+        if os.environ.get("PONE_STORE_VIEW_PREFIX", "0") != "1" or tokens is None:
+            return {}
+        if self._begin_kw is None:
+            import inspect
+
+            ps = inspect.signature(self.backend.begin).parameters
+            self._begin_kw = "keys" in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
+        if not self._begin_kw:
+            return {}
+        import numpy as np
+        import torch
+
+        t = tokens.reshape(-1) if hasattr(tokens, "reshape") else np.asarray(tokens).reshape(-1)
+        t = t[: int(total)]
+        t = t.to(torch.int64) if isinstance(t, torch.Tensor) else torch.as_tensor(np.asarray(t), dtype=torch.int64)
+        return {"keys": t} if int(t.numel()) >= int(total) else {}
+
+    def prebind(self, user, rid, start, total, nocommit=False, tokens=None):
+        """pone wire hunk (store lever 4 pre-bind, plan pone_sched_to_wire.md 04:0xZ): bind request ``rid`` on ``user`` at its APC hit
+        ``start`` at a DECODE step before its first P step (the plugin's prebind emit), so the deferred view rebuild runs as pieces between D's
+        replays (rebuild_tick). -> the bound h, or None when declined (DEFER off, no hit, image / nocommit request, user or rid already
+        bound, P busy). A failing bind aborts and raises. The request's first piece then skips the bind (run)."""
+        u, st, total = int(user), int(start), int(total)
+        why = None
+        b = getattr(self.backend, "inner", self.backend)
+        if os.environ.get("PONE_WIRE_DEFER_REBUILD", "0") != "1":
+            why = "defer off"
+        elif rid is None or st <= 0 or nocommit:
+            why = "no hit / image"
+        elif self.lc.life(u) is not None or self.lc.user_of(rid) is not None:
+            why = "bound"
+        elif not getattr(b, "free_slots", [None]) or getattr(getattr(b, "store", None), "binding", None) is not None:
+            # (chunks of earlier requests may still be in flight: as run's own begin, the device queue orders them before the bind's work)
+            why = "P busy"
+        if why is not None:
+            k = f"prebind_declined_{why.replace(' ', '_').replace('/', '')}"
+            self.stats[k] = self.stats.get(k, 0) + 1
+            return None
+        self.lc.bind(u, rid, st, total, nocommit=False)
+        try:
+            got = self.backend.begin(u, rid, st, total, False, **self._keys_kw(tokens, total))
+        except PBusy:
+            self.abort(u)
+            self.stats["prebind_declined_busy"] = self.stats.get("prebind_declined_busy", 0) + 1
+            return None
+        except BaseException:
+            self.abort(u)
+            raise
+        h = st if got is None else int(got)
+        if h != st:
+            if not 0 <= h < st:
+                self.abort(u)
+                raise PLifecycleError(f"prebind: backend began user {u} (request {rid}) at {h}, asked {st}")
+            self.lc.rebase(u, h)  # (a lost hit: P computes from h, as run's lost start)
+        self._prebound[u] = rid
+        self.stats["prebinds"] = self.stats.get("prebinds", 0) + 1
+        return h
 
     def rebuild_tick(self):
         """pone wire hunk (store lever 4): called after each of D's decode replays (generator decode_forward): the next pieces of the bound
