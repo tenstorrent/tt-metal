@@ -41,8 +41,9 @@ addition is not associative, so summing the same rows in a different order can g
 bits: without care, the op would not be bit-reproducible.
 
 `combine_snap` (a power of two q; on by default, q = 2^-14) turns every weighted row into whole multiples of q, and the
-accumulators sum those as int32 counts of q: the SFPU rounds each term v to round(v / q) (ties to even) as a
-sign-magnitude int32, and the packer adds it into the token's sum in L1 with its INT32 L1 accumulation
+accumulators sum those as int32 counts of q: the SFPU rounds each term v to round(v / q) (ties away from zero: a
+term exactly halfway between two counts goes to the one of larger magnitude) as a sign-magnitude int32, and the packer
+adds it into the token's sum in L1 with its INT32 L1 accumulation
 ([tt-isa-documentation, packer accumulation](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/Accumulation.md)).
 Integer adds are exact, so the result is the same in any arrival order, up to (2^31 - 1) q (2^17 at q = 2^-14; the
 fp32 sums of multiples of q this replaced were exact only below 2^24 q). Past that the L1 add saturates at
@@ -59,6 +60,9 @@ With `combine_snap` 0 the sums are fp32 (FP32 L1 accumulation), order-dependent 
   fabric to their home chips and returns flow-control messages for the rows its own chip consumed.
 * **Accumulators**: A per chip; token t is summed on accumulator t % A. Each has a reader (collects the landed rows),
   a compute kernel (the weighted sum, `kernels/compute/accumulator_compute.cpp`) and a writer (the output rows).
+  Every real token gets exactly top_k rows (the router's top-k), so a token is written out as soon as its top_k-th row
+  has been added, while other tokens' rows still land: output rows go out in the order tokens finish, not token order.
+  Padding tokens get no rows; they are written last, as zero rows, once every row of the call is in.
 
 The planner (`combine_auto`) picks the arrangement that fits the L1 the experts leave free:
 

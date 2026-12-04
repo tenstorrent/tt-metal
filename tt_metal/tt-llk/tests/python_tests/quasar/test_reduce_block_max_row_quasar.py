@@ -7,6 +7,7 @@
 
 import pytest
 import torch
+from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import ReduceGolden, get_golden_generator
 from helpers.llk_params import (
@@ -50,7 +51,7 @@ TILE_DIMENSIONS = [(32, 32), (16, 32), (8, 32), (4, 32)]
     block_ct_dim=runtime(BLOCK_CT_DIMS),
     tile_dimensions=runtime(TILE_DIMENSIONS),
     dest_sync=[DestSync.Half, DestSync.Full],
-    dest_acc=[DestAccumulation.No],
+    dest_acc=lambda formats: [dest_acc_for(formats.output_format)],
 )
 def test_reduce_block_max_row_quasar(
     formats,
