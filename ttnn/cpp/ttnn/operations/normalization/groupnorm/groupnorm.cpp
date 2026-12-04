@@ -16,7 +16,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 
-#include "device/groupnorm_v2_device_operation.hpp"
+#include "device/groupnorm_device_operation.hpp"
 #include "device/groupnorm_program_factory.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"

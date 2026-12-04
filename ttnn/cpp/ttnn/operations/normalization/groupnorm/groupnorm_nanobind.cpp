@@ -23,7 +23,7 @@
 
 #include "ttnn/device.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
-#include "device/groupnorm_v2_device_operation.hpp"
+#include "device/groupnorm_device_operation.hpp"
 #include "device/groupnorm_planner.hpp"
 #include "device/groupnorm_program_factory.hpp"
 #include "groupnorm.hpp"
