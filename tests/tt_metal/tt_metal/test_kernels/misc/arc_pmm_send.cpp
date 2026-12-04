@@ -21,8 +21,11 @@ void kernel_main() {
     const uint32_t arc_y = get_arg_val<uint32_t>(3);
     const uint32_t pmm_message_addr = get_arg_val<uint32_t>(4);
 
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_addr) = message;
-    // The message must be in L1 before the NoC reads it.
+    volatile tt_l1_ptr uint32_t* local_message = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_addr);
+    *local_message = message;
+    // The NoC can read L1 before an earlier store to it is processed. Reading the message back and waiting for that
+    // load holds the NoC write until the store is in L1, as in the BRISC halt handler.
+    (void)*local_message;
     asm volatile("fence" ::: "memory");
 
     Noc noc;
