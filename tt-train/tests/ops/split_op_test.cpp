@@ -241,7 +241,46 @@ TEST_F(SplitOpTest, SplitAccumulatesGradAcrossMultipleSplits) {
     ASSERT_TRUE(x->is_grad_initialized());
     const float inv_n = 1.0F / static_cast<float>(32U * 32U);
     const xt::xarray<float> want = xt::ones<float>({1U, 1U, 32U, 64U}) * (2.0F * inv_n);
-    EXPECT_TRUE(xt::allclose(core::to_xtensor(x->get_grad()), want, 1e-2, 1e-2));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(x->get_grad()), want, 1e-2, 1e-4));
+}
+
+// Mixed FLOAT32 and BFLOAT16 chunk gradients (plus an unused chunk) must promote cleanly to FLOAT32 before concat.
+TEST_F(SplitOpTest, SplitBackwardPromotesMixedDtypeChunkGradsToFp32) {
+    auto* device = &autograd::ctx().get_device();
+    auto x = make_input({1, 1, 32, 96}, /*seed=*/71U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32, 32}, /*dim=*/3);
+
+    const auto up0_host = test_utils::make_uniform_xarray<float>(ShapeVec{1U, 1U, 32U, 32U}, -1.0F, 1.0F, 72U);
+    const auto up0_fp32 = core::from_xtensor<float, ttnn::DataType::FLOAT32>(up0_host, device, ttnn::Layout::TILE);
+    const auto up1_bf16 = make_device_tensor({1, 1, 32, 32}, /*seed=*/73U);
+    const auto ref0 = core::to_xtensor(up0_fp32);
+    const auto ref1 = core::to_xtensor(up1_bf16);
+
+    outs[0]->set_grad(up0_fp32);
+    outs[1]->set_grad(up1_bf16);
+    // outs[2] left uninitialized -> zero-filled in FLOAT32.
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().dtype(), ttnn::DataType::FLOAT32);
+    xt::xarray<float> want = xt::zeros<float>({1U, 1U, 32U, 96U});
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(0, 32)) = ref0;
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(32, 64)) = ref1;
+    expect_equal(core::to_xtensor(x->get_grad()), want, "mixed dtype split grad");
+}
+
+// Under GradMode::DISABLED, split must not attach backward nodes while keeping requires_grad consistent on all chunks.
+TEST_F(SplitOpTest, SplitUnderNoGradKeepsRequiresGradConsistentAcrossChunks) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/81U, /*requires_grad=*/true);
+    autograd::ctx().set_gradient_mode(autograd::GradMode::DISABLED);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+    autograd::ctx().set_gradient_mode(autograd::GradMode::ENABLED);
+
+    ASSERT_EQ(outs.size(), 2U);
+    EXPECT_FALSE(outs[0]->get_node().has_value());
+    EXPECT_FALSE(outs[1]->get_node().has_value());
+    EXPECT_EQ(outs[0]->get_requires_grad(), outs[1]->get_requires_grad());
+    EXPECT_TRUE(outs[0]->get_requires_grad());
 }
 
 // A height-sharded upstream gradient is sized for one chunk, so split backward must fall back to DRAM interleaved.
@@ -282,7 +321,7 @@ TEST_F(SplitOpTest, DownstreamGraphCombiningAllChunksBackward) {
     xt::xarray<float> want = xt::zeros<float>({1U, 1U, 32U, 64U});
     xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(0, 32)) = 2.0F * inv_n;
     xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(32, 64)) = 3.0F * inv_n;
-    EXPECT_TRUE(xt::allclose(core::to_xtensor(x->get_grad()), want, 1e-2, 1e-2));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(x->get_grad()), want, 1e-2, 1e-4));
 }
 
 TEST_F(SplitOpTest, RejectsBadArguments) {
