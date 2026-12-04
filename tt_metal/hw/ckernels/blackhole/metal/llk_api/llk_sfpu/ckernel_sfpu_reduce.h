@@ -1894,11 +1894,8 @@ inline void _emit_int32_signed_cswap_() {
  * mapping both sides. UInt32 maps instead: 5 instructions per pair in the loop (each newly loaded operand
  * mapped, then a plain SFPSWAP), plus mapping the accumulators once per batch and unmapping them once.
  *
- * The re-swap trick does not carry over directly because sign-magnitude disagrees with unsigned order
- * whenever EITHER operand has bit 31 set - an OR, not an AND. That OR is expressible: SFPSETCC does not
- * push the flag stack, so two stacked ones AND, and SFPCOMPC then inverts against the empty stack. It
- * costs 6 per pair rather than 5 but drops the per-batch accumulator mapping, which comes out ahead below
- * roughly 9 column tiles. Untried - the measured UInt32 win here came from elsewhere.
+ * The re-swap trick does not carry over: sign-magnitude disagrees with unsigned order whenever either
+ * operand has bit 31 set.
  */
 template <bool flip_sign>
 inline void max_first_columns_across_tiles_int32_signed(std::uint32_t tile_row_base, std::uint32_t block_ct_dim) {
