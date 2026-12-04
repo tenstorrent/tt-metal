@@ -116,7 +116,8 @@ template <sfpi::DataLayout LAYOUT>
 struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>
     : SfpuSrcsBinaryOp<SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>> {
     using Layout = SrcsLayout<LAYOUT>;
-    static_assert(Layout::ops <= 4, "in0 uses LREG0-3 and in1 LREG4-7");
+    static constexpr int IN1_LREG_BASE = 4;
+    static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
 
     // The last SFPLOAD/SFPSTORE `done` bits hand both SrcS banks back.
     static constexpr bool hw_clears_valids = true;
@@ -139,14 +140,14 @@ struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>
                  K,
                  Layout::sfpmem,
                  sfpi::SFPLOAD_ADDR_MODE_NOINC,
-                 0,
+                 0 /*done*/,
                  srcs_addr(Layout::in0 + static_cast<int>(K)))),
              ...);
             ((TTI_SFPLOAD(
-                 4 + K,
+                 IN1_LREG_BASE + K,
                  Layout::sfpmem,
                  sfpi::SFPLOAD_ADDR_MODE_NOINC,
-                 (K == N - 1) ? 1 : 0,
+                 (K == N - 1) ? 1 : 0 /*done*/,
                  srcs_addr(Layout::in1 + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
@@ -156,12 +157,12 @@ struct SrcsBinary<AddFloatMath, LAYOUT, SfpuImpl::Sfpi>
     sfpi_inline static void op_store() {
         constexpr int N = Layout::ops;
         [&]<std::size_t... K>(std::index_sequence<K...>) {
-            ((TTI_SFPADD(K, p_sfpu::LCONST_1, 4 + K, K, 0)), ...);
+            ((TTI_SFPADD(K, p_sfpu::LCONST_1, IN1_LREG_BASE + K, K, 0 /*instr_mod1*/)), ...);
             ((TTI_SFPSTORE(
                  K,
                  Layout::sfpmem,
                  sfpi::SFPSTORE_ADDR_MODE_NOINC,
-                 (K == N - 1) ? 1 : 0,
+                 (K == N - 1) ? 1 : 0 /*done*/,
                  srcs_addr(Layout::out + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
