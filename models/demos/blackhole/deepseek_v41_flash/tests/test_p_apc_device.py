@@ -472,3 +472,80 @@ def test_p_apc_xrow_ops(mesh_device):
     assert not errs, errs[:3]
     if CHECK:
         assert res["ok"], res["bad"][:10]
+
+
+@pytest.mark.parametrize("mesh_device", [(R_, C_)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DP, id="1d_ring")], indirect=True)
+@torch.no_grad()
+def test_p_apc_contig_rows(mesh_device):
+    """PONE_APC_CONTIG_ROWS (apc e7ee25608df): part A records (different per chip) saved into slot s on mesh row ROW, then restored (lanes 1)
+    (a) into the per-layer stage [1, 1, 128, 512] (today's path) and (b) into ONE [1, 1, nl x 128, 512] staging through run_contig (layer j's
+    base = staging + contig_offsets(nl, DRAM banks)[j]). Gate: on every chip of row ROW, staging rows [j x 128, (j + 1) x 128) == stage[layer j]
+    == the saved carry, bit for bit; rows past the part's layers and every other mesh row's staging unchanged (lanes-1 table: SKIP there).
+    Timing: synced ms of both restores (PAPC_REPS). Env: PAPC_LAYERS (part A layers, 20), PAPC_NL (staging layers, 40).
+    """
+    md = mesh_device
+    mock = MODE == "mock"
+    g = torch.Generator().manual_seed(11)
+    rng = random.Random(5)
+    nl = int(os.environ.get("PAPC_NL", "40"))
+    layers = tuple(range(NLAY))
+    hs = PA.HaloRecords(md, {"A": layers, "B": ()}, {"A": KH, "B": 0}, lanes=(1, U))
+    banks = ttnn.get_memory_view(md, ttnn.BufferType.DRAM).num_banks
+    offs = PA.contig_offsets(nl, banks)
+
+    def rm(x):
+        return ttnn.from_torch(
+            x,
+            device=md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, 2), mesh_shape=(R_, C_)),
+        )
+
+    carry_host = {L: (torch.randn(R_ * C_, 1, 128, 512, generator=g) * 3).to(torch.bfloat16) for L in layers}
+    carries = {L: rm(carry_host[L].reshape(R_, 1, C_ * 128, 512)) for L in layers}
+    stage = {L: rm(torch.zeros(R_, 1, C_ * 128, 512, dtype=torch.bfloat16)) for L in layers}
+    fill = (torch.randn(R_ * C_, 1, nl * 128, 512, generator=g)).to(torch.bfloat16)
+    big = rm(fill.reshape(R_, 1, C_ * nl * 128, 512))  # (chip (r, c) gets fill[r x C + c])
+    # (warm: the same compile-time args as the per-layer restore -> the same program)
+    hs.run("A", "restore", 1, {}, stage)
+    hs.run_contig("A", {}, big, offs)
+    slot = rng.randrange(KH)
+    hs.run("A", "save", 1, {ROW: slot}, carries)
+    hs.run("A", "restore", 1, {ROW: slot}, stage)
+    hs.run_contig("A", {ROW: slot}, big, offs)
+    ttnn.synchronize_device(md)
+    res = {"id": f"contig-L{NLAY}-nl{nl}-{MODE}", "banks": int(banks), "offs": offs[:4]}
+    if not mock:
+        bad = []
+        for r in range(R_):
+            for c in range(C_):
+                now = dev(big, r, c).reshape(nl * 128, 512)
+                exp = fill[r * C_ + c, 0].float().clone()
+                if r == ROW:
+                    for j, L in enumerate(layers):
+                        st = dev(stage[L], r, c).reshape(128, 512)
+                        want = carry_host[L][r * C_ + c, 0].float()
+                        if not torch.equal(st, want):
+                            bad.append(f"stage L{L} ({r},{c})")
+                        exp[j * 128 : (j + 1) * 128] = want
+                if not torch.equal(now, exp):
+                    d = (now != exp).any(dim=1).nonzero().flatten()
+                    bad.append(f"staging ({r},{c}) rows {d[:4].tolist()}..{d[-1:].tolist()} ({d.numel()} rows differ)")
+        res["ok"], res["bad"] = not bad, bad
+        t = {
+            f"restore_per_layer_{NLAY}L": ms(lambda: hs.run("A", "restore", 1, {ROW: slot}, stage), md),
+            f"restore_contig_{NLAY}L": ms(lambda: hs.run_contig("A", {ROW: slot}, big, offs), md),
+        }
+        res["ms"] = {k: {"median": round(v[0], 3), "reps": [round(x, 3) for x in v[1]]} for k, v in t.items()}
+        logger.info(
+            f"PAPC_CONTIG_RESULT ok={res['ok']} banks={banks} offs={offs[:4]} bad={len(bad)} {bad[:6]} "
+            + " ".join(f"{k}={v[0]:.3f}ms" for k, v in t.items())
+        )
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, f"papc_{res['id']}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    if not mock:
+        assert res["ok"], res["bad"][:10]
