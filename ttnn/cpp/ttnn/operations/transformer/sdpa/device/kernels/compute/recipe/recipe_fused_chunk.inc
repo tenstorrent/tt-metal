@@ -38,11 +38,19 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     static_assert(!qk_ragged || (sbw == 4 && Sk_chunk_t % 4 == 2));
     static_assert(vDHt % qktv_subblock_w == 0);
     auto kb_w = [](uint32_t kb) -> uint32_t { return qk_ragged && kb == n_kb - 1 ? Sk_chunk_t % sbw : sbw; };
+    constexpr bool tail = Sq_chunk_t % H != 0;
+    constexpr uint32_t G = Sq_chunk_t / H + (tail ? 1 : 0);
+    // Check unit size (groups per check). STANDARD is math-bound, so halving the checks' fixed cost pays;
+    // FAST checks every group.
+    constexpr uint32_t CG = recipe::lofi ? 1 : 2;
     // PV of a pipelined group runs in n_pieces K pieces, each after QK subblocks of the next group: two when the QK
     // subblocks split evenly, and at least enough that no piece accumulates more than the recipe's fold interval in
     // DEST (recipe::pv_fold; the packer adds each piece to O in FP32). Pieces split the K tiles and the QK subblocks
-    // as evenly as they divide.
-    constexpr uint32_t n_sched_pieces = n_kb % 2 == 0 ? 2 : 1;
+    // as evenly as they divide. On a 32-bit DEST (sparse fp8: one or two groups, QK subblocks two wide) a chunk with
+    // at most CG + 1 groups runs no QK beside any PV (group g's PV follows the chunk's last QK), so its PV is one
+    // piece: two only doubled the PV DEST handoffs and the FP32 L1 accumulation of O.
+    constexpr bool pv_beside_qk = G > CG + 1 || !compute_kernel_lib::get_fp32_dest_acc_enabled();
+    constexpr uint32_t n_sched_pieces = n_kb % 2 == 0 && pv_beside_qk ? 2 : 1;
     constexpr uint32_t fold = recipe::pv_fold == 0 ? KT : recipe::pv_fold;
     constexpr uint32_t n_fold_pieces = (KT + fold - 1) / fold;
     constexpr uint32_t n_pieces = n_fold_pieces > n_sched_pieces ? n_fold_pieces : n_sched_pieces;
@@ -50,8 +58,6 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     auto piece_k0 = [](uint32_t piece) -> uint32_t { return piece * KT / n_pieces; };
     constexpr uint32_t pv_w = qktv_subblock_w;
     constexpr uint32_t n_pv = vDHt / pv_w;
-    constexpr bool tail = Sq_chunk_t % H != 0;
-    constexpr uint32_t G = Sq_chunk_t / H + (tail ? 1 : 0);
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     // A group's QK and PV subblocks fill at most the DEST (the host caps the widths: recipe_subblock_width_cap).
     static_assert(H * sbw <= dst_size && H * pv_w <= dst_size, "fused chunk subblocks must fit the DEST");
@@ -366,9 +372,6 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     // Saturation check of groups [g0, g0 + n): max over their chunk row-sum tiles, into the one-tile check CB.
     // STANDARD (math-bound) reduces columns only, FAST (pack-bound) to a scalar; read_check takes the max.
     constexpr ReduceDim check_dim = recipe::lofi ? ReduceDim::REDUCE_SCALAR : ReduceDim::REDUCE_COL;
-    // Check unit size (groups per check). STANDARD is math-bound, so halving the checks' fixed cost pays;
-    // FAST checks every group.
-    constexpr uint32_t CG = recipe::lofi ? 1 : 2;
     auto check_groups = [&](uint32_t g0, uint32_t n) SDPA_FUSED_STEP {
         SDPA_FUSED_LEAVE_QK();
         const uint32_t last = g0 + n - 1;
