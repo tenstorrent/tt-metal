@@ -608,13 +608,23 @@ def test_io_weight_tiles(device, N, trb, M):
         check(f"weight_tiles:N{N}:trb{int(trb)}:M{M}:{plan}", w, y, ref, shape=[1, 1, M, N])
 
 
-def test_io_batched_weight_refused(device):
-    t = ttnn.from_torch(torch.randn(1, 4, K0, 256), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
-    a, _ = act(device, (1, 4, 32, K0))
-    with pytest.raises(ValueError, match="batched"):
-        amm.linear(a, t)
-    with pytest.raises(ValueError, match="batched"):
-        amm.prepare_weight(device, t)
+@pytest.mark.parametrize("B, M, K, N, trb", [(16, 32, 128, 512, False), (16, 32, 512, 128, False),
+                                           (4, 32, 1024, 2048, False), (8, 128, 256, 384, False),
+                                           (16, 32, 128, 512, True)])
+def test_io_batched_weight(device, B, M, K, N, trb):
+    """NAT round 3: a batched weight [1, B, K, N] (per head / per expert, as DeepSeek's wkv_b) read in place by the
+    batched mode: every core its own in0 / in1 sender over a slice of the batches and the columns; [B, N, K] with
+    transpose_b too."""
+    torch.manual_seed(0)
+    w_t = torch.randn(1, B, K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t.transpose(-1, -2).contiguous() if trb else w_t, dtype=ttnn.bfloat8_b,
+                        layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, B, M, K))
+    y = amm.matmul(a, t, transpose_b=trb)
+    w = amm._raw_weight(t, None, trb)
+    assert w.layout.batch == B and w.last_info["io"] == [], w.last_info
+    check(f"batched:B{B}:M{M}:K{K}:N{N}:trb{int(trb)}", w, y, a_q @ ttnn.to_torch(t).float().transpose(-1, -2)
+          if trb else a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
 
 
 # ---------------------------------------------------------------------------------------------- refusals

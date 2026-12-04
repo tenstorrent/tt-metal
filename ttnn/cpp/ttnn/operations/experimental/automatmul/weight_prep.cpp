@@ -227,10 +227,14 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b in TILE layout with 32x32 tiles");
     }
     const auto& ls = t.logical_shape();
+    uint32_t batch = 1;  // NAT round 3: [..., B, K, N] -> B independent [K, N] matrices (the batched mode)
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
-        if (ls[i] != 1) {
-            refuse("weight must be [1, 1, K, N] or [K, N]");
-        }
+        batch *= ls[i];
+    }
+    if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+        mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+        refuse("a batched weight [..., B, K, N] is read in place when DRAM interleaved or DRAM HEIGHT_SHARDED (whole "
+               "batches per bank, tt-metal's batched DRAM-sharded weight)");
     }
     new_device(t.device());  // (_raw_weight: the die's contour on first sight)
     const auto& ps = t.padded_shape();
@@ -245,6 +249,18 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     if (transposed && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
         refuse("transpose_b reads a DRAM-interleaved [N, K] weight in place; convert this one with "
                "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
+    }
+    if (batch > 1) {  // NAT round 3: read tile by tile through the TensorAccessor (interleaved or height-sharded pages)
+        if (ps[-2] % 32 || ps[-1] % 32) {
+            refuse("a batched weight needs whole tiles");
+        }
+        w->Nt = Np / 32;
+        w->il = true;
+        w->trb = transposed;
+        w->batch = batch;
+        w->out_perm = 0;
+        probe_geometry(t.device(), *w);
+        return w;
     }
     if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && (transposed || (Np / 32) % NB != 0)) {
         // NAT: read tile by tile through the TensorAccessor (1D / 2D), natural column order, no strips

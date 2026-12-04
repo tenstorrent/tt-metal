@@ -101,6 +101,22 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
+        if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
+            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
+                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
+            if (!b) {
+                return std::nullopt;
+            }
+            PlanC q;
+            q.mode = "2D";
+            q.t_us = b->first;
+            q.tile_h = 32;
+            q.Mt = Mt;
+            q.blocks = 1;
+            q.P = 0;
+            q.chunks = {b->second};
+            return q;
+        }
         const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
                                     {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
         std::optional<PlanC> p;
@@ -121,7 +137,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
     const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1) {
+    if (!(cost1d::mt_min(w_) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1);

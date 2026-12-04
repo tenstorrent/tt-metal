@@ -258,7 +258,11 @@ Tensor io_impl(
         B *= lshape[i];
     }
     const uint32_t M = lshape[-2], Mp = pshape[-2];
-    const bool fold = B > 1;
+    // NAT round 3: a batched weight [B, K, N] pairs batch b of the input with matrix b (no fold)
+    if (layout->batch > 1 && B != layout->batch) {
+        refuse("input batch " + std::to_string(B) + " does not match the batched weight's " + std::to_string(layout->batch));
+    }
+    const bool fold = B > 1 && layout->batch == 1;
     if (fold) {  // [..., M, K] against one weight: the batches' tile rows are one [B Mp, K] matrix (a view)
         ttnn::Shape f(lshape);
         for (size_t i = 0; i + 2 < rank; ++i) {
@@ -274,7 +278,8 @@ Tensor io_impl(
     }
     const uint32_t Mc = fold ? B * Mp : M;  // the M matmul() sees
     const uint32_t Mt = (Mc + th - 1) / th;
-    if (sharded(a.memory_config()) && !shards_ok(a.memory_config(), Mt, layout->Kt, th)) {
+    if (sharded(a.memory_config()) && layout->batch == 1 && !shards_ok(a.memory_config(), Mt, layout->Kt, th)) {
+        // (NAT round 3: the batched mode reads any shard spec through the tt in0 sender's TensorAccessor)
         try {
             a = keep(ttnn::to_memory_config(a, ttnn::L1_MEMORY_CONFIG));
         } catch (const std::exception&) {
@@ -310,7 +315,7 @@ Tensor io_impl(
             lead *= bs[i];
         }
         const auto bt = bias->tensor_spec().tile();
-        bias_try = th == 32 && !pair && lead == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+        bias_try = th == 32 && !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
                    bias->layout() == Layout::TILE && bt.get_height() == 32 && bt.get_width() == 32 &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
@@ -322,7 +327,9 @@ Tensor io_impl(
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
-    const bool mc_native = out_native(want_mc, Mt, out_Nt, th) && !(bias.has_value() && !bias_try && sharded(want_mc));
+    const bool mc_native = (layout->batch > 1 ? (!sharded(want_mc) || want_mc.buffer_type() == BufferType::L1)
+                                               : out_native(want_mc, Mt, out_Nt, th)) &&
+                           !(bias.has_value() && !bias_try && sharded(want_mc));
     // a preallocated output matmul() writes in place: the default output's shape, dtype, tile and a native placement
     bool out_inplace = false;
     if (output.has_value()) {

@@ -43,7 +43,8 @@ struct Cfg {
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
     bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
     bool trb = false;   // NAT: stored [N, K] (the read's bank map)
-    uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
+    uint32_t bias_tb = 2048;
+    uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
 struct Terms {
@@ -117,6 +118,10 @@ struct Chunk {
     double t_us = 0;
     Terms terms;
 };
+// NAT round 3: the batched mode's plan for a weight [B, K, N] (every core its own in0 / in1 sender; C++ only)
+std::optional<std::pair<double, Chunk>> plan_batched(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
 // _cost2d.plan (and _mm2d.plan_2d's call): -> (t_us, chunks) or nullopt
 std::optional<std::pair<double, std::vector<Chunk>>> plan(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,

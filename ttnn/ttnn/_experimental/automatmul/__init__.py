@@ -237,8 +237,10 @@ def _pair_columns(g, u):
 
 def _wrap_checks(t, transposed=False):
     mc = t.memory_config()
+    batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
-            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED):
+            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
+            (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
         raise ValueError("a ttnn weight is read in place only when it is DRAM interleaved or DRAM WIDTH_SHARDED "
                          f"(tt-metal's DRAM-sharded weight), got {mc.buffer_type} {mc.memory_layout}; convert it once "
                          "with ttnn.experimental.automatmul.prepare_weight(device, w)")
@@ -246,10 +248,8 @@ def _wrap_checks(t, transposed=False):
         raise ValueError("a ttnn weight is read in place only as bfloat16 / bfloat8_b / bfloat4_b in TILE layout with "
                          f"32x32 tiles, got {t.dtype} {t.layout}; convert it once with "
                          "ttnn.experimental.automatmul.prepare_weight(device, w)")
-    if any(d != 1 for d in list(t.shape)[:-2]):
-        raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(t.shape)}: a batched second operand "
-                         "(per head / per expert, or a runtime activation) is ttnn.matmul's (automatmul runs one "
-                         "static [K, N] weight against any batch of activations)")
+    if batched:  # NAT round 3: read in place by the batched mode (every core its own in0 / in1 sender)
+        return "batched"
     if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         raise ValueError("transpose_b=True reads a DRAM-interleaved [N, K] weight in place; convert this one once with "
                          "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")

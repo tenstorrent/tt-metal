@@ -1427,3 +1427,100 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost2d
+
+namespace ttnn::experimental::prim::automatmul::cost2d {
+
+// NAT round 3: the batched mode (a weight [B, K, N]: per-head / per-expert). Every core is its own in0 and in1 sender
+// (no multicast): core (x, g) computes output columns [x pcn, (x + 1) pcn) of batches [g q, (g + 1) q), q = B / G,
+// reading its activation rows (tt in0 sender, Mt x ibw pages per K block) and its weight tiles (one request per tile,
+// ibw x pcn per block) itself, the K blocks double-buffered. Priced from the 2D model's own constants: per block the
+// slowest of the in1 requests (C_REQ1_ALONE each, or the core link's bytes), the in0 pages (C_ISS0_BLK + C_PG_L1 each,
+// or the link) and the compute (pair_cycles per tile pair, c_blk per block); the cores together against the DRAM
+// channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one block's latency (L_PAGE_DRAM / L_RD_IN1) and
+// the last batch's output writes as fill / tail; period() for the launch.
+std::optional<std::pair<double, Chunk>> plan_batched(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
+    const double f = C::F_MAX, fk = f * 1e3;
+    const int64_t ncores = int64_t(grid.first) * grid.second;
+    const double atb = double(kw.atb), ocb = double(kw.ocb);
+    std::optional<std::pair<double, Chunk>> best;
+    for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
+        if (Nt % pcn || pcn > 16) {
+            continue;
+        }
+        const int64_t s = Nt / pcn;
+        for (int64_t G = 1; G <= int64_t(B); ++G) {
+            if (B % G || s * G > ncores) {
+                continue;
+            }
+            const int64_t q = B / G, cores = s * G;
+            for (int64_t ibw = 1; ibw <= int64_t(Kt); ++ibw) {
+                if (Kt % ibw || ibw > 16) {
+                    continue;
+                }
+                const int64_t nb = Kt / ibw;
+                const int64_t s0 = nb > 1 ? 2 : 1;
+                for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
+                    if (Mt % sh) {
+                        continue;
+                    }
+                    int64_t sw = 0;
+                    for (int64_t d = 1; d <= pcn; ++d) {
+                        if (pcn % d == 0 && sh * d <= 4) {
+                            sw = d;
+                        }
+                    }
+                    if (!sw || (kw.pair && sw % 2)) {
+                        continue;
+                    }
+                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s0 * w_tb) +
+                                      double(Mt * pcn) * (ocb + 4096.0);
+                    if (cb > double(budget)) {
+                        continue;
+                    }
+                    const double in1_us = std::max(double(ibw * pcn) * C::C_REQ1_ALONE,
+                                                   double(ibw * pcn * w_tb) / C::LINK_B_CLK) / fk;
+                    const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
+                                                             double(Mt * ibw) * atb / C::LINK_B_CLK)
+                                                  : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
+                    const double cyc = internal::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+                    const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
+                    const double blk = std::max({in1_us, in0_us, comp_us});
+                    const double act_us = double(Mt * pcn) * act_cyc / fk;
+                    const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
+                    const double core = double(q) * (double(nb) * blk + act_us) + (io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1) +
+                                        C::L_RD_IN1 + out_us;
+                    const double dram_b = double(B) * Kt * Nt * w_tb + (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
+                                          (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
+                    const double dram_us = dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
+                    const double t = period(std::max(core, dram_us), uint32_t(cores));
+                    if (!best || t < best->first * (1 - TIE)) {
+                        Chunk ch;
+                        ch.cfg.grid_x = uint32_t(s);
+                        ch.cfg.grid_y = uint32_t(G);
+                        ch.cfg.cores = uint32_t(cores);
+                        ch.cfg.pcm = Mt;
+                        ch.cfg.pcn = uint32_t(pcn);
+                        ch.cfg.ibw = uint32_t(ibw);
+                        ch.cfg.sh = uint32_t(sh);
+                        ch.cfg.sw = uint32_t(sw);
+                        ch.cfg.l1acc = nb > 2;
+                        ch.cfg.Mt = Mt;
+                        ch.cfg.Nt = Nt;
+                        ch.cfg.budget = budget;
+                        ch.cfg.bq = uint32_t(q);
+                        ch.cfg.bg = uint32_t(G);
+                        ch.Mt = Mt;
+                        ch.Nt = Nt;
+                        ch.t_us = t;
+                        best = std::make_pair(t, ch);
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost2d

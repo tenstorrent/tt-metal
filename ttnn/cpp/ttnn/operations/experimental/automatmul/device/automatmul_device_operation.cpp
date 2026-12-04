@@ -89,7 +89,7 @@ uint64_t WeightLayout::content_hash() const {
     uint64_t h = 0x5EED;
     for (uint64_t v : {uint64_t(K), uint64_t(N), uint64_t(Kt), uint64_t(Nt), uint64_t(wdtype), uint64_t(fidelity),
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
-                       uint64_t(gx), uint64_t(gy), uint64_t(il), uint64_t(trb)}) {
+                       uint64_t(gx), uint64_t(gy), uint64_t(il), uint64_t(trb), uint64_t(batch)}) {
         combine(h, v);
     }
     for (const auto& [c, v] : co) {
@@ -220,7 +220,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         for (uint64_t v : {uint64_t(k.Mt), uint64_t(k.Nt), uint64_t(k.mt0), uint64_t(k.nt0), uint64_t(k.ibw),
                            uint64_t(k.sub_h), uint64_t(k.sub_w), uint64_t(k.rem), uint64_t(k.pcm), uint64_t(k.pcn),
                            uint64_t(k.l1acc), uint64_t(k.read_ahead), uint64_t(k.cb_budget), uint64_t(k.in0_amm),
-                           uint64_t(k.tr), uint64_t(k.nob), uint64_t(k.nobw)}) {
+                           uint64_t(k.tr), uint64_t(k.nob), uint64_t(k.nobw), uint64_t(k.bq), uint64_t(k.bg)}) {
             combine(h, v);
         }
     }

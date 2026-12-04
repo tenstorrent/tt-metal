@@ -220,6 +220,8 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.tr = c.tr;
         k.nob = c.nob;
         k.nobw = c.nobw;
+        k.bq = c.bq;  // NAT round 3: the batched mode
+        k.bg = c.bg;
         chunks.push_back(k);
     }
     return chunks;

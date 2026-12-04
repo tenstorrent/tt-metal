@@ -212,7 +212,8 @@ NativeCachedProgram native_create(
     NativeShared sv;
     if (L.arg_tables) {
         // the weights' address args are found by value (as _dispatch.Launcher does: weights=((1, extent), ...))
-        std::vector<std::pair<uint32_t, uint32_t>> weights{{1u, L.weight->Kt * L.weight->Nt * L.weight->tb}};
+        std::vector<std::pair<uint32_t, uint32_t>> weights{
+            {1u, L.weight->batch * L.weight->Kt * L.weight->Nt * L.weight->tb}};  // (NAT: every batch)
         if (L.weight2) {
             weights.emplace_back(2u, L.weight2->Kt * L.weight2->Nt * L.weight2->tb);
         }

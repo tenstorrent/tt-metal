@@ -72,6 +72,148 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
 
 }  // namespace
 
+// NAT round 3: the batched mode (a weight [B, K, N]). Core i = g s + x (row-major over the grid; s = Nt / pcn column
+// parts, g < bg batch groups) computes output columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq): its own in0
+// sender (tt-metal's, SKIP_MCAST: Mt x ibw pages per K block through the activation's TensorAccessor, MtKt per batch)
+// and its own in1 sender-writer (SKIP_MCAST, the stock tile-by-tile read: KtNt per batch, bcast_B 0; the output MtNt
+// per batch), mm2d_compute's phase loop over the bq batches (XRS_NPH). No multicast, no semaphore traffic.
+Mm2dProgram build_batched_program(
+    const WeightLayout& w, const Epilogue& epi, const CallIo& io, const std::vector<uint32_t>& w_accessor_ct,
+    const Automatmul2DChunk& c) {
+    const uint32_t Mt = c.Mt, Kt = w.Kt, NF = w.Nt, pcn = c.pcn, ibw = c.ibw, sh = c.sub_h, sw = c.sub_w;
+    const uint32_t q = c.bq, G = c.bg, s = NF / pcn;
+    TT_FATAL(!epi.bias && !hw::is_pair(epi.act), "automatmul batched: no fused bias / SwiGLU");
+    TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && q * G == w.batch,
+             "automatmul batched: inconsistent blocking");
+    TT_FATAL(s * G <= w.gx * w.gy, "automatmul batched: {} cores > the grid", s * G);
+    const uint32_t nb = Kt / ibw, dbuf = nb > 1 ? 2 : 1, pcm = Mt;
+    const bool l1acc_en = c.l1acc && nb > 2;
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
+    const uint32_t nsw = pcn / sw;
+    std::vector<Core> cores;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        cores.emplace_back(i % w.gx, i / w.gx);
+    }
+    const CoreRangeSet all = hw::rects_crs(cores);
+    std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
+                                 0, 0, Mt * Kt, q, q, 0, 0, 0, 1, 0, 0};
+    in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    in0_ct.insert(in0_ct.end(), {0, 0, 0});
+    std::vector<uint32_t> in1_ct{1,         NF,        ibw * NF, pcn,      pcn, ibw, pcn * ibw, nb,       1, 1,
+                                 SEM_IN1_S, SEM_IN1_R, 0,        0,        Kt * NF, q, 0,  0,         0,  1,
+                                 NF,        sw,        sh * NF,  pcn,      pcm * NF, sw, sh, sw * sh, Mt * NF,
+                                 0,         0,         0,        0};
+    if (w.trb) {
+        in1_ct[0] = Kt;
+        in1_ct[1] = 1;
+        in1_ct[2] = ibw;
+    }
+    in1_ct.insert(in1_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+    in1_ct.insert(in1_ct.end(), {0, 0});
+    in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, nsw, pcn * ibw, pcn, nb, 1,
+                                  1,   sh,       sw,        sh * sw,  1,   pcm * pcn, 0,   0,  0};
+    using RT = std::map<Core, std::vector<uint32_t>>;
+    RT rt0, rt1;
+    Mm2dProgram out;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        const uint32_t x = i % s, g = i / s, b0 = g * q;
+        const Core cc = cores[i];
+        rt0[cc] = {io.a_addr, b0 * Mt * Kt, 0, 0, 0, 0, Mt, 0};
+        std::vector<uint32_t> a1{io.w_addr, b0 * Kt * NF + (w.trb ? x * pcn * Kt : x * pcn), 0, 0, 0, 0, 0, io.out_addr,
+                                 b0 * Mt * NF + x * pcn};
+        a1.insert(a1.end(), {pcn, pcm / sh, sh, 0, nsw, nsw, sw, 0, 0, 0, 0, 1});
+        rt1[cc] = a1;
+        out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
+        out.io_slots.push_back(IoSlot{1, cc, 0, 1, a1[1] * 0});
+        out.io_slots.push_back(IoSlot{1, cc, 7, 2, 0});
+    }
+    auto to_rt = [](const RT& m) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& [cc, v] : m) {
+            r.emplace_back(CoreCoord{cc.first, cc.second}, v);
+        }
+        return r;
+    };
+    auto dm = [](DataMovementProcessor p, NOC n) { return DataMovementConfigDescriptor{.processor = p, .noc = n}; };
+    const std::string kdir = io.kernel_dir;
+    auto& pd = out.program;
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/tt_mm2d_in0_sender.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in0_ct;
+        k.runtime_args = to_rt(rt0);
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}};
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in1_sender_writer.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in1_ct;
+        k.runtime_args = to_rt(rt1);
+        k.defines = {{"SKIP_MCAST", "1"}};
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_COLREAD", "1");
+        }
+        k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        ComputeConfigDescriptor cc;
+        cc.math_fidelity = fidelity(w.fidelity);
+        cc.fp32_dest_acc_en = true;
+        cc.dst_full_sync_en = false;
+        cc.math_approx_mode = false;
+        cc.unpack_to_dest_mode.assign(NUM_CBS, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_compute.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = comp_ct;
+        k.defines = {{"FP32_DEST_ACC_EN", "1"}};
+        if (l1acc_en) {
+            k.defines.emplace_back("PACKER_L1_ACC", "1");
+        }
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_TR", "1");
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        k.defines.emplace_back("AMM_FASTBLK", "1");
+        if (q > 1) {
+            k.defines.emplace_back("XRS_NPH", std::to_string(q));  // one phase per batch
+        }
+        k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
+                                     {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
+    pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb));
+    pd.cbs.push_back(cb(pcm * pcn * 4096, all, 5, tt::DataFormat::Float32, 4096));
+    for (uint32_t i = 0; i < 4; ++i) {
+        SemaphoreDescriptor sd;
+        sd.id = i;
+        sd.core_ranges = all;
+        sd.initial_value = 0;
+        pd.semaphores.push_back(sd);
+    }
+    for (const auto& c2 : pd.cbs) {
+        out.cb_bytes += c2.total_size;
+    }
+    out.nbx = s;
+    out.nby = G;
+    return out;
+}
+
 Mm2dProgram build_mm2d_program(
     const WeightLayout& w,
     const Epilogue& epi,
@@ -79,6 +221,9 @@ Mm2dProgram build_mm2d_program(
     const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul2DChunk& c,
     const Mm2dExtra& extra) {
+    if (c.bq) {  // NAT round 3: the batched mode
+        return build_batched_program(w, epi, io, w_accessor_ct, c);
+    }
     const uint32_t Mt = c.Mt, Kt = w.Kt, Nt = c.Nt, nt0 = c.nt0, mt0 = c.mt0, NF = w.Nt;
     const uint32_t ibw = c.ibw, sh = c.sub_h, sw = c.sub_w, pcm = c.pcm, pcn = c.pcn, rem = c.rem;
     TT_FATAL(
