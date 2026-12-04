@@ -238,6 +238,10 @@ class MkBuilder:
         g = mesh.compute_with_storage_grid_size()
         self.grid = (int(g.x), int(g.y))
         self.roles: dict = {}
+        # guest roles: name -> host role. A guest's cores are a subset of its host's; its calls run inside the host's
+        # kernels (stage order), each behind a per-core run flag (runtime arg): stages that run at different times
+        # of the program (e.g. GDN, then the MoE router) share cores. Set before the guest's b.role() call.
+        self.guest_of: dict = {}
         self.role_nocs: dict = {}
         self.cb_reqs: dict = {}  # key -> dict(idx, cores, dtype, rows, pages, tensor, fp32_dest)
         self.sem_reqs: dict = {}  # key -> dict(id, cores)
@@ -253,8 +257,20 @@ class MkBuilder:
     # ---- declarations ------------------------------------------------------------------------------------------
     def role(self, name: str, cores, nocs: dict | None = None):
         cores = [(int(x), int(y)) for x, y in cores]
+        host = self.guest_of.get(name)
+        if host is not None:
+            if host not in self.roles:
+                raise ValueError(f"guest role {name}: host role {host} not declared yet")
+            if not set(cores) <= set(self.roles[host]):
+                raise ValueError(f"guest role {name}: cores {sorted(set(cores) - set(self.roles[host]))} not in {host}")
+            hn = self.role_nocs[host]
+            if nocs and any(nocs.get(c, 0) != hn.get(c, 0) for c in cores):
+                raise ValueError(f"guest role {name}: NoC assignment differs from host {host}")
+            self.roles[name] = cores
+            self.role_nocs[name] = {c: hn.get(c, 0) for c in cores}
+            return cores
         for other, oc in self.roles.items():
-            if other != name and set(oc) & set(cores):
+            if other != name and other not in self.guest_of and set(oc) & set(cores):
                 raise ValueError(f"role {name} overlaps role {other}: {sorted(set(oc) & set(cores))}")
         self.roles[name] = cores
         self.role_nocs[name] = nocs or {c: 0 for c in cores}
@@ -428,6 +444,8 @@ class MkBuilder:
             fn(self)
         probe_t = None
         all_cores = sorted({c for cs in self.roles.values() for c in cs})
+        if any(h in self.guest_of for h in self.guest_of.values()):
+            raise ValueError("guest roles: a host may not itself be a guest")
         if self.probe:
             probe_t = self.l1_sharded(all_cores, [1, PROBE_WORDS], "u32")
         self._fit_rings()
@@ -435,6 +453,9 @@ class MkBuilder:
         for s in self.stages:
             for c in s.calls(self):
                 c.stage = s
+                c.guest = None
+                if c.role in self.guest_of:  # run inside the host's kernel, gated per core
+                    c.guest, c.role = c.role, self.guest_of[c.role]
                 calls.append(c)
         # per (role, risc): ordered calls
         by = defaultdict(list)
@@ -544,9 +565,18 @@ class MkBuilder:
         per_core = {c: [] for c in cores}
         n = 0
         for c in cl:
-            rows = {core: [int(v) for v in (c.rt(chip, core) if c.rt else [])] for core in cores}
-            width = max(len(v) for v in rows.values())
-            rt_off.append(n)
+            guest = getattr(c, "guest", None)
+            if guest is None:
+                rows = {core: [int(v) for v in (c.rt(chip, core) if c.rt else [])] for core in cores}
+                width = max(len(v) for v in rows.values())
+                rt_off.append(n)
+            else:  # [run flag, the call's args] on the guest's cores, [0] elsewhere; the call's args after the flag
+                g_rows = {
+                    core: [1] + [int(v) for v in (c.rt(chip, core) if c.rt else [])] for core in self.roles[guest]
+                }
+                width = max(len(v) for v in g_rows.values())  # from the guest's cores even if `cores` has none
+                rows = {core: g_rows.get(core, [0]) for core in cores}
+                rt_off.append(n + 1)
             for core in cores:
                 per_core[core] += rows[core] + [0] * (width - len(rows[core]))
             n += width
@@ -587,7 +617,10 @@ class MkBuilder:
             for k, v in consts.items():
                 lines.append(f"    static constexpr uint32_t {k} = {int(v)}u;")
             lines.append("};")
-            body.append(f"    {c.fn}<{sname}>();")
+            if getattr(c, "guest", None) is not None:  # guest role call: its run flag precedes its args
+                body.append(f"    if (get_arg_val<uint32_t>({ro - 1})) {{ {c.fn}<{sname}>(); }}")
+            else:
+                body.append(f"    {c.fn}<{sname}>();")
         pro, epi = self._prologue(role, risc, cl)
         lines.append("void kernel_main() {")
         lines += pro + body + epi

@@ -73,3 +73,72 @@ def test_cb_alias_mismatched_cores():
     except ValueError:
         return
     raise AssertionError("members on different core sets must be rejected")
+
+
+HOST = [(4, 1), (5, 1), (4, 2), (5, 2)]
+GUEST = [(5, 1), (4, 2)]
+
+
+class SlotWrite(Stage):
+    """NCRISC: word `slot` of buf on every core of `role` = base + the core's index in HOST"""
+
+    headers = ("stages/slot_write.hpp",)
+
+    def __init__(self, name, role, cores, slot, base, buf=None):
+        self.name, self.role_name, self.cores, self.slot, self.base, self.buf = name, role, cores, slot, base, buf
+
+    def setup(self, b):
+        b.role(self.role_name, self.cores)
+        if self.buf is None:
+            self.buf = b.l1_sharded(HOST, [1, 32], "u32")
+            self.pad = b.l1_sharded(HOST, [1, 32], "u32")
+
+    def calls(self, b):
+        addr = self.buf.buffer_address()
+        return [Call(self.role_name, "nc", "slot_write", dict(SLOT=self.slot),
+                     rt=lambda chip, core: [addr, self.base + HOST.index(tuple(core))])]  # fmt: skip
+
+    def tensors(self):
+        return [self.buf] + ([self.pad] if hasattr(self, "pad") else [])
+
+
+def test_guest_role_host_checks():
+    """host side: a guest must be a subset of its declared host; other roles still may not overlap"""
+
+    b = MkBuilder.__new__(MkBuilder)
+    b.roles, b.role_nocs, b.guest_of = {}, {}, {"g": "h"}
+    b.role("h", HOST)
+    b.role("g", GUEST)
+    try:
+        b.role("x", [HOST[0]])
+        raise AssertionError("overlap with the host must raise")
+    except ValueError:
+        pass
+    b.guest_of["g2"] = "h"
+    try:
+        b.role("g2", [(9, 9)])
+        raise AssertionError("a guest outside its host must raise")
+    except ValueError:
+        pass
+
+
+def test_guest_role():
+    """the guest's call runs only on its cores, inside the host's kernel, between the host's calls"""
+    mesh = open_mesh()
+    try:
+        b = MkBuilder(mesh)
+        b.guest_of["g"] = "h"
+        a = b.add(SlotWrite("a", "h", HOST, 0, 100))
+        b.add(SlotWrite("g", "g", GUEST, 1, 200, buf=a.buf))
+        b.add(SlotWrite("c", "h", HOST, 2, 300, buf=a.buf))
+        prog = b.build()
+        prog.run()
+        ttnn.synchronize_device(mesh)
+        for chip, t in enumerate(ttnn.get_device_tensors(a.buf)):
+            w = ttnn.to_torch(t).reshape(len(HOST), -1)[:, :3].to(torch.int64).tolist()
+            print(f"chip{chip}: {w}")
+            for i, core in enumerate(HOST):
+                assert w[i][0] == 100 + i and w[i][2] == 300 + i, (core, w[i])
+                assert w[i][1] == (200 + i if core in GUEST else 0), (core, w[i])
+    finally:
+        ttnn.close_mesh_device(mesh)
