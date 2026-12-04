@@ -39,6 +39,20 @@ def host_rows(tok, c0, c1):
     return m2, m3
 
 
+def glue_marks(prog, pl):
+    """sfpu glue sub-steps (ple_sfpu.hpp marks 20-22; pl.sub = 1): µs from chip 0's first kernel start, max over the
+    r cores: BRISC 20 key flat, NCRISC 21 partials sent, TRISC 20 cv0 done, 21 partials done, 22 gate done"""
+    m = list(prog.marks().values())[0]
+    t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
+    out = {}
+    for name, w in (("br_key", 20), ("nc_sent", 32 + 21), ("tr_cv0", 64 + 20), ("tr_part", 64 + 21),
+                    ("tr_gate", 64 + 22)):  # fmt: skip
+        xs = [int(v[w]) for v in m.values() if int(v[w]) > 0]
+        if xs:
+            out[name] = round(((max(xs) - t0) & 0xFFFFFFFF) / 1350.0, 1)
+    return out
+
+
 def gain(d, g):
     return float((d.double() * g.double()).sum() / (g.double() ** 2).sum())
 
@@ -50,6 +64,7 @@ def main():
     p.add_argument("--ncores", type=int, default=4)
     p.add_argument("--nw", type=int, default=32)
     p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--glue", default="sfpu", choices=["sfpu", "dm"])
     p.add_argument(
         "--gr",
         action="store_true",
@@ -86,14 +101,15 @@ def main():
             stream = GrStream(mesh, B, workers[: Layout(B).NG])
             state = HS.DecodeState(mesh)
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
-                            stream, w, wdtype=args.wdtype)  # fmt: skip
+                            stream, w, wdtype=args.wdtype, glue=args.glue)  # fmt: skip
+            pl.sub = int(not args.gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
             if args.gr:
                 ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
                 wg = GrWeights.from_checkpoint(ck, "layers.1.attn_hyper_connection.")
                 rd = add_gr_read(b, "attn", stream, wg, wait=(pl.done_key, pl.done_target))
                 add_gr_write(b, rd, y=ybuf)
             prog = b.build()
-            PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B)
+            PS.set_ring(pl, [PS.ring_rows(cache["ple.conv_state"], 200)] * B, pos=200)
             worst = dict(out_pcc=1.0, out_gain=0.0, gate=0.0, val=1.0, key=1.0)
             for t in range(args.steps):
                 rows = HS.DecodeState.rows([ids[200 + t]] * B, [200 + t] * B, [(ids[198 + t], ids[199 + t])] * B,
@@ -150,8 +166,11 @@ def main():
                 prog.run()
             ttnn.synchronize_device(mesh)
             print(f"B={B} stage ends (µs):", " ".join(f"{n} {t:.1f}" for n, t in stage_times(prog)), flush=True)
-            print(f"B={B} glue profile worker 0 (µs; BRISC, NCRISC: r reads, p1 math, agg wait, ring reads, p3 math, "
-                  f"writes): {PS.read_glue_prof(pl)}", flush=True)  # fmt: skip
+            if args.glue == "dm":
+                print(f"B={B} glue profile worker 0 (µs; BRISC, NCRISC: r reads, p1 math, agg wait, ring reads, p3 math, "
+                      f"writes): {PS.read_glue_prof(pl)}", flush=True)  # fmt: skip
+            else:
+                print(f"B={B} glue sub-marks (µs):", glue_marks(prog, pl), flush=True)
             del prog, pl
     finally:
         close_mesh(mesh)

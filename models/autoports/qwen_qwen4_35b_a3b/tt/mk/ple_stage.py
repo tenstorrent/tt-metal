@@ -29,8 +29,9 @@ import ttnn
 
 from .builder import Call, Stage
 from .far_stage import ArOut, FabricAllReduceStage, FarMatvec
+from .gr_stage import _mat_to_stream, _stream_to_mat
 from .head_stage import SplitOutMatvec, placement_weights
-from .matvec import OutL1, XFeed
+from .matvec import Matvec, OutL1, XFeed
 
 CACHE = "/home/ubuntu/bringup/ple_cache"
 EOS = 248044
@@ -144,6 +145,43 @@ class _Glue(Stage):
         return [Call(r, k, "ple_glue", c, rt=rt, ct=ct) for r in pl.roles for k in ("br", "nc")]
 
 
+class _Glue2(Stage):
+    """the glue on the compute engine of the r cores (kernels/stages/ple_sfpu.hpp)"""
+
+    headers = ("stages/ple_sfpu.hpp",)
+
+    def __init__(self, pl):
+        self.pl, self.name = pl, "ple_glue"
+
+    def tensors(self):
+        pl = self.pl
+        return [pl.ring, pl.wt, pl.gdbg, pl.step, pl.stream.r, pl.stream.mm, pl.kland, pl.vland]
+
+    def calls(self, b):
+        pl, lay = self.pl, self.pl.stream.lay
+        cores = pl.stream.cores
+        rank = {c: i for i, c in enumerate(cores)}
+        xy = [v for c in cores for v in b.noc_xy(c)]
+        cb = pl.cbs
+        c = dict(CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_H=cb["H"], CB_K=cb["K"], CB_V=cb["V"],
+                 CB_CV=cb["CV"], CB_PA=cb["PA"], CB_PT=cb["PT"], CB_INB=cb["INB"], CB_TT=cb["TT"], CB_S=cb["S"],
+                 CB_GD=cb["GD"], CB_GN=cb["GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
+                 NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
+                 K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)),
+                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["PT"])  # fmt: skip
+        ct = list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args())
+        a = [pl.ring.buffer_address(), pl.kland.buffer_address(), pl.vland.buffer_address(), pl.step.buffer_address()]
+
+        def rt_br(chip, core):
+            return [rank[core]] + a + [pl.k_out.targets[core], pl.v_out.targets[core]]
+
+        def rt_nc(chip, core):
+            return [rank[core]] + xy
+
+        return [Call("gr", "br", "ple2_br", c, rt=rt_br, ct=ct), Call("gr", "nc", "ple2_nc", c, rt=rt_nc),
+                Call("gr", "tr", "ple2_tr", c, rt=lambda chip, core: [rank[core]])]  # fmt: skip
+
+
 class Ple:
     """handle of the PLE stages in one program (built by add_ple)"""
 
@@ -192,9 +230,13 @@ def ring_rows(conv_state: torch.Tensor, pos: int) -> torch.Tensor:
     return out
 
 
-def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8") -> Ple:
-    """ids + lookup (cores) -> all-gather -> key / value projections -> glue (workers: 32) -> r (stream) += PLE out"""
+def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8",
+            glue: str = "sfpu") -> Ple:  # fmt: skip
+    """ids + lookup (cores) -> all-gather -> key / value projections -> glue -> r (stream) += PLE out.
+    glue "sfpu" (default): on the compute engine of the r cores (workers unused; ple_sfpu.hpp); "dm": the integer
+    fixed-point glue on the data movers of the 32 workers (ple.hpp ple_glue)."""
     pl = Ple()
+    pl.glue = glue
     pl.table, pl.state, pl.producer, pl.stream = table, state, tuple(producer), stream
     pl.cores = [tuple(c) for c in cores]
     pl.workers = [tuple(c) for c in workers]
@@ -223,6 +265,9 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
     b.add(_Unpack(pl))
     pl.xfeed = b.add(XFeed("pl_emb", pl.producer, 2048, buf=pl.xe, in_key="pl_e",
                            in_target=b.sem_add("pl_e", pl.producer, 1)))  # fmt: skip
+    if glue == "sfpu":
+        _add_glue_sfpu(b, pl, w, wdtype)
+        return pl
     # key / value projections straight to the glue workers (worker w: key tiles [w KT, w KT + KT), value tiles of
     # the same columns of its branch)
     # glue workers that are r cores run on the "gr" role (created here as add_gr_read would: PLE comes first in layer 1)
@@ -280,18 +325,149 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
     return pl
 
 
-def set_ring(pl, rings: list):
-    """rings: per user [9, 8192] (ring_rows), stored as int32 F24 (value x 2^24) bit patterns"""
-    host = torch.zeros(32 * 9, 8192, dtype=torch.float64)
+def _flat(full: torch.Tensor, NG: int, T: int) -> torch.Tensor:
+    """[rows, 8192] -> [NG, 4 T 32 rows] flat streams (core s: chunk j = b T + t: face h, row beta, 16 columns)"""
+    rows = full.shape[0]
+    return full.reshape(rows, 4, NG, T, 2, 16).permute(2, 1, 3, 4, 0, 5).reshape(NG, -1)
+
+
+def _sharded_tiles(mesh, cores, st: torch.Tensor):
+    """per-core flat streams [n, 1024 k] -> L1 height-sharded fp32 [32, 32]-tile tensor (k pages per core)"""
+    mat = _stream_to_mat(st.contiguous())
+    n = len(cores)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
+    spec = ttnn.ShardSpec(grid, [mat.shape[0] // n, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+    return ttnn.from_torch(mat, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+
+
+def _key_perm(NG: int, T: int) -> torch.Tensor:
+    """key projection column order (core-major): new tile s 4T + b T + t <- original tile b 64 + s T + t"""
+    idx = []
+    for s in range(NG):
+        for b in range(4):
+            for t in range(T):
+                o = b * 64 + s * T + t
+                idx += list(range(o * 32, o * 32 + 32))
+    return torch.tensor(idx)
+
+
+def _add_glue_sfpu(b, pl, w: PleWeights, wdtype: str):
+    """key / value projections straight into the r cores' L1 (core s: key tiles b 64 + s T + t, value tiles s T + t),
+    then the glue on their compute engine (ple_sfpu.hpp)"""
+    stream = pl.stream
+    lay = stream.lay
+    cores = [tuple(c) for c in stream.cores]
+    RB, T, NG, NQ, HV, tr = lay.RB, lay.T, lay.NG, lay.NQ, lay.HV, b.tr
+    assert HV == 1 or tr == 32, "two glue halves need 32-row landing tiles"
+    assert tr >= RB
+    if "gr" not in b.roles:
+        b.role("gr", cores)
+        b.state.setdefault("dst_full_sync", set()).add("gr")
+    pl.roles = ["gr"]
+    NT = 4 * T
+    pl.kland = b.l1_sharded(cores, [tr, NT * 32], "fp32", tile_rows=tr)
+    pl.vland = b.l1_sharded(cores, [tr, T * 32], "fp32", tile_rows=tr)
+    pl.k_out = OutL1(list(cores), pl.kland, "pl_k")
+    pl.k_out.dests = [(s * NT, s * NT + NT, False) for s in range(NG)]
+    pl.v_out = OutL1(list(cores), pl.vland, "pl_v")
+    pl.v_out.dests = [(s * T, s * T + T, False) for s in range(NG)]
+    wk = w.key_proj.float().T[:, _key_perm(NG, T)].contiguous()
+    pl.key = b.add(Matvec("pl_key", wk, pl.xfeed, wdtype=wdtype, out_dtype="fp32", out=pl.k_out))
+    pl.val = b.add(Matvec("pl_val", w.value_proj.float().T.contiguous(), pl.xfeed, wdtype=wdtype, out_dtype="fp32",
+                          out=pl.v_out))  # fmt: skip
+    pl.k_sem, pl.v_sem = b.sem("pl_k", cores), b.sem("pl_v", cores)
+    # r final -> +1 on this core's DONE semaphore (the layer-1 attention GR read waits for it on every glue core)
+    pl.done_key, pl.done_target = "ple_done", 1
+    pl.done_sem = b.sem(pl.done_key, cores)
+    pl.sem_p = b.sem("pl_p", cores)
+    for c in cores:
+        b.sem_add("pl_p", c, HV * NG)
+    # weights: wkq, 1 + wc, w0..w3 per column, flat with RW = min(RB, 4) replicated rows, NWP pages each
+    RW = min(RB, 4)
+    pl.nwp = max(1, -(-NT * 32 * RW // 1024))
+    ws = [(1 + w.norm_key.float()) * (1 + w.norm_query.float()), 1 + w.norm_conv.float()]
+    ws += [w.conv.float()[:, i] for i in range(4)]
+    st = torch.zeros(NG, 6, pl.nwp * 1024)
+    for i, wv in enumerate(ws):
+        f = _flat(wv.reshape(1, -1).expand(RW, -1), NG, T)
+        st[:, i, : f.shape[1]] = f
+    pl.wt = _sharded_tiles(b.mesh, cores, st.reshape(NG, -1))
+    KC = max(1, RB // 4)
+    NP = -(-4 * KC // 8)
+    pl.mp = 4 * NP
+    pl.ni = NG * pl.mp // 32
+    assert NG * pl.mp % 32 == 0
+    pl.gdbg = _sharded_tiles(b.mesh, cores, torch.zeros(NG, HV * 1024))
+    pl.step = b.l1_sharded(cores, [1, 8], "u32")
+    # conv ring: fp32 flat pages, row = slot NG + core (slot = step counter % 9)
+    pl.ring = ttnn.from_torch(torch.zeros(9 * NG, HV * NQ * 1024), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                              device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                              mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
+
+    def cb(key, pages):
+        return b.cb(("ple", key), cores, "fp32", pages, tile_rows=32, fp32_dest=True)
+
+    NR = HV * NQ
+    pl.cbs = dict(H=cb("H", 3 * NR), K=cb("K", NR), V=cb("V", HV), CV=cb("CV", NR), PA=cb("PA", 1), PT=cb("PT", HV),
+                  INB=cb("INB", HV * pl.ni), TT=cb("TT", 1), S=cb("S", HV), GN=cb("GN", NR))  # fmt: skip
+    for key, t in (("R", stream.r), ("MM", stream.mm), ("W", pl.wt), ("GD", pl.gdbg)):
+        pl.cbs[key] = b.cb_tensor(("ple", key), cores, "fp32", tile_rows=32, fp32_dest=True)
+        b.bind_cb(("ple", key), t)
+    b.add(_Glue2(pl))
+
+
+def set_ring(pl, rings: list, pos=None):
+    """rings: per user [9, 8192] (ring_rows(conv_state, pos_u): slot = time % 9).
+    glue "sfpu": the device ring is batch-uniform (slot = its step counter % 9, +1 per run): pos (int or per user,
+    the position of each user's next token; required) rotates every user's ring onto counter 0, and the counter is
+    reset to 0. A user admitted later needs its rows rotated onto the current counter (read_step).
+    glue "dm": per-user slots = the state row's position % 9 (pos unused); int32 F24 bit patterns"""
+    if pl.glue == "dm":
+        host = torch.zeros(32 * 9, 8192, dtype=torch.float64)
+        for u, r in enumerate(rings):
+            host[u * 9 : u * 9 + 9] = r.double() * 2**24
+        h = ttnn.from_torch(_i32_as_f32(host), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(pl.state.mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, pl.ring)
+        return
+    if pos is None:
+        raise ValueError("set_ring: the sfpu glue needs pos (each user's next-token position)")
+    lay = pl.stream.lay
+    B = lay.B
+    pos = [pos] * len(rings) if isinstance(pos, int) else list(pos)
+    dev = torch.zeros(9, B, 8192)
     for u, r in enumerate(rings):
-        host[u * 9 : u * 9 + 9] = r.double() * 2**24
-    h = ttnn.from_torch(_i32_as_f32(host), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(pl.state.mesh))  # fmt: skip
+        for k in range(9):
+            dev[k, u] = r[(pos[u] + k) % 9].float()
+    host = torch.cat([lay.to_flat(dev[k]) for k in range(9)])  # [9 NG, HV NQ 1024]: row = slot NG + core
+    h = ttnn.from_torch(host.contiguous(), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(pl.stream.mesh))  # fmt: skip
     ttnn.copy_host_to_device_tensor(h, pl.ring)
+    st = ttnn.from_torch(torch.zeros(len(pl.stream.cores), 8, dtype=torch.int32), dtype=ttnn.uint32,
+                         layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(pl.stream.mesh))  # fmt: skip
+    ttnn.copy_host_to_device_tensor(st, pl.step)
+
+
+def read_step(pl, chip: int = 0) -> int:
+    """the sfpu glue's ring counter (slot of h[t - 9] for the next run)"""
+    return int(ttnn.to_torch(ttnn.get_device_tensors(pl.step)[chip])[0, 0])
 
 
 def read_kv(pl, B: int, chip: int):
-    """key [B, 8192], value [B, 2048] as the glue workers received them"""
+    """key [B, 8192], value [B, 2048] as the glue received them"""
+    if pl.glue == "sfpu":
+        lay = pl.stream.lay
+        NG, T = lay.NG, lay.T
+        k = ttnn.to_torch(ttnn.get_device_tensors(pl.kland)[chip]).float()
+        v = ttnn.to_torch(ttnn.get_device_tensors(pl.vland)[chip]).float()
+        rows = k.shape[0] // NG
+        kp = torch.cat([k[i * rows : i * rows + B] for i in range(NG)], 1)  # core-major (permuted) columns
+        key = torch.zeros_like(kp)
+        key[:, _key_perm(NG, T)] = kp
+        val = torch.cat([v[i * rows : i * rows + B] for i in range(NG)], 1)
+        return key, val
     nw = len(pl.workers)
     k = ttnn.to_torch(ttnn.get_device_tensors(pl.kbuf)[chip]).float()
     v = ttnn.to_torch(ttnn.get_device_tensors(pl.vbuf)[chip]).float()
@@ -301,8 +477,28 @@ def read_kv(pl, B: int, chip: int):
     return key, val
 
 
-def read_gate(pl, B: int, chip: int) -> torch.Tensor:
-    """gate [B, 4]: (user u, branch b) is aggregated by worker b WPB + u % WPB (its dbg word u 4 + b)"""
+def _plane(st: torch.Tensor, p: int, lane: int) -> float:
+    """DST plane p, lane of a [32, 32] page given as its flat stream (gr_sfpu.hpp)"""
+    f, pp = p // 8, p % 8
+    row, col = (pp // 2) * 4 + lane // 8, 2 * (lane % 8) + pp % 2
+    return float(st[256 * f + 16 * row + col])
+
+
+def read_gate(pl, B: int, chip: int, core: int = 0) -> torch.Tensor:
+    """gate [B, 4] (the signed-sqrt gate)"""
+    if pl.glue == "sfpu":
+        lay = pl.stream.lay
+        RB, HV = lay.RB, lay.HV
+        KC = max(1, RB // 4)
+        d = _mat_to_stream(ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).float()).reshape(-1, HV, 1024)[core]
+        out = torch.zeros(B, 4)
+        for u in range(B):
+            hv, beta = u // RB, u % RB
+            for bb in range(4):
+                v = bb * KC + (beta // 4 if RB >= 4 else 0)
+                g = beta % 4 if RB >= 4 else beta % RB
+                out[u, bb] = _plane(d[hv], v, 8 * g)
+        return out
     d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int32).reshape(len(pl.workers), -1)
     d = d.contiguous().view(torch.float32)
     return torch.tensor([[float(d[bb * pl.wpb + u % pl.wpb, u * 4 + bb]) for bb in range(4)] for u in range(B)])
