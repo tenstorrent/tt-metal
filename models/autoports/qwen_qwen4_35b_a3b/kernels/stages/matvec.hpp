@@ -146,7 +146,9 @@ FORCE_INLINE void mv_io() {
     if constexpr (C::OUT_MODE == 3) {
         for (uint32_t d = 0; d < C::NDEST; ++d) {
             const uint32_t w = get_arg_val<uint32_t>(D0 + 1 + d);
-            qmk::sem_inc(w >> 27, (w >> 22) & 31, C::DEST_SEM);
+            if (!((w >> 20) & 1)) {  // bit 20: an extra range of the previous core (one increment per core)
+                qmk::sem_inc(w >> 27, (w >> 22) & 31, C::DEST_SEM);
+            }
         }
     }
     qmk::mark(C::MARK);

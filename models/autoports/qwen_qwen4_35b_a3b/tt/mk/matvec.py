@@ -55,8 +55,9 @@ class OutL1:
     n0: int = 0
     n1: int | None = None
     targets: dict = field(default_factory=dict)
-    # optional per destination (n0, n1, absolute): tiles [n0, n1) to addr + (n - n0) tb, or addr + n tb if absolute
-    # (compact runtime args only: OUT_MODE 3)
+    # optional per destination (n0, n1, absolute): tiles [n0, n1) to addr + (n - n0) tb, or addr + n tb if absolute;
+    # or a list of such ranges for one core (e.g. kgroups partials [(g NT + s, g NT + s + 1, True) for g ...]); the core's
+    # semaphore still gets one increment per reader (compact runtime args only: OUT_MODE 3)
     dests: list | None = None
 
 
@@ -436,10 +437,13 @@ class Matvec(Stage):
             if self.compact_out and type(self).calls is Matvec.calls:
                 mode, dargs = 3, [addr]
                 dests = out.dests or [(out.n0, out.n1, False)] * len(out.cores)
-                for c, (n0, n1, ab) in zip(out.cores, dests):
+                for c, d in zip(out.cores, dests):
                     x, y = b.noc_xy(c)
-                    assert x < 32 and y < 32 and 0 <= n0 <= n1 < 1024, (x, y, n0, n1)
-                    dargs.append((x << 27) | (y << 22) | (int(ab) << 21) | (n0 << 10) | n1)
+                    for i, (n0, n1, ab) in enumerate([d] if isinstance(d, tuple) else list(d)):
+                        assert x < 32 and y < 32 and 0 <= n0 <= n1 < 1024, (x, y, n0, n1)
+                        # bit 20: extra range of the same core (no semaphore increment: one per core and reader)
+                        dargs.append((x << 27) | (y << 22) | (int(ab) << 21) | (int(i > 0) << 20) | (n0 << 10) | n1)
+                ndest = len(dargs) - 1
             else:
                 assert out.dests is None, "OutL1.dests needs the compact mode"
                 mode, dargs = 1, []

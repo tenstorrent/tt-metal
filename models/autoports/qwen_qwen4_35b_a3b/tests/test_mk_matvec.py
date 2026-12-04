@@ -125,6 +125,31 @@ def test_matvec_kgroups(mesh, K, N, G, B, tiny):
         check(f"kgroups sum {K}x{N} G{G} B{B} chip{chip}", y, full)
 
 
+@pytest.mark.parametrize("B,tiny", [(1, True), (32, False)])
+def test_matvec_kgroups_multidest(mesh, B, tiny):
+    """OutL1.dests with a list of ranges per core: the producer core takes partial tiles s and NT - 1 of every K group
+    (W_down 8192 x 260, G 4: the GR glue's tiles), absolute, in one fp32 L1 buffer"""
+    K, N, G = 8192, 260, 4
+    torch.manual_seed(5)
+    b = MkBuilder(mesh, batch=B, rpb=3, tiny=tiny)
+    x = torch.randn(B, K).bfloat16().float()
+    w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
+    nt = -(-N // TILE)
+    buf = b.l1_sharded([PRODUCER], [b.tr, G * nt * TILE], "fp32", tile_rows=b.tr)
+    s0 = 2
+    rng = [(g * nt + n, g * nt + n + 1, True) for g in range(G) for n in (s0, nt - 1)]
+    out = OutL1([PRODUCER], buf, "md", dests=[rng])
+    xf = b.add(XFeed("x", PRODUCER, K, x_dram=x_tensor(mesh, x, b.tr)))
+    mv = b.add(Matvec("mv", w, xf, wdtype="bf16", out_dtype="fp32", kgroups=G, out=out))
+    b.build().run()
+    ttnn.synchronize_device(mesh)
+    for chip in (0, b.chips - 1):
+        got = ttnn.to_torch(ttnn.get_device_tensors(buf)[chip]).float()[:B]
+        ref = mv.reference(x, chip)
+        cols = [c for n0, _, _ in rng for c in range(n0 * TILE, n0 * TILE + TILE) if c < ref.shape[1]]
+        check(f"kgroups multidest B{B} chip{chip}", got[:, cols], ref[:, cols])
+
+
 @pytest.mark.parametrize("wdtype,out_dtype", [("bf16", "fp32"), ("bf4", "bf16"), ("bf8", "fp32")])
 def test_matvec_dtypes(mesh, wdtype, out_dtype):
     b, x, mv = build_single(mesh, 2048, 2048, 8, wdtype=wdtype, out_dtype=out_dtype)
