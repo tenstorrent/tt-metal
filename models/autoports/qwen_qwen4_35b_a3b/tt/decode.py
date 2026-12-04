@@ -54,6 +54,8 @@ class DecodeStack:
         # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
         # DeviceState pos (state.shared_pos) and the PosSync program; default: on when the state has it
         self.gdn_pos = (getattr(state, "shared_pos", None) is not None) if gdn_pos is None else gdn_pos
+        if self.gdn_pos and getattr(state, "shared_pos", None) is None:
+            raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.pools = {"gdn": {}, "qsa": {}}
         self.layers, self.handles, self.weights = list(layers), {}, {}
