@@ -271,7 +271,10 @@ def run(args):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
                         xin = rep(gold["stream_in"]).clone()
                         if args.idle:
-                            xin[1:] = float("nan")
+                            # idle rows hold finite garbage (on device: the embedding of the row's pending token);
+                            # --idle-nan: NaN (stricter, checks that no op mixes rows, e.g. a 0 * NaN mask product)
+                            g = torch.Generator().manual_seed(1000 + t)
+                            xin[1:] = float("nan") if args.idle_nan else torch.randn(xin[1:].shape, generator=g) * 3
                         stream.set(xin)
                         if not qsa and gpos is not None:
                             pv = torch.full((1, 32), -1, dtype=torch.int32)
@@ -295,6 +298,9 @@ def run(args):
                         out = stream.get(0)
                         ids_d, _, _ = topk_result(h.moe, B, 0)
                         sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:act], fm)
+                        if args.idle and not args.idle_nan and not bool(torch.isfinite(out).all()):
+                            print(f"{tag} t={t}: non-finite values in the stream rows (idle rows included)", flush=True)
+                            ok = False
                         out = out[:act]
                         flips[0] += n_acc
                         flips[1] += n_rej
@@ -387,7 +393,10 @@ def main():
     p.add_argument("--xp-wdtype", default="bf8")
     p.add_argument("--json", default=None)
     p.add_argument("--tiny", action="store_true", help="tiny activation tiles (TR = batch rounded up to 2^k)")
-    p.add_argument("--idle", action="store_true", help="only row 0 active; rows 1.. idle slots (NaN stream, pos -1)")
+    p.add_argument(
+        "--idle", action="store_true", help="only row 0 active; rows 1.. idle slots (garbage stream, pos -1)"
+    )
+    p.add_argument("--idle-nan", action="store_true", help="with --idle: idle rows' stream NaN instead of finite")
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
