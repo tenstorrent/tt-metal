@@ -163,15 +163,19 @@ def test_move_docstring_blackhole_inputs(dtype, layout, buffer_type, device):
             _move_and_check(x, dtype, layout, sharded, free, sharded, device, read)
 
 
-_TILE_BYTES = 32 * 32 * 2  # a BFLOAT16 tile, a multiple of every buffer alignment
+_TILE_BYTES = 32 * 32 * 2  # a BFLOAT16 tile: one page, a multiple of every buffer alignment
 
 
+@pytest.mark.parametrize("pages_free", [1, 0], ids=["one-page-free", "less-than-a-page-free"])
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.move))
-def test_move_docstring_largest_overlapping_share(buffer_type, device):
-    """An overlapping move within one interleaved buffer type at the largest core share the ttnn.move docstring's L1
-    rule allows: a share that fills the L1 above the allocator's base for a DRAM tensor, and the L1 between the
-    allocator's base and the input for an L1 tensor. Every core of the compute grid gets the same number of BFLOAT16
-    tiles, and a 16-byte row freed next to the input makes the output overlap it."""
+def test_move_docstring_l1_page_rule(buffer_type, pages_free, device, expect_error):
+    """The ttnn.move docstring's L1 rule for an interleaved output: one page of free L1 on every core between the
+    allocator's base and the lowest L1 buffer. A 16-byte row freed next to the input makes the output overlap it, so
+    the move can't copy pages straight across.
+
+    The lowest L1 buffer is the input itself for an L1 move, as large as the rule allows, and an L1 tensor below
+    nothing else for a DRAM move. With one page free the move is exact, and with less than a page it raises with the
+    input deallocated."""
     check_readable(buffer_type)
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
@@ -185,29 +189,41 @@ def test_move_docstring_largest_overlapping_share(buffer_type, device):
         device=device,
         memory_config=memory_config,
     )
+    # L1 tensors are allocated from the top down, so the lowest L1 buffer sits right below the row for an L1 move,
+    # and right below the top of L1 for a DRAM move.
+    lowest_top = row.buffer_address() if buffer_type == ttnn.BufferType.L1 else l1_top
 
     def free_l1(tiles_per_core):
-        """The L1 a core's share can take. L1 tensors are allocated from the top down, so an L1 input sits below the
-        row, and its tiles spread over the L1 banks."""
-        if buffer_type == ttnn.BufferType.DRAM:
-            return l1_top - base
-        input_bank_bytes = math.ceil(tiles_per_core * num_cores / l1_view.num_banks) * _TILE_BYTES
-        return row.buffer_address() - input_bank_bytes - base
+        """The L1 left below a lowest L1 buffer of ``tiles_per_core`` tiles on every core of the compute grid."""
+        return lowest_top - math.ceil(tiles_per_core * num_cores / l1_view.num_banks) * _TILE_BYTES - base
 
-    tiles_per_core = max(
-        k for k in range(1, l1_view.total_bytes_per_bank // _TILE_BYTES + 1) if k * _TILE_BYTES <= free_l1(k)
-    )
-    share = tiles_per_core * _TILE_BYTES
-    x = torch.randn((num_cores, 32, 32 * tiles_per_core), dtype=torch.bfloat16)
+    largest = max(k for k in range(1, l1_view.total_bytes_per_bank // _TILE_BYTES + 1) if free_l1(k) >= _TILE_BYTES)
+    tiles_per_core = largest if pages_free == 1 else largest + 1
+    lowest_shape = (num_cores, 32, 32 * tiles_per_core)
+    filler = None
+    if buffer_type == ttnn.BufferType.L1:
+        x = torch.randn(lowest_shape, dtype=torch.bfloat16)
+    else:
+        filler = ttnn.from_torch(
+            torch.zeros(lowest_shape, dtype=torch.bfloat16),
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        x = torch.randn((num_cores, 32, 32), dtype=torch.bfloat16)
     input_tensor = ttnn.from_torch(
         x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
     )
     ttnn.deallocate(row)
     input_address = input_tensor.buffer_address()
-    if buffer_type == ttnn.BufferType.DRAM:
-        assert base + share <= l1_top < base + share + _TILE_BYTES
-    else:
-        assert base + share <= input_address
+    lowest_address = input_address if filler is None else filler.buffer_address()
+    assert pages_free * _TILE_BYTES <= lowest_address - base < (pages_free + 1) * _TILE_BYTES
+
+    if pages_free == 0:
+        with expect_error(RuntimeError, "no free L1 below the input"):
+            ttnn.move(input_tensor)
+        assert not input_tensor.is_allocated()
+        return
 
     output = ttnn.move(input_tensor)
 
@@ -216,5 +232,7 @@ def test_move_docstring_largest_overlapping_share(buffer_type, device):
     if buffer_type == ttnn.BufferType.DRAM:
         assert output.buffer_address() < input_address
     else:
-        assert input_address < output.buffer_address() < input_address + share
+        assert input_address < output.buffer_address() < input_address + tiles_per_core * _TILE_BYTES
     assert_exact(x, ttnn.to_torch(output))
+    if filler is not None:
+        ttnn.deallocate(filler)
