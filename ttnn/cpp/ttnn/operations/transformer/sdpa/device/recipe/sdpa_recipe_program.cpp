@@ -69,8 +69,9 @@ uint32_t recipe_dense_k_tiles(const std::optional<SDPAProgramConfig>& program_co
 
 uint32_t recipe_compute_q_tiles(
     const PrecisionPolicy& policy, uint32_t q_tiles, uint32_t k_tiles, bool masked, bool keyed) {
-    const bool unfused_standard =
-        policy.selection.recipe == Recipe::B && (masked || recipe_qk_subblock_width(k_tiles, policy) < 2);
+    // On a 32-bit DEST (the sparse family's fp8 inputs) the unfused kernel runs the odd chunk's single-row group.
+    const bool unfused_standard = policy.selection.recipe == Recipe::B && !policy.bf16_state_fp32_dest &&
+                                  (masked || recipe_qk_subblock_width(k_tiles, policy) < 2);
     const bool paired = !policy.fp32_destination;
     return (unfused_standard || (keyed && paired)) && q_tiles % 2 != 0 ? q_tiles + 1 : q_tiles;
 }

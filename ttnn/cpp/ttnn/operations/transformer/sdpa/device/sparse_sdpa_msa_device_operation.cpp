@@ -159,11 +159,11 @@ void SparseSDPAMsaOperation::validate_on_program_cache_miss(
         v.dtype() == DataType::BFLOAT16 || v.dtype() == DataType::BFLOAT8_B,
         "sparse_sdpa_msa: v must be bf16 or bfp8_b");
     TT_FATAL(idx.dtype() == DataType::UINT32, "indices must be uint32");
-    // fp8 Q tilizes through the 32-bit DEST, so it needs an FP32-DEST recipe (the API's default for fp8 q).
+    // fp8 Q tilizes through the 32-bit DEST, so the recipe runs on one (msa_policy); FAST is not offered for fp8 (as
+    // sparse_sdpa).
     TT_FATAL(
-        !q_is_fp8 || attrs.precision == transformer::SDPAPrecision::BALANCED ||
-            attrs.precision == transformer::SDPAPrecision::ACCURATE,
-        "sparse_sdpa_msa: fp8 q requires precision BALANCED or ACCURATE (32-bit DEST for the fp8 tilize)");
+        !q_is_fp8 || attrs.precision != transformer::SDPAPrecision::FAST,
+        "sparse_sdpa_msa: fp8 q requires precision STANDARD, BALANCED or ACCURATE (FAST is not offered for fp8)");
     // The recipe exps fold the scale into FP32 coefficients and the key masks add -2^100 before it
     // (resolve_recipe_policy's bounds).
     TT_FATAL(
