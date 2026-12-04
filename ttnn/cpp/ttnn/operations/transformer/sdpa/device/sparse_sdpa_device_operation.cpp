@@ -295,7 +295,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
         plan.split_k,
         plan.num_used,
-        plan.k_slabs);
+        plan.k_slabs,
+        plan.stage_pages);
 }
 
 Tensor sparse_sdpa(
