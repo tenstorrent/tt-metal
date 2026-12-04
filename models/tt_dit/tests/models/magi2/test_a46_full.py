@@ -308,6 +308,8 @@ def _arm_apply(arm, tm, lm, a36k, rk, defaults):
     rk.SFPI["gc4"] = "gc4" in toks
     for k in ("postrot", "qkrm"):  # a42 kernels ported by a50 (bit-identical, opt-in)
         a36k.A36[k] = k in toks
+    lm.CCL_OPS["ag"] = "ag" in toks  # ttnn.all_gather instead of the async op (default off)
+    lm.CCL_HYPER["on"] = "nohyper" not in toks
     return next((t for t in ("pad4", "padB", "padC") if t in toks), "pad1")
 
 
