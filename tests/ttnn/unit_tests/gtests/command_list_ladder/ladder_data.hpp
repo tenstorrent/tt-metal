@@ -56,10 +56,10 @@ inline ::testing::AssertionResult bit_exact(const Bytes& expected, const Bytes& 
     if (num_different == 0) {
         return ::testing::AssertionSuccess();
     }
-    return ::testing::AssertionFailure()
-           << num_different << " of " << expected.size() << " bytes differ, the first at offset " << first
-           << ": expected " << std::to_integer<int>(expected[first]) << ", got " << std::to_integer<int>(actual[first])
-           << " (decimal)";
+    return ::testing::AssertionFailure() << num_different << " of " << expected.size()
+                                         << " bytes differ, the first at offset " << first << ": expected "
+                                         << std::to_integer<int>(expected[first]) << ", got "
+                                         << std::to_integer<int>(actual[first]) << " (decimal)";
 }
 
 }  // namespace command_list_ladder
