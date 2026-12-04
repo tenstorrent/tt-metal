@@ -1732,12 +1732,25 @@ def test_refiner_attn_bench(mesh_device):
             if side_on:
                 from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
+                brk = var.get("brk") == "1"  # a63: synchronized time of each part (side inputs, op, merge)
+                parts: dict = {}
+
+                def lap(name, t0):
+                    if brk:
+                        ttnn.synchronize_device(mesh_device)
+                        parts.setdefault(name, []).append(round(1000 * (time.time() - t0), 2))
+                    return time.time()
+
                 def call():
+                    t0 = time.time()
                     skw = om.side_inputs(dev[0], routing["side"], ccl, lay.sp_axis)
+                    t0 = lap("inputs", t0)
                     o = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw, **skw)
                     ttnn.deallocate(skw["side_q"])
-                    return o, om.side_merge(skw["side_out"], skw["side_stats"], ccl, lay.sp_axis,
-                                            HEAD_DIM_T ** -0.5)  # fmt: skip
+                    t0 = lap("op", t0)
+                    m = om.side_merge(skw["side_out"], skw["side_stats"], ccl, lay.sp_axis, HEAD_DIM_T ** -0.5)
+                    lap("merge", t0)
+                    return o, m
 
             else:
                 call = lambda: (ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"],  # noqa: E731
@@ -1745,7 +1758,7 @@ def test_refiner_attn_bench(mesh_device):
             out, merged = call()
             ttnn.synchronize_device(mesh_device)
             times = []
-            for _ in range(3):
+            for _ in range(int(var.get("reps", 3))):
                 t0 = time.time()
                 o2, m2 = call()
                 ttnn.synchronize_device(mesh_device)
@@ -1762,6 +1775,8 @@ def test_refiner_attn_bench(mesh_device):
                 ttnn.deallocate(merged)
             y = rows.from_rows(y)  # [h, n, D]
             res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
+            if side_on and parts:
+                res["parts_ms"] = parts
             ref = refs.get(tx)
             if ref is None:
                 refs[tx] = y
