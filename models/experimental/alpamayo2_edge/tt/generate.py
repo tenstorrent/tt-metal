@@ -70,16 +70,19 @@ def check_generation_args(
         vocab: The LM's vocabulary size.
         image_rows: Rows of vision embeddings the prompt's image tokens take, in order.
     """
-    if inp.input_ids.ndim != 2 or inp.input_ids.shape[0] != 1 or not bool(inp.attention_mask.all()):
-        msg = "generation takes a single unpadded prompt"
+    ids = inp.input_ids
+    if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0 or not bool(inp.attention_mask.all()):
+        msg = "generation takes a single unpadded prompt of at least one token"
         raise ValueError(msg)
-    prompt_len = inp.input_ids.shape[1]
+    prompt_len = ids.shape[1]
     if tuple(inp.position_ids.shape) != (3, 1, prompt_len):
         msg = f"position_ids must be [3, 1, {prompt_len}] for the prompt, got {list(inp.position_ids.shape)}"
         raise ValueError(msg)
+    if tuple(inp.rope_deltas.shape) != (1, 1):
+        msg = f"rope_deltas must be [1, 1] for the prompt, got {list(inp.rope_deltas.shape)}"
+        raise ValueError(msg)
     # The device embedding has no bounds check, and a negative id wraps when cast to uint32.
-    if _out_of_vocab(inp.input_ids, vocab):
-        ids = inp.input_ids
+    if _out_of_vocab(ids, vocab):
         msg = f"input_ids must be in [0, {vocab}), got ids from {int(ids.min())} to {int(ids.max())}"
         raise ValueError(msg)
     patch_rows = int(inp.image_grid_thw.prod(-1).sum())
@@ -109,6 +112,13 @@ def check_generation_args(
     last = inp.position_ids[:, 0, -1]
     if not bool((last == prompt_len - 1 + inp.rope_deltas[0, 0]).all()):
         msg = f"the prompt's last M-RoPE positions {last.tolist()} do not continue as S - 1 + rope_deltas"
+        raise ValueError(msg)
+    # The decode looks up that rotation without a bounds check. The processor's positions start at 0 and image tokens
+    # make rope_deltas <= 0; with the continuation above, that puts every lookup in [1, S + max_new_tokens), inside
+    # the cache.
+    first, delta = int(inp.position_ids.min()), int(inp.rope_deltas[0, 0])
+    if first < 0 or delta > 0:
+        msg = f"M-RoPE positions must start at 0 or later and rope_deltas must be <= 0, got {first} and {delta}"
         raise ValueError(msg)
 
 
@@ -162,7 +172,7 @@ def generate_cot(
         rope_deltas = inp.rope_deltas[:, 0].repeat_interleave(num_samples)
         # The LM's part of `AlpamayoCache.size_for`: the prefill writes the prompt padded to a chunk, and the decode
         # appends up to `max_new_tokens` rows. The decode's rope index, position + rope_deltas, stays below its row:
-        # image tokens make rope_deltas <= 0.
+        # `check_generation_args` keeps rope_deltas <= 0.
         needed = max(round_up(prompt_len, MAX_CHUNK_SIZE), prompt_len + max_new_tokens)
         if needed > cache.size:
             msg = f"a {cache.size}-row cache cannot hold {prompt_len} prompt and {max_new_tokens} new tokens"
