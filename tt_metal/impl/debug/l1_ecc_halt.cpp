@@ -283,6 +283,7 @@ std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
     }
     return DeviceEventHandler{
         .type = DEVICE_EVENT_L1_ECC_HALT,
+        .name = "l1_ecc_halt",
         .on_event =
             [&ctx](ChipId device_id, const umd::DeviceEvent& e) {
                 // Records sent by tests carry other causes.

@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -27,7 +28,8 @@ namespace tt::tt_metal::internal {
 // Events can be lost, so the host must also be able to find what an event reports without it, as waits find a halted
 // core's record.
 struct DeviceEventHandler {
-    uint16_t type;
+    uint16_t type;          // From hostdev/device_events.h; firmware, ARC, KMD and UMD pass it on unchanged.
+    std::string_view name;  // For logs.
     std::function<void(ChipId, const umd::DeviceEvent&)> on_event;
 };
 
