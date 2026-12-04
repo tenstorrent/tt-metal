@@ -911,7 +911,11 @@ void for_each_core_runtime_args(
     const auto activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c);
     const size_t noop_compute_len = base_compute_len + activation_scalars.size();
     const auto append_activation_scalars = [&](RuntimeArgList& compute_args) {
-        TT_ASSERT(compute_args.size() <= base_compute_len);
+        TT_FATAL(
+            compute_args.size() <= base_compute_len,
+            "compute_args.size() ({}) should be at most base_compute_len ({}) but isn't",
+            compute_args.size(),
+            base_compute_len);
         compute_args.resize(base_compute_len, uint32_t{0});
         compute_args.insert(compute_args.end(), activation_scalars.begin(), activation_scalars.end());
     };

@@ -22,7 +22,8 @@ Where the steps a tier can name are defined:
 
     resets, post_test_resets,
     retest_reset              tt-smi flags: "-r" or "-glx_reset"
-    tests, retest             TESTS (gtest) and PYTESTS (pytest) in diag/device_tests.py
+    tests, retest             TESTS (gtest), PYTESTS (pytest) and DIDT_RUNNERS (tests/didt/didt_runner.py)
+                              in diag/device_tests.py
     triage                    TRIAGE_TOOLS in diag/triage.py
 
 A name that isn't defined there fails at import, so a typo stops
@@ -39,7 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from diag.device_tests import PYTESTS, TESTS
+from diag.device_tests import DIDT_RUNNERS, PYTESTS, TESTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -50,13 +51,18 @@ class Tier:
     # stick to -glx_reset. Each is followed by a fresh snapshot, revalidated.
     resets: tuple[str, ...] = ()
 
-    # Device tests, in order: names from TESTS / PYTESTS.
+    # Device tests, in order: names from TESTS / PYTESTS / DIDT_RUNNERS.
     tests: tuple[str, ...] = ()
 
     # Rerun after retest_reset + snapshot: the GDDR ACT alias is boot-dependent.
     # -glx_reset matches the deployment runner's per-iteration reset.
     retest: tuple[str, ...] = ()
     retest_reset: str = "-glx_reset"
+
+    # Boots a retest test runs on, counting the first run; a retest test not
+    # listed gets 2. Each extra boot is a round: retest_reset + snapshot, then
+    # every test that wants more boots runs again (see diag/retest.py).
+    retest_boots: tuple[tuple[str, int], ...] = ()
 
     # Reset run between the tests and the triage phase. Two reasons it sits
     # there: the triage probes open every chip read-write, so they must not
@@ -100,8 +106,13 @@ class Tier:
 
 _WEEKLY = Tier(
     resets=("-r", "-glx_reset", "-glx_reset"),
-    tests=("gddr_full", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "didt_matmul_galaxy"),
-    retest=("gddr_act_c3",),
+    tests=("gddr_full", "gddr_retention", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "didt_runner_weekly"),
+    retest=("gddr_act_c3", "gddr_retention"),
+    # Each boot trains GDDR afresh. gddr_retention gets 5, 5.5 min of weekly on a
+    # galaxy: ~42 s a run, and boots 3 to 5 each add a reset and a snapshot
+    # (~1.4 min a round; the snapshot is slower when a link to another galaxy
+    # can't finish training, see HEALTH_CHECK.md). gddr_act_c3 (~10 min) gets 2.
+    retest_boots=(("gddr_retention", 5),),
     post_test_resets=("-glx_reset",),
     triage=("host_side", "device_side"),
     qsfp_tests=True,
@@ -121,10 +132,11 @@ TIERS: dict[str, Tier] = {
         sys_triage=True,
         erisc_debug=True,
     ),
-    # The scheduled run.
+    # The scheduled run. The DIDT runner goes last: it resets the galaxy before each of its attempts, so the gtests
+    # still see the unit as the pre-test resets left it.
     "daily": Tier(
         resets=("-r", "-glx_reset"),
-        tests=("gddr_fast", "eth_link_up", "eth_bandwidth"),
+        tests=("gddr_fast", "eth_link_up", "eth_bandwidth", "didt_runner_daily"),
         post_test_resets=("-glx_reset",),
         triage=("host_side", "device_side"),
         qsfp_tests=True,
@@ -137,7 +149,7 @@ TIERS: dict[str, Tier] = {
     "full": replace(
         _WEEKLY,
         tests=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.tests),
-        retest=("gddr_act_all",),
+        retest=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.retest),
         sys_triage=True,
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
@@ -178,8 +190,16 @@ def _validate() -> None:
         problems += [
             f"{name}: unknown post-test reset flag {f!r}" for f in tier.post_test_resets if f not in RESET_FLAGS
         ]
-        problems += [f"{name}: unknown test {t!r}" for t in tier.tests if t not in TESTS and t not in PYTESTS]
+        problems += [
+            f"{name}: unknown test {t!r}"
+            for t in tier.tests
+            if t not in TESTS and t not in PYTESTS and t not in DIDT_RUNNERS
+        ]
         problems += [f"{name}: retest {t!r} is not in its tests" for t in tier.retest if t not in tier.tests]
+        problems += [
+            f"{name}: retest_boots {t!r} is not in its retest" for t, _ in tier.retest_boots if t not in tier.retest
+        ]
+        problems += [f"{name}: retest_boots {t!r} needs at least 2 boots" for t, n in tier.retest_boots if n < 2]
         if tier.retest_reset not in RESET_FLAGS:
             problems.append(f"{name}: unknown retest reset flag {tier.retest_reset!r}")
         problems += [f"{name}: unknown triage tool {t!r}" for t in tier.triage if t not in TRIAGE_TOOLS]

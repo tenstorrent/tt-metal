@@ -225,7 +225,7 @@ class LazyWeight:
         # Use repr of config for deterministic fingerprint
         config_repr = repr(self.mesh_mapper_config)
         # Hash to keep fingerprint short but unique
-        config_hash = hashlib.md5(config_repr.encode()).hexdigest()[:12]
+        config_hash = hashlib.sha256(config_repr.encode()).hexdigest()[:12]
         return f"mapper_{config_hash}"
 
     @property

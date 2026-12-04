@@ -373,7 +373,12 @@ def run_diag(
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
-        _guarded(test_phase, "tests", FAIL, lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir))
+        _guarded(
+            test_phase,
+            "tests",
+            FAIL,
+            lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset),
+        )
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
 
@@ -388,7 +393,7 @@ def run_diag(
         else:
 
             def _retest() -> None:
-                snap_phase = run_retest(
+                snap_phases = run_retest(
                     tt_smi_path,
                     tt_metal_path,
                     plan.retest,
@@ -398,8 +403,10 @@ def run_diag(
                     dry_run,
                     logs_dir,
                     snap_out_for_resets,
+                    boots=dict(plan.retest_boots),
                 )
-                if snap_phase is not None:
+                # In round order: normalize_health_report() judges the run on the last.
+                for snap_phase in snap_phases:
                     report["phases"][snap_phase.name] = asdict(snap_phase)
 
             _guarded(retest_phase, "retest", FAIL, _retest)

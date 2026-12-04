@@ -295,6 +295,11 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
         .runtime_arg_schema = {.runtime_arg_names = {"id", "work_per_core"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
+    if (args.prefetcher_signal_addr.has_value()) {
+        // Validation leaves one core writing every output, so its writer raises the signal once.
+        writer.compiler_options.defines.emplace(
+            "TOPK_PREFETCHER_SIGNAL_ADDR", std::to_string(args.prefetcher_signal_addr.value()));
+    }
 
     // fp32 input: unpack the value-holding buffers straight to a 32-bit dest register so the sort's
     // default SFPLOAD mode resolves to FP32 and compares full-precision values. These are keyed by
