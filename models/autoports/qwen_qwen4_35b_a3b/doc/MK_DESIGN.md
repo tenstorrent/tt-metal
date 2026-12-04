@@ -661,3 +661,24 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   write 75, mlp GR x 107, router 111, top-k 116, experts 139, end 146.5), 225 us at B = 8 (gdn 55 us). Chain of layers
   4-6 traced: pcc 0.99995, 503 us / 3 layers. 29 GDN layer programs traced back to back: 4313 us/step = 148.7 us per
   layer (vs 146.5 us inside one program: the inter-program gap in a trace is ~2 us).
+- B=1 restructure, results (expected -> measured, phase deltas at 4K | 32K from the --phases marks; 2026-12-04):
+  - D1 histogram reducers (8 cores, owner pulls coarse + threshold block): round 1 expected -3 | -12, measured
+    -2.4 | -9.5; but the owner's two dependent pulls added +6.5 | +6.5 to round 2 (not expected), net +5 | -1:
+    switched OFF (Plan::red, QSA_RED_ON). Next form: one pull per reducer (coarse + all fine bins contiguous,
+    4.2 KB) or reducers forwarding block sums, then rounds 2/3 unchanged.
+  - D2a the filler row's block-table read only for partial groups (expected ~-1.5 of D2): measured -0.3 | -0.3.
+    Kept. D2b (Q / selection pushed with the barrier-2 release) not built.
+  - D3 TRISC partial init hoisting: not built.
+  - D4a combine weights 3 stacks per DST acquire (expected ~-3.5 of D4): partials -> 1/l 5.9 -> 5.5, -0.4. Kept.
+    The combine's time is not the per-stack inits.
+  - D5 q_idx multicast with barrier 1 (expected -1.5): barrier 1 -> score issued -1.7, but the 16 multicast
+    writes (8 row blocks x 2 rectangles) cost +5.4 on the owner's prologue: net +3.7, reverted.
+  - DM kernels at Os (text): -3.6 KB, but +6 µs in the prologue and ~+15 µs in the top-k rounds; dropped once the
+    kernel config window became 96 KB.
+  - Net: B=1 69.8 | 89.9 µs (from 69.9 | 90.8), B=32 356 | 652 (no worse). Expected ~55 | ~60: the ideas were
+    sized from phase gaps, and two of them moved the cost instead of removing it (a dependent NoC round trip
+    costs ~3 µs on this path, more than I assumed). Lesson: every new hop on the owner's critical path must be
+    priced at ~3 µs.
+  - Hours: estimate 5 h for D1-D5; actual ~1.6 h (16:45Z - 18:20Z, a deep device queue: ~20 min per run) for
+    D1, D2a, D4a, D5, the Os experiment, and the text work for the layer program; D2b, D3 and the D1 rework
+    remain.
