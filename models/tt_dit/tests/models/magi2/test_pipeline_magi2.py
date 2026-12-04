@@ -977,6 +977,89 @@ def test_preview_layer_profile_full(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_ring_layer_ab(mesh_device):
+    """a48: the ring experts (MAGI2_RING_EXPERTS) per layer at full size, real weights: a MAGI2_PROF_LAYERS-layer
+    model (default 4: layers 0, 1 dense, 2, 3 MoE) from the DiT cache, both CFG sequences in one pass; per layer
+    synchronized wall time (all devices start the layer together) and the whole pass unsynchronized, off / on
+    alternated MAGI2_AB_REPS times. Writes ring_layer_ab.json."""
+    import json
+
+    from models.tt_dit.models.transformers.magi2 import ring_experts
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer
+
+    cache = os.environ.get("MAGI2_DIT_CACHE")
+    if not cache:
+        pytest.skip("set MAGI2_DIT_CACHE")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2PreviewTransformer(pipe.layout, num_layers=int(os.environ.get("MAGI2_PROF_LAYERS", "4")))
+    model.load_cache(cache)
+    model.speculate, model.trace = False, False
+    cfg = pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+    times: dict = {}
+
+    def run(sync_layers: bool):
+        originals = []
+        if sync_layers:
+            for i, layer in enumerate(model.block.layers):
+                fwd = layer.forward
+
+                def timed(*a, _fwd=fwd, _i=i, **k):
+                    ttnn.synchronize_device(mesh_device)
+                    t0 = time.time()
+                    out = _fwd(*a, **k)
+                    ttnn.synchronize_device(mesh_device)
+                    times.setdefault(_i, []).append(1000 * (time.time() - t0))
+                    return out
+
+                originals.append((layer, fwd))
+                layer.forward = timed
+        try:
+            t0 = time.time()
+            out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+            ttnn.synchronize_device(mesh_device)
+            return time.time() - t0, out
+        finally:
+            for layer, fwd in originals:
+                layer.forward = fwd
+
+    res = {}
+    outs = {}
+    for on in (False, True):
+        ring_experts.RING["on"] = on
+        run(False)
+        outs[on] = [tuple(t.clone() for t in o) for o in run(False)[1]]
+    res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                 for a, b in zip(o1, o2)]  # fmt: skip
+    for rep in range(int(os.environ.get("MAGI2_AB_REPS", "3"))):
+        for on in (False, True):
+            ring_experts.RING["on"] = on
+            tag = "on" if on else "off"
+            res.setdefault(f"pass_s_{tag}", []).append(round(run(False)[0], 4))
+            times.clear()
+            run(True)
+            for i, v in times.items():
+                res.setdefault(f"layer{i}_ms_{tag}", []).append(round(v[0], 2))
+            logger.info(f"RING LAYER AB so far: {res}")
+    ring_experts.RING["on"] = False
+    res["ring_calls"] = ring_experts.RING["calls"]
+    logger.info(f"RING LAYER AB: {res}")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "ring_layer_ab.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
+@MESH
 @pytest.mark.timeout(900)
 def test_full_size_step_time(mesh_device):
     """One CFG step (cond + uncond in one pass, the pipeline's default path) at the model's full clip length
