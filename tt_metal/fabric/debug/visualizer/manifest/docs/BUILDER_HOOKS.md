@@ -83,7 +83,7 @@ holds it through a `unique_ptr`; `KernelInputs` is plain builder data. Only thre
 manifest headers: `compute_mesh_router_builder.cpp`, `fabric_builder.cpp` and `fabric_builder_context.cpp`, plus
 `fabric_firmware_initializer.cpp`, which calls `write_fabric_manifest`. A change to the manifest doesn't recompile the
 code that includes fabric's headers.
-- **The manifest reads; it doesn't reach in.** It reads the builders through const accessors, needs no friend access,  
+- **The manifest reads; it doesn't reach in.** It reads the builders through const accessors, needs no friend access,
 and changes nothing on them.
 - **With the option off, almost nothing runs.** Every router still records its `KernelInputs`, a copy of arguments it
 already computed, and the builder context holds an empty `PublishedChips`. There's no `ConnectionRegistry`, and
