@@ -230,7 +230,7 @@ fills them, whatever size a hand-built model gave them.
 
 ## Tests
 
-- `RoundTrip`, in every manifest fixture (`Manifest*Fixture.Checks/RoundTrip`): reads the manifest the run wrote and
+- `Manifest_RoundTrip`, in every device fixture (`Visualizer*Fixture.Checks/Manifest_RoundTrip`): reads the manifest the run wrote and
 writes it again in the `SHARED` layout, then writes the facts, reads them back and writes them again in each layout,
 and checks both layouts read into the same facts. On a mismatch it prints the first operations of `json::diff`, each
 naming the pointer that differs.

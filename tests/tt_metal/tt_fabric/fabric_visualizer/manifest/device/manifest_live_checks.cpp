@@ -2,15 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The manifest fixtures: each brings up fabric with manifest generation on, and runs every check on the manifest it
-// wrote, one test each. The device-free checks come from support/manifest_checks.hpp; the live checks here compare the
-// manifest with the live fabric.
+// The manifest's checks for the visualizer fixtures: the device-free checks from support/manifest_checks.hpp, run on
+// the manifest the fixture's fabric wrote, and the live checks here, which compare that manifest with the live fabric.
+
+#include "manifest_live_checks.hpp"
 
 #include <gtest/gtest.h>
 #include <fmt/format.h>
-#include <nlohmann/json.hpp>
 #include <tt_stl/overloaded.hpp>
-#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -18,162 +17,30 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
-#include <fstream>
-#include <functional>
-#include <iterator>
 #include <optional>
-#include <ostream>
 #include <regex>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <variant>
 #include <vector>
 
-#include "fabric_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 #include "../support/manifest_checks.hpp"
 
-namespace tt::tt_fabric::fabric_router_tests {
+namespace tt::tt_fabric::visualizer_tests {
 namespace {
-
-const ControlPlane& control_plane() { return tt::tt_metal::MetalContext::instance().get_control_plane(); }
-
-const FabricBuilderContext& builder_context() { return control_plane().get_fabric_context().get_builder_context(); }
-
-// ============ Helpers ============
 
 using manifest::lower_enum_name;
 
-// The active channel ControlPlane keys as `key` on `node`, e.g. the plane-0 east channel for E0.
-std::optional<chan_id_t> channel_for_key(FabricNodeId node, const manifest::RouterKey& key) {
-    for (const auto& [chan, direction] : control_plane().get_active_fabric_eth_channels(node)) {
-        if (direction == key.direction && control_plane().get_routing_plane_id(node, chan) == key.routing_plane) {
-            return chan;
-        }
-    }
-    return std::nullopt;
-}
-
-// ============ Fixture ============
-
-// One router on a local chip, and the channel ControlPlane gives its key.
-struct RouterEntry {
-    std::string path;  // e.g. "M0/C7/E0"
-    FabricNodeId node;
-    chan_id_t eth_chan;
-    const manifest::Router* router;
-};
-
-// Every router on this manifest's local chips.
-void index_routers(const manifest::ManifestFacts& facts, std::vector<RouterEntry>& routers) {
-    for (const auto& mesh : facts.meshes) {
-        for (const auto& chip : mesh.chips) {
-            if (!chip.local.has_value()) {
-                continue;
-            }
-            const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
-            for (const auto& router : chip.local->routers) {
-                const std::string path = manifest::router_path({.node = node, .key = router.key.value});
-                const auto eth_chan = channel_for_key(node, router.key.value);
-                ASSERT_TRUE(eth_chan.has_value()) << path << " is not one of ControlPlane's active channels";
-                routers.push_back({path, node, *eth_chan, &router});
-            }
-        }
-    }
-}
-
-// What a fixture brought up and wrote, and what the live checks read.
-struct FixtureManifest : manifest::ManifestUnderTest {
-    std::filesystem::path path;
-    FabricConfig fabric_config;
-    // When the suite started bringing up fabric. A manifest written before it is a stale one.
-    std::filesystem::file_time_type suite_start;
-    std::vector<RouterEntry> routers;
-};
-
-// One check a fixture runs: the name of its test, and the function that runs it.
-struct FixtureCheck {
-    std::string_view name;
-    std::function<void(const FixtureManifest&)> run;
-};
-
-// Names the check in gtest's output, rather than its bytes.
-void PrintTo(const FixtureCheck& check, std::ostream* os) { *os << check.name; }
-
-std::vector<FixtureCheck> every_manifest_check();
-
-// Brings up fabric with manifest generation on, then reads this rank's manifest once for the suite, and runs one check
-// per test.
-template <FabricConfig kFabricConfig, FabricTensixConfig kTensixConfig = FabricTensixConfig::DISABLED>
-class FabricManifestFixture : public BaseFabricFixture, public testing::WithParamInterface<FixtureCheck> {
-protected:
-    static void SetUpTestSuite() {
-        auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
-        generate_manifest_before_ = rtoptions.get_generate_fabric_manifest();
-        rtoptions.set_generate_fabric_manifest(true);
-        suite_start_ = std::filesystem::file_time_type::clock::now();
-        manifest_.reset();
-        DoSetUpTestSuite(kFabricConfig, std::nullopt, kTensixConfig);
-    }
-
-    static void TearDownTestSuite() {
-        DoTearDownTestSuite();
-        manifest_.reset();
-        tt::tt_metal::MetalContext::instance().rtoptions().set_generate_fabric_manifest(generate_manifest_before_);
-    }
-
-    void SetUp() override {
-        BaseFabricFixture::SetUp();
-        if (IsSkipped() || manifest_.has_value()) {
-            return;
-        }
-        load_manifest();
-    }
-
-    // This rank's manifest, in the newest run's folder: the one this suite's fabric init just wrote.
-    static void load_manifest() {
-        FixtureManifest manifest;
-        manifest.fabric_config = kFabricConfig;
-        manifest.suite_start = suite_start_;
-        const auto world = tt::tt_metal::distributed::multihost::DistributedContext::get_world_context();
-        const std::string manifest_file_name = visualizer::make_manifest_file_name(
-            static_cast<uint32_t>(*world->rank()), static_cast<uint32_t>(*world->size()));
-        const auto run_directory = visualizer::find_latest_run_directory(
-            tt::tt_metal::MetalContext::instance().rtoptions().get_logs_dir(), manifest_file_name);
-        ASSERT_TRUE(run_directory.has_value()) << "no run folder holds " << manifest_file_name;
-        manifest.path = *run_directory / manifest_file_name;
-        std::ifstream stream(manifest.path);
-        ASSERT_TRUE(stream.is_open()) << manifest.path;
-        manifest.written = nlohmann::ordered_json::parse(stream);
-        try {
-            manifest.facts = parse_manifest_json(manifest.written);
-        } catch (const std::exception& error) {
-            FAIL() << "reading " << manifest.path << ": " << error.what();
-        }
-        // Index the routers where they'll stay, since each entry points into the facts.
-        manifest_ = std::move(manifest);
-        index_routers(manifest_->facts, manifest_->routers);
-    }
-
-    // Used for restoring the generate_manifest runtime arg value to its initial value after the suite.
-    inline static bool generate_manifest_before_ = false;
-    inline static std::filesystem::file_time_type suite_start_;
-    // Read by the suite's first test, and shared by the rest.
-    inline static std::optional<FixtureManifest> manifest_;
-};
+const FabricBuilderContext& builder_context() { return control_plane().get_fabric_context().get_builder_context(); }
 
 // ============ Checks ============
 //
@@ -419,33 +286,17 @@ const FixtureCheck k_live_checks[] = {
     {"HostClears", [](const FixtureManifest& m) { check_host_clears(m.facts); }},
 };
 
-// Every check a fixture runs: the device-free ones, then the live ones.
-std::vector<FixtureCheck> every_manifest_check() {
+}  // namespace
+
+std::vector<FixtureCheck> manifest_fixture_checks() {
     std::vector<FixtureCheck> checks;
     for (const manifest::ManifestCheck& check : manifest::device_free_manifest_checks()) {
-        checks.push_back({check.name, check.run});
+        checks.push_back({fmt::format("Manifest_{}", check.name), check.run});
     }
-    checks.insert(checks.end(), std::begin(k_live_checks), std::end(k_live_checks));
+    for (const FixtureCheck& check : k_live_checks) {
+        checks.push_back({fmt::format("Manifest_{}", check.name), check.run});
+    }
     return checks;
 }
 
-}  // namespace
-
-// ============ Tests ============
-
-// A fixture that runs every check, one test each, named by the check: e.g. Manifest1DFixture.Checks/RouterLink.
-#define MANIFEST_FIXTURE(Name, ...)                                                                    \
-    using Name = FabricManifestFixture<__VA_ARGS__>;                                                   \
-    TEST_P(Name, Checks) { GetParam().run(*manifest_); }                                               \
-    INSTANTIATE_TEST_SUITE_P(, Name, testing::ValuesIn(every_manifest_check()), [](const auto& info) { \
-        return std::string(info.param.name);                                                           \
-    })
-
-MANIFEST_FIXTURE(Manifest1DFixture, FabricConfig::FABRIC_1D);
-MANIFEST_FIXTURE(Manifest2DFixture, FabricConfig::FABRIC_2D);
-MANIFEST_FIXTURE(ManifestTorusXFixture, FabricConfig::FABRIC_2D_TORUS_X);
-MANIFEST_FIXTURE(ManifestTorusYFixture, FabricConfig::FABRIC_2D_TORUS_Y);
-MANIFEST_FIXTURE(ManifestTorusXYFixture, FabricConfig::FABRIC_2D_TORUS_XY);
-MANIFEST_FIXTURE(ManifestMuxFixture, FabricConfig::FABRIC_2D, FabricTensixConfig::MUX);
-
-}  // namespace tt::tt_fabric::fabric_router_tests
+}  // namespace tt::tt_fabric::visualizer_tests

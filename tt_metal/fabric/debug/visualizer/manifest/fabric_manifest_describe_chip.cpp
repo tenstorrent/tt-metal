@@ -121,7 +121,7 @@ LocalChip describe_local_chip(const FabricBuilder& fabric_builder, const FabricM
     describe_sibling_producers(routers, node);
 
     const KernelCreationContext kernel_context = fabric_builder.kernel_creation_context();
-    LocalSync local_sync = describe_local_sync(
+    const LocalSync local_sync = describe_local_sync(
         routers,
         node,
         static_cast<uint32_t>(kernel_context.num_local_fabric_routers),
@@ -129,7 +129,7 @@ LocalChip describe_local_chip(const FabricBuilder& fabric_builder, const FabricM
         kernel_context.master_router_chan);
     return LocalChip{
         .z_port_role = z_role_of(chip_facts.per_direction_capabilities),
-        .local_sync = std::move(local_sync),
+        .local_sync = local_sync,
         .routers = std::move(routers),
     };
 }

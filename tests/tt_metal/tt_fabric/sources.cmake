@@ -42,8 +42,6 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_router_layouts_mock.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
     disaggregation/test_kv_chunk_address_table_protobuf.cpp
-    fabric_manifest/device/test_manifest_fixtures.cpp
-    fabric_manifest/support/manifest_checks.cpp
     fabric_data_movement/test_basic_fabric_apis.cpp
     fabric_data_movement/test_basic_1d_fabric.cpp
     fabric_data_movement/test_mesh_multicast_source_inject.cpp
@@ -66,23 +64,33 @@ set(UNIT_TESTS_FABRIC_SRC
     inter_domain/test_inter_domain.cpp
 )
 
+# The fabric visualizer's common code's tests: no device and no tt_metal.
+set(FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC fabric_visualizer/common/unit/test_json_reader.cpp)
+
 # The fabric manifest's device-free tests, in their own binary.
 set(FABRIC_MANIFEST_UNIT_TESTS_SRC
-    fabric_manifest/support/manifest_checks.cpp
-    fabric_manifest/support/manifest_test_facts.cpp
-    fabric_manifest/unit/test_docs.cpp
-    fabric_manifest/unit/test_field_sets.cpp
-    fabric_manifest/unit/test_json_reader.cpp
-    fabric_manifest/unit/test_model.cpp
-    fabric_manifest/unit/test_names.cpp
-    fabric_manifest/unit/test_padding.cpp
-    fabric_manifest/unit/test_describe_chip.cpp
-    fabric_manifest/unit/test_reader.cpp
-    fabric_manifest/unit/test_round_trip.cpp
-    fabric_manifest/unit/test_router_args.cpp
-    fabric_manifest/unit/test_serialize.cpp
-    fabric_manifest/unit/test_type_registry.cpp
-    fabric_manifest/unit/test_validators.cpp
+    fabric_visualizer/manifest/support/manifest_checks.cpp
+    fabric_visualizer/manifest/support/manifest_test_facts.cpp
+    fabric_visualizer/manifest/unit/test_docs.cpp
+    fabric_visualizer/manifest/unit/test_field_sets.cpp
+    fabric_visualizer/manifest/unit/test_model.cpp
+    fabric_visualizer/manifest/unit/test_names.cpp
+    fabric_visualizer/manifest/unit/test_padding.cpp
+    fabric_visualizer/manifest/unit/test_describe_chip.cpp
+    fabric_visualizer/manifest/unit/test_reader.cpp
+    fabric_visualizer/manifest/unit/test_round_trip.cpp
+    fabric_visualizer/manifest/unit/test_router_args.cpp
+    fabric_visualizer/manifest/unit/test_serialize.cpp
+    fabric_visualizer/manifest/unit/test_type_registry.cpp
+    fabric_visualizer/manifest/unit/test_validators.cpp
+)
+
+# The fabric visualizer's device fixtures: each brings up fabric once per config and runs every component's checks.
+set(FABRIC_VISUALIZER_DEVICE_TESTS_SRC
+    fabric_visualizer/fixture/visualizer_fixture.cpp
+    fabric_visualizer/fixture/test_visualizer_fixtures.cpp
+    fabric_visualizer/manifest/device/manifest_live_checks.cpp
+    fabric_visualizer/manifest/support/manifest_checks.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)
