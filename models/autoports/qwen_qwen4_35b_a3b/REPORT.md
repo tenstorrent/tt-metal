@@ -10,6 +10,12 @@ STATUS: item=decode stack: 40 layers + head traced B=1 top-1 = golden 8/8, KL me
   v1 weights-only is KL 0.12 / 91.5%. bf4 experts (KL 0.56 on the golden text vs native 0.44) rejected for now.
 - Residual stream replicated per chip in v1; branch-sharded GR in progress (cuts GR DRAM floor 1.31 -> 0.33 ms/step).
 - Fabric 2D torus with a custom 1x4 ring descriptor (FABRIC_1D_RING unusable off galaxy).
+- End-to-end accuracy gate (40 layers + head): logits pcc > 0.999 per step against an fp32 reference that follows
+  the device's expert choice only at near-ties (golden router gap < 2x0.0095, the single-layer router error), plus
+  KL mean < 0.01 and top-1 100%. Every accepted flip is listed. Why: bf8 drift flips MoE near-ties deep in the stack
+  (t0 golden pcc 0.964 while the tie-following fp32 reference itself is 0.965 from golden); the plain golden pcc
+  gate cannot separate that from a defect. B=1: pcc 0.99946-0.99973, KL mean 0.00058, 17 flips accepted; 2 flips
+  at gap 0.020/0.022 (L31/L33 t7) still FAIL and are being judged on the device's own router input (bound unchanged).
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
