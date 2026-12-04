@@ -20,6 +20,9 @@ STATUS: item=decode stack: B=1 40 layers + head PASS (tie-aware gate: pcc >= 0.9
 - Kernel config window 200 KB (was 96): at 96 KB a fused layer program's config (~68 KB kernel text + args) could not
   be prefetched while the previous program ran: ~40 us gap per program boundary, ~1.4 ms/step. 200 KB is the smallest
   tested size that removes every gap (0.2 us); costs +104 KB L1 per core. B=1 4K 7.77 -> 6.38 ms/step.
+- PLE n-gram table stays bf16 (10.24 GB/chip, already split by head across chips, not replicated). bf8 would free
+  ~4.8 GB/chip (KV pool 820K -> ~1.26M tokens at 32 slots) but on CPU vs fp32 (n=512) top-1 dropped 1.8 pt (golden)
+  and 1.0 pt (reasoning) on top of v1 (gate: <= 0.5 pt; KL +0.003 / -0.004 passed). No outlier rows to keep in bf16.
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
