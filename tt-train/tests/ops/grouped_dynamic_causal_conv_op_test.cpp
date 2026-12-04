@@ -147,6 +147,11 @@ TEST_F(GroupedDynamicCausalConvTest, KernelOne) {
     run({2, 32, 512, 1, 8, 16});
 }
 
+// Exercises the composite ROW_MAJOR cross-tile shift/pad path and its backward counterpart.
+TEST_F(GroupedDynamicCausalConvTest, BlocksCrossTileBoundaries) {
+    run({2, 96, 512, 3, 48, 16});
+}
+
 // 512 blocks of 8 at the GLM-5.3 / MiniMax-M3.1 DFlash 2 width.
 TEST_F(GroupedDynamicCausalConvTest, Batch512Hidden6144) {
     run({1, 512 * 8, 6144, 2, 8, 16});

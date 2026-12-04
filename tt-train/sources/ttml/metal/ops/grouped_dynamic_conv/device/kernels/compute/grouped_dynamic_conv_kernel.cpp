@@ -58,7 +58,11 @@ FORCE_INLINE void pack_to(uint32_t cb) {
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb, 1U);
+#ifdef ARCH_QUASAR
+    pack_init(cb);
+#else
     pack_reconfig_data_format(cb);
+#endif
     pack_tile(0U, cb);
     cb_push_back(cb, 1U);
     tile_regs_release();
@@ -149,7 +153,9 @@ FORCE_INLINE void grad_input_unit(uint32_t c) {
     tile_regs_acquire();  // dx = (k_0 * g) + sum_{o >= 1} S_o^T @ (k_o * g)
     reconfig_data_format_srca(cb_term);
     copy_init(cb_term);
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
     copy_tile(cb_term, 0U, 0U);
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
     for (uint32_t o = 1; o < K; ++o) {
         matmul_into_dst(cb_const, L.shift_up(o), cb_term, o);
     }
@@ -194,7 +200,9 @@ FORCE_INLINE void grad_base_unit() {
             cb_wait_front(cb_acc, 1U);
             reconfig_data_format_srca(cb_acc);
             copy_init(cb_acc);
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(cb_acc, 0U, 0U);
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             cb_pop_front(cb_acc, 1U);
         }
         for (uint32_t o = 0; o < K; ++o) {  // row o of the sum += column sums of g * S_o x
