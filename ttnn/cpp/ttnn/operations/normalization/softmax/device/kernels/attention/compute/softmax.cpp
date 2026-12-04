@@ -22,6 +22,12 @@
 
 namespace ckl = compute_kernel_lib;
 
+#ifdef ACCURATE_FP32
+constexpr auto reduce_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto reduce_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+
 // for scale+mask+softmax:
 // bcast HW (mul by 1 tile)  example: (  [2,1,1024,64] * [1,1,32,32]  )
 // bcast add H               example: ( [2,1,1024,64] + [2,1,32,64] ) (bcast W -> H)
@@ -53,11 +59,6 @@ void calc_numeric_stable(
     // keeps writing into the previous output ring and this DFB is never written).
     pack_init(dfb_max);
 #endif
-#ifdef ACCURATE_FP32
-    constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
-#else
-    constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
-#endif
     compute_kernel_lib::reduce<
         PoolType::MAX,
         ReduceDim::REDUCE_ROW,
@@ -66,7 +67,7 @@ void calc_numeric_stable(
         dfb_max,
         compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
-        max_fp32_mode>(
+        reduce_fp32_mode>(
         dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
     // calculate x-max(x)
@@ -556,7 +557,9 @@ void kernel_main() {
             dfb_exps,
             dfb_sum_scaler,
             dfb_recipsumexps,
-            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
+            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
+            compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            reduce_fp32_mode>(
             dfb_exps_obj,
             dfb_sum_scaler_obj,
             dfb_recipsumexps_obj,
@@ -578,11 +581,49 @@ void kernel_main() {
 #ifdef ARCH_QUASAR
         pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
 #endif
+#ifdef ACCURATE_FP32
+        // exps * (1/sum) on the SFPU from operands unpacked to Dest; output groups stay inside the writer's blocks.
+        {
+            constexpr std::uint32_t recip_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+            dfb_exps_obj.wait_front(static_cast<uint16_t>(Wt));
+            dfb_recipsumexps_obj.wait_front(1);
+            reconfig_data_format_srca(dfb_exps);
+            pack_reconfig_data_format(dfb_out0);
+            for (std::uint32_t blk = 0; blk < Wt; blk += ndst) {
+                const std::uint32_t bs = std::min(ndst, Wt - blk);
+                for (std::uint32_t sub = 0; sub < bs; sub += recip_dst) {
+                    const std::uint32_t n = std::min(recip_dst, bs - sub);
+                    tile_regs_acquire();
+                    copy_init(dfb_exps);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        copy_tile(dfb_exps, blk + sub + i, i);
+                    }
+                    copy_init(dfb_recipsumexps);
+                    copy_tile(dfb_recipsumexps, 0, recip_dst);
+                    sfpu_bcast_col_init();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        sfpu_mul_bcast_col(i, recip_dst);
+                    }
+                    tile_regs_commit();
+                    dfb_out0_obj.reserve_back(static_cast<uint16_t>(n));
+                    tile_regs_wait();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        pack_tile(i, dfb_out0);
+                    }
+                    tile_regs_release();
+                    dfb_out0_obj.push_back(static_cast<uint16_t>(n));
+                }
+            }
+            dfb_exps_obj.pop_front(static_cast<uint16_t>(Wt));
+            dfb_recipsumexps_obj.pop_front(1);
+        }
+#else
         ckl::mul<
             ckl::input(dfb_exps, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
             ckl::input(dfb_recipsumexps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
             ckl::output(dfb_out0, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
             ckl::IterationShape::tiles(Wt).block_size(ndst), dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj);
+#endif
 
         // Realign CBs before the next row when Wt does not fill them exactly.
         drain_dfb_pad(dfb_in0_obj, in0_pad);

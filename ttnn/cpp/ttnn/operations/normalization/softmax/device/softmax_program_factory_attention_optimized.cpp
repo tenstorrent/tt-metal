@@ -372,8 +372,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
-    // FP32 input with an FP32 Dest: everything up to the exp input (scale, mask, row max, x - max) runs on the
-    // SFPU from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers.
+    // FP32 input with an FP32 Dest: every elementwise and reduce step runs on the SFPU from operands unpacked
+    // straight to Dest, since the FPU reads FP32 through TF32 source registers.
     const bool accurate_fp32 = fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 &&
                                attributes.numeric_stable && !use_large_kernel;
     if (accurate_fp32) {
@@ -526,8 +526,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
+        add_unpack(EXPS, im_cb_data_format, accurate_fp32);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, accurate_fp32);
         if (has_mask) {
             add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
             add_unpack(FUSED_ATTN, mask_cb_data_format, accurate_fp32);
