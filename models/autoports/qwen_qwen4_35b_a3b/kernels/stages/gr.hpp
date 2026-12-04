@@ -163,6 +163,11 @@ template <class C>
 FORCE_INLINE void gr_norm_nc() {
     using namespace gr;
     const uint32_t s = arg<C>(0);
+    if constexpr (C::WAIT_ON) {  // add_gr_read(wait=): r is final once WAIT_SEM reaches WAIT_TGT -> gate the TRISC
+        qmk::sem_wait_ge(C::WAIT_SEM, C::WAIT_TGT);
+        cb_reserve_back(C::CB_GT, 1);
+        cb_push_back(C::CB_GT, 1);
+    }
     // packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox
     cb_wait_front(C::CB_PT, 1);
     qmk::mark(24);
@@ -378,6 +383,10 @@ FORCE_INLINE void gr_norm_tr() {
         cb_push_back(C::CB_R, C::NQ);
         cb_reserve_back(C::CB_MM, 1);
         cb_push_back(C::CB_MM, 1);
+    }
+    if constexpr (C::WAIT_ON) {
+        cb_wait_front(C::CB_GT, 1);
+        cb_pop_front(C::CB_GT, 1);
     }
     cb_reserve_back(C::CB_W, C::NQ);  // this GR's (1 + w) (its own tensor-backed CB, used once)
     cb_push_back(C::CB_W, C::NQ);

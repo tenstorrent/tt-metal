@@ -253,7 +253,10 @@ class _Glue(Stage):
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"])  # fmt: skip
         if self.kind == "norm":
             f = rd.feeds["n"]
-            c = dict(common, CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_PT=cb["PT"], CB_INB=cb["INB"],
+            wk, wt = rd.wait if rd.wait is not None else (None, 0)
+            wt = wt() if callable(wt) else wt
+            c = dict(common, WAIT_ON=int(wk is not None), WAIT_SEM=rd.wait_sem, WAIT_TGT=wt, CB_GT=cb["GT"])
+            c = dict(c, CB_R=cb["R"], CB_W=cb["W"], CB_MM=cb["MM"], CB_PT=cb["PT"], CB_INB=cb["INB"],
                      CB_SB=cb["SB"], CB_NF=cb["NF"], CB_NB=cb["NB"], NI=rd.ni, FIRST=int(rd.first),
                      INV_H=f32_bits(1.0 / H), EPS_BITS=f32_bits(EPS), SEM_P=rd.sem_p, TGT_P=rd.tgt_p,
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], EPOCH=f["feed"].epoch,
@@ -307,10 +310,13 @@ def y_packed(y: torch.Tensor) -> torch.Tensor:
 
 
 def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "bf16", fidelity: str = "hifi4",
-                debug: bool = False) -> GrRead:  # fmt: skip
+                debug: bool = False, wait=None) -> GrRead:  # fmt: skip
     """Adds norm glue (+ n feed) -> Matvec(W_down | W_inj) -> mid glue (+ h feed) -> Matvec(W_up) -> x glue (+ x feed)
-    to builder b. Returns the handle: .xfeed (x [B, 2048] for the block), used by add_gr_write."""
+    to builder b. Returns the handle: .xfeed (x [B, 2048] for the block), used by add_gr_write.
+    wait=(sem_key, target): the norm starts once semaphore sem_key (on every glue core) reaches target (int, or a
+    callable resolved at build): e.g. a stage in the same program that updates r before this read (PLE)."""
     rd = GrRead()
+    rd.wait = wait
     rd.name, rd.stream = name, stream
     lay = stream.lay
     rd.inject = w.inject is not None
@@ -320,6 +326,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     if "gr" not in b.roles:
         b.role("gr", cores)
         b.state.setdefault("dst_full_sync", set()).add("gr")
+    rd.wait_sem = b.sem(wait[0], cores) if wait is not None else 0
     rd.first = not b.state.get("gr_norm_seen", False)
     b.state["gr_norm_seen"] = True
     RB, NQ, NG = lay.RB, lay.NQ, lay.NG
@@ -336,7 +343,8 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
                NB=cb("NB", "bf16", NQ), DIN=cb("DIN", f, rd.nd, True), C=cb("C", f, 1, True),
                HB=cb("HB", "bf16", rd.nh), UIN=cb("UIN", f, NQ, True), XB=cb("XB", "bf16", 1),
                YIN=cb("YIN", "bf16", 1),
-               G=b.cb(("gr", "G"), cores, "u32", 1, page_bytes=gbytes))  # fmt: skip
+               G=b.cb(("gr", "G"), cores, "u32", 1, page_bytes=gbytes),
+               GT=b.cb(("gr", "GT"), cores, "u32", 1, page_bytes=64))  # fmt: skip
     cbs["R"] = b.cb_tensor(("gr", "R"), cores, f, tile_rows=32, fp32_dest=True)
     b.bind_cb(("gr", "R"), stream.r)
     cbs["MM"] = b.cb_tensor(("gr", "MM"), cores, f, tile_rows=32, fp32_dest=True)

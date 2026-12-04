@@ -97,7 +97,8 @@ def run(args):
             ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
             rds = []
             for i in range(args.chain):
-                rd = add_gr_read(b, f"g{i}", stream, w, wdtype=args.wdtype, debug=args.debug and i == 0)
+                wait = (("gr_test_wait",), 0) if args.wait else None  # compiles / runs the wait gate (target 0)
+                rd = add_gr_read(b, f"g{i}", stream, w, wdtype=args.wdtype, debug=args.debug and i == 0, wait=wait)
                 add_gr_write(b, rd, y=ybuf)
                 rds.append(rd)
             prog = b.build()
@@ -195,6 +196,7 @@ def main():
     p.add_argument("--chain", type=int, default=1)
     p.add_argument("--tiny", action="store_true")
     p.add_argument("--debug", action="store_true")
+    p.add_argument("--wait", action="store_true")
     ok = run(p.parse_args())
     print("ALL PASS" if ok else "SOME FAIL")
     sys.exit(0 if ok else 1)
