@@ -271,11 +271,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
 
     using namespace recipe_ring_cb;
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, qk);
-    if constexpr (recipe::lofi) {
-        recipe_mm_init(q, k, true, 1, 1, 1);  // no MOP matmul code (see normalize_row_streaming)
-    } else {
-        matmul_init(q, k);
-    }
+    recipe_mm_init(q, k, true, 1, 1, 1);  // no MOP matmul code (see normalize_row_streaming)
     // The reduce scaler and the column identity stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     init_sdpa_streaming_semaphores();
