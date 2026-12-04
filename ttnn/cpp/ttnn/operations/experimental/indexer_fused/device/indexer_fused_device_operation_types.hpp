@@ -32,8 +32,8 @@ struct IndexerFusedResources {
 // Key (IndexerFusedDeviceOperation::compute_program_hash): every field below except layer_idx and
 // num_layers, which the A writer reads as common runtime args (a_writer_common::LAYER_IDX / NUM_LAYERS) and
 // the factory's override_runtime_arguments re-applies on every hit, plus the tensor specs of every input.
-// kb_q / rope_rows / depth_wp are the blocking the entry solved against the mesh's free L1 (planner header),
-// so the key holds the solved plan and never the device state. The resources' addresses are in the key: a call
+// kb_q / rope_rows / depth_wp / row_blocks are the blocking the entry solved against the mesh's free L1 (planner
+// header), so the key holds the solved plan and never the device state. The resources' addresses are in the key: a call
 // with another resources object builds its own program.
 struct IndexerFusedParams {
     uint32_t layer_idx = 0;   // per call: runtime arg, out of the key
@@ -53,6 +53,7 @@ struct IndexerFusedParams {
     uint32_t kb_q = 1;
     uint32_t rope_rows = 1;
     uint32_t depth_wp = 2;
+    uint32_t row_blocks = 1;  // passes over the rows (Blocking::row_blocks)
     // Addresses of the caller's IndexerFusedResources (the same on every chip of the mesh).
     uint32_t arrive_k_fwd_addr = 0;
     uint32_t arrive_k_bwd_addr = 0;

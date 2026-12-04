@@ -3,11 +3,13 @@
 
 // A-cell reader (NCRISC / NoC0).
 //   positions: kv read on device every call -> the k rotation o_t, handed to compute through cb_meta
-//   pass 1: this cell's hidden band (R rows x Kt_a, K-blocks of kb_a) from DRAM, wk K-blocks by multicast
-//   pass 2: the resident band re-pushed (credit only: capacity == band, so the ring wraps onto the same pages),
-//           weights_proj K-blocks by multicast
-//   fin-k rows: gamma, beta, a bf16 identity tile; rope_hadamard: the rows' cos / sin table rows (on-device
-//               positions) and the multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
+//   per row block (the cell's rows in passes of Rp):
+//     pass 1: the block's hidden band (Rp rows x Kt_a, K-blocks of kb_a) from DRAM, wk K-blocks by multicast
+//     pass 2: the resident band re-pushed (credit only: capacity == band, so the ring wraps onto the same pages),
+//             weights_proj K-blocks by multicast
+//     rope_hadamard: the block's fin-k rows' cos / sin table rows (on-device positions)
+//   once, after block 0's rounds, for a cell with fin-k rows: gamma, beta, a bf16 identity tile; rope_hadamard: the
+//   multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
 // An idle cell (no rows) only acknowledges the multicast rounds.
 #include <cstdint>
 
@@ -55,6 +57,7 @@ void kernel_main() {
     constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
     constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
     constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(ct::ROPE_TILE_BYTES);
+    constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
     constexpr auto hidden_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto gamma_args = TensorAccessorArgs<hidden_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
@@ -64,8 +67,8 @@ void kernel_main() {
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("kw_ct_offset"), get_named_compile_time_arg_val("kw_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_a / kb_a;
-    constexpr uint32_t band_block = R * kb_a;
-    constexpr uint32_t rope_rounds = rope ? 2 : 0;  // rotation, trans_matrix
+    constexpr uint32_t Rp = rows_per_block(R, row_blocks);
+    constexpr uint32_t band_block = Rp * kb_a;
 
     const uint32_t hidden_addr = get_common_arg_val<uint32_t>(ca::HIDDEN_ADDR);
     const uint32_t gamma_addr = get_common_arg_val<uint32_t>(ca::GAMMA_ADDR);
@@ -81,7 +84,7 @@ void kernel_main() {
     Noc noc;
     auto pipe = mc.receiver(noc);
     if (rows == 0) {
-        for (uint32_t round = 0; round < 2 * num_k_blocks + rope_rounds; ++round) {
+        for (uint32_t round = 0; round < kw_rounds(row_blocks, num_k_blocks, rope); ++round) {
             pipe.receive(round);
         }
         return;
@@ -100,105 +103,120 @@ void kernel_main() {
     meta_words[0] = geo.o_t;
     cb_push_back(cb_meta, 1);
 
-    // Pass 1: hidden band + wk.
-    {
-        DeviceZoneScopedN("a_rd");
-        const auto hidden = TensorAccessor(hidden_args, hidden_addr, hidden_tile_bytes);
-        uint32_t round = 0;
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
-            cb_reserve_back(cb_hidden_band, band_block);
-            const uint32_t dst = get_write_ptr(cb_hidden_band);
-            for (uint32_t i = 0; i < rows; ++i) {
-                for (uint32_t kk = 0; kk < kb_a; ++kk) {
-                    noc_async_read_tile(
-                        (r0 + i) * Kt_a + kb * kb_a + kk, hidden, dst + (i * kb_a + kk) * hidden_tile_bytes);
-                }
-            }
-            cb_reserve_back(cb_wk_block, kb_a * 4);
-            pipe.receive(round);
-            cb_push_back(cb_wk_block, kb_a * 4);
-            noc_async_read_barrier();
-            cb_push_back(cb_hidden_band, band_block);
-        }
-        // Pass 2: the same band again (no DRAM read) + weights_proj.
-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
-            cb_reserve_back(cb_hidden_band, band_block);
-            cb_push_back(cb_hidden_band, band_block);
-            cb_reserve_back(cb_wp_block, kb_a * Hw);
-            pipe.receive(round);
-            cb_push_back(cb_wp_block, kb_a * Hw);
-        }
-    }
-
     uint32_t fin_k = 0;
     for (uint32_t i = 0; i < rows; ++i) {
         fin_k += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
     }
-    if constexpr (rope) {
-        uint32_t round = 2 * num_k_blocks;
-        auto receive_const = [&](uint32_t cb, uint32_t n) {
-            if (fin_k > 0) {
-                cb_reserve_back(cb, n);
+    const auto hidden = TensorAccessor(hidden_args, hidden_addr, hidden_tile_bytes);
+    for (uint32_t b = 0; b < row_blocks; ++b) {
+        const uint32_t rb0 = r0 + b * Rp;
+        const uint32_t rows_b = block_rows(rows, Rp, b);
+        const uint32_t base = kw_block_base(b, num_k_blocks, rope);
+        {
+            // Pass 1: hidden band + wk.
+            DeviceZoneScopedN("a_rd");
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                cb_reserve_back(cb_hidden_band, band_block);
+                const uint32_t dst = get_write_ptr(cb_hidden_band);
+                for (uint32_t i = 0; i < rows_b; ++i) {
+                    for (uint32_t kk = 0; kk < kb_a; ++kk) {
+                        noc_async_read_tile(
+                            (rb0 + i) * Kt_a + kb * kb_a + kk, hidden, dst + (i * kb_a + kk) * hidden_tile_bytes);
+                    }
+                }
+                cb_reserve_back(cb_wk_block, kb_a * 4);
+                pipe.receive(base + kb);
+                cb_push_back(cb_wk_block, kb_a * 4);
+                noc_async_read_barrier();
+                cb_push_back(cb_hidden_band, band_block);
             }
-            pipe.receive(round++);
-            if (fin_k > 0) {
-                cb_push_back(cb, n);
+            // Pass 2: the same band again (no DRAM read) + weights_proj.
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                cb_reserve_back(cb_hidden_band, band_block);
+                cb_push_back(cb_hidden_band, band_block);
+                cb_reserve_back(cb_wp_block, kb_a * Hw);
+                pipe.receive(base + num_k_blocks + kb);
+                cb_push_back(cb_wp_block, kb_a * Hw);
             }
-        };
-        receive_const(cb_rot, 16);
-        receive_const(cb_trans, 1);
-    }
-    if (fin_k > 0) {
-        const auto gamma = TensorAccessor(gamma_args, gamma_addr, affine_tile_bytes);
-        const auto beta = TensorAccessor(beta_args, beta_addr, affine_tile_bytes);
-        cb_reserve_back(cb_gamma, 4);
-        cb_reserve_back(cb_beta, 4);
-        const uint32_t gdst = get_write_ptr(cb_gamma);
-        const uint32_t bdst = get_write_ptr(cb_beta);
-        for (uint32_t j = 0; j < 4; ++j) {
-            noc_async_read_tile(j, gamma, gdst + j * affine_tile_bytes);
-            noc_async_read_tile(j, beta, bdst + j * affine_tile_bytes);
+        }
+        if (b == 0) {
+            if constexpr (rope) {
+                uint32_t round = 2 * num_k_blocks;
+                auto receive_const = [&](uint32_t cb, uint32_t n) {
+                    if (fin_k > 0) {
+                        cb_reserve_back(cb, n);
+                    }
+                    pipe.receive(round++);
+                    if (fin_k > 0) {
+                        cb_push_back(cb, n);
+                    }
+                };
+                receive_const(cb_rot, 16);
+                receive_const(cb_trans, 1);
+            }
+            if (fin_k > 0) {
+                const auto gamma = TensorAccessor(gamma_args, gamma_addr, affine_tile_bytes);
+                const auto beta = TensorAccessor(beta_args, beta_addr, affine_tile_bytes);
+                cb_reserve_back(cb_gamma, 4);
+                cb_reserve_back(cb_beta, 4);
+                const uint32_t gdst = get_write_ptr(cb_gamma);
+                const uint32_t bdst = get_write_ptr(cb_beta);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    noc_async_read_tile(j, gamma, gdst + j * affine_tile_bytes);
+                    noc_async_read_tile(j, beta, bdst + j * affine_tile_bytes);
+                }
+                // bf16 identity tile (the compute adds each k arrival into its fp32 row in DEST as I @ arrival): 1.0
+                // on the diagonals of faces 0 and 3.
+                cb_reserve_back(cb_reduce_scaler, 1);
+                volatile tt_l1_ptr uint32_t* ident =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_reduce_scaler));
+                for (uint32_t w = 0; w < 512; ++w) {
+                    ident[w] = 0;
+                }
+                volatile tt_l1_ptr uint16_t* ident16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ident);
+                for (uint32_t d = 0; d < 16; ++d) {
+                    ident16[d * 17] = 0x3F80;
+                    ident16[768 + d * 17] = 0x3F80;
+                }
+                cb_push_back(cb_reduce_scaler, 1);
+                noc_async_read_barrier();
+                cb_push_back(cb_gamma, 4);
+                cb_push_back(cb_beta, 4);
+            }
         }
         if constexpr (rope) {
-            // cos rows then sin rows of the fin-k rows, in row order; tile-row m sits at table tile-row u0 + m.
-            const auto cos_t = TensorAccessor(cos_args, cos_addr, rope_tile_bytes);
-            const auto sin_t = TensorAccessor(sin_args, sin_addr, rope_tile_bytes);
-            const uint32_t u0 = update_rows(kv, S, sp, s) / 32;
-            cb_reserve_back(cb_rope_cs, 4 * fin_k);
-            const uint32_t cdst = get_write_ptr(cb_rope_cs);
-            const uint32_t sdst = cdst + 2 * fin_k * rope_tile_bytes;
-            uint32_t f = 0;
-            for (uint32_t i = 0; i < rows; ++i) {
-                if (role_of(geo, PART_K, r0 + i).kind != FIN) {
-                    continue;
-                }
-                for (uint32_t j = 0; j < 2; ++j) {
-                    const uint32_t page = (u0 + r0 + i) * 2 + j;
-                    noc_async_read_tile(page, cos_t, cdst + (2 * f + j) * rope_tile_bytes);
-                    noc_async_read_tile(page, sin_t, sdst + (2 * f + j) * rope_tile_bytes);
-                }
-                ++f;
+            // cos rows then sin rows of the block's fin-k rows, in row order; tile-row m sits at table tile-row u0 + m.
+            uint32_t fin_b = 0;
+            for (uint32_t i = 0; i < rows_b; ++i) {
+                fin_b += role_of(geo, PART_K, rb0 + i).kind == FIN ? 1 : 0;
             }
-        }
-        // bf16 identity tile (the compute adds each k arrival into its fp32 row in DEST as I @ arrival): 1.0 on the
-        // diagonals of faces 0 and 3.
-        cb_reserve_back(cb_reduce_scaler, 1);
-        volatile tt_l1_ptr uint32_t* ident =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_reduce_scaler));
-        for (uint32_t w = 0; w < 512; ++w) {
-            ident[w] = 0;
-        }
-        volatile tt_l1_ptr uint16_t* ident16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ident);
-        for (uint32_t d = 0; d < 16; ++d) {
-            ident16[d * 17] = 0x3F80;
-            ident16[768 + d * 17] = 0x3F80;
-        }
-        cb_push_back(cb_reduce_scaler, 1);
-        noc_async_read_barrier();
-        cb_push_back(cb_gamma, 4);
-        cb_push_back(cb_beta, 4);
-        if constexpr (rope) {
-            cb_push_back(cb_rope_cs, 4 * fin_k);
+            if (fin_b > 0) {
+                const auto cos_t = TensorAccessor(cos_args, cos_addr, rope_tile_bytes);
+                const auto sin_t = TensorAccessor(sin_args, sin_addr, rope_tile_bytes);
+                const uint32_t u0 = update_rows(kv, S, sp, s) / 32;
+                cb_reserve_back(cb_rope_cs, 4 * fin_b);
+                const uint32_t cdst = get_write_ptr(cb_rope_cs);
+                const uint32_t sdst = cdst + 2 * fin_b * rope_tile_bytes;
+                uint32_t f = 0;
+                for (uint32_t i = 0; i < rows_b; ++i) {
+                    if (role_of(geo, PART_K, rb0 + i).kind != FIN) {
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < 2; ++j) {
+                        const uint32_t page = (u0 + rb0 + i) * 2 + j;
+                        noc_async_read_tile(page, cos_t, cdst + (2 * f + j) * rope_tile_bytes);
+                        noc_async_read_tile(page, sin_t, sdst + (2 * f + j) * rope_tile_bytes);
+                    }
+                    ++f;
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_rope_cs, 4 * fin_b);
+                if (b + 1 < row_blocks && fin_b < Rp) {
+                    // The compute reads the block by index: pad to the end, so the next block starts at the base.
+                    cb_reserve_back(cb_rope_cs, 4 * (Rp - fin_b));
+                    cb_push_back(cb_rope_cs, 4 * (Rp - fin_b));
+                }
+            }
         }
     }
 }

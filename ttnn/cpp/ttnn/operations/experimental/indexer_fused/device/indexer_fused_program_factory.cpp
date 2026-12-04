@@ -196,6 +196,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const uint32_t kb_q = plan.blocking.kb_q;
     const uint32_t rope_rows = plan.blocking.rope_rows;
     const uint32_t depth_wp = plan.blocking.depth_wp;
+    const uint32_t row_blocks = plan.blocking.row_blocks;
     const uint32_t num_kb_q = plan.Kt_q / kb_q;
     const uint32_t ring_flag = plan.ring ? 1u : 0u;
     const uint32_t pos_page = static_cast<uint32_t>(kv.buffer()->aligned_page_size());
@@ -230,7 +231,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     uint32_t q_sb_w = kTileRowTiles;
     if (!rope) {
         q_sb_w = pl::largest_divisor_le(plan.C, pl::kQSubblockDestLimit);
-        q_sb_h = pl::largest_divisor_le(plan.Rb, std::max(1u, pl::kQSubblockDestLimit / q_sb_w));
+        q_sb_h = pl::largest_divisor_le(plan.Rb / row_blocks, std::max(1u, pl::kQSubblockDestLimit / q_sb_w));
     }
     const uint32_t q_wr_rows = rope ? plan.q_out_rows : q_sb_h;
 
@@ -243,16 +244,16 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     // that chip's ready, which it sends from inside this program. The [wk | wp] injector holds them too, so the
     // A-group CBs it multicasts into sit at its own addresses on the cells.
     const CoreRangeSet exchange_crs = a_group.merge(plan.ports_crs);
-    for (const auto& c : pl::exchange_cbs(plan)) {
+    for (const auto& c : pl::exchange_cbs(plan, row_blocks)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, exchange_crs, c.page_size));
     }
-    for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows)) {
+    for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows, row_blocks)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, q_group, c.page_size));
     }
-    for (const auto& c : pl::a_cbs(plan, depth_wp)) {
+    for (const auto& c : pl::a_cbs(plan, depth_wp, row_blocks)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, a_group, c.page_size));
     }
-    for (const auto& c : pl::port_cbs(plan)) {
+    for (const auto& c : pl::port_cbs(plan, row_blocks)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, plan.ports_crs, c.page_size));
     }
 
@@ -300,6 +301,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::ROPE_ROWS] = plan.q_out_rows;
         c[ct::CS_DEPTH] = plan.q_out_depth;
+        c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*qr.buffer()).append_to(c);
         TensorAccessorArgs(*kv.buffer()).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
@@ -355,6 +357,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::CB_TRANS] = ifa::cb::Q_TRANS;
             c[ct::ROPE_ROWS] = plan.q_out_rows;
             c[ct::COL_STRIDE] = plan.col_stride;
+            c[ct::ROW_BLOCKS] = row_blocks;
             TensorAccessorArgs(*wq_b.buffer()).append_to(c);
             rd.compile_time_args = std::move(c);
             ArgVec common(ifa::q_reader_common::COUNT, 0u);
@@ -416,6 +419,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROT_EXT] = ifa::cb::Q_ROT_EXT;
         c[ct::CB_ROPE_IN] = ifa::cb::Q_ROPE_IN;
         c[ct::ROPE_ROWS] = rope_rows;
+        c[ct::ROW_BLOCKS] = row_blocks;
         q_compute.compile_time_args = std::move(c);
         q_compute.config = ComputeConfigDescriptor{
             .math_fidelity = attrs.math_fidelity,
@@ -445,6 +449,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_TRANS] = ifa::cb::A_TRANS;
         c[ct::ROPE_TILE_BYTES] = rope_tile;
         c[ct::DEPTH_WP] = depth_wp;
+        c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*wk.buffer()).append_to(c);
         TensorAccessorArgs(*wp.buffer()).append_to(c);
         TensorAccessorArgs(*rot_ta).append_to(c);
@@ -494,6 +499,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROT] = ifa::cb::A_ROT;
         c[ct::CB_TRANS] = ifa::cb::A_TRANS;
         c[ct::ROPE_TILE_BYTES] = rope_tile;
+        c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*hidden.buffer()).append_to(c);
         TensorAccessorArgs(*gamma.buffer()).append_to(c);
         TensorAccessorArgs(*beta.buffer()).append_to(c);
@@ -551,6 +557,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_ROPE_IN] = ifa::cb::A_ROPE_IN;
         c[ct::CB_K_NORM] = ifa::cb::K_NORM;
         c[ct::CB_RELAY_ACC] = ifa::cb::RELAY_ACC;
+        c[ct::ROW_BLOCKS] = row_blocks;
         a_compute.compile_time_args = std::move(c);
         std::vector<uint32_t> common(ifa::a_compute_common::COUNT);
         common[ifa::a_compute_common::P] = t;
@@ -592,6 +599,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_STRIDE] = pl::kMetaStride;
         c[ct::CB_LAND_FIRST] = ifa::cb::LAND_K_FWD;
+        c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*cache.buffer()).append_to(c);
         TensorAccessorArgs(*w_out.buffer()).append_to(c);
         TensorAccessorArgs(*kv.buffer()).append_to(c);
@@ -658,6 +666,23 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         const std::array<std::reference_wrapper<KernelDescriptor>, 2> targets{std::ref(kw_inj), std::ref(a_reader)};
         mc_kw.attach(desc, "kw", targets, mc_qr.next_semaphore_id());
     }
+    // Row-block flow control (program semaphores, zero at every launch; only with more than one block): PULLED on the
+    // A cells (entries the ports have pulled), FREED on the ports (cells that freed their landing zones for the next
+    // block).
+    const uint32_t pulled_sem = mc_kw.next_semaphore_id();
+    const uint32_t freed_sem = pulled_sem + 1;
+    if (row_blocks > 1) {
+        desc.semaphores.push_back(
+            SemaphoreDescriptor{.id = pulled_sem, .core_ranges = plan.cells_crs, .initial_value = 0});
+        desc.semaphores.push_back(
+            SemaphoreDescriptor{.id = freed_sem, .core_ranges = plan.ports_crs, .initial_value = 0});
+    }
+    a_writer.compile_time_args[ifa::a_writer_ct::PULLED_SEM] = pulled_sem;
+    a_writer.compile_time_args[ifa::a_writer_ct::FREED_SEM] = freed_sem;
+    uint32_t active_cells = 0;
+    for (uint32_t c = 0; c < plan.num_cells; ++c) {
+        active_cells += plan.rows_of(c)[1] > 0 ? 1 : 0;
+    }
 
     // ---- ports ----
     KernelDescriptor port_reader;
@@ -686,6 +711,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_HEAD_BYTES] = pl::kMetaStride;
         c[ct::DEPTH] = pl::kDepthPort;
+        c[ct::ROW_BLOCKS] = row_blocks;
+        c[ct::PULLED_SEM] = pulled_sem;
         TensorAccessorArgs(*kv.buffer()).append_to(c);
         port_reader.compile_time_args = std::move(c);
         ArgVec common(cm::CELLS, 0u);
@@ -714,6 +741,9 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::SLOT_TILES] = plan.slot_tiles;
         c[ct::XTILE_BYTES] = xtile;
         c[ct::DEPTH] = pl::kDepthPort;
+        c[ct::ROW_BLOCKS] = row_blocks;
+        c[ct::FREED_SEM] = freed_sem;
+        c[ct::ACTIVE_CELLS] = active_cells;
         port_sender.compile_time_args = std::move(c);
         port_sender.config = dm_config(DataMovementProcessor::RISCV_0, NOC::NOC_1);
     }

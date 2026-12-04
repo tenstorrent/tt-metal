@@ -84,7 +84,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
+    std::optional<int32_t> row_blocks) {
     const auto rope = rope_map_of(rope_tensors);
     const nb::gil_scoped_release release;
     return ttnn::experimental::indexer_fused(
@@ -110,7 +111,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         topology,
         num_links,
         compute_kernel_config,
-        output_tensors);
+        output_tensors,
+        row_blocks);
 }
 
 }  // namespace
@@ -182,6 +184,11 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
+            row_blocks (int, optional): run the rows in this many passes, each holding a 1 / row_blocks share of the
+                rows in L1 (the weights are multicast once per pass). It must divide S / (32 * G). When None, the
+                fewest passes whose buffers fit the free L1: one up to about 5,120 rows per device (Kimi-K3.1) /
+                4,224 (GLM-5.3) on a TP group of 4 at an empty L1, more above. A given value that does not fit is
+                refused (ValueError).
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: q (1, H, S / G, 128) bfloat8_b and weights (1, 1, S / G, H) bfloat16.
@@ -215,7 +222,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
-            nb::arg("output_tensors") = nb::none()),
+            nb::arg("output_tensors") = nb::none(),
+            nb::arg("row_blocks") = nb::none()),
         ttnn::gil_held_overload_t(
             &indexer_fused_any_rope,
             nb::arg("hidden_states"),
@@ -241,7 +249,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
-            nb::arg("output_tensors") = nb::none()));
+            nb::arg("output_tensors") = nb::none(),
+            nb::arg("row_blocks") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused
