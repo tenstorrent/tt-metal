@@ -625,8 +625,6 @@ def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
     """a63: sparse_ring_sdpa side arguments for the text blocks (RefinerWindowLayout side): side_q = the text shard's
     text Q blocks [1, H, n * B, D] on every device (sliced at their local blocks, gathered over the sequence axis,
     the text shard's part kept), and the side_out / side_stats buffers."""
-    from .layers_magi2 import all_gather
-
     H, D = q.shape[1], q.shape[3]
     B, loc = side["block"], side["local"]
     parts = [ttnn.slice(q, [0, 0, b * B, 0], [1, H, (b + 1) * B, D]) for b in loc]
@@ -654,8 +652,6 @@ def side_merge(side_out: ttnn.Tensor, side_stats: ttnn.Tensor, ccl_manager, sp_a
     """a63: merge the per-device side partials (each device's text-query attention over its own shard's keys) into
     the text queries' attention, [1, H, Ts, D] bf16 on every device: O = sum_s w_s O_s / sum_s w_s with
     w_s = l_s exp(scale (m_s - max_s m_s)) (m: column 0 of side_stats, l: column 32), in fp32."""
-    from .layers_magi2 import all_gather
-
     H, ts, D = side_out.shape[1], side_out.shape[2], side_out.shape[3]
     go = _side_gather(ccl_manager, side_out, 1, sp_axis)  # [1, sp * H, Ts, D]
     gs = _side_gather(ccl_manager, side_stats, 1, sp_axis)  # [1, sp * H, Ts, 64]
@@ -687,8 +683,6 @@ def side_write(out_concat: ttnn.Tensor, merged: ttnn.Tensor, side: dict, layout,
     Row-split layout (rows=True): out_concat [1, 1, shard rows / tp, tp * H * D] after the all-to-all: text block j
     (local block b_j) is on TP rank b_j // (bps / tp) at block b_j % (bps / tp); the merged heads are gathered over
     TP first."""
-    from .layers_magi2 import all_gather
-
     B = side["block"]
     r, w = out_concat.shape[2], out_concat.shape[3]
     dev = out_concat.device()
