@@ -1409,6 +1409,11 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["qkva2a"] = "qkva2a" in toks
     rm.RF["kv8"] = "kv8" in toks  # a51 (low precision): K / V of the attention in bfloat8_b
     rm.RF["mmsplit"] = "mmsplit" in toks  # a51: multi-modality linears split (sequences rebuilt by test_refiner_ab)
+    rm.RF["textout"] = "textout" in toks  # a53: text queries by a dense SDPA (sequences rebuilt by test_refiner_ab)
+    if "txq64" in toks:
+        from models.tt_dit.models.transformers.magi2 import ops_magi2 as om0
+
+        om0.TEXT_ATTN["q_chunk"] = 64
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1529,8 +1534,8 @@ def test_refiner_ab(mesh_device):
         _refiner_switch(cfg, model)
         # a51: the block size and the text spread fix the row layout: new sequences
         want_parts = pipe.layout.tp if (rm_.RF["spread"] and rm_.RF.get("mmsplit")) else 1
-        if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts) != (
-                rm_.RF["bs"], rm_.RF["spread"], want_parts):  # fmt: skip
+        if (seqs[0].rows.block, seqs[0].rows.spread_tail, seqs[0].rows.spread_parts, seqs[0].rows.tail_queries) != (
+                rm_.RF["bs"], rm_.RF["spread"], want_parts, not rm_.RF.get("textout")):  # fmt: skip
             seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
             rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
         beat.update(t=time.time(), what=f"{cfg} switch")

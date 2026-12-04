@@ -119,6 +119,10 @@ RF["qkva2a"] = os.environ.get("MAGI2_RF_QKVA2A", "0") == "1"
 # are exact zeros), pad rows differ (ignored by the attention's block counts)
 # default on with MAGI2_REFINER_FAST (254749, functional node: 8.96 -> 8.34 s per CFG pass, velocity PCC 0.999993)
 RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", _d) == "1"
+# a53 "textout": the text (tail) queries leave sparse_ring_sdpa (their mask rows empty) and are computed by a dense
+# SDPA over the K / V the op gathered (ops_magi2.text_attention); with it "share" (one K/V stream per kv head) no
+# longer piles the 40x-work text blocks onto one core. Fixed when a RefinerSequence is made.
+RF["textout"] = os.environ.get("MAGI2_RF_TEXTOUT", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -291,6 +295,8 @@ class RefinerAttention(Module):
         hc = max(1, min(RF["hpc"], self.hq))
         if gqa:
             assert hc % group == 0, f"GQA: q heads per call {hc} must be a multiple of the group {group}"
+        text = routing.get("_text")  # a53 textout
+        assert text is None or hc == self.hq, "textout: one attention call over all local q heads"
         if "_by_heads" in routing:
             by = routing["_by_heads"]
             if hc not in by:
@@ -308,7 +314,7 @@ class RefinerAttention(Module):
             outs.append(refiner_window_attention(
                 sl(q), kvs(k), kvs(v), routing, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis,
                 logical_n=logical_n, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
-                ccl_core_grid_offset=self.ccl_offset, gqa=gqa,
+                ccl_core_grid_offset=self.ccl_offset, gqa=gqa, text=text,
             ))  # fmt: skip
         if RF.get("syncattn"):  # diagnosis: a device sync after the attention calls (cross-device buffer hazards)
             ttnn.synchronize_device(self.layout.mesh_device)
@@ -415,7 +421,8 @@ class RefinerSequence:
         natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
                                         spread_tail=RF["spread"],
-                                        spread_parts=layout.tp if RF.get("mmsplit") else 1)  # fmt: skip
+                                        spread_parts=layout.tp if RF.get("mmsplit") else 1,
+                                        tail_queries=not RF.get("textout"))  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
@@ -436,6 +443,9 @@ class RefinerSequence:
         # a45: routings for other head counts per call, uploaded on first use (refiner_routing)
         self.routing["_by_heads"] = {HEADS_PER_CALL: dict(self.routing)}
         self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
+        if not self.rows.tail_queries:  # a53 textout: the text queries' tensors (8 local q heads, one call)
+            self.routing["_text"] = self.rows.upload_text(layout.mesh_device, Q_HEADS // layout.tp, layout.sp_axis,
+                                                          HEAD_DIM)  # fmt: skip
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 
         self.k_chunk = math.ceil(vsa_k_chunk_size(self.rows.rows_per_shard) / bs) * bs  # a multiple of the block

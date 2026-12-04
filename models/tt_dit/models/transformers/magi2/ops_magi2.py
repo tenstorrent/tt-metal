@@ -593,9 +593,11 @@ def refiner_window_attention(
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
     gqa: bool = False,
+    text: dict | None = None,
 ) -> ttnn.Tensor:
     """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] in `RefinerWindowLayout` rows. KV heads are repeated to Hq, or
-    with `gqa` (a51) passed as they are (sparse_ring_sdpa GQA, needs TT_SPARSE_RING_KV_CHAINS=0)."""
+    with `gqa` (a51) passed as they are (sparse_ring_sdpa GQA, needs TT_SPARSE_RING_KV_CHAINS=0). `text` (a53,
+    `RefinerWindowLayout.upload_text` of a layout without tail queries): the text queries by `text_attention`."""
     group = q.shape[1] // k.shape[1]
     if group > 1 and not gqa:
         k = ttnn.repeat_interleave(k, group, dim=1)
@@ -606,7 +608,7 @@ def refiner_window_attention(
     else:
         buf_k = ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype)
         buf_v = ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype)
-    return ttnn.transformer.sparse_ring_sdpa(
+    out = ttnn.transformer.sparse_ring_sdpa(
         q,
         k,
         v,
@@ -628,3 +630,8 @@ def refiner_window_attention(
         block_size=routing.get("_block", SPARSE_BLOCK),
         block_counts=routing["block_counts"],
     )
+    if text is None:
+        return out
+    res = text_attention(q, out, buf_k, buf_v, text, compute_kernel_config)
+    ttnn.deallocate(out)
+    return res
