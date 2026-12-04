@@ -396,6 +396,9 @@ public:
     // with connectivity (empty when there is no inter-mesh link for that pair).
     std::vector<FabricNodeId> get_exit_fabric_node_ids_between_meshes(MeshId src_mesh_id, MeshId dst_mesh_id) const;
 
+    // The exit node the routing tables send `src`'s traffic for `dst_mesh_id` through (its chip on src's mesh).
+    FabricNodeId get_exit_node_to_mesh(FabricNodeId src, MeshId dst_mesh_id) const;
+
     // For each inter-mesh link from `src_mesh_id` to `dst_mesh_id`, the exit `FabricNodeId` on the source mesh and
     // the peer `FabricNodeId` on the destination mesh (cabled pair). Vectors are sorted by `pair.first` so link
     // indices align with `get_exit_fabric_node_ids_between_meshes(src_mesh_id, dst_mesh_id)`.

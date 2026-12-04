@@ -133,7 +133,7 @@ FORCE_INLINE void copy_to_target(
 
 void kernel_main() {
     size_t arg = 0;
-    // Master: cable (Z) connection first, for the credits to the exit relay. Sub: none.
+    // Master: cable connection first (Z, or in-mesh for a routed cable), for the credits to the exit relay. Sub: none.
     tt::tt_fabric::WorkerToFabricEdmSender z_conn;
     if constexpr (is_master) {
         z_conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg);

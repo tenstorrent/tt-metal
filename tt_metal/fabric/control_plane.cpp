@@ -3323,6 +3323,10 @@ const TopologyMapper& ControlPlane::get_topology_mapper() const {
     return *this->topology_mapper_;
 }
 
+FabricNodeId ControlPlane::get_exit_node_to_mesh(FabricNodeId src, MeshId dst_mesh_id) const {
+    return this->routing_table_generator_->get_exit_node_from_mesh_to_mesh(src.mesh_id, src.chip_id, dst_mesh_id);
+}
+
 std::vector<FabricNodeId> ControlPlane::get_exit_fabric_node_ids_between_meshes(
     MeshId src_mesh_id, MeshId dst_mesh_id) const {
     auto mesh_it = intermesh_exit_fabric_node_ids_.find(src_mesh_id);

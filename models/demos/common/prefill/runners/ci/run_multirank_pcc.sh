@@ -66,7 +66,9 @@ sc4_rr_layout() {
   [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
   RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
   GATE_STAGE_HOSTS=1,2,1,2,1,2,1,2
-  RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
+  # Inter-mesh traffic on VC0 through the D2D relay (the seam boundaries use routed cables); full-mesh VC1 costs the
+  # in-stage CCLs fabric slots. PREFILL_RR_RELAY=0 runs with VC1.
+  RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-1};"
   # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
   # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
