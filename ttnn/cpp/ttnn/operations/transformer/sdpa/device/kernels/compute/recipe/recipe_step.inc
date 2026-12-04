@@ -595,13 +595,9 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
                 reconfig_data_format_srca(sum_bf16_cb);
                 configure_single_tile_pack(scratch_cb);
                 const uint32_t norm_sum_cb = sum_bf16_cb;
-                if constexpr (recipe::lofi || !recipe::wormhole) {
-                    // The no-MOP matmul the chunks already use: no MOP matmul code (its init and the firmware-throttled
-                    // copy are 2 KB of MATH text, which put key-range builds over the kernel config buffer).
-                    recipe_mm_init(norm_sum_cb, col_identity_cb, false, N, 1, N);
-                } else {
-                    matmul_block_init(norm_sum_cb, col_identity_cb, 0, N, 1, N);
-                }
+                // The no-MOP matmul the chunks already use: no MOP matmul code (its init and the firmware-throttled
+                // copy are 2 KB of MATH text, which put key-range builds over the kernel config buffer).
+                recipe_mm_init(norm_sum_cb, col_identity_cb, false, N, 1, N);
                 // Unpack format hints name the BF16 col_identity_cb, never the output CB: the output is packed in
                 // Q's type (BF16, BFP8 or BFP4), which no unpack reads.
                 sdpa_maybe_reconfig_data_format<col_identity_cb, col_identity_cb, col_identity_cb, scratch_cb>();
@@ -614,11 +610,7 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
 
                 CircularBuffer(scratch_cb).reserve_back(1);
                 tile_regs_acquire();
-                if constexpr (recipe::lofi || !recipe::wormhole) {
-                    matmul_block_no_mop(norm_sum_cb, col_identity_cb, 0, 0, 0, false, N, 1, N);
-                } else {
-                    matmul_block(norm_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
-                }
+                matmul_block_no_mop(norm_sum_cb, col_identity_cb, 0, 0, 0, false, N, 1, N);
                 if constexpr (recipe::sink) {
                     recipe_sink_load_max(recipe_sink_max_cb, 1);
                     MATH((SFPU_UNARY_CALL(
