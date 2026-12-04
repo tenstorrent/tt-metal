@@ -25,11 +25,11 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import FULL_SECONDS, M
 def _candidates(m: int, k: int, n: int, grid) -> list[tuple]:
     """MM_BIG_CFG-format blockings to try for an (m, k, n)-tile matmul."""
     out = [("auto",)]
-    ks = [b for b in (4, 8, 16, 6, 12) if k % b == 0][:3] or [next(b for b in range(min(k, 8), 0, -1) if k % b == 0)]
+    ks = [b for b in (8, 4, 16, 6, 12) if k % b == 0][:2] or [next(b for b in range(min(k, 8), 0, -1) if k % b == 0)]
     for gx, gy in ((grid.x, grid.y), (min(grid.x, 11), min(grid.y, 10))):
-        for mb, kb, nb in itertools.product((4, 8, 16), ks, (4, 8, 16)):
+        for mb, kb, nb in itertools.product((8, 16), ks, (4, 8, 16)):
             nb = min(nb, n)
-            if (gx, gy) != (grid.x, grid.y) and (mb, nb) not in ((8, 8), (16, 4)):
+            if (gx, gy) != (grid.x, grid.y) and ((mb, nb) != (8, 8) or kb != ks[0]):
                 continue
             if mb > -(-m // gy) * 2:
                 continue
@@ -96,7 +96,7 @@ def _sweep(mesh_device, model, run_pass):
             res = {"m": m, "k": k, "n": n, "dtypes": key[2:], "calls": count, "times": {}}
             cur, ref = timed(lambda: orig(x, w, compute=compute, dtype=dtype))
             res["times"]["current"] = round(cur, 4)
-            if cur < 0.08:
+            if cur < float(os.environ.get("MAGI2_A52_MIN_MS", "0.1")):
                 ttnn.deallocate(ref)
                 continue
             ref_h = host(ref)
