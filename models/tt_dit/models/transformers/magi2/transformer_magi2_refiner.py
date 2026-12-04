@@ -93,15 +93,19 @@ if os.environ.get("MAGI2_REFINER_FAST", "1") == "1":
 # a51 "gqa": the window attention on the 2 local kv heads as they are (sparse_ring_sdpa GQA, chains off): no
 # repeat_interleave of K / V to the q heads (4x less K / V to gather and read), q / k norm + RoPE on the unrepeated k.
 # With hpc 8 (MAGI2_RF_HPC, set by default here) one call over all 8 local q heads: no slices / concat.
-RF["gqa"] = os.environ.get("MAGI2_RF_GQA", "0") == "1"
+# Defaults on with MAGI2_REFINER_FAST (a51, 254466 at 160 W: CFG pass 14.65 -> 9.81 s with spread + gqa + bs128,
+# velocity PCC vs the previous default 0.99999).
+_FAST = os.environ.get("MAGI2_REFINER_FAST", "1") == "1"
+_d = "1" if _FAST else "0"
+RF["gqa"] = os.environ.get("MAGI2_RF_GQA", _d) == "1"
 if RF["gqa"] and "MAGI2_RF_HPC" not in os.environ:
     RF["hpc"] = 8
 # a51 "bs": the sparse block (= SDPA Q chunk) of the window layout, 64 (two blocks per 8x4x4 window) or 128 (one
 # block per window: twice the Q rows per step). Fixed when a RefinerSequence is made.
-RF["bs"] = int(os.environ.get("MAGI2_RF_BS", str(SPARSE_BLOCK)))
+RF["bs"] = int(os.environ.get("MAGI2_RF_BS", "128" if _FAST else str(SPARSE_BLOCK)))
 # a45 / a51 "spread": the text (tail) blocks spread over their shard (RefinerWindowLayout.spread_tail; a reordering
 # of rows, same attention): the uncond pass's text Q blocks no longer sit on one core per head
-RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", "0") == "1"
+RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", _d) == "1"
 
 
 # a51 "share": with gqa, the op streams each kept K/V piece once for the 4 q heads of its kv head
@@ -180,7 +184,7 @@ class RefinerAttention(Module):
         expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
         self.gate_expand = ttnn.slice(expand, [0, 0, 0, 0], [1, 1, self.linear_g.local_out, self.hq * HEAD_DIM])
         self.program_config, self.sdpa_compute, self.ccl_offset = sdpa_setup(
-            dev, q_chunk=SPARSE_BLOCK, k_chunk=k_chunk, reserve="column", worker=worker
+            dev, q_chunk=RF["bs"], k_chunk=k_chunk, reserve="column", worker=worker  # a51: Q chunk = the block
         )
         self.compute = hifi4(dev)
 
@@ -420,7 +424,7 @@ class RefinerSequence:
         self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
         from ..minimax_h3.attention_minimax_h3 import vsa_k_chunk_size
 
-        self.k_chunk = vsa_k_chunk_size(self.rows.rows_per_shard)
+        self.k_chunk = math.ceil(vsa_k_chunk_size(self.rows.rows_per_shard) / bs) * bs  # a multiple of the block
 
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:
         """[n, C] in refiner token order -> [padded_len, C] in device row order (zeros at pad rows)."""

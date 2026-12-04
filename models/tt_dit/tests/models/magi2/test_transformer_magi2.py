@@ -2443,9 +2443,12 @@ class RefinerTokens:
         self.n = g.n_tokens
         # sparse_ring_sdpa needs every worker core to hold the same number of (head, Q block) pairs (stage 1b): pad the
         # shards so 8 heads x blocks per shard split evenly over an 8x8 worker grid.
-        natural = RefinerWindowLayout(g, layout.sp).bps
+        # a51: the refiner's block size and text spread (RF bs / spread) as RefinerSequence
+        bs = tr.RF.get("bs", 64)
+        natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
         self.worker = (8, 8)
-        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8))
+        self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
+                                        spread_tail=tr.RF.get("spread", False))  # fmt: skip
         video_coords = P.get_coords(latent, latent)[g.video_order()]
         self.coords = torch.cat([video_coords, _line_coords(n_tail)])
         self.modality = torch.tensor([0] * g.n_video + [2] * n_tail)
@@ -2457,7 +2460,9 @@ class RefinerTokens:
         self.rope_ref = R.ElementWiseFourierEmbed(tr.HEAD_DIM, in_pixels=False, learnable=False)(self.coords)
         self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, tr.HEAD_DIM)), tr.HEAD_DIM, layout)
         self.routing = self.rows.upload(layout.mesh_device, 4, layout.sp_axis)  # RefinerAttention heads_per_call
-        self.k_chunk = vsa_k_chunk_size(self.rows.rows_per_shard)
+        self.routing["_by_heads"] = {4: dict(self.routing)}  # a51: other heads per call (gqa: 8) on first use
+        self.routing["_upload"] = lambda h: self.rows.upload(layout.mesh_device, h, layout.sp_axis)
+        self.k_chunk = math.ceil(vsa_k_chunk_size(self.rows.rows_per_shard) / bs) * bs
         self.dispatcher = R.ModalityDispatcher(self.modality, 3)
         self.layout = layout
 
@@ -2571,7 +2576,7 @@ def test_refiner_layer(mesh_device, layer_idx):
                      kc=next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0))  # fmt: skip
         kc = tr.RF["kc"] or tok.k_chunk
         for a in [layer.attention]:
-            a.program_config, _, a.ccl_offset = tr.sdpa_setup(layout.mesh_device, q_chunk=tr.SPARSE_BLOCK, k_chunk=kc,
+            a.program_config, _, a.ccl_offset = tr.sdpa_setup(layout.mesh_device, q_chunk=tok.rows.block, k_chunk=kc,
                                                               reserve="column", worker=tr.RF["grid"] or tok.worker)  # fmt: skip
         if tr.RF["rows"]:
             from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
