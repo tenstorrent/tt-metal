@@ -18,7 +18,7 @@ import time
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.decode import DecodeStack
+from models.autoports.qwen_qwen4_35b_a3b.tt.decode import PLE_LAYER, DecodeStack
 from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -96,6 +96,30 @@ def park_test(args, mesh, st, ds, gdir, B):
     return same, times
 
 
+def per_layer(args, mesh, st, ds, gdir, layers, P, ids, B):
+    """diagnostic: every step runs the programs one at a time (host dispatch) and reads the stream after each layer:
+    chained (the stack's own stream) vs the layer's golden stream_out; --forced: each layer's input is the golden
+    stream_in (the in-situ layer error with the stack's state / weights / L1)"""
+    gold = {L: torch.load(f"{gdir}/layer_{L:02d}.pt") for L in layers}
+    gold = {L: g.get("decode", g) for L, g in gold.items()}
+    for t in range(args.steps):
+        p_ = P + t
+        st.decode.set(HS.DecodeState.rows([ids[p_]] * B + [0] * (32 - B), [p_] * B + [0] * (32 - B),
+                                          [(ids[p_ - 2], ids[p_ - 1])] * B + [(0, 0)] * (32 - B),
+                                          list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
+        ds.stream.set(gold[layers[0]]["stream_in"][t : t + 1].expand(B, -1))
+        line = []
+        for (kind, L), prog in zip(ds.keys, ds.programs):
+            if args.forced and kind in ("ple", "layer") and not (kind == "layer" and L == PLE_LAYER):
+                ds.stream.set(gold[L]["stream_in"][t : t + 1].expand(B, -1))
+            prog.run()
+            ttnn.synchronize_device(mesh)
+            if kind == "layer":
+                m = metrics(ds.stream.get(0), gold[L]["stream_out"][t : t + 1].expand(B, -1))
+                line.append(f"{L}:{m[1]:.6f}")
+        print(f"t={t} per-layer stream pcc ({'forced' if args.forced else 'chained'}): " + " ".join(line), flush=True)
+
+
 def run(args):
     layers = parse_layers(args.layers)
     gdir = f"{GROOT}/decode_{args.gold}_T8"
@@ -120,6 +144,9 @@ def run(args):
             same, tm = park_test(args, mesh, st, ds, gdir, B)
             res.update(park_same=same, **tm)
             ok = same
+            raise _Done
+        if args.per_layer:
+            per_layer(args, mesh, st, ds, gdir, layers, P, ids, B)
             raise _Done
         worst = [0.0, 1.0, 0.0]
         traced = False
@@ -212,6 +239,8 @@ def main():
     p.add_argument("--min-pcc", type=float, default=0.999)
     p.add_argument("--cache", default=None)
     p.add_argument("--json", default=None)
+    p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
+    p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
     ok = run(p.parse_args())
     sys.exit(0 if ok else 1)
 

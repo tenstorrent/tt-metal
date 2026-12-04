@@ -99,6 +99,7 @@ class DecodeStack:
             keys.append(("head", None))
         # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
         hs = build_programs(fns)
+        self.keys = keys  # (kind, L) per program, in run order
         for (kind, L), h in zip(keys, hs):
             self.programs.append(h.prog)
             if kind == "pos":
