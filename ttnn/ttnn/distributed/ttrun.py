@@ -28,8 +28,8 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from enum import Enum
-from typing import Dict, List, Literal, NamedTuple, Optional, Tuple, Union
+from enum import Enum, IntEnum
+from typing import Callable, Dict, List, Literal, NamedTuple, Optional, Tuple, Union
 
 import click
 import yaml
@@ -161,6 +161,68 @@ _STOP_LINE = re.compile(
     r"\[rank (?P<rank>\S+)\] (?P<reason>.*?) \(on (?P<host>\S+), pid (?P<pid>\d+)\); "
     r"(?P<then>stopping the job|the job goes on) \(exit (?P<code>\d+)\)"
 )
+
+
+class Category(IntEnum):
+    """A report code's hundreds digit (tools/scaleout/src/rank_report_codes.def)."""
+
+    ROCE = 1
+    TCP = 2
+    SYSTEM = 3
+    DEPENDENCY = 4
+    PROGRAM = 5
+    LAUNCH = 6
+
+
+class ReportCode(IntEnum):
+    """What a rank's tt-run-rank reports; mirrors tools/scaleout/src/rank_report_codes.def (test_ttrun.py checks)."""
+
+    ROCE_NO_RDMA_PORT = 101
+    ROCE_NO_UCX = 102
+    PROGRAM_FAILED = 501
+    PROGRAM_SIGNALED = 502
+    RANK_NEVER_CHECKED = 601
+
+
+@dataclass(frozen=True)
+class RankReport:
+    """A rank's report: from its guard (one JSON line per report), else from its stop line ("[rank R] E<code> ...")."""
+
+    code: int  # a ReportCode, or a newer one this tt-run does not know
+    rank: int
+    host: str
+    exit_code: int = 1
+    signal: int = 0
+    detail: str = ""
+    message: str = ""
+
+    @property
+    def category(self) -> Optional[Category]:
+        return Category(self.code // 100) if self.code // 100 in Category._value2member_map_ else None
+
+    @classmethod
+    def from_json(cls, line: str) -> Optional["RankReport"]:
+        try:
+            d = json.loads(line)
+            return cls(
+                int(d["code"]),
+                int(d["rank"]),
+                str(d["host"]),
+                int(d.get("exit_code", 1)),
+                int(d.get("signal", 0)),
+                str(d.get("detail", "")),
+                str(d.get("message", "")),
+            )
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    @classmethod
+    def from_stop_line(cls, m: re.Match) -> "RankReport":
+        coded = re.match(r"E(\d+) ", m["reason"])
+        code = int(coded[1]) if coded else ReportCode.PROGRAM_FAILED
+        rank = int(m["rank"]) if m["rank"].isdigit() else -1
+        return cls(code, rank, m["host"], int(m["code"]), message=m["reason"])
+
 
 # prterun's banner after a rank's MPI_Abort; a prterun still up KILL_GRACE_S later is killed (openpmix/prrte#2815).
 _MPI_ABORT_BANNER = "MPI_ABORT was invoked"
@@ -562,6 +624,8 @@ class LaunchedJob:
         self._wake_lock = threading.Lock()
         self._wake_fd: Optional[int] = None  # the write end of wait()'s wakeup pipe, while wait() runs
         self.rank_stop: Optional[re.Match] = None  # the rank that failed (its wrapper's stop line)
+        self._reports: List[RankReport] = []  # what the ranks reported, through the guard
+        self._report_reader: Optional[threading.Thread] = None
         # Why the job is stopping, once it is: "signal" (at tt-run), "rank" (a rank stopped it; its code is the job's)
         # or "timeout" (tt-run's --job-timeout).
         self.stop_reason: Optional[str] = None
@@ -708,6 +772,12 @@ class LaunchedJob:
             self.stop_sent = True
             if self.proc is not None and self.proc.poll() is not None:
                 return  # read after the launcher exited (the drain): the job is already over
+            if RankReport.from_stop_line(m).category is Category.ROCE and isinstance(TRANSPORT, RoceTransport):
+                logger.info(
+                    f"{TT_RUN_PREFIX} {m['host']} cannot carry RoCE ({m['reason']}): its rank stopped the RoCE launch "
+                    "before any program ran; the job runs again over TCP"
+                )
+                return
             logger.warning(
                 f"{TT_RUN_PREFIX} rank {m['rank']} on {m['host']} stopped the job ({m['reason']}): its wrapper sends "
                 f"SIGTERM to every rank; waiting up to {self.grace:g} s for them to exit (Ctrl-C to force)"
@@ -731,6 +801,7 @@ class LaunchedJob:
                 + ([self._helper] if self._helper and not self.direct else [])
                 + ["--stop-grace", f"{self.grace:g}"],
                 stdin=read_fd,
+                stdout=subprocess.PIPE,  # the ranks' reports, one JSON line each (RankReport)
                 start_new_session=True,
                 pass_fds=(drain,),
                 env={**os.environ, "TT_RUN_GUARD_DRAIN_FD": str(drain)},
@@ -742,6 +813,21 @@ class LaunchedJob:
         finally:
             os.close(read_fd)
         self._guard_fd = write_fd
+        self._report_reader = threading.Thread(target=self._read_reports, args=(self._guard.stdout,), daemon=True)
+        self._report_reader.start()
+
+    def _read_reports(self, stream) -> None:
+        for line in stream:
+            report = RankReport.from_json(line)
+            if report is not None:
+                self._reports.append(report)
+
+    @property
+    def reports(self) -> List[RankReport]:
+        """What the ranks reported: through the guard, else the failed rank's stop line."""
+        if self._reports:
+            return list(self._reports)
+        return [RankReport.from_stop_line(self.rank_stop)] if self.rank_stop is not None else []
 
     def _release_guard(self) -> None:
         """Teardown step, the last: tell the guard the job is over, so it exits without acting."""
@@ -758,6 +844,8 @@ class LaunchedJob:
                 except subprocess.TimeoutExpired:
                     self._guard.kill()
                     self._guard.wait()
+            if self._report_reader is not None:
+                self._report_reader.join(timeout=KILL_GRACE_S)  # every report is in before run_launcher reads them
 
     def _relay(self, signum, frame) -> None:
         # Only record it: the first stop signal makes wait() send SIGTERM to every rank, a second one makes it force.
@@ -1136,6 +1224,9 @@ def run_launcher(
     # say it once, and end with one summary line every run has.
     elapsed, origin = time.monotonic() - job.t0, ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
+    roce = [r for r in job.reports if r.category is Category.ROCE]
+    if roce and not job.forwarded and isinstance(TRANSPORT, RoceTransport):  # Transport.run backs out to TCP
+        raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
     if job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
         rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
         outcome = "forced" if job.forced_why else "stopped"
@@ -2481,26 +2572,41 @@ class Transport:
         """tt-run's own options that choose this transport again (a printed re-run line)."""
         return []
 
+    @staticmethod
+    def run(flow: Callable[[], None]) -> None:
+        """Run a launch flow (Phase 1 and the job) on TRANSPORT. When a host turns out unable to carry RoCE (its rank's
+        tt-run-rank stops the job before the program starts: RoceTransport.Unusable), the whole flow runs again over
+        TCP, with a warning; RoCE and TCP ranks cannot share a job."""
+        global TRANSPORT
+        try:
+            flow()
+        except RoceTransport.Unusable as unusable:
+            RoceTransport.warn_fallback(str(unusable))
+            TRANSPORT = TcpTransport()
+            flow()
+
     def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
         """The MCA arguments for the launch line, before --mpi-args (user), which wins."""
         return [] if has_mca_param(user, "pml") else ["--mca", "pml", self.pml]
 
     @staticmethod
     def resolve(choice: str, roce_home: Optional[Path] = None, mpi_args: Optional[List[str]] = None) -> "Transport":
-        """--transport auto|roce|tcp: auto takes RoCE when this host can run it, else TCP and says why; roce fails
-        instead of falling back."""
+        """--transport auto|roce|tcp: RoCE when it can run, else TCP, never an error. auto checks this host's RDMA port
+        and says at INFO when it takes TCP; an explicit roce leaves the hosts to their ranks' checks (Transport.run) and
+        warns when the job cannot run it (ULFM, notify, no UCX PML)."""
         if choice == "tcp":
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
             return TcpTransport()
         roce = RoceTransport(roce_home)
-        problems = roce.problems(mpi_args)
+        problems = roce.problems(mpi_args, this_host=choice == "auto")
         if problems and choice == "roce":
-            raise click.ClickException(f"--transport roce: {'; '.join(problems)}.")
+            RoceTransport.warn_fallback("; ".join(problems))
+            return TcpTransport()
         if problems:
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
             return TcpTransport()
         logger.info(
-            f"{TT_RUN_PREFIX} MPI transport: roce (port {roce.detect_nic()}, {roce_home or 'installed Open MPI'})"
+            f"{TT_RUN_PREFIX} MPI transport: roce (port {roce.detect_nic() or 'checked on each host'}, {roce_home or 'installed Open MPI'})"
         )
         return roce
 
@@ -2575,6 +2681,16 @@ class RoceTransport(Transport):
     ulfm = False
     UCX_TLS = "rc,sm,self"  # RC verbs between hosts, shared memory within one
 
+    class Unusable(Exception):
+        """A host of the job cannot carry RoCE ("<host>: <why>"): run_launcher raises it from that rank's stop line."""
+
+    @staticmethod
+    def warn_fallback(why: str) -> None:
+        logger.warning(
+            f"{TT_RUN_PREFIX} WARNING: RoCE is not usable for this job, so the WHOLE job runs over TCP instead. {why}. "
+            "Fix RDMA/UCX there, or pass --transport tcp to choose TCP explicitly."
+        )
+
     def cli_args(self) -> List[str]:
         return ["--transport", "roce", *(["--roce-home", str(self.home)] if self.home else [])]
 
@@ -2616,15 +2732,6 @@ class RoceTransport(Transport):
         except OSError:
             pass
         return None
-        try:
-            for state in sorted(sysfs.glob("*/ports/*/state")):
-                if "ACTIVE" in state.read_text():
-                    layer = state.parent / "link_layer"
-                    kind = layer.read_text().strip() if layer.exists() else "?"
-                    return f"{state.parent.parent.parent.name}:{state.parent.name} ({kind})"
-        except OSError:
-            pass
-        return None
 
     def has_ucx_pml(self, launcher: str) -> bool:
         """Whether this launcher's Open MPI was built with the UCX PML (its ompi_info lists pml/ucx), with the
@@ -2649,10 +2756,11 @@ class RoceTransport(Transport):
                 value = mpi_args[i + 2]
         return value is not None and value.strip().lower() not in ("0", "false", "no", "off")
 
-    def problems(self, mpi_args: Optional[List[str]] = None) -> List[str]:
-        """Why this host cannot run it (none when it can)."""
+    def problems(self, mpi_args: Optional[List[str]] = None, this_host: bool = True) -> List[str]:
+        """Why the job cannot run it (none when it can). this_host: also this host's RDMA port; an explicit
+        --transport roce leaves every host, this one included, to its rank's own check."""
         problems = []
-        if self.detect_nic() is None:
+        if this_host and self.detect_nic() is None:
             problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
         if self.ulfm_requested(mpi_args or []):
             problems.append("ULFM (--with-ft or mpi_ft_enable) does not run over the UCX PML")
@@ -4561,7 +4669,8 @@ def new_mode_flow(
     type=click.Choice(["auto", "roce", "tcp"]),
     default="auto",
     help="MPI transport between hosts. 'auto' (default) uses RoCE (Open MPI UCX PML over RC verbs) when the launch "
-    "host has an ACTIVE RDMA port and a UCX-capable Open MPI is available, else TCP; 'roce' fails if it cannot; "
+    "host has an ACTIVE RDMA port and UCX, else TCP; 'roce' leaves every host to its rank's check. A host that cannot "
+    "carry RoCE stops the job before any program starts and tt-run runs it again over TCP with a warning naming it; "
     "'tcp' keeps the TCP defaults. Ignored with --bare.",
 )
 @click.option(
@@ -4735,23 +4844,25 @@ def main(
             logger.warning(
                 f"{TT_RUN_PREFIX} --hosts is ignored in legacy mode (--rank-binding). " "Use -m/-M to enable new mode."
             )
-        legacy_flow(
-            ctx,
-            rank_binding=rank_binding,
-            rank_bindings_mapping=rank_bindings_mapping,
-            dry_run=dry_run,
-            verbose=verbose,
-            mpi_args=mpi_args,
-            debug_gdbserver=debug_gdbserver,
-            mock_cluster_rank_binding=mock_cluster_rank_binding,
-            skip_executable_check=skip_executable_check,
-            skip_mgd_check=skip_mgd_check,
-            bare=bare,
-            tcp_interface=tcp_interface,
-            rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
-            tracy_args=tracy_args,
-            factory_system_descriptor=factory_system_descriptor,
-            job_timeout=job_timeout,
+        Transport.run(
+            lambda: legacy_flow(
+                ctx,
+                rank_binding=rank_binding,
+                rank_bindings_mapping=rank_bindings_mapping,
+                dry_run=dry_run,
+                verbose=verbose,
+                mpi_args=mpi_args,
+                debug_gdbserver=debug_gdbserver,
+                mock_cluster_rank_binding=mock_cluster_rank_binding,
+                skip_executable_check=skip_executable_check,
+                skip_mgd_check=skip_mgd_check,
+                bare=bare,
+                tcp_interface=tcp_interface,
+                rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
+                tracy_args=tracy_args,
+                factory_system_descriptor=factory_system_descriptor,
+                job_timeout=job_timeout,
+            )
         )
         return
 
@@ -4769,26 +4880,28 @@ def main(
                 "provided."
             )
 
-        new_mode_flow(
-            ctx,
-            mesh_input,
-            mgd_is_mapping_yaml=mg_new_is_mapping,
-            hosts=hosts,
-            dry_run=dry_run,
-            verbose=verbose,
-            mpi_args=mpi_args,
-            debug_gdbserver=debug_gdbserver,
-            mock_cluster_rank_binding=mock_cluster_rank_binding,
-            skip_executable_check=skip_executable_check,
-            skip_mgd_check=skip_mgd_check,
-            bare=bare,
-            tcp_interface=tcp_interface,
-            rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
-            force_rediscovery=force_rediscovery,
-            tracy_args=tracy_args,
-            factory_system_descriptor=factory_system_descriptor,
-            offline=offline,
-            job_timeout=job_timeout,
+        Transport.run(
+            lambda: new_mode_flow(
+                ctx,
+                mesh_input,
+                mgd_is_mapping_yaml=mg_new_is_mapping,
+                hosts=hosts,
+                dry_run=dry_run,
+                verbose=verbose,
+                mpi_args=mpi_args,
+                debug_gdbserver=debug_gdbserver,
+                mock_cluster_rank_binding=mock_cluster_rank_binding,
+                skip_executable_check=skip_executable_check,
+                skip_mgd_check=skip_mgd_check,
+                bare=bare,
+                tcp_interface=tcp_interface,
+                rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
+                force_rediscovery=force_rediscovery,
+                tracy_args=tracy_args,
+                factory_system_descriptor=factory_system_descriptor,
+                offline=offline,
+                job_timeout=job_timeout,
+            )
         )
         return
 
