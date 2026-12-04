@@ -813,6 +813,52 @@ def test_ptail_multi_size_refusals():
     assert (tail.chunk, tail.B, tail.req) == (5120, 160, None)
 
 
+def test_ptail_trace_mode_finish_device_is_request_independent(monkeypatch):
+    """trace mode, part 4: finish_device (taps scatter, head row, sample, prev_cs) makes no host write and runs the same op sequence for
+    requests of different users, lengths and final-chunk starts (its inputs are device data written at bind / begin_chunk): one finish
+    trace per final-chunk key serves every request; finish_host reads after it"""
+    monkeypatch.setenv("PONE_TAIL_TRACE", "1")
+    tt = FakeTT()
+    D = 1024
+    m = _tap_model(tt, D)
+
+    def scatter(stash, src, ids, base_offset=0):
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.scatter = scatter
+    tail.page_copy = fake_page_copy(tt)
+    tail.page_copy_ind = fake_page_copy_ind(tt, tail)
+    writes = []
+    real_w = tt.copy_host_to_device_tensor
+    tt.copy_host_to_device_tensor = lambda h, d: (writes.append(1), real_w(h, d))[1]
+    sigs, toks = [], []
+    for user, n in ((5, 1717), (2, 700), (7, 3100)):
+        plan = PT.zone_plan(n, 1024, R=3072)
+        tail.bind(user, n)
+        for lo, hi, last in plan:
+            tail.begin_chunk(lo, 1024, last)
+            for L in (2, 8, 14):
+                p = _sp_rows(tt, torch.randn(1024, 1024), 1024)
+                tail.proj_rows(L, p, lo)
+                tt.deallocate(p)
+        lo = plan[-1][0]
+        out = _H(_own(tt, _bf(torch.randn(1024, 4 * D)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
+        w0, s0 = len(writes), len(tt.sig)
+        tok_t, logits = tail.finish_device(out)
+        assert len(writes) == w0, "a host write inside finish_device"
+        sigs.append(tuple(tt.sig[s0:]))
+        tok, row = tail.finish_host(tok_t, logits)
+        toks.append(tok)
+        assert m.tap_n[user] == n and tail.req is None
+        tt.deallocate(out.streams)
+        tt.deallocate(out.pre)
+    assert all(x == sigs[0] for x in sigs), "finish_device's ops differ between requests"
+
+
 def _tap_model(tt, D=1024, U=2):
     pieces = D // PT.ROW_W
     S10 = U * 128 * pieces

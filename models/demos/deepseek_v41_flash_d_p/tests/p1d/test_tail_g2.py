@@ -48,7 +48,8 @@ three arms of the same request with the sink bound:
   direct  tail.trace off: today's path (host writes inside the hooks, direct row offsets)
   eager   tail.trace on, eager: begin_chunk's host half + device-only hooks + indirect row copies
   traced  tail.trace on, every layer of every chunk captured as its own trace WITH the sink bound and replayed (the hooks' ops inside
-          the captures), then PTail.finish eager
+          the captures), then the finish's device half (PTail.finish_device: taps scatter, head, sample, prev_cs) captured as its own trace
+          and replayed, its host half (finish_host: the reads) after (TAILG2_FINISH_TRACE=0: PTail.finish eager)
 Gate: first token, logits, every tap row of every column, prev_cs 2 / 8 / 14, tap_n bit-equal across the three; no capture error; the
 sink tracker 0. Latency: synced wall per request (direct / eager, median of TAILG2_REPS) and the traced arm's device ms per layer.
 """
@@ -107,6 +108,9 @@ PROF_NS = [int(v) for v in os.environ.get("TAILG2_PROF_NS", "").split(",") if v.
 PROF_STEPS = [int(v) for v in os.environ.get("TAILG2_PROF_STEPS", "10,20,30").split(",") if v.strip()]
 PROF_TRACE = os.environ.get("TAILG2_PROF_TRACE", "1") == "1"
 TRACE_AB = os.environ.get("TAILG2_TRACE_AB", "0") == "1"
+FINISH_TRACE = (
+    os.environ.get("TAILG2_FINISH_TRACE", "1") == "1"
+)  # (TRACE_AB's traced arm: the finish's device half traced too, part 4)
 
 
 def _pcc(a, b) -> float:
@@ -829,7 +833,25 @@ def _trace_ab(PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attn
                     out_h = h
                 else:
                     pm.free(h)
-            tok, row = tail.finish(out_h, last_lo)
+            # (part 4: the finish's device half captured as its own trace with the final chunk's kept output, replayed; host half after)
+            fin_dev = None
+            if FINISH_TRACE:
+                tid = ttnn.begin_trace_capture(md, cq_id=0)
+                try:
+                    tok_t, logits = tail.finish_device(out_h)
+                finally:
+                    ttnn.end_trace_capture(md, tid, cq_id=0)
+                ttnn.synchronize_device(md)
+                tf = time.perf_counter()
+                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                fin_dev = (time.perf_counter() - tf) * 1e3
+                tok, row = tail.finish_host(tok_t, logits, own=False)
+                ttnn.release_trace(md, tid)
+                pm.free(tok_t)
+                pm.free(logits)
+            else:
+                tok, row = tail.finish(out_h, last_lo)
             pm.free(out_h)
         except BaseException:
             tail.unbind()
@@ -838,7 +860,7 @@ def _trace_ab(PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attn
             tail_api.install(prev)
             st.free()
         pm.sync()
-        return dict(tok=tok, row=row, n=n), dev, errs
+        return dict(tok=tok, row=row, n=n, fin_dev=fin_dev), dev, errs
 
     for c, pm in sizes:
         for n in NS:
@@ -876,6 +898,7 @@ def _trace_ab(PT, model, lane_model, tail, request, stash_rows, cs_rows, m, attn
                 lat=lat,
                 traced_device_ms_sum=round(sum(med(v) for v in dev.values()), 3) if dev else None,
                 traced_layer_calls=sum(len(v) for v in dev.values()),
+                traced_finish_device_ms=None if t_r.get("fin_dev") is None else round(t_r["fin_dev"], 3),
                 ok=ok,
             )
             good &= ok

@@ -597,6 +597,26 @@ class PTail:
                 memory_config=dram,
                 mesh_mapper=rep,
             )
+        # (trace mode, part 4: the finish's per-request inputs as device data, written at bind: the taps' stash ids, the prev_cs mask)
+        self.stash_ids = self.cs_mask = None
+        if self.trace and self.tap_buf:
+            self.stash_ids = tt.from_torch(
+                torch.full((self.rows, TAP_ROWS * (self.D // ROW_W)), -1, dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+        if self.trace and self.cs_layers:
+            self.cs_mask = tt.from_torch(
+                torch.zeros(1, 1, self.rows * self.U, 1),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                device=md,
+                memory_config=dram,
+                mesh_mapper=tt.ShardTensor2dMesh(md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
         self._pcis = {}  # (trace mode) source / destination geometry -> PageCopy with self.ttab
         self.page_copy_ind = None  # (the CPU test's fake of the indirect page copy)
         self.req = None
@@ -629,6 +649,8 @@ class PTail:
         if c not in self.sizes:
             raise ValueError(f"PTail: chunk size {c} not built (sizes {list(self.sizes)}: PTail(..., sizes=) at load)")
         self._geom(c)
+        if self.trace:  # (part 4: the finish's per-request inputs, device data before any chunk of the request)
+            self._write_finish_inputs(int(user), int(n), bool(dry))
         self.req = dict(
             chunk=c,
             user=int(user),
@@ -662,7 +684,7 @@ class PTail:
             for b in self.tap_buf
             + list(self.cs_buf.values())
             + [self.zero_row, self.sel_ids]
-            + ([self.ttab] if self.ttab is not None else [])
+            + [x for x in (self.ttab, self.stash_ids, self.cs_mask) if x is not None]
         }
         seen = set()
         for t in ts:
@@ -714,6 +736,28 @@ class PTail:
             for L in self.cs_layers:
                 r["cs"][L] = start
             self.stats["cs_rows"] += len(self.cs_layers)
+
+    def _write_finish_inputs(self, user: int, n: int, dry: bool) -> None:
+        tt = self.tt
+        if self.stash_ids is not None:
+            ids = tap_stash_ids(n, user, self.taps.Ud, self.rows, self.D)
+            if dry:
+                ids = torch.full_like(ids, SKIP)
+            host = tt.from_torch(
+                ids.to(torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.stash_ids)
+        if self.cs_mask is not None:
+            host = tt.from_torch(
+                prev_cs_mask(user, self.U, self.rows) * (0.0 if dry else 1.0),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
+            tt.copy_host_to_device_tensor(host, self.cs_mask)
 
     def _write_words(self, o: int) -> None:
         tt = self.tt
@@ -1006,6 +1050,16 @@ class PTail:
         """
         r = self.req
         assert r is not None, "PTail.finish: no request bound"
+        if self.trace:  # (part 4: the device half, capturable as its own trace, then the host half)
+            if r.get("prep") != int(last_start):
+                raise RuntimeError(
+                    f"PTail trace mode: finish at {last_start}, but the last prepared chunk is {r.get('prep')}"
+                )
+            missing = [L for L in self.cs_layers if L not in r["cs"]]
+            if missing:
+                raise RuntimeError(f"PTail.finish: no projection row of layers {missing} at position {r['n'] - 1}")
+            tok_t, logits = self.finish_device(last_out)
+            return self.finish_host(tok_t, logits)
         tt, m = self.tt, self.m
         n, user = r["n"], r["user"]
         mrow = user // self.U
@@ -1039,14 +1093,9 @@ class PTail:
             self._probe("taps_scatter")
         # first token: rel7's head on P's row n - 1 (the 4 streams + pre, the packed boundary of T1Bridge._put / audit F6)
         D, hc = self.D, self.hc
-        ind = self.trace  # (trace mode: PTail's table holds the final chunk's words: its begin_chunk was the last one)
-        if ind and r.get("prep") != int(last_start):
-            raise RuntimeError(
-                f"PTail trace mode: finish at {last_start}, but the last prepared chunk is {r.get('prep')}"
-            )
-        st = self._row(last_out.streams, n - 1, last_start, own=True, ind=ind)  # [1, 1, 1, hc D]
+        st = self._row(last_out.streams, n - 1, last_start, own=True)  # [1, 1, 1, hc D]
         self._probe("row_streams", last_out.streams)
-        pr = self._row(last_out.pre, n - 1, last_start, own=True, ind=ind)  # [1, 1, 1, >= hc]
+        pr = self._row(last_out.pre, n - 1, last_start, own=True)  # [1, 1, 1, >= hc]
         self._probe("row_pre", last_out.pre)
         st32 = tt.typecast(st, tt.float32) if st.dtype != tt.float32 else st
         streams = tt.reshape(st32, [1, 1, hc, D])
@@ -1094,6 +1143,86 @@ class PTail:
         self.req = None
         self._geom(self.main)
         return pend if self.defer_read else (tok, row)
+
+
+def _ptail_finish_device(self, last_out):
+    """trace mode (part 4): finish's DEVICE half, position- and request-independent (its inputs are device data: PTail's row words of the
+    final chunk, the stash ids and the prev_cs mask written at bind), so one trace per final-chunk key serves every request: the taps into
+    rel7's stash (+ the buffers zeroed), the head on row n - 1 (indirect copies), the global sample, the masked prev_cs update. -> (token
+    tensor, logits): the outputs a capture keeps; nothing else of it outlives the call. last_out is the caller's (never freed).
+    """
+    tt, m = self.tt, self.m
+    D, hc = self.D, self.hc
+    if self.tap_buf:
+        scatter = self.scatter
+        if scatter is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as PO
+
+            scatter = PO.paged_scatter_rows
+        for li, b in enumerate(self.tap_buf):
+            rmt = tt.to_layout(b, tt.ROW_MAJOR_LAYOUT)
+            rm = tt.reshape(rmt, [1, 1, TAP_ROWS * (D // ROW_W), ROW_W])
+            scatter(self.taps.stash, rm, self.stash_ids, base_offset=li * self.taps.S10)
+            self._free(rmt, rm)
+        self._zero_taps()
+        self._probe("taps_scatter")
+    st = self._row(last_out.streams, None, None, own=True, ind=True)  # [1, 1, 1, hc D]
+    self._probe("row_streams", last_out.streams)
+    pr = self._row(last_out.pre, None, None, own=True, ind=True)
+    self._probe("row_pre", last_out.pre)
+    st32 = tt.typecast(st, tt.float32) if st.dtype != tt.float32 else st
+    streams = tt.reshape(st32, [1, 1, hc, D])
+    pre = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
+    logits = m.head.forward(streams, pre)
+    self._probe("head", streams, pre)
+    tok_t = m.head.sample_global(logits, m.mc, m.ccl)
+    self._probe("sample", logits)
+    self._free(st, st32, streams, pr, pre, keep=(last_out.streams, last_out.pre, logits, tok_t))
+    if self.cs_buf:
+        mk = self.cs_mask
+        neg = tt.neg(mk)
+        keep = tt.add(neg, 1.0)
+        self._free(neg)
+        for L in self.cs_layers:
+            pc = m.attns[L].prev_cs
+            new = tt.repeat(self.cs_buf[L], [1, 1, self.U, 1])
+            a, b = tt.multiply(pc, keep), tt.multiply(new, mk)
+            upd = tt.add(a, b)
+            tt.copy(upd, pc)
+            self._free(new, a, b, upd, keep=(pc,))
+        self._free(keep)
+    self._probe("prev_cs")
+    return tok_t, logits
+
+
+def _ptail_finish_host(self, tok_t, logits, own: bool = True):
+    """trace mode (part 4): finish's HOST half after its device half (eager or replayed): tap_n, the first token / logits read (blocking,
+    or a PendingFirst under DSV41_PONE_DEFER_READ), the binding dropped. ``own`` (eager: True) frees the token / logits after the read; a
+    replayed finish trace's outputs are the trace's (own=False: read, never freed, by this or a PendingFirst)."""
+    r = self.req
+    tt, m = self.tt, self.m
+    n, user = r["n"], r["user"]
+    mrow = user // self.U
+    if self.tap_buf and not r.get("dry", False):
+        m.tap_n[user] = n
+    if self.defer_read:
+        res = PendingFirst(self, tok_t, logits, mrow, r["want_logits"])
+        if not own:
+            res.dev = []
+    else:
+        devs = tt.get_device_tensors(tok_t)
+        tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
+        row = m.head.gather_logits(logits)[mrow].clone() if r["want_logits"] else None
+        if own:
+            self._free(logits, tok_t)
+        res = (tok, row)
+    self.req = None
+    self._geom(self.main)
+    return res
+
+
+PTail.finish_device = _ptail_finish_device
+PTail.finish_host = _ptail_finish_host
 
 
 class PendingFirst:
