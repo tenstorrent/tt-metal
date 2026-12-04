@@ -273,7 +273,17 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
                 uint32_t in1_index = col0;
                 srcb_to_q();
                 for (uint32_t inner = 0; inner < DHt; ++inner) {
-                    matmul_block_no_mop(cb_q_in, cb_kt_in, in0_index, in1_index, 0, true, w, h, DHt);
+                    if constexpr (!recipe::lofi && recipe::qk_short_srca_tiles > 0) {
+                        // srcA without low mantissa bits (recipe_config.hpp): one fidelity phase on those inner tiles.
+                        UNPACK((llk_unpack_AB_matmul(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt)));
+                        if (inner < recipe::qk_short_srca_tiles) {
+                            MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE, 1>(cb_q_in, cb_kt_in, 0, w, h)));
+                        } else {
+                            MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(cb_q_in, cb_kt_in, 0, w, h)));
+                        }
+                    } else {
+                        matmul_block_no_mop(cb_q_in, cb_kt_in, in0_index, in1_index, 0, true, w, h, DHt);
+                    }
                     in0_index++;
                     in1_index += KT;
                 }
