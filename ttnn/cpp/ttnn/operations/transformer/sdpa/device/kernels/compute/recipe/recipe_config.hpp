@@ -79,6 +79,10 @@ constexpr bool pv_short_srca = get_named_compile_time_arg_val("recipe_pv_short_s
 // A power of two (FP32 bits; 0: none) every normalized output row is multiplied by, folded into the normalization's
 // reciprocal 1 / l (exact): the sparse fused dequant's 2^-OFFSET, whose V carries 2^OFFSET.
 constexpr uint32_t output_scale = get_named_compile_time_arg_val("recipe_output_scale");
+// BF16-state recipes: a row-major CB the normalization packs its rows into straight from DEST (pack untilize), in place
+// of the tile CB (0: tiles). Each normalized Q tile row pushes head-dim pages, rows in order.
+constexpr uint32_t untilize_out_cb = get_named_compile_time_arg_val("recipe_untilize_out_cb");
+static_assert(untilize_out_cb == 0 || !fp32, "the FP32-state normalization packs tiles");
 
 constexpr bool k_tail = k_primary_rows > 0;
 constexpr bool sink = sink_cb != 0;

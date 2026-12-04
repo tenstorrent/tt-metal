@@ -657,7 +657,43 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
 
             // 3. Normalize: multiply output tiles by bcast_cols(1/sum)
             // Process in batches of up to dst_size tiles (DST capacity).
-            {
+            if constexpr (recipe::untilize_out_cb != 0) {
+                // Row-major rows straight from DEST: column blocks of the widest divisor of the head dim DEST holds,
+                // each pack-untilized into its columns of the tile row.
+                constexpr uint32_t out_rm = recipe::untilize_out_cb;
+                constexpr uint32_t block_w = [] {
+                    uint32_t w = head_dim_t_ < dst_size ? head_dim_t_ : dst_size;
+                    while (head_dim_t_ % w != 0) {
+                        --w;
+                    }
+                    return w;
+                }();
+                reconfig_data_format_srca(cur_out_cb);
+                recipe_output_scale_init(cur_out_cb, scratch_cb);
+                pack_reconfig_data_format(scratch_cb, out_rm);
+                pack_untilize_dest_init<block_w, head_dim_t_>(out_rm);
+                CircularBuffer(cur_out_cb).wait_front(head_dim_t_ * sdpa_out_stride);
+                CircularBuffer(scratch_cb).wait_front(1);
+                CircularBuffer(out_rm).reserve_back(head_dim_t_);
+                for (uint32_t block = 0; block < head_dim_t_ / block_w; ++block) {
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < block_w; ++j) {
+                        recipe_output_scale_tile(cur_out_cb, scratch_cb, block * block_w + j, 0, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_untilize_dest<block_w, head_dim_t_>(out_rm, 1, block);
+                    tile_regs_release();
+                }
+                pack_untilize_uninit(out_rm);
+                // Back to the packer state the step's packs assume (tile mode, strides, address modes).
+                PACK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(scratch_cb, 1)));
+                pack_reconfig_data_format(out_rm, scratch_cb);
+                CircularBuffer(out_rm).push_back(head_dim_t_);
+                CircularBuffer(scratch_cb).pop_front(1);
+                CircularBuffer(cur_out_cb).pop_front(head_dim_t_ * sdpa_out_stride);
+                reconfig_data_format_srca(col_identity_cb);
+            } else {
                 constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
                 reconfig_data_format_srca(cur_out_cb);
                 recipe_output_scale_init(cur_out_cb, scratch_cb);
