@@ -137,7 +137,7 @@ NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
 # Row-major all-gathers are slow (test_a67_moedata, 255633: 4 rows / page 4.5 ms, 1 row / page 14.2 ms vs tiles
 # 1.8 ms). "xrm" 8: the local rows written row-major (4 per page) into a tile tensor's pages (ring2.rm4_tiles) and
 # gathered as tiles (whole pages, device order): the expert kernel reads the gathered pages as with 4.
-R2X = {"xrm": int(os.environ.get("MAGI2_R2_XRM", "0"))}
+R2X = {"xrm": int(os.environ.get("MAGI2_R2_XRM", "8"))}
 R2 = {"on": os.environ.get("MAGI2_MOE_R2", "1") == "1", "balance": os.environ.get("MAGI2_MOE_R2_BALANCE", "1") != "0",
       "calls": 0, "lp": os.environ.get("MAGI2_MOE_R2_LP", "1") == "1"}  # lp: also in the low-precision configuration
 
