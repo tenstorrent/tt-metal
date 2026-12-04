@@ -28,6 +28,7 @@ reports three numbers:
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import statistics
@@ -602,6 +603,18 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
     assert worst <= 2.0**-7, worst
 
 
+# The cases where VSA must beat dense, per (arch, mesh shape), keyed by the case's prefix_segments parameter: the
+# minimum speedup 1 - VSA / dense that `test_vsa_attention[vsa_vs_dense]` checks. Set well under the measured margins
+# (BH 4x8, one node, 130 W / 160 W: 15s-1344x768 -59 % / -53 %, ref2va-l-15s -39 % / -31 %), so only a regression in
+# the sparse path trips them. VSA_ATTENTION_MIN_SPEEDUP overrides the bar.
+VSA_MIN_SPEEDUP = {
+    ("blackhole", (4, 8)): {
+        (39, 0, 1206): 0.15,  # 15s-1344x768
+        CampaignCase("REF2VA-L", 15): 0.15,  # ref2va-l-15s
+    },
+}
+
+
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("prefix_segments", "grid", "rung"),
@@ -616,7 +629,7 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
-@pytest.mark.parametrize("attention", ["dense", "vsa"])
+@pytest.mark.parametrize("attention", ["dense", "vsa", "vsa_vs_dense"])
 def test_vsa_attention(
     mesh_device,
     sp_axis,
@@ -633,7 +646,60 @@ def test_vsa_attention(
     monkeypatch,
     request,
 ) -> None:
+    """One attention arm of one case (`_time_attention`); `vsa_vs_dense` times both arms of a case in VSA_MIN_SPEEDUP
+    on one node and fails when VSA is not faster than dense by at least that margin."""
+    run = functools.partial(
+        _time_attention,
+        mesh_device,
+        sp_axis,
+        tp_axis,
+        num_links,
+        topology,
+        is_fsdp,
+        prefix_segments,
+        grid,
+        rung,
+        perf_only=perf_only,
+        monkeypatch=monkeypatch,
+        request=request,
+    )
+    if attention != "vsa_vs_dense":
+        run(attention=attention)
+        return
+    arch = str(mesh_device.arch()).split(".")[-1].lower()
+    min_speedup = VSA_MIN_SPEEDUP.get((arch, tuple(mesh_device.shape)), {}).get(prefix_segments)
+    if not perf_only or min_speedup is None:
+        pytest.skip("vsa_vs_dense runs perf only, on the cases VSA_MIN_SPEEDUP lists for this arch and mesh")
+    min_speedup = float(os.environ.get("VSA_ATTENTION_MIN_SPEEDUP") or min_speedup)
+    dense, vsa = run(attention="dense"), run(attention="vsa")
+    speedup = 1 - vsa / dense
+    logger.info(
+        f"VSA {vsa:.2f} ms vs dense {dense:.2f} ms: {100 * speedup:.1f} % faster (min {100 * min_speedup:.0f} %)"
+    )
+    assert speedup >= min_speedup, (
+        f"VSA {vsa:.2f} ms vs dense {dense:.2f} ms is {100 * speedup:.1f} % faster, "
+        f"under the {100 * min_speedup:.0f} % this case must clear"
+    )
+
+
+def _time_attention(
+    mesh_device,
+    sp_axis,
+    tp_axis,
+    num_links,
+    topology,
+    is_fsdp,
+    prefix_segments,
+    grid,
+    rung,
+    *,
+    attention,
+    perf_only,
+    monkeypatch,
+    request,
+) -> float | None:
     """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+    Returns the warm-run median (perf only).
 
     Every run logs one ``VSA_ATTENTION_RESULT`` line (arch, mesh, test id, arm, rows, prefix share, padded length, the
     requested TDP limit, warm-run timing, and for VSA perf runs the prepass / sparse op times on their own), so one parser turns
@@ -840,7 +906,7 @@ def test_vsa_attention(
     )
     logger.info(f"{attention} host times:\n" + format_host_times(host_ms))
     if perf_only:
-        return
+        return statistics.median(times)
 
     dims = [None, None]
     dims[sp_axis] = 2
