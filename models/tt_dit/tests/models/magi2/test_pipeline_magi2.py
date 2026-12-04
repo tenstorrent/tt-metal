@@ -70,6 +70,16 @@ MESH = pytest.mark.parametrize(
 )
 
 
+# The full-size refiner tests: no l1_small reservation (stage 1b: sparse_ring_sdpa's K pieces at 65,536 rows per device
+# fit L1 only without it), so they share a pytest session with the 32 KB tests (the VAE) without MAGI2_L1_SMALL.
+MESH_R = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 0,
+                           "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}, id="4x8")],  # fmt: skip
+    indirect=True,
+)
+
+
 def _ckpt() -> str:
     ckpt = os.environ.get("MAGI2_CKPT")
     if not ckpt:
@@ -1275,7 +1285,7 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1200)
 def test_refiner_pass_time(mesh_device):
     """One refiner CFG pass (cond and uncond) at the refined test size (1 s: 7 latent frames at 68x120, 57,120 video
@@ -1381,7 +1391,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     lm.MMRS["on"] = "mmrs" in toks
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1200)
 def test_refiner_ab(mesh_device):
     """Same-job A/B of refiner configurations (MAGI2_RF_AB, comma-separated, see _refiner_switch; the first is the
@@ -1503,7 +1513,7 @@ def test_refiner_ab(mesh_device):
     assert all(r["finite"] for r in results.values())
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1500)
 def test_refiner_attn_bench(mesh_device):
     """a45: the refiner's window attention (sparse_ring_sdpa) alone at MAGI2_SECONDS (default 10 s), random q / k / v
@@ -1598,7 +1608,7 @@ def test_refiner_attn_bench(mesh_device):
 HEAD_DIM_T = 128
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1500)
 def test_refiner_op_times(mesh_device):
     """Without tracy (a45 diagnosis): one warm refiner layer (single-modality layer 2 of a 3-layer model, cond
@@ -1698,7 +1708,7 @@ def test_refiner_op_times(mesh_device):
     _refiner_switch("base")
 
 
-@MESH
+@MESH_R
 @pytest.mark.timeout(1200)
 def test_refiner_layer_profile(mesh_device):
     """Device profile (run under tracy) of warm refiner layers at MAGI2_SECONDS (default 10 s: 63x68x120, the
