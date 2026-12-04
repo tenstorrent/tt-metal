@@ -189,19 +189,24 @@ def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
 
 
 # a51 "mmbig" (MAGI2_RF_MMBIG=1): the refiner's row-split linear shapes (16,384 rows per device at 10 s) in a46's
-# MM_BIG table with its swept preview blocking (minimal_matmul 12x10, blocks 8/8/8, subblock 2x2): same fidelity and
-# fp32 accumulation, K blocking may differ. (K tiles, N tiles): qkv, proj, up_gate, down, and their K-concat forms.
-_MMBIG_SHAPES = [(128, 192), (128, 128), (128, 688), (344, 128), (384, 192), (384, 128), (384, 688), (1032, 128)]
+# MM_BIG table as minimal_matmul on 12x10 with the blockings of the sweep test_refiner_mm_sweep (254689, TDP off,
+# outputs equal to the current path): qkv 8.81 -> 7.63 ms, proj 7.43 -> 4.91, up_gate 38.77 -> 32.68, down 22.47 ->
+# 15.48. Same fidelity and fp32 accumulation, K blocking may differ. (K tiles, N tiles) -> (M, K, N block, subblock
+# h, w), with the multi-modality layers' K-concat forms.
+_B16 = (16, 8, 4, 4, 1)
+_B8 = (8, 8, 8, 2, 2)
+_MMBIG_SHAPES = {(128, 192): _B16, (128, 128): _B16, (128, 688): _B8, (344, 128): _B16,
+                 (384, 192): _B16, (384, 128): _B16, (384, 688): _B8, (1032, 128): _B16}  # fmt: skip
 
 
 def set_mm_big(on: bool) -> None:
     from . import layers_magi2 as lm
 
-    for k, n in _MMBIG_SHAPES:
+    for (k, n), blk in _MMBIG_SHAPES.items():
         for w in ("DataType.BFLOAT16", "DataType.BFLOAT8_B"):
             key = (k, n, "DataType.BFLOAT16", w, "DataType.BFLOAT16")
             if on:
-                lm.MM_BIG_CFG[key] = ("mm", 12, 10, 8, 8, 8, 2, 2)
+                lm.MM_BIG_CFG[key] = ("mm", 12, 10, *blk)
             else:
                 lm.MM_BIG_CFG.pop(key, None)
 
