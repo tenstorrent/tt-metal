@@ -14,8 +14,8 @@ benchmark asset pack (``H3BENCH_ASSETS``) and the checkpoint's tokenizer / proce
 are the fallback when the assets are absent and the reference the regeneration is checked against. A request the
 current pipeline refuses (``campaign_request_rejection``) is not measured. REF2VA-M's two videos carry soundtracks, which
 the reference limits count as audio since #67999 (4 > 3), so its case loads the second video without one
-(``video_audio=[True, False]``); its logged layouts, with both soundtracks, are kept as a historical record
-(``HISTORICAL_LAYOUTS``).
+(``video_audio=[True, False]``); its layouts here are the pipeline's for that request (logged 2026-12-04), and the
+earlier both-soundtracks layouts are kept as data in ``HISTORICAL_LAYOUTS``.
 """
 
 from __future__ import annotations
@@ -45,15 +45,15 @@ class CampaignCase(NamedTuple):
 
 CAMPAIGN_CASES = [CampaignCase(name, seconds) for name in BENCH_CASES for seconds in BENCH_SECONDS]
 
-# (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8 (main of
-# 2026-11-30). The REF2VA-M entries are historical (both video soundtracks; see the module docstring).
+# (benchmark case, seconds) -> (prefix segments, target video grid), as the pipeline packed them on BH 4x8: main of
+# 2026-11-30, and REF2VA-M (video_audio=[True, False]) from this branch on 2026-12-04.
 LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int]]] = {
     ("REF2VA-L", 5): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 574), (37, 24, 42)),
     ("REF2VA-L", 10): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 970), (72, 24, 42)),
     ("REF2VA-L", 15): ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 1366), (107, 24, 42)),
-    ("REF2VA-M", 5): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 974), (37, 24, 42)),
-    ("REF2VA-M", 10): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1370), (72, 24, 42)),
-    ("REF2VA-M", 15): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1766), (107, 24, 42)),
+    ("REF2VA-M", 5): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 44352, 974), (37, 24, 42)),
+    ("REF2VA-M", 10): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 44352, 1370), (72, 24, 42)),
+    ("REF2VA-M", 15): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 44352, 1766), (107, 24, 42)),
     ("REF2VA-H", 5): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 87696, 1388), (37, 24, 42)),
     ("REF2VA-H", 10): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 1934), (72, 24, 42)),
     ("REF2VA-H", 15): ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330), (107, 24, 42)),
@@ -63,10 +63,13 @@ LOGGED_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int
 }  # fmt: skip
 
 
-# Cases whose logged layout no longer describes the request the case table builds, and why.
-HISTORICAL_LAYOUTS = {
-    "REF2VA-M": "logged with both video soundtracks (main of 2026-11-30); the case now sets video_audio=[True, False]",
-}
+# Earlier layouts of requests the case table has since changed, kept as data: REF2VA-M with both video soundtracks, as
+# the pipeline packed it on main of 2026-11-30, before #67999 counted soundtracks against the 3-audio limit.
+HISTORICAL_LAYOUTS: dict[tuple[str, int], tuple[tuple[int, ...], tuple[int, int, int]]] = {
+    ("REF2VA-M", 5): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 974), (37, 24, 42)),
+    ("REF2VA-M", 10): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1370), (72, 24, 42)),
+    ("REF2VA-M", 15): ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1766), (107, 24, 42)),
+}  # fmt: skip
 
 
 @lru_cache(maxsize=None)
