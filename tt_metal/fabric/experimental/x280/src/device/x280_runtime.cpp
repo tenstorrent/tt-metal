@@ -670,7 +670,7 @@ TranslatedCoord X280Runtime::virtual_core_from_logical_core(
     if (!scope.is_initialized()) {
         fail("cannot resolve coordinates: the MeshDevice scope is closed");
     }
-    auto* device = scope.get_device(chip);
+    auto* device = scope.is_local(chip) ? scope.get_view().get_device(chip) : nullptr;
     if (device == nullptr) {
         fail("cannot resolve coordinates: the scope has no local chip at the requested mesh coordinate");
     }

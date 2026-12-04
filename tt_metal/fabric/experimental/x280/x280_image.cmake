@@ -6,7 +6,10 @@
 #
 # GPP_CMD in tt_metal/hw/CMakeLists.txt is scoped to that directory, so the compiler path is
 # re-derived here by the same rule; hw/ has already fetched SFPI at configure time.
-if(TT_USE_SYSTEM_SFPI)
+set(X280_SFPI_BIN "" CACHE PATH "Override the SFPI compiler/bin directory used for X280 images")
+if(X280_SFPI_BIN)
+    set(_x280_sfpi_bin "${X280_SFPI_BIN}")
+elseif(TT_USE_SYSTEM_SFPI)
     set(_x280_sfpi_bin "/opt/tenstorrent/sfpi/compiler/bin")
 else()
     set(_x280_sfpi_bin "${PROJECT_SOURCE_DIR}/runtime/sfpi/compiler/bin")
