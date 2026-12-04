@@ -6,6 +6,8 @@
 extension_band     : one band-writer kernel role (in place: write-only, or read-modify-write) per DM RISC lane.
 new_storage_tiles  : reader (RISCV_1) + writer (RISCV_0); no compute kernel (pure data move).
 new_storage_rows   : rows reader (RISCV_1) + rows writer (RISCV_0).
+typecast           : the new_storage_tiles reader + writer on an identity walk with a copy compute kernel between
+                     them (bfloat8_b <-> bfloat16 casts of the bf8b round trip, Refinement 11).
 
 Every structural value comes from the host plan (g6_pad.py `make_plan`), the single source of truth for the
 block knobs. Per-core RT args hold only range start / count / buffer address / fill bits; the descriptor
@@ -25,6 +27,7 @@ CB_BAND_SLOTS = 3  # extension rmw: lane 0's tile slots
 CB_BAND_SLOTS_LANE1 = 4  # extension rmw: lane 1's tile slots
 CB_STAGING = 5  # new_storage_rows: the reader's realignment staging slot
 CB_PATCH_TILE = 6  # new_storage_tiles: page of the edge-patch value when it differs from c (single-core fp32 quirk)
+CB_CAST_OUT = 7  # typecast: tiles of the cast's output format (compute -> writer)
 
 # RT-arg indices that vary per call (patched on a cache hit).
 RT_ADDR = 0
@@ -328,4 +331,42 @@ def build_rows_descriptor(plan, input_tensor, output_tensor):
         writer_ct,
         writer_rt,
     )
+    return desc, (p_in, p_out)
+
+
+def build_typecast_descriptor(plan, input_tensor, output_tensor):
+    """typecast: every tile of the input read once (g6_pad_reader, identity walk), cast by a copy compute kernel
+    (unpack in the input's format, pack in the output's) and written once (g6_pad_writer, no fill / patch)."""
+    device = input_tensor.device()
+    all_cores, ranges, units_g1 = _new_storage_assignment(plan, device)
+    in_tile, out_tile = plan["tile_bytes"], plan["out_tile_bytes"]
+    block_tiles, depth = _blocking(plan, units_g1)
+    cbs = [
+        _cb(CB_FILL_TILE, out_tile, out_tile, output_tensor.dtype, all_cores),
+        _cb(CB_INPUT_TILES, depth * block_tiles * in_tile, in_tile, input_tensor.dtype, all_cores),
+        _cb(CB_CAST_OUT, depth * block_tiles * out_tile, out_tile, output_tensor.dtype, all_cores),
+    ]
+    geom = _geometry_ct(plan)
+    reader_ct = [CB_INPUT_TILES, in_tile, block_tiles, input_tensor.buffer_aligned_page_size(), 0]
+    reader_ct += geom + ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
+    writer_ct = [CB_FILL_TILE, CB_CAST_OUT, plan["elem_bytes"], out_tile, block_tiles, 0, 0]
+    writer_ct += [output_tensor.buffer_aligned_page_size(), plan["fill_seed_bytes"], 0, 0, int(plan["bfp8"])]
+    writer_ct += [CB_FILL_TILE]
+    writer_ct += geom + ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
+    reader_rt, writer_rt, p_in, p_out = _rt_args(plan, device, output_tensor, ranges, input_tensor, 0)
+    desc = _program(
+        plan, all_cores, cbs, "g6_pad_reader.cpp", reader_ct, reader_rt, "g6_pad_writer.cpp", writer_ct, writer_rt
+    )
+    compute_rt = ttnn.RuntimeArgs()
+    for c, _, cnt, _, _ in ranges:
+        compute_rt[c.x][c.y] = [-(-cnt // block_tiles) * block_tiles]  # nominal: the reader pushes whole blocks
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_pad_typecast_compute.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=[CB_INPUT_TILES, CB_CAST_OUT],
+        runtime_args=compute_rt,
+        config=ttnn.ComputeConfigDescriptor(),
+    )
+    # Reader / writer stay kernels 0 / 1 (the RT-arg patch indices); compute is kernel 2.
+    desc = ttnn.ProgramDescriptor(kernels=[desc.kernels[0], desc.kernels[1], compute], semaphores=[], cbs=cbs)
     return desc, (p_in, p_out)

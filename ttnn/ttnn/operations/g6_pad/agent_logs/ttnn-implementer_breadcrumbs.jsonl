@@ -2,3 +2,4 @@
 {"event":"test_run","result":"pass","detail":"unit 311 pass, golden 88/88, shim 0 refusals over ttnn pad tests; all 63 production cases faster than stock","ts":"2026-12-03T18:42:22+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_pad_ttnn_calls.py -k r9","detail":"9/9; shim run of 7 ttnn tests: all g6 outputs torch-exact, failures assert native internals","ts":"2026-12-03T19:07:45+01:00"}
 {"event":"test_run","refinement":10,"status":"pass","detail":"g6_pad unit dir 331 pass; shim test_pad.py 700 pass/6 fail (cache counts only)/7 xfail; subcoregrids 58/58; golden slices pass; vs_stock 0 losses","ts":"2026-12-03T22:34:18+01:00"}
+{"event":"test_run","refinement":11,"status":"pass","tests":["test_pad.py::test_pad_with_program_cache (shim) 8/8","test_pad.py -k bfloat8 (shim) 100 passed","test_g6_pad_bf8b_round_trip.py 9/9","test_g6_pad_ttnn_calls.py 121 passed"],"perf_us":{"stock":84.7,"round_trip":85.9,"direct":21.6},"ts":"2026-12-04T01:40:02+01:00"}

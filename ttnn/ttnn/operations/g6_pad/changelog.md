@@ -236,3 +236,39 @@
 - Tests added:
   - `test_g6_pad_ttnn_calls.py::test_g6_pad_r10_native_quirks`: 11 forms, bit-exact against native's verification entry, called as a reference by the test only.
   - `test_g6_pad_r9_failing_ttnn_forms`: references updated to the quirk semantics (`_r10_reference`).
+
+## Refinement 11 — g6_pad: bfloat8_b TILE pad compiles the three programs ttnn's test counts
+- Date: 2026-12-04
+- What was done:
+  - **Scenario check first.** No production scenario of the campaign pads a bfloat8_b tensor: `feature_spec.py` (`SCENARIOS`, `INPUTS`) has no bfloat8_b. So the change was allowed.
+  - **Which forms use three programs, and why.**
+    - A bfloat8_b TILE input (bfloat8_b is always TILE) padded with a nonzero `value` runs three g6_pad programs: cast bf8b→bf16, the bfloat16 pad, cast bf16→bf8b.
+    - That is ttnn.pad's own form, and `test_pad_with_program_cache` asserts `cache_entries_counter.total == 3` for it. The owner lifted the one-program rule for this form.
+    - With `value == 0` the test expects 1 entry on this arch (codegen pads the block-float tiles directly), so g6_pad keeps its single direct program there.
+    - Every other dtype and layout is unchanged: one program.
+    - No native op is called.
+  - Each program is cached in `_CACHE` and in the device program cache, and is hit by every later call.
+  - Knob `bf8b_round_trip` (default 1). Setting it to 0 brings back the one-program bf8b path (21.6 µs).
+  - Reused: `g6_pad_reader.cpp` / `g6_pad_writer.cpp` (identity walk, no fill or patch, writer on a new `cb_cast_out`), `_new_storage_assignment` / `_blocking` / `_rt_args` / `_program`, the plan knobs (block, depth, bank stagger), the `_CACHE` + RT-arg patch scheme, and the bf16 pad itself (a recursive `g6_pad` call with the resolved output memory config).
+  - Added: `g6_pad_typecast_compute.cpp`, a `compute_kernel_lib::copy` chain where unpack/pack in the CB formats is the cast. Also `build_typecast_descriptor`, `make_typecast_plan`, `_typecast` and `_bf8b_round_trip`.
+- Accuracy achieved:
+  - `[16,3,224,224]`: bit-exact against the quantised input plus the pad (tile-aligned, so the round trip is lossless).
+  - Partly padded face rows (`[1,1,45,70]`, `[2,3,64,96]` L1, rank-2 `[18,13]` through the bf16 view) are within rtol 0.05 / atol 0.05. Re-quantisation to a shared exponent, as native does.
+- Golden test progress: not affected (the golden suite has no bfloat8_b cell; no shared path changed for other dtypes).
+- ttnn tests with the shim:
+  - `test_pad_with_program_cache`: 8/8 pass, including `[TILE-BFLOAT8_B-value=1]`, which was `1 == 3` before.
+  - `test_pad.py -k "BFLOAT8 or bfloat8"`: 100 passed; 221 calls, 0 refused.
+  - That test is removed from `ttnn_unit_test_failures.txt`; 6 tests remain there.
+- Perf (real-time program profiler, second-and-later calls, `[16,3,224,224]` bf8b, value 1):
+
+  | Path | Total (µs) | Per program (µs) |
+  |---|---|---|
+  | stock ttnn.pad | 84.7 | 21.0 / 33.4 / 30.1 |
+  | g6_pad round trip | 85.9 | 20.4 / 35.8 / 29.7 |
+  | g6_pad direct (knob 0) | 21.6 | one program |
+
+  The round trip is +1.4%, on the noise band. Its casts tie or beat stock's; its bf16 pad stage is 2.4 µs slower. This is not a production scenario, and the 63 production scenarios are unaffected (no bf8b, code path unchanged).
+- Issues encountered: the Tracy wrapper is not available in this build, so device times were taken with the real-time program profiler, as in Refinements 4 and 10.
+- Tests added:
+  - `test_g6_pad_bf8b_round_trip.py`: 4 shapes × knob 0/1. It checks the 3 vs 1 program count across two calls and correctness against the quantised input, and that value 0 stays at one program.
+  - `test_g6_pad_ttnn_calls.py::test_g6_pad_r9_failing_ttnn_forms` now expects 3 programs for the bf8b value≠0 form.

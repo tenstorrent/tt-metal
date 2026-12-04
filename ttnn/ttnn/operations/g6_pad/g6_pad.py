@@ -31,6 +31,7 @@ from .g6_pad_program_descriptor import (
     build_extension_descriptor,
     build_new_storage_descriptor,
     build_rows_descriptor,
+    build_typecast_descriptor,
 )
 
 TILE = 32
@@ -179,6 +180,10 @@ KNOBS = {
     "row_chunk_bytes": 0,
     # new_storage_rows: smallest chunk the auto split will cut (per-unit NoC/handshake overhead floor).
     "min_row_chunk_bytes": 1024,
+    # bfloat8_b TILE input with a nonzero value (Refinement 11): 1 = three g6_pad programs, the way ttnn.pad
+    # does it and ttnn's test_pad_with_program_cache counts (cast to bfloat16, the pad, cast back);
+    # 0 = one program padding the block-float tiles directly (re-quantising partly padded face rows).
+    "bf8b_round_trip": 1,
 }
 
 DRAM_READ_ALIGN = 64  # Blackhole DRAM read alignment: every row-chunk offset / CB slot is a multiple
@@ -658,6 +663,30 @@ def finish_rows_plan(plan, input_tensor, output):
     return plan
 
 
+def make_typecast_plan(src, dst, knobs, sub_core_grids=None):
+    """Every tile of dst's padded tile grid read from the same tile of src (identity walk) -- the typecast
+    programs of the bfloat8_b round trip. Blocks / cores / stagger come from the same knobs as new_storage_tiles."""
+    plan = _common_plan(src, list(dst.shape), 0, knobs, sub_core_grids)
+    plan["split_mode"] = 0  # no fill-only units to balance
+    plan["regime"] = "typecast"
+    plan["bfp8"] = dst.dtype == ttnn.bfloat8_b  # the writer's (unused) fill page is in dst's format
+    plan["elem_bytes"] = _fill_granule(dst.dtype)
+    sp, dp = list(src.padded_shape), list(dst.padded_shape)
+    sH, sW = _hw(sp)
+    dH, dW = _hw(dp)
+    ext = list(dp[:-2]) + [dH // TILE, dW // TILE]
+    stride = _strides(list(sp[:-2]) + [sH // TILE, sW // TILE])
+    ext, in_ext, low, stride = _merge_dims(ext, list(ext), [0] * len(ext), stride, 2)
+    plan["geometry"] = _geometry(ext, in_ext, low, stride)
+    plan["tile_bytes"], plan["out_tile_bytes"] = _TILE_BYTES[src.dtype], _TILE_BYTES[dst.dtype]
+    plan["n_units"] = math.prod(ext)
+    depth = max(1, knobs["input_depth_blocks"])
+    per_tile = plan["tile_bytes"] + plan["out_tile_bytes"]
+    plan["block_tiles_cap"] = max(1, (L1_BUDGET_BYTES - plan["out_tile_bytes"]) // (depth * per_tile))
+    plan["ncores"] = min(plan["grid_cores"], max(1, -(-plan["n_units"] // max(1, knobs["min_units_per_core"]))))
+    return plan
+
+
 # ---------------------------------------------------------------------------
 # Program cache (BB-07): structure keyed by everything structural; per-call values patched into RT args on a hit.
 # ---------------------------------------------------------------------------
@@ -699,6 +728,39 @@ def _patch(desc, patches, addr, fill_bits, patch_bits=None):
 # ---------------------------------------------------------------------------
 
 
+def _typecast(src, dtype, memory_config, sub_core_grids, knobs):
+    """One g6_pad program: src cast tile by tile to dtype, same logical / padded shape, in memory_config."""
+    dst = ttnn.allocate_tensor_on_device(src.shape, dtype, ttnn.TILE_LAYOUT, src.device(), memory_config)
+    key = ("typecast",) + _cache_key("typecast", src, list(src.shape), (), memory_config, sub_core_grids, knobs)
+    key += (dtype, tuple(dst.padded_shape))
+    entry = _CACHE.get(key)
+    if entry is None:
+        plan = make_typecast_plan(src, dst, knobs, sub_core_grids)
+        desc, patches = build_typecast_descriptor(plan, src, dst)
+        entry = _CACHE[key] = (plan, desc, patches)
+    plan, desc, (patches_in, patches_out) = entry
+    _patch(desc, patches_in, src.buffer_address(), None)
+    _patch(desc, patches_out, dst.buffer_address(), None)
+    return ttnn.generic_op([src, dst], desc)
+
+
+def _bf8b_round_trip(input_tensor, pairs, value, use_multicore, memory_config, sub_core_grids, knobs):
+    """bfloat8_b TILE pad with a nonzero value as ttnn.pad runs it: three g6_pad programs -- cast to bfloat16, the
+    bfloat16 pad, cast back (Refinement 11). Each is its own cached program, hit by every later call."""
+    out_shape = [d + lo + hi for d, (lo, hi) in zip(list(input_tensor.shape), pairs)]
+    out_mc = _output_memory_config(input_tensor, out_shape, memory_config)
+    wide = _typecast(input_tensor, ttnn.bfloat16, input_tensor.memory_config(), sub_core_grids, knobs)
+    padded = g6_pad(
+        wide, pairs, value, use_multicore=use_multicore, memory_config=out_mc, sub_core_grids=sub_core_grids
+    )
+    out = _typecast(padded, ttnn.bfloat8_b, out_mc, sub_core_grids, knobs)
+    is_view = padded.buffer_address() == wide.buffer_address()  # the bfloat16 pad answered with a view of wide
+    ttnn.deallocate(wide)
+    if not is_view:
+        ttnn.deallocate(padded)
+    return out
+
+
 def g6_pad(input_tensor, *args, **kwargs):
     """The two call forms of ttnn.pad: g6_pad(input_tensor, padding, value, *, use_multicore, memory_config,
     sub_core_grids) and g6_pad(input_tensor, output_padded_shape, input_tensor_start, value, *, ...), any argument
@@ -716,6 +778,14 @@ def g6_pad(input_tensor, *args, **kwargs):
         return input_tensor
     dtype, layout = input_tensor.dtype, input_tensor.layout
     knobs = dict(KNOBS)
+    if (
+        dtype == ttnn.bfloat8_b
+        and value != 0
+        and knobs["bf8b_round_trip"]
+        and math.prod(out_shape) != 0
+        and math.prod(in_shape) != 0
+    ):
+        return _bf8b_round_trip(input_tensor, pairs, value, use_multicore, memory_config, sub_core_grids, knobs)
     pairs, quirk_bits = single_core_quirks(input_tensor, pairs, value, use_multicore)
     regime = select_regime(input_tensor, out_shape, pairs)
     exact_bits = fill_bits_of(value, dtype)

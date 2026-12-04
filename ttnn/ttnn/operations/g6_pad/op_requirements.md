@@ -5,7 +5,7 @@
 - **PyTorch Reference**: `torch.nn.functional.pad(x, flat, mode="constant", value=value)` with `flat` = the `(low, high)` pairs reversed and flattened (`eval/golden_tests/g6_pad/helpers.py::pytorch_g6_pad`).
 - **Import Path**: `from ttnn.operations.g6_pad import g6_pad`
 - **Function Signature**: `g6_pad(input_tensor: ttnn.Tensor, padding: Sequence[Sequence[int]], value: float | int = 0.0) -> ttnn.Tensor`. The `padding` pairs are aligned to the trailing dims, with `low == 0` and `high >= 0`.
-- **Storage classes**: `tile_padding_extension` (TILE, only dim -2 grows inside the last tile row) writes `c` in place and returns a metadata-only view. Every other call is `new_storage`: each output page is assembled once in L1 and written once. Exactly one device program per call.
+- **Storage classes**: `tile_padding_extension` (TILE, only dim -2 grows inside the last tile row) writes `c` in place and returns a metadata-only view. Every other call is `new_storage`: each output page is assembled once in L1 and written once. Exactly one device program per call, except a bfloat8_b pad with a nonzero value: three g6_pad programs (cast to bfloat16, the pad, cast back), as ttnn.pad runs it (Refinement 11; knob `bf8b_round_trip`).
 
 ## Phases
 
@@ -159,7 +159,7 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 - **No regressions.** 63/63 production scenarios are still faster than stock (worst 0.93), and the unit and golden slices are green.
 
 
-### [ ] Refinement 11 — g6_pad: bfloat8_b TILE pad compiles the three programs ttnn's test counts
+### [x] Refinement 11 — g6_pad: bfloat8_b TILE pad compiles the three programs ttnn's test counts
 
 **Type**: debug
 
@@ -168,3 +168,5 @@ Do not edit the tests, do not mock or patch ttnn internals, do not call native o
 **Task**: for bfloat8_b TILE input only, and only if no production scenario of the models pads a bfloat8_b TILE tensor (check the campaign's scenario files; if one does, stop and report it instead of changing it), make `g6_pad` run three of its OWN programs (bfloat8_b to bfloat16 cast, pad, cast back) so the program-cache count is 3 and every later call hits them. Every other dtype and layout keeps the single program. No call of native ops.
 
 **Done when**: that test passes with the shim; every other ttnn pad test that passes today still passes; the A/B against stock shows no production scenario slower; the changelog says which forms use three programs and why.
+
+**Outcome**: done. No production scenario pads a bfloat8_b tensor (golden `SCENARIOS` / `INPUTS` have no bfloat8_b). A bfloat8_b TILE pad with `value != 0` now runs three g6_pad programs: a typecast to bfloat16 (the shared reader and writer on an identity walk, with a `copy` compute kernel between them), the bfloat16 pad, and a typecast back. Each program is cached once and hit by every later call. `value == 0` keeps the single direct program, because ttnn's test expects 1 entry there on this arch. The target test passes with the shim. All 221 bf8b calls of test_pad.py are answered and 100 of those tests pass. On `[16,3,224,224]` the time is 85.9 µs, against stock's 84.7 µs and 21.6 µs for the direct program; the casts are 20.4 / 29.7 µs vs stock's 21.0 / 30.1. If more speed were wanted, the next step would be the bfloat16 pad stage: 35.8 vs stock's 33.4 µs, a block-knob tune of `[17,3,256,256]`. It was not done because this form is a test-only form, not a production one. `bf8b_round_trip = 0` brings back the 21.6 µs one-program path.

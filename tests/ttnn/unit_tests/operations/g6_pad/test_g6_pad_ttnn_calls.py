@@ -656,7 +656,12 @@ def test_g6_pad_r9_failing_ttnn_forms(device, case):
             assert torch.equal(got.float(), ref), f"[{name}] max diff vs torch {(got.float() - ref).abs().max()}"
         else:
             assert torch.equal(got, ref), f"[{name}] max diff vs torch {(got.double() - ref.double()).abs().max()}"
-        assert device.num_program_cache_entries() == 1, f"[{name}] call {i}: one program expected, cached once"
+        # Refinement 11: a bfloat8_b pad with a nonzero value runs ttnn.pad's three programs (cast to bfloat16, the
+        # pad, cast back), each cached once; every other form is one program.
+        n_programs = 3 if dtype == BF8 and value != 0 else 1
+        assert (
+            device.num_program_cache_entries() == n_programs
+        ), f"[{name}] call {i}: {n_programs} program(s) expected, cached once"
 
 
 # --- Refinement 10: ttnn.pad's own quirks that g6_pad reproduces, pinned bit for bit against native -------------
