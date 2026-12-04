@@ -1115,11 +1115,12 @@ def test_moe_r2_step_time(mesh_device):
 
         import re
 
-        mrs = re.search(r"rs(t?)(?:p(\d+))?$", name) if "ring" in name or name.startswith("r2rs") else None
-        rsmod.RS["on"] = mrs is not None  # "...rs[t][p<parts>]": t = tile output, p = parts per direction
+        mrs = re.search(r"rs(t?)(?:p(\d+))?(?:k(\d+))?$", name) if "ring" in name or name.startswith("r2rs") else None
+        rsmod.RS["on"] = mrs is not None  # "...rs[t][p<parts>][k<send_k>]": t = tile output, parts per direction
         if mrs:
             rsmod.RS["tile"] = 1 if mrs.group(1) else 0
             rsmod.RS["parts"] = int(mrs.group(2)) if mrs.group(2) else 4
+            rsmod.RS["send_k"] = int(mrs.group(3)) if mrs.group(3) else 2
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
