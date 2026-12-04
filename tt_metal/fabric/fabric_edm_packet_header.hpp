@@ -1297,6 +1297,50 @@ struct get_max_num_hops<UDMHybridMeshPacketHeader> {
     static constexpr uint32_t value = get_max_num_hops<HybridMeshPacketHeader>::value;
 };
 
+// Yukon (AllToAll) pull packet header. A worker publishes it header-only; the router on the DE core reads
+// src_l1_address/transaction_id/src_noc_* to DMA the payload out of the worker's L1, and peer_mask names the
+// destination chips directly (nothing forwards, so there is no route and no route index).
+//
+// Layout (64B), sharing the first 44B with PacketHeaderBase:
+//   0   command_fields      (40B)
+//   40  payload_size_bytes  (2B)
+//   42  noc_send_type       (1B)
+//   43  flags               (1B; the byte PacketHeaderBase names src_ch_id, unused by Yukon -- see flags())
+//   44  peer_mask           (4B)
+//   48  src_l1_address      (4B)
+//   52  transaction_id      (1B)
+//   53  src_noc_x           (1B)
+//   54  src_noc_y           (1B)
+//   55  padding             (9B)
+// NOLINTBEGIN(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+struct YukonPacketHeader : public PacketHeaderBase<YukonPacketHeader> {
+    uint32_t peer_mask;
+    uint32_t src_l1_address;
+    uint8_t transaction_id;
+    uint8_t src_noc_x;
+    uint8_t src_noc_y;
+    uint8_t padding0[9];
+
+    // Yukon has no EDM channel hop to record a source channel for, so the base's src_ch_id byte carries flags.
+    volatile uint8_t& flags() volatile { return this->src_ch_id; }
+
+    void to_chip_peer_multicast_impl(uint32_t mask) volatile { this->peer_mask = mask; }
+} __attribute__((packed, aligned(16)));
+// NOLINTEND(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+
+// The common prefix lives in PacketHeaderBase, so the type is not standard-layout; the offsets are still fixed
+// by the packed layout and are checked here.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(sizeof(YukonPacketHeader) == 64, "YukonPacketHeader must be 64B");
+static_assert(alignof(YukonPacketHeader) == 16, "YukonPacketHeader must be 16B aligned");
+static_assert(offsetof(YukonPacketHeader, peer_mask) == 44, "peer_mask must follow the 44B common prefix");
+static_assert(offsetof(YukonPacketHeader, src_l1_address) == 48, "src_l1_address offset");
+static_assert(offsetof(YukonPacketHeader, transaction_id) == 52, "transaction_id offset");
+static_assert(offsetof(YukonPacketHeader, src_noc_x) == 53, "src_noc_x offset");
+static_assert(offsetof(YukonPacketHeader, src_noc_y) == 54, "src_noc_y offset");
+#pragma GCC diagnostic pop
+
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
 

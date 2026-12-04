@@ -1226,6 +1226,55 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
 
 // clang-format off
 /**
+ * Pull multicast unicast write (stateful): publishes a header-only request. The DE copies the payload out of
+ * `src_l1_address` itself, so no payload is sent from here. Updates only the fields selected by UpdateMask, stamps
+ * the pull fields (source L1 address, transaction id, source NoC x/y), and publishes the 64B Yukon header.
+ *
+ * Return value: None
+ *
+ * | Argument                   | Description                             | Type                                      | Required |
+ * |----------------------------|-----------------------------------------|-------------------------------------------|----------|
+ * | client_interface           | Fabric sender to publish through        | WorkerToFabricEdmSender*                  | True     |
+ * | packet_header              | Pre-built Yukon header (peer_mask set)  | volatile YukonPacketHeader*               | True     |
+ * | src_l1_address             | Worker L1 address the DE reads from     | uint32_t                                  | True     |
+ * | transaction_id             | Source-read completion transaction id   | uint8_t                                   | True     |
+ * | noc_unicast_command_header | Destination NOC command header          | tt::tt_fabric::NocUnicastCommandHeader    | False    |
+ * | size_bytes                 | Payload size override if masked         | uint32_t                                  | False    |
+ */
+// clang-format on
+template <UnicastWriteUpdateMask UpdateMask = UnicastWriteUpdateMask::None, typename CommandHeaderT = std::nullptr_t>
+FORCE_INLINE void fabric_pull_multicast_noc_unicast_write_with_state(
+    tt::tt_fabric::WorkerToFabricEdmSender* client_interface,
+    volatile tt::tt_fabric::YukonPacketHeader* packet_header,
+    uint32_t src_l1_address,
+    uint8_t transaction_id,
+    CommandHeaderT noc_unicast_command_header = nullptr,
+    uint32_t size_bytes = 0) {
+    // The EDM slot layout and the publish path are sized by PACKET_HEADER_TYPE, so the Yukon header must match it.
+    static_assert(
+        sizeof(tt::tt_fabric::YukonPacketHeader) == sizeof(PACKET_HEADER_TYPE),
+        "YukonPacketHeader must be the same size as PACKET_HEADER_TYPE to publish through the EDM sender");
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr)) {
+        auto comps = get_noc_address_components(noc_unicast_command_header.noc_address);
+        packet_header->command_fields.unicast_write.noc_address =
+            safe_get_noc_addr(comps.first.x, comps.first.y, comps.second, edm_to_local_chip_noc);
+    }
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
+        packet_header->payload_size_bytes = static_cast<uint16_t>(size_bytes);
+    }
+    packet_header->src_l1_address = src_l1_address;
+    packet_header->transaction_id = transaction_id;
+    packet_header->src_noc_x = my_x[edm_to_local_chip_noc];
+    packet_header->src_noc_y = my_y[edm_to_local_chip_noc];
+
+    client_interface->wait_for_empty_write_slot();
+    // Header only: payload_size_bytes tells the router how much to pull, nothing rides along.
+    client_interface->send_payload_flush_non_blocking_from_address(
+        (uint32_t)packet_header, sizeof(tt::tt_fabric::YukonPacketHeader));
+}
+
+// clang-format off
+/**
  * Multicast unicast write (stateful, route variant): updates only fields selected by UpdateMask for all headers.
  *
  * Return value: None

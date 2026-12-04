@@ -92,11 +92,19 @@ struct FabricMcastRouteArgs {
     bool include_self = false;
 };
 
+// AllToAll requests carry the 64B Yukon header; the forwarding topologies keep
+// the routed PACKET_HEADER_TYPE.
+template <tt::tt_fabric::Topology topology>
+using FabricPacketHeader = std::conditional_t<
+    topology == tt::tt_fabric::Topology::AllToAll,
+    tt::tt_fabric::YukonPacketHeader,
+    PACKET_HEADER_TYPE>;
+
 // A pointer to the caller's request set, sized for this topology. The set lives
 // in the worker's scratchpad, so the worker owns the storage and its lifetime.
 template <tt::tt_fabric::Topology topology>
 using FabricRequestRef =
-    volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, tt::tt_fabric::fabric_max_routes<topology>>*;
+    volatile tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<topology>, tt::tt_fabric::fabric_max_routes<topology>>*;
 
 // A header-only request makes the local DE copy one payload page out of worker
 // L1 and forward the normal header+payload packet. Nothing is opened: link
@@ -135,9 +143,9 @@ public:
     // size_bytes is the caller's: a partially filled entry sends only what it
     // holds. with_state patches PayloadSize on every call, so a short send
     // costs nothing extra.
-    template <uint32_t MaxRoutes>
+    template <typename PacketHeader, uint32_t MaxRoutes>
     void async_write_multicast_with_state(
-        volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, MaxRoutes>* request,
+        volatile tt::tt_fabric::FabricPullRequestSet<PacketHeader, MaxRoutes>* request,
         FabricDataflowBuffer& payload,
         uint64_t remote_noc_address,
         uint32_t size_bytes) {
@@ -247,7 +255,8 @@ private:
     static constexpr uint8_t kNoChannel = 0xff;
 
     template <tt::tt_fabric::Topology topology>
-    static void set_mcast_range(volatile PACKET_HEADER_TYPE* packet_header, const McastRoute<topology>& route) {
+    static void set_mcast_range(
+        volatile FabricPacketHeader<topology>* packet_header, const McastRoute<topology>& route) {
         if constexpr (tt::tt_fabric::is_2D_topology(topology)) {
             fabric_set_mcast_route(
                 packet_header,
