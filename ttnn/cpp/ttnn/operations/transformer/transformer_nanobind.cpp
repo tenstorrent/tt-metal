@@ -60,7 +60,6 @@ void py_module(nb::module_& mod) {
         .def_rw("matmul_math_fidelity", &SDPAProgramConfig::matmul_math_fidelity)
         .def_rw("segmented_accumulation", &SDPAProgramConfig::segmented_accumulation)
         .def_rw("min_blocked_pack_tiles", &SDPAProgramConfig::min_blocked_pack_tiles)
-        .def_rw("interleave_pv", &SDPAProgramConfig::interleave_pv)
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "

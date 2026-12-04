@@ -88,12 +88,10 @@ def test_ring_sdpa_variants(mesh_device):
         qa = int(os.environ.get("A59_Q", qa))
         pc, compute, off = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=k_chunk, reserve="row",
                                       worker=(wa, g.y - 1) if wa else None, extra=bool(extra),
-                                      ccl_cores=2 * links,
-                                      interleave_pv=os.environ.get("A59_IL", "0") == "1")  # fmt: skip
+                                      ccl_cores=2 * links)  # fmt: skip
         if os.environ.get("A59_PACK"):
             pc.min_blocked_pack_tiles = int(os.environ["A59_PACK"])
-        return pc, compute, off, (f"q{qa} k{k_chunk} w{wa} extra{extra} il{int(pc.interleave_pv)} "
-                                  f"pack{pc.min_blocked_pack_tiles} links{links}")  # fmt: skip
+        return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} pack{pc.min_blocked_pack_tiles} links{links}"
 
     ccl = None
     pc, compute, off, desc = make_config()
@@ -211,11 +209,9 @@ def test_step_ab_sdpa_extra(mesh_device):
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
     pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
 
-    on_flags = os.environ.get("A59_STEP_ON", "extra").split(",")  # "on" = these: extra (cores), il (P@V interleave)
-
     def set_extra(on):
         for a in attns:
-            a.sdpa_extra, a.sdpa_interleave, a._sdpa_configs = on and "extra" in on_flags, on and "il" in on_flags, {}
+            a.sdpa_extra, a._sdpa_configs = on, {}
 
     def step():
         t0 = time.time()
@@ -243,7 +239,7 @@ def test_step_ab_sdpa_extra(mesh_device):
             model.trace = False
             model.release_trace()
         if on:
-            res["configs"] = {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.sub_core_grids), pc.interleave_pv]
+            res["configs"] = {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.sub_core_grids)]
                               for r, (pc, _) in attns[0]._sdpa_configs.items()}  # fmt: skip
         logger.info(f"A59 STEP AB partial {json.dumps(res, default=str)}")
     set_extra(False)
