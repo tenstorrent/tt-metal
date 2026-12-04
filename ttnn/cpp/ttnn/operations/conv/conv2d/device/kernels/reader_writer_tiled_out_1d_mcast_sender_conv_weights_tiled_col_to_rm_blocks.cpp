@@ -163,6 +163,7 @@ void kernel_main() {
                     reader_offset += window_outer_offset;
                 } else {
                     read_sticks_activation_reuse<
+                        dilation_w,
                         coalesced_read_bytes,
                         kernel_w_num_reads,
                         conv_act_c_read_bytes,

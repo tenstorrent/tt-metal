@@ -188,6 +188,7 @@ FORCE_INLINE void load_next_segment(
 
 // kernel_w_num_reads is the number of coalesced_read_bytes reads that make up one kernel row.
 template <
+    uint32_t dilation_w,
     uint32_t coalesced_read_bytes,
     uint32_t kernel_w_num_reads,
     uint32_t conv_act_c_read_bytes,
@@ -213,6 +214,8 @@ FORCE_INLINE void read_sticks_activation_reuse(
     uint32_t& l1_write_addr_act,
     uint32_t& reader_idx,
     uint32_t cb_start_addr) {
+    static_assert(
+        dilation_w == 1, "Activation reuse reads each kernel row as contiguous sticks, which needs dilation_w == 1");
     constexpr uint32_t image_width_padded_to_tile = image_width_tiles * tt::constants::TILE_HEIGHT;
     constexpr bool output_image_width_full_tile = output_image_width == image_width_padded_to_tile;
     constexpr uint32_t reuse_outer = window_outer - 1;

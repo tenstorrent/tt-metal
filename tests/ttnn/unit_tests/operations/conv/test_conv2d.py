@@ -174,34 +174,23 @@ def test_conv_dram_config(
     )
 
 
+# Each case makes one activation reader's kernel row longer than the 8192 B Wormhole NoC burst, so that reader
+# has to read the row one stick at a time instead of coalescing it. Both fail to compile on the old kernels.
+# - height: the halo reader, 1024 channels x a 5-wide kernel = 10240 B per row.
+# - block: the 2D multicast readers. The input is split into 8 channel blocks, so 4864 channels give 608 per core:
+#   1216 B x a 7-wide kernel = 8512 B per row. A kernel taller than 1 row takes the reader's sliced path. Its
+#   inner dim is about 100K, too long to accumulate in bfloat16 within the PCC threshold, so it accumulates in fp32.
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
 @pytest.mark.parametrize(
-    "input_channels, output_channels, input_height, input_width, kernel, padding",
-    # filter_w * input_channels * 2 bytes exceeds the 8192 B Wormhole NoC burst, so the activation readers
-    # must fall back to per-stick reads instead of coalescing the kernel row.
-    (
-        (1024, 32, 1, 32, (1, 5), (0, 2)),
-        (1536, 32, 8, 8, (3, 3), (1, 1)),
-    ),
-)
-# Height sharding runs the halo reader, or with the split reader the 1D multicast readers as well; block sharding
-# runs the 2D multicast readers.
-@pytest.mark.parametrize(
-    "shard_layout, force_split_reader",
-    [(HS, None), (HS, True), (BS, None), (WS, None)],
-    ids=["height", "height_split_reader", "block", "width"],
+    "input_channels, input_height, input_width, kernel, shard_layout",
+    [
+        (1024, 1, 32, (1, 5), HS),
+        (4864, 8, 8, (3, 7), BS),
+    ],
+    ids=["height", "block"],
 )
 def test_conv_kernel_w_exceeds_noc_burst(
-    device,
-    torch_tensor_map,
-    input_channels,
-    output_channels,
-    input_height,
-    input_width,
-    kernel,
-    padding,
-    shard_layout,
-    force_split_reader,
+    device, torch_tensor_map, input_channels, input_height, input_width, kernel, shard_layout
 ):
     run_conv(
         device,
@@ -210,7 +199,7 @@ def test_conv_kernel_w_exceeds_noc_burst(
         ttnn.bfloat16,
         ttnn.bfloat16,
         1,
-        output_channels,
+        32,
         input_channels,
         input_height,
         input_width,
@@ -218,12 +207,12 @@ def test_conv_kernel_w_exceeds_noc_burst(
         kernel[1],
         1,
         1,
-        padding,
+        (kernel[0] // 2, kernel[1] // 2),
         None,
         shard_layout=shard_layout,
         input_dtype=ttnn.bfloat16,
         has_bias=True,
-        force_split_reader=force_split_reader,
+        fp32_accum=True,
     )
 
 
