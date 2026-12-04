@@ -18,11 +18,13 @@ BOX_ATOL = 0.05
 SCORE_ATOL = 1e-2
 
 
-def reference_candidates(logits, deltas, anchors, topk_candidates, image_size):
+def reference_candidates(logits, deltas, anchors, topk_candidates, image_size, bbox_xform_clip=None):
     """torchvision's per-level selection and decoding of the head outputs ``logits`` [1, A, 91] and
     ``deltas`` [1, A, 4], without the score threshold: per level, boxes [k, 4], scores [k] and
-    labels [k], best first."""
+    labels [k], best first. ``bbox_xform_clip`` replaces the BoxCoder's clamp of the size deltas."""
     box_coder = det_utils.BoxCoder(weights=(1.0, 1.0, 1.0, 1.0))
+    if bbox_xform_clip is not None:
+        box_coder.bbox_xform_clip = bbox_xform_clip
     boxes, scores, labels = [], [], []
     start = 0
     for level_anchors in anchors:

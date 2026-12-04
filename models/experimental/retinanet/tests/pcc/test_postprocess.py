@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
+import math
 
 import torch
 import ttnn
@@ -30,6 +31,9 @@ NUM_HIGH_LOGITS = 1200
 LOW_LOGIT = -8.0
 # Every this many anchors gets width and height deltas above torchvision's clamp.
 CLAMPED_ANCHOR_STRIDE = 10
+# The clamped anchors' boxes are moved so their bottom-right corner lands here, inside the image;
+# without the clamp it would land far outside and clip to the image's edge.
+CLAMPED_CORNER = 0.5 * IMAGE_SIZE
 
 
 def torchvision_retinanet():
@@ -37,10 +41,13 @@ def torchvision_retinanet():
     return retinanet_resnet50_fpn_v2(weights=None, weights_backbone=None).eval()
 
 
-def synthetic_head_outputs(anchors_per_level, score_thresh, seed=0):
-    """Head outputs whose top-k has no ties in bfloat16, as bfloat16-valued float32 tensors. No
-    high logit's score is within 2 * SCORE_ATOL of ``score_thresh``, so device and host agree on
-    which candidates pass it; some anchors' size deltas exceed the clamp."""
+def synthetic_head_outputs(anchors, score_thresh, seed=0):
+    """Head outputs for the per-level ``anchors`` whose top-k has no ties in bfloat16, as
+    bfloat16-valued float32 tensors. No high logit's score is within 2 * SCORE_ATOL of
+    ``score_thresh``, so device and host agree on which candidates pass it. Some anchors' size
+    deltas exceed the clamp, with center deltas that put their clamped box's bottom-right corner
+    at CLAMPED_CORNER, so the clamp changes their clipped boxes."""
+    anchors_per_level = [len(level) for level in anchors]
     generator = torch.Generator().manual_seed(seed)
     distinct = torch.linspace(-4.0, 4.0, 100000).to(torch.bfloat16).unique().float()
     distinct = distinct[(torch.sigmoid(distinct) - score_thresh).abs() > 2 * SCORE_ATOL]
@@ -54,6 +61,11 @@ def synthetic_head_outputs(anchors_per_level, score_thresh, seed=0):
     total = sum(anchors_per_level)
     deltas = 0.5 * torch.randn(1, total, 4, generator=generator)
     deltas[0, ::CLAMPED_ANCHOR_STRIDE, 2:] = BBOX_XFORM_CLIP + 1.0
+    all_anchors = torch.cat(anchors)[::CLAMPED_ANCHOR_STRIDE]
+    sizes = all_anchors[:, 2:] - all_anchors[:, :2]
+    centers = all_anchors[:, :2] + 0.5 * sizes
+    clamped_half_sizes = 0.5 * math.exp(BBOX_XFORM_CLIP) * sizes
+    deltas[0, ::CLAMPED_ANCHOR_STRIDE, :2] = (CLAMPED_CORNER - clamped_half_sizes - centers) / sizes
     return torch.cat(logits, dim=1), deltas.to(torch.bfloat16).float()
 
 
@@ -78,12 +90,18 @@ def test_detection_decoder(device):
     image_size = (IMAGE_SIZE, IMAGE_SIZE)
     anchors = retinanet_anchors(image_size)
     retinanet = torchvision_retinanet()
-    logits, deltas = synthetic_head_outputs([len(level) for level in anchors], retinanet.score_thresh)
+    logits, deltas = synthetic_head_outputs(anchors, retinanet.score_thresh)
 
     decoder = TTDetectionDecoder(device, image_size, topk_candidates=retinanet.topk_candidates)
     tt_boxes, tt_scores, tt_labels = decoder(to_device(logits, device), to_device(deltas, device))
 
     reference = reference_candidates(logits, deltas, anchors, retinanet.topk_candidates, image_size)
+    # The clamp must show in the reference boxes, or the check would pass without it.
+    unclamped = reference_candidates(
+        logits, deltas, anchors, retinanet.topk_candidates, image_size, bbox_xform_clip=math.inf
+    )
+    clamp_effect = max((boxes - free).abs().max().item() for boxes, free in zip(reference[0], unclamped[0]))
+    assert clamp_effect > 100 * BOX_ATOL, f"The clamp moves no candidate box by more than {clamp_effect} px"
     candidates = device_candidates(tt_boxes, tt_scores, tt_labels)
     for level, (boxes, scores, labels, ref_boxes, ref_scores, ref_labels) in enumerate(zip(*candidates, *reference)):
         box_error = (boxes - ref_boxes).abs().max().item()

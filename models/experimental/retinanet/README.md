@@ -1,7 +1,7 @@
 # RetinaNet
 
 ## Platforms:
-    Blackhole (P100)
+    Wormhole (N150), Blackhole (P100)
 
 ## Introduction
 This directory runs torchvision's RetinaNet (`retinanet_resnet50_fpn_v2`) on device: the
@@ -32,11 +32,15 @@ The annotated result is written to `result.jpg` in `--output`, which defaults to
 
 ## Performance
 
-- Device kernel throughput at batch 1, measured over `tests/pcc/test_retinanet.py`:
+- Device kernel throughput at batch 1, measured over the second forward of
+  `tests/pcc/test_retinanet.py` (the first one prepares the conv weights):
 
 ```sh
 pytest models/experimental/retinanet/tests/perf/test_perf.py
 ```
+- Blackhole P100, full grid: 29.1 FPS (34.3 ms of device kernel time per image). The backbone and
+  heads take about 12 ms of that and the device box decoding about 22 ms, most of it in the
+  gathers of the selected anchors.
 
 ## Testing
 
@@ -50,13 +54,15 @@ pytest --disable-warnings models/experimental/retinanet/tests/pcc
   - Backbone: `test_resnet50_stem.py`, `test_resnet50_bottleneck.py` (every bottleneck of every
     stage), `test_resnet50_fpn.py` and `test_resnet50_backbone.py` for the five pyramid levels.
   - Heads: `test_classificationhead.py` and `test_regressionhead.py`, on random features of the
-    five pyramid levels' shapes.
+    five pyramid levels' shapes, with a PCC per level, over two forwards: the first prepares each
+    level's conv weights, the second runs on them.
   - Postprocessing: `test_postprocess.py` checks the device's candidates against torchvision's
     selection and box decoding, and the host's detections against torchvision's
     `postprocess_detections`, on random head outputs.
-- `test_retinanet.py` runs the whole model and checks the five pyramid levels and both head
-  outputs, and the device's candidates on those head outputs against torchvision's selection and
-  box decoding of them. Run it independently with:
+- `test_retinanet.py` runs the whole model twice and checks the five pyramid levels and both head
+  outputs per level, the device's candidates on those head outputs against torchvision's selection
+  and box decoding of them, and each level's best candidate scores against the reference model's.
+  Run it independently with:
 
 ```sh
 pytest --disable-warnings models/experimental/retinanet/tests/pcc/test_retinanet.py

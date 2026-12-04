@@ -8,9 +8,9 @@ from loguru import logger
 from torchvision.models.detection import retinanet_resnet50_fpn_v2, RetinaNet_ResNet50_FPN_V2_Weights
 
 from models.experimental.retinanet.num_layers import load_reduced
+from models.experimental.retinanet.tests.pcc.head_levels import check_pcc_per_level
 from models.experimental.retinanet.tt.custom_preprocessor import preprocess_regression_head_parameters
 from models.experimental.retinanet.tt.tt_regression_head import ttnn_retinanet_regression_head
-from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
@@ -38,44 +38,41 @@ def test_regression_head(device, pcc, reset_seeds):
     with torch.no_grad():
         torch_output = regression_head(torch_features)
 
-    # Convert to TTNN (NHWC format) - convert all features to device
-    ttnn_features = [
-        ttnn.from_torch(
-            feature.permute(0, 2, 3, 1),
-            device=device,
-            layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        for feature in torch_features
-    ]
+    def device_features():
+        return [
+            ttnn.from_torch(
+                feature.permute(0, 2, 3, 1),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for feature in torch_features
+        ]
+
     model_config = {
         "MATH_FIDELITY": ttnn.MathFidelity.HiFi4,
         "WEIGHTS_DTYPE": ttnn.bfloat16,
         "ACTIVATIONS_DTYPE": ttnn.bfloat16,
     }
-    # Create TTNN parameters
     ttnn_parameters = preprocess_regression_head_parameters(
         torch_head=regression_head, device=device, mesh_mapper=None, model_config=model_config
     )
 
-    # TTNN forward pass
-    ttnn_output = ttnn_retinanet_regression_head(
-        feature_maps=ttnn_features,
-        parameters=ttnn_parameters,
-        device=device,
-        in_channels=in_channels,
-        num_anchors=num_anchors,
-        batch_size=batch_size,
-        input_shapes=input_shapes,
-        model_config=model_config,
-        optimization_profile="optimized",
-    )
-
-    # Convert back to PyTorch for comparison
-    ttnn_output_torch = ttnn.to_torch(ttnn_output)
-
-    # Assert PCC
-    passed, pcc_msg = assert_with_pcc(torch_output, ttnn_output_torch, pcc=pcc)
-    logger.info(f"Regression Head PCC: {pcc_msg}")
-    assert passed, f"PCC test failed: {pcc_msg}"
+    # The first forward prepares each level's conv weights; the second runs on the prepared ones.
+    for forward in range(2):
+        ttnn_output = ttnn_retinanet_regression_head(
+            feature_maps=device_features(),
+            parameters=ttnn_parameters,
+            device=device,
+            in_channels=in_channels,
+            num_anchors=num_anchors,
+            batch_size=batch_size,
+            input_shapes=input_shapes,
+            model_config=model_config,
+            optimization_profile="optimized",
+        )
+        results = check_pcc_per_level(torch_output, ttnn.to_torch(ttnn_output), input_shapes, num_anchors, pcc)
+        for level, (_, message) in enumerate(results):
+            logger.info(f"Regression head, forward {forward}, level {level}: PCC {message}")
+        assert all(passed for passed, _ in results), f"Regression head, forward {forward}: {[m for _, m in results]}"
