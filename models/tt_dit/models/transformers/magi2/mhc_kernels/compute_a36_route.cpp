@@ -132,7 +132,15 @@ void kernel_main() {
                 add_binary_tile(D_ACC, D_A, D_ACC);
             }
         }
+#if RT_MODE == 3
+        // a68: ttnn.sum(dim=-1)'s own fp32 path (reduce_multi_core_w, use_sfpu_fp32_sum): the running sum above
+        // (tile 0, then + tile c, c = 1 .. ET - 1, the same add_binary_tile order), then sfpu_reduce ROW SUM
+        // (column 0 = the row sums). Bit-identical to route_probs + ttnn.sum + ttnn.clamp + route_divide.
+        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(D_ACC, 1, 1);
+#else
         fold_lanes();
+#endif
         clamp_tile_init();
         clamp_tile(D_ACC, MIN_BITS, MAX_BITS);
         tile_regs_commit();
