@@ -1732,6 +1732,7 @@ def test_refiner_attn_bench(mesh_device):
             if side_on:
                 from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
+                om.SIDE_CFG["ag"] = var.get("sag", "1") == "1"  # a63: side gathers by ttnn.all_gather (1) / CCL manager
                 brk = var.get("brk") == "1"  # a63: synchronized time of each part (side inputs, op, merge)
                 parts: dict = {}
 
@@ -1758,11 +1759,16 @@ def test_refiner_attn_bench(mesh_device):
             out, merged = call()
             ttnn.synchronize_device(mesh_device)
             times = []
+            side_drift = 0.0
             for _ in range(int(var.get("reps", 3))):
                 t0 = time.time()
                 o2, m2 = call()
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t0)
+                if m2 is not None and merged is not None:  # a63: every call's merged rows as the first's
+                    d = (ttnn.to_torch(ttnn.get_device_tensors(m2)[0]).float()
+                         - ttnn.to_torch(ttnn.get_device_tensors(merged)[0]).float()).abs().max()  # fmt: skip
+                    side_drift = max(side_drift, float(d))
                 ttnn.deallocate(o2)
                 if m2 is not None:
                     ttnn.deallocate(m2)
@@ -1777,6 +1783,8 @@ def test_refiner_attn_bench(mesh_device):
             res = {"variant": tag, "kc": kc, "bps": rows.bps, "ms": [round(1000 * t, 1) for t in times]}
             if side_on and parts:
                 res["parts_ms"] = parts
+            if side_on:
+                res["side_drift"] = side_drift
             ref = refs.get(tx)
             if ref is None:
                 refs[tx] = y

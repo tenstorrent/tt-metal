@@ -578,6 +578,17 @@ def program_config_scale(q: ttnn.Tensor) -> float:
 
 # a63: side-query buffers per (device, shape): side_out / side_stats are written by the op, then gathered.
 _SIDE_POOL: dict = {}
+# a63: the side gathers by ttnn.all_gather (own semaphores and output) or the CCL manager's async op
+SIDE_CFG = {"ag": os.environ.get("MAGI2_RF_SIDE_AG", "1") == "1"}
+
+
+def _side_gather(ccl_manager, x: ttnn.Tensor, dim: int, axis: int) -> ttnn.Tensor:
+    from .layers_magi2 import all_gather
+
+    if SIDE_CFG["ag"]:
+        return ttnn.all_gather(x, dim, cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               num_links=ccl_manager.num_links, topology=ccl_manager.topology)  # fmt: skip
+    return all_gather(ccl_manager, x, dim=dim, mesh_axis=axis)
 
 
 def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
@@ -593,7 +604,7 @@ def side_inputs(q: ttnn.Tensor, side: dict, ccl_manager, sp_axis: int) -> dict:
     if len(parts) > 1:
         for t in parts:
             ttnn.deallocate(t)
-    g = all_gather(ccl_manager, sq, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D], shard-major
+    g = _side_gather(ccl_manager, sq, 1, sp_axis)  # [1, sp * H, Ts, D], shard-major
     ttnn.deallocate(sq)
     s = side["shard"]
     ts = len(loc) * B
@@ -616,8 +627,8 @@ def side_merge(side_out: ttnn.Tensor, side_stats: ttnn.Tensor, ccl_manager, sp_a
     from .layers_magi2 import all_gather
 
     H, ts, D = side_out.shape[1], side_out.shape[2], side_out.shape[3]
-    go = all_gather(ccl_manager, side_out, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D]
-    gs = all_gather(ccl_manager, side_stats, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, 64]
+    go = _side_gather(ccl_manager, side_out, 1, sp_axis)  # [1, sp * H, Ts, D]
+    gs = _side_gather(ccl_manager, side_stats, 1, sp_axis)  # [1, sp * H, Ts, 64]
     sp = go.shape[1] // H
     go = ttnn.reshape(go, [sp, H, ts, D])
     gs = ttnn.typecast(ttnn.reshape(gs, [sp, H, ts, 2 * TILE]), ttnn.float32)
@@ -654,7 +665,7 @@ def side_write(out_concat: ttnn.Tensor, merged: ttnn.Tensor, side: dict, layout,
     shape = tuple(dev.shape)
     sp_axis, tp_axis = layout.sp_axis, 1 - layout.sp_axis
     if rows:
-        g = all_gather(layout.ccl_manager, merged, dim=1, mesh_axis=tp_axis)  # [1, tp * H, Ts, D]
+        g = _side_gather(layout.ccl_manager, merged, 1, tp_axis)  # [1, tp * H, Ts, D]
         m2 = ttnn.experimental.nlp_concat_heads(g)  # [1, 1, Ts, tp * H * D]
         ttnn.deallocate(g)
     else:
