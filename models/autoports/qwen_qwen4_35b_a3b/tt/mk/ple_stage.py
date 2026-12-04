@@ -127,20 +127,19 @@ class _Glue(Stage):
         rank = {c: i for i, c in enumerate(pl.workers)}
         wxy = [v for c in pl.workers for v in b.noc_xy(c)]
         rxy = [v for c in pl.stream.cores for v in b.noc_xy(c)]
-        ax, ay = b.noc_xy(pl.workers[0])
         ct = list(ttnn.TensorAccessorArgs(pl.state.t).get_compile_time_args()) + list(
             ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args()
         )
         a = [pl.kbuf.buffer_address(), pl.vbuf.buffer_address(), pl.wtab.buffer_address(),
              pl.state.t.buffer_address(), pl.ring.buffer_address(), pl.stream.r.buffer_address(),
-             pl.inbox.buffer_address(), ax, ay, pl.res.buffer_address(), pl.gdbg.buffer_address()]  # fmt: skip
+             pl.inbox.buffer_address(), pl.res.buffer_address(), pl.gdbg.buffer_address()]  # fmt: skip
 
         def rt(chip, core):
             return [rank[core]] + a + wxy + rxy
 
         c = dict(B=b.batch, TR=b.tr, RB=lay.RB, T=lay.T, KT=pl.kt, NW=len(pl.workers), H_INV=f32_bits(1.0 / 2048),
                  EPS=f32_bits(1e-6), K_SEM=pl.k_sem, K_TARGET=pl.k_out.targets[pl.workers[0]], V_SEM=pl.v_sem,
-                 V_TARGET=pl.v_out.targets[pl.workers[0]], AGG_SEM=pl.agg_sem, AGG_TARGET=2 * len(pl.workers),
+                 V_TARGET=pl.v_out.targets[pl.workers[0]], AGG_SEM=pl.agg_sem,
                  RES_SEM=pl.res_sem_g, SCR=pl.gscr)  # fmt: skip
         return [Call("pg", "br", "ple_glue", c, rt=rt, ct=ct), Call("pg", "nc", "ple_glue", c, rt=rt, ct=ct)]
 
@@ -250,10 +249,12 @@ def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleW
         wt[i, 2 * ch : 6 * ch] = w.conv.double()[sl].reshape(-1) * 2**24
         wt[i, 6 * ch :] = torch.sigmoid(torch.arange(SIG_N, dtype=torch.float64) / 64 - 16) * 2**30
     pl.wtab = _l1_rows(b.mesh, pl.workers, _i32_as_f32(wt))
-    pl.inbox = b.l1_sharded(pl.workers, [1, 2 * NW * b.batch * 4], "u32")
-    pl.res = b.l1_sharded(pl.workers, [1, 32 * 8], "u32")
+    pl.wpb = 64 // pl.kt
+    # aggregator inbox: per aggregated user (<= ceil(B / WPB)) 4 WPB records of 4 int64; res: [32][4] x 16 B
+    pl.inbox = b.l1_sharded(pl.workers, [1, -(-b.batch // pl.wpb) * 4 * pl.wpb * 8], "u32")
+    pl.res = b.l1_sharded(pl.workers, [1, 32 * 4 * 4], "u32")
     pl.gdbg = b.l1_sharded(pl.workers, [1, 256], "u32")
-    per_risc = b.batch * ch // 2 * 4 + (-(-b.batch * 16 // 64) * 64) + 5 * ch // 2 * 4 + 64
+    per_risc = b.batch * ch // 2 * 4 + (-(-b.batch * 32 // 64) * 64) + 5 * ch // 2 * 4 + 128
     pl.gscr = b.cb("pg_scr", pl.workers, "u32", 1, page_bytes=2 * per_risc + 64)
     pl.ring = ttnn.from_torch(torch.zeros(32 * 9, 8192), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                               device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -284,8 +285,10 @@ def read_kv(pl, B: int, chip: int):
 
 
 def read_gate(pl, B: int, chip: int) -> torch.Tensor:
-    d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int32)[0]
-    return d.contiguous().view(torch.float32)[: 4 * B].reshape(B, 4)
+    """gate [B, 4]: (user u, branch b) is aggregated by worker b WPB + u % WPB (its dbg word u 4 + b)"""
+    d = ttnn.to_torch(ttnn.get_device_tensors(pl.gdbg)[chip]).to(torch.int32).reshape(len(pl.workers), -1)
+    d = d.contiguous().view(torch.float32)
+    return torch.tensor([[float(d[bb * pl.wpb + u % pl.wpb, u * 4 + bb]) for bb in range(4)] for u in range(B)])
 
 
 def read_glue_prof(pl, chip: int = 0) -> list:
