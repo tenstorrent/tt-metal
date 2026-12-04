@@ -43,4 +43,4 @@ ALLTESTS = [t for t in chain(TestCase, DistTestCase)]
 
 
 def prepare_filter(tests: list[TestCase | DistTestCase]) -> str:
-    return ":".join(map(lambda x: f"*TensixDeploymentEthernet*{x}", tests))
+    return ":".join(f"*TensixDeploymentEthernet*{test.value}" for test in tests)
