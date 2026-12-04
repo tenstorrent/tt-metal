@@ -4030,9 +4030,11 @@ def _check_row_pair_masks_vary(name, dropped):
         )
     ],
 )
-def test_dropout_reseed_quasar(dropout_variant):
+def test_dropout_reseed_quasar(request, dropout_variant):
     """Seeds A, A, B at p = 1/2: masks look random, the same seed repeats the mask, a different one changes it."""
-    _skip_ttsim_dropout(MathOperation.Dropout)
+    # Only p = 0 has run on RTL; this p = 1/2 PRNG path is unverified there.
+    if request.config.getoption("--run-simulator"):
+        pytest.skip("Dropout reseed at p = 1/2 not yet verified on RTL simulators")
     _, variant = dropout_variant[0]
     formats = variant.formats
 
