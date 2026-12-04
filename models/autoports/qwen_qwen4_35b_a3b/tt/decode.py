@@ -12,7 +12,8 @@ stream (GrStream, L1 of the glue cores), weights from the on-disk weight cache (
     ds.capture(); ds.replay()   # the same as one trace
 
 Layer programs share their L1 scratch tensors (layer.use_l1_pool, one pool per layer kind: they never run at the same
-time); the stream and the device state are the only data carried between programs.
+time); the stream and the device state are the only data carried between programs. Programs are built in two passes
+(layer.build_programs: weights are loaded twice; load_s / build_s count both).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     GdnLayerState,
     build_gdn_layer,
     build_ple_program,
+    build_programs,
     build_qsa_layer,
     free_cores,
 )
@@ -54,35 +56,55 @@ class DecodeStack:
         self.tid = None
         self.programs = []  # in run order (layer 1: PLE, then the layer)
         self.ple_table = None
+        self.cache_dir, self.probe, self.moe_ids, self.verbose = cache_dir, probe, moe_ids, verbose
+        self.pools["ple"] = {}
+        fns, keys = [], []
         for L in self.layers:
-            t0 = time.time()
-            lw = load_layer(mesh, cache_dir, L, batch=B)
-            t1 = time.time()
-            W = lw.weights.layer_weights()
-            with lw.inject():
-                if L in QSA_LAYERS:
-                    h = build_qsa_layer(mesh, W, B, self.stream, state.qsa[L], num_blocks=state.num_blocks,
-                                        max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
-                                        moe_ids=moe_ids, l1_pool=self.pools["qsa"])  # fmt: skip
-                else:
-                    if L == PLE_LAYER:  # layer 1: the PLE program first
-                        if self.ple_table is None:
-                            self.ple_table = PleTable(mesh)
-                        ple = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)
-                        hp = build_ple_program(mesh, B, self.stream, ple, probe=probe, tiny=tiny, l1_pool={})
-                        # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the
-                        # rings onto its step counter)
-                        set_ring(hp.ple, state.ple_rings, pos=[int(p) for p in state.pos[0, : len(state.ple_rings)]])
-                        self.programs.append(hp.prog)
-                    gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
-                    h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=moe_ids,
-                                        l1_pool=self.pools["gdn"])  # fmt: skip
+            if L == PLE_LAYER:  # layer 1: the PLE program first
+                fns.append(lambda ex, L=L: self._build(L, ex, ple=True))
+                keys.append(("ple", L))
+            fns.append(lambda ex, L=L: self._build(L, ex))
+            keys.append(("layer", L))
+        # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
+        hs = build_programs(fns)
+        for (kind, L), h in zip(keys, hs):
             self.programs.append(h.prog)
-            self.handles[L], self.weights[L] = h, lw
-            self.load_s += t1 - t0
-            self.build_s += time.time() - t1
-            if verbose:
-                print(f"[decode] layer {L}: weights {t1 - t0:.1f} s, build {time.time() - t1:.1f} s", flush=True)
+            if kind == "ple":
+                self.ple_handle = h
+                # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the rings onto
+                # its step counter)
+                set_ring(h.ple, state.ple_rings, pos=[int(p) for p in state.pos[0, : len(state.ple_rings)]])
+            else:
+                self.handles[L] = h
+
+    def _build(self, L, l1_extra, ple=False):
+        mesh, B, state, tiny, probe = self.mesh, self.B, self.state, self.tiny, self.probe
+        t0 = time.time()
+        lw = load_layer(mesh, self.cache_dir, L, batch=B)
+        t1 = time.time()
+        W = lw.weights.layer_weights()
+        with lw.inject():
+            if ple:
+                if self.ple_table is None:
+                    self.ple_table = PleTable(mesh)
+                pd = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)
+                h = build_ple_program(mesh, B, self.stream, pd, probe=probe, tiny=tiny, l1_pool=self.pools["ple"],
+                                      l1_extra=l1_extra)  # fmt: skip
+            elif L in QSA_LAYERS:
+                h = build_qsa_layer(mesh, W, B, self.stream, state.qsa[L], num_blocks=state.num_blocks,
+                                    max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
+                                    moe_ids=self.moe_ids, l1_pool=self.pools["qsa"], l1_extra=l1_extra)  # fmt: skip
+            else:
+                gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
+                h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=self.moe_ids,
+                                    l1_pool=self.pools["gdn"], l1_extra=l1_extra)  # fmt: skip
+        h.weights = lw  # keeps the layer's device weights alive with the program
+        self.load_s += t1 - t0
+        self.build_s += time.time() - t1
+        if self.verbose:
+            print(f"[decode] {'PLE' if ple else 'layer'} {L}: weights {t1 - t0:.1f} s, build {time.time() - t1:.1f} s",
+                  flush=True)  # fmt: skip
+        return h
 
     def run(self):
         """every layer program once (host dispatch, no sync)"""

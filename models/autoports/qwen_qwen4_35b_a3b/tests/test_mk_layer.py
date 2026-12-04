@@ -31,6 +31,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
     GdnLayerWeights,
     build_gdn_layer,
     build_ple_program,
+    build_programs,
     free_cores,
 )
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -156,11 +157,21 @@ def run(args):
                                 table = PS.PleTable(mesh)
                                 print(f"PLE table upload {sum(table.upload_s):.0f} s", flush=True)
                             ple = dict(table=table, state=HS.DecodeState(mesh), w=PS.PleWeights(ck))
-                        h = build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype, xp_wdtype=args.xp_wdtype,
-                                            moe_ids=ids, tiny=args.tiny)  # fmt: skip
-                        h.ple = None
-                        if ple is not None:
-                            hp = build_ple_program(mesh, B, stream, ple, tiny=args.tiny)
+                        pools = ({}, {})
+                        mk = lambda ex: build_gdn_layer(mesh, lw, B, stream, st, wdtype=args.wdtype,  # noqa: E731
+                                                        xp_wdtype=args.xp_wdtype, moe_ids=ids, tiny=args.tiny,
+                                                        l1_pool=pools[1], l1_extra=ex)  # fmt: skip
+                        if ple is None:
+                            h = mk(None)
+                        else:  # two programs alive together: build_programs fits both below each other's L1
+                            hp, h = build_programs(
+                                [
+                                    lambda ex: build_ple_program(
+                                        mesh, B, stream, ple, tiny=args.tiny, l1_pool=pools[0], l1_extra=ex
+                                    ),
+                                    mk,
+                                ]
+                            )
                             h.ple, h.pre = hp.ple, hp.prog
                             P = json.load(open(f"{gdir}/index.json"))["P"]
                             tok_ids = json.load(open(f"{gdir}/index.json"))["token_ids"]
