@@ -1661,6 +1661,12 @@ class TtDS41Model:
         if cs is not None:
             v = self.chunk if valid is None else min(max(int(valid), 1), self.chunk)
             cs.begin_chunk(start, self.chunk, end=int(start) + v)
+        from . import pin_ind
+
+        if pin_ind.on() and st is not None and st.window:  # (post-rel8 item 2: the pin table of this chunk, host half)
+            v = self.chunk if valid is None else min(max(int(valid), 1), self.chunk)
+            g0 = next(iter(st.window.values())).geo
+            pin_ind.PinTable.of(self.mesh).write(start, int(start) + v, pin_ind.pin_at_of(st), g0.q_rows, g0.n)
         if not self.engram:
             return
         self.wait_engram()  # a job of the last chunk whose layer did not run: done before its tensor is freed

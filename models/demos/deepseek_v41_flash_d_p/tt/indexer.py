@@ -854,7 +854,11 @@ class TtCandidateIndexer(TtIndexer):
         nbv = kv_len // self.block
         bm = self._bmax[t]
         # (trace B §15.1: with the metadata form on (scores set ``_vl``), the valid block count is the chunk scalar kv_len / block)
-        nbt = self._cs.scalar(("ix_nblk", self.ratio, t, self.chunk, self.block)) if self._vl is not None else None
+        nbt = (  # (getattr: test stand-ins built with object.__new__ have neither, tail's test_fs10_glue_ring)
+            self._cs.scalar(("ix_nblk", self.ratio, t, self.chunk, self.block))
+            if getattr(self, "_vl", None) is not None
+            else None
+        )
         if nbv >= self.ctopk or self._short_fixed(bm):
             rm = cores.typecast(bm, ttnn.bfloat16, memory_config=DRAM)
             if nbt is not None:

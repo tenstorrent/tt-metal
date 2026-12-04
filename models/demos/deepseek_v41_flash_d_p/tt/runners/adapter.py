@@ -196,6 +196,10 @@ class _HostBook:
             for a in ("rtail_end", "snap_cap"):
                 self._before[(i, a)] = getattr(c, a, None)
             self._tails.append(i)
+            if getattr(c, "pin", None) is not None:
+                c._pin_direct = (
+                    False  # (PONE_P_TRACE_PIN: set by a direct pin copy during the capture -> not replayable)
+                )
         self._vbefore = {}
         for src, cc in getattr(st, "compress", {}).items():
             for a in ("ckv", "index_k"):
@@ -224,6 +228,14 @@ class _HostBook:
                 pass
         self._wrapped = []
         st = self._st
+        direct = sorted(i for i in self._tails if getattr(st.window[i], "_pin_direct", False))
+        if (
+            direct and os.environ.get("PONE_P_TRACE_PIN", "0") == "1"
+        ):  # (a pin copied at host offsets during the capture)
+            self.ok, self.why = (
+                False,
+                f"layers {direct[:4]}: the pin copied by a direct path (host offsets) during the capture",
+            )
         for (i, a), v0 in self._before.items():
             v = getattr(st.window[i], a, None)
             if v != v0:
@@ -282,8 +294,13 @@ class _HostBook:
             booked
         ):  # (trace B: a partial chunk's end-dependent ring / pin bookkeeping at this replay's end)
             st.window[i].book_own_write(int(start), int(end))
+        pin_ind = os.environ.get("PONE_P_TRACE_PIN", "0") == "1"
         for i, rn, name, args in self.calls:
             if i in booked and name in ("plan", "_after_ring_write"):
+                continue
+            if (
+                pin_ind and rn == "pin"
+            ):  # (PONE_P_TRACE_PIN: the pin's bookkeeping at THIS pin position, below; never shifted)
                 continue
             c = st.window[i]
             obj = getattr(c, rn) if rn else c
@@ -292,6 +309,11 @@ class _HostBook:
                 if k < len(a) and a[k] is not None:
                     a[k] = int(a[k]) + d
             getattr(obj, name)(*a)
+        if pin_ind:
+            for i in self._layers:
+                c = st.window.get(i) if hasattr(st, "window") else None
+                if i not in booked and c is not None and getattr(c, "pin", None) is not None:
+                    c.book_pin_write(int(start), int(end))
         for (i, a), v in self.assign.items():
             if self.partial and a == "snap_cap" and v is not None:
                 st.window[i].book_snapshot(int(end))  # (trace B: the cap and the missing rows follow this replay's end)
@@ -346,6 +368,40 @@ def _ring_reads(st, start: int) -> tuple:
         except AttributeError:  # (_win_sig is None for such a cache: not traceable anyway)
             return ()
     return tuple(out)
+
+
+def _pin_writes(st, start: int, run_end: int, chunk: int) -> bool:
+    """pone perf-trace (audit_trace.md §15.8): the chunk [start, run_end) writes a window cache's snapshot pin (WINDOW_KV_KEEP=snapshot128:
+    positions [pin_at - 128, pin_at), pin_at = max_seq - chunk; TtWindowCache._pin_put, as write / write_own call it). The pin's copies
+    take host offsets (WindowRing.put's slices) and its host bookkeeping follows them: a trace replayed at another start / end would
+    write the capture's rows while the host book (a partial chunk's book_own_write) records this chunk's. Such a chunk is not traced.
+    """
+    s, b = int(start), -(-int(run_end) // 32) * 32
+    for c in (getattr(st, "window", None) or {}).values():
+        pin_at = getattr(c, "pin_at", None)
+        if getattr(c, "pin", None) is None or pin_at is None:
+            continue
+        if max(s, int(pin_at) - _WINDOW, 0) < min(s + int(chunk), int(pin_at), b):
+            return True
+    return False
+
+
+def _snap_outside(start: int, run_end: int, chunk: int) -> bool:
+    """pone perf-trace (audit_trace.md §15.8): a PARTIAL chunk whose served snapshot [cap - 128, cap) (cap = attention.snapshot_cap(run_end))
+    starts before the chunk. The snapshot send's indirect codes (chunk_scalars.snap_codes) model only a snapshot of the chunk's own
+    rows: outside it the words are zeros and the call site goes direct (host-baked blocks). Either way a zone_p trace replayed across
+    that boundary writes the capture's snapshot rows while book_snapshot records this end's cap. Full chunks always hold theirs.
+    """
+    s, e = int(start), int(run_end)
+    if e >= s + int(chunk):
+        return False
+    from ..settings import settings
+
+    kv = int(settings.get("KV_BLOCK_SIZE"))
+    return e // kv * kv - _SNAP < s
+
+
+_WINDOW = _SNAP = 128  # attention.WINDOW / attention.SNAP (no ttnn import here)
 
 
 def _ring_carry_blocked() -> bool:
@@ -572,6 +628,8 @@ class DS41PrefillRuntime:
             store_plan=store_api.chunk_plan(start),
             win_sig=_win_sig(st, start),
             ring_carry=_ring_carry_blocked() and bool(_ring_reads(st, start)),
+            pin_write=_pin_writes(st, start, run_end, self.config.chunk_size),
+            snap_outside=_snap_outside(start, run_end, self.config.chunk_size),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1

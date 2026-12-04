@@ -119,6 +119,8 @@ def chunk_key(
     store_plan=(),
     win_sig=(),
     ring_carry=False,
+    pin_write=False,
+    snap_outside=False,
 ):
     """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
     every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
@@ -129,6 +131,10 @@ def chunk_key(
     resumed chunk need not match a normal continued one); None = not traceable.
     ``ring_carry`` (runners/adapter._ring_reads + _ring_carry_blocked, §14.2): a window layer reads its carry from the ring and
     the capture path's programs are not built (F-S10's eager fixed read): not traceable.
+    ``pin_write`` (runners/adapter._pin_writes, §15.8): the chunk writes a window cache's snapshot pin (near max_seq - chunk), whose copies
+    take host offsets: not traceable (full or partial), unless PONE_P_TRACE_PIN=1 (tt/pin_ind.py: indirect copies; kind "+pin").
+    ``snap_outside`` (runners/adapter._snap_outside, §15.8): a partial chunk whose
+    served snapshot starts before it (the snapshot send's codes are host-baked there): not traceable.
     """
     for bad, why in (
         (acks, "acks (per-layer sink / d2h)"),
@@ -147,6 +153,11 @@ def chunk_key(
         (store_plan is None, "store writes not trace-ready (host-baked plan, e.g. PONE_STORE_KEY_IDS=static)"),
         (win_sig is None, "window cache state unknown"),
         (ring_carry, "window carry read from the ring (F-S10: the capture path's programs are not built)"),
+        (
+            pin_write and os.environ.get("PONE_P_TRACE_PIN", "0") != "1",
+            "writes the snapshot pin (host-baked copies near max_seq - chunk)",
+        ),
+        (snap_outside, "partial chunk whose snapshot starts before it (host-baked snapshot codes)"),
     ):
         if bad:
             return None, why
@@ -155,6 +166,10 @@ def chunk_key(
         return None, "not a full continued / cold chunk, or the tail zone"
     if keep_last_out:  # (trace B §15.5: the final chunk's last output as the trace's kept output: its own key)
         key = replace(key, kind=key.kind + "+out")
+    if (
+        pin_write
+    ):  # (PONE_P_TRACE_PIN, tt/pin_ind.py: the pin's copies indirect; a chunk that writes the pin has its own trace)
+        key = replace(key, kind=key.kind + "+pin")
     if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
         key = replace(key, store=tuple(store_plan))
     if win_sig and os.environ.get("PONE_P_TRACE_WIN_KEY", "1") != "0":  # (=0: TEST ONLY, the key without the pattern)

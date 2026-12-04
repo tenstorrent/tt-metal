@@ -511,3 +511,69 @@ def test_start_class_keys(monkeypatch):
     assert PT.key_of(1600, 2300, 1024, 32, False, last=None) is None  # (off the 512 grid)
     on = PT.key_of(5120, 10240, 5120, 32, False, last=False)
     assert on.kind == "cont" and on.ring == -1  # (on the grid: as before)
+
+
+def test_pin_and_snapshot_guards(monkeypatch):
+    """§15.8: a chunk that writes a window cache's snapshot pin (near max_seq - chunk; host-baked copies) and a partial chunk whose served
+    snapshot starts before it (host-baked snapshot codes) are not traced, at 5120 and 1024, incl. a request ending near 1M
+    """
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    monkeypatch.delenv("DS41_KV_BLOCK_SIZE", raising=False)
+    M = 1 << 20  # (max_seq 1M)
+
+    def st(chunk, pin=True):
+        c = types.SimpleNamespace(pin=object() if pin else None, pin_at=M - chunk if pin else None)
+        return types.SimpleNamespace(window={0: c, 20: types.SimpleNamespace(pin=None, pin_at=None)})
+
+    s5, s1 = st(5120), st(1024)
+    pa5, pa1 = M - 5120, M - 1024
+    # 5120: the pin is [pa5 - 128, pa5)
+    assert AD._pin_writes(s5, pa5 - 5120, pa5 - 64, 5120)  # (a partial final chunk reaching into the pin span)
+    assert AD._pin_writes(s5, pa5 - 5120, pa5, 5120)  # (the full chunk ending at pin_at)
+    assert not AD._pin_writes(
+        s5, pa5, M, 5120
+    )  # (the chunk at pin_at: its rows are at or past pin_at; it reads the pin, writes none)
+    assert AD._pin_writes(s5, pa5 - 2048, pa5 - 100, 5120)  # (a partial final chunk at an off-grid start)
+    assert not AD._pin_writes(s5, pa5 - 5120, pa5 - 128, 5120)  # (ends exactly where the pin span starts)
+    assert not AD._pin_writes(s5, pa5 - 10240, pa5 - 5120, 5120)
+    assert not AD._pin_writes(s5, 0, 3000, 5120) and not AD._pin_writes(st(5120, pin=False), pa5 - 5120, pa5, 5120)
+    # 1024: the pin is [pa1 - 128, pa1)
+    assert AD._pin_writes(s1, pa1 - 1024, pa1 - 100, 1024)
+    assert not AD._pin_writes(s1, pa1 - 2048, pa1 - 1024, 1024) and not AD._pin_writes(s1, 4096, 4600, 1024)
+    # the served snapshot [cap - 128, cap), cap = run_end // 64 x 64, of a PARTIAL chunk
+    assert AD._snap_outside(10240, 10340, 5120)  # (cap 10304: [10176, 10304) starts before 10240)
+    assert not AD._snap_outside(10240, 10240 + 191, 5120)  # (cap 10368: [10240, 10368) is the chunk's own)
+    assert not AD._snap_outside(10240, 15360, 5120)  # (full)
+    assert AD._snap_outside(0, 100, 5120) and not AD._snap_outside(0, 2000, 5120)  # (zone_p_cold of a tiny request)
+    assert AD._snap_outside(4096, 4096 + 100, 1024) and not AD._snap_outside(
+        4096, 4096 + 150, 1024
+    )  # (cap 4160 / 4224)
+    assert AD._snap_outside(pa5 - 5120, pa5 - 5120 + 64, 5120)
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        keep_last_out=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+        win_sig=((), (0,)),
+    )
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.delenv("PONE_P_TRACE_PIN", raising=False)
+    s0 = (pa5 - 128) // 5120 * 5120  # (the on-grid chunk holding the pin span)
+    assert AD._pin_writes(s5, s0, pa5 - 64, 5120)
+    base, why = PT.chunk_key(5120, 32, s0, pa5 - 64, None, False, **ok)
+    assert base is not None and base.kind == "zone_p", (base, why)
+    key, why = PT.chunk_key(5120, 32, s0, pa5 - 64, None, False, pin_write=True, **ok)
+    assert key is None and why.startswith("writes the snapshot pin")
+    key, why = PT.chunk_key(5120, 32, 10240, 10340, None, False, snap_outside=True, **ok)
+    assert key is None and why.startswith("partial chunk whose snapshot starts before it")
+    key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, pin_write=True, **ok)  # (full chunks too)
+    assert key is None

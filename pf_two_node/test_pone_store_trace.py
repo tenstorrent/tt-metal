@@ -13,7 +13,8 @@ arms run after E1 / E2 (PONE_STORE_IDS_DATA=0) and E3 (eager under IDS_DATA=1: m
   noplan  PONE_P_TRACE_STORE_KEY=0 (the key before the fix) + IDS_DATA=0: expected to differ in k_head (wire g3e);
   exact   the store plan in the key + IDS_DATA=0 (the chunks past the head slab: their own class);
   fixed   the plan in the key + IDS_DATA=1 (store 23aa6ff85be: an all-SKIP head write past the head: one cont class).
-Items also include the store's ring rows of the user (put_carry). 'PONE_STRACE {json}'. Env: ST_CHUNKS (4), ST_ARMS,
+Items also include the store's ring rows of the user (put_carry). ST_TAP=1 (post-rel8 item 2, PONE_P_TRACE_PIN): every
+window pin armed at the request's tip (n // 512 x 512, tt/halo_tap) before it; items 'tap<L>' (the tip's halo rows) and 'pin<L>' (every chip's pin). 'PONE_STRACE {json}'. Env: ST_CHUNKS (4), ST_ARMS,
 PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
 
 from __future__ import annotations
@@ -189,12 +190,30 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         chunk_keys.clear()
         sn, walls, tms = {}, [], []
         for j, c in enumerate(caps):  # (one request per cap; ST_TAILS: per-request items "r<j>/<item>")
+            tap = os.environ.get("ST_TAP", "0") == "1"
+            if (
+                tap
+            ):  # (post-rel8 item 2: the APC tip tap, tt/halo_tap: every pin at the prompt's tip before the request)
+                from models.demos.deepseek_v41_flash_d_p.tt import halo_tap as HT
+
+                with P.as_size(size):
+                    wins = dict(rt.state(P.kv, 0).window)
+                tip = c // 512 * 512
+                assert HT.arm(list(wins.values()), tip), "ST_TAP: a window cache keeps no pin"
             tw = time.time()
             tm = P.prefill_store(rid + 100 * j, ids[: c + 1], c, store, user=user, size=size)
             ttnn.synchronize_device(md)
             walls.append(round((time.time() - tw) * 1e3, 1))
             tms.append(tm)
             one = snap(c)
+            if tap:  # (the tip's halo rows (carry(tip): the pin or the ring) and every chip's pin, then disarm)
+                got = HT.rows(wins, tip, sorted(wins))
+                for L, t in got.items():
+                    one[f"tap{L}"] = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).clone()
+                HT.free(wins, got)
+                for L, w in wins.items():
+                    one[f"pin{L}"] = torch.stack([ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(w.pin.t)])
+                HT.disarm(list(wins.values()))
             sn.update(one if len(caps) == 1 else {f"r{j}/{k}": v for k, v in one.items()})
             store.pool.release(int(user))
             store.pool.sync_page_table()
