@@ -7309,6 +7309,73 @@
   },
   "waiting": null
  },
+ "RS.1": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "bff767bb79b4da3cbb1624d807f46137cd43e525",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "c601d731-1628-4166-978f-36855967eace"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 868.0,
+  "history": [
+   {
+    "reused": [
+     "RS.1#test_chunk8192_reference",
+     "RS.1#test_packed_fast_tier"
+    ],
+    "s": 868.0,
+    "status": "PASS",
+    "t": "2026-12-04T15:45:07"
+   }
+  ],
+  "last_run": "2026-12-04T15:45:04",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/RS.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "RS.1#test_chunk8192_reference",
+    "RS.1#test_packed_fast_tier"
+   ],
+   "units": {
+    "RS.1#test_chunk8192_reference": "94f111ac27f2e051",
+    "RS.1#test_determinism": "70b139b02b6f6024",
+    "RS.1#test_no_rebuild": "6b8fe2842ae264bf",
+    "RS.1#test_packed_fast_tier": "d7e73ca10c527ad2",
+    "RS.1#test_packed_walls": "e57acda98965868b",
+    "RS.1#test_packed_walls.5.0": "1d8f5eb1b876791f",
+    "RS.1#test_packed_walls.6.0": "0fef81174ad8a0a2"
+   }
+  },
+  "started": "2026-12-04T15:30:35",
+  "status": "PASS",
+  "units": {
+   "RS.1#test_chunk8192_reference": "PASS",
+   "RS.1#test_determinism": "PASS",
+   "RS.1#test_no_rebuild": "PASS",
+   "RS.1#test_packed_fast_tier": "PASS",
+   "RS.1#test_packed_walls": "PASS",
+   "RS.1#test_packed_walls.5.0": "PASS",
+   "RS.1#test_packed_walls.6.0": "PASS"
+  },
+  "waiting": null
+ },
  "SN.1": {
   "ab_pending": null,
   "agent": {

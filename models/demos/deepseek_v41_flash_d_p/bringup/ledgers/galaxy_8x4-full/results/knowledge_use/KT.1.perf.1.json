@@ -1,0 +1,98 @@
+{
+ "used": [
+  {
+   "id": "DS41-489",
+   "how": "judged the change by stamps (PK.2's probe on both sides), not the rt chunk_program booking; stall charged to the gather before",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "did not read the rt device of sub-device regions as the cost; the stamped exposure and walls decide",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-491",
+   "how": "the open fix (a) taken as the probe's design: the send alone stamped on idle vs busy device; entry rewritten with the cause",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-493",
+   "how": "the early decode reuses GP.2's batched unpack_fp8_rows_targets (index_keys.batched) so the decode stays one program outside the region",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-487",
+   "how": "kept the region's (count, grid) pairs: the late key send is a gather kind the tails region already runs; no multi-target op added inside a region",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "OV-119: fast tier budget now wall - compile_s; Fix line updated",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-491",
+   "evidence": "Cause was 'not isolated': tests/perf/test_kt1_key_send_stamp.py (held mesh, 2026-12-04) owned key send alone: idle device 0.18-0.36 ms (least chip within 0.03 of worst), busy 0.055-0.08 ms; host 116-184 us a call. The send waits for its launch to reach all chips on an idle device; layer 2 is a host-bound span. Entry updated.",
+   "cited": true
+  },
+  {
+   "id": "DS41-490",
+   "evidence": "Not wrong, but PK.2 report's '1.0-1.3 ms of compute at layer 2' (the tails region) is host-bound enqueue time: KT.1 stamps show the same region at 0.22 ms when the device is behind the host (262,144) and its steps are position-independent; true device compute ~0.21 ms as at 8 / 14 (results/KT.1_report.md).",
+   "cited": false
+  }
+ ],
+ "missing": [
+  "A stamped region's compute span is host enqueue time when the device is ahead of the host; check it against the same steps at another history before using it as cover (KT.1: layer 2 'compute' 1.3 ms vs ~0.21 device).",
+  "The owned send's host cost per call (116-184 us; Python _geom checks 27-43 us) was not recorded anywhere."
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "No padding or inflated work; no kernel changed: existing decode and owned send programs moved (tt/packed_glued._early_keys, tt/owned_keys.tail_gathers, tt/gather_hide.Split.region late)."
+  },
+  {
+   "id": "OV-119",
+   "answer": "done",
+   "evidence": "tests/packed/test_packed_fast_tier.py: asserts (wall - bench.compile_s) <= 330, records packed_fast_tier_serving_s and still packed_fast_tier_s; every correctness assertion unchanged; DS41-488 Fix line updated."
+  }
+ ],
+ "cited_only": [
+  "DS41-495"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KT.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T14:21:19",
+  "head": "0f80801ca43",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KT.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KT.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kt1_key_send_stamp.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kt1_key_tail_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_onecall.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

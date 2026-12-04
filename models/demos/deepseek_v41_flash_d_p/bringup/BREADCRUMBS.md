@@ -850,3 +850,46 @@
 - Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
   --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_sn1_snapshot_once.py"`; the A/B:
   results/SN.1_report.md "Re-run".
+
+## RS.1 (perf, OWNER 2026-12-04, PK.2 fix 5 + OV-121): region-switch host work (PACKED_REGION_PREP)
+
+- Expected saving a chunk, written before measuring (perf_guide s2/s3). The early layers (0-2) are host-bound at these
+  histories (KT.1: layer 2's tails region "computes" 1.3 ms for ~0.21 ms of device work), so the wall moves by the
+  host work REMOVED from that span; host work only MOVED into begin_packed stays in the same host-bound prefix
+  (DS41-442: host work before layer 0 lands on the wall). Hence:
+  - owned-send geometry key cached (OV-121, `_geom_fast`): ~30-45 us x ~12 owned sends = host -0.3..-0.5 ms a chunk,
+    of which the 4-6 sends in layers 0-2 (hist:2, hist:8 / keys:2, tail:2, key tail 2) are on the host-bound span:
+    wall -0.15..-0.3 ms; device ~0 directly, the early switches' idle gaps -0.03..-0.05 ms each.
+  - first region's plan + packs at begin_packed: host 0 (moved, not removed); device: attn 0's switch gap
+    (0.08-0.12 ms) loses the plan + pack enqueue (~0.05-0.1 ms) only if the device has backlog at the switch; with the
+    prefix host-bound I expect ~0 on the wall, a few tens of us on attn 0's stamped switch.
+  - Net expectation: wall -0.1..-0.4 ms, device -0.0..-0.1 ms, inside the wall noise; judged by host breakdown,
+    stamps and ABBA walls.
+- Full model loaded once on the resident runner (needs the full 21-layer packed model because the switch gaps depend
+  on the real host / device interleave of layers 0-20; a piece cannot show them).
+- Built: `PACKED_REGION_PREP` (ahead default / inline), call-time (hooks.batch_call_settings + batch_call_apply).
+  - tt/owned_gather.py: `_geom_fast`, a per-buffer geometry cache keyed by (id, buffer address), re-read when shape /
+    dtype / layout differ, bounded at 512. Entries are checked by shape / dtype / layout (OV-121).
+  - tt/gather_hide.py: `Hide.__init__` takes and packs the first attention region's items when ahead (short plan
+    only, not long / engine); `attention` consumes them; `flush` sends any unconsumed ahead plan serially (a guard).
+- Measured (results/RS.1_report.md, tests/perf/test_rs1_region_prep.py, 18 cells, ABBA):
+  - geometry key host 0.43-0.78 -> 0.13-0.18 ms a chunk;
+  - walls median -0.18 ms (14 / 18 lower), host -0.35, exposure -0.03;
+  - attn 0's switch flat: DS41-495, the stamps bracket only the load / clear calls, so the moved plan / packs could
+    not show there.
+- Decisions:
+  - No region merge or serial send. Serial owned sends cost 0.05-0.36 ms of device against a region's 0.010. Moving
+    hist:2 into attn 1 recreates the 131k keys:2 stall (DS41-490), and GP.1's region-reuse plan was rejected.
+  - Per DS41-442 the move into begin_packed was expected to be host-neutral, and it measured so (hide_init +0.17,
+    the region path -0.17).
+- Per-chunk values (rule 20): none new. The plan comes from the chunk header's segment starts (host, as before). The
+  sends' ranges, map and addresses are OwnedSend's common value slots (runtime). The record buffers are the same held
+  ("slot", k) buffers. No region (count, grid) pair changes, so 0 builds after warm-up in every probe cell.
+- Gotchas:
+  - A test module importing another test module must not `importlib.reload` it on the resident runner: "module ...
+    not in sys.modules".
+  - tt/snapshot_send.py has its own `_geom` with str(memory_config()) per item (SN.1's path; not changed here: another
+    switch).
+- OV-122: test_packed_fast_tier's budget is now wall - bench.compile_s (packed_fast_tier_serving_s); DS41-488 updated.
+- Re-run: results/RS.1_report.md "Re-run" (~4 min on the held model); the accuracy side:
+  `python -m models.demos.common.bringup.orchestrator measure --task RS.1 --part test`.

@@ -1,0 +1,99 @@
+{
+ "used": [
+  {
+   "id": "DS41-442",
+   "how": "predicted (and measured) that moving the plan / first packs into begin_packed is host-neutral in the host-bound prefix; judged by walls ABBA, not by the switch alone",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-489",
+   "how": "judged the change by gather stamps (PK.2's Probe reused on both sides), switch = load + clear outside the region's span",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-491",
+   "how": "rejected 'send a gather serially when cheaper than a region': a serial owned send on an idle (host-bound) device costs 0.18-0.36 ms vs a region's 0.010; entry updated with KT.1's cause",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-490",
+   "how": "rejected merging attn 0's hist:2 into attn 1 (recreates the keys:2 stall behind a same-size history send); entry rewritten per OV-120",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-487",
+   "how": "kept every region's (count, grid) pair and buffer set unchanged so both switch values use only warmed programs (0 builds in 18 cells)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "OV-122: changed the fast-tier budget to wall - compile_s; Fix line updated",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-489",
+   "evidence": "PK.2 / DS41-489 attribute the early region switches (0.05-0.13 ms) to the host enqueuing the region's packs, plan and load; the PK.2 probe's switch stamps bracket only load_sub_device_manager and the clear (tests/perf/test_pk2_send_exposure.py Probe.region: stamp, o_region, stamp; the plan / packs run in Hide.attention before Split.region). RS.1 moved plan + packs into begin_packed: attn 0 switch 0.117-0.144 -> 0.122-0.155 ms (results/RS.1_report.md Table 1). New entry DS41-495.",
+   "cited": false
+  }
+ ],
+ "missing": [
+  "what the PK.2 'region switch' stamp window contains (only the load / clear calls), so a fix aimed at plan / pack host work could be ruled out before building it",
+  "host cost of a sub-device manager load / clear pair on the 8x4 mesh (~0.1 ms host a region) and of one native chunk_program owned send (~0.15 ms)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated; no kernel or fork touched (host Python only)"
+  },
+  {
+   "id": "OV-120",
+   "answer": "done",
+   "evidence": "known_issues.md DS41-490 rewritten: Fix = a plan change must weigh a new region's cost (11 x 10 sub-device, DS41-493 / DS41-180), prefer phases that are regions already, results/GP.1_report.md; layer 2's tails region ~0.21 ms; <= 600 chars (knowledge.check clean)"
+  },
+  {
+   "id": "OV-121",
+   "answer": "done",
+   "evidence": "tt/owned_gather._geom_fast + OwnedSend.__call__ under PACKED_REGION_PREP=ahead: geometry key host 0.43-0.78 -> 0.13-0.18 ms a chunk (results/RS.1_report.md); same programs and values, bytes unchanged; no_rebuild + 3 wall ladders rc 0 with it on"
+  },
+  {
+   "id": "OV-122",
+   "answer": "done",
+   "evidence": "tests/packed/test_packed_fast_tier.py: asserts (wall - bench.compile_s) <= 330, records packed_fast_tier_serving_s and still packed_fast_tier_s; correctness assertions unchanged; DS41-488 Fix line updated"
+  }
+ ],
+ "cited_only": [
+  "DS41-495"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "RS.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T15:18:18",
+  "head": "6a4b92a0cb6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RS.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/RS.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_rs1_region_prep.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

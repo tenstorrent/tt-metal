@@ -400,6 +400,14 @@ class Hide:
             self.long = False
         elif self.long:
             self._long_plan()
+        # RS.1 (PACKED_REGION_PREP=ahead): the first region's plan and packs now (begin_packed, before layer 0 is queued)
+        self.ahead = {}
+        if self.eng is None and not self.long and self.items and self.order:
+            from .owned_gather import prep_ahead
+
+            if prep_ahead():
+                i0 = self.order[0]
+                self.ahead[("attn", i0)] = self._plans(self._take(i0))
 
     # ------------------------------------------------------------------ buffers
     def _loc(self, ckv, k: int):
@@ -567,12 +575,8 @@ class Hide:
             return self._e_region(("attn", i) if key is None else key, steps, "attention")
         if self.long:
             return self._long_region(("attn", i) if key is None else key, steps, "attention")
-        items = self._take(i) if key is None else self._slot(key, i)
-        plans = []
-        for k, (s, r, ckv) in enumerate(items):
-            p = self._prep(ckv, r.start, ("slot", k))
-            if p is not None:
-                plans.append((r.lane, p))
+        hit = self.ahead.pop(("attn", i), None) if key is None else None
+        plans = hit if hit is not None else self._plans(self._take(i) if key is None else self._slot(key, i))
         kg = [(lane, g) for lane, g, _ in self._key_gathers(("attn", i) if key is None else key)]
         if not plans and kg:
             return self.split.region(kg, steps, "attention")
@@ -582,16 +586,25 @@ class Hide:
                 out = step(out)
             return out
         STATS["prefetch"] += len(plans)
-
-        def one(sub, p):
-            if isinstance(p, history_gather.OwnedPlan):  # PB.HG: every segment's whole history, its chips only
-                history_gather.owned_range(p, 0, None, sub)
-                history_gather.owned_mark(p)
-            else:
-                history_gather.prefetch_gather(p, sub)
-
-        gathers = [(lane, lambda sub, p=p: one(sub, p)) for lane, p in plans] + kg
+        gathers = [(lane, lambda sub, p=p: self._send_plan(sub, p)) for lane, p in plans] + kg
         return self.split.region(gathers, steps, "attention")
+
+    @staticmethod
+    def _send_plan(sub, p) -> None:
+        if isinstance(p, history_gather.OwnedPlan):  # PB.HG: every segment's whole history, its chips only
+            history_gather.owned_range(p, 0, None, sub)
+            history_gather.owned_mark(p)
+        else:
+            history_gather.prefetch_gather(p, sub)
+
+    def _plans(self, items: list) -> list:
+        """[(lane, prefetch plan)] of a region's items, each packed into the region's k-th record buffers."""
+        plans = []
+        for k, (s, r, ckv) in enumerate(items):
+            p = self._prep(ckv, r.start, ("slot", k))
+            if p is not None:
+                plans.append((r.lane, p))
+        return plans
 
     def flush(self, s: int) -> None:
         """Source s's items not gathered yet (its first reader is here): serially, as off."""
@@ -601,6 +614,10 @@ class Hide:
         if self.long:
             _as_sends(lambda: self._long_flush(s))  # (GE.1: booked to history_gather, as the region gathers)
             return
+        for key in list(self.ahead):  # RS.1: an ahead region that never ran (its layer had no phase): serially here
+            for _, p in self.ahead.pop(key):
+                self._send_plan(None, p)
+                STATS["flushed"] += 1
         rest = [it for it in self.items if it[0] == s]
         if not rest:
             return

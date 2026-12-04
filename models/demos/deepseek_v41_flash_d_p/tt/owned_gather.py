@@ -57,6 +57,31 @@ def _geom(t: ttnn.Tensor) -> tuple:
     return (tuple(t.shape), str(t.dtype), str(t.layout), str(t.memory_config()))
 
 
+_GEOM: dict = {}  # RS.1 (PACKED_REGION_PREP=ahead): (id(t), buffer address) -> (shape, dtype, layout, _geom(t))
+_GEOM_MAX = 512
+
+
+def prep_ahead() -> bool:
+    """PACKED_REGION_PREP=ahead (RS.1; call-time, bringup/hooks.py batch_call_settings)."""
+    return settings.get("PACKED_REGION_PREP") == "ahead"
+
+
+def _geom_fast(t: ttnn.Tensor) -> tuple:
+    """``_geom(t)`` read once per held buffer (OV-121, KT.1: str(memory_config()) of the out, the first and every entry
+    buffer was ~30-45 us of host a send): keyed by the tensor object and its buffer address, re-read when the shape,
+    dtype or layout differ (a buffer the key outlived)."""
+    shp, dt, lay = tuple(t.shape), t.dtype, t.layout
+    k = (id(t), int(t.buffer_address()))
+    hit = _GEOM.get(k)
+    if hit is not None and hit[0] == shp and hit[1] == dt and hit[2] == lay:
+        return hit[3]
+    g = _geom(t)
+    if len(_GEOM) >= _GEOM_MAX:
+        _GEOM.clear()
+    _GEOM[k] = (shp, dt, lay, g)
+    return g
+
+
 def links() -> int:
     return int(settings.get("HIST_OWNED_LINKS"))
 
@@ -133,7 +158,10 @@ class OwnedSend:
             page = int(page)
             assert page % 64 == 0, page
         k = max(1, self.payload // page)
-        key = (_geom(out), _geom(loc0), int(R), int(axis), page)  # (PB.KR: a page of another size, another program)
+        fast = prep_ahead()  # RS.1: the geometry strings once per held buffer, the entries by shape / dtype / layout
+        geom = _geom_fast if fast else _geom
+        key = (geom(out), geom(loc0), int(R), int(axis), page)  # (PB.KR: a page of another size, another program)
+        g0 = (tuple(loc0.shape), loc0.dtype, loc0.layout) if fast else None
         if getattr(self, "_nplans", None) is None:  # (DS41-353: a held instance from before a reload)
             self._nplans = {}
         pp = self._nplans.get(key)
@@ -143,7 +171,10 @@ class OwnedSend:
         for j, (t, lo, hi) in enumerate(entries):
             if t is None:
                 continue
-            assert _geom(t) == key[1], ("owned send: one record-buffer geometry a call", _geom(t), key[1])
+            if fast:  # (the record buffers are held buffers of one geometry a call: shape, dtype, layout suffice)
+                assert t is loc0 or (tuple(t.shape), t.dtype, t.layout) == g0, ("owned send: one geometry", t.shape)
+            else:
+                assert _geom(t) == key[1], ("owned send: one record-buffer geometry a call", _geom(t), key[1])
             assert 0 <= int(lo) <= int(hi) <= R, (lo, hi, R)
             locs[j], los[j], his[j] = int(t.buffer_address()), int(lo), int(hi)
         words = [0] * self.nw

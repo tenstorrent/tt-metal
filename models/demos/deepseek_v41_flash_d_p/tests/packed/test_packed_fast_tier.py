@@ -29,8 +29,9 @@ idle (after chunk 1 .. before chunk 3), and a canary slot nothing uses (before c
 Metrics (gated): packed_fast_output_mismatches, packed_fast_served_mismatches, packed_fast_ack_mismatches,
 packed_fast_bystander_mismatches (== 0), packed_fast_output_max_abs_diff (== 0), packed_fast_one_ring_layers (> 0: the
 indexer layers took GluedCall's one ring call), packed_fast_hide_regions (> 0: the history gathers hid),
-packed_fast_program_builds_after_warmup (== 0: every serving call after runtime.compile), packed_fast_tier_s
-(<= 330: the test's wall, warm-up included). Recorded: packed_fast_long_pool_layers, packed_fast_segments,
+packed_fast_program_builds_after_warmup (== 0: every serving call after runtime.compile), the test's wall minus
+runtime.compile's (packed_fast_tier_serving_s <= 330, OV-122: a fresh process's cold kernel JIT is not serving work).
+Recorded: packed_fast_tier_s (the wall), packed_fast_long_pool_layers, packed_fast_segments,
 packed_fast_fallback_chunks, packed_fast_compile_s.
 
     BRINGUP_CHUNK=8192 DS41_PACKED=on ... (the gate's switches) scripts/run_safe_pytest.sh --run-all --no-precompile \\
@@ -206,10 +207,14 @@ def test_packed_fast_tier(mesh_device):
     )
     wall = time.time() - t0
     metrics.record("packed_fast_tier_s", round(wall, 1))
+    # OV-122 (overseer, timing budget only; DS41-488): the budget times the serving work, not a fresh process's cold
+    # kernel JIT inside runtime.compile
+    serving = wall - float(bench.compile_s)
+    metrics.record("packed_fast_tier_serving_s", round(serving, 1))
     assert v.out_mm == 0 and v.served_mm == 0 and v.ack_mm == 0 and v.bystander_mm == 0, "slot isolation broken"
     assert v.out_diff == 0, v.out_diff
     assert fallback == 0, f"{fallback} packed chunks did not run the one call"
     assert paths.one_ring, "no indexer layer took the one ring call"
     assert hide > 0, "no history gather hid (PACKED_GATHER_HIDE)"
     assert bench.builds == 0, f"{bench.builds} programs built after runtime.compile"
-    assert wall <= 330, f"the fast tier took {wall:.0f} s (> 330)"
+    assert serving <= 330, f"the fast tier's serving work took {serving:.0f} s (> 330; wall {wall:.0f} s)"

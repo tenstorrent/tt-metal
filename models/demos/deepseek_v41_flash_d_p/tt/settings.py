@@ -462,6 +462,18 @@ TABLE = {
         "SnapshotSend.multi / one dyn send a segment: a relay tree a block, store-and-forward a hop, link 0 only). The "
         "same slab bytes on every chip either way",
     ),
+    "PACKED_REGION_PREP": Setting(
+        "ahead",
+        ("ahead", "inline"),
+        "RS.1 (OWNER 2026-12-04 perf, PK.2 fix 5 + OV-121), read per call (CALL-TIME: a held model takes the run's "
+        "value through hooks.batch_call_apply): the host work of a packed chunk's gather-hide region switches "
+        "(tt/gather_hide.py, the short plan, PB.3H). ahead = the first source's gather plan and the first region's "
+        "history packs made when the chunk begins (gather_hide.Hide.__init__, inside begin_packed, before layer 0 is "
+        "queued), and the owned sends' program key cached per held buffer (tt/owned_gather._geom_fast: the geometry "
+        "string read once per buffer, every entry checked by shape / dtype / layout); inline = today: the plan and "
+        "packs at each region, every owned send building its key from str(memory_config()) of every buffer. The same "
+        "programs, row ranges and bytes either way",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),
