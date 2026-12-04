@@ -173,9 +173,8 @@ def test_expand_docstring_supported_inputs(dtype, layout, buffer_type, device):
     # With memory_config=None, an interleaved input keeps its memory configuration.
     assert ttnn.expand(input_tensor, [3, -1, -1, -1]).memory_config() == memory_config
 
-    # Expanding the last two dims of a shape that is not tile-aligned. A BFLOAT16 TILE input leaves out NaN, as the
-    # docstring requires, and -0.0 as well. Values also move into new blocks, so block floats get
-    # values with one exponent.
+    # Expanding the last two dims of a shape that is not tile-aligned. A BFLOAT16 TILE input leaves out NaN and -0.0, as
+    # the docstring requires. Values also move into new blocks, so block floats get values with one exponent.
     bfloat16_tile = dtype == ttnn.bfloat16 and layout == ttnn.TILE_LAYOUT
     for shape in ((2, 1, 30, 1), (2, 1, 1, 30)):
         if dtype in _BLOCK_FLOATS:

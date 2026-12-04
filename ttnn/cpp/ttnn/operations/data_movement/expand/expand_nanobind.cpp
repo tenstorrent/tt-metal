@@ -28,6 +28,8 @@ ttnn::Tensor expand_wrapper(
 }  // namespace
 
 void bind_expand(nb::module_& mod) {
+    // The BFLOAT16 NaN and -0.0 rule in this docstring comes from ttnn.repeat, which ttnn.expand calls: keep it the
+    // same as the rule in repeat_nanobind.cpp.
     const auto* doc =
         R"doc(
         Returns a tensor whose dimensions of size 1 in `input_tensor` are expanded to the sizes in `output_shape`.
