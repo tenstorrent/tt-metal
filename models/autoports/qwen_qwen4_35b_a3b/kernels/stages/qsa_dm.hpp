@@ -127,7 +127,7 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* w32(uint32_t addr) {
 struct Ctx {
     DmArgs a;
     Plan* pl;
-    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0;
+    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0;
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
 
     void init(const DmArgs& args) {
@@ -475,7 +475,10 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
         if (own) {
-            push_cmd(OP_PRO, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0);
+            push_cmd(OP_PIX, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0);
+            if (!p.any_sparse) {
+                push_cmd(OP_PREST, 0);
+            }
         }
         ts_mark(x, 0, 1);
         sem_wait_ge(SEM_NC, ++nnc);
@@ -485,6 +488,9 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         ts_mark(x, 0, 3);
         if (p.any_sparse) {
             br_score(x);
+            if (own) {
+                push_cmd(OP_PREST, 0);
+            }
             ts_mark(x, 0, 4);
             if (own && p.u[x.a.me].sparse) {
                 br_coordinate(x, x.a.me);
@@ -538,43 +544,31 @@ FORCE_INLINE void copy_words(uint32_t dst, uint32_t src, uint32_t n) {
     }
 }
 
-FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
+// owner prologue part 1: the inputs (indexer q and the compression inputs first: part 1 of the TRISC prologue starts
+// on them; then the part-2 inputs), the tail slot, on a group completion the compressed-key row; returns when q_idx
+// (CB_QI) is packed (the score cores read it after barrier 1)
+FORCE_INLINE void nc_pro1(Ctx& x, uint32_t u) {
     const UserPlan& up = x.pl->u[u];
     const uint32_t pos = up.n - 1;
     const bool comp = pos % 4 == 3;
-    cb_reserve_back(CB_XQK, 8);
-    cb_reserve_back(CB_XG, 8);
-    cb_reserve_back(CB_XV, 8);
     cb_reserve_back(CB_XIX, 4);
     cb_reserve_back(CB_ROPE, 4);
-    cb_reserve_back(CB_WQK, 8);
     cb_reserve_back(CB_WIX, 4);
-    cb_reserve_back(CB_M4, 1);
-    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV),
-                   xix = get_write_ptr(CB_XIX), ro = get_write_ptr(CB_ROPE);  // fmt: skip
+    const uint32_t xix = get_write_ptr(CB_XIX), ro = get_write_ptr(CB_ROPE);
     uint32_t xcm = 0;
     if (comp) {
         cb_reserve_back(CB_XCM, 4);
         cb_reserve_back(CB_WKC, 4);
         xcm = get_write_ptr(CB_XCM);
     }
-    x.zero_fill(xqk, 8 * T32);
-    x.zero_fill(xg, 8 * T32);
-    x.zero_fill(xv, 8 * T32);
+    // rows outside the valid ones must be finite zeros where a TRISC reduction crosses rows (score column sums of
+    // q_idx, the group mean): XIX, XCM; ROPE for good measure
     x.zero_fill(xix, 4 * T32);
     x.zero_fill(ro, 4 * T32);
     if (comp) {
         x.zero_fill(xcm, 4 * T32);
     }
     noc_async_read_barrier();
-    for (uint32_t d = 0; d < 8; ++d) {
-        for (uint32_t h = 0; h < 4; ++h) {
-            xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
-            xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
-        }
-        xrow(x, X_K + d, u, xqk + d * T32, 4);
-        xrow(x, X_V + d, u, xv + d * T32, 0);
-    }
     for (uint32_t d = 0; d < 4; ++d) {
         for (uint32_t h = 0; h < 4; ++h) {
             xrow(x, X_IQ + h * 4 + d, u, xix + d * T32, h);
@@ -586,15 +580,9 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
         if (comp) {
             xrow(x, X_IK + d, u, xcm + d * T32, 3);
         }
-    }
-    rope_rows(x, pos, ro, ro + T32, 0, 5);
-    for (uint32_t d = 0; d < 8; ++d) {
-        noc_async_read(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
-    }
-    for (uint32_t d = 0; d < 4; ++d) {
         noc_async_read(x.cst.get_noc_addr(C_WIX + d), get_write_ptr(CB_WIX) + d * T32, T32);
     }
-    noc_async_read(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    rope_rows(x, pos, ro, ro + T32, 0, 5);
     if (comp) {
         rope_rows(x, pos - 3, ro + 2 * T32, ro + 3 * T32, 0, 1);
         for (uint32_t d = 0; d < 4; ++d) {
@@ -610,41 +598,43 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
         }
     }
     noc_async_read_barrier();
-    cb_push_back(CB_XQK, 8);
-    cb_push_back(CB_XG, 8);
-    cb_push_back(CB_XV, 8);
     cb_push_back(CB_XIX, 4);
     cb_push_back(CB_ROPE, 4);
-    cb_push_back(CB_WQK, 8);
     cb_push_back(CB_WIX, 4);
-    cb_push_back(CB_M4, 1);
-    ts_mark(x, 1, 8);
     if (comp) {
         cb_push_back(CB_XCM, 4);
         cb_push_back(CB_WKC, 4);
     }
-    // tail slot write (raw fp32 key)
-    noc_async_write(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
-    const uint32_t R = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);
-    // cache row: k = row 4 of QK16, v = row 0 of V16 (bf16)
-    cb_wait_front(CB_QK16, 8);
-    cb_wait_front(CB_V16, 8);
-    ts_mark(x, 1, 9);
-    const uint32_t qk16 = get_read_ptr(CB_QK16), v16 = get_read_ptr(CB_V16);
+    ts_mark(x, 1, 8);
+    // part-2 inputs (rows other than the valid ones stay as they are: only row-wise math reads them, and the masked
+    // / unused rows never reach an output row)
+    cb_reserve_back(CB_XQK, 8);
+    cb_reserve_back(CB_XG, 8);
+    cb_reserve_back(CB_XV, 8);
+    cb_reserve_back(CB_WQK, 8);
+    cb_reserve_back(CB_M4, 1);
+    const uint32_t xqk = get_write_ptr(CB_XQK), xg = get_write_ptr(CB_XG), xv = get_write_ptr(CB_XV);
     for (uint32_t d = 0; d < 8; ++d) {
-        for (uint32_t h = 0; h < 2; ++h) {
-            copy_words(x.scr + SCR_KROW + d * 64 + 32 * h, qk16 + d * T16 + row_off16(4, h), 8);
-            copy_words(x.scr + SCR_KROW + 512 + d * 64 + 32 * h, v16 + d * T16 + row_off16(0, h), 8);
+        for (uint32_t h = 0; h < 4; ++h) {
+            xrow(x, X_Q + h * 16 + d, u, xqk + d * T32, h);
+            xrow(x, X_G + h * 16 + d, u, xg + d * T32, h);
         }
+        xrow(x, X_K + d, u, xqk + d * T32, 4);
+        xrow(x, X_V + d, u, xv + d * T32, 0);
+        noc_async_read(x.cst.get_noc_addr(C_WQK + d), get_write_ptr(CB_WQK) + d * T32, T32);
     }
-    cb_pop_front(CB_QK16, 8);
-    cb_pop_front(CB_V16, 8);
-    noc_async_write(
-        x.scr + SCR_KROW,
-        x.kv.get_noc_addr(R * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW),
-        ROW);  // fmt: skip
+    noc_async_read(x.cst.get_noc_addr(C_MASK4), get_write_ptr(CB_M4), T32);
+    // tail slot write (raw fp32 key); the page of the new token
+    noc_async_write(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
+    x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);  // (its read barrier also covers the part-2 inputs)
+    cb_push_back(CB_XQK, 8);
+    cb_push_back(CB_XG, 8);
+    cb_push_back(CB_XV, 8);
+    cb_push_back(CB_WQK, 8);
+    cb_push_back(CB_M4, 1);
     if (comp) {
         // compressed key of group g = pos / 4 -> row g % 32 of tile row R (read-modify-write of 64-B blocks)
+        const uint32_t R = x.R_own;
         cb_wait_front(CB_KC16, 4);
         const uint32_t kc16 = get_read_ptr(CB_KC16);
         const uint32_t r = (pos / 4) % 32;
@@ -665,13 +655,46 @@ FORCE_INLINE void nc_prologue(Ctx& x, uint32_t u) {
         }
         cb_pop_front(CB_KC16, 4);
     }
-    // the persistent outputs are packed before anyone reads them
-    ts_mark(x, 1, 10);
-    cb_wait_front(CB_Q32, 8);
     cb_wait_front(CB_QI, 4);
+    noc_async_write_barrier();
+    ts_mark(x, 1, 9);
+}
+
+// owner prologue part 2: the k | v cache row; returns when q and the gates are packed (read by the attention cores /
+// the combine)
+FORCE_INLINE void nc_pro2(Ctx& x, uint32_t u) {
+    const uint32_t pos = x.pl->u[u].n - 1;
+    ts_mark(x, 1, 10);
+    // cache row: k = row 4 of QK16, v = row 0 of V16 (bf16)
+    cb_wait_front(CB_QK16, 8);
+    cb_wait_front(CB_V16, 8);
+    const uint32_t qk16 = get_read_ptr(CB_QK16), v16 = get_read_ptr(CB_V16);
+    for (uint32_t d = 0; d < 8; ++d) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            copy_words(x.scr + SCR_KROW + d * 64 + 32 * h, qk16 + d * T16 + row_off16(4, h), 8);
+            copy_words(x.scr + SCR_KROW + 512 + d * 64 + 32 * h, v16 + d * T16 + row_off16(0, h), 8);
+        }
+    }
+    cb_pop_front(CB_QK16, 8);
+    cb_pop_front(CB_V16, 8);
+    noc_async_write(
+        x.scr + SCR_KROW,
+        x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW),
+        ROW);  // fmt: skip
+    cb_wait_front(CB_Q32, 8);
     cb_wait_front(CB_G, 8);
     noc_async_write_barrier();
+    noc_async_read_barrier();  // the stack initialization (issued after part 1)
     ts_mark(x, 1, 11);
+}
+
+// owner: the combine stacks of this step's nst stacks: m = -1e30 (unused partial slots), l = O = 0 (finite)
+FORCE_INLINE void init_stacks(const Ctx& x, uint32_t nst) {
+    for (uint32_t s = 0; s < nst; ++s) {
+        noc_async_read(x.cst.get_noc_addr(C_MASKV), cb_base(CB_MST) + s * T32, T32);  // all -1e30
+    }
+    x.zero_fill(cb_base(CB_LST), nst * T32);
+    x.zero_fill(cb_base(CB_OST), 8 * nst * T32);
 }
 
 // segment of this core's score range
@@ -981,9 +1004,10 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         x.load_plan(SCR_POS_NC, SCR_PLAN_NC);
         const Plan& p = *x.pl;
         const bool own = x.a.me < p.B && p.u[x.a.me].active;
-        // per-step zeroing: this core's mailbox and histogram; the owner's histograms and stacks
+        // per-step zeroing: this core's mailbox and histogram; the owner's histograms (the stacks: init_stacks)
         x.zero_fill(x.scr + SCR_MBOX, MB_BYTES);
         x.zero_fill(x.scr + SCR_HIST, (2048 + 64) * 4);
+        const uint32_t nst = own ? (p.nparts(x.a.me) + 7) / 8 : 0;
         if (own) {
             // the stacks are pushed at full capacity (every loop starts at the CB base)
             cb_reserve_back(CB_MST, MAXSTACK);
@@ -991,11 +1015,6 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             cb_reserve_back(CB_OST, 8 * MAXSTACK);
             cb_reserve_back(CB_W01, 1);
             x.zero_fill(x.kvb + KV_OWN, OWN_WORDS * 4);
-            for (uint32_t s = 0; s < MAXSTACK; ++s) {
-                noc_async_read(x.cst.get_noc_addr(C_MASKV), cb_base(CB_MST) + s * T32, T32);  // all -1e30
-            }
-            x.zero_fill(cb_base(CB_LST), MAXSTACK * T32);
-            x.zero_fill(cb_base(CB_OST), 8 * MAXSTACK * T32);
             noc_async_read(x.cst.get_noc_addr(C_W01), get_write_ptr(CB_W01), T32);
         }
         noc_async_read_barrier();
@@ -1014,7 +1033,11 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         ts_mark(x, 1, 1);
         if (own) {
             cb_push_back(CB_W01, 1);
-            nc_prologue(x, x.a.me);
+            nc_pro1(x, x.a.me);
+            init_stacks(x, nst);
+            if (!p.any_sparse) {
+                nc_pro2(x, x.a.me);
+            }
         }
         ts_mark(x, 1, 2);
         sem_inc_local(SEM_NC);
@@ -1023,6 +1046,9 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         if (p.any_sparse) {
             nc_score(x);
             ts_mark(x, 1, 4);
+            if (own) {
+                nc_pro2(x, x.a.me);
+            }
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
         }

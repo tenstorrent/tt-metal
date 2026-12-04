@@ -51,7 +51,7 @@ constexpr uint32_t C_ZERO = 18;
 constexpr uint32_t C_MASKV = 19;  // + v (v = 1..31): 0 in columns < v, -1e30 in columns >= v
 constexpr uint32_t N_CONST = C_MASKV + 32;
 // TRISC commands (CB_CMD pages: op, a, b, c)
-enum : uint32_t { OP_END = 0, OP_PRO = 1, OP_SCORE = 2, OP_ATT = 3, OP_COMB = 4 };
+enum : uint32_t { OP_END = 0, OP_PIX = 1, OP_SCORE = 2, OP_ATT = 3, OP_COMB = 4, OP_PREST = 5 };
 // semaphores (ids: QSA_SEM_* from the builder's generated header; standalone: 0-6)
 #ifndef QSA_SEM_BAR
 #define QSA_SEM_BAR 0

@@ -3,8 +3,9 @@
 //
 // QSA decode stage: the compute RISCs (design: tt/mk/qsa_stage.py). A command interpreter: the BRISC pushes CB_CMD
 // pages {op, a, b, c} in the order it feeds the data:
-//   OP_PRO {completing}: per-head RMSNorm(1 + w) (fp32 SFPU), partial RoPE (dims 0-63), sigmoid(gate), and on a group
+//   OP_PIX {completing}: indexer q: per-head RMSNorm(1 + w) (fp32 SFPU), partial RoPE (dims 0-63); on a group
 //                        completion the compressed key (mean -> RMSNorm -> RoPE at the group start)
+//   OP_PREST:            q heads and k (RMSNorm, RoPE), v -> bf16, sigmoid(gate)
 //   OP_SCORE {n}:        n compressed-key tile rows: S = q_idx . Kc^T (4 heads; HiFi4), relu, column sum / sqrt(128)
 //   OP_ATT {nch, mask}:  a partial over nch gathered 32-token chunks: tilize, S = Q K^T (Q pre-scaled by 1/16), mask
 //                        on the last chunk, m = rowmax, P = exp(S - m), l = rowsum P, O = P V
@@ -144,32 +145,11 @@ ALWI void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
     }
 }
 
-ALWI void op_prologue(bool completing) {
+// prologue part 1 (on the critical path to the score): indexer q (-> CB_QI) and, on a group completion, the
+// compressed key (-> CB_KC16). Leaves CB_ROPE (rows 0-4: cos / sin at pos) for part 2.
+ALWI void op_pix(bool completing) {
     tc_rewind(CB_TMP);
     cb_wait_front(CB_ROPE, 4);
-    cb_wait_front(CB_M4, 1);
-    // q heads (rows 0-3, pre-scaled by 1/16 in the weights) and k (row 4)
-    rmsnorm(CB_XQK, CB_WQK, 8, F_INV256, CB_TMP);
-    cb_wait_front(CB_TMP, 8);
-    cb_reserve_back(CB_Q32, 8);
-    cb_reserve_back(CB_QK16, 8);
-    for (uint32_t d = 0; d < 8; ++d) {
-        tile_regs_acquire();
-        rope_tile(d, 0, 1);
-        load(CB_M4, 0, 3);
-        sfmul(0, 3, 2);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, CB_QK16);
-        pack_to(2, CB_Q32);
-        tile_regs_release();
-    }
-    cb_push_back(CB_QK16, 8);
-    cb_push_back(CB_Q32, 8);
-    cb_pop_front(CB_TMP, 8);
-    cb_pop_front(CB_XQK, 8);
-    cb_pop_front(CB_WQK, 8);
-    // indexer q heads
     rmsnorm(CB_XIX, CB_WIX, 4, F_INV128, CB_TMP);
     cb_wait_front(CB_TMP, 4);
     cb_reserve_back(CB_QI, 4);
@@ -185,33 +165,6 @@ ALWI void op_prologue(bool completing) {
     cb_pop_front(CB_TMP, 4);
     cb_pop_front(CB_XIX, 4);
     cb_pop_front(CB_WIX, 4);
-    // gates, v
-    cb_wait_front(CB_XG, 8);
-    cb_reserve_back(CB_G, 8);
-    for (uint32_t d = 0; d < 8; ++d) {
-        tile_regs_acquire();
-        load(CB_XG, d, 0);
-        sigmoid_tile_init();
-        sigmoid_tile(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, CB_G);
-        tile_regs_release();
-    }
-    cb_push_back(CB_G, 8);
-    cb_pop_front(CB_XG, 8);
-    cb_wait_front(CB_XV, 8);
-    cb_reserve_back(CB_V16, 8);
-    for (uint32_t d = 0; d < 8; ++d) {
-        tile_regs_acquire();
-        load(CB_XV, d, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, CB_V16);
-        tile_regs_release();
-    }
-    cb_push_back(CB_V16, 8);
-    cb_pop_front(CB_XV, 8);
     if (completing) {
         // mean of the 4 raw keys (rows 0-3) -> row 0
         cb_wait_front(CB_XCM, 4);
@@ -246,6 +199,60 @@ ALWI void op_prologue(bool completing) {
         cb_pop_front(CB_TMP, 4);
         cb_pop_front(CB_WKC, 4);
     }
+}
+
+// prologue part 2 (overlaps the score / top-k when a user is sparse): q heads (-> CB_Q32), the k | v cache row
+// (-> CB_QK16 row 4, CB_V16 row 0), sigmoid(gate) (-> CB_G)
+ALWI void op_prest() {
+    tc_rewind(CB_TMP);
+    cb_wait_front(CB_M4, 1);
+    // q heads (rows 0-3, pre-scaled by 1/16 in the weights) and k (row 4)
+    rmsnorm(CB_XQK, CB_WQK, 8, F_INV256, CB_TMP);
+    cb_wait_front(CB_TMP, 8);
+    cb_reserve_back(CB_Q32, 8);
+    cb_reserve_back(CB_QK16, 8);
+    for (uint32_t d = 0; d < 8; ++d) {
+        tile_regs_acquire();
+        rope_tile(d, 0, 1);
+        load(CB_M4, 0, 3);
+        sfmul(0, 3, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, CB_QK16);
+        pack_to(2, CB_Q32);
+        tile_regs_release();
+    }
+    cb_push_back(CB_QK16, 8);
+    cb_push_back(CB_Q32, 8);
+    cb_pop_front(CB_TMP, 8);
+    cb_pop_front(CB_XQK, 8);
+    cb_pop_front(CB_WQK, 8);
+    cb_wait_front(CB_XV, 8);
+    cb_reserve_back(CB_V16, 8);
+    for (uint32_t d = 0; d < 8; ++d) {
+        tile_regs_acquire();
+        load(CB_XV, d, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, CB_V16);
+        tile_regs_release();
+    }
+    cb_push_back(CB_V16, 8);
+    cb_pop_front(CB_XV, 8);
+    cb_wait_front(CB_XG, 8);
+    cb_reserve_back(CB_G, 8);
+    for (uint32_t d = 0; d < 8; ++d) {
+        tile_regs_acquire();
+        load(CB_XG, d, 0);
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, CB_G);
+        tile_regs_release();
+    }
+    cb_push_back(CB_G, 8);
+    cb_pop_front(CB_XG, 8);
     cb_pop_front(CB_ROPE, 4);
     cb_pop_front(CB_M4, 1);
 }
@@ -528,8 +535,10 @@ ALWI void qsa_trisc_loop() {
         cb_pop_front(CB_CMD, 1);
         if (op == OP_END) {
             break;
-        } else if (op == OP_PRO) {
-            op_prologue(a0 != 0);
+        } else if (op == OP_PIX) {
+            op_pix(a0 != 0);
+        } else if (op == OP_PREST) {
+            op_prest();
         } else if (op == OP_SCORE) {
             op_score(a0, kc_rd);
         } else if (op == OP_ATT) {

@@ -75,10 +75,15 @@ SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 # CB groups: the members of one group share an L1 region (lifetimes: prologue | score | attention / combine)
 # (name, dtype, page bytes, pages)
 CB_GROUPS = [
-    [("XQK", FP32, 4096, 8), ("QIS", FP32, 4096, 4), ("S", FP32, 4096, CHMAX)],
-    [("XG", FP32, 4096, 8), ("SR", FP32, 4096, 4), ("P", FP32, 4096, CHMAX)],
-    [("XV", FP32, 4096, 8), ("SC", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
-    [("WQK", FP32, 4096, 8), ("KC", BF16, 2048, KC_PAGES), ("O", FP32, 4096, 8)],
+    # prologue part 2 inputs live until after the score (part 2 overlaps the score / top-k): no alias with the score
+    [("XQK", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
+    [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
+    [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
+    [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+    [("QIS", FP32, 4096, 4)],
+    [("SR", FP32, 4096, 4)],
+    [("SC", FP32, 4096, 8)],
+    [("KC", BF16, 2048, KC_PAGES)],
     [("TMP", FP32, 4096, 8), ("QA", FP32, 4096, 8)],
     [("XIX", FP32, 4096, 4)],
     [("XCM", FP32, 4096, 4)],
