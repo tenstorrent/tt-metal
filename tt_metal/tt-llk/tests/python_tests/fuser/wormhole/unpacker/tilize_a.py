@@ -33,7 +33,8 @@ class UnpackerTilizeA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        valid_cnt = 4
+        # Wormhole tilize posts one dvalid per face (_llk_unpack_tilize_num_dvalids_wrapper_), not a fixed four.
+        valid_cnt = compute_unit.src_a.tile_shape.total_num_faces()
         return f"_perf_unpack_loop_set_valid<true, true>({valid_cnt});\n"
 
     def perf_clear_valid(
@@ -43,7 +44,8 @@ class UnpackerTilizeA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        valid_cnt = 4
+        # Wormhole tilize posts one dvalid per face (_llk_unpack_tilize_num_dvalids_wrapper_), not a fixed four.
+        valid_cnt = compute_unit.src_a.tile_shape.total_num_faces()
         return f"_perf_math_loop_clear_valid<true, true>({valid_cnt});\n"
 
     def init(
