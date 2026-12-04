@@ -1321,6 +1321,10 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
+    # a65: ring SDPA K-step schedule (SDPAProgramConfig.streaming_reorder; bit-identical), MAGI2_SDPA_REORDER=0/1/2.
+    reorder = int(os.environ.get("MAGI2_SDPA_REORDER", "0"))
+    if reorder and hasattr(program_config, "streaming_reorder"):
+        program_config.streaming_reorder = reorder
     if extra:
         assert reserve == "row" and worker == (grid.x, grid.y - 1), "extra SDPA cores need the full-width row reserve"
         program_config.sub_core_grids = ttnn.CoreRangeSet(
