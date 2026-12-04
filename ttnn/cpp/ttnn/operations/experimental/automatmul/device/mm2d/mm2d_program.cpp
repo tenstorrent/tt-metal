@@ -95,10 +95,13 @@ Mm2dProgram build_batched_program(
         cores.emplace_back(i % w.gx, i / w.gx);
     }
     const CoreRangeSet all = hw::rects_crs(cores);
+    // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
+    // it walks interleaved banks, so a sharded activation is converted by matmul_io (tt-metal's sender, which reads
+    // shards through its TensorAccessor, is not yet readable by GRD's launch check with SKIP_MCAST: NAT-13)
+    TT_FATAL(!io.in_sharded, "automatmul batched: an interleaved activation");
     std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
-                                 0, 0, Mt * Kt, q, q, 0, 0, 0, 1, 0, 0};
-    in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
-    in0_ct.insert(in0_ct.end(), {0, 0, 0});
+                                 0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
     std::vector<uint32_t> in1_ct{1,         NF,        ibw * NF, pcn,      pcn, ibw, pcn * ibw, nb,       1, 1,
                                  SEM_IN1_S, SEM_IN1_R, 0,        0,        Kt * NF, q, 0,  0,         0,  1,
                                  NF,        sw,        sh * NF,  pcn,      pcm * NF, sw, sh, sw * sh, Mt * NF,
@@ -119,7 +122,7 @@ Mm2dProgram build_batched_program(
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s, b0 = g * q;
         const Core cc = cores[i];
-        rt0[cc] = {io.a_addr, b0 * Mt * Kt, 0, 0, 0, 0, Mt, 0};
+        rt0[cc] = {io.a_addr, b0 * Mt * Kt, 0, 0, 0, 0, q * Mt};
         std::vector<uint32_t> a1{io.w_addr, b0 * Kt * NF + (w.trb ? x * pcn * Kt : x * pcn), 0, 0, 0, 0, 0, io.out_addr,
                                  b0 * Mt * NF + x * pcn};
         a1.insert(a1.end(), {pcn, pcm / sh, sh, 0, nsw, nsw, sw, 0, 0, 0, 0, 1});
@@ -140,11 +143,15 @@ Mm2dProgram build_batched_program(
     auto& pd = out.program;
     {
         KernelDescriptor k;
-        k.kernel_source = kdir + "/tt_mm2d_in0_sender.cpp";
+        k.kernel_source = kdir + "/mm2d_in0_sender.cpp";
         k.core_ranges = all;
         k.compile_time_args = in0_ct;
         k.runtime_args = to_rt(rt0);
-        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}};
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"}};
+        if (q > 1) {
+            k.defines.emplace_back("AMM_NOB", std::to_string(q));  // one M block per batch
+            k.defines.emplace_back("AMM_NOBW", "1");
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
         pd.kernels.push_back(std::move(k));

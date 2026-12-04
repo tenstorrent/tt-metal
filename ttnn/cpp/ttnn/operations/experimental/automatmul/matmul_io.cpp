@@ -278,8 +278,8 @@ Tensor io_impl(
     }
     const uint32_t Mc = fold ? B * Mp : M;  // the M matmul() sees
     const uint32_t Mt = (Mc + th - 1) / th;
-    if (sharded(a.memory_config()) && layout->batch == 1 && !shards_ok(a.memory_config(), Mt, layout->Kt, th)) {
-        // (NAT round 3: the batched mode reads any shard spec through the tt in0 sender's TensorAccessor)
+    if (sharded(a.memory_config()) && (layout->batch > 1 || !shards_ok(a.memory_config(), Mt, layout->Kt, th))) {
+        // (NAT round 3: the batched mode reads an interleaved activation: DESIGN NAT-13)
         try {
             a = keep(ttnn::to_memory_config(a, ttnn::L1_MEMORY_CONFIG));
         } catch (const std::exception&) {
