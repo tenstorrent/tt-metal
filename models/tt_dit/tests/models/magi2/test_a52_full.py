@@ -134,10 +134,15 @@ def _a52_switches(model):
     sw["a52remap"] = (lambda on: lm.A52.update(remap=on), lambda: dict(lm.A52))
     sw["moeksplit"] = (lambda on: tm.MOE_KSPLIT.update(on=on), lambda: dict(tm.MOE_KSPLIT))
     sw["gqkv"] = (lambda on: tm.GQKV.update(on=on, mono=True), lambda: dict(tm.GQKV))
-    sw["mmtune"] = (lambda on: lm.A52.update(tune=on), lambda: [lm.A52["tune"], len(lm.MM_TUNE)])
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+
+    bad_gexp = lambda: any(n == "gexp" and not ok for (n, _), ok in a36k.CHECKED.items())  # noqa: E731
+    sw["gexp"] = (lambda on: a36k.A36.update(gexp=on and not bad_gexp()),
+                  lambda: [a36k.A36["gexp"], {str(k): v for k, v in a36k.CHECKED.items() if k[0] == "gexp"}])  # fmt: skip
+    sw["mmtune"] =(lambda on: lm.A52.update(tune=on), lambda: [lm.A52["tune"], len(lm.MM_TUNE)])
     if hasattr(tm, "ROWSPLIT"):  # a50's row-split residual, when merged
         sw["rowsplit"] = (lambda on: tm.ROWSPLIT.update(on=on), lambda: dict(tm.ROWSPLIT))
-    group = [k for k in ("a52remap", "moeksplit", "mmtune") if k in sw]
+    group = [k for k in ("a52remap", "moeksplit", "mmtune", "gexp") if k in sw]
     sw["a52all"] = (lambda on: [sw[k][0](on) for k in group], lambda: [sw[k][1]() for k in group])
     return sw
 

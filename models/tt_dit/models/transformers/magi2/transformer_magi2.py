@@ -578,14 +578,25 @@ class PreviewAttention(Module):
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
+        if (heads is None and a36k.A36["gexp"] and a36k.A36["gate"] and a36k._ok(out, ttnn.bfloat16)
+                and a36k._ok(g, ttnn.bfloat16) and g.padded_shape[-1] == 32 and g.padded_shape[-2] == out.padded_shape[-2]
+                and out.padded_shape[-1] == expand.padded_shape[-1] and g.padded_shape[-1] >= expand.shape[-2]):  # fmt: skip
+            got = a36k.checked("gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32),
+                               lambda: self._gate_ref(out, g, expand))  # fmt: skip
+            if got is not None:
+                return to_bf16(self.layout.linear_all_reduce(self.linear_proj, got, m))
+        out = self._gate_ref(out, g, expand)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+
+    def _gate_ref(self, out: ttnn.Tensor, g: ttnn.Tensor, expand: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(out * sigmoid(g @ expand)) (the expand matmul, then gate_mul or the ttnn multiply)."""
         gate = ttnn.matmul(g, expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
         got = None
         if a36k.A36["gate"] and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
             got = a36k.checked("gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
-        out = got if got is not None else ref()
-        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+        return got if got is not None else ref()
 
     def _qk_a36(self, q_h, k_h, rope, ref):
         """a36: q / k norm + RoPE of a one-modality attention as one op (a36_kernels.qk_norm_rope), checked bitwise
