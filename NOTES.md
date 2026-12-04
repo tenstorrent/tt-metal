@@ -226,7 +226,7 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - At 15:42 PST: job 528 running since 15:38 PST, 529 first in line; chains e, f and post1253b alive in run 4641
   (rc files not written yet). Nothing else changed; the seven wake steps above stand.
 
-## Run 4652 (16:00-16:45 PST 12-03): jobs 528 and 529 read, final list sent. TASK ENDS HERE (no blx04 job left: 8 of 8)
+## Run 4652 (15:53-16:20 PST 12-03): jobs 528 and 529 read, final list sent. TASK ENDS HERE (no blx04 job left: 8 of 8)
 - Job 528 (316 s, exit 0) and job 529 (405 s, exit 0), tree 68ead95632ea; about 30.5 of 80 box-minutes in all.
 - Judged by RULE-SHAPES.txt (not touched since 15:15 PST): 768x1344 4 s not worse (detail 6-9 % under, inside 10 %),
   8 s not worse, 10 s and 15 s worse (luma at one frame: off the list); 768x768 4 s, 10 s, 15 s better, 8 s picture
@@ -234,8 +234,8 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - Flicker windows at portrait and square: not on a still region (all eight sheets looked at); two seam flags looked at
   enlarged: no seam. Extra motion in two-pass at 768x1344 4 s, 8 s and 768x768 4 s, 10 s: open point.
 - Written: TABLE-SHAPES.txt lines 393-625 (appended, first 390 lines unchanged), STAGE4.txt (72 lines).
-- Sent: sulphur note 68fb036d8d51bd3e (16:30 PST); user notify queued (text: data/t1253/notes/notify-final.txt, 1964
-  chars); `ttp note` final list; o483 progress 16:31 PST (no receipt recorded by this task).
+- Sent: sulphur note 68fb036d8d51bd3e (16:09 PST); user notify queued (text: data/t1253/notes/notify-final.txt, 1964
+  chars); `ttp note` final list; o483 progress 16:09 PST (no receipt recorded by this task).
 - Housekeeping: 18 .yuv files deleted, ledger #7239 closed. Ledger #7238 (jit 10.3 G + tree-68ead95632ea 254 M under
   /home/smarton/fasth3/data/t1253) stays open until 2026-12-10: a follow-up for blx04 rows at 7, 9, 11-14 s would use
   it; if none starts, `rm -rf /home/smarton/fasth3/data/t1253/jit` and close #7238.
@@ -243,3 +243,6 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
   768x768 4, 10, 15 s. S2P-CPU 7, 9, 11-14 s; Mystic elsewhere. S1P 1536x672, 1024x768, 768x1024. OPEN 7, 9, 11-14 s,
   Mystic beyond 5 s 16:9.
 - Left: result.json in runs/4652 (status done).
+- 16:15 PST: the times above and the stamps in TABLE-SHAPES.txt (lines 393, 614) and STAGE4.txt (line 1) were set to
+  the files' real write times (they had been written from a guessed clock, 5 to 22 minutes ahead). No sent notice
+  carried a time. Nothing else in those files changed.
