@@ -258,6 +258,11 @@ class _Ctx:
         self.used: set = set()
 
 
+# stages whose "weights" are constants built in code (placement matrices), not checkpoint data: never cached, uploaded
+# as usual inside inject()
+CONST_STAGES = ("pl_gather", "hd_xchg")
+
+
 @contextlib.contextmanager
 def _patched(ctx: _Ctx):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk import experts, matvec
@@ -284,7 +289,7 @@ def _patched(ctx: _Ctx):
         return setup
 
     def from_torch(t, *a, **kw):
-        if ctx.mode == "inject" and ctx.cur is not None and isinstance(t, torch.Tensor):
+        if ctx.mode == "inject" and ctx.cur is not None and ctx.cur not in CONST_STAGES and isinstance(t, torch.Tensor):
             dt, lay = kw.get("dtype"), kw.get("layout")
             if (
                 kw.get("device") is None
@@ -295,7 +300,7 @@ def _patched(ctx: _Ctx):
         return o_from_torch(t, *a, **kw)
 
     def to_device(host, mesh, *a, **kw):
-        if ctx.cur is None:
+        if ctx.cur is None or ctx.cur in CONST_STAGES:
             return o_to_device(host, mesh, *a, **kw)
         mc = kw.get("memory_config")
         if ctx.mode == "capture":
