@@ -1,6 +1,47 @@
-# Phase 2e — Radix-4 butterflies in the 1D Stockham (plan)
+# Phase 2e — Radix-4 butterflies in the 1D Stockham
 
-Status: **PLAN** — not yet implemented.
+Status: **LANDED (N=4096, forward complex FFT, 4-tile batched)**.
+See notes/12-phase2e-r4-landed.md for the shipped summary.
+See notes/10-radix4-mentor-checkin.md for the mid-course correction.
+See notes/11-vector-mode-recon.md for the sub-tile SFPU null result
+that forced the "it's the reader, not the SFPU" pivot.
+
+## Measured (Wormhole, cryo-EM 4096², B=1, 30 iters)
+
+| Workload                         | r2 baseline  | r4 (shipped) | Speedup |
+|----------------------------------|--------------|--------------|---------|
+| 1D complex FFT N=4096 (naive 2D) | 11.84 ns/pt  | 7.72 ns/pt   | **1.53×** |
+| 2D rfft (cryo-EM frame, ms)      | 103.59 ms    | 86.32 ms     | **1.20×** |
+| 2D rfft (cryo-EM, ns/pt)         | 6.17         | 5.15         | 1.20×   |
+
+Plan predicted "~1.33× on 1D, cascades to 2D" — actual per-SPL(N=4096)
+speedup is **1.53×**, because the real mechanism wasn't the one in the
+original plan (see below).  The 2D rfft only sees 1.20× because the
+rfft **row pass** goes through its own factory (not SPL dispatch), so
+r4 only applies to the column pass today.
+
+## What the shipped mechanism actually is
+
+Original plan: radix-4 halves stage count ⇒ halves DMA + sync overhead
+⇒ ~1.33× speedup.
+
+Actual shipped kernel: **4-tile batched r4** — one compute call per
+in-tile stage (not per tile).  Reader scatters 4 tiles' worth of
+data into X0..X3 CBs in one go, SFPU processes 1024 element-butterflies
+per call at 100% utilization, reader gathers back.
+
+| Metric                   | r2 (shipped)         | r4 (shipped, 4-tile batched) | Ratio |
+|--------------------------|----------------------|------------------------------|-------|
+| In-tile stages per row   | 10                   | 5                            | 0.50× |
+| In-tile compute calls    | 40 (10 × 4 tiles)    | 5 (batched)                  | 0.125× |
+| In-tile SFPU util/call   | 50% (EVEN/ODD)       | 100% (X0..X3 fully packed)   | 2.0× |
+| Scatter+gather DMA calls | ~4100 + 2 scalar     | ~2720 + 1 scalar             | 0.67× |
+| Observed per-SPL speedup | —                    | —                            | **1.53×** |
+
+So the actual win is **DMA call count** (reader bound), not SFPU
+throughput (compute is always idle waiting for reader).  The
+sub-tile SFPU recon in notes/11 proved compute isn't the bottleneck
+by giving 2× per-op SFPU speedup with 0% end-to-end gain.
 
 ## Why
 
