@@ -107,8 +107,13 @@ def _work_defines(total: int, grid) -> list[tuple[str, str]]:
     return [("MHC_TOTAL", str(total)), ("MHC_NCORES", str(ncores)), ("MHC_GRID_Y", str(grid.y))]
 
 
-def _check(name: str, t: ttnn.Tensor) -> None:
-    assert t.dtype == ttnn.bfloat16, f"mhc_mix: {name} must be bfloat16 (got {t.dtype})"
+BF8_TILE_BYTES = TILE * TILE + 64  # bfloat8_b tile: 1024 mantissa bytes + 64 exponent bytes
+
+
+def _check(name: str, t: ttnn.Tensor, bf8_ok: bool = False) -> None:
+    """bf8_ok (a72, low-precision configuration only): the streams x may be bfloat8_b (mode 4 only)."""
+    ok = (ttnn.bfloat16, ttnn.bfloat8_b) if bf8_ok else (ttnn.bfloat16,)
+    assert t.dtype in ok, f"mhc_mix: {name} must be bfloat16 (got {t.dtype})"
     assert t.layout == ttnn.TILE_LAYOUT, f"mhc_mix: {name} must be TILE layout"
     assert not t.memory_config().is_sharded(), f"mhc_mix: {name} must be interleaved"
 
@@ -146,7 +151,7 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
     assert n_out in (1, n) and comb_off + n_out * n <= comb.shape[-1], (comb.shape, n_out, comb_off)
     assert (post is not None) == has_y and (not has_y or post_off + n_out <= post.shape[-1])
     for name, t in (("x", x), ("comb", comb)) + ((("y", y), ("post", post)) if has_y else ()):
-        _check(name, t)
+        _check(name, t, bf8_ok=name == "x" and mode == 4)
     T, Cn = x.padded_shape[-2], x.padded_shape[-1]
     C = Cn // n
     assert T % TILE == 0 and C % TILE == 0 and Cn == n * C, x.padded_shape
@@ -166,6 +171,8 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
     key = (id(device), T, C, n, n_out, has_y, mode) + tuple(t.memory_config().buffer_type for t in io)
     if offs != (0, 0):
         key += offs
+    if x.dtype == ttnn.bfloat8_b:  # a72 LP bf8 streams
+        key += ("x8",)
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs)
     # per launch only the buffer addresses change (common runtime args); a cache hit rewrites them in place
     kernels[0].common_runtime_args = [x.buffer_address(), y_t.buffer_address(), comb.buffer_address(),
@@ -353,7 +360,7 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
     mhc_sinkhorn_steps(h, col_sum, row_sum, iters, eps, mx=mx, nn=nn, half=half) as ONE op: the same kernels side by
     side on disjoint cores (the Sinkhorn's on the last `sk_cores` cores, the mix on the others). Returns (mix output,
     h_res bf16 [.., T, nn]); both bit-identical to the separate ops (per-element work, no reduction across cores)."""
-    _check("x", x)
+    _check("x", x, bf8_ok=mode == 4)
     _check("comb", comb)
     for name, t in (("h", h), ("mx", mx), ("col_sum", col_sum), ("row_sum", row_sum)):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), name
@@ -374,7 +381,7 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
     mio = [x, comb, out]
     assert mode in (0, 4), mode  # 4: a42 prev3 (bit-identical to 0)
     mkey = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in mio) + (
-        ("split", n_mix),)
+        ("split", n_mix),) + ((("x8",)) if x.dtype == ttnn.bfloat8_b else ())
     mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0))
     sio = [h, mx, col_sum, row_sum, sk_out]
     sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix))
@@ -412,16 +419,18 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
         assert n_out == 1 and not has_y and mode in (0, 3) and Ct % ss_parts == 0
         wd = wd + [("MHC_UNIT", str(Ct // ss_parts)), ("MHC_CB_SS", str(CB_SS)), ("MHC_CB_PART", str(CB_PART))]
 
-    def cb(index, tiles):
+    def cb(index, tiles, dtype=ttnn.bfloat16):
+        page = BF8_TILE_BYTES if dtype == ttnn.bfloat8_b else BF16_TILE_BYTES
         return ttnn.CBDescriptor(
-            total_size=tiles * BF16_TILE_BYTES,
+            total_size=tiles * page,
             core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)
-            ],
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
         )
 
-    cbs = [cb(CB_X, 2 * n), cb(CB_Y, 2), cb(CB_RAW, 2), cb(CB_COL, n_coef), cb(CB_BCAST, n_coef), cb(CB_OUT, 2 * n_out)]
+    x8 = x.dtype == ttnn.bfloat8_b  # a72 LP: bf8 streams (mode 4 only; the compute kernel reconfigures srcA)
+    assert not x8 or (mode == 4 and not ss_parts), (mode, ss_parts)
+    cbs = [cb(CB_X, 2 * n, x.dtype), cb(CB_Y, 2), cb(CB_RAW, 2), cb(CB_COL, n_coef), cb(CB_BCAST, n_coef),
+           cb(CB_OUT, 2 * n_out)]  # fmt: skip
     reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, n, n_out, int(has_y), Ct]
     for t in (x, y_t, comb, post_t):
         reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
@@ -472,7 +481,7 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
             compile_time_args=compute_ct,
             runtime_args=compute_rt,
             config=compute_cfg,
-            defines=[("MHC_MODE", str(mode))] + wd,
+            defines=[("MHC_MODE", str(mode))] + wd + ([("MHC_X8", "1")] if x8 else []),
         ),
     ]
     # a fixed program hash per configuration (the generic op skips hashing the descriptor); the key's device id

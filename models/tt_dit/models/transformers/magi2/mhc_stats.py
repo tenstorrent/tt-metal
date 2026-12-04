@@ -25,6 +25,7 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
+BF8_TILE = TILE * TILE + 64  # bfloat8_b (a72 LP bf8 streams)
 CB_S, CB_PHI, CB_OUT = 0, 1, 16
 CB_P, CB_FOUT = 0, 16
 CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, CB_SN, CB_BCAST, CB_OUT2, CB_PART = 0, 1, 2, 3, 4, 5, 6, 16, 17
@@ -180,7 +181,8 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
                    pair: bool = False, defer: bool = False, deep: bool = False,
                    v3ss: bool = False, rbatch: bool = False, rmajor: bool = False,
-                   diag: int = 0, rot: bool = False) -> tuple:  # fmt: skip
+                   diag: int = 0, rot: bool = False, out_dtype=ttnn.bfloat16,
+                   fpu: bool = False) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -190,9 +192,18 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32). `gather`: as mhc_stats
     (column-split streams: ss / p summed over TP). `direct` with `gather`: 0 never, 1 when it fills most cores, 2
     always: K split in NQ_DIRECT chunks and the chunk partials gathered as they are (no per-device partial finish).
-    defer (a36 "fincoef", without `gather`): (s', PendingStats, None), the finish op not run."""
+    defer (a36 "fincoef", without `gather`): (s', PendingStats, None), the finish op not run.
+    a72 (low-precision configuration only): s may be bfloat8_b and `out_dtype` bfloat8_b (the new streams packed as
+    bf8; their statistics from the bf8 values), with pair=True only (a36's pair mode, bit-identical to mode 0 in
+    bf16; the compute kernel reconfigures srcA / srcB / the packer between the bf8 and bf16 tiles)."""
+    x8 = s.dtype == ttnn.bfloat8_b or out_dtype == ttnn.bfloat8_b
+    assert out_dtype in (ttnn.bfloat16, ttnn.bfloat8_b), out_dtype
+    # fpu (a72, LP only): the mix products on the FPU from the column tiles (compute_mhc_mix.cpp's mode 1)
+    assert not fpu or (not pair and not v3ss and not deep and not rmajor and not rot), (pair, v3ss, deep, rmajor)
+    assert not x8 or ((pair is True or fpu) and n == 4 and not v3ss and not deep and not rmajor), (pair, n, v3ss, deep)
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
-        assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, name
+        ok = (ttnn.bfloat16, ttnn.bfloat8_b) if name == "s" else (ttnn.bfloat16,)
+        assert t.dtype in ok and t.layout == ttnn.TILE_LAYOUT, name
         assert not t.memory_config().is_sharded(), name
     assert phi.dtype == ttnn.float32 and phi.layout == ttnn.TILE_LAYOUT and not phi.memory_config().is_sharded()
     sp, pp = list(s.padded_shape), list(phi.padded_shape)
@@ -215,10 +226,14 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         nq, j = nqd, max(1, min(rt, ncores // nqd))
     cc = ct // nq
     kc = n * cc
-    out = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, s.memory_config())
+    out = ttnn.allocate_tensor_on_device(s.shape, out_dtype, ttnn.TILE_LAYOUT, device, s.memory_config())
     part, ss, p = _alloc_out(s, phi, nq, wt)
     io = [s, y, h_res, post, phi, part, out]
     key = ("post_stats", id(device), rt, ct, n, wt, post_off, nq) + tuple(t.memory_config().buffer_type for t in io)
+    if x8:  # a72 LP bf8 streams
+        key += ("x8", str(s.dtype), str(out_dtype))
+    if fpu:
+        key += ("fpu",)
     v2 = pair == "v2" and n == 4
     v3 = pair == "v3" and n == 4  # a42: SFPI pair passes from compact coefficient tiles (magi_post_v3_sfpu.hpp)
     pair = bool(pair) and not v2 and not v3 and n == 4
@@ -260,14 +275,16 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
             [("MHC_RMAJOR", "1"), ("MHC_NQ", str(nq))] + _work_defines(units, grid)[:2] if rmajor else []) + (
             [("MHC_ROT", "1")] if rot else [])
         cwd = wd + [("MHC_FMA", str(int(bool(fma)))), ("MHC_PAIR", str(int(pair)))] + (
-            [("MHC_V3SS", "1")] if v3ss else []) + ([("MHC_DIAG", str(diag))] if diag else [])
+            [("MHC_V3SS", "1")] if v3ss else []) + ([("MHC_DIAG", str(diag))] if diag else []) + (
+            [("MHC_X8", "1")] if x8 else []) + ([("MHC_FPU", "1")] if fpu else [])
         n_coef = n * n + n
-        cbs = [_cb(CB_X, depth * n, ttnn.bfloat16, BF16_TILE, cores),
+        page = lambda dt: BF8_TILE if dt == ttnn.bfloat8_b else BF16_TILE  # noqa: E731
+        cbs = [_cb(CB_X, depth * n, s.dtype, page(s.dtype), cores),
                _cb(CB_Y, depth, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_RAW, 2, ttnn.bfloat16, BF16_TILE, cores), _cb(CB_COL, n_coef, ttnn.bfloat16, BF16_TILE, cores),
                _cb(CB_PHI2, kc * wt * (upc if rmajor else 1), ttnn.float32, F32_TILE, cores),
-               _cb(CB_SN, kc, ttnn.bfloat16, BF16_TILE, cores),
-               _cb(CB_OUT2, 2 * n * (cc if rbatch else 1), ttnn.bfloat16, BF16_TILE, cores),
+               _cb(CB_SN, kc, out_dtype, page(out_dtype), cores),
+               _cb(CB_OUT2, 2 * n * (cc if rbatch else 1), out_dtype, page(out_dtype), cores),
                _cb(CB_PART, 2 * (1 + wt), ttnn.float32, F32_TILE, cores),
                _cb(CB_BCAST, n_coef, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
         reader_ct = [CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, n, ct, cc, wt, rt, j, post_off]

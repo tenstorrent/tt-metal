@@ -34,6 +34,7 @@ SLOTS = 64  # local slots per head: 32 own experts, 32 of the previous SP device
 ROW_WORDS = 128
 _PROGRAMS: dict = {}
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
+BF8_TILE = TILE * TILE + 64  # bfloat8_b: 1024 mantissa bytes + 64 exponent bytes
 
 
 def layout(hl: int) -> dict:
@@ -153,8 +154,9 @@ CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
 
 
 def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor, slots: int, top_k: int,
-                  sp: int) -> ttnn.Tensor:  # fmt: skip
-    """sum over the pairs this device computed of weight * y row -> [1, 1, hl * n, d] bf16 TILE (fp32 W @ Y)."""
+                  sp: int, out_dtype=ttnn.bfloat16) -> ttnn.Tensor:  # fmt: skip
+    """sum over the pairs this device computed of weight * y row -> [1, 1, hl * n, d] bf16 TILE (fp32 W @ Y).
+    `out_dtype` ttnn.bfloat8_b (a72, low-precision configuration only): the sums packed as bf8 tiles."""
     cnt, ltab, p = tables
     d = y.shape[-1]
     (hl, pack1), n = _heads(r2_all, top_k), r2_all.shape[2]
@@ -162,11 +164,13 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
     grid, ncores, t, p2, lmax, ntmax = _geometry(device, hl, n)
     assert p2 == p
     t_rows = hl * n
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+    assert out_dtype in (ttnn.bfloat16, ttnn.bfloat8_b), out_dtype
+    out_tile = BF16_TILE if out_dtype == ttnn.bfloat16 else BF8_TILE
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), out_dtype, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, out]
     lay = layout(hl)
-    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, FAST["on"], FAST["cdiag"], repr([str(x.memory_config()) for x in io]))
+    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, FAST["on"], FAST["cdiag"], repr([str(x.memory_config()) for x in io]), str(out_dtype))
     hit = _PROGRAMS.get(key)
     if hit is None:
         total, dt = t_rows // TILE, d // TILE
@@ -186,7 +190,7 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
             cb(CC_META, 2, ttnn.uint32, 64),
             cb(CC_SCR, 1, ttnn.uint32, (scr + 63) // 64 * 64),
             cb(CC_X, slots * dt, ttnn.bfloat16, BF16_TILE),
-            cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
+            cb(CC_OUT, 2 * dt, out_dtype, out_tile),
         ]
         acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
         reader_ct = [CC_XRM, CC_W, CC_META, CC_SCR, dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
