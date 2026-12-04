@@ -156,3 +156,63 @@ def test_where_scalar_negative_values_int32_output_truncate(device, variant, val
 
     result = ttnn.where(p, *args, output_tensor=out)
     assert torch.equal(ttnn.to_torch(result).to(torch.int32), torch.trunc(expected).to(torch.int32))
+
+
+@pytest.mark.parametrize("broadcast", ["none", "row"])
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_scalar_height_sharded_integer_output(device, variant, broadcast):
+    # The select runs in the output's memory config, so a sharded integer output keeps its shard spec.
+    shape = (1, 1, 128, 64)
+    sharded = ttnn.create_sharded_memory_config(
+        shape=(32, 64),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    z = torch.arange(128 * 64).reshape(shape)
+    predicate = (z % 3 != 0).to(torch.int32)
+    a = (z % 7 - 3).float() - 0.5
+    if broadcast == "row":
+        a = a[..., :1, :]
+    scalar = 3.5
+    p = ttnn.from_torch(predicate, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded)
+    x = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded,
+    )
+    args = (x, scalar) if variant == "TTS" else (scalar, x)
+    expected = (
+        torch.where(predicate.bool(), a, scalar) if variant == "TTS" else torch.where(predicate.bool(), scalar, a)
+    )
+
+    result = ttnn.where(p, *args, output_tensor=out)
+    assert result.buffer_address() == out.buffer_address()
+    assert result.memory_config() == sharded
+    assert torch.equal(ttnn.to_torch(result).to(torch.int32), torch.trunc(expected).to(torch.int32))
+
+
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_scalar_uint8_output(device, variant):
+    z = torch.arange(1024).reshape(32, 32)
+    predicate = (z % 3 != 0).to(torch.int32)
+    a = (z % 7 + 15).float() + 0.5
+    scalar = 200.5
+    p = ttnn.from_torch(predicate, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    x = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros((32, 32), dtype=torch.uint8), dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    args = (x, scalar) if variant == "TTS" else (scalar, x)
+    expected = (
+        torch.where(predicate.bool(), a, scalar) if variant == "TTS" else torch.where(predicate.bool(), scalar, a)
+    )
+
+    result = ttnn.where(p, *args, output_tensor=out)
+    assert result.buffer_address() == out.buffer_address()
+    assert result.dtype == ttnn.uint8
+    assert torch.equal(ttnn.to_torch(result).to(torch.int32), torch.trunc(expected).to(torch.int32))
