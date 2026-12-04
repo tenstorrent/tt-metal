@@ -99,8 +99,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence.hpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu.hpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.hpp
-    kda/relay_affine_prefix/relay_affine_prefix.hpp
-    kda/select_final_carry/select_final_carry.hpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.hpp
     rotate/rotate.hpp
     topk_large_indices/device/topk_large_indices_device_operation.hpp
@@ -460,12 +458,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_device_operation.cpp
     kda/recurrent_chunk_scan/device/recurrent_chunk_scan_program_factory.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_device_operation.cpp
-    kda/relay_affine_prefix/device/relay_affine_prefix_program_factory.cpp
-    kda/relay_affine_prefix/relay_affine_prefix.cpp
-    kda/select_final_carry/device/select_final_carry_device_operation.cpp
-    kda/select_final_carry/device/select_final_carry_program_factory.cpp
-    kda/select_final_carry/select_final_carry.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_device_operation.cpp
     kda/sigmoid_gated_rms_norm/device/sigmoid_gated_rms_norm_program_factory.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.cpp
@@ -580,8 +572,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence_nanobind.cpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu_nanobind.cpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan_nanobind.cpp
-    kda/relay_affine_prefix/relay_affine_prefix_nanobind.cpp
-    kda/select_final_carry/select_final_carry_nanobind.cpp
     kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm_nanobind.cpp
     ring_attention_all_gather_async/ring_attention_all_gather_async_nanobind.cpp
     rotate/rotate_nanobind.cpp

@@ -97,8 +97,6 @@ QUASAR_OP_COPIES = (
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
             "recurrent_chunk_scan",
-            "relay_affine_prefix",
-            "select_final_carry",
             "sigmoid_gated_rms_norm",
             "summarize_chunk_recurrence",
         )
