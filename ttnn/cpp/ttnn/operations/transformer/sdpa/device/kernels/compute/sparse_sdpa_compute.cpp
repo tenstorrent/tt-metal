@@ -540,7 +540,7 @@ SPARSE_COLD void merge_and_normalize_bf16(RecipeAccumulatorState& state, bool me
         CircularBuffer(exp_max_diff).wait_front(q_tiles);
         CircularBuffer(cb::merge_corr).wait_front(q_tiles);
         // l = l_a * c_a + l_b * c_b, O = O_a * c_a + O_b * c_b: up to three O tiles per dest pass (3 + 3 + 2 of the
-        // 16-bit dest's 8 tiles).
+        // 16-bit dest's 8 tiles; one O tile, 1 + 1 + 2 of a 32-bit dest's 4).
         pack_reconfig_data_format(n_sum);
         configure_single_tile_pack(n_sum);
         for (uint32_t r = 0; r < q_tiles; ++r) {
@@ -563,16 +563,19 @@ SPARSE_COLD void merge_and_normalize_bf16(RecipeAccumulatorState& state, bool me
         }
         pack_reconfig_data_format(n_out);
         configure_single_tile_pack(n_out);
+        constexpr uint32_t merge_w =
+            (compute_kernel_lib::DEST_AUTO_LIMIT - 2) / 2 < 3 ? (compute_kernel_lib::DEST_AUTO_LIMIT - 2) / 2 : 3;
+        static_assert(merge_w >= 1);
         for (uint32_t r = 0; r < q_tiles; ++r) {
             uint32_t j = 0;
-            if constexpr (vd_tiles >= 3) {
-                for (; j + 3 <= vd_tiles; j += 3) {
-                    merge_o_tiles_bf16<3>(n_out, r, j);
+            if constexpr (vd_tiles >= merge_w) {
+                for (; j + merge_w <= vd_tiles; j += merge_w) {
+                    merge_o_tiles_bf16<merge_w>(n_out, r, j);
                 }
             }
-            if constexpr (vd_tiles % 3 == 2) {
+            if constexpr (vd_tiles % merge_w == 2) {
                 merge_o_tiles_bf16<2>(n_out, r, j);
-            } else if constexpr (vd_tiles % 3 == 1) {
+            } else if constexpr (vd_tiles % merge_w == 1) {
                 merge_o_tiles_bf16<1>(n_out, r, j);
             }
         }
