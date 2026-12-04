@@ -331,10 +331,11 @@ MOVD2A:
       - name: instr_mod
         field_type: DEC
         start_bit: 12
-        description: instruction modifier, 0 - move single row, 2 - move 4 rows
+        description: instruction modifier, 0 - move single row, 2 - move 4 rows, 3 - move 8 rows
         fcov_point_bins:
           bins: [ {name: "move_single_row", value: "0x0"},
-                  {name: "move_4_rows",     value: "0x2"}]
+                  {name: "move_4_rows",     value: "0x2"},
+                  {name: "move_8_rows",     value: "0x3"}]
       - name: addr_mode
         field_type: BIN
         start_bit: 14
