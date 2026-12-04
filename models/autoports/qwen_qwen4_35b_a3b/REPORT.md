@@ -1,4 +1,4 @@
-STATUS: item=setup (reference, serving stand-in, eval harness in subagents; decode design) | started=2026-12-04T11:47Z | next=fused decode layer design | decode DRAM util @ b1 ctx32768: n/a
+STATUS: item=fused decode stages (all-reduce, builder+matvec, GDN, QSA in subagents) | started=2026-12-04T12:25Z | next=layer integration (GR, router, PLE, head) | decode DRAM util @ b1 ctx32768: n/a
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
