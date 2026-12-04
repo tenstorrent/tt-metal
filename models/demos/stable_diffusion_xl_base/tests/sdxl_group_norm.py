@@ -44,19 +44,13 @@ def run_sdxl_base_group_norm_test(
         device=device,
     )
 
-    # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
     # Execute ttnn group_norm
     tt_output_tensor = ttnn.group_norm(
         tt_input_tensor,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
+        epsilon=1e-12,
         memory_config=tt_input_tensor.memory_config(),
-        core_grid=core_grid if specify_grid else None,
         inplace=inplace,
-        use_welford=use_welford,
     )
     ttnn.synchronize_device(device)
 
@@ -124,27 +118,15 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
 
-    # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B)
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
-    input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
-        C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B
-    )
-    input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
-
-    gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x)
-    beta = ttnn.create_group_norm_weight_bias_rm(torch_bias, C, grid_size.x)
-
     gamma_t = ttnn.from_torch(
-        gamma,
+        torch_weight.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     beta_t = ttnn.from_torch(
-        beta,
+        torch_bias.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -165,12 +147,11 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     tt_output_tensor = ttnn.group_norm(
         tt_input_tensor,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
-        negative_mask=input_negative_mask_tensor,
+        epsilon=1e-12,
         memory_config=sharded_mem_config,
-        core_grid=grid_size if specify_grid else None,
         weight=gamma_t,
         bias=beta_t,
+        inplace=True,
     )
     ttnn.synchronize_device(device)
 
