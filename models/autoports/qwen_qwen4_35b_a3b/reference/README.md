@@ -13,7 +13,7 @@ Files: `model.py` layer-streamed fp32 re-implementation (op for op as HF; GDN ke
 - [x] 1. Tokenizer helper (`tokenizer.py`)
 - [x] 2. Decode goldens (P=200, P=3000; T=8)
 - [x] 3. Prefill goldens (S=4096)
-- [ ] 4. Accuracy reference (reasoning, code, agentic, long)  -- see bottom
+- [x] 4. Accuracy reference (reasoning, code, agentic, long)
 - [x] 5. Routing statistics
 
 ## Validation: `python -m ...reference.validate_hf [--layers 4] [--P 2600] [--T 8]`
@@ -46,3 +46,29 @@ intermediates, kept in full only for stream_in / stream_after_ple (and stream_ou
 index.json). stream_out of layer L (subset) == stream_in of layer L+1 (full). logits@subset only at the subset.
 
 ## 5. Routing statistics: `python -m ...reference.routing_stats` -> /home/ubuntu/bringup/ref/routing_stats.json
+(a) same text, 32 consecutive tokens of the 4096-token prefill: distinct experts per layer, mean over windows, 57..108
+(layer mean over layers 82; 256 experts, 256 draws if independent-uniform would be ~162). 1 token: 8. Per-layer
+mean/min/max/p95 for 1, 8, 16, 32 tokens in the json.
+(b) one token from each of 32 different texts (32 source files from 32 different packages, 160 tokens each, token index
+uniform in 64..159, 200 draws): 81..124 distinct per layer, mean over layers 99. The 32 texts are all code/prose
+about code, so real mixed traffic may touch somewhat more experts.
+
+## 4. Accuracy reference
+`python -m ...reference.accuracy.make_reference reasoning code agentic long` -> /home/ubuntu/bringup/ref/accuracy/<case>.pt
+(+ `<case>.timing.json`; format in the module docstring: token_ids, categories, positions, target_ids, scored, fp16
+full-vocab logits, ref_nll). Texts (texts.py, fixed, hand-written assistant turns + real source files, not model
+samples): reasoning = GPQA-style physics question + ~2.3K-token thinking + answer (2645 tok); code = requests/auth.py
+as the assistant's code answer (3400 tok); agentic = system+tools, user, 4 tool calls with real file contents as tool
+output (1496 tool-output tokens excluded), final answer, follow-up user turn (2485 tok); long = 32768-token prompt
+(user pastes requests/rich/pydantic sources) + 300 model-written review tokens (33068 tok): stored positions = the 300
+response positions + 256 evenly spaced earlier positions from 2048 up (user text). Scored = system, user and
+assistant targets; tool-output and role/scaffold targets are excluded.
+Reference sanity (fp32 top-1 vs the text token): reasoning 78%, code 90%, agentic 53%, long 55.5%.
+Scorer: `python -m ...reference.accuracy.score REF.pt TT.pt [--json out]`; TT.pt = {positions, logits[, token_ids]}
+same layout (any subset of reference positions). Prints KL(fp32||tt) mean/p95 and top-1 per position bucket
+(0-512, 512-1024, 1024-2048, 2048-4096, ..., 32768-65536) and per token category. Tested with synthetic noisy logits.
+Timing (12 threads, other jobs on the host): short cases 190-225 s each; long 33068 tokens (chunked prefill 8192) 1245 s.
+Per 8192-token chunk: GDN layers ~3.5-5 s (flat), QSA layers 7.2/11.9/16.5/20.7 s for chunks starting at 0/8K/16K/24K
+(dense masked attention in the reference, ~ +4.6 s per 8K of context). Extrapolation to 131072: linear layers
+30 x 16 chunks x ~4 s ~ 2000 s, QSA 10 x (16 x 7 + 4.6 x 120) ~ 6700 s -> about 2.5 h (3 h under contention);
+memory < 15 GB. A sparse gather of the selected 2051 tokens would make the QSA part linear (not done).
