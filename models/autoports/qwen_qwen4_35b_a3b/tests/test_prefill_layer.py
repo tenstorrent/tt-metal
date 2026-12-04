@@ -144,7 +144,12 @@ def main():
                 qsa=qsa,
                 ple_dev=ple_dev,
                 opts=PF.Opts(
-                    dense_fid=a.dense_fid, gr_fid=a.gr_fid, router_fp32_x=a.router_fp32, xp=a.xp, xp_xrm=a.xrm
+                    dense_fid=a.dense_fid,
+                    gr_fid=a.gr_fid,
+                    router_fp32_x=a.router_fp32,
+                    xp=a.xp,
+                    xp_xrm=a.xrm,
+                    gr_tail=a.gr_tail,
                 ),
             )
             load_s = time.time() - t0
