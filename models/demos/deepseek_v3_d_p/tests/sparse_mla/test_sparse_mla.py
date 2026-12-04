@@ -1086,7 +1086,7 @@ def test_sparse_mla_a2amm_ab(
         return all_to_all_matmul(*args, **kwargs)
 
     monkeypatch.setattr(ttnn.experimental, "all_to_all_matmul", counted)
-    # Earlier cases on a reused mesh may hold the scratch budget with their call signatures.
+    # Fresh resources: earlier cases on a reused mesh made theirs for their own call signatures.
     get_tt_ccl(mesh_device).release_all_to_all_matmul_resources()
     outputs = {}
     for path in ("chain", "fused"):

@@ -1956,10 +1956,6 @@ class ttMLA:
         )
 
     _A2AMM_MAX_V_HEAD_DIM = 256  # the converse all_to_all_matmul's output width: one DEST subblock
-    # The q-stem landing scratch stays in L1 between calls (all call signatures together). At 640 rows per chip
-    # (Galaxy 8x4 5k chunks) it is 60 KB for GLM-5.3 and 80 KB for Kimi K3.1 (two head slots per core), and fits beside
-    # every other op of the layer; at 2560 rows (240 KB) indexer_score's circular buffers clash with it.
-    _A2AMM_MAX_SCRATCH_BYTES = 80 << 10
 
     def _a2amm_refused(self, site: str, reason: str | None) -> bool:
         """True if `reason` keeps `site` on the chain; logs each reason once per layer."""
@@ -2005,7 +2001,7 @@ class ttMLA:
             num_links=self.ccl_num_links,
         )
         try:
-            resources = self.tt_ccl.get_all_to_all_matmul_resources(x, weight, self._A2AMM_MAX_SCRATCH_BYTES, **kwargs)
+            resources = self.tt_ccl.get_all_to_all_matmul_resources(x, weight, **kwargs)
         except (NotImplementedError, ValueError, RuntimeError) as e:
             self._a2amm_refused(site, f"no all_to_all_matmul resources for the call: {e}")
             return None
