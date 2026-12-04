@@ -438,8 +438,14 @@ def owner_sharded(shape, layout, shard_shape, grid, orientation_row_major):
         cols = (torch.arange(cols_t, dtype=torch.int64) * TILE).unsqueeze(0).expand(rows_t, cols_t)
         idx, cores = shard_owner_index(rows, cols, layout, shard_shape, grid, orientation_row_major)
         return idx.contiguous(), cores
-    _, cores = shard_owner_index(torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), layout,
-                                 shard_shape, grid, orientation_row_major)
+    _, cores = shard_owner_index(
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        layout,
+        shard_shape,
+        grid,
+        orientation_row_major,
+    )
     # tile_owner reads the [1, 1, rows, cols] view; leading dims > 1 pad each block separately and are refused there
     owner = tile_owner(
         lambda r, c: shard_owner_index(r, c, layout, shard_shape, grid, orientation_row_major)[0],
@@ -465,8 +471,9 @@ def owner_conv_slices(shape, out_h, out_w, slices):
     image = out_h * out_w
     index = {}
     for *_, layout, shard_shape, grid, row_major in slices:
-        for c in shard_owner_index(torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), layout,
-                                   shard_shape, grid, row_major)[1]:
+        for c in shard_owner_index(
+            torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), layout, shard_shape, grid, row_major
+        )[1]:
             index.setdefault(c, len(index))
 
     def owner_at(rows, cols):
