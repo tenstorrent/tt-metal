@@ -43,7 +43,7 @@ KNOWN = frozenset({"BANDS_SKIP", "MEMO", "ARGTAB", "NOCSWAP", "ASIDE", "COMPACT"
                    "XRD_FIN", "XRD_ACCT", "XRD_RD_DELAY", "XRD_WR_DELAY", "XRD_ADD_DELAY", "XRD_DEPTH", "XRD_NSP",
                    "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW", "CCL_LINE", "CCL_MC", "K6", "SKIPMM"})
 # the AMM_1D* switches the 1D planner reads from the environment: part of key(), so they can be toggled in one process
-ENV_KEYED = ("AMM_1D", "AMM_1D_IN0", "AMM_1D_CORNER", "AMM_1D_IBW", "AMM_1D_PLACE", "AMM_1D_NS1", "AMM_1D_SUB", "AMM_1D_PCN")
+ENV_KEYED = ("AMM_1D", "AMM_1D_IN0", "AMM_1D_CORNER", "AMM_1D_IBW", "AMM_1D_PLACE", "AMM_1D_NS1", "AMM_1D_SUB", "AMM_1D_PCN", "AMM_BATCHED")
 
 
 def _check(names, where):

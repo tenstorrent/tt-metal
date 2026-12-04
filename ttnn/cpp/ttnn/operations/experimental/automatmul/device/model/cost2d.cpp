@@ -10,6 +10,8 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -1445,18 +1447,24 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     const int64_t ncores = int64_t(grid.first) * grid.second;
     const double atb = double(kw.atb), ocb = double(kw.ocb);
     std::optional<std::pair<double, Chunk>> best;
+    // debug hook AMM_BATCHED=pcn:G:ibw (0 = any): only those configurations (measurement probes)
+    int64_t f_pcn = 0, f_G = 0, f_ibw = 0;
+    if (const char* v = std::getenv("AMM_BATCHED"); v && *v) {
+        std::sscanf(v, "%lld:%lld:%lld", reinterpret_cast<long long*>(&f_pcn), reinterpret_cast<long long*>(&f_G),
+                    reinterpret_cast<long long*>(&f_ibw));
+    }
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
-        if (Nt % pcn || pcn > 16) {
+        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn)) {
             continue;
         }
         const int64_t s = Nt / pcn;
         for (int64_t G = 1; G <= int64_t(B); ++G) {
-            if (B % G || s * G > ncores) {
+            if (B % G || s * G > ncores || (f_G && G != f_G)) {
                 continue;
             }
             const int64_t q = B / G, cores = s * G;
             for (int64_t ibw = 1; ibw <= int64_t(Kt); ++ibw) {
-                if (Kt % ibw || ibw > 16) {
+                if (Kt % ibw || ibw > 16 || (f_ibw && ibw != f_ibw)) {
                     continue;
                 }
                 const int64_t nb = Kt / ibw;
