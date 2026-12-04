@@ -160,25 +160,83 @@ def zone_flag(
     return None
 
 
+def align_gain(
+    pos: int, total: int, chunk: int, R: int | None = None, split: bool = False, start: int = 0
+) -> tuple[int, int]:
+    """``(replays, extra)`` of ending the piece at ``pos`` (off the chunk grid, total - pos > chunk) at b = ceil(pos / chunk) * chunk instead
+    of pos + chunk, every later piece taking one chunk: ``replays`` full chunk-aligned non-final pieces the aligned plan gains (the plan from
+    pos has none), ``extra`` pieces it adds (0 or 1). With b - pos = r, total - b = q * chunk + s: one more piece when 0 < s <= chunk - r;
+    the final piece never replays (s == 0: the last full chunk is final); with ``split`` the zone cut of the piece at b + (q - 1) * chunk
+    (``piece_end``) makes that chunk partial when the cut lies inside it. The chunk at b does not replay either (§14.2): [pos, b) is
+    partial, so it keeps no window tail and the chunk at b reads its carry from the ring, which P does not capture
+    (runners/adapter._ring_carry_blocked); a replay needs a whole chunk before it."""
+    pos, total, chunk = int(pos), int(total), int(chunk)
+    R = zone_rows() if R is None else int(R)
+    b = -(-pos // chunk) * chunk
+    q, s = divmod(total - b, chunk)
+    extra = int(0 < s <= chunk - (b - pos))
+    if s == 0:
+        full = q - 1
+    else:
+        cut = max(int(start), max(int(start), total - R) // 512 * 512)
+        eats = split and q >= 1 and b + (q - 1) * chunk < cut < total - s and total - cut <= chunk
+        full = q - int(eats)
+    return max(0, full - 1), extra
+
+
+def align_end(
+    pos: int, end: int, total: int, chunk: int, R: int | None = None, split: bool = False, start: int = 0
+) -> int:
+    """perf-trace §14 (PONE_RESUME_ALIGN): a piece that starts OFF the chunk grid (an APC resume at h, h mod chunk != 0; the server's hits
+    land on the 512 grid) ends at the next chunk boundary b = ceil(pos / chunk) * chunk when b lies inside it, the rest of the request does
+    not fit one chunk, and the aligned plan gains more replayed chunks than the pieces it adds (``align_gain``: replays > extra), so every
+    later piece starts on the grid (P replays chunk-aligned starts only; off the grid every later chunk ran eager [M wire pb8]). No hit
+    token is lost. Otherwise ``end``. (Without the gain test short suffixes lose time [C cost model: eager 95 ms, replay 13 ms per
+    chunk]: the added piece and the chunk at b are eager.)"""
+    pos, end, total, chunk = int(pos), int(end), int(total), int(chunk)
+    if pos % chunk == 0 or total - pos <= chunk:
+        return end
+    b = -(-pos // chunk) * chunk
+    if not pos < b < end:
+        return end
+    replays, extra = align_gain(pos, total, chunk, R, split, start)
+    return b if replays > extra else end
+
+
+def resume_align_on() -> bool:
+    """PONE_RESUME_ALIGN=1 (default off; perf-trace §14): piece plans align an off-grid start to the chunk grid (``align_end``)"""
+    return os.environ.get("PONE_RESUME_ALIGN", "0").strip() == "1"
+
+
 def piece_end(
-    pos: int, budget_end: int, total: int, chunk: int, R: int | None = None, start: int = 0, split: bool | None = None
+    pos: int,
+    budget_end: int,
+    total: int,
+    chunk: int,
+    R: int | None = None,
+    start: int = 0,
+    split: bool | None = None,
+    align: bool | None = None,
 ) -> int:
     """Where a prefill step's piece that starts at ``pos`` must end, given the scheduler's own end ``budget_end`` (pos + its token budget,
     capped at total): T-stair step 0 (PONE_TAIL_STAIR=split) on a grid someone else cuts. When the rest of the request [pos, total) does
     not fit one P chunk and the zone [z, total) would (z = max(start, total - R)), the piece ends at cut = floor512(z) if that lies inside it,
     so the next piece [cut, total) is the one zone chunk (as zone_plan(split=True)); otherwise ``budget_end``. Every end stays on the
-    512 grid (the APC's records). split None: PONE_TAIL_STAIR."""
+    512 grid (the APC's records). split None: PONE_TAIL_STAIR. ``align`` (None: PONE_RESUME_ALIGN; perf-trace §14): when no zone cut
+    applies, a piece that starts off the chunk grid ends at the next chunk boundary when that gains replays (``align_end``); the zone
+    cut keeps priority."""
     pos, budget_end, total, chunk = int(pos), int(budget_end), int(total), int(chunk)
     R = zone_rows() if R is None else int(R)
     if split is None:
         split = stair_mode() == "split"
-    if not split or total - pos <= chunk:
-        return budget_end
-    z = max(int(start), total - R)
-    cut = max(int(start), z // 512 * 512)
-    if pos < cut < budget_end and total - cut <= chunk:
-        return cut
-    return budget_end
+    if align is None:
+        align = resume_align_on()
+    if split and total - pos > chunk:
+        z = max(int(start), total - R)
+        cut = max(int(start), z // 512 * 512)
+        if pos < cut < budget_end and total - cut <= chunk:
+            return cut
+    return align_end(pos, budget_end, total, chunk, R, split, start) if align else budget_end
 
 
 # ------------------------------------------------------------------------------------------------------------------- exactness (CPU)

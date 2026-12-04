@@ -50,6 +50,13 @@ def test_pone_argdiff(mesh_device, device_params):
     chunk = int(S.get("target.chunk"))
     dflt = f"{chunk},{2 * chunk},{131072 // chunk * chunk}"
     starts = [int(v) for v in os.environ.get("AD_STARTS", dflt).split(",") if v]
+    # (trace B, audit_trace.md §13: AD_RUNS="start:end,..." diffs chunks by their END too (a partial final chunk: run_end < start + chunk);
+    # AD_LAST=none runs them as zone chunks (every layer, DECODER_SKIP=exact), else not-last (False))
+    runs_se = [tuple(int(x) for x in v.split(":")) for v in os.environ.get("AD_RUNS", "").split(",") if v]
+    if runs_se:
+        starts = [a for a, _ in runs_se]
+    ends = {a: b for a, b in runs_se}
+    last_arg = None if os.environ.get("AD_LAST", "false") == "none" else False
     paths = S.data.setdefault("paths", {})
     paths.pop("tt_cache_shared", None)
     if os.environ.get("PT_ART"):
@@ -58,7 +65,9 @@ def test_pone_argdiff(mesh_device, device_params):
     layers = [int(v) for v in os.environ["AD_LAYERS"].split(",")] if os.environ.get("AD_LAYERS") else list(range(NL))
     t0 = time.time()
     model = S.hooks().device_model(md, S, layers, lm_head=False)
-    print(f"PONE_ARGDIFF load layers {layers} in {time.time() - t0:.1f} s, PONE_P_TRACE={os.environ.get('PONE_P_TRACE', '0')}")
+    print(
+        f"PONE_ARGDIFF load layers {layers} in {time.time() - t0:.1f} s, PONE_P_TRACE={os.environ.get('PONE_P_TRACE', '0')}"
+    )
     rec = AD.Recorder(ttnn).install()
     g = torch.Generator().manual_seed(5)
     runs = {}
@@ -69,7 +78,7 @@ def test_pone_argdiff(mesh_device, device_params):
                 state = model.new_state(max(starts) + chunk)  # (one size for every start: no shape diff from it)
                 tokens = torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64)
                 model.steady_state(start)
-                begin_chunk(model, tokens, start, last=False)
+                begin_chunk(model, tokens, start, last=last_arg)
                 if hasattr(model, "wait_engram"):
                     model.wait_engram()
                 rec.phase, rec.on = "fwd", rnd == 1
@@ -79,7 +88,7 @@ def test_pone_argdiff(mesh_device, device_params):
                 h = model.embed(tokens)
                 h0 = h
                 for i in layers:
-                    h2 = model.layer(i, h, start, state)
+                    h2 = model.layer(i, h, start, state, end=ends.get(start))
                     if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head
                         model.free(h2) if hasattr(h2, "tensors") else None
                         continue

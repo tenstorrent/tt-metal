@@ -1721,7 +1721,11 @@ class TtDS41Model:
         the history gather's per-length buffers (D4), the chunk's reordered ids."""
         st = state if state is not None else self.state
         self.tables.end_chunk()
-        for r in [*self._rope.values(), *self._crope.values()]:
+        # (pone M1: a sibling size reads the MAIN model's RoPE tables (rope / compress_rope delegate to size_of), so the row memos
+        # its chunk filled are the main's: cleared here too, else they outlive the chunk (12 kept buffers per lane capture [M .44
+        # st_lcmp1024k: mesh_partition / tilize / allocate rows of CompressRope / RopeTable])
+        tabs = self.size_of if self.size_of is not None else self
+        for r in [*tabs._rope.values(), *tabs._crope.values()]:
             r.memo.clear()
         history_gather.end_chunk()
         if isinstance(self._emb_ids, ttnn.Tensor) and self._emb_ids.is_allocated():

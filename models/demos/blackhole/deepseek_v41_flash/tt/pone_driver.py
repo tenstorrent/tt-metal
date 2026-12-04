@@ -189,7 +189,20 @@ def zone_cut_capability(step_tokens, alignment):
         )
     if unit % ZONE_GRID:
         raise ValueError(f"PONE_TAIL_STAIR=split: the P chunk {unit} is not a multiple of the cut grid {ZONE_GRID}")
-    return {"prefill_zone_cut": {"rows": int(PT.zone_rows()), "unit": unit, "grid": ZONE_GRID}}
+    cut = {"rows": int(PT.zone_rows()), "unit": unit, "grid": ZONE_GRID}
+    if (
+        resume_align_on()
+    ):  # (perf-trace §14: the plugin also ends an off-grid piece at the next unit boundary: zone_cut_piece_end align)
+        cut["align"] = 1
+    return {"prefill_zone_cut": cut}
+
+
+def resume_align_on():
+    """PONE_RESUME_ALIGN=1 (perf-trace §14; default off, composed under DSV41_PONE after its device check): a prefill piece that starts off the
+    P chunk grid (an APC resume at h, h mod chunk != 0) ends at the next chunk boundary, so every later chunk is chunk-aligned and replays.
+    Read per call."""
+    v = composed_value("PONE_RESUME_ALIGN")
+    return v is not None and v.strip() == "1"
 
 
 FABRIC_PAYLOAD = 5184  # [M p7demo probes a-e]: below 5152 B P's weighted combine hangs, above 5184 B it clashes with D's decode MoE CBs
@@ -247,14 +260,18 @@ def plan_chunks(start, end, sizes, total=None):
     if not 0 <= start < end:
         raise ValueError(f"piece [{start}, {end}) is empty or reversed")
     big = sizes[-1]
-    cut = None
-    if total is not None and int(total) == end and end - start > big and split_on():
+    zone = total is not None and int(total) == end and end - start > big and split_on()
+    align = end - start > big and resume_align_on()
+    if zone or align:
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
-
-        cut = PT.piece_end
     out, lo = [], start
     while end - lo > big:
-        hi = lo + big if cut is None else cut(lo, lo + big, end, big, split=True)
+        if zone:
+            hi = PT.piece_end(lo, lo + big, end, big, split=True, align=align)
+        elif align:  # (perf-trace §14: an off-grid start ends at the next chunk boundary when that gains replays)
+            hi = PT.align_end(lo, lo + big, end if total is None else int(total), big, split=split_on())
+        else:
+            hi = lo + big
         out.append(PChunk(lo, hi, next(s for s in sizes if s >= hi - lo)))
         lo = hi
     rest = end - lo
@@ -569,7 +586,9 @@ class PPrefill:
                 cv = self._chunk_vis(vis[u], ch.lo, ch.size) if img else None
                 try:
                     ev = self.backend.chunk(u, it.tokens, ch.lo, ch.hi, ch.size, last, cv, bool(want_logits))
-                except PBusy as e_:  # (a parked request's piece found no slot: raised before anything of the piece was enqueued)
+                except (
+                    PBusy
+                ) as e_:  # (a parked request's piece found no slot: raised before anything of the piece was enqueued)
                     if k_ch:
                         raise
                     self._retry_later(u, rid, st, e_)
@@ -630,7 +649,9 @@ class PPrefill:
         self.retry(rid)
         self.retried.add(u)
         self.stats["retries"] = self.stats.get("retries", 0) + 1
-        self.log(f"pone: request {rid} (user {u}) at {st}: no P slot now ({why}): handed back to the scheduler to retry later")
+        self.log(
+            f"pone: request {rid} (user {u}) at {st}: no P slot now ({why}): handed back to the scheduler to retry later"
+        )
 
     def _restart_from_zero(self, u, rid, st):
         """A-10, an image request whose hit was lost at bind time: vLLM stripped the pixels of the images below ``st``, so P cannot compute [0, st) here; the
@@ -676,7 +697,7 @@ class PPrefill:
             return
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
-        c = PT.piece_end(st, e, total, self.cap.step_tokens, split=True)
+        c = PT.piece_end(st, e, total, self.cap.step_tokens, split=True, align=False)
         if c < e:
             n = self.stats["zone_cut_missed"] = self.stats.get("zone_cut_missed", 0) + 1
             if n in (1, 10, 100, 1000):
