@@ -76,7 +76,7 @@ FORCE_INLINE void xp_stream() {
 #if defined(COMPILE_FOR_NCRISC)
 // ---------------------------------------------------------------------------------------------------------------
 // C: BATCH, TOPK, RPB, L1, L2, M, KS, NP (partials per expert per reader), NS (partial sources per owner), DH (hp
-// block slots), DA (act block slots), IG (experts per partials read barrier), PTR, PTB (fp32 [PTR, 32] tile bytes), ATB
+// block slots), DA (act block slots), PTR, PTB (fp32 [PTR, 32] tile bytes), ATB
 // (act tile bytes), OUT_TB, CB_TAB, CB_META, CB_WL, CB_HP, CB_IN, CB_WT, CB_AO, CB_ACT, CB_Y, CB_YG, CB_OUT, S_TOPK,
 // TOPK_EPOCH, S_HPR, S_HPD, S_ACR, S_ACD, S_YG, S_YO, OUT_MODE, NDEST, DEST_SEM, X_WAIT, X_SEM, X_EPOCH, CB_X, XCAP, CT
 // (TensorAccessorArgs: table, then out (mode 0)). runtime args at RT: group, bank, topk landing address, table address,
@@ -100,11 +100,11 @@ FORCE_INLINE void xp_io() {
     auto gx = [&](uint32_t g) { return get_arg_val<uint32_t>(C::RT + 20 + 2 * g); };  // this bank's reader of group g
     auto gy = [&](uint32_t g) { return get_arg_val<uint32_t>(C::RT + 21 + 2 * g); };
     constexpr uint32_t D0 = C::RT + 28;
-    const bool owner = bank < 4;
+    const bool owner = (C::KS == 2 && C::M % 2 == 0) || bank < 4;
     auto mx = [&](uint32_t i) { return get_arg_val<uint32_t>(MEM + 2 * i); };
     auto my = [&](uint32_t i) { return get_arg_val<uint32_t>(MEM + 2 * i + 1); };
     // partial sources of an owner (bank j): k8: the 8 members, tiles j / 4 + j; pair: banks j and j + 4, tiles 0 / 1
-    auto src_bank = [&](uint32_t r) { return C::KS == 8 ? r : bank + 4 * r; };
+    auto src_bank = [&](uint32_t r) { return C::KS == 8 ? r : (bank & 3) + 4 * r; };
     constexpr uint32_t NPH = C::NP / 2;
     const uint32_t gi = C::KS == 8 ? (bank & 3) : 0;
 
@@ -166,116 +166,135 @@ FORCE_INLINE void xp_io() {
     uint32_t hp_front = 0, ao_front = 0;  // tiles pushed by the compute and not yet popped
     qmk::mark(29);                        // the mover enters the block loop
     qmk::mark(29);                        // the mover enters the block loop
+    // owners: SH (pair split, M even): expert el of a block is owned by bank (el & 1) * 4 + j (8 owners), else by
+    // bank j (4 owners). OJ(mb): owners per column pair j in a block of mb experts.
+    constexpr uint32_t SH = (C::KS == 2 && C::M % 2 == 0) ? 1 : 0;
+    const uint32_t h = SH ? bank >> 2 : 0;
+    auto owns = [&](uint32_t el) { return (el & SH) == h; };
+    auto oj = [&](uint32_t mb) { return SH ? (mb < 2 ? mb : 2) : 1; };
+    auto obank = [&](uint32_t j, uint32_t el) { return j + 4 * (el & SH); };
+    constexpr uint32_t OPB = SH ? C::M / 2 : C::M;  // act tiles an owner pushes per full block
+    uint32_t hpd_need = 0, hpr_need = 0, acr_need = 0, acd_need = 0, own_blocks = 0;
     for (uint32_t s = 0; s < nb + C::L2; ++s) {
         // (a) GU(s) partials ready -> the owners
         if (s < nb) {
             hp_front += bsize(s) * C::NP;
             cb_wait_front(C::CB_HP, hp_front);
             qmk::mark(28);  // the block's GU partials packed (seen by the mover)
-            qmk::mark(28);  // the block's GU partials packed (seen by the mover)
             if constexpr (C::KS == 8) {
                 for (uint32_t j = 0; j < 4; ++j) {
                     qmk::sem_inc(mx(j), my(j), C::S_HPR);
                 }
             } else {
-                qmk::sem_inc(mx(bank & 3), my(bank & 3), C::S_HPR);
+                for (uint32_t o = 0; o < oj(bsize(s)); ++o) {
+                    qmk::sem_inc(mx((bank & 3) + 4 * o), my((bank & 3) + 4 * o), C::S_HPR);
+                }
             }
             // free the oldest block once its owners pulled it (blocks before the last are full)
             if (s + 1 >= C::DH) {
-                const uint32_t old = s + 1 - C::DH;
-                qmk::sem_wait_ge(C::S_HPD, (C::KS == 8 ? 4 : 1) * (old + 1));
+                hpd_need += C::KS == 8 ? 4 : oj(C::M);
+                qmk::sem_wait_ge(C::S_HPD, hpd_need);
                 cb_pop_front(C::CB_HP, C::M * C::NP);
                 hp_front -= C::M * C::NP;
             }
         }
-        // (b) owners: RED(i), i = s - L1
-        if (owner && s >= C::L1 && s - C::L1 < nb) {
+        // (b) owners: RED(i), i = s - L1, of the block's experts this bank owns
+        if (owner && s >= C::L1 && s - C::L1 < nb && owns(0) | (bsize(s - C::L1) > 1)) {
             const uint32_t i = s - C::L1;
             const uint32_t mb = bsize(i);
-            qmk::sem_wait_ge(C::S_HPR, C::NS * (i + 1));
+            hpr_need += C::NS;
+            qmk::sem_wait_ge(C::S_HPR, hpr_need);
             qmk::mark(24);  // owner: the block's partials ready
             const uint32_t blk = hp_base + (i % C::DH) * C::M * C::NP * C::PTB;
-            for (uint32_t e0 = 0; e0 < mb; e0 += C::IG) {  // IG experts per read barrier
-                const uint32_t ne = mb - e0 < C::IG ? mb - e0 : C::IG;
-                // routing weight columns (fp32 [PTR, 32], column 0 of both column faces) of the experts
-                cb_reserve_back(C::CB_WT, ne);
-                cb_reserve_back(C::CB_IN, 2 * C::NS * ne);
-                const uint32_t dst = get_write_ptr(C::CB_IN);
-                for (uint32_t q = 0; q < ne; ++q) {
-                    // the gate-j / up-j partials of the expert: gate at [0, NS), up at [NS, 2 NS)
-                    const uint32_t slot = blk + (e0 + q) * C::NP * C::PTB;
-                    const uint32_t d = dst + q * 2 * C::NS * C::PTB;
-                    for (uint32_t r = 0; r < C::NS; ++r) {
-                        const uint32_t sb = src_bank(r);
-                        noc_async_read(get_noc_addr(mx(sb), my(sb), slot + gi * C::PTB), d + r * C::PTB, C::PTB);
-                        noc_async_read(
-                            get_noc_addr(mx(sb), my(sb), slot + (gi + NPH) * C::PTB), d + (C::NS + r) * C::PTB, C::PTB);
-                    }
+            uint32_t nown = 0;
+            for (uint32_t el = 0; el < mb; ++el) {
+                if (!owns(el)) {
+                    continue;
                 }
-                for (uint32_t q = 0; q < ne; ++q) {
-                    volatile tt_l1_ptr uint32_t* wt =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WT) + q * C::PTB);
-                    const uint32_t e = wl[1 + 256 + i * C::M + e0 + q];
-                    for (uint32_t r = 0; r < C::PTR; ++r) {
-                        uint32_t v = 0;
-                        if (r < C::BATCH) {
-                            for (uint32_t k = 0; k < C::TOPK; ++k) {
-                                if ((ids[r * C::TOPK + k] & 255) == e) {
-                                    v = wts[r * C::TOPK + k];
-                                }
+                ++nown;
+                // the gate-j / up-j partials of the expert: gate at [0, NS), up at [NS, 2 NS)
+                cb_reserve_back(C::CB_IN, 2 * C::NS);
+                const uint32_t dst = get_write_ptr(C::CB_IN);
+                const uint32_t slot = blk + el * C::NP * C::PTB;
+                for (uint32_t r = 0; r < C::NS; ++r) {
+                    const uint32_t sb = src_bank(r);
+                    noc_async_read(get_noc_addr(mx(sb), my(sb), slot + gi * C::PTB), dst + r * C::PTB, C::PTB);
+                    noc_async_read(
+                        get_noc_addr(mx(sb), my(sb), slot + (gi + NPH) * C::PTB), dst + (C::NS + r) * C::PTB, C::PTB);
+                }
+                // routing weight column (fp32 [PTR, 32], column 0 of both column faces) of the expert
+                cb_reserve_back(C::CB_WT, 1);
+                volatile tt_l1_ptr uint32_t* wt =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WT));
+                const uint32_t e = wl[1 + 256 + i * C::M + el];
+                for (uint32_t r = 0; r < C::PTR; ++r) {
+                    uint32_t v = 0;
+                    if (r < C::BATCH) {
+                        for (uint32_t k = 0; k < C::TOPK; ++k) {
+                            if ((ids[r * C::TOPK + k] & 255) == e) {
+                                v = wts[r * C::TOPK + k];
                             }
                         }
-                        wt[qmkx::fp32_offset(r, 0, C::PTR)] = v;
-                        wt[qmkx::fp32_offset(r, 16, C::PTR)] = v;
                     }
+                    wt[qmkx::fp32_offset(r, 0, C::PTR)] = v;
+                    wt[qmkx::fp32_offset(r, 16, C::PTR)] = v;
                 }
-                cb_push_back(C::CB_WT, ne);
+                cb_push_back(C::CB_WT, 1);
                 noc_async_read_barrier();
-                cb_push_back(C::CB_IN, 2 * C::NS * ne);
+                cb_push_back(C::CB_IN, 2 * C::NS);
             }
             for (uint32_t r = 0; r < C::NS; ++r) {
                 qmk::sem_inc(mx(src_bank(r)), my(src_bank(r)), C::S_HPD);
             }
             // the block's act tiles from the compute -> ready for the group
-            ao_front += mb;
+            ao_front += nown;
             cb_wait_front(C::CB_AO, ao_front);
             for (uint32_t r = 0; r < qmkx::NGRP; ++r) {
                 qmk::sem_inc(mx(r), my(r), C::S_ACR);
             }
-            if (i + 1 >= C::DA) {  // free the oldest act block once every group reader pulled it
-                const uint32_t old = i + 1 - C::DA;
-                qmk::sem_wait_ge(C::S_ACD, qmkx::NGRP * (old + 1));
-                cb_pop_front(C::CB_AO, C::M);
-                ao_front -= C::M;
+            ++own_blocks;
+            if (own_blocks >= C::DA) {  // free the oldest act block once every group reader pulled it (full)
+                qmk::sem_wait_ge(C::S_ACD, qmkx::NGRP * (own_blocks + 1 - C::DA));
+                cb_pop_front(C::CB_AO, OPB);
+                ao_front -= OPB;
             }
         }
-        // (c) D(i), i = s - L2: pull the block's act tiles from the 4 owners (expert el, tile j -> el * 4 + j)
+        // (c) D(i), i = s - L2: pull the block's act tiles from the owners (expert el, tile j -> el * 4 + j)
         if (s >= C::L2) {
             const uint32_t i = s - C::L2;
             const uint32_t mb = bsize(i);
-            qmk::sem_wait_ge(C::S_ACR, 4 * (i + 1));
+            acr_need += 4 * oj(mb);
+            qmk::sem_wait_ge(C::S_ACR, acr_need);
             qmk::mark(25);  // the block's act tiles ready
             cb_reserve_back(C::CB_ACT, 4 * mb);
             const uint32_t dst = get_write_ptr(C::CB_ACT);
-            const uint32_t src = ao_base + (i % C::DA) * C::M * C::ATB;
+            const uint32_t src = ao_base + (i % C::DA) * OPB * C::ATB;
             for (uint32_t j = 0; j < 4; ++j) {
                 for (uint32_t el = 0; el < mb; ++el) {
-                    noc_async_read(get_noc_addr(mx(j), my(j), src + el * C::ATB), dst + (el * 4 + j) * C::ATB, C::ATB);
+                    const uint32_t ob = obank(j, el);
+                    noc_async_read(
+                        get_noc_addr(mx(ob), my(ob), src + (el >> SH) * C::ATB), dst + (el * 4 + j) * C::ATB, C::ATB);
                 }
             }
             noc_async_read_barrier();
             cb_push_back(C::CB_ACT, 4 * mb);
             for (uint32_t j = 0; j < 4; ++j) {
-                qmk::sem_inc(mx(j), my(j), C::S_ACD);
+                for (uint32_t o = 0; o < oj(mb); ++o) {
+                    qmk::sem_inc(mx(j + 4 * o), my(j + 4 * o), C::S_ACD);
+                }
             }
         }
     }
     if (owner && ao_front > 0) {  // the remaining act blocks: every group reader pulled them before its own last D
-        qmk::sem_wait_ge(C::S_ACD, qmkx::NGRP * nb);
+        qmk::sem_wait_ge(C::S_ACD, qmkx::NGRP * own_blocks);
         cb_pop_front(C::CB_AO, ao_front);
     }
     if (hp_front > 0) {
-        qmk::sem_wait_ge(C::S_HPD, (C::KS == 8 ? 4 : 1) * nb);
+        uint32_t need = 0;
+        for (uint32_t b2 = 0; b2 < nb; ++b2) {
+            need += C::KS == 8 ? 4 : oj(bsize(b2));
+        }
+        qmk::sem_wait_ge(C::S_HPD, need);
         cb_pop_front(C::CB_HP, hp_front);
     }
     // group reduction (reduce-scatter): output tile c belongs to group c % groups; every group sends its partials of
@@ -504,7 +523,9 @@ FORCE_INLINE void xp_compute() {
     constexpr auto F = static_cast<MathFidelity>(C::FID);
     const uint32_t grp = get_arg_val<uint32_t>(C::RT + 0);
     const uint32_t bank = get_arg_val<uint32_t>(C::RT + 1);
-    const bool owner = bank < 4;
+    constexpr uint32_t SH = (C::KS == 2 && C::M % 2 == 0) ? 1 : 0;  // as xp_io: 8 owners by expert parity
+    const bool owner = SH || bank < 4;
+    const uint32_t h = SH ? bank >> 2 : 0;
     cb_wait_front(C::CB_X, C::XCAP);
     cb_wait_front(C::CB_META, 1);
     const uint32_t m = read_tile_value(C::CB_META, 0, 0);
@@ -524,7 +545,9 @@ FORCE_INLINE void xp_compute() {
         }
         if (owner && s >= C::L1 && s - C::L1 < nb) {
             for (uint32_t el = 0; el < bsize(s - C::L1); ++el) {
-                qmkx::red<C>();
+                if ((el & SH) == h) {
+                    qmkx::red<C>();
+                }
             }
             qmk::mark(21);  // last RED block done
         }
