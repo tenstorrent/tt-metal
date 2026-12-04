@@ -248,9 +248,10 @@ def _rule_check(fit):
         for q in phys:
             if q not in live and q not in avoid:
                 nfree[q // U] = nfree.get(q // U, 0) + 1
-        held = {r for r in (kw or {}).get("hold_rows", ()) if nfree.get(r, 0) <= 1}
-        if rows - held:  # (placement (c): a held row's last free user only when no other row has one)
-            rows = rows - held
+        hu = set((kw or {}).get("hold_users", ()))
+        unheld = {q // U for q in phys if q not in live and q not in avoid and q not in hu}
+        if unheld:  # (placement (c): a held user only when no other free user is left)
+            rows = unheld
         n_rows = 4
         if fit:
             after = lambda r: max(
@@ -383,8 +384,8 @@ def _apc_sim(tie, seed, rows=4, U=4, conv=16, cap=2_000_000, warm=177, turns=6, 
                     else None
                 )
                 logical = next(j for j in range(rows * U) if t.phys[j] not in t.live)
-                held = {q // U for q, ts in released.items() if step - ts < hold and q not in t.live} if hold else set()
-                u = t.claim_least_context(logical, ctx, U, row_free=free, new_len=P, hold_rows=held)
+                held = {q for q, ts in released.items() if step - ts < hold and q not in t.live} if hold else set()
+                u = t.claim_least_context(logical, ctx, U, row_free=free, new_len=P, hold_users=held)
                 placed[u // U] += 1
             live[u] = dict(conv=c, ctx=P, left=out, out=out)
         step += 1
@@ -403,24 +404,24 @@ def test_apc_sim_pages_tie_spreads_the_warmup_and_does_not_lose_hits(seed):
 # ---- (c) a placement without a hit leaves the last free user of a row whose conversation just finished (coordinator 12-04) -----------------------------
 
 
-def test_hold_rows_keep_the_last_free_user_unless_no_other_row_has_one():
+def test_held_users_go_last():
     t = VS.SlotTable(16, 16)
-    t.live.update({0, 1, 2, 5, 6, 7})  # row 0: user 3 free (its last); row 1: user 4 free (its last); rows 2 / 3 empty
-    p = t.claim_least_context(3, {0: 1, 1: 1, 2: 1, 5: 1, 6: 1, 7: 1}, 4, row_free={0: 900, 1: 900, 2: 10, 3: 10}, hold_rows={0})
-    assert p // 4 != 0
+    t.live.update({0, 1, 2, 5, 6, 7})  # free: user 3 (row 0), user 4 (row 1), rows 2 / 3
+    p = t.claim_least_context(3, {0: 1, 1: 1, 2: 1, 5: 1, 6: 1, 7: 1}, 4, row_free={0: 900, 1: 900, 2: 10, 3: 10}, hold_users={3, 4})
+    assert p not in (3, 4) and p // 4 in (2, 3)  # (rows 0 / 1 lead on free pages, but their free users just finished)
     t2 = VS.SlotTable(8, 8)
-    t2.live.update({0, 1, 2, 4, 5, 6, 7})  # only row 0's user 3 is free
-    assert t2.claim_least_context(3, {}, 4, hold_rows={0}) == 3  # no other row has a free user: the held row serves
+    t2.live.update({0, 1, 2, 4, 5, 6, 7})  # only user 3 is free
+    assert t2.claim_least_context(3, {}, 4, hold_users={3}) == 3  # no other free user: the held one serves
 
 
-def test_hold_rows_from_recent_finishes(monkeypatch):
+def test_hold_users_from_recent_finishes(monkeypatch):
     pp = SimpleNamespace(released_at={2: 100.0, 9: 99.0, 5: 90.0})
     gen = SimpleNamespace(pp=pp, U=4, slots=SimpleNamespace(live={9}))
     monkeypatch.setenv("DSV41_PONE_PLACEMENT_HOLD_S", "3")
-    assert PD.hold_rows(gen, now=101.0) == {0}  # user 2 (row 0) 1 s ago; user 9 is live again; user 5 expired
+    assert PD.hold_users(gen, now=101.0) == {2}  # user 2 1 s ago; user 9 is live again; user 5 expired
     assert pp.released_at == {2: 100.0}
     monkeypatch.setenv("DSV41_PONE_PLACEMENT_HOLD_S", "0")
-    assert PD.hold_rows(gen, now=101.0) == set()
+    assert PD.hold_users(gen, now=101.0) == set()
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])

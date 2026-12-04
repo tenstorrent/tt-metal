@@ -941,18 +941,18 @@ def apc_free_pages(gen):
         return None
 
 
-def hold_rows(gen, now=None):
-    """placement (c) (coordinator 12-04): mesh rows with a user whose request finished in the last DSV41_PONE_PLACEMENT_HOLD_S seconds (default 3;
-    0 = off) and is still free: that conversation's next turn hits only on that row (no cross-row copy), so a new request without a hit leaves
-    the row's last free user to it when another row has one"""
+def hold_users(gen, now=None):
+    """placement (c) "ctxhome" (coordinator 12-04): the free users whose request finished in the last DSV41_PONE_PLACEMENT_HOLD_S seconds (default 3;
+    0 = off): that conversation's next turn hits only on their row (no cross-row copy), so a new request without a hit takes one of them only
+    when no other free user is left"""
     hold = float(os.environ.get("DSV41_PONE_PLACEMENT_HOLD_S", "3") or 0)
-    pp, U = getattr(gen, "pp", None), getattr(gen, "U", None)
-    if hold <= 0 or pp is None or not U or not getattr(pp, "released_at", None):
+    pp = getattr(gen, "pp", None)
+    if hold <= 0 or pp is None or not getattr(pp, "released_at", None):
         return set()
     now = time.monotonic() if now is None else now
     for u in [u for u, t in pp.released_at.items() if now - t >= hold or u in gen.slots.live]:
         del pp.released_at[u]  # (expired, or the user is taken again: by its own next turn or by another request)
-    return {u // U for u in pp.released_at}
+    return set(pp.released_at)
 
 
 def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
@@ -967,12 +967,12 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
                 rows[q // U] = rows.get(q // U, 0) + int(n)
         mode = placement()
         free = apc_free_pages(gen)
-        held = hold_rows(gen)
+        held = hold_users(gen)
         p = gen.slots.claim_least_context(
-            slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free, hold_rows=held
+            slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit", row_free=free, hold_users=held
         )
         gen_log(
-            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}; hold rows {sorted(held)}"
+            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}; free APC pages {free}; held users {sorted(held)}"
         )
         return p
     load = {}
