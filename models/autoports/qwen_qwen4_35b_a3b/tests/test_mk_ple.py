@@ -96,6 +96,7 @@ def main():
     p.add_argument("--nw", type=int, default=32)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--glue", default="sfpu", choices=["sfpu", "dm"])
+    p.add_argument("--tiny", type=int, nargs="+", default=[0], help="MkBuilder(tiny=...) cases: 0 / 1 (TR = B rows)")
     p.add_argument(
         "--gr",
         action="store_true",
@@ -127,9 +128,10 @@ def main():
         table = PS.PleTable(mesh)
         print(f"table upload: {[round(s, 1) for s in table.upload_s]} s per slot, total {time.time() - t0:.0f} s",
               flush=True)  # fmt: skip
-        cases = [(B, g, f) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf]
-        for B, with_gr, sigf in cases:
-            b = MkBuilder(mesh, batch=B, probe=True)
+        cases = [(B, g, f, ty) for B in args.B for g in ([False, True] if args.both else [args.gr]) for f in args.sigf
+                 for ty in args.tiny]  # fmt: skip
+        for B, with_gr, sigf, tiny in cases:
+            b = MkBuilder(mesh, batch=B, probe=True, tiny=bool(tiny))
             lanes = [tuple(l) for l in DEFAULT_LANES]
             workers = worker_cores(b, [PRODUCER] + lanes)
             stream = GrStream(mesh, B, workers[: Layout(B).NG])
@@ -137,7 +139,7 @@ def main():
             pl = PS.add_ple(b, table, state, PRODUCER, workers[args.nw : args.nw + args.ncores], workers[: args.nw],
                             stream, w, wdtype=args.wdtype, glue=args.glue)  # fmt: skip
             pl.sigf = sigf
-            print(f"--- B={B} gr={with_gr} sigf={sigf}", flush=True)
+            print(f"--- B={B} gr={with_gr} sigf={sigf} tiny={tiny} (TR {b.tr})", flush=True)
             pl.sub = int(not with_gr)  # glue sub-step marks (slots 20-22; the GR stages use 24-31)
             if with_gr:
                 ybuf = b.l1_sharded(stream.cores, [1, 64 * 16 * B], "u32")
