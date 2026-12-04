@@ -2526,6 +2526,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         defines["SDPA_RING_P1_GROUP"] = "1";
     }
     // a65 diagnostics: K-step schedule variants (bit-identical; not faster, 255527).
+    if (const char* t = std::getenv("TT_SDPA_RING_TRIM"); t != nullptr && *t != '\0') {
+        defines["SDPA_RING_TRIM"] = std::to_string(std::strtoul(t, nullptr, 0));
+    }
     if (const char* r = std::getenv("TT_SDPA_RING_REORDER"); r != nullptr && (r[0] == '1' || r[0] == '2')) {
         defines["SDPA_RING_REORDER"] = std::string(1, r[0]);
     }

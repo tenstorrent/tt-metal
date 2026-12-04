@@ -67,6 +67,11 @@ constexpr bool kSdpaP1Group = SDPA_RING_P1_GROUP == 1;
 constexpr bool kSdpaReorder = (SDPA_RING_REORDER == 1 || SDPA_RING_REORDER == 2) && !kSdpaP1Group;
 // =2 also lags each row's max reduce by one matmul block (no reduce trigger).
 constexpr bool kSdpaLag = SDPA_RING_REORDER == 2 && kSdpaReorder;
+// a65 (host env TT_SDPA_RING_TRIM): 1 batched SALAD factors, 2 matmul reinit instead of init per Q@K row.
+#ifndef SDPA_RING_TRIM
+#define SDPA_RING_TRIM 0
+#endif
+constexpr uint32_t kSdpaTrim = SDPA_RING_TRIM;
 #ifdef SDPA_RING_ZONES
 constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
 constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
@@ -1093,7 +1098,12 @@ static void sdpa_inner_loop_step(
 
         sdpa_maybe_pack_reconfig_data_format<cb_normalized_out, cb_qkt_im>();
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
-        sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+        // Trim bit 2: rows after the first only reinit the matmul (the row's reduce does not touch its replay image).
+        if ((kSdpaTrim & 2u) && q_subblock > 0) {
+            sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+        } else {
+            sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+        }
         // Configure pack once before the kt loop for cb_qkt_im. Both sub_exp
         // and blocked_matmul_and_pack skip their internal configure (same cb+width).
         // sub_exp's configure_single_tile_pack(reduce_cb) clobbers the global to 1,
@@ -1650,6 +1660,18 @@ static void sdpa_inner_loop_step(
         // remainder row(s) with a smaller V matmul height.
         constexpr uint32_t total_v_row_groups = qktv_q_num_subblocks + (has_qktv_remainder ? 1 : 0);
         exp_packthread_tile_init<EXP_APPROX_MODE>();
+        // Trim bit 1 (SDPA_RING_TRIM): the SALAD factors exp(prev max - cur max) of all rows in one call (one init,
+        // one DEST pass) instead of one call per row group. Same per-tile math: bit-identical.
+        constexpr bool trim_salad =
+            (kSdpaTrim & 1u) && !has_qktv_remainder && total_v_row_groups >= 2 && Sq_chunk_t <= dst_size;
+        if constexpr (trim_salad) {
+            if (!is_first_iter) {
+                CircularBuffer(cb_exp_max_diff).reserve_back(Sq_chunk_t);
+                sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
+                    prev.max, cur.max, cb_exp_max_diff, 0, Sq_chunk_t);
+                CircularBuffer(cb_exp_max_diff).push_back(Sq_chunk_t);
+            }
+        }
         for (uint32_t q_subblock = 1; q_subblock < total_v_row_groups; ++q_subblock) {
             MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)@V");
             const bool is_remainder_iter = has_qktv_remainder && (q_subblock == qktv_q_num_subblocks);
@@ -1663,7 +1685,7 @@ static void sdpa_inner_loop_step(
                 is_remainder_iter ? (qktv_q_num_subblocks - pushed_rows) * qktv_h : (q_subblock - pushed_rows);
 
             // SALAD for previous group (always a full group, h=qktv_h)
-            if (!is_first_iter) {
+            if (!trim_salad && !is_first_iter) {
                 CircularBuffer(cb_exp_max_diff).reserve_back(qktv_h);
                 sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
                     prev.max, cur.max, cb_exp_max_diff, salad_row, qktv_h);
@@ -1732,10 +1754,12 @@ static void sdpa_inner_loop_step(
                     const uint32_t drain_salad_row =
                         has_qktv_remainder ? (qktv_q_num_subblocks * qktv_h) : (qktv_q_num_subblocks - 1);
 
-                    CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
-                    sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
-                        prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
-                    CircularBuffer(cb_exp_max_diff).push_back(drain_h);
+                    if constexpr (!trim_salad) {
+                        CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
+                        sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
+                            prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
+                        CircularBuffer(cb_exp_max_diff).push_back(drain_h);
+                    }
 
                     salad_correct_row(salad_row, w_salad, qktv_h);
                     if (is_last_iter) {
