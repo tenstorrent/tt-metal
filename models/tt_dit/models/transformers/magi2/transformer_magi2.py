@@ -64,6 +64,7 @@ from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts,
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
+from . import ring_experts
 
 HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
@@ -1575,6 +1576,53 @@ class CoreMultiHeadMoE(Module):
             logger.warning(f"MoE routing weights all-to-all failed, using all-gather + select: {type(e).__name__}: {e}")
             return None
 
+    def _ring_forward(self, x_heads: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor | None:
+        """a48 (MAGI2_RING_EXPERTS=1): the routed experts with the x all-gather inside the expert program
+        (ring_experts.py): this device's rows untilized and sent around the SP ring while the expert cores run the
+        shards already here; then combine_idx and the reduce-scatter as in the fused path. Bit-identical to it.
+        None (and the switch off from then on) where it does not apply or the program is rejected."""
+        from . import layers_magi2 as lm
+
+        lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
+        if not (self.fused_experts and EXPIDX["on"] and COMBINE_KERNEL["on"] and MOE_A2A["on"] and lay.sp > 1
+                and self._use_expk() and self.lp_expk_fidelity is None and not NAN_WATCH["on"]):  # fmt: skip
+            return None
+        r_loc = x_heads.shape[2]
+        wl = self._local_weights(to_bf16(weights))
+        if wl is None:
+            return None
+        gu, dn = self._expk_weights()
+        x_local = ttnn.reshape(ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT), [hl * r_loc, d])
+        if not ring_experts.supported(lay, x_local, wl, gu):
+            ring_experts.RING["on"] = False
+            logger.warning(f"ring experts: not supported at this shape ({tuple(x_heads.shape)}), switched off")
+            return None
+        if sec:
+            sec.mark("all_gather")
+        n = wl.shape[2]
+        try:
+            x_row_index, counts, tables = expert_kernel.routing_index(wl)
+            y = ring_experts.routed_experts_ring(lay, x_local, x_row_index, counts, tables, gu, dn, n,
+                                                 hl * self.local_experts, hl)  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - any rejection: the gathered path from then on
+            ring_experts.RING["on"] = False
+            logger.warning(f"ring experts failed, using the all-gather path: {type(e).__name__}: {e}")
+            return None
+        if sec:
+            sec.mark("fused_experts")
+        for t in (x_row_index, counts, x_local):
+            ttnn.deallocate(t)
+        combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, self.local_experts))
+        for t in (y, tables[0], tables[1], *tables[3:]):
+            ttnn.deallocate(t)
+        combined = ttnn.reshape(combined, [1, hl, n, d])
+        if sec:
+            sec.mark("combine")
+        out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+        if sec:
+            sec.mark("reduce_scatter")
+        return out
+
     def forward(self, x: ttnn.Tensor, merge: bool = True) -> ttnn.Tensor:
         """x [1, 1, R, local_heads * d] bf16 (this device's head group) -> same shape bf16 (merge=False: the heads
         [1, local_heads, R, d], fused path only)."""
@@ -1594,6 +1642,10 @@ class CoreMultiHeadMoE(Module):
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
         if sec:
             sec.mark("route_topk_weights")
+        if ring_experts.RING["on"]:
+            out = self._ring_forward(x_heads, weights)
+            if out is not None:
+                return _heads(out, hl, d, False) if merge else out
         # Every row of the ring for this head group; then this device's experts on all of them.
         from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER

@@ -31,9 +31,20 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbo(cb_out), cbplan(cb_plan);
-    cbplan.wait_front(1);
+#ifndef EX_RING
+#define EX_RING 0
+#endif
+    // a48 ring experts: one plan page per hop (EX_RING pages, written by the reader in turn, never popped)
+    constexpr uint32_t HOPS = EX_RING ? EX_RING : 1;
+    for (uint32_t hop = 0; hop < HOPS; ++hop) {
+    cbplan.wait_front(hop + 1);
     invalidate_l1_cache();
+#if EX_RING
+    volatile tt_l1_ptr uint32_t* plan =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr() + hop * EX_PLAN_BYTES);
+#else
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
+#endif
     const uint32_t units = plan[0];
 #if EX_DNW
     // EX_DNW: the down weights stream through this kernel (the writer's NoC) instead of the reader's: the reader and
@@ -169,4 +180,5 @@ void kernel_main() {
     noc.async_write(CoreLocalMem<uint32_t>(s_l1), s_acc, 64, {}, {.page_id = me});
     noc.async_write_barrier();
 #endif
+    }  // hop
 }

@@ -129,12 +129,22 @@ void kernel_main() {
 
     CircularBuffer cbxrm(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbx(cb_x), cbh(cb_h), cbpart(cb_part), cbout(cb_out),
         cbplan(cb_plan);
-    cbplan.wait_front(1);
+#ifndef EX_RING
+#define EX_RING 0
+#endif
+    // a48 ring experts: one plan page per hop (EX_RING pages, written by the reader in turn, never popped)
+    constexpr uint32_t HOPS = EX_RING ? EX_RING : 1;
+    for (uint32_t hop = 0; hop < HOPS; ++hop) {
+    cbplan.wait_front(hop + 1);
     uint32_t plan_l1 = 0;
     uint32_t units = 0;
     UNPACK(({
         asm volatile("fence" ::: "memory");  // Blackhole L1 cache invalidate (as invalidate_l1_cache): the plan page was written by the reader (another RISC): no stale cached lines
+#if EX_RING
+        plan_l1 = (get_local_cb_interface(cb_plan).fifo_rd_ptr << 4) + hop * EX_PLAN_BYTES;
+#else
         plan_l1 = get_local_cb_interface(cb_plan).fifo_rd_ptr << 4;
+#endif
         units = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1)[0];
     }));
     units = share(units);
@@ -471,4 +481,5 @@ void kernel_main() {
         pack_untilize_uninit(cb_out);
         cbpart.pop_front(P_MAX);
     }
+    }  // hop
 }

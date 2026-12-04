@@ -599,6 +599,67 @@ def test_expert_kernel_time(mesh_device):
             assert res["pcc_on_vs_off"] >= 0.9999, res
 
 
+@GALAXY_TRACE
+@pytest.mark.timeout(1800)
+def test_ring_experts(mesh_device):
+    """a48 ring experts (ring_experts.py, MAGI2_RING_EXPERTS): CoreMultiHeadMoE.forward with the x all-gather inside
+    the expert program vs the gathered path, at R rows per device (MAGI2_RING_ROWS, default "512,14496": the 10 s
+    production size is 14,496 rows per device, both CFG sequences). Asserted: bit-identical outputs, also on a second
+    call (the arrival slots are cleared per call). Timed (MAGI2_RING_TIME=1): per-call device time, traced, off / on
+    alternated, mean of 4 calls x 3 replays, twice each."""
+    import json
+
+    from models.tt_dit.models.transformers.magi2 import ring_experts
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads
+    gen = torch.Generator().manual_seed(48)
+    state = {
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.randn(h * e, generator=gen) * 0.5,  # uneven expert loads
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    }
+    core.load_torch_state_dict(state)
+    del state
+    axes = [None, None, SP_AXIS, TP_AXIS]
+    results = {}
+    timing = os.environ.get("MAGI2_RING_TIME") == "1"
+    for rows in [int(v) for v in os.environ.get("MAGI2_RING_ROWS", "512,14496").split(",")]:
+        x = torch.randn(1, 1, rows * layout.sp, h * d, generator=gen).bfloat16()
+        x_dev = tensor.from_torch(x, device=mesh_device, mesh_axes=axes)
+        res = {}
+
+        def run(on: bool) -> ttnn.Tensor:
+            ring_experts.RING["on"] = on
+            return core.forward(x_dev)
+
+        off = tensor.to_torch(run(False), mesh_axes=axes)
+        calls = ring_experts.RING["calls"]
+        on1 = tensor.to_torch(run(True), mesh_axes=axes)
+        assert ring_experts.RING["on"] and ring_experts.RING["calls"] > calls, "ring experts not engaged"
+        on2 = tensor.to_torch(run(True), mesh_axes=axes)
+        res["max_diff"] = float((on1.float() - off.float()).abs().max())
+        res["max_diff_second_call"] = float((on2.float() - off.float()).abs().max())
+        res["finite"] = bool(torch.isfinite(on1.float()).all())
+        logger.info(f"RING EXPERTS rows {rows}: {res}")
+        if timing:
+            for rep in range(2):
+                for on in (False, True):
+                    res[f"dev_ms_{'on' if on else 'off'}_{rep}"] = _traced_ms(mesh_device, lambda: run(on))
+                    logger.info(f"RING EXPERTS rows {rows} so far: {res}")
+        results[rows] = res
+        ring_experts.RING["on"] = False
+        assert res["finite"] and res["max_diff"] == 0.0 and res["max_diff_second_call"] == 0.0, res
+    out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "ring_experts.json"), "w") as f:
+            json.dump(results, f, indent=1)
+
+
 @GALAXY
 @DIAG_TESTS
 @pytest.mark.timeout(1200)
