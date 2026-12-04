@@ -1,0 +1,43 @@
+RULE-BRACKET.txt  (task 1292; written 2026-12-03 20:09 PST, before any clip of this task was rendered or opened;
+never rewritten after a result)
+
+Case: ex4, base H3 with the LightX2V 4-forward reference adapter (v1.0 768p file), its first and last picture
+as two plain references, shifts 12 / 3, Euler, 4 forwards, strength 1. Known levels at seed 44 (task 1288,
+five-frame measure of RULE-SIZE.txt (i)): 1344x768 x 124 frames = 110.2 (holds), 1344x768 x 158 frames = 78.7
+(dark). The fall is 110.2 - 78.7 = 31.5 grey levels.
+
+(A) Stage job at ltx-rt's default matmul pins (MINIMAX_H3_AGMM_MODE unset, the rest as job 562), against
+    main's saved stages (job 563).
+    Pass line: RULE-SIZE.txt (ii) as written. Forward 1's video latent has NOT parted when its relative L2
+    ||a - b|| / ||b|| (b = main's save, a = this job's) is at most 1/128 = 0.0078; above it, it has parted.
+    - pass (at most 0.0078): at its default pins ltx-rt matches main at forward 1 by the rule, and the
+      'balanced' pins (job 562: 0.01083) are named as what parted the two there.
+    - miss (above 0.0078): the candidate is dropped as the whole cause; the number is given beside 0.01083
+      and no 'partly' verdict is drawn from it.
+    The stages before forward 1 are judged first by the same rule (they were bit-equal in jobs 562/563); if one
+    of them has parted, forward 1 is reported with that named and (A) is 'not judged'.
+    Later forwards and the decode: numbers only, beside job 562's (0.03137, 0.09686, 0.45239). PCC and means
+    are numbers only. The clip's level is given beside 79.7 and 80.2 (lossless clip means of jobs 562 and 563).
+
+(B) Where the level falls between 124 and 158 frames at 1344x768, ltx-rt at its own defaults, seed 44.
+    The pipeline accepts only 17n + 5 frames (policy.py:47, packing.py:145), so exactly one length lies
+    between 124 (37 latent frames) and 158 (47 latent frames): 141 frames (42 latent frames). The two lengths
+    'near 40 and 44 latent frames' of the spec cannot both be rendered; the bracket is one clip, and it
+    cannot place a step more closely than one 17-frame (5 latent frame) interval.
+    Measure: RULE-SIZE.txt (i), the five-frame mean luma on the served-recipe export. Five places of a
+    141-frame clip: frames 0, 35, 70, 105, 140 (first, quarter points, last).
+    With X = the level of the 141-frame clip at seed 44:
+    - STEP between 141 and 158 frames: X is 102.3 or more (at most a quarter of the fall, 7.9 levels, lies
+      between 124 and 141; at least three quarters between 141 and 158).
+    - STEP between 124 and 141 frames: X is 86.6 or less (at least three quarters of the fall, 23.6 levels,
+      lies between 124 and 141).
+    - SLIDE: X is above 86.6 and below 102.3 (each interval carries more than a quarter of the fall).
+    - X above 110.2 + 3 or below 78.7 - 3: 'not monotonic', reported as such, no step or slide verdict.
+    Seed 45 (only if the job's time allows; 158 and 124 frames first, 141 last): a second read, said apart.
+    The same fractions are applied to seed 45's own 124 and 158 levels, and only when its 124-frame clip
+    holds (103 or more) and its 158-frame clip is at least 15 levels below it; otherwise seed 45 is given as
+    numbers only. The verdict of (B) is seed 44's; a seed 45 verdict that differs is stated beside it as
+    'the seeds disagree'.
+    The frame rows (the five frames of each clip, and luma at frames 0, 8, 24, 120) are numbers only.
+
+No claim that the model is right or fixed is drawn from either read.
