@@ -102,6 +102,7 @@ void kernel_main() {
         // a67: the same entries in the same order, read as 32-bit words (two bf16 columns each) through non-volatile
         // pointers (the tile landed by the barrier above, the RISC cache invalidated), list stores non-volatile (the
         // store fence before the NoC writes below orders them)
+        R2_SYNC();
         const uint32_t* tw = reinterpret_cast<const uint32_t*>(b);
         uint16_t* listp = reinterpret_cast<uint16_t*>(list_l1);
         for (uint32_t i = 0; i < 32; ++i) {

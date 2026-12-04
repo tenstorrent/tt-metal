@@ -109,6 +109,9 @@ void kernel_main() {
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t tt = start + k, b = k & 1;
         invalidate_l1_cache();
+#if R2_FAST
+        R2_SYNC();
+#endif
         const uint32_t h = tt / IX_T, t = tt % IX_T, c = r2::chunk_of(t);
         if (h * IX_P + c != cur) {
             for (uint32_t j = 0; j < r2::SLOTS; ++j) {
