@@ -1,0 +1,44 @@
+#!/bin/bash
+# devjob.sh NAME TIMEOUT_S CMD... : run one device job under the board lock.
+#  - flock on /home/ubuntu/bringup/devjob.lock (one device job at a time across all agents)
+#  - per-job timeout; hang watchdog: no new output in the log for HANG_S (default 600) -> kill
+#  - unclean exit (signal/timeout/TT_THROW/TT_FATAL in log) -> tt-smi -r, wait 60 s
+#  - one line per job in /home/ubuntu/bringup/devjobs.log (name, start, end, rc, commit, log)
+NAME=$1; TO=$2; shift 2
+LOCK=/home/ubuntu/bringup/devjob.lock; JL=/home/ubuntu/bringup/devjobs.log
+LOGDIR=/home/ubuntu/bringup/devlogs; mkdir -p $LOGDIR
+LOG=$LOGDIR/$(date -u +%Y%m%dT%H%M%S)_$NAME.log
+HANG_S=${HANG_S:-600}
+exec 9>$LOCK
+echo "[devjob] waiting for board lock ($NAME)" >&2
+flock 9
+START=$(date -u +%FT%TZ); COMMIT=$(git -C /home/ubuntu/bringup/tt-metal rev-parse --short HEAD)
+echo "[devjob] start $NAME $START log=$LOG" >&2
+export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}
+setsid timeout -s INT --kill-after=60 $TO "$@" > >(tee $LOG) 2>&1 &
+PID=$!
+# watchdog
+( last=$(date +%s); prev=0
+  while kill -0 $PID 2>/dev/null; do sleep 30
+    sz=$(stat -c %s $LOG 2>/dev/null || echo 0)
+    if [ "$sz" != "$prev" ]; then prev=$sz; last=$(date +%s); fi
+    if [ $(( $(date +%s) - last )) -gt $HANG_S ]; then echo "[devjob] HANG: no output for ${HANG_S}s, killing" >> $LOG
+      pkill -INT -s $PID 2>/dev/null; sleep 20; pkill -KILL -s $PID 2>/dev/null; break; fi
+  done ) &
+WD=$!
+wait $PID; RC=$?
+kill $WD 2>/dev/null
+END=$(date -u +%FT%TZ)
+UNCLEAN=0
+[ $RC -ge 124 ] && UNCLEAN=1
+grep -q -E "TT_THROW|TT_FATAL|HANG: no output" $LOG && UNCLEAN=1
+# leftover holders started by this job's session
+sleep 2
+if [ $UNCLEAN = 1 ]; then
+  echo "[devjob] unclean exit rc=$RC: resetting boards" >&2
+  pkill -KILL -s $PID 2>/dev/null; sleep 3
+  tt-smi -r >> $LOG 2>&1; sleep 60
+fi
+echo "$NAME start=$START end=$END rc=$RC unclean=$UNCLEAN commit=$COMMIT log=$LOG" >> $JL
+echo "[devjob] end $NAME rc=$RC unclean=$UNCLEAN" >&2
+exit $RC

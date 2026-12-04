@@ -1,0 +1,40 @@
+{
+  "scope": "open",
+  "budget_hours": 48.0,
+  "batch_sizes": [
+    1,
+    32
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    1048576
+  ],
+  "prefill_lengths": [
+    4096,
+    32768,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.4,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-short"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "swe100"
+  ],
+  "reference_scores": {
+    "gpqa198": {
+      "score": 86.9,
+      "source": "HF model card Qwen/Qwen4-35B-A3B, Benchmark Results image (score.png), GPQA panel"
+    },
+    "swe100": "card"
+  },
+  "started_at": "2026-12-04T11:46:51Z"
+}
