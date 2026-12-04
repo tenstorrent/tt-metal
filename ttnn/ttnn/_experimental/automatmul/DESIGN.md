@@ -4869,12 +4869,20 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   bias: the planner adds `bias_add_us` (the add priced as a conversion of the output's bytes [A]) to its price, it runs without the bias and the activation, and matmul_io adds both
   after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
   sharded bias or output (§4 NAT-1).
-- **IO-6 closed: a test bug, not the op.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast cache prepared
-  weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped, so within one
-  pytest process a later test's device can be allocated at a closed device's address: the same id() returned the
-  closed device's weight (freed buffers), and matmul_reduce_scatter segfaulted on it after 25 ccl cases (per-case
-  processes never reuse an id; the guard tree's 49 / 49 in one process was the allocator's luck). Fix: an autouse
-  fixture clears the caches before the device closes (AMM_IO6_LOG records id reuse).
+- **IO-6 closed: a closed mesh's collective weight reused.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast
+  cache prepared weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped,
+  and a CollectiveWeight holds the C++ tensors, not the Python mesh object, so within one pytest process a later test's
+  mesh object can take a closed one's id(): the cache returned the closed mesh's weight, whose `mesh` pointer was freed
+  (and whose buffers were gone), and the call segfaulted on it: matmul_reduce_scatter after 25 ccl cases (QB2),
+  all_gather_matmul after 47 glxmesh cases (ISR's one-process Galaxy run on tcheda/automatmul b87056f, without this
+  fix: so not caused by the io branch). Per-case processes never reuse an id; the guard tree's 49 / 49 in one process
+  was the allocator's luck. Not the collectives' own state: the C++ per-mesh state (rings, global semaphores, buffers,
+  arg-table stores) is keyed by MeshDevice::id(), unique per opened mesh (a static counter), or retires a store whose
+  device id changed. Fix: (1) an autouse fixture clears the test caches before the device closes (AMM_IO6_LOG records
+  each id reuse); (2) the op: a CollectiveWeight records its mesh's id at preparation and all_gather_matmul /
+  matmul_reduce_scatter take the mesh from the input after checking the id (`live_mesh`): a weight kept past its mesh
+  is a ValueError, not a dangling MeshDevice. Acceptance in one process: QB2 ccl 49 / 49 (5 id reuses), Galaxy glxmesh
+  142 / 142 (30 id reuses), NAT_HANDOVER §3.
 
 **Validation** [M] (NAT tree 7384e842ffa unless marked):
 - QB2 (TTOP qb2-120-p04t03, 2026-12-04): test_automatmul_io 453 passed (incl. every dtype pair native in 32x32 tiles:
@@ -5040,7 +5048,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   of it is not; 16x32 is exact). So 8x32 inputs above M = 32 (or without an 8-row plan) and 32x16 inputs are refused,
   not converted. Fix in ttnn (untilize for 8-row / 16-wide tiles), then let matmul_io retile them.
 - **IO-6: test_automatmul_ccl segfaults in one pytest process** CLOSED (NAT, §2.24): id(device)-keyed test weight caches
-  returned a closed device's weight; caches now live as long as the test's device. Original note: (QB2, 2026-12-02): 25 cases pass, then a segfault
+  returned a closed device's weight (a dangling mesh pointer in the call); caches now live as long as the test's device,
+  and the collective calls check the weight's mesh id against the input's (ValueError). Original note: (QB2, 2026-12-02): 25 cases pass, then a segfault
   inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
