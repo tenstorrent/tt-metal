@@ -803,3 +803,9 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     not its size. Net +1.4 | -1.4 (phases 66.5 -> 67.9 | 90.5 -> 89.1). Not kept (default off; exact selection
     incl. --tie in mode 2). A reducer->owner PUSH (reducer waits its contributors, writes its block + semaphore)
     would remove the round trip; bounded at -1 | -6, not built.
+  - W4 (QSA_W4, default ON): one active user with one partial per attention core (Bh = 1, q <= CHMAX): the top-k
+    contributors also write their final page ids straight into the attention cores' SCR_SELL, and every attention
+    core reads its Q before barrier 2 (after its own TRISC is done with CB_QA's alias TMP). Expected -3 | -3.
+    Measured: barrier 2 -> gathers 8.8 -> 6.2 | 8.4 -> 6.1; phases 69.7 -> 66.1 | 91.4 -> 88.5 (-3.6 | -2.9);
+    plain build 65.5 -> 62.2 | 88.8 -> 89.0 (run-to-run noise ~2 µs on the plain numbers). B=32 4K 356 (W4 is off
+    there). Exact selection incl. --tie, B=1/8 at 100 / 3000 / 33000.
