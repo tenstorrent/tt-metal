@@ -104,7 +104,7 @@ void py_module_types(nb::module_& mod) {
                nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> payload,
                std::optional<nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>> metadata) {
                 if (payload.size() != self.payload_size_bytes()) {
-                    throw std::runtime_error(
+                    throw std::invalid_argument(
                         "read_into: payload has " + std::to_string(payload.size()) + " bytes, the service sends " +
                         std::to_string(self.payload_size_bytes()));
                 }
@@ -112,7 +112,7 @@ void py_module_types(nb::module_& mod) {
                 ttsl::Span<std::byte> meta;
                 if (metadata.has_value()) {
                     if (metadata->size() != self.metadata_size_bytes()) {
-                        throw std::runtime_error(
+                        throw std::invalid_argument(
                             "read_into: metadata has " + std::to_string(metadata->size()) +
                             " bytes, the service sends " + std::to_string(self.metadata_size_bytes()));
                     }
