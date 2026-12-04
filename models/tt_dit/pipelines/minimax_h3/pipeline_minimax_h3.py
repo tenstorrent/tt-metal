@@ -2290,11 +2290,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         register = self.residency.register
         if self.coresident:
             evict_vae = self.vae_residency_mode != "keep"
-            register(transformer, self._transformer_spec(), evicts=vae_modules if evict_vae else [])
+            # The reference encoders (ref2va's video VAE encoder and the audio encoder) run before the denoise and not
+            # again until the next job's encode, so the transformer evicts them in every mode: with the VAE kept, the
+            # video reference's encode buffers then fit beside it job after job. They hold no trace, so their eviction
+            # releases none.
+            ref_encoders = [m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None]
+            evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)] if evict_vae else ref_encoders
+            register(transformer, self._transformer_spec(), evicts=evicts)
             register(text_encoder, self._text_encoder_spec())
             for module in vae_modules:
                 if not evict_vae:
-                    register(module, self._vae_spec(module))
+                    on_evict = () if module in ref_encoders else None
+                    register(module, self._vae_spec(module), on_evict=on_evict)
                 elif self.vae_residency_mode == "shard_decoder" and module is decoder:
                     # ltx-rt: sharding the decoder before each denoise releases no trace, so the held denoise
                     # traces survive it (main releases them here).
@@ -2331,7 +2338,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 },
             )
         if self._audio_encoder is not None:
-            register(self._audio_encoder, self._audio_encoder_spec())
+            register(self._audio_encoder, self._audio_encoder_spec(), on_evict=() if self.coresident else None)
         register(self._audio_decoder, self._audio_decoder_spec())
 
     def _load_resident(self, module: Module) -> None:

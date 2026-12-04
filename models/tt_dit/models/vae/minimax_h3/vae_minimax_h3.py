@@ -396,7 +396,15 @@ class MiniMaxH3Vae:
             self.tile_size // ratio,
         )
 
-    def _make_encoder(self, *, num_frames: int, temporal_taps: int) -> MiniMaxH3Encoder3d:
+    def _make_encoder(
+        self, *, num_frames: int, temporal_taps: int, dtype: ttnn.DataType | None = None
+    ) -> MiniMaxH3Encoder3d:
+        """`dtype` None: a reference video encoder (more than one frame) runs in bfloat16 whatever `self.dtype` is,
+        since its first conv's padded input is then half the size and fits beside the warm transformer; the start
+        picture's encoder keeps `self.dtype`, whose float32 holds its brightness gain. A serving task switch builds
+        the video encoder through here too, so it gets the same dtype."""
+        if dtype is None:
+            dtype = ttnn.bfloat16 if num_frames > 1 else self.dtype
         config = self.config
         return MiniMaxH3Encoder3d(
             num_frames=num_frames,
@@ -410,7 +418,7 @@ class MiniMaxH3Vae:
             temporal_downsample_factors=config.temporal_downsample_factors,
             temporal_taps=temporal_taps,
             mesh_device=self.mesh_device,
-            dtype=self.dtype,
+            dtype=dtype,
             pixel_norm=self.pixel_norm,
         )
 
@@ -441,8 +449,8 @@ class MiniMaxH3Vae:
     def _encoder_subfolder(self, encoder: MiniMaxH3Encoder3d) -> str:
         num_frames, height, width = encoder.input_shape
         variant = "_pxnorm" if self.pixel_norm is not None else ""
-        if self.dtype != ttnn.float32:
-            variant += f"_{str(self.dtype).rsplit('.', 1)[-1].lower()}"
+        if encoder.dtype != ttnn.float32:
+            variant += f"_{str(encoder.dtype).rsplit('.', 1)[-1].lower()}"
         return f"vae_encoder_t{num_frames}_h{height}_w{width}_taps{encoder.temporal_taps}{variant}"
 
     def _decoder_subfolder(self) -> str:
@@ -685,13 +693,13 @@ class MiniMaxH3Vae:
             mark = time.perf_counter()
             x_device = ttnn.from_torch(
                 batch,
-                dtype=ttnn.uint8 if raw else self.dtype,
+                dtype=ttnn.uint8 if raw else encoder.dtype,
                 device=self.mesh_device,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0),
             )
             if raw:
-                cast = ttnn.typecast(x_device, self.dtype)
+                cast = ttnn.typecast(x_device, encoder.dtype)
                 ttnn.deallocate(x_device)
                 x_device = cast
             if batch.shape[-1] < in_channels:
