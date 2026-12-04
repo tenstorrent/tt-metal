@@ -195,6 +195,29 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   (~18k cycles per item per core): more cores (e.g. the reader rectangles once the weight stream is idle, L1 budget
   ~200 KB per GDN core) is the main lever; at B=1 the critical path is input arrival (~2.6k cycles) -> reader scatter
   (~6k) -> prologue + pass 1 (~5-7k) -> pass 2 (~3-4k) -> norm (~2.5k).
+- Speed work (GDN files owned by the GDN/GR agent from here). Measured standalone (time_mk_gdn --timeline, cycles at
+  ~1.35 GHz; abl = gdn.hpp GDN_ABL):
+  B 1, 16 cores, SPLIT 2: input in 3.0k -> reader scalar scatter 6.0k -> W1 (prologue + pass 1) 6.6k -> pass 2 4.4k
+  -> gated norm + o exchange 2.5k -> rows written: 23.5k (18.6 us; looped 15.0 us/step). Ablations: no SFPU math
+  -5.6 us of which pass 1 / 2 only -2.2 us (the per-item prologue, mid and norm math dominate at B 1).
+  B 8, 48 cores, SPLIT 1: 18.6k cycles per item; 16 cores take 2 items -> 2 items + the first input (~13k: the
+  state DMA of all cores goes first) + scatter; looped 35.3 us/step (DRAM floor 16.4: B 8 reads + writes 8.4 MB).
+  Ablations (in_perm): no SFPU math -5.6, no pass 1/2 -3.1, no state DMA -2.9 us/step: ~2/3 of an item is tile
+  movement (fp32 unpack-to-DEST copies: the state is unpacked twice, pass 1 and pass 2, plus VEC2 / DELTA per key
+  tile) under DST full sync (unpack, math and pack of a window never overlap).
+- in_perm (4264a603c7e, test 59db3741dfd): the in_proj output fp32 with its columns permuted per 128-segment
+  (gdn_layout.in_proj_perm: chunk j of a segment = one VEC row in word order), so the reader DMAs 64-B row chunks
+  straight into the compact VEC tile: no scalar scatter. Expected -6k cycles; measured B 1 23.5k -> 18.2k cycles,
+  looped 15.0 -> 11.9 us; B 8 looped 35.3 -> 31.6 us; test_mk_gdn --perm PASS B 1 / 8 / 32 (pcc 0.999999). Layer
+  side (integration, batched with the next weight-cache change): w_in[:, in_proj_perm()], in_buf + in_proj out_dtype
+  fp32, GdnMk(in_perm=True).
+- Next, with expected gains: (1) B 1: SPLIT 4 on 32 cores now that the scatter (which did not shrink with SPLIT) is
+  gone: pass 1 / 2 halve, exchange +1 peer -> expected -2.5 us (to ~9.5 standalone). (2) the per-item prologue math
+  (conv + silu + l2 norms + gates, ~3.4 us at B 1): computed once per item, today on every core of the item ->
+  compute it on the block-0 core and ship the VEC2 tile (4 KB) to the peers, expected -1 us at SPLIT 4.
+  (3) B >= 8: fold VEC2 and DELTA into one tile (one unpack less per key tile) and unpack the 4 state tiles of a key
+  tile with one copy_init; expected -10 % per item; the state-twice unpack stays (DST holds 8 fp32 tiles, an item 16).
+  (4) B 8 balance: 64 items on 48 cores; an item per core needs 64 cores (the rectangles are busy with weights).
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
@@ -235,12 +258,30 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   2-3 of the [32, 32] landing tile (gather at +1 KB, to_flat from row 16 on), the exchange uses one inbox region
   and NG semaphore incs per half. The n feed then gathers in 4 rounds of one branch (gather buffer 128 KB, not 512;
   the leader frees it per round: GFREE / LDONE semaphores; forced at B 1 / 16 with QMK_GR_NRN=4: PASS, +4 µs).
-  Not runnable yet: test_mk_gr --B 32 --tiny --chain 1 allocates x_land [32, 8192] (512 KB lockstep) only at 188 KB
-  (897 KB of L1 already allocated above it), and the glue cores' static CBs (end 368 KB) clash with it. Needs the
-  TR 32 L1 budget (x_land + what holds the 897 KB) settled by the builder / integration; the GR side is ready.
+- L1 at TR 32 (B 17..32), diagnosed on test_mk_gr --B 32 --tiny (allocation log per tensor, scratch l1diag.py):
+  the 897 KB "allocated" were r 32 + mask 4 + test y stub 128 + per read (1 + w) 32, d landing 36, u landing 32 +
+  probe 2 (+ x_land 512); but the lowest buffer sat ~520 KB lower than that: `ttnn.from_torch(TILE, device=,
+  L1 sharded)` tilizes ON DEVICE through a row-major L1 temporary of the same size, and the allocator is top-down, so
+  every such tensor leaves a hole of its size above it (x_land: 512 KB). Fixes: host tilize then `to_device`
+  (gr_stage a3e27af9da7, MkBuilder.l1_sharded b9104be1761); (1 + w) in DRAM, read by the norm NCRISC into one
+  static CB per program (36670d6981c); x_local W_down (f5ac8d03fce, 9ec3697f672: matvec kgroups 4 + x_local, each
+  reader one 2048-column K group at x landing tile 0, the n feed lands group g on its own rectangles with a per-group
+  epoch, gr_mid sums the 4 fp32 partials with gr2_gsum; one-word grouped OutL1 dests) -> x_land is as wide as the
+  widest other matvec K (2048 .. 3200), not 8192; one d / u landing pair per program shared by its reads
+  (a172e7e101c). Default x_local for B > 16 (QMK_GR_XL=1 forces it for RB >= 2).
+- TR 32 fit plan for a full layer (lockstep KB per bank; everything L1-tensor is lockstep over all 120 banks):
+  GR r 32 + mask 4 (persistent), d landing 144 (4 partials x 9 tiles fp32) + u landing 32 (per program), x_land
+  128..200, probe 2 -> ~350 KB; the glue cores' static CBs ~354 KB (G 128 = one n-feed round) on 32 cores only.
+  Still lockstep and single-core today: GDN in_buf [32, 97 x 32] (194 KB bf16, 388 KB fp32 with in_perm) and
+  out_buf 64 KB on PRODUCER, the QSA fp32 x, top-k / expert landings: these should become program CBs on their own
+  core(s) (builder: OutL1 / XFeed buf into a CB region whose address the builder lays out) or per-core allocations
+  (HYBRID allocator, TT_METAL_ALLOCATOR_MODE_HYBRID=1 + MemoryConfig.experimental_set_per_core_allocation; needs the
+  addresses to agree inside each role and generic_op io without per-core tensors). The y stub (128 KB) is test-only
+  (layers use ArOut). The weight rings take what is left (builder _fit_rings).
 - OutL1 outputs use the builder's compact OutL1.dests (W_down absolute ranges, W_up relative; commit b4de6fb6911).
 - Hours (GR speed task): estimated 4, actual ~5.5 so far (v2 design + bring-up 2, feed diagnosis + gather 2, mid,
-  tiny, wait hook, sweeps 1.5).
+  tiny, wait hook, sweeps 1.5). B = 32 L1 task: estimated 2, actual ~3 (diagnosis 1.5, DRAM w / host tilize /
+  x_local GR side 1.5). GDN speed so far: estimated 3 for in_perm + design, actual ~1.5.
 - v1 numbers (for reference, test_mk_gdn_layer.py, non-tiny, B 1): n broadcast 7.5, mid 9.2, x glue 16.8, GR read
   ~53 µs before in_proj gets x. GDN sub-block: B 1 ~52 / B 4 ~27 µs over its weight floor (unchanged, not worked on).
 - Glue details: fp32 in DST, SFPU only (no FPU: matmul row sums lost precision). The compute pack thread owns the
