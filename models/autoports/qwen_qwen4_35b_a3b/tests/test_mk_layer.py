@@ -316,8 +316,10 @@ def run(args):
                         if not dm == 0:
                             ok = False
                         if os.environ.get("QMK_LAYER_DBG"):  # the two all-reduce results vs the goldens' y
-                            for nm, ar, buf, gk in (("attn y", h.ar_a, h.ybuf_a, "qsa.y" if qsa else "gdn.y"),
-                                                    ("moe y", h.moe.ar, h.ybuf_m, "moe.y")):  # fmt: skip
+                            ys = (("attn y", h.ar_a, h.ybuf_a, "qsa.y" if qsa else "gdn.y"),
+                                  ("moe y", h.moe.ar, h.ybuf_m, "moe.y"))  # fmt: skip
+                            # one shared buffer (layer.py): it holds the MoE result after the program
+                            for nm, ar, buf, gk in ys[1:] if h.ybuf_m is h.ybuf_a else ys:
                                 w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)[0]
                                 y = ar.unpack(w, B)
                                 print(f"   {fmt(nm, metrics(y, rep(gold[gk])))}", flush=True)
