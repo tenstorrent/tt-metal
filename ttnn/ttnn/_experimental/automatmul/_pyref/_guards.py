@@ -247,7 +247,7 @@ def bcast_tree(noc, src, rect, rx, gxy=NOC_TORUS):
     x0 <= x1, y0 <= y1; rx: physical tiles that receive (Tensix workers). Resources: (noc, (x, y), (nx, ny)) a router ->
     router link, valued by the hop count of its downstream router from the initiator's router; (noc, "e", (x, y)) a
     router -> NIU delivery, valued by its router's hop count."""
-    key = (noc, src, rect, id(rx), gxy)
+    key = (noc, src, rect, rx, gxy)  # rx: a frozenset (its hash is cached)
     t = _TREES.get(key)
     if t is not None:
         return t
@@ -287,7 +287,7 @@ def bcast_tree(noc, src, rect, rx, gxy=NOC_TORUS):
         d += 1
         out[(noc, (x, y), (x, ny))] = d
         y = ny
-    if len(_TREES) > 200000:
+    if len(_TREES) > 8192:  # bounded: a tree holds up to ~400 links
         _TREES.clear()
     _TREES[key] = out
     return out

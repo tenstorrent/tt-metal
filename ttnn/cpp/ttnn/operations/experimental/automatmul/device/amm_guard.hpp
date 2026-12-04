@@ -32,7 +32,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <regex>
+#include <cctype>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -313,6 +313,37 @@ inline std::string strip_comments(const std::string& s) {
     return o;
 }
 
+// a call of a broadcast API: one of the names (a prefix match where the name ends in \w*), then blanks, then ( < or {
+// (the Python check's regex _MC_CALL; plain scanning: no std::regex, whose recursive matcher can overflow the stack)
+inline bool calls_broadcast(const std::string& t) {
+    static const std::vector<std::pair<std::string, bool>> names{
+        {"noc_async_write_multicast", true}, {"noc_semaphore_set_multicast", true}, {"async_write_multicast", false},
+        {"set_multicast", false}, {"to_noc_multicast", true}, {"NocMulticast", true}};
+    auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    for (const auto& [name, prefix] : names) {
+        for (size_t p = t.find(name); p != std::string::npos; p = t.find(name, p + 1)) {
+            if (p > 0 && word(t[p - 1])) {
+                continue;  // \b
+            }
+            size_t q = p + name.size();
+            if (prefix) {
+                while (q < t.size() && word(t[q])) {
+                    ++q;
+                }
+            } else if (q < t.size() && word(t[q])) {
+                continue;
+            }
+            while (q < t.size() && std::isspace(static_cast<unsigned char>(t[q]))) {
+                ++q;
+            }
+            if (q < t.size() && (t[q] == '(' || t[q] == '<' || t[q] == '{')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline bool file_broadcasts(const std::string& path, std::set<std::string>& seen) {
     if (!seen.insert(path).second) {
         return false;
@@ -324,16 +355,25 @@ inline bool file_broadcasts(const std::string& path, std::set<std::string>& seen
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string text = strip_comments(ss.str());
-    static const std::regex call(
-        R"(\b(noc_async_write_multicast\w*|noc_semaphore_set_multicast\w*|async_write_multicast|set_multicast|)"
-        R"(to_noc_multicast\w*|NocMulticast\w*)\s*[(<{])");
-    if (std::regex_search(text, call)) {
+    if (calls_broadcast(text)) {
         return true;
     }
-    static const std::regex inc(R"rx(^\s*#\s*include\s*"([^"]+)")rx", std::regex::multiline);
     const auto dir = std::filesystem::path(path).parent_path();
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), inc); it != std::sregex_iterator(); ++it) {
-        const auto p = dir / (*it)[1].str();
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {  // local includes: #include "x"
+        size_t i = line.find_first_not_of(" 	");
+        if (i == std::string::npos || line[i] != '#') {
+            continue;
+        }
+        i = line.find_first_not_of(" 	", i + 1);
+        if (i == std::string::npos || line.compare(i, 7, "include") != 0) {
+            continue;
+        }
+        const size_t a = line.find('"', i + 7), b = a == std::string::npos ? a : line.find('"', a + 1);
+        if (b == std::string::npos) {
+            continue;
+        }
+        const auto p = dir / line.substr(a + 1, b - a - 1);
         if (std::filesystem::is_regular_file(p) && file_broadcasts(p.string(), seen)) {
             return true;
         }
