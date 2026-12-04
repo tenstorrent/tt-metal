@@ -14,6 +14,12 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from tests.ttnn.unit_tests.operations.fused.test_group_norm_DRAM import DEVICE_PARAMS_L1_SMALL_SIZE
 
 
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 @pytest.fixture
 def enabled_program_cache(device):
     device.enable_program_cache()
