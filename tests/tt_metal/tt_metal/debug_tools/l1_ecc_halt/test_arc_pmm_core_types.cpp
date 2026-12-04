@@ -34,7 +34,7 @@
 
 #include "device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include "hostdev/l1_ecc_halt_constants.h"
+#include "hostdev/device_events.h"
 #include "tests/tt_metal/tt_metal/eth/eth_test_common.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -50,7 +50,6 @@ constexpr const char* pmm_send_kernel = "tests/tt_metal/tt_metal/test_kernels/mi
 constexpr const char* noc_id_regs_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/noc_id_regs.cpp";
 constexpr uint32_t noc_id_bits = 6;
 constexpr uint32_t noc_id_mask = (1u << noc_id_bits) - 1;
-constexpr uint32_t arc_pmm_grid_y = 12;
 // The records use the halt record's event type, with their own cause so they can't be taken for a halt.
 constexpr uint32_t test_event_cause = 0x7E570001;
 // How long ARC firmware that handles PMM messages may take to take a record.
@@ -108,7 +107,7 @@ protected:
             return;
         }
         const CoreCoord t = translated(s);
-        const uint16_t source = arc_event_source_tile(t.x, t.y);
+        const uint16_t source = device_event_source_tile(t.x, t.y);
         const std::vector<uint32_t> record = record_words(s, msg_xy);
         const auto deadline = std::chrono::steady_clock::now() + arc_take_deadline;
         while (std::chrono::steady_clock::now() < deadline) {
@@ -200,7 +199,7 @@ protected:
 
     // The record sits after the message, at the PMM's record alignment.
     static uint32_t record_addr(const Sender& s) {
-        constexpr uint32_t a = l1_ecc_halt_record_alignment;
+        constexpr uint32_t a = tile_event_record_alignment;
         return (s.local_addr + sizeof(uint32_t) + a - 1) / a * a;
     }
 
@@ -215,8 +214,8 @@ protected:
     // ARC's tile event header (magic, type, cause), then 3 data words.
     static std::vector<uint32_t> record_words(const Sender& s, const CoreCoord& msg_xy) {
         return {
-            l1_ecc_halt_record_magic,
-            l1_ecc_halt_event_type,
+            tile_event_record_magic,
+            DEVICE_EVENT_L1_ECC_HALT,
             test_event_cause,
             s.marker,
             static_cast<uint32_t>(msg_xy.x),
@@ -333,7 +332,7 @@ protected:
             taken ? "ARC took the record" : "no ARC handler, the message is still in the mailbox");
         if (!taken) {
             EXPECT_EQ(word, sent) << s.name << ": message with physical coordinates did not land";
-            EXPECT_EQ(magic, l1_ecc_halt_record_magic) << s.name << ": record magic changed";
+            EXPECT_EQ(magic, tile_event_record_magic) << s.name << ": record magic changed";
         } else {
             expect_event(s, p);
         }
@@ -361,7 +360,7 @@ protected:
             t.y,
             sent,
             magic);
-        EXPECT_EQ(magic, l1_ecc_halt_record_magic) << s.name << ": ARC took a record announced from outside the grid";
+        EXPECT_EQ(magic, tile_event_record_magic) << s.name << ": ARC took a record announced from outside the grid";
         for (uint32_t i = 0; i < after.size(); i++) {
             if (after[i] != before[i]) {
                 const CoreCoord xy{i % arc_pmm_grid_x, i / arc_pmm_grid_x};

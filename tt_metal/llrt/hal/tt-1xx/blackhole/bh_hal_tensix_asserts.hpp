@@ -9,7 +9,7 @@
 
 #include "dev_mem_map.h"
 #include "hostdev/dev_msgs.h"
-#include "hostdev/l1_ecc_halt_constants.h"
+#include "hostdev/device_events.h"
 #include "noc/noc_parameters.h"
 #include "hostdevcommon/fabric_common.h"
 
@@ -26,7 +26,12 @@ static_assert(sizeof(launch_msg_t) % TT_ARCH_MAX_NOC_WRITE_ALIGNMENT == 0);
 static_assert((MEM_MAILBOX_BASE + offsetof(mailboxes_t, go_message_index)) % TT_ARCH_MAX_NOC_WRITE_ALIGNMENT == 0);
 static_assert(offsetof(subordinate_map_t, dm1) == 0);
 static_assert(sizeof(l1_ecc_halt_slot_t) <= MEM_L1_ECC_HALT_SIZE);
-static_assert(MEM_L1_ECC_HALT_BASE % l1_ecc_halt_record_alignment == 0);
+static_assert(MEM_L1_ECC_HALT_BASE % tile_event_record_alignment == 0);
+// The tile event record header ARC reads: magic, type, cause, then data.
+static_assert(offsetof(l1_ecc_halt_msg_t, magic) == 0);
+static_assert(offsetof(l1_ecc_halt_msg_t, type) == 4);
+static_assert(offsetof(l1_ecc_halt_msg_t, reason) == 8);
+static_assert(offsetof(l1_ecc_halt_msg_t, ecc_ctrl) == 12);
 // A NoC write's source must have its destination's offset within 16 B.
 static_assert((MEM_L1_ECC_HALT_BASE + offsetof(l1_ecc_halt_slot_t, pmm_message)) % 16 == arc_pmm_message_addr % 16);
 
