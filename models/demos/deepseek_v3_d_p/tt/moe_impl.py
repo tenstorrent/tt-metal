@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from loguru import logger
+
 import ttnn
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -129,24 +131,44 @@ def moe_block_enabled(model=None, moe_impl: Optional[str] = None) -> bool:
 FABRIC_DEFAULT_PAYLOAD = 4352  # the fabric's default packet payload (4 x 1088 B)
 
 
+_SPLIT_ROWS_ENV = "MOE_BLOCK_SPLIT_ROWS"
+_SPLIT_ROWS_VALUES = ("0", "1", "3")
+_split_rows_override_logged = False
+
+
 def moe_block_split_rows(model_cfg=None) -> int:
     """How the block sends a combine row: 0 whole (the meshes' fabric payload raised to a row); 1 half a row's payload
     (GLM-5.3: 6208 B, 2 packets a row); 3 the fabric's default payload (4352 B, a GLM-5.3 row in 3 packets). The dispatch
     and the combine send a row above the payload as the fewest packets that fit, on its one route (the combine's
-    trailer with the last). $MOE_BLOCK_SPLIT_ROWS when set (a lab override), else the model config's
-    MOE_BLOCK_SPLIT_ROWS (GLM-5.3: 1), else 0. Perf (GLM-5.3 4x4 [RING,RING] 10240, traced): the combine 1378 us whole
-    rows | ~1400 at 2 packets | ~1470 at 3; moe_head +80 / +258 and moe_tail +17 / +63 at 6208 / 4352 B."""
-    v = os.environ.get("MOE_BLOCK_SPLIT_ROWS", "")
-    if v:
-        return {"1": 1, "3": 3}.get(v, 0)
-    return int(getattr(model_config_of(model_cfg), "MOE_BLOCK_SPLIT_ROWS", 0)) if model_cfg is not None else 0
+    trailer with the last). The model config's MOE_BLOCK_SPLIT_ROWS (GLM-5.3: 1), else 0.
+    $MOE_BLOCK_SPLIT_ROWS ("0" / "1" / "3"; anything else raises) overrides it for every model, on purpose: it is the
+    lab knob the runner applies to whatever model it runs (GLM and Kimi-K3 experiments alike), so a value exported for
+    one model also changes the others. Logged once a process when it differs from the model's value.
+    Perf (GLM-5.3 4x4 [RING,RING] 10240, traced): the combine 1378 us whole rows | ~1400 at 2 packets | ~1470 at 3;
+    moe_head +80 / +258 and moe_tail +17 / +63 at 6208 / 4352 B."""
+    global _split_rows_override_logged
+    cfg = model_config_of(model_cfg)
+    own = int(getattr(cfg, "MOE_BLOCK_SPLIT_ROWS", 0)) if cfg is not None else 0
+    v = os.environ.get(_SPLIT_ROWS_ENV, "").strip()
+    if not v:
+        return own
+    if v not in _SPLIT_ROWS_VALUES:
+        raise ValueError(
+            f"${_SPLIT_ROWS_ENV}={os.environ[_SPLIT_ROWS_ENV]!r}: must be one of {', '.join(_SPLIT_ROWS_VALUES)} "
+            "(or unset for the model's own MOE_BLOCK_SPLIT_ROWS)"
+        )
+    split = int(v)
+    if split != own and not _split_rows_override_logged:
+        _split_rows_override_logged = True
+        name = getattr(cfg, "__name__", "the model")
+        logger.info(f"${_SPLIT_ROWS_ENV}={split} overrides {name}'s MOE_BLOCK_SPLIT_ROWS={own}")
+    return split
 
 
-def moe_block_fabric_payload(emb_dim: int, split: Optional[int] = None) -> int:
+def moe_block_fabric_payload(emb_dim: int, split: int) -> int:
     """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned - or half
     a row plus the trailer with split 1 (the fabric's default with 3), and never below one fp32 tile (the head's router
-    logits packets). `split`: moe_block_split_rows (of a model), else $MOE_BLOCK_SPLIT_ROWS."""
-    split = moe_block_split_rows() if split is None else split
+    logits packets). `split`: the model's moe_block_split_rows."""
     if split == 3:
         return FABRIC_DEFAULT_PAYLOAD
     row_bytes = emb_dim if split else 2 * emb_dim
