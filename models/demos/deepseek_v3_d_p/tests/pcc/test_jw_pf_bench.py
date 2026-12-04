@@ -15,57 +15,10 @@ from models.demos.deepseek_v3_d_p.tt.v41.config import V41Config
 from models.demos.deepseek_v3_d_p.tt.v41.prefill import V41Prefill
 from models.demos.deepseek_v3_d_p.tt.v41.weights import checkpoint
 
-if os.environ.get("JW_MM_TUNED", "0") == "1":
-    # jw: attention linears with explicit program configs from test_jw_attn_mm_tune (per chip S_l x K x N, bf16 x bfp8,
-    # HiFi2 like matmul's default). Keyed on the weight's (K, N); falls back to the default on any mismatch.
-    _JW_MM_TABLE = {  # (K, N): (grid_x, grid_y, in0_block_w, out_subblock_h, out_subblock_w)
-        (1280, 1280): (10, 8, 8, 1, 4),
-        (1280, 8192): (8, 8, 8, 1, 8),
-        (1280, 512): (8, 8, 8, 2, 2),
-        (4096, 1024): (8, 8, 16, 1, 4),
-        (2048, 5120): (10, 8, 8, 1, 4),
-        (1280, 4096): (8, 8, 10, 1, 4),
-        (1280, 1024): (8, 8, 8, 1, 4),
-        (6144, 6400): (10, 8, 16, 1, 5),
-    }
-    _jw_mm_linear = ttnn.linear
-    _jw_mm_seen, _jw_mm_cc = {}, {}
+# jw: JW_MM_TUNED=1 -> tt/v41/jw_mm_tuned.py (installed when tt/v41/prefill.py is imported)
+from models.demos.deepseek_v3_d_p.tt.v41 import jw_mm_tuned as _jw_mm_tuned  # noqa: E402
 
-    def _jw_mm_cfg(a, b):
-        K, N = int(b.shape[-2]), int(b.shape[-1])
-        t = _JW_MM_TABLE.get((K, N))
-        if t is None or int(a.shape[-1]) != K or a.layout != ttnn.TILE_LAYOUT:
-            return None
-        gx, gy, ibw, sh, sw = t
-        Mt, Nt, Kt = int(a.shape[-2]) // 32, N // 32, K // 32
-        if Mt % gy or Nt % gx or Kt % ibw or (Mt // gy) % sh or (Nt // gx) % sw:
-            return None
-        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy), in0_block_w=ibw, out_subblock_h=sh,
-            out_subblock_w=sw, per_core_M=Mt // gy, per_core_N=Nt // gx, transpose_mcast=False,
-            fused_activation=None, fuse_batch=False)
-
-    def _jw_mm_tuned(a, b, *args, **kw):
-        cfg = None
-        if kw.get("program_config") is None and kw.get("compute_kernel_config") is None:
-            cfg = _jw_mm_cfg(a, b)
-        key = (tuple(a.shape), tuple(b.shape), str(a.dtype), str(b.dtype), cfg is not None)
-        if key not in _jw_mm_seen:
-            _jw_mm_seen[key] = 1
-            logger.info(f"[JW-MM] linear a{tuple(a.shape)} {a.dtype} w{tuple(b.shape)} {b.dtype} tuned={cfg is not None}")
-        if cfg is not None:
-            dev = a.device()
-            if id(dev) not in _jw_mm_cc:
-                _jw_mm_cc[id(dev)] = ttnn.init_device_compute_kernel_config(
-                    dev.arch(), math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("JW_MM_FID", "HiFi2")), math_approx_mode=False,
-                    fp32_dest_acc_en=False, packer_l1_acc=True)
-            try:
-                return _jw_mm_linear(a, b, *args, program_config=cfg, compute_kernel_config=_jw_mm_cc[id(dev)], **kw)
-            except RuntimeError as e:
-                logger.warning(f"[JW-MM] tuned config refused for w{tuple(b.shape)}: {str(e)[:160]}; default")
-        return _jw_mm_linear(a, b, *args, **kw)
-
-    ttnn.linear = _jw_mm_tuned
+_jw_mm_tuned.install_from_env()
 
 _JW_LIN_FID = os.environ.get("JW_LINEAR_FIDELITY", "")
 if _JW_LIN_FID:

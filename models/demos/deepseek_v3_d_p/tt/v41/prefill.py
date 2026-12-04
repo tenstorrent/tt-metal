@@ -43,6 +43,9 @@ from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistribute
 from models.demos.deepseek_v3_d_p.tt.v4.trace_island import TraceIsland, copy_into
 
 from . import hostprof as HP
+from . import jw_mm_tuned as _jw_mm_tuned  # jw: JW_MM_TUNED=1 tuned attention matmul configs
+
+_jw_mm_tuned.install_from_env()
 
 # V41_PREFILL_HOST_IDS (WS13): when the runtime's next-chunk prefetch hook runs -- "first" (after the first Engram layer, default)
 # or "last" (after the last one: the early gathers then do not overlap this chunk's own layer-14 gather)

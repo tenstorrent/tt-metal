@@ -13,10 +13,6 @@ from loguru import logger
 
 import ttnn
 
-if os.environ.get("JW_MM_TUNED", "0") == "1":
-    # the bench module patches ttnn.linear with the tuned attention matmul configs at import
-    import models.demos.deepseek_v3_d_p.tests.pcc.test_jw_pf_bench as _jw_bench  # noqa: F401
-
 from models.demos.common.prefill.prefix_reuse import DECODER_CHUNK_FLAG, LAST_CHUNK_FLAG, MARKED_FLAG
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
 from models.demos.deepseek_v3_d_p.tt.v41.config import V41Config
