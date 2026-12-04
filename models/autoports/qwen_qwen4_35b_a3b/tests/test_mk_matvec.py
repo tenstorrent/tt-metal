@@ -20,6 +20,7 @@ import torch
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import KERNEL_CONFIG_KB, worker_l1_size
 
 SHAPES = [(8192, 256), (256, 8192), (2048, 3088), (1024, 2048), (2048, 2048), (2048, 256), (2048, 640)]
 PRODUCER = (4, 4)
@@ -27,7 +28,9 @@ AICLK_MHZ = float(os.environ.get("QMK_AICLK_MHZ", "1350"))
 
 
 def open_mesh(trace_region_size: int = 0):
-    return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region_size)
+    # the kernel config window of tt/mk/mesh.py (96 KB): a 12-matvec chain program is ~72 KB
+    return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region_size,
+                                 worker_l1_size=worker_l1_size(KERNEL_CONFIG_KB))  # fmt: skip
 
 
 def trace_time(prog, mesh, iters=50, n=None):
