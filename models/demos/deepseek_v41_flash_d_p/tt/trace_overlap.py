@@ -16,6 +16,8 @@ execute_trace once for the process, so every trace is covered (P's and rel7's):
   execute  first reads ttnn.get_memory_view(device, DRAM / L1 / L1_SMALL).block_table (block addresses are relative to the
            allocator's base: ttnn.get_allocator_base_address is added; checked once against a probe buffer) and reports every
            allocated block overlapping the trace's scratch; strict raises before the replay.
+``declare_keeps(tid, ranges, why)`` (route 4): an owner's buffers kept by its capture and consumed inside each of its replays, validated
+against what the capture kept; such a block under another trace's replay is counted (known_keep_hits), not reported.
 Diagnostic only (a memory view per replay): never on by default."""
 
 from __future__ import annotations
@@ -181,6 +183,63 @@ def report(tid, scratch, hits, log=print) -> dict:
     return r
 
 
+def _key3(e) -> tuple:
+    if isinstance(e, dict):
+        return (str(e.get("type", "DRAM")), int(e["lo"]), int(e["hi"]))
+    return (str(e[0]), int(e[1]), int(e[2]))
+
+
+def declare_keeps(tid, entries, why: str = "", log=None) -> dict:
+    """Known keeps (route 4 for rel8's gate, coordinator 12-04; the store's rebuild traces): a trace's buffers allocated in its capture
+    and alive after it that their owner declares written AND read inside each replay of that trace (never read after another trace's
+    replay), so another trace's replay overwriting them is benign. Called right after the capture (end_trace_capture has recorded what
+    it kept). ``entries``: (type, lo, hi) tuples or dicts with type / lo / hi (+ reader, label, ...: logged), the same bank ranges as
+    kept_of: [address, address + max_size_per_bank). Validated against the logger's own kept list for ``str(tid)``: only ranges both
+    declared and observed become known keeps; a range observed but not declared stays a hazard (PONE_TRACE_KEPT as before), one declared
+    but not observed is ignored, both logged once (PONE_TRACE_KEEPS). At another trace's replay an allocated block that IS a known keep
+    is counted in known_keep_hits instead of being reported; any other block over the scratch is still a hazard. Contract: a declared
+    keep stays allocated until its trace is released (release_trace / a new capture under the same id drops it) or drop_keeps(tid).
+    -> dict(trusted, undeclared, unobserved) (lists of (type, lo, hi))."""
+    t = str(tid)
+    log = log or _STATE.get("log") or print  # (the installed logger's sink)
+    extra = {}
+    for e in entries or ():
+        k = _key3(e)
+        extra[k] = {kk: vv for kk, vv in e.items() if kk not in ("type", "lo", "hi")} if isinstance(e, dict) else {}
+    declared = set(extra)
+    seen = [v for (d, tt), v in _STATE.get("kept", {}).items() if tt == t]
+    observed = {(x["type"], x["lo"], x["hi"]) for v in seen for x in v}
+    trusted = sorted(declared & observed) if seen else []
+    out = dict(
+        trusted=trusted,
+        undeclared=sorted(observed - declared),
+        unobserved=sorted(declared - observed) if seen else sorted(declared),
+    )
+    drop_keeps(t)
+    known = _STATE.setdefault("known", {})
+    for k in trusted:
+        known[k] = dict(extra[k], trace=t, why=str(why))
+    decl = _STATE.setdefault("declared", {})
+    decl[t] = dict(declared=len(declared), trusted=len(trusted), undeclared=len(out["undeclared"]), observed=bool(seen))
+    log(
+        f"PONE_TRACE_KEEPS trace {t}: {len(trusted)} known keep(s) of {len(declared)} declared ({why}); "
+        + (
+            f"undeclared {out['undeclared'][:8]}, unobserved {out['unobserved'][:8]}"
+            if seen
+            else "the capture was not observed (logger off or installed after it): none trusted"
+        )
+    )
+    return out
+
+
+def drop_keeps(tid) -> None:
+    """the known keeps of trace ``tid`` dropped (its keeps freed, or the trace released / re-captured)"""
+    t = str(tid)
+    known = _STATE.get("known", {})
+    for k in [k for k, v in known.items() if v["trace"] == t]:
+        del known[k]
+
+
 def install(ttnn=None, log=print) -> bool:
     """wrap ttnn's trace entry points once (PONE_TRACE_OVERLAP log | strict). -> True when installed."""
     if _STATE["installed"] or mode() == "off":
@@ -209,6 +268,7 @@ def install(ttnn=None, log=print) -> bool:
                 _STATE["open"].pop()
                 graph = ttnn.graph.end_graph_capture()
                 _STATE["scratch"][(id(device), str(tid))] = scratch_of(graph)
+                drop_keeps(tid)  # (a new capture under this id: the old trace's known keeps are gone)
                 kept = kept_of(graph)
                 _STATE.setdefault("kept", {})[(id(device), str(tid))] = kept
                 if kept:
@@ -238,6 +298,13 @@ def install(ttnn=None, log=print) -> bool:
                 for sx, b in overlaps(list(sc or ()) + list(kept), blocks)
                 if (sx["type"], b[0], b[1]) not in own
             ]
+            # (route 4: a block that IS another trace's validated known keep (declare_keeps): overwritten by this replay, benign by its
+            # owner's contract (written and read inside its own trace's replays); counted, not reported)
+            known = _STATE.get("known", {})
+            kh = [(sx, b) for sx, b in hits if (sx["type"], b[0], b[1]) in known]
+            if kh:
+                hits = [(sx, b) for sx, b in hits if (sx["type"], b[0], b[1]) not in known]
+                _STATE["known_keep_hits"] = _STATE.get("known_keep_hits", 0) + len(kh)
             if hits:
                 report(tid, sc, hits, log)
                 if mode() == "strict":
@@ -251,7 +318,15 @@ def install(ttnn=None, log=print) -> bool:
         end_trace_capture,
         execute_trace,
     )
-    _STATE["installed"] = True
+    release = getattr(ttnn, "release_trace", None)
+    if release is not None:
+
+        def release_trace(device, tid, *a, **k):
+            drop_keeps(tid)  # (a released trace's keeps may be freed and their addresses reused)
+            return release(device, tid, *a, **k)
+
+        ttnn.release_trace = release_trace
+    _STATE["installed"], _STATE["log"] = True, log
     log(f"PONE_TRACE_OVERLAP installed ({mode()})")
     return True
 
@@ -270,4 +345,7 @@ def summary() -> dict:
             for k, v in _STATE.get("kept", {}).items()
             if v
         },
+        known_keeps=len(_STATE.get("known", {})),
+        known_keep_hits=_STATE.get("known_keep_hits", 0),
+        declared=dict(_STATE.get("declared", {})),
     )

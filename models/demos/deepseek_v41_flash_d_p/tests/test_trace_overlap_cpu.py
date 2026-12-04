@@ -136,7 +136,7 @@ class _FakeTtnn:
         self.blocks["DRAM"].remove((50000, 60000))
 
 
-def test_wrappers_log_and_strict(monkeypatch):
+def test_wrappers_log_and_strict(monkeypatch, expect_error):
     t, dev, logs = _FakeTtnn(), object(), []
     monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
     assert TO.install(t, log=logs.append)
@@ -150,7 +150,7 @@ def test_wrappers_log_and_strict(monkeypatch):
     assert TO.summary()["overlaps"] == 1 and any("PONE_TRACE_OVERLAP {" in str(x) for x in logs)
     assert t.calls.count(("execute", 7)) == 2  # (log mode: the replay still runs)
     monkeypatch.setenv("PONE_TRACE_OVERLAP", "strict")
-    with pytest.raises(RuntimeError, match="over its scratch"):
+    with expect_error(RuntimeError, "over its scratch"):
         t.execute_trace(dev, tid, cq_id=0, blocking=False)
     assert t.calls.count(("execute", 7)) == 2  # (strict: refused before the replay)
     t.blocks["L1"] = [(1000, 1256)]  # (another buffer type at the same addresses: no overlap)
@@ -219,3 +219,97 @@ def test_a_block_over_a_kept_range_that_is_not_the_kept_buffer_is_a_hazard(monke
     t.blocks["DRAM"] = [(1000, 1512)]  # (the kept buffer is gone; another, smaller block sits on its range)
     t.execute_trace(dev, tid)
     assert TO.summary()["overlaps"] == 1
+
+
+def _two_traces(monkeypatch, logs):
+    """trace 1 captured first (scratch [1000, 5096)), then the store-like trace 2 whose capture keeps [1000, 2024) (allocated inside it
+    and alive after it: it sits on trace 1's scratch) and [8000, 8512)"""
+    t, dev = _FakeTtnn(), object()
+    t.ids, t.released = [1, 2], []
+    t.begin_trace_capture = lambda device, cq_id=0: t.ids.pop(0)
+    t.release_trace = lambda device, tid: t.released.append(tid)
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
+    TO.install(t, log=logs.append)
+    t1 = t.begin_trace_capture(dev)
+    t._graph += [_alloc(1000, 4096), _free(1000)]
+    t.end_trace_capture(dev, t1)
+    t2 = t.begin_trace_capture(dev)
+    t._graph += [_op("ttnn::to_layout"), dict(_alloc(1000, 1024), stacking_level=1), _alloc(8000, 512)]
+    t.end_trace_capture(dev, t2)
+    t.blocks["DRAM"] = [(1000, 2024), (8000, 8512)]
+    return t, dev, t1, t2
+
+
+def test_declared_keeps_are_known_at_other_traces_replays(monkeypatch):
+    """route 4: a capture's kept buffers declared by their owner (written and read inside each of its replays) and validated against
+    the logger's own kept list: at an earlier trace's replay the block that IS such a keep is counted (known_keep_hits), not reported;
+    a block over the same scratch that is not a known keep still is; summary carries the counts"""
+    logs = []
+    t, dev, t1, t2 = _two_traces(monkeypatch, logs)
+    t.execute_trace(dev, t1)  # (before the declaration: the keep over trace 1's scratch is a hazard, as before)
+    assert TO.summary()["overlaps"] == 1
+    out = TO.declare_keeps(
+        str(t2), [dict(type="DRAM", lo=1000, hi=2024, reader="ttnn::to_layout"), ("DRAM", 8000, 8512)], "rebuild tb/rm"
+    )
+    assert out == dict(trusted=[("DRAM", 1000, 2024), ("DRAM", 8000, 8512)], undeclared=[], unobserved=[])
+    assert any("PONE_TRACE_KEEPS trace 2: 2 known keep(s) of 2 declared" in str(x) for x in logs)
+    t.execute_trace(dev, t1)
+    s = TO.summary()
+    assert s["overlaps"] == 1 and s["known_keep_hits"] == 1 and s["known_keeps"] == 2  # (no new report)
+    assert s["declared"]["2"] == dict(declared=2, trusted=2, undeclared=0, observed=True)
+    t.blocks["DRAM"].append((3000, 3100))  # (another post-capture block over trace 1's scratch: a hazard)
+    t.execute_trace(dev, t1)
+    assert TO.summary()["overlaps"] == 2 and TO.summary()["known_keep_hits"] == 2
+    t.execute_trace(dev, t2)  # (trace 2's own keeps: its own memory, as before)
+    assert TO.summary()["overlaps"] == 2
+
+
+def test_declared_keeps_are_validated_against_the_capture(monkeypatch):
+    """only ranges both declared and kept by the capture are trusted: an undeclared kept range stays a hazard, a declared range the
+    capture did not keep is ignored, a trace never observed (logger installed after it) trusts nothing; a block on a known keep's range
+    that is not exactly it is a hazard"""
+    logs = []
+    t, dev, t1, t2 = _two_traces(monkeypatch, logs)
+    out = TO.declare_keeps(str(t2), [("DRAM", 8000, 8512), ("DRAM", 20000, 20100)], "partial")
+    assert out == dict(
+        trusted=[("DRAM", 8000, 8512)], undeclared=[("DRAM", 1000, 2024)], unobserved=[("DRAM", 20000, 20100)]
+    )
+    t.execute_trace(dev, t1)
+    assert TO.summary()["overlaps"] == 1 and TO.summary()["known_keep_hits"] == 0  # ([1000, 2024) undeclared: a hazard)
+    assert TO.declare_keeps("MeshTraceId(99)", [("DRAM", 1000, 2024)], "never captured")["trusted"] == []
+    assert any("not observed" in str(x) for x in logs)
+    TO.declare_keeps(str(t2), [("DRAM", 1000, 2024), ("DRAM", 8000, 8512)], "all")
+    t.blocks["DRAM"] = [(1000, 1512)]  # (a smaller block on the keep's range: not the keep)
+    t.execute_trace(dev, t1)
+    assert TO.summary()["overlaps"] == 2 and TO.summary()["known_keep_hits"] == 0
+
+
+def test_known_keeps_dropped_on_release_and_recapture(monkeypatch):
+    """a released trace's keeps (or the old ones of an id captured again) are no longer known: their addresses may be reused"""
+    logs = []
+    t, dev, t1, t2 = _two_traces(monkeypatch, logs)
+    TO.declare_keeps(str(t2), [("DRAM", 1000, 2024), ("DRAM", 8000, 8512)], "all")
+    assert TO.summary()["known_keeps"] == 2
+    t.release_trace(dev, t2)
+    assert t.released == [t2] and TO.summary()["known_keeps"] == 0
+    TO.declare_keeps(str(t2), [("DRAM", 1000, 2024), ("DRAM", 8000, 8512)], "all")
+    TO.drop_keeps(t2)
+    assert TO.summary()["known_keeps"] == 0
+    TO.declare_keeps(str(t2), [("DRAM", 8000, 8512)], "one")
+    assert TO.summary()["known_keeps"] == 1
+    t.ids.append(t2)  # (the same id captured again)
+    assert t.begin_trace_capture(dev) == t2
+    t.end_trace_capture(dev, t2)
+    assert TO.summary()["known_keeps"] == 0
+
+
+def test_kv_trace_declares_nothing(monkeypatch):
+    """a trace that keeps nothing declares []: validated (observed), nothing trusted, nothing mismatched"""
+    t, dev, logs = _FakeTtnn(), object(), []
+    monkeypatch.setenv("PONE_TRACE_OVERLAP", "log")
+    TO.install(t, log=logs.append)
+    tid = t.begin_trace_capture(dev)
+    t._graph += [_alloc(1000, 256), _free(1000)]
+    t.end_trace_capture(dev, tid)
+    assert TO.declare_keeps(str(tid), [], "kv") == dict(trusted=[], undeclared=[], unobserved=[])
+    assert TO.summary()["declared"]["7"] == dict(declared=0, trusted=0, undeclared=0, observed=True)
