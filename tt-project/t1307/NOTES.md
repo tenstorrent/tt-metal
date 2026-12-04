@@ -65,16 +65,32 @@ different classes of the rule, both are said; the rule is not rewritten.
 - The tree's own note `models/tt_dit/models/MiniMaxH3.md` "## Precision" records a fused conditioner PCC of 85.82 %
   against the reference at HiFi4 (70.89 % at HiFi2), on the fl2va conditioner, "the gain is all in the 50-layer decoder".
 
-## Exact next step
+## Result (run 4756, 10:50 PST 2026-12-04): PRECISION ALONE by the rule
 
-1. When the done check passes: `tail -n 8 tt-project/state/runs/4752/dec1307.log`, then read
-   `/home/smarton/fasth3/data/t1307/post-after-HBs-HB2.log` (one json line: `arms_run`, `rule`, `layer_first`).
-2. Read by the rule: control (C0) first; the verdict on HB; HBs beside; HB2's line (it can move 'precision alone'
-   to a miss); M1 and M2; the layer read against C0; DEV against HB.
-3. Write `/home/smarton/fasth3/private/lx-ref-dark/decoder/TABLE-DECODER.txt` (figures beside each rule line, the
-   attention path of each arm, sources, the saves one blx04 job would need, the fix candidate with its smallest
-   check, limits, `[Authored by AI]`).
-4. Write result.json: message starting DC-R / DC-F / DC-X; cells rule-decoder, host-bf16, mixed-arms, layer-read.
+The chain ended rc 0; all six arms ran 50 layers. The table: `/home/smarton/fasth3/private/lx-ref-dark/decoder/TABLE-DECODER.txt`
+(beside the rule; figures from `/home/smarton/fasth3/data/t1307/post.json`). Picture rows, rel L2 / PCC against FP32:
+
+| arm | picture rows | very large rows | reading |
+| --- | --- | --- | --- |
+| DEV (the device, task 1305) | 0.778 / 0.703 | 0, 31, 58, 60, 135, 444, 1118 | - |
+| C0 control | 0.0 / 1.0 | 0, 31, 58, 62, 82 | holds |
+| HB verdict arm | 0.749 / 0.722 | 0, 31, 58, 60, 135, 1118 | precision alone |
+| HBs | 0.769 / 0.712 | 0, 31, 58, 60, 135, 444, 1118 | precision alone |
+| M1 | 0.758 / 0.716 | 0, 31, 58, 60, 135, 444, 1118 | the input difference is enough |
+| M2 | 0.035 / 0.9994 | 0, 31, 58, 62, 82 | bf16 inside the decoder is not enough |
+| HB2 | 0.665 / 0.758 | 0, 31, 58, 60 | does not move the verdict to a miss |
+
+- DEV against HB 0.119 / 0.993, against HBs 0.0623 / 0.9981 (same very large rows), against M1 0.050 / 0.9988: the
+  rule's AGREES line (0.06 / 0.998, on HB) is not reached, so 'the device's decoder agrees with the host's' is not shown.
+- Layer read against C0: HB and HBs pass 0.15 at layer 42, M1 at 43; every arm with device inputs jumps past 0.39 at
+  layer 44, where the very large rows (other than row 0) first appear in every arm, C0 too. M2 never passes 0.15.
+- Fix candidate (none made): not the decoder. The tower's output accuracy: `vision_qwen3vl.py` `Qwen3VlVisionModel`;
+  `high_fidelity_linears` is already True as served (`loader_minimax_h3.py` `build_minimax_h3_vision_tower` default,
+  called without the argument by `pipeline_minimax_h3.py` `_build_vision_tower`), so no switch is left; TABLE-COND's
+  'high_fidelity_linears=False' is the class default, not the served build. `encode_prompt_host` loads bf16 (HB2's kind).
+- Smallest check (not submitted, the coordinator's call): one blx04 job on arm twin giving the device's decoder the
+  authors' fp32 tower output (task 1305's `post/cpu-tower-*.npy`) and saving st-prompt; the host half (M2) reads 0.035.
+- No device layer read: not 'device fault', and no per-layer device saves exist.
 
 The saves one blx04 job would need (none submitted; the coordinator's call): the device decoder's hidden state
 after each of the 50 layers, 2288 rows x 5120, on arm twin of task 1305 (same tree, switches, noise and inputs),
