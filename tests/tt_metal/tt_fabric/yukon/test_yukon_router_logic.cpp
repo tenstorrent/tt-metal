@@ -1654,6 +1654,212 @@ TEST(SoftDmaRing, InjectError) {
     EXPECT_FALSE(yukon::soft_dma_should_inject_error(shared, 3));
 }
 
+// ---- Mock engine fidelity: stalls, common queue, completion on send, wrong-module fault ----
+
+// Records NoC operations in order. write_dest snapshots the completion counter of the queue under service so tests can
+// check "completion already visible while the destination write is still pending".
+struct FakeNoc {
+    struct Op {
+        char kind;  // 'R' read src, 'W' write dest, 'S' sem inc, 'I' inline write
+        uint8_t x, y;
+        uint32_t l1, arg;
+        uint32_t cpl_wr_seen;
+    };
+    std::vector<Op> ops;
+    yukon::SoftDmaShared* shared = nullptr;
+    uint32_t watch_queue = 0;
+    void note(char k, uint8_t x, uint8_t y, uint32_t l1, uint32_t arg) {
+        ops.push_back({k, x, y, l1, arg, shared ? shared->q[watch_queue].cpl_wr : 0});
+    }
+    void read_source(uint8_t x, uint8_t y, uint32_t l1, uint32_t size) { note('R', x, y, l1, size); }
+    void write_dest(uint8_t x, uint8_t y, uint32_t l1, uint32_t size) { note('W', x, y, l1, size); }
+    void semaphore_inc(uint8_t x, uint8_t y, uint32_t l1, uint32_t v) { note('S', x, y, l1, v); }
+    void inline_write(uint8_t x, uint8_t y, uint32_t l1, uint32_t v) { note('I', x, y, l1, v); }
+};
+
+struct MockEnv {
+    yukon::SoftDmaShared shared{};
+    yukon::AddressTable table{};
+    MockEnv() {
+        table.valid_module_mask = 0b11;
+        table.atomics_offset = 1ull << 50;
+        for (uint32_t m = 0; m < yukon::kMaxModules; m++) {
+            for (uint32_t c = 0; c < yukon::kMaxClustersPerModule; c++) {
+                table.base[m][c] = (1ull << 44) + (uint64_t(m) * yukon::kMaxClustersPerModule + c) * yukon::kMockCoreWindowSpan;
+            }
+        }
+        shared.module_axis = yukon::MockModuleAxis::Column;
+        shared.module_index[0] = 1;  // module 0 owns column x == 1
+        shared.module_index[1] = 2;
+    }
+    uint64_t bar(uint8_t m, uint8_t x, uint8_t y, uint32_t l1, bool atomic = false) const {
+        uint64_t b = 0;
+        EXPECT_TRUE(yukon::translate(table, cluster_by_x, m, x, y, l1, atomic, b));
+        return b;
+    }
+};
+
+TEST(SoftDma, SubmitStallsWhenFull) {
+    MockEnv env;
+    FakeNoc noc;
+    yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+    yukon::SoftDmaBackend backend(&env.shared);
+    // Fill the queue and the common queue completely (nothing consumes them).
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth + yukon::kCommonQueueDepth; i++) {
+        ASSERT_TRUE(backend.try_submit_for(2, make_desc(i, 0, 0), 1)) << i;
+    }
+    // Both full: a bounded attempt reports "would stall" (spins) instead of being refused.
+    EXPECT_FALSE(backend.try_submit_for(2, make_desc(0, 0, 0), 50));
+    EXPECT_EQ(backend.last_submit_spins(), 50u);
+    // Blocking submit does not return until the engine drains one: the hook models the engine running between spins.
+    struct Ctx {
+        yukon::SoftDmaEngine<FakeNoc>* engine;
+        yukon::SoftDmaBackend* backend;
+        uint32_t calls = 0;
+    } ctx{&engine, &backend};
+    backend.set_spin_hook(
+        [](void* c) {
+            auto* x = static_cast<Ctx*>(c);
+            x->calls++;
+            ASSERT_LT(x->calls, 1000u) << "submit never unstalled";
+            if (x->calls >= 3) {  // the engine only starts running on the third spin
+                x->engine->step();  // retires one descriptor of queue 2 and moves the common head into the freed slot
+                bool e;
+                x->backend->poll_completion(2, e);  // router consumes the completion, freeing a queue slot
+            }
+        },
+        &ctx);
+    backend.submit(2, make_desc(7, 0, 0));
+    EXPECT_GE(ctx.calls, 3u);
+}
+
+TEST(SoftDma, CommonQueuePreservesPerQueueOrder) {
+    MockEnv env;
+    FakeNoc noc;
+    yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+    yukon::SoftDmaBackend backend(&env.shared);
+    const uint32_t total = yukon::kDmaQueueDepth + 20;
+    // Inline writes to queue 4 with an increasing value; the first 8 fit the queue, the rest spill to common.
+    for (uint32_t i = 0; i < total; i++) {
+        yukon::FWWriteDMADescriptor d = make_desc(i, i, env.bar(0, 1, 5, 0x100));
+        d.end_data_in_desc = 1;
+        ASSERT_TRUE(backend.try_submit_for(4, d, 1));
+    }
+    // Interleave another queue so the common queue holds mixed targets.
+    for (uint32_t i = 0; i < 3; i++) {
+        yukon::FWWriteDMADescriptor d = make_desc(i, 1000 + i, env.bar(0, 1, 6, 0x100));
+        d.end_data_in_desc = 1;
+        ASSERT_TRUE(backend.try_submit_for(5, d, 1));
+    }
+    std::vector<uint32_t> seen4, seen5;
+    uint32_t done = 0;
+    for (uint32_t iter = 0; iter < 1000 && done < total + 3; iter++) {
+        engine.step();
+        bool e;
+        while (backend.poll_completion(4, e)) {
+            done++;
+        }
+        while (backend.poll_completion(5, e)) {
+            done++;
+        }
+    }
+    ASSERT_EQ(done, total + 3);
+    for (const auto& op : noc.ops) {
+        ASSERT_EQ(op.kind, 'I');
+        (op.y == 5 ? seen4 : seen5).push_back(op.arg);
+    }
+    ASSERT_EQ(seen4.size(), total);
+    for (uint32_t i = 0; i < total; i++) {
+        EXPECT_EQ(seen4[i], i);
+    }
+    ASSERT_EQ(seen5.size(), 3u);
+    for (uint32_t i = 0; i < 3; i++) {
+        EXPECT_EQ(seen5[i], 1000 + i);
+    }
+}
+
+TEST(SoftDma, CompletionBeforeDestWrite) {
+    MockEnv env;
+    FakeNoc noc;
+    noc.shared = &env.shared;
+    noc.watch_queue = 3;
+    yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+    yukon::SoftDmaBackend backend(&env.shared);
+    yukon::FWWriteDMADescriptor d = make_desc(1, env.bar(0, 1, 2, 0x400), env.bar(1, 2, 7, 0x800));
+    d.transfer_size = 128;
+    backend.submit(3, d);
+    engine.step();
+    ASSERT_EQ(noc.ops.size(), 2u);
+    EXPECT_EQ(noc.ops[0].kind, 'R');
+    EXPECT_EQ(noc.ops[0].l1, 0x400u);
+    EXPECT_EQ(noc.ops[0].cpl_wr_seen, 0u);  // completion not yet posted while the source is being read
+    EXPECT_EQ(noc.ops[1].kind, 'W');
+    EXPECT_EQ(noc.ops[1].l1, 0x800u);
+    EXPECT_EQ(noc.ops[1].cpl_wr_seen, 1u);  // completion already visible when the destination write is issued
+    bool e = true;
+    EXPECT_TRUE(backend.poll_completion(3, e));
+    EXPECT_FALSE(e);
+
+    // Data-in-descriptor ops: completion posted before the write / semaphore inc.
+    noc.ops.clear();
+    yukon::FWWriteDMADescriptor inl = make_desc(2, 0xABCD, env.bar(1, 2, 7, 0x40));
+    inl.end_data_in_desc = 1;
+    yukon::FWWriteDMADescriptor atom = make_desc(3, 5, env.bar(1, 2, 7, 0x44, true));
+    atom.end_data_in_desc = 1;
+    backend.submit(3, inl);
+    backend.submit(3, atom);
+    engine.step();
+    engine.step();
+    ASSERT_EQ(noc.ops.size(), 2u);
+    EXPECT_EQ(noc.ops[0].kind, 'I');
+    EXPECT_EQ(noc.ops[0].arg, 0xABCDu);
+    EXPECT_EQ(noc.ops[0].cpl_wr_seen, 2u);
+    EXPECT_EQ(noc.ops[1].kind, 'S');
+    EXPECT_EQ(noc.ops[1].arg, 5u);
+    EXPECT_EQ(noc.ops[1].cpl_wr_seen, 3u);
+}
+
+TEST(SoftDma, WrongModuleFaults) {
+    MockEnv env;
+    FakeNoc noc;
+    yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+    yukon::SoftDmaBackend backend(&env.shared);
+    EXPECT_EQ(env.shared.mock_fault, 0u);
+    // Module 0 owns column 1; a destination in column 2 decoded as module 0 is a wrong-module translation.
+    backend.submit(0, make_desc(0x11, env.bar(0, 1, 2, 0x400), env.bar(0, 1, 3, 0x800)));  // good
+    yukon::FWWriteDMADescriptor bad = make_desc(0x22, env.bar(0, 1, 2, 0x400), env.bar(0, 2, 3, 0x800));
+    backend.submit(0, bad);
+    engine.step();
+    bool e = true;
+    ASSERT_TRUE(backend.poll_completion(0, e));
+    EXPECT_FALSE(e);
+    EXPECT_EQ(env.shared.mock_fault, 0u);
+    backend.submit(1, make_desc(0x33, env.bar(1, 2, 2, 0x400), env.bar(1, 1, 3, 0x800)));  // 2nd fault, not recorded
+    engine.step();
+    ASSERT_TRUE(backend.poll_completion(0, e));
+    EXPECT_TRUE(e);
+    EXPECT_EQ(env.shared.mock_fault, yukon::soft_dma_encode_fault(0, 0x22));
+    EXPECT_NE(env.shared.mock_fault, 0u);
+    EXPECT_EQ(noc.ops.size(), 2u);  // good R+W only; faulting descriptors never touch the NoC
+    ASSERT_TRUE(backend.poll_completion(1, e));
+    EXPECT_TRUE(e);
+    EXPECT_EQ(env.shared.mock_fault, yukon::soft_dma_encode_fault(0, 0x22));  // sticky: first fault kept
+
+    // Row axis checks y instead.
+    MockEnv row;
+    FakeNoc noc2;
+    row.shared.module_axis = yukon::MockModuleAxis::Row;
+    row.shared.module_index[0] = 5;
+    yukon::SoftDmaEngine<FakeNoc> eng2(row.shared, row.table, noc2);
+    yukon::SoftDmaBackend b2(&row.shared);
+    b2.submit(0, make_desc(1, row.bar(0, 1, 2, 0), row.bar(0, 9, 5, 0)));
+    eng2.step();
+    EXPECT_EQ(row.shared.mock_fault, 0u);
+    b2.submit(0, make_desc(2, row.bar(0, 1, 2, 0), row.bar(0, 9, 6, 0)));
+    eng2.step();
+    EXPECT_NE(row.shared.mock_fault, 0u);
+}
+
 TEST(SoftDmaDecode, RoundTrip) {
     yukon::AddressTable t{};
     t.valid_module_mask = 0b10110;  // modules 1, 2, 4
