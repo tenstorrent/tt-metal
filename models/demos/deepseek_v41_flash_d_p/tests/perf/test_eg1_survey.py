@@ -61,6 +61,9 @@ CELLS = (
 SIDE_SETS = {
     "def": (),
     "eng": (("SINGLE_GATHER_ENGINE_MIN_HIST", "0"), ("GATHER_ENGINE_MIN_HIST", "0")),
+    # OP.1: the fabric ops' per-chip programs (before) vs merged mesh programs (FABRIC_PROGRAMS)
+    "pc": (("FABRIC_PROGRAMS", "per_chip"),),
+    "mesh": (("FABRIC_PROGRAMS", "mesh"),),
 }
 STOCK_CCL = (
     "all_gather",

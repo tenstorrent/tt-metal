@@ -42,10 +42,13 @@ struct ChunkProgramParams {
     std::shared_ptr<const ChunkPlan> plan;
     // Per-call values (never in the program key: written into the cached programs' runtime args on every call).
     std::vector<uint32_t> values;
+    // OP.1 (FABRIC_PROGRAMS=mesh): the per-chip programs merged into as few mesh rectangles as merge (per-device
+    // runtime args; ../../common/mesh_program.hpp) instead of a program a chip. In the program key.
+    bool mesh_program = false;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("kind", "plan_hash");
+    static constexpr auto attribute_names = std::forward_as_tuple("kind", "plan_hash", "mesh_program");
     auto attribute_values() const {
-        return std::make_tuple(static_cast<uint32_t>(plan->kind), static_cast<uint64_t>(plan->hash));
+        return std::make_tuple(static_cast<uint32_t>(plan->kind), static_cast<uint64_t>(plan->hash), mesh_program);
     }
 };
 

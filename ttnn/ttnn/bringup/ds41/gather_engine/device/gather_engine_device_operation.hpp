@@ -37,6 +37,7 @@ namespace ttnn::prim::bringup::ds41 {
 Tensor gather_engine(
     const std::vector<Tensor>& io,
     const std::shared_ptr<const ttnn::operations::bringup::ds41::gather_engine::EnginePlan>& plan,
-    const std::vector<uint32_t>& values);
+    const std::vector<uint32_t>& values,
+    bool mesh_program = false);
 
 }  // namespace ttnn::prim::bringup::ds41

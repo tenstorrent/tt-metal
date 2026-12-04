@@ -35,8 +35,11 @@ std::shared_ptr<const ChunkPlan> chunk_program_plan(
 }
 
 Tensor chunk_program(
-    const std::vector<Tensor>& io, const std::shared_ptr<const ChunkPlan>& plan, const std::vector<uint32_t>& values) {
-    return ttnn::prim::bringup::ds41::chunk_program(io, plan, values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const ChunkPlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
+    return ttnn::prim::bringup::ds41::chunk_program(io, plan, values, mesh_program);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::chunk_program

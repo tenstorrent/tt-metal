@@ -25,6 +25,7 @@ Fork of the native `ttnn.bringup.ds41.layer_send` (ttnn/cpp/ttnn/operations/laye
   own blocks and counts the arrived pages on one global semaphore (sems[0]). One program a slab geometry for any
   segment count and block pattern. Core map: home (0, 0); port (1 + dir, link) a (neighbour, link), up to 4 x 4.
   Data movement only, no matmul.
+- `mesh_program` (call keyword, OP.1; default False = a program a chip, as before; in the program key): True merges the per-chip programs (every kind) into as few mesh rectangles as merge (`../common/mesh_program.hpp`, main's `merge_per_device_program_descriptors`): the words that differ by chip (chip index, peers, fabric connection) become per-device runtime args; the same kernels and per-core args. On the 8x4 torus: one program a call, GLUED 5 (its first / last chip differ in defines). Builds: `ttnn.bringup.ds41.mesh_program_stats()`.
 
 ## Measured
 not measured at op level; the model's walls / ladder at 8 segments: deepseek_v41_flash_d_p results/PK8.1_report.md.

@@ -4,10 +4,14 @@
 #include "gather_engine_nanobind.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include "gather_engine.hpp"
+#include "../common/mesh_program.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
 namespace ttnn::operations::bringup::ds41::gather_engine {
@@ -29,6 +33,13 @@ void bind_gather_engine(nb::module_& mod) {
         R"doc(The plan of one gather engine instance (deepseek_v41_flash_d_p GE.1), made once: kind 0 the engine (a home
         core and one port core a fabric direction and link), 1 its signal (one core writes the engine's control word).)doc");
 
+    mod.def(
+        "mesh_program_stats",
+        &ttnn::operations::bringup::ds41::mesh_program::stats_snapshot,
+        R"doc(OP.1: the ds41 fabric ops' program builds so far, a name (op, kind) -> [builds, chips, programs, builds with
+        mesh_program]: with mesh_program a build's chips merged into ``programs`` mesh programs (1 = the whole mesh);
+        without, a program a chip (common/mesh_program.hpp). Cache misses only.)doc");
+
     ttnn::bind_function<"gather_engine", "ttnn.bringup.ds41.">(
         mod,
         R"doc(
@@ -42,11 +53,15 @@ void bind_gather_engine(nb::module_& mod) {
             io (List[ttnn.Tensor]): ENGINE [table]; SIGNAL [any tensor on the mesh].
             plan (ttnn.bringup.ds41.GatherEnginePlan): from gather_engine_plan.
             values (List[int]): ENGINE [mode, gen, ready mask, upto, drained slots (mask), tag, pieces, oob]; SIGNAL [value].
+            mesh_program (bool): OP.1: ENGINE as one program over the mesh, the chips' differing runtime-arg words
+                per-device runtime args (the same kernels and bytes); False (default): a program a chip.
         )doc",
         &gather_engine,
         nb::arg("io"),
         nb::arg("plan"),
-        nb::arg("values"));
+        nb::arg("values"),
+        nb::kw_only(),
+        nb::arg("mesh_program") = false);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::gather_engine

@@ -31,7 +31,12 @@ std::shared_ptr<const ChunkPlan> chunk_program_plan(
 //   OWNED_SEND   io [out, a record buffer]              values [record buffers, lo, hi, map words]
 //   PAGE_MULTI   io (src, dst) x segments               values (s0, d0, n) x segments (NC.9)
 //   STAMP        io [slots buffer]                      values [slot] (P1.8)
+// ``mesh_program`` (OP.1): the per-chip kinds' programs merged into mesh rectangles with per-device runtime args (the
+// same kernels and bytes); false: a program a chip, as before.
 Tensor chunk_program(
-    const std::vector<Tensor>& io, const std::shared_ptr<const ChunkPlan>& plan, const std::vector<uint32_t>& values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const ChunkPlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program = false);
 
 }  // namespace ttnn::operations::bringup::ds41::chunk_program

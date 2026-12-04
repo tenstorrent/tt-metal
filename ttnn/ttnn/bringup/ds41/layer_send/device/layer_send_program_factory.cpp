@@ -20,6 +20,8 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "../../common/mesh_program.hpp"
+
 namespace ttnn::operations::bringup::ds41::layer_send {
 
 using namespace tt::tt_metal;
@@ -106,6 +108,22 @@ struct Args {
     }
     void emit(KernelDescriptor& k) { k.emplace_runtime_args(core, a); }
 };
+
+// the build statistics' name of a kind (common/mesh_program.hpp)
+const char* kind_name(SendKind k) {
+    switch (k) {
+        case SendKind::WINDOW: return "layer_send WINDOW";
+        case SendKind::WINDOW_FUSED: return "layer_send WINDOW_FUSED";
+        case SendKind::SNAP_STATIC: return "layer_send SNAP_STATIC";
+        case SendKind::SNAP_DYN: return "layer_send SNAP_DYN";
+        case SendKind::SNAP_MULTI: return "layer_send SNAP_MULTI";
+        case SendKind::GLUED: return "layer_send GLUED";
+        case SendKind::TAIL: return "layer_send TAIL";
+        case SendKind::CHIP_ROWS: return "layer_send CHIP_ROWS";
+        case SendKind::SNAP_ONCE: return "layer_send SNAP_ONCE";
+    }
+    return "layer_send";
+}
 
 uint32_t node_mesh_id(tt::tt_metal::distributed::MeshDevice& mesh, uint32_t r, uint32_t c) {
     return static_cast<uint32_t>(*mesh.get_fabric_node_id(tt::tt_metal::distributed::MeshCoordinate(r, c)).mesh_id);
@@ -792,20 +810,36 @@ LayerSendMeshWorkloadFactory::cached_mesh_workload_t LayerSendMeshWorkloadFactor
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const LayerSendInputs& tensor_args,
     Tensor& /*output*/) {
+    // a program a chip (its index, routes, peers and fabric connections); OP.1 (mesh_program): merged into mesh
+    // rectangles, those words per-device runtime args (common/mesh_program.hpp; a kind whose chips differ in
+    // structure, e.g. GLUED's first / last chip, keeps them in rectangles of their own)
+    const SendPlan& p = *attrs.plan;
+    std::vector<mesh_program::ChipProgram<SlotRef>> chips;
+    chips.reserve(tensor_coords.coords().size());
+    for (const auto& coord : tensor_coords.coords()) {
+        mesh_program::ChipProgram<SlotRef> c{.coord = coord, .descriptor = {}, .slots = {}};
+        c.descriptor = LayerSendProgramFactory::create_descriptor(attrs, tensor_args, coord, c.slots);
+        chips.push_back(std::move(c));
+    }
+    TT_FATAL(
+        !attrs.mesh_program || chips.size() == p.rows * p.cols,
+        "layer_send: mesh_program needs io on every chip of the {}x{} mesh",
+        p.rows,
+        p.cols);
+    const auto programs = mesh_program::chip_rectangles(
+        *tensor_args.io.at(0).device(), std::move(chips), p.rows, p.cols, attrs.mesh_program, kind_name(p.kind));
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
-    for (const auto& coord : tensor_coords.coords()) {
-        std::vector<SlotRef> slots;
-        Program program{LayerSendProgramFactory::create_descriptor(attrs, tensor_args, coord, slots)};
+    for (const auto& rp : programs) {
+        Program& program = mesh_program::add_range_program(workload, rp);
         shared_variables_t sv;
-        sv.patches.reserve(slots.size());
-        for (const auto& s : slots) {
+        sv.patches.reserve(rp.slots.size());
+        for (const auto& s : rp.slots) {
             auto* args =
                 s.common ? &GetCommonRuntimeArgs(program, s.kernel) : &GetRuntimeArgs(program, s.kernel, s.core);
             sv.patches.push_back(Patch{.args = args, .index = s.index, .src = s.src});
         }
-        workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(program));
-        shared.emplace(ttnn::MeshCoordinateRange(coord), std::move(sv));
+        shared.emplace(rp.range, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
 }

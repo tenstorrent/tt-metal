@@ -45,11 +45,15 @@ void bind_layer_send_operation(nb::module_& mod) {
             io (List[ttnn.Tensor]): the kind's io tensors (ttnn/ttnn/bringup/ds41/layer_send/layer_send.hpp).
             plan (ttnn.LayerSendPlan): from ttnn.layer_send_plan.
             values (List[int]): the call's values (never in the program key).
+            mesh_program (bool): OP.1: the per-chip kinds' programs merged into mesh rectangles, the chips' differing
+                runtime-arg words per-device runtime args (the same kernels and bytes); False (default): a program a chip.
         )doc",
         &ttnn::operations::bringup::ds41::layer_send::layer_send,
         nb::arg("io"),
         nb::arg("plan"),
-        nb::arg("values"));
+        nb::arg("values"),
+        nb::kw_only(),
+        nb::arg("mesh_program") = false);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::layer_send

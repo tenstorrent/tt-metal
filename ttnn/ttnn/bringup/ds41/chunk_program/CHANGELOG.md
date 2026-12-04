@@ -13,3 +13,18 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Bit identity: test_cross_branch at 5120 vs bt_cc1_5120, 0 of 91 entries differ (results/DS.3_report.md).
 - Needed by: deepseek_v41_flash_d_p DS.3
 - Files: the whole folder; history before the move: git log of `ttnn/ttnn/bringup/chunk_program_ttnn`.
+
+### OP.1: mesh_program (one program for the mesh instead of one a chip)
+- What: option `mesh_program` (keyword, default False: a program a chip, as before; in the program key). True: the
+  per-chip programs (gather_engine ENGINE; chunk_program OWNED_SEND / DERIVE; every layer_send kind) merged into as
+  few mesh rectangles as merge by `../common/mesh_program.hpp` (main's `ttnn::merge_per_device_program_descriptors`:
+  the words that differ by chip - chip index, peers, fabric connection - become per-device runtime args). A rectangle
+  merges only when every chip has the same patch slots and no slot lies in a per-device field; chips that differ in
+  structure (layer_send GLUED's first / last chip: defines) keep rectangles of their own. Kernels unchanged; every core
+  gets the args it got as its own chip's program. Build statistics: `ttnn.bringup.ds41.mesh_program_stats()`.
+- Why: EG.1 / DS41-497: 32 per-chip programs cost 2-3x a one-program launch on the host (owned send 122-145 us,
+  engine region 115-184, derive 167-195, layer_send 69-109 a call).
+- Needed by: deepseek_v41_flash_d_p OP.1 (FABRIC_PROGRAMS=mesh, tt/settings.fabric_mesh).
+- Tests: tests/unit/test_*mesh_program.py (the model's byte tests with FABRIC_PROGRAMS=mesh, builds checked merged).
+- Files: ../common/mesh_program.hpp, device/*_device_operation_types.hpp, device/*_device_operation.{hpp,cpp},
+  device/*_program_factory.cpp, chunk_program.{hpp,cpp}, chunk_program_nanobind.cpp, tests/unit/.

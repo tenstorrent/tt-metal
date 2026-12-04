@@ -1145,6 +1145,20 @@ TABLE = {
         "stays v1's). The same table bytes, launches (sub-device load, engine region, packs, STOP, clear, drains), "
         "programs and gathers either way",
     ),
+    "FABRIC_PROGRAMS": Setting(
+        "mesh",
+        ("mesh", "per_chip"),
+        "OP.1 (OWNER-delegated perf, EG.1's recommendation), read per call (CALL-TIME: a held model takes the run's "
+        "value through hooks.batch_call_apply): how the ds41 fabric ops whose programs differ per chip only in "
+        "runtime-arg values are launched: the gather engine's region / drain (tt/gather_engine.Engine), the owned sends "
+        "(tt/owned_gather, chunk_program OWNED_SEND), the glued derive (tt/glued_derive, chunk_program DERIVE) and "
+        "layer_send's fused window send (tt/window_send), snapshot once (tt/snapshot_send) and glued send "
+        "(tt/packed_glued). mesh = the per-chip programs merged into as few mesh rectangles as merge (one program for "
+        "the 8x4 torus; layer_send GLUED's first / last chips apart: 5), the differing words (chip index, peers, fabric "
+        "connections) per-device runtime args (ttnn/ttnn/bringup/ds41/common/mesh_program.hpp): the same kernels and "
+        "bytes, one dispatch instead of 32. per_chip = a program a chip (before OP.1). Each value is its own cached "
+        "program (the op's key); runtime.compile's warm-up builds the run's value",
+    ),
     "SINGLE_GATHER_ENGINE_MIN_HIST": Setting(
         917504,
         None,
@@ -1282,3 +1296,9 @@ def pinned_limit_bytes(impl: str | None = None) -> int:
     """2 staging slots x one layer's routed experts, rounded up: 16 GiB at bfp4 / bfp4_mse, 32 GiB with bfp8 weights
     (impl: an EXPERTS_IMPL value; None: the setting)."""
     return (32 if (impl or settings.get("EXPERTS_IMPL")).startswith("bfp8") else 16) << 30
+
+
+def fabric_mesh() -> bool:
+    """FABRIC_PROGRAMS=mesh (OP.1; call-time, bringup/hooks.py batch_call_settings): the ds41 fabric ops' per-chip
+    programs merged into mesh programs (the ops' ``mesh_program`` argument)."""
+    return settings.get("FABRIC_PROGRAMS") == "mesh"

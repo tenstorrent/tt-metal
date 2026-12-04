@@ -69,6 +69,7 @@ void GatherEngineDeviceOperation::validate_on_program_cache_hit(
 ttsl::hash::hash_t GatherEngineDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     auto h = static_cast<ttsl::hash::hash_t>(attrs.plan->hash);
+    h = ttsl::hash::hash_objects(h, attrs.mesh_program);
     for (const auto& t : tensor_args.io) {
         const auto& mc = t.memory_config();
         h = ttsl::hash::hash_objects(h, mc.buffer_type(), mc.memory_layout(), t.buffer()->page_size());
@@ -93,10 +94,12 @@ namespace ttnn::prim::bringup::ds41 {
 Tensor gather_engine(
     const std::vector<Tensor>& io,
     const std::shared_ptr<const ttnn::operations::bringup::ds41::gather_engine::EnginePlan>& plan,
-    const std::vector<uint32_t>& values) {
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
     using OperationType = ttnn::operations::bringup::ds41::gather_engine::GatherEngineDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{.plan = plan, .values = values}, OperationType::tensor_args_t{.io = io});
+        OperationType::operation_attributes_t{.plan = plan, .values = values, .mesh_program = mesh_program},
+        OperationType::tensor_args_t{.io = io});
 }
 
 }  // namespace ttnn::prim::bringup::ds41

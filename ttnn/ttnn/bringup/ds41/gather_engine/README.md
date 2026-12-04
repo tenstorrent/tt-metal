@@ -52,6 +52,7 @@ launched by the host.
   semaphore (`Engine.ready_bits(bits)`, the model's `rplan`), so a piece becomes ready inside the region it is
   produced in (the model: a source's index keys after that source's decodes). When nothing is selectable the walk
   ends (it does not wait for the word).
+- `mesh_program` (call keyword, OP.1; default False = a program a chip, as before; in the program key): True merges the per-chip programs (ENGINE; SIGNAL is one program either way) into as few mesh rectangles as merge (`../common/mesh_program.hpp`, main's `merge_per_device_program_descriptors`): the words that differ by chip (chip index, peers, fabric connection) become per-device runtime args; the same kernels and per-core args. On the 8x4 torus: one program a call. Builds: `ttnn.bringup.ds41.mesh_program_stats()`.
 
 ## Measured
 - 8x4 Galaxy (blackhole), a 1M slot's history (4 segments x 8 chips, 8192 rows of 320 B an owner, 81 MB a chip

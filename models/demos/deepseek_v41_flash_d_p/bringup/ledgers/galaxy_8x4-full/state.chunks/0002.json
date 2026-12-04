@@ -3862,6 +3862,105 @@
   },
   "waiting": null
  },
+ "OP.1": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "bff767bb79b4da3cbb1624d807f46137cd43e525",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "e5f79a0d-cd61-459a-8099-9514b0e1857e"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 3.4,
+  "history": [
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-04T20:15:50"
+   },
+   {
+    "reused": [
+     "OP.1#test_determinism",
+     "OP.1#test_chunk8192_reference",
+     "OP.1#test_packed_fast_tier",
+     "OP.1#test_packed_deep_sweep",
+     "OP.1#test_no_rebuild",
+     "OP.1#test_packed_walls",
+     "OP.1#test_packed_walls.6.0",
+     "OP.1#test_packed_walls.7.0",
+     "OP.1#test_packed_walls.8.0",
+     "OP.1#test_skip_positions"
+    ],
+    "s": 3.4,
+    "status": "PASS",
+    "t": "2026-12-04T20:54:41"
+   }
+  ],
+  "last_run": "2026-12-04T20:54:38",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/OP.1.log",
+  "rc": 0,
+  "reason": [],
+  "review": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md: entry \"- **[DS41-499] A ds41 fabric op's 32 per-chip programs merge\" is 601 chars (max 600; put the rest in known_issues_detail.md)"
+  ],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "OP.1#test_determinism",
+    "OP.1#test_chunk8192_reference",
+    "OP.1#test_packed_fast_tier",
+    "OP.1#test_packed_deep_sweep",
+    "OP.1#test_no_rebuild",
+    "OP.1#test_packed_walls",
+    "OP.1#test_packed_walls.6.0",
+    "OP.1#test_packed_walls.7.0",
+    "OP.1#test_packed_walls.8.0",
+    "OP.1#test_skip_positions"
+   ],
+   "units": {
+    "OP.1#test_chunk8192_reference": "6869e79099dae087",
+    "OP.1#test_determinism": "37dbc41de1292163",
+    "OP.1#test_no_rebuild": "759d02036d065cec",
+    "OP.1#test_packed_deep_sweep": "7b0b4b917d96f8df",
+    "OP.1#test_packed_fast_tier": "f7ef4feb361c24da",
+    "OP.1#test_packed_walls": "5358bceab70d6dc9",
+    "OP.1#test_packed_walls.6.0": "c2ca30706a4ea51d",
+    "OP.1#test_packed_walls.7.0": "fd5a7d2006a0c8af",
+    "OP.1#test_packed_walls.8.0": "8d7f3a80a1e94870",
+    "OP.1#test_skip_positions": "98b131ceec3fc2ed"
+   }
+  },
+  "started": "2026-12-04T20:54:34",
+  "status": "PASS",
+  "units": {
+   "OP.1#test_chunk8192_reference": "PASS",
+   "OP.1#test_determinism": "PASS",
+   "OP.1#test_no_rebuild": "PASS",
+   "OP.1#test_packed_deep_sweep": "PASS",
+   "OP.1#test_packed_fast_tier": "PASS",
+   "OP.1#test_packed_walls": "PASS",
+   "OP.1#test_packed_walls.6.0": "PASS",
+   "OP.1#test_packed_walls.7.0": "PASS",
+   "OP.1#test_packed_walls.8.0": "PASS",
+   "OP.1#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "P1.1": {
   "agent": {
    "defs": {

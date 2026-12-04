@@ -69,7 +69,7 @@ from .packed_onecall import (
 )
 from .page_copy import dyn
 from .rope import GluedStarts
-from .settings import settings
+from .settings import fabric_mesh, settings
 
 GLUED_SEGS = GLUED_MAX  # segments a glued chunk (tt/packed.GLUED_MAX, PK8.1: PACKED_SEGS_MAX); one carry block and one ring slot each
 RING_PIECES = 4  # ring pieces a segment (tt/window_send.RING_PIECES)
@@ -502,7 +502,7 @@ class GluedSend:
                 ps = list(pieces[s]) if s < len(pieces) and pieces[s] else []
                 own = [int(p[3]) if len(p) > 3 and p[3] is not None else ALL_CHIPS for p in ps]
                 vals += own + [ALL_CHIPS] * (RING_PIECES - len(own))
-        ttnn.bringup.ds41.layer_send(io, plan, vals)
+        ttnn.bringup.ds41.layer_send(io, plan, vals, mesh_program=fabric_mesh())  # (OP.1)
 
     @staticmethod
     def _values(S: int, carries: list, tsel: list, pieces: list) -> list:

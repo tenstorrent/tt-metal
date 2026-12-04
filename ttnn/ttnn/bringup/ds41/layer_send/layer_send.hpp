@@ -41,7 +41,12 @@ std::shared_ptr<const SendPlan> layer_send_plan(
 //   SNAP_ONCE     io [ring_0 .. ring_{M-1}, slab_0 .. slab_{M-1}]      values [n, (page0, ring rows, codes) x M]
 //                 (M = consts[2] slots, the call's n <= M used: one program for any segment count; consts
 //                 [page, k, M, wait_limit, groups a half], sems [the arrival counter], hops every (neighbour, link))
+// ``mesh_program`` (OP.1): the per-chip kinds' programs merged into mesh rectangles with per-device runtime args (the
+// same kernels and bytes); false: a program a chip, as before.
 Tensor layer_send(
-    const std::vector<Tensor>& io, const std::shared_ptr<const SendPlan>& plan, const std::vector<uint32_t>& values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const SendPlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program = false);
 
 }  // namespace ttnn::operations::bringup::ds41::layer_send

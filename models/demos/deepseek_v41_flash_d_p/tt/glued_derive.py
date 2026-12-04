@@ -49,6 +49,7 @@ import ttnn
 from .ccl import pin
 from .common import DRAM, SP_AXIS, TP_AXIS
 from .packed import GLUED_MAX
+from .settings import fabric_mesh
 
 GLUED_SEGS = GLUED_MAX  # PK8.1: PACKED_SEGS_MAX (8; 6 before)
 # header words: n + 4 x GLUED_SEGS fields, rounded up to 16 words (64 bytes) and at least 32: 32 (128 bytes) at 6
@@ -248,7 +249,7 @@ class Derive:
             if GLUED_SEGS != 6:  # PK8.1: the fork's option (segment slots, header bytes); 6: the program before
                 ct += [GLUED_SEGS, 4 * HDR_WORDS]
             plan = self._nplans[key] = native_plan(self.mesh, K_DERIVE, ct, secs)
-        ttnn.bringup.ds41.chunk_program(io, plan, vals)
+        ttnn.bringup.ds41.chunk_program(io, plan, vals, mesh_program=fabric_mesh())  # (OP.1)
 
     def run(self, kind: str, params: tuple = (), values: tuple = ()) -> list:
         """The outputs of ``kind`` for this chunk (made once a chunk per (kind, params, values))."""

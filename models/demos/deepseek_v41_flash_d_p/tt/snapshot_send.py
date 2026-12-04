@@ -49,7 +49,7 @@ from __future__ import annotations
 import ttnn
 
 from .packed import GLUED_MAX
-from .settings import settings
+from .settings import fabric_mesh, settings
 
 HOME = (0, 0)  # the home core (logical); port core of direction d at (1 + d, 0)
 DIRS = ("Y+", "Y-", "X+", "X-")
@@ -400,7 +400,7 @@ def once(self, items: list) -> None:
     vals += [0, 0, 0xFFFFFFFF] * pad
     last = items[-1]
     io = [it[0] for it in items] + [last[0]] * pad + [it[1] for it in items] + [last[1]] * pad
-    ttnn.bringup.ds41.layer_send(io, plan, vals)
+    ttnn.bringup.ds41.layer_send(io, plan, vals, mesh_program=fabric_mesh())  # (OP.1)
 
 
 def send_batch(batch: list) -> None:

@@ -42,7 +42,7 @@ import time
 import ttnn
 
 from .packed import GLUED_MAX
-from .settings import settings
+from .settings import fabric_mesh, settings
 
 NS = GLUED_MAX  # entry slots a piece (tt/owned_gather.NS; PK8.1: tt/packed.GLUED_MAX)
 NW = 8  # destination-map words (8 chips a word: 64 chips)
@@ -315,7 +315,7 @@ class Engine:
         self.gen = (self.gen + 1) & 0x3FFFFFFF
         vals = [MODE_REGION, self.gen, int(ready) & 0xFFFFFFFF, 0, 0, self.tag, self.np]
         vals += [NO_PIECE if oob is None else int(oob), int(bool(look)) | (2 if dyn else 0), MAXP]
-        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals)
+        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals, mesh_program=fabric_mesh())  # (OP.1)
         self.launches += 1
         _host("region", t0)
         return self.gen
@@ -344,7 +344,7 @@ class Engine:
         t0 = time.perf_counter()
         vals = [MODE_DRAIN, self.gen, 0, int(upto), int(slots), self.tag, self.np]
         vals += [NO_PIECE if oob is None else int(oob), 0, MAXP]
-        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals)
+        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals, mesh_program=fabric_mesh())  # (OP.1)
         self.launches += 1
         _host("drain", t0)
 

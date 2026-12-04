@@ -37,10 +37,13 @@ struct GatherEngineParams {
     // Per-call values (never in the program key: written into the cached programs' runtime args on every call).
     // ENGINE: [mode, gen, ready mask, upto, drained slots (mask), tag, pieces, oob piece]; SIGNAL: [value]
     std::vector<uint32_t> values;
+    // OP.1 (FABRIC_PROGRAMS=mesh): ENGINE as one program over the mesh (per-device runtime args) where the chips'
+    // programs merge, instead of a program a chip. In the program key (each value its own cached workload).
+    bool mesh_program = false;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("kind", "plan_hash");
+    static constexpr auto attribute_names = std::forward_as_tuple("kind", "plan_hash", "mesh_program");
     auto attribute_values() const {
-        return std::make_tuple(static_cast<uint32_t>(plan->kind), static_cast<uint64_t>(plan->hash));
+        return std::make_tuple(static_cast<uint32_t>(plan->kind), static_cast<uint64_t>(plan->hash), mesh_program);
     }
 };
 

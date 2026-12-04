@@ -136,6 +136,7 @@ ttsl::hash::hash_t ChunkProgramDeviceOperation::compute_program_hash(
     // layout and page size, and for a sharded one its memory config and padded shape (FIX.32). Never an address or a
     // value.
     auto h = static_cast<ttsl::hash::hash_t>(attrs.plan->hash);
+    h = ttsl::hash::hash_objects(h, attrs.mesh_program);
     h = ttsl::hash::hash_objects(h, tensor_args.io.size());
     for (const auto& t : tensor_args.io) {
         const auto& mc = t.memory_config();
@@ -164,10 +165,12 @@ namespace ttnn::prim::bringup::ds41 {
 Tensor chunk_program(
     const std::vector<Tensor>& io,
     const std::shared_ptr<const ttnn::operations::bringup::ds41::chunk_program::ChunkPlan>& plan,
-    const std::vector<uint32_t>& values) {
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
     using OperationType = ttnn::operations::bringup::ds41::chunk_program::ChunkProgramDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{.plan = plan, .values = values}, OperationType::tensor_args_t{.io = io});
+        OperationType::operation_attributes_t{.plan = plan, .values = values, .mesh_program = mesh_program},
+        OperationType::tensor_args_t{.io = io});
 }
 
 }  // namespace ttnn::prim::bringup::ds41

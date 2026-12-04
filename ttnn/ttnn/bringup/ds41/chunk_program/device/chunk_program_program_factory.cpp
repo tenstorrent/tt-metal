@@ -20,6 +20,8 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "../../common/mesh_program.hpp"
+
 namespace ttnn::operations::bringup::ds41::chunk_program {
 
 using namespace tt::tt_metal;
@@ -532,20 +534,45 @@ ChunkProgramMeshWorkloadFactory::cached_mesh_workload_t ChunkProgramMeshWorkload
             }
             break;
     }
+    std::vector<mesh_program::RangeProgram<SlotRef>> programs;
+    const bool per_chip = p.kind == ChunkKind::DERIVE || p.kind == ChunkKind::OWNED_SEND;
+    if (per_chip) {
+        // a program a chip (DERIVE: its index; OWNED_SEND: its index, ports' peers and fabric connections); OP.1
+        // (mesh_program): merged into mesh rectangles, those words per-device runtime args (common/mesh_program.hpp)
+        std::vector<mesh_program::ChipProgram<SlotRef>> chips;
+        chips.reserve(ranges.size());
+        for (const auto& range : ranges) {
+            mesh_program::ChipProgram<SlotRef> c{.coord = range.start_coord(), .descriptor = {}, .slots = {}};
+            c.descriptor = ChunkProgramProgramFactory::create_descriptor(attrs, tensor_args, c.coord, c.slots);
+            chips.push_back(std::move(c));
+        }
+        programs = mesh_program::chip_rectangles(
+            *tensor_args.io.at(0).device(),
+            std::move(chips),
+            R,
+            C,
+            attrs.mesh_program,
+            p.kind == ChunkKind::DERIVE ? "chunk_program DERIVE" : "chunk_program OWNED_SEND");
+    } else {
+        for (const auto& range : ranges) {
+            mesh_program::RangeProgram<SlotRef> rp{range, {}, {}, {}};
+            rp.descriptor =
+                ChunkProgramProgramFactory::create_descriptor(attrs, tensor_args, range.start_coord(), rp.slots);
+            programs.push_back(std::move(rp));
+        }
+    }
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
-    for (const auto& range : ranges) {
-        std::vector<SlotRef> slots;
-        Program program{ChunkProgramProgramFactory::create_descriptor(attrs, tensor_args, range.start_coord(), slots)};
+    for (const auto& rp : programs) {
+        Program& program = mesh_program::add_range_program(workload, rp);
         shared_variables_t sv;
-        sv.patches.reserve(slots.size());
-        for (const auto& s : slots) {
+        sv.patches.reserve(rp.slots.size());
+        for (const auto& s : rp.slots) {
             auto* args =
                 s.common ? &GetCommonRuntimeArgs(program, s.kernel) : &GetRuntimeArgs(program, s.kernel, s.core);
             sv.patches.push_back(Patch{.args = args, .index = s.index, .src = s.src});
         }
-        workload.add_program(range, std::move(program));
-        shared.emplace(range, std::move(sv));
+        shared.emplace(rp.range, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
 }

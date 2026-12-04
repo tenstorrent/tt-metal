@@ -54,8 +54,11 @@ std::shared_ptr<const SendPlan> layer_send_plan(
 }
 
 Tensor layer_send(
-    const std::vector<Tensor>& io, const std::shared_ptr<const SendPlan>& plan, const std::vector<uint32_t>& values) {
-    return ttnn::prim::bringup::ds41::layer_send(io, plan, values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const SendPlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
+    return ttnn::prim::bringup::ds41::layer_send(io, plan, values, mesh_program);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::layer_send

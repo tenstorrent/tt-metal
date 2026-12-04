@@ -960,3 +960,53 @@
     paths.
 - Per-chunk values (rule 20): none touched (no model change).
 - Re-run: results/EG.1_report.md "Re-run"; tables: /scratch/$USER/eg1/tables.py, savings.py.
+
+## OP.1 (perf 1): gather_engine, chunk_program (OWNED_SEND, DERIVE) and layer_send as mesh programs (FABRIC_PROGRAMS)
+
+- Expected saving a chunk (written before the code change; EG.1 report s2 / s4, DS41-497):
+  - device: 0 (the same kernels, the same bytes, the same cores; only the host's dispatch changes).
+  - host: -0.8..-1.7 ms in layers 0-2 of a packed chunk (owned sends 0.4-0.9, engine 0.4-0.7 at >= 393k, derive
+    0.26-0.41, layer_send 0.15-0.38); -2.6..-4.2 ms host in total; single path at 1M -0.6..-0.9 ms (engine) plus
+    layer_send's -0.9..-1.6 ms total (~0.2 early).
+  - wall: only the early share shows (host-bound span layers 0-2, DS41-308): -0.5..-1.5 ms packed at short
+    histories, ~0 at 1M single (host ~39 ms ahead, DS41-496).
+- Needs the full model only for the final measure (walls are only real on the served path with every layer); the
+  byte checks run op-level on the mesh (a fork unit test, no model load).
+- What changed:
+  - `ttnn/ttnn/bringup/ds41/common/mesh_program.hpp` (new, header-only; the MoE's moe_block/common untouched):
+    `chip_rectangles` merges a kind's per-chip ProgramDescriptors with main's `merge_per_device_program_descriptors`
+    into as few mesh rectangles as merge (whole mesh first, else greedy row-major). A rectangle merges only when every
+    chip's patch slots (kernel, core, index, source) are equal and no slot lies in a per-device field (DS41-422's trap:
+    a hit patches the program's own words only). `add_range_program` adds it with `apply_per_device_runtime_args`.
+    Build statistics: `ttnn.bringup.ds41.mesh_program_stats()`.
+  - gather_engine (ENGINE), chunk_program (OWNED_SEND, DERIVE), layer_send (every kind): option `mesh_program`
+    (keyword, default False, in the program key). Kernels unchanged.
+  - Switch FABRIC_PROGRAMS (mesh / per_chip; default mesh, the change: the brief's generic rule; ab.env pins
+    per_chip for the old side), read per call through `tt/settings.fabric_mesh()` at: tt/gather_engine.Engine.region /
+    drain, tt/owned_gather (owned send), tt/glued_derive, tt/window_send.fused, tt/snapshot_send.once,
+    tt/packed_glued GluedSend. Call-time (hooks batch_call_settings / batch_call_apply).
+- Programs on the 8x4 torus (op tests, stats): engine, owned send, derive, SNAP_ONCE one program a build; GLUED 5
+  (chip 0 and chip 31 differ in the G_SEND / G_RECV defines: (0,0), (0..6,1..3), (1..7,0), (7,1..2), (7,3)).
+- Byte checks: `tests/test_op1_mesh_programs.py` (mesh only, resident runner, 0 extra opens): the model's op tests
+  (engine, owned send, derive, GLUED, SNAP_ONCE vs host and vs the per-segment kinds) pass with FABRIC_PROGRAMS=mesh,
+  every chip; the forks' tests/unit/test_*mesh_program.py wrap the same. The derive test needs the walls env (it
+  asserts PACKED_GLUED=on and takes the held model's indexers).
+- Host (tests/perf/test_eg1_survey.py, sides pc / mesh, one load, 5 runs; /scratch/$USER/op1/survey.json): the
+  merged ops' host a chunk 4.4-9.1 -> 1.8-4.9 ms (-2.5..-4.6), in pre + layers 0-2 -0.4..-2.0 ms. Walls (5 runs)
+  -0.3..+1.4 ms better, within noise. Per op: results/OP.1_report.md.
+- Accuracy (switch on): `measure --task OP.1 --part test` rc 0 (no_rebuild all pass, 0 builds; walls 1x8k / 4x2k /
+  4x1792s / 8x1k; skip positions).
+- Per-chunk values (rule 20): none new. The ops' per-call values stay runtime-arg patches on the program's own words
+  (the same slots as before; per-device fields are build-time constants: chip index, peers, fabric connections).
+  Each switch value is its own cached program (op key); the warm-up builds the run's value, 0 builds after warm-up
+  (test_no_rebuild).
+- Rule 18: no core change (data movement only, the same cores). Rule 21: native C++ only.
+- Gotcha: fork tests under ttnn/ttnn/bringup cannot run on the resident runner (core/batch.shareable takes
+  models/**/tests only); a models/ twin with BATCH_SHARED = True does.
+- Re-run: byte tests `resident submit --cmd "<walls env> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_op1_mesh_programs.py"`; host table `<walls env>
+  EG1_CELLS=single|51200,single|1024000,4x2k|131072,4x2k|524288,8x1k|131072,8x1k|524288 EG1_SIDES=pc,mesh EG1_HOST=5
+  EG1_OUT=/scratch/$USER/op1/survey.json ... tests/perf/test_eg1_survey.py`, then
+  `python3 /scratch/$USER/op1/tables.py /scratch/$USER/op1/survey.json`.
+- Gate: `measure --task OP.1 --part test` rc 0; `measure --task OP.1` rc 0 (reused); `gate OP.1 --check` PASS (255
+  metrics, determinism 0). Report: results/OP.1_report.md.

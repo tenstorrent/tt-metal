@@ -1,0 +1,116 @@
+{
+ "used": [
+  {
+   "id": "DS41-497",
+   "how": "took its finding (the per-chip programs differ only in arg values) as the design: main's merge_per_device_program_descriptors behind a shared header (ds41/common/mesh_program.hpp), kernels unchanged",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-422",
+   "how": "added the guard its trap asks for: a rectangle merges only when every chip's patch slots are equal and no slot lies in a per-device field (the hit patches the program's own words only)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-269",
+   "how": "expected chips that differ in structure (defines) to refuse the merge; handled with greedy rectangles instead of all-or-nothing (layer_send GLUED: first / last chip differ in G_SEND / G_RECV defines -> 5 programs)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-270",
+   "how": "did not expect the per-device copies to go away: the saving is the per-program dispatch / patch work, per-device args stay; estimate kept at EG.1's 40-60 us a call",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-345",
+   "how": "no core placement changed (the merged program keeps each chip's cores), so the dispatch-core trap cannot arise",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-496",
+   "how": "measured the single path at 1M as its next lever said (engine region 153 -> 77 us, drain 120 -> 38 us a call); the 1M wall moved +0.8 ms, as its 'host runs ahead at 1M' predicts",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "framework: fork tests under ttnn/ttnn/bringup cannot go through the resident runner (core/batch.shareable accepts only models/**/tests/*.py); a mesh-only fork test needs a models/ twin to cost 0 opens",
+  "test_glued_derive_ops needs the walls env (PACKED_GLUED=on ...) and loads the model (batch.device_model) for indexer parameters, though it is described as op level"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded, duplicated or inflated: the merged program runs the same kernels and per-core args on the same cores; no op limit was worked around"
+  }
+ ],
+ "cited_only": [
+  "DS41-499"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "OP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-04T19:01:32",
+  "head": "5f18ce0ad7b",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/OP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/op1_mesh_programs.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_eg1_survey.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_op1_mesh_programs.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/glued_derive.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/snapshot_send.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/window_send.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/README.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/chunk_program.cpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/chunk_program.hpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/chunk_program_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/tests/unit/test_mesh_program.py",
+   "ttnn/ttnn/bringup/ds41/common/mesh_program.hpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/gather_engine/README.md",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/gather_engine.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/gather_engine.hpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/gather_engine_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/tests/unit/test_gather_engine_mesh_program.py",
+   "ttnn/ttnn/bringup/ds41/layer_send/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/layer_send/README.md",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/device/layer_send_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send.hpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/layer_send_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/layer_send/tests/unit/test_mesh_program.py"
+  ]
+ }
+}

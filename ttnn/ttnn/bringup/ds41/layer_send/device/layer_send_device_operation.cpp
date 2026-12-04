@@ -93,6 +93,7 @@ ttsl::hash::hash_t LayerSendDeviceOperation::compute_program_hash(
     // its buffer type and memory layout, and for a sharded one its memory config and padded shape (FIX.32). The
     // fused window send's q_rows (the rows' height) is the plan's (validated). Never an address or a value.
     auto h = static_cast<ttsl::hash::hash_t>(attrs.plan->hash);
+    h = ttsl::hash::hash_objects(h, attrs.mesh_program);
     h = ttsl::hash::hash_objects(h, tensor_args.io.size());
     for (const auto& t : tensor_args.io) {
         const auto& mc = t.memory_config();
@@ -121,10 +122,12 @@ namespace ttnn::prim::bringup::ds41 {
 Tensor layer_send(
     const std::vector<Tensor>& io,
     const std::shared_ptr<const ttnn::operations::bringup::ds41::layer_send::SendPlan>& plan,
-    const std::vector<uint32_t>& values) {
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
     using OperationType = ttnn::operations::bringup::ds41::layer_send::LayerSendDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{.plan = plan, .values = values}, OperationType::tensor_args_t{.io = io});
+        OperationType::operation_attributes_t{.plan = plan, .values = values, .mesh_program = mesh_program},
+        OperationType::tensor_args_t{.io = io});
 }
 
 }  // namespace ttnn::prim::bringup::ds41

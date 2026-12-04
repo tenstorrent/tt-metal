@@ -45,7 +45,7 @@ from __future__ import annotations
 import ttnn
 
 from .packed import GLUED_MAX
-from .settings import settings
+from .settings import fabric_mesh, settings
 
 NS = GLUED_MAX  # segment slots a call (tt/packed.GLUED_MAX, PK8.1: PACKED_SEGS_MAX)
 NONE = 0xF  # map value: not a destination
@@ -183,7 +183,7 @@ class OwnedSend:
             assert v == NONE or 0 <= v < len(entries), (q, e)
             words[q // 8] |= v << (4 * (q % 8))
         vals = locs + los + his + words
-        ttnn.bringup.ds41.chunk_program([out, loc0], pp, vals)
+        ttnn.bringup.ds41.chunk_program([out, loc0], pp, vals, mesh_program=fabric_mesh())  # (OP.1)
 
 
 _SEND: dict = {}

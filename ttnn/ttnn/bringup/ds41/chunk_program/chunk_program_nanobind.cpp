@@ -41,11 +41,15 @@ void bind_chunk_program_operation(nb::module_& mod) {
             io (List[ttnn.Tensor]): the kind's io tensors (ttnn/ttnn/bringup/ds41/chunk_program/chunk_program.hpp).
             plan (ttnn.ChunkProgramPlan): from chunk_program_plan.
             values (List[int]): the call's values (never in the program key).
+            mesh_program (bool): OP.1: the per-chip kinds' programs merged into mesh rectangles, the chips' differing
+                runtime-arg words per-device runtime args (the same kernels and bytes); False (default): a program a chip.
         )doc",
         &ttnn::operations::bringup::ds41::chunk_program::chunk_program,
         nb::arg("io"),
         nb::arg("plan"),
-        nb::arg("values"));
+        nb::arg("values"),
+        nb::kw_only(),
+        nb::arg("mesh_program") = false);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::chunk_program

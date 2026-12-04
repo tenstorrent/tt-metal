@@ -33,8 +33,11 @@ std::shared_ptr<const EnginePlan> gather_engine_plan(
 }
 
 Tensor gather_engine(
-    const std::vector<Tensor>& io, const std::shared_ptr<const EnginePlan>& plan, const std::vector<uint32_t>& values) {
-    return ttnn::prim::bringup::ds41::gather_engine(io, plan, values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const EnginePlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program) {
+    return ttnn::prim::bringup::ds41::gather_engine(io, plan, values, mesh_program);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::gather_engine

@@ -24,8 +24,12 @@ std::shared_ptr<const EnginePlan> gather_engine_plan(
     const std::vector<uint32_t>& sems);
 
 // One launch: ENGINE io [table] values [mode, gen, ready mask, upto, drained slots (mask), tag, pieces, oob]; SIGNAL io
-// [any tensor on the mesh] values [control word]. In place; returns io[0].
+// [any tensor on the mesh] values [control word]. In place; returns io[0]. ``mesh_program`` (OP.1): ENGINE as one
+// program over the mesh with per-device runtime args (false: a program a chip, as before; SIGNAL is one either way).
 Tensor gather_engine(
-    const std::vector<Tensor>& io, const std::shared_ptr<const EnginePlan>& plan, const std::vector<uint32_t>& values);
+    const std::vector<Tensor>& io,
+    const std::shared_ptr<const EnginePlan>& plan,
+    const std::vector<uint32_t>& values,
+    bool mesh_program = false);
 
 }  // namespace ttnn::operations::bringup::ds41::gather_engine

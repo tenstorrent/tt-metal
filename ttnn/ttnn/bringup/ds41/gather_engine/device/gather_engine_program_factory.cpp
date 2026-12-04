@@ -17,6 +17,8 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "../../common/mesh_program.hpp"
+
 namespace ttnn::operations::bringup::ds41::gather_engine {
 
 using namespace tt::tt_metal;
@@ -232,30 +234,47 @@ GatherEngineMeshWorkloadFactory::cached_mesh_workload_t GatherEngineMeshWorkload
     const GatherEngineInputs& tensor_args,
     Tensor& /*output*/) {
     const EnginePlan& p = *attrs.plan;
-    std::vector<ttnn::MeshCoordinateRange> ranges;
     const uint32_t R = p.rows, C = p.cols;
     TT_FATAL(tensor_coords.coords().size() == R * C, "gather_engine: io on every chip of the {}x{} mesh", R, C);
+    using mesh_program::ChipProgram;
+    std::vector<ChipProgram<SlotRef>> chips;
     if (p.kind == EngineKind::SIGNAL) {
-        ranges.emplace_back(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(R - 1, C - 1));
+        // one program for the mesh (its args name no chip): one rectangle, nothing to merge
+        ChipProgram<SlotRef> one{.coord = ttnn::MeshCoordinate(0, 0), .descriptor = {}, .slots = {}};
+        one.descriptor = GatherEngineProgramFactory::create_descriptor(attrs, tensor_args, one.coord, one.slots);
+        chips.push_back(std::move(one));
     } else {
+        // ENGINE: a program a chip (its index, ports' peers and fabric connections); OP.1 (mesh_program): merged
+        // into one program over the mesh, those words per-device runtime args (common/mesh_program.hpp)
         for (const auto& coord : tensor_coords.coords()) {
-            ranges.emplace_back(coord);
+            ChipProgram<SlotRef> c{.coord = coord, .descriptor = {}, .slots = {}};
+            c.descriptor = GatherEngineProgramFactory::create_descriptor(attrs, tensor_args, coord, c.slots);
+            chips.push_back(std::move(c));
         }
+    }
+    std::vector<mesh_program::RangeProgram<SlotRef>> programs;
+    if (p.kind == EngineKind::SIGNAL) {
+        programs.push_back(mesh_program::RangeProgram<SlotRef>{
+            ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(R - 1, C - 1)),
+            std::move(chips[0].descriptor),
+            {},
+            std::move(chips[0].slots)});
+    } else {
+        programs = mesh_program::chip_rectangles(
+            *tensor_args.io.at(0).device(), std::move(chips), R, C, attrs.mesh_program, "gather_engine");
     }
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
-    for (const auto& range : ranges) {
-        std::vector<SlotRef> slots;
-        Program program{GatherEngineProgramFactory::create_descriptor(attrs, tensor_args, range.start_coord(), slots)};
+    for (const auto& rp : programs) {
+        Program& program = mesh_program::add_range_program(workload, rp);
         shared_variables_t sv;
-        sv.patches.reserve(slots.size());
-        for (const auto& s : slots) {
+        sv.patches.reserve(rp.slots.size());
+        for (const auto& s : rp.slots) {
             auto* args =
                 s.common ? &GetCommonRuntimeArgs(program, s.kernel) : &GetRuntimeArgs(program, s.kernel, s.core);
             sv.patches.push_back(Patch{.args = args, .index = s.index, .src = s.src});
         }
-        workload.add_program(range, std::move(program));
-        shared.emplace(range, std::move(sv));
+        shared.emplace(rp.range, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
 }

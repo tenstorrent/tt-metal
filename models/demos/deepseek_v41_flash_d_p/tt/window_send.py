@@ -49,6 +49,8 @@ from __future__ import annotations
 
 import ttnn
 
+from .settings import fabric_mesh
+
 WINDOW_ROW0 = 128  # bf16 regions: the chip's own rows start at region row 128 (after the carry)
 PAGES = 4  # 128 rows: the window's carry (bfloat8_b block pages)
 BATCH_BYTES = 16384  # bf16_tiles (P.26): L1 bytes of the pages read before their packets go out
@@ -179,7 +181,7 @@ class WindowSend:
         if self._nfplan is None:
             consts = self._consts() + [self.copy_cores, COPY_BATCH, RING_PIECES, WINDOW_ROW0]
             self._nfplan = native_plan(self.mesh, K_WINDOW_FUSED, self._hops, consts, [self._sem_addr])
-        ttnn.bringup.ds41.layer_send(io, self._nfplan, vals)
+        ttnn.bringup.ds41.layer_send(io, self._nfplan, vals, mesh_program=fabric_mesh())  # (OP.1)
 
     def __call__(self, region: ttnn.Tensor, tail: ttnn.Tensor) -> None:
         assert self._geom(region) == [self.pages, self.page_bytes], (region.shape, self.pages)
