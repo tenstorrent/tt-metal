@@ -43,6 +43,9 @@ STATUS: item=B=8/32 L1 fit of the 40-layer stack (critical path for serving) + s
 - ~20:40Z the first served "ALL PASS" (740 tok/s B=1, TTFT 4 ms) ran the stub backend: the real-backend wiring in
   tt/generator_vllm.py (844a490b148) was lost in a shared-index commit race. Restored in 0daf5d0f87f; the serve
   harness is to refuse PASS unless the server logs the real backend. That stub result is discarded.
+- ~23:05Z B=8 40-layer stack: identical inputs on 8 rows give different expert choices from t0 L23 on, rows split
+  by index mod 3: a batch-variance defect (same prompt, different slot -> different trajectory). Tie gate at B=8
+  FAILS until fixed; bisect per stage in progress; a permanent identical-rows bitwise check is being added.
 
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
