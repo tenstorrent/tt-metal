@@ -1634,7 +1634,8 @@ def test_refiner_attn_bench(mesh_device):
         natural = RefinerWindowLayout(g, lay.sp, block=bs).bps
         rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs,
                                    spread_tail=var.get("sp") == "1", spread_parts=int(var.get("spp", 1)),
-                                   tail_queries=not (txo or var.get("nt") == "1"))  # fmt: skip
+                                   tail_queries=not (txo or var.get("nt") == "1" or var.get("two") == "1"))  # fmt: skip
+        two = var.get("two") == "1"  # a53: text queries in a second sparse call (share off, balancing on)
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
@@ -1673,8 +1674,24 @@ def test_refiner_attn_bench(mesh_device):
                 kw["q_blocks_per_pass"] = qbp
             text = rows.upload_text(mesh_device, h, lay.sp_axis) if txo else None
 
+            if two:
+                kw2 = dict(kw)
+                shp = list(dev[1].shape)
+                shp[2] *= lay.sp
+                kw2["persistent_output_buffer_k"], kw2["persistent_output_buffer_v"] = (
+                    ttnn.allocate_tensor_on_device(ttnn.Shape(shp), kv_dt, ttnn.TILE_LAYOUT, mesh_device,
+                                                   ttnn.DRAM_MEMORY_CONFIG) for _ in range(2))  # fmt: skip
+
             def call():
+                os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh", "0")
                 o = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)
+                if two:
+                    os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh2", "0")
+                    ob = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["text_mask"], **kw2)
+                    o2 = ttnn.add(o, ob)  # disjoint rows (zeros elsewhere): exact
+                    ttnn.deallocate(o)
+                    ttnn.deallocate(ob)
+                    o = o2
                 if text is not None:
                     o2 = om.text_attention(dev[0], o, kw["persistent_output_buffer_k"],
                                            kw["persistent_output_buffer_v"], text, comp)  # fmt: skip
@@ -1691,6 +1708,14 @@ def test_refiner_attn_bench(mesh_device):
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t0)
                 ttnn.deallocate(o2)
+            if two:  # the second (text) call alone
+                os.environ["TT_SPARSE_RING_GQA_SHARE"] = var.get("sh2", "0")
+                for _ in range(3):
+                    t0 = time.time()
+                    ob = ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["text_mask"], **kw2)
+                    ttnn.synchronize_device(mesh_device)
+                    txms.append(round(1000 * (time.time() - t0), 2))
+                    ttnn.deallocate(ob)
             if text is not None:  # the text part alone (on the last call's gathered K / V)
                 for _ in range(3):
                     t0 = time.time()

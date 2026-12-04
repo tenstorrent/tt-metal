@@ -424,6 +424,15 @@ class RefinerWindowLayout:
         self.is_tail = is_tail
         if not tail_queries:
             adj[is_tail, :] = False
+        self.text_mask = None  # a53: the mask with the text queries only (two-call variant), [sp, 1, nb_pad, cols]
+        if not tail_queries and bool(is_tail.any()):
+            adj_t = torch.zeros_like(adj)
+            adj_t[is_tail, :] = real[None, :].expand(int(is_tail.sum()), -1)
+            col_t = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
+            mt = torch.zeros(sp * self.bps, sp * self.nb_pad, dtype=torch.int32)
+            mt[:, col_t] = adj_t.to(torch.int32)
+            self.text_mask = torch.zeros(sp, 1, self.nb_pad, sp * self.nb_pad, dtype=torch.int32)
+            self.text_mask[:, 0, : self.bps] = mt.view(sp, self.bps, sp * self.nb_pad)
 
         # Columns s*nb_pad + b; rows per shard padded to nb_pad.
         col_of_block = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
@@ -462,7 +471,14 @@ class RefinerWindowLayout:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        return {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        out = {"block_mask": mask, "block_counts": counts, "_block": self.block}
+        if self.text_mask is not None:  # a53: second call's mask (text queries only)
+            out["text_mask"] = ttnn.from_torch(
+                self.text_mask.expand(-1, num_heads, -1, -1).contiguous(), dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
+            )  # fmt: skip
+        return out
 
     def text_spans(self) -> tuple[int, list[tuple[int, int]]]:
         """a53: (shard, [(local row start, rows)]) of the tail (text) Q blocks: rows rounded up to whole tiles of
