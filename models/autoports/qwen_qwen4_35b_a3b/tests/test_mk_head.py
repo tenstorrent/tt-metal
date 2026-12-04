@@ -80,8 +80,8 @@ def topk_profile(prog):
     return out
 
 
-def build(mesh, B, ck, emb_t, lm, mixer, wdtype, ring=None, nr=5):
-    b = MkBuilder(mesh, batch=B, probe=True)
+def build(mesh, B, ck, emb_t, lm, mixer, wdtype, ring=None, nr=5, tiny=False):
+    b = MkBuilder(mesh, batch=B, probe=True, tiny=tiny)
     lanes = [tuple(l) for l in DEFAULT_LANES]
     workers = worker_cores(b, [PRODUCER] + lanes)
     ng = Layout(B).NG
@@ -232,6 +232,7 @@ def main():
     p.add_argument("--reps", type=int, default=5)
     p.add_argument("--ring", type=int, nargs="+", default=[0], help="LM-head weight ring tiles (0: builder default)")
     p.add_argument("--nr", type=int, nargs="+", default=[5], help="top-k scanning RISCs (2 or 5)")
+    p.add_argument("--tiny", type=int, nargs="+", default=[0], help="MkBuilder(tiny=...) cases")
     args = p.parse_args()
     ck = Checkpoint()
     gold = torch.load(f"{GOLD}/final.pt")
@@ -249,10 +250,13 @@ def main():
     seed_tok = {}
     try:
         emb_t = HS.embedding_tensor(mesh, embed)
-        for B, ring, nr in [(B, rg, n) for B in args.B for rg in args.ring for n in args.nr]:
-            print(f"--- B={B} ring={ring} nr={nr}", flush=True)
+        for B, ring, nr, tiny in [(B, rg, n, ty) for B in args.B for rg in args.ring for n in args.nr
+                                  for ty in args.tiny]:  # fmt: skip
+            print(f"--- B={B} ring={ring} nr={nr} tiny={tiny}", flush=True)
             try:
-                prog, hd, stream, state = build(mesh, B, ck, emb_t, lm, mixer, args.wdtype, ring or None, nr)
+                prog, hd, stream, state = build(
+                    mesh, B, ck, emb_t, lm, mixer, args.wdtype, ring or None, nr, bool(tiny)
+                )
             except Exception as e:  # noqa: BLE001
                 print(f"B={B} BUILD FAILED: {e}", flush=True)
                 ok = False
